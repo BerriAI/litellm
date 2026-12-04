@@ -471,6 +471,7 @@ pub(super) async fn finish_job(
     sqlx::query!(
         "UPDATE async_jobs
             SET state = $2, provider_status = $3, finalized_at = now(), next_poll_at = NULL,
+                state_changed_at = CASE WHEN state = $2 THEN state_changed_at ELSE now() END,
                 poll_owner = NULL, poll_lease_until = NULL, last_error = NULL
           WHERE job_id = $1 AND poll_generation = $4",
         job.as_str(),
@@ -539,6 +540,7 @@ pub(super) async fn suspend_job(
     sqlx::query!(
         "UPDATE async_jobs
             SET state = $2, last_error = $3, poll_owner = NULL, poll_lease_until = NULL,
+                state_changed_at = CASE WHEN state = $2 THEN state_changed_at ELSE now() END,
                 next_poll_at = CASE WHEN $4::bigint IS NULL THEN NULL
                                     ELSE clock_timestamp() + $4::bigint * interval '1 microsecond' END
           WHERE job_id = $1 AND poll_generation = $5",

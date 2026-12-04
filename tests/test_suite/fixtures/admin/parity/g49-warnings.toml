@@ -1,0 +1,16 @@
+# Legacy warning, readiness and diagnostic routes (appendix A.2 g49; plan P10 Task 22, OD-8).
+rows = [
+  ["GET", "/health/deployment_warnings", "route", "GET /admin/v1/system/warnings"],
+  ["PATCH", "/health/deployment_warnings/{warning_id}", "route", "PATCH /admin/v1/system/warnings/{id}"],
+  ["GET", "/health/readiness/details", "route", "GET /admin/v1/system/dependencies"],
+  ["GET", "/debug/asyncio-tasks", "not_applicable", "Python interpreter introspection, no Rust counterpart (OD-8)"],
+  ["GET", "/debug/memory/details", "not_applicable", "Python interpreter introspection, no Rust counterpart (OD-8)"],
+  ["POST", "/debug/memory/gc/configure", "not_applicable", "Python interpreter introspection, no Rust counterpart (OD-8)"],
+  ["GET", "/debug/memory/summary", "not_applicable", "Python interpreter introspection, no Rust counterpart (OD-8)"],
+  ["GET", "/debug/report", "not_applicable", "Python interpreter introspection, no Rust counterpart (OD-8)"],
+  ["POST", "/lazy/warm/{name}", "not_applicable", "Python lazy route loading, no Rust counterpart (OD-8)"],
+  ["GET", "/memory-usage", "not_applicable", "Python interpreter introspection, no Rust counterpart (OD-8)"],
+  ["GET", "/memory-usage-in-mem-cache", "not_applicable", "Python interpreter introspection, no Rust counterpart (OD-8)"],
+  ["GET", "/memory-usage-in-mem-cache-items", "not_applicable", "Python interpreter introspection, no Rust counterpart (OD-8)"],
+  ["GET", "/otel-spans", "not_applicable", "replaced by the OpenTelemetry backend (OD-8)"],
+]

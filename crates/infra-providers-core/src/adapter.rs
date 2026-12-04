@@ -32,7 +32,7 @@ use litellm_infra_http::{HttpClients, OutboundResponse, UploadBody, UploadSource
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::decisions::{DecisionsProvider, ExtractionProvider};
 use litellm_ports::provider::{
-    AudioProvider, BatchesProvider, Call, CallResult, Capabilities, ChatProvider,
+    AudioProvider, BatchesProvider, BetaPlacements, Call, CallResult, Capabilities, ChatProvider,
     CompletionProvider, CostBoundProvider, CountTokensProvider, DeploymentView, EmbeddingsProvider,
     FamilyPorts, FilesProvider, FrozenBody, FrozenRequest, ImagesProvider, ListedModel,
     MessagesProvider, ModelFlags, ModelListingProvider, ModerationsProvider, OcrProvider, Outcome,
@@ -54,8 +54,8 @@ use url::Url;
 use crate::bound::{Exposure, SpecCostBound};
 use crate::params::{self, ContentRefused, ParamShape, ParamTarget};
 use crate::quirks::{
-    ChunkAction, CompatQuirks, QuirkCx, QuirkRegistry, UpstreamChunk, UpstreamRequest,
-    UpstreamResponse,
+    BusinessFailure, ChunkAction, CompatQuirks, QuirkCx, QuirkRegistry, UpstreamChunk,
+    UpstreamRequest, UpstreamResponse,
 };
 use crate::spec::{
     AuthKind, ContentMode, KEY_PLACEHOLDER, ModelListingKind, ProtocolsSpec, SpecProtocol,
@@ -113,13 +113,23 @@ pub struct UnregisteredQuirk {
     pub quirk: String,
 }
 
+#[derive(Clone)]
 pub struct CompatAdapter {
-    http: HttpClients,
-    global_policy: UrlPolicy,
+    pub(crate) http: HttpClients,
+    pub(crate) global_policy: UrlPolicy,
     clock: Arc<dyn Clock>,
     pub(crate) ids: Arc<dyn IdGen>,
     bound: SpecCostBound,
     upstream: Upstream,
+    betas: Option<BetaGate>,
+}
+
+/// The beta header catalog a Messages call to a hosted Claude is placed by, and the provider
+/// whose column it reads (design §8.23.19).
+#[derive(Clone)]
+struct BetaGate {
+    provider: &'static str,
+    catalog: Arc<dyn BetaPlacements>,
 }
 
 /// The parts of the adapter a response stream keeps after the call returns.
@@ -159,7 +169,33 @@ impl CompatAdapter {
             ids: deps.ids,
             bound,
             upstream: Upstream { spec, hook },
+            betas: None,
         })
+    }
+
+    /// This adapter sending the `anthropic-beta` header of its Messages calls as `catalog` places
+    /// the requested betas for `provider`; without a catalog attached no beta is sent.
+    pub fn with_betas(
+        mut self,
+        provider: &'static str,
+        catalog: Arc<dyn BetaPlacements>,
+    ) -> CompatAdapter {
+        self.betas = Some(BetaGate { provider, catalog });
+        self
+    }
+
+    /// The `anthropic-beta` header of a Messages call, `None` when the adapter has no catalog or
+    /// the catalog places no requested beta in the header.
+    fn beta_header<W: Wire>(&self, call: &Call<'_, W>) -> Option<HeaderValue> {
+        let gate = self.betas.as_ref()?;
+        if W::PROTOCOL.protocol() != Protocol::Messages {
+            return None;
+        }
+        let requested = crate::betas::requested(
+            call.deployment,
+            call.client_headers.anthropic_beta.as_deref(),
+        );
+        crate::betas::place(&*gate.catalog, gate.provider, &requested).header_value()
     }
 
     pub fn spec(&self) -> &Arc<ValidatedSpec> {
@@ -280,7 +316,10 @@ impl CompatAdapter {
             policy,
             flags,
         )
-        .map_err(|_| refused(UpstreamErrorClass::BadRequest))?;
+        .map_err(|err| {
+            tracing::debug!(parameter = %err.name, "compat_unsupported_parameter_refused");
+            refused(UpstreamErrorClass::BadRequest)
+        })?;
         req.gateway_fields(&spec.spec().protocols);
         let mode = spec
             .spec()
@@ -592,7 +631,13 @@ impl CompatAdapter {
     ) -> Result<Outcome<W::Resp, W::Chunk>, UpstreamError> {
         let wanted = call.request.streaming();
         let route = PodRoute::of(&call);
-        let out = self.outbound(call.request, call.deployment, call.credentials, route)?;
+        let beta = self.beta_header(&call);
+        let mut out = self.outbound(call.request, call.deployment, call.credentials, route)?;
+        if let (Some(beta), Outgoing::Buffered(request)) = (beta, &mut out.request) {
+            request
+                .headers_mut()
+                .insert(HeaderName::from_static(crate::betas::BETA_HEADER), beta);
+        }
         let model = out.model.clone();
         let flags = out.flags;
         match (wanted, out.streaming) {
@@ -642,6 +687,13 @@ impl CompatAdapter {
                         .await
                 };
                 let response = complete_by(opened, first_by).await?;
+                let cx = QuirkCx {
+                    spec: &self.upstream.spec,
+                    protocol: W::PROTOCOL.protocol(),
+                    model: &model,
+                    flags,
+                };
+                let response = self.upstream.stream_or_json_failure(response, &cx).await?;
                 let events = self.upstream.clone().events::<W>(response, model, flags);
                 Ok(Outcome::Stream(
                     stream_by(events, first_by, timeouts.idle, |item| {
@@ -800,7 +852,7 @@ impl Upstream {
         let before: BTreeSet<String> = req.present().into_iter().collect();
         let cap = req.output_cap(&self.spec);
         let body = req.into_body();
-        let exposed = Exposure::of(&body);
+        let exposed = Exposure::of(&body, cx.flags.thinking_always_on);
         let mut upstream = UpstreamRequest {
             body,
             headers: HeaderMap::new(),
@@ -813,7 +865,8 @@ impl Upstream {
             tracing::debug!(quirk = hook.id(), rewritten = ?report.rewritten, lossy = ?report.lossy, "compat_quirk_rewrote_request");
         }
         let cost_bound = &self.spec.spec().cost_bound;
-        if let Some(input) = exposed.widened(&Exposure::of(&upstream.body), cost_bound) {
+        let after = Exposure::of(&upstream.body, cx.flags.thinking_always_on);
+        if let Some(input) = exposed.widened(&after, cost_bound) {
             tracing::error!(
                 quirk = hook.id(),
                 input,
@@ -856,6 +909,60 @@ impl Upstream {
         url
     }
 
+    /// The error a hook found in a 2xx body: classified by the hook's class, else by its status
+    /// and the spec's error rules. The request ran, so the failure is a sent one.
+    fn business_error(&self, failure: BusinessFailure) -> UpstreamError {
+        let class = failure
+            .class
+            .unwrap_or_else(|| classify(failure.status, &[], self.spec.error_rules()));
+        tracing::warn!(
+            spec = %self.spec.spec().id,
+            status = failure.status,
+            class = class.name(),
+            "compat_business_error_in_a_success_answer"
+        );
+        UpstreamError {
+            class,
+            status: Some(failure.status),
+            provider_code: failure.provider_code.map(|code| bounded_code(code, class)),
+            retry_after: None,
+            sent: true,
+        }
+    }
+
+    /// The response of a streamed request, unless the upstream answered it with one JSON body
+    /// where its hook says it may: that body is a business error envelope or it is refused,
+    /// never read as events.
+    async fn stream_or_json_failure(
+        &self,
+        response: OutboundResponse,
+        cx: &QuirkCx<'_>,
+    ) -> Result<OutboundResponse, UpstreamError> {
+        let Some(hook) = self.hook.filter(|hook| hook.answers_stream_with_json(cx)) else {
+            return Ok(response);
+        };
+        let is_json = response
+            .headers
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.trim_start().to_ascii_lowercase().starts_with(JSON));
+        if !is_json {
+            return Ok(response);
+        }
+        let body = response
+            .bytes_limited(MAX_ERROR_BYTES)
+            .await
+            .map_err(|_| malformed())?;
+        if let Some(failure) = serde_json::from_slice::<Value>(&body)
+            .ok()
+            .and_then(|value| hook.business_failure(cx, &value))
+        {
+            return Err(self.business_error(failure));
+        }
+        tracing::error!(spec = %self.spec.spec().id, "compat_stream_answered_with_json");
+        Err(malformed())
+    }
+
     /// `bytes` as a `T`, after the hook has rewritten the raw JSON when it asks to.
     fn typed<T: DeserializeOwned>(
         &self,
@@ -866,6 +973,9 @@ impl Upstream {
             return serde_json::from_slice(bytes).map_err(|_| malformed());
         };
         let mut value: Value = serde_json::from_slice(bytes).map_err(|_| malformed())?;
+        if let Some(failure) = hook.business_failure(cx, &value) {
+            return Err(self.business_error(failure));
+        }
         hook.rewrite_raw(cx, &mut value).map_err(|err| {
             tracing::info!(quirk = err.quirk, reason = %err.reason, "compat_quirk_refused_response");
             malformed()
@@ -1923,7 +2033,7 @@ fn own_origin(vendor: &Url, base: &Url) -> Result<Url, UpstreamError> {
 const CONTENT_SEGMENT: &str = "content";
 const ID_PLACEHOLDER: &str = "{id}";
 
-fn is_plain_segment(segment: &str) -> bool {
+pub(crate) fn is_plain_segment(segment: &str) -> bool {
     !matches!(segment, "" | "." | "..")
 }
 

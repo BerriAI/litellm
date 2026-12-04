@@ -46,6 +46,7 @@ enum Next {
 }
 
 struct Stub {
+    agent: litellm_domain::ids::AgentId,
     next: Mutex<Next>,
     cards: Mutex<Vec<(String, String)>>,
     calls: Mutex<Vec<(String, String, Vec<u8>)>>,
@@ -105,6 +106,7 @@ impl AgentCalls for Stub {
         {
             Next::NotFound => Err(AppError::NotFound),
             _ => Ok(AgentChatResponse {
+                agent: self.agent,
                 ratelimit: None,
                 body: AgentChatBody::Complete(json!({
                     "id": "chatcmpl-1",
@@ -140,6 +142,7 @@ impl AgentCalls for Stub {
             Next::Events { frames, stall } => AgentBody::Sse(stream_of(frames, stall)),
         };
         Ok(AgentResponse {
+            agent: self.agent,
             ratelimit: None,
             body,
         })
@@ -148,6 +151,7 @@ impl AgentCalls for Stub {
 
 fn stub(next: Next) -> Arc<Stub> {
     Arc::new(Stub {
+        agent: litellm_domain::ids::AgentId::new(ulid::Ulid::new()),
         next: Mutex::new(next),
         cards: Mutex::new(Vec::new()),
         calls: Mutex::new(Vec::new()),
@@ -160,6 +164,16 @@ fn app(
     service: &Arc<Stub>,
     keepalive: Option<Duration>,
     max_body: usize,
+) -> axum::Router {
+    app_logged(site, service, keepalive, max_body, None)
+}
+
+fn app_logged(
+    site: &Site,
+    service: &Arc<Stub>,
+    keepalive: Option<Duration>,
+    max_body: usize,
+    request_log: Option<Arc<litellm_app::request_log::RequestLogHook>>,
 ) -> axum::Router {
     router(A2aApi {
         auth: Arc::new(ViaServices(site.rig.services())),
@@ -175,13 +189,13 @@ fn app(
         sse_keepalive: keepalive,
         tasks: TaskTracker::new(),
         shutdown: CancellationToken::new(),
+        request_log,
     })
 }
 
 const RPC: &str = r#"{"jsonrpc":"2.0","id":1,"method":"message/send","params":{}}"#;
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn every_route_authenticates_and_the_card_names_the_gateway() {
     bounded(async {
         let site = Site::open("http_a2a_routes", Setup::default(), 100).await;
@@ -256,7 +270,6 @@ async fn every_route_authenticates_and_the_card_names_the_gateway() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_unknown_agent_is_a_json_rpc_404_on_the_invoke_routes_and_the_error_envelope_on_the_card()
  {
     bounded(async {
@@ -290,7 +303,6 @@ async fn an_unknown_agent_is_a_json_rpc_404_on_the_invoke_routes_and_the_error_e
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn event_streams_are_served_as_sse_and_idle_ones_get_keepalive_comments() {
     bounded(async {
         let site = Site::open("http_a2a_sse", Setup::default(), 100).await;
@@ -337,7 +349,6 @@ async fn event_streams_are_served_as_sse_and_idle_ones_get_keepalive_comments() 
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_body_over_the_limit_is_413_and_never_reaches_the_service() {
     bounded(async {
         let site = Site::open("http_a2a_limit", Setup::default(), 100).await;
@@ -357,7 +368,6 @@ async fn a_body_over_the_limit_is_413_and_never_reaches_the_service() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_chat_for_an_agent_model_enters_the_agent_path_on_the_shared_chat_route() {
     bounded(async {
         let site = Site::open("http_a2a_chat_prefix", Setup::default(), 100).await;
@@ -437,7 +447,6 @@ async fn a_chat_for_an_agent_model_enters_the_agent_path_on_the_shared_chat_rout
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_chat_for_an_agent_is_admitted_as_a_call_to_the_a2a_route() {
     bounded(async {
         let mut site = Site::open("http_a2a_chat_acl", Setup::default(), 100).await;
@@ -503,6 +512,128 @@ async fn a_chat_for_an_agent_is_admitted_as_a_call_to_the_a2a_route() {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "an unrestricted key works");
+        site.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_card_and_a_call_are_recorded_on_the_a2a_surface_with_their_principal() {
+    use super::request_log_mw::{Recorder, hook, records};
+    use litellm_domain::request_log::{Outcome, Surface};
+    bounded(async {
+        let site = Site::open("http_a2a_log", Setup::default(), 100).await;
+        let service = stub(Next::Json(
+            200,
+            json!({"jsonrpc": "2.0", "id": 1, "result": {}}),
+        ));
+        let sink = Arc::new(Recorder::default());
+        let app = app_logged(&site, &service, None, 1024, Some(hook(sink.clone(), 20)));
+        let (status, _, _) = send(
+            &app,
+            request(
+                "POST",
+                "/a2a/planner",
+                Some("sk-badbadbadbad-and-the-rest"),
+                Body::from(RPC),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, _) = send(
+            &app,
+            request("POST", "/a2a/planner", Some(site.key()), Body::from(RPC)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) = send(
+            &app,
+            request(
+                "GET",
+                "/a2a/planner/.well-known/agent.json",
+                Some(site.key()),
+                Body::empty(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let seen = records(&sink, 3).await;
+        assert!(
+            seen.iter()
+                .all(|r| r.surface == Surface::A2a && r.route_family.as_str() == "a2a"),
+            "the a2a family is never other"
+        );
+        let failed = seen
+            .iter()
+            .find(|r| r.outcome == Outcome::RejectedAuth)
+            .unwrap();
+        assert_eq!(failed.key_prefix.as_deref(), Some("badbadba"));
+        assert!(failed.key_id.is_none() && failed.org_id.is_none());
+        let served: Vec<_> = seen
+            .iter()
+            .filter(|r| r.outcome == Outcome::Success)
+            .collect();
+        assert_eq!(served.len(), 2);
+        assert!(
+            served
+                .iter()
+                .all(|r| r.key_id.is_some() && r.org_id.is_some() && r.team_id.is_some())
+        );
+        site.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_agent_a_call_and_an_agent_chat_resolved_to_is_recorded() {
+    use super::request_log_mw::{Recorder, hook, records};
+    bounded(async {
+        let site = Site::open("http_a2a_log_agent", Setup::default(), 100).await;
+        let service = stub(Next::Json(
+            200,
+            json!({"jsonrpc": "2.0", "id": 1, "result": {}}),
+        ));
+        let sink = Arc::new(Recorder::default());
+        let app = app_logged(&site, &service, None, 1024, Some(hook(sink.clone(), 20)));
+        let (status, _, _) = send(
+            &app,
+            request("POST", "/a2a/planner", Some(site.key()), Body::from(RPC)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let seen = records(&sink, 1).await;
+        assert_eq!(seen[0].agent_id, Some(service.agent));
+        // A call the agent was never found for names no agent.
+        *service.next.lock().unwrap() = Next::NotFound;
+        let (status, _, _) = send(
+            &app,
+            request("POST", "/a2a/ghost", Some(site.key()), Body::from(RPC)),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "an unknown agent is a JSON-RPC 404 on the invoke route"
+        );
+        let seen = records(&sink, 2).await;
+        assert!(seen.iter().filter(|r| r.agent_id.is_none()).count() == 1);
+
+        // The same for a chat addressed to an agent by model name.
+        let sink = Arc::new(Recorder::default());
+        *service.next.lock().unwrap() = Next::Json(200, json!({}));
+        let chat_app = site.app_with_agents_logged(service.clone(), hook(sink.clone(), 20));
+        let (status, _, _) = send(
+            &chat_app,
+            post_json(
+                "/v1/chat/completions",
+                Some(site.key()),
+                &json!({"model": "a2a/planner", "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let seen = records(&sink, 1).await;
+        assert_eq!(seen[0].agent_id, Some(service.agent));
         site.close().await;
     })
     .await;

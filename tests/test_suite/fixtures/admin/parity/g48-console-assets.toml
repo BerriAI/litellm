@@ -3,9 +3,9 @@ rows = [
   ["GET", "/get_logo_url", "route", "GET /ui/v1/logo"],
   ["GET", "/get_image", "route", "GET /ui/v1/logo"],
   ["GET", "/get_favicon", "route", "GET /ui/v1/favicon"],
-  ["GET", "/ui", "route", "GET /ui"],
+  ["MOUNT", "/ui", "route", "GET /ui"],
   ["GET", "/", "route", "GET / (302 to /ui)"],
-  ["GET", "/swagger", "route", "GET /swagger (302 to /ui/api-reference)"],
-  ["GET", "/_next", "not_applicable", "Next.js build output prefix; the console is a Vite build under /ui/assets"],
-  ["GET", "/litellm-asset-prefix/_next", "not_applicable", "Next.js build output prefix; the console is a Vite build under /ui/assets"],
+  ["MOUNT", "/swagger", "route", "GET /swagger (302 to /ui/api-reference)"],
+  ["MOUNT", "/_next", "not_applicable", "Next.js build output prefix; the console is a Vite build under /ui/assets"],
+  ["MOUNT", "/litellm-asset-prefix/_next", "not_applicable", "Next.js build output prefix; the console is a Vite build under /ui/assets"],
 ]

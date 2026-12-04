@@ -126,3 +126,76 @@ async fn a_client_pooled_for_the_platform_is_not_reused_for_an_organization() {
     assert!(outcome(&fetcher, FetchScope::Platform, &url).await.is_ok());
     server.abort();
 }
+
+#[tokio::test]
+async fn an_anonymous_scope_is_public_only_whatever_the_platform_allows() {
+    let (url, server) = serve().await;
+    let fetcher = fetcher(loopback());
+    assert_eq!(
+        outcome(&fetcher, FetchScope::Anonymous, &url).await,
+        Err(FetchError::Refused),
+        "a client metadata document never reaches the loopback the platform allows itself"
+    );
+    assert_eq!(
+        outcome(
+            &fetcher,
+            FetchScope::Anonymous,
+            &Url::parse("http://169.254.169.254/latest/meta-data").unwrap()
+        )
+        .await,
+        Err(FetchError::Refused)
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_document_over_the_byte_limit_is_too_large_and_a_redirect_is_not_followed() {
+    let big = vec![b'a'; 2048];
+    let app = Router::new()
+        .route(
+            "/big.json",
+            get(move || {
+                let body = big.clone();
+                async move { body }
+            }),
+        )
+        .route(
+            "/moved.json",
+            get(|| async {
+                (
+                    axum::http::StatusCode::FOUND,
+                    [(header::LOCATION, "/a.png")],
+                )
+            }),
+        )
+        .route("/a.png", get(|| async { BODY }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        if let Err(error) = axum::serve(listener, app).await {
+            eprintln!("document server stopped: {error}");
+        }
+    });
+    let fetcher = fetcher(loopback());
+    assert_eq!(
+        outcome(
+            &fetcher,
+            FetchScope::Platform,
+            &Url::parse(&format!("{base}/big.json")).unwrap()
+        )
+        .await,
+        Err(FetchError::TooLarge),
+        "the limit in `outcome` is 1024 bytes"
+    );
+    assert_eq!(
+        outcome(
+            &fetcher,
+            FetchScope::Platform,
+            &Url::parse(&format!("{base}/moved.json")).unwrap()
+        )
+        .await,
+        Err(FetchError::Failed),
+        "a redirect is an answer, not a document"
+    );
+    server.abort();
+}

@@ -132,7 +132,6 @@ fn message(error: &Bytes) -> String {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn every_path_serves_its_endpoint_and_answers_in_the_callers_format() {
     bounded(async {
         let fetcher = Arc::new(CountingFetcher {
@@ -187,7 +186,6 @@ async fn every_path_serves_its_endpoint_and_answers_in_the_callers_format() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn stream_true_is_400_with_the_streaming_not_supported_code() {
     bounded(async {
         let fetcher = Arc::new(CountingFetcher {
@@ -220,7 +218,6 @@ async fn stream_true_is_400_with_the_streaming_not_supported_code() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn extraction_is_open_to_any_key_but_needs_one() {
     bounded(async {
         let fetcher = Arc::new(CountingFetcher {
@@ -265,7 +262,6 @@ async fn extraction_is_open_to_any_key_but_needs_one() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn extraction_refuses_unknown_keys_unless_told_to_drop_them() {
     bounded(async {
         let fetcher = Arc::new(CountingFetcher {
@@ -341,7 +337,6 @@ async fn serve_image() -> (SocketAddr, tokio::task::JoinHandle<()>) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_remote_image_is_fetched_by_the_gateway_for_the_callers_org_and_sent_inline() {
     bounded(async {
         let fetcher = Arc::new(ScopeFetcher::default());
@@ -386,7 +381,6 @@ async fn a_remote_image_is_fetched_by_the_gateway_for_the_callers_org_and_sent_i
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_platform_allowlist_does_not_open_internal_addresses_to_a_callers_images() {
     bounded(async {
         let (addr, server) = serve_image().await;
@@ -418,7 +412,6 @@ async fn a_platform_allowlist_does_not_open_internal_addresses_to_a_callers_imag
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_address_the_policy_refuses_never_reaches_the_upstream() {
     bounded(async {
         let (addr, server) = serve_image().await;
@@ -449,7 +442,6 @@ async fn an_address_the_policy_refuses_never_reaches_the_upstream() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn nothing_is_fetched_for_a_caller_who_is_not_authenticated() {
     bounded(async {
         let fetcher = Arc::new(CountingFetcher {

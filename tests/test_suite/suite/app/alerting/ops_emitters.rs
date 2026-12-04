@@ -74,7 +74,6 @@ impl ProblemCursors for Unreadable {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn job_failed_after_three_consecutive_failures_only() {
     bounded(async {
         let w = World::open("ops_job_failed").await;
@@ -108,7 +107,6 @@ async fn job_failed_after_three_consecutive_failures_only() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn ops_writer_failure_never_fails_the_caller() {
     bounded(async {
         let watch = JobFailureWatch::new(Arc::new(Unreadable), Arc::new(Refusing));
@@ -158,7 +156,6 @@ async fn cursor(w: &World, name: &str, state: &str) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn state_sweeper_replays_misconfigured_and_stalled_after_a_lost_write() {
     bounded(async {
         let w = World::open("ops_state_sweeper").await;
@@ -203,7 +200,7 @@ async fn state_sweeper_replays_misconfigured_and_stalled_after_a_lost_write() {
 
 #[test]
 fn every_ops_type_has_a_writer_or_a_registered_owner() {
-    const OPS: [AlertType; 16] = [
+    const OPS: [AlertType; 18] = [
         AlertType::IntegrationMisconfigured,
         AlertType::IntegrationStalled,
         AlertType::GuardrailUnavailable,
@@ -217,6 +214,8 @@ fn every_ops_type_has_a_writer_or_a_registered_owner() {
         AlertType::LicenseLapsed,
         AlertType::LicenseClockRollback,
         AlertType::LicenseFeatureBlocked,
+        AlertType::LicenseFeatureSkipped,
+        AlertType::LicenseUsageDrift,
         AlertType::ScimChangeGuardTripped,
         AlertType::KekRotationBlocked,
         AlertType::RequestLogWriteFailing,

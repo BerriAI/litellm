@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE mcp_servers\n                SET approval_status = CASE WHEN $2 THEN 'active' ELSE 'rejected' END,\n                    reviewed_by_user_id = $3, reviewed_at = now(), review_notes = $4,\n                    config_version = config_version + CASE WHEN $2 THEN 1 ELSE 0 END,\n                    version = version + 1, updated_at = now()\n              WHERE id = $1 AND deleted_at IS NULL\n                AND (approval_status = 'pending_review' OR ($2 AND approval_status = 'rejected'))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bool",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1aa11548cc645bc771431b383fe13e7275cf9462556c34efb5c2d07ac19bf46c"
+}

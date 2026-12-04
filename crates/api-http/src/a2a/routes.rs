@@ -8,6 +8,7 @@ use litellm_app::agents::{AgentCalls, AgentRequest};
 use litellm_app::auth::Principal;
 use litellm_app::error::AppError;
 use litellm_app::identity::api_auth::ApiAuthentication;
+use litellm_app::request_log::RequestLogContext;
 use litellm_domain::ids::RequestId;
 use litellm_domain::platform::agent::rpc::{ErrorCode, error_body};
 use serde_json::Value;
@@ -39,12 +40,8 @@ fn headers_of(parts: &http::request::Parts) -> Vec<(String, String)> {
 }
 
 fn gateway_url(base: &Url, agent: &str) -> Result<String, AppError> {
-    let mut url = base.clone();
-    url.path_segments_mut()
-        .map_err(|()| AppError::Internal("the public base url cannot hold a path"))?
-        .pop_if_empty()
-        .extend(["a2a", agent]);
-    Ok(url.to_string())
+    litellm_domain::platform::agent::card::gateway_agent_url(base, agent)
+        .ok_or(AppError::Internal("the public base url cannot hold a path"))
 }
 
 async fn authenticate<A, S>(
@@ -55,6 +52,10 @@ where
     A: ApiAuthentication + 'static,
 {
     let creds = credentials(&parts.headers)?;
+    let log = parts.extensions.get::<Arc<RequestLogContext>>();
+    if let (Some(log), Some(creds)) = (log, creds.as_ref()) {
+        log.set_presented_key(creds.token().expose());
+    }
     let peer = parts
         .extensions
         .get::<ConnectInfo<SocketAddr>>()
@@ -68,10 +69,14 @@ where
         &api.identity_header_names,
         &api.webhook_header_names,
     );
-    Ok(api
+    let principal = api
         .auth
         .authenticate_inference(creds.as_ref(), &ctx)
-        .await?)
+        .await?;
+    if let Some(log) = log {
+        log.set_principal(&principal);
+    }
+    Ok(principal)
 }
 
 pub(super) async fn card<A, S>(
@@ -146,7 +151,12 @@ where
     .await;
     drop(client_gone.disarm());
     match finished {
-        Ok(Ok(response)) => render(response, keepalive),
+        Ok(Ok(response)) => {
+            if let Some(log) = parts.extensions.get::<Arc<RequestLogContext>>() {
+                log.set_agent(response.agent);
+            }
+            render(response, keepalive)
+        }
         Ok(Err(AppError::NotFound)) => not_found(),
         Ok(Err(error)) | Err(error) => refused(error),
     }

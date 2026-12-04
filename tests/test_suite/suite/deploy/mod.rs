@@ -10,8 +10,8 @@ mod compose;
 mod crypto;
 mod docker;
 mod helm;
-mod homebrew;
 mod helm_render;
+mod homebrew;
 mod terraform_modules;
 
 pub(crate) const NETWORK_VAR: &str = "LITELLM_TEST_NETWORK";

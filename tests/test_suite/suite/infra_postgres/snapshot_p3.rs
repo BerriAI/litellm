@@ -179,6 +179,7 @@ async fn group_and_deployment_policies_roundtrip() {
             cache: CachePolicy {
                 enabled: true,
                 ttl_s: std::num::NonZeroU32::new(120).unwrap(),
+                ..CachePolicy::default()
             },
             wildcard: Some(wildcard_policy()),
         };
@@ -218,6 +219,7 @@ async fn group_and_deployment_policies_roundtrip() {
                 aliases: Vec::new(),
                 kind: ModelGroupKind::Wildcard,
                 router_profile_id: None,
+                routing_preferences: None,
                 settings: Some(GroupSettings {
                     admission: GroupAdmission::default(),
                     routing: policy.routing.clone(),
@@ -648,6 +650,57 @@ async fn isolated_group_keeps_its_name_in_resolution() {
             Some(wildcard),
             "an unrelated name still reaches the wildcard group"
         );
+        h.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn group_routing_preferences_load_and_one_that_does_not_decode_is_left_out() {
+    bounded(async {
+        let h = harness("snapshot_group_preferences").await;
+        let declared = h.exact(None, "declared").await;
+        let broken = h.exact(None, "broken").await;
+        let silent = h.exact(None, "silent").await;
+        for (group, prefs) in [
+            (
+                declared,
+                json!({"quality_tier": 3, "keywords": ["k8s"], "order": 2}),
+            ),
+            (broken, json!({"quality_tier": "high"})),
+        ] {
+            sqlx::query!(
+                "UPDATE model_groups SET routing_preferences = $2 WHERE id = $1",
+                to_uuid(group.ulid()),
+                prefs
+            )
+            .execute(&h.pool)
+            .await
+            .unwrap();
+        }
+
+        let full = h.source.load_full().await.unwrap();
+        let prefs = |id: ModelGroupId| {
+            full.global
+                .model_groups
+                .iter()
+                .find(|row| row.id == id)
+                .map(|row| row.routing_preferences.clone())
+        };
+
+        assert_eq!(
+            prefs(declared),
+            Some(Some(
+                litellm_domain::smart_routing::quality::GroupPreferences {
+                    quality_tier: Some(3),
+                    keywords: vec!["k8s".to_owned()],
+                    order: Some(2),
+                    strengths: Vec::new(),
+                }
+            ))
+        );
+        assert_eq!(prefs(broken), Some(None));
+        assert_eq!(prefs(silent), Some(None));
         h.close().await;
     })
     .await;

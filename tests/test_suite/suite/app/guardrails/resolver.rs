@@ -966,7 +966,6 @@ async fn an_instance_of_an_unregistered_driver_refuses_the_request() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn enforced_global_instance_refuses_an_unconsented_org_and_mounts_for_a_consenting_one() {
     bounded(async {
         let mut w = GuardrailWorld::new("gr_resolver_enforced_consent").await;
@@ -988,6 +987,76 @@ async fn enforced_global_instance_refuses_an_unconsented_org_and_mounts_for_a_co
         assert_eq!(refused.status(), 403);
         assert_eq!(refused.code(), "guardrail_consent_required");
         assert!(!refused.to_string().contains("acme-pii-guard"));
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn team_and_key_controls_come_from_the_snapshot_and_remove_only_default_on_members() {
+    bounded(async {
+        let mut w = GuardrailWorld::new("gr_resolver_stored_controls").await;
+        let mut enforced = spec(&w, "enforced", false);
+        enforced.enforced = true;
+        let enforced = insert(&w, enforced).await;
+        let mut default_on = spec(&w, "default-on", false);
+        default_on.default_on = true;
+        let default_on = insert(&w, default_on).await;
+        for global in [enforced, default_on] {
+            GuardrailFixture::consent(&w.pool, w.a.org, global, &["content"])
+                .await
+                .unwrap();
+        }
+        w.kit.grant(&["guardrail_opt_out"]).await;
+        w.publish().await;
+
+        let org = w.a.org;
+        let team = w.a.team;
+        let closed = w.resolver().controls(org, team, false);
+        assert_eq!(
+            closed,
+            (
+                TeamGuardrailFlags {
+                    allow_request_modification: false
+                },
+                ResolveOptions::default()
+            ),
+            "a team that stores nothing modifies nothing and opts out of nothing"
+        );
+
+        sqlx::query!(
+            "UPDATE teams SET allow_request_modification = true, opted_out_global_guardrails = ARRAY[$2::uuid]
+              WHERE id = $1",
+            litellm_infra_postgres::ids::to_uuid(team.ulid()),
+            litellm_infra_postgres::ids::to_uuid(default_on.ulid())
+        )
+        .execute(&w.pool)
+        .await
+        .unwrap();
+        w.publish().await;
+        let (flags, opts) = w.resolver().controls(org, team, false);
+        assert!(flags.allow_request_modification);
+        assert!(!opts.disable_global);
+        assert_eq!(opts.opted_out, BTreeSet::from([default_on]));
+        let ctx = w.a.ctx();
+        let mut ask = request(&ctx, &[]);
+        ask.team = flags;
+        ask.opts = opts;
+        assert_eq!(
+            names(&w.resolver().resolve(&ask).await.unwrap()),
+            ["enforced"],
+            "the opt-out removes the default_on member and never the enforced one"
+        );
+
+        let (_, key_opts) = w.resolver().controls(org, team, true);
+        assert!(key_opts.disable_global, "a key that opts out disables every default_on");
+        let (_, other_team) = w
+            .resolver()
+            .controls(org, litellm_domain::ids::TeamId::new(ulid::Ulid::new()), true);
+        assert!(
+            !other_team.disable_global && other_team.opted_out.is_empty(),
+            "a team the snapshot does not hold gets the closed values even for an opted-out key"
+        );
         w.close().await;
     })
     .await;

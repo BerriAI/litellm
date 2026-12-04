@@ -6,6 +6,7 @@ import { getMe, login as loginCall, logout as logoutCall } from '../api/client';
 import type { Me } from '../api/client';
 import { ApiError } from '../api/errors';
 import { runtime } from '../api/request';
+import { isPublicPath } from '../routes';
 import { loginPath } from './session';
 
 type Status = 'loading' | 'anonymous' | 'authenticated' | 'error';
@@ -15,6 +16,8 @@ interface AuthState {
   me: Me | undefined;
   signIn: (email: string, password: string) => Promise<Me>;
   signOut: () => Promise<void>;
+  /** Reads the caller again: after a flow that signs in without the login form (onboarding). */
+  refresh: () => Promise<Me>;
 }
 
 const AuthContext = createContext<AuthState | undefined>(undefined);
@@ -30,7 +33,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     runtime.onUnauthorized = () => {
       setMe(undefined);
       setStatus('anonymous');
-      if (location.pathname !== '/login') navigate(loginPath(here), { replace: true });
+      if (location.pathname !== '/login' && !isPublicPath(location.pathname)) {
+        navigate(loginPath(here), { replace: true });
+      }
     };
     return () => {
       runtime.onUnauthorized = undefined;
@@ -62,13 +67,23 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return data;
   }, []);
 
+  const refresh = useCallback(async () => {
+    const { data } = await getMe();
+    setMe(data);
+    setStatus('authenticated');
+    return data;
+  }, []);
+
   const signOut = useCallback(async () => {
     await logoutCall();
     setMe(undefined);
     setStatus('anonymous');
   }, []);
 
-  const value = useMemo(() => ({ status, me, signIn, signOut }), [status, me, signIn, signOut]);
+  const value = useMemo(
+    () => ({ status, me, signIn, signOut, refresh }),
+    [status, me, signIn, signOut, refresh],
+  );
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }
 

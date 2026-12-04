@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE autorouter_baseline_comparisons SET retired = true WHERE scope = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3456ea5263879ea1b39fe0b01b2f5a6482ad92a5c9fca5bc96033e9fb3aae496"
+}

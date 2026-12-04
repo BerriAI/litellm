@@ -58,7 +58,9 @@ use ulid::Ulid;
 use url::Url;
 
 use crate::app::admission::e2e::Setup;
-use crate::app::inference::rig::{Rig, closed_port, ollama_adapter};
+use crate::app::inference::rig::{
+    Rig, closed_port, offset_from_now, ollama_adapter, price_content,
+};
 use crate::infra_redis::limiter::connect;
 use crate::support::bounded;
 
@@ -217,7 +219,6 @@ fn the_periods_are_the_design_defaults() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn discovery_writes_discovered_models() {
     bounded(async {
         let mut rig = Rig::open("jobs_p3_discovery", Setup::default()).await;
@@ -317,7 +318,6 @@ fn what_an_upstream_lists_is_checked_before_it_is_stored() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn untrusted_names_never_reach_the_store() {
     bounded(async {
         let mut rig = Rig::open("jobs_p3_untrusted", Setup::default()).await;
@@ -366,7 +366,6 @@ async fn insert_credential(rig: &Rig, owner: Option<OrgId>, name: &str) -> Crede
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn one_list_call_serves_the_deployments_that_share_a_source() {
     bounded(async {
         let mut rig = Rig::open("jobs_p3_dedupe", Setup::default()).await;
@@ -415,7 +414,6 @@ async fn one_list_call_serves_the_deployments_that_share_a_source() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn discovered_models_do_not_bypass_the_group_rules_or_ownership() {
     bounded(async {
         let mut rig = Rig::open("jobs_p3_access", Setup::default()).await;
@@ -475,7 +473,6 @@ async fn discovered_models_do_not_bypass_the_group_rules_or_ownership() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_source_that_fails_does_not_stop_the_others_and_fails_the_run() {
     bounded(async {
         let mut rig = Rig::open("jobs_p3_partial", Setup::default()).await;
@@ -501,7 +498,6 @@ async fn a_source_that_fails_does_not_stop_the_others_and_fails_the_run() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_deposed_leader_stores_nothing() {
     bounded(async {
         let mut rig = Rig::open("jobs_p3_fenced", Setup::default()).await;
@@ -526,7 +522,6 @@ async fn a_deposed_leader_stores_nothing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn exact_groups_and_catalog_only_groups_are_not_listed() {
     bounded(async {
         let mut rig = Rig::open("jobs_p3_scope", Setup::default()).await;
@@ -789,7 +784,6 @@ fn answer(counts: Option<(u64, u64)>) -> Behavior {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn probe_bills_system_team() {
     bounded(async {
         let world = probe_world("jobs_p3_probe_bills", Some(30), answer(Some((4, 1)))).await;
@@ -861,7 +855,6 @@ async fn probe_bills_system_team() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn only_cooling_deployments_of_groups_that_ask_are_probed_once_per_interval() {
     bounded(async {
         let world = probe_world(
@@ -921,7 +914,6 @@ async fn only_cooling_deployments_of_groups_that_ask_are_probed_once_per_interva
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_failed_probe_keeps_the_deployment_cooling_and_settles_like_any_call() {
     bounded(async {
         let world = probe_world(
@@ -959,7 +951,6 @@ async fn a_failed_probe_keeps_the_deployment_cooling_and_settles_like_any_call()
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn probes_of_a_failing_upstream_leave_no_uncertain_backlog() {
     bounded(async {
         let world = probe_world(
@@ -999,7 +990,6 @@ async fn probes_of_a_failing_upstream_leave_no_uncertain_backlog() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_probe_whose_operation_cannot_be_settled_is_not_repeated() {
     bounded(async {
         let world = probe_world(
@@ -1102,7 +1092,6 @@ impl HealthStore for NoProbeRight {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_probe_right_that_cannot_be_taken_leaves_no_dispatched_operation() {
     bounded(async {
         let world = probe_world("jobs_p3_probe_right", Some(30), answer(Some((4, 1)))).await;
@@ -1392,7 +1381,6 @@ impl BillingRepo for LedgerDown {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_probe_that_never_left_settles_as_proven_zero() {
     bounded(async {
         let world = probe_world("jobs_p3_probe_unsent", Some(30), answer(Some((4, 1)))).await;
@@ -1426,7 +1414,6 @@ async fn a_probe_that_never_left_settles_as_proven_zero() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_probe_that_cannot_be_prepared_is_not_sent_holds_no_right_and_waits_an_interval() {
     bounded(async {
         let world = probe_world("jobs_p3_probe_unbilled", Some(30), answer(Some((4, 1)))).await;
@@ -1475,7 +1462,6 @@ impl SystemTeamRepo for Bogus {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_failing_admission_sends_nothing_reports_nothing_and_holds_no_right() {
     bounded(async {
         let world = probe_world("jobs_p3_probe_admit", Some(30), answer(Some((4, 1)))).await;
@@ -1499,7 +1485,6 @@ async fn a_failing_admission_sends_nothing_reports_nothing_and_holds_no_right() 
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_provider_without_chat_is_probed_with_an_embedding() {
     bounded(async {
         let world = probe_world(
@@ -1546,6 +1531,228 @@ async fn a_provider_without_chat_is_probed_with_an_embedding() {
         );
         assert_eq!(world.state().await, HealthState::Healthy);
         world.rig.close().await;
+    })
+    .await;
+}
+
+/// A health check log that keeps its rows, or refuses every write.
+#[derive(Default)]
+struct RecordingLog {
+    rows: Mutex<Vec<litellm_ports::health_log::HealthCheckEntry>>,
+    refuse: AtomicBool,
+}
+
+impl litellm_ports::health_log::HealthCheckLog for RecordingLog {
+    fn record(
+        &self,
+        e: litellm_ports::health_log::HealthCheckEntry,
+    ) -> BoxFuture<'_, Result<(), litellm_ports::health_log::HealthLogError>> {
+        Box::pin(async move {
+            if self.refuse.load(Ordering::SeqCst) {
+                return Err(litellm_ports::health_log::HealthLogError::Unavailable);
+            }
+            self.rows
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(e);
+            Ok(())
+        })
+    }
+}
+
+impl RecordingLog {
+    fn rows(&self) -> Vec<(String, String)> {
+        self.rows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|row| (row.source.name().to_owned(), row.status.clone()))
+            .collect()
+    }
+}
+
+fn circuit_view(
+    world: &ProbeWorld,
+    log: &Arc<RecordingLog>,
+) -> litellm_app::router::health::HealthView {
+    litellm_app::router::health::HealthView::new(
+        Arc::clone(&world.store) as Arc<dyn HealthStore>,
+        Arc::clone(&world.clock) as Arc<dyn Clock>,
+    )
+    .with_health_history(
+        Arc::clone(log) as Arc<dyn litellm_ports::health_log::HealthCheckLog>,
+        InstanceId::new(Ulid::new()),
+    )
+}
+
+fn rate_limited() -> litellm_app::router::health::Outcome {
+    litellm_app::router::health::Outcome::Failure {
+        failure: litellm_app::router::health::Failure {
+            status: 429,
+            class: litellm_domain::router::UpstreamErrorClass::RateLimited,
+            single: false,
+            lone: false,
+            allowed_fails: None,
+            cooldown_ms: NonZeroU64::new(1).unwrap(),
+        },
+        probe: false,
+    }
+}
+
+#[tokio::test]
+async fn manual_check_creates_an_operation_billed_to_the_system_team() {
+    bounded(async {
+        let world = probe_world("jobs_p3_manual_bills", None, answer(Some((4, 1)))).await;
+        let (platform_org, platform_team) = insert_system_team(&world.rig).await;
+        let log = Arc::new(RecordingLog::default());
+        let job = world.job().with_health_log(Arc::clone(&log) as Arc<_>);
+        let entry = job
+            .check_now(world.deployment, "user:admin".to_owned())
+            .await
+            .unwrap();
+        assert_eq!(entry.status, "healthy");
+        assert_eq!(entry.checked_by.as_deref(), Some("user:admin"));
+        let events = world.events().await;
+        assert_eq!(events.len(), 1, "the check is one billed operation");
+        assert_eq!(events[0].origin, "system");
+        assert_eq!(events[0].team_id, to_uuid(platform_team.ulid()));
+        assert_eq!(events[0].org_id, to_uuid(platform_org.ulid()));
+        assert_eq!(world.tenant_events().await, 0, "no tenant pays");
+        assert_eq!(log.rows(), [("manual".to_owned(), "healthy".to_owned())]);
+        assert_eq!(
+            world.state().await,
+            HealthState::Healthy,
+            "a manual check takes no probe right and reports nothing to the breaker"
+        );
+        world.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn probe_and_circuit_transitions_write_rows_best_effort() {
+    bounded(async {
+        let world = probe_world("jobs_p3_rows", Some(30), answer(Some((4, 1)))).await;
+        insert_system_team(&world.rig).await;
+        let log = Arc::new(RecordingLog::default());
+        let job = world.job().with_health_log(Arc::clone(&log) as Arc<_>);
+        let lease = lease_of(&world.rig, PROBE, 1).await;
+        world.cool().await;
+        job.run_once(&lease).await.unwrap();
+        assert_eq!(
+            log.rows(),
+            [
+                ("circuit".to_owned(), "half_open".to_owned()),
+                ("probe".to_owned(), "healthy".to_owned())
+            ],
+            "the probe takes the right (half open) and then reports its result"
+        );
+        let view = circuit_view(&world, &log);
+        view.record(&world.key(), rate_limited());
+        view.flush().await;
+        view.record(
+            &world.key(),
+            litellm_app::router::health::Outcome::Success { probe: true },
+        );
+        view.flush().await;
+        let rows = log.rows();
+        assert_eq!(rows[2], ("circuit".to_owned(), "open".to_owned()));
+        assert_eq!(rows[3], ("circuit".to_owned(), "closed".to_owned()));
+        world.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn write_failure_does_not_change_breaker_state_or_probe_result() {
+    bounded(async {
+        let world = probe_world("jobs_p3_rows_refused", Some(30), answer(Some((4, 1)))).await;
+        insert_system_team(&world.rig).await;
+        let log = Arc::new(RecordingLog::default());
+        log.refuse.store(true, Ordering::SeqCst);
+        let job = world.job().with_health_log(Arc::clone(&log) as Arc<_>);
+        let lease = lease_of(&world.rig, PROBE, 1).await;
+        world.cool().await;
+        job.run_once(&lease).await.unwrap();
+        assert_eq!(
+            world.state().await,
+            HealthState::Healthy,
+            "the probe succeeded and closed the breaker although its rows were refused"
+        );
+        assert_eq!(world.events().await.len(), 1, "and it was billed");
+        let view = circuit_view(&world, &log);
+        view.record(&world.key(), rate_limited());
+        view.flush().await;
+        assert!(
+            matches!(world.state().await, HealthState::CoolingDown { .. }),
+            "an opened cooldown stands although its row was refused"
+        );
+        assert!(log.rows().is_empty());
+        world.rig.close().await;
+    })
+    .await;
+}
+
+/// What one probe of `llama3` (4 tokens in, 1 out) settled at and was bounded at, on a world whose
+/// model carries rates of 1e-6 per input token and 2e-6 per output token and whose provider
+/// carries a margin of 100% over `window`.
+async fn probed_with_margin(
+    case: &str,
+    window: (jiff::Timestamp, Option<jiff::Timestamp>),
+) -> (rust_decimal::Decimal, rust_decimal::Decimal) {
+    let world = probe_world(case, Some(30), answer(Some((4, 1)))).await;
+    insert_system_team(&world.rig).await;
+    let mut content = price_content(Some((OLLAMA, "1", window)), None);
+    // The catalog names the model `ollama/llama3`; an override under that name overlays its rates and
+    // keeps its context window, which the bound needs. A bare `llama3` would be a second, new entry
+    // without any capability, found first and refused as unboundable.
+    content["model_price_overrides"] = json!({
+        "ollama/llama3": { "input_cost_per_token": 0.000001, "output_cost_per_token": 0.000002 }
+    });
+    world.rig.publish_price_content(content).await;
+    let job = world.job();
+    let lease = lease_of(&world.rig, PROBE, 1).await;
+    world.cool().await;
+    job.run_once(&lease).await.unwrap();
+    let events = world.events().await;
+    assert_eq!(
+        events.len(),
+        1,
+        "one spend event; the probe's operations: {:?}",
+        world.operation_states().await
+    );
+    let bound = sqlx::query_scalar!(
+        "SELECT upper_bound FROM billing_operations WHERE deployment_id = $1",
+        to_uuid(world.deployment.ulid())
+    )
+    .fetch_one(&world.rig.stack.fx.h.pool)
+    .await
+    .unwrap();
+    let cost = events[0].cost;
+    world.rig.close().await;
+    (cost, bound)
+}
+
+#[tokio::test]
+async fn a_margin_prices_the_probe_bound_and_settlement() {
+    bounded(async {
+        let (cost, bound) =
+            probed_with_margin("jobs_p3_probe_margin", (offset_from_now(3600), None)).await;
+        assert_eq!(cost, "0.000012".parse().unwrap(), "6e-6 of tokens, doubled");
+        assert!(cost <= bound, "the settlement never exceeds the bound");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_probe_settles_at_the_instant_it_was_priced_by_the_clock_not_the_ledgers_event_time() {
+    bounded(async {
+        // The world's clock runs an hour ahead of the ledger's: the margin starts between the
+        // two, so only the clock's instant (the one the probe was priced at) is inside it.
+        let (cost, bound) =
+            probed_with_margin("jobs_p3_probe_anchor", (offset_from_now(-1800), None)).await;
+        assert_eq!(cost, "0.000012".parse().unwrap());
+        assert!(cost <= bound);
     })
     .await;
 }

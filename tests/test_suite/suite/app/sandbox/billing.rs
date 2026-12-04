@@ -7,13 +7,14 @@ use std::sync::Arc;
 
 use litellm_app::SystemClock;
 use litellm_app::sandbox::{
-    BillingScope, PriceVersionSource, SandboxBilling, SandboxBillingError, SandboxTerms,
-    SessionBilling, SessionEnd, TurnReport, TurnSettlement,
+    BillingScope, ExecutionCharge, ExecutionScope, PriceVersionSource, SandboxBilling,
+    SandboxBillingError, SandboxTerms, SessionBilling, SessionEnd, TurnReport, TurnSettlement,
 };
 use litellm_domain::cost::backfill::parse_model_prices;
 use litellm_domain::cost::catalog::{Capabilities, CatalogEntry};
+use litellm_domain::cost::price::Markup;
 use litellm_domain::cost::version::PriceVersion;
-use litellm_domain::ids::{HarnessSessionId, OperationId, SandboxProfileId};
+use litellm_domain::ids::{HarnessSessionId, OperationId, RequestId, SandboxProfileId};
 use litellm_domain::limits::ScopeKind;
 use litellm_domain::sandbox::harness::Harness;
 use litellm_domain::sandbox::profile::{SandboxPrice, price_entry_name};
@@ -28,6 +29,7 @@ use rust_decimal::Decimal;
 use serde_json::json;
 use ulid::Ulid;
 
+use crate::app::inference::rig::offset_from_now;
 use crate::infra_postgres::billing::{Ledger, Table, dec, monthly};
 use crate::support::bounded;
 
@@ -226,7 +228,6 @@ fn next_of(settlement: TurnSettlement) -> SessionBillingState {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn create_reserves_the_session_upper_bound_and_denies_when_the_hard_budget_is_short() {
     bounded(async {
         let f = fixture(
@@ -262,7 +263,6 @@ async fn create_reserves_the_session_upper_bound_and_denies_when_the_hard_budget
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_profile_without_a_price_is_refused_before_anything_is_reserved() {
     bounded(async {
         let f = fixture("sandbox_billing_unpriced_refused", None, "10.00").await;
@@ -282,7 +282,6 @@ async fn a_profile_without_a_price_is_refused_before_anything_is_reserved() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn each_turn_settles_actual_seconds_with_an_incrementing_part_index() {
     bounded(async {
         let f = fixture(
@@ -316,7 +315,6 @@ async fn each_turn_settles_actual_seconds_with_an_incrementing_part_index() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn runner_report_above_the_remaining_reservation_is_clamped() {
     bounded(async {
         let f = fixture(
@@ -345,7 +343,6 @@ async fn runner_report_above_the_remaining_reservation_is_clamped() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_report_beyond_what_earlier_turns_left_is_clamped_to_the_rest() {
     bounded(async {
         let f = fixture(
@@ -376,7 +373,6 @@ async fn a_report_beyond_what_earlier_turns_left_is_clamped_to_the_rest() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn lost_runner_settles_partial_evidence_up_to_the_last_heartbeat() {
     bounded(async {
         let f = fixture(
@@ -405,7 +401,6 @@ async fn lost_runner_settles_partial_evidence_up_to_the_last_heartbeat() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unpriced_profile_settles_zero_cost_but_records_the_metered_units() {
     bounded(async {
         let f = fixture(
@@ -443,7 +438,6 @@ async fn unpriced_profile_settles_zero_cost_but_records_the_metered_units() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn closing_a_session_releases_the_unused_reservation() {
     bounded(async {
         let f = fixture(
@@ -472,7 +466,6 @@ async fn closing_a_session_releases_the_unused_reservation() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn session_without_any_turn_settles_only_the_session_price() {
     bounded(async {
         let f = fixture(
@@ -499,7 +492,6 @@ async fn session_without_any_turn_settles_only_the_session_price() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn duplicate_turn_report_is_idempotent() {
     bounded(async {
         let f = fixture(
@@ -527,7 +519,6 @@ async fn duplicate_turn_report_is_idempotent() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_report_for_a_turn_not_yet_due_is_refused() {
     bounded(async {
         let f = fixture(
@@ -562,7 +553,6 @@ async fn a_report_for_a_turn_not_yet_due_is_refused() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_next_turn_that_the_hard_budget_cannot_hold_ends_the_budget_not_the_ledger() {
     bounded(async {
         let f = fixture(
@@ -599,7 +589,6 @@ async fn the_next_turn_that_the_hard_budget_cannot_hold_ends_the_budget_not_the_
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_reservation_is_renewed_by_any_instance_and_only_for_its_own_session() {
     bounded(async {
         let f = fixture(
@@ -619,6 +608,232 @@ async fn the_reservation_is_renewed_by_any_instance_and_only_for_its_own_session
             0
         );
         f.ledger.close().await;
+    })
+    .await;
+}
+
+/// A price source that lays a margin of 100% over the profile's rates for the calls priced at an
+/// instant inside `window` (start, optional end), and prices every other instant, and the lookup
+/// that names no instant, at the plain rates.
+struct Margined {
+    base: Prices,
+    window: (jiff::Timestamp, Option<jiff::Timestamp>),
+}
+
+impl PriceLookup for Margined {
+    fn model(
+        &self,
+        version: &PriceVersion,
+        provider: &ProviderId,
+        model: &str,
+    ) -> Option<Arc<CatalogEntry>> {
+        self.base.model(version, provider, model)
+    }
+
+    fn model_at(
+        &self,
+        version: &PriceVersion,
+        provider: &ProviderId,
+        model: &str,
+        at: jiff::Timestamp,
+    ) -> Option<Arc<CatalogEntry>> {
+        let plain = self.model(version, provider, model)?;
+        let (from, to) = self.window;
+        if from <= at && to.is_none_or(|end| at < end) {
+            let markup = Markup {
+                id: "margin".to_owned(),
+                margin: Decimal::ONE,
+                discount: Decimal::ZERO,
+            };
+            return Some(Arc::new(CatalogEntry::clone(&plain).with_markup(markup)));
+        }
+        Some(plain)
+    }
+}
+
+/// Makes the fixture's billing price through [`Margined`] over `window`.
+fn with_margin(
+    f: &mut Fixture,
+    price: &SandboxPrice,
+    window: (jiff::Timestamp, Option<jiff::Timestamp>),
+) {
+    let base = Prices(BTreeMap::from([(
+        f.profile.to_string(),
+        entry(f.profile, price),
+    )]));
+    f.billing = SandboxBilling::new(
+        f.ledger.repo.clone(),
+        Arc::new(Margined { base, window }),
+        Arc::new(Version(f.ledger.price)),
+        SystemClock,
+    );
+}
+
+#[tokio::test]
+async fn a_margin_prices_the_session_bound_and_each_turn_settlement() {
+    bounded(async {
+        let price = priced("0.01", "0.50");
+        let mut f = fixture("sandbox_billing_margin", Some(price), "10.00").await;
+        with_margin(&mut f, &price, (offset_from_now(3600), None));
+        let id = HarnessSessionId::new(Ulid::new());
+        let state = f.reserve(id).await;
+        assert_eq!(
+            f.reserved().await,
+            dec("3.00"),
+            "the session bound is the plain 1.50 with the margin"
+        );
+        next_of(f.turn(&stored(id, 0, 0, Some(state)), 0, 30).await);
+        assert_eq!(
+            f.settled().await,
+            dec("1.60"),
+            "30 seconds and the session, doubled"
+        );
+        assert_eq!(
+            f.reserved().await,
+            dec("1.40"),
+            "the next operation is bounded under the margin as well"
+        );
+        f.ledger.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_turn_settles_at_the_instant_its_operation_was_priced_not_when_it_settles() {
+    bounded(async {
+        let price = priced("0.01", "0.50");
+        let mut f = fixture("sandbox_billing_anchor", Some(price), "10.00").await;
+        with_margin(&mut f, &price, (offset_from_now(60), None));
+        let id = HarnessSessionId::new(Ulid::new());
+        let state = f.reserve(id).await;
+        assert_eq!(
+            f.reserved().await,
+            dec("3.00"),
+            "the margin is in force now"
+        );
+        // The operation was priced before the margin started, whatever the time of settlement.
+        let anchored = SessionBillingState {
+            priced_at: Some(offset_from_now(7200)),
+            ..state
+        };
+        next_of(f.turn(&stored(id, 0, 0, Some(anchored)), 0, 30).await);
+        assert_eq!(
+            f.settled().await,
+            dec("0.80"),
+            "the settlement uses the recorded pricing instant, so no margin"
+        );
+        f.ledger.close().await;
+    })
+    .await;
+}
+
+fn execution_of(f: &Fixture, session: HarnessSessionId) -> ExecutionScope {
+    ExecutionScope {
+        request: RequestId::from_ulid(session.ulid()),
+        scope: f.scope.clone(),
+        profile: f.profile,
+    }
+}
+
+#[tokio::test]
+async fn a_code_execution_reserves_its_bound_next_to_the_model_call_and_settles_the_seconds_run() {
+    bounded(async {
+        let f = fixture(
+            "sandbox_billing_execution",
+            Some(priced("0.01", "0.50")),
+            "10.00",
+        )
+        .await;
+        let id = HarnessSessionId::new(Ulid::new());
+        f.reserve(id).await;
+        let target = execution_of(&f, id);
+        let state = f.billing.reserve_execution(&target, 1, 100).await.unwrap();
+        assert_eq!(
+            f.reserved().await,
+            dec("2.50"),
+            "1.50 of the anchor and 1.00 of the execution"
+        );
+        f.billing
+            .settle_execution(&target, 100, &state, ExecutionCharge::Seconds(30))
+            .await
+            .unwrap();
+        assert_eq!(f.settled().await, dec("0.30"));
+        assert_eq!(f.reserved().await, dec("1.50"));
+        assert_eq!(
+            f.parts().await,
+            vec![(0, "dispatched".to_owned()), (1, "settled".to_owned())]
+        );
+        assert_eq!(f.basis(state.op).await.as_deref(), Some("authoritative"));
+        f.ledger.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn seconds_above_the_reservation_are_clamped_and_a_run_that_never_started_costs_nothing() {
+    bounded(async {
+        let f = fixture(
+            "sandbox_billing_execution_clamp",
+            Some(priced("0.01", "0.50")),
+            "10.00",
+        )
+        .await;
+        let id = HarnessSessionId::new(Ulid::new());
+        f.reserve(id).await;
+        let target = execution_of(&f, id);
+        let state = f.billing.reserve_execution(&target, 1, 10).await.unwrap();
+        f.billing
+            .settle_execution(&target, 10, &state, ExecutionCharge::Seconds(500))
+            .await
+            .unwrap();
+        assert_eq!(f.settled().await, dec("0.10"));
+        let unrun = f.billing.reserve_execution(&target, 2, 10).await.unwrap();
+        f.billing
+            .settle_execution(&target, 10, &unrun, ExecutionCharge::NotRun)
+            .await
+            .unwrap();
+        assert_eq!(f.settled().await, dec("0.10"));
+        f.ledger.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_execution_the_hard_budget_cannot_hold_or_a_profile_without_a_price_is_refused() {
+    bounded(async {
+        let f = fixture(
+            "sandbox_billing_execution_budget",
+            Some(priced("0.01", "0.50")),
+            "2.00",
+        )
+        .await;
+        let id = HarnessSessionId::new(Ulid::new());
+        f.reserve(id).await;
+        let refused = f
+            .billing
+            .reserve_execution(&execution_of(&f, id), 1, 100)
+            .await
+            .unwrap_err();
+        assert_eq!(refused, SandboxBillingError::BudgetExceeded);
+        assert_eq!(f.ledger.count(Table::Operations).await, 1);
+        f.ledger.close().await;
+
+        let unpriced = fixture("sandbox_billing_execution_unpriced", None, "10.00").await;
+        let refused = unpriced
+            .billing
+            .reserve_execution(
+                &execution_of(&unpriced, HarnessSessionId::new(Ulid::new())),
+                1,
+                10,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(refused, SandboxBillingError::Unpriced(_)),
+            "{refused:?}"
+        );
+        assert_eq!(unpriced.ledger.count(Table::Operations).await, 0);
+        unpriced.ledger.close().await;
     })
     .await;
 }

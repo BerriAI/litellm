@@ -352,6 +352,9 @@ pub enum FetchError {
 pub enum FetchScope {
     Org(OrgId),
     Platform,
+    /// A request that belongs to no organization, such as an unauthenticated metadata fetch the
+    /// client named: the public-only policy of an organization applies.
+    Anonymous,
 }
 
 /// Fetches a document a request names by URL, so that the upstream, which carries the gateway's

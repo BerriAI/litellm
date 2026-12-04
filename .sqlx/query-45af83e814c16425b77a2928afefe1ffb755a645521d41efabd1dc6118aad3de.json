@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO request_logs (request_id, started_at, surface, route_family, outcome, http_status,\n                                   key_id, trace_id, duration_ms, error_code)\n         VALUES ($1, now(), 'inference', 'chat', $2, 200, $3, $4, 9,\n                 CASE WHEN $2 = 'success' THEN NULL ELSE 'upstream_failed' END)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "45af83e814c16425b77a2928afefe1ffb755a645521d41efabd1dc6118aad3de"
+}

@@ -1,0 +1,10 @@
+# Legacy price catalog routes (appendix A.2 g29) and where they went (plan P10 Task 19).
+# disposition: route (new route), not_applicable (reason), other_phase (phase).
+rows = [
+  ["GET", "/model/cost_map/source", "route", "GET /admin/v1/catalog-versions"],
+  ["GET", "[/v1]/model/deprecations", "other_phase", "served with the model capabilities of the model group resources (deprecation_date is a catalog capability); catalog-versions lists versions, not entries"],
+  ["POST", "/reload/model_cost_map", "route", "POST /admin/v1/catalog-versions:refresh"],
+  ["DELETE", "/schedule/model_cost_map_reload", "not_applicable", "the refresh interval is bootstrap configuration [catalog], not a runtime schedule (P1)"],
+  ["POST", "/schedule/model_cost_map_reload", "not_applicable", "the refresh interval is bootstrap configuration [catalog], not a runtime schedule (P1)"],
+  ["GET", "/schedule/model_cost_map_reload/status", "not_applicable", "the refresh interval is bootstrap configuration [catalog]; job runs are read from job-runs"],
+]

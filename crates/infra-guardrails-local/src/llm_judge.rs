@@ -164,6 +164,19 @@ pub(crate) fn failure_of(error: ModelCallError) -> DriverFailure {
     }
 }
 
+/// The metering of a driver whose only cost is its gateway model calls: no units of its own, so
+/// its `pre_call` check runs after admission and the calls are billed as attached operations.
+pub(crate) fn model_call_metering() -> Metering {
+    Metering {
+        provider: "gateway".to_owned(),
+        model: "model_call".to_owned(),
+        units: Vec::new(),
+        in_spend: true,
+        free_on_failure: false,
+        unit_prices: Default::default(),
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct LlmAsAJudgeDriver;
 
@@ -201,6 +214,7 @@ impl GuardrailDriver for LlmAsAJudgeDriver {
             units: Vec::new(),
             in_spend: true,
             free_on_failure: false,
+            unit_prices: Default::default(),
         })
     }
 

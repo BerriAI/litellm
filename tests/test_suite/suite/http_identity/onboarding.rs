@@ -9,12 +9,14 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use http::StatusCode;
 use litellm_api_http::onboarding::{OnboardingState, router};
+use litellm_app::admin::throttle::{AdminThrottle, AdminThrottleConfig};
 use litellm_app::identity::onboarding::{InviteRequest, Onboarding};
 use litellm_app::{SystemClock, UlidGen};
 use litellm_domain::authz::Role;
 use litellm_infra_identity::{Argon2Hasher, HibpClient};
 use litellm_infra_postgres::invitations::PgInvitationRepo;
 use litellm_infra_postgres::tenancy::PgTenancyRepo;
+use litellm_infra_redis::{KeySpace, RedisLimiter};
 use litellm_infra_secrets::{KeyRing, KeyRingSubkeys};
 use litellm_ports::identity::{DeliveryError, InvitationDelivery};
 use litellm_ports::secrets::{KekId, KekState, RewrapPhase};
@@ -116,6 +118,17 @@ pub(super) fn build_onboarding(base: &Base) -> (Arc<TestOnboarding>, Recording) 
         clock: SystemClock,
         ids: UlidGen,
         license: base.license.clone(),
+        invite_throttle: Arc::new(AdminThrottle::new(
+            Arc::new(RedisLimiter::new(
+                base.client.clone(),
+                KeySpace::new(base.redis.prefix()),
+                std::time::Duration::from_secs(30),
+            )),
+            AdminThrottleConfig {
+                invitation_per_min: 1_000,
+                ..AdminThrottleConfig::default()
+            },
+        )),
         public_base_url: Url::parse(BASE_URL).unwrap(),
     });
     (onboarding, delivery)
@@ -173,7 +186,6 @@ fn token_query(link: &str) -> String {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn legacy_field_names_round_trip() {
     bounded(async {
         let rig = Rig::new("http_onboarding_legacy").await;
@@ -219,7 +231,6 @@ async fn legacy_field_names_round_trip() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn bad_requests_get_fixed_error_codes() {
     bounded(async {
         let rig = Rig::new("http_onboarding_errors").await;
@@ -268,7 +279,6 @@ async fn bad_requests_get_fixed_error_codes() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_source_presenting_bad_tokens_is_throttled() {
     bounded(async {
         let rig = Rig::new("http_onboarding_throttle").await;

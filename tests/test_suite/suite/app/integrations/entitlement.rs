@@ -267,7 +267,6 @@ fn parked_event(seq: u64) -> IntegrationEvent {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unlicensed_destination_is_deferred_without_retries_or_dlq() {
     bounded(async {
         let env = setup("entitlement_deferred").await;
@@ -319,7 +318,6 @@ async fn unlicensed_destination_is_deferred_without_retries_or_dlq() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn deferred_events_do_not_count_as_retries() {
     bounded(async {
         let env = setup("entitlement_not_retries").await;
@@ -359,7 +357,6 @@ async fn deferred_events_do_not_count_as_retries() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn licensed_destinations_are_unaffected_by_unlicensed_ones() {
     bounded(async {
         let env = setup("entitlement_isolated").await;
@@ -406,7 +403,6 @@ async fn licensed_destinations_are_unaffected_by_unlicensed_ones() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn reauthorization_resumes_in_original_order_at_least_once() {
     bounded(async {
         let env = setup("entitlement_resume").await;
@@ -458,7 +454,6 @@ async fn reauthorization_resumes_in_original_order_at_least_once() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_restored_license_is_picked_up_at_the_next_recheck_without_a_reload() {
     bounded(async {
         let env = setup("entitlement_recheck").await;
@@ -495,7 +490,6 @@ async fn a_restored_license_is_picked_up_at_the_next_recheck_without_a_reload() 
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn resume_moves_only_the_kinds_the_license_covers() {
     bounded(async {
         let env = setup("entitlement_resume_kinds").await;
@@ -527,7 +521,6 @@ async fn resume_moves_only_the_kinds_the_license_covers() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn deferred_range_is_evicted_beyond_retention_with_gap_and_metric() {
     bounded(async {
         let env = setup("entitlement_retention").await;
@@ -592,7 +585,6 @@ async fn deferred_range_is_evicted_beyond_retention_with_gap_and_metric() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn deferred_range_is_evicted_beyond_capacity_oldest_first() {
     bounded(async {
         let env = setup("entitlement_capacity").await;
@@ -641,7 +633,6 @@ async fn deferred_range_is_evicted_beyond_capacity_oldest_first() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn other_tenants_events_never_evict_a_tenants_deferred_range() {
     bounded(async {
         let env = setup("entitlement_tenant_capacity").await;
@@ -690,7 +681,6 @@ async fn other_tenants_events_never_evict_a_tenants_deferred_range() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_sweeper_only_touches_deferred_cursors_and_a_deposed_leader_changes_nothing() {
     bounded(async {
         let env = setup("entitlement_sweeper_scope").await;
@@ -737,7 +727,6 @@ async fn the_sweeper_only_touches_deferred_cursors_and_a_deposed_leader_changes_
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn core_integrations_never_consult_the_gate() {
     bounded(async {
         let env = setup("entitlement_core").await;
@@ -765,7 +754,6 @@ async fn core_integrations_never_consult_the_gate() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn every_delivery_entry_applies_the_gate_to_controlled_kinds_only() {
     bounded(async {
         let env = setup("entitlement_entries").await;
@@ -831,7 +819,6 @@ async fn every_delivery_entry_applies_the_gate_to_controlled_kinds_only() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_gate_key_is_the_destination_owner_never_event_data() {
     bounded(async {
         let env = setup("entitlement_gate_key").await;
@@ -872,7 +859,6 @@ async fn the_gate_key_is_the_destination_owner_never_event_data() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn request_path_and_settlement_ignore_license_state() {
     bounded(async {
         let env = setup("entitlement_l1").await;

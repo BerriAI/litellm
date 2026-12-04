@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE service_accounts SET status = 'disabled', deleted_at = now(), updated_at = now(),\n                    version = version + 1\n              WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8884a406a9eb616a50a729e0af0198dd8426e9ebc8f343aa2578333730baa50a"
+}

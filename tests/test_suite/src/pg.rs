@@ -1,18 +1,47 @@
 //! Per-test PostgreSQL databases inside the owned `litellm_rust_*` namespace.
 
-use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
+use std::collections::VecDeque;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use litellm_infra_postgres::pools::PoolSizes;
 use sqlx::{Connection, PgConnection, PgPool, postgres::PgPoolOptions};
+use url::Url;
 use xtask::db::{DbKind, DbTarget, owned_db_name};
 
 use crate::{SupportError, check_case, env::TestEnv, workspace_root};
 
-/// Whether this process already rebuilt the template database (per process only: concurrent
-/// test processes of one workspace share the template name, so run one suite at a time). The lock is also held while a
-/// case database is cloned, because `createdb -T` needs exclusive access to the template.
-static TEMPLATE_BUILT: Mutex<bool> = Mutex::new(false);
+/// The template clones of this process, set once the template has been rebuilt (per process
+/// only: concurrent test processes of one workspace share the template name, so run one suite at
+/// a time). The lock is held only while the template is rebuilt and the clone workers start.
+/// Clones run outside it: `createdb -T` needs the template to have no open connection, not
+/// exclusive use, so several clones of the same template run at once.
+static PREFETCH: Mutex<Option<Arc<Prefetch>>> = Mutex::new(None);
+
+/// The queue of databases to drop in the background, set by the first `TestDb` of the process.
+static DROPS: Mutex<Option<Sender<DbTarget>>> = Mutex::new(None);
+
+/// Template clones kept ready ahead of `TestDb::fresh`, so a test does not wait for `createdb`.
+const PREFETCH_DEPTH: usize = 4;
+
+/// Threads keeping the ready clones topped up.
+const CLONE_WORKERS: usize = 2;
+
+/// Pause after a failed background clone before the next attempt; `TestDb::fresh` clones on its
+/// own thread meanwhile, so the error also reaches the test.
+const CLONE_RETRY: Duration = Duration::from_secs(1);
+
+/// Threads dropping released databases. `DROP DATABASE` waits for a forced checkpoint, so it
+/// runs off the test thread.
+const DROP_WORKERS: usize = 4;
+
+/// Case databases of this workspace whose ULID is older than this when the first `TestDb` of a
+/// process is made are leftovers of an interrupted run (the drop queue does not outlive the
+/// process) and are dropped. No test holds a database this long, and a ready clone of a running
+/// process is used within seconds, so a concurrent process never loses a live database.
+const SWEEP_MIN_AGE: Duration = Duration::from_secs(3600);
 
 /// Connection cap per test pool; the shared server has a limited `max_connections` budget.
 const POOL_MAX_CONNECTIONS: u32 = 2;
@@ -31,35 +60,20 @@ impl TestDb {
     pub fn empty(case: &str) -> Result<TestDb, SupportError> {
         check_case(case)?;
         let env = TestEnv::get()?;
-        let target = DbTarget {
-            admin_url: env.pg_admin_url.clone(),
-            name: owned_db_name(&env.workspace_tag, &DbKind::Case(ulid::Ulid::new())),
-        };
+        start_drop_queue(env)?;
+        let target = case_target(&env.pg_admin_url, &env.workspace_tag);
         xtask::db::create(&target, None)?;
         Ok(TestDb { target })
     }
 
-    /// Creates a uniquely named database cloned from the template holding `scripts/schema.sql`.
+    /// A uniquely named database cloned from the template holding `scripts/schema.sql`, taken
+    /// from the clones made ahead in the background (or cloned on this thread when none is ready).
     /// The first call in a process rebuilds the template from the current schema file.
     pub fn fresh(case: &str) -> Result<TestDb, SupportError> {
         check_case(case)?;
         let env = TestEnv::get()?;
-        let template = DbTarget {
-            admin_url: env.pg_admin_url.clone(),
-            name: owned_db_name(&env.workspace_tag, &DbKind::Template),
-        };
-        let target = DbTarget {
-            admin_url: env.pg_admin_url.clone(),
-            name: owned_db_name(&env.workspace_tag, &DbKind::Case(ulid::Ulid::new())),
-        };
-        let mut built = TEMPLATE_BUILT
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if !*built {
-            xtask::db::reset(&workspace_root(), &template)?;
-            *built = true;
-        }
-        xtask::db::create(&target, Some(&template.name))?;
+        start_drop_queue(env)?;
+        let target = prefetch(env)?.take()?;
         Ok(TestDb { target })
     }
 
@@ -149,12 +163,180 @@ impl ClosedDb {
     }
 }
 
+/// Hands the database to the background drop queue; it is dropped on this thread only when the
+/// queue is unavailable.
 impl Drop for TestDb {
     fn drop(&mut self) {
-        if let Err(err) = xtask::db::drop(&self.target) {
-            eprintln!("failed to drop test database {}: {err}", self.target.name);
+        let queue = DROPS.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let unsent = match queue {
+            Some(queue) => queue.send(self.target.clone()).err().map(|e| e.0),
+            None => Some(self.target.clone()),
+        };
+        if let Some(target) = unsent {
+            drop_now(&target);
         }
     }
+}
+
+/// A new case database name of the workspace tagged `tag`.
+fn case_target(admin_url: &Url, tag: &str) -> DbTarget {
+    DbTarget {
+        admin_url: admin_url.clone(),
+        name: owned_db_name(tag, &DbKind::Case(ulid::Ulid::new())),
+    }
+}
+
+/// Clones of the template made ahead of use by background threads.
+struct Prefetch {
+    template: DbTarget,
+    tag: String,
+    ready: Mutex<VecDeque<DbTarget>>,
+    wanted: Condvar,
+}
+
+impl Prefetch {
+    /// Starts the clone workers; they run for the rest of the process.
+    fn start(template: DbTarget, tag: String) -> Result<Arc<Prefetch>, SupportError> {
+        let prefetch = Arc::new(Prefetch {
+            template,
+            tag,
+            ready: Mutex::new(VecDeque::new()),
+            wanted: Condvar::new(),
+        });
+        for worker in 0..CLONE_WORKERS {
+            let filler = Arc::clone(&prefetch);
+            thread::Builder::new()
+                .name(format!("test-db-clone-{worker}"))
+                .spawn(move || filler.fill())?;
+        }
+        Ok(prefetch)
+    }
+
+    /// A ready clone, or a new one made on the calling thread when none is ready.
+    fn take(&self) -> Result<DbTarget, SupportError> {
+        let ready = self
+            .ready
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front();
+        self.wanted.notify_one();
+        match ready {
+            Some(target) => Ok(target),
+            None => self.clone_template(),
+        }
+    }
+
+    fn clone_template(&self) -> Result<DbTarget, SupportError> {
+        let target = case_target(&self.template.admin_url, &self.tag);
+        xtask::db::create(&target, Some(&self.template.name))?;
+        Ok(target)
+    }
+
+    /// Keeps up to `PREFETCH_DEPTH` clones ready.
+    fn fill(&self) {
+        loop {
+            {
+                let mut ready = self.ready.lock().unwrap_or_else(PoisonError::into_inner);
+                while ready.len() >= PREFETCH_DEPTH {
+                    ready = self
+                        .wanted
+                        .wait(ready)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+            }
+            match self.clone_template() {
+                Ok(target) => self
+                    .ready
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push_back(target),
+                Err(err) => {
+                    eprintln!("background clone of {} failed: {err}", self.template.name);
+                    thread::sleep(CLONE_RETRY);
+                }
+            }
+        }
+    }
+}
+
+/// The template clones of this process; the first call rebuilds the template.
+fn prefetch(env: &TestEnv) -> Result<Arc<Prefetch>, SupportError> {
+    let mut slot = PREFETCH.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(prefetch) = slot.as_ref() {
+        return Ok(Arc::clone(prefetch));
+    }
+    let template = DbTarget {
+        admin_url: env.pg_admin_url.clone(),
+        name: owned_db_name(&env.workspace_tag, &DbKind::Template),
+    };
+    xtask::db::reset(&workspace_root(), &template)?;
+    let prefetch = Prefetch::start(template, env.workspace_tag.clone())?;
+    *slot = Some(Arc::clone(&prefetch));
+    Ok(prefetch)
+}
+
+/// Starts the drop workers once per process and queues the leftovers of earlier runs.
+fn start_drop_queue(env: &TestEnv) -> Result<(), SupportError> {
+    let mut slot = DROPS.lock().unwrap_or_else(PoisonError::into_inner);
+    if slot.is_some() {
+        return Ok(());
+    }
+    let (queue, released) = mpsc::channel();
+    let released = Arc::new(Mutex::new(released));
+    for worker in 0..DROP_WORKERS {
+        let released = Arc::clone(&released);
+        thread::Builder::new()
+            .name(format!("test-db-drop-{worker}"))
+            .spawn(move || drop_worker(&released))?;
+    }
+    sweep_leftovers(env, &queue)?;
+    *slot = Some(queue);
+    Ok(())
+}
+
+/// Drops queued databases until every sender is gone.
+fn drop_worker(released: &Mutex<Receiver<DbTarget>>) {
+    loop {
+        let next = released
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .recv();
+        match next {
+            Ok(target) => drop_now(&target),
+            Err(mpsc::RecvError) => return,
+        }
+    }
+}
+
+fn drop_now(target: &DbTarget) {
+    if let Err(err) = xtask::db::drop(target) {
+        eprintln!("failed to drop test database {}: {err}", target.name);
+    }
+}
+
+/// Queues the case databases of this workspace older than `SWEEP_MIN_AGE`.
+fn sweep_leftovers(env: &TestEnv, queue: &Sender<DbTarget>) -> Result<(), SupportError> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|err| SupportError::Command(format!("system clock before 1970: {err}")))?;
+    let cutoff = now.saturating_sub(SWEEP_MIN_AGE).as_millis();
+    for name in xtask::db::list_case_databases(&env.pg_admin_url, &env.workspace_tag)? {
+        let Some((_, id)) = name.rsplit_once("_t_") else {
+            continue;
+        };
+        let Ok(id) = ulid::Ulid::from_string(&id.to_uppercase()) else {
+            continue;
+        };
+        if u128::from(id.timestamp_ms()) < cutoff {
+            queue
+                .send(DbTarget {
+                    admin_url: env.pg_admin_url.clone(),
+                    name,
+                })
+                .map_err(|_| SupportError::Command("test database drop queue closed".into()))?;
+        }
+    }
+    Ok(())
 }
 
 /// Pool sizes for every test `PgPools`: about six connections in total, so parallel tests stay
@@ -166,6 +348,7 @@ pub fn test_pool_sizes() -> PoolSizes {
         admin: 1,
         jobs: 1,
         analytics: 1,
+        logging: 1,
     }
 }
 

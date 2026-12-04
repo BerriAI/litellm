@@ -1,0 +1,53 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT request_id, (extract(epoch from started_at) * 1000000)::bigint AS \"started_us!\",\n                      revision, data, publication, conflicted\n               FROM autorouter_baseline_observations\n               WHERE scope = $1\n               ORDER BY started_at, request_id\n               LIMIT $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "request_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "started_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "revision",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "data",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "publication",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "conflicted",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "08b17fc9c4d2f4bfd7829e4d68b42c4a43489fe4d985d687dba4cff625439e4c"
+}

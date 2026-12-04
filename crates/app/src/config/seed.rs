@@ -6,7 +6,6 @@
 //! name the credential only.
 
 use std::collections::BTreeSet;
-use std::fmt;
 use std::str::FromStr;
 
 use litellm_domain::admission::models::ModelGroupKind;
@@ -25,67 +24,18 @@ use litellm_ports::config::{
 };
 use litellm_ports::credentials::NewCredential;
 use litellm_ports::secrets::{Envelope, EnvelopeError, KekId};
-use litellm_util::error::value_free_de_message;
-use serde::Deserialize;
+use litellm_util::seed::SeedSyntaxError;
+pub use litellm_util::seed::{SeedCredential, SeedModelGroup};
 use sha2::{Digest, Sha256};
 use ulid::Ulid;
 
-/// A parsed seed file.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SeedDocument {
-    #[serde(default)]
-    pub credentials: Vec<SeedCredential>,
-    #[serde(default)]
-    pub model_groups: Vec<SeedModelGroup>,
-    #[serde(default)]
-    pub deployments: Vec<SeedDeployment>,
-}
-
-/// A `[[credentials]]` entry. `kind` and `payload` are kept untyped until [`validate`]: a TOML
-/// type error quotes the offending value, and a secret pasted into either key must not surface.
-/// `Debug` omits both.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SeedCredential {
-    pub name: String,
-    pub kind: String,
-    pub payload: toml::Value,
-}
-
-impl fmt::Debug for SeedCredential {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SeedCredential")
-            .field("name", &self.name)
-            .finish_non_exhaustive()
-    }
-}
-
-/// A `[[model_groups]]` entry.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SeedModelGroup {
-    pub name: String,
-}
+/// A parsed seed file: the format of `litellm_util::seed`, with the typed endpoint. The
+/// `litellm` CLI reads the same file with the same parser.
+pub type SeedDocument = litellm_util::seed::SeedDocument<Endpoint>;
 
 /// A `[[deployments]]` entry of an exact model group; `credential` refers to a seed credential
 /// by name.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SeedDeployment {
-    pub model_group: String,
-    pub provider: String,
-    pub endpoint: Endpoint,
-    pub upstream_model: String,
-    #[serde(default)]
-    pub credential: Option<String>,
-    #[serde(default = "enabled_by_default")]
-    pub enabled: bool,
-}
-
-fn enabled_by_default() -> bool {
-    true
-}
+pub type SeedDeployment = litellm_util::seed::SeedDeployment<Endpoint>;
 
 /// Why a seed file was rejected or its import failed. No variant carries a payload value.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -116,17 +66,8 @@ pub enum SeedError {
 
 /// Parses `text`; the error never quotes the file, nor a value a type error would name.
 pub fn parse_seed(text: &str) -> Result<SeedDocument, SeedError> {
-    toml::from_str(text).map_err(|error| {
-        let line = error
-            .span()
-            .and_then(|span| text.get(..span.start))
-            .map_or(0, |head| head.matches('\n').count())
-            .saturating_add(1);
-        SeedError::Toml(format!(
-            "{} (line {line})",
-            value_free_de_message(error.message())
-        ))
-    })
+    litellm_util::seed::parse_seed(text)
+        .map_err(|error: SeedSyntaxError| SeedError::Toml(error.to_string()))
 }
 
 /// The lowercase hex SHA-256 of the seed file's bytes; the key of `seed_imports`.
@@ -294,6 +235,7 @@ impl<R: SeedRepo, E: Envelope> SeedImporter<R, E> {
                 aliases: Vec::new(),
                 kind: ModelGroupKind::Exact,
                 router_profile_id: None,
+                routing_preferences: None,
                 settings: Some(GroupSettings {
                     admission: GroupAdmission::default(),
                     routing: RoutingPolicy::default(),
@@ -337,6 +279,9 @@ impl<R: SeedRepo, E: Envelope> SeedImporter<R, E> {
                 tpm: None,
                 ptu_count: None,
                 cost_per_ptu_per_hour: None,
+                subscription_account: None,
+
+                lar1_type: None,
             });
         }
         Ok(SeedRows {

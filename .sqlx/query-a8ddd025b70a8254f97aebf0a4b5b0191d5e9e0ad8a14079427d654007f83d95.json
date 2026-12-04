@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO request_log_bodies (started_at, request_id, team_id, dek_id, truncated)\n               VALUES (timestamptz 'epoch' + $2::bigint * interval '1 microsecond', $1, $3, 'team', false)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a8ddd025b70a8254f97aebf0a4b5b0191d5e9e0ad8a14079427d654007f83d95"
+}

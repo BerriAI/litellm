@@ -1,0 +1,65 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT mp.id, mp.subject_kind, mp.servers, mp.toolsets, mp.tool_allow, mp.tool_block,\n                    mp.tool_search_enabled, mp.version\n               FROM mcp_permissions mp\n               JOIN UNNEST($1::text[], $2::uuid[]) AS w(kind, id)\n                 ON mp.subject_kind = w.kind AND mp.subject_id = w.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "subject_kind",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "servers",
+        "type_info": "UuidArray"
+      },
+      {
+        "ordinal": 3,
+        "name": "toolsets",
+        "type_info": "UuidArray"
+      },
+      {
+        "ordinal": 4,
+        "name": "tool_allow",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 5,
+        "name": "tool_block",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 6,
+        "name": "tool_search_enabled",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 7,
+        "name": "version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "f4570074f1dfeba69529e3aefb068b12f26c80cd1284aeac1ac31227ed37146f"
+}

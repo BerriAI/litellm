@@ -1,0 +1,10 @@
+# The gateway-wide routing defaults are the platform's; an empty document is the defaults and the
+# first write needs no version (design §8.23.18).
+
+[[step]]
+method = "PUT"
+path = "/admin/v1/routing-defaults"
+caller = "platform"
+body = {}
+status = 200
+audit_rows = 1

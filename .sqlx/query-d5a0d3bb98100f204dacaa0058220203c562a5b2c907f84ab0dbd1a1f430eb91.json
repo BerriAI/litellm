@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO request_logs (request_id, started_at, surface, route_family, outcome,\n                                       http_status, org_id, mcp_server_id, tool_name)\n             VALUES ($1, now(), 'mcp', 'mcp_tools_call', 'success', 200, $2, $3, $4)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d5a0d3bb98100f204dacaa0058220203c562a5b2c907f84ab0dbd1a1f430eb91"
+}

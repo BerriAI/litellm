@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO settings (namespace, value)\n         VALUES ('hub', '{\"public_catalog\": true, \"introduction\": null, \"useful_links\": []}'::jsonb)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "bfa9c621f099d397bb05a3a3340ca64bc69b40db5b2af8650915a8958e90c9ed"
+}

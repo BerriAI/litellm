@@ -11,7 +11,6 @@ fn is_target_error(error: &ConfigError) -> bool {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn org_endpoint_without_auth_is_a_config_error() {
     bounded(async {
         let w = world("pt_cfg_org_auth").await;
@@ -40,7 +39,6 @@ async fn org_endpoint_without_auth_is_a_config_error() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn config_refuses_unusable_targets_paths_and_foreign_credentials() {
     bounded(async {
         let w = world("pt_cfg_validate").await;
@@ -85,7 +83,6 @@ async fn config_refuses_unusable_targets_paths_and_foreign_credentials() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn registry_changes_reach_the_route_table_and_deleted_routes_are_gone() {
     bounded(async {
         let w = world("pt_cfg_reload").await;
@@ -138,7 +135,6 @@ async fn registry_changes_reach_the_route_table_and_deleted_routes_are_gone() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn organization_routes_are_invisible_before_authentication_and_to_other_organizations() {
     bounded(async {
         let w = world("pt_visibility").await;
@@ -202,7 +198,6 @@ async fn organization_routes_are_invisible_before_authentication_and_to_other_or
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn every_registry_entry_is_scoped_to_its_owner() {
     bounded(async {
         let w = world("pt_cfg_scope").await;

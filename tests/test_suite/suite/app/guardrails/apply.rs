@@ -100,6 +100,7 @@ impl GuardrailDriver for Probe {
             }],
             in_spend: true,
             free_on_failure: false,
+            unit_prices: Default::default(),
         })
     }
 
@@ -285,7 +286,6 @@ async fn apply(f: &Fixture, req: ApplyRequest) -> Result<ApplyOutcome, AppError>
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn allow_modify_flag_block_envelopes() {
     bounded(async {
         let f = fixture("apply_env", setup(None), &["pre_call"], false).await;
@@ -316,7 +316,6 @@ async fn allow_modify_flag_block_envelopes() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn scope_and_visibility_are_enforced() {
     bounded(async {
         let mut f = fixture("apply_scope", setup(None), &["pre_call"], false).await;
@@ -397,7 +396,6 @@ async fn scope_and_visibility_are_enforced() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn counts_against_rpm_and_bills_priced_drivers() {
     bounded(async {
         let f = fixture("apply_bill", setup(Some(2)), &["pre_call"], true).await;
@@ -446,7 +444,6 @@ async fn counts_against_rpm_and_bills_priced_drivers() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unpriced_driver_bills_nothing() {
     bounded(async {
         let f = fixture("apply_free", setup(None), &["pre_call"], false).await;
@@ -468,7 +465,6 @@ async fn unpriced_driver_bills_nothing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn input_type_upgrades_for_post_call_instances() {
     bounded(async {
         let f = fixture("apply_upgrade", setup(None), &["post_call"], false).await;
@@ -494,7 +490,6 @@ async fn input_type_upgrades_for_post_call_instances() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn mcp_modes_execute_with_mcp_input_and_output() {
     bounded(async {
         let f = fixture(
@@ -527,7 +522,6 @@ async fn mcp_modes_execute_with_mcp_input_and_output() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn messages_are_checked_and_their_text_edited_in_place() {
     bounded(async {
         let f = fixture("apply_messages", setup(None), &["pre_call"], false).await;

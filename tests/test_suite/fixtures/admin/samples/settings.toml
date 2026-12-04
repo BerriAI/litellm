@@ -1,0 +1,60 @@
+# Platform settings (design §8.11.9), written by the platform with the platform's own defaults so
+# that nothing later depends on them. The hub write names its namespace in the reply, which the
+# generic `settings/{namespace}` write then uses and replaces under the version just stored.
+# `${kind_team}` is the literal `team`, a variable the runner defines for the tenant defaults'
+# path. The logo and favicon uploads (`PUT /ui-settings/logo`, `/ui-settings/favicon`) take a
+# bitmap body: a step names it with `raw = "png"` (a PNG header, sent as `image/png`), and the
+# first branding write needs the `ui_customization` feature, which the runner licenses hold.
+# Each write is one audit row.
+
+[[step]]
+method = "PUT"
+path = "/admin/v1/hub-settings"
+caller = "platform"
+body = { public_catalog = false, useful_links = [] }
+status = 200
+audit_rows = 1
+capture = { settings_namespace = "namespace", settings_hub_version = "version" }
+
+[[step]]
+method = "PUT"
+path = "/admin/v1/settings/${settings_namespace}"
+caller = "platform"
+body = { public_catalog = false, useful_links = [] }
+if_match = "${settings_hub_version}"
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "PUT"
+path = "/admin/v1/ui-settings"
+caller = "platform"
+body = { nav_visibility = [], page_access = [], default_language = "en" }
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "PUT"
+path = "/admin/v1/tenant-defaults/${kind_team}"
+caller = "platform"
+body = { allowed_models = [] }
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "PUT"
+path = "/admin/v1/ui-settings/logo"
+caller = "platform"
+raw = "png"
+status = 204
+audit_rows = 1
+audit = { action = "ui_settings.update", target_kind = "ui_asset", target_id = "logo", actor_kind = "user", actor_id = "${platform_user}" }
+
+[[step]]
+method = "PUT"
+path = "/admin/v1/ui-settings/favicon"
+caller = "platform"
+raw = "png"
+status = 204
+audit_rows = 1
+audit = { action = "ui_settings.update", target_kind = "ui_asset", target_id = "favicon", actor_kind = "user", actor_id = "${platform_user}" }

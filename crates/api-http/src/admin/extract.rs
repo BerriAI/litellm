@@ -7,9 +7,12 @@ use std::sync::Arc;
 use axum::body::{Body, to_bytes};
 use axum::extract::FromRequestParts;
 use axum::response::Response;
+use futures_util::future::BoxFuture;
 use http::request::Parts;
 use http::{HeaderMap, Method, StatusCode};
 use litellm_app::admin::Actor;
+use litellm_app::admin::idempotent::principal_id;
+use litellm_app::admin::throttle::{AdminCallClass, AdminRateGate};
 use litellm_app::auth::{AuthError, RequestContext};
 use litellm_app::identity::api_auth::ApiAuthentication;
 use litellm_app::identity::sessions::SessionFlows;
@@ -19,8 +22,9 @@ use serde_json::{Value, json};
 use super::error::AdminError;
 use crate::auth::credentials;
 use crate::auth_v1::csrf_header;
+use crate::inference::AuthHeaderNames;
 use crate::session::{
-    PublicEdge, form_pairs, is_json, json_reply, only, public_context, read_cookies,
+    PublicEdge, context_with_headers, form_pairs, is_json, json_reply, only, read_cookies,
 };
 
 const BODY_LIMIT: usize = 1024 * 1024;
@@ -45,12 +49,32 @@ pub trait AdminAuthority: Clone + Send + Sync + 'static {
         &self,
         parts: &Parts,
     ) -> impl Future<Output = Result<AdminCaller, AdminError>> + Send;
+
+    /// [`AdminAuthority::authenticate`] where a session-authenticated unsafe request may carry
+    /// `substitute` instead of the CSRF token: only that one check changes. The method, the
+    /// throttle class and every other check stay those of the real request. An authority that
+    /// has no CSRF check of its own ignores it.
+    fn authenticate_with(
+        &self,
+        parts: &Parts,
+        _substitute: Option<&dyn CsrfSubstitute>,
+    ) -> impl Future<Output = Result<AdminCaller, AdminError>> + Send {
+        self.authenticate(parts)
+    }
+}
+
+/// What a request carries in place of the CSRF token: a proof about the actor the session
+/// authenticated as. The request is refused with a CSRF failure unless the proof holds.
+pub trait CsrfSubstitute: Send + Sync {
+    fn proves<'a>(&'a self, actor: &'a Actor) -> BoxFuture<'a, bool>;
 }
 
 pub struct AdminAuth<A, S> {
     authenticator: Arc<A>,
     sessions: Arc<S>,
     edge: PublicEdge,
+    throttle: Option<Arc<dyn AdminRateGate>>,
+    header_names: Option<Arc<dyn AuthHeaderNames>>,
 }
 
 impl<A, S> AdminAuth<A, S> {
@@ -59,7 +83,22 @@ impl<A, S> AdminAuth<A, S> {
             authenticator,
             sessions,
             edge,
+            throttle: None,
+            header_names: None,
         }
+    }
+
+    /// Counts every authenticated call against the principal's per-minute limits.
+    pub fn with_throttle(mut self, gate: Arc<dyn AdminRateGate>) -> Self {
+        self.throttle = Some(gate);
+        self
+    }
+
+    /// The header names the trusted-proxy and webhook methods read, as the identity providers
+    /// configure them now. Without them only keys, JWTs and sessions authenticate a call.
+    pub fn with_header_names(mut self, names: Arc<dyn AuthHeaderNames>) -> Self {
+        self.header_names = Some(names);
+        self
     }
 }
 
@@ -69,7 +108,32 @@ impl<A, S> Clone for AdminAuth<A, S> {
             authenticator: Arc::clone(&self.authenticator),
             sessions: Arc::clone(&self.sessions),
             edge: self.edge.clone(),
+            throttle: self.throttle.clone(),
+            header_names: self.header_names.clone(),
         }
+    }
+}
+
+/// Routes whose last path segment names a bulk, export, erasure, manual-check or invitation resend
+/// operation.
+const EXPENSIVE_SEGMENTS: [&str; 7] = [
+    "bulk",
+    "bulk-update",
+    "bulk-create",
+    "erasure",
+    "exports",
+    "health-checks",
+    "resend",
+];
+
+/// The throttle class of a call: reads count apart from writes, and the expensive operations are
+/// writes with a stricter limit.
+fn call_class(method: &Method, path: &str) -> AdminCallClass {
+    let last = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    match (is_unsafe(method), EXPENSIVE_SEGMENTS.contains(&last)) {
+        (true, true) => AdminCallClass::Expensive,
+        (true, false) => AdminCallClass::Write,
+        (false, _) => AdminCallClass::Read,
     }
 }
 
@@ -80,13 +144,80 @@ fn is_unsafe(method: &Method) -> bool {
     )
 }
 
+impl<A, S> AdminAuth<A, S>
+where
+    A: ApiAuthentication + 'static,
+    S: SessionFlows,
+{
+    /// A call without a credential header. Identity headers a trusted proxy set (only collected
+    /// from a trusted peer) go through the authentication chain first, as they do for inference;
+    /// when the chain cannot name a user from them, the session cookie decides. The proxy's own
+    /// login cookie travels with a cross-site request, so such a `POST` must declare
+    /// `application/json`, which a forged form cannot: the same defence the session path gets from
+    /// its CSRF token.
+    async fn authenticate_ambient(
+        &self,
+        parts: &Parts,
+        ctx: &RequestContext,
+        substitute: Option<&dyn CsrfSubstitute>,
+    ) -> Result<Actor, AdminError> {
+        if !ctx.identity_headers.is_empty() {
+            match self.authenticator.authenticate_admin(None, ctx).await {
+                Ok(actor) => {
+                    if parts.method == Method::POST && !is_json(&parts.headers) {
+                        return Err(AdminError::new(
+                            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                            "unsupported_media_type",
+                            "the body must be application/json",
+                        ));
+                    }
+                    return Ok(actor);
+                }
+                Err(AuthError::Unauthenticated) => {}
+                Err(other) => return Err(other.into()),
+            }
+        }
+        let cookies = read_cookies(&parts.headers, &self.edge.cookies);
+        let session = cookies.session.ok_or(AuthError::Unauthenticated)?;
+        let header = csrf_header(&parts.headers);
+        let actor = self
+            .sessions
+            .authenticate(
+                &session,
+                header.as_ref(),
+                cookies.csrf.as_ref(),
+                is_unsafe(&parts.method) && substitute.is_none(),
+                ctx,
+            )
+            .await?;
+        if let Some(proof) = substitute
+            && !proof.proves(&actor).await
+        {
+            return Err(AuthError::CsrfFailed.into());
+        }
+        Ok(actor)
+    }
+}
+
 impl<A, S> AdminAuthority for AdminAuth<A, S>
 where
     A: ApiAuthentication + 'static,
     S: SessionFlows,
 {
     async fn authenticate(&self, parts: &Parts) -> Result<AdminCaller, AdminError> {
-        let ctx = public_context(parts, &self.edge, parts.uri.path())
+        self.authenticate_with(parts, None).await
+    }
+
+    async fn authenticate_with(
+        &self,
+        parts: &Parts,
+        substitute: Option<&dyn CsrfSubstitute>,
+    ) -> Result<AdminCaller, AdminError> {
+        let (identity, webhook) = match &self.header_names {
+            Some(names) => (names.identity(), names.webhook()),
+            None => (Vec::new(), Vec::new()),
+        };
+        let ctx = context_with_headers(parts, &self.edge, parts.uri.path(), &identity, &webhook)
             .map_err(|_| AdminError::internal(&"the request carries no peer address"))?;
         let actor = match credentials(&parts.headers)? {
             Some(creds) => {
@@ -94,21 +225,16 @@ where
                     .authenticate_admin(Some(&creds), &ctx)
                     .await?
             }
-            None => {
-                let cookies = read_cookies(&parts.headers, &self.edge.cookies);
-                let session = cookies.session.ok_or(AuthError::Unauthenticated)?;
-                let header = csrf_header(&parts.headers);
-                self.sessions
-                    .authenticate(
-                        &session,
-                        header.as_ref(),
-                        cookies.csrf.as_ref(),
-                        is_unsafe(&parts.method),
-                        &ctx,
-                    )
-                    .await?
-            }
+            None => self.authenticate_ambient(parts, &ctx, substitute).await?,
         };
+        if let Some(gate) = &self.throttle {
+            gate.check(
+                &principal_id(&actor),
+                call_class(&parts.method, parts.uri.path()),
+            )
+            .await
+            .map_err(AdminError::from)?;
+        }
         Ok(AdminCaller { actor, ctx })
     }
 }
@@ -241,8 +367,8 @@ fn if_match(headers: &HeaderMap) -> Result<IfMatch, AdminError> {
             false => Ok(IfMatch(None)),
         };
     };
+    // A version is compared exactly: a weak tag (`W/"3"`) or `*` names no version (D4).
     let text = value.to_str().unwrap_or("").trim();
-    let text = text.strip_prefix("W/").unwrap_or(text);
     text.trim_matches('"')
         .parse::<u64>()
         .map(|version| IfMatch(Some(version)))

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO retired_agent_identities (id, agent_id, provider, issuer, tenant_id, client_id)\n         SELECT $2, agent_id, provider, issuer, tenant_id, client_id\n           FROM agent_identities WHERE agent_id = $1\n         ON CONFLICT (provider, tenant_id, client_id) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4d5109f3d223dd7c4e7bc6f16396c12aa5c29873c95c7f9a853fd541b41eebae"
+}

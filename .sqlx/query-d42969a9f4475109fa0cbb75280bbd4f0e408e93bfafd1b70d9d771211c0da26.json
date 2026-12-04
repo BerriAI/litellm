@@ -1,0 +1,94 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, org_id, requested_by, format,\n                  to_char(range_from AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS \"range_from!\",\n                  to_char(range_to AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS \"range_to!\",\n                  state, row_count, byte_count, error_code,\n                  to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS \"created_at!\",\n                  to_char(finished_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS finished_at,\n                  to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS expires_at\n             FROM spend_exports WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "requested_by",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "format",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "range_from!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "range_to!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "state",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 7,
+        "name": "row_count",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 8,
+        "name": "byte_count",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 9,
+        "name": "error_code",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 10,
+        "name": "created_at!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 11,
+        "name": "finished_at",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 12,
+        "name": "expires_at",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false,
+      null,
+      null,
+      false,
+      false,
+      false,
+      true,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "d42969a9f4475109fa0cbb75280bbd4f0e408e93bfafd1b70d9d771211c0da26"
+}

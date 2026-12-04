@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO spend_export_chunks (export_id, seq, content) VALUES ($1, 0, $2)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e2b8ad66dcaa82e7226492eabc55970e3bec0f47c9264942d41609af54fda360"
+}

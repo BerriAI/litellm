@@ -1,0 +1,310 @@
+# The live acceptance debt: every test of docs/superpowers/live-acceptance-register.md section 2 that skips
+# without its environment (G groups of register section 1). The release gate requires each id to be ok, listed
+# and not skipped in a run on a valid source tip. waived_by is empty or names the `row` of a record in
+# waivers.toml that the design allows as "not applicable"; the check is `xtask live-debts`.
+#
+# Transcribed 2026-12-03 from register section 2: rows 1 to 48 and 51 (section 2.1 to 2.4, 49 ids: rows 49 and
+# 50 are SCIM replay cases that no longer skip, the real recording is a G12 environment task and not a test id),
+# rows 52 to 54 of section 2.6 and the 8 Ollama cases of the G15 row (section 2.5). Total 60. The plan said 51,
+# which is the register's own row count of section 0 (rows 1 to 51, with two of them no longer skipping).
+# Row 37 (g3_k6_smoke, G14) is kept: it fails in release mode when k6 is absent.
+
+[[debt]]
+test = "infra_cloud_auth::aws::aws_default_chain_signs_sts_get_caller_identity"
+group = "G2"
+waived_by = ""
+
+[[debt]]
+test = "infra_cloud_auth::azure::azure_client_secret_token_fetch"
+group = "G4"
+waived_by = ""
+
+[[debt]]
+test = "infra_cloud_auth::azure::token_errors_carry_no_urls"
+group = "G1"
+waived_by = ""
+
+[[debt]]
+test = "infra_cloud_auth::gcp::gcp_service_account_token_fetch"
+group = "G3"
+waived_by = ""
+
+[[debt]]
+test = "infra_cloud_auth::gcp::application_default_never_falls_back_to_the_gcloud_cli"
+group = "G1"
+waived_by = ""
+
+[[debt]]
+test = "infra_cloud_auth::rds::rds_iam_token_authenticates"
+group = "G2"
+waived_by = ""
+
+[[debt]]
+test = "infra_http::client::public_https_request_succeeds"
+group = "G1"
+waived_by = ""
+
+[[debt]]
+test = "infra_redis::cluster_keys_with_same_tag_land_in_one_slot"
+group = "G7"
+waived_by = ""
+
+[[debt]]
+test = "app::catalog_refresh::official_source_is_reachable_and_valid"
+group = "G1"
+waived_by = ""
+
+[[debt]]
+test = "infra_secrets::live_cloud::aws_sm_reads_configured_secret"
+group = "G2"
+waived_by = ""
+
+[[debt]]
+test = "infra_secrets::live_cloud::aws_sm_json_key_extraction"
+group = "G2"
+waived_by = ""
+
+[[debt]]
+test = "infra_secrets::live_cloud::aws_sm_missing_secret_is_not_found"
+group = "G2"
+waived_by = ""
+
+[[debt]]
+test = "infra_secrets::live_cloud::aws_kms_decrypts"
+group = "G2"
+waived_by = ""
+
+[[debt]]
+test = "infra_secrets::live_cloud::gcp_sm_reads_and_verifies_crc"
+group = "G3"
+waived_by = ""
+
+[[debt]]
+test = "infra_secrets::live_cloud::gcp_sm_missing_is_not_found"
+group = "G3"
+waived_by = ""
+
+[[debt]]
+test = "infra_secrets::live_cloud::gcp_kms_decrypts"
+group = "G3"
+waived_by = ""
+
+[[debt]]
+test = "infra_secrets::live_cloud::azure_kv_reads"
+group = "G4"
+waived_by = ""
+
+[[debt]]
+test = "infra_secrets::live_cloud::azure_kv_missing_is_not_found"
+group = "G4"
+waived_by = ""
+
+[[debt]]
+test = "infra_secrets::live_vault_cyberark::vault_token_auth_reads_kv2_field"
+group = "G5"
+waived_by = ""
+
+[[debt]]
+test = "infra_secrets::live_vault_cyberark::vault_approle_auth_reads_kv2_field"
+group = "G5"
+waived_by = ""
+
+[[debt]]
+test = "infra_secrets::live_vault_cyberark::vault_missing_path_is_not_found"
+group = "G5"
+waived_by = ""
+
+[[debt]]
+test = "infra_secrets::live_vault_cyberark::vault_missing_field_is_not_found"
+group = "G5"
+waived_by = ""
+
+[[debt]]
+test = "infra_secrets::live_vault_cyberark::cyberark_reads_variable"
+group = "G6"
+waived_by = ""
+
+[[debt]]
+test = "infra_secrets::live_vault_cyberark::cyberark_missing_variable_is_not_found"
+group = "G6"
+waived_by = ""
+
+[[debt]]
+test = "infra_secrets::live_vault_cyberark::cyberark_bad_api_key_is_denied"
+group = "G6"
+waived_by = ""
+
+[[debt]]
+test = "app::billing::live::pg_failover_long_stream"
+group = "G8"
+waived_by = ""
+
+[[debt]]
+test = "app::admission::live::redis_replica_switch_long_stream"
+group = "G7"
+waived_by = ""
+
+[[debt]]
+test = "infra_cache::redis::cluster_keys_share_slot"
+group = "G7"
+waived_by = ""
+
+[[debt]]
+test = "sdk::errors_openai_rate_limit_parsed"
+group = "G1"
+waived_by = ""
+
+[[debt]]
+test = "sdk::errors_openai_cost_unbounded_402"
+group = "G1"
+waived_by = ""
+
+[[debt]]
+test = "sdk::errors_openai_budget_exceeded_402"
+group = "G1"
+waived_by = ""
+
+[[debt]]
+test = "sdk::errors_openai_auth_401"
+group = "G1"
+waived_by = ""
+
+[[debt]]
+test = "sdk::errors_anthropic_rate_limit_parsed"
+group = "G1"
+waived_by = ""
+
+[[debt]]
+test = "sdk::errors_anthropic_billing_cost_unbounded_402"
+group = "G1"
+waived_by = ""
+
+[[debt]]
+test = "sdk::errors_anthropic_billing_budget_exceeded_402"
+group = "G1"
+waived_by = ""
+
+[[debt]]
+test = "sdk::errors_invalid_control_400_names_param"
+group = "G1"
+waived_by = ""
+
+[[debt]]
+test = "bench_g3::g3_k6_smoke"
+group = "G14"
+waived_by = ""
+
+[[debt]]
+test = "harness::keycloak_realm_is_created_and_deleted"
+group = "G9"
+waived_by = ""
+
+[[debt]]
+test = "harness::browser_completes_keycloak_password_login"
+group = "G9"
+waived_by = ""
+
+[[debt]]
+test = "app::identity::sso::oidc_end_to_end_platform_jit_keycloak"
+group = "G9"
+waived_by = ""
+
+[[debt]]
+test = "app::identity::sso::pkce_s256_is_always_sent_keycloak"
+group = "G9"
+waived_by = ""
+
+[[debt]]
+test = "app::identity::sso::email_verified_false_is_untrusted_keycloak"
+group = "G9"
+waived_by = ""
+
+[[debt]]
+test = "app::identity::sso::hd_pinning_keycloak"
+group = "G9"
+waived_by = ""
+
+[[debt]]
+test = "app::identity::sso::entra_tid_pinning"
+group = "G10"
+waived_by = ""
+
+[[debt]]
+test = "app::identity::sso::entra_group_overage_falls_back_to_graph"
+group = "G10"
+waived_by = ""
+
+[[debt]]
+test = "app::identity::local::hibp_rejects_breached_password"
+group = "G1"
+waived_by = ""
+
+[[debt]]
+test = "app::identity::domains::verify_job_marks_verified_on_matching_txt"
+group = "G11"
+waived_by = ""
+
+[[debt]]
+test = "app::identity::domains::verify_job_leaves_pending_without_txt"
+group = "G1"
+waived_by = ""
+
+[[debt]]
+test = "xtask::license::pkcs11_sign_roundtrip"
+group = "G13"
+waived_by = ""
+
+[[debt]]
+test = "infra_identity::jwt::keycloak_token_verifies_with_jwks"
+group = "G9"
+waived_by = ""
+
+[[debt]]
+test = "infra_identity::jwt::keycloak_stale_jwks_served_for_one_hour"
+group = "G9"
+waived_by = ""
+
+[[debt]]
+test = "app::identity::api_auth::introspection_active_and_cache_keycloak"
+group = "G9"
+waived_by = ""
+
+[[debt]]
+test = "infra_providers::ollama::chat_non_stream_and_stream_live"
+group = "G15"
+waived_by = ""
+
+[[debt]]
+test = "infra_providers::ollama::embeddings_live"
+group = "G15"
+waived_by = ""
+
+[[debt]]
+test = "infra_providers::ollama::generate_tc_live"
+group = "G15"
+waived_by = ""
+
+[[debt]]
+test = "e2e::ollama::chat_through_gateway_settles_authoritative"
+group = "G15"
+waived_by = ""
+
+[[debt]]
+test = "e2e::ollama::stream_disconnect_partial_evidence_live"
+group = "G15"
+waived_by = ""
+
+[[debt]]
+test = "e2e::ollama::hedge_loser_cancelled_and_settled_partial_live"
+group = "G15"
+waived_by = ""
+
+[[debt]]
+test = "e2e::ollama::sigterm_drains_inflight_stream_live"
+group = "G15"
+waived_by = ""
+
+[[debt]]
+test = "e2e::ollama::fault_proxy_cut_after_commit_live"
+group = "G15"
+waived_by = ""

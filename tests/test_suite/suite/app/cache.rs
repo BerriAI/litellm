@@ -205,6 +205,7 @@ fn set_cache(world: &mut World, group: ModelGroupId, enabled: bool) {
     row.settings.as_mut().unwrap().cache = CachePolicy {
         enabled,
         ttl_s: NonZeroU32::new(600).unwrap(),
+        ..CachePolicy::default()
     };
 }
 
@@ -241,6 +242,7 @@ static NO_CONTROLS: KeyedControls = KeyedControls {
     fallbacks: BTreeMap::new(),
     semantic_filter: BTreeMap::new(),
     min_quality_tier: None,
+    router_group: None,
 };
 
 type ControlEdit = Box<dyn Fn(&mut KeyedControls)>;
@@ -281,6 +283,7 @@ fn answer(
             served_group: served,
             deployment,
             authorized_groups: path.to_vec(),
+            router_group: None,
         },
         usage: Usage::default(),
         body: json!({"choices": [{"message": {"content": SECRET_ANSWER}}]}),
@@ -318,6 +321,8 @@ fn miss(decision: &CacheDecision) -> Option<MissReason> {
         CacheDecision::Hit { .. } => None,
     }
 }
+
+mod semantic;
 
 #[test]
 fn key_ignores_stream_options_and_litellm() {
@@ -429,6 +434,44 @@ fn result_affecting_controls_and_context_are_part_of_the_key() {
     ] {
         assert_ne!(reference, different);
     }
+}
+
+/// User ruling 2026-12-04 (design §8.5): Responses `metadata` annotates the stored response and
+/// is not part of the key; chat `metadata` still is.
+#[test]
+fn responses_metadata_is_not_part_of_the_key() {
+    let team = TeamId::new(Ulid::new());
+    let group = ModelGroupId::new(Ulid::new());
+    let key = |protocol, body: &Value| {
+        cache_key(
+            team,
+            &CacheRequest {
+                protocol,
+                ..request(group, body)
+            },
+        )
+        .digest
+    };
+    let a = json!({"model": "m", "input": "hi", "store": true, "metadata": {"n": "a"}});
+    let b = json!({"model": "m", "input": "hi", "store": true, "metadata": {"n": "b"}});
+    let none = json!({"model": "m", "input": "hi", "store": true});
+    assert_eq!(key(Protocol::Responses, &a), key(Protocol::Responses, &b));
+    assert_eq!(
+        key(Protocol::Responses, &a),
+        key(Protocol::Responses, &none)
+    );
+    assert_ne!(
+        key(Protocol::Responses, &a),
+        key(
+            Protocol::Responses,
+            &json!({"model": "m", "input": "hi!", "store": true, "metadata": {"n": "a"}})
+        )
+    );
+    let chat = |n: &str| json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "metadata": {"n": n}});
+    assert_ne!(
+        key(Protocol::Chat, &chat("a")),
+        key(Protocol::Chat, &chat("b"))
+    );
 }
 
 #[test]
@@ -867,6 +910,49 @@ async fn result_affecting_controls_do_not_share_entries() {
                 CacheDecision::Hit { entry, .. } => assert_eq!(*entry, *expected),
                 other => panic!("expected a hit, got {other:?}"),
             }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn entries_of_different_router_groups_never_mix_and_the_entry_records_its_router_group() {
+    bounded(async {
+        let rig = Rig::open("cache_router_group_keyed").await;
+        let mut world = rig.world();
+        let (group, deployment) = caching_group(&mut world, "gpt");
+        let p = world.principal();
+        let cache = rig.cache(&world).await;
+        let controls = CacheControls::default();
+        let body = prompt("same body");
+        let first_router = ModelGroupId::new(Ulid::new());
+        let second_router = ModelGroupId::new(Ulid::new());
+        let routed = |router: ModelGroupId| KeyedControls {
+            router_group: Some(router),
+            ..KeyedControls::default()
+        };
+        let first_controls = routed(first_router);
+        let second_controls = routed(second_router);
+        let by_first = with_controls(group, &body, &first_controls);
+        let by_second = with_controls(group, &body, &second_controls);
+        let direct = request(group, &body);
+        let mut first_answer = answer(group, group, deployment, &[group]);
+        first_answer.provenance.router_group = Some(first_router);
+        put(&cache, &p, &by_first, &controls, &first_answer).await;
+
+        assert_eq!(
+            miss(&cache.lookup(&p, &by_second, &controls).await),
+            Some(MissReason::NotFound)
+        );
+        assert_eq!(
+            miss(&cache.lookup(&p, &direct, &controls).await),
+            Some(MissReason::NotFound)
+        );
+        match cache.lookup(&p, &by_first, &controls).await {
+            CacheDecision::Hit { entry, .. } => {
+                assert_eq!(entry.provenance.router_group, Some(first_router));
+            }
+            other => panic!("expected a hit, got {other:?}"),
         }
     })
     .await;

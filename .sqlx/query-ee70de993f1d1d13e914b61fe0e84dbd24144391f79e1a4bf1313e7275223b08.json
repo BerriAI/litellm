@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE autorouter_baseline_comparisons\n             SET revision = revision + 1, updated_at = now()\n             WHERE scope = $1 AND NOT retired\n             RETURNING revision",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "revision",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "ee70de993f1d1d13e914b61fe0e84dbd24144391f79e1a4bf1313e7275223b08"
+}

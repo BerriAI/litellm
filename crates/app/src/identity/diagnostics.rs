@@ -17,7 +17,7 @@ use litellm_domain::identity::provider::{
     SsoWebhookConfig, validate_config,
 };
 use litellm_domain::identity::webhook::AuthWebhookRequest;
-use litellm_domain::ids::IdentityProviderId;
+use litellm_domain::ids::{EventId, IdentityProviderId};
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::license::gate::{Entitlement, entitled};
 use litellm_ports::identity::{
@@ -36,6 +36,7 @@ use super::directory::{IdentityDirectory, LoadedProvider};
 use super::providers::{IdentityError, provider_target};
 use super::sessions::random_token;
 use super::sso::{OidcStarted, SsoError};
+use crate::admin::tenancy::audit_entry;
 use crate::license::LicenseHandle;
 
 const FLOW_TTL: Duration = Duration::from_secs(600);
@@ -314,7 +315,10 @@ where
         })
     }
 
-    /// Fetches the provider's JWK Set again on this instance, past the cache and its cooldown.
+    /// Fetches the provider's JWK Set again on this instance, past the cache and its cooldown, and
+    /// once that succeeded records the refresh on the provider row: the configuration revision
+    /// bump reloads the provider on every instance, and each drops the copy it fetched before
+    /// `started` and fetches the set again (a refresh that failed changes nothing anywhere).
     pub async fn refresh_jwks(
         &self,
         actor: &Actor,
@@ -322,6 +326,7 @@ where
     ) -> Result<Check, IdentityError> {
         let row = self.writable(actor, id).await?;
         let config = validate_config(row.kind, scope_of(row.owner_org), &row.config)?;
+        let started = Timestamp::now();
         let refreshed = match &config {
             ProviderConfig::Oidc(cfg) => OidcProbe::refresh_jwks(&self.oidc, &row, cfg).await,
             ProviderConfig::Jwt(cfg) => self.jwt.refresh_jwks(&row, cfg).await,
@@ -331,6 +336,13 @@ where
                 ));
             }
         };
+        if refreshed.is_ok() {
+            let audit = audit_entry(actor, EventId::new(ulid::Ulid::new()));
+            self.directory
+                .repo()
+                .mark_jwks_refreshed(&audit, id, started)
+                .await?;
+        }
         Ok(check("jwks", refreshed.map_err(idp_kind)))
     }
 

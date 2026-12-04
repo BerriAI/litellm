@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE limit_policy_templates\n                  SET name = COALESCE($3, name), policy = COALESCE($4::jsonb, policy),\n                      version = version + 1, updated_at = now()\n                WHERE id = $1 AND version = $2 AND deleted_at IS NULL\n            RETURNING owner_org, version",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "owner_org",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      true,
+      false
+    ]
+  },
+  "hash": "5d9888387223d2fac812ceb30867532fe2219753f0b284d7f8ffc6c0908daf45"
+}

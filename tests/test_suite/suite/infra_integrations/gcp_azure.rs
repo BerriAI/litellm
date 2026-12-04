@@ -879,7 +879,12 @@ fn the_manifest_schema_the_registry_and_the_driver_agree() {
         let batch = entry.batch.as_ref().unwrap();
         let policy = driver.batch_policy();
         assert_eq!(policy.max_events, batch.max_events as usize, "{id}");
-        assert_eq!(entry.secrets, [sink.secret_name()], "{id}");
+        // azure_blob signs with the AD client secret or, alternatively, the storage account key.
+        let secrets: &[&str] = match sink {
+            Sink::Adls => &["client_secret", "account_key"],
+            _ => &[sink.secret_name()],
+        };
+        assert_eq!(entry.secrets, secrets, "{id}");
         let consumes: &[&str] = match sink {
             Sink::Gcs | Sink::Pubsub => &["usage", "usage_failed"],
             Sink::Adls | Sink::Sentinel => &["usage", "usage_failed", "admin_audit"],
@@ -890,4 +895,211 @@ fn the_manifest_schema_the_registry_and_the_driver_agree() {
         legacy_target("azure_storage"),
         Some(LegacyTarget::Driver(IntegrationKind::AzureBlob))
     );
+}
+
+mod shared_key {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+    use hmac::{Hmac, Mac};
+    use litellm_infra_integrations_sinks::azure_storage::{
+        AzureBlobConfig, SharedKeyRequest, shared_key_authorization, shared_key_string_to_sign,
+    };
+    use sha2::Sha256;
+
+    use super::*;
+
+    const ACCOUNT: &str = "myaccount";
+
+    fn account_key() -> String {
+        STANDARD.encode(b"0123456789abcdef0123456789abcdef")
+    }
+
+    fn url(text: &str) -> url::Url {
+        url::Url::parse(text).unwrap()
+    }
+
+    /// The signature strings of Microsoft's "Authorize with Shared Key" page, character for
+    /// character. The page publishes no account key for its example signatures, so the
+    /// signature itself is not a vector here.
+    #[test]
+    fn string_to_sign_matches_the_documented_examples() {
+        let get = url(
+            "https://myaccount.blob.core.windows.net/mycontainer?restype=container&comp=metadata&timeout=20",
+        );
+        assert_eq!(
+            shared_key_string_to_sign(
+                ACCOUNT,
+                &SharedKeyRequest {
+                    method: &http::Method::GET,
+                    url: &get,
+                    content_length: 0,
+                    content_type: None,
+                    ms_headers: &[
+                        ("x-ms-version", "2015-02-21"),
+                        ("x-ms-date", "Fri, 26 Jun 2015 23:39:12 GMT"),
+                    ],
+                }
+            ),
+            "GET\n\n\n\n\n\n\n\n\n\n\n\nx-ms-date:Fri, 26 Jun 2015 23:39:12 GMT\nx-ms-version:2015-02-21\n/myaccount/mycontainer\ncomp:metadata\nrestype:container\ntimeout:20",
+            "headers are lowercased and sorted, an empty Content-Length stays empty"
+        );
+        let put =
+            url("https://myaccount.blob.core.windows.net/mycontainer?restype=container&timeout=30");
+        assert_eq!(
+            shared_key_string_to_sign(
+                ACCOUNT,
+                &SharedKeyRequest {
+                    method: &http::Method::PUT,
+                    url: &put,
+                    content_length: 0,
+                    content_type: None,
+                    ms_headers: &[
+                        ("x-ms-date", "Fri, 26 Jun 2015 23:39:12 GMT"),
+                        ("x-ms-version", "2015-02-21"),
+                    ],
+                }
+            ),
+            "PUT\n\n\n\n\n\n\n\n\n\n\n\nx-ms-date:Fri, 26 Jun 2015 23:39:12 GMT\nx-ms-version:2015-02-21\n/myaccount/mycontainer\nrestype:container\ntimeout:30"
+        );
+    }
+
+    #[test]
+    fn canonicalized_resource_follows_the_documented_rules() {
+        let list = url(
+            "https://myaccount.blob.core.windows.net/mycontainer?restype=container&comp=list&include=snapshots&include=metadata&include=uncommittedblobs",
+        );
+        let signed = shared_key_string_to_sign(
+            ACCOUNT,
+            &SharedKeyRequest {
+                method: &http::Method::GET,
+                url: &list,
+                content_length: 0,
+                content_type: None,
+                ms_headers: &[],
+            },
+        );
+        assert!(
+            signed.ends_with(
+                "/myaccount/mycontainer\ncomp:list\ninclude:metadata,snapshots,uncommittedblobs\nrestype:container"
+            ),
+            "repeated values are sorted and joined by commas: {signed:?}"
+        );
+        let body = shared_key_string_to_sign(
+            ACCOUNT,
+            &SharedKeyRequest {
+                method: &http::Method::PATCH,
+                url: &url(
+                    "https://myaccount.dfs.core.windows.net/fs/a%20b.json?Action=append&position=0",
+                ),
+                content_length: 12,
+                content_type: Some("application/json"),
+                ms_headers: &[("X-MS-Date", "d  e\t f")],
+            },
+        );
+        assert_eq!(
+            body,
+            "PATCH\n\n\n12\n\napplication/json\n\n\n\n\n\n\nx-ms-date:d e f\n/myaccount/fs/a%20b.json\naction:append\nposition:0",
+            "a non-zero length is signed, names are lowercased, header whitespace collapses, the path stays encoded"
+        );
+    }
+
+    #[test]
+    fn the_signature_is_the_base64_hmac_of_the_string_with_the_decoded_key() {
+        let target = url(
+            "https://myaccount.blob.core.windows.net/mycontainer?restype=container&comp=metadata&timeout=20",
+        );
+        let request = SharedKeyRequest {
+            method: &http::Method::GET,
+            url: &target,
+            content_length: 0,
+            content_type: None,
+            ms_headers: &[
+                ("x-ms-date", "Fri, 26 Jun 2015 23:39:12 GMT"),
+                ("x-ms-version", "2015-02-21"),
+            ],
+        };
+        let mut mac = Hmac::<Sha256>::new_from_slice(b"0123456789abcdef0123456789abcdef").unwrap();
+        mac.update(shared_key_string_to_sign(ACCOUNT, &request).as_bytes());
+        assert_eq!(
+            shared_key_authorization(ACCOUNT, &account_key(), &request),
+            Some(format!(
+                "SharedKey myaccount:{}",
+                STANDARD.encode(mac.finalize().into_bytes())
+            ))
+        );
+        assert_eq!(
+            shared_key_authorization(ACCOUNT, "not base64 !", &request),
+            None
+        );
+    }
+
+    fn shared_key_config(mut config: Value) -> Value {
+        let object = config.as_object_mut().unwrap();
+        object.remove("tenant_id");
+        object.remove("client_id");
+        object.insert("account_name".to_owned(), json!(ACCOUNT));
+        config
+    }
+
+    #[tokio::test]
+    async fn an_account_key_destination_signs_every_call_and_mints_no_token() {
+        let rig = Rig::with(Sink::Adls, shared_key_config).await;
+        let key = account_key();
+        let batch = [dated("2026-11-03T10:00:00Z", 1)];
+        rig.site
+            .deliver(
+                &rig.config,
+                IntegrationScope::Global,
+                &[("account_key", key.as_str())],
+                &batch,
+            )
+            .await
+            .unwrap();
+        let received = rig.received();
+        assert_eq!(received.len(), 3);
+        for request in &received {
+            let target = url(&format!("http://h{}", request.uri));
+            let ms_date = header(request, "x-ms-date").expect("a signed time");
+            assert_eq!(header(request, "x-ms-version"), Some("2023-11-03"));
+            let expected = shared_key_authorization(
+                ACCOUNT,
+                &key,
+                &SharedKeyRequest {
+                    method: &request.method,
+                    url: &target,
+                    content_length: request.body.len(),
+                    content_type: Some("application/json"),
+                    ms_headers: &[("x-ms-date", ms_date), ("x-ms-version", "2023-11-03")],
+                },
+            )
+            .unwrap();
+            assert_eq!(header(request, "authorization"), Some(expected.as_str()));
+        }
+        assert!(
+            rig.tokens.asked().is_empty(),
+            "no Azure AD token is asked for"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_account_key_destination_needs_its_key_and_exactly_one_auth_mode() {
+        let rig = Rig::with(Sink::Adls, shared_key_config).await;
+        let keyless = rig
+            .site
+            .deliver(&rig.config, IntegrationScope::Global, &[], &day_batch(1))
+            .await;
+        assert!(keyless.is_err(), "a missing account key is refused");
+        let mut both = rig.config.clone();
+        both["tenant_id"] = json!(TENANT);
+        both["client_id"] = json!(CLIENT);
+        let neither = json!({"endpoint": "https://x.example", "file_system": "logs"});
+        for (config, path) in [(both, "account_name"), (neither, "tenant_id")] {
+            assert_eq!(
+                AzureBlobConfig::parse(&config, &IntegrationScope::Global).unwrap_err(),
+                ConfigError::InvalidField {
+                    path: path.to_owned()
+                }
+            );
+        }
+    }
 }

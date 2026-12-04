@@ -115,6 +115,9 @@ struct RawJob {
     cancel_requested_us: Option<i64>,
     last_error: Option<String>,
     created_us: i64,
+    priced_us: Option<i64>,
+    catalog_version_id: Option<Uuid>,
+    overrides_revision: Option<i64>,
     finalized_us: Option<i64>,
 }
 
@@ -122,6 +125,16 @@ impl RawJob {
     fn into_row(self) -> Result<AsyncJobRow, JobStoreError> {
         Ok(AsyncJobRow {
             job: ManagedId::parse(&self.job_id).map_err(|_| corrupt("job_id"))?,
+            priced_at: self.priced_us.map(ts).transpose()?,
+            price_version: match (self.catalog_version_id, self.overrides_revision) {
+                (Some(catalog), Some(revision)) => Some(PriceVersion {
+                    catalog: CatalogVersionId::new(from_uuid(catalog)),
+                    overrides: OverridesRevision(
+                        u64::try_from(revision).map_err(|_| corrupt("overrides_revision"))?,
+                    ),
+                }),
+                _ => None,
+            },
             internal_id: from_uuid(self.internal_id),
             kind: self.kind.parse::<JobKind>().map_err(|_| corrupt("kind"))?,
             operation: OperationId::new(from_uuid(self.operation_id)),
@@ -273,6 +286,7 @@ impl PgAsyncJobRepo {
         sqlx::query!(
             "UPDATE async_jobs
                 SET state = $2, provider_status = COALESCE($3, provider_status),
+                    state_changed_at = CASE WHEN state = $2 THEN state_changed_at ELSE now() END,
                     next_poll_at = clock_timestamp() + $4::bigint * interval '1 microsecond',
                     last_error = CASE WHEN $5 THEN $6 ELSE last_error END,
                     poll_owner = NULL, poll_lease_until = NULL
@@ -304,6 +318,7 @@ impl PgAsyncJobRepo {
         sqlx::query!(
             "UPDATE async_jobs
                 SET state = $2, provider_status = $3,
+                    state_changed_at = CASE WHEN state = $2 THEN state_changed_at ELSE now() END,
                     deadline_at = timestamptz 'epoch' + $4::bigint * interval '1 microsecond',
                     next_poll_at = timestamptz 'epoch' + $4::bigint * interval '1 microsecond',
                     poll_owner = NULL, poll_lease_until = NULL, last_error = NULL
@@ -344,6 +359,7 @@ impl PgAsyncJobRepo {
         let reverted = sqlx::query!(
             "UPDATE async_jobs
                 SET state = $2,
+                    state_changed_at = CASE WHEN state = $2 THEN state_changed_at ELSE now() END,
                     deadline_at = timestamptz 'epoch' + $3::bigint * interval '1 microsecond',
                     next_poll_at = timestamptz 'epoch' + $3::bigint * interval '1 microsecond',
                     poll_owner = NULL, poll_lease_until = NULL
@@ -394,6 +410,7 @@ impl PgAsyncJobRepo {
         sqlx::query!(
             "UPDATE async_jobs
                 SET state = $2, provider_status = $3, finalized_at = now(), next_poll_at = NULL,
+                    state_changed_at = CASE WHEN state = $2 THEN state_changed_at ELSE now() END,
                     poll_owner = NULL, poll_lease_until = NULL, last_error = NULL
               WHERE job_id = $1",
             claim.row.job.as_str(),
@@ -433,9 +450,13 @@ impl AsyncJobRepo for PgAsyncJobRepo {
                           (extract(epoch from j.cancel_requested_at) * 1000000)::bigint
                               AS "cancel_requested_us",
                           (extract(epoch from j.created_at) * 1000000)::bigint AS "created_us!",
-                          (extract(epoch from j.finalized_at) * 1000000)::bigint AS "finalized_us"
+                          (extract(epoch from j.finalized_at) * 1000000)::bigint AS "finalized_us",
+                          (extract(epoch from o.priced_at) * 1000000)::bigint AS "priced_us",
+                          o.catalog_version_id AS "catalog_version_id?",
+                          o.overrides_revision AS "overrides_revision?"
                      FROM async_jobs j
                      JOIN teams t ON t.id = j.team_id
+                     LEFT JOIN billing_operations o ON o.id = j.operation_id
                      JOIN managed_resources r ON r.id = j.job_id
                     WHERE j.job_id = $1"#,
                 id.as_str()
@@ -491,6 +512,7 @@ impl AsyncJobRepo for PgAsyncJobRepo {
                           (extract(epoch from up.created_at) * 1000000)::bigint AS "created_us!",
                           (extract(epoch from up.finalized_at) * 1000000)::bigint AS "finalized_us",
                           (extract(epoch from o.event_at) * 1000000)::bigint AS "event_us!",
+                          (extract(epoch from o.priced_at) * 1000000)::bigint AS "priced_us",
                           o.catalog_version_id AS "catalog_version_id!",
                           o.overrides_revision AS "overrides_revision!", o.provider,
                           o.upper_bound AS "reserved!"
@@ -532,6 +554,9 @@ impl AsyncJobRepo for PgAsyncJobRepo {
                             last_error: r.last_error,
                             created_us: r.created_us,
                             finalized_us: r.finalized_us,
+                            priced_us: r.priced_us,
+                            catalog_version_id: Some(r.catalog_version_id),
+                            overrides_revision: Some(r.overrides_revision),
                         },
                         event_us: r.event_us,
                         catalog_version_id: r.catalog_version_id,

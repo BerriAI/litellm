@@ -50,7 +50,6 @@ fn entry(event: IntegrationEvent, had_content: bool) -> DlqEntry {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn single_bad_event_in_a_batch_of_512_lands_in_dlq_in_nine_probes() {
     bounded(async {
         for bad in [1_i64, 300, 512] {
@@ -96,7 +95,6 @@ async fn single_bad_event_in_a_batch_of_512_lands_in_dlq_in_nine_probes() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn permanent_event_index_skips_bisection() {
     bounded(async {
         let env = setup("poison_index").await;
@@ -126,7 +124,6 @@ async fn permanent_event_index_skips_bisection() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn two_bad_events_both_isolated() {
     bounded(async {
         let env = setup("poison_two").await;
@@ -169,7 +166,6 @@ async fn two_bad_events_both_isolated() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn retryable_during_bisection_stops_without_dlq() {
     bounded(async {
         let env = setup("poison_retryable").await;
@@ -205,7 +201,6 @@ async fn retryable_during_bisection_stops_without_dlq() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn dlq_replay_redelivers_and_discard_drops() {
     bounded(async {
         let env = setup("poison_replay").await;
@@ -279,7 +274,6 @@ async fn dlq_replay_redelivers_and_discard_drops() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn dlq_replay_after_event_log_retention_uses_the_stored_copy() {
     bounded(async {
         let env = setup("poison_replay_retention").await;
@@ -341,7 +335,6 @@ async fn dlq_replay_after_event_log_retention_uses_the_stored_copy() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn bisection_renews_the_lease_and_respects_the_round_budget() {
     bounded(async {
         let env = setup("poison_lease").await;

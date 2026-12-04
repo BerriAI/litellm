@@ -194,3 +194,350 @@ pub fn verify_formula(
     }
     Ok(())
 }
+
+/// The workspace crates a published client may depend on (design 8.27.1).
+const CLIENT_CLOSURE: [&str; 2] = ["litellm-protocol", "litellm-util"];
+const CLIENT_PACKAGE: &str = "litellm-client";
+
+/// The `N` of the `/admin/vN` prefixes in the OpenAPI document; the prefixes must agree.
+fn api_major(spec: &serde_json::Value) -> Result<u64, XtaskError> {
+    let paths = spec
+        .get("paths")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| release_error("the OpenAPI document has no `paths`"))?;
+    let majors: std::collections::BTreeSet<u64> = paths
+        .keys()
+        .filter_map(|path| path.strip_prefix("/admin/v"))
+        .filter_map(|rest| rest.split('/').next())
+        .filter_map(|digits| digits.parse().ok())
+        .collect();
+    let mut majors = majors.into_iter();
+    match (majors.next(), majors.next()) {
+        (Some(major), None) => Ok(major),
+        (None, _) => Err(release_error(
+            "no `/admin/v<N>` path in the OpenAPI document",
+        )),
+        (Some(_), Some(_)) => Err(release_error("the OpenAPI document mixes admin API majors")),
+    }
+}
+
+fn package_of<'a>(
+    metadata: &'a serde_json::Value,
+    name: &str,
+) -> Result<&'a serde_json::Value, XtaskError> {
+    metadata
+        .get("packages")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|packages| {
+            packages
+                .iter()
+                .find(|p| p.get("name").and_then(serde_json::Value::as_str) == Some(name))
+        })
+        .ok_or_else(|| release_error(format!("`{name}` is not in the cargo metadata")))
+}
+
+/// The client's major version must equal the major of the HTTP API it speaks. A `0.y.z` client is
+/// a pre-release and passes (plan OD-12); the result says so.
+pub fn check_client_release(
+    metadata: &serde_json::Value,
+    spec: &serde_json::Value,
+) -> Result<String, XtaskError> {
+    let version = package_of(metadata, CLIENT_PACKAGE)?
+        .get("version")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| release_error("litellm-client has no version"))?;
+    let api = api_major(spec)?;
+    Ok(match check_client_major(version, api)? {
+        ClientMajor::PreRelease => {
+            format!("litellm-client {version} is a 0.y.z pre-release; 1.0.0 is due with API v{api}")
+        }
+        ClientMajor::Agrees => format!("litellm-client {version} follows API v{api}"),
+    })
+}
+
+/// The versions the release artifacts declare. An artifact that does not exist yet is `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactVersions {
+    pub workspace: String,
+    pub chart_app_version: String,
+    pub vscode_extension: String,
+    pub provider: Option<String>,
+    pub client: Option<String>,
+}
+
+/// How the client major version relates to the HTTP API path major version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientMajor {
+    Agrees,
+    /// A `0.y.z` client before GA: the rule applies from `1.0.0` on (plan OD-12).
+    PreRelease,
+}
+
+fn major_of(version: &str) -> Result<u64, XtaskError> {
+    validate_version(version)?;
+    version
+        .split(['.', '-'])
+        .next()
+        .and_then(|major| major.parse().ok())
+        .ok_or_else(|| release_error(format!("`{version}` has no major version")))
+}
+
+/// Fails unless every declared artifact version equals the workspace version.
+pub fn check_versions(versions: &ArtifactVersions) -> Result<(), XtaskError> {
+    validate_version(&versions.workspace)?;
+    let declared = [
+        ("helm chart appVersion", Some(&versions.chart_app_version)),
+        ("vscode extension", Some(&versions.vscode_extension)),
+        ("terraform provider", versions.provider.as_ref()),
+        ("litellm-client", versions.client.as_ref()),
+    ];
+    let differing: Vec<String> = declared
+        .iter()
+        .filter_map(|(label, version)| {
+            version
+                .filter(|version| **version != versions.workspace)
+                .map(|version| format!("{label} is {version}"))
+        })
+        .collect();
+    if differing.is_empty() {
+        Ok(())
+    } else {
+        Err(release_error(format!(
+            "versions disagree with the workspace version {}: {}",
+            versions.workspace,
+            differing.join(", ")
+        )))
+    }
+}
+
+/// The workspace crates in the normal dependency closure of the client, read from the declared
+/// dependencies of the workspace members.
+pub fn client_closure(metadata: &serde_json::Value) -> Result<Vec<String>, XtaskError> {
+    let mut closure: Vec<String> = Vec::new();
+    let mut queue = vec![CLIENT_PACKAGE.to_owned()];
+    while let Some(name) = queue.pop() {
+        let package = package_of(metadata, &name)?;
+        let declared = package
+            .get("dependencies")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| release_error(format!("`{name}` lacks `dependencies`")))?;
+        for dependency in declared {
+            let normal = dependency
+                .get("kind")
+                .is_none_or(serde_json::Value::is_null);
+            let dep_name = dependency.get("name").and_then(serde_json::Value::as_str);
+            let Some(dep_name) = dep_name.filter(|n| n.starts_with("litellm-")) else {
+                continue;
+            };
+            if normal && !closure.iter().any(|seen| seen == dep_name) {
+                closure.push(dep_name.to_owned());
+                queue.push(dep_name.to_owned());
+            }
+        }
+    }
+    closure.sort();
+    Ok(closure)
+}
+
+/// Fails when the client's closure holds a workspace crate other than protocol and util.
+pub fn check_client_closure(metadata: &serde_json::Value) -> Result<(), XtaskError> {
+    let closure = client_closure(metadata)?;
+    match closure
+        .iter()
+        .find(|name| !CLIENT_CLOSURE.contains(&name.as_str()))
+    {
+        Some(extra) => Err(release_error(format!(
+            "litellm-client depends on `{extra}`; only litellm-protocol and litellm-util are allowed"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Checks the client major against the `/admin/v<N>` major of the exported API paths. A `0.y.z`
+/// client passes as [`ClientMajor::PreRelease`].
+pub fn check_client_major(client_version: &str, api_major: u64) -> Result<ClientMajor, XtaskError> {
+    let major = major_of(client_version)?;
+    if major == 0 {
+        Ok(ClientMajor::PreRelease)
+    } else if major == api_major {
+        Ok(ClientMajor::Agrees)
+    } else {
+        Err(release_error(format!(
+            "client major {major} differs from the API path major {api_major}"
+        )))
+    }
+}
+
+/// The one `N` of the `/admin/v<N>` prefix of the admin paths of an OpenAPI document; paths of
+/// other surfaces (for example `/ui/v1`) are not admin paths and are ignored.
+pub fn api_path_major(openapi_json: &str) -> Result<u64, XtaskError> {
+    let document: serde_json::Value = serde_json::from_str(openapi_json)
+        .map_err(|err| release_error(format!("openapi document: {err}")))?;
+    api_major(&document)
+}
+
+fn quoted_after(text: &str, key: &str) -> Option<String> {
+    text.lines()
+        .find_map(|line| line.trim().strip_prefix(key))
+        .map(|rest| {
+            rest.trim()
+                .trim_matches(|c| c == '"' || c == ',')
+                .to_owned()
+        })
+        .filter(|value| !value.is_empty())
+}
+
+/// `[workspace.package] version` of a root manifest.
+pub fn workspace_version(cargo_toml: &str) -> Result<String, XtaskError> {
+    let manifest: toml::Value =
+        toml::from_str(cargo_toml).map_err(|err| release_error(format!("root manifest: {err}")))?;
+    manifest
+        .get("workspace")
+        .and_then(|w| w.get("package"))
+        .and_then(|p| p.get("version"))
+        .and_then(toml::Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| release_error("root manifest has no workspace.package.version"))
+}
+
+/// The `appVersion` of a Helm `Chart.yaml`.
+pub fn chart_app_version(chart_yaml: &str) -> Result<String, XtaskError> {
+    quoted_after(chart_yaml, "appVersion:")
+        .ok_or_else(|| release_error("Chart.yaml has no appVersion"))
+}
+
+/// The top-level `version` of a `package.json`.
+pub fn extension_version(package_json: &str) -> Result<String, XtaskError> {
+    let package: serde_json::Value = serde_json::from_str(package_json)
+        .map_err(|err| release_error(format!("package.json: {err}")))?;
+    package
+        .get("version")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| release_error("package.json has no version"))
+}
+
+const CHART_PATH: &str = "deploy/helm/litellm/Chart.yaml";
+const EXTENSION_PATH: &str = "clients/vscode/package.json";
+const CLIENT_MANIFEST_PATH: &str = "crates/client/Cargo.toml";
+
+/// Reads the versions of the artifacts in the checkout at `root`. The client takes the workspace
+/// version when its manifest says `version.workspace = true`, and is `None` while the crate does
+/// not exist. The provider declares no version in the tree (goreleaser injects it with
+/// `-X main.version` from the release tag), so it is always `None`.
+pub fn collect_versions(root: &std::path::Path) -> Result<ArtifactVersions, XtaskError> {
+    let read =
+        |relative: &str| std::fs::read_to_string(root.join(relative)).map_err(XtaskError::from);
+    let workspace = workspace_version(&read("Cargo.toml")?)?;
+    let client = match std::fs::read_to_string(root.join(CLIENT_MANIFEST_PATH)) {
+        Ok(text) => {
+            let manifest: toml::Value = toml::from_str(&text)
+                .map_err(|err| release_error(format!("{CLIENT_MANIFEST_PATH}: {err}")))?;
+            let version = manifest.get("package").and_then(|p| p.get("version"));
+            Some(match version.and_then(toml::Value::as_str) {
+                Some(literal) => literal.to_owned(),
+                None => workspace.clone(),
+            })
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err.into()),
+    };
+    Ok(ArtifactVersions {
+        chart_app_version: chart_app_version(&read(CHART_PATH)?)?,
+        vscode_extension: extension_version(&read(EXTENSION_PATH)?)?,
+        provider: None,
+        client,
+        workspace,
+    })
+}
+
+/// The conventional-commit types the repository uses; `cliff.toml` must group each of them.
+pub const COMMIT_TYPES: [&str; 10] = [
+    "feat", "fix", "perf", "refactor", "docs", "test", "build", "ci", "style", "chore",
+];
+
+const CLIFF_PATH: &str = "cliff.toml";
+
+/// Checks the git-cliff configuration: conventional commits are on, every commit type of
+/// [`COMMIT_TYPES`] has a parser, and the body writes the `## [<version>]` headings that
+/// [`verify_changelog`] looks for.
+pub fn verify_cliff_config(text: &str) -> Result<(), XtaskError> {
+    let config: toml::Value =
+        toml::from_str(text).map_err(|err| release_error(format!("{CLIFF_PATH}: {err}")))?;
+    let git = config
+        .get("git")
+        .ok_or_else(|| release_error(format!("{CLIFF_PATH} has no [git] table")))?;
+    if git
+        .get("conventional_commits")
+        .and_then(toml::Value::as_bool)
+        != Some(true)
+    {
+        return Err(release_error(format!(
+            "{CLIFF_PATH} must set git.conventional_commits = true"
+        )));
+    }
+    let parsers = git
+        .get("commit_parsers")
+        .and_then(toml::Value::as_array)
+        .ok_or_else(|| release_error(format!("{CLIFF_PATH} has no git.commit_parsers")))?;
+    let patterns: Vec<&str> = parsers
+        .iter()
+        .filter_map(|parser| parser.get("message").and_then(toml::Value::as_str))
+        .collect();
+    if let Some(missing) = COMMIT_TYPES.iter().find(|commit_type| {
+        !patterns
+            .iter()
+            .any(|pattern| pattern.trim_start_matches('^').starts_with(**commit_type))
+    }) {
+        return Err(release_error(format!(
+            "{CLIFF_PATH} has no commit parser for `{missing}`"
+        )));
+    }
+    let body = config
+        .get("changelog")
+        .and_then(|changelog| changelog.get("body"))
+        .and_then(toml::Value::as_str)
+        .ok_or_else(|| release_error(format!("{CLIFF_PATH} has no changelog.body")))?;
+    if !body.contains("## [") {
+        return Err(release_error(format!(
+            "{CLIFF_PATH} body does not write `## [<version>]` headings"
+        )));
+    }
+    Ok(())
+}
+
+/// Fails unless the generated changelog has a `## [<version>]` section with at least one entry.
+pub fn verify_changelog(text: &str, version: &str) -> Result<(), XtaskError> {
+    validate_version(version)?;
+    let heading = format!("## [{version}]");
+    let mut lines = text.lines();
+    if !lines.any(|line| {
+        line.strip_prefix(&heading)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+    }) {
+        return Err(release_error(format!(
+            "the changelog has no `{heading}` section"
+        )));
+    }
+    let has_entry = lines
+        .take_while(|line| !line.starts_with("## ["))
+        .any(|line| !line.trim().is_empty() && !line.starts_with('#'));
+    if has_entry {
+        Ok(())
+    } else {
+        Err(release_error(format!(
+            "the `{heading}` section of the changelog has no entries"
+        )))
+    }
+}
+
+/// `release-check changelog`: the git-cliff configuration of the checkout at `root` is sound and
+/// the generated changelog `text` has the section of `version`.
+pub fn check_changelog(
+    root: &std::path::Path,
+    text: &str,
+    version: &str,
+) -> Result<(), XtaskError> {
+    verify_cliff_config(&std::fs::read_to_string(root.join(CLIFF_PATH))?)?;
+    verify_changelog(text, version)
+}

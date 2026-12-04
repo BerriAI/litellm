@@ -1,0 +1,11 @@
+# Legacy passthrough endpoint configuration routes (appendix A.2 g11) and where they went (plan P10
+# Task 20a). A team's endpoints are the endpoints of its organization: the listing is scoped to the
+# organizations the caller administers.
+rows = [
+  ["GET", "/config/pass_through_endpoint", "route", "GET /admin/v1/passthrough-endpoints"],
+  ["GET", "/config/pass_through_endpoint?endpoint_id=", "route", "GET /admin/v1/passthrough-endpoints/{id}"],
+  ["GET", "/config/pass_through_endpoint/team/{team_id}", "route", "GET /admin/v1/passthrough-endpoints"],
+  ["POST", "/config/pass_through_endpoint", "route", "POST /admin/v1/passthrough-endpoints"],
+  ["POST", "/config/pass_through_endpoint/{endpoint_id}", "route", "PATCH /admin/v1/passthrough-endpoints/{id}"],
+  ["DELETE", "/config/pass_through_endpoint", "route", "DELETE /admin/v1/passthrough-endpoints/{id}"],
+]

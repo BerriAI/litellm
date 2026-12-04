@@ -130,7 +130,9 @@ async fn import_replaces_account_ids() {
     let out = dist_dir("replay_import_out").unwrap();
     let fixture = HttpFixture::start(None).await.unwrap();
     let recorder = ExchangeRecorder::new(RecordConfig { dir: batch.clone() });
-    let body = r#"{"org":"org-AbCdEf123456","arn":"arn:aws:iam::123456789012:role/r","parent":"projects/my-gcp-proj/locations/l"}"#;
+    // A query value is redacted by the recorder's allowlist; the project id of the id rules is
+    // looked for where a value is recorded as it was sent, in the body.
+    let body = r#"{"org":"org-AbCdEf123456","arn":"arn:aws:iam::123456789012:role/r","parent":"projects/my-gcp-proj/locations/l","project":"proj_Abc123Def456"}"#;
     let req = http::Request::post(format!(
         "http://127.0.0.1:{}/echo?project=proj_Abc123Def456",
         fixture.port()
@@ -157,7 +159,13 @@ async fn import_replaces_account_ids() {
 
     let sample = out.join("openai/chat/non_stream").join(&request_id);
     let json = std::fs::read_to_string(sample.join("exchange-0.json")).unwrap();
-    let frames = std::fs::read_to_string(sample.join("exchange-0.frames")).unwrap();
+    // The frames file is binary (arrival offsets and lengths between the chunks), so the chunks
+    // are read through its decoder.
+    let frames: String = decode_frames(&std::fs::read(sample.join("exchange-0.frames")).unwrap())
+        .unwrap()
+        .iter()
+        .map(|frame| String::from_utf8_lossy(&frame.bytes).into_owned())
+        .collect();
     for original in [
         "org-AbCdEf123456",
         "123456789012",
@@ -233,7 +241,7 @@ fn import_args(batch: &std::path::Path, out: &std::path::Path) -> ImportArgs {
 }
 
 fn frame_file(request_id: &str, ext: &str, batch: &std::path::Path) -> std::path::PathBuf {
-    batch.join(format!("exchange-{request_id}-0.{ext}"))
+    batch.join(format!("exchange-{request_id}-0-000000.{ext}"))
 }
 
 #[tokio::test]
@@ -334,6 +342,7 @@ fn scan_decodes_hex_bodies() {
     let record = ExchangeRecord {
         request_id: "req_x".to_owned(),
         attempt_index: 0,
+        sequence: 0,
         deployment: "dep_x".to_owned(),
         request: RecordedRequest {
             method: "POST".to_owned(),

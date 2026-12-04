@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO smart_router_daily_rollups\n           (day, principal_id, user_id, router_group_id, org_id, router_type, turns, total_tokens,\n            token_recorded_turns, cost, saved_cost, classifier_cost, classifier_cost_recorded_turns)\n         VALUES (((timestamptz 'epoch' + $1::bigint * interval '1 microsecond') AT TIME ZONE 'UTC')::date,\n                 $2, $3, $4, $5, $6, 1, $7, $8, $9, $10, $11, $12)\n         ON CONFLICT (day, principal_id, user_id, router_group_id) DO UPDATE SET\n           turns = smart_router_daily_rollups.turns + 1,\n           total_tokens = smart_router_daily_rollups.total_tokens + EXCLUDED.total_tokens,\n           token_recorded_turns = smart_router_daily_rollups.token_recorded_turns\n                                  + EXCLUDED.token_recorded_turns,\n           cost = smart_router_daily_rollups.cost + EXCLUDED.cost,\n           saved_cost = smart_router_daily_rollups.saved_cost + EXCLUDED.saved_cost,\n           classifier_cost = smart_router_daily_rollups.classifier_cost + EXCLUDED.classifier_cost,\n           classifier_cost_recorded_turns = smart_router_daily_rollups.classifier_cost_recorded_turns\n                                            + EXCLUDED.classifier_cost_recorded_turns",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Int8",
+        "Int4",
+        "Numeric",
+        "Numeric",
+        "Numeric",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3788e2ca277250674d9401d8eb6bd43420102adf2cc3f128c8c9599a9e07b188"
+}

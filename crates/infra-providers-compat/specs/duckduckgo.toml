@@ -1,0 +1,44 @@
+# DuckDuckGo Instant Answer search (plan P5 gap batch). Evidence: litellm/llms/duckduckgo/search/transformation.py (reference gateway, read 2026-12-04, not recorded). The vendor has no web search API: GET https://api.duckduckgo.com/ with q and format=json answers an abstract and related topics, which the service maps to results as the reference does. No key, the API is free (catalog duckduckgo/search, 0.0 per query), so auth.kind = "none". Only the vendor's four 0 or 1 switches (pretty, no_redirect, no_html, skip_disambig) are passed, the vendor has no count parameter and the reference truncates the answer on the client: a request with max_results is refused here instead. A status that proves the request did not run is not documented, so nothing settles at zero on a status alone.
+schema_version = 1
+id = "duckduckgo"
+display_name = "DuckDuckGo"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://api.duckduckgo.com"
+base_url_override = "deployment"
+
+[endpoint.paths]
+search = "/"
+
+[auth]
+kind = "none"
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+unreadable = "estimated"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[services.search]
+units = "queries"
+native = "duckduckgo_search"
+
+[capabilities]
+tools = false

@@ -8,9 +8,9 @@ use std::future::Future;
 use std::sync::Arc;
 
 use litellm_domain::credential::CredentialPayload;
-use litellm_domain::ids::UserId;
+use litellm_domain::ids::{McpServerId, ServiceAccountId, UserId};
 use litellm_domain::mcp::auth::{ClientAuthMethod, UpstreamAuth};
-use litellm_domain::mcp::server::McpServerDef;
+use litellm_domain::mcp::server::{ApprovalStatus, McpServerDef, UpstreamTransport};
 use litellm_domain::mcp::variable::{Resolved, VarScope, merge};
 use litellm_domain::secret_ref::{SecretField, SecretRef};
 use litellm_ports::config::McpServerRow;
@@ -21,6 +21,7 @@ use litellm_ports::mcp::{
     UpstreamHeaders, UpstreamSecret, UpstreamTokenError, UpstreamTokens,
 };
 use litellm_ports::secrets::{Envelope, SecretError, SecretResolver};
+use litellm_util::jws::SigningKey;
 use litellm_util::secret::SecretValue;
 
 use super::McpPrincipal;
@@ -29,9 +30,17 @@ use super::credentials::{
     CredError, ExchangeSubjects, ServerCredentials, SubjectError, SubjectRequest, TokenOutcome,
     UserUpstream,
 };
+use super::server_ops::{CredentialIssue, ProbeCredentials};
+use crate::config::SnapshotHandle;
 use crate::integrations::CredentialRows;
+use crate::oauth::UpstreamSigningKeys;
 use crate::secrets::CredentialService;
+use futures_util::future::BoxFuture;
+use http::{HeaderMap, HeaderName};
 use litellm_domain::authz::AuthMethod;
+use litellm_domain::ids::IdentityProviderId;
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 
 /// What a server's own credential holds, by kind.
 #[derive(Debug, Clone)]
@@ -203,13 +212,83 @@ fn owner_source(def: &McpServerDef) -> CredentialSource {
         .map_or(CredentialSource::Platform, CredentialSource::Org)
 }
 
+/// Who a credential is resolved for: a gateway caller, or an administrator probing a saved server.
+pub(crate) struct Caller<'a> {
+    user: Option<UserId>,
+    service_account: Option<ServiceAccountId>,
+    idp: Option<IdentityProviderId>,
+    downstream: Option<&'a SecretValue>,
+    headers: &'a HeaderMap,
+    consumed: &'a HashSet<HeaderName>,
+    digest: [u8; 32],
+}
+
+impl<'a> Caller<'a> {
+    fn of(principal: &'a McpPrincipal) -> Caller<'a> {
+        Caller {
+            user: principal.principal.user,
+            service_account: principal.principal.service_account,
+            idp: idp_of(&principal.principal.via),
+            downstream: principal.upstream_credential.as_ref(),
+            headers: &principal.headers,
+            consumed: &principal.consumed,
+            digest: principal.digest(),
+        }
+    }
+
+    /// The gateway itself, for a server probed with no user: no inbound headers, no downstream
+    /// credential, no identity provider and no user, so only the server's own credential resolves.
+    fn service(
+        server: McpServerId,
+        headers: &'a HeaderMap,
+        consumed: &'a HashSet<HeaderName>,
+    ) -> Caller<'a> {
+        let mut hasher = Sha256::new();
+        hasher.update(b"litellm-mcp-service-probe-v1");
+        hasher.update(server.to_string().as_bytes());
+        Caller {
+            user: None,
+            service_account: None,
+            idp: None,
+            downstream: None,
+            headers,
+            consumed,
+            digest: hasher.finalize().into(),
+        }
+    }
+
+    /// An administrator with no downstream request: no inbound headers, no downstream credential
+    /// and no identity provider, so only what the administrator owns resolves.
+    fn administrator(
+        user: UserId,
+        headers: &'a HeaderMap,
+        consumed: &'a HashSet<HeaderName>,
+    ) -> Caller<'a> {
+        let mut hasher = Sha256::new();
+        hasher.update(b"litellm-mcp-probe-v1");
+        hasher.update(user.to_string().as_bytes());
+        Caller {
+            user: Some(user),
+            service_account: None,
+            idp: None,
+            downstream: None,
+            headers,
+            consumed,
+            digest: hasher.finalize().into(),
+        }
+    }
+}
+
 fn idp_of(method: &AuthMethod) -> Option<litellm_domain::ids::IdentityProviderId> {
     match method {
         AuthMethod::Jwt { provider }
         | AuthMethod::Introspection { provider }
         | AuthMethod::Webhook { provider }
         | AuthMethod::TrustedHeader { provider } => Some(*provider),
-        AuthMethod::VirtualKey | AuthMethod::GatewayOAuth { .. } | AuthMethod::System => None,
+        AuthMethod::VirtualKey
+        | AuthMethod::GatewayOAuth { .. }
+        | AuthMethod::BridgeEnvelope { .. }
+        | AuthMethod::System => None,
     }
 }
 
@@ -294,10 +373,10 @@ where
 
     async fn credential_user(
         &self,
-        principal: &McpPrincipal,
+        principal: &Caller<'_>,
         row: &McpServerRow,
     ) -> Result<CredentialUser, AccessIssue> {
-        let id = principal.principal.user.ok_or(AccessIssue::AuthRequired)?;
+        let id = principal.user.ok_or(AccessIssue::AuthRequired)?;
         match self.directory.resolve(id).await {
             Ok(Some(user)) => Ok(user),
             Ok(None) => Err(internal(row, "the caller is not a gateway user")),
@@ -314,17 +393,17 @@ where
 
     async fn subject(
         &self,
-        principal: &McpPrincipal,
+        principal: &Caller<'_>,
         row: &McpServerRow,
     ) -> Result<litellm_ports::mcp::SubjectToken, AccessIssue> {
-        let user = principal.principal.user.ok_or(AccessIssue::AuthRequired)?;
+        let user = principal.user.ok_or(AccessIssue::AuthRequired)?;
         self.subjects
             .subject(&SubjectRequest {
                 server_id: row.id,
                 server: &row.def,
                 user,
-                idp: idp_of(&principal.principal.via),
-                downstream: principal.upstream_credential.as_ref(),
+                idp: principal.idp,
+                downstream: principal.downstream,
             })
             .await
             .map_err(|error| subject_issue(row, error))
@@ -401,7 +480,7 @@ where
 
     async fn id_jag(
         &self,
-        principal: &McpPrincipal,
+        principal: &Caller<'_>,
         row: &McpServerRow,
         user: &CredentialUser,
         resource_client_id: &str,
@@ -438,9 +517,34 @@ where
         Ok(UpstreamSecret::Value(token))
     }
 
+    /// The JWT the gateway signs for the caller. The subject is the authenticated principal, the
+    /// user or else the service account; a caller with neither has no identity to sign for.
+    async fn jwt_signer(
+        &self,
+        principal: &Caller<'_>,
+        row: &McpServerRow,
+    ) -> Result<UpstreamSecret, AccessIssue> {
+        let ServerSecret::Key(key) = self.server_secret(row).await? else {
+            return Err(internal(
+                row,
+                "the jwt signer server has no signing key credential",
+            ));
+        };
+        let sub = principal
+            .user
+            .map(|user| user.to_string())
+            .or_else(|| principal.service_account.map(|account| account.to_string()))
+            .ok_or_else(|| internal(row, "the caller has no identity to sign for"))?;
+        let token = self
+            .tokens
+            .jwt_signer(&row.def, &key, &sub)
+            .map_err(|error| token_issue(row, error))?;
+        Ok(UpstreamSecret::Value(token))
+    }
+
     async fn exchange(
         &self,
-        principal: &McpPrincipal,
+        principal: &Caller<'_>,
         row: &McpServerRow,
     ) -> Result<UpstreamSecret, AccessIssue> {
         let client = match self.server_secret(row).await? {
@@ -468,7 +572,7 @@ where
 
     async fn prepare(
         &self,
-        principal: &McpPrincipal,
+        principal: &Caller<'_>,
         row: &McpServerRow,
         user: Option<&CredentialUser>,
         outcome: Option<TokenOutcome>,
@@ -549,6 +653,10 @@ where
                     source: user_source,
                 })
             }
+            UpstreamAuth::JwtSigner { .. } => Ok(Prepared {
+                secret: self.jwt_signer(principal, row).await?,
+                source: owned,
+            }),
             UpstreamAuth::TruePassthrough
             | UpstreamAuth::OauthDelegate { .. }
             | UpstreamAuth::OauthPassthrough => Ok(Prepared {
@@ -560,7 +668,7 @@ where
 
     async fn access(
         &self,
-        principal: &McpPrincipal,
+        principal: &Caller<'_>,
         row: &McpServerRow,
     ) -> Result<ServerAccess, AccessIssue> {
         let def = &row.def;
@@ -649,7 +757,7 @@ where
 
     fn without_url(
         &self,
-        principal: &McpPrincipal,
+        principal: &Caller<'_>,
         row: &McpServerRow,
     ) -> Result<ServerAccess, AccessIssue> {
         if !matches!(row.def.auth, UpstreamAuth::None) || row.credential_id.is_some() {
@@ -669,7 +777,7 @@ where
     }
 }
 
-fn scope_of(principal: &McpPrincipal, row: &McpServerRow, user: Option<UserId>) -> CredentialScope {
+fn scope_of(principal: &Caller<'_>, row: &McpServerRow, user: Option<UserId>) -> CredentialScope {
     let def = &row.def;
     let per_user = matches!(
         def.auth,
@@ -677,14 +785,18 @@ fn scope_of(principal: &McpPrincipal, row: &McpServerRow, user: Option<UserId>) 
             | UpstreamAuth::Oauth2AuthorizationCode { .. }
             | UpstreamAuth::Oauth2IdJag { .. }
             | UpstreamAuth::Oauth2TokenExchange { .. }
-    ) || row.variables.iter().any(|var| var.scope == VarScope::User);
+            | UpstreamAuth::JwtSigner { .. }
+    ) || row.variables.iter().any(|var| var.scope == VarScope::User)
+        // A stdio launch depends on the caller (per user and per session specs, request headers),
+        // and the spec that decides is not known here: a catalog is never shared across callers.
+        || def.transport == UpstreamTransport::Stdio;
     let caller_dependent = def.auth.forwards_caller_credential()
         || !def.forward_headers.is_empty()
         || row.allow_caller_credential_override;
-    match (per_user, user.or(principal.principal.user)) {
+    match (per_user, user.or(principal.user)) {
         (true, Some(user)) => CredentialScope::User(user),
-        (true, None) => CredentialScope::Principal(principal.digest()),
-        (false, _) if caller_dependent => CredentialScope::Principal(principal.digest()),
+        (true, None) => CredentialScope::Principal(principal.digest),
+        (false, _) if caller_dependent => CredentialScope::Principal(principal.digest),
         (false, _) => CredentialScope::Shared,
     }
 }
@@ -699,11 +811,119 @@ where
     Sub: ExchangeSubjects,
     Dir: CredentialUsers,
 {
-    fn resolve(
+    async fn resolve(
         &self,
         principal: &McpPrincipal,
         server: &McpServerRow,
-    ) -> impl Future<Output = Result<ServerAccess, AccessIssue>> + Send {
-        self.access(principal, server)
+    ) -> Result<ServerAccess, AccessIssue> {
+        let caller = Caller::of(principal);
+        self.access(&caller, server).await
+    }
+}
+
+impl<Sec, Hdr, Tok, Usr, Sub, Dir> ProbeCredentials
+    for ServerCredentialResolver<Sec, Hdr, Tok, Usr, Sub, Dir>
+where
+    Sec: ServerSecrets,
+    Hdr: UpstreamHeaders,
+    Tok: UpstreamTokens,
+    Usr: UserUpstream,
+    Sub: ExchangeSubjects,
+    Dir: CredentialUsers,
+{
+    fn resolve<'a>(
+        &'a self,
+        server: &'a McpServerRow,
+        admin: UserId,
+    ) -> BoxFuture<'a, Result<ResolvedCredential, CredentialIssue>> {
+        Box::pin(async move {
+            let headers = HeaderMap::new();
+            let consumed = HashSet::new();
+            let caller = Caller::administrator(admin, &headers, &consumed);
+            match self.access(&caller, server).await {
+                Ok(access) => Ok(access.credential),
+                Err(AccessIssue::AuthRequired) => Err(CredentialIssue::Missing),
+                Err(AccessIssue::Internal) => Err(CredentialIssue::Internal),
+            }
+        })
+    }
+
+    fn resolve_service<'a>(
+        &'a self,
+        server: &'a McpServerRow,
+    ) -> BoxFuture<'a, Result<ResolvedCredential, CredentialIssue>> {
+        Box::pin(async move {
+            let headers = HeaderMap::new();
+            let consumed = HashSet::new();
+            let caller = Caller::service(server.id, &headers, &consumed);
+            match self.access(&caller, server).await {
+                Ok(access) => Ok(access.credential),
+                Err(AccessIssue::AuthRequired) => Err(CredentialIssue::Missing),
+                Err(AccessIssue::Internal) => Err(CredentialIssue::Internal),
+            }
+        })
+    }
+}
+
+/// The public keys of the active platform `jwt_signer` servers among `servers`, the keys an upstream
+/// verifies the gateway's JWTs with (design §8.10.9). A server whose key cannot be read, is not RSA
+/// or has no `kid` is left out and logged; so is a second key under a `kid` another server already
+/// published with different key material.
+pub async fn published_signing_keys<Sec: ServerSecrets>(
+    secrets: &Sec,
+    servers: &[McpServerRow],
+) -> Vec<serde_json::Value> {
+    let mut published: Vec<serde_json::Value> = Vec::new();
+    for row in servers.iter().filter(|row| {
+        row.def.owner_org.is_none()
+            && matches!(row.def.auth, UpstreamAuth::JwtSigner { .. })
+            && row.def.approval_status == ApprovalStatus::Active
+    }) {
+        let Some(jwk) = public_jwk(secrets, row).await else {
+            tracing::error!(server = %row.id, "mcp_jwt_signer_key_unpublishable");
+            continue;
+        };
+        match published
+            .iter()
+            .find(|have| have.get("kid") == jwk.get("kid"))
+        {
+            Some(have) if *have == jwk => {}
+            Some(_) => tracing::error!(server = %row.id, "mcp_jwt_signer_kid_collision"),
+            None => published.push(jwk),
+        }
+    }
+    published
+}
+
+async fn public_jwk<Sec: ServerSecrets>(
+    secrets: &Sec,
+    row: &McpServerRow,
+) -> Option<serde_json::Value> {
+    let ServerSecret::Key(key) = secrets.open(row).await.ok()? else {
+        return None;
+    };
+    let kid = key.kid.as_deref().filter(|kid| !kid.is_empty())?;
+    SigningKey::from_pem(key.pem.expose())?.rsa_public_jwk(kid)
+}
+
+/// The keys the gateway publishes for the platform's `jwt_signer` servers. Only platform servers
+/// are published: an organization's key is not exposed on the gateway's shared origin.
+pub struct SignerJwks<Sec> {
+    secrets: Sec,
+    snapshot: SnapshotHandle,
+}
+
+impl<Sec: ServerSecrets> SignerJwks<Sec> {
+    pub fn new(secrets: Sec, snapshot: SnapshotHandle) -> SignerJwks<Sec> {
+        SignerJwks { secrets, snapshot }
+    }
+}
+
+impl<Sec: ServerSecrets> UpstreamSigningKeys for SignerJwks<Sec> {
+    fn keys(&self) -> BoxFuture<'_, Vec<serde_json::Value>> {
+        Box::pin(async move {
+            let snapshot = self.snapshot.load();
+            published_signing_keys(&self.secrets, &snapshot.global.mcp.servers).await
+        })
     }
 }

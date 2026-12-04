@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT 1 AS \"one!\" FROM (SELECT pg_advisory_xact_lock(hashtext('litellm.maintenance_transition'))) AS locked",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "one!",
+        "type_info": "Int4"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "ac54a83f731ea770e4189a09d90a9b4a42770d2a98e60cdf5d119543e4001c07"
+}

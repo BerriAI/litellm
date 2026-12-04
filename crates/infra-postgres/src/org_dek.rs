@@ -2,7 +2,9 @@
 //! the per-row keys of per-user MCP credentials (design §8.10.9, plan P7 D7).
 
 use litellm_domain::ids::OrgId;
-use litellm_ports::secrets::{EnvelopeError, KekId, OrgDekError, OrgDekRepo, SealedDek, StoredOrgDek};
+use litellm_ports::secrets::{
+    EnvelopeError, KekId, OrgDekError, OrgDekRepo, SealedDek, StoredOrgDek,
+};
 use sqlx::{PgExecutor, PgPool};
 use uuid::Uuid;
 

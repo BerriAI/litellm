@@ -78,7 +78,6 @@ async fn open_state(rig: &Rig) -> (i64, i64) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn later_attempt_that_commits_first_wins_and_the_loser_is_dropped_then_settled() {
     bounded(async {
         let mut rig = Rig::open("hedge_wins", Setup::default()).await;
@@ -137,7 +136,6 @@ async fn later_attempt_that_commits_first_wins_and_the_loser_is_dropped_then_set
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_loser_that_fails_first_does_not_fail_the_call() {
     bounded(async {
         let mut rig = Rig::open("hedge_loser_fails", Setup::default()).await;
@@ -167,7 +165,6 @@ async fn a_loser_that_fails_first_does_not_fail_the_call() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn all_attempts_failing_end_the_call_with_one_error() {
     bounded(async {
         let mut rig = Rig::open("hedge_all_fail", Setup::default()).await;
@@ -190,7 +187,6 @@ async fn all_attempts_failing_end_the_call_with_one_error() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn no_second_attempt_starts_when_the_first_commits_within_the_delay() {
     bounded(async {
         let mut rig = Rig::open("hedge_delay", Setup::default()).await;
@@ -207,7 +203,6 @@ async fn no_second_attempt_starts_when_the_first_commits_within_the_delay() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_attempt_the_admission_refuses_is_not_started() {
     bounded(async {
         let mut rig = Rig::open(
@@ -247,7 +242,6 @@ async fn an_attempt_the_admission_refuses_is_not_started() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_request_that_turns_hedging_off_runs_one_attempt() {
     bounded(async {
         let mut rig = Rig::open("hedge_off", Setup::default()).await;
@@ -277,7 +271,6 @@ async fn a_request_that_turns_hedging_off_runs_one_attempt() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_client_that_leaves_cancels_and_settles_every_attempt() {
     bounded(async {
         let mut rig = Rig::open("hedge_client_leaves", Setup::default()).await;
@@ -317,7 +310,6 @@ async fn a_client_that_leaves_cancels_and_settles_every_attempt() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn plain_hedged_call_serves_the_first_response_and_abandons_the_other() {
     bounded(async {
         let mut rig = Rig::open("hedge_plain", Setup::default()).await;
@@ -339,7 +331,6 @@ async fn plain_hedged_call_serves_the_first_response_and_abandons_the_other() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn no_attempt_starts_after_the_request_budget_is_spent() {
     bounded(async {
         let mut rig = Rig::open("hedge_deadline", Setup::default()).await;
@@ -366,7 +357,6 @@ async fn no_attempt_starts_after_the_request_budget_is_spent() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_blocking_during_call_rejection_cancels_every_attempt_in_flight() {
     bounded(async {
         let mut rig = Rig::open_full(
@@ -394,7 +384,6 @@ async fn a_blocking_during_call_rejection_cancels_every_attempt_in_flight() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_pinned_deployment_is_never_hedged_onto_another() {
     bounded(async {
         let mut rig = Rig::open("hedge_pin", Setup::default()).await;
@@ -434,7 +423,6 @@ async fn a_pinned_deployment_is_never_hedged_onto_another() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_group_the_key_may_not_use_is_not_hedged() {
     bounded(async {
         let mut rig = Rig::open(
@@ -468,7 +456,6 @@ async fn a_group_the_key_may_not_use_is_not_hedged() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_slow_admission_of_the_next_attempt_does_not_hold_up_the_running_ones() {
     bounded(async {
         let mut rig = Rig::open("hedge_slow_admit", Setup::default()).await;
@@ -509,7 +496,6 @@ async fn a_slow_admission_of_the_next_attempt_does_not_hold_up_the_running_ones(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_streamed_hedge_loser_is_neither_a_request_nor_a_failure() {
     bounded(async {
         let mut rig = Rig::open("hedge_metrics_stream", Setup::default()).await;
@@ -549,7 +535,6 @@ async fn a_streamed_hedge_loser_is_neither_a_request_nor_a_failure() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_plain_hedge_loser_is_neither_a_request_nor_a_failure() {
     bounded(async {
         let mut rig = Rig::open("hedge_metrics_plain", Setup::default()).await;
@@ -577,7 +562,6 @@ async fn a_plain_hedge_loser_is_neither_a_request_nor_a_failure() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn every_hedged_attempt_has_its_own_span_under_the_request() {
     bounded(async {
         let mut rig = Rig::open("hedge_spans", Setup::default()).await;

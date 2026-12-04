@@ -304,7 +304,6 @@ async fn issue(rig: &Rig, name: &str, tools: Vec<String>) -> Result<Issued, KeyE
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_key_stores_the_search_tools_it_lists() {
     bounded(async {
         let rig = Rig::new("search_allow_key").await;
@@ -325,7 +324,6 @@ async fn a_key_stores_the_search_tools_it_lists() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_key_refuses_search_tool_names_that_no_tool_can_have() {
     bounded(async {
         let rig = Rig::new("search_allow_key_names").await;

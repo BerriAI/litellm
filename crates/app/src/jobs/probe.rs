@@ -49,6 +49,9 @@ use litellm_ports::billing::{
 };
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::health::{HealthKey, HealthReport, HealthStore, ProbeResult};
+use litellm_ports::health_log::{
+    CheckSource, DeploymentProbe, HealthCheckEntry, HealthCheckLog, ManualCheckError,
+};
 use litellm_ports::jobs::{JobError, JobName, LeaderLease};
 use litellm_ports::provider::{
     Call, ChatProvider, ClientHeaders, DeploymentView, EmbeddingsProvider, FrozenBody,
@@ -62,7 +65,6 @@ use url::Url;
 
 use super::{Job, RunFailure, Schedule, Target, targets};
 use crate::billing::{Pricing, settle_item_for_end, settle_item_partial};
-use crate::catalog::lookup;
 use crate::config::{Snapshot, SnapshotHandle};
 use crate::inference::{CredentialResolver, completed, failed};
 
@@ -98,6 +100,7 @@ pub struct ProbeServices<B, T> {
 /// at once, which costs at most one extra call.
 pub struct ActiveProbe<B, T> {
     services: ProbeServices<B, T>,
+    log: Option<Arc<dyn HealthCheckLog>>,
     last: Mutex<HashMap<ModelGroupId, jiff::Timestamp>>,
     unsettled: Mutex<BTreeSet<DeploymentId>>,
 }
@@ -106,9 +109,16 @@ impl<B, T> ActiveProbe<B, T> {
     pub fn new(services: ProbeServices<B, T>) -> ActiveProbe<B, T> {
         ActiveProbe {
             services,
+            log: None,
             last: Mutex::new(HashMap::new()),
             unsettled: Mutex::new(BTreeSet::new()),
         }
+    }
+
+    /// Writes a health check row for every probe and manual check this job runs.
+    pub fn with_health_log(mut self, log: Arc<dyn HealthCheckLog>) -> ActiveProbe<B, T> {
+        self.log = Some(log);
+        self
     }
 
     /// Records that the probe operation of `deployment` could not be settled.
@@ -170,7 +180,7 @@ enum Ping {
     Embeddings(Arc<dyn EmbeddingsProvider>, Box<embeddings::Request>),
 }
 
-fn frozen(body: FrozenBody) -> FrozenRequest {
+fn frozen(body: FrozenBody, priced_at: jiff::Timestamp) -> FrozenRequest {
     FrozenRequest {
         body,
         raw: Bytes::new(),
@@ -180,11 +190,16 @@ fn frozen(body: FrozenBody) -> FrozenRequest {
         image_count: 0,
         tool_schema_bytes: 0,
         streaming: false,
+        priced_at,
     }
 }
 
 impl Ping {
-    fn of(ports: &ProviderPorts, model: &str) -> Option<(Ping, FrozenRequest)> {
+    fn of(
+        ports: &ProviderPorts,
+        model: &str,
+        priced_at: jiff::Timestamp,
+    ) -> Option<(Ping, FrozenRequest)> {
         if let Some(port) = &ports.chat {
             let request: chat::Request = serde_json::from_value(json!({
                 "model": model,
@@ -193,13 +208,13 @@ impl Ping {
                 "stream": false,
             }))
             .ok()?;
-            let body = frozen(FrozenBody::Chat(request.clone()));
+            let body = frozen(FrozenBody::Chat(request.clone()), priced_at);
             return Some((Ping::Chat(Arc::clone(port), Box::new(request)), body));
         }
         let port = ports.embeddings.as_ref()?;
         let request: embeddings::Request =
             serde_json::from_value(json!({ "model": model, "input": PROBE_PROMPT })).ok()?;
-        let body = frozen(FrozenBody::Embeddings(request.clone()));
+        let body = frozen(FrozenBody::Embeddings(request.clone()), priced_at);
         Some((Ping::Embeddings(Arc::clone(port), Box::new(request)), body))
     }
 
@@ -277,6 +292,8 @@ struct Prepared {
     ping: Ping,
     base: Url,
     bound: UpperBound,
+    /// The instant the bound was priced at; the probe's operation records it.
+    priced_at: jiff::Timestamp,
     team: SystemTeam,
     credentials: ResolvedCredentials,
     /// The statuses the adapter's contract declares as not billed (§8.7.1).
@@ -287,6 +304,7 @@ struct Prepared {
 struct Ran {
     upstream: Result<(), UpstreamError>,
     ledger: Result<(), String>,
+    latency_ms: u32,
 }
 
 /// What looking at one deployment came to.
@@ -343,6 +361,7 @@ const PROBE_EVIDENCE: PartialEvidence = PartialEvidence {
 struct Dispatch {
     op: OperationId,
     event_at: jiff::Timestamp,
+    priced_at: jiff::Timestamp,
     lease: Lease,
 }
 
@@ -358,8 +377,9 @@ impl<B: BillingRepo, T: SystemTeamRepo> ActiveProbe<B, T> {
             .get(&ProviderId(row.provider.clone()))
             .ok_or("no adapter serves the provider")?;
         let model = upstream_model_of(row, None).into_owned();
-        let (ping, request) =
-            Ping::of(ports, &model).ok_or("the provider serves neither chat nor embeddings")?;
+        let priced_at = services.clock.now();
+        let (ping, request) = Ping::of(ports, &model, priced_at)
+            .ok_or("the provider serves neither chat nor embeddings")?;
         let view = DeploymentView {
             row,
             captured_model: None,
@@ -387,6 +407,7 @@ impl<B: BillingRepo, T: SystemTeamRepo> ActiveProbe<B, T> {
             ping,
             base,
             bound,
+            priced_at,
             team,
             credentials,
             proven_zero,
@@ -423,6 +444,7 @@ impl<B: BillingRepo, T: SystemTeamRepo> ActiveProbe<B, T> {
                 contract: SettlementContract::Metered,
                 charge: ChargePolicy::Billable,
                 bound: p.bound.clone(),
+                priced_at: p.priced_at,
             }],
         }
     }
@@ -454,6 +476,7 @@ impl<B: BillingRepo, T: SystemTeamRepo> ActiveProbe<B, T> {
         Ok(Dispatch {
             op: op.id,
             event_at: op.event_at,
+            priced_at: op.pricing_instant(),
             lease: dispatched.lease,
         })
     }
@@ -490,7 +513,9 @@ impl<B: BillingRepo, T: SystemTeamRepo> ActiveProbe<B, T> {
             flags: None,
         };
         let timeouts = probe_timeouts(target.settings.routing.timeouts.timeouts);
+        let started = Instant::now();
         let sent = p.ping.send(&view, &p.credentials, timeouts).await;
+        let latency_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
         let closing = Closing::of(&sent, &p.proven_zero);
         let usage = sent
             .as_ref()
@@ -508,6 +533,7 @@ impl<B: BillingRepo, T: SystemTeamRepo> ActiveProbe<B, T> {
         Ran {
             upstream: sent.map(drop),
             ledger,
+            latency_ms,
         }
     }
 
@@ -522,10 +548,7 @@ impl<B: BillingRepo, T: SystemTeamRepo> ActiveProbe<B, T> {
     ) -> Result<(), String> {
         let row = target.deployment;
         let model = upstream_model_of(row, None);
-        let entry = snapshot
-            .catalog
-            .as_deref()
-            .and_then(|catalog| lookup(catalog, &row.provider, &model));
+        let entry = snapshot.priced_entry(row, &model, dispatch.priced_at);
         let (prices, adjustments) = entry
             .map(|entry| {
                 (
@@ -663,6 +686,7 @@ impl<B: BillingRepo, T: SystemTeamRepo> ActiveProbe<B, T> {
             self.abandon(snapshot, target, price, dispatch).await?;
             return Ok(Looked::Idle);
         }
+        self.record_circuit(target, "half_open").await;
         let ran = self
             .execute(snapshot, target, price, prepared, dispatch)
             .await;
@@ -677,6 +701,7 @@ impl<B: BillingRepo, T: SystemTeamRepo> ActiveProbe<B, T> {
             succeeded = matches!(result, ProbeResult::Succeeded),
             ledger_ok = ran.ledger.is_ok()
         );
+        self.record(target, &ran, CheckSource::Probe, None).await;
         let report = HealthReport {
             key,
             delta: MinuteStats {
@@ -750,5 +775,117 @@ impl<B: BillingRepo, T: SystemTeamRepo> Job for ActiveProbe<B, T> {
         }
         let reason = format!("{failures} of {} probes could not be accounted", due.len());
         Err(RunFailure::failed(reason).into_job_error(EVENT))
+    }
+}
+
+impl<B: BillingRepo, T: SystemTeamRepo> ActiveProbe<B, T> {
+    /// Writes the health check row of a call this job made. Best effort: a failed write is a WARN
+    /// and changes neither the probe result nor the breaker.
+    async fn record(
+        &self,
+        target: &Target<'_>,
+        ran: &Ran,
+        source: CheckSource,
+        checked_by: Option<String>,
+    ) -> HealthCheckEntry {
+        let (status, error_class, error_message) = match &ran.upstream {
+            Ok(()) => ("healthy", None, None),
+            Err(error) => (
+                "unhealthy",
+                Some(error.class.name().to_owned()),
+                Some(match error.status {
+                    Some(status) => {
+                        format!("upstream error: {} (status {status})", error.class.name())
+                    }
+                    None => format!("upstream error: {}", error.class.name()),
+                }),
+            ),
+        };
+        let entry = HealthCheckEntry {
+            deployment_id: target.deployment.id,
+            model_group_id: Some(target.group.id),
+            checked_at: self.services.clock.now(),
+            source,
+            status: status.to_owned(),
+            latency_ms: Some(ran.latency_ms),
+            error_class,
+            error_message,
+            checked_by,
+            instance_id: Some(self.services.instance),
+        };
+        if let Some(log) = &self.log
+            && let Err(error) = log.record(entry.clone()).await
+        {
+            tracing::warn!(%error, deployment = %target.deployment.id, "a health check row was not written");
+        }
+        entry
+    }
+
+    /// One real call against `deployment` now, outside the cooldown schedule: it takes no probe
+    /// right and reports nothing to the breaker, so a manual check never changes routing. The
+    /// call is billed like a probe, to the system team of the deployment's owner.
+    pub async fn check_now(
+        &self,
+        deployment: DeploymentId,
+        requested_by: String,
+    ) -> Result<HealthCheckEntry, ManualCheckError> {
+        let snapshot = self.services.snapshot.load();
+        let price = price_version(&snapshot)
+            .ok_or_else(|| ManualCheckError::Unprepared("no active price catalog".to_owned()))?;
+        let target = targets(&snapshot)
+            .into_iter()
+            .find(|t| t.deployment.id == deployment && t.group.kind == ModelGroupKind::Exact)
+            .ok_or(ManualCheckError::NotFound)?;
+        let prepared = self
+            .prepare(&target, price)
+            .await
+            .map_err(ManualCheckError::Unprepared)?;
+        let dispatch = self
+            .open(&prepared, &target)
+            .await
+            .map_err(ManualCheckError::Failed)?;
+        let ran = self
+            .execute(&snapshot, &target, price, prepared, dispatch)
+            .await;
+        if let Err(reason) = &ran.ledger {
+            tracing::error!(event = EVENT, deployment = %deployment, %reason, "a manual check was not settled");
+        }
+        Ok(self
+            .record(&target, &ran, CheckSource::Manual, Some(requested_by))
+            .await)
+    }
+}
+
+impl<B: BillingRepo, T: SystemTeamRepo> DeploymentProbe for ActiveProbe<B, T> {
+    fn check(
+        &self,
+        deployment: DeploymentId,
+        requested_by: String,
+    ) -> futures_util::future::BoxFuture<'_, Result<HealthCheckEntry, ManualCheckError>> {
+        Box::pin(self.check_now(deployment, requested_by))
+    }
+}
+
+impl<B: BillingRepo, T: SystemTeamRepo> ActiveProbe<B, T> {
+    /// Writes a `circuit` row for a breaker transition this job performed (best effort).
+    async fn record_circuit(&self, target: &Target<'_>, status: &str) {
+        let Some(log) = &self.log else {
+            return;
+        };
+        let entry = HealthCheckEntry {
+            deployment_id: target.deployment.id,
+            model_group_id: Some(target.group.id),
+            checked_at: self.services.clock.now(),
+            source: CheckSource::Circuit,
+            status: status.to_owned(),
+            latency_ms: None,
+            error_class: None,
+            error_message: None,
+            checked_by: None,
+            instance_id: Some(self.services.instance),
+        };
+        if let Err(error) = log.record(entry).await {
+            tracing::warn!(%error, deployment = %target.deployment.id, "a circuit transition row was not written");
+        }
     }
 }

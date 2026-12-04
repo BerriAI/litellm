@@ -1,0 +1,50 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, owner_org, name, policy, version FROM limit_policy_templates\n              WHERE ($1 OR owner_org IS NULL OR owner_org = ANY($2)\n                     OR owner_org IN (SELECT org_id FROM teams WHERE id = ANY($3)))\n                AND deleted_at IS NULL AND ($4::uuid IS NULL OR id > $4)\n              ORDER BY id LIMIT $5",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "owner_org",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "policy",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 4,
+        "name": "version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bool",
+        "UuidArray",
+        "UuidArray",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "5727d0bafbcc9aa46691e419c82ed3d697bd7e3234c24773f486da9c75b15d00"
+}

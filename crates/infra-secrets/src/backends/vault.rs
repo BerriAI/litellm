@@ -175,7 +175,10 @@ impl Vault {
         &self.addr
     }
 
-    pub(crate) async fn session_token(&self, transport: &Transport) -> Result<SecretValue, SecretError> {
+    pub(crate) async fn session_token(
+        &self,
+        transport: &Transport,
+    ) -> Result<SecretValue, SecretError> {
         match &self.credentials {
             VaultCredentials::Token(token) => Ok(token.clone()),
             VaultCredentials::AppRole {

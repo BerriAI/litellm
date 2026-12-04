@@ -1,0 +1,64 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, owner_org, provider, budget_limit, time_period,\n                  (extract(epoch from created_at) * 1000000)::bigint AS \"created_us!\",\n                  (extract(epoch from updated_at) * 1000000)::bigint AS \"updated_us!\",\n                  version\n             FROM provider_budgets WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "owner_org",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "provider",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "budget_limit",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 4,
+        "name": "time_period",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "created_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 6,
+        "name": "updated_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 7,
+        "name": "version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      true,
+      false,
+      null,
+      null,
+      false
+    ]
+  },
+  "hash": "c1c023244d59a1d44a46cf2cd004dd70d86cbc5e7a503417f8d13e2a509fdc89"
+}

@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT c.id AS \"id!\", c.credential_id, cr.owner_org\n             FROM mcp_oauth_clients c LEFT JOIN credentials cr ON cr.id = c.credential_id\n            WHERE c.expires_at IS NOT NULL\n              AND c.expires_at < to_timestamp($1::bigint::double precision / 1000000.0)\n              AND NOT EXISTS (SELECT 1 FROM mcp_servers s WHERE s.oauth_client_id = c.id)\n            FOR UPDATE OF c",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "credential_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "owner_org",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "9631562f043842ebbec29ff42acf72304e2fd2b74d40d294c2067c8f35703e38"
+}

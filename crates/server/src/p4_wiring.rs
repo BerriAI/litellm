@@ -16,7 +16,6 @@ use axum::Router;
 use litellm_api_http::inbound::BodyLimitExemption;
 use litellm_api_http::realtime::RealtimeEdge;
 use litellm_api_http::{files, jobs, media, passthrough, resources};
-use litellm_app::SystemClock;
 use litellm_app::billing::ExpiredOpHook;
 use litellm_app::billing::recovery_background::{BackgroundRecovery, CancelSweeper};
 use litellm_app::config::SnapshotHandle;
@@ -43,6 +42,7 @@ use litellm_app::passthrough::{
     PassthroughParts, PassthroughService, PassthroughSockets, RouteTable, SocketConfig,
     SocketParts,
 };
+use litellm_app::pricing::versions::{PriceBook, StoredPriceBook};
 use litellm_app::resources::files::{FilesConfig, FilesEndpoint, FilesService};
 use litellm_app::resources::misc::{self, MiscConfig, UpstreamAccess};
 use litellm_app::resources::storage_meter::{
@@ -59,6 +59,7 @@ use litellm_app::responses::cleanup::{DEFAULT_CLEANUP_BATCH, ResponsesCleanup};
 use litellm_app::secrets::shred::DekCryptoShred;
 use litellm_app::session::{AuditSink, SessionConfig};
 use litellm_app::uploads::BodyLimits;
+use litellm_app::{SystemClock, UlidGen};
 use litellm_domain::cost::meter::Meter;
 use litellm_domain::cost::price::{Adjustments, Price, Prices, When};
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
@@ -74,9 +75,11 @@ use litellm_infra_http::passthrough_socket::HttpPassthroughSocket;
 use litellm_infra_http::{
     ClientTimeouts, HttpClients, HttpDocumentFetcher, HttpError, SystemResolver,
 };
+use litellm_infra_postgres::admin_pricing::PgPricingAdminRepo;
 use litellm_infra_postgres::async_jobs::PgAsyncJobRepo;
 use litellm_infra_postgres::audit::PgAuditSink;
 use litellm_infra_postgres::billing::PgBillingRepo;
+use litellm_infra_postgres::catalog::PgCatalogStore;
 use litellm_infra_postgres::integrations::PgOpsAlertWriter;
 use litellm_infra_postgres::passthrough::PgPassthroughRepo;
 use litellm_infra_postgres::pools::PgPools;
@@ -252,7 +255,7 @@ impl StoragePrices for FlatStoragePrice {
 /// The paths the gateway itself serves, so that a configured passthrough endpoint at one of them
 /// never answers instead of the route (design §8.18.9 rule 1). A path with a parameter cannot be
 /// named; the routes below a built-in wildcard are the operator's to override (rule 2).
-fn builtin_routes() -> Result<Vec<PassthroughRoute>, RouteError> {
+pub(crate) fn builtin_routes() -> Result<Vec<PassthroughRoute>, RouteError> {
     const PREFIXES: [&str; 3] = ["/v1", "", "/openai/v1"];
     const COLLECTIONS: [&str; 30] = [
         "/chat/completions",
@@ -325,12 +328,27 @@ pub(crate) struct SurfaceParts<'a> {
     pub(crate) listen_url: SecretValue,
 }
 
+/// What the management routes that run as a store's owner are built from.
+pub(crate) struct OwnerRouteParts<'a> {
+    pub(crate) identity: &'a crate::identity_wiring::Identity,
+    pub(crate) pools: &'a PgPools,
+    /// Where the owner's seat is taken from.
+    pub(crate) seats: Arc<dyn litellm_app::auth::OwnerSeats>,
+}
+
+/// A function that mounts a service on the routes of a router.
+type RouteMount = Arc<dyn Fn(Router) -> Router + Send + Sync>;
+
 /// The services of the families' routes, the passthrough and the loops that run beside them.
 pub(crate) struct Surface {
     files: Arc<FilesService>,
     file_copier: Arc<dyn FileCopier>,
     uploads: Arc<MediaUploads>,
     documents: Arc<OcrDocuments>,
+    /// Mounts the RAG ingest service on the routes of a router.
+    rag_ingest: RouteMount,
+    /// Builds the management routes that ingest into and search a store as its owner.
+    vector_store_owner: Arc<dyn for<'a> Fn(OwnerRouteParts<'a>) -> Router + Send + Sync>,
     batches: Arc<BatchesService>,
     fine_tuning: Arc<FineTuningService>,
     video: Arc<VideoService>,
@@ -407,6 +425,18 @@ where
         Arc::new(http.clone()),
         cfg.http.client_url_policy(),
     ))));
+    let (rag_ingest, ingest) = rag_ingest_mount(
+        svc,
+        (Arc::clone(&files_service), Arc::clone(&file_copier)),
+        (parser.clone(), limits.clone()),
+        (cfg, http),
+    );
+    let vector_store_owner = vector_store_owner_routes(
+        svc,
+        ingest,
+        Arc::clone(&file_copier),
+        (Arc::clone(&clock), Arc::clone(&ids)),
+    );
 
     let batches_endpoint = Arc::new(BatchesEndpoint::new(
         Arc::clone(&svc.providers),
@@ -502,11 +532,16 @@ where
         svc.snapshot.clone(),
         Arc::clone(&clock),
     ));
+    let prices: Arc<dyn PriceBook> = Arc::new(StoredPriceBook::new(
+        PgCatalogStore::new(pools, Arc::new(UlidGen)),
+        PgPricingAdminRepo::new(pools),
+    ));
     let assistants = Arc::new(AssistantsRunsService::new(
         Arc::clone(&svc.jobs),
         Arc::clone(&assistants_endpoint),
         Arc::clone(&svc.resources),
         svc.snapshot.clone(),
+        Arc::clone(&prices),
         Arc::clone(&clock),
     ));
     let interactions = Arc::new(InteractionsService::new(
@@ -532,6 +567,7 @@ where
             ledger: Arc::new(billing),
             drivers,
             snapshot: svc.snapshot.clone(),
+            prices,
             credentials: Arc::clone(&svc.credentials),
             sealer,
             instance,
@@ -612,6 +648,8 @@ where
         file_copier,
         uploads,
         documents,
+        rag_ingest,
+        vector_store_owner,
         batches,
         fine_tuning,
         video,
@@ -636,6 +674,98 @@ where
     })
 }
 
+/// The RAG ingest service over the files service of the surface and the PDF extractor the `[rag]`
+/// section configures (in a worker process when `pdf_worker_path` names one), as the function that
+/// mounts it and the service itself.
+fn rag_ingest_mount<A>(
+    svc: &Arc<PipelineServices<A>>,
+    (files, copier): (Arc<FilesService>, Arc<dyn FileCopier>),
+    (parser, limits): (Arc<MultipartUploadParser>, BodyLimits),
+    (cfg, http): (&BootstrapConfig, &HttpClients),
+) -> (RouteMount, Arc<litellm_app::inference::rag::RagIngest<A>>)
+where
+    A: litellm_app::identity::api_auth::ApiAuthentication + 'static,
+{
+    let extractor = litellm_infra_documents::PdfTextExtractor::new(
+        cfg.rag.pdf_max_concurrent,
+        cfg.rag.pdf_max_concurrent_per_org,
+    );
+    let extractor = match &cfg.rag.pdf_worker_path {
+        Some(program) => extractor.with_worker(litellm_infra_documents::PdfWorker {
+            program: program.clone(),
+            args: vec![
+                "--max-pages".to_owned(),
+                cfg.rag.pdf_max_pages.to_string(),
+                "--max-chars".to_owned(),
+                cfg.rag.pdf_max_chars.to_string(),
+            ],
+            memory_limit_kib: cfg.rag.pdf_worker_memory_mib.saturating_mul(1024),
+            cpu_seconds: cfg.rag.pdf_worker_cpu_seconds,
+        }),
+        None => extractor,
+    };
+    let extractor: Arc<dyn litellm_ports::documents::PdfExtractor> = Arc::new(extractor);
+    let fetcher: Arc<dyn litellm_ports::media::DocumentFetcher> = Arc::new(
+        HttpDocumentFetcher::new(Arc::new(http.clone()), cfg.http.client_url_policy()),
+    );
+    let parser: Arc<dyn litellm_ports::upload::UploadParser> = parser;
+    let ingest = Arc::new(litellm_app::inference::rag::RagIngest::new(
+        Arc::clone(svc),
+        (files, Some(copier)),
+        (extractor, fetcher),
+        (parser, limits),
+        cfg.rag.ingest_limits(),
+    ));
+    let mounted = Arc::clone(&ingest);
+    (
+        Arc::new(move |router| litellm_api_http::rag::attach(router, Arc::clone(&mounted))),
+        ingest,
+    )
+}
+
+/// The management routes that ingest into and search a managed vector store as its owner: the
+/// vector store use cases and the RAG ingest of the data plane, run on the owner's seat.
+fn vector_store_owner_routes<A>(
+    svc: &Arc<PipelineServices<A>>,
+    ingest: Arc<litellm_app::inference::rag::RagIngest<A>>,
+    copier: Arc<dyn FileCopier>,
+    (clock, ids): (Arc<dyn Clock>, Arc<dyn IdGen>),
+) -> Arc<dyn for<'a> Fn(OwnerRouteParts<'a>) -> Router + Send + Sync>
+where
+    A: litellm_app::identity::api_auth::ApiAuthentication + 'static,
+{
+    let svc = Arc::clone(svc);
+    Arc::new(move |parts: OwnerRouteParts<'_>| {
+        let OwnerRouteParts {
+            identity,
+            pools,
+            seats,
+        } = parts;
+        let audit: Arc<dyn litellm_ports::audit::AuditSink> = Arc::new(PgAuditSink::new(pools));
+        litellm_api_http::admin::vector_stores::owner_router(
+            identity.admin_auth(),
+            Arc::new(
+                litellm_app::resources::vector_store_admin::VectorStoreOwnerCalls::new(
+                    Arc::clone(&svc.resources),
+                    Arc::new(
+                        litellm_app::resources::vector_store_admin::PipelineOwnerCalls::new(
+                            Arc::new(vector_store_api::VectorStoreResources::over(
+                                Arc::clone(&svc),
+                                Some(Arc::clone(&copier)),
+                            )),
+                            Arc::clone(&ingest),
+                        ),
+                    ),
+                    seats,
+                    (audit, Arc::clone(&clock), Arc::clone(&ids)),
+                    svc.tasks.clone(),
+                ),
+            ),
+            identity.edge(),
+        )
+    })
+}
+
 impl Surface {
     /// Loads the configured passthrough endpoints into the route table; routes are served only
     /// from what was read.
@@ -646,6 +776,7 @@ impl Surface {
     /// Mounts the services on the routes of `router`.
     pub(crate) fn attach(&self, router: Router) -> Router {
         let router = files::attach(router, Arc::clone(&self.files));
+        let router = (self.rag_ingest)(router);
         let router = resources::attach_file_copier(router, Arc::clone(&self.file_copier));
         let router = media::attach(
             router,
@@ -666,6 +797,11 @@ impl Surface {
         );
         let router = passthrough::attach(router, Arc::clone(&self.passthrough));
         passthrough::attach_sockets(router, Arc::clone(&self.sockets))
+    }
+
+    /// The management routes that ingest into and search a managed vector store as its owner.
+    pub(crate) fn vector_store_owner_routes(&self, parts: OwnerRouteParts<'_>) -> Router {
+        (self.vector_store_owner)(parts)
     }
 
     /// The requests whose body the inbound limit leaves to their handler: multipart uploads and

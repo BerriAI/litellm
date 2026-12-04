@@ -2,8 +2,10 @@
 //! design §7.3, §8.13). Each adapter family crate assembles its own adapters in `all`, so a new
 //! provider is registered in its crate and not here.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
+
+use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use http::HeaderName;
@@ -13,7 +15,7 @@ use litellm_app::inference::CredentialResolver;
 use litellm_app::providers::aliases::{AliasError, AliasTable, Declared, builtin_aliases};
 use litellm_app::providers::{CredentialStore, ProviderCredentials, TokenSources};
 use litellm_app::secrets::CredentialService;
-use litellm_domain::credential::{CredentialKind, CredentialPayload};
+use litellm_domain::credential::{CredentialKind, CredentialPayload, DatabricksOauthPayload};
 use litellm_domain::ids::{CredentialId, OrgId};
 use litellm_domain::router::policy::Endpoint;
 use litellm_domain::secret_ref::SecretField;
@@ -23,16 +25,20 @@ use litellm_infra_cloud_auth::ibm_iam::IBM_IAM_ENDPOINT;
 use litellm_infra_cloud_auth::token_http::TokenEgress;
 use litellm_infra_http::{Egress, TrustRoots};
 use litellm_infra_postgres::credentials::PgCredentialRepo;
+use litellm_infra_postgres::spec_attestations::PgSpecAttestationRepo;
 use litellm_infra_providers_agents::a2a::A2aDeps;
 use litellm_infra_providers_anthropic::{AnthropicDeps, BetaPolicy, SkillsDeps};
 use litellm_infra_providers_aws::{
-    BedrockAdapter, BedrockDeps, POLLY_ID, PROVIDER_ID as BEDROCK_ID, TEXTRACT_ID,
+    BedrockAdapter, BedrockDeps, POLLY_ID, PROVIDER_ID as BEDROCK_ID, SAGEMAKER_CHAT_ID,
+    SAGEMAKER_NOVA_ID, TEXTRACT_ID,
 };
 use litellm_infra_providers_azure_ai::PROVIDER_ID as AZURE_AI_ID;
 use litellm_infra_providers_compat::adapter::{CompatDeps, UnregisteredQuirk};
+use litellm_infra_providers_compat::appended::AppendedSpecs;
 use litellm_infra_providers_compat::validate::SpecSet;
 use litellm_infra_providers_google::vertex::{self, VertexAdapter};
 use litellm_infra_providers_google::{GoogleDeps, GoogleNativeDeps};
+use litellm_infra_providers_media::riva::RivaDeps;
 use litellm_infra_providers_native::cohere::CohereDeps;
 use litellm_infra_providers_native::ollama::OllamaDeps;
 use litellm_infra_providers_native::rest::RestDeps;
@@ -41,10 +47,14 @@ use litellm_infra_secrets::{KeyRing, Resolver};
 use litellm_ports::config::{CredentialRow, DeploymentRow};
 use litellm_ports::passthrough::{CredentialRefusal, PassthroughCredentials};
 use litellm_ports::provider::{
-    ProviderId, ProviderRegistry, RegistryError, ResolvedCredentials, TokenSource, TokenSourceError,
+    BetaPlacements, ProviderId, ProviderRegistry, RegistryError, ResolvedCredentials, TokenSource,
+    TokenSourceError,
 };
 use litellm_ports::secrets::SecretResolver;
+use litellm_ports::spec_attestation::SpecAttestationRepo;
 use litellm_util::secret::SecretValue;
+use tokio::time::{Instant, MissedTickBehavior};
+use tokio_util::sync::CancellationToken;
 
 const AWS_REGION_PARAM: &str = "region";
 const GDC_ID: &str = "gdc";
@@ -72,13 +82,30 @@ pub(crate) enum ProvidersError {
 }
 
 /// The alias table of the built-in adapters and the specs, built once at startup.
-pub(crate) fn alias_table(specs: &SpecSet) -> Result<AliasTable, AliasError> {
+pub(crate) fn alias_table(
+    specs: &SpecSet,
+    appended: &AppendedSpecs,
+) -> Result<AliasTable, AliasError> {
     let spec_names = specs.iter().map(|spec| Declared {
         provider: ProviderId(spec.spec().id.clone()),
         aliases: spec.spec().aliases.clone(),
         variants: BTreeMap::new(),
     });
-    AliasTable::from_adapters(builtin_aliases().into_iter().chain(spec_names))
+    AliasTable::from_adapters(
+        builtin_aliases()
+            .into_iter()
+            .chain(spec_names)
+            .chain(
+                appended
+                    .aliases()
+                    .into_iter()
+                    .map(|(id, aliases)| Declared {
+                        provider: ProviderId(id),
+                        aliases,
+                        variants: BTreeMap::new(),
+                    }),
+            ),
+    )
 }
 
 /// What the native and family adapters are built from.
@@ -87,6 +114,7 @@ pub(crate) struct NativeDeps {
     pub(crate) openai: OpenAiDeps,
     pub(crate) google: GoogleNativeDeps,
     pub(crate) anthropic: SkillsDeps,
+    pub(crate) media: RivaDeps,
 }
 
 /// The registry of the providers calls are routed to, and the Vertex adapter that exchanges a
@@ -148,13 +176,13 @@ fn google_deps(deps: &CompatDeps, ollama: &OllamaDeps) -> GoogleDeps {
     }
 }
 
-fn anthropic_deps(deps: &CompatDeps, betas: &BTreeSet<String>) -> AnthropicDeps {
+fn anthropic_deps(deps: &CompatDeps, betas: BetaPolicy) -> AnthropicDeps {
     AnthropicDeps {
         http: deps.http.clone(),
         global_policy: deps.global_policy.clone(),
         prices: Arc::clone(&deps.prices),
         clock: Arc::clone(&deps.clock),
-        betas: BetaPolicy::new(betas.iter().cloned()),
+        betas,
         estimate_margin_permille: deps.estimate_margin_permille,
     }
 }
@@ -163,16 +191,19 @@ fn anthropic_deps(deps: &CompatDeps, betas: &BTreeSet<String>) -> AnthropicDeps 
 /// consumed by its ports, so the one that formats credentials is a second instance.
 pub(crate) fn build(
     specs: &SpecSet,
+    appended: &AppendedSpecs,
     aliases: &AliasTable,
     deps: &CompatDeps,
     native: NativeDeps,
-    anthropic_betas: BTreeSet<String>,
+    anthropic_betas: BetaPolicy,
+    hosted_betas: Arc<dyn BetaPlacements>,
 ) -> Result<Providers, ProvidersError> {
     let NativeDeps {
         ollama,
         openai,
         google: google_native,
         anthropic: skills,
+        media,
     } = native;
     let rest_deps = rest_deps(deps, &ollama);
     let agents = agents_deps(deps, &ollama);
@@ -180,13 +211,19 @@ pub(crate) fn build(
     let bedrock = bedrock_deps(deps, &ollama);
     let ports = [
         litellm_infra_providers_native::all(ollama, cohere_deps(deps), rest_deps),
+        litellm_infra_providers_media::all(media),
         litellm_infra_providers_agents::all(agents),
-        litellm_infra_providers_anthropic::all(anthropic_deps(deps, &anthropic_betas), skills),
+        litellm_infra_providers_anthropic::all(anthropic_deps(deps, anthropic_betas), skills),
         litellm_infra_providers_openai::all(deps, openai)?,
-        litellm_infra_providers_google::all(google.clone(), google_native),
-        litellm_infra_providers_aws::all(bedrock)?,
-        litellm_infra_providers_azure_ai::all(deps)?,
+        litellm_infra_providers_google::all(
+            google.clone(),
+            google_native,
+            Arc::clone(&hosted_betas),
+        ),
+        litellm_infra_providers_aws::all(bedrock, Arc::clone(&hosted_betas))?,
+        litellm_infra_providers_azure_ai::all(deps, hosted_betas)?,
         litellm_infra_providers_compat::all(deps, specs)?,
+        litellm_infra_providers_compat::appended(deps, &appended.loaded())?,
     ]
     .concat();
     Ok(Providers {
@@ -214,6 +251,11 @@ impl Providers {
             secrets,
         });
         let identities = CloudIdentities::new();
+        let databricks = Arc::new(DatabricksSource {
+            store: Arc::clone(&store),
+            identities: identities.clone(),
+            egress: self.token_egress.clone(),
+        });
         let sources: TokenSources = TokenSources::from([
             (
                 CredentialKind::Aws,
@@ -262,11 +304,7 @@ impl Providers {
             ),
             (
                 CredentialKind::DatabricksOauth,
-                Arc::new(DatabricksSource {
-                    store: Arc::clone(&store),
-                    identities,
-                    egress: self.token_egress,
-                }),
+                Arc::clone(&databricks) as Arc<dyn TokenSource>,
             ),
             (
                 CredentialKind::GcpServiceAccount,
@@ -280,6 +318,7 @@ impl Providers {
         ProductionCredentials {
             snapshot,
             creds: ProviderCredentials::new(self.registry, store, sources),
+            databricks,
         }
     }
 }
@@ -367,7 +406,15 @@ impl TokenSource for AwsSource {
         d: &'a DeploymentRow,
     ) -> BoxFuture<'a, Result<ResolvedCredentials, TokenSourceError>> {
         Box::pin(async move {
-            if ![BEDROCK_ID, SAGEMAKER_ID, POLLY_ID, TEXTRACT_ID].contains(&d.provider.as_str()) {
+            let aws_providers = [
+                BEDROCK_ID,
+                SAGEMAKER_ID,
+                SAGEMAKER_CHAT_ID,
+                SAGEMAKER_NOVA_ID,
+                POLLY_ID,
+                TEXTRACT_ID,
+            ];
+            if !aws_providers.contains(&d.provider.as_str()) {
                 return Err(refused(row));
             }
             let CredentialPayload::Aws(payload) = self.store.open(row).await.map_err(failed)?
@@ -682,6 +729,43 @@ struct DatabricksSource {
     egress: TokenEgress,
 }
 
+impl DatabricksSource {
+    /// The access token of the credential's service principal as an `authorization` header, for a
+    /// request to `target`. A token is minted for one workspace and is never sent to another
+    /// address.
+    async fn bearer(
+        &self,
+        row: &CredentialRow,
+        principal: DatabricksOauthPayload,
+        target: &url::Url,
+    ) -> Result<ResolvedCredentials, TokenSourceError> {
+        let secret = self
+            .store
+            .secret(row, principal.client_secret)
+            .await
+            .map_err(failed)?;
+        let token_failed = |error: litellm_infra_cloud_auth::CloudAuthError| {
+            tracing::error!(credential = %row.id, %error, "a databricks access token cannot be obtained");
+            TokenSourceError("a databricks access token cannot be obtained")
+        };
+        let auth = self
+            .identities
+            .databricks_m2m(&self.egress, &principal.host, &principal.client_id, &secret)
+            .map_err(token_failed)?;
+        if !auth.serves(target) {
+            tracing::error!(credential = %row.id, "a databricks credential is bound to another workspace than the target");
+            return Err(TokenSourceError(
+                "the credential is bound to another workspace",
+            ));
+        }
+        let token = auth.token().await.map_err(token_failed)?;
+        Ok(ResolvedCredentials::Header {
+            name: HeaderName::from_static("authorization"),
+            value: SecretValue::new(format!("Bearer {}", token.expose())),
+        })
+    }
+}
+
 impl TokenSource for DatabricksSource {
     fn resolve<'a>(
         &'a self,
@@ -700,30 +784,7 @@ impl TokenSource for DatabricksSource {
             let Endpoint::Url { base_url } = &d.endpoint else {
                 return Err(refused(row));
             };
-            let secret = self
-                .store
-                .secret(row, principal.client_secret)
-                .await
-                .map_err(failed)?;
-            let token_failed = |error: litellm_infra_cloud_auth::CloudAuthError| {
-                tracing::error!(credential = %row.id, %error, "a databricks access token cannot be obtained");
-                TokenSourceError("a databricks access token cannot be obtained")
-            };
-            let auth = self
-                .identities
-                .databricks_m2m(&self.egress, &principal.host, &principal.client_id, &secret)
-                .map_err(token_failed)?;
-            if !auth.serves(base_url) {
-                tracing::error!(credential = %row.id, "a databricks credential is bound to another workspace than the deployment's");
-                return Err(TokenSourceError(
-                    "the credential is bound to another workspace",
-                ));
-            }
-            let token = auth.token().await.map_err(token_failed)?;
-            Ok(ResolvedCredentials::Header {
-                name: HeaderName::from_static("authorization"),
-                value: SecretValue::new(format!("Bearer {}", token.expose())),
-            })
+            self.bearer(row, principal, base_url).await
         })
     }
 }
@@ -793,6 +854,7 @@ impl GcpSource {
 pub(crate) struct ProductionCredentials {
     snapshot: SnapshotHandle,
     creds: ProviderCredentials,
+    databricks: Arc<DatabricksSource>,
 }
 
 impl ProductionCredentials {
@@ -848,6 +910,14 @@ impl PassthroughCredentials for ProductionCredentials {
                 .open(&row)
                 .await
                 .map_err(|_| CredentialRefusal::Unusable)?;
+            if let CredentialPayload::DatabricksOauth(principal) = payload {
+                let target = url::Url::parse(origin).map_err(|_| CredentialRefusal::Unusable)?;
+                return self
+                    .databricks
+                    .bearer(&row, principal, &target)
+                    .await
+                    .map_err(|_| CredentialRefusal::Unusable);
+            }
             let key = self
                 .creds
                 .api_key(&row, payload)
@@ -868,5 +938,45 @@ impl PassthroughCredentials for ProductionCredentials {
                 }),
             }
         })
+    }
+}
+
+/// How often the appended spec directories are read again.
+const SPEC_RELOAD_PERIOD: Duration = Duration::from_secs(10);
+
+/// Reads the attestations and the appended spec directories every [`SPEC_RELOAD_PERIOD`] until
+/// `stop`, so every instance serves the same view of the appended specs.
+pub(crate) async fn reload_appended_specs(
+    specs: Arc<AppendedSpecs>,
+    attestations: PgSpecAttestationRepo,
+    stop: CancellationToken,
+) {
+    let mut ticker =
+        tokio::time::interval_at(Instant::now() + SPEC_RELOAD_PERIOD, SPEC_RELOAD_PERIOD);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            () = stop.cancelled() => return,
+            _ = ticker.tick() => reload_once(&specs, &attestations).await,
+        }
+    }
+}
+
+async fn reload_once(specs: &AppendedSpecs, attestations: &PgSpecAttestationRepo) {
+    let attested = match attestations.attested_hashes().await {
+        Ok(attested) => attested,
+        Err(error) => {
+            tracing::error!(event = "spec_attestations_unreadable", %error);
+            return;
+        }
+    };
+    let report = specs.refresh(&attested);
+    if !report.loaded.is_empty() || !report.unavailable.is_empty() {
+        tracing::warn!(
+            event = "appended_provider_specs_changed",
+            loaded = ?report.loaded,
+            unavailable = ?report.unavailable,
+            "the adapter of a loaded spec is rebuilt at the next start"
+        );
     }
 }

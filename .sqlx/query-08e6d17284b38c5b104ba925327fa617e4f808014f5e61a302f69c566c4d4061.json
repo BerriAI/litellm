@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE ui_plugins SET deleted_at = now(), updated_at = now(), version = version + 1\n             WHERE id = $1 AND version = $2 AND owner_org IS NULL AND deleted_at IS NULL\n             RETURNING name, enabled",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "enabled",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "08e6d17284b38c5b104ba925327fa617e4f808014f5e61a302f69c566c4d4061"
+}

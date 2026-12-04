@@ -1,7 +1,24 @@
 //! Smart routing in the application layer (design §8.24).
 
+pub mod adaptive;
+pub mod admin;
+pub mod affinity;
+pub mod baseline_recorder;
+pub mod complexity;
 pub mod embeddings_job;
+pub mod feedback;
+pub mod hook;
+pub mod insight;
+pub mod params;
+pub mod quality;
+pub mod rollup;
+pub mod savings;
 pub mod semantic;
+pub mod shadow_consumer;
+pub mod shadow_evals;
+pub mod shadow_jobs;
+pub mod shadow_runner;
+pub mod shadow_stage;
 
 use std::time::Duration;
 

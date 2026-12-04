@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE api_keys\n                    SET allowed_tags = array_remove(allowed_tags, $2),\n                        default_tags = array_remove(default_tags, $2),\n                        version = version + 1, updated_at = now()\n                  WHERE org_id = $1 AND ($2 = ANY(allowed_tags) OR $2 = ANY(default_tags))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "76078500166be2e8809949a492d3e232c0de5082607b3bba3df8d624fb8fe249"
+}

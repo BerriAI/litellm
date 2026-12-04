@@ -12,7 +12,7 @@ use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::admission::headers::RateLimitHeaders;
 use litellm_domain::admission::models::{Resolution, ResolvedModel};
 use litellm_domain::billing::{
-    CallEnd, ChargePolicy, OperationRole, SafetyFactor, SettlementContract, Slot, UsageOrigin,
+    CallEnd, OperationRole, SafetyFactor, SettlementContract, Slot, UsageOrigin,
 };
 use litellm_domain::cost::apply::PricingContext;
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
@@ -35,11 +35,11 @@ use tokio_util::sync::CancellationToken;
 use crate::admission::{AdmissionFailure, AdmissionShape, CallPlan, PlannedOp};
 use crate::auth::{Credentials, Principal, RequestContext, resolve_requested_model};
 use crate::billing::{Pricing, settle_item_for_end};
-use crate::catalog::lookup;
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
 use crate::inference::{
-    PipelineServices, deployment_url, price_version, settle_with_retries, unique_keys, zero_bound,
+    PipelineServices, charge_of, deployment_url, price_version, settle_with_retries, unique_keys,
+    zero_bound,
 };
 use crate::router::{
     AttemptFailure, AttemptOutcome, DeploymentNeeds, RouteDecision, RouteRequest, RoutingControls,
@@ -206,9 +206,11 @@ impl<A: ApiAuthentication + 'static> RealtimeHelpers<A> {
                 deadline_ms: now_ms.saturating_add(budget_ms),
             },
             tags: Vec::new(),
+            user_agent: None,
             region: None,
             excluded: &excluded,
             resources: &resources,
+            lar1: None,
         };
         Ok(svc.router.route(&request).await?)
     }
@@ -313,15 +315,18 @@ impl<A: ApiAuthentication + 'static> RealtimeHelpers<A> {
         let deployment = decision.deployment.clone();
         let snapshot = svc.snapshot.load();
         let price = price_version(&snapshot)?;
-        let entry = snapshot.catalog.as_deref().and_then(|catalog| {
-            lookup(
-                catalog,
-                &deployment.provider,
-                &upstream_model_of(&deployment, requested.captured.as_deref()),
-            )
-        });
-        let prices = entry.map(|e| e.lowered.prices.clone()).unwrap_or_default();
+        let priced_at = svc.clock.now();
+        let entry = snapshot.priced_entry(
+            &deployment,
+            &upstream_model_of(&deployment, requested.captured.as_deref()),
+            priced_at,
+        );
+        let prices = entry
+            .as_ref()
+            .map(|e| e.lowered.prices.clone())
+            .unwrap_or_default();
         let adjustments = entry
+            .as_ref()
             .map(|e| e.lowered.adjustments.clone())
             .unwrap_or_default();
         let seconds = deployment
@@ -335,7 +340,7 @@ impl<A: ApiAuthentication + 'static> RealtimeHelpers<A> {
         let ctx = TurnCtx {
             prices: &prices,
             adjustments: &adjustments,
-            at: svc.clock.now(),
+            at: priced_at,
             context_tokens: Some(0),
             max_turn_window: Duration::from_secs(secs),
             audio_tokens_per_second: self.cfg.audio_tokens_per_second,
@@ -362,7 +367,13 @@ impl<A: ApiAuthentication + 'static> RealtimeHelpers<A> {
             part_index: 0,
             slot: Slot::PRIMARY,
         };
-        let plan = call_plan(&requested, &deployment, key, call_bound, unboundable);
+        let plan = call_plan(
+            &requested,
+            &deployment,
+            key,
+            (call_bound, priced_at),
+            unboundable,
+        );
         let mut ticket = match svc
             .admission
             .admit(principal, AdmissionShape::WEBRTC_CALL, plan)
@@ -468,7 +479,7 @@ fn call_plan(
     requested: &ResolvedModel,
     deployment: &DeploymentRow,
     key: OperationKey,
-    bound: UpperBound,
+    (bound, priced_at): (UpperBound, jiff::Timestamp),
     unboundable: Option<Unboundable>,
 ) -> CallPlan {
     CallPlan {
@@ -498,8 +509,9 @@ fn call_plan(
             origin: UsageOrigin::User,
             resource: ResourceRef::ModelGroup(requested.group),
             contract: SettlementContract::Metered,
-            charge: ChargePolicy::Billable,
+            charge: charge_of(Some(deployment)),
             bound,
+            priced_at,
         }],
         admit_effects: Vec::new(),
     }

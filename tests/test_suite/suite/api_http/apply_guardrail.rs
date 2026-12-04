@@ -151,7 +151,6 @@ fn calls(recorder: &Recorder) -> usize {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_edge_authenticates_parses_strictly_and_renders_the_envelope() {
     bounded(async {
         let rig = Rig::open("apply_http", Setup::default()).await;

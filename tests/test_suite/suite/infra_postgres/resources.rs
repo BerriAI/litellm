@@ -99,7 +99,6 @@ impl World {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn transition_is_fenced_by_state_and_version_and_carries_the_bindings() {
     bounded(async {
         let w = world("res_pg_transition", 3).await;
@@ -165,7 +164,6 @@ async fn transition_is_fenced_by_state_and_version_and_carries_the_bindings() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn bindings_are_replaced_per_deployment_and_claims_are_counted() {
     bounded(async {
         let w = world("res_pg_bindings", 2).await;
@@ -214,7 +212,6 @@ async fn bindings_are_replaced_per_deployment_and_claims_are_counted() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn adopt_binding_writes_only_for_an_active_resource_and_never_over_a_live_binding() {
     bounded(async {
         let w = world("res_pg_adopt", 3).await;
@@ -300,7 +297,6 @@ async fn adopt_binding_writes_only_for_an_active_resource_and_never_over_a_live_
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn two_adopters_of_one_deployment_leave_one_binding_and_one_winner() {
     bounded(async {
         let w = world("res_pg_adopt_race", 1).await;
@@ -329,7 +325,6 @@ async fn two_adopters_of_one_deployment_leave_one_binding_and_one_winner() {
     .await;
 }
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn list_pages_by_id_and_shows_only_creating_and_active() {
     bounded(async {
         let w = world("res_pg_list", 1).await;
@@ -373,7 +368,6 @@ async fn list_pages_by_id_and_shows_only_creating_and_active() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn patch_is_fenced_by_version() {
     bounded(async {
         let w = world("res_pg_patch", 1).await;
@@ -445,7 +439,6 @@ async fn settle_activating(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn activate_resource_commits_with_the_settlement() {
     bounded(async {
         let w = world("res_pg_activate", 2).await;
@@ -462,7 +455,6 @@ async fn activate_resource_commits_with_the_settlement() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn activation_needs_the_minimum_of_active_bindings() {
     bounded(async {
         let w = world("res_pg_activate_min", 2).await;
@@ -482,7 +474,6 @@ async fn activation_needs_the_minimum_of_active_bindings() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_cancelled_operation_never_activates_a_resource() {
     bounded(async {
         let w = world("res_pg_activate_cancelled", 1).await;
@@ -510,7 +501,6 @@ async fn a_cancelled_operation_never_activates_a_resource() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_deleted_resource_is_not_resurrected_by_a_late_activation() {
     bounded(async {
         let w = world("res_pg_activate_late", 1).await;
@@ -531,7 +521,6 @@ async fn a_deleted_resource_is_not_resurrected_by_a_late_activation() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn activation_rolls_back_with_a_failed_settlement() {
     bounded(async {
         let w = world("res_pg_activate_rollback", 1).await;
@@ -561,7 +550,6 @@ async fn activation_rolls_back_with_a_failed_settlement() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_activation_naming_an_operation_outside_the_batch_is_refused() {
     bounded(async {
         let w = world("res_pg_activate_foreign_op", 1).await;
@@ -609,7 +597,6 @@ impl World {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn one_file_is_attached_to_a_store_once_until_its_attachment_is_released() {
     bounded(async {
         let w = world("res_pg_vs_file_unique", 1).await;

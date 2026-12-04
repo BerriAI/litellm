@@ -75,7 +75,6 @@ fn team_rpm(limit: u64) -> Setup {
 /// the request is a 429 whose `Retry-After` is the whole seconds until it fits (5), not a
 /// boundary float.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn d_w1_the_sliding_window_refuses_across_the_boundary() {
     tokio::time::timeout(LONG_CASE, async {
         let mut rig = Rig::open("adm_http_w1", team_rpm(10)).await;
@@ -138,7 +137,6 @@ async fn d_w1_the_sliding_window_refuses_across_the_boundary() {
 /// front with a 429 on tokens, nothing is counted for it, and a request that fits is served
 /// with the remaining tokens in its headers.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn d_t1_the_reservation_of_input_and_output_is_refused_up_front() {
     bounded(async {
         let mut rig = Rig::open(
@@ -193,7 +191,6 @@ async fn d_t1_the_reservation_of_input_and_output_is_refused_up_front() {
 /// D-R1: Redis down. v1 and v3 let traffic through; the default here is fail-closed, answered
 /// 503 `ratelimit_unavailable` with `Retry-After`, and the upstream is never reached.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn d_r1_a_redis_outage_is_a_503_by_default() {
     bounded(async {
         let mut rig = Rig::open(
@@ -222,7 +219,6 @@ async fn d_r1_a_redis_outage_is_a_503_by_default() {
 /// D-R1, the explicit `fail_open` configuration: the instance judges the limit itself and the
 /// call is served.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn d_r1_fail_open_serves_from_the_instance_window() {
     bounded(async {
         let mut rig = Rig::open(
@@ -249,7 +245,6 @@ async fn d_r1_fail_open_serves_from_the_instance_window() {
 /// key's only) and one family per scope name, and the refused call after the limit shows the
 /// same scope. Key rpm 10 and team rpm 6, five calls.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn d_h1_success_headers_carry_the_tightest_scope_and_every_scope() {
     bounded(async {
         let mut rig = Rig::open(
@@ -329,7 +324,6 @@ async fn d_h1_success_headers_carry_the_tightest_scope_and_every_scope() {
 /// admitted once it has passed. The window counters are seeded like the limiter case so the wait
 /// is about 2.5 s.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn d_h2_retry_after_is_the_real_earliest_second() {
     bounded(async {
         let mut rig = Rig::open("adm_http_h2", team_rpm(1_000)).await;
@@ -389,7 +383,6 @@ async fn d_h2_retry_after_is_the_real_earliest_second() {
 /// and overspent afterwards; the reservation fails with a 402 and nothing is reserved or sent,
 /// while the same request under a roomy budget is served.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn d_b2_a_bound_above_the_remaining_budget_is_a_402() {
     bounded(async {
         let mut rig = Rig::open("adm_http_b2", Setup::default()).await;
@@ -423,7 +416,6 @@ async fn d_b2_a_bound_above_the_remaining_budget_is_a_402() {
 /// D-PTU1: a team `ptu_share` over a provisioned deployment: an estimate above the share is a
 /// 400 `request_exceeds_ptu_share`, one within it is served.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn d_ptu1_an_estimate_above_the_ptu_share_is_a_400() {
     bounded(async {
         let mut rig = Rig::open("adm_http_ptu1", Setup::default()).await;

@@ -171,7 +171,6 @@ fn entry() -> AuditEntry {
 const PROMPT: &str = "---\nmodel: m\n---\nUser: from the repository";
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_gitlab_file_is_requested_by_its_encoded_project_path_ref_and_token() {
     bounded(async {
         let env = env("psrc_gitlab_shape").await;
@@ -202,7 +201,6 @@ async fn a_gitlab_file_is_requested_by_its_encoded_project_path_ref_and_token() 
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_bitbucket_custom_base_url_is_honored_and_the_token_is_a_bearer() {
     bounded(async {
         let env = env("psrc_bitbucket").await;
@@ -234,7 +232,6 @@ async fn a_bitbucket_custom_base_url_is_honored_and_the_token_is_a_bearer() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_ref_is_the_requested_one_then_the_managers_then_the_branch() {
     bounded(async {
         let env = env("psrc_ref_priority").await;
@@ -263,7 +260,6 @@ async fn the_ref_is_the_requested_one_then_the_managers_then_the_branch() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn sync_inserts_a_version_only_when_the_content_hash_changes() {
     bounded(async {
         let env = env("psrc_sync_hash").await;
@@ -292,7 +288,6 @@ async fn sync_inserts_a_version_only_when_the_content_hash_changes() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_failing_source_changes_nothing_and_never_serves_another_version() {
     bounded(async {
         let env = env("psrc_failure").await;
@@ -324,7 +319,6 @@ async fn a_failing_source_changes_nothing_and_never_serves_another_version() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_tracked_ref_is_never_fetched_on_demand() {
     bounded(async {
         let env = env("psrc_tracked_no_network").await;
@@ -349,7 +343,6 @@ async fn a_tracked_ref_is_never_fetched_on_demand() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_on_demand_result_is_stored_and_answers_the_next_request_from_the_store() {
     bounded(async {
         let env = env("psrc_on_demand_cached").await;
@@ -366,7 +359,6 @@ async fn an_on_demand_result_is_stored_and_answers_the_next_request_from_the_sto
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_on_demand_file_over_256_kib_is_refused_and_one_at_the_limit_is_taken() {
     bounded(async {
         let env = env("psrc_on_demand_size").await;
@@ -398,7 +390,6 @@ async fn an_on_demand_file_over_256_kib_is_refused_and_one_at_the_limit_is_taken
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_on_demand_fetch_gives_up_after_three_seconds() {
     bounded(async {
         let env = env("psrc_on_demand_timeout").await;
@@ -417,7 +408,6 @@ async fn an_on_demand_fetch_gives_up_after_three_seconds() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_address_in_a_private_range_is_refused_for_an_organization_and_a_redirect_is_not_followed()
  {
     bounded(async {
@@ -456,7 +446,6 @@ async fn an_address_in_a_private_range_is_refused_for_an_organization_and_a_redi
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn external_text_that_is_not_a_template_is_refused_before_it_is_stored() {
     bounded(async {
         let env = env("psrc_content_checks").await;
@@ -484,7 +473,6 @@ async fn external_text_that_is_not_a_template_is_refused_before_it_is_stored() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_credential_of_another_owner_is_not_sent_and_the_token_never_reaches_a_record() {
     bounded(async {
         let env = env("psrc_credentials").await;
@@ -533,7 +521,6 @@ async fn a_credential_of_another_owner_is_not_sent_and_the_token_never_reaches_a
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_source_configuration_that_does_not_parse_serves_nothing() {
     bounded(async {
         let env = env("psrc_bad_config").await;
@@ -582,7 +569,6 @@ async fn named(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_langfuse_prompt_is_read_by_name_and_label_with_basic_credentials() {
     bounded(async {
         let env = env("psrc_langfuse").await;
@@ -626,7 +612,6 @@ async fn a_langfuse_prompt_is_read_by_name_and_label_with_basic_credentials() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_phoenix_prompt_is_read_at_latest_or_by_tag_with_a_bearer_token() {
     bounded(async {
         let env = env("psrc_phoenix").await;
@@ -661,7 +646,6 @@ async fn a_phoenix_prompt_is_read_at_latest_or_by_tag_with_a_bearer_token() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_prompt_service_answer_that_cannot_be_a_plain_template_is_refused() {
     bounded(async {
         let env = env("psrc_service_refusals").await;
@@ -696,6 +680,70 @@ async fn a_prompt_service_answer_that_cannot_be_a_plain_template_is_refused() {
         }
         assert!(env.versions(langfuse).await.is_empty());
         assert!(env.versions(phoenix).await.is_empty());
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_sync_job_records_each_prompts_result_with_a_fixed_word_and_never_the_source_text() {
+    use litellm_app::jobs::Job;
+    use litellm_ports::platform::PromptSyncRepo;
+    const SOURCE_TEXT: &str = "canary-source-answer-51f0";
+    bounded(async {
+        let env = env("psrc_sync_job").await;
+        let peer = Peer::start(Mode::Text(PROMPT.to_owned())).await;
+        let tracked = env.gitlab(&peer, &["main"], json!({})).await;
+        let untracked = env.gitlab(&peer, &[], json!({})).await;
+        sqlx::query!(
+            "INSERT INTO job_runs (job_name, leader_epoch) VALUES ($1, 1)
+             ON CONFLICT (job_name) DO UPDATE SET leader_epoch = 1",
+            litellm_app::prompts::PROMPT_EXTERNAL_SYNC.0
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap();
+        let lease = litellm_ports::jobs::LeaderLease {
+            job: litellm_app::prompts::PROMPT_EXTERNAL_SYNC,
+            epoch: litellm_ports::jobs::LeaderEpoch(1),
+            instance: litellm_domain::ids::InstanceId::new(Ulid::new()),
+            last_started: None,
+        };
+        let job = litellm_app::prompts::PromptSyncJob::new(
+            test_sources(&env.pools, Arc::clone(&env.creds), SYNC),
+            PgPromptRepo::new(&env.pools),
+            litellm_app::SystemClock,
+            Duration::from_secs(300),
+        );
+        job.run_once(&lease).await.unwrap();
+        let ok = env.repo.standings(&[tracked, untracked]).await.unwrap();
+        assert_eq!(
+            ok.len(),
+            1,
+            "a prompt that tracks no ref has nothing to sync"
+        );
+        assert_eq!((ok[0].prompt, ok[0].state.failed_refs), (tracked, 0));
+        assert!(ok[0].state.last_success_at.is_some());
+
+        // Plain text is a valid template; an include is refused by the engine, and the answer
+        // carries the canary that must not reach the status.
+        peer.set(Mode::Text(format!("{{% include 'x' %}} {SOURCE_TEXT}")));
+        job.run_once(&lease).await.unwrap();
+        let bad = env.repo.standings(&[tracked]).await.unwrap();
+        assert_eq!(
+            bad[0].state.error_summary.as_deref(),
+            Some("invalid_content")
+        );
+        assert!(!format!("{bad:?}").contains(SOURCE_TEXT));
+        assert_eq!(bad[0].state.last_success_at, ok[0].state.last_success_at);
+
+        peer.set(Mode::Status(500));
+        job.run_once(&lease).await.unwrap();
+        let down = env.repo.standings(&[tracked]).await.unwrap();
+        assert_eq!(
+            down[0].state.error_summary.as_deref(),
+            Some("source_unavailable")
+        );
         env.close().await;
     })
     .await;

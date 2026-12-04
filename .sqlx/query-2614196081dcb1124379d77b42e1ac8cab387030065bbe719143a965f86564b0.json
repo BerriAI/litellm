@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE api_keys SET bound_role = $2, version = version + 1, updated_at = now()\n                  WHERE owner_service_account_id = $1 AND deleted_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2614196081dcb1124379d77b42e1ac8cab387030065bbe719143a965f86564b0"
+}

@@ -526,18 +526,165 @@ async fn events_since(
     }
 }
 
-/// The output items the persisted events finished, in order, with the `seq` that finished each.
-fn finished_items(events: &[Event]) -> Vec<(u64, Value)> {
-    events
-        .iter()
-        .filter(|event| event.kind == EVENT_OUTPUT_ITEM_DONE)
-        .filter_map(|event| Some((event.seq, event.data.get("item")?.clone())))
+/// The status a poll shows on an output item the persisted events have not finished yet.
+pub const OPEN_ITEM_GENERATING: &str = "in_progress";
+/// The status an output item that was never finished keeps once its resource ended without a
+/// settlement.
+pub const OPEN_ITEM_CUT: &str = "incomplete";
+
+/// One output item as the persisted events build it, with the last `seq` that touched it.
+struct Folding {
+    seq: u64,
+    item: Value,
+}
+
+/// The items in the order the events produced them, and the place of each item still open by its
+/// `output_index`.
+#[derive(Default)]
+struct Fold {
+    items: Vec<Folding>,
+    open: BTreeMap<usize, usize>,
+}
+
+/// The string at `key` of `target`, made one when absent, extended by `delta`.
+fn append_text(target: Option<&mut Value>, key: &str, delta: &str) {
+    let Some(Value::Object(object)) = target else {
+        return;
+    };
+    let text = object
+        .entry(key.to_owned())
+        .or_insert_with(|| Value::String(String::new()));
+    if let Value::String(text) = text {
+        text.push_str(delta);
+    }
+}
+
+/// The array at `key` of `item`, made one when absent, with `part` appended.
+fn push_part(item: &mut Value, key: &str, part: Option<&Value>) {
+    let (Some(object), Some(part)) = (item.as_object_mut(), part) else {
+        return;
+    };
+    let parts = object
+        .entry(key.to_owned())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if let Value::Array(parts) = parts {
+        parts.push(part.clone());
+    }
+}
+
+fn index_of(data: &Value, key: &str) -> Option<usize> {
+    data.get(key)
+        .and_then(Value::as_u64)
+        .and_then(|index| usize::try_from(index).ok())
+}
+
+/// Applies one persisted event: an `output_item.done` replaces the item open at its index, else it
+/// is appended (the finished items keep the order they were finished in); an
+/// `output_item.added` opens an item; a delta grows the open item it names; events of other
+/// kinds change nothing.
+fn fold_event(fold: &mut Fold, event: &Event) {
+    let data = &event.data;
+    let output_index = index_of(data, "output_index");
+    if event.kind == EVENT_OUTPUT_ITEM_DONE {
+        let Some(item) = data.get("item").cloned() else {
+            return;
+        };
+        let finished = Folding {
+            seq: event.seq,
+            item,
+        };
+        match output_index
+            .and_then(|index| fold.open.remove(&index))
+            .and_then(|at| fold.items.get_mut(at))
+        {
+            Some(slot) => *slot = finished,
+            None => fold.items.push(finished),
+        }
+        return;
+    }
+    let Some(output_index) = output_index else {
+        return;
+    };
+    if event.kind == "response.output_item.added" {
+        if let Some(item) = data.get("item").cloned() {
+            fold.open.insert(output_index, fold.items.len());
+            fold.items.push(Folding {
+                seq: event.seq,
+                item,
+            });
+        }
+        return;
+    }
+    let Some(open) = fold
+        .open
+        .get(&output_index)
+        .and_then(|at| fold.items.get_mut(*at))
+    else {
+        return;
+    };
+    open.seq = event.seq;
+    let delta = data
+        .get("delta")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    match event.kind.as_str() {
+        "response.content_part.added" => push_part(&mut open.item, "content", data.get("part")),
+        "response.reasoning_summary_part.added" => {
+            push_part(&mut open.item, "summary", data.get("part"));
+        }
+        "response.output_text.delta" | "response.refusal.delta" => {
+            let key = if event.kind == "response.refusal.delta" {
+                "refusal"
+            } else {
+                "text"
+            };
+            let at = index_of(data, "content_index");
+            append_text(part_mut(&mut open.item, "content", at), key, delta);
+        }
+        "response.reasoning_summary_text.delta" => {
+            let at = index_of(data, "summary_index");
+            append_text(part_mut(&mut open.item, "summary", at), "text", delta);
+        }
+        "response.function_call_arguments.delta" => {
+            append_text(Some(&mut open.item), "arguments", delta);
+        }
+        _ => {}
+    }
+}
+
+/// Part `at` of the array `list` of `item`.
+fn part_mut<'a>(item: &'a mut Value, list: &str, at: Option<usize>) -> Option<&'a mut Value> {
+    item.get_mut(list)?.get_mut(at?)
+}
+
+/// The output items the persisted events built, in output order, each with the last `seq` that
+/// touched it (user ruling 2026-12-04): a finished item as its `output_item.done` carried it, an
+/// item still open from its `output_item.added` grown by the deltas persisted after it, with the
+/// status `open_status`.
+fn folded_items(events: &[Event], open_status: &str) -> Vec<(u64, Value)> {
+    let mut fold = Fold::default();
+    for event in events {
+        fold_event(&mut fold, event);
+    }
+    for at in fold.open.values() {
+        if let Some(object) = fold
+            .items
+            .get_mut(*at)
+            .and_then(|open| open.item.as_object_mut())
+        {
+            object.insert("status".to_owned(), json!(open_status));
+        }
+    }
+    fold.items
+        .into_iter()
+        .map(|folding| (folding.seq, folding.item))
         .collect()
 }
 
-/// The output items the persisted events finished, in order.
+/// The partial output of a generating resource: its finished items and its open items with the
+/// status `in_progress`, in output order.
 pub fn fold_output(events: &[Event]) -> Vec<Value> {
-    finished_items(events)
+    folded_items(events, OPEN_ITEM_GENERATING)
         .into_iter()
         .map(|(_, item)| item)
         .collect()
@@ -690,12 +837,12 @@ pub async fn close_generating(
 ) -> Result<bool, ResponseStoreError> {
     let team = row.owner.team;
     let events = events_since(store, team, &row.id, None, page).await?;
-    let finished = finished_items(&events);
+    let folded = folded_items(&events, OPEN_ITEM_CUT);
     let seqs = SeqTable {
-        items: finished.iter().map(|(seq, _)| *seq).collect(),
+        items: folded.iter().map(|(seq, _)| *seq).collect(),
         terminal: Some(events.last().map_or(0, |event| event.seq).saturating_add(1)),
     };
-    let output = finished
+    let output = folded
         .into_iter()
         .filter_map(|(_, item)| serde_json::from_value::<Item>(item).ok())
         .collect();

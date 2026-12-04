@@ -241,6 +241,9 @@ fn accrual(
                 units: BTreeMap::from([(Meter::WallClockSecond, seconds)]),
                 price_version,
             },
+            // The deployment's own contract amount (§8.16), not a catalog price: no cost adjustment
+            // applies, the accrual is priced at the day it covers.
+            priced_at: day.start,
         },
         detail: UsageDetail::Service {
             family: EndpointFamily::Provisioned,

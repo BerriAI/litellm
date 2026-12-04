@@ -13,7 +13,7 @@ use axum::routing::post;
 use ipnet::IpNet;
 use litellm_app::admin::keys::{KeyFlows, KeyRequest, OwnerRef};
 use litellm_domain::authz::{Caller, KeyScope};
-use litellm_domain::ids::{ApiKeyId, ProjectId, ServiceAccountId, TeamId, UserId};
+use litellm_domain::ids::{AgentId, ApiKeyId, ProjectId, ServiceAccountId, TeamId, UserId};
 use litellm_domain::limits::LimitPolicy;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -31,6 +31,7 @@ where
 {
     Router::new()
         .route("/admin/v1/keys", post(create::<Au, K>))
+        .route("/admin/v1/agents/{id}/keys", post(create_agent::<Au, K>))
         .route("/admin/v1/keys/{id}/rotate", post(rotate::<Au, K>))
         .route("/admin/v1/keys/{id}/claim", post(claim::<Au, K>))
         .route("/admin/v1/keys/{id}/revoke", post(revoke::<Au, K>))
@@ -86,6 +87,10 @@ struct CreateBody {
     allowed_cidrs: Option<Vec<IpNet>>,
     #[serde(default)]
     allowed_routes: Option<Vec<String>>,
+    /// The cache controls a request through the key may set: `no-cache`, `no-store`, `ttl`,
+    /// `s-maxage`. Absent: every cache control; an empty list: none.
+    #[serde(default)]
+    allowed_cache_controls: Option<Vec<String>>,
 }
 
 fn caller_user(caller: &AdminCaller) -> Result<UserId, AdminError> {
@@ -149,6 +154,7 @@ fn request_of(body: CreateBody, caller: &AdminCaller) -> Result<KeyRequest, Admi
         rotation_interval: body.rotation_interval_seconds.map(Duration::from_secs),
         allowed_cidrs: body.allowed_cidrs,
         allowed_routes: body.allowed_routes,
+        allowed_cache_controls: body.allowed_cache_controls,
     })
 }
 
@@ -172,6 +178,28 @@ async fn create<Au: AdminAuthority, K: KeyFlows>(
     let made = st
         .service
         .create(&caller.actor, request, &idem, &raw)
+        .await?;
+    Ok(issued(made.key, made.secret.expose()))
+}
+
+#[utoipa::path(post, path = "/admin/v1/agents/{id}/keys", tag = "keys", operation_id = "agent_keys_create", request_body = CreateBody, params(("id" = String, Path), ("Idempotency-Key" = String, Header, description = "1 to 255 bytes; required")), responses((status = 201, description = "The key acting as the agent; its secret is in this response only", body = crate::admin::openapi::IssuedSecret), (status = 409, description = "secret_already_issued, with the key id", body = crate::admin::openapi::ErrorEnvelope), (status = 422, description = "idempotency_mismatch or validation_failed", body = crate::admin::openapi::ErrorEnvelope), (status = 403, body = crate::admin::openapi::ErrorEnvelope)))]
+async fn create_agent<Au: AdminAuthority, K: KeyFlows>(
+    State(st): State<Group<Au, K>>,
+    caller: AdminCaller,
+    idem: IdempotencyKey,
+    Path(id): Path<String>,
+    req: Request,
+) -> Result<Response, AdminError> {
+    let idem = idem.require()?;
+    let agent: AgentId = path_id(&id)?;
+    let (parts, body) = req.into_parts();
+    let raw: Value = json_body(&parts.headers, body).await?;
+    let parsed_body: CreateBody = serde_json::from_value(raw.clone())
+        .map_err(|_| AdminError::bad_request("the body is not a valid request"))?;
+    let request = request_of(parsed_body, &caller)?;
+    let made = st
+        .service
+        .create_agent(&caller.actor, agent, request, &idem, &raw)
         .await?;
     Ok(issued(made.key, made.secret.expose()))
 }
@@ -257,6 +285,7 @@ use axum::extract::RawQuery;
 use axum::routing::get;
 use litellm_app::admin::key_views::{BulkStart, KeyListFilter, KeyPatch, KeyRow, KeyViewFlows};
 
+use super::etag::with_etag;
 use super::extract::{IfMatch, Page};
 use super::{ok, query_param};
 
@@ -294,14 +323,18 @@ fn key_json(key: &KeyRow) -> Value {
         "allowed_models": key.allowed_models,
         "allowed_tags": key.allowed_tags,
         "default_tags": key.default_tags,
+        "allowed_agents": key.allowed_agents,
         "expires_at": key.expires_at.map(|at| at.to_string()),
         "origin": key.origin,
+        "disable_global_guardrails": key.disable_global_guardrails,
+
+        "agent_id": key.agent,
         "version": key.version,
         "deleted": key.deleted,
     })
 }
 
-#[utoipa::path(get, path = "/admin/v1/keys", tag = "keys", operation_id = "keys_list", params(("q" = Option<String>, Query), ("state" = Option<String>, Query, description = "deleted"), ("owner" = Option<String>, Query, description = "me"), ("project_id" = Option<String>, Query), ("cursor" = Option<String>, Query), ("limit" = Option<u32>, Query)), responses((status = 200, body = crate::admin::openapi::KeyPage), (status = 400, body = crate::admin::openapi::ErrorEnvelope)))]
+#[utoipa::path(get, path = "/admin/v1/keys", tag = "keys", operation_id = "keys_list", params(("q" = Option<String>, Query), ("state" = Option<String>, Query, description = "deleted"), ("owner" = Option<String>, Query, description = "me"), ("project_id" = Option<String>, Query), ("team_id" = Option<String>, Query, description = "only the keys of this team, within the caller's visible scope"), ("agent_id" = Option<String>, Query, description = "only the keys acting as this agent"), ("cursor" = Option<String>, Query), ("limit" = Option<u32>, Query)), responses((status = 200, body = crate::admin::openapi::KeyPage), (status = 400, body = crate::admin::openapi::ErrorEnvelope)))]
 async fn list<Au: AdminAuthority, V: KeyViewFlows>(
     State(st): State<Group<Au, V>>,
     caller: AdminCaller,
@@ -318,6 +351,8 @@ async fn list<Au: AdminAuthority, V: KeyViewFlows>(
             Some(_) => return Err(AdminError::bad_request("`state` is `deleted` or absent")),
         },
         project: query_param::<ProjectId>(&query, "project_id")?,
+        team: query_param::<TeamId>(&query, "team_id")?,
+        agent: query_param::<AgentId>(&query, "agent_id")?,
         owner: match owner.as_deref() {
             None => None,
             Some("me") => Some(caller_user(&caller)?),
@@ -354,11 +389,7 @@ async fn read<Au: AdminAuthority, V: KeyViewFlows>(
     Path(id): Path<String>,
 ) -> Result<Response, AdminError> {
     let key = st.service.get(&caller.actor, path_id(&id)?).await?;
-    let mut resp = ok(&key_json(&key));
-    if let Ok(etag) = http::HeaderValue::from_str(&format!("\"{}\"", key.version)) {
-        resp.headers_mut().insert(http::header::ETAG, etag);
-    }
-    Ok(resp)
+    Ok(with_etag(ok(&key_json(&key)), key.version))
 }
 
 #[derive(Deserialize, Default, utoipa::ToSchema)]
@@ -371,11 +402,40 @@ struct PatchBody {
     policies: Option<Vec<String>>,
     allowed_prompts: Option<Vec<String>>,
     allowed_search_tools: Option<Vec<String>>,
+    /// Absent: unchanged; null: back to the default (no list); a list: the new list.
+    #[serde(default, deserialize_with = "nullable_list")]
+    #[schema(value_type = Option<Vec<String>>)]
+    allowed_passthrough_routes: Option<Option<Vec<String>>>,
+    #[serde(default, deserialize_with = "nullable_list")]
+    #[schema(value_type = Option<Vec<String>>)]
+    denied_passthrough_routes: Option<Option<Vec<String>>>,
+    disable_global_guardrails: Option<bool>,
+    /// Absent: unchanged; null: no restriction; a list of agent ids: the agents the key may reach.
+    #[serde(default, deserialize_with = "nullable_list")]
+    #[schema(value_type = Option<Vec<String>>)]
+    allowed_agents: Option<Option<Vec<String>>>,
 }
 
-impl From<PatchBody> for KeyPatch {
-    fn from(body: PatchBody) -> KeyPatch {
-        KeyPatch {
+fn nullable_list<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<Vec<String>>>, D::Error> {
+    <Option<Vec<String>> as Deserialize>::deserialize(deserializer).map(Some)
+}
+
+impl TryFrom<PatchBody> for KeyPatch {
+    type Error = AdminError;
+
+    fn try_from(body: PatchBody) -> Result<KeyPatch, AdminError> {
+        let allowed_agents = match body.allowed_agents {
+            None => None,
+            Some(None) => Some(None),
+            Some(Some(ids)) => Some(Some(
+                ids.iter()
+                    .map(|id| parsed::<AgentId>(id, "allowed_agents"))
+                    .collect::<Result<Vec<_>, _>>()?,
+            )),
+        };
+        Ok(KeyPatch {
             name: body.name,
             allowed_models: body.allowed_models,
             allowed_tags: body.allowed_tags,
@@ -383,7 +443,11 @@ impl From<PatchBody> for KeyPatch {
             policies: body.policies,
             allowed_prompts: body.allowed_prompts,
             allowed_search_tools: body.allowed_search_tools,
-        }
+            allowed_passthrough_routes: body.allowed_passthrough_routes,
+            denied_passthrough_routes: body.denied_passthrough_routes,
+            disable_global_guardrails: body.disable_global_guardrails,
+            allowed_agents,
+        })
     }
 }
 
@@ -400,13 +464,9 @@ async fn update<Au: AdminAuthority, V: KeyViewFlows>(
     let patch: PatchBody = json_body(&parts.headers, body).await?;
     let new_version = st
         .service
-        .update(&caller.actor, path_id(&id)?, version, patch.into())
+        .update(&caller.actor, path_id(&id)?, version, patch.try_into()?)
         .await?;
-    let mut resp = ok(&json!({"version": new_version}));
-    if let Ok(etag) = http::HeaderValue::from_str(&format!("\"{new_version}\"")) {
-        resp.headers_mut().insert(http::header::ETAG, etag);
-    }
-    Ok(resp)
+    Ok(with_etag(ok(&json!({"version": new_version})), new_version))
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -452,11 +512,14 @@ async fn bulk_update<Au: AdminAuthority, V: KeyViewFlows>(
     for item in body.items {
         let outcome = match path_id::<ApiKeyId>(&item.id) {
             Err(error) => Err(error),
-            Ok(id) => st
-                .service
-                .update(&caller.actor, id, item.version, item.patch.into())
-                .await
-                .map_err(AdminError::from),
+            Ok(id) => match KeyPatch::try_from(item.patch) {
+                Err(error) => Err(error),
+                Ok(patch) => st
+                    .service
+                    .update(&caller.actor, id, item.version, patch)
+                    .await
+                    .map_err(AdminError::from),
+            },
         };
         results.push(match outcome {
             Ok(version) => json!({"id": item.id, "ok": true, "version": version}),

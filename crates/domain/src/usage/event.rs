@@ -78,6 +78,10 @@ pub struct UsageEvent {
     /// nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub controls: Option<EventControls>,
+    /// The event was written by a ledger import after a point-in-time restore. Its `event_id` is
+    /// the original one, so a destination that deduplicates by event id drops the repeat.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub imported: bool,
 }
 
 /// The request-level logging controls that survive the policy and licence checks (§8.19.5,
@@ -213,4 +217,30 @@ impl AgentAttribution {
     pub fn billing(&self) -> Option<AgentId> {
         self.actor.or(self.target)
     }
+}
+
+/// The end of a request whose attempts all failed upstream (the `request_end` event, design
+/// §8.19.4): what a trace needs to close the request's root span, which no attempt's event can
+/// do because none is known to be the last when it settles. It carries no usage and no cost.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequestEnd {
+    pub request_id: RequestId,
+    /// The request this one was made for, when it is a sub-call: its root hangs under the parent's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_request_id: Option<RequestId>,
+    pub org: OrgId,
+    pub team: TeamId,
+    /// The key the request came in on, so a key-scoped destination receives the event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<ApiKeyId>,
+    /// What the request asked of the destinations, the same value its usage events carry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controls: Option<EventControls>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<TraceRef>,
+    pub received: jiff::Timestamp,
+    pub completed: jiff::Timestamp,
+    /// The class of the failure the request ended with.
+    pub error: ErrorClass,
 }

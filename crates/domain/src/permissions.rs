@@ -72,7 +72,6 @@ resource_names! {
     McpOpenapiSpecs => "mcp_openapi_specs",
     McpStdioSpecs => "mcp_stdio_specs",
     McpToolsets => "mcp_toolsets",
-    McpAccessGroups => "mcp_access_groups",
     McpGrants => "mcp_grants",
     McpSubmissions => "mcp_submissions",
     McpSessions => "mcp_sessions",
@@ -102,6 +101,7 @@ resource_names! {
     Skills => "skills",
     SubscriptionAccounts => "subscription_accounts",
     UiPlugins => "ui_plugins",
+    VectorStores => "vector_stores",
     Projects => "projects",
     Analytics => "analytics",
     Settings => "settings",
@@ -121,6 +121,7 @@ resource_names! {
     Cache => "cache",
     JobRuns => "job_runs",
     ProviderConnections => "provider_connections",
+    Workflows => "workflows",
 }
 
 /// The permission name of `action`: `<resource>:read` and `<resource>:write` for the resource
@@ -221,4 +222,55 @@ pub fn grantable_capabilities(
         Some(missing) => Err(*missing),
         None => Ok(()),
     }
+}
+
+/// The permission names a plain holder of `role` has where the role applies (design §8.11 model):
+/// the platform roles platform-wide, an organization role in an organization, the team roles in a
+/// team (a member for its own objects), a project administrator in a project. Placeholder ids
+/// stand for the scope, since only the shape of the role matters here.
+pub fn role_permissions(role: crate::authz::Role) -> BTreeSet<&'static str> {
+    use crate::authz::{Caller, Role, RoleGrant, RoleScope, Subject, Target};
+    use crate::ids::{OrgId, ProjectId, TeamId, UserId};
+    let nil = ulid::Ulid::nil();
+    let (org, team, project, user) = (
+        OrgId::new(nil),
+        TeamId::new(nil),
+        ProjectId::new(nil),
+        UserId::new(nil),
+    );
+    let (scope, at) = match role {
+        Role::PlatformAdmin | Role::PlatformViewer | Role::BillingAdmin => {
+            (RoleScope::Platform, Target::default())
+        }
+        Role::OrgAdmin => (
+            RoleScope::Org(org),
+            Target {
+                org: Some(org),
+                ..Target::default()
+            },
+        ),
+        Role::TeamAdmin | Role::Member | Role::Viewer => (
+            RoleScope::Team(team),
+            Target {
+                org: Some(org),
+                team: Some(team),
+                owner_user: (role == Role::Member).then_some(user),
+                ..Target::default()
+            },
+        ),
+        Role::ProjectAdmin => (
+            RoleScope::Project(project),
+            Target {
+                org: Some(org),
+                team: Some(team),
+                project: Some(project),
+                ..Target::default()
+            },
+        ),
+    };
+    let subject = Subject {
+        caller: Caller::Session { user },
+        grants: vec![RoleGrant { role, scope }],
+    };
+    permissions_of(&subject, &at)
 }

@@ -9,14 +9,28 @@ use litellm_domain::mcp::server::{McpServerDef, ProtocolPin, UpstreamTransport};
 use litellm_domain::mcp::session::UpstreamRef;
 use litellm_infra_http::{Egress, HttpClients, UrlPolicy};
 use litellm_ports::mcp::{
-    CallContext, ConnectError, CredentialSource, ItemPage, ResolvedCredential, ToolPage,
-    UpstreamClient, UpstreamConnector, UpstreamError,
+    CallContext, ConnectError, CredentialSource, ItemPage, ResolvedCredential, ServerRequestCaps,
+    ServerRequestHandler, ToolPage, ToolResume, UpstreamClient, UpstreamConnector, UpstreamError,
+    UpstreamNotice, UpstreamNoticeSink, UpstreamServerRef,
 };
-use rmcp::ServiceExt;
-use rmcp::model::ClientConfig;
-use rmcp::service::{RoleClient, RunningService, ServiceError};
+use rmcp::model::{
+    ClientConfig, ElicitRequestParams, ElicitResult, ErrorCode, ProgressNotificationParam,
+    ResourceUpdatedNotificationParam,
+};
+#[allow(
+    deprecated,
+    reason = "sampling, roots and logging are deprecated in the newest protocol, older servers still send them"
+)]
+use rmcp::model::{
+    CreateMessageRequestParams, CreateMessageResult, ListRootsResult,
+    LoggingMessageNotificationParam,
+};
+use rmcp::service::{
+    NotificationContext, RequestContext, RoleClient, RunningService, ServiceError,
+};
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::{ClientHandler, ErrorData, ServiceExt};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -49,7 +63,7 @@ struct PooledKey {
 /// A live upstream connection. It is only ever handed to a caller presenting the credential
 /// fingerprint it was opened with.
 struct Pooled {
-    service: RunningService<RoleClient, ClientConfig>,
+    service: RunningService<RoleClient, GatewayClientHandler>,
     backend: Option<GatewayHttpBackend>,
     failure: FailureSlot,
     definition: [u8; 32],
@@ -62,6 +76,7 @@ pub struct McpUpstreamConnector {
     clients: HttpClients,
     cfg: ConnectorConfig,
     pool: moka::sync::Cache<PooledKey, Arc<Pooled>>,
+    notices: Option<Arc<dyn UpstreamNoticeSink>>,
 }
 
 impl McpUpstreamConnector {
@@ -70,7 +85,19 @@ impl McpUpstreamConnector {
             .max_capacity(cfg.max_pooled)
             .time_to_idle(cfg.idle_ttl)
             .build();
-        McpUpstreamConnector { clients, cfg, pool }
+        McpUpstreamConnector {
+            clients,
+            cfg,
+            pool,
+            notices: None,
+        }
+    }
+
+    /// Passes what the servers of pooled connections announce (`list_changed`, resource updates,
+    /// log lines) to `sink`.
+    pub fn with_notices(mut self, sink: Arc<dyn UpstreamNoticeSink>) -> McpUpstreamConnector {
+        self.notices = Some(sink);
+        self
     }
 
     async fn connect_inner(
@@ -83,7 +110,9 @@ impl McpUpstreamConnector {
         check_credential_scope(server, cred)?;
         let credential_fp = credential_fingerprint(cred);
         let definition = definition_digest(server);
+        let per_call = ctx.server_requests.as_ref();
         if let Some(found) = session
+            .filter(|_| per_call.is_none())
             .filter(|r| r.credential_fp == credential_fp)
             .and_then(|r| {
                 let key = pooled_key(server, &r.upstream_session_id, credential_fp);
@@ -96,12 +125,12 @@ impl McpUpstreamConnector {
         let pooled = Arc::new(
             tokio::time::timeout(
                 ctx.deadline,
-                self.open(server, cred, credential_fp, definition),
+                self.open(server, cred, credential_fp, definition, per_call),
             )
             .await
             .map_err(|_| ConnectError::Timeout)??,
         );
-        if let Some(id) = pooled.session_id() {
+        if let Some(id) = pooled.session_id().filter(|_| per_call.is_none()) {
             self.pool
                 .insert(pooled_key(server, &id, credential_fp), Arc::clone(&pooled));
         }
@@ -114,6 +143,7 @@ impl McpUpstreamConnector {
         cred: &ResolvedCredential,
         credential_fp: [u8; 32],
         definition: [u8; 32],
+        requests: Option<&litellm_ports::mcp::ServerRequests>,
     ) -> Result<Pooled, ConnectError> {
         let url = server
             .url
@@ -131,7 +161,26 @@ impl McpUpstreamConnector {
                 .map_err(|_| ConnectError::Blocked)?,
         };
         let pool_key = (!cred.headers.is_empty()).then(|| hex_of(&credential_fp));
-        let info = client_info(server.protocol)?;
+        let handler = GatewayClientHandler {
+            info: client_info(
+                server.protocol,
+                requests.map(|r| r.capabilities).unwrap_or_default(),
+            )?,
+            requests: requests.map(|r| Arc::clone(&r.handler)),
+            pooled: self
+                .notices
+                .as_ref()
+                .filter(|_| requests.is_none())
+                .map(|sink| {
+                    (
+                        UpstreamServerRef {
+                            owner_org: server.owner_org,
+                            name: server.name.clone(),
+                        },
+                        Arc::clone(sink),
+                    )
+                }),
+        };
         let limits = self.cfg.limits;
         match server.transport {
             UpstreamTransport::Http => {
@@ -154,7 +203,7 @@ impl McpUpstreamConnector {
                 config.reinit_on_expired_session = false;
                 config.max_sse_event_size = limits.max_sse_event_bytes;
                 let transport = StreamableHttpClientTransport::with_client(backend.clone(), config);
-                let service = serve(info, transport, &failure, limits.request_timeout).await?;
+                let service = serve(handler, transport, &failure, limits.request_timeout).await?;
                 Ok(Pooled {
                     service,
                     backend: Some(backend),
@@ -179,7 +228,7 @@ impl McpUpstreamConnector {
                 .await
                 .map_err(connect_error_of_sse)?;
                 let failure = transport.failure_slot();
-                let service = serve(info, transport, &failure, limits.request_timeout).await?;
+                let service = serve(handler, transport, &failure, limits.request_timeout).await?;
                 Ok(Pooled {
                     service,
                     backend: None,
@@ -208,16 +257,16 @@ impl UpstreamConnector for McpUpstreamConnector {
 }
 
 async fn serve<T, E, A>(
-    info: ClientConfig,
+    handler: GatewayClientHandler,
     transport: T,
     failure: &FailureSlot,
     timeout: Duration,
-) -> Result<RunningService<RoleClient, ClientConfig>, ConnectError>
+) -> Result<RunningService<RoleClient, GatewayClientHandler>, ConnectError>
 where
     T: rmcp::transport::IntoTransport<RoleClient, E, A>,
     E: std::error::Error + Send + Sync + 'static,
 {
-    match tokio::time::timeout(timeout, info.serve(transport)).await {
+    match tokio::time::timeout(timeout, handler.serve(transport)).await {
         Err(_) => Err(ConnectError::Timeout),
         Ok(Ok(service)) => Ok(service),
         Ok(Err(_)) => Err(failure
@@ -238,7 +287,147 @@ fn connect_error_of_sse(err: SseError) -> ConnectError {
     }
 }
 
-fn client_info(pin: ProtocolPin) -> Result<ClientConfig, ConnectError> {
+/// The client capabilities a connection declares: none for a pooled connection, which only
+/// reads catalogs and serves calls of servers that ask nothing of the gateway.
+fn capabilities_of(caps: ServerRequestCaps) -> Value {
+    let mut map = serde_json::Map::new();
+    if caps.sampling {
+        map.insert("sampling".to_owned(), json!({}));
+    }
+    if caps.elicitation {
+        map.insert("elicitation".to_owned(), json!({ "form": {}, "url": {} }));
+    }
+    if caps.roots {
+        map.insert("roots".to_owned(), json!({}));
+    }
+    Value::Object(map)
+}
+
+/// The client side of an upstream connection. A connection of a call whose server may ask for
+/// sampling or elicitation carries that call's `ServerRequestHandler`; every other connection has
+/// none and answers such requests with "method not found".
+struct GatewayClientHandler {
+    info: ClientConfig,
+    requests: Option<Arc<dyn ServerRequestHandler>>,
+    /// Where a pooled connection reports what its server announces.
+    pooled: Option<(UpstreamServerRef, Arc<dyn UpstreamNoticeSink>)>,
+}
+
+fn rpc_error(error: litellm_ports::mcp::ServerRequestError) -> ErrorData {
+    let code = i32::try_from(error.code).unwrap_or(ErrorCode::INTERNAL_ERROR.0);
+    ErrorData::new(ErrorCode(code), error.message, None)
+}
+
+fn no_such_request() -> ErrorData {
+    ErrorData::new(ErrorCode::METHOD_NOT_FOUND, "method not found", None)
+}
+
+fn unreadable() -> ErrorData {
+    ErrorData::new(
+        ErrorCode::INTERNAL_ERROR,
+        "the request is not readable",
+        None,
+    )
+}
+
+impl GatewayClientHandler {
+    fn handler(&self) -> Result<&Arc<dyn ServerRequestHandler>, ErrorData> {
+        self.requests.as_ref().ok_or_else(no_such_request)
+    }
+
+    async fn notice<T: serde::Serialize>(&self, kind: UpstreamNotice, params: &T) {
+        let Ok(params) = serde_json::to_value(params) else {
+            return;
+        };
+        match (&self.requests, &self.pooled) {
+            (Some(handler), _) => handler.notice(kind, params).await,
+            (None, Some((server, sink))) => sink.notice(server, kind, params),
+            (None, None) => {}
+        }
+    }
+}
+
+#[allow(
+    deprecated,
+    reason = "sampling, roots and logging are deprecated in the newest protocol, older servers still send them"
+)]
+impl ClientHandler for GatewayClientHandler {
+    fn get_info(&self) -> ClientConfig {
+        self.info.clone()
+    }
+
+    async fn create_message(
+        &self,
+        params: CreateMessageRequestParams,
+        _context: RequestContext<RoleClient>,
+    ) -> Result<CreateMessageResult, ErrorData> {
+        let handler = self.handler()?;
+        let params = serde_json::to_value(&params).map_err(|_| unreadable())?;
+        let result = handler.create_message(params).await.map_err(rpc_error)?;
+        serde_json::from_value(result).map_err(|_| unreadable())
+    }
+
+    async fn create_elicitation(
+        &self,
+        request: ElicitRequestParams,
+        _context: RequestContext<RoleClient>,
+    ) -> Result<ElicitResult, ErrorData> {
+        let handler = self.handler()?;
+        let params = serde_json::to_value(&request).map_err(|_| unreadable())?;
+        let result = handler.elicit(params).await.map_err(rpc_error)?;
+        serde_json::from_value(result).map_err(|_| unreadable())
+    }
+
+    async fn list_roots(
+        &self,
+        _context: RequestContext<RoleClient>,
+    ) -> Result<ListRootsResult, ErrorData> {
+        let handler = self.handler()?;
+        let result = handler.list_roots().await.map_err(rpc_error)?;
+        serde_json::from_value(result).map_err(|_| unreadable())
+    }
+
+    async fn on_progress(
+        &self,
+        params: ProgressNotificationParam,
+        _context: NotificationContext<RoleClient>,
+    ) {
+        self.notice(UpstreamNotice::Progress, &params).await;
+    }
+
+    async fn on_logging_message(
+        &self,
+        params: LoggingMessageNotificationParam,
+        _context: NotificationContext<RoleClient>,
+    ) {
+        self.notice(UpstreamNotice::Message, &params).await;
+    }
+
+    async fn on_resource_updated(
+        &self,
+        params: ResourceUpdatedNotificationParam,
+        _context: NotificationContext<RoleClient>,
+    ) {
+        self.notice(UpstreamNotice::ResourceUpdated, &params).await;
+    }
+
+    async fn on_resource_list_changed(&self, _context: NotificationContext<RoleClient>) {
+        self.notice(UpstreamNotice::ResourcesListChanged, &json!({}))
+            .await;
+    }
+
+    async fn on_tool_list_changed(&self, _context: NotificationContext<RoleClient>) {
+        self.notice(UpstreamNotice::ToolsListChanged, &json!({}))
+            .await;
+    }
+
+    async fn on_prompt_list_changed(&self, _context: NotificationContext<RoleClient>) {
+        self.notice(UpstreamNotice::PromptsListChanged, &json!({}))
+            .await;
+    }
+}
+
+fn client_info(pin: ProtocolPin, caps: ServerRequestCaps) -> Result<ClientConfig, ConnectError> {
     let version = match pin {
         ProtocolPin::Auto => serde_json::to_value(rmcp::model::ProtocolVersion::default())
             .map_err(|_| ConnectError::Protocol("protocol version".to_owned()))?,
@@ -246,7 +435,7 @@ fn client_info(pin: ProtocolPin) -> Result<ClientConfig, ConnectError> {
     };
     serde_json::from_value(json!({
         "protocolVersion": version,
-        "capabilities": {},
+        "capabilities": capabilities_of(caps),
         "clientInfo": {"name": CLIENT_NAME, "version": env!("CARGO_PKG_VERSION")},
     }))
     .map_err(|_| ConnectError::Protocol("client info".to_owned()))
@@ -263,7 +452,7 @@ fn pooled_key(server: &McpServerDef, upstream_session: &str, credential_fp: [u8;
 
 /// Org-private servers never run on platform credentials, and a credential bound to one
 /// organization never reaches another organization's server.
-fn check_credential_scope(
+pub(crate) fn check_credential_scope(
     server: &McpServerDef,
     cred: &ResolvedCredential,
 ) -> Result<(), ConnectError> {
@@ -323,7 +512,7 @@ fn len_prefixed(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-fn hex_of(bytes: &[u8]) -> String {
+pub(crate) fn hex_of(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -377,6 +566,19 @@ fn json_of<T: serde::Serialize>(value: &T) -> Result<Value, UpstreamError> {
         .map_err(|_| UpstreamError::Protocol("unserializable upstream result".to_owned()))
 }
 
+/// The resume fields of a `tools/call` next to its name and arguments (2026-07-28).
+pub(crate) fn with_resume(mut params: Value, resume: Option<&ToolResume>) -> Value {
+    if let (Some(resume), Value::Object(map)) = (resume, &mut params) {
+        if let Some(state) = &resume.request_state {
+            map.insert("requestState".to_owned(), Value::String(state.clone()));
+        }
+        if let Some(responses) = &resume.input_responses {
+            map.insert("inputResponses".to_owned(), responses.clone());
+        }
+    }
+    params
+}
+
 fn arguments_object(arguments: Option<Value>) -> Result<Option<Value>, UpstreamError> {
     match arguments {
         None | Some(Value::Object(_)) => Ok(arguments),
@@ -391,17 +593,6 @@ fn next_cursor(value: &Value) -> Option<String> {
         .get("nextCursor")
         .and_then(Value::as_str)
         .map(str::to_owned)
-}
-
-fn tool_of(value: &Value) -> Option<ToolDef> {
-    Some(ToolDef {
-        name: value.get("name")?.as_str()?.to_owned(),
-        description: value
-            .get("description")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        input_schema: value.get("inputSchema").cloned().unwrap_or(Value::Null),
-    })
 }
 
 fn items_of(value: &Value, key: &str) -> Vec<Value> {
@@ -433,7 +624,7 @@ impl UpstreamClient for Pooled {
             Ok(ToolPage {
                 tools: items_of(&value, "tools")
                     .iter()
-                    .filter_map(tool_of)
+                    .filter_map(ToolDef::from_wire)
                     .collect(),
                 next_cursor: next_cursor(&value),
             })
@@ -444,11 +635,29 @@ impl UpstreamClient for Pooled {
         &'a self,
         name: &'a str,
         arguments: Option<Value>,
+        resume: Option<&'a ToolResume>,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<Value, UpstreamError>> {
+        self.call_tool_with_meta(name, arguments, resume, None, cancel)
+    }
+
+    fn call_tool_with_meta<'a>(
+        &'a self,
+        name: &'a str,
+        arguments: Option<Value>,
+        resume: Option<&'a ToolResume>,
+        meta: Option<Value>,
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<Value, UpstreamError>> {
         Box::pin(async move {
-            let request =
-                params(json!({ "name": name, "arguments": arguments_object(arguments)? }))?;
+            let mut body = with_resume(
+                json!({ "name": name, "arguments": arguments_object(arguments)? }),
+                resume,
+            );
+            if let (Some(meta), Value::Object(map)) = (meta, &mut body) {
+                map.insert("_meta".to_owned(), meta);
+            }
+            let request = params(body)?;
             let result = self
                 .run(cancel, self.service.peer().call_tool(request))
                 .await?;
@@ -555,6 +764,19 @@ impl UpstreamClient for Pooled {
         Box::pin(async move {
             let request = params(json!({ "uri": uri }))?;
             self.run(cancel, self.service.peer().subscribe(request))
+                .await
+        })
+    }
+
+    #[allow(deprecated, reason = "logging is deprecated in the newest protocol")]
+    fn set_level<'a>(
+        &'a self,
+        level: &'a str,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<(), UpstreamError>> {
+        Box::pin(async move {
+            let request = params(json!({ "level": level }))?;
+            self.run(cancel, self.service.peer().set_level(request))
                 .await
         })
     }

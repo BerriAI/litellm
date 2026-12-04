@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -38,33 +38,43 @@ use ulid::Ulid;
 use crate::support::{LogBuf, bounded};
 
 mod a2a_routes;
-mod search_routes;
+mod admin_header_auth;
 mod admission_http;
-mod alerting;
-mod apply_guardrail;
 mod agents_list_routes;
+pub(crate) mod alerting;
+mod apply_guardrail;
+mod capability_switch;
+mod claude_code_gateway;
+mod compliance_routes;
 mod decisions;
 mod error;
-mod guardrail_errors;
-mod guardrail_lists;
-mod guardrails;
-mod inference;
-mod integrations;
-mod ops;
-mod platform_errors;
-mod session_summary;
-mod skills_routes;
 mod files_routes;
+mod gateway_headers;
 mod gemini_routes;
+mod guardrail_errors;
+pub(crate) mod guardrail_lists;
+pub(crate) mod guardrails;
 mod harness;
+mod inference;
+pub(crate) mod integrations;
+mod legacy_route_parity;
 mod media_routes;
 mod memory_routes;
+mod openapi_doc;
+mod ops;
 mod passthrough_routes;
 mod passthrough_ws_routes;
+mod platform_errors;
+mod rag_routes;
 mod realtime_routes;
-mod openapi_doc;
+mod request_log_mw;
 mod resources_routes;
 mod responses_routes;
+mod search_routes;
+mod session_summary;
+mod skills_routes;
+mod tool_loop_routes;
+mod traces_routes;
 mod workflows_routes;
 
 type TestReloader = Reloader<PgSnapshotSource, PgCatalogStore, SystemClock>;
@@ -254,7 +264,6 @@ async fn wait_watch(rx: &mut tokio::sync::watch::Receiver<bool>, want: bool, wit
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn missing_active_kek_makes_instance_not_ready() {
     bounded(async {
         let logs = LogBuf::default();
@@ -299,7 +308,6 @@ async fn missing_active_kek_makes_instance_not_ready() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn publisher_feeds_watch() {
     bounded(async {
         let mut e = env("ready_publisher").await;
@@ -327,7 +335,6 @@ async fn publisher_feeds_watch() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn live_is_200_until_shutdown() {
     bounded(async {
         let e = env("ready_live").await;
@@ -348,7 +355,6 @@ async fn live_is_200_until_shutdown() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn ready_is_503_while_starting_and_200_after_sync() {
     bounded(async {
         let mut e = env("ready_starting").await;
@@ -380,7 +386,6 @@ async fn ready_is_503_while_starting_and_200_after_sync() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn ready_requires_recent_postgres_probe() {
     bounded(async {
         let mut e = env("ready_probe_age").await;
@@ -404,7 +409,6 @@ async fn ready_requires_recent_postgres_probe() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn sync_replication_unavailable_is_not_ready() {
     bounded(async {
         let mut e = env("ready_sync_repl").await;
@@ -433,7 +437,6 @@ async fn sync_replication_unavailable_is_not_ready() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn redis_down_is_degraded_but_ready() {
     bounded(async {
         let mut e = env("ready_redis").await;
@@ -452,7 +455,6 @@ async fn redis_down_is_degraded_but_ready() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn stale_config_after_deadline_is_not_ready() {
     bounded(async {
         let mut e = env("ready_stale").await;
@@ -482,7 +484,6 @@ async fn stale_config_after_deadline_is_not_ready() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn shutting_down_makes_both_probes_503() {
     bounded(async {
         let mut e = env("ready_shutdown").await;
@@ -516,7 +517,6 @@ fn assert_options_headers(headers: &HeaderMap, path: &str) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn options_return_allow_header() {
     bounded(async {
         let e = env("ready_options").await;
@@ -555,7 +555,6 @@ fn post_request(path: &str, body: Body, content_length: Option<usize>) -> Reques
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn body_over_limit_is_413() {
     bounded(async {
         let e = env("inbound_body").await;
@@ -623,7 +622,6 @@ async fn hang(gate: Arc<Gate>) -> &'static str {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn concurrency_limit_sheds_with_503_but_health_is_exempt() {
     bounded(async {
         let e = env("inbound_concurrency").await;
@@ -667,7 +665,6 @@ async fn concurrency_limit_sheds_with_503_but_health_is_exempt() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn streaming_body_holds_its_concurrency_slot() {
     bounded(async {
         let e = env("inbound_streaming").await;
@@ -742,7 +739,6 @@ fn cors_headers(headers: &HeaderMap) -> Vec<String> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn cors_default_adds_no_headers_and_configured_origin_is_allowed() {
     bounded(async {
         let e = env("inbound_cors").await;
@@ -810,10 +806,233 @@ fn ready_status_names_match_the_wire_contract() {
         ReadyStatus::Ready,
         ReadyStatus::NotReady,
         ReadyStatus::ShuttingDown,
+        ReadyStatus::Maintenance,
     ]
     .map(ReadyStatus::as_str);
     assert_eq!(
         names.into_iter().collect::<BTreeSet<_>>(),
-        BTreeSet::from(["starting", "ready", "not_ready", "shutting_down"])
+        BTreeSet::from([
+            "starting",
+            "ready",
+            "not_ready",
+            "shutting_down",
+            "maintenance"
+        ])
     );
 }
+
+/// The session side of the management authentication in the route tests of the P8 admin routers: a
+/// cookie names an actor, and an unsafe method needs the CSRF header to equal the CSRF cookie, as
+/// `Sessions` requires.
+pub(crate) struct CookieSessions(BTreeMap<String, litellm_app::admin::Actor>);
+
+impl litellm_app::identity::sessions::SessionFlows for CookieSessions {
+    async fn authenticate(
+        &self,
+        session_id: &SecretValue,
+        csrf_header: Option<&SecretValue>,
+        csrf_cookie: Option<&SecretValue>,
+        unsafe_method: bool,
+        _ctx: &litellm_app::auth::RequestContext,
+    ) -> Result<litellm_app::admin::Actor, litellm_app::auth::AuthError> {
+        let actor = self
+            .0
+            .get(session_id.expose())
+            .cloned()
+            .ok_or(litellm_app::auth::AuthError::Unauthenticated)?;
+        let matched = matches!((csrf_header, csrf_cookie),
+            (Some(header), Some(cookie)) if header.expose() == cookie.expose());
+        if unsafe_method && !matched {
+            return Err(litellm_app::auth::AuthError::CsrfFailed);
+        }
+        Ok(actor)
+    }
+
+    async fn logout(
+        &self,
+        _session_id: &SecretValue,
+    ) -> Result<Option<url::Url>, litellm_app::identity::sessions::SessionError> {
+        Ok(None)
+    }
+}
+
+/// The management authentication of the P8 admin routers over a token table: the bearer token
+/// `t` names its actor, and the session cookie `sess-t` names the same one.
+pub(crate) fn admin_auth<A>(
+    keys: A,
+    tokens: &BTreeMap<String, litellm_app::admin::Actor>,
+) -> litellm_api_http::admin::extract::AdminAuth<A, CookieSessions>
+where
+    A: litellm_app::identity::api_auth::ApiAuthentication + 'static,
+{
+    let sessions = tokens
+        .iter()
+        .map(|(token, actor)| (format!("sess-{token}"), actor.clone()))
+        .collect();
+    litellm_api_http::admin::extract::AdminAuth::new(
+        Arc::new(keys),
+        Arc::new(CookieSessions(sessions)),
+        litellm_api_http::session::PublicEdge {
+            trusted_proxies: litellm_api_http::client_ip::TrustedProxies {
+                cidrs: Vec::new(),
+                xff_hops: 1,
+            },
+            cookies: litellm_api_http::session::CookieConfig {
+                secure: false,
+                domain: None,
+            },
+        },
+    )
+}
+
+/// One request to a moved router with exactly the credentials given.
+async fn raw(
+    app: &Router,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<serde_json::Value>,
+) -> StatusCode {
+    let mut builder = Request::builder().method(method).uri(path);
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    let body = match body {
+        Some(body) => {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            Body::from(body.to_string())
+        }
+        None => Body::empty(),
+    };
+    let mut req = builder.body(body).unwrap();
+    req.extensions_mut()
+        .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            [127, 0, 0, 1],
+            40_000,
+        ))));
+    app.clone().oneshot(req).await.unwrap().status()
+}
+
+/// What a moved router keeps of the management authentication (design 8.11): no credential is
+/// 401; a session holding the right reads with 200; a session without the right is refused with
+/// 403 on a write; a write with a session but without the CSRF token is refused; an API key keeps
+/// working as before. `reader` and `writer` name tokens of actors who may read and write the
+/// routes, `nobody` one with no grant at all.
+pub(crate) struct SessionRules<'a> {
+    pub(crate) read: &'a str,
+    pub(crate) write: &'a str,
+    pub(crate) body: serde_json::Value,
+    pub(crate) reader: &'a str,
+    pub(crate) writer: &'a str,
+    pub(crate) nobody: &'a str,
+    /// The statuses a write of the writer with the CSRF token may answer: the route's own answer,
+    /// whatever it is, as long as it is not an authentication refusal.
+    pub(crate) accepted: &'a [StatusCode],
+    /// What a caller with no right is told by the route: 403, or 404 where the route hides what a
+    /// caller may not see.
+    pub(crate) refused: StatusCode,
+}
+
+pub(crate) async fn assert_session_rules(app: &Router, rules: SessionRules<'_>) {
+    let cookie = |token: &str| format!("litellm_session=sess-{token}");
+    let with_csrf = |token: &str| {
+        (
+            format!("litellm_session=sess-{token}; litellm_csrf=c-1"),
+            "c-1".to_owned(),
+        )
+    };
+    assert_eq!(
+        raw(app, "GET", rules.read, &[], None).await,
+        StatusCode::UNAUTHORIZED,
+        "no credential"
+    );
+    assert_eq!(
+        raw(
+            app,
+            "GET",
+            rules.read,
+            &[("cookie", &cookie(rules.reader))],
+            None
+        )
+        .await,
+        StatusCode::OK,
+        "a session that holds the right reads"
+    );
+    assert_eq!(
+        raw(
+            app,
+            "GET",
+            rules.read,
+            &[("authorization", &format!("Bearer {}", rules.reader))],
+            None
+        )
+        .await,
+        StatusCode::OK,
+        "an API key that holds the right reads"
+    );
+    let (cookies, token) = with_csrf(rules.nobody);
+    assert_eq!(
+        raw(
+            app,
+            "POST",
+            rules.write,
+            &[("cookie", &cookies), ("x-csrf-token", &token)],
+            Some(rules.body.clone())
+        )
+        .await,
+        rules.refused,
+        "a session without the right is refused"
+    );
+    assert_eq!(
+        raw(
+            app,
+            "POST",
+            rules.write,
+            &[("authorization", &format!("Bearer {}", rules.nobody))],
+            Some(rules.body.clone())
+        )
+        .await,
+        rules.refused,
+        "an API key without the right is refused"
+    );
+    assert_eq!(
+        raw(
+            app,
+            "POST",
+            rules.write,
+            &[("cookie", &cookie(rules.writer))],
+            Some(rules.body.clone())
+        )
+        .await,
+        StatusCode::FORBIDDEN,
+        "a session write without the CSRF token is refused"
+    );
+    let (cookies, token) = with_csrf(rules.writer);
+    let accepted = raw(
+        app,
+        "POST",
+        rules.write,
+        &[("cookie", &cookies), ("x-csrf-token", &token)],
+        Some(rules.body),
+    )
+    .await;
+    assert!(
+        rules.accepted.contains(&accepted),
+        "a session write with the CSRF token reaches the route: {accepted}"
+    );
+}
+
+/// The token of a caller who holds no role at all.
+pub(crate) const NOBODY: &str = "tok-nobody";
+
+pub(crate) fn nobody() -> litellm_app::admin::Actor {
+    let user = litellm_domain::ids::UserId::new(Ulid::new());
+    litellm_app::admin::Actor {
+        subject: litellm_domain::authz::Subject {
+            caller: litellm_domain::authz::Caller::Session { user },
+            grants: Vec::new(),
+        },
+        audit_id: user.to_string(),
+    }
+}
+mod prioritization_header;

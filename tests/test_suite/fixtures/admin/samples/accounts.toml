@@ -1,0 +1,147 @@
+# Users, service accounts and end users (design §8.11.2). Users are gateway-wide, so their writes
+# are the platform administrator's (`caller = "platform"`); service accounts and end users belong
+# to the fixture organization and are written by its administrator. Every row is one audit row.
+# `accounts_sa_keep` is the owner of the keys of `keys.toml`. A fresh row is at version 1.
+
+[[step]]
+method = "POST"
+path = "/admin/v1/users"
+caller = "platform"
+body = { email = "accounts-one@example.test" }
+status = 201
+audit_rows = 1
+capture = { accounts_user = "id" }
+
+[[step]]
+method = "PATCH"
+path = "/admin/v1/users/${accounts_user}"
+caller = "platform"
+headers = { if-match = "1" }
+body = { display_name = "Accounts One" }
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/users/${accounts_user}/block"
+caller = "platform"
+body = {}
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/users/${accounts_user}/unblock"
+caller = "platform"
+body = {}
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/users/bulk-create"
+caller = "platform"
+body = { items = [{ email = "accounts-bulk@example.test" }] }
+status = 201
+audit_rows = 1
+capture = { accounts_bulk_user = "results.0.id" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/users/bulk-update"
+caller = "platform"
+body = { items = [{ id = "${accounts_bulk_user}", version = 1, display_name = "Accounts Bulk" }] }
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/users"
+caller = "platform"
+body = { email = "accounts-gone@example.test" }
+status = 201
+audit_rows = 1
+capture = { accounts_gone_user = "id" }
+
+# Blocking first leaves the delete one audit row (`user.delete`): deleting an active user also
+# disables it, which audits `user.disable`.
+[[step]]
+method = "POST"
+path = "/admin/v1/users/${accounts_gone_user}/block"
+caller = "platform"
+body = {}
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/users/${accounts_gone_user}"
+caller = "platform"
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/service-accounts"
+body = { team_id = "${team}", name = "accounts-keep", role = "member" }
+status = 201
+audit_rows = 1
+capture = { accounts_sa_keep = "id" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/service-accounts"
+body = { team_id = "${team}", name = "accounts-gone", role = "member" }
+status = 201
+audit_rows = 1
+capture = { accounts_sa_gone = "id" }
+
+[[step]]
+method = "PATCH"
+path = "/admin/v1/service-accounts/${accounts_sa_gone}"
+headers = { if-match = "1" }
+body = { name = "accounts-renamed" }
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/service-accounts/${accounts_sa_gone}"
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/end-users"
+body = { org_id = "${org}", external_id = "accounts-customer" }
+status = 201
+audit_rows = 1
+capture = { accounts_end_user = "id" }
+
+[[step]]
+method = "PUT"
+path = "/admin/v1/end-users/${accounts_end_user}/limit-policy"
+headers = { if-match = "1" }
+body = { policy = {} }
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/end-users/${accounts_end_user}/block"
+body = {}
+status = 204
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/end-users/${accounts_end_user}/unblock"
+body = {}
+status = 204
+audit_rows = 1
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/end-users/${accounts_end_user}"
+status = 204
+audit_rows = 1

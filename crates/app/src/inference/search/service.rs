@@ -11,7 +11,8 @@ use std::future::Future;
 use litellm_domain::authz::{Action, AdminResource};
 use litellm_domain::ids::{CredentialId, EventId, GrantId, OrgId, SearchToolId};
 use litellm_domain::platform::search::{
-    ParamsInvalid, SearchToolAllowance, valid_name, valid_provider, validate_params,
+    DEFAULT_MAX_FALLBACKS, FallbacksInvalid, ParamsInvalid, SearchToolAllowance,
+    check_fallback_list, valid_name, valid_provider, validate_params,
 };
 use litellm_ports::clock::IdGen;
 use litellm_ports::config::Grantee;
@@ -38,6 +39,8 @@ pub enum SearchToolError {
     UnknownProvider,
     #[error(transparent)]
     InvalidParams(ParamsInvalid),
+    #[error(transparent)]
+    InvalidFallbacks(FallbacksInvalid),
     #[error("the credential cannot be used by this tool")]
     CredentialNotUsable,
     #[error("a search tool of this owner already uses the name")]
@@ -57,6 +60,7 @@ impl From<SearchRepoError> for SearchToolError {
             SearchRepoError::DuplicateName => SearchToolError::Duplicate,
             SearchRepoError::VersionConflict => SearchToolError::VersionConflict,
             SearchRepoError::CredentialNotUsable => SearchToolError::CredentialNotUsable,
+            SearchRepoError::Fallbacks(reason) => SearchToolError::InvalidFallbacks(reason),
             SearchRepoError::Db(detail) => {
                 tracing::error!(event = "search_tool_store_failed", %detail);
                 SearchToolError::Unavailable
@@ -73,12 +77,14 @@ pub struct CreateSearchTool {
     pub credential: Option<CredentialId>,
     pub params: Map<String, Value>,
     pub info: Map<String, Value>,
+    pub fallbacks: Vec<String>,
 }
 
 pub struct SearchToolService<R, G> {
     repo: R,
     ids: G,
     providers: BTreeSet<String>,
+    max_fallbacks: usize,
 }
 
 fn org_scope(org: OrgId) -> AgentScope {
@@ -97,7 +103,18 @@ impl<R: SearchToolRepo, G: IdGen> SearchToolService<R, G> {
             repo,
             ids,
             providers,
+            max_fallbacks: DEFAULT_MAX_FALLBACKS,
         }
+    }
+
+    /// The most fallbacks a tool may list (`[search] max_fallbacks`).
+    pub fn with_max_fallbacks(mut self, max_fallbacks: usize) -> SearchToolService<R, G> {
+        self.max_fallbacks = max_fallbacks;
+        self
+    }
+
+    pub fn max_fallbacks(&self) -> usize {
+        self.max_fallbacks
     }
 
     fn audit(&self, actor: &Actor) -> AuditEntry {
@@ -203,6 +220,8 @@ impl<R: SearchToolRepo, G: IdGen> SearchToolService<R, G> {
             return Err(SearchToolError::InvalidName);
         }
         self.check_settings(&request.provider, &request.params, &request.info)?;
+        check_fallback_list(&request.name, &request.fallbacks, self.max_fallbacks)
+            .map_err(SearchToolError::InvalidFallbacks)?;
         let new = NewSearchTool {
             id: SearchToolId::new(self.ids.ulid()),
             owner_org: request.owner_org,
@@ -211,6 +230,7 @@ impl<R: SearchToolRepo, G: IdGen> SearchToolService<R, G> {
             credential: request.credential,
             params: request.params,
             info: request.info,
+            fallbacks: request.fallbacks,
         };
         Ok(self.repo.create(&self.audit(actor), &new).await?)
     }
@@ -247,8 +267,10 @@ impl<R: SearchToolRepo, G: IdGen> SearchToolService<R, G> {
         expected_version: u64,
         settings: SearchToolSettings,
     ) -> Result<u64, SearchToolError> {
-        self.load_for_write(actor, id).await?;
+        let found = self.load_for_write(actor, id).await?;
         self.check_settings(&settings.provider, &settings.params, &settings.info)?;
+        check_fallback_list(&found.name, &settings.fallbacks, self.max_fallbacks)
+            .map_err(SearchToolError::InvalidFallbacks)?;
         Ok(self
             .repo
             .update(&self.audit(actor), id, expected_version, &settings)

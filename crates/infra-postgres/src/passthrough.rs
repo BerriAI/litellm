@@ -31,15 +31,15 @@ impl PgPassthroughRepo {
     }
 }
 
-fn db(e: impl std::fmt::Display) -> PassthroughStoreError {
+pub(crate) fn db(e: impl std::fmt::Display) -> PassthroughStoreError {
     PassthroughStoreError::Db(e.to_string())
 }
 
-fn corrupt(column: &'static str) -> PassthroughStoreError {
+pub(crate) fn corrupt(column: &'static str) -> PassthroughStoreError {
     PassthroughStoreError::Corrupt(format!("column {column}"))
 }
 
-fn write_error(e: sqlx::Error) -> PassthroughStoreError {
+pub(crate) fn write_error(e: sqlx::Error) -> PassthroughStoreError {
     match &e {
         sqlx::Error::Database(d) if d.constraint() == Some(PATH_INDEX) => {
             PassthroughStoreError::PathTaken
@@ -48,14 +48,14 @@ fn write_error(e: sqlx::Error) -> PassthroughStoreError {
     }
 }
 
-fn methods_of(names: &[String]) -> Result<Vec<HttpMethod>, PassthroughStoreError> {
+pub(crate) fn methods_of(names: &[String]) -> Result<Vec<HttpMethod>, PassthroughStoreError> {
     names
         .iter()
         .map(|name| name.parse().map_err(|_| corrupt("methods")))
         .collect()
 }
 
-fn bytes_of(limit: Option<u64>) -> Result<Option<i64>, PassthroughStoreError> {
+pub(crate) fn bytes_of(limit: Option<u64>) -> Result<Option<i64>, PassthroughStoreError> {
     limit
         .map(|n| i64::try_from(n).map_err(|_| corrupt("body_limit_bytes")))
         .transpose()

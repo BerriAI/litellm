@@ -229,7 +229,10 @@ async fn write_persisted(dir: &Path, persisted: &Persisted) -> Result<(), Harnes
 }
 
 impl HarnessSessions {
-    pub fn new(cfg: HarnessConfig, max_resources: Resources) -> Result<HarnessSessions, HarnessError> {
+    pub fn new(
+        cfg: HarnessConfig,
+        max_resources: Resources,
+    ) -> Result<HarnessSessions, HarnessError> {
         if cfg.max_sessions == 0 || cfg.session_ttl_secs == 0 || cfg.max_line_bytes == 0 {
             return Err(HarnessError::Invalid("harness limits"));
         }
@@ -543,7 +546,8 @@ impl HarnessSessions {
             inner.cancel = Some(cancel.clone());
             inner.native_session_id.clone()
         };
-        let spec = match self.turn_spec(&session, body, max_turns, timeout_secs, native.as_deref()) {
+        let spec = match self.turn_spec(&session, body, max_turns, timeout_secs, native.as_deref())
+        {
             Ok(spec) => spec,
             Err(e) => {
                 finish(&session, None, false).await;
@@ -586,7 +590,8 @@ impl HarnessSessions {
                 prompt: body.prompt.clone(),
             }),
             None => {
-                let adapter = adapter_for(session.harness).ok_or(HarnessError::Invalid("harness"))?;
+                let adapter =
+                    adapter_for(session.harness).ok_or(HarnessError::Invalid("harness"))?;
                 let mut context = session.context(self.launcher.is_container());
                 context.max_turns = max_turns;
                 TurnSource::Process(ProcessTurn {
@@ -703,7 +708,9 @@ impl HarnessSessions {
         if !canonical.starts_with(&canonical_root) {
             return Err(HarnessError::PathRejected);
         }
-        let meta = tokio::fs::metadata(&canonical).await.map_err(|e| io_error(&e))?;
+        let meta = tokio::fs::metadata(&canonical)
+            .await
+            .map_err(|e| io_error(&e))?;
         if !meta.is_file() {
             return Err(HarnessError::PathRejected);
         }

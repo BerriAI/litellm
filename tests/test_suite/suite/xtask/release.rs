@@ -3,15 +3,17 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use ::xtask::parity::gate::{Evaluation, ParityRule, Profile, RunArtifact, evaluate};
-use ::xtask::parity::ledger::{Approvers, Ledger};
+use ::xtask::parity::ledger::{Approvers, Ledger, Waiver};
 use ::xtask::parity::ratchet::load_rc_report;
 use ::xtask::parity::results::{Run, SkipRow, TestOutcome};
 use ::xtask::parity::rows::{Row, RowId, RowStatus};
 use ::xtask::release::{
-    CARGO_STATIC, Context, OPPORTUNISTIC_REASON, Report, SKIPPED_FILE, Stage, StageResult,
-    TEST_MODE_VARIABLE, Totals, XTASK_STATIC, check_skipped, check_test_args, child_command,
-    interpreter_violation, path_has_python, plan, preconditions, remove_stale_skipped,
-    sdk_lock_versions, write_report,
+    CARGO_STATIC, Context, LiveDebt, OPPORTUNISTIC_REASON, Report, SKIPPED_FILE, Stage,
+    StageResult, TEST_MODE_VARIABLE, Totals, XTASK_STATIC, check_cleanup_attestation,
+    check_drill_records, check_skipped, check_test_args, child_command, cutover,
+    drill_records_stage, interpreter_violation, live_debts_findings, live_debts_stage,
+    load_live_debts, parity_stage, parse_live_debts, path_has_python, plan, preconditions,
+    remove_stale_skipped, sdk_lock_versions, workspace_version_is_ga, write_report,
 };
 use ::xtask::replay::scan_bytes;
 use ::xtask::repo::tip_valid;
@@ -79,6 +81,7 @@ fn an_ok_run_with_a_skipped_row_for_the_same_test_still_fails_parity() {
         enterprise: false,
         credentials_ready: None,
         marker: false,
+        endpoints: Vec::new(),
     };
     let ledger = Ledger::parse(
         "[meta]\nbaseline = \"abc\"\n[[evidence]]\nid = \"e1\"\nrows = [\"A1:x\"]\ntests = [\"a::one\"]\nkind = \"replay\"\nfresh = \"hours72\"\n",
@@ -298,6 +301,7 @@ fn sample_report() -> Report {
         n_min: Some(10),
         replay_samples: Some(20),
         open_rows: vec!["A1:y".to_owned()],
+        cutover: None,
     }
 }
 
@@ -327,6 +331,7 @@ fn report_carries_every_field_the_design_names() {
         "n_min",
         "replay_samples",
         "open_rows",
+        "cutover",
     ] {
         assert!(json.get(key).is_some(), "{key}");
     }
@@ -367,4 +372,640 @@ fn rc_report_round_trips_into_the_ratchet_rc_report() {
     let loaded = load_rc_report(&dir.join("report.json")).unwrap();
     assert_eq!(loaded.source_tip, "aaaa");
     assert_eq!(loaded.head_at_report, "bbbb");
+}
+
+mod cutover_state {
+    use super::*;
+
+    fn stage(stage: Stage, ok: bool) -> StageResult {
+        StageResult {
+            stage,
+            ok,
+            detail: String::new(),
+        }
+    }
+
+    fn all_stages_ok() -> Vec<StageResult> {
+        plan(Profile::Cutover)
+            .into_iter()
+            .map(|s| stage(s, true))
+            .collect()
+    }
+
+    const ATTESTED: &str = "expected = [\"production\"]\n\n[[environment]]\nname = \"production\"\nchecked_by = \"lead\"\nchecked_at = \"2026-12-20\"\npython_instances = 0\npython_images = 0\npython_deploy_configs = 0\npython_ops_scripts = 0\n";
+
+    #[test]
+    fn cutover_profile_fails_while_any_row_is_open() {
+        let green = cutover(&all_stages_ok(), &[], true, true);
+        assert!(green.all_green(), "{:?}", green.failing());
+        let open = cutover(&all_stages_ok(), &["A1:x".to_owned()], true, true);
+        assert!(!open.no_open_rows);
+        assert_eq!(open.failing(), ["no_open_rows"]);
+        let mut stages = all_stages_ok();
+        for s in &mut stages {
+            if s.stage == Stage::Parity {
+                s.ok = false;
+            }
+        }
+        let parity_failed = cutover(&stages, &[], true, true);
+        assert!(!parity_failed.no_open_rows && !parity_failed.artifacts_valid);
+    }
+
+    #[test]
+    fn every_condition_is_read_from_its_own_stage_and_a_missing_stage_is_not_ok() {
+        for (failing_stage, condition) in [
+            (Stage::StrictRun, "gates_green"),
+            (Stage::Coverage, "gates_green"),
+            (Stage::ReplayGate, "replay_fresh"),
+            (Stage::BenchVerdicts, "bench_conforming"),
+            (Stage::DrillRecords, "drills_recorded"),
+            (Stage::LiveDebts, "live_debts_cleared"),
+            (Stage::ImageScan, "python_free_path"),
+            (Stage::Preconditions, "python_free_path"),
+        ] {
+            let mut stages = all_stages_ok();
+            stages.retain(|s| s.stage != failing_stage);
+            let state = cutover(&stages, &[], true, true);
+            assert_eq!(state.failing(), [condition], "{failing_stage:?}");
+        }
+        assert_eq!(cutover(&[], &[], true, true).failing().len(), 8);
+        assert_eq!(
+            cutover(&all_stages_ok(), &[], false, true).failing(),
+            ["version_ga"]
+        );
+        assert_eq!(
+            cutover(&all_stages_ok(), &[], true, false).failing(),
+            ["cleanup_attested"]
+        );
+    }
+
+    #[test]
+    fn cutover_profile_fails_without_a_cleanup_attestation() {
+        assert!(check_cleanup_attestation(ATTESTED).is_ok());
+        assert!(check_cleanup_attestation("").is_err());
+        assert!(check_cleanup_attestation("expected = []\n").is_err());
+        let shipped =
+            std::fs::read_to_string(workspace_root().join("docs/release/cleanup-attestation.toml"))
+                .unwrap();
+        let err = check_cleanup_attestation(&shipped).unwrap_err().to_string();
+        assert!(err.contains("no environment has been attested"), "{err}");
+    }
+
+    #[test]
+    fn a_cleanup_attestation_with_a_gap_a_leftover_or_a_blank_field_is_refused() {
+        for (needle, replacement, expected) in [
+            (
+                "expected = [\"production\"]",
+                "expected = [\"production\", \"staging\"]",
+                "staging",
+            ),
+            ("python_images = 0", "python_images = 1", "still has Python"),
+            ("checked_by = \"lead\"", "checked_by = \" \"", "blank"),
+            (
+                "checked_at = \"2026-12-20\"",
+                "checked_at = \"soon\"",
+                "unreadable date",
+            ),
+            (
+                "python_ops_scripts = 0",
+                "python_ops_scripts = 0\nextra = 1",
+                "extra",
+            ),
+        ] {
+            let text = ATTESTED.replace(needle, replacement);
+            assert_ne!(text, ATTESTED, "{needle}");
+            let err = check_cleanup_attestation(&text).unwrap_err().to_string();
+            assert!(err.contains(expected), "{needle}: {err}");
+        }
+        let twice = format!(
+            "{ATTESTED}\n{}",
+            &ATTESTED[ATTESTED.find("[[environment]]").unwrap()..]
+        );
+        assert!(
+            check_cleanup_attestation(&twice)
+                .unwrap_err()
+                .to_string()
+                .contains("twice")
+        );
+    }
+
+    #[test]
+    fn the_workspace_version_decides_ga_by_its_major() {
+        let manifest = |version: &str| format!("[workspace.package]\nversion = \"{version}\"\n");
+        assert!(workspace_version_is_ga(&manifest("1.0.0")).unwrap());
+        assert!(workspace_version_is_ga(&manifest("2.3.1")).unwrap());
+        assert!(!workspace_version_is_ga(&manifest("0.9.4")).unwrap());
+        assert!(workspace_version_is_ga("[workspace]\n").is_err());
+        assert!(workspace_version_is_ga(&manifest("x.y")).is_err());
+    }
+
+    #[test]
+    fn the_report_lists_every_cutover_condition_only_for_the_cutover_profile() {
+        let dir = dist_dir("release_report_cutover").unwrap();
+        let mut report = sample_report();
+        write_report(&report, &dir).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
+        assert!(json["cutover"].is_null());
+        report.cutover = Some(cutover(&all_stages_ok(), &["A1:y".to_owned()], true, false));
+        write_report(&report, &dir).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
+        assert_eq!(json["cutover"].as_object().unwrap().len(), 10);
+        assert_eq!(json["cutover"]["no_open_rows"], false);
+        assert_eq!(json["cutover"]["cleanup_attested"], false);
+        assert_eq!(json["cutover"]["gates_green"], true);
+        let markdown = std::fs::read_to_string(dir.join("report.md")).unwrap();
+        assert!(markdown.contains("- cleanup_attested: FAILED"));
+    }
+}
+
+mod handbook_names {
+    use std::collections::BTreeSet;
+
+    use litellm_test_suite::workspace_root;
+
+    const HANDBOOK: &str = "docs/release/oncall-handbook.md";
+    const BASELINE: &str = "docs/parity/alert_baseline.toml";
+
+    fn read(relative: &str) -> String {
+        std::fs::read_to_string(workspace_root().join(relative))
+            .unwrap_or_else(|err| panic!("{relative}: {err}"))
+    }
+
+    /// Every `.rs` file under `crates/` plus the schema, concatenated.
+    fn code() -> String {
+        let mut text = read("scripts/schema.sql");
+        let mut stack = vec![workspace_root().join("crates")];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    text.push_str(&std::fs::read_to_string(&path).unwrap());
+                }
+            }
+        }
+        text
+    }
+
+    fn words(text: &str, accept: impl Fn(char) -> bool) -> BTreeSet<String> {
+        text.split(|c: char| !accept(c))
+            .filter(|word| !word.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn metric_names(text: &str) -> BTreeSet<String> {
+        words(text, |c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'
+        })
+        .into_iter()
+        .filter(|word| word.starts_with("litellm_") && word.len() > "litellm_".len())
+        .collect()
+    }
+
+    fn routes(text: &str) -> BTreeSet<String> {
+        let mut found = BTreeSet::new();
+        for prefix in ["/health/", "/admin/v1/"] {
+            for (at, _) in text.match_indices(prefix) {
+                let route: String = text[at..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || "/_{}-".contains(*c))
+                    .collect();
+                found.insert(route);
+            }
+        }
+        found
+    }
+
+    fn dotted_keys(text: &str) -> BTreeSet<String> {
+        text.split('`')
+            .skip(1)
+            .step_by(2)
+            .filter(|token| {
+                token.contains('.')
+                    && !token.contains('/')
+                    && token
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c == '_' || c == '.')
+            })
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn has_word(code: &str, word: &str) -> bool {
+        code.match_indices(word).any(|(at, _)| {
+            let before = code[..at].chars().next_back();
+            let after = code[at + word.len()..].chars().next();
+            let edge = |c: Option<char>| !c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            edge(before) && edge(after)
+        })
+    }
+
+    #[test]
+    fn handbook_names_exist_in_the_code() {
+        let code = code();
+        let handbook = read(HANDBOOK);
+        let baseline = read(BASELINE);
+        let mut missing = Vec::new();
+        for name in metric_names(&handbook).union(&metric_names(&baseline)) {
+            if !code.contains(&format!("\"{name}\"")) {
+                missing.push(format!("metric {name}"));
+            }
+        }
+        for route in routes(&handbook) {
+            if !code.contains(&format!("\"{route}")) {
+                missing.push(format!("route {route}"));
+            }
+        }
+        for key in dotted_keys(&handbook) {
+            if !key.split('.').all(|segment| has_word(&code, segment)) {
+                missing.push(format!("configuration key {key}"));
+            }
+        }
+        for name in [
+            "bootstrap_config",
+            "price_backfill",
+            "audit_log",
+            "billing_resolutions",
+        ] {
+            if !has_word(&code, name) {
+                missing.push(format!("name {name}"));
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "the handbook names things the code does not have: {missing:?}"
+        );
+    }
+
+    #[test]
+    fn the_name_extractors_find_metrics_routes_and_keys() {
+        let sample = "see `litellm_a_b` and `GET /admin/v1/x/{id}/y?state=1`, `billing.lease_ttl`, /health/ready.";
+        assert_eq!(
+            metric_names(sample).into_iter().collect::<Vec<_>>(),
+            ["litellm_a_b"]
+        );
+        assert_eq!(
+            routes(sample).into_iter().collect::<Vec<_>>(),
+            ["/admin/v1/x/{id}/y", "/health/ready"]
+        );
+        assert_eq!(
+            dotted_keys(sample).into_iter().collect::<Vec<_>>(),
+            ["billing.lease_ttl"]
+        );
+        assert!(has_word("a lease_ttl b", "lease_ttl"));
+        assert!(!has_word("a my_lease_ttl_x b", "lease_ttl"));
+    }
+}
+
+fn debt(test: &str, waived_by: &str) -> LiveDebt {
+    LiveDebt {
+        test: test.to_owned(),
+        group: "G9".to_owned(),
+        waived_by: waived_by.to_owned(),
+    }
+}
+
+fn artifact_with(test: &str, ok: bool, skipped: bool, tip_valid: bool) -> RunArtifact {
+    let outcome = if ok {
+        TestOutcome::Ok
+    } else {
+        TestOutcome::Failed
+    };
+    RunArtifact {
+        run: Run {
+            listed: [test.to_owned()].into(),
+            outcomes: [(test.to_owned(), outcome)].into(),
+            skipped: skipped
+                .then(|| SkipRow {
+                    test: test.to_owned(),
+                    reason: "missing: LITELLM_TEST_KEYCLOAK_URL".to_owned(),
+                })
+                .into_iter()
+                .collect(),
+        },
+        started_at: Timestamp::from_second(1_800_000_000).unwrap(),
+        source_tip: "tip".to_owned(),
+        tip_valid,
+    }
+}
+
+fn context(root: PathBuf, profile: Profile) -> Context {
+    Context {
+        root,
+        profile,
+        out: PathBuf::from("dist/release"),
+        runs: Vec::new(),
+        rc_report: None,
+        images: Vec::new(),
+    }
+}
+
+#[test]
+fn every_live_debt_test_id_must_be_ok_in_a_valid_run() {
+    let debts = [debt("a::one", "")];
+    let paid = live_debts_findings(
+        &debts,
+        &[artifact_with("a::one", true, false, true)],
+        &[],
+        Profile::Cutover,
+    );
+    assert!(paid.is_empty(), "{paid:?}");
+    for (label, run) in [
+        ("skipped", artifact_with("a::one", true, true, true)),
+        ("failed", artifact_with("a::one", false, false, true)),
+        ("invalid tip", artifact_with("a::one", true, false, false)),
+    ] {
+        let found = live_debts_findings(&debts, &[run], &[], Profile::Cutover);
+        assert_eq!(found.len(), 1, "{label}");
+        assert_eq!(found[0].rule, ParityRule::R3TestNotPassed, "{label}");
+    }
+}
+
+#[test]
+fn live_debt_ids_must_exist_in_the_test_list() {
+    let found = live_debts_findings(
+        &[debt("a::typo", "")],
+        &[artifact_with("a::one", true, false, true)],
+        &[],
+        Profile::Cutover,
+    );
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].rule, ParityRule::R3EvidenceMissing);
+}
+
+#[test]
+fn a_waived_debt_needs_a_matching_waiver_record() {
+    let runs = [artifact_with("a::one", true, true, true)];
+    let waiver = Waiver {
+        row: "live-debt-a-one".to_owned(),
+        reason: "not applicable by design".to_owned(),
+        proposer: "alice".to_owned(),
+        approver: "bob".to_owned(),
+        anchor: "a".to_owned(),
+    };
+    let with_record = live_debts_findings(
+        &[debt("a::one", "live-debt-a-one")],
+        &runs,
+        std::slice::from_ref(&waiver),
+        Profile::Cutover,
+    );
+    assert!(with_record.is_empty(), "{with_record:?}");
+    let without_record = live_debts_findings(
+        &[debt("a::one", "live-debt-a-one")],
+        &runs,
+        &[],
+        Profile::Cutover,
+    );
+    assert_eq!(without_record.len(), 1);
+    assert_eq!(without_record[0].rule, ParityRule::R4NoWaiver);
+}
+
+#[test]
+fn live_debt_stage_is_blocking_in_cutover_and_reporting_in_rc() {
+    let debts = [debt("a::one", "")];
+    let runs = [artifact_with("a::one", true, true, true)];
+    let cutover = live_debts_findings(&debts, &runs, &[], Profile::Cutover);
+    let rc = live_debts_findings(&debts, &runs, &[], Profile::Rc);
+    assert_eq!(cutover.len(), 1);
+    assert_eq!(rc.len(), 1);
+    assert!(cutover[0].blocking);
+    assert!(!rc[0].blocking);
+}
+
+#[test]
+fn live_debt_stage_with_an_empty_current_run_reports_every_debt_and_blocks_only_in_cutover() {
+    let root = workspace_root();
+    let total = load_live_debts(&root).unwrap().len();
+    for (profile, ok) in [(Profile::Rc, true), (Profile::Cutover, false)] {
+        let run_dir = fresh_run_dir("release_live_debts_fresh_run");
+        let outcome = live_debts_stage(
+            &context(root.clone(), profile),
+            &run_dir,
+            Timestamp::now(),
+            "HEAD",
+        );
+        assert_eq!(outcome.stage, Stage::LiveDebts);
+        assert_eq!(outcome.ok, ok, "{profile:?}");
+        assert_eq!(outcome.detail, format!("{total} debts, {total} unpaid"));
+    }
+}
+
+#[test]
+fn live_debt_file_refuses_duplicate_blank_and_unknown_entries() {
+    let twice = "[[debt]]\ntest = \"a::one\"\ngroup = \"G1\"\n[[debt]]\ntest = \"a::one\"\ngroup = \"G2\"\n";
+    assert!(parse_live_debts(twice).is_err());
+    assert!(parse_live_debts("[[debt]]\ntest = \" \"\ngroup = \"G1\"\n").is_err());
+    assert!(parse_live_debts("[[debt]]\ntest = \"a\"\ngroup = \"G1\"\nextra = 1\n").is_err());
+}
+
+#[test]
+fn committed_live_debts_are_transcribed_from_the_register() {
+    let root = workspace_root();
+    let debts = load_live_debts(&root).unwrap();
+    assert_eq!(debts.len(), 60);
+    let register =
+        std::fs::read_to_string(root.join("docs/superpowers/live-acceptance-register.md")).unwrap();
+    let missing: Vec<&str> = debts
+        .iter()
+        .filter(|debt| {
+            let (module, name) = debt.test.rsplit_once("::").unwrap();
+            let last_module = module.rsplit("::").next().unwrap();
+            !register.contains(&debt.test)
+                && !(register.contains(name) && register.contains(last_module))
+        })
+        .map(|debt| debt.test.as_str())
+        .collect();
+    assert!(missing.is_empty(), "not in the register: {missing:?}");
+    assert!(debts.iter().all(|debt| debt.waived_by.is_empty()));
+}
+
+const REQUIRED_DRILLS: &str = "cases = [\"e2e::drills::one\", \"e2e::drills::two\"]\n";
+
+fn drill_record(tip: &str, cases: &[(&str, &str)]) -> String {
+    let mut text =
+        format!("source_tip = \"{tip}\"\nenvironment = \"staging\"\ndate = \"2026-12-10\"\n");
+    for (case, artifact) in cases {
+        text.push_str(&format!(
+            "\n[[drills]]\ncase = \"{case}\"\nartifact = \"{artifact}\"\n"
+        ));
+    }
+    text
+}
+
+#[test]
+fn drill_records_cover_the_required_cases_on_a_valid_source_tip() {
+    let dir = repo("release_drill_records_valid");
+    let tip = commit(&dir, "crates/a/src/lib.rs", "one");
+    commit(&dir, "docs/parity/required_drills.toml", REQUIRED_DRILLS);
+    commit(&dir, "docs/release/drills/2026-12-10/one.txt", "timeline");
+    commit(&dir, "docs/release/drills/2026-12-10/two.txt", "timeline");
+    let head = commit(
+        &dir,
+        "docs/release/drills/2026-12-10.toml",
+        &drill_record(
+            &tip,
+            &[
+                ("e2e::drills::one", "docs/release/drills/2026-12-10/one.txt"),
+                ("e2e::drills::two", "docs/release/drills/2026-12-10/two.txt"),
+            ],
+        ),
+    );
+    let coverage = check_drill_records(&dir, &head).unwrap();
+    assert_eq!(coverage.records, 1);
+    assert_eq!(coverage.stale_records, 0);
+    assert!(coverage.missing.is_empty(), "{coverage:?}");
+}
+
+#[test]
+fn a_drill_record_on_a_stale_source_tip_covers_nothing() {
+    let dir = repo("release_drill_records_stale");
+    let tip = commit(&dir, "crates/a/src/lib.rs", "one");
+    commit(&dir, "docs/parity/required_drills.toml", REQUIRED_DRILLS);
+    commit(&dir, "docs/release/drills/2026-12-10/one.txt", "timeline");
+    commit(
+        &dir,
+        "docs/release/drills/2026-12-10.toml",
+        &drill_record(
+            &tip,
+            &[("e2e::drills::one", "docs/release/drills/2026-12-10/one.txt")],
+        ),
+    );
+    let head = commit(&dir, "crates/a/src/lib.rs", "two");
+    let coverage = check_drill_records(&dir, &head).unwrap();
+    assert_eq!(coverage.stale_records, 1);
+    assert_eq!(coverage.missing, ["e2e::drills::one", "e2e::drills::two"]);
+}
+
+#[test]
+fn a_drill_record_missing_a_required_case_lists_it() {
+    let dir = repo("release_drill_records_partial");
+    let tip = commit(&dir, "crates/a/src/lib.rs", "one");
+    commit(&dir, "docs/parity/required_drills.toml", REQUIRED_DRILLS);
+    commit(&dir, "docs/release/drills/2026-12-10/one.txt", "timeline");
+    let head = commit(
+        &dir,
+        "docs/release/drills/2026-12-10.toml",
+        &drill_record(
+            &tip,
+            &[("e2e::drills::one", "docs/release/drills/2026-12-10/one.txt")],
+        ),
+    );
+    assert_eq!(
+        check_drill_records(&dir, &head).unwrap().missing,
+        ["e2e::drills::two"]
+    );
+}
+
+#[test]
+fn malformed_drill_records_are_refused() {
+    let cases: [(&str, String); 4] = [
+        (
+            "artifact_absent",
+            drill_record("t", &[("e2e::drills::one", "docs/release/drills/none.txt")]),
+        ),
+        (
+            "artifact_outside",
+            drill_record("t", &[("e2e::drills::one", "../outside.txt")]),
+        ),
+        ("no_drill", drill_record("t", &[])),
+        (
+            "unknown_key",
+            format!("{}extra = 1\n", drill_record("t", &[])),
+        ),
+    ];
+    for (label, text) in cases {
+        let dir = repo(&format!("release_drill_records_bad_{label}"));
+        commit(&dir, "crates/a/src/lib.rs", "one");
+        commit(&dir, "docs/parity/required_drills.toml", REQUIRED_DRILLS);
+        let head = commit(&dir, "docs/release/drills/2026-12-10.toml", &text);
+        assert!(check_drill_records(&dir, &head).is_err(), "{label}");
+    }
+    let dir = repo("release_drill_records_bad_name");
+    let tip = commit(&dir, "crates/a/src/lib.rs", "one");
+    commit(&dir, "docs/parity/required_drills.toml", REQUIRED_DRILLS);
+    commit(&dir, "docs/release/drills/a.txt", "x");
+    let head = commit(
+        &dir,
+        "docs/release/drills/2026-12-11.toml",
+        &drill_record(&tip, &[("e2e::drills::one", "docs/release/drills/a.txt")]),
+    );
+    assert!(check_drill_records(&dir, &head).is_err());
+}
+
+#[test]
+fn drill_stage_blocks_missing_coverage_in_cutover_and_reports_it_in_rc() {
+    let dir = repo("release_drill_stage_profiles");
+    commit(&dir, "crates/a/src/lib.rs", "one");
+    let head = commit(&dir, "docs/parity/required_drills.toml", REQUIRED_DRILLS);
+    for (profile, ok) in [(Profile::Rc, true), (Profile::Cutover, false)] {
+        let outcome = drill_records_stage(&context(dir.clone(), profile), &head);
+        assert_eq!(outcome.stage, Stage::DrillRecords);
+        assert_eq!(outcome.ok, ok, "{profile:?}");
+        assert!(
+            outcome.detail.contains("e2e::drills::two"),
+            "{}",
+            outcome.detail
+        );
+    }
+}
+
+#[test]
+fn drill_stage_fails_in_every_profile_when_a_record_is_malformed() {
+    let dir = repo("release_drill_stage_malformed");
+    commit(&dir, "crates/a/src/lib.rs", "one");
+    commit(&dir, "docs/parity/required_drills.toml", REQUIRED_DRILLS);
+    let head = commit(&dir, "docs/release/drills/2026-12-10.toml", "not toml [");
+    assert!(!drill_records_stage(&context(dir, Profile::Rc), &head).ok);
+}
+
+#[test]
+fn committed_required_drills_name_cases_of_the_drill_runbook() {
+    let root = workspace_root();
+    let required = std::fs::read_to_string(root.join("docs/parity/required_drills.toml")).unwrap();
+    let runbook = std::fs::read_to_string(root.join("docs/release/dr-drills.md")).unwrap();
+    let cases: Vec<&str> = required
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix('"'))
+        .filter_map(|rest| rest.split('"').next())
+        .collect();
+    assert!(!cases.is_empty());
+    for case in cases {
+        assert!(case.starts_with("e2e::drills::"), "{case}");
+        assert!(runbook.contains(case), "{case} is not in dr-drills.md");
+    }
+}
+
+/// A run directory as the strict run leaves it: libtest files and no `report.json`.
+fn fresh_run_dir(case: &str) -> PathBuf {
+    let dir = dist_dir(case).unwrap();
+    for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+        std::fs::remove_file(entry.path()).ok();
+    }
+    std::fs::write(dir.join("list.txt"), "").unwrap();
+    std::fs::write(dir.join("run.txt"), "").unwrap();
+    dir
+}
+
+#[test]
+fn parity_stage_reads_the_current_run_without_its_report_file() {
+    let root = workspace_root();
+    let head = git(&root, &["rev-parse", "HEAD"]);
+    let run_dir = fresh_run_dir("release_parity_fresh_run");
+    assert!(!run_dir.join("report.json").exists());
+    let (outcome, _) = parity_stage(
+        &context(root, Profile::Rc),
+        &run_dir,
+        Timestamp::now(),
+        &head,
+    );
+    assert_eq!(outcome.stage, Stage::Parity);
+    assert!(
+        !outcome.detail.contains("report.json"),
+        "the stage looked for the report of the run in progress: {}",
+        outcome.detail
+    );
 }

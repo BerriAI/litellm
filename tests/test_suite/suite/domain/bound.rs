@@ -210,6 +210,22 @@ fn audio_seconds_fall_back_to_bytes_at_8kbps() {
 }
 
 #[test]
+fn audio_out_seconds_are_the_audio_read_and_need_its_length() {
+    let header = BoundInputs {
+        audio_seconds: Some(dec("12.5")),
+        ..BoundInputs::default()
+    };
+    assert_eq!(
+        bound(BoundUnit::AudioOutSeconds, &header),
+        Ok(Quantity::new(dec("12.5")).unwrap())
+    );
+    assert_eq!(
+        bound(BoundUnit::AudioOutSeconds, &BoundInputs::default()),
+        unbound("audio_out_seconds", "missing_input")
+    );
+}
+
+#[test]
 fn rerank_search_units_ceil_per_hundred() {
     let inp = BoundInputs {
         rerank_documents: Some(250),
@@ -429,7 +445,6 @@ fn units_without_a_rule_are_unboundable() {
         (BoundUnit::ImageIn, "image_in"),
         (BoundUnit::VideoIn, "video_in"),
         (BoundUnit::Citation, "citation"),
-        (BoundUnit::AudioOutSeconds, "audio_out_seconds"),
         (BoundUnit::VideoInSeconds, "video_in_seconds"),
         (BoundUnit::ComputerUseTokensIn, "computer_use_tokens_in"),
         (BoundUnit::ComputerUseTokensOut, "computer_use_tokens_out"),

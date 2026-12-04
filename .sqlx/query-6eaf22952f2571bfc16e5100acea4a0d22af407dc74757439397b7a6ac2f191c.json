@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT d.subscription_account_id AS \"account!\", mg.name\n               FROM deployments d\n               JOIN model_groups mg ON mg.id = d.model_group_id\n               WHERE d.subscription_account_id = ANY($1::uuid[])\n                 AND d.deleted_at IS NULL AND mg.deleted_at IS NULL\n               ORDER BY mg.name",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "account!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      true,
+      false
+    ]
+  },
+  "hash": "6eaf22952f2571bfc16e5100acea4a0d22af407dc74757439397b7a6ac2f191c"
+}

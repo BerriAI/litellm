@@ -308,6 +308,11 @@ pub(crate) fn service_routes<A: ApiAuthentication + 'static>() -> Router<Arc<Htt
             .route(base, video_collection::<A>(base))
             .route(&format!("{base}/edits"), video_edit::<A>(base))
             .route(&format!("{base}/extensions"), video_extend::<A>(base))
+            .route(&format!("{base}/characters"), video_characters::<A>(base))
+            .route(
+                &format!("{base}/characters/{{id}}"),
+                video_character::<A>(base),
+            )
             .route(&format!("{base}/{{id}}"), video_item::<A>(base))
             .route(&format!("{base}/{{id}}/content"), video_content::<A>(base))
             .route(&format!("{base}/{{id}}/remix"), video_remix::<A>(base))
@@ -398,11 +403,11 @@ fn video_collection<A: ApiAuthentication + 'static>(
             };
             let work: Work = Box::new(move |p, id, input| {
                 Box::pin(async move {
-                    let request = match input {
+                    let (request, reference) = match input {
                         Input::Stream(body, headers) => svc.form(&headers, body).await?,
-                        other => decode_body(&json_input(other)?)?,
+                        other => (decode_body(&json_input(other)?)?, None),
                     };
-                    answer(&svc.create(&p, id, request).await?)
+                    answer(&svc.create(&p, id, request, reference).await?)
                 })
             });
             serve(http, req, route, want, work)
@@ -418,6 +423,43 @@ fn video_collection<A: ApiAuthentication + 'static>(
                     let (after, limit) = list_query(query.as_deref())?;
                     answer(&svc.list(&p, after.as_deref(), limit).await?)
                 })
+            });
+            serve(http, req, route, Want::Nothing, work)
+        },
+    )
+}
+
+fn video_characters<A: ApiAuthentication + 'static>(
+    route: &'static str,
+) -> MethodRouter<Arc<Http<A>>> {
+    post(
+        move |State(http): State<Arc<Http<A>>>,
+              Extension(svc): Extension<Arc<VideoService>>,
+              req: Request| {
+            let work: Work = Box::new(move |p, id, input| {
+                Box::pin(async move {
+                    let Input::Stream(body, headers) = input else {
+                        return Err(AppError::UnsupportedMediaType);
+                    };
+                    let upload = svc.character_form(&headers, body).await?;
+                    answer(&svc.create_character(&p, id, upload).await?)
+                })
+            });
+            serve(http, req, route, Want::Stream, work)
+        },
+    )
+}
+
+fn video_character<A: ApiAuthentication + 'static>(
+    route: &'static str,
+) -> MethodRouter<Arc<Http<A>>> {
+    get(
+        move |State(http): State<Arc<Http<A>>>,
+              Extension(svc): Extension<Arc<VideoService>>,
+              Path(id): Path<String>,
+              req: Request| {
+            let work: Work = Box::new(move |p, _, _| {
+                Box::pin(async move { answer(&svc.character(&p, &id).await?) })
             });
             serve(http, req, route, Want::Nothing, work)
         },

@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO oauth_grants (id, family_id, client_id, user_id, kind, scopes, resource,\n                                   refresh_token_sha256, expires_at)\n         VALUES ($1, $1, $2, $3, 'mcp', ARRAY['mcp'], 'https://gw.example.test/mcp',\n                 sha256(convert_to(($1::uuid)::text, 'UTF8')), now() + $4::text::interval)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9845c3b4ae1c104729a67482fe2fc9aab8b505d85bf56b2b1af0b3f71527d71b"
+}

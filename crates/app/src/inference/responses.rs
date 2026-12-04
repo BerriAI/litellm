@@ -480,9 +480,37 @@ async fn stored_effect<A: ApiAuthentication + 'static>(
     target: &StoreTarget,
     terminal: &Terminal<'_, Response>,
 ) -> Result<SettleEffect, AppError> {
+    let record = stored_record(
+        svc,
+        meta,
+        target,
+        terminal.resp,
+        terminal.group,
+        terminal.deployment,
+        serde_json::to_value(terminal.usage).ok(),
+    )
+    .await?;
+    Ok(SettleEffect::SaveResponse {
+        op: terminal.op,
+        record: Box::new(record),
+    })
+}
+
+/// The record of a response in a terminal state: its items go into the team's item store, the
+/// record keeps their hashes and the sealed envelope keeps the rest. The one place that builds it,
+/// for a settled call and for the final answer of a tool loop.
+async fn stored_record<A: ApiAuthentication + 'static>(
+    svc: &PipelineServices<A>,
+    meta: &PreparedMeta,
+    target: &StoreTarget,
+    resp: &Response,
+    group: ModelGroupId,
+    deployment: Option<DeploymentId>,
+    usage: Option<Value>,
+) -> Result<ResponseRecord, AppError> {
     let store = &*svc.responses.store;
     let mut items = target.fresh.clone();
-    items.extend(terminal.resp.output.iter().cloned());
+    items.extend(resp.output.iter().cloned());
     let hashes = store
         .put_items(target.team, &items)
         .await
@@ -490,7 +518,7 @@ async fn stored_effect<A: ApiAuthentication + 'static>(
     let (input, output) = hashes
         .split_at_checked(target.fresh.len())
         .ok_or(AppError::Internal("the stored items do not line up"))?;
-    let mut envelope = serde_json::to_value(terminal.resp)
+    let mut envelope = serde_json::to_value(resp)
         .map_err(|_| AppError::Internal("the response cannot be encoded"))?;
     if let Some(object) = envelope.as_object_mut() {
         object.remove("output");
@@ -502,30 +530,105 @@ async fn stored_effect<A: ApiAuthentication + 'static>(
         .seal_envelope(target.team, &meta.response_id, &envelope)
         .await
         .map_err(store_error)?;
-    let record = ResponseRecord {
+    Ok(ResponseRecord {
         id: meta.response_id,
         team: target.team,
         user: target.user,
         service_account: target.service_account,
         key: target.key,
-        model_group: terminal.group,
-        origin_deployment: terminal.deployment,
+        model_group: group,
+        origin_deployment: deployment,
         previous_response: target.previous,
         depth: target.depth,
         protocol: ResponseProtocol::Responses,
         background: meta.background.is_some(),
-        status: stored_state(terminal.resp.status.as_ref()),
+        status: stored_state(resp.status.as_ref()),
         input_snapshot: target.history.iter().chain(input).copied().collect(),
         output_items: output.to_vec(),
         envelope,
-        usage: serde_json::to_value(terminal.usage).ok(),
+        usage,
         created_at: meta.created_at,
         expires_at: target.expires_at,
-    };
-    Ok(SettleEffect::SaveResponse {
-        op: terminal.op,
-        record: Box::new(record),
     })
+}
+
+/// The identity and the storage of the Responses answer a tool loop ends with (design §8.10.17).
+/// The loop's rounds are steps, each called with `store = false`; the answer is the one resource
+/// the caller can fetch and continue. It is prepared by the same step 2 as a single call (parent,
+/// depth, history, retention), so a continuation that a single call refuses is refused before the
+/// first round, and saved once the loop has ended, before the client sees the answer.
+pub struct LoopAnswer {
+    meta: PreparedMeta,
+    group: ModelGroupId,
+}
+
+impl LoopAnswer {
+    /// Step 2 for the request `body` the client sent (its `litellm` controls and guardrail fields
+    /// stay with the loop; the tools, streaming and background run are the loop's own).
+    pub async fn open<A: ApiAuthentication + 'static>(
+        svc: &PipelineServices<A>,
+        p: &Principal,
+        group: ModelGroupId,
+        mut body: serde_json::Map<String, Value>,
+    ) -> Result<LoopAnswer, AppError> {
+        for owned in ["litellm", "tools", "stream", "stream_options", "background"] {
+            body.remove(owned);
+        }
+        litellm_domain::guardrails::mounts::RequestGuardrails::take_from(&mut body)
+            .map_err(|_| invalid("the guardrails or policies field of the request is malformed"))?;
+        let req: Request = serde_json::from_value(Value::Object(body))
+            .map_err(|_| invalid("the request is not a valid Responses request"))?;
+        let meta = prepare_call(svc, p, group, req)
+            .await?
+            .meta
+            .ok_or(AppError::Internal("a Responses call is always prepared"))?;
+        Ok(LoopAnswer { meta, group })
+    }
+
+    pub fn id(&self) -> ResponseId {
+        self.meta.response_id
+    }
+
+    pub fn created_at(&self) -> Timestamp {
+        self.meta.created_at
+    }
+
+    /// The request fields the answer repeats back (`store`, `metadata`, `previous_response_id`).
+    pub fn echo(&self) -> Vec<(&'static str, Value)> {
+        echo_fields(&self.meta)
+            .into_iter()
+            .filter(|(name, _)| *name != "created_at")
+            .collect()
+    }
+
+    /// Saves `answer`, the response as the client sees it, when the call keeps its response.
+    pub async fn keep<A: ApiAuthentication + 'static>(
+        &self,
+        svc: &PipelineServices<A>,
+        answer: &Value,
+    ) -> Result<(), AppError> {
+        let Some(target) = &self.meta.store else {
+            return Ok(());
+        };
+        let resp: Response = serde_json::from_value(answer.clone())
+            .map_err(|_| AppError::Internal("the answer of a tool loop is not a response"))?;
+        let record = stored_record(
+            svc,
+            &self.meta,
+            target,
+            &resp,
+            self.group,
+            None,
+            answer.get("usage").cloned(),
+        )
+        .await?;
+        svc.responses
+            .store
+            .persist_terminal(&record)
+            .await
+            .map(|_| ())
+            .map_err(store_error)
+    }
 }
 
 fn echo_fields(meta: &PreparedMeta) -> Vec<(&'static str, Value)> {

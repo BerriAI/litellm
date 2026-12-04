@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT scope_id AS \"scope_id!\" FROM budget_accounts\n           WHERE scope_kind = 'shadow_eval_job' AND scope_id = ANY($1)\n             AND hard_limit IS NOT NULL AND hard_limit - settled - reserved + adjustments <= 0",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "scope_id!",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "f7f4c89243aa7f15906176dac7954d6fe170149838c8492badf4617c02fbb626"
+}

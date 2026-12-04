@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO tool_call_rollups (day, mcp_server_id, tool_name, org_id, team_id, calls, errors, duration_ms_sum)\n           VALUES (current_date, $1, 'search', $2, $3, 9, 2, 900), (current_date, $1, 'fetch', $2, $3, 4, 0, 40)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "de31dded5b8defd991f575ad47d97f230c8676f5a53872d64839839b973f338c"
+}

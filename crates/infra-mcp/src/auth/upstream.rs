@@ -6,7 +6,7 @@ use litellm_domain::mcp::auth::UpstreamAuth;
 use litellm_domain::mcp::server::McpServerDef;
 use litellm_infra_cloud_auth::aws::{AwsAuth, AwsAuthConfig};
 use litellm_ports::mcp::{
-    AwsIdentity, BuiltHeaders, HeaderBuildFailure, HeaderRequest, InboundHeaders,
+    AwsIdentity, BuiltHeaders, ClientKey, HeaderBuildFailure, HeaderRequest, InboundHeaders,
     OAuthClientSecret, SubjectToken, TokenLock, UpstreamHeaders, UpstreamSecret,
     UpstreamTokenError, UpstreamTokens,
 };
@@ -16,7 +16,7 @@ use litellm_util::jws::SigningKey;
 use litellm_util::secret::SecretValue;
 use sha2::{Digest, Sha256};
 
-use super::{AuthBuildError, HeaderBuilder, HeaderSpec, ResolvedSecret};
+use super::{AuthBuildError, HeaderBuilder, HeaderSpec, JwtSigner, ResolvedSecret};
 use crate::oauth::{
     ClientCreds, IdJagClient, SubjectExchangeError, TokenError, TokenExchangeClient, TokenSource,
 };
@@ -201,6 +201,7 @@ pub struct McpUpstreamTokens<F, S, L> {
     client_credentials: TokenSource<F, S, L>,
     exchange: TokenExchangeClient<F, S, L>,
     id_jag: IdJagClient<F, S, L>,
+    jwt_signer: JwtSigner,
 }
 
 impl<F, S, L> McpUpstreamTokens<F, S, L> {
@@ -208,12 +209,34 @@ impl<F, S, L> McpUpstreamTokens<F, S, L> {
         client_credentials: TokenSource<F, S, L>,
         exchange: TokenExchangeClient<F, S, L>,
         id_jag: IdJagClient<F, S, L>,
+        jwt_signer: JwtSigner,
     ) -> McpUpstreamTokens<F, S, L> {
         McpUpstreamTokens {
             client_credentials,
             exchange,
             id_jag,
+            jwt_signer,
         }
+    }
+}
+
+impl<F, S, L> McpUpstreamTokens<F, S, L>
+where
+    F: FlowStore,
+    S: OrgRowSealer,
+    L: TokenLock,
+{
+    /// Drops the cached id-jag token of one (user, server) pair on this instance and the shared
+    /// sealed copy, after the pair's credentials changed.
+    pub async fn forget(
+        &self,
+        user: UserId,
+        server_id: McpServerId,
+    ) -> Result<(), UpstreamTokenError> {
+        self.id_jag
+            .forget(user, server_id)
+            .await
+            .map_err(|error| exchange_error(&error))
     }
 }
 
@@ -264,5 +287,14 @@ where
             .await
             .map(|token| token.value)
             .map_err(|error| exchange_error(&error))
+    }
+
+    fn jwt_signer(
+        &self,
+        server: &McpServerDef,
+        key: &ClientKey,
+        sub: &str,
+    ) -> Result<SecretValue, UpstreamTokenError> {
+        self.jwt_signer.sign(server, key, sub)
     }
 }

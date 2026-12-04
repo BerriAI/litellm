@@ -165,7 +165,6 @@ fn seam_flush_returns_what_a_finished_stream_left_held() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn stitched_stream_keeps_first_id_created_and_single_role() {
     bounded(async {
         let mut rig = Rig::open("cont_stitch", Setup::default()).await;
@@ -204,7 +203,6 @@ async fn stitched_stream_keeps_first_id_created_and_single_role() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn usage_chunk_sums_both_attempts() {
     bounded(async {
         let mut rig = Rig::open("cont_usage", Setup::default()).await;
@@ -241,7 +239,6 @@ async fn usage_chunk_sums_both_attempts() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn continuation_request_carries_prefill() {
     bounded(async {
         let mut rig = Rig::open("cont_prefill", Setup::default()).await;
@@ -308,7 +305,6 @@ async fn continuation_request_carries_prefill() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn continuation_is_a_new_operation() {
     bounded(async {
         let mut rig = Rig::open("cont_new_op", Setup::default()).await;
@@ -343,7 +339,6 @@ async fn continuation_is_a_new_operation() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn continuation_admission_rejected_ends_in_protocol_error() {
     bounded(async {
         let mut rig = Rig::open(
@@ -376,7 +371,6 @@ async fn continuation_admission_rejected_ends_in_protocol_error() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn continuation_skips_targets_without_prefill() {
     bounded(async {
         let mut rig = Rig::open("cont_no_prefill", Setup::default()).await;
@@ -409,7 +403,6 @@ async fn continuation_skips_targets_without_prefill() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn bridged_target_must_support_prefill() {
     bounded(async {
         let mut rig = Rig::open("cont_bridged", Setup::default()).await;
@@ -440,7 +433,6 @@ async fn bridged_target_must_support_prefill() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn continuation_never_leaves_authorized_groups() {
     bounded(async {
         let mut rig = Rig::open("cont_unauthorized", Setup::default()).await;
@@ -477,7 +469,6 @@ async fn continuation_never_leaves_authorized_groups() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn continuation_is_off_unless_the_group_enables_it() {
     bounded(async {
         let mut rig = Rig::open("cont_off", Setup::default()).await;
@@ -498,7 +489,6 @@ async fn continuation_is_off_unless_the_group_enables_it() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn content_other_than_plain_text_is_not_continued() {
     bounded(async {
         let mut rig = Rig::open("cont_tool", Setup::default()).await;
@@ -528,7 +518,6 @@ async fn content_other_than_plain_text_is_not_continued() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_request_that_constrains_the_output_is_not_continued() {
     bounded(async {
         let mut rig = Rig::open("cont_constrained", Setup::default()).await;
@@ -563,7 +552,6 @@ async fn a_request_that_constrains_the_output_is_not_continued() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_blocking_post_call_plugin_disables_continuation() {
     bounded(async {
         let mut rig = Rig::open_full(
@@ -590,7 +578,6 @@ async fn a_blocking_post_call_plugin_disables_continuation() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_spent_output_cap_is_not_continued() {
     bounded(async {
         let mut rig = Rig::open("cont_cap", Setup::default()).await;
@@ -613,7 +600,6 @@ async fn a_spent_output_cap_is_not_continued() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn continued_response_is_not_cached() {
     bounded(async {
         let mut rig = Rig::open("cont_cache", Setup::default()).await;
@@ -632,6 +618,63 @@ async fn continued_response_is_not_cached() {
         let frames = all_frames(body_of(second)).await;
         assert!(text_of(&payloads(&frames)).contains("again"), "{frames:?}");
         assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 3);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn continuation_stitched_responses_are_not_written() {
+    bounded(async {
+        let mut rig = Rig::open("cont_semantic", Setup::default()).await;
+        let embedding = rig.semantic_embedder().await;
+        let mut policy = continuing(|_| {});
+        policy.cache = super::semantic::semantic_cache_policy(embedding);
+        stub_group(&rig, "uncached", policy, 2, PREFILL_MODEL).await;
+        rig.publish().await;
+        let store = Arc::new(litellm_test_suite::semantic_store::MemStore::default());
+        rig.install_semantic(
+            Arc::clone(&store) as Arc<dyn litellm_ports::semantic_cache::SemanticStore>
+        );
+        rig.stub
+            .scripts
+            .lock()
+            .unwrap()
+            .extend([cut_after("Hello wor"), answer(&["Hello wor", "ld"], 30, 5)]);
+        let stitched = rig
+            .call(super::semantic::ask("uncached", "5", true), &[])
+            .await
+            .unwrap();
+        let frames = all_frames(body_of(stitched)).await;
+        assert!(
+            text_of(&payloads(&frames)).contains("Hello world"),
+            "{frames:?}"
+        );
+        assert_eq!(
+            rig.stub.calls.load(Ordering::SeqCst),
+            2,
+            "the call was continued"
+        );
+        assert_eq!(store.count(), 0, "the stitched result is not written");
+        assert_eq!(
+            rig.stub_embed.calls.load(Ordering::SeqCst),
+            0,
+            "a streamed call is never embedded"
+        );
+
+        let plain = rig
+            .call(super::semantic::ask("uncached", "5", false), &[])
+            .await
+            .unwrap();
+        assert!(matches!(
+            plain.body,
+            litellm_app::inference::ResponseBody::Complete(_)
+        ));
+        assert_eq!(
+            store.count(),
+            1,
+            "the same group does write the result of a call that was not stitched"
+        );
         rig.close().await;
     })
     .await;
@@ -661,7 +704,6 @@ fn message_start(id: &str) -> Scripted {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn messages_continuation_stitches_one_message() {
     bounded(async {
         let mut rig = Rig::open("cont_messages", Setup::default()).await;
@@ -766,7 +808,6 @@ fn partial_items(rig: &Rig) -> usize {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_stream_is_continued_at_most_twice() {
     bounded(async {
         let mut rig = Rig::open("cont_limit", Setup::default()).await;
@@ -793,7 +834,6 @@ async fn a_stream_is_continued_at_most_twice() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_cut_deployment_is_not_returned_to() {
     bounded(async {
         let mut rig = Rig::open("cont_pingpong", Setup::default()).await;
@@ -819,7 +859,6 @@ async fn a_cut_deployment_is_not_returned_to() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_spent_request_budget_is_not_continued() {
     bounded(async {
         let mut rig = Rig::open("cont_budget", Setup::default()).await;
@@ -850,7 +889,6 @@ async fn a_spent_request_budget_is_not_continued() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_continuation_that_fails_before_its_commit_point_is_settled_and_the_next_one_tried() {
     bounded(async {
         let mut rig = Rig::open("cont_precommit", Setup::default()).await;
@@ -885,7 +923,6 @@ async fn a_continuation_that_fails_before_its_commit_point_is_settled_and_the_ne
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn text_the_seam_holds_goes_out_before_the_finish_chunk() {
     bounded(async {
         let mut rig = Rig::open("cont_flush", Setup::default()).await;
@@ -918,7 +955,6 @@ async fn text_the_seam_holds_goes_out_before_the_finish_chunk() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_client_gone_before_the_continuation_opens_is_not_served() {
     bounded(async {
         let mut rig = Rig::open("cont_gone_early", Setup::default()).await;
@@ -953,7 +989,6 @@ async fn a_client_gone_before_the_continuation_opens_is_not_served() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_client_that_leaves_while_the_continuation_opens_stops_it() {
     bounded(async {
         let mut rig = Rig::open("cont_gone_open", Setup::default()).await;
@@ -983,7 +1018,6 @@ async fn a_client_that_leaves_while_the_continuation_opens_stops_it() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_adapter_that_declares_no_prefill_is_not_a_continuation_target() {
     bounded(async {
         let mut rig = Rig::open("cont_adapter", Setup::default()).await;
@@ -1028,7 +1062,6 @@ async fn hidden_fallback(rig: &Rig, name: &str) -> ModelGroupId {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_key_limited_to_other_groups_does_not_continue_in_the_fallback_group() {
     bounded(async {
         let setup = |models: &[&str]| Setup {
@@ -1057,7 +1090,6 @@ async fn a_key_limited_to_other_groups_does_not_continue_in_the_fallback_group()
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_pinned_deployment_is_not_left_by_a_continuation() {
     bounded(async {
         let mut rig = Rig::open("cont_pin", Setup::default()).await;
@@ -1097,7 +1129,6 @@ async fn a_pinned_deployment_is_not_left_by_a_continuation() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn request_credentials_are_kept_to_deployments_that_accept_them() {
     bounded(async {
         let mut rig = Rig::open("cont_byok", Setup::default()).await;
@@ -1155,7 +1186,6 @@ async fn request_credentials_are_kept_to_deployments_that_accept_them() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_signature_pins_the_continuation_to_its_provider_family() {
     bounded(async {
         use litellm_app::router::provenance::wrap;
@@ -1398,7 +1428,6 @@ fn a_messages_request_that_shapes_its_output_cannot_be_continued() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_messages_stream_cut_after_its_stop_reason_is_not_continued() {
     bounded(async {
         let mut rig = Rig::open("cont_messages_stopped", Setup::default()).await;
@@ -1434,7 +1463,6 @@ async fn a_messages_stream_cut_after_its_stop_reason_is_not_continued() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_continued_stream_is_one_request_with_the_tokens_and_spend_of_every_attempt() {
     bounded(async {
         let mut rig = Rig::open("cont_metrics", Setup::default()).await;
@@ -1514,7 +1542,6 @@ async fn a_continued_stream_is_one_request_with_the_tokens_and_spend_of_every_at
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn out_of_band_usage_sums_both_attempts() {
     bounded(async {
         let mut rig = Rig::open("cont_usage_out_of_band", Setup::default()).await;

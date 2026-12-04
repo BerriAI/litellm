@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE request_log_erasures SET state = 'done', finished_at = now() WHERE id = $1\n               RETURNING rows_done",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "rows_done",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "2c580c60c9a601d62004dcbf82efa65f27a161e45739a69a20197e2a4c52c54e"
+}

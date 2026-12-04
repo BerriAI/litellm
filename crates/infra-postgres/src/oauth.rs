@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 
 use jiff::{SignedDuration, Timestamp};
-use litellm_domain::ids::{OAuthClientId, OAuthGrantId, TeamId, UserId};
+use litellm_domain::ids::{ApiKeyId, OAuthClientId, OAuthGrantId, TeamId, UserId};
 use litellm_domain::oauth::client::{ClientKind, RegisteredClient};
 use litellm_domain::oauth::grant::{
     GrantKind, GrantRow, RefreshOutcome, classify_refresh, refresh_ttl,
@@ -48,6 +48,25 @@ impl OAuthClientRepo for PgOAuthClients {
         sqlx::query!(
             "INSERT INTO oauth_clients (client_id, redirect_uris, client_name, software_id)
              VALUES ($1, $2, $3, $4)",
+            client.client_id.to_string(),
+            &client.redirect_uris,
+            client.client_name.as_deref(),
+            client.software_id.as_deref()
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(())
+    }
+
+    async fn upsert(&self, client: &RegisteredClient) -> Result<(), OAuthStoreError> {
+        sqlx::query!(
+            "INSERT INTO oauth_clients (client_id, redirect_uris, client_name, software_id)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (client_id) DO UPDATE
+                SET redirect_uris = EXCLUDED.redirect_uris,
+                    client_name = EXCLUDED.client_name,
+                    software_id = EXCLUDED.software_id",
             client.client_id.to_string(),
             &client.redirect_uris,
             client.client_name.as_deref(),
@@ -109,6 +128,7 @@ struct FamilyRow {
     client_id: String,
     user_id: Uuid,
     team_id: Option<Uuid>,
+    api_key_id: Option<Uuid>,
     kind: String,
     scopes: Vec<String>,
     resource: String,
@@ -172,6 +192,7 @@ fn record_of(family: Uuid, rows: &[FamilyRow]) -> Result<GrantRecord, OAuthStore
                 .team_id
                 .ok_or_else(|| db("stored grant has no team"))?,
         )),
+        key: first.api_key_id.map(|key| ApiKeyId::new(from_uuid(key))),
         kind: first
             .kind
             .parse::<GrantKind>()
@@ -205,9 +226,9 @@ impl GrantRepo for PgGrants {
         let id = to_uuid(grant.id.ulid());
         sqlx::query!(
             "INSERT INTO oauth_grants
-                (id, family_id, client_id, user_id, team_id, kind, scopes, resource,
+                (id, family_id, client_id, user_id, team_id, api_key_id, kind, scopes, resource,
                  refresh_token_sha256, expires_at, created_at, revoked_at)
-             VALUES ($1, $1, $2, $3, $4, $5, $6, $7, $8,
+             VALUES ($1, $1, $2, $3, $4, $12, $5, $6, $7, $8,
                      timestamptz 'epoch' + $9::bigint * interval '1 microsecond',
                      timestamptz 'epoch' + $10::bigint * interval '1 microsecond',
                      CASE WHEN $11 THEN now() END)",
@@ -216,12 +237,17 @@ impl GrantRepo for PgGrants {
             to_uuid(grant.user.ulid()),
             to_uuid(grant.team.ulid()),
             grant.kind.name(),
-            &grant.scopes.iter().map(OAuthScope::wire).collect::<Vec<_>>(),
+            &grant
+                .scopes
+                .iter()
+                .map(OAuthScope::wire)
+                .collect::<Vec<_>>(),
             grant.audience.as_str(),
             grant.row.current_refresh_hash.as_slice(),
             ts_to_micros(grant.row.refresh_expires_at),
             ts_to_micros(grant.created_at),
-            grant.row.revoked
+            grant.row.revoked,
+            grant.key.map(|key| to_uuid(key.ulid()))
         )
         .execute(&self.pool)
         .await
@@ -243,7 +269,7 @@ impl GrantRepo for PgGrants {
         }
         let rows = sqlx::query_as!(
             FamilyRow,
-            r#"SELECT id, client_id, user_id, team_id, kind, scopes, resource,
+            r#"SELECT id, client_id, user_id, team_id, api_key_id, kind, scopes, resource,
                       refresh_token_sha256 AS refresh_hash, replaced_by,
                       (extract(epoch from expires_at) * 1000000)::bigint AS "expires_us!",
                       revoked_at IS NOT NULL AS "revoked!",
@@ -270,9 +296,9 @@ impl GrantRepo for PgGrants {
                 let next = Uuid::from(Ulid::new());
                 sqlx::query!(
                     "INSERT INTO oauth_grants
-                        (id, family_id, client_id, user_id, team_id, kind, scopes, resource,
+                        (id, family_id, client_id, user_id, team_id, api_key_id, kind, scopes, resource,
                          refresh_token_sha256, expires_at, created_at)
-                     SELECT $2, family_id, client_id, user_id, team_id, kind, scopes, resource, $3,
+                     SELECT $2, family_id, client_id, user_id, team_id, api_key_id, kind, scopes, resource, $3,
                             timestamptz 'epoch' + $4::bigint * interval '1 microsecond', now()
                        FROM oauth_grants WHERE id = $1",
                     current.id,
@@ -390,9 +416,20 @@ impl GrantRepo for PgGrants {
         let Some(family) = family else {
             return Ok(None);
         };
+        self.family(family).await
+    }
+
+    async fn get(&self, family: OAuthGrantId) -> Result<Option<GrantRecord>, OAuthStoreError> {
+        self.family(to_uuid(family.ulid())).await
+    }
+}
+
+impl PgGrants {
+    /// The whole family of `family` as one record, `None` when no such family exists.
+    async fn family(&self, family: Uuid) -> Result<Option<GrantRecord>, OAuthStoreError> {
         let rows = sqlx::query_as!(
             FamilyRow,
-            r#"SELECT id, client_id, user_id, team_id, kind, scopes, resource,
+            r#"SELECT id, client_id, user_id, team_id, api_key_id, kind, scopes, resource,
                       refresh_token_sha256 AS refresh_hash, replaced_by,
                       (extract(epoch from expires_at) * 1000000)::bigint AS "expires_us!",
                       revoked_at IS NOT NULL AS "revoked!",
@@ -403,14 +440,14 @@ impl GrantRepo for PgGrants {
         .fetch_all(&self.pool)
         .await
         .map_err(db)?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
         record_of(family, &rows).map(Some)
     }
 }
 
-async fn revoke_rows(
-    tx: &mut sqlx::PgConnection,
-    family: Uuid,
-) -> Result<bool, OAuthStoreError> {
+async fn revoke_rows(tx: &mut sqlx::PgConnection, family: Uuid) -> Result<bool, OAuthStoreError> {
     let revoked = sqlx::query!(
         "UPDATE oauth_grants SET revoked_at = now() WHERE family_id = $1 AND revoked_at IS NULL",
         family
@@ -422,9 +459,46 @@ async fn revoke_rows(
 }
 
 async fn lock_family(tx: &mut sqlx::PgConnection, family: Uuid) -> Result<bool, OAuthStoreError> {
-    let head = sqlx::query_scalar!("SELECT id FROM oauth_grants WHERE id = $1 FOR UPDATE", family)
-        .fetch_optional(tx)
+    let head = sqlx::query_scalar!(
+        "SELECT id FROM oauth_grants WHERE id = $1 FOR UPDATE",
+        family
+    )
+    .fetch_optional(tx)
+    .await
+    .map_err(db)?;
+    Ok(head.is_some())
+}
+
+/// The teams a user belongs to, for the team an authorization is made for. Reads through the
+/// admission pool.
+#[derive(Debug, Clone)]
+pub struct PgUserTeams {
+    pool: PgPool,
+}
+
+impl PgUserTeams {
+    pub fn new(pools: &PgPools) -> PgUserTeams {
+        PgUserTeams {
+            pool: pools.admission().clone(),
+        }
+    }
+
+    /// The live teams `user` is a member of, by name.
+    pub async fn teams_of(&self, user: UserId) -> Result<Vec<(TeamId, String)>, OAuthStoreError> {
+        let rows = sqlx::query!(
+            r#"SELECT DISTINCT t.id AS "id!", t.name AS "name!"
+                 FROM memberships m
+                 JOIN teams t ON t.id = m.team_id AND t.org_id = m.org_id
+                WHERE m.user_id = $1 AND t.deleted_at IS NULL
+                ORDER BY t.name, t.id"#,
+            to_uuid(user.ulid())
+        )
+        .fetch_all(&self.pool)
         .await
         .map_err(db)?;
-    Ok(head.is_some())
+        Ok(rows
+            .into_iter()
+            .map(|row| (TeamId::new(from_uuid(row.id)), row.name))
+            .collect())
+    }
 }

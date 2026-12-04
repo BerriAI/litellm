@@ -1,7 +1,7 @@
 //! Search tools (design §8.23.9): the name and settings a tool may carry and the layered
 //! allowlist that decides which tools a caller may use.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value};
 use url::Url;
@@ -107,6 +107,85 @@ fn check_api_base(text: &str) -> Result<(), ParamsInvalid> {
     } else {
         Err(ParamsInvalid::ApiBase)
     }
+}
+
+/// The most fallbacks one tool may list unless `[search] max_fallbacks` says otherwise.
+pub const DEFAULT_MAX_FALLBACKS: usize = 3;
+/// The largest `[search] max_fallbacks` the configuration accepts.
+pub const MAX_FALLBACKS_LIMIT: usize = 10;
+
+/// Why a tool's fallback list is refused (user ruling 2026-12-04): a fallback is another tool of
+/// the same owner, named once, never the tool itself, the list is bounded and the fallbacks of all
+/// the owner's tools form no cycle.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum FallbacksInvalid {
+    #[error("a fallback name is not valid")]
+    InvalidName,
+    #[error("a tool cannot be its own fallback")]
+    SelfReference,
+    #[error("a fallback is listed twice")]
+    Duplicate,
+    #[error("more fallbacks are listed than the limit of {0}")]
+    TooMany(usize),
+    #[error("a fallback names no tool of the same owner")]
+    Unknown,
+    #[error("the fallbacks form a cycle")]
+    Cycle,
+}
+
+/// The checks of a fallback list that need nothing but the list: valid names, not the tool itself,
+/// each once, at most `max`. A list over the limit is refused, never shortened.
+pub fn check_fallback_list(
+    name: &str,
+    fallbacks: &[String],
+    max: usize,
+) -> Result<(), FallbacksInvalid> {
+    if fallbacks.len() > max {
+        return Err(FallbacksInvalid::TooMany(max));
+    }
+    let mut seen = BTreeSet::new();
+    for fallback in fallbacks {
+        if !valid_name(fallback) {
+            return Err(FallbacksInvalid::InvalidName);
+        }
+        if fallback == name {
+            return Err(FallbacksInvalid::SelfReference);
+        }
+        if !seen.insert(fallback.as_str()) {
+            return Err(FallbacksInvalid::Duplicate);
+        }
+    }
+    Ok(())
+}
+
+/// The checks against the owner's other live tools (`others`: name to its fallbacks, the tool
+/// itself left out): every fallback is one of them, and following fallbacks from the tool never
+/// comes back to it.
+pub fn check_fallback_graph(
+    name: &str,
+    fallbacks: &[String],
+    others: &BTreeMap<String, Vec<String>>,
+) -> Result<(), FallbacksInvalid> {
+    if fallbacks
+        .iter()
+        .any(|fallback| !others.contains_key(fallback))
+    {
+        return Err(FallbacksInvalid::Unknown);
+    }
+    let mut stack: Vec<&str> = fallbacks.iter().map(String::as_str).collect();
+    let mut visited = BTreeSet::new();
+    while let Some(next) = stack.pop() {
+        if next == name {
+            return Err(FallbacksInvalid::Cycle);
+        }
+        if !visited.insert(next) {
+            continue;
+        }
+        if let Some(further) = others.get(next) {
+            stack.extend(further.iter().map(String::as_str));
+        }
+    }
+    Ok(())
 }
 
 /// The search tools a principal may use: one list per layer (key, project, team, user). A layer

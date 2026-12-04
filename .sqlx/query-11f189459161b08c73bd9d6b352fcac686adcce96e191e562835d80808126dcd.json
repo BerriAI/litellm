@@ -1,0 +1,48 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT day::text AS \"day!\",\n                      CASE $9::text WHEN 'route_family' THEN COALESCE(route_family, '')\n                                    WHEN 'status' THEN COALESCE(http_status::text, '') ELSE '' END AS \"grp!\",\n                      sum(requests)::bigint AS \"requests!\", sum(errors)::bigint AS \"errors!\"\n                 FROM request_rollups\n                WHERE day >= $1::text::date AND day < $2::text::date\n                  AND ($3 OR org_id = ANY($4) OR team_id = ANY($5) OR project_id = ANY($6)\n                       OR (user_id = $7 AND team_id = ANY($8)))\n                GROUP BY 1, 2 ORDER BY 1, 2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "day!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "grp!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "requests!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "errors!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Bool",
+        "UuidArray",
+        "UuidArray",
+        "UuidArray",
+        "Uuid",
+        "UuidArray",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "11f189459161b08c73bd9d6b352fcac686adcce96e191e562835d80808126dcd"
+}

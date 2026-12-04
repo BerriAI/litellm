@@ -22,11 +22,12 @@ use litellm_domain::sandbox::profile::{
 };
 use rust_decimal::Decimal;
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 use super::error::AdminError;
 use super::extract::{AdminAuthority, AdminCaller, Group, IfMatch, Page, json_body};
-use super::{created, no_content, ok, path_id};
+use super::openapi::{GrantList, GrantView, GranteeView};
+use super::{created, no_content, ok, path_id, shape};
 use crate::session::PublicEdge;
 
 pub fn router<Au, S>(auth: Au, service: Arc<S>, edge: PublicEdge) -> Router
@@ -112,49 +113,54 @@ impl From<SandboxError> for AdminError {
     }
 }
 
-fn decimal_text(value: Option<Decimal>) -> Value {
-    value.map_or(Value::Null, |decimal| {
-        json!(decimal.normalize().to_string())
-    })
+fn decimal_text(value: Option<Decimal>) -> Option<String> {
+    value.map(|decimal| decimal.normalize().to_string())
 }
 
 fn profile_json(stored: &StoredSandboxProfile) -> Value {
     let profile = &stored.profile;
-    json!({
-        "id": stored.id,
-        "owner_org_id": stored.owner_org,
-        "parent_profile_id": stored.parent,
-        "name": stored.name,
-        "backend": profile.backend.as_str(),
-        "image": profile.image.as_ref().map(ImageDigest::as_str),
-        "cpu": decimal_text(profile.cpu),
-        "memory_mib": profile.memory_mib,
-        "disk_mib": profile.disk_mib,
-        "pids": profile.pids,
-        "max_session_seconds": profile.max_session_seconds,
-        "max_turn_seconds": profile.max_turn_seconds,
-        "egress_policy": profile.egress.to_json(),
-        "allowed_harnesses": profile.allowed_harnesses.iter().map(Harness::as_str).collect::<Vec<_>>(),
-        "price_per_second": decimal_text(profile.price.per_second),
-        "price_per_session": decimal_text(profile.price.per_session),
-        "created_at": stored.created_at.to_string(),
-        "updated_at": stored.updated_at.to_string(),
-        "version": stored.version,
+    shape(&SandboxProfileView {
+        id: stored.id.to_string(),
+        owner_org_id: stored.owner_org.map(|org| org.to_string()),
+        parent_profile_id: stored.parent.map(|parent| parent.to_string()),
+        name: stored.name.clone(),
+        backend: profile.backend.as_str().to_owned(),
+        image: profile
+            .image
+            .as_ref()
+            .map(|image| image.as_str().to_owned()),
+        cpu: decimal_text(profile.cpu),
+        memory_mib: profile.memory_mib,
+        disk_mib: profile.disk_mib,
+        pids: profile.pids,
+        max_session_seconds: profile.max_session_seconds,
+        max_turn_seconds: profile.max_turn_seconds,
+        egress_policy: profile.egress.to_json(),
+        allowed_harnesses: profile
+            .allowed_harnesses
+            .iter()
+            .map(|harness| harness.as_str().to_owned())
+            .collect(),
+        price_per_second: decimal_text(profile.price.per_second),
+        price_per_session: decimal_text(profile.price.per_session),
+        created_at: stored.created_at.to_string(),
+        updated_at: stored.updated_at.to_string(),
+        version: stored.version,
     })
 }
 
 fn tool_json(tool: &StoredSandboxTool) -> Value {
-    json!({
-        "id": tool.id,
-        "owner_org_id": tool.owner_org,
-        "name": tool.name,
-        "backend": tool.backend.as_str(),
-        "profile_id": tool.profile,
-        "config": tool.config,
-        "enabled": tool.enabled,
-        "created_at": tool.created_at.to_string(),
-        "updated_at": tool.updated_at.to_string(),
-        "version": tool.version,
+    shape(&SandboxToolView {
+        id: tool.id.to_string(),
+        owner_org_id: tool.owner_org.map(|org| org.to_string()),
+        name: tool.name.clone(),
+        backend: tool.backend.as_str().to_owned(),
+        profile_id: tool.profile.to_string(),
+        config: Value::Object(tool.config.clone()),
+        enabled: tool.enabled,
+        created_at: tool.created_at.to_string(),
+        updated_at: tool.updated_at.to_string(),
+        version: tool.version,
     })
 }
 
@@ -217,19 +223,24 @@ fn price_of(
     })
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct CreateProfileBody {
+#[schema(as = SandboxProfileCreateBody)]
+pub(crate) struct CreateProfileBody {
     name: String,
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     owner_org_id: Option<OrgId>,
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     parent_profile_id: Option<SandboxProfileId>,
     #[serde(default)]
     backend: Option<String>,
     #[serde(default)]
     image: Option<String>,
+    /// A decimal, as a number or a string.
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     cpu: Option<Value>,
     #[serde(default)]
     memory_mib: Option<u64>,
@@ -242,22 +253,29 @@ struct CreateProfileBody {
     #[serde(default)]
     max_turn_seconds: Option<u32>,
     #[serde(default)]
+    #[schema(value_type = Option<SandboxEgressPolicy>)]
     egress_policy: Option<Value>,
     #[serde(default)]
     allowed_harnesses: Option<Vec<String>>,
+    /// A decimal, as a number or a string.
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     price_per_second: Option<Value>,
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     price_per_session: Option<Value>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct PutProfileBody {
+#[schema(as = SandboxProfilePutBody)]
+pub(crate) struct PutProfileBody {
     backend: String,
     #[serde(default)]
     image: Option<String>,
+    /// A decimal, as a number or a string.
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     cpu: Option<Value>,
     #[serde(default)]
     memory_mib: Option<u64>,
@@ -268,12 +286,16 @@ struct PutProfileBody {
     max_session_seconds: u32,
     max_turn_seconds: u32,
     #[serde(default)]
+    #[schema(value_type = Option<SandboxEgressPolicy>)]
     egress_policy: Option<Value>,
     #[serde(default)]
     allowed_harnesses: Vec<String>,
+    /// A decimal, as a number or a string.
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     price_per_second: Option<Value>,
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     price_per_session: Option<Value>,
 }
 
@@ -466,11 +488,15 @@ fn grantee_of(body: &GrantBody) -> Result<Grantee, AdminError> {
     }
 }
 
-fn grantee_json(grantee: Grantee) -> Value {
-    match grantee {
-        Grantee::Org(id) => json!({"kind": "org", "id": id}),
-        Grantee::Team(id) => json!({"kind": "team", "id": id}),
-        Grantee::Project(id) => json!({"kind": "project", "id": id}),
+fn grantee_view(grantee: Grantee) -> GranteeView {
+    let (kind, id) = match grantee {
+        Grantee::Org(id) => ("org", id.to_string()),
+        Grantee::Team(id) => ("team", id.to_string()),
+        Grantee::Project(id) => ("project", id.to_string()),
+    };
+    GranteeView {
+        kind: kind.to_owned(),
+        id,
     }
 }
 
@@ -481,11 +507,14 @@ async fn grants<Au: AdminAuthority, S: SandboxProfileFlows>(
 ) -> Result<Response, AdminError> {
     let id: SandboxProfileId = path_id(&id)?;
     let grants = st.service.grants(&caller.actor, id).await?;
-    let items: Vec<Value> = grants
+    let items: Vec<GrantView> = grants
         .iter()
-        .map(|grant| json!({"id": grant.id, "grantee": grantee_json(grant.grantee)}))
+        .map(|grant| GrantView {
+            id: grant.id.to_string(),
+            grantee: grantee_view(grant.grantee),
+        })
         .collect();
-    Ok(ok(&json!({"items": items})))
+    Ok(ok(&shape(&GrantList { items })))
 }
 
 async fn grant<Au: AdminAuthority, S: SandboxProfileFlows>(
@@ -499,9 +528,10 @@ async fn grant<Au: AdminAuthority, S: SandboxProfileFlows>(
     let body: GrantBody = json_body(&parts.headers, body).await?;
     let grantee = grantee_of(&body)?;
     let grant = st.service.grant(&caller.actor, id, grantee).await?;
-    Ok(created(
-        &json!({"id": grant, "grantee": grantee_json(grantee)}),
-    ))
+    Ok(created(&shape(&GrantView {
+        id: grant.to_string(),
+        grantee: grantee_view(grantee),
+    })))
 }
 
 async fn revoke<Au: AdminAuthority, S: SandboxProfileFlows>(
@@ -515,15 +545,19 @@ async fn revoke<Au: AdminAuthority, S: SandboxProfileFlows>(
     Ok(no_content())
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct CreateToolBody {
+#[schema(as = SandboxToolCreateBody)]
+pub(crate) struct CreateToolBody {
     name: String,
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     owner_org_id: Option<OrgId>,
     backend: String,
+    #[schema(value_type = String)]
     profile_id: SandboxProfileId,
     #[serde(default)]
+    #[schema(value_type = Object)]
     config: Map<String, Value>,
     #[serde(default = "enabled_by_default")]
     enabled: bool,
@@ -533,10 +567,12 @@ fn enabled_by_default() -> bool {
     true
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct PutToolBody {
+#[schema(as = SandboxToolPutBody)]
+pub(crate) struct PutToolBody {
     #[serde(default)]
+    #[schema(value_type = Object)]
     config: Map<String, Value>,
     enabled: bool,
 }
@@ -610,4 +646,60 @@ async fn remove_tool<Au: AdminAuthority, S: SandboxProfileFlows>(
     let id: SandboxToolId = path_id(&id)?;
     st.service.delete_tool(&caller.actor, id).await?;
     Ok(no_content())
+}
+
+/// One egress target of an allowlist: a `host` with its `port`, or a `cidr`.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct SandboxEgressTarget {
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub cidr: Option<String>,
+}
+
+/// What a sandbox may reach: `mode` is `deny_all_except_gateway` or `allowlist` (with `targets`).
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct SandboxEgressPolicy {
+    pub mode: String,
+    pub targets: Option<Vec<SandboxEgressTarget>>,
+}
+
+/// A sandbox profile; decimals (`cpu` and the prices) are strings.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct SandboxProfileView {
+    pub id: String,
+    pub owner_org_id: Option<String>,
+    pub parent_profile_id: Option<String>,
+    pub name: String,
+    pub backend: String,
+    pub image: Option<String>,
+    pub cpu: Option<String>,
+    pub memory_mib: Option<u64>,
+    pub disk_mib: Option<u64>,
+    pub pids: Option<u32>,
+    pub max_session_seconds: u32,
+    pub max_turn_seconds: u32,
+    #[schema(value_type = SandboxEgressPolicy)]
+    pub egress_policy: Value,
+    pub allowed_harnesses: Vec<String>,
+    pub price_per_second: Option<String>,
+    pub price_per_session: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub version: u64,
+}
+
+/// A `code_interpreter` tool: its plain settings only.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct SandboxToolView {
+    pub id: String,
+    pub owner_org_id: Option<String>,
+    pub name: String,
+    pub backend: String,
+    pub profile_id: String,
+    #[schema(value_type = Object)]
+    pub config: Value,
+    pub enabled: bool,
+    pub created_at: String,
+    pub updated_at: String,
+    pub version: u64,
 }

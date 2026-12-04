@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE spend_exports SET state = 'queued', row_count = 0, byte_count = 0,\n                    version = version + 1\n              WHERE state = 'running'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "154e376a3231028cda87cf1a03e5eae48a957323d4a8bf29e6f840925bfb43ae"
+}

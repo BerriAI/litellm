@@ -1,0 +1,74 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT j.id AS \"id!\", j.target_type AS \"target_type!\", j.target_id AS \"target_id!\",\n                      j.router_group_ids AS \"routers!\", j.models AS \"models!\",\n                      j.direction AS \"direction!\", j.baseline_model, j.judge_model AS \"judge_model!\",\n                      j.shadow_percentage AS \"percentage!\", j.max_budget AS \"max_budget!\"\n               FROM shadow_eval_jobs j\n               WHERE j.stopped_at IS NULL AND j.ends_at > now() AND j.max_budget IS NOT NULL\n                 AND (SELECT count(*) FROM shadow_eval_attempts a WHERE a.job_id = j.id) < j.max_turns",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "target_type!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "target_id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 3,
+        "name": "routers!",
+        "type_info": "UuidArray"
+      },
+      {
+        "ordinal": 4,
+        "name": "models!",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 5,
+        "name": "direction!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "baseline_model",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 7,
+        "name": "judge_model!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 8,
+        "name": "percentage!",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 9,
+        "name": "max_budget!",
+        "type_info": "Numeric"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "38acd001820a03605ec39f8ce385cf9c79564da8b79f6d4dfafd15a2daed7304"
+}

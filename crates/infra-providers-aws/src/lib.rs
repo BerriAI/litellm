@@ -27,6 +27,7 @@ mod polly;
 mod rerank;
 mod responses;
 mod s3;
+mod sagemaker_chat;
 pub mod sigv4;
 mod textract;
 mod transport;
@@ -44,10 +45,11 @@ pub use litellm_infra_providers_core::adapter::BuildError;
 use litellm_infra_providers_core::adapter::CompatAdapter;
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::provider::{
-    BatchesProvider, Call, CallResult, Capabilities, ChatProvider, CountTokensProvider,
-    DeploymentView, FamilyPorts, FilesProvider, ImagesProvider, MessagesProvider, ParamMatrix,
-    PriceLookup, Protocol, ProtocolSet, Provider, ProviderId, ProviderPorts, RerankProvider,
-    ResolvedCredentials, ResponsesProvider, UpstreamError, signature_family, upstream_model_of,
+    BatchesProvider, BetaPlacements, Call, CallResult, Capabilities, ChatProvider,
+    CountTokensProvider, DeploymentView, FamilyPorts, FilesProvider, ImagesProvider,
+    MessagesProvider, NoBetaPlacements, ParamMatrix, PriceLookup, Protocol, ProtocolSet, Provider,
+    ProviderId, ProviderPorts, RerankProvider, ResolvedCredentials, ResponsesProvider,
+    UpstreamError, signature_family, upstream_model_of,
 };
 use litellm_protocol::{chat, messages};
 use litellm_util::secret::SecretValue;
@@ -62,6 +64,10 @@ pub use crate::decider::{
 pub use crate::polly::{PROVIDER_ID as POLLY_ID, PollyAdapter};
 pub use crate::s3::PARAM_S3_BUCKET;
 pub use crate::s3::object_url as s3_object_url;
+pub use crate::sagemaker_chat::{
+    CHAT_ID as SAGEMAKER_CHAT_ID, NOVA_ID as SAGEMAKER_NOVA_ID, PARAM_HF_MODEL_NAME,
+    PARAM_INFERENCE_COMPONENT, SagemakerChatAdapter,
+};
 pub use crate::textract::{MODEL as TEXTRACT_MODEL, PROVIDER_ID as TEXTRACT_ID, TextractAdapter};
 pub use crate::transport::{MAX_RESPONSE_BYTES, PARAM_REGION, SERVICE, agent_runtime_url};
 
@@ -96,12 +102,28 @@ pub struct BedrockDeps {
 pub struct BedrockAdapter {
     pub(crate) deps: BedrockDeps,
     pub(crate) responses: Arc<CompatAdapter>,
+    /// Places the `anthropic-beta` values of a Claude call (design §8.23.19); without a catalog
+    /// no beta is sent.
+    pub(crate) betas: Arc<dyn BetaPlacements>,
+    pub(crate) sender: Arc<litellm_infra_providers_core::send::Sender>,
 }
 
 impl BedrockAdapter {
     pub fn new(deps: BedrockDeps) -> Result<BedrockAdapter, BuildError> {
         let responses = Arc::new(responses::build(&deps)?);
-        Ok(BedrockAdapter { deps, responses })
+        let sender = Arc::new(crate::transport::sender(&deps));
+        Ok(BedrockAdapter {
+            deps,
+            responses,
+            betas: Arc::new(NoBetaPlacements),
+            sender,
+        })
+    }
+
+    /// This adapter placing the betas of Claude calls by `betas`.
+    pub fn with_betas(mut self, betas: Arc<dyn BetaPlacements>) -> BedrockAdapter {
+        self.betas = betas;
+        self
     }
 
     /// Every port the adapter serves natively: chat, messages (Claude on InvokeModel) and token
@@ -384,11 +406,16 @@ impl CountTokensProvider for BedrockAdapter {
     }
 }
 
-pub fn all(deps: BedrockDeps) -> Result<Vec<ProviderPorts>, BuildError> {
+pub fn all(
+    deps: BedrockDeps,
+    betas: Arc<dyn BetaPlacements>,
+) -> Result<Vec<ProviderPorts>, BuildError> {
     Ok(vec![
-        BedrockAdapter::new(deps.clone())?.ports(),
+        BedrockAdapter::new(deps.clone())?.with_betas(betas).ports(),
         PollyAdapter::new(deps.clone())?.ports(),
         DeciderAdapter::new(deps.clone())?.ports(),
-        TextractAdapter::new(deps)?.ports(),
+        TextractAdapter::new(deps.clone())?.ports(),
+        SagemakerChatAdapter::chat(deps.clone())?.ports(),
+        SagemakerChatAdapter::nova(deps)?.ports(),
     ])
 }

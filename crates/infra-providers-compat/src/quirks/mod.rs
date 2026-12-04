@@ -9,6 +9,7 @@ use serde_json::value::RawValue;
 
 pub use litellm_infra_providers_core::quirks::*;
 
+mod codestral_fim;
 mod deepinfra;
 mod deepseek;
 mod fireworks_ai;
@@ -48,6 +49,7 @@ pub static BUILTIN_QUIRKS: QuirkRegistry = phf::phf_map! {
     "bigmodel" => &zai::BIGMODEL,
     "tencent" => &tencent::TENCENT,
     "perplexity" => &perplexity::PERPLEXITY,
+    "text-completion-codestral" => &codestral_fim::CODESTRAL_FIM,
 };
 
 pub fn builtin_registry() -> &'static QuirkRegistry {

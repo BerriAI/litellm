@@ -218,7 +218,6 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn org_credential_with_external_reference_is_rejected_before_db() {
     bounded(async {
         let h = harness("cred_svc_org_ref").await;
@@ -238,7 +237,6 @@ async fn org_credential_with_external_reference_is_rejected_before_db() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn stored_ciphertext_does_not_contain_plaintext() {
     bounded(async {
         let h = harness("cred_svc_ciphertext").await;
@@ -259,7 +257,6 @@ async fn stored_ciphertext_does_not_contain_plaintext() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn create_then_snapshot_then_open_round_trips() {
     bounded(async {
         let h = harness("cred_svc_round_trip").await;
@@ -283,7 +280,6 @@ async fn create_then_snapshot_then_open_round_trips() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn open_rejects_a_row_sealed_for_another_credential() {
     bounded(async {
         let h = harness("cred_svc_aad").await;
@@ -305,7 +301,6 @@ async fn open_rejects_a_row_sealed_for_another_credential() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn update_bumps_version_notifies_and_evicts_old_plaintext() {
     bounded(async {
         let h = harness("cred_svc_update").await;
@@ -362,7 +357,6 @@ async fn update_bumps_version_notifies_and_evicts_old_plaintext() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn update_with_stale_version_or_invalid_scope_changes_nothing() {
     bounded(async {
         let h = harness("cred_svc_update_reject").await;
@@ -413,7 +407,6 @@ async fn update_with_stale_version_or_invalid_scope_changes_nothing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn update_cannot_claim_another_scope_or_kind_for_a_stored_credential() {
     bounded(async {
         let h = harness("cred_svc_update_owner").await;
@@ -474,7 +467,6 @@ async fn update_cannot_claim_another_scope_or_kind_for_a_stored_credential() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn duplicate_name_in_same_owner_is_rejected() {
     bounded(async {
         let h = harness("cred_svc_duplicate").await;
@@ -496,7 +488,6 @@ async fn duplicate_name_in_same_owner_is_rejected() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn same_name_in_different_orgs_is_allowed() {
     bounded(async {
         let h = harness("cred_svc_same_name").await;
@@ -516,7 +507,6 @@ async fn same_name_in_different_orgs_is_allowed() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn owner_user_requires_org_is_enforced_by_domain_before_db() {
     bounded(async {
         let h = harness("cred_svc_owner_user").await;
@@ -554,7 +544,6 @@ fn service_errors_render_without_payload_bytes() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn integration_secret_is_refused_without_a_valid_origin_and_keeps_the_ones_it_has() {
     bounded(async {
         let h = harness("cred_svc_integration_origins").await;
@@ -613,7 +602,6 @@ impl litellm_ports::secrets::SecretResolver for NoReferences {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn webhook_credentials_open_the_signing_secret_and_the_client_certificate() {
     use litellm_app::identity::api_auth::ProviderSecrets;
     use litellm_ports::identity::{IdpError, WebhookCredentials};
@@ -722,7 +710,6 @@ async fn webhook_credentials_open_the_signing_secret_and_the_client_certificate(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn oidc_and_saml_credentials_open_through_the_same_provider_secrets() {
     use litellm_app::identity::api_auth::ProviderSecrets;
     use litellm_domain::identity::provider::ProviderKind;
@@ -869,7 +856,6 @@ async fn oidc_and_saml_credentials_open_through_the_same_provider_secrets() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn agent_credentials_report_the_owner_and_open_only_api_key_secrets() {
     use litellm_app::agents::{AgentCredentials, CredentialsUnavailable, SnapshotAgentCredentials};
 

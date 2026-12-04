@@ -1,6 +1,6 @@
 # ADR 008: MCP session resumption uses rmcp 3.8.0's session and event stores, behind a gateway-owned `SessionManager` wrapper
 
-Status: Accepted
+Status: Accepted (P7 closeout update below; two verification items remain open and are named there)
 
 ## Context
 
@@ -113,9 +113,9 @@ What rmcp does not provide or prevents:
 7. **Replay-window and replay-error semantics**. If `replay_events_after` fails, the client receives an empty 200 (`tower.rs:1925-1958`): neither the §8.10.5 "full window plus a `warning` message" nor an error. A silent empty stream hides a store outage or a rejected event id from the client
 8. **Stateless replay authorization**. For `2026-07-28` requests rmcp replays by event id alone, with no session to check
 
-### Decision: (b) `infra-mcp` implements a custom `SessionManager`, built on rmcp's stores **[设计方决定]**
+### Decision: (b) `infra-mcp` implements a custom `SessionManager`, built on rmcp's stores
 
-rmcp's extension points are necessary but not sufficient: with a Redis-backed `SessionStore` and `EventStore` alone, items 1–3 above are a cross-session data leak and a split-brain on the stream, which design §8.10.5 forbids. The evidence is partial (no real Redis, no process kill), so the choice is marked **[设计方决定]**. `infra-mcp` builds:
+rmcp's extension points are necessary but not sufficient: with a Redis-backed `SessionStore` and `EventStore` alone, items 1–3 above are a cross-session data leak and a split-brain on the stream, which design §8.10.5 forbids. The P0-R evidence was partial (no real Redis, no process kill); the P7 results are in the closeout update at the end of this file. `infra-mcp` builds:
 
 1. **`RedisSessionStore: rmcp::…::session::SessionStore`**. Stores the serialized `SessionState` as one field (`init`) of the existing hash `lgw:mcp:sess:{sid}`; `load` returns `None` for a missing or `terminated` record, so a tombstone gives 404; `delete` writes the tombstone instead of deleting. Other record fields are written by the gateway, not through this trait
 2. **`RedisEventStore: rmcp::…::session::EventStore`**. `XADD` to `lgw:mcp:ev:{sid}` with `MAXLEN ~ N` and key TTL equal to the replay window. Event id = `{stream_epoch}-{redis_stream_id}` plus a session-bound tag, so the session can be recovered from the id. Request streams (UUID stream ids) need a `stream_id → sid` mapping recorded by item 3. `replay_events_after` returns a stream that replays and then keeps tailing (`XREAD BLOCK`) until the stream is revoked or the client disconnects; an id outside the window returns the whole window prefixed by a synthesized `notifications/message` (level `warning`). A failure inside the replay or tail after the response has started yields one explicit error event (`notifications/message`, level `error`) and then closes the stream
@@ -163,4 +163,45 @@ Costs:
 
 - `GatewaySessionManager` depends on `LocalSessionManager` behavior that is read from source, not documented as stable (`resume` ignoring the session id, `{sid}:common` stream ids, `close_session` not deleting the store entry); an rmcp upgrade must re-check each of these
 - Each request stream adds one Redis write for the `stream_id → sid` mapping, and each standalone or resumed GET holds one blocking Redis read
-- Real-Redis behavior and an instance kill during a stream were not validated in P0-R; they are P7 tests 1 and 2, and until they pass the decision stays **[设计方决定]**
+- Real-Redis behavior and an instance kill during a stream were not validated in P0-R; they were P7 tests 1 and 2, and their P7 status is in the closeout update below
+
+## P7 closeout update (2026-12-02, plan Task 43)
+
+The decision stands as written. The **[设计方决定]** marker is removed from the decision because the rules above are implemented and exercised against a real Redis (tests below). Two verification items are still open and the decision is reopened if either fails: the multi-process kill and drain tests (2 and 3) and the Redis Cluster half of test 1. Both are written on the unmerged branch `feature/mcp-interop-tests` (commit `22fde9a734`, plan Tasks 41 and 42) and count only after it merges and passes.
+
+### Names as built (plan decision D15)
+
+The ADR text above uses `RedisSessionStore` and `RedisEventStore`. `infra_redis::RedisSessionStore` already exists (P6, UI sessions), and a type name may exist once, so the built names are:
+
+| In this ADR | Built |
+|---|---|
+| `RedisSessionStore` (rmcp `SessionStore`) | `infra_mcp::GatewaySessionStore<B>` over `ports::mcp::McpSessionStore`, implemented by `infra_redis::RedisMcpSessions` |
+| `RedisEventStore` (rmcp `EventStore`) | `infra_mcp::GatewayEventStore<B>` over `ports::mcp::McpEventBus`, implemented by `infra_redis::RedisMcpEvents` |
+| `GatewaySessionManager` | unchanged name, `infra_mcp::manager` |
+| axum layer (item 4) | `infra_mcp::ownership`, wrapped around `api_http::mcp::router` by the server assembly (D13); `api-http` does not depend on `ports` or infra |
+
+Other deviations from the text above, all recorded as rulings in the P7 plan: `GatewayEventStore` serves one session (`SessionScope`) because rmcp's `EventStore` methods carry no session id, so `GatewaySessionManager` keeps one `LocalSessionManager` and one scoped store per session and the "first event registers `stream_id -> sid`" mapping is not needed (E-T15-1); `McpSessionStore` gained `load_init` and `replace_init` (E-T15-1); the ownership layer itself serves every GET with `Last-Event-ID`, `event_store()` returns `None`, and `Last-Event-ID: 0` (rmcp's priming id) is treated as no event (E-P7T16-1, E-P7T16-2); responses to server requests are routed by the ownership layer, not by `accept_message` (E-P7T16-3); Redis keys carry hash tags per slot class, `lgw:mcp:{s:<sid>}:rec` for everything of one session, with Lua only inside one tag (D3, design §8.10.5); instance messages use classic `PUBLISH` and `subscribe` on `mcp:{i:<instance>}:ch` because redis-rs 1.8.1 has no `ssubscribe` (E-T9-2); the per-owner limit is "eventually at most 100 plus the concurrency window" because owner index and global index are advisory and the session record is the fact (D3, `[设计方决定]`, design §8.10.5); a security fix covers escaped and batched `initialize` and the cap inside `initialize_session` (commit `e67687532c`).
+
+### Follow-up test results
+
+Tests live in `tests/test_suite/suite/infra_mcp/sessions.rs`, run on a real Redis with several `GatewaySessionManager` instances in one process, each on its own port (plan decision D4, the P0-R prototype topology).
+
+| # | Test | Status |
+|---|---|---|
+| 1 (single node) | `s1_to_s6_cross_instance_restore_and_replay`, `foreign_event_id_is_rejected_not_empty_200` (S7), `get_resume_stream_has_exactly_one_owner_across_instances` (S8) | covered (`6b8bc1278d`, `e67687532c`) |
+| 1 (cluster) | `s1_to_s8_on_redis_cluster`, plus `infra_redis::mcp::cluster_*` for the Lua scripts | skipped without `LITELLM_TEST_REDIS_CLUSTER_URLS` (live register G7, section 47). **Open** |
+| 2 | `infra_mcp::fault_injection::sigkill_owner_then_resume_elsewhere` (plan Task 42, real processes) | written on `feature/mcp-interop-tests` commit `22fde9a734`, which is in the merged tree (`989c3bd317`; the case is at `tests/test_suite/suite/infra_mcp/fault_injection.rs:319`, real `litellm-server` processes). **Not yet run on the merged tree** (2026-12-02: nothing has been built or tested there): counts as covered only after the case passes |
+| 3 | `infra_mcp::fault_injection::sigterm_drain_writes_retry_and_replays` (Task 42) | written in the same commit `22fde9a734` (UNMERGED). The SIGTERM drain code itself is merged (E-ASM-40b). Same condition as test 2 |
+| 4 | `concurrent_restore_leaves_one_stream_owner` | covered in process |
+| 5 | `resume_outside_window_replays_whole_window_with_warning` | covered |
+| 6 | `elicitation_response_on_other_instance_is_forwarded` | covered |
+| 7 | `initialize_fails_closed_when_redis_is_down` | covered |
+| 8 | `stateless_get_with_foreign_event_id_is_rejected` | covered |
+| 9 | `keep_alive_close_then_restore_without_repeating_initialize_side_effects` | covered |
+| 10 | `replay_store_failure_is_503_or_error_event_never_empty_200` | covered |
+
+The in-process form of tests 2 and 3 cannot show real process death or a real SIGTERM, which is why they are tracked separately (plan decision D4). The protocol-version by transport interoperability matrix (plan Task 41, design §11) that an rmcp upgrade must pass is `mcp_interop` in the same commit `22fde9a734` (UNMERGED); a production fix for the invalid protocol cells is in progress on that branch, so the matrix is not a passing result yet.
+
+### rmcp pin
+
+`rmcp = "=3.8.0"` as recorded here. Features in use (decision D8): `server`, `client`, `transport-streamable-http-server`, `transport-streamable-http-client`, `elicitation`. `auth`, `reqwest`, `transport-streamable-http-client-reqwest` and `transport-child-process` are off. The upstream HTTP side goes through our own `StreamableHttpClient` implementation on `infra-http`. The three source behaviors this ADR depends on (`resume` ignoring the session id, `{sid}:common` stream ids, `close_session` not deleting the store entry) were re-read against rmcp 3.8.0 at the P7 entry check (plan "P7 入口核对总结"), by ADR text only, not line by line; every rmcp upgrade re-checks them.

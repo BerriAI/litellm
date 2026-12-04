@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE model_groups SET cache_policy = '{\"enabled\": true, \"ttl_s\": 300}'::jsonb\n           WHERE name = 'chat-main' AND owner_org IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "d26addc3ad23f90c797704167b01f441d20242f6816c58be5108f7503d000a06"
+}

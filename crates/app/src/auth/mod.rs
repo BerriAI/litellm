@@ -34,7 +34,7 @@ use jiff::Timestamp;
 use litellm_domain::admission::end_user::EndUserSource;
 use litellm_domain::admission::models::{
     ModelCandidate, ModelGroupKind, Resolution, WildcardCandidate, WildcardPolicy,
-    resolve_model_group,
+    resolve_model_group, strip_agent_model_prefix,
 };
 use litellm_domain::admission::scopes::{AllowedModels, EntityFacts, PrincipalFacts};
 use litellm_domain::authz::{
@@ -42,8 +42,8 @@ use litellm_domain::authz::{
 };
 use litellm_domain::identity::login::normalize_login_name;
 use litellm_domain::ids::{
-    ApiKeyId, EventId, MembershipId, ModelGroupId, OrgId, ProjectId, ServiceAccountId, TeamId,
-    UserId,
+    AgentId, ApiKeyId, EventId, MembershipId, ModelGroupId, OrgId, ProjectId, ServiceAccountId,
+    TeamId, UserId,
 };
 use litellm_domain::integrations::policy::LoggingPolicy;
 use litellm_domain::keys::{KeyHash, KeyPrefix, ParsedKey, hash_matches, hash_token, parse_key};
@@ -87,6 +87,9 @@ pub const MASTER_KEY_MIN_CHARS: usize = 32;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Principal {
     pub key: Option<ApiKeyId>,
+    /// The agent the key acts as (§8.23.7): the actor of the calls it makes; `None` for every
+    /// other caller. The agent attribution of settlement reads it.
+    pub agent: Option<AgentId>,
     pub via: AuthMethod,
     pub org: OrgId,
     pub team: TeamId,
@@ -135,6 +138,93 @@ pub struct AdminCaller {
     pub actor: Actor,
     pub org: Option<OrgId>,
     pub network: KeyNetwork,
+}
+
+/// What a routing test is made from: the principal it acts as and the configuration that
+/// principal was assembled from, taken together so the two agree.
+#[derive(Debug, Clone)]
+pub struct DryRunSeat {
+    pub snapshot: Arc<Snapshot>,
+    pub principal: Arc<Principal>,
+}
+
+/// Where a routing test takes its seat (`test-routing`): the caller acting in a named team.
+pub trait DryRunSeats: Send + Sync + 'static {
+    fn seat<'a>(
+        &'a self,
+        actor: &'a Actor,
+        team: TeamId,
+    ) -> futures_util::future::BoxFuture<'a, Result<DryRunSeat, AuthError>>;
+}
+
+impl<P, L, C, G> DryRunSeats for Authenticator<P, L, C, G>
+where
+    P: PrincipalRepo + 'static,
+    L: RateLimiter + 'static,
+    C: Clock + 'static,
+    G: IdGen + 'static,
+{
+    fn seat<'a>(
+        &'a self,
+        actor: &'a Actor,
+        team: TeamId,
+    ) -> futures_util::future::BoxFuture<'a, Result<DryRunSeat, AuthError>> {
+        Box::pin(self.dry_run_seat(actor, team))
+    }
+}
+
+impl<T: DryRunSeats> DryRunSeats for Arc<T> {
+    fn seat<'a>(
+        &'a self,
+        actor: &'a Actor,
+        team: TeamId,
+    ) -> futures_util::future::BoxFuture<'a, Result<DryRunSeat, AuthError>> {
+        (**self).seat(actor, team)
+    }
+}
+
+/// Whose seat a management call takes when it spends for the owner of a stored resource.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeatOwner {
+    /// A user acting in `team`.
+    User {
+        user: UserId,
+        team: TeamId,
+    },
+    ServiceAccount(ServiceAccountId),
+}
+
+/// Where a management call takes the seat of a resource's owner (vector store ingest and search
+/// run as the owner, so the owner's budgets and limits pay and bound them).
+pub trait OwnerSeats: Send + Sync + 'static {
+    fn owner_seat<'a>(
+        &'a self,
+        owner: SeatOwner,
+    ) -> futures_util::future::BoxFuture<'a, Result<Arc<Principal>, AuthError>>;
+}
+
+impl<P, L, C, G> OwnerSeats for Authenticator<P, L, C, G>
+where
+    P: PrincipalRepo + 'static,
+    L: RateLimiter + 'static,
+    C: Clock + 'static,
+    G: IdGen + 'static,
+{
+    fn owner_seat<'a>(
+        &'a self,
+        owner: SeatOwner,
+    ) -> futures_util::future::BoxFuture<'a, Result<Arc<Principal>, AuthError>> {
+        Box::pin(self.owner_seat_of(owner))
+    }
+}
+
+impl<T: OwnerSeats> OwnerSeats for Arc<T> {
+    fn owner_seat<'a>(
+        &'a self,
+        owner: SeatOwner,
+    ) -> futures_util::future::BoxFuture<'a, Result<Arc<Principal>, AuthError>> {
+        (**self).owner_seat(owner)
+    }
 }
 
 /// An entity an external authentication method (auth webhook, trusted proxy headers) chose
@@ -211,6 +301,11 @@ pub struct KeyAdmission {
     pub priority_class: Option<String>,
     /// The key lineage's own logging policy (§8.19.8).
     pub logging_policy: Option<LoggingPolicy>,
+    /// The key opts out of every `default_on` global guardrail (license `guardrail_opt_out`).
+    pub disable_global_guardrails: bool,
+    /// The cache controls a request through the key may set (`cache_control_check`); `None`: no
+    /// list, every cache control is allowed. An empty set allows none.
+    pub cache_controls: Option<BTreeSet<String>>,
 }
 
 /// `[auth]` of the bootstrap configuration (plan Task 23).
@@ -553,6 +648,91 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
         })
     }
 
+    /// The seat a routing test is made from: the user behind `actor` acting in `team` without a
+    /// key, holding only the `inference` scope, with the configuration it was assembled from.
+    /// Unlike a selected member it needs no membership in the team (an administrator tests for
+    /// teams it does not belong to); the caller decides whether `actor` may act for `team`, this
+    /// only refuses what no one may act as: an actor without a user, an inactive user, an
+    /// unknown, blocked or system team.
+    async fn dry_run_seat(&self, actor: &Actor, team: TeamId) -> Result<DryRunSeat, AuthError> {
+        let now = self.clock.now();
+        if !self.snapshot.is_admissible(now, self.cfg.config_deadline) {
+            return Err(AuthError::NotReady);
+        }
+        let user = crate::platform::acting_user(actor).ok_or(AuthError::Forbidden)?;
+        let found = self
+            .repo
+            .external_user(user)
+            .await?
+            .filter(|u| u.active)
+            .ok_or(AuthError::Unauthenticated)?;
+        let snap = self.snapshot.load();
+        let (org, row) = find_team(&snap, team).ok_or(AuthError::Forbidden)?;
+        if row.blocked || row.is_system {
+            return Err(AuthError::Forbidden);
+        }
+        let memberships: Vec<MembershipRecord> = found
+            .memberships
+            .into_iter()
+            .filter(|(member_org, _)| *member_org == org.org.id)
+            .map(|(_, m)| m)
+            .collect();
+        let owner = OwnerRecord::User {
+            id: found.id,
+            active: true,
+            platform_role: found.platform_role,
+            memberships,
+            policies: found.policies,
+            allowed_search_tools: found.allowed_search_tools,
+        };
+        let selection = Selection::inference(
+            AuthMethod::System,
+            Selected::User {
+                user,
+                team: Some(team),
+                email: None,
+            },
+        );
+        let principal = Arc::new(assemble_keyless(
+            &selection, org.org.id, team, &owner, &snap,
+        )?);
+        Ok(DryRunSeat {
+            snapshot: Arc::clone(&snap),
+            principal,
+        })
+    }
+
+    /// The seat of the owner of a stored resource: the user in `team`, or the ServiceAccount,
+    /// without a key, holding only the `inference` scope, with the limits and grants the owner's
+    /// rows give now. The owner must still be able to act as itself (an inactive owner, a user
+    /// without a membership covering the team and a blocked team are `Unauthenticated`), so a call
+    /// run on this seat never reaches more than the owner's own request would. The caller has
+    /// already authorized the administrator against the resource's owner.
+    async fn owner_seat_of(&self, owner: SeatOwner) -> Result<Arc<Principal>, AuthError> {
+        let now = self.clock.now();
+        if !self.snapshot.is_admissible(now, self.cfg.config_deadline) {
+            return Err(AuthError::NotReady);
+        }
+        let snap = self.snapshot.load();
+        let entity = match owner {
+            SeatOwner::User { user, team } => Selected::User {
+                user,
+                team: Some(team),
+                email: None,
+            },
+            SeatOwner::ServiceAccount(id) => Selected::ServiceAccount(id),
+        };
+        let selection = Selection::inference(AuthMethod::System, entity);
+        let Resolved::Keyless { org, team, owner } =
+            self.resolve_entity(&selection, &snap, now).await?
+        else {
+            return Err(AuthError::Unauthenticated);
+        };
+        Ok(Arc::new(assemble_keyless(
+            &selection, org, team, &owner, &snap,
+        )?))
+    }
+
     async fn resolve(
         &self,
         selection: &Selection,
@@ -566,6 +746,16 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
             );
             return Err(AuthError::Unauthenticated);
         }
+        self.resolve_entity(selection, snap, now).await
+    }
+
+    /// What the entity a selection names is now, whoever chose the method.
+    async fn resolve_entity(
+        &self,
+        selection: &Selection,
+        snap: &Snapshot,
+        now: Timestamp,
+    ) -> Result<Resolved, AuthError> {
         match &selection.entity {
             Selected::Key(id) => {
                 let record = self
@@ -1093,6 +1283,7 @@ fn assemble(record: &PrincipalRecord, snap: &Snapshot) -> Result<Principal, Auth
     );
     Ok(Principal {
         key: Some(key.id),
+        agent: key.agent,
         via: AuthMethod::VirtualKey,
         org: key.org,
         team: key.team,
@@ -1107,6 +1298,11 @@ fn assemble(record: &PrincipalRecord, snap: &Snapshot) -> Result<Principal, Auth
             end_user_sources: key.end_user_sources.clone(),
             priority_class: key.priority_class.clone(),
             logging_policy: key.logging_policy.clone(),
+            disable_global_guardrails: key.disable_global_guardrails,
+            cache_controls: key
+                .allowed_cache_controls
+                .as_ref()
+                .map(|names| names.iter().cloned().collect()),
         },
         network: key_network(key),
         facts,
@@ -1161,6 +1357,7 @@ fn assemble_keyless(
     );
     let subject = keyless_subject(selection.method, org_id, team_id, owner, &selection.scopes);
     Ok(Principal {
+        agent: None,
         key: None,
         via: selection.method,
         org: org_id,
@@ -1223,6 +1420,7 @@ pub fn system_principal(snap: &Snapshot, org: Option<OrgId>) -> Result<Principal
     );
     let scopes = BTreeSet::from([KeyScope::Inference]);
     Ok(Principal {
+        agent: None,
         key: None,
         via: AuthMethod::System,
         org: config.org.id,
@@ -1250,6 +1448,105 @@ pub fn system_principal(snap: &Snapshot, org: Option<OrgId>) -> Result<Principal
             },
             grants: Vec::new(),
         },
+        snapshot_generation: snap.generation,
+    })
+}
+
+/// The principal of a managed agent identity the gateway has verified: the system principal of
+/// the agent's owner organization, naming the agent and holding only `scope`.
+pub fn agent_system_principal(
+    snap: &Snapshot,
+    owner: OrgId,
+    agent: AgentId,
+    scope: KeyScope,
+) -> Result<Principal, AuthError> {
+    let mut principal = system_principal(snap, Some(owner))?;
+    principal.agent = Some(agent);
+    principal.scopes = BTreeSet::from([scope]);
+    principal.subject.caller = Caller::External {
+        user: None,
+        method: AuthMethod::System,
+        scopes: principal.scopes.clone(),
+    };
+    Ok(principal)
+}
+
+/// The principal of a request that has already run, built from the billing scope its main
+/// operation recorded (§8.20.5): the organization, team and project limits come from `snap`, and
+/// the operation is attributed to the recorded key and user, with the limits of the key's lineage
+/// root the ledger scope carries (assembled by the same `entity` and `principal_facts` as
+/// `assemble`, so the key's budgets and rate limits apply). Nothing is authenticated and no secret
+/// is involved. It holds the `inference` scope only, no roles. Only gateway code builds
+/// it, like [`system_principal`], and it is refused wherever a method is chosen from outside.
+pub fn billed_principal(
+    snap: &Snapshot,
+    scope: &litellm_ports::billing::BillingScope,
+) -> Result<Principal, AuthError> {
+    let org = snap.orgs.get(&scope.org).ok_or(AuthError::NotReady)?;
+    let team = org
+        .teams
+        .iter()
+        .find(|team| team.id == scope.team)
+        .ok_or(AuthError::NotReady)?;
+    let project = scope
+        .project
+        .map(|id| org.projects.iter().find(|project| project.id == id))
+        .map(|found| found.ok_or(AuthError::NotReady))
+        .transpose()?;
+    let models = ModelNames::new(snap, org, scope.team, scope.project);
+    // The key-level accounts and counters belong to the key's lineage, as in `assemble`.
+    let key_facts = match (&scope.key, &scope.key_limits) {
+        (None, None) => None,
+        (Some(_), Some(limits)) => Some(entity(
+            ScopeKind::Key,
+            limits.lineage_root.to_string(),
+            &limits.policy,
+            limits.version,
+            false,
+            AllowedModels::Inherit,
+        )),
+        (Some(_), None) | (None, Some(_)) => return Err(AuthError::NotReady),
+    };
+    let facts = principal_facts(
+        key_facts,
+        &PrincipalScope {
+            org,
+            team,
+            project,
+            membership: None,
+        },
+        &models,
+    );
+    let scopes = BTreeSet::from([KeyScope::Inference]);
+    Ok(Principal {
+        key: scope.key,
+        via: AuthMethod::System,
+        org: scope.org,
+        team: scope.team,
+        project: scope.project,
+        user: scope.user,
+        service_account: None,
+        agent: None,
+        membership: None,
+        scopes: scopes.clone(),
+        key_admission: KeyAdmission::default(),
+        network: KeyNetwork::default(),
+        facts,
+        subject: Subject {
+            caller: Caller::External {
+                user: scope.user,
+                method: AuthMethod::System,
+                scopes,
+            },
+            grants: Vec::new(),
+        },
+        prompts: PromptAllowance::from_layers([team.allowed_prompts.clone()]),
+        search_tools: SearchToolAllowance::from_layers(
+            [team.allowed_search_tools.clone()],
+            org.org.search_tool_deny_by_default,
+        ),
+        policies: direct_policies([team.policies.as_slice()]),
+        key_alias: None,
         snapshot_generation: snap.generation,
     })
 }
@@ -1518,5 +1815,27 @@ pub fn resolve_requested_model(snap: &Snapshot, p: &Principal, requested: &str) 
         .find(|t| t.id == p.team)
         .map(|t| t.model_aliases.clone())
         .unwrap_or_default();
-    ModelNames::new(snap, org, p.team, p.project).resolve_request(&aliases, requested)
+    ModelNames::new(snap, org, p.team, p.project)
+        .resolve_request(&aliases, strip_agent_model_prefix(requested))
+}
+
+/// Whether the key's own `allowed_models` list (names, as stored) lets `p` call the group
+/// `requested` names. An empty list inherits the layers above, which the principal already
+/// carries; a non-empty list allows exactly the groups its names still resolve to, so a name
+/// that no longer resolves allows nothing.
+pub fn key_allows_model(
+    snap: &Snapshot,
+    p: &Principal,
+    key_models: &[String],
+    requested: &str,
+) -> bool {
+    let Some(org) = snap.orgs.get(&p.org) else {
+        return false;
+    };
+    match ModelNames::new(snap, org, p.team, p.project).resolve(key_models) {
+        AllowedModels::Inherit => true,
+        AllowedModels::Only(groups) => resolve_requested_model(snap, p, requested)
+            .group()
+            .is_some_and(|group| groups.contains(&group)),
+    }
 }

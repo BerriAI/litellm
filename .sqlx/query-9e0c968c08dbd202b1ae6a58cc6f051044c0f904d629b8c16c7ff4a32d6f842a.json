@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO subscription_accounts (id, owner_org, name, provider, account_id, monthly_fee, billing_period_start)\n         VALUES ($1, $2, $3, 'chatgpt', $3, 20, '2026-01-01'::date)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9e0c968c08dbd202b1ae6a58cc6f051044c0f904d629b8c16c7ff4a32d6f842a"
+}

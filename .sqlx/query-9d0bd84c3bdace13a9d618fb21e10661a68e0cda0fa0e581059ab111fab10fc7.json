@@ -1,0 +1,47 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT day::text AS \"day!\", provider, captured, billed, ratio\n                 FROM spend_capture_checks\n                WHERE day >= $1::text::date AND day < $2::text::date\n                ORDER BY day DESC, provider",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "day!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "provider",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "captured",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 3,
+        "name": "billed",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 4,
+        "name": "ratio",
+        "type_info": "Numeric"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "9d0bd84c3bdace13a9d618fb21e10661a68e0cda0fa0e581059ab111fab10fc7"
+}

@@ -6,14 +6,14 @@
 //! fixed code and message, the only caller text it can carry is the caller's own field path.
 
 use std::future::Future;
-use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::admin::extract::AdminAuthority;
 use axum::Router;
 use axum::body::{Body, to_bytes};
-use axum::extract::{ConnectInfo, Path, Request, State};
+use axum::extract::{Path, Request, State};
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
@@ -25,7 +25,6 @@ use litellm_app::alerting::{
 };
 use litellm_app::auth::AuthError;
 use litellm_app::error::AppError;
-use litellm_app::identity::api_auth::ApiAuthentication;
 use litellm_app::integrations::Actor;
 use litellm_domain::alerting::{AlertPattern, AlertRoute, AlertType, Level, RouteScope};
 use litellm_domain::ids::{ChannelId, CredentialId, OrgId, TeamId};
@@ -33,8 +32,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use ulid::Ulid;
 
-use crate::auth::credentials;
-use crate::client_ip::{TrustedProxies, request_context};
+use crate::admin::{data_reply, shape};
 use crate::error::ErrorProtocol;
 use crate::inference::fail;
 use crate::ops::json_response;
@@ -43,12 +41,9 @@ use crate::ops::json_response;
 pub const MAX_BODY_BYTES: usize = 262_144;
 const PREFIX: &str = "/admin/v1";
 
-pub struct AlertingApi<A: ApiAuthentication> {
-    pub auth: Arc<A>,
+pub struct AlertingApi<A: AdminAuthority> {
+    pub auth: A,
     pub admin: Arc<AlertAdmin>,
-    pub trusted_proxies: TrustedProxies,
-    pub identity_header_names: Vec<String>,
-    pub webhook_header_names: Vec<String>,
 }
 
 struct Call {
@@ -134,19 +129,14 @@ fn admin_error(error: &AlertAdminError) -> Response {
     }
 }
 
-async fn run<A, F, Fut>(
-    api: &AlertingApi<A>,
-    req: Request,
-    route: &'static str,
-    work: F,
-) -> Response
+async fn run<A, F, Fut>(api: &AlertingApi<A>, req: Request, work: F) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     F: FnOnce(Call) -> Fut,
     Fut: Future<Output = Reply>,
 {
     let (parts, body) = req.into_parts();
-    let actor = match authenticate(api, &parts, route).await {
+    let actor = match authenticate(api, &parts).await {
         Ok(actor) => actor,
         Err(response) => return *response,
     };
@@ -162,33 +152,15 @@ where
     }
 }
 
-async fn authenticate<A>(
-    api: &AlertingApi<A>,
-    parts: &Parts,
-    route: &str,
-) -> Result<Actor, Box<Response>>
+async fn authenticate<A>(api: &AlertingApi<A>, parts: &Parts) -> Result<Actor, Box<Response>>
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
 {
-    let refused = |error: AppError| Box::new(fail(&error, ErrorProtocol::OpenAi));
-    let creds = credentials(&parts.headers).map_err(|e| refused(e.into()))?;
-    let peer = parts
-        .extensions
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|connected| connected.0)
-        .ok_or_else(|| refused(AppError::Internal("the peer address is not available")))?;
-    let ctx = request_context(
-        parts,
-        peer,
-        &api.trusted_proxies,
-        route,
-        &api.identity_header_names,
-        &api.webhook_header_names,
-    );
     api.auth
-        .authenticate_admin(creds.as_ref(), &ctx)
+        .authenticate(parts)
         .await
-        .map_err(|e| refused(e.into()))
+        .map(|caller| caller.actor)
+        .map_err(|error| Box::new(error.into_response()))
 }
 
 async fn read_json<T: serde::de::DeserializeOwned>(body: Body) -> Result<T, Fault> {
@@ -266,77 +238,86 @@ fn pattern_name(pattern: AlertPattern) -> &'static str {
     }
 }
 
-fn scope_json(scope: &RouteScope) -> Value {
+fn scope_view(scope: &RouteScope) -> AlertScopeView {
+    let view = |kind: &str, org: Option<String>, team: Option<String>| AlertScopeView {
+        kind: kind.to_owned(),
+        org_id: org,
+        team_id: team,
+    };
     match scope {
-        RouteScope::Global => json!({ "type": "global" }),
-        RouteScope::Org(org) => json!({ "type": "org", "org_id": org.to_string() }),
+        RouteScope::Global => view("global", None, None),
+        RouteScope::Org(org) => view("org", Some(org.to_string()), None),
         RouteScope::Team { org, team } => {
-            json!({ "type": "team", "org_id": org.to_string(), "team_id": team.to_string() })
+            view("team", Some(org.to_string()), Some(team.to_string()))
         }
     }
 }
 
 fn channel_json(row: &ChannelRow) -> Value {
-    json!({
-        "id": row.id.to_string(),
-        "kind": row.kind.name(),
-        "owner_org": row.owner_org.map(|org| org.to_string()),
-        "config": row.config,
-        "credential_id": row.credential.map(|c| c.to_string()),
-        "active": row.active,
+    shape(&AlertChannelView {
+        id: row.id.to_string(),
+        kind: row.kind.name().to_owned(),
+        owner_org: row.owner_org.map(|org| org.to_string()),
+        config: row.config.clone(),
+        credential_id: row.credential.map(|c| c.to_string()),
+        active: row.active,
     })
 }
 
 fn route_json(stored: &StoredRoute) -> Value {
     let route = &stored.route;
-    json!({
-        "id": stored.id.to_string(),
-        "alert_type": pattern_name(route.pattern),
-        "scope": scope_json(&route.scope),
-        "min_level": level_name(route.min_level),
-        "channel_id": route.channel.to_string(),
-        "filter": route.filter,
-        "enabled": route.enabled,
-        "digest_interval_s": route.digest_interval.map(|d| d.as_secs()),
+    shape(&AlertRouteView {
+        id: stored.id.to_string(),
+        alert_type: pattern_name(route.pattern).to_owned(),
+        scope: scope_view(&route.scope),
+        min_level: level_name(route.min_level).to_owned(),
+        channel_id: route.channel.to_string(),
+        filter: route.filter.clone(),
+        enabled: route.enabled,
+        digest_interval_s: route.digest_interval.map(|d| d.as_secs()),
     })
 }
 
 fn silence_json(stored: &StoredSilence) -> Value {
     let silence = &stored.silence;
-    json!({
-        "id": stored.id.to_string(),
-        "alert_type": pattern_name(silence.pattern),
-        "scope": scope_json(&silence.scope),
-        "filter": silence.filter,
-        "starts_at": timestamp(silence.starts_at),
-        "ends_at": timestamp(silence.ends_at),
-        "created_by": stored.created_by,
-        "reason": stored.reason,
+    shape(&AlertSilenceView {
+        id: stored.id.to_string(),
+        alert_type: pattern_name(silence.pattern).to_owned(),
+        scope: scope_view(&silence.scope),
+        filter: silence.filter.clone(),
+        starts_at: timestamp(silence.starts_at),
+        ends_at: timestamp(silence.ends_at),
+        created_by: stored.created_by.clone(),
+        reason: stored.reason.clone(),
     })
 }
 
 fn history_json(row: &HistoryRow) -> Value {
-    json!({
-        "alert_type": row.alert_type,
-        "dedup_key": row.dedup_key,
-        "channel_id": row.channel.to_string(),
-        "template": row.template,
-        "result": row.result,
-        "attempted_at": timestamp(row.attempted_at),
-        "count": row.count,
+    shape(&AlertHistoryView {
+        alert_type: row.alert_type.clone(),
+        dedup_key: row.dedup_key.clone(),
+        channel_id: row.channel.to_string(),
+        template: row.template.clone(),
+        result: row.result.clone(),
+        attempted_at: timestamp(row.attempted_at),
+        count: row.count,
     })
 }
 
 fn detector_json(setting: &DetectorSetting) -> Value {
-    json!({
-        "detector": setting.detector,
-        "org_id": setting.org.map(|org| org.to_string()),
-        "settings": setting.settings,
+    shape(&AlertDetectorView {
+        detector: setting.detector.clone(),
+        org_id: setting.org.map(|org| org.to_string()),
+        settings: setting.settings.clone(),
     })
 }
 
 fn email_event_json(row: &EmailEventRow) -> Value {
-    json!({ "event": row.event, "enabled": row.enabled, "template": row.template })
+    shape(&EmailEventSettingView {
+        event: row.event.clone(),
+        enabled: row.enabled,
+        template: row.template.clone(),
+    })
 }
 
 fn double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -351,33 +332,49 @@ fn empty_config() -> Value {
     json!({})
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct ChannelBody {
+#[schema(as = AlertChannelBody)]
+pub(crate) struct ChannelBody {
     kind: String,
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     owner_org: Option<OrgId>,
     #[serde(default = "empty_config")]
+    #[schema(value_type = Object)]
     config: Value,
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     credential_id: Option<CredentialId>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct ChannelPatchBody {
+#[schema(as = AlertChannelPatchBody)]
+pub(crate) struct ChannelPatchBody {
+    #[schema(value_type = Option<Object>)]
     config: Option<Value>,
     #[serde(default, deserialize_with = "double_option")]
+    #[schema(value_type = Option<String>)]
     credential_id: Option<Option<CredentialId>>,
     active: Option<bool>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum ScopeBody {
+#[schema(as = AlertScopeBody)]
+pub(crate) enum ScopeBody {
     Global,
-    Org { org_id: OrgId },
-    Team { org_id: OrgId, team_id: TeamId },
+    Org {
+        #[schema(value_type = String)]
+        org_id: OrgId,
+    },
+    Team {
+        #[schema(value_type = String)]
+        org_id: OrgId,
+        #[schema(value_type = String)]
+        team_id: TeamId,
+    },
 }
 
 impl From<ScopeBody> for RouteScope {
@@ -415,13 +412,15 @@ fn enabled_by_default() -> bool {
     true
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct RouteBody {
+#[schema(as = AlertRouteBody)]
+pub(crate) struct RouteBody {
     alert_type: String,
     scope: ScopeBody,
     #[serde(default)]
     min_level: Option<String>,
+    #[schema(value_type = String)]
     channel_id: ChannelId,
     #[serde(default)]
     filter: Option<String>,
@@ -431,31 +430,39 @@ struct RouteBody {
     digest_interval_s: Option<u64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct SilenceBody {
+#[schema(as = AlertSilenceBody)]
+pub(crate) struct SilenceBody {
     alert_type: String,
     scope: ScopeBody,
     #[serde(default)]
     filter: Option<String>,
+    #[schema(value_type = String, format = DateTime)]
     starts_at: Timestamp,
+    #[schema(value_type = String, format = DateTime)]
     ends_at: Timestamp,
     #[serde(default)]
     reason: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct DetectorBody {
+#[schema(as = AlertDetectorBody)]
+pub(crate) struct DetectorBody {
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     org_id: Option<OrgId>,
+    #[schema(value_type = Object)]
     settings: Value,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct EmailEventBody {
+#[schema(as = EmailEventSettingBody)]
+pub(crate) struct EmailEventBody {
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     org_id: Option<OrgId>,
     event: String,
     enabled: bool,
@@ -463,35 +470,31 @@ struct EmailEventBody {
     template: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct ResetBody {
+#[schema(as = EmailEventResetBody)]
+pub(crate) struct ResetBody {
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     org_id: Option<OrgId>,
 }
 
 type Api<A> = Arc<AlertingApi<A>>;
 
 fn data(items: Vec<Value>) -> Response {
-    json_response(StatusCode::OK, &json!({ "data": items }))
+    json_response(StatusCode::OK, &data_reply(items))
 }
 
-async fn list_channels<A: ApiAuthentication + 'static>(
-    State(api): State<Api<A>>,
-    req: Request,
-) -> Response {
-    run(&api, req, "/admin/v1/alert-channels", |call| async move {
+async fn list_channels<A: AdminAuthority>(State(api): State<Api<A>>, req: Request) -> Response {
+    run(&api, req, |call| async move {
         let rows = call.admin.channels(&call.actor).await?;
         Ok(data(rows.iter().map(channel_json).collect()))
     })
     .await
 }
 
-async fn create_channel<A: ApiAuthentication + 'static>(
-    State(api): State<Api<A>>,
-    req: Request,
-) -> Response {
-    run(&api, req, "/admin/v1/alert-channels", |call| async move {
+async fn create_channel<A: AdminAuthority>(State(api): State<Api<A>>, req: Request) -> Response {
+    run(&api, req, |call| async move {
         let body: ChannelBody = read_json(call.body).await?;
         let kind = ChannelKind::resolve(&body.kind).ok_or_else(bad_request)?;
         let row = call
@@ -511,111 +514,85 @@ async fn create_channel<A: ApiAuthentication + 'static>(
     .await
 }
 
-async fn get_channel<A: ApiAuthentication + 'static>(
+async fn get_channel<A: AdminAuthority>(
     State(api): State<Api<A>>,
     Path(id): Path<String>,
     req: Request,
 ) -> Response {
-    run(
-        &api,
-        req,
-        "/admin/v1/alert-channels/{id}",
-        |call| async move {
-            let row = call.admin.channel(&call.actor, parse_id(&id)?).await?;
-            Ok(json_response(StatusCode::OK, &channel_json(&row)))
-        },
-    )
+    run(&api, req, |call| async move {
+        let row = call.admin.channel(&call.actor, parse_id(&id)?).await?;
+        Ok(json_response(StatusCode::OK, &channel_json(&row)))
+    })
     .await
 }
 
-async fn patch_channel<A: ApiAuthentication + 'static>(
+async fn patch_channel<A: AdminAuthority>(
     State(api): State<Api<A>>,
     Path(id): Path<String>,
     req: Request,
 ) -> Response {
-    run(
-        &api,
-        req,
-        "/admin/v1/alert-channels/{id}",
-        |call| async move {
-            let id: ChannelId = parse_id(&id)?;
-            let body: ChannelPatchBody = read_json(call.body).await?;
-            let row = call
-                .admin
-                .update_channel(
-                    &call.actor,
-                    id,
-                    ChannelPatch {
-                        config: body.config,
-                        credential: body.credential_id,
-                        active: body.active,
-                    },
-                )
-                .await?;
-            Ok(json_response(StatusCode::OK, &channel_json(&row)))
-        },
-    )
+    run(&api, req, |call| async move {
+        let id: ChannelId = parse_id(&id)?;
+        let body: ChannelPatchBody = read_json(call.body).await?;
+        let row = call
+            .admin
+            .update_channel(
+                &call.actor,
+                id,
+                ChannelPatch {
+                    config: body.config,
+                    credential: body.credential_id,
+                    active: body.active,
+                },
+            )
+            .await?;
+        Ok(json_response(StatusCode::OK, &channel_json(&row)))
+    })
     .await
 }
 
-async fn delete_channel<A: ApiAuthentication + 'static>(
+async fn delete_channel<A: AdminAuthority>(
     State(api): State<Api<A>>,
     Path(id): Path<String>,
     req: Request,
 ) -> Response {
-    run(
-        &api,
-        req,
-        "/admin/v1/alert-channels/{id}",
-        |call| async move {
-            call.admin
-                .delete_channel(&call.actor, parse_id(&id)?)
-                .await?;
-            Ok(StatusCode::NO_CONTENT.into_response())
-        },
-    )
+    run(&api, req, |call| async move {
+        call.admin
+            .delete_channel(&call.actor, parse_id(&id)?)
+            .await?;
+        Ok(StatusCode::NO_CONTENT.into_response())
+    })
     .await
 }
 
-async fn test_channel<A: ApiAuthentication + 'static>(
+async fn test_channel<A: AdminAuthority>(
     State(api): State<Api<A>>,
     Path(id): Path<String>,
     req: Request,
 ) -> Response {
-    run(
-        &api,
-        req,
-        "/admin/v1/alert-channels/{id}/test",
-        |call| async move {
-            let result = call.admin.test_channel(&call.actor, parse_id(&id)?).await?;
-            Ok(json_response(
-                StatusCode::OK,
-                &json!({
-                    "delivered": result == TestResult::Delivered,
-                    "result": result.code(),
-                }),
-            ))
-        },
-    )
+    run(&api, req, |call| async move {
+        let result = call.admin.test_channel(&call.actor, parse_id(&id)?).await?;
+        Ok(json_response(
+            StatusCode::OK,
+            &shape(&AlertChannelTestReply {
+                delivered: result == TestResult::Delivered,
+                result: result.code().to_owned(),
+            }),
+        ))
+    })
     .await
 }
 
-async fn list_routes<A: ApiAuthentication + 'static>(
-    State(api): State<Api<A>>,
-    req: Request,
-) -> Response {
-    run(&api, req, "/admin/v1/alert-routes", |call| async move {
+async fn list_routes<A: AdminAuthority>(State(api): State<Api<A>>, req: Request) -> Response {
+    run(&api, req, |call| async move {
         let rows = call.admin.routes(&call.actor).await?;
         Ok(data(rows.iter().map(route_json).collect()))
     })
     .await
 }
 
-async fn create_route<A: ApiAuthentication + 'static>(
-    State(api): State<Api<A>>,
-    req: Request,
-) -> Response {
-    run(&api, req, "/admin/v1/alert-routes", |call| async move {
+async fn create_route<A: AdminAuthority>(State(api): State<Api<A>>, req: Request) -> Response {
+    run(&api, req, |call| async move {
         let body: RouteBody = read_json(call.body).await?;
         let route = AlertRoute {
             pattern: pattern_of(&body.alert_type)?,
@@ -632,41 +609,30 @@ async fn create_route<A: ApiAuthentication + 'static>(
     .await
 }
 
-async fn delete_route<A: ApiAuthentication + 'static>(
+async fn delete_route<A: AdminAuthority>(
     State(api): State<Api<A>>,
     Path(id): Path<String>,
     req: Request,
 ) -> Response {
-    run(
-        &api,
-        req,
-        "/admin/v1/alert-routes/{id}",
-        |call| async move {
-            call.admin
-                .delete_route(&call.actor, parse_ulid(&id)?)
-                .await?;
-            Ok(StatusCode::NO_CONTENT.into_response())
-        },
-    )
+    run(&api, req, |call| async move {
+        call.admin
+            .delete_route(&call.actor, parse_ulid(&id)?)
+            .await?;
+        Ok(StatusCode::NO_CONTENT.into_response())
+    })
     .await
 }
 
-async fn list_silences<A: ApiAuthentication + 'static>(
-    State(api): State<Api<A>>,
-    req: Request,
-) -> Response {
-    run(&api, req, "/admin/v1/alert-silences", |call| async move {
+async fn list_silences<A: AdminAuthority>(State(api): State<Api<A>>, req: Request) -> Response {
+    run(&api, req, |call| async move {
         let rows = call.admin.silences(&call.actor).await?;
         Ok(data(rows.iter().map(silence_json).collect()))
     })
     .await
 }
 
-async fn create_silence<A: ApiAuthentication + 'static>(
-    State(api): State<Api<A>>,
-    req: Request,
-) -> Response {
-    run(&api, req, "/admin/v1/alert-silences", |call| async move {
+async fn create_silence<A: AdminAuthority>(State(api): State<Api<A>>, req: Request) -> Response {
+    run(&api, req, |call| async move {
         let body: SilenceBody = read_json(call.body).await?;
         let stored = call
             .admin
@@ -687,30 +653,22 @@ async fn create_silence<A: ApiAuthentication + 'static>(
     .await
 }
 
-async fn delete_silence<A: ApiAuthentication + 'static>(
+async fn delete_silence<A: AdminAuthority>(
     State(api): State<Api<A>>,
     Path(id): Path<String>,
     req: Request,
 ) -> Response {
-    run(
-        &api,
-        req,
-        "/admin/v1/alert-silences/{id}",
-        |call| async move {
-            call.admin
-                .delete_silence(&call.actor, parse_ulid(&id)?)
-                .await?;
-            Ok(StatusCode::NO_CONTENT.into_response())
-        },
-    )
+    run(&api, req, |call| async move {
+        call.admin
+            .delete_silence(&call.actor, parse_ulid(&id)?)
+            .await?;
+        Ok(StatusCode::NO_CONTENT.into_response())
+    })
     .await
 }
 
-async fn alert_history<A: ApiAuthentication + 'static>(
-    State(api): State<Api<A>>,
-    req: Request,
-) -> Response {
-    run(&api, req, "/admin/v1/alerts", |call| async move {
+async fn alert_history<A: AdminAuthority>(State(api): State<Api<A>>, req: Request) -> Response {
+    run(&api, req, |call| async move {
         let query = Query::parse(&call.parts)?;
         let rows = call.admin.history(&call.actor, query.limit).await?;
         Ok(data(rows.iter().map(history_json).collect()))
@@ -718,106 +676,77 @@ async fn alert_history<A: ApiAuthentication + 'static>(
     .await
 }
 
-async fn list_detectors<A: ApiAuthentication + 'static>(
-    State(api): State<Api<A>>,
-    req: Request,
-) -> Response {
-    run(&api, req, "/admin/v1/alert-detectors", |call| async move {
+async fn list_detectors<A: AdminAuthority>(State(api): State<Api<A>>, req: Request) -> Response {
+    run(&api, req, |call| async move {
         let rows = call.admin.detector_settings(&call.actor).await?;
         Ok(data(rows.iter().map(detector_json).collect()))
     })
     .await
 }
 
-async fn patch_detector<A: ApiAuthentication + 'static>(
+async fn patch_detector<A: AdminAuthority>(
     State(api): State<Api<A>>,
     Path(name): Path<String>,
     req: Request,
 ) -> Response {
-    run(
-        &api,
-        req,
-        "/admin/v1/alert-detectors/{name}",
-        |call| async move {
-            let body: DetectorBody = read_json(call.body).await?;
-            let setting = call
-                .admin
-                .set_detector_setting(&call.actor, &name, body.org_id, body.settings)
-                .await?;
-            Ok(json_response(StatusCode::OK, &detector_json(&setting)))
-        },
-    )
+    run(&api, req, |call| async move {
+        let body: DetectorBody = read_json(call.body).await?;
+        let setting = call
+            .admin
+            .set_detector_setting(&call.actor, &name, body.org_id, body.settings)
+            .await?;
+        Ok(json_response(StatusCode::OK, &detector_json(&setting)))
+    })
     .await
 }
 
-async fn list_email_events<A: ApiAuthentication + 'static>(
-    State(api): State<Api<A>>,
-    req: Request,
-) -> Response {
-    run(
-        &api,
-        req,
-        "/admin/v1/email-event-settings",
-        |call| async move {
-            let query = Query::parse(&call.parts)?;
-            let rows = call
-                .admin
-                .email_event_settings(&call.actor, query.org)
-                .await?;
-            Ok(data(rows.iter().map(email_event_json).collect()))
-        },
-    )
+async fn list_email_events<A: AdminAuthority>(State(api): State<Api<A>>, req: Request) -> Response {
+    run(&api, req, |call| async move {
+        let query = Query::parse(&call.parts)?;
+        let rows = call
+            .admin
+            .email_event_settings(&call.actor, query.org)
+            .await?;
+        Ok(data(rows.iter().map(email_event_json).collect()))
+    })
     .await
 }
 
-async fn patch_email_event<A: ApiAuthentication + 'static>(
-    State(api): State<Api<A>>,
-    req: Request,
-) -> Response {
-    run(
-        &api,
-        req,
-        "/admin/v1/email-event-settings",
-        |call| async move {
-            let body: EmailEventBody = read_json(call.body).await?;
-            let row = call
-                .admin
-                .set_email_event(
-                    &call.actor,
-                    body.org_id,
-                    &body.event,
-                    body.enabled,
-                    body.template,
-                )
-                .await?;
-            Ok(json_response(StatusCode::OK, &email_event_json(&row)))
-        },
-    )
+async fn patch_email_event<A: AdminAuthority>(State(api): State<Api<A>>, req: Request) -> Response {
+    run(&api, req, |call| async move {
+        let body: EmailEventBody = read_json(call.body).await?;
+        let row = call
+            .admin
+            .set_email_event(
+                &call.actor,
+                body.org_id,
+                &body.event,
+                body.enabled,
+                body.template,
+            )
+            .await?;
+        Ok(json_response(StatusCode::OK, &email_event_json(&row)))
+    })
     .await
 }
 
-async fn reset_email_events<A: ApiAuthentication + 'static>(
+async fn reset_email_events<A: AdminAuthority>(
     State(api): State<Api<A>>,
     req: Request,
 ) -> Response {
-    run(
-        &api,
-        req,
-        "/admin/v1/email-event-settings/reset",
-        |call| async move {
-            let body: ResetBody = read_json(call.body).await?;
-            call.admin
-                .reset_email_events(&call.actor, body.org_id)
-                .await?;
-            Ok(StatusCode::NO_CONTENT.into_response())
-        },
-    )
+    run(&api, req, |call| async move {
+        let body: ResetBody = read_json(call.body).await?;
+        call.admin
+            .reset_email_events(&call.actor, body.org_id)
+            .await?;
+        Ok(StatusCode::NO_CONTENT.into_response())
+    })
     .await
 }
 
 pub fn router<A>(api: AlertingApi<A>) -> Router
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
 {
     let p = |path: &str| format!("{PREFIX}{path}");
     Router::new()
@@ -860,4 +789,86 @@ where
             post(reset_email_events::<A>),
         )
         .with_state(Arc::new(api))
+}
+
+/// Where a route or silence applies: `type` is `global`, `org` or `team`.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct AlertScopeView {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<String>,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct AlertChannelView {
+    pub id: String,
+    pub kind: String,
+    pub owner_org: Option<String>,
+    #[schema(value_type = Object)]
+    pub config: Value,
+    pub credential_id: Option<String>,
+    pub active: bool,
+}
+
+/// `delivered` is true when the test message reached the channel; `result` is the outcome code.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct AlertChannelTestReply {
+    pub delivered: bool,
+    pub result: String,
+}
+
+/// A route of an alert type (`*` for any) to a channel; `min_level` is `low`, `medium` or `high`.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct AlertRouteView {
+    pub id: String,
+    pub alert_type: String,
+    pub scope: AlertScopeView,
+    pub min_level: String,
+    pub channel_id: String,
+    pub filter: Option<String>,
+    pub enabled: bool,
+    pub digest_interval_s: Option<u64>,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct AlertSilenceView {
+    pub id: String,
+    pub alert_type: String,
+    pub scope: AlertScopeView,
+    pub filter: Option<String>,
+    pub starts_at: String,
+    pub ends_at: String,
+    pub created_by: String,
+    pub reason: Option<String>,
+}
+
+/// One delivery attempt of an alert; `count` is how many alerts the attempt carried.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct AlertHistoryView {
+    pub alert_type: String,
+    pub dedup_key: String,
+    pub channel_id: String,
+    pub template: Option<String>,
+    pub result: String,
+    pub attempted_at: String,
+    pub count: i64,
+}
+
+/// The settings of an alert detector, platform-wide or of one organization.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct AlertDetectorView {
+    pub detector: String,
+    pub org_id: Option<String>,
+    #[schema(value_type = Object)]
+    pub settings: Value,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct EmailEventSettingView {
+    pub event: String,
+    pub enabled: bool,
+    pub template: Option<String>,
 }

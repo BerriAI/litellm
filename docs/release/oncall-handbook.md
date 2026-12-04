@@ -1,6 +1,6 @@
 # On-call handbook
 
-Draft. It is written ahead of the final system, so it is checked only against what exists in the tree at the time of writing. Alert type names come from `crates/domain/src/alerting/types.rs`, metric names are the ones registered in the Rust code, and the probe endpoints are the ones in `crates/api-http/src/ops.rs`. Items that a later phase delivers are marked "confirm". Step 2 of P12 Task 40, which checks every endpoint, configuration key and metric name one by one against the delivered system, is not done yet because the P8 metrics and the P9 and P10 routes are not all in the tree. Anything that still fails that check when it runs is deleted from this file rather than kept.
+Draft. It is written ahead of the final system, so it is checked only against what exists in the tree at the time of writing. Alert type names come from `crates/domain/src/alerting/types.rs`, metric names are the ones registered in the Rust code, and the probe endpoints are the ones in `crates/api-http/src/ops.rs`. Every endpoint, configuration key and metric name below is checked against the code by the test `xtask::release::handbook_names_exist_in_the_code`, and a name that fails the check is deleted from this file rather than kept.
 
 The on-call period lasts 14 calendar days after the cut-over. During it the thresholds in `docs/parity/alert_baseline.toml` use `threshold_on_call`, which is half of `threshold_normal`, and the implementation team stays reachable. There is no Python system to fall back to, so every response below stays inside the Rust system.
 
@@ -26,7 +26,7 @@ Verify. The failure ratio and the overhead metric return below the threshold, an
 
 Symptom. The `uncertain_backlog` alert, a growing `litellm_billing_operations` for the `uncertain` state, or `litellm_billing_oldest_operation_age_seconds` above the threshold.
 
-First action. List the operations with `GET /admin/v1/billing-operations?state=uncertain` (confirm the route when P10 lands). A person with the `billing_admin` role, or a `platform_admin`, compares each one with the provider's own usage evidence for the same operation. Then they decide with `POST /admin/v1/billing-operations/{id}/resolve` giving the decision `settled` with the verified amount, or `not_executed`, and the evidence. The decision is written to `billing_resolutions`, and the budget is released by the verified amount. A provider bill alone is evidence of usage, it is not a replacement for the tenant attribution of the local operation.
+First action. List the operations with `GET /admin/v1/billing-operations?state=uncertain`. The list also filters by `org_id`, `request_id`, `from` and `to`. A person with the `billing_admin` role, or a `platform_admin`, compares each one with the provider's own usage evidence for the same operation. Then they decide with `POST /admin/v1/billing-operations/{id}/resolve` (an `Idempotency-Key` header is required), giving either `verified_amount` or `not_executed: true`, and the `evidence`. The decision is written to `billing_resolutions`, and the budget is released by the verified amount. A provider bill alone is evidence of usage, it is not a replacement for the tenant attribution of the local operation.
 
 Escalate when evidence is missing for an operation. Do not assume zero cost, do not release a reservation whose call may have been sent, and keep the operation uncertain.
 
@@ -56,7 +56,7 @@ Verify. `GET /health/ready` returns 200 on every instance, `litellm_billing_reco
 
 Symptom. `litellm_price_missing_total` rises (operations settled for the first time with a meter that had no price), or `litellm_zero_cost_requests_total` rises for a model that should cost money.
 
-First action. Activate or fix the model price version through the catalog admin route (confirm the route when P10 lands). Whether and how already settled events are repriced is decided by the price backfill (confirm the job name before relying on it).
+First action. Activate or fix the model price version with `POST /admin/v1/catalog-versions/{id}/activate`, or set an override under `/admin/v1/price-overrides`. Usage that settled without a price is repriced by the leader-elected job `price_backfill`, which runs every ten minutes.
 
 Verify. `litellm_price_missing_total` stops rising for new traffic.
 
@@ -92,7 +92,7 @@ Verify. `litellm_outbox_depth` and the cursor lag fall, and no new dead letter r
 
 Symptom. `litellm_request_control_rejected_total` rises for one control, or alerts for license state (`license_expiring`, `license_grace`, `license_over_limit`, `license_lapsed`, `license_clock_rollback`, `license_feature_blocked`), `scim_change_guard_tripped`, `break_glass_used`, or the MCP alerts `mcp_tool_description_blocked` and `mcp_pinned_tools_changed`.
 
-First action. A rise in one rejected control usually follows a policy or budget change, so check the last audit rows. A license alert needs a new license file from the project owner, loaded through the admin license route (confirm). `break_glass_used` means the `master_key` was used, so find out who used it and why, and rotate it if the use was not planned. The MCP metric names are not registered yet (the prefix `litellm_mcp_` is reserved), so for now read the MCP alerts and the audit log.
+First action. A rise in one rejected control usually follows a policy or budget change, so check the last audit rows. A license alert needs a new license file from the project owner, imported through `/admin/v1/licenses`. `break_glass_used` means the `master_key` was used, so find out who used it and why, and rotate it if the use was not planned. For MCP, read `litellm_mcp_tool_calls_total`, `litellm_mcp_upstream_latency_seconds`, `litellm_mcp_sessions_active`, `litellm_mcp_stream_handoffs_total`, `litellm_mcp_replay_gap_total` and `litellm_mcp_oauth_refresh_total`, together with the MCP alerts and the audit log.
 
 Verify. The rejected counter stops rising, the license state is back to valid, and the next audit rows show only expected actors.
 
@@ -115,19 +115,19 @@ Verify. Every instance is ready with the new key id loaded, `kek_state` shows th
 Use this when one new capability (a provider family, an endpoint family, smart routing, guardrails) misbehaves and the rest is healthy.
 
 1. Change the capability's switch in the bootstrap configuration and validate the file with `litellm-server check-config <file>`. Expected result is exit code 0.
-2. Roll the change out as the configuration documents (confirm the reload route or the restart rule).
-3. Verify. Requests for that capability are refused with the documented error and other capabilities are unaffected. The change appears in `audit_log`.
+2. Roll the change out by restarting the instances one at a time, draining each first (see "Draining an instance"). The bootstrap configuration is read at start, in the `bootstrap_config` startup step.
+3. Verify. Requests for that capability are refused with the documented error and other capabilities are unaffected. The change appears in `audit_log`. Switching guardrails off while a policy requires a guardrail refuses that policy's requests with 503 `policy_unresolvable`; detach the policy first if its traffic has to flow without the guardrail.
 
-## Reverting a configuration or routing change
+## Reverting a price catalog change
 
-Configuration and routing policy changes are versioned and audited.
+Catalog versions are versioned and audited. No other configuration revert route exists yet, so a bad bootstrap configuration is fixed in the file and rolled out as described above.
 
-1. Find the last known good version in the audit log.
-2. Revert to it through the admin API (confirm the route when P10 lands).
-3. Verify. `litellm_config_snapshot_revision` on every instance equals the reverted revision, `GET /health/ready` is 200, and an `audit_log` row records the revert.
+1. Find the last known good catalog version with `GET /admin/v1/catalog-versions`.
+2. Revert with `POST /admin/v1/catalog-versions/{id}/rollback`.
+3. Verify. `GET /health/ready` is 200 on every instance and an `audit_log` row records the rollback.
 
 ## Draining an instance
 
-Before stopping an instance for a deploy or a restart, call `GET /health/drain` with operator access or the `x-drain-token` header. The instance stops taking new inference work and waits for work in flight. The expected response is `{"status": "drained"}`. A `timeout` status lists the remaining requests, so wait or find the stuck request before stopping. Plain streams finish within `shutdown_grace` (default 30 seconds), WebSocket connections are settled when they disconnect, and background Responses that are still running when the grace ends are cancelled and settled as partial evidence with the reason `gateway_shutdown`.
+Before stopping an instance for a deploy or a restart, call `GET /health/drain` with operator access or the `x-drain-token` header. The instance stops taking new inference work and waits for work in flight. The expected response is `{"status": "drained", "drained_requests": <n>}`. A `timeout` status reports `remaining_requests`, so wait or find the stuck request before stopping. Plain streams finish within `shutdown_grace` (default 30 seconds), WebSocket connections are settled when they disconnect, and background Responses that are still running when the grace ends are cancelled and settled as partial evidence with the reason `gateway_shutdown`.
 
 Verify. `GET /health/backlog` shows zero in-flight requests before the stop, and the other instances stay ready.

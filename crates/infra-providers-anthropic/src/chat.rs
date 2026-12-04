@@ -20,9 +20,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::messages::MESSAGES_PATH;
-use crate::{
-    AnthropicAdapter, Attempt, EVENT_STREAM, JSON, default_max_tokens, refused, unexpressible,
-};
+use crate::{AnthropicAdapter, Attempt, default_max_tokens, refused, unexpressible};
 
 const ASSISTANT: &str = "assistant";
 const USER: &str = "user";
@@ -909,12 +907,7 @@ impl AnthropicAdapter {
             upstream_model_of(call.deployment.row, call.deployment.captured_model).into_owned();
         let body = request(&call.request, model, call.deployment)?;
         let streaming = body.stream == Some(true);
-        let out = self.post(
-            &attempt,
-            MESSAGES_PATH,
-            &body,
-            if streaming { EVENT_STREAM } else { JSON },
-        )?;
+        let out = self.post(&attempt, MESSAGES_PATH, &body, streaming)?;
         let created = u64::try_from(self.deps.clock.now().as_second()).unwrap_or_default();
         if !streaming {
             let (response, usage) = self.unary(&attempt, out).await?;

@@ -52,6 +52,10 @@ pub enum SettingsInvalid {
     EnabledWithoutModelGroup,
     #[error("`{0}` of an organization may only narrow the platform setting")]
     WidensGlobal(&'static str),
+    #[error("every allowed client needs a non-empty alias and a distinct non-empty value")]
+    AllowedClient,
+    #[error("an enabled client allowlist needs at least one allowed client")]
+    EmptyAllowlist,
 }
 
 impl SemanticFilterSettings {
@@ -122,27 +126,6 @@ pub fn cosine(a: &[f32], b: &[f32]) -> Option<f32> {
     let denominator = norm_a.sqrt() * norm_b.sqrt();
     let value = dot / denominator;
     (denominator > 0.0 && value.is_finite()).then_some(value.clamp(-1.0, 1.0))
-}
-
-/// The names of the `top_k` candidates most similar to `query`, best first, that reach
-/// `threshold`. A candidate whose vector cannot be compared is left out.
-pub fn select_top_k(
-    query: &[f32],
-    candidates: &[(String, Vec<f32>)],
-    top_k: usize,
-    threshold: f32,
-) -> Vec<String> {
-    let mut scored: Vec<(&str, f32)> = candidates
-        .iter()
-        .filter_map(|(name, vector)| Some((name.as_str(), cosine(query, vector)?)))
-        .filter(|(_, score)| *score >= threshold)
-        .collect();
-    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-    scored
-        .into_iter()
-        .take(top_k)
-        .map(|(name, _)| name.to_owned())
-        .collect()
 }
 
 impl SemanticFilterSettings {

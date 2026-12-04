@@ -1,0 +1,56 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT se.attempt_index, se.deployment_id, se.cost::text AS \"cost!\",\n                  cv.content_sha256 || ':' || se.overrides_revision::text AS \"price_version!\",\n                  se.settlement_basis, se.detail, se.evidence\n           FROM spend_events se JOIN catalog_versions cv ON cv.id = se.catalog_version_id\n           WHERE se.kind = 'usage' ORDER BY se.event_at, se.attempt_index",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "attempt_index",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 1,
+        "name": "deployment_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "cost!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "price_version!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "settlement_basis",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "detail",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 6,
+        "name": "evidence",
+        "type_info": "Jsonb"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      true,
+      null,
+      null,
+      true,
+      false,
+      true
+    ]
+  },
+  "hash": "81133171cd01956731a2acdfbd95a28c72659f21dcbb8ef5792245ce38fd09be"
+}

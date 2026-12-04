@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE async_jobs SET next_poll_at = now() - interval '1 second', poll_lease_until = NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "a08e22c6df480970caf689d0bf6a1ad91f80de22433b33f33083a971ffcb4fe2"
+}

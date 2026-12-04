@@ -164,7 +164,6 @@ pub(super) fn tokens(text: &str) -> u64 {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn stream_completes_and_settles_before_the_terminator() {
     bounded(async {
         let mut rig = Rig::open("stream_ok", Setup::default()).await;
@@ -207,7 +206,6 @@ async fn stream_completes_and_settles_before_the_terminator() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn post_commit_failure_never_sends_done() {
     bounded(async {
         let mut rig = Rig::open("stream_cut_upstream", Setup::default()).await;
@@ -470,7 +468,6 @@ fn injecting_usage_reports_what_the_client_asked() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn include_usage_injected_and_stripped() {
     bounded(async {
         let mut rig = Rig::open("stream_usage", Setup::default()).await;
@@ -515,7 +512,6 @@ async fn include_usage_injected_and_stripped() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn stream_disconnect_settles_partial_evidence() {
     bounded(async {
         let mut rig = Rig::open("stream_disconnect", Setup::default()).await;
@@ -570,7 +566,6 @@ async fn stream_disconnect_settles_partial_evidence() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn dropping_the_body_is_a_disconnect() {
     bounded(async {
         let mut rig = Rig::open("stream_drop_body", Setup::default()).await;
@@ -596,7 +591,6 @@ async fn dropping_the_body_is_a_disconnect() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_client_that_leaves_before_the_commit_point_is_charged_the_input_only() {
     bounded(async {
         let mut rig = Rig::open("stream_leave_early", Setup::default()).await;
@@ -637,7 +631,6 @@ async fn a_client_that_leaves_before_the_commit_point_is_charged_the_input_only(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn pre_commit_failure_is_retried_and_the_client_sees_only_the_second_attempt() {
     bounded(async {
         let mut rig = Rig::open("stream_retry", Setup::default()).await;
@@ -673,7 +666,6 @@ async fn pre_commit_failure_is_retried_and_the_client_sees_only_the_second_attem
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_stream_without_reported_usage_settles_on_the_estimate_of_what_was_sent() {
     bounded(async {
         let mut rig = Rig::open("stream_estimated", Setup::default()).await;
@@ -738,7 +730,6 @@ fn gate(requires_full_response: bool) -> PluginBinding {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_chunk_a_plugin_rejects_never_reaches_the_client() {
     bounded(async {
         let mut rig =
@@ -772,7 +763,6 @@ async fn a_chunk_a_plugin_rejects_never_reaches_the_client() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_plugin_that_needs_the_whole_response_refuses_a_stream_but_not_a_call() {
     bounded(async {
         let mut rig =
@@ -792,7 +782,6 @@ async fn a_plugin_that_needs_the_whole_response_refuses_a_stream_but_not_a_call(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn keepalive_lines_keep_a_silent_stream_open() {
     bounded(async {
         let mut rig = Rig::open("stream_keepalive", Setup::default()).await;
@@ -829,7 +818,6 @@ async fn keepalive_lines_keep_a_silent_stream_open() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn no_keepalive_lines_unless_the_client_asked() {
     bounded(async {
         let mut rig = Rig::open("stream_no_keepalive", Setup::default()).await;
@@ -855,7 +843,6 @@ async fn no_keepalive_lines_unless_the_client_asked() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn signatures_in_a_stream_carry_the_provenance_of_the_family_that_issued_them() {
     bounded(async {
         let mut rig = Rig::open("stream_signature", Setup::default()).await;
@@ -879,7 +866,6 @@ async fn signatures_in_a_stream_carry_the_provenance_of_the_family_that_issued_t
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn streams_neither_read_nor_write_the_cache_and_serve_a_mock_without_upstream() {
     bounded(async {
         let mut rig = Rig::open("stream_cache", Setup::default()).await;
@@ -1190,7 +1176,6 @@ fn error_endings_follow_the_class_of_the_failure() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_stream_without_content_still_delivers_its_metadata_and_ends() {
     bounded(async {
         let mut rig = Rig::open("stream_no_content", Setup::default()).await;
@@ -1229,7 +1214,6 @@ async fn a_stream_without_content_still_delivers_its_metadata_and_ends() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_stream_whose_settlement_is_not_confirmed_ends_in_an_error_and_not_in_done() {
     bounded(async {
         let mut rig = Rig::open("stream_unconfirmed", Setup::default()).await;
@@ -1286,7 +1270,6 @@ fn slow_gate() -> PluginBinding {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_blocking_check_that_rejects_after_the_commit_point_ends_the_stream_with_an_error() {
     bounded(async {
         let mut rig = Rig::open_full(
@@ -1325,7 +1308,6 @@ async fn a_blocking_check_that_rejects_after_the_commit_point_ends_the_stream_wi
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_blocking_check_that_rejects_before_the_commit_point_is_the_error_of_the_call() {
     bounded(async {
         let mut rig = Rig::open_full(
@@ -1370,7 +1352,6 @@ async fn idle_in_flight(rig: &Rig, deployment: DeploymentId) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_upstream_is_dropped_before_the_settlement_begins() {
     bounded(async {
         let mut rig = Rig::open("stream_drop_order", Setup::default()).await;
@@ -1421,7 +1402,6 @@ async fn the_upstream_is_dropped_before_the_settlement_begins() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_client_that_stops_reading_does_not_hold_the_call() {
     bounded(async {
         let mut rig = Rig::open_timed(
@@ -1458,7 +1438,6 @@ async fn a_client_that_stops_reading_does_not_hold_the_call() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn keepalive_below_the_floor_is_refused() {
     bounded(async {
         let mut rig = Rig::open("stream_keepalive_floor", Setup::default()).await;
@@ -1504,7 +1483,6 @@ async fn keepalive_below_the_floor_is_refused() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn in_flight_is_released_when_a_stream_ends_is_cut_or_dropped() {
     bounded(async {
         let mut rig = Rig::open("stream_in_flight", Setup::default()).await;
@@ -1551,7 +1529,6 @@ async fn in_flight_is_released_when_a_stream_ends_is_cut_or_dropped() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_blocking_check_still_running_at_the_end_of_the_stream_is_awaited_before_done() {
     bounded(async {
         let mut rig = Rig::open_full(
@@ -1643,7 +1620,6 @@ fn an_in_band_error_event_fails_the_committer_before_and_after_the_commit() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_in_band_error_before_the_commit_point_is_a_retryable_failure() {
     bounded(async {
         let mut rig = Rig::open("stream_inband_early", Setup::default()).await;
@@ -1683,7 +1659,6 @@ async fn an_in_band_error_before_the_commit_point_is_a_retryable_failure() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_in_band_error_after_the_commit_point_ends_the_stream_in_an_error() {
     bounded(async {
         let mut rig = Rig::open("stream_inband_late", Setup::default()).await;
@@ -1712,7 +1687,6 @@ async fn an_in_band_error_after_the_commit_point_ends_the_stream_in_an_error() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_in_band_error_is_classified_by_its_event_type() {
     bounded(async {
         let mut rig = Rig::open("stream_inband_class", Setup::default()).await;
@@ -1747,7 +1721,6 @@ async fn an_in_band_error_is_classified_by_its_event_type() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_committed_stream_runs_on_the_service_task_tracker() {
     bounded(async {
         let mut rig = Rig::open("stream_tracked", Setup::default()).await;
@@ -1804,7 +1777,6 @@ fn usage_frames(frames: &[String]) -> Vec<&String> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn out_of_band_usage_becomes_the_client_usage_chunk() {
     bounded(async {
         let mut rig = Rig::open("stream_usage_synthesized", Setup::default()).await;
@@ -1861,7 +1833,6 @@ async fn out_of_band_usage_becomes_the_client_usage_chunk() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn no_usage_chunk_for_a_client_that_did_not_ask() {
     bounded(async {
         let mut rig = Rig::open("stream_usage_not_asked", Setup::default()).await;
@@ -1879,7 +1850,6 @@ async fn no_usage_chunk_for_a_client_that_did_not_ask() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_upstream_usage_chunk_is_not_doubled() {
     bounded(async {
         let mut rig = Rig::open("stream_usage_not_doubled", Setup::default()).await;

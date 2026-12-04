@@ -111,7 +111,10 @@ async fn create(
         (Some((name, value)), true) if name == CALLBACK_TOKEN_ENTRY => value,
         _ => return Err(ApiError::BadRequest("envelope_names_mismatch")),
     };
-    let reply = sessions.create(&body, token).await.map_err(harness_failure)?;
+    let reply = sessions
+        .create(&body, token)
+        .await
+        .map_err(harness_failure)?;
     Ok(json_response(StatusCode::OK, &reply))
 }
 
@@ -219,7 +222,9 @@ async fn interrupt(
     let sessions = sessions_of(&state)?;
     let id = parse_session(&raw)?;
     let claims = session_claims(&state, &headers, id)?;
-    sessions.interrupt(claims.org, id).map_err(harness_failure)?;
+    sessions
+        .interrupt(claims.org, id)
+        .map_err(harness_failure)?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

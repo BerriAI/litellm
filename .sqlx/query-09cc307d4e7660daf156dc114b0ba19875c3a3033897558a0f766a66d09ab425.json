@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE settings SET value = $1 WHERE namespace = 'hub'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "09cc307d4e7660daf156dc114b0ba19875c3a3033897558a0f766a66d09ab425"
+}

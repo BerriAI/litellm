@@ -1,4 +1,4 @@
-# Codestral chat (plan P5 follow-up to Task 32). Evidence: litellm/litellm_core_utils/get_llm_provider_logic.py and litellm/llms/codestral (reference gateway, read 2026-11-25, not recorded) for the dedicated host https://codestral.mistral.ai/v1, /chat/completions, Bearer auth, and random_seed as the seed field of the FIM request. The FIM endpoint (text-completion-codestral) answers a chat-shaped body for a completion and is not implemented here.
+# Codestral chat (plan P5 follow-up to Task 32). Evidence: litellm/litellm_core_utils/get_llm_provider_logic.py and litellm/llms/codestral (reference gateway, read 2026-11-25, not recorded) for the dedicated host https://codestral.mistral.ai/v1, /chat/completions, Bearer auth, and random_seed as the seed field of the FIM request. The FIM endpoint is the `text-completion-codestral` spec.
 schema_version = 1
 id = "codestral"
 display_name = "Codestral"

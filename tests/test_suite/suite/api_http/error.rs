@@ -301,6 +301,7 @@ fn admission_rows() -> Vec<Row> {
             "persistence_unavailable",
         ),
         unavailable(AdmissionFailure::NotReady, "not_ready"),
+        unavailable(AdmissionFailure::Maintenance, "maintenance"),
         unavailable(AdmissionFailure::LeaseLost, "lease_lost"),
         row(
             AdmissionFailure::PreviousResponseNotFound,
@@ -331,7 +332,7 @@ fn admission_rows() -> Vec<Row> {
 }
 
 fn control_rows() -> Vec<Row> {
-    control_errors()
+    let mut rows: Vec<Row> = control_errors()
         .into_iter()
         .map(|e| {
             row(
@@ -342,7 +343,17 @@ fn control_rows() -> Vec<Row> {
                 "invalid_request_error",
             )
         })
-        .collect()
+        .collect();
+    rows.push(row(
+        ControlError::CacheControlForbidden {
+            name: "cache.ttl".to_owned(),
+        },
+        403,
+        "cache_control_forbidden",
+        "permission_error",
+        "permission_error",
+    ));
+    rows
 }
 
 fn upstream_rows() -> Vec<Row> {
@@ -508,6 +519,34 @@ fn other_rows() -> Vec<Row> {
             "permission_error",
             "permission_error",
         ),
+        row(
+            RouterError::NoDeploymentsWithTagRouting,
+            400,
+            "no_deployments_with_tag_routing",
+            "invalid_request_error",
+            "invalid_request_error",
+        ),
+        row(
+            RouterError::NoDeploymentsWithProviderBudgetRouting,
+            503,
+            "no_deployments_with_provider_budget_routing",
+            "server_error",
+            "api_error",
+        ),
+        row(
+            RouterError::QueueFull { retry_after_s: 2 },
+            429,
+            "queue_full",
+            "rate_limit_error",
+            "rate_limit_error",
+        ),
+        row(
+            RouterError::InvalidPriority,
+            400,
+            "invalid_priority",
+            "invalid_request_error",
+            "invalid_request_error",
+        ),
         verdict,
         row(
             PluginRejection::RequiresReauthorization {
@@ -591,6 +630,13 @@ fn other_rows() -> Vec<Row> {
             AppError::PayloadTooLarge { limit_bytes: 1024 },
             413,
             "payload_too_large",
+            "invalid_request_error",
+            "request_too_large",
+        ),
+        row(
+            AppError::PdfTooLargeForInlineExtraction { limit_bytes: 1024 },
+            413,
+            "pdf_too_large_for_inline_extraction",
             "invalid_request_error",
             "request_too_large",
         ),
@@ -698,6 +744,7 @@ fn variants_are_enumerated(e: &AppError) {
             | ControlError::Widening { .. }
             | ControlError::NotPermitted { .. }
             | ControlError::Rejected { .. }
+            | ControlError::CacheControlForbidden { .. }
             | ControlError::TooLarge { .. }
             | ControlError::Invalid { .. } => {}
         },
@@ -717,6 +764,7 @@ fn variants_are_enumerated(e: &AppError) {
             | AdmissionFailure::RateLimiterUnavailable
             | AdmissionFailure::PersistenceUnavailable
             | AdmissionFailure::NotReady
+            | AdmissionFailure::Maintenance
             | AdmissionFailure::LeaseLost
             | AdmissionFailure::Unboundable(_)
             | AdmissionFailure::PreviousResponseNotFound
@@ -727,7 +775,11 @@ fn variants_are_enumerated(e: &AppError) {
         AppError::Routing(r) => match r {
             RouterError::Unavailable(_)
             | RouterError::PinnedTargetUnavailable
-            | RouterError::NoAuthorizedCandidate => {}
+            | RouterError::NoAuthorizedCandidate
+            | RouterError::NoDeploymentsWithTagRouting
+            | RouterError::NoDeploymentsWithProviderBudgetRouting
+            | RouterError::QueueFull { .. }
+            | RouterError::InvalidPriority => {}
         },
         AppError::Upstream(u) => match u.class {
             UpstreamErrorClass::RateLimited
@@ -767,6 +819,7 @@ fn variants_are_enumerated(e: &AppError) {
         | AppError::Cancelled
         | AppError::BridgeUnavailable { .. }
         | AppError::PayloadTooLarge { .. }
+        | AppError::PdfTooLargeForInlineExtraction { .. }
         | AppError::BodyTimeout
         | AppError::EdgeRateLimited { .. }
         | AppError::LimiterUnavailable

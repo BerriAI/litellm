@@ -169,7 +169,6 @@ async fn append(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn versions_are_numbered_per_environment_and_resolve_follows_the_selection_rule() {
     bounded(async {
         let h = harness("prompt_repo_resolve").await;
@@ -225,7 +224,6 @@ async fn versions_are_numbered_per_environment_and_resolve_follows_the_selection
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_stale_version_is_a_conflict_and_changes_nothing() {
     bounded(async {
         let h = harness("prompt_repo_stale").await;
@@ -250,7 +248,6 @@ async fn a_stale_version_is_a_conflict_and_changes_nothing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_patch_rewrites_in_place_and_the_audit_holds_both_hashes_and_no_text() {
     bounded(async {
         let h = harness("prompt_repo_patch").await;
@@ -309,7 +306,6 @@ async fn a_patch_rewrites_in_place_and_the_audit_holds_both_hashes_and_no_text()
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_seed_managed_prompt_refuses_every_write() {
     bounded(async {
         let h = harness("prompt_repo_seed").await;
@@ -347,7 +343,6 @@ async fn a_seed_managed_prompt_refuses_every_write() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_soft_delete_hides_every_version_frees_the_name_and_drops_grants() {
     bounded(async {
         let h = harness("prompt_repo_delete").await;
@@ -399,7 +394,6 @@ async fn a_soft_delete_hides_every_version_frees_the_name_and_drops_grants() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_name_is_unique_per_owner_among_live_prompts() {
     bounded(async {
         let h = harness("prompt_repo_names").await;
@@ -424,7 +418,6 @@ async fn a_name_is_unique_per_owner_among_live_prompts() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn visibility_is_the_own_organization_plus_granted_global_prompts() {
     bounded(async {
         let h = harness("prompt_repo_visible").await;
@@ -473,7 +466,6 @@ async fn visibility_is_the_own_organization_plus_granted_global_prompts() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_idempotent_create_replays_the_first_result_and_refuses_another_request() {
     bounded(async {
         let h = harness("prompt_repo_idempotent").await;
@@ -518,7 +510,6 @@ async fn an_idempotent_create_replays_the_first_result_and_refuses_another_reque
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn every_write_bumps_the_revision_of_its_own_scope_only() {
     bounded(async {
         let h = harness("prompt_repo_revision").await;
@@ -544,7 +535,6 @@ async fn every_write_bumps_the_revision_of_its_own_scope_only() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_prompt_resolves_only_for_the_organization_it_belongs_to_or_was_granted_to() {
     bounded(async {
         let h = harness("prompt_repo_resolve_visible").await;

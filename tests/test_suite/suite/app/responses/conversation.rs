@@ -102,7 +102,6 @@ async fn served_by(rig: &Rig, body: Value) -> DeploymentId {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn conversation_and_previous_response_id_together_is_400() {
     bounded(async {
         let c = convo("conv_exclusive").await;
@@ -126,7 +125,6 @@ async fn conversation_and_previous_response_id_together_is_400() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn conversation_without_a_declaring_deployment_is_400() {
     bounded(async {
         let w = world("conv_unsupported").await;
@@ -155,7 +153,6 @@ async fn conversation_without_a_declaring_deployment_is_400() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn conversation_routes_only_to_supporting_deployments_and_pins_credential() {
     bounded(async {
         let c = convo("conv_pinning").await;

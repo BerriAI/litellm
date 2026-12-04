@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT DISTINCT charge_policy AS \"charge_policy!\" FROM billing_operations",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "charge_policy!",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "88950b42cd13fe102ac321f0441952804f470518b5abf75d46e6ab2a6fcf31fe"
+}

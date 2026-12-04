@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE catalog_versions SET is_active = false WHERE doc_kind = 'price_catalog'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "cfce310d6f7813c2e46e56883a996053a80d01f4bf19bcabd87f3b9821786a0a"
+}

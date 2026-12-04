@@ -1,0 +1,81 @@
+# Memories, hosted skills and managed vector stores (design §8.23.4, §8.23.5, §8.11.7). No
+# management route creates their rows, so each step names a seed of `admin_collab_resources.rs`
+# that puts one in place: a memory of the fixture team (its value sealed under the team data key),
+# a skill with a sealed archive, an active vector store with an owner and no provider binding. The
+# seed defines the `res_*` variable that the path of its step uses.
+#
+# The administrator of the fixture organization edits and deletes memories, deletes skills and
+# vector stores (and ingest into and search of a store); a change of a skill's visibility needs a write on no organization, which is the
+# platform administrator's alone. Each write is one audit row naming the user and the row.
+
+# A memory edit takes the version the row holds (`If-Match`); a seeded row is at version 1.
+[[step]]
+method = "PUT"
+path = "/admin/v1/memories/${res_memory_edit}"
+seed = "platform_memory_edit"
+if_match = "1"
+body = { value = "a value the administrator changed" }
+status = 200
+audit_rows = 1
+audit = { action = "memory.update", target_kind = "memory", target_id = "${res_memory_edit}", actor_kind = "user" }
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/memories/${res_memory_remove}"
+seed = "platform_memory_remove"
+status = 204
+audit_rows = 1
+audit = { action = "memory.delete", target_kind = "memory", target_id = "${res_memory_remove}", actor_kind = "user" }
+
+# Deleting a skill also removes its sealed archive (a failure of that removal is logged, not
+# answered), so the one audit row is the row of the skill.
+[[step]]
+method = "DELETE"
+path = "/admin/v1/skills/${res_skill_remove}"
+seed = "platform_skill_remove"
+status = 204
+audit_rows = 1
+audit = { action = "skill.delete", target_kind = "skill", target_id = "${res_skill_remove}", actor_kind = "user" }
+
+[[step]]
+method = "PUT"
+path = "/admin/v1/skills/${res_skill_visibility}/visibility"
+caller = "platform"
+seed = "platform_skill_visibility"
+body = { visibility = "public" }
+status = 200
+audit_rows = 1
+audit = { action = "skill.set_visibility", target_kind = "skill", target_id = "${res_skill_visibility}", actor_kind = "user", actor_id = "${platform_user}" }
+
+# The use case deletes the store as its owner and then records `vector_store.deleted` itself; the
+# store has no provider binding, so no provider call is made.
+[[step]]
+method = "DELETE"
+path = "/admin/v1/vector-stores/${res_vector_store}"
+seed = "platform_vector_store"
+status = 204
+audit_rows = 1
+audit = { action = "vector_store.deleted", target_kind = "vector_store", target_id = "${res_vector_store}", actor_kind = "user" }
+
+# Ingest and search run the data plane's own use cases as the owner of the store: the administrator
+# is authorized with `vector_stores:write` at the owner's scope, the owner takes its seat (the seed
+# gives it a membership of the team), and the call is admitted and billed to the owner. The data
+# plane of the rig answers a fixed reply (`SampleDataPlane`); each call is one audit row naming the
+# user and the store, and the audit details carry neither the document nor the text of a query.
+[[step]]
+method = "POST"
+path = "/admin/v1/vector-stores/${res_vector_store_ingest}/ingest"
+seed = "platform_vector_store_ingest"
+body = { file = { filename = "notes.txt", content = "aGVsbG8gc3RvcmU=", content_type = "text/plain" } }
+status = 200
+audit_rows = 1
+audit = { action = "vector_store.ingested", target_kind = "vector_store", target_id = "${res_vector_store_ingest}", actor_kind = "user" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/vector-stores/${res_vector_store_search}/search"
+seed = "platform_vector_store_search"
+body = { query = "hello" }
+status = 200
+audit_rows = 1
+audit = { action = "vector_store.searched", target_kind = "vector_store", target_id = "${res_vector_store_search}", actor_kind = "user" }

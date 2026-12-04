@@ -46,7 +46,6 @@ fn complete(response: CallResponse<InteractionsEndpoint>) -> Response {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn interactions_sync_stream_bills_like_chat() {
     bounded(async {
         let mut rig = Rig::open("int_bills", Setup::default()).await;
@@ -92,7 +91,6 @@ async fn interactions_sync_stream_bills_like_chat() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn interactions_call_stores_nothing_upstream_and_always_sends_an_output_cap() {
     bounded(async {
         let mut rig = Rig::open("int_store", Setup::default()).await;
@@ -112,7 +110,6 @@ async fn interactions_call_stores_nothing_upstream_and_always_sends_an_output_ca
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn interactions_refuse_what_would_reach_the_upstream_with_the_gateways_account() {
     bounded(async {
         let mut rig = Rig::open("int_gate", Setup::default()).await;
@@ -184,7 +181,6 @@ async fn interactions_refuse_what_would_reach_the_upstream_with_the_gateways_acc
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn interactions_on_a_deployment_without_the_family_need_a_bridge() {
     bounded(async {
         let mut rig = Rig::open("int_bridge", Setup::default()).await;

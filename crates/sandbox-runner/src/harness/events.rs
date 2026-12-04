@@ -174,13 +174,10 @@ pub fn tool_result_event(id: &str, output: String, is_error: bool) -> HarnessEve
 pub fn native_tool_names(normalized: &[String], mapping: &[(&str, &[&str])]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for name in normalized {
-        let natives: Vec<String> = mapping
-            .iter()
-            .find(|(from, _)| *from == name)
-            .map_or_else(
-                || vec![name.clone()],
-                |(_, natives)| natives.iter().map(|n| (*n).to_owned()).collect(),
-            );
+        let natives: Vec<String> = mapping.iter().find(|(from, _)| *from == name).map_or_else(
+            || vec![name.clone()],
+            |(_, natives)| natives.iter().map(|n| (*n).to_owned()).collect(),
+        );
         for native in natives {
             if !out.contains(&native) {
                 out.push(native);

@@ -120,6 +120,17 @@ impl SpanCapture {
             .collect()
     }
 
+    /// Every field value (rendered as a string) of every closed span, for the assertion that a
+    /// secret value appears in none of them.
+    pub fn all_values(&self) -> Vec<String> {
+        self.closed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .flat_map(|(_, fields, _)| fields.values().cloned())
+            .collect()
+    }
+
     /// The name of the parent span of every closed span called `name` (`None` for a root), in
     /// closing order.
     pub fn parents_of(&self, name: &str) -> Vec<Option<String>> {
@@ -130,5 +141,60 @@ impl SpanCapture {
             .filter(|(span_name, ..)| span_name == name)
             .map(|(.., parent)| parent.clone())
             .collect()
+    }
+}
+
+#[derive(Clone, Default)]
+struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+    type Writer = LogBuf;
+
+    fn make_writer(&'a self) -> LogBuf {
+        self.clone()
+    }
+}
+
+/// Thread-local formatting subscriber at TRACE with span open and close events, whose output is
+/// kept as text: events, their fields and the fields of every enclosing span. Use it for the
+/// assertion that a secret appears in none of it, on a current-thread runtime or a plain `#[test]`.
+pub struct LogCapture {
+    buf: LogBuf,
+    _guard: DefaultGuard,
+}
+
+impl LogCapture {
+    pub fn install() -> LogCapture {
+        let buf = LogBuf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(buf.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .with_span_events(tracing_subscriber::fmt::format::FmtSpan::FULL)
+            .finish();
+        LogCapture {
+            buf,
+            _guard: set_thread_default(subscriber),
+        }
+    }
+
+    /// Everything logged so far.
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.buf.0.lock().unwrap_or_else(PoisonError::into_inner))
+            .into_owned()
     }
 }

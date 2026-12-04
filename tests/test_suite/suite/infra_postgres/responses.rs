@@ -190,7 +190,6 @@ fn item(content: &str) -> (ItemHash, SealedBytes) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn items_dedup_within_team_not_across_teams() {
     bounded(async {
         let h = harness("resp_items_dedup").await;
@@ -228,7 +227,6 @@ async fn items_dedup_within_team_not_across_teams() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn load_items_keeps_order_repeats_and_reports_missing() {
     bounded(async {
         let h = harness("resp_items_load").await;
@@ -259,7 +257,6 @@ async fn load_items_keeps_order_repeats_and_reports_missing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn hundred_turn_chain_stores_linear_items() {
     bounded(async {
         let h = harness("resp_chain").await;
@@ -311,7 +308,6 @@ async fn hundred_turn_chain_stores_linear_items() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn get_returns_what_persist_wrote_and_none_for_unknown_ids() {
     bounded(async {
         let h = harness("resp_get").await;
@@ -358,7 +354,6 @@ async fn get_returns_what_persist_wrote_and_none_for_unknown_ids() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn persist_terminal_is_idempotent_and_never_overwrites_saved() {
     bounded(async {
         let h = harness("resp_persist").await;
@@ -409,7 +404,6 @@ async fn persist_terminal_is_idempotent_and_never_overwrites_saved() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn persist_terminal_completes_a_generating_background_row() {
     bounded(async {
         let h = harness("resp_persist_bg").await;
@@ -436,7 +430,6 @@ async fn persist_terminal_completes_a_generating_background_row() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn responses_row_debug_hides_encrypted_columns() {
     bounded(async {
         let h = harness("resp_debug").await;
@@ -453,7 +446,6 @@ async fn responses_row_debug_hides_encrypted_columns() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn soft_delete_follows_the_visibility_rule() {
     bounded(async {
         let h = harness("resp_soft_delete").await;
@@ -513,7 +505,6 @@ async fn soft_delete_follows_the_visibility_rule() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn soft_delete_refuses_expired_and_generating_resources() {
     bounded(async {
         let h = harness("resp_soft_delete_state").await;
@@ -556,7 +547,6 @@ async fn soft_delete_refuses_expired_and_generating_resources() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn soft_delete_waits_for_a_share_lock_on_the_row() {
     bounded(async {
         let h = harness("resp_delete_lock").await;
@@ -586,7 +576,6 @@ async fn soft_delete_waits_for_a_share_lock_on_the_row() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn sweep_expired_removes_only_deleted_or_expired_terminal_rows() {
     bounded(async {
         let h = harness("resp_sweep_expired").await;
@@ -625,7 +614,6 @@ async fn sweep_expired_removes_only_deleted_or_expired_terminal_rows() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn sweep_keeps_items_referenced_by_live_response() {
     bounded(async {
         let h = harness("resp_sweep_items").await;
@@ -723,7 +711,6 @@ async fn sweep_keeps_items_referenced_by_live_response() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn sweep_keeps_items_inside_grace() {
     bounded(async {
         let h = harness("resp_sweep_grace").await;
@@ -766,7 +753,6 @@ async fn sweep_keeps_items_inside_grace() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn delete_terminal_events_leaves_events_of_generating_responses() {
     bounded(async {
         let h = harness("resp_events").await;
@@ -812,7 +798,6 @@ async fn delete_terminal_events_leaves_events_of_generating_responses() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn sweeps_are_fenced_by_the_leader_epoch() {
     bounded(async {
         let h = harness("resp_sweep_fenced").await;
@@ -895,7 +880,6 @@ async fn sweeps_are_fenced_by_the_leader_epoch() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn storing_an_item_again_renews_its_grace() {
     bounded(async {
         let h = harness("resp_item_touch").await;

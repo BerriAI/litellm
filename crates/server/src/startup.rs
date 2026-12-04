@@ -4,7 +4,7 @@
 //! Each completed step logs INFO `startup_step = <name>`; a failed one logs ERROR
 //! `startup_failed` with `step` and `error_kind` and maps to the exit code of D30.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::Path;
 use std::process::ExitCode;
@@ -14,15 +14,20 @@ use std::time::{Duration, Instant};
 use axum::Router;
 use axum::extract::ConnectInfo;
 use futures_util::FutureExt;
+use futures_util::future::BoxFuture;
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoBuilder;
 use hyper_util::server::graceful::GracefulShutdown;
 use hyper_util::service::TowerToHyperService;
+use litellm_api_http::claude_code_gateway;
 use litellm_api_http::inbound::{self, Plane};
 use litellm_api_http::inference::{self as inference_http, AuthHeaderNames, Edge};
 use litellm_api_http::metrics as metrics_http;
 use litellm_api_http::ops::{self, DrainState};
+use litellm_api_http::skills_local;
+use litellm_app::admin::billing_import::{BillingImport, ImportItemStatus, ImportedOperation};
+use litellm_app::admin::exports::{SpendExportCleanup, SpendExportJob};
 use litellm_app::admission::backlog::BacklogGuard;
 use litellm_app::admission::degrade::LocalLimiter;
 use litellm_app::admission::{AdmissionConfig, AdmissionParts, AdmissionService};
@@ -32,7 +37,7 @@ use litellm_app::billing::{ExpiredOpHook, RecoveryLoop};
 use litellm_app::cache::ResponseCache;
 use litellm_app::cache::retention::{RetentionDefaults, SnapshotRetention};
 use litellm_app::catalog::CatalogRefreshJob;
-use litellm_app::catalog::SnapshotPrices;
+use litellm_app::catalog::{SnapshotBetaPlacements, SnapshotPrices};
 use litellm_app::config::seed::{SeedError, SeedImporter};
 use litellm_app::config::{ConfigSnapshotSource, ReloadError, Reloader, SnapshotHandle};
 use litellm_app::end_users::EndUserCache;
@@ -40,7 +45,8 @@ use litellm_app::guardrails::billing::GuardrailAttached;
 use litellm_app::guardrails::binder::GuardrailTranscriptionCheck;
 use litellm_app::inference::models::Models;
 use litellm_app::inference::{
-    BoundedCache, CredentialResolver, PipelineServices, PlatformCapabilities, Tokenizers,
+    AttachedRuntime, BoundedCache, CredentialResolver, PipelineServices, RbacCapabilities,
+    Tokenizers,
 };
 use litellm_app::integrations::{
     ContentRecorder, PayloadStore, PolicyEventControls, SnapshotPolicies,
@@ -48,24 +54,38 @@ use litellm_app::integrations::{
 use litellm_app::jobs::{
     ActiveProbe, BillingArchive, DEFAULT_AHEAD_MONTHS, DEFAULT_ARCHIVE_BATCH, DynJob,
     IdempotencyCleanup, JobScheduler, KeyLifecycle, MODEL_INFO_PERIOD, ModelDiscovery,
-    ModelInfoCache, ModelInfoRefresh, OauthRefreshJob, PartitionMaintenance, PriceBackfill,
-    ProbeServices, PtuAccrual, partitions_ahead,
+    ModelInfoCache, ModelInfoRefresh, OauthRefreshJob, PartitionMaintenance, PlatformRetention,
+    PlatformRetentionDays, PriceBackfill, ProbeServices, PtuAccrual, partitions_ahead,
 };
 use litellm_app::license::{GateCounters, LicenseHandle, RuntimeGate};
+use litellm_app::mcp::semantic_filter::{
+    FilterLimits, Late, LogAlerts, McpToolSource, SemanticFilterAttached, ToolEmbedder,
+    UnbookedEmbedder,
+};
+use litellm_app::mcp::settings::SettingsService;
 use litellm_app::ops::edge::{EventLogGate, EventLogThrottle, SharedStatus};
 use litellm_app::ops::readiness::run_publisher;
 use litellm_app::ops::{
     HeartbeatCleanupJob, HeartbeatLoop, PgHealthFeed, PgHealthReceiver, PgHealthSender,
     PostgresHealth, Readiness, ReadinessConfig, ReadinessHandle, ReadinessWriter, RedisHealth,
 };
-use litellm_app::providers::aliases::{AliasTable, AliasedSource};
+use litellm_app::platform::beta_headers::{
+    BetaHeaderLimits, BetaHeadersRefreshJob, summary_of as beta_headers_summary,
+};
+use litellm_app::platform::skills::SkillEdge;
+use litellm_app::providers::aliases::{AliasTable, AliasedSource, CapabilitySwitches};
+use litellm_app::providers::attestation::{ProviderSpecReview, ServedSpecs};
 use litellm_app::resources::BindingSealer;
 use litellm_app::responses::ResponseStore;
 use litellm_app::responses::background::BackgroundRegistry;
 use litellm_app::responses::{ResponsesService, StoredResponses};
 use litellm_app::router::Router as CallRouter;
+use litellm_app::router::budget_window::BudgetWindows;
 use litellm_app::router::deployment_metrics::{DeploymentCapacitySource, DeploymentStateSource};
 use litellm_app::router::health::HealthView;
+use litellm_app::router::queue::QueueRuntime;
+use litellm_app::router::smart::adaptive::{AdaptiveAccumulator, AdaptiveFlusher, FLUSH_PERIOD};
+use litellm_app::router::smart::embeddings_job::RouterEmbeddingsJob;
 use litellm_app::sandbox::HarnessReaper;
 use litellm_app::secrets::kek::KekRewrapJob;
 use litellm_app::secrets::{CredentialService, OauthTokenVault, PlaintextCache, TeamSealer};
@@ -73,10 +93,13 @@ use litellm_app::session_summary::SessionSummaries;
 use litellm_app::uploads::BodyLimits;
 use litellm_app::{OsRandom, SystemClock, UlidGen};
 use litellm_domain::cost::catalog::IntegrityLimits;
-use litellm_domain::ids::{InstanceId, OrgId};
+use litellm_domain::ids::{
+    AgentId, ApiKeyId, CredentialId, DeploymentId, EventId, GrantId, InstanceId, McpServerId,
+    MembershipId, ModelGroupId, OrgId, ProjectId, PromptId, SearchToolId, TeamId,
+};
 use litellm_domain::secret_ref::{SecretField, SecretRef};
 use litellm_infra_cache_memory::MemoryCache;
-use litellm_infra_catalog::embedded::{self, EMBEDDED_PRICE_CATALOG};
+use litellm_infra_catalog::embedded::{self, EMBEDDED_BETA_HEADERS, EMBEDDED_PRICE_CATALOG};
 use litellm_infra_catalog::remote::RemoteCatalogSource;
 use litellm_infra_cloud_auth::device_flow::{
     COPILOT_TOKEN_URL, CopilotTokenExchange, OauthTokenExchange,
@@ -85,8 +108,14 @@ use litellm_infra_cloud_auth::token_http::TokenEgress;
 use litellm_infra_http::k8s::K8sObserver;
 use litellm_infra_http::ws::HttpSocketDialer;
 use litellm_infra_http::{Egress, HttpClients, SystemResolver};
+use litellm_infra_integrations_finops::spend_export::SpendExportEncoders;
+use litellm_infra_postgres::adaptive::PgAdaptiveStore;
+use litellm_infra_postgres::admin_models::PgModelAdminRepo;
+use litellm_infra_postgres::agents::PgAgentRepo;
 use litellm_infra_postgres::audit::PgAuditSink;
 use litellm_infra_postgres::auth::PgPrincipalRepo;
+use litellm_infra_postgres::autorouter_baseline::PgAutorouterBaselineStore;
+use litellm_infra_postgres::beta_headers::PgBetaHeaderRepo;
 use litellm_infra_postgres::billing::PgBillingRepo;
 use litellm_infra_postgres::catalog::PgCatalogStore;
 use litellm_infra_postgres::credentials::{PgCredentialRepo, PgOauthCredentialRepo};
@@ -94,33 +123,50 @@ use litellm_infra_postgres::durability::{self, Durability, DurabilityStatus};
 use litellm_infra_postgres::end_users::PgEndUserRepo;
 use litellm_infra_postgres::error::PoolError;
 use litellm_infra_postgres::event_log::PgEventPayloads;
+use litellm_infra_postgres::health_checks::PgHealthChecks;
 use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
+use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::instances::PgInstanceRegistry;
 use litellm_infra_postgres::jobs::{PgJobLock, PgJobRunRepo};
 use litellm_infra_postgres::kek::{PgKekStore, PgWrappedDekRepo};
 use litellm_infra_postgres::keys::PgKeyRepo;
+use litellm_infra_postgres::mcp_servers::PgMcpServerRepo;
+use litellm_infra_postgres::mcp_settings::PgMcpSettingsRepo;
 use litellm_infra_postgres::models::PgDiscoveryRepo;
 use litellm_infra_postgres::partitions::{PartitionedTable, PgPartitionMaintenance};
 use litellm_infra_postgres::platform_stats::PgPlatformStats;
 use litellm_infra_postgres::pools::{PgPools, failure_class};
 use litellm_infra_postgres::pricing::PgPricingRepo;
+use litellm_infra_postgres::prompts::PgPromptRepo;
+use litellm_infra_postgres::provider_budgets::PgProviderBudgetRepo;
 use litellm_infra_postgres::responses::PgResponseRepo;
-use litellm_infra_postgres::schema::{SCHEMA_SHA256, SchemaError, verify_schema};
+use litellm_infra_postgres::restore_gate::{Applied, PgRestoreGate, Resource, ResourceState};
+use litellm_infra_postgres::router_embeddings::PgRouterEmbeddings;
+use litellm_infra_postgres::schema::{
+    InitError, InitOutcome, SCHEMA_SHA256, SchemaError, init_empty, verify_schema,
+};
 use litellm_infra_postgres::scrape_stats::{PgJobRunStats, PgLedgerStats};
+use litellm_infra_postgres::search_tools::PgSearchToolRepo;
 use litellm_infra_postgres::seed::PgSeedRepo;
+use litellm_infra_postgres::smart_rollups::PgSmartRollupStore;
 use litellm_infra_postgres::snapshot::PgSnapshotSource;
+use litellm_infra_postgres::spec_attestations::PgSpecAttestationRepo;
+use litellm_infra_postgres::spend_exports::PgSpendExports;
 use litellm_infra_postgres::team_deks::PgTeamDekRepo;
-use litellm_infra_providers_anthropic::SkillsDeps;
+use litellm_infra_postgres::tenancy::PgTenancyRepo;
+use litellm_infra_providers_anthropic::{BetaPolicy, SkillsDeps};
 use litellm_infra_providers_compat::adapter::CompatDeps;
 use litellm_infra_providers_compat::quirks::builtin_registry;
 use litellm_infra_providers_compat::validate::SpecSet;
 use litellm_infra_providers_google::GoogleNativeDeps;
+use litellm_infra_providers_media::riva::RivaDeps;
 use litellm_infra_providers_native::ollama::OllamaDeps;
 use litellm_infra_providers_openai::OpenAiDeps;
 use litellm_infra_redis::{
-    KeySpace, RedisCache, RedisClient, RedisEventWake, RedisHealthStore, RedisLimiter, RedisMode,
-    RedisOauthTokens, RedisSessionSummaries, RedisStatus,
+    KeySpace, RedisClient, RedisEmbeddingIndex, RedisEventWake, RedisHealthStore, RedisLimiter,
+    RedisMode, RedisOauthTokens, RedisSessionSummaries, RedisStatus,
 };
+use litellm_infra_redis::{RedisBudgetWindow, RedisPriorityQueue};
 use litellm_infra_secrets::provenance::KeyRingSealer;
 use litellm_infra_secrets::{KeyRing, Resolver};
 use litellm_infra_telemetry::budget_sources::{COUNTS_TTL, OrgBudgetSource, PlatformCountsSource};
@@ -134,20 +180,29 @@ use litellm_infra_telemetry::otlp::{
 use litellm_infra_telemetry::sentry::{SentryClient, SentryConfig, install_panic_hook};
 use litellm_infra_telemetry::{LogConfig, LogHandle, init_global};
 use litellm_infra_tokenizer::{builtin_names, load_builtin};
+use litellm_ports::admin::ModelAdminRepo;
 use litellm_ports::alerting::{DbFailureClass, OpsAlertWriter};
+use litellm_ports::billing_import::BillingImportRepo;
+use litellm_ports::blob::SealFailure;
 use litellm_ports::catalog::{CatalogStore, CatalogStoreError, DocKind, StoredSpec};
 use litellm_ports::clock::Clock;
 use litellm_ports::clock::{IdGen, RandomDraw};
 use litellm_ports::config::{SeedRepoError, SnapshotError};
 use litellm_ports::health::HealthStore;
+use litellm_ports::idempotency::IdempotencyLedger;
+use litellm_ports::keys::{KeyRepo, KeyWrite};
+use litellm_ports::mcp::McpServerRepo;
 use litellm_ports::ops::{InstanceHeartbeat, InstanceRegistry, RegistryError, Role};
 use litellm_ports::passthrough::PassthroughCredentials;
-use litellm_ports::provider::{PriceLookup, ProviderRegistry};
+use litellm_ports::platform::{AgentRepo, AgentSealer, PromptRepo, SearchToolRepo};
+use litellm_ports::provider::{PriceLookup, ProviderId, ProviderRegistry};
 use litellm_ports::secrets::KekId;
 use litellm_ports::secrets::{KekStore, SecretResolver};
 use litellm_ports::session::SocketDialer;
-use litellm_ports::session_summary::NoSessionFallback;
+use litellm_ports::spec_attestation::SpecAttestationRepo;
 use litellm_ports::telemetry::{PlatformMetrics, PlatformStats, ServiceMetrics};
+use litellm_ports::tenancy::{AuditActorKind, AuditEntry};
+use litellm_ports::tenancy::{CascadeMode, TenancyRepo};
 use litellm_util::secret::SecretValue;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -159,17 +214,24 @@ use tower::ServiceExt;
 use crate::config::{
     self, BootstrapConfig, LoadedConfig, MetricsSection, OtlpSection, POSTGRES_LISTEN_URL,
     POSTGRES_READ_REPLICA_URL, POSTGRES_URL, REDIS_URL, RedisTopology, SentrySection,
-    ServerSection, UrlKind, check_drain_token, check_master_key, check_metrics_token,
-    redis_node_key,
+    ServerSection, TASK_CONFIG_RELOADER, TASK_CONFIG_WATCHER, TASK_HEARTBEAT, TASK_READINESS_PROBE,
+    TASK_READINESS_PUBLISHER, TASK_SCHEDULER, UrlKind, check_drain_token, check_master_key,
+    check_metrics_token, redis_node_key,
 };
 use crate::console_assets;
 use crate::hot_reload::ConfigWatcher;
-use crate::identity_wiring::{self, Api, IdentityParts, PgGate};
+use crate::identity_wiring::{self, Api, Identity, IdentityParts, PgGate};
+use crate::mcp_gateway;
+use crate::mcp_wiring;
+use crate::models_wiring;
+use crate::ops_wiring::{self, OpsParts};
 use crate::p4_wiring::{self, Draining, Families, Surface, SurfaceParts};
 use crate::p8_wiring::{self, CoreParts, P8, P8Parts};
 use crate::p9_wiring;
+use crate::pricing_wiring;
 use crate::providers::{self, NativeDeps, ProductionCredentials};
 use crate::signals::ShutdownSignals;
+use litellm_infra_providers_compat::appended::AppendedSpecs;
 
 const BOOTSTRAP_CONFIG: &str = "bootstrap_config";
 const SECRETS_KEK: &str = "secrets_kek";
@@ -179,7 +241,7 @@ const LISTEN: &str = "listen";
 const SNAPSHOT_LOAD: &str = "snapshot_load";
 const BACKLOG_DRAIN: &str = "backlog_drain";
 pub(crate) const LICENSE_EVALUATION: &str = "license_evaluation";
-const SCHEDULER: &str = "scheduler";
+pub(crate) const SCHEDULER: &str = "scheduler";
 const HTTP_LISTEN: &str = "http_listen";
 const READY: &str = "ready";
 const PLATFORM_EXPORT: &str = "platform_export";
@@ -222,7 +284,7 @@ pub(crate) enum Exit {
 }
 
 impl Exit {
-    fn code(self) -> ExitCode {
+    pub(crate) fn code(self) -> ExitCode {
         ExitCode::from(match self {
             Exit::Other => 1,
             Exit::Config => 2,
@@ -280,6 +342,186 @@ pub(crate) fn check_config(path: &Path, seed: Option<&Path>) -> ExitCode {
     }
 }
 
+/// `db init`: installs the schema into an empty database (design §8.27.4). The same full
+/// configuration load and secret resolution as startup; no other startup step runs. A database
+/// that already holds this binary's schema is left untouched and succeeds (nothing is executed);
+/// any other non-empty database is refused (exit 2), because upgrades never run DDL (§9).
+pub(crate) async fn db_init(path: &Path) -> ExitCode {
+    let log = match init_global(&LogConfig::default()) {
+        Ok(log) => log,
+        Err(error) => {
+            eprintln!("cannot initialize logging: {error}");
+            return Exit::Other.code();
+        }
+    };
+    match run_db_init(path, &log).await {
+        Ok(code) => code,
+        Err(error) => error.report(),
+    }
+}
+
+async fn run_db_init(path: &Path, log: &LogHandle) -> Result<ExitCode, StartupError> {
+    let boot = bootstrap(path, log)?;
+    let cfg = &boot.loaded.config;
+    let secrets = secrets_kek(cfg, &boot.http).await?;
+    let pools = PgPools::connect(&cfg.postgres.pools_config(
+        secrets.pg_url.clone(),
+        secrets.read_replica_url.clone(),
+        "litellm_db_init".to_owned(),
+    ))
+    .await
+    .map_err(fail(POSTGRES, Exit::Dependency, "postgres_unreachable"))?;
+    let initialized = init_empty(pools.admin()).await;
+    if let Err(error) = pools.close().await {
+        tracing::warn!(%error, "postgres_pools_close_failed");
+    }
+    match initialized {
+        Ok(InitOutcome::Created) => {
+            tracing::info!(schema_sha256 = SCHEMA_SHA256, "schema_created");
+            println!("schema created");
+            Ok(ExitCode::SUCCESS)
+        }
+        Ok(InitOutcome::AlreadyInitialized) => {
+            tracing::info!(schema_sha256 = SCHEMA_SHA256, "schema_already_initialized");
+            println!("schema already initialized; nothing was executed");
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(error @ InitError::NotEmpty { .. }) => {
+            Err(fail(POSTGRES, Exit::Config, "database_not_empty")(format!(
+                "{error}; db init only installs into an empty database, rebuild or restore it as described in design section 9"
+            )))
+        }
+        Err(error @ InitError::Db(_)) => {
+            Err(fail(POSTGRES, Exit::Dependency, "schema_init_failed")(
+                error,
+            ))
+        }
+    }
+}
+
+/// `billing-import --file <jsonl> --actor <email>`: the use case of `POST /admin/v1/billing-imports`
+/// over a file of ledger records (one JSON object per line). Only with `billing.maintenance = true`;
+/// the actor must be an active `platform_admin` of the database. One result line per record goes to
+/// stdout; the exit code is 0 only when every record was imported or already imported.
+pub(crate) async fn billing_import(path: &Path, file: &Path, actor_email: &str) -> ExitCode {
+    let log = match init_global(&LogConfig::default()) {
+        Ok(log) => log,
+        Err(error) => {
+            eprintln!("cannot initialize logging: {error}");
+            return Exit::Other.code();
+        }
+    };
+    match run_billing_import(path, file, actor_email, &log).await {
+        Ok(code) => code,
+        Err(error) => error.report(),
+    }
+}
+
+async fn run_billing_import(
+    path: &Path,
+    file: &Path,
+    actor_email: &str,
+    log: &LogHandle,
+) -> Result<ExitCode, StartupError> {
+    let boot = bootstrap(path, log)?;
+    let cfg = &boot.loaded.config;
+    if !cfg.billing.maintenance {
+        return Err(
+            fail(BOOTSTRAP_CONFIG, Exit::Config, "maintenance_required")(
+                "billing imports run only with billing.maintenance = true",
+            ),
+        );
+    }
+    let batch = read_import_file(file)?;
+    let pools = maintenance_pools(&boot, cfg, "litellm_billing_import").await?;
+    // The partitions of this month and the coming ones, so no record lands in the DEFAULT
+    // partition; a record of an earlier month needs the partition the restored database has.
+    ensure_partitions(&pools, cfg.billing.partition_lock_timeout).await?;
+    let import = BillingImport::new(
+        PgBillingRepo::new(&pools, cfg.billing.billing_config(), Arc::new(UlidGen)),
+        PgIdempotencyRepo::new(&pools),
+        UlidGen,
+        true,
+        cfg.admin.limits.bulk_max_items,
+    );
+    let outcome = import_in_chunks(
+        &import,
+        actor_email,
+        &batch,
+        cfg.admin.limits.bulk_max_items,
+    )
+    .await;
+    if let Err(error) = pools.close().await {
+        tracing::warn!(%error, "postgres_pools_close_failed");
+    }
+    outcome
+}
+
+/// The records of `file`, one JSON object per non-empty line.
+fn read_import_file(file: &Path) -> Result<Vec<ImportedOperation>, StartupError> {
+    let invalid = fail(BOOTSTRAP_CONFIG, Exit::Config, "import_file_invalid");
+    let text = std::fs::read_to_string(file)
+        .map_err(|error| invalid(format!("{}: {error}", file.display())))?;
+    let mut batch = Vec::new();
+    for (number, line) in text
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+    {
+        let item = serde_json::from_str(line).map_err(|error| {
+            fail(BOOTSTRAP_CONFIG, Exit::Config, "import_file_invalid")(format!(
+                "line {}: {error}",
+                number + 1
+            ))
+        })?;
+        batch.push(item);
+    }
+    if batch.is_empty() {
+        return Err(fail(BOOTSTRAP_CONFIG, Exit::Config, "import_file_invalid")(
+            format!("{}: no records", file.display()),
+        ));
+    }
+    Ok(batch)
+}
+
+/// Imports `batch` in chunks of at most `max_items`, printing one result line per record.
+async fn import_in_chunks<R, I, G>(
+    import: &BillingImport<R, I, G>,
+    actor_email: &str,
+    batch: &[ImportedOperation],
+    max_items: usize,
+) -> Result<ExitCode, StartupError>
+where
+    R: BillingImportRepo,
+    I: IdempotencyLedger,
+    G: IdGen,
+{
+    let actor = import
+        .platform_admin_actor(actor_email)
+        .await
+        .map_err(fail(POSTGRES, Exit::Other, "import_refused"))?;
+    let mut clean = true;
+    for chunk in batch.chunks(max_items) {
+        let results = import.import(&actor, chunk).await.map_err(fail(
+            POSTGRES,
+            Exit::Other,
+            "import_refused",
+        ))?;
+        for result in &results {
+            clean &= matches!(
+                result.status,
+                ImportItemStatus::Imported | ImportItemStatus::AlreadyImported
+            );
+            println!("{}", result.to_json());
+        }
+    }
+    Ok(if clean {
+        ExitCode::SUCCESS
+    } else {
+        Exit::Other.code()
+    })
+}
+
 /// Starts the gateway, serves until SIGTERM/SIGINT and shuts down gracefully.
 pub(crate) async fn run(path: &Path, role: Role) -> ExitCode {
     // The default level until the file is read; it then sets the configured one.
@@ -306,7 +548,10 @@ pub(crate) async fn run(path: &Path, role: Role) -> ExitCode {
     match outcome {
         Startup::Finished(Err(error)) => return error.report(),
         Startup::Finished(Ok(())) => {
-            let signal = signals.recv().await;
+            let signal = tokio::select! {
+                signal = signals.recv() => signal,
+                never = life.supervise() => match never {},
+            };
             tracing::info!(signal, "shutdown_started");
         }
         Startup::Interrupted(signal) => tracing::info!(
@@ -331,6 +576,12 @@ enum Startup {
     Interrupted(&'static str),
 }
 
+/// How often the notice that provider exchanges are recorded repeats.
+const EXCHANGE_RECORDING_NOTICE_EVERY: Duration = Duration::from_secs(3600);
+
+/// Reported name of a background task that panicked and is not one of the supervised loops.
+const UNNAMED_TASK: &str = "background_task";
+
 /// What has been started so far: startup fills it step by step, shutdown stops whatever is set.
 struct Lifecycle {
     instance: InstanceId,
@@ -340,11 +591,15 @@ struct Lifecycle {
     grace: Duration,
     readiness: Option<Arc<ReadinessWriter>>,
     http: Option<(CancellationToken, JoinHandle<()>)>,
+    /// Cancelled first at shutdown: the MCP streams this instance holds end and new ones are refused.
+    mcp_drain: Option<CancellationToken>,
     metrics: Option<(CancellationToken, JoinHandle<()>)>,
     exports: Option<PlatformExport>,
     inference: Option<InferenceHandles>,
     background_stop: CancellationToken,
     background: JoinSet<()>,
+    /// The supervised loops of `background` by task id; other tasks are not in it.
+    task_names: BTreeMap<tokio::task::Id, &'static str>,
     lock: Option<PgJobLock>,
     pools: Option<PgPools>,
 }
@@ -357,11 +612,13 @@ impl Lifecycle {
             grace: Duration::ZERO,
             readiness: None,
             http: None,
+            mcp_drain: None,
             metrics: None,
             exports: None,
             inference: None,
             background_stop: CancellationToken::new(),
             background: JoinSet::new(),
+            task_names: BTreeMap::new(),
             lock: None,
             pools: None,
         }
@@ -370,6 +627,42 @@ impl Lifecycle {
     fn completed(&mut self, name: &'static str) {
         tracing::info!(startup_step = name, instance_id = %self.instance, "startup step completed");
         self.last_step = Some(name);
+    }
+
+    /// Polls the background set while the gateway serves; never resolves. A supervised loop that
+    /// ends or panics before shutdown logs ERROR with its name and turns readiness off for good
+    /// (fail closed): none of them is restarted, because each consumes state it owns once (the
+    /// scheduler its leader locks, the heartbeat its registration, the reloader its feed), so a
+    /// replacement instance is the only safe recovery. Any other task is reported only when it
+    /// panics, since some legitimately return early.
+    async fn supervise(&mut self) -> std::convert::Infallible {
+        loop {
+            match self.background.join_next_with_id().await {
+                None => return std::future::pending().await,
+                Some(done) => self.background_ended(done),
+            }
+        }
+    }
+
+    fn background_ended(&mut self, done: Result<(tokio::task::Id, ()), tokio::task::JoinError>) {
+        let (id, outcome) = match done {
+            Ok((id, ())) => (id, "ended"),
+            Err(error) if error.is_panic() => (error.id(), "panicked"),
+            Err(error) => (error.id(), "cancelled"),
+        };
+        let task = match self.task_names.remove(&id) {
+            Some(name) => name,
+            None if outcome == "panicked" => UNNAMED_TASK,
+            None => return,
+        };
+        tracing::error!(
+            task,
+            outcome,
+            "background_task_ended: the instance stops reporting ready"
+        );
+        if let Some(readiness) = &self.readiness {
+            readiness.set_task_ended(task);
+        }
     }
 
     /// The background task set with its stop token.
@@ -412,9 +705,13 @@ struct Bootstrap {
     seed: Option<String>,
     http: HttpClients,
     catalog_source: Option<RemoteCatalogSource>,
+    /// The remote source of the beta header catalog; none runs on the embedded document only.
+    beta_headers_source: Option<RemoteCatalogSource>,
     /// The built-in provider specs pinned with each activated price catalog version (D28).
     specs: Arc<[StoredSpec]>,
-    /// The same specs, validated, for the adapters.
+    /// The specs appended from `providers.spec_dirs` (design §7.4.6), pinned and served with them.
+    appended: Arc<AppendedSpecs>,
+    /// The built-in specs, validated, for the adapters.
     spec_set: SpecSet,
     /// The names the adapters answer to besides their ids.
     aliases: AliasTable,
@@ -449,6 +746,35 @@ async fn start(
         pdf_worker_cpu_seconds = cfg.rag.pdf_worker_cpu_seconds,
         "pdf_extraction_configured"
     );
+    tracing::info!(
+        allowed_hosts = cfg.mcp.allowed_hosts.len(),
+        allowed_origins = cfg.mcp.allowed_origins.len(),
+        protocol_versions = cfg.mcp.protocol_versions.len(),
+        session_idle_timeout_secs = cfg.mcp.session_idle_timeout.as_secs(),
+        per_owner_session_cap = cfg.mcp.per_owner_session_cap,
+        replay_window_secs = cfg.mcp.replay_window_secs,
+        replay_max_events = cfg.mcp.replay_max_events,
+        internal_cidrs = cfg.mcp.internal_cidrs.len(),
+        allowed_clients = cfg.mcp.allowed_clients.len(),
+        user_management_mode = cfg.mcp.user_management_mode,
+        public_registry = cfg.mcp.public_registry.enabled,
+        tool_prefix_separator = cfg.mcp.tool_prefix_separator,
+        use_short_prefix = cfg.mcp.use_short_prefix,
+        max_message_bytes = cfg.mcp.max_message_bytes,
+        max_sse_event_bytes = cfg.mcp.max_sse_event_bytes,
+        page_cap = cfg.mcp.page_cap,
+        bridge_max_rounds = cfg.mcp.bridge_max_rounds,
+        "mcp_configured"
+    );
+    tracing::info!(
+        rate_limit_per_window = cfg.public_catalog.rate_limit_per_window,
+        rate_limit_window_secs = cfg.public_catalog.rate_limit_window.as_secs(),
+        tracked_addresses = cfg.public_catalog.tracked_addresses,
+        offline = cfg.public_catalog.offline,
+        blog_posts_remote = !cfg.public_catalog.blog_posts_url.is_empty(),
+        autorouter_presets_remote = !cfg.public_catalog.autorouter_presets_url.is_empty(),
+        "public_catalog_configured"
+    );
     report_legacy_otel_variables();
     life.completed(BOOTSTRAP_CONFIG);
     let secrets = secrets_kek(cfg, &boot.http).await?;
@@ -469,9 +795,18 @@ async fn start(
         postgres(cfg, &secrets, &heartbeat, boot.seed.as_deref(), &boot.specs).await?;
     life.pools = Some(pools.clone());
     life.completed(POSTGRES);
+    let attestations = PgSpecAttestationRepo::new(&pools);
+    let attested = attestations.attested_hashes().await.map_err(fail(
+        POSTGRES,
+        Exit::Dependency,
+        "spec_attestations_unreadable",
+    ))?;
+    boot.appended.refresh(&attested);
     let redis_config = cfg.redis.redis_config(secrets.redis.clone());
     let keys = KeySpace::new(&redis_config.key_prefix);
     let redis = RedisClient::connect_lazy(redis_config);
+    let mcp_redis = redis.clone();
+    let mcp_keys = keys.clone();
     life.completed(REDIS);
     let metrics = metrics_registry(cfg)?;
     if let Some(exports) = &life.exports {
@@ -498,6 +833,17 @@ async fn start(
         resolver: &secrets.resolver,
         snapshot: &snapshot,
     });
+    let mcp_credentials = mcp_gateway::credentials(mcp_gateway::CredentialParts {
+        cfg,
+        http: &boot.http,
+        pools: &pools,
+        keyring: &secrets.keyring,
+        resolver: &secrets.resolver,
+        snapshot: &snapshot,
+        redis: &redis,
+        keys: &keys,
+        credentials: &credential_service,
+    });
     let identity = identity_wiring::build(
         IdentityParts {
             cfg,
@@ -512,11 +858,16 @@ async fn start(
             authenticator: &auth,
             license,
             counters: Arc::new(GateCounters::default()),
+            login_capture: Some(mcp_credentials.capture()),
+            instance,
+            logout_hook: mcp_credentials.logout_hook(),
         },
         license_writer,
         p8_core.invitation_delivery(),
     )
     .await?;
+    mcp_credentials.attach(&identity);
+    mcp_gateway::attach_admin_tokens(cfg, &pools, &secrets.resolver, &identity).await?;
     let end_users = Arc::new(EndUserCache::new(
         PgEndUserRepo::new(&pools, Arc::new(UlidGen)),
         END_USER_CACHE_TTL,
@@ -530,9 +881,15 @@ async fn start(
     );
     identity.follow(&snapshot, life.tasks());
     let stop = life.background_stop.clone();
-    life.background.spawn(reloader.run(stop));
+    life.task_names.extend([spawn_supervised(
+        &mut life.background,
+        TASK_CONFIG_RELOADER,
+        cfg.server.fault_end_task.as_deref(),
+        reloader.run(stop),
+    )]);
     identity.license_evaluation(cfg, &secrets.resolver).await;
     life.completed(LICENSE_EVALUATION);
+    record_maintenance_trail(cfg, &pools, instance).await?;
     let readiness = readiness(cfg, &heartbeat, &snapshot);
     life.readiness = Some(Arc::clone(&readiness.writer));
     let lock = PgJobLock::connect(&secrets.listen_url, instance, &pools, ELECTION_INTERVAL)
@@ -544,7 +901,10 @@ async fn start(
     let health_store = Arc::new(RedisHealthStore::new(redis.clone(), keys.clone()));
     register_scrape_sources(&metrics, cfg, &pools, &snapshot, &health_store);
     let providers = provider_services(&boot, &secrets, &snapshot, &metrics, &credential_service)?;
+    check_disabled_providers(cfg, &providers.registry, &boot.aliases)?;
     let search_providers = p9_wiring::search_providers(&providers.registry);
+    spec_reload_loop(&boot, attestations, life.tasks());
+    exchange_recording_notice(&boot, life.tasks());
     model_info_loop(
         cfg,
         role,
@@ -553,6 +913,8 @@ async fn start(
         Arc::clone(&metrics),
         life.tasks(),
     );
+    let adaptive = Arc::new(AdaptiveAccumulator::default());
+    adaptive_flush_loop(&pools, Arc::clone(&adaptive), life.tasks());
     let team_sealer = Arc::new(TeamSealer::new(
         Arc::clone(&secrets.keyring),
         PgTeamDekRepo::new(&pools),
@@ -584,6 +946,27 @@ async fn start(
     for job in identity.jobs(&pools)? {
         jobs.register(job);
     }
+    jobs.register(p9_wiring::prompt_sync_job(p9_wiring::PromptSyncParts {
+        cfg,
+        pools: &pools,
+        http: &boot.http,
+        credentials: &credential_service,
+        resolver: &secrets.resolver,
+        snapshot: &snapshot,
+    }));
+    let request_log = request_log_services(
+        cfg,
+        &pools,
+        &team_sealer,
+        Arc::clone(&metrics) as Arc<dyn ServiceMetrics>,
+        p8_core.ops(),
+        instance,
+        role,
+        &mut jobs,
+        life.tasks(),
+    )
+    .await;
+    let request_log_routes = request_log_routes(cfg, &pools, &identity, &team_sealer);
     let harness = p9_wiring::harness_service(p9_wiring::HarnessParts {
         cfg,
         pools: &pools,
@@ -596,22 +979,62 @@ async fn start(
         jobs.register(Box::new(HarnessReaper {
             service: Arc::clone(service),
         }));
+        metrics.register_source(
+            "harness_sessions",
+            Arc::new(litellm_app::sandbox::HarnessSessionSource::new(
+                litellm_infra_postgres::harness_sessions::PgHarnessSessionRepo::new(&pools),
+            )),
+        );
     }
-    let auth_headers = identity.auth_headers();
+    // The leader embeds through the inference pipeline, so only roles that serve one register it.
+    let router_embedder = PipelineEmbedder::default();
+    if matches!(role, Role::All | Role::DataPlane) {
+        jobs.register(Box::new(RouterEmbeddingsJob {
+            snapshot: snapshot.clone(),
+            store: PgRouterEmbeddings::new(&pools),
+            embedder: router_embedder.clone(),
+        }));
+    }
+    let logged_content: Arc<dyn litellm_app::guardrails::logging::LoggedContent> =
+        Arc::new(litellm_app::guardrails::logging::StoredContent::new(
+            PayloadStore::new(
+                Arc::clone(&team_sealer),
+                PgEventPayloads::new(&pools),
+                Arc::new(litellm_app::UlidGen),
+                Arc::new(litellm_app::SystemClock),
+            ),
+            Arc::new(PgEventPayloads::new(&pools)),
+        ));
+    let shadow = p9_wiring::shadow_eval(
+        p9_wiring::ShadowEvalParts {
+            cfg,
+            pools: &pools,
+            redis: redis.clone(),
+            keys: keys.clone(),
+            snapshot: snapshot.clone(),
+            sealer: Arc::clone(&team_sealer) as Arc<dyn litellm_ports::blob::ChunkSealer>,
+            scopes: Arc::new(billing.clone()),
+        },
+        life.tasks(),
+    );
+    let rerun: litellm_app::plugins::runtime::Late<dyn litellm_app::plugins::rerun::RerunModel> =
+        litellm_app::plugins::runtime::Late::default();
     let p8 = p8_wiring::build(
         P8Parts {
+            logged_content,
+            shadow_consumer: shadow.consumer.clone(),
             cfg,
             pools: &pools,
             redis: &redis,
             keys: &keys,
             snapshot: &snapshot,
             gate: identity.gate.clone(),
-            api: Arc::clone(&identity.api),
+            admin_auth: identity.admin_auth(),
             metrics: Arc::clone(&metrics),
             instance,
-            identity_headers: auth_headers.identity(),
-            webhook_headers: auth_headers.webhook(),
             openai_bill_key: secrets.openai_bill_key.clone(),
+            sealer: Arc::clone(&team_sealer) as Arc<dyn litellm_ports::blob::ChunkSealer>,
+            rerun: rerun.clone(),
         },
         p8_core,
     )
@@ -619,6 +1042,34 @@ async fn start(
     for job in p8.jobs() {
         jobs.register(job);
     }
+    let mcp_admin = mcp_gateway::admin(
+        mcp_gateway::AdminParts {
+            cfg,
+            http: &boot.http,
+            pools: &pools,
+            snapshot: &snapshot,
+            redis: &mcp_redis,
+            keys: &mcp_keys,
+            instance,
+            identity: &identity,
+            credentials: mcp_credentials.clone(),
+            credential_service: &credential_service,
+            resolver: &secrets.resolver,
+        },
+        life.tasks(),
+    )
+    .await?;
+    for job in mcp_admin.jobs {
+        jobs.register(job);
+    }
+    metrics.register_source(
+        "sandbox_instances",
+        Arc::new(
+            litellm_app::mcp::sandbox_instances::SandboxInstanceSource::new(
+                litellm_infra_postgres::sandbox_view::SandboxInstancesView::new(&pools),
+            ),
+        ),
+    );
     metrics.register_source(
         "jobs",
         Arc::new(jobs.metrics_source(Arc::new(PgJobRunStats::new(&pools)))),
@@ -637,10 +1088,38 @@ async fn start(
     );
     let probe_providers = Arc::clone(&providers.registry);
     let probe_credentials = Arc::clone(&providers.credentials) as Arc<dyn CredentialResolver>;
+    let ops_providers = Arc::clone(&probe_providers);
+    let ops_credentials = Arc::clone(&probe_credentials);
+    let ops_health = Arc::clone(&health_store) as Arc<dyn HealthStore>;
+    let ops_billing = billing.clone();
+    let ops_keys = keys.clone();
+    let ops_sealer = Arc::clone(&team_sealer);
+    let model_registry = Arc::clone(&providers.registry);
+    let agents_sealer = Arc::clone(&team_sealer);
+    let cache_backends = p9_wiring::cache_backends(p9_wiring::CacheParts {
+        cfg,
+        http: &boot.http,
+        resolver: &secrets.resolver,
+        redis: &redis,
+        keys: &keys,
+    })
+    .await?;
+    let cache_layers = cache_backends.flush_layers();
+    let cache_l2 = Arc::clone(&cache_backends.l2) as Arc<dyn litellm_ports::cache_admin::KeyDelete>;
+
+    let plane_sealer = Arc::clone(&team_sealer);
+    let plane_limiter = Arc::new(RedisLimiter::new(redis.clone(), keys.clone(), PERMIT_TTL));
+
+    let vector_store_resources = p9_wiring::VectorStoreResourceParts {
+        sealer: Arc::clone(&team_sealer) as Arc<dyn BindingSealer>,
+        deleters: providers.families.deleters.clone(),
+        cfg: cfg.resources.resources_config(),
+    };
     let serving = match backlog {
         Some(backlog) => {
             let live = live_instances(&pools, cfg, life.tasks()).await;
-            let inference = inference(InferenceParts {
+            let code_runner = p9_wiring::code_exec_runner(cfg, &secrets.resolver).await?;
+            let mut inference = inference(InferenceParts {
                 boot: &boot,
                 pools: &pools,
                 secrets: &secrets,
@@ -662,8 +1141,19 @@ async fn start(
                 live,
                 readiness: readiness.handle.clone(),
                 metrics: Arc::clone(&metrics),
+                router_embedder,
+                shadow_staging: Arc::clone(&shadow.staging),
+                shadow_calls: shadow.calls.clone(),
                 harness,
+                code_runner,
                 p8: &p8,
+                request_log: request_log.clone(),
+                identity: &identity,
+                credential_service: &credential_service,
+                cache_backends,
+                adaptive: Arc::clone(&adaptive),
+                seats: Arc::clone(&auth) as Arc<dyn litellm_app::auth::OwnerSeats>,
+                rerun: rerun.clone(),
             })?;
             life.inference = Some(inference.shutdown_handles());
             inference.surface.load_routes().await.map_err(fail(
@@ -673,6 +1163,55 @@ async fn start(
             ))?;
             let Tasks { stop, set } = life.tasks();
             inference.surface.spawn(stop, set);
+            let mcp = mcp_gateway::gateway(
+                mcp_gateway::GatewayParts {
+                    cfg,
+                    http: &boot.http,
+                    pools: &pools,
+                    snapshot: &snapshot,
+                    redis: &mcp_redis,
+                    keys: &mcp_keys,
+                    instance,
+                    identity: &identity,
+                    credentials: mcp_credentials,
+                    credential_service: &credential_service,
+                    resolver: &secrets.resolver,
+                    admission: Arc::clone(&inference.mcp_admission),
+                    filter_source: Arc::clone(&inference.filter_source),
+                    guardrails: litellm_app::guardrails::mcp_hooks::GuardrailMcpHooks::new(
+                        p8.guardrails(),
+                        snapshot.clone(),
+                    ),
+                    auth_headers: identity.auth_headers(),
+                    request_log: request_log.clone(),
+
+                    metrics: Arc::clone(&metrics) as Arc<dyn litellm_ports::telemetry::McpMetrics>,
+                    chat: Arc::new(litellm_app::subcall::SubCallRunner::new(Arc::clone(
+                        &inference.services,
+                    ))),
+                    models: Arc::clone(&inference.edge.models),
+                },
+                life.tasks(),
+            )
+            .await?;
+            life.mcp_drain = Some(mcp.drain);
+            // The chat route serves requests that name MCP tools of this gateway with the model and
+            // tool loop; its round limit is `[mcp] bridge_max_rounds`.
+            inference
+                .edge
+                .tool_loop
+                .set(Arc::new(litellm_app::mcp::round::ToolLoopService::new(
+                    Arc::clone(&inference.services),
+                    mcp.bridge,
+                    cfg.server
+                        .public_base_url()
+                        .map(|url| url.to_string())
+                        .unwrap_or_default(),
+                    litellm_app::mcp::bridge::LoopConfig {
+                        max_rounds: cfg.mcp.bridge_max_rounds,
+                    },
+                )));
+            inference.mcp = Some(mcp.router);
             tracing::info!(
                 recovery_hooks = recovery_hooks_registered,
                 max_background_executions = cfg.responses.responses_config().background.max_executions,
@@ -685,6 +1224,40 @@ async fn start(
         None => None,
     };
     p8.start(role, life.tasks()).await;
+    // An instance without a data plane serves the agent routes with the search by meaning refused.
+    let agents_admin = serving.is_none().then(|| {
+        p9_wiring::agents_admin_without_pipeline(p9_wiring::AgentsAdminParts {
+            pools: &pools,
+            http: &boot.http,
+            cfg,
+            identity: &identity,
+            snapshot: &snapshot,
+            sealer: Arc::clone(&agents_sealer),
+            credentials: &credential_service,
+            resolver: &secrets.resolver,
+        })
+    });
+    // The policy previews and template helpers are management routes: roles `all` and `admin`.
+    let policy_assist = matches!(role, Role::All | Role::Admin).then(|| {
+        let parts = p9_wiring::PolicyAssistParts {
+            pools: &pools,
+            http: &boot.http,
+            cfg,
+            identity: &identity,
+            snapshot: &snapshot,
+            gate: Arc::new(identity.gate.clone()),
+            runner: p8.runner(),
+            guardrail_timeout: p8.default_timeout(),
+        };
+        match &serving {
+            Some(serving) => p9_wiring::policy_assist_with_pipeline(
+                parts,
+                Arc::clone(&serving.services),
+                life.tasks(),
+            ),
+            None => p9_wiring::policy_assist_without_pipeline(parts, life.tasks()),
+        }
+    });
     let admin_routes = p9_wiring::admin_routes(p9_wiring::AdminParts {
         identity: &identity,
         pools: &pools,
@@ -693,16 +1266,105 @@ async fn start(
         snapshot: &snapshot,
         prompt_limits: cfg.prompts.engine_limits(),
         search_providers: search_providers.clone(),
+        search_max_fallbacks: cfg.search.max_fallbacks(),
         providers: probe_providers,
         provider_credentials: probe_credentials,
+        team_sealer: Arc::clone(&agents_sealer),
+        vector_store_resources,
+        adaptive,
+        seats: Arc::clone(&auth),
+        smart: serving.as_ref().map_or_else(
+            || {
+                Arc::new(litellm_app::router::smart::hook::NoSmartRouting)
+                    as Arc<dyn litellm_app::router::smart::hook::SmartRouting>
+            },
+            |serving| Arc::clone(&serving.services.smart),
+        ),
+        test_routing_timeout: cfg.smart_routing.test_routing_timeout,
+        beta_headers: p9_wiring::BetaHeadersParts {
+            source: boot.beta_headers_source.clone(),
+            limits: BetaHeaderLimits {
+                min_retained_permille: cfg.catalog.beta_headers.min_retained_permille,
+            },
+        },
     });
+    let ops_routes = ops_wiring::routes(OpsParts {
+        identity: &identity,
+        cfg,
+        pools: &pools,
+        http: boot.http.clone(),
+        redis: redis.clone(),
+        keys: ops_keys,
+        readiness: readiness.handle.clone(),
+        health: ops_health,
+        billing: ops_billing,
+        instance,
+        snapshot: snapshot.clone(),
+        providers: ops_providers,
+        credentials: ops_credentials,
+        kek_ids: secrets.keyring.kek_ids(),
+        credential_service: Arc::clone(&credential_service),
+        team_sealer: ops_sealer,
+        metrics: Arc::clone(&metrics) as Arc<dyn ServiceMetrics>,
+        cache_layers,
+        cache_l2,
+
+        secrets: Arc::clone(&secrets.resolver),
+    })?;
+    let model_routes = models_wiring::routes(models_wiring::ModelsParts {
+        cfg,
+        identity: &identity,
+        pools: &pools,
+        http: &boot.http,
+        credentials: &credential_service,
+        snapshot: &snapshot,
+        registry: &model_registry,
+        aliases: &boot.aliases,
+    })?;
     let search_routes = serving.as_ref().map(|inference| {
-        p9_wiring::search_routes(
+        let plane = p9_wiring::platform_plane(p9_wiring::PlatformPlaneParts {
+            pools: &pools,
+            services: Arc::clone(&inference.services),
+            edge: &inference.edge,
+            identity: &identity,
+            sealer: plane_sealer,
+            limiter: plane_limiter,
+            skills_per_minute: cfg.passthrough.anonymous_per_minute(),
+        });
+        let routes = p9_wiring::search_routes(
             &pools,
             &inference.services,
             &inference.edge,
             search_providers,
+            cfg.search.retry(),
+            cfg.search.max_fallbacks(),
         )
+        .merge(plane.routes)
+        .merge(p9_wiring::trace_routes(
+            &pools,
+            &inference.services,
+            &inference.edge,
+            litellm_app::platform::traces::TraceConfig {
+                retention_days: cfg.retention.request_log_days,
+                max_spans: cfg.request_log.trace_max_spans,
+            },
+            cfg.request_log.query_statement_timeout,
+        ))
+        .merge(p9_wiring::workflow_routes(
+            &pools,
+            &inference.services,
+            &inference.edge,
+        ))
+        .merge(p9_wiring::compliance_routes(
+            &inference.services,
+            &inference.edge,
+        ))
+        .merge(p9_wiring::telemetry_routes(
+            &inference.services,
+            &inference.edge,
+            cfg.inference.claude_code_telemetry_max_bytes(),
+        ));
+        (routes, plane.skills)
     });
     let loops = Loops {
         heartbeat,
@@ -714,7 +1376,8 @@ async fn start(
         log,
         path,
     };
-    spawn_tasks(&boot, &pools, jobs, loops, &readiness, life.tasks());
+    let supervised = spawn_tasks(&boot, &pools, jobs, loops, &readiness, life.tasks());
+    life.task_names.extend(supervised);
     life.completed(SCHEDULER);
     life.http = Some(
         http_listen(
@@ -723,7 +1386,23 @@ async fn start(
             readiness.handle.clone(),
             serving,
             search_routes,
-            identity.surfaces().merge(p8.surfaces()).merge(admin_routes),
+            identity
+                .surfaces()
+                .merge(p8.surfaces())
+                .merge(admin_routes)
+                .merge(mcp_admin.router)
+                .merge(mcp_wiring::admin_routes(mcp_wiring::McpAdminParts {
+                    cfg: &cfg.mcp,
+                    identity: &identity,
+                    pools: &pools,
+                    redis: &mcp_redis,
+                    keys: &mcp_keys,
+                }))
+                .merge(ops_routes)
+                .merge(request_log_routes)
+                .merge(model_routes)
+                .merge(agents_admin.unwrap_or_default())
+                .merge(policy_assist.unwrap_or_default()),
         )
         .await?,
     );
@@ -755,11 +1434,20 @@ const CANCELLED_CALLS_SETTLE: Duration = Duration::from_secs(5);
 /// The services and edge of the inference routes.
 struct Inference {
     services: Arc<PipelineServices<PgApi>>,
+    /// The admission service the MCP tool calls share with the inference pipeline.
+    mcp_admission: Arc<mcp_gateway::PgAdmission>,
+    /// The MCP routes of the data plane, set once the inference side exists.
+    mcp: Option<Router>,
+    /// Where the semantic tool filter learns which tools of a request are MCP tools, set when the
+    /// MCP gateway exists.
+    filter_source: Arc<Late<dyn McpToolSource>>,
     edge: Edge,
     drain: Arc<DrainState>,
     surface: Surface,
     a2a: Option<Router>,
     harness: Option<Router>,
+    /// The agent management routes; the search by meaning embeds through this pipeline.
+    agents_admin: Router,
     /// `POST /v1/guardrails/{name}/apply`.
     apply: axum::Router,
 }
@@ -806,9 +1494,33 @@ struct InferenceParts<'a> {
     live: watch::Receiver<u32>,
     readiness: ReadinessHandle,
     metrics: Arc<MetricsRegistry>,
+    /// Bound to the pipeline once it exists; the router embeddings job embeds through it.
+    router_embedder: PipelineEmbedder,
+    /// Stages the replay body of the calls of a shadowed target.
+    shadow_staging: Arc<dyn litellm_app::router::smart::shadow_stage::ShadowStaging>,
+    /// Bound to the pipeline once it exists; the shadow evaluation replays through it.
+    shadow_calls: litellm_app::plugins::runtime::Late<
+        dyn litellm_app::router::smart::shadow_runner::ReplayCalls,
+    >,
     harness: Option<Arc<p9_wiring::PgSessionService>>,
+    code_runner: Option<Arc<litellm_infra_sandbox_client::client::SandboxClient>>,
     p8: &'a P8,
+    request_log: Option<Arc<litellm_app::request_log::RequestLogHook>>,
+    identity: &'a Identity,
+    credential_service: &'a Arc<CredentialService<PgCredentialRepo, Arc<KeyRing>>>,
+    cache_backends: p9_wiring::CacheBackends,
+    /// The adaptive router updates of this instance: the feedback of the calls it routed is added to them.
+    adaptive: Arc<AdaptiveAccumulator>,
+    /// Where the management calls that run as a store's owner take the owner's seat.
+    seats: Arc<dyn litellm_app::auth::OwnerSeats>,
+    /// The model the plugins ask through, shared with the guardrail retrieve tool of `p8`; bound
+    /// once the pipeline services exist.
+    rerun: litellm_app::plugins::runtime::Late<dyn litellm_app::plugins::rerun::RerunModel>,
 }
+
+/// The embedder of the router profile utterances: bound to the pipeline once it exists.
+type PipelineEmbedder =
+    litellm_app::plugins::runtime::Late<dyn litellm_app::router::smart::Embedder>;
 
 /// The sealer of team data keys over the PostgreSQL key store.
 type PgTeamSealer = TeamSealer<Arc<KeyRing>, PgTeamDekRepo>;
@@ -964,6 +1676,13 @@ fn provider_services(
             clock: Arc::clone(&clock),
             ids: Arc::new(UlidGen),
         },
+        media: RivaDeps {
+            resolver: Arc::new(SystemResolver),
+            global_policy: cfg.http.global_url_policy(),
+            proxy_required: cfg.http.proxy_required(),
+            prices: Arc::clone(&prices),
+            clock: Arc::clone(&clock),
+        },
         google: GoogleNativeDeps {
             http: http.clone(),
             global_policy: cfg.http.global_url_policy(),
@@ -980,13 +1699,17 @@ fn provider_services(
     };
     let built = providers::build(
         &boot.spec_set,
+        &boot.appended,
         &boot.aliases,
         &deps,
         native,
-        cfg.providers.anthropic.betas.clone(),
+        BetaPolicy::new(cfg.providers.anthropic.betas.iter().cloned())
+            .with_catalog(Arc::new(SnapshotBetaPlacements::new(snapshot.clone()))),
+        Arc::new(SnapshotBetaPlacements::new(snapshot.clone())),
     )
     .map_err(fail(SCHEDULER, Exit::Other, "providers_invalid"))?;
     let registry = Arc::clone(&built.registry);
+    boot.appended.built(&registry);
     let credentials = built.credentials(
         snapshot.clone(),
         Arc::clone(service),
@@ -1054,8 +1777,19 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         live,
         readiness,
         metrics,
+        router_embedder,
+        shadow_staging,
+        shadow_calls,
         harness,
+        code_runner,
         p8,
+        request_log,
+        identity,
+        credential_service,
+        cache_backends,
+        adaptive,
+        seats,
+        rerun,
     } = parts;
     let cfg = &boot.loaded.config;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
@@ -1066,7 +1800,8 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
     let health_view = HealthView::new(store.clone(), Arc::clone(&clock))
         .with_cooldown_metrics(snapshot.clone(), Arc::clone(&service_metrics))
         .with_cooldown_alerts(p8.ops())
-        .with_alert_windows(p8.windows(), snapshot.clone(), p8.slow_after());
+        .with_alert_windows(p8.windows(), snapshot.clone(), p8.slow_after())
+        .with_health_history(Arc::new(PgHealthChecks::new(pools)), instance);
     let health = Arc::new(if cfg.alerting.notify_recovery {
         health_view.with_recovery_alerts()
     } else {
@@ -1079,14 +1814,32 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         families,
     } = providers;
     let passthrough_credentials = Arc::clone(&credentials) as Arc<dyn PassthroughCredentials>;
-    let router = Arc::new(CallRouter::new(
+    let budget_windows = BudgetWindows::new(
+        Arc::new(RedisBudgetWindow::new(redis.clone(), keys.clone())),
         snapshot.clone(),
-        Arc::clone(&registry),
-        Arc::clone(&health),
-        store,
         Arc::clone(&clock),
-        Arc::clone(&rng),
-    ));
+    );
+    budget_windows.spawn_sync(
+        PgProviderBudgetRepo::new(pools),
+        cfg.router.budget_refresh(),
+    );
+    let router = Arc::new(
+        CallRouter::new(
+            snapshot.clone(),
+            Arc::clone(&registry),
+            Arc::clone(&health),
+            store,
+            Arc::clone(&clock),
+            Arc::clone(&rng),
+        )
+        .with_tag_routing(cfg.router.tag_routing())
+        .with_budget_windows(budget_windows.clone())
+        .with_priority_queue(QueueRuntime::new(
+            Arc::new(RedisPriorityQueue::new(redis.clone(), keys.clone())),
+            cfg.router.queue_limits(),
+            instance.to_string(),
+        )),
+    );
     let responses_config = cfg.responses.responses_config();
     let responses = ResponsesService {
         store: responses_store,
@@ -1108,7 +1861,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
     let cache = BoundedCache::new(
         ResponseCache::new(
             Arc::new(MemoryCache::new(cfg.cache.l1_capacity_bytes.get())),
-            Arc::new(RedisCache::new(redis.clone(), keys.clone())),
+            Arc::clone(&cache_backends.l2),
             Arc::clone(&team_sealer),
             snapshot.clone(),
             Arc::clone(&clock),
@@ -1122,6 +1875,25 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         ),
         cfg.cache.lookup_timeout,
     );
+    let semantic: Arc<dyn litellm_app::cache::semantic::SemanticLayer> = match cache_backends
+        .semantic
+    {
+        Some((store, semantic_cfg)) => Arc::new(litellm_app::cache::semantic::SemanticCache::new(
+            store,
+            Arc::clone(&team_sealer),
+            snapshot.clone(),
+            Arc::clone(&clock),
+            Arc::new(SnapshotRetention::new(
+                snapshot.clone(),
+                RetentionDefaults {
+                    request_log_days: cfg.retention.request_log_days,
+                    body_days: cfg.retention.body_days,
+                },
+            )),
+            semantic_cfg,
+        )),
+        None => Arc::new(litellm_app::cache::semantic::NoSemantic),
+    };
     let gate: Arc<dyn RuntimeGate> = Arc::new(gate);
     let admission = AdmissionService::new(
         AdmissionParts {
@@ -1140,15 +1912,18 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
             config_deadline: cfg.config_sync.deadline,
             fail_open: cfg.ratelimit.fail_open,
             per_scope_headers: cfg.ratelimit.per_scope_headers,
+            maintenance: cfg.billing.maintenance,
         },
     )
-    .with_settlement_observer(p8.settlements());
+    .with_settlement_observer(p8.settlements())
+    .with_settled_spend(Arc::new(budget_windows))
+    .with_refusal_metrics(Arc::clone(&service_metrics));
     let sealer = KeyRingSealer::new(&secrets.keyring, active_kek).map_err(fail(
         SCHEDULER,
         Exit::Other,
         "provenance_sealer_invalid",
     ))?;
-    let capabilities = PlatformCapabilities::new(cfg.inference.capabilities());
+    let capabilities = RbacCapabilities::new(cfg.inference.capabilities());
     tracing::info!(
         call_resolver = true,
         capability_source = true,
@@ -1174,11 +1949,21 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
     let tasks = TaskTracker::new();
     let sessions = Arc::new(SessionSummaries::new(
         Arc::new(RedisSessionSummaries::new(redis.clone(), keys.clone())),
-        Arc::new(NoSessionFallback),
+        Arc::new(litellm_infra_postgres::request_log::PgSessionFallback::new(
+            pools,
+        )),
         Arc::clone(&service_metrics),
         tasks.clone(),
     ));
-    let admission: Arc<dyn litellm_app::inference::CallAdmission> = Arc::new(admission);
+    let mcp_admission = Arc::new(admission);
+    let admission: Arc<dyn litellm_app::inference::CallAdmission> = mcp_admission.clone();
+    p8.bill_logging_checks(
+        Arc::clone(&admission),
+        Arc::new(billing.clone()),
+        cfg.inference
+            .inference_config(ESTIMATE_TOKENIZER, PLUGIN_POLICY_VERSION)
+            .settle_retries,
+    );
     let jobs = Arc::new(litellm_app::jobs::async_jobs::AsyncJobService::new(
         litellm_app::jobs::async_jobs::JobServices {
             repo: Arc::new(litellm_infra_postgres::async_jobs::PgAsyncJobRepo::new(
@@ -1210,24 +1995,81 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
             webhook_header_names: auth_headers.webhook(),
         },
     );
+    let filter_source = Arc::new(Late::<dyn McpToolSource>::default());
+    let filter_embedder = Arc::new(Late::<dyn ToolEmbedder>::default());
+    let attached: Arc<dyn AttachedRuntime> = Arc::new(SemanticFilterAttached::new(
+        (
+            Arc::new(GuardrailAttached::new(
+                cfg.guardrails.output_chars_per_token,
+            )),
+            Arc::new(SettingsService::new(PgMcpSettingsRepo::new(pools), UlidGen)),
+            Arc::clone(&filter_source) as Arc<dyn McpToolSource>,
+            Arc::clone(&filter_embedder) as Arc<dyn ToolEmbedder>,
+            Arc::new(LogAlerts),
+        ),
+        RedisEmbeddingIndex::new(
+            redis.clone(),
+            keys.clone(),
+            cfg.mcp.semantic_filter_index_ttl,
+        ),
+        FilterLimits {
+            fetch_limit: cfg.mcp.semantic_filter_fetch_limit,
+            tools_header_max: cfg.mcp.semantic_filter_tools_header_max,
+        },
+    ));
+    let rag_attached = Arc::new(litellm_app::inference::rag::RagAttached::over(
+        attached,
+        cfg.rag.query_limits(),
+    ));
+    let loaded_tokenizers = Arc::new(tokenizers(cfg)?);
+    let gateway_plugins = p9_wiring::gateway_plugins(p9_wiring::PluginParts {
+        cfg,
+        redis: &redis,
+        keys: &keys,
+        snapshot: &snapshot,
+        sealer: Arc::clone(&team_sealer) as Arc<dyn litellm_ports::blob::ChunkSealer>,
+        tokenizers: &loaded_tokenizers,
+        estimate_tokenizer: ESTIMATE_TOKENIZER,
+        billing: &billing,
+        runner: code_runner,
+        rerun: rerun.clone(),
+    })?;
+    let classifier_caller: litellm_app::plugins::runtime::Late<
+        dyn litellm_app::router::smart::complexity::classifier::ClassifierCaller,
+    > = litellm_app::plugins::runtime::Late::default();
+    let baseline_counter = Arc::new(
+        litellm_app::router::smart::baseline_recorder::ProviderCounter::new(
+            Arc::clone(&registry),
+            Arc::clone(&credentials) as Arc<dyn CredentialResolver>,
+        ),
+    );
+    let prompt_cache =
+        pricing_wiring::prompt_cache_observations(&redis, &keys, &*identity.subkeys());
     let services = Arc::new(PipelineServices {
         auth: api,
         admission,
         router,
         cache: Arc::new(cache),
-        plugins: Arc::from(Vec::new()),
+        semantic,
+        plugins: gateway_plugins.bindings(),
         guardrails: p8.guardrails(),
-        prompts: p9_wiring::prompt_expander(pools, gate, cfg.prompts.engine_limits()),
-        attached: Arc::new(GuardrailAttached::new(
-            Arc::clone(&clock),
-            cfg.guardrails.output_chars_per_token,
-        )),
+        attached: Arc::clone(&rag_attached) as Arc<dyn AttachedRuntime>,
+        prompts: p9_wiring::prompt_expander(p9_wiring::PromptExpanderParts {
+            pools,
+            http: &boot.http,
+            cfg,
+            gate: Arc::clone(&gate),
+            snapshot: &snapshot,
+            credentials: credential_service,
+            resolver: &secrets.resolver,
+        }),
         providers: registry,
         snapshot: snapshot.clone(),
-        tokenizers: Arc::new(tokenizers(cfg)?),
+        tokenizers: Arc::clone(&loaded_tokenizers),
         sealer: Arc::new(sealer),
         metrics: Arc::clone(&metrics) as Arc<dyn litellm_ports::telemetry::Metrics>,
         service_metrics,
+        request_end: Arc::new(litellm_infra_postgres::integrations::PgRequestEndWriter::new(pools)),
         clock: Arc::clone(&clock),
         ids,
         rng,
@@ -1244,8 +2086,48 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
             .inference_config(ESTIMATE_TOKENIZER, PLUGIN_POLICY_VERSION),
         tasks,
         sessions,
+        prompt_cache: prompt_cache.clone(),
+        smart: p9_wiring::smart_routing(p9_wiring::SmartRoutingParts {
+            cfg,
+            pools,
+            redis: redis.clone(),
+            keys: keys.clone(),
+            embedder: router_embedder.clone(),
+            classifier: classifier_caller.clone(),
+            health: Arc::clone(&health),
+            tokenizer: loaded_tokenizers.get(ESTIMATE_TOKENIZER).cloned(),
+            sealer: Arc::clone(&team_sealer) as Arc<dyn litellm_ports::blob::ChunkSealer>,
+            snapshot: snapshot.clone(),
+            retention: RetentionDefaults {
+                request_log_days: cfg.retention.request_log_days,
+                body_days: cfg.retention.body_days,
+            },
+            adaptive,
+            baseline_counter,
+            fingerprint_key: pricing_wiring::baseline_fingerprint_key(&*identity.subkeys()),
+            prompt_cache,
+        }),
+        shadow: shadow_staging,
     });
     p8.models().connect(&services);
+    rag_attached.connect(&services);
+    // The embedder runs through the services the filter sits in, so it exists only now. The services
+    // and the filter then hold each other for the life of the process.
+    filter_embedder.set(Arc::new(UnbookedEmbedder::new(Arc::clone(&services))));
+    gateway_plugins.bind(
+        &services,
+        pools,
+        Arc::clone(&team_sealer) as Arc<dyn litellm_ports::blob::ChunkSealer>,
+    );
+    router_embedder.bind(Arc::new(litellm_app::subcall::SubCallRunner::new(
+        Arc::clone(&services),
+    )));
+    classifier_caller.bind(Arc::new(litellm_app::subcall::SubCallRunner::new(
+        Arc::clone(&services),
+    )));
+    shadow_calls.bind(Arc::new(litellm_app::subcall::SubCallRunner::new(
+        Arc::clone(&services),
+    )));
     let drain = DrainState::new();
     let event_log: Arc<dyn EventLogGate> = Arc::new(EventLogThrottle::new(
         Arc::clone(&limiter),
@@ -1277,6 +2159,9 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
             Arc::new(GuardrailTranscriptionCheck::new(p8.guardrails())),
         ),
         agents: None,
+        tool_loop: Default::default(),
+        request_log,
+        rag_limits: cfg.rag.query_limits(),
     };
     let a2a = p9_wiring::a2a_routes(p9_wiring::A2aParts {
         cfg,
@@ -1286,12 +2171,27 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         edge: &edge,
         sealer: Arc::clone(&team_sealer),
         credentials: Arc::clone(&passthrough_credentials),
+        runner: p8.runner(),
+        guardrail_timeout: p8.default_timeout(),
     })
     .map(|(router, chat)| {
         edge.agents = Some(chat);
         router
     });
     let harness = harness.map(|service| p9_wiring::harness_routes(service, &services, &edge));
+    let agents_admin = p9_wiring::agents_admin_with_pipeline(
+        p9_wiring::AgentsAdminParts {
+            pools,
+            http: &boot.http,
+            cfg,
+            identity,
+            snapshot: &services.snapshot,
+            sealer: Arc::clone(&team_sealer),
+            credentials: credential_service,
+            resolver: &secrets.resolver,
+        },
+        Arc::clone(&services),
+    );
     let surface = p4_wiring::surface(
         &services,
         SurfaceParts {
@@ -1310,13 +2210,26 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         },
     )
     .map_err(fail(SCHEDULER, Exit::Other, "p4_wiring_invalid"))?;
+    // Ingest and search of a store run the data plane's use cases as the owner, so they are
+    // served only by an instance that has both planes, like the agent routes.
+    let agents_admin = agents_admin.merge(surface.vector_store_owner_routes(
+        p4_wiring::OwnerRouteParts {
+            identity,
+            pools,
+            seats,
+        },
+    ));
     Ok(Inference {
         services,
+        mcp_admission,
+        mcp: None,
+        filter_source,
         edge,
         drain,
         surface,
         a2a,
         harness,
+        agents_admin,
         apply,
     })
 }
@@ -1392,6 +2305,10 @@ fn readiness(
         Arc::new(SystemClock),
         snapshot.clone(),
     );
+    writer.set_maintenance(cfg.billing.maintenance);
+    if cfg.billing.maintenance {
+        tracing::warn!(event = "maintenance_mode_on");
+    }
     ReadinessPair {
         writer: Arc::new(writer),
         handle,
@@ -1416,6 +2333,11 @@ fn bootstrap(path: &Path, log: &LogHandle) -> Result<Bootstrap, StartupError> {
         Exit::Config,
         "config_invalid",
     ))?;
+    let beta_headers_source = loaded.config.beta_headers_source(&http).map_err(fail(
+        BOOTSTRAP_CONFIG,
+        Exit::Config,
+        "config_invalid",
+    ))?;
     let seed = loaded
         .config
         .seed
@@ -1426,12 +2348,22 @@ fn bootstrap(path: &Path, log: &LogHandle) -> Result<Bootstrap, StartupError> {
         .map_err(fail(BOOTSTRAP_CONFIG, Exit::Config, "config_invalid"))?;
     let spec_set = SpecSet::builtin(&builtin_names(), &litellm_infra_providers_openai::QUIRKS)
         .map_err(fail(BOOTSTRAP_CONFIG, Exit::Other, "builtin_specs_invalid"))?;
-    let aliases = providers::alias_table(&spec_set).map_err(fail(
+    let appended = AppendedSpecs::load(
+        &loaded.config.providers.spec_dirs,
+        &spec_set,
+        builtin_names(),
+    );
+    let aliases = providers::alias_table(&spec_set, &appended).map_err(fail(
         BOOTSTRAP_CONFIG,
         Exit::Other,
         "provider_aliases_invalid",
     ))?;
-    let specs = spec_set.stored().into();
+    let specs = spec_set
+        .stored()
+        .into_iter()
+        .chain(appended.stored())
+        .collect::<Vec<_>>()
+        .into();
     let limits = loaded.config.uploads.body_limits().map_err(fail(
         BOOTSTRAP_CONFIG,
         Exit::Config,
@@ -1442,8 +2374,10 @@ fn bootstrap(path: &Path, log: &LogHandle) -> Result<Bootstrap, StartupError> {
         seed,
         http,
         catalog_source,
+        beta_headers_source,
         specs,
         spec_set,
+        appended,
         aliases,
         limits,
     })
@@ -1662,6 +2596,24 @@ async fn postgres(
         .await
         .map_err(|error| catalog_failure(POSTGRES, error))?;
     tracing::info!(version = %catalog.id, activated = catalog.activated, "embedded_catalog_stored");
+    let beta_headers = embedded::beta_headers_document().map_err(fail(
+        POSTGRES,
+        Exit::Other,
+        "beta_headers_catalog_invalid",
+    ))?;
+    let beta_headers = PgCatalogStore::new(&pools, Arc::new(UlidGen))
+        .upsert_embedded_raw(
+            DocKind::BetaHeaders,
+            EMBEDDED_BETA_HEADERS,
+            &beta_headers_summary(&beta_headers),
+        )
+        .await
+        .map_err(|error| catalog_failure(POSTGRES, error))?;
+    tracing::info!(
+        version = %beta_headers.id,
+        activated = beta_headers.activated,
+        "embedded_beta_headers_catalog_stored"
+    );
     let state = PgKekStore::new(&pools)
         .initialize(cfg.kek.first())
         .await
@@ -1696,6 +2648,15 @@ async fn ensure_partitions(pools: &PgPools, lock_timeout: Duration) -> Result<()
     for t in PartitionedTable::ALL {
         let created = partitions
             .ensure_unfenced(t, partitions_ahead(t, DEFAULT_AHEAD_MONTHS))
+            .await
+            .map_err(fail(POSTGRES, Exit::Dependency, "partition_ensure_failed"))?;
+        tracing::info!(event = "partitions_ensured", table = t.name(), created);
+    }
+    // The request log tables too: a row written before the first daily job run would sit in a DEFAULT
+    // partition and make the creation of its day fail.
+    for t in PartitionedTable::REQUEST_LOG {
+        let created = partitions
+            .ensure_unfenced(t, litellm_app::request_log::jobs::partitions_ahead(t))
             .await
             .map_err(fail(POSTGRES, Exit::Dependency, "partition_ensure_failed"))?;
         tracing::info!(event = "partitions_ensured", table = t.name(), created);
@@ -1778,8 +2739,14 @@ async fn load_config(
             format!("litellm_listen_{}", instance_suffix(life.instance)),
         )
         .with_metrics(Arc::clone(&platform)),
-        aliases,
-    );
+        aliases.clone(),
+    )
+    .with_switches(CapabilitySwitches::new(
+        cfg.providers.disabled.iter().cloned(),
+        &aliases,
+        cfg.guardrails.enabled,
+        cfg.routing.smart_enabled,
+    ));
     let (reloader, snapshot) = Reloader::new(
         source,
         PgCatalogStore::new(pools, Arc::new(UlidGen)),
@@ -1896,6 +2863,18 @@ fn scheduler(
             specs: Arc::clone(&boot.specs),
         }));
     }
+    if let Some(source) = boot.beta_headers_source.clone() {
+        jobs.register(Box::new(BetaHeadersRefreshJob {
+            source,
+            store: PgCatalogStore::new(pools, Arc::new(UlidGen)),
+            repo: PgBetaHeaderRepo::new(pools, Arc::new(UlidGen)),
+            clock: SystemClock,
+            poll: cfg.catalog.beta_headers.poll_interval,
+            limits: BetaHeaderLimits {
+                min_retained_permille: cfg.catalog.beta_headers.min_retained_permille,
+            },
+        }));
+    }
     let retention = &cfg.billing.retention;
     jobs.register(Box::new(PartitionMaintenance {
         repo: PgPartitionMaintenance::new(
@@ -1943,6 +2922,32 @@ fn scheduler(
         retention: MONTH_BOUND.saturating_mul(retention.spend_events.saturating_add(1)),
         batch: PRICE_BACKFILL_BATCH,
     }));
+    jobs.register(Box::new(SpendExportJob {
+        repo: PgSpendExports::new(pools),
+        encoders: SpendExportEncoders,
+        max_rows: cfg.admin.limits.export_max_rows,
+    }));
+    jobs.register(Box::new(SpendExportCleanup {
+        repo: PgSpendExports::new(pools),
+    }));
+    jobs.register(Box::new(PlatformRetention {
+        baseline: PgAutorouterBaselineStore::new(pools),
+        rollups: PgSmartRollupStore::new(pools),
+        clock: SystemClock,
+        days: PlatformRetentionDays {
+            autorouter_baseline: cfg.retention.autorouter_baseline_days,
+            smart_rollup_events: cfg.retention.smart_rollup_event_days,
+        },
+    }));
+    jobs.register(Box::new(litellm_app::jobs::ShadowEvalCloseJob {
+        repo: litellm_infra_postgres::shadow_evals::PgShadowEvalRunRepo::new(pools),
+    }));
+    jobs.register(Box::new(
+        litellm_app::agents::session::SessionBudgetReclaimJob {
+            repo: billing.clone(),
+            idle: cfg.a2a.session_ttl(),
+        },
+    ));
     for job in p4_wiring::leader_jobs(cfg, pools, billing, &upstream.snapshot) {
         jobs.register(job);
     }
@@ -1958,23 +2963,32 @@ fn scheduler(
     if cfg.oauth.refresh {
         jobs.register(oauth_refresh_job(boot, pools, &redis, &keys, keyring)?);
     }
+    jobs.register(Box::new(ProviderSpecReview {
+        attestations: PgSpecAttestationRepo::new(pools),
+        billing: billing.clone(),
+        snapshot: snapshot.clone(),
+        specs: Arc::clone(&boot.appended) as Arc<dyn ServedSpecs>,
+    }));
     jobs.register(Box::new(ModelDiscovery {
         snapshot: snapshot.clone(),
         providers: Arc::clone(&providers.registry),
         credentials: Arc::clone(&providers.credentials) as Arc<dyn CredentialResolver>,
         repo: PgDiscoveryRepo::new(pools),
     }));
-    jobs.register(Box::new(ActiveProbe::new(ProbeServices {
-        snapshot,
-        providers: Arc::clone(&providers.registry),
-        credentials: Arc::clone(&providers.credentials) as Arc<dyn CredentialResolver>,
-        health,
-        billing: billing.clone(),
-        teams: billing.clone(),
-        clock: Arc::new(SystemClock),
-        ids: Arc::new(UlidGen),
-        instance,
-    })));
+    jobs.register(Box::new(
+        ActiveProbe::new(ProbeServices {
+            snapshot,
+            providers: Arc::clone(&providers.registry),
+            credentials: Arc::clone(&providers.credentials) as Arc<dyn CredentialResolver>,
+            health,
+            billing: billing.clone(),
+            teams: billing.clone(),
+            clock: Arc::new(SystemClock),
+            ids: Arc::new(UlidGen),
+            instance,
+        })
+        .with_health_log(Arc::new(PgHealthChecks::new(pools))),
+    ));
     Ok(jobs)
 }
 
@@ -2050,6 +3064,46 @@ fn oauth_refresh_job(
     )))
 }
 
+/// The re-read of `providers.spec_dirs` and the attestations (a local loop of every instance, so
+/// each serves the same view of the appended specs).
+fn spec_reload_loop(boot: &Bootstrap, attestations: PgSpecAttestationRepo, tasks: Tasks<'_>) {
+    if boot.loaded.config.providers.spec_dirs.is_empty() {
+        return;
+    }
+    let Tasks { stop, set } = tasks;
+    set.spawn(providers::reload_appended_specs(
+        Arc::clone(&boot.appended),
+        attestations,
+        stop.clone(),
+    ));
+}
+
+/// While `[http.record]` is on, a WARN at start and every hour after it: the recorded files hold
+/// request and response bodies, so an instance left recording is not quiet (design D22).
+fn exchange_recording_notice(boot: &Bootstrap, tasks: Tasks<'_>) {
+    let Some(dir) = boot.loaded.config.http.record_dir() else {
+        return;
+    };
+    let dir = dir.to_path_buf();
+    let Tasks { stop, set } = tasks;
+    let stop = stop.clone();
+    set.spawn(async move {
+        let mut ticker = tokio::time::interval(EXCHANGE_RECORDING_NOTICE_EVERY);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                () = stop.cancelled() => return,
+                _ = ticker.tick() => {}
+            }
+            tracing::warn!(
+                event = "exchange_recording_on",
+                dir = %dir.display(),
+                "provider exchanges are being recorded: request and response bodies are written to disk"
+            );
+        }
+    });
+}
+
 /// The upstream model info refresh (a local loop of every instance that serves requests, D35).
 fn model_info_loop(
     cfg: &BootstrapConfig,
@@ -2071,6 +3125,14 @@ fn model_info_loop(
         metrics,
     };
     set.spawn(refresh.run(MODEL_INFO_PERIOD, stop.clone()));
+}
+
+/// The loop that adds this instance's adaptive router updates to the persisted cells; every
+/// instance flushes its own, the add is commutative (design 8.24.4).
+fn adaptive_flush_loop(pools: &PgPools, accumulator: Arc<AdaptiveAccumulator>, tasks: Tasks<'_>) {
+    let Tasks { stop, set } = tasks;
+    let flusher = AdaptiveFlusher::new(accumulator, PgAdaptiveStore::new(pools));
+    set.spawn(flusher.run(FLUSH_PERIOD, stop.clone()));
 }
 
 /// Inputs of the per-instance loops.
@@ -2095,40 +3157,74 @@ fn spawn_tasks(
     loops: Loops<'_>,
     readiness: &ReadinessPair,
     tasks: Tasks<'_>,
-) {
+) -> Vec<(tokio::task::Id, &'static str)> {
     let cfg = &boot.loaded.config;
+    let fault = cfg.server.fault_end_task.as_deref();
     let Tasks { stop, set } = tasks;
-    set.spawn(jobs.run(stop.clone()));
-    set.spawn(HeartbeatLoop::run(
-        PgInstanceRegistry::new(pools),
-        loops.heartbeat,
-        loops.snapshot,
-        readiness.handle.watch(),
-        Arc::clone(&readiness.writer),
-        cfg.heartbeat.interval,
-        stop.clone(),
-    ));
-    set.spawn(probe_loop(
-        Probes {
-            writer: Arc::clone(&readiness.writer),
-            pg_health: loops.pg_health,
-            metrics: loops.metrics,
-            pools: pools.clone(),
-            required: cfg.postgres.durability,
-            redis: loops.redis,
-            sidecar: loops.sidecar,
-            interval: cfg.readiness.probe_interval,
-            timeout: cfg.readiness.probe_timeout,
-        },
-        stop.clone(),
-    ));
-    set.spawn(run_publisher(
-        readiness.handle.clone(),
-        PUBLISH_INTERVAL,
-        stop.clone(),
-    ));
     let watcher = ConfigWatcher::new(loops.path.to_owned(), &boot.loaded, loops.log);
-    set.spawn(watcher.run(stop.clone()));
+    vec![
+        spawn_supervised(set, TASK_SCHEDULER, fault, jobs.run(stop.clone())),
+        spawn_supervised(
+            set,
+            TASK_HEARTBEAT,
+            fault,
+            HeartbeatLoop::run(
+                PgInstanceRegistry::new(pools),
+                loops.heartbeat,
+                loops.snapshot,
+                readiness.handle.watch(),
+                Arc::clone(&readiness.writer),
+                cfg.heartbeat.interval,
+                stop.clone(),
+            ),
+        ),
+        spawn_supervised(
+            set,
+            TASK_READINESS_PROBE,
+            fault,
+            probe_loop(
+                Probes {
+                    writer: Arc::clone(&readiness.writer),
+                    pg_health: loops.pg_health,
+                    metrics: loops.metrics,
+                    pools: pools.clone(),
+                    required: cfg.postgres.durability,
+                    redis: loops.redis,
+                    sidecar: loops.sidecar,
+                    interval: cfg.readiness.probe_interval,
+                    timeout: cfg.readiness.probe_timeout,
+                },
+                stop.clone(),
+            ),
+        ),
+        spawn_supervised(
+            set,
+            TASK_READINESS_PUBLISHER,
+            fault,
+            run_publisher(readiness.handle.clone(), PUBLISH_INTERVAL, stop.clone()),
+        ),
+        spawn_supervised(set, TASK_CONFIG_WATCHER, fault, watcher.run(stop.clone())),
+    ]
+}
+
+/// Spawns one supervised loop and returns its id with its name. The `server.fault_end_task`
+/// test hook replaces the named loop by one that ends at once.
+fn spawn_supervised(
+    set: &mut JoinSet<()>,
+    name: &'static str,
+    fault: Option<&str>,
+    task: impl Future<Output = ()> + Send + 'static,
+) -> (tokio::task::Id, &'static str) {
+    let handle = if fault == Some(name) {
+        tracing::warn!(
+            task = name,
+            "fault_end_task: the loop is replaced by one that ends at once"
+        );
+        set.spawn(async {})
+    } else {
+        set.spawn(task)
+    };
+    (handle.id(), name)
 }
 
 /// What the readiness probe loop probes and where it reports.
@@ -2242,7 +3338,7 @@ async fn http_listen(
     role: Role,
     readiness: ReadinessHandle,
     inference: Option<Inference>,
-    search: Option<Router>,
+    search: Option<(Router, Arc<dyn SkillEdge>)>,
     identity: Router,
 ) -> Result<(CancellationToken, JoinHandle<()>), StartupError> {
     let listener = TcpListener::bind(cfg.server.listen).await.map_err(fail(
@@ -2255,14 +3351,17 @@ async fn http_listen(
         Role::Admin => Plane::Admin,
     };
     let mut inbound_config = cfg.server.inbound.inbound_config();
-    let routes = match inference {
+    let serves_inference = inference.is_some();
+    let (routes, agents_admin) = match inference {
         Some(Inference {
             services,
             edge,
             surface,
             a2a,
             harness,
+            agents_admin,
             apply,
+            mcp,
             ..
         }) => {
             inbound_config.body_limit_exemption = surface.exemption();
@@ -2275,20 +3374,53 @@ async fn http_listen(
                 Some(harness) => harness.merge(inference),
                 None => inference,
             };
-            apply.merge(surface.attach(match search {
+            let inference = match mcp {
+                Some(mcp) => mcp.merge(inference),
+                None => inference,
+            };
+            let (search, skills) = match search {
+                Some((search, skills)) => (Some(search), Some(skills)),
+                None => (None, None),
+            };
+            let routes = apply.merge(surface.attach(match search {
                 Some(search) => search.merge(inference),
                 None => inference,
-            }))
+            }));
+            let routes = match skills {
+                Some(edge) => skills_local::attach(routes, edge),
+                None => routes,
+            };
+            let routes = if cfg.endpoints.disabled.is_empty() {
+                routes
+            } else {
+                routes.layer(axum::middleware::from_fn_with_state(
+                    Arc::new(cfg.endpoints.disabled.clone()),
+                    litellm_api_http::capability_switch::gate,
+                ))
+            };
+            (routes, Some(agents_admin))
         }
-        None => Router::new(),
+        None => (Router::new(), None),
     };
     // `identity` goes first: of two default fallbacks the merge keeps the second, and the one of
-    // `routes` carries the passthrough interception.
+    // `routes` carries the passthrough interception. The agent management routes belong to the
+    // admin side, so they join `identity`, and only on an instance that has both planes.
     let routes = match role {
-        Role::All | Role::Admin => identity
+        Role::All => identity
+            .merge(agents_admin.unwrap_or_default())
+            .merge(console_assets::routes(&cfg.console, &cfg.session.cookies()))
+            .merge(routes),
+        Role::Admin => identity
             .merge(console_assets::routes(&cfg.console, &cfg.session.cookies()))
             .merge(routes),
         Role::DataPlane => routes,
+    };
+    // The Claude Code gateway aliases hand their requests to this whole router, so the canonical
+    // authentication, admission and billing run; only an instance that serves inference has them.
+    let routes = if serves_inference {
+        claude_code_gateway::alias_router(&routes).merge(routes)
+    } else {
+        routes
     };
     let router = inbound::apply(routes, ops::router(readiness), &inbound_config, plane);
     let stop = CancellationToken::new();
@@ -2444,6 +3576,10 @@ impl Lifecycle {
     async fn shutdown(mut self) -> ExitCode {
         if let Some(readiness) = &self.readiness {
             readiness.set_shutting_down();
+        }
+        if let Some(drain) = &self.mcp_drain {
+            tracing::info!("mcp_drain_started");
+            drain.cancel();
         }
         if let Some(inference) = &self.inference {
             inference.drain.begin();
@@ -2685,6 +3821,631 @@ impl PlatformExport {
         }
         if let Some(sentry) = self.sentry {
             sentry.shutdown().await;
+        }
+    }
+}
+
+/// The request log (design §8.26.3): on the roles that admit requests the queue and its single
+/// writer task, the policy refresh and the hook the edge opens a context with; on every role the
+/// four leader-elected jobs. `None` when `[request_log] enabled` is false or the role admits no
+/// request. A policy that cannot be read at start is logged and the platform default (no body
+/// kept) applies until a refresh succeeds.
+#[allow(clippy::too_many_arguments)] // the pieces the log is wired from
+async fn request_log_services(
+    cfg: &BootstrapConfig,
+    pools: &PgPools,
+    sealer: &Arc<PgTeamSealer>,
+    metrics: Arc<dyn ServiceMetrics>,
+    ops: Arc<dyn OpsAlertWriter>,
+    instance: InstanceId,
+    role: Role,
+    jobs: &mut JobScheduler<PgJobLock, PgJobRunRepo, SystemClock>,
+    tasks: Tasks<'_>,
+) -> Option<Arc<litellm_app::request_log::RequestLogHook>> {
+    use litellm_app::request_log::jobs::{
+        RequestLogErasure, RequestLogPartitions, RequestLogRetention, RequestLogRetentionJob,
+        RequestLogShortRetention,
+    };
+    use litellm_infra_postgres::request_log::PgRequestLogMaintenance;
+    let section = &cfg.request_log;
+    if !section.enabled {
+        tracing::info!(event = "request_log_disabled");
+        return None;
+    }
+    let retention = RequestLogRetention {
+        details_days: cfg.retention.request_log_days,
+        bodies_days: cfg.retention.body_retention_cap_days,
+        rollup_days: section.rollup_days,
+        health_days: section.health_check_days,
+    };
+    let lock_timeout = cfg.billing.partition_lock_timeout;
+    jobs.register(Box::new(RequestLogPartitions {
+        repo: PgPartitionMaintenance::new(pools, lock_timeout, Arc::new(UlidGen)),
+    }));
+    jobs.register(Box::new(RequestLogRetentionJob {
+        repo: PgPartitionMaintenance::new(pools, lock_timeout, Arc::new(UlidGen)),
+        clock: SystemClock,
+        retention,
+    }));
+    jobs.register(Box::new(RequestLogShortRetention {
+        repo: PgRequestLogMaintenance::new(pools),
+        clock: SystemClock,
+        retention,
+    }));
+    jobs.register(Box::new(RequestLogErasure {
+        repo: PgRequestLogMaintenance::new(pools),
+        ids: UlidGen,
+    }));
+    if !matches!(role, Role::All | Role::DataPlane) {
+        return None;
+    }
+    request_log_hook(cfg, pools, sealer, metrics, ops, instance, tasks).await
+}
+
+/// The queue, the writer task, the policy refresh and the hook of an instance that admits
+/// requests; `None` when the redaction of the log cannot be built.
+async fn request_log_hook(
+    cfg: &BootstrapConfig,
+    pools: &PgPools,
+    sealer: &Arc<PgTeamSealer>,
+    metrics: Arc<dyn ServiceMetrics>,
+    ops: Arc<dyn OpsAlertWriter>,
+    instance: InstanceId,
+    tasks: Tasks<'_>,
+) -> Option<Arc<litellm_app::request_log::RequestLogHook>> {
+    use litellm_app::request_log::{
+        PolicyCache, RequestLogHook, RequestLogQueue, ServiceLogMetrics,
+    };
+    use litellm_infra_postgres::request_log::{PgRequestLogPolicyRepo, RequestLogWriter};
+    let section = &cfg.request_log;
+    let log_metrics: Arc<dyn litellm_ports::request_log::RequestLogMetrics> =
+        Arc::new(ServiceLogMetrics(metrics));
+    let rollups = Arc::new(litellm_domain::request_log::RollupAccumulator::new());
+    let (sink, receiver) = RequestLogQueue::channel(
+        section.queue_capacity,
+        Arc::clone(&log_metrics),
+        Arc::clone(&rollups),
+    );
+    let writer = RequestLogWriter::new(
+        pools.logging().clone(),
+        Arc::clone(sealer) as Arc<dyn litellm_ports::blob::ChunkSealer>,
+        log_metrics,
+        rollups,
+        ops,
+    );
+    let Tasks { stop, set } = tasks;
+    set.spawn(writer.run(receiver, section.writer(), stop.clone()));
+    tracing::info!(event = "request_log_writer_started");
+    let policy = PolicyCache::new();
+    let policy_repo = PgRequestLogPolicyRepo::new(pools);
+    if let Err(error) = policy.refresh(&policy_repo).await {
+        tracing::warn!(event = "request_log_policy_load_failed", %error);
+    }
+    set.spawn(
+        policy
+            .clone()
+            .run(policy_repo, section.policy_refresh, stop.clone()),
+    );
+    let redactor = match litellm_util::redaction::SecretRedactor::new(
+        litellm_util::redaction::DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH,
+    ) {
+        Ok(redactor) => redactor,
+        Err(error) => {
+            tracing::error!(event = "request_log_redactor_failed", %error);
+            return None;
+        }
+    };
+    Some(RequestLogHook::new(
+        Arc::new(sink),
+        Arc::new(policy),
+        redactor,
+        litellm_domain::request_log::AuthFailureDetailLimiter::new(
+            section.auth_failure_per_second,
+            section.auth_failure_per_ip_per_minute,
+        ),
+        Arc::new(OsRandom),
+        Arc::new(SystemClock),
+        litellm_infra_postgres::ids::to_uuid(instance.ulid()),
+    ))
+}
+
+/// The management routes of the request log and the analytics (design §8.26.5): behind the same
+/// authentication as every `/admin/v1` route, over the replica when one is configured.
+fn request_log_routes(
+    cfg: &BootstrapConfig,
+    pools: &PgPools,
+    identity: &crate::identity_wiring::Identity,
+    sealer: &Arc<PgTeamSealer>,
+) -> Router {
+    use litellm_app::admin::analytics::AnalyticsAdmin;
+    use litellm_app::admin::request_logs::RequestLogAdmin;
+    use litellm_infra_postgres::request_log::{PgAnalytics, PgRequestLogQuery};
+    let timeout = cfg.request_log.query_statement_timeout;
+    let admin = Arc::new(RequestLogAdmin::new(
+        PgRequestLogQuery::new(pools, timeout),
+        Arc::clone(sealer) as Arc<dyn litellm_ports::blob::ChunkSealer>,
+        UlidGen,
+        SystemClock,
+    ));
+    let tools = Arc::new(litellm_app::mcp::tool_registry::ToolRegistryService::new(
+        litellm_infra_postgres::mcp_catalog::PgMcpCatalogRepo::new(pools),
+        litellm_infra_postgres::mcp_catalog::PgMcpCatalogRepo::new(pools),
+        UlidGen,
+    ));
+    let analytics = Arc::new(AnalyticsAdmin::new(PgAnalytics::new(pools, timeout)));
+    litellm_api_http::admin::tools::logs_router(
+        identity.admin_auth(),
+        tools,
+        Arc::clone(&admin),
+        identity.edge(),
+    )
+    .merge(litellm_api_http::admin::request_logs::router(
+        identity.admin_auth(),
+        admin,
+        identity.edge(),
+    ))
+    .merge(litellm_api_http::admin::analytics::router(
+        identity.admin_auth(),
+        analytics,
+        identity.edge(),
+    ))
+}
+
+/// Connects the admin pools of a maintenance command and checks the schema hash.
+async fn maintenance_pools(
+    boot: &Bootstrap,
+    cfg: &BootstrapConfig,
+    application: &str,
+) -> Result<PgPools, StartupError> {
+    let secrets = secrets_kek(cfg, &boot.http).await?;
+    let pools = PgPools::connect(&cfg.postgres.pools_config(
+        secrets.pg_url.clone(),
+        secrets.read_replica_url.clone(),
+        application.to_owned(),
+    ))
+    .await
+    .map_err(fail(POSTGRES, Exit::Dependency, "postgres_unreachable"))?;
+    verify_schema(pools.admin()).await.map_err(|error| {
+        let (exit, kind) = match &error {
+            SchemaError::Mismatch { .. } => (Exit::Schema, "schema_mismatch"),
+            SchemaError::Missing => (Exit::Schema, "schema_missing"),
+            SchemaError::Db(_) => (Exit::Dependency, "postgres_error"),
+        };
+        fail(POSTGRES, exit, kind)(error)
+    })?;
+    Ok(pools)
+}
+
+/// One fact the isolated original timeline recorded after the restore point (design 13.1).
+#[derive(Debug, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum GateRecord {
+    /// `audit_log` action `key.revoke` of the original timeline.
+    KeyRevoked { key_id: ApiKeyId },
+    /// A response the original timeline deleted (`responses.deleted_at`).
+    ResponseDeleted { response_id: String },
+    /// A team the original timeline deleted (its keys are revoked, `CascadeMode::Revoke`).
+    TeamDeleted { team_id: TeamId },
+    /// A project the original timeline deleted.
+    ProjectDeleted { project_id: ProjectId },
+    /// A credential the original timeline deleted.
+    CredentialDeleted { credential_id: CredentialId },
+    /// An MCP server the original timeline deleted.
+    McpServerDeleted { server_id: McpServerId },
+    /// A prompt the original timeline deleted.
+    PromptDeleted { prompt_id: PromptId },
+    /// A grant the original timeline revoked (narrowing of access).
+    GrantRevoked { grant_id: GrantId },
+    /// A membership the original timeline removed (narrowing of a role).
+    MembershipRemoved { membership_id: MembershipId },
+    /// A model group the original timeline deleted (its deployments are deleted with it).
+    ModelGroupDeleted { group_id: ModelGroupId },
+    /// A deployment the original timeline deleted.
+    DeploymentDeleted { deployment_id: DeploymentId },
+    /// A search tool the original timeline deleted (its grants are deleted with it).
+    SearchToolDeleted { search_tool_id: SearchToolId },
+    /// An agent the original timeline deleted (its grants and identity are removed with it).
+    AgentDeleted { agent_id: AgentId },
+}
+
+/// `restore-gate --file <jsonl> --actor <email>`: re-applies the revocations and deletions the
+/// original timeline recorded after the restore point, so a restore does not bring old keys or
+/// deleted bodies back (design 13.1, "恢复门禁"). Only with `billing.maintenance = true`; the actor
+/// must be an active `platform_admin`, as for `billing-import`. Idempotent. One result line per
+/// record; on success the `restore_gate.verified` audit row is written, which the lift of the
+/// maintenance mode refers to. The exit code is 0 only when every record is in force.
+pub(crate) async fn restore_gate(path: &Path, file: &Path, actor_email: &str) -> ExitCode {
+    let log = match init_global(&LogConfig::default()) {
+        Ok(log) => log,
+        Err(error) => {
+            eprintln!("cannot initialize logging: {error}");
+            return Exit::Other.code();
+        }
+    };
+    match run_restore_gate(path, file, actor_email, &log).await {
+        Ok(code) => code,
+        Err(error) => error.report(),
+    }
+}
+
+async fn run_restore_gate(
+    path: &Path,
+    file: &Path,
+    actor_email: &str,
+    log: &LogHandle,
+) -> Result<ExitCode, StartupError> {
+    let boot = bootstrap(path, log)?;
+    let cfg = &boot.loaded.config;
+    if !cfg.billing.maintenance {
+        return Err(
+            fail(BOOTSTRAP_CONFIG, Exit::Config, "maintenance_required")(
+                "the restore gate runs only with billing.maintenance = true",
+            ),
+        );
+    }
+    let records = read_gate_file(file)?;
+    let pools = maintenance_pools(&boot, cfg, "litellm_restore_gate").await?;
+    let outcome = apply_gate(cfg, &pools, actor_email, &records).await;
+    if let Err(error) = pools.close().await {
+        tracing::warn!(%error, "postgres_pools_close_failed");
+    }
+    outcome
+}
+
+fn read_gate_file(file: &Path) -> Result<Vec<GateRecord>, StartupError> {
+    let invalid =
+        |detail: String| fail(BOOTSTRAP_CONFIG, Exit::Config, "gate_file_invalid")(detail);
+    let text = std::fs::read_to_string(file)
+        .map_err(|error| invalid(format!("{}: {error}", file.display())))?;
+    let records = text
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(number, line)| {
+            serde_json::from_str(line)
+                .map_err(|error| invalid(format!("line {}: {error}", number + 1)))
+        })
+        .collect::<Result<Vec<GateRecord>, _>>()?;
+    if records.is_empty() {
+        return Err(invalid(format!("{}: no records", file.display())));
+    }
+    Ok(records)
+}
+
+async fn apply_gate(
+    cfg: &BootstrapConfig,
+    pools: &PgPools,
+    actor_email: &str,
+    records: &[GateRecord],
+) -> Result<ExitCode, StartupError> {
+    let billing = PgBillingRepo::new(pools, cfg.billing.billing_config(), Arc::new(UlidGen));
+    let admin = billing
+        .active_platform_admin(actor_email)
+        .await
+        .map_err(|error| fail(POSTGRES, Exit::Other, "restore_gate_refused")(error))?
+        .ok_or_else(|| {
+            fail(POSTGRES, Exit::Other, "restore_gate_refused")(
+                "the actor is not an active platform administrator",
+            )
+        })?;
+    let actor_id = admin.to_string();
+    let gate = PgRestoreGate::new(pools);
+    let keys = PgKeyRepo::new(pools);
+    let (mut reapplied, mut already, mut absent) = (0u32, 0u32, 0u32);
+    for record in records {
+        let (applied, line) = match record {
+            GateRecord::KeyRevoked { key_id } => {
+                let applied = revoke_key(&gate, &keys, &actor_id, *key_id)
+                    .await
+                    .map_err(gate_failed)?;
+                (
+                    applied,
+                    format!(
+                        r#"{{"kind":"key_revoked","key_id":"{key_id}","status":"{applied:?}"}}"#
+                    ),
+                )
+            }
+            GateRecord::ResponseDeleted { response_id } => {
+                let applied = gate
+                    .delete_response(response_id, &actor_id)
+                    .await
+                    .map_err(gate_failed)?;
+                (
+                    applied,
+                    format!(
+                        r#"{{"kind":"response_deleted","response_id":"{response_id}","status":"{applied:?}"}}"#
+                    ),
+                )
+            }
+            other => {
+                let (kind, id, applied) = remove_resource(&gate, pools, &actor_id, other)
+                    .await
+                    .map_err(gate_failed)?;
+                (
+                    applied,
+                    format!(r#"{{"kind":"{kind}","id":"{id}","status":"{applied:?}"}}"#),
+                )
+            }
+        };
+        match applied {
+            Applied::Reapplied => reapplied += 1,
+            Applied::AlreadyApplied => already += 1,
+            Applied::Absent => absent += 1,
+        }
+        println!("{line}");
+    }
+    let details = serde_json::json!({
+        "records": records.len(),
+        "reapplied": reapplied,
+        "already_in_force": already,
+        "absent": absent,
+    });
+    gate.record_verified(&actor_id, &details, jiff::Timestamp::now())
+        .await
+        .map_err(gate_failed)?;
+    println!("{details}");
+    Ok(ExitCode::SUCCESS)
+}
+
+fn gate_failed<E: std::fmt::Display>(error: E) -> StartupError {
+    fail(POSTGRES, Exit::Other, "restore_gate_failed")(error)
+}
+
+/// Revokes `key` unless the restored database already refuses it (revoked, expired or deleted).
+async fn revoke_key(
+    gate: &PgRestoreGate,
+    keys: &PgKeyRepo,
+    actor_id: &str,
+    key: ApiKeyId,
+) -> Result<Applied, String> {
+    let state = gate
+        .key_state(key)
+        .await
+        .map_err(|error| error.to_string())?;
+    match state {
+        None => Ok(Applied::Absent),
+        Some((_, true)) => Ok(Applied::AlreadyApplied),
+        Some((state, false)) if state == "revoked" || state == "expired" => {
+            Ok(Applied::AlreadyApplied)
+        }
+        Some(_) => {
+            let write = KeyWrite {
+                audit: AuditEntry {
+                    id: EventId::new(ulid::Ulid::new()),
+                    actor_kind: AuditActorKind::User,
+                    actor_id: actor_id.to_owned(),
+                },
+                event: EventId::new(ulid::Ulid::new()),
+                now: jiff::Timestamp::now(),
+            };
+            keys.revoke(&write, key)
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(Applied::Reapplied)
+        }
+    }
+}
+
+/// Writes the maintenance transition of this start (design 13.1: lifting the mode is audited).
+/// Without the row a lift could not be traced, so a failed write stops the start.
+async fn record_maintenance_trail(
+    cfg: &BootstrapConfig,
+    pools: &PgPools,
+    instance: InstanceId,
+) -> Result<(), StartupError> {
+    let transition = PgRestoreGate::new(pools)
+        .record_maintenance(cfg.billing.maintenance, &instance.to_string())
+        .await
+        .map_err(fail(POSTGRES, Exit::Dependency, "maintenance_audit_failed"))?;
+    if let Some(change) = transition {
+        tracing::warn!(
+            event = "maintenance_transition",
+            previous_on = change.previous_on,
+            now_on = change.now_on,
+            restore_gate_verified = change.restore_gate_verified
+        );
+        if !change.now_on && !change.restore_gate_verified {
+            tracing::warn!(event = "maintenance_lifted_without_restore_gate");
+        }
+    }
+    Ok(())
+}
+
+/// Every provider named in `providers.disabled` must exist in this build (by id or alias), so a
+/// typo does not leave the provider on while the operator believes it is off.
+fn check_disabled_providers(
+    cfg: &BootstrapConfig,
+    registry: &ProviderRegistry,
+    aliases: &AliasTable,
+) -> Result<(), StartupError> {
+    for name in &cfg.providers.disabled {
+        let known =
+            aliases.target(name).is_some() || registry.get(&ProviderId(name.clone())).is_some();
+        if !known {
+            return Err(fail(
+                BOOTSTRAP_CONFIG,
+                Exit::Config,
+                "providers_disabled_unknown",
+            )(format!(
+                "providers.disabled names `{name}`, which is not a provider of this build"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The audit entry a repository takes the actor and event id from when it audits a gate removal.
+fn gate_audit(actor_id: &str) -> AuditEntry {
+    AuditEntry {
+        id: EventId::new(ulid::Ulid::new()),
+        actor_kind: AuditActorKind::User,
+        actor_id: actor_id.to_owned(),
+    }
+}
+
+/// The sealer the gate hands the agent repository. Deleting an agent seals and opens nothing, so a
+/// call here is a bug and answers `Failed`.
+struct NoSealer;
+
+impl AgentSealer for NoSealer {
+    fn seal<'a>(
+        &'a self,
+        _owner: Option<OrgId>,
+        _aad: &'a [u8],
+        _plain: &'a [u8],
+    ) -> BoxFuture<'a, Result<(TeamId, Vec<u8>), SealFailure>> {
+        Box::pin(std::future::ready(Err(SealFailure::Failed)))
+    }
+
+    fn open<'a>(
+        &'a self,
+        _team: TeamId,
+        _aad: &'a [u8],
+        _sealed: &'a [u8],
+    ) -> BoxFuture<'a, Result<Vec<u8>, SealFailure>> {
+        Box::pin(std::future::ready(Err(SealFailure::Failed)))
+    }
+}
+
+/// The kind name, table and id of the resource a record names; `None` for the records of keys and
+/// responses, which have their own handlers.
+fn resource_of(record: &GateRecord) -> Option<(&'static str, Resource, ulid::Ulid)> {
+    Some(match record {
+        GateRecord::TeamDeleted { team_id } => ("team_deleted", Resource::Team, team_id.ulid()),
+        GateRecord::ProjectDeleted { project_id } => {
+            ("project_deleted", Resource::Project, project_id.ulid())
+        }
+        GateRecord::CredentialDeleted { credential_id } => (
+            "credential_deleted",
+            Resource::Credential,
+            credential_id.ulid(),
+        ),
+        GateRecord::McpServerDeleted { server_id } => {
+            ("mcp_server_deleted", Resource::McpServer, server_id.ulid())
+        }
+        GateRecord::PromptDeleted { prompt_id } => {
+            ("prompt_deleted", Resource::Prompt, prompt_id.ulid())
+        }
+        GateRecord::GrantRevoked { grant_id } => {
+            ("grant_revoked", Resource::Grant, grant_id.ulid())
+        }
+        GateRecord::MembershipRemoved { membership_id } => (
+            "membership_removed",
+            Resource::Membership,
+            membership_id.ulid(),
+        ),
+        GateRecord::ModelGroupDeleted { group_id } => {
+            ("model_group_deleted", Resource::ModelGroup, group_id.ulid())
+        }
+        GateRecord::DeploymentDeleted { deployment_id } => (
+            "deployment_deleted",
+            Resource::Deployment,
+            deployment_id.ulid(),
+        ),
+        GateRecord::SearchToolDeleted { search_tool_id } => (
+            "search_tool_deleted",
+            Resource::SearchTool,
+            search_tool_id.ulid(),
+        ),
+        GateRecord::AgentDeleted { agent_id } => {
+            ("agent_deleted", Resource::Agent, agent_id.ulid())
+        }
+        GateRecord::KeyRevoked { .. } | GateRecord::ResponseDeleted { .. } => return None,
+    })
+}
+
+/// Removes the resource a record names through the resource's own repository (its cascade, its
+/// revision bump and its audit row), unless the restored database no longer has it alive. A
+/// credential, grant or membership is deleted for good, so a missing row is `Absent`.
+async fn remove_resource(
+    gate: &PgRestoreGate,
+    pools: &PgPools,
+    actor_id: &str,
+    record: &GateRecord,
+) -> Result<(&'static str, String, Applied), String> {
+    let (kind, resource, id) = resource_of(record).ok_or("not a resource record")?;
+    let state = gate
+        .resource_state(resource, to_uuid(id))
+        .await
+        .map_err(|error| error.to_string())?;
+    match state {
+        ResourceState::Gone => return Ok((kind, id.to_string(), Applied::Absent)),
+        ResourceState::Deleted => return Ok((kind, id.to_string(), Applied::AlreadyApplied)),
+        ResourceState::Alive => {}
+    }
+    let audit = gate_audit(actor_id);
+    delete_through_repo(gate, pools, &audit, record).await?;
+    Ok((kind, id.to_string(), Applied::Reapplied))
+}
+
+/// The delete or narrowing call of the repository that owns the resource `record` names.
+async fn delete_through_repo(
+    gate: &PgRestoreGate,
+    pools: &PgPools,
+    audit: &AuditEntry,
+    record: &GateRecord,
+) -> Result<(), String> {
+    let tenancy = PgTenancyRepo::new(pools);
+    match record {
+        GateRecord::TeamDeleted { team_id } => tenancy
+            .delete_team(audit, *team_id, CascadeMode::Revoke, None)
+            .await
+            .map(drop)
+            .map_err(|error| error.to_string()),
+        GateRecord::ProjectDeleted { project_id } => tenancy
+            .delete_project(audit, *project_id)
+            .await
+            .map(drop)
+            .map_err(|error| error.to_string()),
+        GateRecord::CredentialDeleted { credential_id } => tenancy
+            .delete_credential(audit, *credential_id)
+            .await
+            .map(drop)
+            .map_err(|error| error.to_string()),
+        GateRecord::GrantRevoked { grant_id } => tenancy
+            .revoke_grant(audit, *grant_id)
+            .await
+            .map_err(|error| error.to_string()),
+        GateRecord::MembershipRemoved { membership_id } => tenancy
+            .remove_member(audit, *membership_id)
+            .await
+            .map(drop)
+            .map_err(|error| error.to_string()),
+        GateRecord::ModelGroupDeleted { group_id } => tenancy
+            .delete_model_group(audit, *group_id)
+            .await
+            .map(drop)
+            .map_err(|error| error.to_string()),
+        GateRecord::DeploymentDeleted { deployment_id } => {
+            let version = gate
+                .deployment_version(to_uuid(deployment_id.ulid()))
+                .await
+                .map_err(|error| error.to_string())?
+                .ok_or("the deployment vanished between the state read and the delete")?;
+            let version = u64::try_from(version).map_err(|error| error.to_string())?;
+            PgModelAdminRepo::new(pools)
+                .delete_deployment(audit, *deployment_id, version)
+                .await
+                .map_err(|error| error.to_string())
+        }
+        GateRecord::McpServerDeleted { server_id } => PgMcpServerRepo::new(pools)
+            .delete(audit, *server_id)
+            .await
+            .map_err(|error| error.to_string()),
+        GateRecord::PromptDeleted { prompt_id } => PgPromptRepo::new(pools)
+            .soft_delete(audit, *prompt_id)
+            .await
+            .map_err(|error| error.to_string()),
+        GateRecord::SearchToolDeleted { search_tool_id } => PgSearchToolRepo::new(pools)
+            .delete(audit, *search_tool_id)
+            .await
+            .map_err(|error| error.to_string()),
+        GateRecord::AgentDeleted { agent_id } => PgAgentRepo::new(pools, NoSealer)
+            .delete(audit, *agent_id)
+            .await
+            .map_err(|error| error.to_string()),
+        GateRecord::KeyRevoked { .. } | GateRecord::ResponseDeleted { .. } => {
+            Err("not a resource record".to_owned())
         }
     }
 }

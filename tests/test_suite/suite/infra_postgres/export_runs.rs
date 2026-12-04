@@ -172,7 +172,6 @@ fn at(text: &str) -> Timestamp {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn claims_are_exclusive_and_done_windows_are_not_taken_again() {
     bounded(async {
         let h = harness("export_claims").await;
@@ -216,7 +215,6 @@ async fn claims_are_exclusive_and_done_windows_are_not_taken_again() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn two_instances_run_one_window_once() {
     bounded(async {
         let h = harness("export_race").await;
@@ -240,7 +238,6 @@ async fn two_instances_run_one_window_once() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_stale_running_claim_is_taken_over() {
     bounded(async {
         let h = harness("export_stale").await;
@@ -274,7 +271,6 @@ async fn a_stale_running_claim_is_taken_over() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn last_done_is_the_latest_done_run_only() {
     bounded(async {
         let h = harness("export_last_done").await;
@@ -326,7 +322,6 @@ async fn last_done_is_the_latest_done_run_only() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_deposed_leader_claims_and_finishes_nothing() {
     bounded(async {
         let h = harness("export_fence").await;
@@ -354,7 +349,6 @@ async fn a_deposed_leader_claims_and_finishes_nothing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn rows_sum_to_the_rollup_total() {
     bounded(async {
         let h = harness("export_rows").await;
@@ -429,7 +423,6 @@ fn sums(rows: &[litellm_ports::integration::ExportRow]) -> (Decimal, Decimal) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn org_team_rows_carry_the_team_and_still_sum_to_the_org_total() {
     bounded(async {
         let h = harness("export_org_team").await;

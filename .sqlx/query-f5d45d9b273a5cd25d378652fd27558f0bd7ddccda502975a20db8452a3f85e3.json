@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT spec_id, spec_hash, breach_flagged_at IS NOT NULL AS \"breached!\"\n               FROM provider_spec_attestations",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "spec_id",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "spec_hash",
+        "type_info": "Bytea"
+      },
+      {
+        "ordinal": 2,
+        "name": "breached!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "f5d45d9b273a5cd25d378652fd27558f0bd7ddccda502975a20db8452a3f85e3"
+}

@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE mcp_servers SET auth = $2::text::jsonb, allowed_params = $3::text::jsonb,\n                    timeout_ms = $4, forward_headers = $5::text[], retry_read_only = $6,\n                    allow_sampling = $7, version = version + 1\n              WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Int4",
+        "TextArray",
+        "Bool",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5f84877485ca4e2a45cfcd795abf639429c6dade8fb6c3c84502fd6774b42883"
+}

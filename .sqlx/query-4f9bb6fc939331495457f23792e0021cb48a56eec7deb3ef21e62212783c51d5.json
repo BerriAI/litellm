@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO catalog_versions (id, doc_kind, content_sha256, content_gz, specs_sha256,\n                                       entry_count, load_report, source, is_active)\n         VALUES ($1, 'price_catalog', $2, $3, $2, 1, '{}', 'embedded', true)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4f9bb6fc939331495457f23792e0021cb48a56eec7deb3ef21e62212783c51d5"
+}

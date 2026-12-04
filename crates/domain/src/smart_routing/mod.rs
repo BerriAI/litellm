@@ -1,9 +1,16 @@
 //! Smart routing shared parts (design §8.24.1): profile configuration, tier targets, the text a
 //! router classifies and the decision record.
 
+pub mod adaptive;
+pub mod baseline;
+pub mod complexity;
 pub mod decision;
 pub mod profile;
+pub mod quality;
+pub mod rollup;
+pub mod savings_baseline;
 pub mod semantic;
+pub mod shadow;
 pub mod text;
 pub mod tiers;
 

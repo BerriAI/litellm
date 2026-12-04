@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO prompts (id, owner_org, name, source_kind) VALUES ($1, $2, 'drill-prompt', 'inline')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0ebecd13f7ddae6ac0b29127bb434d1de3c69a1b5fc84e1ca7b8164f96c8027b"
+}

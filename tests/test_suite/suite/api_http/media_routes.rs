@@ -65,7 +65,6 @@ fn wav() -> Vec<u8> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn speech_route_answers_with_the_audio_bytes_and_their_media_type() {
     bounded(async {
         let (site, app) = media_site("media_http_speech", &[("sp", TTS)]).await;
@@ -86,7 +85,6 @@ async fn speech_route_answers_with_the_audio_bytes_and_their_media_type() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn json_routes_serve_each_family_under_every_path() {
     bounded(async {
         let (site, app) = media_site(
@@ -167,7 +165,6 @@ async fn json_routes_serve_each_family_under_every_path() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn multipart_routes_authenticate_before_the_upload_is_read() {
     bounded(async {
         let (site, app) = media_site(
@@ -269,7 +266,6 @@ async fn multipart_routes_authenticate_before_the_upload_is_read() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn ocr_route_takes_an_inline_document_and_refuses_a_stored_file() {
     bounded(async {
         let (site, app) = media_site("media_http_ocr", &[("ocr", OCR_MODEL)]).await;
@@ -295,7 +291,6 @@ async fn ocr_route_takes_an_inline_document_and_refuses_a_stored_file() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_ocr_document_is_fetched_for_the_callers_organization_only() {
     use litellm_ports::media::{DocumentFetcher, FetchScope};
     bounded(async {
@@ -324,6 +319,50 @@ async fn an_ocr_document_is_fetched_for_the_callers_organization_only() {
             *fetcher.scopes.lock().unwrap(),
             [FetchScope::Org(site.rig.org())]
         );
+        site.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn deployment_image_edit_and_variation_routes_take_the_model_from_the_path() {
+    bounded(async {
+        let (site, app) = media_site("media_http_deployment_images", &[("img", IMAGE_MODEL)]).await;
+        let key = site.key().to_owned();
+        let image = png(16, 16);
+        let edit = multipart(
+            "B",
+            &[("prompt", "paint")],
+            &[("image", "a.png", "image/png", &image)],
+        );
+        let variation = multipart("B", &[], &[("image", "a.png", "image/png", &image)]);
+
+        for (path, body) in [
+            ("/openai/deployments/img/images/edits", &edit),
+            ("/openai/deployments/img/images/variations", &variation),
+        ] {
+            let (status, _, _) = send(&app, upload_post(path, None, body.clone())).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+            let (status, _, bytes) = send(&app, upload_post(path, Some(&key), body.clone())).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{path}: {}",
+                String::from_utf8_lossy(&bytes)
+            );
+        }
+
+        let lying = multipart(
+            "B",
+            &[("prompt", "p")],
+            &[("image", "a.png", "image/png", b"not a png")],
+        );
+        let (status, _, _) = send(
+            &app,
+            upload_post("/openai/deployments/img/images/edits", Some(&key), lying),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
         site.close().await;
     })
     .await;

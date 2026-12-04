@@ -46,8 +46,8 @@ use litellm_ports::integration::{
 };
 use litellm_ports::secrets::{Envelope, KekId, KekStore, SecretError, SecretResolver};
 use litellm_ports::telemetry::{
-    AttemptOutcome, DeliveryOutcome, DeploymentLabel, RequestLabels, ServiceMetrics, StatusClass,
-    Suppressed,
+    AttemptOutcome, DeliveryOutcome, DeploymentLabel, RequestLabels, ServiceMetrics, ShapeLabel,
+    StatusClass, Suppressed,
 };
 use litellm_test_suite::fake_destination::{
     Behavior, FakeDestination, FakeDestinationDriver, FakeRegistry, PauseGate,
@@ -66,23 +66,23 @@ use zeroize::Zeroizing;
 
 use crate::support::{bounded, capture_logs};
 
-pub(super) const WIDE: BatchPolicy = BatchPolicy {
+pub(crate) const WIDE: BatchPolicy = BatchPolicy {
     max_events: 512,
     max_bytes: 4 * 1024 * 1024,
     max_linger: Duration::ZERO,
 };
 
-pub(super) type Worker = DeliveryWorker<PgEventLog, PgIntegrations, PgIntegrations, PgIntegrations>;
+pub(crate) type Worker = DeliveryWorker<PgEventLog, PgIntegrations, PgIntegrations, PgIntegrations>;
 
-pub(super) struct ManualClock(AtomicI64);
+pub(crate) struct ManualClock(AtomicI64);
 
 impl ManualClock {
-    pub(super) fn new() -> Arc<ManualClock> {
+    pub(crate) fn new() -> Arc<ManualClock> {
         let start = Timestamp::now() + SignedDuration::from_secs(5);
         Arc::new(ManualClock(AtomicI64::new(start.as_microsecond())))
     }
 
-    pub(super) fn advance(&self, secs: i64) {
+    pub(crate) fn advance(&self, secs: i64) {
         self.0.fetch_add(secs * 1_000_000, Ordering::SeqCst);
     }
 }
@@ -94,14 +94,14 @@ impl Clock for ManualClock {
 }
 
 /// Model time that runs `factor` times faster than the wall clock.
-pub(super) struct ScaledClock {
+pub(crate) struct ScaledClock {
     base: Timestamp,
     started: Instant,
     factor: u32,
 }
 
 impl ScaledClock {
-    pub(super) fn new(factor: u32) -> Arc<ScaledClock> {
+    pub(crate) fn new(factor: u32) -> Arc<ScaledClock> {
         Arc::new(ScaledClock {
             base: Timestamp::now() + SignedDuration::from_secs(5),
             started: Instant::now(),
@@ -119,9 +119,9 @@ impl Clock for ScaledClock {
 
 #[derive(Default)]
 pub(in crate::app) struct Recorder {
-    pub(super) outcomes: Mutex<Vec<DeliveryOutcome>>,
-    pub(super) dlq: AtomicU32,
-    pub(super) deferred: Mutex<Vec<(String, u64)>>,
+    pub(crate) outcomes: Mutex<Vec<DeliveryOutcome>>,
+    pub(crate) dlq: AtomicU32,
+    pub(crate) deferred: Mutex<Vec<(String, u64)>>,
 }
 
 impl Recorder {
@@ -185,7 +185,7 @@ impl ServiceMetrics for Recorder {
 
     fn zero_cost_request(&self, _deployment: &litellm_ports::telemetry::DeploymentLabel) {}
 
-    fn ratelimit_rejected(&self, _scope_type: &'static str) {}
+    fn ratelimit_rejected(&self, _scope_type: &'static str, _shape: ShapeLabel) {}
 
     fn dependency_latency(&self, _dependency: &'static str, _took: Duration) {}
 
@@ -206,7 +206,7 @@ impl ServiceMetrics for Recorder {
     fn session_summary_write_failed(&self) {}
 }
 
-pub(super) struct NoSecrets;
+pub(crate) struct NoSecrets;
 
 impl IntegrationSecrets for NoSecrets {
     fn authorize<'a>(
@@ -224,7 +224,7 @@ impl IntegrationSecrets for NoSecrets {
     }
 }
 
-pub(super) struct AllEntitled;
+pub(crate) struct AllEntitled;
 
 impl DeliveryEntitlement for AllEntitled {
     fn entitled(&self, _feature: FeatureId, _scope_key: &str) -> bool {
@@ -232,7 +232,7 @@ impl DeliveryEntitlement for AllEntitled {
     }
 }
 
-pub(super) struct FixedToken(&'static str);
+pub(crate) struct FixedToken(&'static str);
 
 impl IntegrationSecrets for FixedToken {
     fn authorize<'a>(
@@ -252,24 +252,24 @@ impl IntegrationSecrets for FixedToken {
 }
 
 /// What a test varies about the worker it starts.
-pub(super) struct Rig {
-    pub(super) driver: FakeDestinationDriver,
+pub(crate) struct Rig {
+    pub(crate) driver: FakeDestinationDriver,
     clock: Arc<dyn Clock>,
     internal: Vec<Arc<dyn InternalConsumer>>,
     metrics: Arc<dyn ServiceMetrics>,
     secrets: Arc<dyn IntegrationSecrets>,
     entitlement: Arc<dyn DeliveryEntitlement>,
-    pub(super) renew_every: Duration,
-    pub(super) round_budget: Duration,
-    pub(super) loopback_for_every_scope: bool,
+    pub(crate) renew_every: Duration,
+    pub(crate) round_budget: Duration,
+    pub(crate) loopback_for_every_scope: bool,
 }
 
 impl Rig {
-    pub(super) fn new(policy: BatchPolicy) -> Rig {
+    pub(crate) fn new(policy: BatchPolicy) -> Rig {
         Rig::with_driver(FakeDestinationDriver::new(policy))
     }
 
-    pub(super) fn with_driver(driver: FakeDestinationDriver) -> Rig {
+    pub(crate) fn with_driver(driver: FakeDestinationDriver) -> Rig {
         let defaults = DeliveryConfig::new(InstanceId::new(Ulid::new()));
         Rig {
             driver,
@@ -284,55 +284,55 @@ impl Rig {
         }
     }
 
-    pub(super) fn internal(mut self, consumers: Vec<Arc<dyn InternalConsumer>>) -> Rig {
+    pub(crate) fn internal(mut self, consumers: Vec<Arc<dyn InternalConsumer>>) -> Rig {
         self.internal = consumers;
         self
     }
 
-    pub(super) fn clock(mut self, clock: Arc<dyn Clock>) -> Rig {
+    pub(crate) fn clock(mut self, clock: Arc<dyn Clock>) -> Rig {
         self.clock = clock;
         self
     }
 
-    pub(super) fn metrics(mut self, metrics: Arc<dyn ServiceMetrics>) -> Rig {
+    pub(crate) fn metrics(mut self, metrics: Arc<dyn ServiceMetrics>) -> Rig {
         self.metrics = metrics;
         self
     }
 
-    pub(super) fn secrets(mut self, secrets: Arc<dyn IntegrationSecrets>) -> Rig {
+    pub(crate) fn secrets(mut self, secrets: Arc<dyn IntegrationSecrets>) -> Rig {
         self.secrets = secrets;
         self
     }
 
-    pub(super) fn entitlement(mut self, entitlement: Arc<dyn DeliveryEntitlement>) -> Rig {
+    pub(crate) fn entitlement(mut self, entitlement: Arc<dyn DeliveryEntitlement>) -> Rig {
         self.entitlement = entitlement;
         self
     }
 
-    pub(super) fn renew_every(mut self, every: Duration) -> Rig {
+    pub(crate) fn renew_every(mut self, every: Duration) -> Rig {
         self.renew_every = every;
         self
     }
 
-    pub(super) fn loopback_for_every_scope(mut self) -> Rig {
+    pub(crate) fn loopback_for_every_scope(mut self) -> Rig {
         self.loopback_for_every_scope = true;
         self
     }
 
-    pub(super) fn round_budget(mut self, budget: Duration) -> Rig {
+    pub(crate) fn round_budget(mut self, budget: Duration) -> Rig {
         self.round_budget = budget;
         self
     }
 }
 
-pub(super) struct Env {
-    pub(super) _db: TestDb,
-    pub(super) pool: PgPool,
-    pub(super) pools: PgPools,
-    pub(super) egress: Arc<EgressFactory>,
+pub(crate) struct Env {
+    pub(crate) _db: TestDb,
+    pub(crate) pool: PgPool,
+    pub(crate) pools: PgPools,
+    pub(crate) egress: Arc<EgressFactory>,
 }
 
-pub(super) async fn setup(case: &str) -> Env {
+pub(crate) async fn setup(case: &str) -> Env {
     let db = TestDb::fresh(case).unwrap();
     let pool = db.pool().await.unwrap();
     let pools = PgPools::connect(&PoolsConfig {
@@ -344,6 +344,7 @@ pub(super) async fn setup(case: &str) -> Env {
             admin: 8,
             jobs: 8,
             analytics: 4,
+            logging: 1,
         },
         acquire_timeout: Duration::from_secs(10),
         analytics_statement_timeout: Duration::from_secs(30),
@@ -368,24 +369,24 @@ pub(super) async fn setup(case: &str) -> Env {
     }
 }
 
-pub(super) struct CursorRow {
-    pub(super) cursor_seq: i64,
-    pub(super) state: String,
-    pub(super) lease_epoch: i64,
-    pub(super) consecutive_failures: i32,
-    pub(super) breaker_state: String,
-    pub(super) last_error: Option<String>,
-    pub(super) leased: bool,
-    pub(super) next_micros: i64,
+pub(crate) struct CursorRow {
+    pub(crate) cursor_seq: i64,
+    pub(crate) state: String,
+    pub(crate) lease_epoch: i64,
+    pub(crate) consecutive_failures: i32,
+    pub(crate) breaker_state: String,
+    pub(crate) last_error: Option<String>,
+    pub(crate) leased: bool,
+    pub(crate) next_micros: i64,
 }
 
-pub(super) struct Running {
-    pub(super) shutdown: CancellationToken,
-    pub(super) task: JoinHandle<()>,
+pub(crate) struct Running {
+    pub(crate) shutdown: CancellationToken,
+    pub(crate) task: JoinHandle<()>,
 }
 
 impl Running {
-    pub(super) async fn stop(self) {
+    pub(crate) async fn stop(self) {
         self.shutdown.cancel();
         tokio::time::timeout(Duration::from_secs(10), self.task)
             .await
@@ -393,20 +394,20 @@ impl Running {
             .unwrap();
     }
 
-    pub(super) async fn abort(self) {
+    pub(crate) async fn abort(self) {
         self.task.abort();
         assert!(self.task.await.unwrap_err().is_cancelled());
     }
 }
 
-pub(super) fn start(worker: Arc<Worker>) -> Running {
+pub(crate) fn start(worker: Arc<Worker>) -> Running {
     let shutdown = CancellationToken::new();
     let signal = shutdown.clone();
     let task = tokio::spawn(worker.run(signal));
     Running { shutdown, task }
 }
 
-pub(super) async fn eventually<F, Fut>(what: &str, mut condition: F)
+pub(crate) async fn eventually<F, Fut>(what: &str, mut condition: F)
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = bool>,
@@ -418,18 +419,18 @@ where
     }
 }
 
-pub(super) fn org_scope(ids: &FixtureIds) -> IntegrationScope {
+pub(crate) fn org_scope(ids: &FixtureIds) -> IntegrationScope {
     IntegrationScope::Org(OrgId::new(ids.org))
 }
 
-pub(super) fn team_scope(ids: &FixtureIds) -> IntegrationScope {
+pub(crate) fn team_scope(ids: &FixtureIds) -> IntegrationScope {
     IntegrationScope::Team {
         org: OrgId::new(ids.org),
         team: TeamId::new(ids.team),
     }
 }
 
-pub(super) fn key_scope(ids: &FixtureIds) -> IntegrationScope {
+pub(crate) fn key_scope(ids: &FixtureIds) -> IntegrationScope {
     IntegrationScope::Key {
         org: OrgId::new(ids.org),
         team: TeamId::new(ids.team),
@@ -438,16 +439,16 @@ pub(super) fn key_scope(ids: &FixtureIds) -> IntegrationScope {
 }
 
 impl Env {
-    pub(super) async fn close(self) {
+    pub(crate) async fn close(self) {
         self.pool.close().await;
         self.pools.close().await.unwrap();
     }
 
-    pub(super) fn worker(&self, rig: Rig) -> Arc<Worker> {
+    pub(crate) fn worker(&self, rig: Rig) -> Arc<Worker> {
         self.worker_over(rig, |log| log)
     }
 
-    pub(super) fn worker_over<E: EventLogRepo + 'static>(
+    pub(crate) fn worker_over<E: EventLogRepo + 'static>(
         &self,
         rig: Rig,
         wrap: impl FnOnce(PgEventLog) -> E,
@@ -481,11 +482,11 @@ impl Env {
         ))
     }
 
-    pub(super) fn repo(&self) -> PgIntegrations {
+    pub(crate) fn repo(&self) -> PgIntegrations {
         PgIntegrations::new(&self.pools)
     }
 
-    pub(super) async fn add(
+    pub(crate) async fn add(
         &self,
         name: &str,
         scope: IntegrationScope,
@@ -495,7 +496,7 @@ impl Env {
             .await
     }
 
-    pub(super) async fn add_kind(
+    pub(crate) async fn add_kind(
         &self,
         name: &str,
         kind: IntegrationKind,
@@ -520,14 +521,14 @@ impl Env {
         rec.id
     }
 
-    pub(super) async fn tenant(&self) -> FixtureIds {
+    pub(crate) async fn tenant(&self) -> FixtureIds {
         TenantFixture::insert_org_team_key(&self.pool)
             .await
             .unwrap()
     }
 
     /// Appends `from..=to` to the event log and moves the watermark.
-    pub(super) async fn log_events(
+    pub(crate) async fn log_events(
         &self,
         from: i64,
         to: i64,
@@ -555,7 +556,7 @@ impl Env {
             .unwrap();
     }
 
-    pub(super) async fn event_ids(&self) -> BTreeMap<i64, String> {
+    pub(crate) async fn event_ids(&self) -> BTreeMap<i64, String> {
         sqlx::query!("SELECT seq, event_id FROM event_log ORDER BY seq")
             .fetch_all(&self.pool)
             .await
@@ -565,7 +566,7 @@ impl Env {
             .collect()
     }
 
-    pub(super) async fn cursor(&self, id: IntegrationId) -> CursorRow {
+    pub(crate) async fn cursor(&self, id: IntegrationId) -> CursorRow {
         sqlx::query_as!(
             CursorRow,
             r#"SELECT cursor_seq, state, lease_epoch, consecutive_failures, breaker_state, last_error,
@@ -579,21 +580,36 @@ impl Env {
         .unwrap()
     }
 
-    pub(super) async fn wait_cursor(&self, id: IntegrationId, seq: i64) {
+    pub(crate) async fn wait_cursor(&self, id: IntegrationId, seq: i64) {
         eventually("the cursor to reach the seq", || async move {
             self.cursor(id).await.cursor_seq == seq
         })
         .await;
     }
 
-    pub(super) async fn wait_failures(&self, id: IntegrationId, failures: i32) {
-        eventually("the failure count", || async move {
-            self.cursor(id).await.consecutive_failures == failures
-        })
-        .await;
+    pub(crate) async fn wait_failures(&self, id: IntegrationId, failures: i32) {
+        let deadline = Instant::now() + Duration::from_secs(25);
+        loop {
+            let row = self.cursor(id).await;
+            if row.consecutive_failures == failures {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {failures} consecutive failures; the cursor is at seq {}, state {}, breaker {}, {} failures, leased {}, last error {:?}, next attempt at {} us",
+                row.cursor_seq,
+                row.state,
+                row.breaker_state,
+                row.consecutive_failures,
+                row.leased,
+                row.last_error,
+                row.next_micros
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
 
-    pub(super) async fn consent(&self, org: Ulid, id: IntegrationId) {
+    pub(crate) async fn consent(&self, org: Ulid, id: IntegrationId) {
         sqlx::query!(
             "INSERT INTO plugin_consents (org_id, target_kind, target_id, consented_by)
              VALUES ($1, 'integration', $2, 'tests')",
@@ -605,7 +621,7 @@ impl Env {
         .unwrap();
     }
 
-    pub(super) async fn outbox_ops_text(&self) -> String {
+    pub(crate) async fn outbox_ops_text(&self) -> String {
         sqlx::query_scalar!(r#"SELECT metadata::text AS "m!" FROM event_outbox WHERE kind = 'ops'"#)
             .fetch_all(&self.pool)
             .await
@@ -614,12 +630,11 @@ impl Env {
     }
 }
 
-pub(super) fn micros(t: Timestamp) -> i64 {
+pub(crate) fn micros(t: Timestamp) -> i64 {
     t.as_microsecond()
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn success_advances_cursor_in_one_transaction() {
     bounded(async {
         let env = setup("delivery_success").await;
@@ -648,7 +663,6 @@ async fn success_advances_cursor_in_one_transaction() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn retryable_backs_off_and_does_not_advance() {
     bounded(async {
         let env = setup("delivery_retry").await;
@@ -694,7 +708,6 @@ async fn retryable_backs_off_and_does_not_advance() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn redelivery_after_crash_carries_the_same_event_ids() {
     bounded(async {
         let env = setup("delivery_crash").await;
@@ -737,7 +750,6 @@ async fn redelivery_after_crash_carries_the_same_event_ids() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn permanent_batch_pauses_destination_and_raises_misconfigured() {
     bounded(async {
         let env = setup("delivery_permanent").await;
@@ -779,7 +791,6 @@ async fn permanent_batch_pauses_destination_and_raises_misconfigured() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn breaker_opens_after_ten_failures_and_isolates_other_destinations() {
     bounded(async {
         let env = setup("delivery_breaker").await;
@@ -829,7 +840,6 @@ async fn breaker_opens_after_ten_failures_and_isolates_other_destinations() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn slow_destination_holds_at_most_one_slot() {
     bounded(async {
         let env = setup("delivery_slots").await;
@@ -914,7 +924,6 @@ async fn settle_like(env: &Env, run: &str, count: usize) -> (Vec<Duration>, i64)
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn settlement_transactions_unchanged_with_all_destinations_failing() {
     bounded(async {
         let env = setup("delivery_settlement").await;
@@ -960,7 +969,6 @@ async fn settlement_transactions_unchanged_with_all_destinations_failing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn batches_respect_max_events_and_max_bytes() {
     bounded(async {
         let by_count = BatchPolicy {
@@ -1013,7 +1021,6 @@ async fn batches_respect_max_events_and_max_bytes() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn scope_filter_matches_org_team_key_destinations() {
     bounded(async {
         let env = setup("delivery_scopes").await;
@@ -1074,7 +1081,6 @@ async fn scope_filter_matches_org_team_key_destinations() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn org_destination_cannot_reach_loopback_even_when_the_platform_allows_it() {
     bounded(async {
         let env = setup("delivery_org_ssrf").await;
@@ -1098,7 +1104,6 @@ async fn org_destination_cannot_reach_loopback_even_when_the_platform_allows_it(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn lease_is_renewed_during_a_two_minute_send_and_no_second_holder_appears() {
     bounded(async {
         let env = setup("delivery_renewal").await;
@@ -1145,7 +1150,6 @@ async fn lease_is_renewed_during_a_two_minute_send_and_no_second_holder_appears(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn lost_lease_aborts_without_advancing() {
     bounded(async {
         let env = setup("delivery_lost_lease").await;
@@ -1188,7 +1192,6 @@ async fn lost_lease_aborts_without_advancing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn round_budget_releases_the_lease_and_backs_off() {
     bounded(async {
         let env = setup("delivery_budget").await;
@@ -1222,7 +1225,6 @@ async fn round_budget_releases_the_lease_and_backs_off() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn shutdown_releases_leases_and_leaves_cursor_untouched() {
     bounded(async {
         let env = setup("delivery_shutdown").await;
@@ -1253,7 +1255,6 @@ async fn shutdown_releases_leases_and_leaves_cursor_untouched() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn secrets_exist_only_inside_send() {
     bounded(async {
         const TOKEN: &str = "tok-s3cr3t-9f2a61c7";
@@ -1300,7 +1301,6 @@ async fn secrets_exist_only_inside_send() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn permanent_event_with_index_is_parked_and_the_rest_delivered() {
     bounded(async {
         let env = setup("delivery_poison_index").await;
@@ -1335,7 +1335,6 @@ async fn permanent_event_with_index_is_parked_and_the_rest_delivered() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn partial_batch_waits_max_linger_and_coalesces_late_events() {
     bounded(async {
         let env = setup("delivery_linger").await;
@@ -1579,7 +1578,6 @@ impl OpenerFixture {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn secret_opener_opens_the_destinations_own_credential() {
     bounded(async {
         let fx = opener_fixture("delivery_opener").await;
@@ -1614,7 +1612,6 @@ async fn secret_opener_opens_the_destinations_own_credential() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn credential_of_another_scope_is_refused_without_revealing_existence() {
     bounded(async {
         let fx = opener_fixture("delivery_opener_scope").await;
@@ -1653,7 +1650,6 @@ async fn credential_of_another_scope_is_refused_without_revealing_existence() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn endpoint_outside_allowed_origins_is_refused_before_decrypting() {
     bounded(async {
         let fx = opener_fixture("delivery_opener_origin").await;
@@ -1690,7 +1686,6 @@ async fn endpoint_outside_allowed_origins_is_refused_before_decrypting() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn updated_endpoint_is_checked_again_on_the_next_open() {
     bounded(async {
         let fx = opener_fixture("delivery_opener_update").await;

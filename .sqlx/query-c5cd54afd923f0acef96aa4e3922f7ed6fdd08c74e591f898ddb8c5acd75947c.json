@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM autorouter_baseline_observations\n             WHERE started_at < timestamptz 'epoch' + $1::bigint * interval '1 microsecond'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c5cd54afd923f0acef96aa4e3922f7ed6fdd08c74e591f898ddb8c5acd75947c"
+}

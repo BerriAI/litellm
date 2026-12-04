@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO settings (namespace, value) VALUES ('claude-code-marketplace', $1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3b33c193bf75fa757858d6e96d8265536132bc12aff32b02863e3f0527696373"
+}

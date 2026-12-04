@@ -34,14 +34,6 @@ pub(super) struct Rig {
     pub org: OrgId,
 }
 
-pub(super) fn fake_binary() -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    exe.parent()
-        .and_then(Path::parent)
-        .map(|dir| dir.join("fake_harness_cli"))
-        .unwrap()
-}
-
 pub(super) fn max_resources() -> Resources {
     Resources {
         cpu_millis: 4000,
@@ -70,9 +62,7 @@ pub(super) fn config(dir: &Path, bin: &Path, origin: &str) -> HarnessConfig {
 }
 
 pub(super) fn install(bin: &Path, name: &str, script: &Value) {
-    std::fs::copy(fake_binary(), bin.join(name)).unwrap();
-    std::fs::write(bin.join(format!("{name}.script.json")), script.to_string()).unwrap();
-    std::fs::remove_file(bin.join(format!("{name}.count"))).ok();
+    litellm_test_suite::runner_harness::install_fake_cli(bin, name, script);
 }
 
 pub(super) fn script(bin: &Path, name: &str, script: &Value) {

@@ -1,0 +1,27 @@
+# The gateway-wide spend budget of one provider (design §8.11, §8.24.8): create, replace under the
+# version last read, delete. Each is one audit row.
+
+[[step]]
+method = "POST"
+path = "/admin/v1/provider-budgets"
+caller = "platform"
+body = { provider = "openai", budget_limit = "100", time_period = "30d" }
+status = 201
+audit_rows = 1
+capture = { pb_id = "id", pb_version = "version" }
+
+[[step]]
+method = "PUT"
+path = "/admin/v1/provider-budgets/${pb_id}"
+caller = "platform"
+body = { budget_limit = "250", time_period = "7d" }
+if_match = "${pb_version}"
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/provider-budgets/${pb_id}"
+caller = "platform"
+status = 204
+audit_rows = 1

@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO mcp_openapi_specs\n               (id, owner_org, name, source_url, content, content_sha256, fetched_at)\n             VALUES ($1, $2, $3, $4, $5, $6, to_timestamp($7::bigint::double precision / 1000000.0))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Bytea",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "688beafb09a7767b5fc6ec48823bddf4dc8ae2deb44085af4f3830ce47517b00"
+}

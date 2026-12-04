@@ -1,0 +1,63 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, org_id, external_id, blocked, limit_policy, limit_template_id, version\n               FROM end_users\n              WHERE ($1 OR org_id = ANY($2)\n                     OR org_id IN (SELECT org_id FROM teams WHERE id = ANY($3)))\n                AND ($4::uuid IS NULL OR org_id = $4) AND ($5::uuid IS NULL OR id > $5)\n              ORDER BY id LIMIT $6",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "external_id",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "blocked",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 4,
+        "name": "limit_policy",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 5,
+        "name": "limit_template_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 6,
+        "name": "version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bool",
+        "UuidArray",
+        "UuidArray",
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "4975027821f868798ccb2be85a05fbfb84976933ef8ec03f7e674d7028fd2027"
+}

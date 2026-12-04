@@ -285,3 +285,29 @@ pub trait CodeExecRunner: Send + Sync {
         request: &CodeExecBody,
     ) -> impl Future<Output = Result<CodeExecReply, RunnerError>> + Send;
 }
+
+/// How long a code sandbox lineage is remembered and how many one identity may have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SandboxCachePolicy {
+    pub ttl: Duration,
+    pub cap: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SandboxCacheError {
+    #[error("the sandbox cache is unavailable")]
+    Unavailable,
+}
+
+/// The sandbox of one session of one identity (design §8.23.6 code interpreter). The first use of
+/// a session names a new sandbox; later uses read it back and renew its lifetime. A session
+/// beyond the cap of the identity evicts the identity's least recently used one.
+pub trait SandboxCache: Send + Sync {
+    fn acquire<'a>(
+        &'a self,
+        identity: &'a str,
+        session: &'a str,
+        fresh: Ulid,
+        policy: SandboxCachePolicy,
+    ) -> futures_util::future::BoxFuture<'a, Result<Ulid, SandboxCacheError>>;
+}

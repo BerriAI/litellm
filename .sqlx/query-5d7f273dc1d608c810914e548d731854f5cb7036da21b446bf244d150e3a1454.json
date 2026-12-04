@@ -1,0 +1,270 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT request_id, (extract(epoch FROM started_at) * 1000000)::bigint AS \"started_us!\",\n                      duration_ms, ttft_ms, surface, route_family, http_status, outcome, error_code,\n                      error_message, upstream_status, key_id, key_prefix, org_id, team_id, project_id, user_id,\n                      end_user_id, agent_id, session_id, tags, requested_model, served_group_id, deployment_id,\n                      provider, attempts, fallback_used, cache_hit, stream, usage_summary, cost_display,\n                      trace_id, mcp_server_id, tool_name, guardrail_summary, body_stored, sample_weight\n                 FROM request_logs\n                WHERE started_at >= timestamptz 'epoch' + $1::bigint * interval '1 microsecond'\n                  AND started_at < timestamptz 'epoch' + $2::bigint * interval '1 microsecond'\n                  AND ($3 OR org_id = ANY($4) OR team_id = ANY($5) OR project_id = ANY($6)\n                       OR ((user_id = $7 OR key_id IN (SELECT id FROM api_keys WHERE owner_user_id = $7))\n                           AND team_id = ANY($8)))\n                  AND ($9::uuid IS NULL OR org_id = $9)\n                  AND ($10::uuid IS NULL OR team_id = $10)\n                  AND ($11::uuid IS NULL OR project_id = $11)\n                  AND ($12::uuid IS NULL OR key_id = $12)\n                  AND ($13::uuid IS NULL OR user_id = $13)\n                  AND ($14::uuid IS NULL OR end_user_id = $14)\n                  AND ($15::uuid IS NULL OR agent_id = $15)\n                  AND ($16::uuid IS NULL OR served_group_id = $16)\n                  AND ($17::uuid IS NULL OR deployment_id = $17)\n                  AND ($18::text IS NULL OR provider = $18)\n                  AND ($19::text IS NULL OR route_family = $19)\n                  AND ($20::text IS NULL OR outcome = $20)\n                  AND ($21::int IS NULL OR http_status = $21)\n                  AND ($22::text IS NULL OR session_id = $22)\n                  AND ($23::text IS NULL OR tags @> ARRAY[$23]::text[])\n                  AND ($24::uuid IS NULL OR guardrail_ids @> ARRAY[$24]::uuid[])\n                  AND ($25::uuid IS NULL OR mcp_server_id = $25)\n                  AND ($26::text IS NULL OR tool_name = $26)\n                  AND ($27::int IS NULL OR duration_ms >= $27)\n                  AND ($28::text IS NULL OR request_id LIKE $28)\n                  AND ($29::text IS NULL OR trace_id = $29)\n                  AND ($30::text IS NULL OR request_id = $30)\n                  AND ($31::bigint IS NULL\n                       OR (started_at, request_id) < (timestamptz 'epoch' + $31::bigint * interval '1 microsecond', $32::text))\n                ORDER BY started_at DESC, request_id DESC\n                LIMIT $33",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "request_id",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "started_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "duration_ms",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 3,
+        "name": "ttft_ms",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 4,
+        "name": "surface",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "route_family",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "http_status",
+        "type_info": "Int2"
+      },
+      {
+        "ordinal": 7,
+        "name": "outcome",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 8,
+        "name": "error_code",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 9,
+        "name": "error_message",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 10,
+        "name": "upstream_status",
+        "type_info": "Int2"
+      },
+      {
+        "ordinal": 11,
+        "name": "key_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 12,
+        "name": "key_prefix",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 13,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 14,
+        "name": "team_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 15,
+        "name": "project_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 16,
+        "name": "user_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 17,
+        "name": "end_user_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 18,
+        "name": "agent_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 19,
+        "name": "session_id",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 20,
+        "name": "tags",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 21,
+        "name": "requested_model",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 22,
+        "name": "served_group_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 23,
+        "name": "deployment_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 24,
+        "name": "provider",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 25,
+        "name": "attempts",
+        "type_info": "Int2"
+      },
+      {
+        "ordinal": 26,
+        "name": "fallback_used",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 27,
+        "name": "cache_hit",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 28,
+        "name": "stream",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 29,
+        "name": "usage_summary",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 30,
+        "name": "cost_display",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 31,
+        "name": "trace_id",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 32,
+        "name": "mcp_server_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 33,
+        "name": "tool_name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 34,
+        "name": "guardrail_summary",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 35,
+        "name": "body_stored",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 36,
+        "name": "sample_weight",
+        "type_info": "Int4"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Bool",
+        "UuidArray",
+        "UuidArray",
+        "UuidArray",
+        "Uuid",
+        "UuidArray",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Int4",
+        "Text",
+        "Text",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Int4",
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      true,
+      true,
+      false,
+      false,
+      true,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "5d7f273dc1d608c810914e548d731854f5cb7036da21b446bf244d150e3a1454"
+}

@@ -120,7 +120,6 @@ async fn settled_controls(rig: &Rig, body: Value, headers: &[(&str, &str)]) -> O
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn disable_header_needs_policy_and_feature() {
     bounded(async {
         let rig = rig("req_ctl_policy_feature").await;
@@ -145,7 +144,6 @@ async fn disable_header_needs_policy_and_feature() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unlicensed_override_is_ignored_with_an_alert() {
     bounded(async {
         let rig = rig("req_ctl_unlicensed").await;
@@ -173,7 +171,6 @@ async fn unlicensed_override_is_ignored_with_an_alert() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_global_switch_turns_the_no_log_shorthand_off() {
     bounded(async {
         let rig = rig("req_ctl_global_switch").await;
@@ -191,7 +188,6 @@ async fn the_global_switch_turns_the_no_log_shorthand_off() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_masks_travel_with_the_event_without_any_policy() {
     bounded(async {
         let rig = rig("req_ctl_masks").await;
@@ -338,7 +334,6 @@ pub(super) async fn log_audit(env: &super::delivery::Env, seq: i64, ids: &Fixtur
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_delivery_worker_leaves_out_what_the_request_names_and_keeps_audit_and_billing() {
     bounded(async {
         let env = setup("req_ctl_delivery").await;
@@ -393,6 +388,212 @@ async fn the_delivery_worker_leaves_out_what_the_request_names_and_keeps_audit_a
         );
         assert_eq!(seqs(&second), BTreeSet::from([1, 3, 4]));
         env.close().await;
+    })
+    .await;
+}
+
+async fn log_request_end(
+    env: &super::delivery::Env,
+    seq: i64,
+    ids: &FixtureIds,
+    controls: Option<EventControls>,
+) {
+    use litellm_domain::ids::{ApiKeyId, OrgId, RequestId, TeamId};
+    use litellm_domain::router::UpstreamErrorClass;
+    use litellm_domain::usage::event::{ErrorClass, RequestEnd};
+    let end = RequestEnd {
+        request_id: RequestId::from_ulid(Ulid::new()),
+        parent_request_id: None,
+        org: OrgId::new(ids.org),
+        team: TeamId::new(ids.team),
+        key: Some(ApiKeyId::new(ids.key)),
+        controls,
+        trace: None,
+        received: "2026-11-01T00:00:00Z".parse().unwrap(),
+        completed: "2026-11-01T00:00:09Z".parse().unwrap(),
+        error: ErrorClass::Upstream(UpstreamErrorClass::Overloaded),
+    };
+    sqlx::query!(
+        "INSERT INTO event_log (seq, event_day, event_id, kind, org_id, team_id, key_id, metadata)
+         VALUES ($1, current_date, gen_random_uuid(), 'request_end', $2, $3, $4, $5)",
+        seq,
+        to_uuid(ids.org),
+        to_uuid(ids.team),
+        to_uuid(ids.key),
+        serde_json::to_value(&end).unwrap()
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+}
+
+#[test]
+fn a_request_end_event_is_left_out_like_the_usage_events_of_its_request() {
+    use litellm_domain::usage::event::RequestEnd;
+    let end = |controls: Option<EventControls>| IntegrationEvent {
+        schema_version: 1,
+        seq: 1,
+        event_id: litellm_domain::ids::EventId::new(Ulid::new()),
+        kind: EventKind::RequestEnd,
+        org: None,
+        team: None,
+        key: None,
+        body: EventBody::Other(
+            serde_json::to_value(RequestEnd {
+                request_id: litellm_domain::ids::RequestId::from_ulid(Ulid::new()),
+                parent_request_id: None,
+                org: litellm_domain::ids::OrgId::new(Ulid::new()),
+                team: litellm_domain::ids::TeamId::new(Ulid::new()),
+                key: None,
+                controls,
+                trace: None,
+                received: "2026-11-01T00:00:00Z".parse().unwrap(),
+                completed: "2026-11-01T00:00:09Z".parse().unwrap(),
+                error: litellm_domain::usage::event::ErrorClass::Cancelled,
+            })
+            .unwrap(),
+        ),
+        content: None,
+    };
+    let named = end(Some(EventControls {
+        disabled: BTreeSet::from([id(1)]),
+        ..EventControls::default()
+    }));
+    assert!(named.left_out_of(id(1)) && !named.left_out_of(id(2)));
+    let no_log = end(Some(EventControls {
+        no_log: true,
+        ..EventControls::default()
+    }));
+    assert!(no_log.left_out_of(id(1)) && no_log.left_out_of(id(9)));
+    assert!(!end(None).left_out_of(id(1)));
+}
+
+#[tokio::test]
+async fn a_key_scoped_destination_gets_the_request_end_unless_the_request_disabled_it() {
+    bounded(async {
+        let env = setup("req_ctl_request_end").await;
+        let ids = env.tenant().await;
+        let first = FakeDestination::start().await.unwrap();
+        let second = FakeDestination::start().await.unwrap();
+        let a = env
+            .add("first", super::delivery::key_scope(&ids), &first.endpoint())
+            .await;
+        let b = env
+            .add(
+                "second",
+                super::delivery::key_scope(&ids),
+                &second.endpoint(),
+            )
+            .await;
+        log_request_end(
+            &env,
+            1,
+            &ids,
+            Some(EventControls {
+                disabled: BTreeSet::from([a]),
+                ..EventControls::default()
+            }),
+        )
+        .await;
+        log_request_end(
+            &env,
+            2,
+            &ids,
+            Some(EventControls {
+                no_log: true,
+                ..EventControls::default()
+            }),
+        )
+        .await;
+        log_request_end(&env, 3, &ids, None).await;
+        sqlx::query!("UPDATE event_log_watermark SET high = 3")
+            .execute(&env.pool)
+            .await
+            .unwrap();
+        let running = start(env.worker(DeliveryRig::new(WIDE).loopback_for_every_scope()));
+        env.wait_cursor(a, 3).await;
+        env.wait_cursor(b, 3).await;
+        running.stop().await;
+
+        let log = env.event_ids().await;
+        let seqs = |fake: &FakeDestination| -> BTreeSet<i64> {
+            let delivered: BTreeSet<String> = fake.delivered_ids().into_iter().collect();
+            log.iter()
+                .filter(|(_, id)| delivered.contains(*id))
+                .map(|(seq, _)| *seq)
+                .collect()
+        };
+        assert_eq!(
+            seqs(&first),
+            BTreeSet::from([3]),
+            "a key-scoped destination gets its key's request end; named out and no-log are left out"
+        );
+        assert_eq!(seqs(&second), BTreeSet::from([1, 3]));
+        env.close().await;
+    })
+    .await;
+}
+
+async fn request_ends(rig: &Rig) -> Vec<litellm_domain::usage::event::RequestEnd> {
+    sqlx::query_scalar!(
+        r#"SELECT metadata AS "metadata!" FROM event_outbox WHERE kind = 'request_end'
+            ORDER BY created_seq"#
+    )
+    .fetch_all(rig.pg())
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|metadata| serde_json::from_value(metadata).unwrap())
+    .collect()
+}
+
+#[tokio::test]
+async fn the_request_end_carries_the_key_and_the_controls_and_no_log_writes_none() {
+    bounded(async {
+        let rig = rig("req_ctl_request_end").await;
+        install(&rig, true, RuntimeDecision::Allowed, false);
+        *rig.stub.fail.lock().unwrap() = Some(litellm_ports::provider::UpstreamError {
+            class: litellm_domain::router::UpstreamErrorClass::Overloaded,
+            status: None,
+            provider_code: None,
+            retry_after: None,
+            sent: false,
+        });
+        let named = id(1).to_string();
+        rig.pipe
+            .run(rig.inbound(
+                chat(json!({})),
+                &[("x-litellm-disable-integrations", named.as_str())],
+            ))
+            .await
+            .unwrap_err();
+        let ends = request_ends(&rig).await;
+        let [end] = ends.as_slice() else {
+            panic!("one end event: {ends:?}");
+        };
+        assert!(end.key.is_some(), "a key-scoped destination can receive it");
+        assert_eq!(
+            end.controls,
+            Some(EventControls {
+                disabled: BTreeSet::from([id(1)]),
+                ..EventControls::default()
+            }),
+            "the controls its usage events carry"
+        );
+
+        rig.pipe
+            .run(rig.inbound(
+                chat(json!({})),
+                &[("x-litellm-disable-integrations", "no-log")],
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            request_ends(&rig).await.len(),
+            1,
+            "a no-log request writes no end event"
+        );
+        rig.close().await;
     })
     .await;
 }

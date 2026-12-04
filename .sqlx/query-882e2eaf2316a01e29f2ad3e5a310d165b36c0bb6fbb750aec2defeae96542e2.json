@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO model_groups (id, owner_org, name) VALUES ($1, NULL, 'fast')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "882e2eaf2316a01e29f2ad3e5a310d165b36c0bb6fbb750aec2defeae96542e2"
+}

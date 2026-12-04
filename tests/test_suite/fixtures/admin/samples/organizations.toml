@@ -1,0 +1,88 @@
+# Organizations and their members (design §8.11.2). A platform administrator creates, renames,
+# limits and deletes an organization of its own and manages the memberships of that organization;
+# an organization-level membership holds the org_admin role and no other (design §6.1).
+
+[[step]]
+method = "POST"
+path = "/admin/v1/organizations"
+caller = "platform"
+body = { name = "closure-org" }
+status = 201
+audit_rows = 1
+capture = { orgs_org = "id" }
+
+[[step]]
+method = "GET"
+path = "/admin/v1/organizations/${orgs_org}"
+caller = "platform"
+status = 200
+audit_rows = 0
+capture = { orgs_version = "version" }
+
+[[step]]
+method = "PATCH"
+path = "/admin/v1/organizations/${orgs_org}"
+caller = "platform"
+headers = { if-match = "${orgs_version}" }
+body = { name = "closure-org-renamed" }
+status = 200
+audit_rows = 1
+capture = { orgs_version_renamed = "version" }
+
+[[step]]
+method = "PUT"
+path = "/admin/v1/organizations/${orgs_org}/limit-policy"
+caller = "platform"
+headers = { if-match = "${orgs_version_renamed}" }
+body = {}
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/users"
+caller = "platform"
+body = { email = "closure-org-member@example.test" }
+status = 201
+audit_rows = 1
+capture = { orgs_user = "id" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/organizations/${orgs_org}/members"
+caller = "platform"
+body = { user_id = "${orgs_user}", role = "org_admin" }
+status = 201
+audit_rows = 1
+capture = { orgs_member = "id" }
+
+[[step]]
+method = "GET"
+path = "/admin/v1/organizations/${orgs_org}/members"
+caller = "platform"
+status = 200
+audit_rows = 0
+capture = { orgs_member_version = "items.0.version" }
+
+[[step]]
+method = "PATCH"
+path = "/admin/v1/organizations/${orgs_org}/members/${orgs_member}"
+caller = "platform"
+headers = { if-match = "${orgs_member_version}" }
+body = { role = "org_admin" }
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/organizations/${orgs_org}/members/${orgs_member}"
+caller = "platform"
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/organizations/${orgs_org}"
+caller = "platform"
+status = 200
+audit_rows = 1

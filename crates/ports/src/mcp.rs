@@ -102,6 +102,37 @@ pub struct SessionSummary {
     pub instance_ids: Vec<InstanceId>,
 }
 
+/// A listed session with its whole id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentifiedSession {
+    pub sid: SessionId,
+    pub summary: SessionSummary,
+}
+
+/// The resources a downstream session subscribed to, kept with the session record so that the
+/// instance that takes over its stream can listen again. A session that is gone has none: `add`
+/// is `Fenced` for it and `list` is empty.
+pub trait McpSubscriptions: Send + Sync {
+    fn add(
+        &self,
+        sid: &SessionId,
+        server: McpServerId,
+        uri: &str,
+    ) -> impl Future<Output = Result<(), McpStoreError>> + Send;
+
+    fn remove(
+        &self,
+        sid: &SessionId,
+        server: McpServerId,
+        uri: &str,
+    ) -> impl Future<Output = Result<(), McpStoreError>> + Send;
+
+    fn list(
+        &self,
+        sid: &SessionId,
+    ) -> impl Future<Output = Result<Vec<(McpServerId, String)>, McpStoreError>> + Send;
+}
+
 /// Session records in Redis. Atomicity exists only inside one session (`claim_stream`, `create`,
 /// `lease_in_flight`, `terminate`); the owner and organization indexes are advisory, so
 /// `enforce_cap` is best effort and may be overshot by concurrent `initialize` calls.
@@ -178,6 +209,15 @@ pub trait McpSessionStore: Send + Sync {
         limit: usize,
     ) -> impl Future<Output = Result<Page<SessionSummary>, McpStoreError>> + Send;
 
+    /// The same listing with the whole session id of each entry, for the management plane only:
+    /// a full id is a bearer handle of the session, so it never reaches an ordinary caller.
+    fn list_identified_by_org(
+        &self,
+        org: OrgId,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> impl Future<Output = Result<Page<IdentifiedSession>, McpStoreError>> + Send;
+
     /// Atomic within the session's hash tag: bumps the stream epoch, takes ownership and returns
     /// the previous owner. Publishes nothing; the caller sends `InstanceMsg::Revoke`.
     fn claim_stream(
@@ -227,6 +267,17 @@ pub enum ReplayError {
 pub type ReplayStream =
     Pin<Box<dyn Stream<Item = Result<(EventId, ServerEvent), ReplayError>> + Send>>;
 
+/// The verified sender of a message forwarded to the holder of a legacy SSE stream: the owner
+/// fingerprint (which includes the route scope), the principal reference and the permission
+/// generation the receiving instance resolved for it. The holder accepts the message only when all
+/// three still equal those of the stream it holds. No credential is part of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacySender {
+    pub owner: OwnerFp,
+    pub principal_ref: String,
+    pub generation: u64,
+}
+
 /// A message between gateway instances.
 #[derive(Clone, PartialEq)]
 pub enum InstanceMsg {
@@ -240,6 +291,13 @@ pub enum InstanceMsg {
         rpc_id: String,
         body: Value,
     },
+    /// A message of a legacy SSE client that landed on an instance other than the one holding its
+    /// stream.
+    LegacyMessage {
+        sid: SessionId,
+        sender: LegacySender,
+        body: Value,
+    },
 }
 
 impl fmt::Debug for InstanceMsg {
@@ -251,6 +309,7 @@ impl fmt::Debug for InstanceMsg {
                 .field("epoch", epoch)
                 .finish_non_exhaustive(),
             InstanceMsg::ClientResponse { .. } => f.write_str("ClientResponse"),
+            InstanceMsg::LegacyMessage { .. } => f.write_str("LegacyMessage"),
         }
     }
 }
@@ -295,6 +354,49 @@ pub trait McpEventBus: Send + Sync {
     ) -> impl Future<Output = Result<InstanceStream, McpStoreError>> + Send;
 }
 
+/// Why a legacy SSE message could not be relayed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RelayError {
+    /// No live session of that owner has a holder: unknown, ended or someone else's.
+    #[error("no holder for the session")]
+    NotHeld,
+    #[error("the relay is unavailable")]
+    Unavailable,
+}
+
+/// The cross-instance side of the legacy SSE transport (design §8.10.5): the instance that holds a
+/// client's SSE stream records itself as the holder, and a message that lands elsewhere is passed
+/// to it. Only the session id and the message body travel; no credential does.
+pub trait LegacyRelay: Send + Sync + fmt::Debug {
+    /// Records this instance as the holder of a new session.
+    fn register<'a>(
+        &'a self,
+        sid: &'a SessionId,
+        origin: &'a litellm_domain::mcp::session::SessionOrigin,
+    ) -> BoxFuture<'a, Result<(), RelayError>>;
+
+    /// Keeps the record alive while the stream is open; `NotHeld` when it is gone.
+    fn keep_alive<'a>(&'a self, sid: &'a SessionId) -> BoxFuture<'a, Result<(), RelayError>>;
+
+    fn forget<'a>(&'a self, sid: &'a SessionId) -> BoxFuture<'a, ()>;
+
+    /// Passes `body` to the holder of the session of `sender`. A session of another owner, or one
+    /// opened under another principal or permission generation, is `NotHeld`, exactly like an
+    /// unknown one.
+    fn forward<'a>(
+        &'a self,
+        sid: &'a SessionId,
+        sender: &'a LegacySender,
+        body: Value,
+    ) -> BoxFuture<'a, Result<(), RelayError>>;
+}
+
+/// Tells the instance that holds the streams of a session to close them now, used when an
+/// administrator terminates the session.
+pub trait SessionRevoker: Send + Sync {
+    fn revoke<'a>(&'a self, sid: &'a SessionId) -> BoxFuture<'a, ()>;
+}
+
 /// Per-request context of an upstream call.
 #[derive(Debug, Clone)]
 pub struct CallContext {
@@ -302,6 +404,100 @@ pub struct CallContext {
     pub principal_ref: Option<String>,
     pub deadline: Duration,
     pub cancel: CancellationToken,
+    /// Who the call is made for, which the launch of a stdio server depends on.
+    pub caller: CallerScope,
+    /// Set for a call of a server that may ask the gateway for sampling or elicitation: the
+    /// connection then belongs to this one call (it is never pooled), so every request the server
+    /// makes is answered for this call and no other.
+    pub server_requests: Option<ServerRequests>,
+}
+
+/// What an upstream server may ask of the call it is working for (design §8.10.10).
+#[derive(Debug, Clone)]
+pub struct ServerRequests {
+    /// The ledger request id of the tool call, the one the usage of a sampling request is booked
+    /// under as its parent. It is not `CallContext::request_id`.
+    pub ledger_request: litellm_domain::ids::RequestId,
+    pub capabilities: ServerRequestCaps,
+    pub handler: Arc<dyn ServerRequestHandler>,
+}
+
+/// The client capabilities the connection declares to the upstream.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ServerRequestCaps {
+    pub sampling: bool,
+    pub elicitation: bool,
+    pub roots: bool,
+}
+
+/// A refusal the gateway answers an upstream request with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerRequestError {
+    pub code: i64,
+    pub message: String,
+}
+
+/// The notifications of an upstream that the gateway passes on while a call runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpstreamNotice {
+    Progress,
+    Message,
+    ToolsListChanged,
+    PromptsListChanged,
+    ResourcesListChanged,
+    ResourceUpdated,
+}
+
+/// A server as an upstream connection knows it: its owner and name, which identify it in the
+/// configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpstreamServerRef {
+    pub owner_org: Option<OrgId>,
+    pub name: String,
+}
+
+/// Where the notifications of pooled upstream connections go. A call's own connection answers to
+/// its handler instead.
+pub trait UpstreamNoticeSink: Send + Sync {
+    fn notice(&self, server: &UpstreamServerRef, kind: UpstreamNotice, params: Value);
+}
+
+/// The answers to the requests an upstream makes during one call. Parameters and results are the
+/// MCP JSON as it came, so the gateway never reshapes what it does not decide.
+pub trait ServerRequestHandler: Send + Sync + fmt::Debug {
+    fn create_message<'a>(
+        &'a self,
+        params: Value,
+    ) -> BoxFuture<'a, Result<Value, ServerRequestError>>;
+
+    fn elicit<'a>(&'a self, params: Value) -> BoxFuture<'a, Result<Value, ServerRequestError>>;
+
+    fn list_roots<'a>(&'a self) -> BoxFuture<'a, Result<Value, ServerRequestError>>;
+
+    fn notice<'a>(&'a self, kind: UpstreamNotice, params: Value) -> BoxFuture<'a, ()>;
+}
+
+/// Who a call is made for, as far as the launch of a stdio server depends on it: the organization
+/// the runner accounts the instance to, the user (per user variables and instance), the gateway
+/// session (per session instance) and the downstream request headers a `request_header` entry
+/// reads, by lower case name and without the headers that carried gateway credentials.
+#[derive(Clone, Default)]
+pub struct CallerScope {
+    pub org: Option<OrgId>,
+    pub user: Option<UserId>,
+    pub session: Option<String>,
+    pub headers: BTreeMap<String, SecretValue>,
+}
+
+impl fmt::Debug for CallerScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CallerScope")
+            .field("org", &self.org)
+            .field("user", &self.user)
+            .field("session", &self.session)
+            .field("headers", &self.headers.keys().collect::<Vec<_>>())
+            .finish()
+    }
 }
 
 /// Header names and values for an upstream request. `Debug` shows names only.
@@ -340,6 +536,19 @@ pub enum CredentialSource {
     Org(OrgId),
     User(UserId),
     Passthrough,
+}
+
+impl CredentialSource {
+    /// The source without any identifier, for diagnostics.
+    pub fn name(&self) -> &'static str {
+        match self {
+            CredentialSource::None => "none",
+            CredentialSource::Platform => "platform",
+            CredentialSource::Org(_) => "org",
+            CredentialSource::User(_) => "user",
+            CredentialSource::Passthrough => "passthrough",
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -431,6 +640,15 @@ pub trait UpstreamConnector: Send + Sync {
     ) -> BoxFuture<'a, Result<Arc<dyn UpstreamClient>, ConnectError>>;
 }
 
+/// What a resumed 2026-07-28 `tools/call` carries to the upstream: the upstream's own
+/// `requestState` (only ever the one the gateway sealed and opened again) and the answers the
+/// downstream client gave to the inputs the upstream asked for.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ToolResume {
+    pub request_state: Option<String>,
+    pub input_responses: Option<Value>,
+}
+
 pub trait UpstreamClient: Send + Sync {
     /// The upstream session id to store in the gateway session, when the transport has one.
     fn session_id(&self) -> Option<String>;
@@ -445,8 +663,22 @@ pub trait UpstreamClient: Send + Sync {
         &'a self,
         name: &'a str,
         arguments: Option<Value>,
+        resume: Option<&'a ToolResume>,
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<Value, UpstreamError>>;
+
+    /// The same call with the request `_meta` (a `progressToken`). A transport that cannot carry it
+    /// makes the call without.
+    fn call_tool_with_meta<'a>(
+        &'a self,
+        name: &'a str,
+        arguments: Option<Value>,
+        resume: Option<&'a ToolResume>,
+        _meta: Option<Value>,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<Value, UpstreamError>> {
+        self.call_tool(name, arguments, resume, cancel)
+    }
 
     fn list_prompts<'a>(
         &'a self,
@@ -487,6 +719,19 @@ pub trait UpstreamClient: Send + Sync {
 
     /// Tells the upstream to stop the request with this id.
     fn cancel<'a>(&'a self, request_id: &'a str) -> BoxFuture<'a, Result<(), UpstreamError>>;
+
+    /// `logging/setLevel` at the upstream. A transport without logging refuses it.
+    fn set_level<'a>(
+        &'a self,
+        _level: &'a str,
+        _cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<(), UpstreamError>> {
+        Box::pin(async {
+            Err(UpstreamError::Protocol(
+                "logging is not supported".to_owned(),
+            ))
+        })
+    }
 }
 
 /// Proof of holding a [`TokenLock`]; only the holder can release it.
@@ -611,6 +856,10 @@ pub enum UserCredentialError {
     /// The organization key was shredded or the row does not open under its binding.
     #[error("credential cannot be opened")]
     Unreadable,
+    /// The organization key to create is not wrapped by the active KEK (a rotation is in
+    /// progress); nothing was written and a retry succeeds.
+    #[error("the organization data key is not wrapped by the active kek")]
+    StaleKek,
     #[error("database error: {0}")]
     Db(String),
 }
@@ -623,25 +872,30 @@ pub trait UpstreamCredentialStore: Send + Sync {
         kind: UserCredentialKind,
     ) -> impl Future<Output = Result<Option<StoredUserCredential>, UserCredentialError>> + Send;
 
-    /// Inserts or replaces the row and returns its new version.
+    /// Inserts or replaces the row and returns its new version. The audit row of the write is
+    /// stored in the same transaction.
     fn put(
         &self,
         credential: &NewUserCredential,
+        audit: &AuditEntry,
     ) -> impl Future<Output = Result<u64, UserCredentialError>> + Send;
 
     /// Replaces the row only if it still has `expected_version` (one `UPDATE .. WHERE version`),
-    /// so of two concurrent refreshers exactly one stores.
+    /// so of two concurrent refreshers exactly one stores. A refresh rotation is a system write,
+    /// not an administrative event, and carries no audit row.
     fn put_if_version(
         &self,
         credential: &NewUserCredential,
         expected_version: u64,
     ) -> impl Future<Output = Result<PutOutcome, UserCredentialError>> + Send;
 
+    /// Deletes the row; when a row existed its audit row is stored in the same transaction.
     fn delete(
         &self,
         user: UserId,
         server: McpServerId,
         kind: UserCredentialKind,
+        audit: &AuditEntry,
     ) -> impl Future<Output = Result<bool, UserCredentialError>> + Send;
 
     fn list_for_server(
@@ -670,19 +924,23 @@ pub trait UserVariableStore: Send + Sync {
         server: McpServerId,
     ) -> impl Future<Output = Result<Option<StoredUserVariables>, UserCredentialError>> + Send;
 
-    /// Replaces the user's whole set and returns the new version.
+    /// Replaces the user's whole set and returns the new version. The audit row of the write is
+    /// stored in the same transaction.
     fn put(
         &self,
         user: UserId,
         org: OrgId,
         server: McpServerId,
         values: &Resolved,
+        audit: &AuditEntry,
     ) -> impl Future<Output = Result<u64, UserCredentialError>> + Send;
 
+    /// Deletes the set; when one existed its audit row is stored in the same transaction.
     fn delete(
         &self,
         user: UserId,
         server: McpServerId,
+        audit: &AuditEntry,
     ) -> impl Future<Output = Result<bool, UserCredentialError>> + Send;
 }
 
@@ -1108,6 +1366,15 @@ pub trait UpstreamTokens: Send + Sync {
         subject: &SubjectToken,
         client: &OAuthClientSecret,
     ) -> impl Future<Output = Result<SecretValue, UpstreamTokenError>> + Send;
+
+    /// A JWT the gateway signs for `server` (a `jwt_signer` server) with `key`, on behalf of the
+    /// caller `sub`. Everything else in the token comes from the server's configuration.
+    fn jwt_signer(
+        &self,
+        server: &McpServerDef,
+        key: &ClientKey,
+        sub: &str,
+    ) -> Result<SecretValue, UpstreamTokenError>;
 }
 
 /// What launching a stdio server needs, resolved for one call: the spec version, the instance
@@ -1248,4 +1515,199 @@ pub trait McpSettingsRepo: Send + Sync {
         value: &Value,
         expected: Option<u64>,
     ) -> impl Future<Output = Result<StoredMcpSettings, McpSettingsRepoError>> + Send;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ServerRepoError {
+    #[error("the server does not exist")]
+    NotFound,
+    #[error("a live server with this name already exists in the same owner scope")]
+    NameTaken,
+    #[error("another live server already uses this short prefix")]
+    PrefixTaken,
+    #[error("the server changed since it was read")]
+    VersionConflict,
+    #[error("the settings are not valid for this server")]
+    InvalidSettings,
+    #[error("the server is not waiting for a decision")]
+    NotReviewable,
+    #[error("the idempotency key was used with a different request")]
+    IdempotencyMismatch,
+    #[error("the server already has an upstream OAuth client")]
+    OauthClientExists,
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+/// Management of server rows (design §8.10.15). Every write bumps the revision of the owner scope
+/// and writes its audit entry in the same transaction.
+pub trait McpServerRepo: Send + Sync {
+    fn get(
+        &self,
+        id: McpServerId,
+    ) -> impl Future<Output = Result<Option<crate::config::McpServerRow>, ServerRepoError>> + Send;
+
+    /// The organization a live team belongs to.
+    fn team_org(
+        &self,
+        team: litellm_domain::ids::TeamId,
+    ) -> impl Future<Output = Result<Option<OrgId>, ServerRepoError>> + Send;
+
+    /// The live servers of one owner scope (`None`: the global scope), every approval status.
+    fn list(
+        &self,
+        owner: Option<OrgId>,
+    ) -> impl Future<Output = Result<Vec<crate::config::McpServerRow>, ServerRepoError>> + Send;
+
+    /// Inserts a server. A definition that is `pending_review` records `created_by` as submitter.
+    /// `client` is linked to the new server and `idempotency` recorded in the same transaction;
+    /// when the key made a server before, that server's id is returned and nothing is written.
+    fn create(
+        &self,
+        audit: &AuditEntry,
+        id: McpServerId,
+        def: &McpServerDef,
+        created_by: UserId,
+        client: Option<&crate::mcp_server_ops::PromotedOAuthClient>,
+        idempotency: Option<&crate::idempotency::IdempotencyKey>,
+    ) -> impl Future<Output = Result<McpServerId, ServerRepoError>> + Send;
+
+    /// Writes the mutable part of the definition (alias, short prefix, url, protocol, auth, static
+    /// and forwarded headers, visibility, network exposure) and the settings (features, timeout, rpm,
+    /// concurrency) when the stored version is `expected`, and raises the version and the config
+    /// version. A default sampling model group the server's owner cannot use is
+    /// `InvalidSettings`.
+    fn update(
+        &self,
+        audit: &AuditEntry,
+        id: McpServerId,
+        def: &McpServerDef,
+        settings: &crate::config::ServerSettings,
+        expected_version: u64,
+        updated_by: UserId,
+    ) -> impl Future<Output = Result<crate::config::McpServerRow, ServerRepoError>> + Send;
+
+    fn delete(
+        &self,
+        audit: &AuditEntry,
+        id: McpServerId,
+    ) -> impl Future<Output = Result<(), ServerRepoError>> + Send;
+
+    /// Decides a submission: `approve` makes it `active` (from `pending_review` or `rejected`) and
+    /// raises the config version, rejecting needs `pending_review`.
+    fn review(
+        &self,
+        audit: &AuditEntry,
+        id: McpServerId,
+        reviewer: UserId,
+        approve: bool,
+        notes: Option<&str>,
+    ) -> impl Future<Output = Result<crate::config::McpServerRow, ServerRepoError>> + Send;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ToolsetRepoError {
+    #[error("the toolset does not exist")]
+    NotFound,
+    #[error("a toolset with this name already exists in the same owner scope")]
+    NameTaken,
+    #[error("the toolset changed since it was read")]
+    VersionConflict,
+    #[error("a listed server does not exist or is not visible to the toolset")]
+    UnknownServer,
+    #[error("the toolset is still granted")]
+    InUse,
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+/// Management of toolsets (design §8.10.7). A write bumps the revision of the owner scope and
+/// writes its audit entry in the same transaction.
+pub trait McpToolsetRepo: Send + Sync {
+    fn get(
+        &self,
+        id: litellm_domain::ids::McpToolsetId,
+    ) -> impl Future<Output = Result<Option<crate::config::McpToolsetRow>, ToolsetRepoError>> + Send;
+
+    fn list(
+        &self,
+        owner: Option<OrgId>,
+    ) -> impl Future<Output = Result<Vec<crate::config::McpToolsetRow>, ToolsetRepoError>> + Send;
+
+    fn create(
+        &self,
+        audit: &AuditEntry,
+        id: litellm_domain::ids::McpToolsetId,
+        owner: Option<OrgId>,
+        name: &str,
+        tools: &litellm_domain::mcp::permission::ToolsetDef,
+    ) -> impl Future<Output = Result<(), ToolsetRepoError>> + Send;
+
+    fn replace_tools(
+        &self,
+        audit: &AuditEntry,
+        id: litellm_domain::ids::McpToolsetId,
+        expected_version: u64,
+        tools: &litellm_domain::mcp::permission::ToolsetDef,
+    ) -> impl Future<Output = Result<crate::config::McpToolsetRow, ToolsetRepoError>> + Send;
+
+    fn delete(
+        &self,
+        audit: &AuditEntry,
+        id: litellm_domain::ids::McpToolsetId,
+    ) -> impl Future<Output = Result<(), ToolsetRepoError>> + Send;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("directory error: {0}")]
+pub struct DirectoryError(pub String);
+
+/// The roles users hold now, as `authz::owner_reach` takes them (every role row with the
+/// organization of its membership, `None` for a platform role), read from the database and never
+/// from a request. A user that does not exist has no entry.
+/// The role rows of each user, with the organization of each membership.
+pub type HeldRoles = BTreeMap<UserId, Vec<(litellm_domain::authz::RoleGrant, Option<OrgId>)>>;
+
+pub trait UserRoles: Send + Sync {
+    fn held(
+        &self,
+        users: &[UserId],
+    ) -> impl Future<Output = Result<HeldRoles, DirectoryError>> + Send;
+}
+
+/// What the public registry shows of one server: the name and the description, nothing that
+/// reaches the upstream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicServer {
+    pub name: String,
+    pub description: Option<String>,
+}
+
+/// The active, undeleted global servers marked `public_listing` whose network exposure is
+/// `public`, ordered by name.
+pub trait PublicServers: Send + Sync {
+    fn list(&self) -> impl Future<Output = Result<Vec<PublicServer>, DirectoryError>> + Send;
+}
+
+/// The OAuth client a server's authorization code flow runs as, the one `mcp_servers.oauth_client_id`
+/// names: where the user authorizes, the client id, and the credential row holding the client
+/// secret (absent for a public client).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpstreamOAuthClient {
+    pub issuer: url::Url,
+    pub client_id: String,
+    pub credential_id: Option<litellm_domain::ids::CredentialId>,
+    pub redirect_uris: Vec<String>,
+    /// How the client authenticates at the token endpoint, as registered.
+    pub auth_method: litellm_domain::mcp::auth::ClientAuthMethod,
+}
+
+/// Reads the registered upstream OAuth client of a server.
+pub trait UpstreamOAuthClients: Send + Sync {
+    /// The client of `server`; `None` when the server has none registered or it expired, in which
+    /// case no user can have authorized yet.
+    fn for_server(
+        &self,
+        server: McpServerId,
+    ) -> impl Future<Output = Result<Option<UpstreamOAuthClient>, UserCredentialError>> + Send;
 }

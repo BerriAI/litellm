@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (extract(epoch FROM max(event_at)) * 1000000)::bigint AS \"us!\"\n                 FROM spend_events WHERE request_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "us!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "00e14a7406cf30f03d41d156f5874f9cb5e242e0de0ff8eec88756ae78bd091a"
+}

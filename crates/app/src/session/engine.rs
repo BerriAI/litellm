@@ -14,8 +14,8 @@ use futures_util::{SinkExt, StreamExt};
 use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::admission::models::{Resolution, ResolvedModel};
 use litellm_domain::billing::{
-    CallEnd, ChargePolicy, OperationRole, PartialEvidence, PartialReason, SafetyFactor,
-    SettlementBasis, SettlementContract, Slot, UsageOrigin,
+    CallEnd, OperationRole, PartialEvidence, PartialReason, SafetyFactor, SettlementBasis,
+    SettlementContract, Slot, UsageOrigin,
 };
 use litellm_domain::cost::apply::PricingContext;
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
@@ -50,11 +50,10 @@ use super::{
 use crate::admission::{AdmissionFailure, AdmissionShape, CallPlan, NotArmed, PlannedOp, Ticket};
 use crate::auth::{Principal, resolve_requested_model};
 use crate::billing::{Pricing, settle_item_for_end, settle_item_partial};
-use crate::catalog::lookup;
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
 use crate::inference::{
-    PipelineServices, deployment_url, price_version, settle_with_retries, zero_bound,
+    PipelineServices, charge_of, deployment_url, price_version, settle_with_retries, zero_bound,
 };
 use crate::router::{
     AttemptFailure, AttemptOutcome, DeploymentNeeds, InFlight, RouteDecision, RouteRequest,
@@ -136,6 +135,9 @@ struct Live {
     price: PriceVersion,
     prices: Prices,
     adjustments: Adjustments,
+    /// The instant the session's prices were resolved at (its open): every window is bounded and
+    /// settled under them, and records it.
+    priced_at: jiff::Timestamp,
     context_tokens: Option<u64>,
     bound: UpperBound,
     unboundable: Option<Unboundable>,
@@ -231,18 +233,21 @@ impl<S: SessionEndpoint, A: ApiAuthentication + 'static> SessionPipeline<S, A> {
         let (deployment, in_flight, probe) =
             (decision.deployment, decision.in_flight, decision.probe);
         let overrides = S::session_overrides(&deployment, &inbound.query);
-        let entry = snapshot.catalog.as_deref().and_then(|catalog| {
-            lookup(
-                catalog,
-                &deployment.provider,
-                &upstream_model_of(&deployment, requested.captured.as_deref()),
-            )
-        });
-        let prices = entry.map(|e| e.lowered.prices.clone()).unwrap_or_default();
+        let priced_at = self.svc.clock.now();
+        let entry = snapshot.priced_entry(
+            &deployment,
+            &upstream_model_of(&deployment, requested.captured.as_deref()),
+            priced_at,
+        );
+        let prices = entry
+            .as_ref()
+            .map(|e| e.lowered.prices.clone())
+            .unwrap_or_default();
         let adjustments = entry
+            .as_ref()
             .map(|e| e.lowered.adjustments.clone())
             .unwrap_or_default();
-        let context_tokens = entry.and_then(|e| e.capabilities.max_input_tokens);
+        let context_tokens = entry.as_ref().and_then(|e| e.capabilities.max_input_tokens);
         let mut live = Live {
             request_id: inbound.request_id,
             principal,
@@ -252,6 +257,7 @@ impl<S: SessionEndpoint, A: ApiAuthentication + 'static> SessionPipeline<S, A> {
             price,
             prices,
             adjustments,
+            priced_at,
             context_tokens,
             bound: zero_bound(price),
             unboundable: None,
@@ -300,9 +306,11 @@ impl<S: SessionEndpoint, A: ApiAuthentication + 'static> SessionPipeline<S, A> {
                 deadline_ms: now_ms.saturating_add(budget_ms),
             },
             tags: Vec::new(),
+            user_agent: None,
             region: None,
             excluded: &excluded,
             resources: &resources,
+            lar1: None,
         };
         Ok(svc.router.route(&request).await?)
     }
@@ -489,8 +497,9 @@ impl<S: SessionEndpoint, A: ApiAuthentication + 'static> SessionPipeline<S, A> {
             origin: UsageOrigin::User,
             resource: ResourceRef::ModelGroup(live.requested.group),
             contract: SettlementContract::Metered,
-            charge: ChargePolicy::Billable,
+            charge: charge_of(Some(&live.deployment)),
             bound: live.bound.clone(),
+            priced_at: live.priced_at,
         };
         self.plan(
             live,

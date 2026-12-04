@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO cost_adjustments\n               (id, provider, model_group_id, margin, discount, effective_from, effective_to,\n                overrides_revision, created_by)\n             VALUES ($1, $2, $3, $4, $5,\n                     timestamptz 'epoch' + $6::bigint * interval '1 microsecond',\n                     timestamptz 'epoch' + $7::bigint * interval '1 microsecond', $8, $9)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Numeric",
+        "Numeric",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "990286672ef436fae8105ced2ec41162e2182833425182ee4a3d402a34e82af9"
+}

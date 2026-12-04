@@ -11,7 +11,9 @@ use jiff::Timestamp;
 use litellm_domain::billing::{AttachedRole, OperationRole, Slot};
 use litellm_domain::integrations::{EventBody, EventKind, IntegrationEvent};
 use litellm_domain::resource::ResourceRef;
-use litellm_domain::usage::event::{ErrorClass, Timeline, UsageEvent, UsageEventStatus};
+use litellm_domain::usage::event::{
+    ErrorClass, RequestEnd, Timeline, UsageEvent, UsageEventStatus,
+};
 use sha2::{Digest, Sha256};
 
 use super::config::Mapper;
@@ -44,6 +46,51 @@ pub fn usage_of(event: &IntegrationEvent) -> Option<Cow<'_, UsageEvent>> {
         EventBody::Usage(usage) => Some(Cow::Borrowed(usage.as_ref())),
         EventBody::Other(value) => serde_json::from_value(value.clone()).ok().map(Cow::Owned),
     }
+}
+
+/// Whether the body of a consumed event is the one its kind carries.
+pub fn readable(event: &IntegrationEvent) -> bool {
+    match event.kind {
+        EventKind::RequestEnd => request_end_of(event).is_some(),
+        _ => usage_of(event).is_some(),
+    }
+}
+
+fn request_end_of(event: &IntegrationEvent) -> Option<RequestEnd> {
+    match &event.body {
+        EventBody::Other(value) => serde_json::from_value(value.clone()).ok(),
+        EventBody::Usage(_) => None,
+    }
+}
+
+/// The `request` root span of a request whose attempts all failed upstream, closed by the event
+/// written where the retries ended. Its id and parent are those the final attempt's event would
+/// give the root, so the attempt spans of the request hang under it.
+fn request_end_spans(end: &RequestEnd, opts: &SynthOptions) -> Vec<Span> {
+    let request = end
+        .parent_request_id
+        .unwrap_or(end.request_id)
+        .ulid()
+        .to_bytes();
+    vec![Span {
+        trace_id: non_zero(end.trace.map_or(request, |trace| trace.trace_id)),
+        span_id: derived("request", request),
+        parent_span_id: end.trace.map(|trace| trace.span_id),
+        name: if opts.legacy_span_names {
+            LEGACY_REQUEST
+        } else {
+            REQUEST
+        }
+        .to_owned(),
+        kind: SpanKind::Server,
+        start_unix_nano: nanos(end.received),
+        end_unix_nano: nanos(end.completed),
+        attributes: vec![(
+            "litellm.request_id".to_owned(),
+            text(end.request_id.to_string()),
+        )],
+        status: SpanStatus::Error,
+    }]
 }
 
 fn nanos(at: Timestamp) -> u64 {
@@ -323,6 +370,9 @@ impl Frame<'_> {
 /// The spans of one usage event, none for a price adjustment (it corrects a cost, the call it
 /// belongs to was exported by its own event) and none for a body that is no usage event.
 pub fn synthesize(event: &IntegrationEvent, opts: &SynthOptions) -> Vec<Span> {
+    if event.kind == EventKind::RequestEnd {
+        return request_end_of(event).map_or_else(Vec::new, |end| request_end_spans(&end, opts));
+    }
     let Some(usage) = usage_of(event) else {
         return Vec::new();
     };

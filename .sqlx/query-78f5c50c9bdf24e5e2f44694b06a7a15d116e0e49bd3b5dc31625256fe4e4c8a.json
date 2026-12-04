@@ -1,0 +1,38 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE service_accounts\n                  SET name = COALESCE($3, name), role = COALESCE($4, role),\n                      status = CASE WHEN $5::boolean IS NULL THEN status\n                                    WHEN $5 THEN 'disabled' ELSE 'active' END,\n                      version = version + 1, updated_at = now()\n                WHERE id = $1 AND version = $2 AND deleted_at IS NULL\n            RETURNING org_id, team_id, version",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "team_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Text",
+        "Text",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "78f5c50c9bdf24e5e2f44694b06a7a15d116e0e49bd3b5dc31625256fe4e4c8a"
+}

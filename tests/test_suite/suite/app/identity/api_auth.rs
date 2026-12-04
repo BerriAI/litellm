@@ -19,7 +19,7 @@ use litellm_app::auth::{
     Selected, Selection,
 };
 use litellm_app::identity::api_auth::{
-    ApiAuthentication, ApiAuthenticator, BearerAuthentication, ExternalAuthentication,
+    ApiAuthentication, ApiAuthenticator, BearerAuthentication, ExternalAuthentication, GrantedMcp,
     IdentityAuth, NoBearerAuth, NoExternalAuth,
 };
 use litellm_app::identity::bearer::TokenAuth;
@@ -27,6 +27,11 @@ use litellm_app::identity::directory::IdentityDirectory;
 use litellm_app::identity::login::{LoginOrchestrator, NoSsoWebhook};
 use litellm_app::identity::sessions::Sessions;
 use litellm_app::license::{Gate, GateCounters, LicenseEvaluator, LicenseHandle, LicenseService};
+use litellm_app::oauth::OAuthErrorKind;
+use litellm_app::oauth::authorize::TeamChoice;
+use litellm_app::oauth::exchange::{
+    AssertionRefusal, AssertionVerifier, IdentityAssertions, PrincipalDirectory,
+};
 use litellm_domain::authz::{
     Action, AdminResource, AuthMethod, Caller, Decision, DenyReason, KeyScope, Role, RoleGrant,
     RoleScope, Target, authorize,
@@ -37,8 +42,8 @@ use litellm_domain::identity::login::JIT_PLACEHOLDER_DOMAIN;
 use litellm_domain::identity::mapping::{MappingMatch, MappingTarget, RoleSync};
 use litellm_domain::identity::provider::{JwtConfig, ProviderKind, ProviderScope, validate_config};
 use litellm_domain::ids::{
-    ApiKeyId, EventId, IdentityProviderId, JwtKeyMappingId, LicenseId, OrgId, RoleMappingId,
-    ServiceAccountId, TeamId, UserId,
+    ApiKeyId, EventId, IdentityProviderId, JwtKeyMappingId, LicenseId, McpServerId, OAuthGrantId,
+    OrgId, RoleMappingId, ServiceAccountId, TeamId, UserId,
 };
 use litellm_domain::license::feature::FeatureId;
 use litellm_infra_http::{HttpClients, HttpConfig};
@@ -70,6 +75,7 @@ use url::Url;
 
 use crate::app::auth::{CountingRepo, Running, random_key, start};
 use crate::app::keys::{Fx, TestClock, body, fixture, request};
+use crate::app::oauth::support::Teams;
 use crate::infra_identity::webhook::{
     Redirected, SECRET, StaticSecrets, loopback_policy, provider_row,
 };
@@ -93,7 +99,6 @@ fn ctx(client: [u8; 4]) -> RequestContext {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn virtual_key_principal_reports_its_method() {
     bounded(async {
         let fx = fixture("api_auth_method").await;
@@ -126,7 +131,6 @@ async fn virtual_key_principal_reports_its_method() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn client_ip_from_context_feeds_failure_throttle() {
     bounded(async {
         let fx = fixture("api_auth_client_ip").await;
@@ -164,7 +168,6 @@ async fn client_ip_from_context_feeds_failure_throttle() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn no_credentials_is_unauthenticated() {
     bounded(async {
         let fx = fixture("api_auth_no_creds").await;
@@ -396,7 +399,6 @@ fn member_grant(team: TeamId) -> Vec<RoleGrant> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn webhook_selects_existing_entities_only() {
     bounded(async {
         let fx = fixture("api_auth_wh_select").await;
@@ -516,7 +518,109 @@ async fn webhook_selects_existing_entities_only() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
+async fn an_owner_seat_is_a_keyless_inference_principal_of_an_owner_who_can_still_act() {
+    use litellm_app::auth::{OwnerSeats, SeatOwner};
+    bounded(async {
+        let fx = fixture("api_auth_owner_seat").await;
+        let sa =
+            fx.h.tenancy
+                .create_service_account(
+                    &fx.admin,
+                    NewServiceAccount {
+                        team: fx.team,
+                        name: "bot".to_owned(),
+                        role: Role::Member,
+                    },
+                )
+                .await
+                .unwrap();
+        let elsewhere = fx.h.team(fx.org, "elsewhere").await;
+        let (owner, team, org) = (fx.owner, fx.team, fx.org);
+        let run = start(&fx, "api_auth_owner_seat", AuthConfig::default()).await;
+        let auth = run.authenticator();
+
+        let by_user = auth
+            .owner_seat(SeatOwner::User { user: owner, team })
+            .await
+            .unwrap();
+        assert_eq!(by_user.key, None);
+        assert_eq!(by_user.user, Some(owner));
+        assert_eq!((by_user.org, by_user.team), (org, team));
+        assert_eq!(by_user.scopes, BTreeSet::from([KeyScope::Inference]));
+        assert!(by_user.facts.key.is_none() && by_user.membership.is_some());
+
+        let by_account = auth
+            .owner_seat(SeatOwner::ServiceAccount(sa))
+            .await
+            .unwrap();
+        assert_eq!(
+            (by_account.key, by_account.user, by_account.team),
+            (None, None, team)
+        );
+        assert_eq!(by_account.service_account, Some(sa));
+        assert_eq!(by_account.scopes, BTreeSet::from([KeyScope::Inference]));
+
+        for (who, seat) in [
+            (
+                "a user with no membership covering the team",
+                SeatOwner::User {
+                    user: owner,
+                    team: elsewhere,
+                },
+            ),
+            (
+                "a user that does not exist",
+                SeatOwner::User {
+                    user: UserId::new(Ulid::new()),
+                    team,
+                },
+            ),
+            (
+                "a service account that does not exist",
+                SeatOwner::ServiceAccount(ServiceAccountId::new(Ulid::new())),
+            ),
+        ] {
+            assert!(
+                matches!(
+                    auth.owner_seat(seat).await,
+                    Err(AuthError::Unauthenticated | AuthError::Forbidden)
+                ),
+                "{who} has no seat"
+            );
+        }
+
+        sqlx::query!(
+            "UPDATE users SET status = 'disabled' WHERE id = $1",
+            to_uuid(owner.ulid())
+        )
+        .execute(&fx.h.pool)
+        .await
+        .unwrap();
+        sqlx::query!(
+            "UPDATE service_accounts SET status = 'disabled' WHERE id = $1",
+            to_uuid(sa.ulid())
+        )
+        .execute(&fx.h.pool)
+        .await
+        .unwrap();
+        for (who, seat) in [
+            ("a disabled user", SeatOwner::User { user: owner, team }),
+            ("a disabled service account", SeatOwner::ServiceAccount(sa)),
+        ] {
+            assert!(
+                matches!(
+                    auth.owner_seat(seat).await,
+                    Err(AuthError::Unauthenticated | AuthError::Forbidden)
+                ),
+                "{who} has no seat"
+            );
+        }
+        run.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn webhook_cannot_escalate() {
     bounded(async {
         let fx = fixture("api_auth_wh_escalate").await;
@@ -583,7 +687,6 @@ async fn webhook_cannot_escalate() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn webhook_timeout_fails_closed() {
     bounded(async {
         let fx = fixture("api_auth_wh_timeout").await;
@@ -633,7 +736,6 @@ async fn webhook_timeout_fails_closed() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn webhook_does_not_receive_raw_credential_by_default() {
     bounded(async {
         let fx = fixture("api_auth_wh_raw").await;
@@ -683,7 +785,6 @@ async fn webhook_does_not_receive_raw_credential_by_default() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn webhook_receives_only_allowlisted_headers() {
     bounded(async {
         let fx = fixture("api_auth_wh_headers").await;
@@ -714,7 +815,6 @@ async fn webhook_receives_only_allowlisted_headers() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn webhook_results_are_cached_by_credential_digest() {
     bounded(async {
         let fx = fixture("api_auth_wh_cache").await;
@@ -790,7 +890,6 @@ fn http_context(peer: [u8; 4], headers: &[(&str, &str)], names: &[&str]) -> Requ
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn trusted_headers_from_untrusted_peer_are_stripped() {
     bounded(async {
         let fx = fixture("api_auth_th_strip").await;
@@ -880,7 +979,6 @@ async fn trusted_headers_from_untrusted_peer_are_stripped() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn trusted_header_role_is_never_read() {
     bounded(async {
         let fx = fixture("api_auth_th_role").await;
@@ -921,7 +1019,6 @@ async fn trusted_header_role_is_never_read() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn shadow_providers_never_authenticate() {
     bounded(async {
         let fx = fixture("api_auth_shadow").await;
@@ -970,7 +1067,6 @@ async fn shadow_providers_never_authenticate() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn directory_serves_only_active_providers_by_kind() {
     bounded(async {
         let fx = fixture("api_auth_dir_shadow").await;
@@ -1022,7 +1118,6 @@ async fn directory_serves_only_active_providers_by_kind() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn webhook_denials_count_against_the_source_ip() {
     bounded(async {
         let fx = fixture("api_auth_wh_throttle").await;
@@ -1059,7 +1154,6 @@ async fn webhook_denials_count_against_the_source_ip() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unavailable_entities_are_refused_on_both_paths() {
     bounded(async {
         let fx = fixture("api_auth_unavailable").await;
@@ -1190,7 +1284,6 @@ async fn unavailable_entities_are_refused_on_both_paths() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn directory_serves_no_disabled_provider() {
     bounded(async {
         let fx = fixture("api_auth_dir_disabled").await;
@@ -1322,6 +1415,7 @@ type Tokens = TokenAuth<
     Gate<PgLicenseRepo, UlidGen>,
     TestClock,
 >;
+type Assertions = IdentityAssertions<PgIdentityRepo, RedirectedJwks, Orch, Teams>;
 type TokenApi =
     ApiAuthenticator<CountingRepo, RedisLimiter, TestClock, UlidGen, NoExternalAuth, Tokens>;
 
@@ -1335,6 +1429,7 @@ struct JwtRig {
     keys: TestKeys,
     service: LicenseService<PgLicenseRepo, Ed25519Verifier, UlidGen>,
     evaluator: LicenseEvaluator<PgLicenseRepo, Ed25519Verifier>,
+    assertions: Assertions,
     _redis: TestRedis,
 }
 
@@ -1384,9 +1479,17 @@ impl JwtRig {
             ),
             directory.clone(),
             fx.clock.clone(),
+            Arc::new(litellm_infra_postgres::audit::PgAuditSink::new(&fx.h.pools)),
         );
+        let sessions = Arc::new(sessions);
         let orchestrator =
-            LoginOrchestrator::new(Arc::new(sessions), handle, UlidGen, NoSsoWebhook);
+            LoginOrchestrator::new(Arc::clone(&sessions), handle.clone(), UlidGen, NoSsoWebhook);
+        let exchange_users = Arc::new(LoginOrchestrator::new(
+            sessions,
+            handle,
+            UlidGen,
+            NoSsoWebhook,
+        ));
         let http = HttpClients::new(HttpConfig::default()).unwrap();
         let jwks = RedirectedJwks {
             inner: JwtVerifier::with_settings(
@@ -1406,6 +1509,16 @@ impl JwtRig {
                 request_timeout: Duration::from_secs(5),
                 ..IntrospectionSettings::default()
             },
+        );
+        let assertions = IdentityAssertions::new(
+            directory.clone(),
+            jwks.clone(),
+            exchange_users,
+            Teams(vec![TeamChoice {
+                id: fx.team,
+                name: "core".to_owned(),
+            }]),
+            Arc::new(gate.clone()),
         );
         let tokens = TokenAuth::new(
             directory.clone(),
@@ -1427,6 +1540,7 @@ impl JwtRig {
             keys,
             service,
             evaluator,
+            assertions,
             _redis: session_redis,
         }
     }
@@ -1657,7 +1771,6 @@ fn jwt_method(provider: IdentityProviderId) -> AuthMethod {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn jwt_principal_is_keyless_with_team_limits() {
     bounded(async {
         let rig = JwtRig::new("api_auth_jwt_keyless").await;
@@ -1702,7 +1815,6 @@ async fn jwt_principal_is_keyless_with_team_limits() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unregistered_user_and_team_follow_the_provider() {
     bounded(async {
         let rig = JwtRig::new("api_auth_jwt_unregistered").await;
@@ -1746,7 +1858,6 @@ async fn unregistered_user_and_team_follow_the_provider() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn org_provider_cannot_map_other_org_team_or_key() {
     bounded(async {
         let rig = JwtRig::new("api_auth_jwt_org_scope").await;
@@ -1851,7 +1962,6 @@ async fn org_provider_cannot_map_other_org_team_or_key() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn multi_tenant_issuer_requires_tenant_pin() {
     bounded(async {
         let rig = JwtRig::new("api_auth_jwt_tenant").await;
@@ -1897,7 +2007,6 @@ async fn multi_tenant_issuer_requires_tenant_pin() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn jwt_key_mapping_uses_mapped_key_limits() {
     bounded(async {
         let rig = JwtRig::new("api_auth_jwt_key_map").await;
@@ -1959,7 +2068,144 @@ async fn jwt_key_mapping_uses_mapped_key_limits() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
+async fn exchange_assertions_are_judged_like_bearer_tokens_and_a_mapping_selects_the_key() {
+    bounded(async {
+        let rig = JwtRig::new("api_auth_exchange_assertions").await;
+        let audiences = [AUD.to_owned()];
+        let now = rig.fx.clock.now();
+        let provider = rig
+            .jwt_provider(None, json!({"team_id": "team"}), json!({}), Role::Member)
+            .await;
+        rig.link(provider, rig.fx.owner, "alice").await;
+        let team = rig.fx.team.to_string();
+        let token = |extra: Value| SecretValue::new(rig.jwt(extra));
+
+        // Without the licence of the JWT authentication nothing is accepted.
+        assert_eq!(
+            rig.assertions
+                .verify(&token(json!({"team": team})), Some(&audiences), now)
+                .await
+                .unwrap_err(),
+            AssertionRefusal::Invalid
+        );
+        rig.grant(&["jwt_auth", "jwt_key_mapping"], json!({})).await;
+
+        let verified = rig
+            .assertions
+            .verify(&token(json!({"team": team})), Some(&audiences), now)
+            .await
+            .unwrap();
+        assert_eq!(
+            (verified.provider, verified.subject.as_str()),
+            (provider, "alice")
+        );
+        assert!(verified.expires_at > now);
+
+        // An ID-JAG names an audience of the gateway's: a token for another one is refused, a
+        // subject token of a token exchange leaves the audience to the provider.
+        let elsewhere = ["https://other.example.test".to_owned()];
+        assert_eq!(
+            rig.assertions
+                .verify(&token(json!({})), Some(&elsewhere), now)
+                .await
+                .unwrap_err(),
+            AssertionRefusal::Invalid
+        );
+        assert!(
+            rig.assertions
+                .verify(&token(json!({})), None, now)
+                .await
+                .is_ok()
+        );
+        for refused in [
+            SecretValue::new(rig.tampered(json!({}))),
+            SecretValue::new("not-a-jwt"),
+        ] {
+            assert_eq!(
+                rig.assertions
+                    .verify(&refused, Some(&audiences), now)
+                    .await
+                    .unwrap_err(),
+                AssertionRefusal::Invalid
+            );
+        }
+
+        // Without a mapping the claims select the linked user and the team they name.
+        assert!(rig.assertions.mapped(&verified).await.unwrap().is_none());
+        let principal = rig.assertions.by_claims(&verified).await.unwrap().unwrap();
+        assert_eq!(
+            (principal.user, principal.team, principal.key),
+            (rig.fx.owner, rig.fx.team, None)
+        );
+        let stranger = rig
+            .assertions
+            .verify(
+                &token(json!({"sub": "mallory", "team": team})),
+                Some(&audiences),
+                now,
+            )
+            .await
+            .unwrap();
+        assert!(
+            rig.assertions.by_claims(&stranger).await.unwrap().is_none(),
+            "a subject nobody linked is no gateway user"
+        );
+
+        // A mapping row decides first: the principal is the mapped key's owner and team, and the
+        // key rides along so its limits apply.
+        let issued = rig.fx.issue("mapped").await;
+        let mapping = JwtKeyMappingRow {
+            id: JwtKeyMappingId::new(Ulid::new()),
+            provider_id: provider,
+            claim_name: "client_id".to_owned(),
+            claim_value: "svc-a".to_owned(),
+            key_id: issued.key,
+            created_by: "test".to_owned(),
+            version: 1,
+        };
+        rig.repo
+            .create_jwt_key_mapping(&mapping_audit(), &mapping, None)
+            .await
+            .unwrap();
+        let mapped_assertion = rig
+            .assertions
+            .verify(&token(json!({"client_id": "svc-a"})), Some(&audiences), now)
+            .await
+            .unwrap();
+        let mapped = rig
+            .assertions
+            .mapped(&mapped_assertion)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (mapped.user, mapped.team, mapped.key),
+            (rig.fx.owner, rig.fx.team, Some(issued.key))
+        );
+
+        // A key that is revoked, like one blocked or expired, is refused, not replaced by the
+        // claim user.
+        sqlx::query!(
+            "UPDATE api_keys SET state = 'revoked' WHERE id = $1",
+            to_uuid(issued.key.ulid())
+        )
+        .execute(&rig.fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rig.assertions
+                .mapped(&mapped_assertion)
+                .await
+                .unwrap_err()
+                .kind,
+            OAuthErrorKind::InvalidGrant
+        );
+        rig.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn jwt_verdict_is_cached_for_sixty_seconds() {
     bounded(async {
         let rig = JwtRig::new("api_auth_jwt_cache").await;
@@ -2005,7 +2251,6 @@ async fn jwt_verdict_is_cached_for_sixty_seconds() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn format_match_but_invalid_never_falls_through() {
     bounded(async {
         let rig = JwtRig::new("api_auth_jwt_no_fallthrough").await;
@@ -2054,7 +2299,6 @@ async fn format_match_but_invalid_never_falls_through() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unlicensed_jwt_auth_blocks_but_virtual_keys_work() {
     bounded(async {
         let rig = JwtRig::new("api_auth_jwt_unlicensed").await;
@@ -2091,7 +2335,6 @@ async fn unlicensed_jwt_auth_blocks_but_virtual_keys_work() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unlicensed_jwt_key_mapping_blocks_only_the_mapping() {
     bounded(async {
         let rig = JwtRig::new("api_auth_jwt_unlicensed_map").await;
@@ -2134,7 +2377,6 @@ async fn unlicensed_jwt_key_mapping_blocks_only_the_mapping() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn jwks_outage_is_503_and_bad_tokens_count_against_the_ip() {
     bounded(async {
         let rig = JwtRig::new("api_auth_jwt_outage").await;
@@ -2186,7 +2428,6 @@ async fn jwks_outage_is_503_and_bad_tokens_count_against_the_ip() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn shadow_jwt_provider_never_authenticates() {
     bounded(async {
         let rig = JwtRig::new("api_auth_jwt_shadow").await;
@@ -2219,7 +2460,6 @@ async fn shadow_jwt_provider_never_authenticates() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn jwt_scopes_are_gated_and_intersect_the_roles() {
     bounded(async {
         let rig = JwtRig::new("api_auth_jwt_scopes").await;
@@ -2266,7 +2506,6 @@ async fn jwt_scopes_are_gated_and_intersect_the_roles() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn jwt_roles_go_through_mappings_and_the_provider_ceiling() {
     bounded(async {
         let rig = JwtRig::new("api_auth_jwt_roles").await;
@@ -2322,7 +2561,6 @@ async fn jwt_roles_go_through_mappings_and_the_provider_ceiling() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn user_id_upsert_is_a_hard_limit_jit_with_no_verified_placeholder() {
     bounded(async {
         let rig = JwtRig::new("api_auth_jwt_upsert").await;
@@ -2377,7 +2615,6 @@ async fn user_id_upsert_is_a_hard_limit_jit_with_no_verified_placeholder() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn introspection_active_and_cache() {
     bounded(async {
         let rig = JwtRig::new("api_auth_introspect").await;
@@ -2464,7 +2701,6 @@ async fn introspection_active_and_cache() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn introspection_endpoint_failure_is_503() {
     bounded(async {
         let rig = JwtRig::new("api_auth_introspect_down").await;
@@ -2503,7 +2739,6 @@ async fn introspection_endpoint_failure_is_503() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn introspection_role_field_is_not_trusted() {
     bounded(async {
         let rig = JwtRig::new("api_auth_introspect_role").await;
@@ -2530,7 +2765,6 @@ async fn introspection_role_field_is_not_trusted() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn introspection_checks_what_it_is_configured_to_check() {
     bounded(async {
         let rig = JwtRig::new("api_auth_introspect_checks").await;
@@ -2597,7 +2831,6 @@ async fn introspection_checks_what_it_is_configured_to_check() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn tokens_never_reach_logs_or_errors() {
     bounded(async {
         let rig = JwtRig::new("api_auth_jwt_secrecy").await;
@@ -2653,7 +2886,6 @@ async fn tokens_never_reach_logs_or_errors() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[serial_test::serial(pg_heavy)]
 async fn introspection_active_and_cache_keycloak() {
     let Some(admin) = litellm_test_suite::keycloak::KeycloakAdmin::connect(
         "app::identity::api_auth::introspection_active_and_cache_keycloak",
@@ -2713,7 +2945,6 @@ fn org_jwt_config(rig: &JwtRig, extra: Value) -> Value {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn jwt_fallback_team_is_confined_to_the_provider_org() {
     bounded(async {
         let rig = JwtRig::new("api_auth_jwt_fallback_scope").await;
@@ -2767,7 +2998,6 @@ async fn jwt_fallback_team_is_confined_to_the_provider_org() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn default_team_outside_the_provider_org_is_refused() {
     bounded(async {
         let rig = JwtRig::new("api_auth_jwt_default_scope").await;
@@ -2809,7 +3039,6 @@ async fn default_team_outside_the_provider_org_is_refused() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn verdict_cache_is_dropped_when_the_directory_is_rebuilt() {
     bounded(async {
         let rig = JwtRig::new("api_auth_jwt_cache_generation").await;
@@ -2846,7 +3075,6 @@ async fn verdict_cache_is_dropped_when_the_directory_is_rebuilt() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_removed_issuer_does_not_keep_its_jwt_verdict() {
     bounded(async {
         let rig = JwtRig::new("api_auth_jwt_cache_method").await;
@@ -2893,7 +3121,6 @@ async fn no_bearer_and_no_external_methods_fail_closed() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_shared_authenticator_answers_like_the_one_it_wraps() {
     bounded(async {
         let fx = fixture("api_auth_arc").await;
@@ -2920,7 +3147,6 @@ async fn a_shared_authenticator_answers_like_the_one_it_wraps() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn fallback_after_keys_asks_the_webhook_only_after_the_key_is_refused() {
     bounded(async {
         let fx = fixture("api_auth_wh_fallback").await;
@@ -2977,7 +3203,6 @@ async fn map_groups(rig: &JwtRig, provider: IdentityProviderId, groups: &[&str])
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn role_claims_of_every_scalar_shape_are_matched_as_text_and_other_shapes_are_ignored() {
     bounded(async {
         let rig = JwtRig::new("api_auth_jwt_claim_shapes").await;
@@ -3028,7 +3253,6 @@ async fn role_claims_of_every_scalar_shape_are_matched_as_text_and_other_shapes_
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn email_verified_as_text_is_honored_only_when_it_says_true() {
     bounded(async {
         let rig = JwtRig::new("api_auth_jwt_email_verified_text").await;
@@ -3117,7 +3341,6 @@ async fn scoped_key(fx: &Fx, idem: &str, scopes: &[KeyScope]) -> (ApiKeyId, Secr
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn mcp_key_needs_mcp_scope_and_inference_only_key_is_forbidden() {
     bounded(async {
         let fx = fixture("api_auth_mcp_scope").await;
@@ -3146,7 +3369,6 @@ async fn mcp_key_needs_mcp_scope_and_inference_only_key_is_forbidden() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn inference_key_without_mcp_scope_cannot_use_mcp_and_mcp_key_cannot_infer() {
     bounded(async {
         let fx = fixture("api_auth_mcp_both_ways").await;
@@ -3191,7 +3413,6 @@ async fn inference_key_without_mcp_scope_cannot_use_mcp_and_mcp_key_cannot_infer
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn scope_denied_key_is_not_cached() {
     bounded(async {
         let fx = fixture("api_auth_mcp_not_cached").await;
@@ -3224,7 +3445,6 @@ async fn scope_denied_key_is_not_cached() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn entity_selected_by_an_external_method_needs_the_mcp_scope_too() {
     bounded(async {
         let fx = fixture("api_auth_mcp_selected").await;
@@ -3266,8 +3486,186 @@ async fn entity_selected_by_an_external_method_needs_the_mcp_scope_too() {
     .await;
 }
 
+fn granted(entity: Selected, grant: OAuthGrantId) -> GrantedMcp {
+    GrantedMcp {
+        selection: Selection {
+            method: AuthMethod::GatewayOAuth { grant },
+            entity,
+            scopes: BTreeSet::from([KeyScope::Mcp]),
+            scope_org: None,
+        },
+        client_id: Some("client-1".to_owned()),
+        upstream_credential: None,
+        consumed: HashSet::new(),
+    }
+}
+
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
+async fn a_grant_for_a_key_carries_the_keys_standing_and_ends_with_the_key() {
+    bounded(async {
+        let fx = fixture("api_auth_granted_key").await;
+        let (inference_key, _) = scoped_key(&fx, "inf", &[KeyScope::Inference]).await;
+        let (key, secret) = scoped_key(&fx, "mcp", &[KeyScope::Mcp]).await;
+        let run = start(&fx, "api_auth_granted_key", AuthConfig::default()).await;
+        let api = ApiAuthenticator::new(run.authenticator());
+        let here = mcp_ctx();
+        let grant = OAuthGrantId::new(Ulid::new());
+
+        // The grant is admitted as the key itself: same identity, limits, network controls and
+        // admission settings as a call with the key's own secret, only the method differs.
+        let own = api
+            .authenticate_mcp(&gateway_only(&secret), &here)
+            .await
+            .unwrap();
+        let via_grant = api
+            .authenticate_granted_mcp(granted(Selected::Key(key), grant), &here)
+            .await
+            .unwrap();
+        let (a, b) = (&own.principal, &via_grant.principal);
+        assert_eq!(b.via, AuthMethod::GatewayOAuth { grant });
+        assert_eq!(
+            (a.key, a.org, a.team, a.user, a.project),
+            (b.key, b.org, b.team, b.user, b.project)
+        );
+        assert_eq!(
+            (&a.facts, &a.network, &a.key_admission, &a.scopes),
+            (&b.facts, &b.network, &b.key_admission, &b.scopes)
+        );
+        assert_eq!(via_grant.client_id.as_deref(), Some("client-1"));
+
+        // A key that holds no `mcp` scope cannot be reached through a grant either.
+        assert_eq!(
+            api.authenticate_granted_mcp(granted(Selected::Key(inference_key), grant), &here)
+                .await
+                .map(|_| ()),
+            Err(AuthError::Forbidden)
+        );
+
+        // Revoking the key ends the grant at once; the next request is refused.
+        sqlx::query!(
+            "UPDATE api_keys SET state = 'revoked' WHERE id = $1",
+            to_uuid(key.ulid())
+        )
+        .execute(&fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            api.authenticate_granted_mcp(granted(Selected::Key(key), grant), &here)
+                .await
+                .map(|_| ()),
+            Err(AuthError::Unauthenticated)
+        );
+        run.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_grant_for_a_user_holds_only_the_mcp_scope_and_ends_with_the_user() {
+    bounded(async {
+        let fx = fixture("api_auth_granted_user").await;
+        let (owner, team) = (fx.owner, fx.team);
+        let run = start(&fx, "api_auth_granted_user", AuthConfig::default()).await;
+        let api = ApiAuthenticator::new(run.authenticator());
+        let here = mcp_ctx();
+        let grant = OAuthGrantId::new(Ulid::new());
+        let user = |team: TeamId| Selected::User {
+            user: owner,
+            team: Some(team),
+            email: None,
+        };
+
+        let admitted = api
+            .authenticate_granted_mcp(granted(user(team), grant), &here)
+            .await
+            .unwrap();
+        let principal = &admitted.principal;
+        assert_eq!(
+            (principal.key, principal.user, principal.team),
+            (None, Some(owner), team)
+        );
+        assert_eq!(principal.scopes, BTreeSet::from([KeyScope::Mcp]));
+        assert_eq!(principal.via, AuthMethod::GatewayOAuth { grant });
+
+        // A team the user is not a member of is not served from the grant's record alone.
+        assert_eq!(
+            api.authenticate_granted_mcp(granted(user(TeamId::new(Ulid::new())), grant), &here)
+                .await
+                .map(|_| ()),
+            Err(AuthError::Unauthenticated)
+        );
+
+        // A disabled user is refused on the next request.
+        sqlx::query!(
+            "UPDATE users SET status = 'disabled' WHERE id = $1",
+            to_uuid(owner.ulid())
+        )
+        .execute(&fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            api.authenticate_granted_mcp(granted(user(team), grant), &here)
+                .await
+                .map(|_| ()),
+            Err(AuthError::Unauthenticated)
+        );
+        run.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_bridge_envelope_alone_serves_a_user_of_one_team_and_refuses_a_user_of_several() {
+    bounded(async {
+        let fx = fixture("api_auth_envelope_team").await;
+        let run = start(&fx, "api_auth_envelope_team", AuthConfig::default()).await;
+        let api = ApiAuthenticator::new(run.authenticator());
+        let here = mcp_ctx();
+        let by_envelope = |user: UserId| GrantedMcp {
+            selection: Selection {
+                method: AuthMethod::BridgeEnvelope {
+                    server: McpServerId::new(Ulid::new()),
+                },
+                entity: Selected::User {
+                    user,
+                    team: None,
+                    email: None,
+                },
+                scopes: BTreeSet::from([KeyScope::Mcp]),
+                scope_org: None,
+            },
+            client_id: None,
+            upstream_credential: None,
+            consumed: HashSet::new(),
+        };
+        let second = fx.h.team(fx.org, "second").await;
+        let dave = fx.h.user("dave@example.test", None).await;
+        fx.h.member(dave, fx.org, Some(fx.team), Role::Member).await;
+        fx.h.member(dave, fx.org, Some(second), Role::Member).await;
+
+        // The envelope names no team, so the user's only team is the one it is served for.
+        let sole = api
+            .authenticate_granted_mcp(by_envelope(fx.owner), &here)
+            .await
+            .unwrap();
+        assert_eq!(
+            (sole.principal.user, sole.principal.team),
+            (Some(fx.owner), fx.team)
+        );
+        // A user of several teams is not guessed at: the envelope alone is refused and a gateway
+        // credential has to accompany it.
+        assert_eq!(
+            api.authenticate_granted_mcp(by_envelope(dave), &here)
+                .await
+                .map(|_| ()),
+            Err(AuthError::Unauthenticated)
+        );
+        run.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn authenticate_mcp_carries_the_upstream_credential_and_the_consumed_headers() {
     bounded(async {
         let fx = fixture("api_auth_mcp_carry").await;
@@ -3480,7 +3878,6 @@ impl BearerAuthentication for SystemBearer {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_system_method_selected_from_outside_is_unauthenticated_on_every_surface() {
     bounded(async {
         let fx = fixture("api_auth_system_method").await;
@@ -3542,4 +3939,156 @@ fn auth_method_system_appears_only_where_the_gateway_builds_or_matches_it() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn refused_gateway_credentials_count_against_the_source_ip_like_refused_keys() {
+    use crate::app::oauth::admission::{admission, gateway, issue, mcp, seal};
+    use crate::app::oauth::support::rig;
+    use litellm_app::mcp::session::admit_behind_throttle;
+    use litellm_domain::ids::McpServerId;
+    use litellm_domain::mcp::session::RouteScope;
+
+    bounded(async {
+        let fx = fixture("api_auth_gateway_credential_throttle").await;
+        let run = start(
+            &fx,
+            "api_auth_gateway_credential_throttle",
+            AuthConfig::default(),
+        )
+        .await;
+        let api = ApiAuthenticator::new(run.authenticator());
+        let oauth = rig();
+        let gate = admission(&oauth);
+        let route = RouteScope::Aggregate;
+        let revoked = issue(&oauth, None, mcp(), &route).await;
+        assert!(
+            oauth
+                .grants
+                .revoke_family(revoked.tokens.grant)
+                .await
+                .unwrap()
+        );
+        let (_, refresh_envelope) = seal(
+            &oauth,
+            McpServerId::new(Ulid::new()),
+            "someone",
+            Duration::from_secs(600),
+        );
+        let refused = [
+            gateway(&revoked.tokens.access_token),
+            gateway(&refresh_envelope),
+        ];
+        let attacker = ctx([203, 0, 113, 9]);
+        for n in 1..=AuthConfig::default().fail_threshold {
+            let creds = &refused[usize::try_from(n).unwrap() % refused.len()];
+            assert_eq!(
+                admit_behind_throttle(&api, &gate, creds, &attacker, &route)
+                    .await
+                    .unwrap_err(),
+                AuthError::Unauthenticated,
+                "refusal {n}"
+            );
+        }
+        let live = issue(&oauth, None, mcp(), &route).await;
+        let throttled = admit_behind_throttle(
+            &api,
+            &gate,
+            &gateway(&live.tokens.access_token),
+            &attacker,
+            &route,
+        )
+        .await;
+        assert!(
+            matches!(throttled, Err(AuthError::Throttled { .. })),
+            "{throttled:?}"
+        );
+        let key_guess = Credentials::Bearer(random_key());
+        assert!(
+            matches!(
+                api.authenticate_inference(Some(&key_guess), &attacker)
+                    .await,
+                Err(AuthError::Throttled { .. })
+            ),
+            "the refusals and refused keys share the IP's counter"
+        );
+        // Another client behind the same proxy is still served.
+        let neighbour = admit_behind_throttle(
+            &api,
+            &gate,
+            &gateway(&live.tokens.access_token),
+            &ctx([203, 0, 113, 10]),
+            &route,
+        )
+        .await
+        .unwrap();
+        assert!(neighbour.granted.is_some());
+        run.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_bridge_envelope_made_for_a_team_serves_that_team_until_the_membership_ends() {
+    bounded(async {
+        let fx = fixture("api_auth_envelope_chosen_team").await;
+        let run = start(&fx, "api_auth_envelope_chosen_team", AuthConfig::default()).await;
+        let api = ApiAuthenticator::new(run.authenticator());
+        let here = mcp_ctx();
+        let for_team = |user: UserId, team: TeamId| GrantedMcp {
+            selection: Selection {
+                method: AuthMethod::BridgeEnvelope {
+                    server: McpServerId::new(Ulid::new()),
+                },
+                entity: Selected::User {
+                    user,
+                    team: Some(team),
+                    email: None,
+                },
+                scopes: BTreeSet::from([KeyScope::Mcp]),
+                scope_org: None,
+            },
+            client_id: None,
+            upstream_credential: None,
+            consumed: HashSet::new(),
+        };
+        let second = fx.h.team(fx.org, "second").await;
+        let dave = fx.h.user("dave@example.test", None).await;
+        fx.h.member(dave, fx.org, Some(fx.team), Role::Member).await;
+        fx.h.member(dave, fx.org, Some(second), Role::Member).await;
+
+        // The team the envelope was made for serves, though the user has two.
+        let served = api
+            .authenticate_granted_mcp(for_team(dave, second), &here)
+            .await
+            .unwrap();
+        assert_eq!(
+            (served.principal.user, served.principal.team),
+            (Some(dave), second)
+        );
+        // A team the user never belonged to is refused.
+        assert_eq!(
+            api.authenticate_granted_mcp(for_team(dave, TeamId::new(Ulid::new())), &here)
+                .await
+                .map(|_| ()),
+            Err(AuthError::Unauthenticated)
+        );
+        // Once the membership ends the same envelope is refused on the next request.
+        sqlx::query!(
+            "DELETE FROM memberships WHERE user_id = $1 AND team_id = $2",
+            to_uuid(dave.ulid()),
+            to_uuid(second.ulid())
+        )
+        .execute(&fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            api.authenticate_granted_mcp(for_team(dave, second), &here)
+                .await
+                .map(|_| ()),
+            Err(AuthError::Unauthenticated)
+        );
+        run.stop().await;
+    })
+    .await;
 }

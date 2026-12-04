@@ -1,6 +1,7 @@
 //! `/v1/messages` (design §8.18.3).
 
 use litellm_domain::admission::end_user::RequestIdentities;
+use litellm_domain::cache::{BreakpointDialect, CachePolicy, Marking, tool_marks};
 use litellm_domain::controls::MockControls;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::router::continuation::{DeltaFacts, LastTurn, PrefillPlan, prefill_plan};
@@ -17,10 +18,11 @@ use futures_util::stream::BoxStream;
 use litellm_protocol::chat;
 
 use super::mock_stream::pieces;
-use super::{CallEndpoint, Identity, Join, MOCK_TEXT, SeamOutput};
+use super::{CallEndpoint, Identity, Join, MOCK_TEXT, SeamOutput, decode_values, encode_values};
 use crate::bridge::b3;
 use crate::bridge::b7::{ReplyCx, ResponseError, StreamFault, Streamed};
 use crate::bridge::{Bridge, BridgeCx, BridgeError, LossyReport};
+use crate::error::AppError;
 
 pub struct MessagesEndpoint;
 
@@ -189,6 +191,46 @@ impl CallEndpoint for MessagesEndpoint {
     }
 
     fn inject_usage(_: &mut messages::Request) {}
+
+    fn inject_cache_control(
+        req: &mut messages::Request,
+        policy: &CachePolicy,
+        dialect: BreakpointDialect,
+    ) -> Result<usize, AppError> {
+        if dialect != BreakpointDialect::Anthropic {
+            return Ok(0);
+        }
+        let encoding = |_| AppError::Internal("request encoding");
+        let mut messages = encode_values(&req.messages)?;
+        let mut system = req
+            .system
+            .as_ref()
+            .map(|raw| serde_json::from_str::<serde_json::Value>(raw.get()))
+            .transpose()
+            .map_err(encoding)?;
+        let tools = req.tools.as_deref().map_or(Ok(0), |tools| {
+            encode_values(tools).map(|tools| tool_marks(&tools))
+        })?;
+        let added = policy.inject_cache_control(Marking {
+            messages: &mut messages,
+            system: system.as_mut(),
+            external: tools + usize::from(req.cache_control.is_some()),
+            dialect,
+        });
+        if added == 0 {
+            return Ok(0);
+        }
+        req.messages = decode_values(&messages)?;
+        req.system = system
+            .map(|system| RawValue::from_string(system.to_string()))
+            .transpose()
+            .map_err(encoding)?;
+        Ok(added)
+    }
+
+    fn prompt_cache_body(req: &messages::Request) -> Option<serde_json::Value> {
+        serde_json::to_value(req).ok()
+    }
 
     fn strip_usage(chunk: StreamEvent) -> Option<StreamEvent> {
         Some(chunk)

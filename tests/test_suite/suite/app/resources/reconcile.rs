@@ -23,7 +23,6 @@ async fn backdate_bindings(w: &World, id: &str, attempts: i32) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn reconcile_moves_stale_creating_to_deleting_after_1h() {
     bounded(async {
         let w = world("res_stale_creating", 2).await;
@@ -61,7 +60,6 @@ async fn reconcile_moves_stale_creating_to_deleting_after_1h() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn reconcile_deletes_expired_resources() {
     bounded(async {
         let w = world("res_expired", 1).await;
@@ -102,7 +100,6 @@ async fn reconcile_deletes_expired_resources() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn orphaned_after_retry_budget_alerts() {
     bounded(async {
         let w = world("res_orphaned", 2).await;
@@ -158,7 +155,6 @@ fn subject(role: Role, scope: RoleScope) -> Subject {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn admin_abandon_marks_deleted_with_audit() {
     bounded(async {
         let w = world("res_abandon", 1).await;
@@ -207,7 +203,6 @@ async fn admin_abandon_marks_deleted_with_audit() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn stale_generation_reconcile_write_is_rejected() {
     bounded(async {
         let w = world("res_generation", 1).await;
@@ -242,7 +237,6 @@ async fn stale_generation_reconcile_write_is_rejected() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_pass_leaves_a_binding_that_failed_recently_for_its_backoff() {
     bounded(async {
         let w = world_with(
@@ -368,7 +362,6 @@ fn states(rows: &[litellm_ports::resources::BindingRow]) -> Vec<BindingState> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn deleting_a_team_moves_only_its_active_resources_to_deleting() {
     bounded(async {
         let mut w = world("res_retire_scope", 2).await;
@@ -454,7 +447,6 @@ async fn deleting_a_team_moves_only_its_active_resources_to_deleting() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn deleting_a_team_with_an_open_operation_moves_no_resource() {
     bounded(async {
         let w = world("res_retire_open_op", 2).await;
@@ -509,7 +501,6 @@ async fn deleting_a_team_with_an_open_operation_moves_no_resource() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn team_delete_then_provider_delete_then_shred_makes_the_data_unreadable() {
     bounded(async {
         let w = world("res_retire_chain", 2).await;
@@ -579,7 +570,6 @@ async fn team_delete_then_provider_delete_then_shred_makes_the_data_unreadable()
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_provider_delete_that_keeps_failing_orphans_the_resource_and_only_then_allows_the_shred()
 {
     bounded(async {
@@ -631,7 +621,6 @@ async fn a_provider_delete_that_keeps_failing_orphans_the_resource_and_only_then
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_resource_of_a_kind_without_a_deleter_is_orphaned_with_an_alert_after_the_timeout() {
     bounded(async {
         let w = world("res_no_deleter", 1).await;
@@ -654,7 +643,21 @@ async fn a_resource_of_a_kind_without_a_deleter_is_orphaned_with_an_alert_after_
         );
 
         sqlx::query!(
-            "UPDATE managed_resources SET deleted_at = now() - interval '2 hours' WHERE id = $1",
+            "UPDATE managed_resources SET deleted_at = now() - interval '14 minutes' WHERE id = $1",
+            id.as_str()
+        )
+        .execute(&w.rig.stack.fx.h.pool)
+        .await
+        .unwrap();
+        let report = bare.reconcile_pass().await.unwrap();
+        assert_eq!(
+            (report.orphaned, report.pending),
+            (0, 1),
+            "the default timeout is 15 minutes: {report:?}"
+        );
+
+        sqlx::query!(
+            "UPDATE managed_resources SET deleted_at = now() - interval '16 minutes' WHERE id = $1",
             id.as_str()
         )
         .execute(&w.rig.stack.fx.h.pool)

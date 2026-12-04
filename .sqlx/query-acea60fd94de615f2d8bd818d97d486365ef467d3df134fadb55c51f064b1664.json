@@ -1,0 +1,64 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT c.id, c.name, c.allowed_provider, c.owner_org,\n                      u.team_id AS \"team_id?\", u.ciphertext AS \"ciphertext?\",\n                      (extract(epoch from u.connected_at) * 1000000)::bigint AS \"connected_us?\",\n                      (u.state = 'reauth_required') AS \"reauth?\"\n                 FROM credentials c\n                 LEFT JOIN user_provider_connections u\n                        ON u.credential_id = c.id AND u.user_id = $1\n                WHERE c.per_user_oauth\n                  AND (c.owner_org IS NULL\n                       OR c.owner_org IN (SELECT m.org_id FROM memberships m WHERE m.user_id = $1))\n                ORDER BY c.name, c.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "allowed_provider",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "owner_org",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 4,
+        "name": "team_id?",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 5,
+        "name": "ciphertext?",
+        "type_info": "Bytea"
+      },
+      {
+        "ordinal": 6,
+        "name": "connected_us?",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 7,
+        "name": "reauth?",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "acea60fd94de615f2d8bd818d97d486365ef467d3df134fadb55c51f064b1664"
+}

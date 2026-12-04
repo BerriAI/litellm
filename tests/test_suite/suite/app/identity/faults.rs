@@ -4,6 +4,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use litellm_domain::authz::RoleGrant;
+use litellm_domain::identity::login::ClaimStatus;
 use litellm_domain::ids::{EmailDomainClaimId, IdentityProviderId, OrgId, UserId};
 use litellm_ports::identity::{
     AppliedPlan, ClaimRow, DomainError, DomainRepo, IdentityRepoError, LocalCredential,
@@ -104,6 +106,13 @@ impl<R: LoginRepo> LoginRepo for FlakyLogin<R> {
         self.inner.session_subject(user).await
     }
 
+    async fn held_roles(
+        &self,
+        user: UserId,
+    ) -> Result<Option<Vec<(RoleGrant, Option<OrgId>)>>, IdentityRepoError> {
+        self.inner.held_roles(user).await
+    }
+
     async fn login_facts(
         &self,
         provider: IdentityProviderId,
@@ -141,6 +150,8 @@ pub(super) struct DomainSwitches {
     pub(super) expire_pending: AtomicBool,
     pub(super) reserve_check: AtomicBool,
     pub(super) get: AtomicBool,
+    /// The claim is verified between the authorization read and the revoke.
+    pub(super) verify_before_revoke: AtomicBool,
 }
 
 fn domain_injected() -> DomainError {
@@ -227,7 +238,17 @@ impl<R: DomainRepo> DomainRepo for FlakyDomain<R> {
         self.inner.reserve_check(id).await
     }
 
-    async fn revoke(&self, audit: &AuditEntry, id: EmailDomainClaimId) -> Result<(), DomainError> {
-        self.inner.revoke(audit, id).await
+    async fn revoke(
+        &self,
+        audit: &AuditEntry,
+        id: EmailDomainClaimId,
+        judged: ClaimStatus,
+    ) -> Result<(), DomainError> {
+        if self.switches.verify_before_revoke.load(Ordering::SeqCst) {
+            self.inner
+                .mark_verified(VerifyActor::Manual(audit), id)
+                .await?;
+        }
+        self.inner.revoke(audit, id, judged).await
     }
 }

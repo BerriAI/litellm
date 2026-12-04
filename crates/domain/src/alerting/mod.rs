@@ -12,11 +12,12 @@ pub use dedup::{
     AlertFacts, DedupWindow, UserSpendPeriod, dedup_key, dedup_window, exception_class,
     outbox_dedup_window,
 };
-pub use events::{AlertEvent, BudgetScope, alert_of};
 pub use detectors::{
-    PAGERDUTY_FAILURE_RATE, PAGERDUTY_HANGING, PagerDutyArgs, RulePreset, Tier, pagerduty_presets, preset_fires, deprecation_tier, hanging_cutoff, outage_tier, projected_limit_exceeded, slow_request,
-    spend_anomaly,
+    PAGERDUTY_FAILURE_RATE, PAGERDUTY_HANGING, PagerDutyArgs, RulePreset, Tier, deprecation_tier,
+    hanging_cutoff, outage_tier, pagerduty_presets, preset_fires, projected_limit_exceeded,
+    slow_request, spend_anomaly,
 };
+pub use events::{AlertEvent, BudgetScope, alert_of};
 pub use route::{
     Alert, AlertPattern, AlertRoute, RouteActor, RouteForbidden, RouteScope, matches, may_route,
     select,

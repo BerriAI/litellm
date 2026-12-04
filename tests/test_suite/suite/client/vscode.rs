@@ -26,7 +26,10 @@ fn node_unit_tests_pass() {
         .filter(|name| name.ends_with(".test.ts"))
         .map(|name| format!("test/{name}"))
         .collect();
-    assert!(!test_files.is_empty(), "no *.test.ts under {EXTENSION_DIR}/test");
+    assert!(
+        !test_files.is_empty(),
+        "no *.test.ts under {EXTENSION_DIR}/test"
+    );
     let out = Command::new("node")
         .arg("--test")
         .args(&test_files)
@@ -38,7 +41,10 @@ fn node_unit_tests_pass() {
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "node --test failed\n{stdout}\n{stderr}");
+    assert!(
+        out.status.success(),
+        "node --test failed\n{stdout}\n{stderr}"
+    );
     let combined = format!("{stdout}\n{stderr}");
     for case in NODE_CASES {
         assert!(combined.contains(case), "node did not report `{case}`");

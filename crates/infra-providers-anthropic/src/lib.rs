@@ -23,8 +23,8 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
-use http::header::{ACCEPT, CONTENT_TYPE};
-use http::{HeaderMap, HeaderName, HeaderValue, Method};
+use http::{HeaderMap, HeaderName, HeaderValue};
+use litellm_domain::catalog::beta_headers::Placement;
 use litellm_domain::cost::apply::PricingContext;
 use litellm_domain::cost::bound::{
     BoundInputs, Unboundable, UpperBound, apply_estimate_margin, output_cap, price_upper_bound,
@@ -33,17 +33,16 @@ use litellm_domain::cost::bound::{
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::router::{Timeouts, UpstreamErrorClass};
 use litellm_domain::usage::{Usage, UsageSource};
-use litellm_infra_http::{HttpClients, OutboundResponse, UrlPolicy};
-use litellm_infra_providers_core::deadline::{attempt_deadline, complete_by};
-use litellm_infra_providers_core::error::{ErrorRule, classify, transport_error};
-use litellm_infra_providers_core::retry_after::retry_after;
-use litellm_infra_providers_core::transport::{PodRoute, Transport};
+use litellm_infra_http::{HttpClients, UrlPolicy};
+use litellm_infra_providers_core::error::ErrorRule;
+use litellm_infra_providers_core::send::{Outbound, Sender};
+use litellm_infra_providers_core::transport::PodRoute;
 use litellm_ports::clock::Clock;
 use litellm_ports::provider::{
-    Call, CallResult, Capabilities, ChatProvider, CostBoundProvider, CountTokensProvider,
-    DeploymentView, FrozenBody, FrozenRequest, MessagesProvider, ParamMatrix, PriceLookup,
-    Protocol, ProtocolSet, Provider, ProviderId, ProviderPorts, ResolvedCredentials, UpstreamError,
-    upstream_model_of,
+    BetaPlacements, Call, CallResult, Capabilities, ChatProvider, CostBoundProvider,
+    CountTokensProvider, DeploymentView, FrozenBody, FrozenRequest, MessagesProvider, ParamMatrix,
+    PriceLookup, Protocol, ProtocolSet, Provider, ProviderId, ProviderPorts, ResolvedCredentials,
+    UpstreamError, upstream_model_of,
 };
 use litellm_protocol::{chat as chat_wire, messages as messages_wire};
 use litellm_util::secret::SecretValue;
@@ -62,17 +61,13 @@ const FIRST_VERSION_WITHOUT_SAMPLING: &str = "2026-10-21";
 const SAMPLING_PARAMS: [&str; 3] = ["temperature", "top_p", "top_k"];
 /// Largest non-streaming response body read.
 pub const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
-/// Largest error body read for classification.
-pub const MAX_ERROR_BYTES: usize = 64 * 1024;
 /// Deployment parameter: the output cap a Chat call without one is sent.
 pub const PARAM_DEFAULT_MAX_TOKENS: &str = "default_max_tokens";
 /// Deployment parameter: comma separated `anthropic-beta` values the deployment asks for; only
 /// those on the bootstrap allowlist are sent.
-pub const PARAM_ANTHROPIC_BETA: &str = "anthropic_beta";
-const JSON: &str = "application/json";
-const EVENT_STREAM: &str = "text/event-stream";
+pub const PARAM_ANTHROPIC_BETA: &str = litellm_infra_providers_core::betas::PARAM_ANTHROPIC_BETA;
 const VERSION_HEADER: &str = "anthropic-version";
-const BETA_HEADER: &str = "anthropic-beta";
+const BETA_HEADER: &str = litellm_infra_providers_core::betas::BETA_HEADER;
 const API_KEY_HEADER: &str = "x-api-key";
 const OAUTH_TOKEN_PREFIX: &str = "sk-ant-oat";
 const BEARER_PREFIX: &str = "Bearer ";
@@ -84,26 +79,50 @@ const PROVEN_ZERO: [u16; 8] = [400, 401, 402, 403, 404, 409, 413, 429];
 const CONTEXT_WINDOW_MARKERS: [&str; 2] = ["prompt is too long", "exceed context limit"];
 
 /// The `anthropic-beta` values the gateway may send, set in the bootstrap configuration (design
-/// §3). Any other value a deployment or a client asks for is dropped.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// §3). Any other value a deployment or a client asks for is dropped. With a catalog attached
+/// (design §8.23.19) a value must also be accepted by the active beta header catalog, which can
+/// map it to another name; the catalog narrows what the allowlist lets through and never widens
+/// it.
+#[derive(Debug, Clone, Default)]
 pub struct BetaPolicy {
     allowed: BTreeSet<String>,
+    catalog: Option<Arc<dyn BetaPlacements>>,
 }
 
 impl BetaPolicy {
     pub fn new(allowed: impl IntoIterator<Item = String>) -> BetaPolicy {
         BetaPolicy {
             allowed: allowed.into_iter().collect(),
+            catalog: None,
+        }
+    }
+
+    /// This policy with the beta header catalog the values are placed by.
+    pub fn with_catalog(mut self, catalog: Arc<dyn BetaPlacements>) -> BetaPolicy {
+        self.catalog = Some(catalog);
+        self
+    }
+
+    /// The name `beta` is sent under, `None` when the catalog strips it.
+    fn placed(&self, beta: &str) -> Option<String> {
+        let Some(catalog) = &self.catalog else {
+            return Some(beta.to_owned());
+        };
+        match catalog.placement(PROVIDER_ID, beta) {
+            Placement::Strip => None,
+            Placement::Mapped(name) => Some(name),
+            Placement::Header | Placement::Body => Some(beta.to_owned()),
         }
     }
 
     /// The header value for the comma separated `requested` betas: the allowed ones, once each and
     /// in sorted order; `None` when none is allowed.
     pub fn header(&self, requested: &str) -> Option<HeaderValue> {
-        let kept: BTreeSet<&str> = requested
+        let kept: BTreeSet<String> = requested
             .split(',')
             .map(str::trim)
             .filter(|beta| self.allowed.contains(*beta))
+            .filter_map(|beta| self.placed(beta))
             .collect();
         if kept.is_empty() {
             return None;
@@ -128,7 +147,7 @@ pub struct AnthropicDeps {
 
 pub struct AnthropicAdapter {
     deps: AnthropicDeps,
-    rules: Vec<ErrorRule>,
+    sender: Sender,
 }
 
 impl AnthropicAdapter {
@@ -141,7 +160,14 @@ impl AnthropicAdapter {
                 class: UpstreamErrorClass::ContextWindow,
             })
             .collect();
-        AnthropicAdapter { deps, rules }
+        let sender = Sender::new(
+            deps.http.clone(),
+            deps.global_policy.clone(),
+            Arc::clone(&deps.clock),
+            rules,
+            provider_code,
+        );
+        AnthropicAdapter { deps, sender }
     }
 
     /// Every port the adapter serves natively: Messages, Chat and `count_tokens`. Responses calls
@@ -210,13 +236,6 @@ pub(crate) fn truncated() -> UpstreamError {
     sent_failure(UpstreamErrorClass::Connection)
 }
 
-pub(crate) fn after_send(err: &litellm_infra_http::HttpError) -> UpstreamError {
-    UpstreamError {
-        sent: true,
-        ..transport_error(err)
-    }
-}
-
 /// A request the gateway cannot express to Anthropic: the tenant's `BadRequest`.
 pub(crate) fn unexpressible(what: &'static str) -> UpstreamError {
     tracing::debug!(what, "anthropic_request_not_expressible");
@@ -244,11 +263,6 @@ impl<'a> Attempt<'a> {
             client_beta: call.client_headers.anthropic_beta.clone(),
         }
     }
-}
-
-pub(crate) struct Outbound {
-    pub(crate) transport: Transport,
-    pub(crate) request: http::Request<Bytes>,
 }
 
 fn endpoint(base: &Url, path: &str) -> Url {
@@ -287,24 +301,21 @@ struct ErrorDetail {
     kind: Option<String>,
 }
 
+/// The `error.type` of an error answer's JSON envelope.
+fn provider_code(_status: u16, _headers: &HeaderMap, body: &[u8]) -> Option<String> {
+    serde_json::from_slice::<ErrorEnvelope>(body)
+        .ok()
+        .and_then(|envelope| envelope.error)
+        .and_then(|detail| detail.kind)
+}
+
 /// The deployment's own betas, plus the client's when the deployment lists the header in
 /// `forward_headers`; the bootstrap allowlist still filters the union.
 fn requested_betas(attempt: &Attempt<'_>) -> String {
-    let own = attempt
-        .deployment
-        .provider_params
-        .get(PARAM_ANTHROPIC_BETA)
-        .map_or("", String::as_str);
-    let forwarded = attempt
-        .deployment
-        .row
-        .params
-        .forward_headers
-        .contains(BETA_HEADER);
-    match (&attempt.client_beta, forwarded) {
-        (Some(client), true) => format!("{own},{client}"),
-        _ => own.to_owned(),
-    }
+    litellm_infra_providers_core::betas::requested(
+        attempt.deployment,
+        attempt.client_beta.as_deref(),
+    )
 }
 
 impl AnthropicAdapter {
@@ -313,13 +324,11 @@ impl AnthropicAdapter {
         attempt: &Attempt<'_>,
         path: &str,
         body: &B,
-        accept: &'static str,
+        streaming: bool,
     ) -> Result<Outbound, UpstreamError> {
         let bytes = serde_json::to_vec(body).map_err(|_| refused(UpstreamErrorClass::Server))?;
         let url = endpoint(attempt.deployment.base_url, path);
         let mut headers = HeaderMap::new();
-        headers.insert(ACCEPT, HeaderValue::from_static(accept));
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static(JSON));
         headers.insert(
             HeaderName::from_static(VERSION_HEADER),
             HeaderValue::from_str(api_version(attempt.deployment)?)
@@ -330,48 +339,14 @@ impl AnthropicAdapter {
             headers.insert(HeaderName::from_static(BETA_HEADER), betas);
         }
         authorize(&mut headers, attempt.credentials)?;
-        let mut request = http::Request::builder()
-            .method(Method::POST)
-            .uri(url.as_str())
-            .body(Bytes::from(bytes))
-            .map_err(|_| refused(UpstreamErrorClass::Server))?;
-        *request.headers_mut() = headers;
-        let transport = Transport::new(
-            self.deps.http.clone(),
-            self.deps.global_policy.clone(),
+        self.sender.post(
             attempt.deployment,
             attempt.route,
-        )?;
-        Ok(Outbound { transport, request })
-    }
-
-    /// The response when its status is 2xx, else its classified failure.
-    pub(crate) async fn success(
-        &self,
-        response: OutboundResponse,
-    ) -> Result<OutboundResponse, UpstreamError> {
-        if response.status.is_success() {
-            return Ok(response);
-        }
-        let status = response.status.as_u16();
-        let headers = response.headers.clone();
-        let body = response
-            .bytes_limited(MAX_ERROR_BYTES)
-            .await
-            .unwrap_or_default();
-        let class = classify(status, &body, &self.rules);
-        let provider_code = serde_json::from_slice::<ErrorEnvelope>(&body)
-            .ok()
-            .and_then(|envelope| envelope.error)
-            .and_then(|detail| detail.kind);
-        tracing::debug!(status, class = class.name(), "anthropic_upstream_error");
-        Err(UpstreamError {
-            class,
-            status: Some(status),
-            provider_code,
-            retry_after: retry_after(&headers, &["retry-after"], self.deps.clock.now()),
-            sent: true,
-        })
+            &url,
+            headers,
+            Bytes::from(bytes),
+            streaming,
+        )
     }
 
     /// One non-streaming exchange within `total_non_stream`: the body of a 2xx response.
@@ -381,21 +356,9 @@ impl AnthropicAdapter {
         attempt: &Attempt<'_>,
         max_bytes: usize,
     ) -> Result<Bytes, UpstreamError> {
-        let deadline = attempt_deadline(
-            Instant::now(),
-            attempt.timeouts.total_non_stream,
-            attempt.request_budget,
-        );
-        let timeouts = attempt.timeouts;
-        let exchange = async {
-            let sent = out.transport.send(out.request, &timeouts).await?;
-            let response = self.success(sent.response).await?;
-            response
-                .bytes_limited(max_bytes)
-                .await
-                .map_err(|err| after_send(&err))
-        };
-        complete_by(exchange, deadline).await
+        self.sender
+            .exchange(out, &attempt.timeouts, attempt.request_budget, max_bytes)
+            .await
     }
 }
 
@@ -640,7 +603,7 @@ impl CostBoundProvider for AnthropicAdapter {
         let entry = self
             .deps
             .prices
-            .model(price, &self.id(), &model)
+            .model_for(price, d.row, &self.id(), &model, req.priced_at)
             .ok_or(fail("cost", "price_missing"))?;
         let caps = &entry.capabilities;
         match &req.body {

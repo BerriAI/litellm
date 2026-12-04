@@ -6,17 +6,20 @@ use std::collections::BTreeSet;
 
 use litellm_domain::admin::VisibleScope;
 use litellm_domain::authz::Role;
-use litellm_domain::ids::{MembershipId, OrgId, ProjectId, TeamId, UserId};
+use litellm_domain::ids::{AgentId, GuardrailId, MembershipId, OrgId, ProjectId, TeamId, UserId};
+use litellm_ports::idempotency::{IdemOutcome, IdempotencyKey};
 use litellm_ports::tenancy::{
-    AuditEntry, MemberRow, OrgPatch, OrgRow, ProjectPatch, ProjectRow, TeamDetail, TeamJoinRepo,
-    TeamPatch, TeamRow, TenancyAdminRepo, TenancyError, TenancyReadRepo,
+    AuditEntry, BulkFailure, BulkMembersOutcome, BulkNewMember, MemberRow, OrgPatch, OrgRow,
+    ProjectPatch, ProjectRow, TeamDetail, TeamJoinRepo, TeamPatch, TeamRow, TenancyAdminRepo,
+    TenancyError, TenancyReadRepo,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::idempotency::{claim, finish};
 use crate::ids::{from_uuid, to_uuid};
 use crate::pools::PgPools;
-use crate::tenancy::{Audited, bump_org, persistence, record};
+use crate::tenancy::{Audited, bump_org, insert_membership, persistence, record};
 
 /// Tenancy updates through the admin pool.
 #[derive(Debug, Clone)]
@@ -32,23 +35,23 @@ impl PgTenancyAdminRepo {
     }
 }
 
-fn expected(v: u64) -> Result<i64, TenancyError> {
+pub(crate) fn expected(v: u64) -> Result<i64, TenancyError> {
     i64::try_from(v)
         .map_err(|_| TenancyError::Validation("expected_version is out of range".into()))
 }
 
-fn version_of(v: i64) -> Result<u64, TenancyError> {
+pub(crate) fn version_of(v: i64) -> Result<u64, TenancyError> {
     u64::try_from(v).map_err(persistence)
 }
 
-fn check_violation(e: sqlx::Error) -> TenancyError {
+pub(crate) fn check_violation(e: sqlx::Error) -> TenancyError {
     match e.as_database_error().and_then(|d| d.code()).as_deref() {
         Some("23514") => TenancyError::Validation("a value violates a constraint".to_owned()),
         _ => persistence(e),
     }
 }
 
-fn stale_or_missing(exists: bool, version: u64) -> TenancyError {
+pub(crate) fn stale_or_missing(exists: bool, version: u64) -> TenancyError {
     if exists {
         TenancyError::Conflict(format!("the row is no longer at version {version}"))
     } else {
@@ -57,6 +60,43 @@ fn stale_or_missing(exists: bool, version: u64) -> TenancyError {
 }
 
 impl TenancyAdminRepo for PgTenancyAdminRepo {
+    async fn add_members_bulk(
+        &self,
+        idem: &IdempotencyKey,
+        items: &[BulkNewMember],
+        reply: &serde_json::Value,
+    ) -> Result<BulkMembersOutcome, BulkFailure> {
+        let whole = |error| BulkFailure { index: 0, error };
+        let mut tx = self.pool.begin().await.map_err(|e| whole(persistence(e)))?;
+        match claim(&mut tx, idem)
+            .await
+            .map_err(|e| whole(persistence(e)))?
+        {
+            IdemOutcome::Fresh => {}
+            IdemOutcome::Mismatch => return Ok(BulkMembersOutcome::Mismatch),
+            IdemOutcome::Replay {
+                status,
+                body: Some(body),
+                ..
+            } if status != 0 => return Ok(BulkMembersOutcome::Replayed(body)),
+            IdemOutcome::Replay { .. } => {
+                return Err(whole(TenancyError::Persistence(
+                    "the idempotency record has no stored reply".to_owned(),
+                )));
+            }
+        }
+        for (index, item) in items.iter().enumerate() {
+            insert_membership(&mut tx, &item.audit, &item.membership, item.id)
+                .await
+                .map_err(|error| BulkFailure { index, error })?;
+        }
+        finish(&mut tx, idem, None, 201, Some(reply))
+            .await
+            .map_err(|e| whole(persistence(e)))?;
+        tx.commit().await.map_err(|e| whole(persistence(e)))?;
+        Ok(BulkMembersOutcome::Applied)
+    }
+
     async fn update_org(
         &self,
         audit: &AuditEntry,
@@ -82,6 +122,7 @@ impl TenancyAdminRepo for PgTenancyAdminRepo {
                       end_user_auto_create = COALESCE($5, end_user_auto_create),
                       end_user_cap = COALESCE($6, end_user_cap),
                       end_user_default_policy = CASE WHEN $7 THEN $8::jsonb ELSE end_user_default_policy END,
+                      blocked_end_users = COALESCE($9::text[], blocked_end_users),
                       version = version + 1, updated_at = now()
                 WHERE id = $1 AND version = $2 AND deleted_at IS NULL
             RETURNING version AS "version!""#,
@@ -92,7 +133,8 @@ impl TenancyAdminRepo for PgTenancyAdminRepo {
             patch.end_user_auto_create,
             patch.end_user_cap,
             policy_set,
-            policy
+            policy,
+            patch.blocked_end_users.as_deref()
         )
         .fetch_optional(&mut *tx)
         .await
@@ -112,7 +154,7 @@ impl TenancyAdminRepo for PgTenancyAdminRepo {
             &mut tx,
             audit,
             Audited {
-                action: "org.update",
+                action: "organization.update",
                 target_kind: "organization",
                 target_id: id.to_string(),
                 org: Some(id),
@@ -148,8 +190,17 @@ impl TenancyAdminRepo for PgTenancyAdminRepo {
             .map(serde_json::to_value)
             .transpose()
             .map_err(persistence)?;
+        let opted_out: Option<Vec<Uuid>> = patch
+            .opted_out_global_guardrails
+            .as_ref()
+            .map(|ids| ids.iter().map(|id| to_uuid(id.ulid())).collect());
         let priority_set = patch.priority_class.is_some();
         let priority = patch.priority_class.clone().flatten();
+        let allowed_agents: Option<Vec<Uuid>> = patch
+            .allowed_agents
+            .as_ref()
+            .and_then(|list| list.as_ref())
+            .map(|list| list.iter().map(|id| to_uuid(id.ulid())).collect());
         let raw = to_uuid(id.ulid());
         let mut tx = self.pool.begin().await.map_err(persistence)?;
         let updated = sqlx::query!(
@@ -170,6 +221,10 @@ impl TenancyAdminRepo for PgTenancyAdminRepo {
                       allowed_plugins = COALESCE($19::text[], allowed_plugins),
                       allowed_search_tools = COALESCE($20::text[], allowed_search_tools),
                       allowed_harnesses = COALESCE($21::text[], allowed_harnesses),
+                      allow_request_modification = COALESCE($22, allow_request_modification),
+                      disable_global_guardrails = COALESCE($23, disable_global_guardrails),
+                      opted_out_global_guardrails = COALESCE($24::uuid[], opted_out_global_guardrails),
+                      allowed_agents = CASE WHEN $25 THEN $26::uuid[] ELSE allowed_agents END,
                       version = version + 1, updated_at = now()
                 WHERE id = $1 AND version = $2 AND deleted_at IS NULL
             RETURNING org_id, version"#,
@@ -193,7 +248,12 @@ impl TenancyAdminRepo for PgTenancyAdminRepo {
             patch.allowed_prompts.as_deref(),
             patch.allowed_plugins.as_deref(),
             patch.allowed_search_tools.as_deref(),
-            patch.allowed_harnesses.as_deref()
+            patch.allowed_harnesses.as_deref(),
+            patch.allow_request_modification,
+            patch.disable_global_guardrails,
+            opted_out.as_deref(),
+            patch.allowed_agents.is_some(),
+            allowed_agents.as_deref()
         )
         .fetch_optional(&mut *tx)
         .await
@@ -210,6 +270,16 @@ impl TenancyAdminRepo for PgTenancyAdminRepo {
             return Err(stale_or_missing(exists, expected_version));
         };
         let org = OrgId::new(from_uuid(row.org_id));
+        if let Some(list) = &allowed_agents
+            && !crate::admin_keys::agents_reachable(&mut tx, org, list)
+                .await
+                .map_err(persistence)?
+        {
+            return Err(TenancyError::Validation(
+                "`allowed_agents` names an agent that does not exist or is not reachable"
+                    .to_owned(),
+            ));
+        }
         record(
             &mut tx,
             audit,
@@ -363,6 +433,8 @@ impl TenancyAdminRepo for PgTenancyAdminRepo {
         &self,
         scope: &VisibleScope,
         deleted: bool,
+        q: Option<&str>,
+        org: Option<litellm_domain::ids::OrgId>,
         after: Option<(String, TeamId)>,
         limit: u32,
     ) -> Result<Vec<TeamRow>, TenancyError> {
@@ -389,6 +461,8 @@ impl TenancyAdminRepo for PgTenancyAdminRepo {
                 WHERE ($1 OR org_id = ANY($2) OR id = ANY($3))
                   AND (deleted_at IS NOT NULL) = $4
                   AND ($5::text IS NULL OR (name, id) > ($5, $6::uuid))
+                  AND ($8::text IS NULL OR strpos(lower(name), lower($8)) > 0)
+                  AND ($9::uuid IS NULL OR org_id = $9)
                 ORDER BY name, id
                 LIMIT $7"#,
             platform,
@@ -397,7 +471,9 @@ impl TenancyAdminRepo for PgTenancyAdminRepo {
             deleted,
             after_name,
             after_id,
-            i64::from(limit)
+            i64::from(limit),
+            q,
+            org.map(|o| to_uuid(o.ulid()))
         )
         .fetch_all(&self.pool)
         .await
@@ -417,16 +493,16 @@ impl TenancyAdminRepo for PgTenancyAdminRepo {
     }
 }
 
-fn ids(ulids: impl Iterator<Item = ulid::Ulid>) -> Vec<Uuid> {
+pub(crate) fn ids(ulids: impl Iterator<Item = ulid::Ulid>) -> Vec<Uuid> {
     ulids.map(to_uuid).collect()
 }
 
 /// Whether a scope reaches every row, then the organizations, teams and projects it reaches.
-type ScopeArrays = (bool, Vec<Uuid>, Vec<Uuid>, Vec<Uuid>);
+pub(crate) type ScopeArrays = (bool, Vec<Uuid>, Vec<Uuid>, Vec<Uuid>);
 
 /// The rows a scope reaches; `None` when it reaches no row of a tenancy table (a user's own
 /// objects are not tenancy rows).
-fn scope_arrays(scope: &VisibleScope) -> Option<ScopeArrays> {
+pub(crate) fn scope_arrays(scope: &VisibleScope) -> Option<ScopeArrays> {
     let of = |orgs: Vec<Uuid>, teams: Vec<Uuid>, projects: Vec<Uuid>| {
         Some((false, orgs, teams, projects))
     };
@@ -455,14 +531,14 @@ fn scope_arrays(scope: &VisibleScope) -> Option<ScopeArrays> {
     }
 }
 
-fn nonneg(v: i64) -> Result<u64, TenancyError> {
+pub(crate) fn nonneg(v: i64) -> Result<u64, TenancyError> {
     u64::try_from(v).map_err(persistence)
 }
 
 impl TenancyReadRepo for PgTenancyAdminRepo {
     async fn get_org(&self, id: OrgId) -> Result<OrgRow, TenancyError> {
         let r = sqlx::query!(
-            r#"SELECT name, version, allowed_models, end_user_auto_create, end_user_cap
+            r#"SELECT name, version, allowed_models, end_user_auto_create, end_user_cap, blocked_end_users
                  FROM organizations WHERE id = $1 AND deleted_at IS NULL"#,
             to_uuid(id.ulid())
         )
@@ -477,6 +553,7 @@ impl TenancyReadRepo for PgTenancyAdminRepo {
             allowed_models: r.allowed_models,
             end_user_auto_create: r.end_user_auto_create,
             end_user_cap: r.end_user_cap,
+            blocked_end_users: r.blocked_end_users,
         })
     }
 
@@ -486,7 +563,8 @@ impl TenancyReadRepo for PgTenancyAdminRepo {
                       allowed_models, model_aliases, allowed_tags, default_tags, end_user_sources,
                       priority_class, ptu_share::text AS ptu_share, store_policy, joinable,
                       policies, allowed_prompts, allowed_plugins, allowed_search_tools,
-                      allowed_harnesses
+                      allowed_harnesses, allow_request_modification, disable_global_guardrails,
+                      opted_out_global_guardrails, allowed_agents
                  FROM teams WHERE id = $1"#,
             to_uuid(id.ulid())
         )
@@ -517,6 +595,18 @@ impl TenancyReadRepo for PgTenancyAdminRepo {
             allowed_plugins: r.allowed_plugins,
             allowed_search_tools: r.allowed_search_tools,
             allowed_harnesses: r.allowed_harnesses,
+            allow_request_modification: r.allow_request_modification,
+            disable_global_guardrails: r.disable_global_guardrails,
+            opted_out_global_guardrails: r
+                .opted_out_global_guardrails
+                .into_iter()
+                .map(|id| GuardrailId::new(from_uuid(id)))
+                .collect(),
+            allowed_agents: r.allowed_agents.map(|ids| {
+                ids.into_iter()
+                    .map(|id| AgentId::new(from_uuid(id)))
+                    .collect()
+            }),
         })
     }
 
@@ -593,9 +683,49 @@ impl TenancyReadRepo for PgTenancyAdminRepo {
             .collect()
     }
 
+    async fn list_orgs(
+        &self,
+        scope: &VisibleScope,
+        after: Option<OrgId>,
+        limit: u32,
+    ) -> Result<Vec<OrgRow>, TenancyError> {
+        let Some((platform, orgs, teams, _projects)) = scope_arrays(scope) else {
+            return Ok(Vec::new());
+        };
+        let rows = sqlx::query!(
+            "SELECT id, name, version, allowed_models, end_user_auto_create, end_user_cap, blocked_end_users
+               FROM organizations
+              WHERE ($1 OR id = ANY($2) OR id IN (SELECT org_id FROM teams WHERE id = ANY($3)))
+                AND deleted_at IS NULL AND ($4::uuid IS NULL OR id > $4)
+              ORDER BY id LIMIT $5",
+            platform,
+            &orgs,
+            &teams,
+            after.map(|o| to_uuid(o.ulid())),
+            i64::from(limit)
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(persistence)?;
+        rows.into_iter()
+            .map(|r| {
+                Ok(OrgRow {
+                    id: OrgId::new(from_uuid(r.id)),
+                    name: r.name,
+                    version: nonneg(r.version)?,
+                    allowed_models: r.allowed_models,
+                    end_user_auto_create: r.end_user_auto_create,
+                    end_user_cap: r.end_user_cap,
+                    blocked_end_users: r.blocked_end_users,
+                })
+            })
+            .collect()
+    }
+
     async fn list_members(
         &self,
         scope: &VisibleScope,
+        org: Option<OrgId>,
         team: Option<TeamId>,
         after: Option<MembershipId>,
         limit: u32,
@@ -609,13 +739,15 @@ impl TenancyReadRepo for PgTenancyAdminRepo {
                 WHERE ($1 OR org_id = ANY($2) OR team_id = ANY($3))
                   AND ($4::uuid IS NULL OR team_id = $4)
                   AND ($5::uuid IS NULL OR id > $5)
+                  AND ($7::uuid IS NULL OR org_id = $7)
                 ORDER BY id LIMIT $6"#,
             platform,
             &orgs,
             &teams,
             team.map(|t| to_uuid(t.ulid())),
             after.map(|m| to_uuid(m.ulid())),
-            i64::from(limit)
+            i64::from(limit),
+            org.map(|o| to_uuid(o.ulid()))
         )
         .fetch_all(&self.pool)
         .await
@@ -742,7 +874,7 @@ impl TeamJoinRepo for PgTenancyAdminRepo {
             &mut tx,
             audit,
             Audited {
-                action: "membership.create",
+                action: "membership.add",
                 target_kind: "membership",
                 target_id: id.to_string(),
                 org: Some(org),

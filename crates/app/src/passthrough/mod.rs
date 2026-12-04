@@ -52,6 +52,7 @@ use litellm_ports::passthrough::{
     UpstreamFault, UpstreamRequest, UpstreamResponse, UpstreamScope,
 };
 use litellm_ports::provider::{ProviderJobRef, ResolvedCredentials, UpstreamError};
+use litellm_ports::telemetry::ShapeLabel;
 use litellm_util::secret::SecretValue;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
@@ -95,6 +96,7 @@ const UNBOUNDABLE: Unboundable = Unboundable {
 /// A passthrough is counted in the request rate and takes a concurrency permit; it is judged
 /// by the endpoint, not by a model group.
 pub const PASSTHROUGH_SHAPE: AdmissionShape = AdmissionShape {
+    name: ShapeLabel::Passthrough,
     counts_rpm: true,
     counts_tpm: false,
     counts_concurrency: true,
@@ -684,6 +686,7 @@ impl PassthroughService {
         target: &PassthroughTarget,
         key: OperationKey,
         version: PriceVersion,
+        priced_at: jiff::Timestamp,
         effects: Vec<AdmitEffect>,
         derived: Option<Decimal>,
     ) -> CallPlan {
@@ -696,7 +699,7 @@ impl PassthroughService {
         };
         let request_meter = Meter::Input(InputUnit::Request);
         CallPlan {
-        captured_model: None,
+            captured_model: None,
             admit_effects: effects,
             served_group: target
                 .group
@@ -731,6 +734,7 @@ impl PassthroughService {
                     units: [(request_meter, Quantity::from_u64(1))].into(),
                     price_version: version,
                 },
+                priced_at,
             }],
         }
     }
@@ -741,7 +745,7 @@ impl PassthroughService {
         target: &PassthroughTarget,
         req: &PassthroughRequest,
         effects: Vec<AdmitEffect>,
-        derived: Option<Decimal>,
+        (derived, priced_at): (Option<Decimal>, jiff::Timestamp),
     ) -> Result<(Ledger, RateLimitHeaders), AppError> {
         let version = self.version()?;
         let key = OperationKey {
@@ -750,7 +754,7 @@ impl PassthroughService {
             part_index: 0,
             slot: Slot::PRIMARY,
         };
-        let plan = self.plan(target, key, version, effects, derived);
+        let plan = self.plan(target, key, version, priced_at, effects, derived);
         let mut ticket = self
             .p
             .admission
@@ -794,6 +798,7 @@ impl PassthroughService {
         target: &PassthroughTarget,
         req: &PassthroughRequest,
         prepared: &Prepared,
+        at: jiff::Timestamp,
     ) -> Option<Decimal> {
         let UsageSpec::Provider(handler) = &target.usage else {
             return None;
@@ -812,15 +817,15 @@ impl PassthroughService {
         })?;
         let version = self.version().ok()?;
         let snapshot = self.p.snapshot.load();
-        let catalog = snapshot.catalog.as_deref()?;
-        let entry = crate::catalog::lookup(catalog, handler.catalog_provider(), &limits.model)?;
+        let markup = snapshot.adjustment_for(handler.catalog_provider(), None, at);
+        let entry = snapshot.entry_for(None, handler.catalog_provider(), &limits.model, markup)?;
         let usage = Usage {
             input_uncached: u64::try_from(prepared.body.len()).ok()?,
             output_text: limits.max_output_tokens,
             ..Usage::estimated()
         };
         let ctx = PricingContext {
-            at: jiff::Timestamp::now(),
+            at,
             explicit_cache: false,
             price_version: version,
         };
@@ -857,6 +862,9 @@ impl PassthroughService {
         let prepared = self.prepare(&caller, target, &req, suffix).await?;
         let batch =
             self.batch_intent(&caller, target, req.method, &prepared.url, &prepared.body)?;
+        // One instant prices the request: the derived bound resolves the cost adjustment at it and
+        // the operation records it, so the settlement resolves the same adjustment (§8.8).
+        let priced_at = self.p.clock.now();
         let (ledger, ratelimit) = match &caller {
             Caller::Keyed(principal) => {
                 let (ledger, headers) = self
@@ -865,7 +873,10 @@ impl PassthroughService {
                         target,
                         &req,
                         reservation(principal, batch.as_ref()),
-                        self.derived_bound(target, &req, &prepared),
+                        (
+                            self.derived_bound(target, &req, &prepared, priced_at),
+                            priced_at,
+                        ),
                     )
                     .await?;
                 (Some(ledger), Some(headers))
@@ -952,7 +963,7 @@ impl PassthroughService {
             Rater::new(
                 self.p.snapshot.clone(),
                 l.version,
-                l.op.event_at,
+                &l.op,
                 &target.usage,
                 l.derived.unwrap_or_else(|| target.cost.bound()),
                 l.derived.or(target.cost.max_per_request),

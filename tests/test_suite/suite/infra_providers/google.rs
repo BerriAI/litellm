@@ -162,6 +162,9 @@ fn row(provider: &str, base: &str, model: &str, params: &[(&str, &str)]) -> Depl
         tpm: None,
         ptu_count: None,
         cost_per_ptu_per_hour: None,
+        subscription_account: None,
+
+        lar1_type: None,
     }
 }
 
@@ -747,6 +750,171 @@ fn an_organization_credential_without_a_service_account_is_refused_at_validation
     assert!(validate_scope(&bare, &ConfigScope::Global, None).is_ok());
 }
 
+// ---- The stored credential of a Vertex deployment (user ruling 2026-12-04) ----
+
+const STORED_API_KEY: &str = "stored-api-key-0001";
+const KIND_REFUSED: &str = "the credential kind is not served by this provider";
+
+/// One stored api key credential, counting how often it is opened.
+struct ApiKeyStore {
+    row: litellm_ports::config::CredentialRow,
+    opened: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl litellm_app::providers::CredentialStore for ApiKeyStore {
+    fn row(
+        &self,
+        _: &DeploymentRow,
+        id: litellm_domain::ids::CredentialId,
+    ) -> Option<litellm_ports::config::CredentialRow> {
+        (self.row.id == id).then(|| self.row.clone())
+    }
+
+    fn open<'a>(
+        &'a self,
+        _: &'a litellm_ports::config::CredentialRow,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<litellm_domain::credential::CredentialPayload, litellm_app::error::AppError>,
+    > {
+        use litellm_domain::credential::{ApiKeyPayload, CredentialPayload};
+        self.opened
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
+            Ok(CredentialPayload::ApiKey(ApiKeyPayload {
+                api_key: litellm_domain::secret_ref::SecretField::Inline(SecretValue::new(
+                    STORED_API_KEY,
+                )),
+            }))
+        })
+    }
+
+    fn secret<'a>(
+        &'a self,
+        _: &'a litellm_ports::config::CredentialRow,
+        field: litellm_domain::secret_ref::SecretField,
+    ) -> futures_util::future::BoxFuture<'a, Result<SecretValue, litellm_app::error::AppError>>
+    {
+        use litellm_domain::secret_ref::SecretField;
+        Box::pin(async move {
+            match field {
+                SecretField::Inline(value) => Ok(value),
+                SecretField::Reference(_) => Err(litellm_app::error::AppError::Internal(
+                    "no references here",
+                )),
+            }
+        })
+    }
+}
+
+/// A Vertex deployment on `upstream` whose stored credential is an api key, the production
+/// credential resolver over the real Vertex adapter, and the count of credential opens.
+fn vertex_with_a_stored_api_key(
+    upstream: &Upstream,
+) -> (
+    Target,
+    litellm_app::providers::ProviderCredentials,
+    Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use litellm_ports::secrets::{KekId, SealedRecord};
+    let row = litellm_ports::config::CredentialRow {
+        id: litellm_domain::ids::CredentialId::new(Ulid::new()),
+        owner_org: None,
+        owner_user_id: None,
+        name: "vertex-api-key".to_owned(),
+        kind: litellm_domain::credential::CredentialKind::ApiKey,
+        allowed_provider: None,
+        allowed_origins: Vec::new(),
+        sealed: SealedRecord {
+            kek_id: KekId("kek-1".to_owned()),
+            wrapped_dek: b"wrapped".to_vec(),
+            ciphertext: b"cipher".to_vec(),
+        },
+        version: 1,
+    };
+    let mut target = Target::vertex(&upstream.base(), GEMINI_MODEL, &[]);
+    target.row.credential_id = Some(row.id);
+    let opened = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let registry =
+        litellm_ports::provider::ProviderRegistry::new([VertexAdapter::new(deps()).ports()])
+            .unwrap();
+    let creds = litellm_app::providers::ProviderCredentials::new(
+        Arc::new(registry),
+        Arc::new(ApiKeyStore {
+            row,
+            opened: Arc::clone(&opened),
+        }),
+        litellm_app::providers::TokenSources::new(),
+    );
+    (target, creds, opened)
+}
+
+/// What the pipeline does with a call: resolve its credentials, and only then call the adapter.
+async fn dispatch_vertex_chat(
+    creds: &litellm_app::providers::ProviderCredentials,
+    target: &Target,
+    client_key: Option<&SecretValue>,
+) -> Result<(), litellm_app::error::AppError> {
+    use litellm_app::inference::CredentialResolver;
+    let resolved = creds.resolve(&target.row, client_key).await?;
+    let adapter = VertexAdapter::new(deps());
+    let (view, span) = (target.view(), tracing::Span::none());
+    complete(
+        adapter
+            .chat(call(chat_request(json!({})), &view, &resolved, &span))
+            .await,
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stored_api_key_on_a_vertex_deployment_is_a_configuration_error_and_nothing_is_sent() {
+    let upstream = Upstream::start(Reply::json(200, &gemini_answer())).await;
+    let (target, creds, opened) = vertex_with_a_stored_api_key(&upstream);
+
+    let error = dispatch_vertex_chat(&creds, &target, None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, litellm_app::error::AppError::Internal(text) if text == KIND_REFUSED),
+        "{error:?}"
+    );
+    assert!(!format!("{error:?} {error}").contains(STORED_API_KEY));
+    assert_eq!(
+        opened.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the stored key is refused before it is opened"
+    );
+
+    let passthrough = creds
+        .format(vertex::PROVIDER_ID, &SecretValue::new(STORED_API_KEY))
+        .unwrap_err();
+    assert!(
+        matches!(passthrough, litellm_app::error::AppError::Internal(text) if text == KIND_REFUSED),
+        "a stored key bound to vertex_ai for a pass-through route is refused too: {passthrough:?}"
+    );
+    assert_eq!(upstream.requests(), 0, "the fake vendor saw no request");
+}
+
+#[tokio::test]
+async fn a_client_key_on_a_vertex_deployment_is_still_sent_as_the_access_token() {
+    let upstream = Upstream::start(Reply::json(200, &gemini_answer())).await;
+    let (target, creds, opened) = vertex_with_a_stored_api_key(&upstream);
+
+    dispatch_vertex_chat(&creds, &target, Some(&SecretValue::new(TOKEN)))
+        .await
+        .unwrap();
+    let seen = upstream.only_request();
+    assert_eq!(
+        seen.headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("Bearer {TOKEN}").as_str())
+    );
+    assert!(seen.headers.get("x-goog-api-key").is_none());
+    assert_eq!(opened.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
 #[test]
 fn generation_config_maps_caps_stop_candidates_and_penalties() {
     let request = chat_request(json!({
@@ -1222,7 +1390,7 @@ fn vertex_claude_body_has_the_vertex_version_and_no_model() {
     }))
     .unwrap();
     let body: Value = serde_json::from_slice(
-        &claude_body(&request, false, &["service_tier".to_owned()]).unwrap(),
+        &claude_body(&request, false, &["service_tier".to_owned()], &[]).unwrap(),
     )
     .unwrap();
     assert_eq!(body["anthropic_version"], vertex::ANTHROPIC_VERSION);
@@ -1238,7 +1406,7 @@ fn vertex_claude_body_has_the_vertex_version_and_no_model() {
     assert_eq!(body["max_tokens"], 32);
     assert_eq!(body["temperature"], 0.2);
     let streamed: Value =
-        serde_json::from_slice(&claude_body(&request, true, &[]).unwrap()).unwrap();
+        serde_json::from_slice(&claude_body(&request, true, &[], &[]).unwrap()).unwrap();
     assert_eq!(streamed["stream"], true);
 }
 
@@ -1961,6 +2129,7 @@ fn capabilities_follow_the_publisher_and_the_model() {
 
 fn frozen_chat(body: Value, images: bool, n: u32) -> FrozenRequest {
     FrozenRequest {
+        priced_at: jiff::Timestamp::UNIX_EPOCH,
         body: FrozenBody::Chat(serde_json::from_value(body).unwrap()),
         raw: bytes::Bytes::new(),
         input_tokens: None,
@@ -2069,6 +2238,7 @@ fn the_vertex_claude_bound_counts_input_with_the_margin_and_caps_output() {
     let adapter = VertexAdapter::new(deps());
     let target = Target::vertex("http://127.0.0.1:1", CLAUDE_MODEL, &[]);
     let request = |input_tokens: Option<u64>, images: bool| FrozenRequest {
+        priced_at: jiff::Timestamp::UNIX_EPOCH,
         body: FrozenBody::Messages(messages_request(false)),
         raw: bytes::Bytes::new(),
         input_tokens,
@@ -2114,6 +2284,7 @@ fn the_embeddings_bound_is_the_window_per_input() {
     let adapter = VertexAdapter::new(deps());
     let target = Target::vertex("http://127.0.0.1:1", EMBED_MODEL, &[]);
     let request = |input: Value| FrozenRequest {
+        priced_at: jiff::Timestamp::UNIX_EPOCH,
         body: FrozenBody::Embeddings(
             serde_json::from_value(json!({ "model": EMBED_MODEL, "input": input })).unwrap(),
         ),
@@ -2142,6 +2313,7 @@ fn a_protocol_the_adapter_does_not_serve_is_unboundable() {
     let adapter = GeminiAdapter::new(deps());
     let target = Target::gemini("http://127.0.0.1:1");
     let request = FrozenRequest {
+        priced_at: jiff::Timestamp::UNIX_EPOCH,
         body: FrozenBody::Messages(messages_request(false)),
         raw: bytes::Bytes::new(),
         input_tokens: None,
@@ -2158,4 +2330,129 @@ fn a_protocol_the_adapter_does_not_serve_is_unboundable() {
         (error.unit, error.reason),
         ("output_text", "protocol_not_served")
     );
+}
+
+// ---- Betas of Claude on Vertex (design 8.23.19) ----
+
+const VERTEX_BETAS_ASKED: &str = "computer-use-2025-01-24, advanced-tool-use-2025-11-20, \
+     compact-2026-09-04, inline-tools-2026-09-15, effort-2025-11-24, not-in-the-catalog";
+
+fn vertex_with_catalog() -> VertexAdapter {
+    VertexAdapter::new(deps()).with_betas(super::anthropic::embedded_placements())
+}
+
+async fn vertex_claude_seen(
+    adapter: &VertexAdapter,
+    provider: &[(&str, &str)],
+    forward_beta_header: bool,
+    client_beta: Option<&str>,
+    request: messages::Request,
+) -> Captured {
+    let upstream = Upstream::start(Reply::json(200, &claude_answer())).await;
+    let mut target = Target::vertex(&upstream.base(), "claude-haiku-4-5@20251001", provider);
+    if forward_beta_header {
+        target
+            .row
+            .params
+            .forward_headers
+            .insert("anthropic-beta".to_owned());
+    }
+    let creds = bearer();
+    let (view, span) = (target.view(), tracing::Span::none());
+    let mut c = call(request, &view, &creds, &span);
+    c.client_headers.anthropic_beta = client_beta.map(str::to_owned);
+    complete(adapter.messages(c).await);
+    upstream.only_request()
+}
+
+fn beta_header(seen: &Captured) -> Option<String> {
+    seen.headers
+        .get("anthropic-beta")
+        .map(|v| v.to_str().unwrap().to_owned())
+}
+
+#[tokio::test]
+async fn vertex_claude_sends_header_only_betas_in_the_header_and_the_rest_in_both() {
+    let seen = vertex_claude_seen(
+        &vertex_with_catalog(),
+        &[("anthropic_beta", VERTEX_BETAS_ASKED)],
+        false,
+        None,
+        messages_request(false),
+    )
+    .await;
+    assert_eq!(
+        beta_header(&seen).as_deref(),
+        Some(
+            "compact-2026-09-04,computer-use-2025-01-24,inline-tools-2026-09-15,\
+             tool-search-tool-2025-10-19"
+        ),
+        "null and unknown betas are dropped; the header carries every placed beta"
+    );
+    assert_eq!(
+        seen.body["anthropic_beta"],
+        json!(["computer-use-2025-01-24", "tool-search-tool-2025-10-19"]),
+        "header-only betas stay out of the body"
+    );
+}
+
+#[tokio::test]
+async fn vertex_claude_without_a_catalog_sends_no_beta() {
+    let seen = vertex_claude_seen(
+        &VertexAdapter::new(deps()),
+        &[("anthropic_beta", VERTEX_BETAS_ASKED)],
+        false,
+        None,
+        messages_request(false),
+    )
+    .await;
+    assert_eq!(beta_header(&seen), None);
+    assert!(seen.body.get("anthropic_beta").is_none());
+}
+
+#[tokio::test]
+async fn vertex_claude_client_beta_header_needs_forward_headers_and_stays_narrowed() {
+    let closed = vertex_claude_seen(
+        &vertex_with_catalog(),
+        &[],
+        false,
+        Some("computer-use-2025-01-24"),
+        messages_request(false),
+    )
+    .await;
+    assert_eq!(beta_header(&closed), None);
+    assert!(closed.body.get("anthropic_beta").is_none());
+
+    let open = vertex_claude_seen(
+        &vertex_with_catalog(),
+        &[],
+        true,
+        Some("computer-use-2025-01-24, effort-2025-11-24, not-in-the-catalog"),
+        messages_request(false),
+    )
+    .await;
+    assert_eq!(
+        beta_header(&open).as_deref(),
+        Some("computer-use-2025-01-24")
+    );
+    assert_eq!(
+        open.body["anthropic_beta"],
+        json!(["computer-use-2025-01-24"])
+    );
+}
+
+#[tokio::test]
+async fn vertex_claude_client_body_beta_field_is_replaced_by_the_catalog_list() {
+    let mut request = serde_json::to_value(messages_request(false)).unwrap();
+    request["anthropic_beta"] = json!(["effort-2025-11-24"]);
+    let seen = vertex_claude_seen(
+        &vertex_with_catalog(),
+        &[],
+        false,
+        None,
+        serde_json::from_value(request).unwrap(),
+    )
+    .await;
+    assert!(seen.body.get("anthropic_beta").is_none(), "{:?}", seen.body);
+    assert_eq!(beta_header(&seen), None);
 }

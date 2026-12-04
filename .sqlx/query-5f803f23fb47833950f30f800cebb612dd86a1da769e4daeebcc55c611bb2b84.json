@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT upper_bound AS \"bound!\" FROM billing_operations\n           WHERE origin = 'shadow_eval' ORDER BY created_at DESC LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "bound!",
+        "type_info": "Numeric"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "5f803f23fb47833950f30f800cebb612dd86a1da769e4daeebcc55c611bb2b84"
+}

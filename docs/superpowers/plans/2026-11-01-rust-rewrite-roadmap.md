@@ -212,6 +212,7 @@
   - 来源 IP（经 §8.21.9 可信代理解析）接入 `bootstrap`、`authenticate`、`authenticate_admin`；
   - 组织默认 EndUser 策略的写入必须同事务递增 `organizations.version`，EndUser 删除必须同事务递减 `org_end_user_quota.used`。
 - **P6 转来（执行期回写，P6 计划 D1、D25、E-T31-1、Task 32）**：① 管理 API 在 P6 的 `api-http::admin` 骨架上扩展（`AdminAuth`、`Idempotency-Key`、`If-Match`、游标分页、统一错误信封），不另建；`utoipa` 派生在 P10 补（P6 的 handler 只用 serde 类型）；`me/playground-keys`、`me/provider-connections`、`me/mcp-servers` 在 P10。② model group `admission` 的管理写入经 `Gate::check_write`（D-P4 的写入侧，D25），key 更新接口落地时同样经 `Gate::check_write`（`scoped_ip_allowlist`、`key_route_acl` 的收窄、扩大、删除写入点）。③ `AdminAuth` 目前用 `public_context` 构造请求上下文，没有身份头与 webhook 头名称，P10 扩展管理面时必须把 `AuthHeaderNames` 接入 `AdminAuth`，或明确管理面不接受可信头与 webhook 认证并回写设计 §8.21.8。④ `POST /admin/v1/identity-providers/{id}/jwks/refresh` 只刷新受理请求的实例，P10 若要求跨实例即时刷新需要新增全局失效通道。
+- **执行期回写（P10 收尾，计划 Task 47、48，2026-12-02）**：① **范围调整**（计划"阶段边界"表）：身份与会话资源、`mcp-*` 与 `oauth-clients`、集成与告警与 guardrail、平台功能资源分别留在 P6、P7、P8、P9，P10 交付其余管理资源与控制台的全部页面；`me/mcp-servers` 与 MCP 访问组成员的合并以 `integration-notes-2026-12-01` 为准（只挂租户路由的 `access-groups`，成员写入同时接受 `model_group_ids` 与 `mcp_server_ids`）。② **新增交付**：Task 46b（PITR 维护开关 `billing.maintenance` 与账本幂等导入，只有 platform_admin 可导入）。③ **仍未交付**（阻塞项与设计待决，见计划"P10 收尾记录"）：trace 读取路由（P9 Task 53b 的 `TraceReadRepo` 不在树内）、控制台"not available"功能键、按 key 与 team 的能力存储（设计 §8.12 待定，保持全局）、Playwright 对 39 页的端到端（只覆盖壳、会话、Aria 与四个数据页批）。④ **live 欠账**登记于 `docs/superpowers/live-acceptance-register.md` §95、§98、§99、§100、§103，另见计划"live 与欠账"表；这些行保持"实现中"，不记"已验收"。
 - **入口**：P2–P9 用例层就绪。
 - **退出**：控制台 Playwright 端到端用例、请求日志洪泛/队列满/正文读取权限行通过；A.2 管理能力域、A.3.11 验收。
 - **实现期回写（P10 已合入部分，计划 Task 47，2026-12-01）**：已合入 main 的范围是 Tasks 3、5、7、8（部分）、13、13b、33、34、35、36、44、45 与授权补丁（TeamAdmin、ProjectAdmin 读 prompt，`UpdateOrgProfile`）；状态表、回写项、对等表摘要与 fixture 偏差见设计 §8.11.10 和附录 A.2，设计 ADR-040 已写为 `adr_046_request_log_best_effort`（实现待 `feature/p10-reqlogs` 合入核对）。**退出条件的当前状态**：控制台逐页三态 Playwright 用例未满足（页面未合入，Playwright 已安装且 shell、会话流、aria 共 4 个用例通过）；请求日志洪泛、队列满与正文读取权限行未满足（请求日志在 `feature/p10-reqlogs`）；正文读取权限的矩阵侧已满足（`request_logs:read_body` 只有 platform_admin，用例 `domain::authz::oa_body`）；A.2 管理能力域已验收行见设计附录（Keys 14/16、控制台静态资源与品牌 6/8、`litellm-ui-config` 2/2），其余保持"实现中"或"未开始"。**live 欠账更新**：Playwright 浏览器已安装（OD-1 前提已满足），对页面仍欠；Aria 邀请变更在没有邮件传输的网关上没有端到端成功路径（欠账，记录于 P10 ledger 末行；register 第 95 节仍是脚手架阶段的旧状态，其 (2)(3)(4)(5) 项已清偿，合并其余分支时一并改写）；`console::pages_shell` 与 `console::aria` 只有 `LITELLM_TEST_NETWORK=1` 才执行，默认 skip 不算绿灯。未合入分支的待补标记：见设计 §8.11.10（p10-tenancy、p10-ops、p10-models、p10-spend、p10-reqlogs、p10-pages、p10-pages-data、p10-maintenance；另含 mcp-assembly、mcp-oauth、a2a-followups、guardrails-batch、openapi-types、p12-replay）。
@@ -228,7 +229,7 @@
 
 - **覆盖**：§1、§2.1、§10（按 adr_007 冻结的门槛 G1–G9 压测）、§11 严格发布模式、§13、§13.1、附录 A 门禁（`xtask parity`）、A.3.10（22 个定时任务逐项核对）、设计 ADR-028/029 的验证部分、离线回放验收（adr_010）。
 - **回放录制与对等冻结日同排（adr_010）**：切换时每个回放单元的录制必须在此前 90 天内完成，因此本阶段计划把对等冻结日（设计 §13）与录制窗口一并排期：录制批次（`LITELLM_TEST_MODE=record`，含有状态族的预发演练）安排在切换前 90 天内、对等冻结日之后，录制完成后才能跑门禁 4；折扣或非美元计价账户的 O2 对账按 adr_010 §5 处理。
-- **入口**：P0–P11 退出；R6 完成（`docs/adrs/adr_010_offline_replay_acceptance.md`）。
+- **入口**：工具层（带 `xtask` 的台账、门禁、严格模式扫描，P12 计划 D7）在 P8 退出后即可开工；运行层（带 `[运行]` 标记的任务）需要 P0–P11 全部退出与用户环境；R6 完成（`docs/adrs/adr_010_offline_replay_acceptance.md`）。（2026-12-02 回写：原句"P0–P11 退出"按 P12 计划 D7 与 OD-2 改写；`xtask parity` 已在树里，见 P12 计划 Task 43 与账本。）
 - **退出**：§13 切换前门禁 1–5 全部满足；灾备与回滚演练记录完成。
 - **依赖**：全部。
 
@@ -243,13 +244,15 @@
 | P1 | 006（DB 配置 + LISTEN/NOTIFY）、007（信封加密）、013（运行环境前提）、020（选主）、025（price_version）、026（范围化 revision） | 006 → `adr_011`、007 → `adr_012`、013 → `adr_013`、020 → `adr_014`、025 → `adr_015`、026 → `adr_016`（P1 Task 28 写入） |
 | P2 | 004（PG 唯一权威）、005（每 attempt 独立 operation）、010（资源归属）、012（意图先于调用）、027（fan-out part） | 004 → `adr_017`、005 → `adr_018`、010 → `adr_019`、012 → `adr_020`、027 → `adr_021`（P2 Task 24 写入）；另有无设计编号的 `adr_022`（G3 先以事务级驱动测量，修订 `adr_007` §6 G3 与 §7） |
 | P3 | 001（直接 async trait）、002（协议族 + 桥接）、008（编译期插件）、015（缓存与 Responses 分离）、016（单跳桥接）、017（候选选择顺序）、018（流式提交点）、024（连续性域）、036（请求级控制参数）、037（声明式 spec） | 001 → `adr_023`、002 → `adr_024`、008 → `adr_025`、015 → `adr_026`、016 → `adr_027`、017 → `adr_028`、018 → `adr_029`、024 → `adr_030`、036 → `adr_031`、037 → `adr_032`（P3 Task 45 写入） |
-| P4 | 011（Responses 网关自存）、022（item 去重）、033（四种管道形态）、034（附属 operation） | — |
-| P5 | 032（五个家族） | — |
+| P4 | 011（Responses 网关自存）、022（item 去重）、033（四种管道形态）、034（附属 operation） | 四个设计编号在设计正文里没有可引用的定义，实际决定内容写成 `adr_037_p4_endpoint_families.md`（P4 Task 29，覆盖行保留原写法）；设计 034 的平台部分另见 P9 行 |
+| P5 | 032（五个家族） | 无设计编号：`adr_051`（免费额度扣减在结算事务内、按固定锁顺序；原名 `adr_037_free_quota_...`，与 P4 的 `adr_037` 同号，2026-12-02 改号）、`adr_038`（非对话服务由 `[services.*]` 声明）、`adr_039`（HF tokenizer 钉版本、树外分发）；P5 Task 44 写入 |
 | P6 | 030（离线授权）；另有无设计编号的 SAML 纯 Rust 验签 ADR | 030 → `adr_033`（P6 Task 32 已写入）；`adr_034`（SAML 验签改走纯 Rust，取代 `adr_009`，2026-11-03 已写入）；两个编号的由来：按 P6 计划为 `adr_033`（P3 计划预留 `adr_023` 至 `adr_032`，SAML ADR 因此编号为 `adr_034`，与 P3 不冲突） |
 | P7 | 014（凭证绑定与 stdio）、019（MCP 会话）、038（sandbox-runner）、039（单一授权服务器） | 019 → `adr_008`（P0-R 已写入实现方案；P7 测试通过后去掉 [设计方决定]） |
-| P8 | 031（webhook + CEL 取代用户 Python）、035（单写者排序器） | — |
-| P10 | 040（请求日志尽力而为） | — |
-| P12 | 029（只在 Rust 内回滚）的演练验证 | — |
+| P8 | 031（webhook + CEL 取代用户 Python）、035（单写者排序器） | 035 → `adr_040`、031 → `adr_041`、`adr_042`（P8 G6 测量记录）|
+| P9 | 034（附属 operation，平台部分）；另有无设计编号的平台状态键与语义缓存 | `adr_052`（平台子调用只有三条入口）、`adr_053`（平台 Redis 状态键带组织段）、`adr_054`（语义缓存的语义）；2026-12-02 补写，`adr_050` 预留给 P12 故 P9 取 052 至 054 |
+| P10 | 040（请求日志尽力而为） | 040 → `adr_046`（P10 Task 47 已写入） |
+| P11 | —（无设计编号） | `adr_043`（单一加密 provider）、`adr_044`（交付物与发布，未裁定项单列）、`adr_045`（`litellm-client` 发布整体推迟，等设计方裁定，OD-16）；2026-12-02 补写 `adr_044`、`adr_045` |
+| P12 | 029（只在 Rust 内回滚）的演练验证 | `adr_050`（台账、源码 tip 规则、严格发布模式，2026-12-02 写入，`adr_050_parity_ledger_source_tip_and_strict_release.md`） |
 
 ## 后台任务归属（§8.16、附录 A.3.10）
 
@@ -274,6 +277,8 @@ JobScheduler 框架在 P1；各任务随其业务在所属阶段实现并在 P12
 | provider 凭证 | P3 Task 34–44 | 15 个样板 provider 的录制与回放 | 同上 | 用户提供凭证后按 Task 33 流程录制（未在本次决定内，仍待用户提供） |
 | 真实 DNS 域名 | P6 Task 22 的两个 live 用例 | 真实 `TxtResolver` | 解析器超时与真实应答未测 | 提供可写 TXT 的测试域名与 `LITELLM_TEST_DNS_TXT_*` |
 | P4 的真实上游与 G3 | P4 Task 7、9、10、11、17、19、21、22、25、26、28 | Responses、Realtime、Files、Batches、微调、视频、媒体、assistants 族、Gemini 原生与 passthrough 对真实字节的验收；官方 SDK 的 Responses 全流程、文件与 batch 创建、Realtime 回合；G3 完整混合负载（`xtask/bench/g3_hot_account.js`，本机无 `k6`） | 适配器与计费只有单元与类型化桩验证，用量解析与线格式未对真实字节核对；`p4_exit.rs` 另有六个名字未写（验证欠账） | 提供各 provider 的凭证变量并在 `release` 模式通过 `e2e::p4_*_live`、`e2e::p4_sdk_live`、`e2e::p4_exit` 的 live 用例，用户在 adr_007 第 2 节环境运行 G3；清单见 live 登记第 8 至 16 节 |
+
+| P10 的浏览器、npm 网络与真实对端 | P10 Task 14、15、21、36 至 45、48 | Playwright 对 39 页的真实 cookie、CSRF、CSP 与布局；`LITELLM_TEST_NETWORK=1` 下的 `npm audit` 与页面 vitest；真实 GitHub 设备授权；真实上游手动健康检查；Keycloak 页面；邀请邮件真实投递；非本机 PG 副本 | 控制台逐页三态只有 jsdom 与真实网关进程验证；个人连接与健康检查的真实对端未测 | 见 P10 计划"live 与欠账"表与 `live-acceptance-register.md` §95、§98、§99、§100、§103（清偿条件逐项写在那里） |
 
 执行规则：① 依赖上述环境的任务正常实现，不得因环境缺失而停工或降低实现标准；② 其 live 用例必须真实编写（不得用模拟 IdP 或模拟上游替代，也不得删除），环境缺失时跳过；③ 每个这类任务的报告与评审必须列出被跳过的用例名；④ 评审对此类任务按"无 live 验证"加严：只靠静态推演与本地夹具的部分，必须有更多的负向用例与改坏验证；⑤ Task 45 / Task 32（P6）/ P12 回写时，把本表带入验收行（保持"实现中"）。
 

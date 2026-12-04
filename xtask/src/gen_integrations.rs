@@ -26,7 +26,7 @@ pub const GUARDRAIL_MANIFEST: &str = "crates/infra-guardrails-core/manifest.toml
 pub const DRIVER_KIND_PATH: &str = "crates/domain/src/guardrails/driver_kind.rs";
 pub const SERVER_REGISTRY_PATH: &str = "crates/server/src/guardrail_registry_gen.rs";
 
-const CAPABILITIES: [&str; 7] = [
+const CAPABILITIES: [&str; 8] = [
     "block",
     "mask",
     "modify",
@@ -34,6 +34,7 @@ const CAPABILITIES: [&str; 7] = [
     "flag",
     "reversible_mask",
     "stream_incremental",
+    "adds_tools",
 ];
 const INSPECTS: [&str; 7] = [
     "texts",
@@ -971,6 +972,8 @@ const KIND_SUPPORT_TYPES: &str = concat!(
     "pub enum IntegrationFamily {\n    Tracing,\n    Logs,\n    Sinks,\n    Metrics,\n    Finops,\n}\n\n",
     "#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]\n",
     "pub enum DeliveryMode {\n    Event,\n    Scheduled,\n}\n\n",
+    "#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]\n",
+    "pub enum ScopeLevel {\n    Global,\n    Org,\n    Team,\n    Key,\n}\n\n",
     "/// Where a name of the old system lands.\n",
     "#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n",
     "pub enum LegacyTarget {\n",
@@ -1038,6 +1041,19 @@ fn render_kind(manifest: &IntegrationManifest, owners: &LegacyOwners) -> String 
     );
     out.push_str(&kind_arms(manifest, |entry| {
         format!("DeliveryMode::{:?}", entry.delivery)
+    }));
+    out.push_str(concat!(
+        "        }\n    }\n\n",
+        "    /// The scope levels a destination of this kind may be created at.\n",
+        "    pub fn scopes(self) -> &'static [ScopeLevel] {\n        match self {\n",
+    ));
+    out.push_str(&kind_arms(manifest, |entry| {
+        let levels: Vec<String> = entry
+            .scopes
+            .iter()
+            .map(|scope| format!("ScopeLevel::{scope:?}"))
+            .collect();
+        format!("&[{}]", levels.join(", "))
     }));
     out.push_str(
         "        }\n    }\n\n    /// The kind a registered id or alias names.\n    pub fn resolve(name: &str) -> Option<IntegrationKind> {\n        match name {\n",

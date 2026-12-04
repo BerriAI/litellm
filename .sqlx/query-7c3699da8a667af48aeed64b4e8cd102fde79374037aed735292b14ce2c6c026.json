@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n                 SELECT 1 FROM grants g\n                   LEFT JOIN teams t ON t.id = g.team_id\n                   LEFT JOIN projects p ON p.id = g.project_id\n                   LEFT JOIN teams pt ON pt.id = p.team_id\n                  WHERE g.model_group_id = $1\n                    AND (g.org_id = $2 OR t.org_id = $2 OR pt.org_id = $2)) AS \"granted!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "granted!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "7c3699da8a667af48aeed64b4e8cd102fde79374037aed735292b14ce2c6c026"
+}

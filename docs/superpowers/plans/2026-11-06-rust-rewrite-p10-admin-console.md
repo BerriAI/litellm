@@ -105,7 +105,7 @@
 | OD-14 | `telemetry` 与 `moyai` 页面（附录 A.4 待用户决定是否实现） | 37、43 | 控制台由 `GET /ui/v1/config` 的 `features.telemetry`、`features.moyai`（默认 false）决定导航可见性，两页在未启用时只显示"未启用"说明。理由：不阻塞本阶段，用户决定实现时只需翻开关并补页面 |
 | OD-15 | 登录后默认落地页与旧书签重定向表（设计只说按 `legacyPageRoutes.ts` 映射） | 35、36 | 重定向表由 Task 36 从参考源 `legacyPageRoutes.ts` 提取为 `console/src/routes/legacy.ts`，Task 35 只提供 SPA 回退，登录后落地 `home`（有 `analytics:read`）否则 `chat`。理由：表是前端路由数据，不需要后端参与 |
 | OD-16 | 自锁防护的交互（P6 E-T25-1 登记"写入前警告当前请求 IP 不在新白名单内"，没有定义形态） | 6 | 写入请求若使当前请求 IP 被排除，返回 409 `lockout_warning`（`details` 含当前 IP 与新白名单），带 `X-Confirm-Lockout: true` 重发才执行。理由：不引入新端点，且在 API 层强制，控制台与脚本行为一致 |
-| OD-17 | 能力集合（`mock`、`deployment_pin`、`byok_request`、`redaction_opt_out`）按 key 与 team 授予的存储形态（设计 §8.12 `[inference] capabilities` 写"RBAC 按 key 与 team 提供能力之前"） | 1、3、8、13 | `api_keys.capabilities text[]` 与 `teams.capabilities text[]` 两列（默认空），生效集合为两者并集，写入者只能授予自己持有的能力，platform_admin 与 org_admin 可写 team，key 的所有者管理员可写 key。理由：与 `allowed_tags` 的 key 加 team 模型一致，且不新增表。若否决，`RbacCapabilities` 退回只读平台表并删除两列 |
+| OD-17（**协调者裁定不采纳，见 D28：两列不加，能力保持全局**） | 能力集合（`mock`、`deployment_pin`、`byok_request`、`redaction_opt_out`）按 key 与 team 授予的存储形态（设计 §8.12 `[inference] capabilities` 写"RBAC 按 key 与 team 提供能力之前"） | 1、3、8、13 | `api_keys.capabilities text[]` 与 `teams.capabilities text[]` 两列（默认空），生效集合为两者并集，写入者只能授予自己持有的能力，platform_admin 与 org_admin 可写 team，key 的所有者管理员可写 key。理由：与 `allowed_tags` 的 key 加 team 模型一致，且不新增表。若否决，`RbacCapabilities` 退回只读平台表并删除两列 |
 | OD-18 | `teams?joinable=true` 与 `POST teams/{id}/join` 的判据（设计只列出名字，旧 `/team/available` 的语义散在 `default_team_settings`） | 1、8、11 | `teams.joinable boolean NOT NULL DEFAULT false`，由 team_admin、org_admin 设置。`join` 只允许同一组织内的已登录用户，加入者角色固定为 `member`，写审计。理由：自助加入必须由 team 显式开启，且不能跨组织，不新增角色语义 |
 | OD-19 | **设计回写，非开放决策。** `teams/{id}/member-permissions`：设计 §8.11 已写"角色到权限的映射是 domain 中的静态表" | 11、47 | 只读 `GET` 返回 `member` 角色的有效权限名集合，不提供 PUT，旧 `/team/permissions_*` 记"不适用"，Task 47 在设计 §8.11.2 注明 |
 | OD-20 | **设计回写，非开放决策。** 设计 §8.23.18 末句"seed 管理的组，返回 409"：P1 D27 规定 seed 只一次性导入，导入的行是普通 DB 行，没有对象 | 18、47 | 记"不适用"，Task 47 从设计 §8.23.18 删去该句 |
@@ -137,6 +137,14 @@
 | D18 | `settings` 表在设计 §9 写作"namespace 主键加 JSONB 值"，但 §8.11.9 又要求 `O` 可写组织覆盖的子集、§8.26.4 要求组织与 team 可设置更严格的请求日志保留。因此 `settings` 的键为 `(namespace, owner_org, owner_team)`（`UNIQUE NULLS NOT DISTINCT`，`owner_team` 非空时 `owner_org` 必非空），全局行两者皆空。`tenant-defaults.team` 与 `tenant-defaults.user` 是 `settings` 的两个 namespace，不另建表。Task 47 回写设计 §9 | 设计两处要求不能由"namespace 单主键"同时满足 |
 | D19 | 限额模板按设计 §9 被 `end_users`、`api_keys`（谱系根行）、`teams` 引用：三张表各加可空列 `limit_template_id`，与内联 `limit_policy` 互斥（CHECK）。生效策略在加载 Principal 与快照时解析（模板的 `policy` 取代内联值），修改模板在同事务 bump 每个引用者所在组织的 revision，被引用的模板不能删除（409 `cascade_conflict`）。Task 9b 修改 P2 的加载查询 | 设计要求"修改模板后所有引用者同时生效"，只有解析点在加载侧才能满足 |
 | D20 | 管理面读副本：`postgres.read_replica_url` 配置时，`spend`、`analytics`、`request-logs`、`spend/exports` 的查询与导出走只读副本（设计 §8.11、§8.26.3），没有配置时走主库的 `analytics` 池。写入与"读后写"的校验永远走主库 | 设计 §4.1 |
+| D21（执行期裁定，Task 47 回写） | 列表路由对"一行也读不到"的调用方答 200 与空页（`visible_scope` 为空），整体受权限门控的读（`settings`、`ui-settings`、报表类）与写答 403；从未写入的设置 `GET` 答 404，控制台把 404 当作"尚未写入"显示空文档，首次 `PUT` 不带 `If-Match`，服务端不复制默认值 | 台账 console-pages-fix 与集成笔记 Round 3；设计 §8.11 P10 收尾回写 |
+| D22（执行期裁定，Task 47 回写） | P8 的四个路由器（`integrations`、`alerting`、`guardrails`、`guardrail-lists`）取 `AdminAuthority`：key 走 API 认证链，无 key 时认 session，不安全方法加 CSRF；拒绝形态为 `integrations` 与 `guardrails` 把无权读取隐藏为 404（key scope 不足仍 403，`app/integrations/admin.rs:375`、`app/guardrails/admin.rs:289`），`alerting` 一律 403（`app/alerting/admin.rs:200`）。agent 管理路由只挂管理侧（`Role::All` 与 `Role::Admin`），`Role::DataPlane` 没有 | 集成笔记 Round 3；设计 §8.11 P10 收尾回写 |
+| D23（执行期裁定，Task 47 回写） | `request_logs:read_body` 只有 platform_admin：org_admin 也没有（取较严的失败关闭读法，`oa_body` 用例钉住）。请求日志正文的保存规则以"护栏知识三态（Unknown、Free、Bound）、掩码代数、block 清空"为准 | 台账 Task 3 review 与协调者裁定 2026-12-01；`706a08704c`、`2cd6a98c3a`、`17e685f085`；设计 §8.26.5 P10 回写 |
+| D24（执行期裁定，Task 47 回写） | `billing-imports` 与 CLI `billing-import` 只有 platform_admin 可用（CLI 的 actor 必须是库中 active 的 platform_admin），`billing_admin` 不可。Task 3 的 `Action::ImportBilling` 授予 platform_admin | 台账 Task 46b follow-up 与协调者裁定 2026-12-01 |
+| D25（执行期裁定，Task 47 回写） | `organizations:update_profile`（`Action::UpdateOrgProfile`）：org_admin 只可改本组织的 `name`；`allowed_models`、终端用户开关、组织限额、search-tools 的 `deny_by_default` 仍是 `organizations:write`，只有 platform_admin | 台账 Task 3 follow-up 与用户裁定 2026-12-01 |
+| D26（执行期裁定，Task 47 回写） | `me/provider-connections` 是自助资源：任何 console session 对 `owner_user` 为自己的连接有读写权，与角色无关，key 与外部调用方一律不可（`self_service_allows`） | 台账 p10-ops follow-up 与设计 §8.11.1 `me` 行 |
+| D27（执行期裁定，Task 47 回写） | `tenant-defaults.user` 的 `platform_role` 只能是 `platform_viewer` 或不设，`billing_admin` 与管理员角色 422；用户默认值只有平台一行，组织覆盖只存在于 team 默认值；默认值与创建者给出的值都不得宽于组织自己的 `limit_policy` 与模型白名单（拒绝，不截断） | 台账 Tenancy remainder 与协调者裁定 |
+| D28（执行期裁定，Task 47 回写） | 能力集合保持全局：不加 `api_keys.capabilities`、`teams.capabilities`（OD-17 不采纳），设计 §8.12 的 `[inference].capabilities` 是唯一来源，`RbacCapabilities` 取代 `PlatformCapabilities`（平台表为每个 principal 的基线）；按 key、按 team 的能力列表等设计决定后再接 | 台账 Task 1、Task 8 与协调者裁定；集成笔记 Second pass 5 |
 
 ---
 
@@ -262,7 +270,7 @@
   - `system_warning_acks(warning_id text NOT NULL, scope text NOT NULL, kind text NOT NULL CHECK (kind IN ('ignore','snooze')), acked_by text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), until timestamptz NOT NULL, PRIMARY KEY (warning_id, scope), CHECK (until <= created_at + interval '30 days'))`。
   - `cost_adjustments(id uuid PK, provider text NULL, model_group_id uuid NULL REFERENCES model_groups, margin numeric NOT NULL DEFAULT 0 CHECK (margin >= 0), discount numeric NOT NULL DEFAULT 0 CHECK (discount >= 0 AND discount < 1), effective_from timestamptz NOT NULL, effective_to timestamptz, overrides_revision bigint NOT NULL REFERENCES price_override_versions (revision), created_by text NOT NULL, version bigint NOT NULL DEFAULT 1, created_at, deleted_at, CHECK (num_nonnulls(provider, model_group_id) = 1))`。
   - `user_provider_connections(id uuid PK, user_id uuid NOT NULL REFERENCES users, credential_id uuid NOT NULL REFERENCES credentials, team_id uuid NOT NULL REFERENCES teams, ciphertext bytea NOT NULL, dek_id text NOT NULL, state text NOT NULL CHECK (state IN ('connected','reauth_required')), connected_at timestamptz NOT NULL, version, UNIQUE (user_id, credential_id))`。
-  - `api_keys.capabilities text[] NOT NULL DEFAULT '{}'` 与 `teams.capabilities text[] NOT NULL DEFAULT '{}'`，各带 CHECK 取值包含于 `{mock, deployment_pin, byok_request, redaction_opt_out}`（OD-17）。
+  - ~~`api_keys.capabilities text[]` 与 `teams.capabilities text[]`~~：**不加**（D28，协调者裁定；设计 §8.12 全局 `[inference].capabilities` 是唯一来源，入口核对结论已记录）。
   - `teams.joinable boolean NOT NULL DEFAULT false`（OD-18）。`api_keys.origin` 的 CHECK 增加取值 `'playground'`（Task 13b 的 playground key，原取值 `manual`、`cli_login`、`jwt_mapping` 不变）。
   - `audit_log`：新增索引 `(target_kind, target_id, at)` 与 `(actor_id, at)`，新增触发器函数 `litellm_audit_log_immutable()` 与两个触发器（行级 `BEFORE UPDATE OR DELETE`、语句级 `BEFORE TRUNCATE`）均 `RAISE EXCEPTION 'audit_log is append-only' USING ERRCODE = '42501'`（OD-4）。
 
@@ -273,7 +281,7 @@
   - `schema_admin::snooze_longer_than_30_days_is_rejected`。
   - `schema_admin::ui_asset_over_512_kib_is_rejected`、`schema_admin::export_chunk_over_8_mib_is_rejected`。
   - `schema_admin::cost_adjustment_needs_exactly_one_target_and_discount_below_one`。
-  - `schema_admin::capabilities_reject_unknown_names`、`schema_admin::playground_origin_is_accepted_and_team_joinable_defaults_to_false`。
+  - ~~`schema_admin::capabilities_reject_unknown_names`~~（随两列取消，D28）、`schema_admin::playground_origin_is_accepted_and_team_joinable_defaults_to_false`。
 - [ ] **Step 2: 红灯**（编译失败，用例引用的表尚不存在时先在测试里用 `query!` 以外的运行时 `sqlx::query` 编写，仅限本 DDL 测试文件）。
 - [ ] **Step 3: 改 `scripts/schema.sql`**（块头注释 `-- P10 管理面`），`xtask db-reset dev`，`xtask db-reset tpl`。
 - [ ] **Step 4: 绿灯** `schema_admin::`，另跑 `xtask sqlx-prepare --check` 与 `schema_meta` 启动校验用例 `infra_postgres::schema::` 确认旧用例不回归。
@@ -320,16 +328,16 @@
 - Consumes: 现有 `domain::authz::{Role, RoleScope, RoleGrant, KeyScope, Caller, Subject, AdminResource, Action, Target, authorize, Decision, DenyReason, role_ceiling_allows, may_manage_member, owner_reach}`，`domain::controls::rules::Capability`。
 - Produces:
   - `AdminResource` 新增变体 `Projects`、`Analytics`、`Settings`、`UiSettings`、`Health`、`System`、`Catalog`、`Routing`、`Pricing`、`Passthrough`、`EndUsers`、`ServiceAccounts`、`AccessGroups`、`Grants`、`TenantDefaults`、`ProviderSpecs`、`Cache`、`JobRuns`、`ProviderConnections`（只做加法，若 P7 Task 6、P8、P9 已加入同名变体则沿用不重复）。
-  - `Action` 新增 `ImportBilling`（`billing:import`，Task 46b）、`AdjustBudget`（`billing:adjust`）、`EraseRequestLogs`（`request_logs:erase`）、`RunHealthCheck`（`health:run`）。
+  - `Action` 新增 `ImportBilling`（`billing:import`，Task 46b，**只授予 platform_admin**，D24）、`UpdateOrgProfile`（`organizations:update_profile`，org_admin 本组织只可改 `name`，D25）、`AdjustBudget`（`billing:adjust`）、`EraseRequestLogs`（`request_logs:erase`）、`RunHealthCheck`（`health:run`）。
   - `domain::permissions::permission_name(action: &Action) -> &'static str`（`<resource>:<action>`，`Read(R)` 为 `:read`，`Write(R)` 为 `:write`，特权动作取设计名，`ModelGroups` 与 `Deployments` 同为 `models`，`Limits` 为 `limits`，`BillingOperations` 的读为 `billing:read`，`ResolveBilling` 为 `billing:resolve`，`AuditLogs` 为 `audit`）。
   - `domain::permissions::permissions_of(subject: &Subject, at: &Target) -> BTreeSet<&'static str>`（`GET me` 的展开权限集合：对 `AdminResource::ALL` × `{Read, Write}` 与全部特权动作逐一调用 `authorize`，取 Allow 者的名字）。`AdminResource::ALL: &[AdminResource]` 常量加入。
   - `domain::permissions::effective_capabilities(key: &[String], team: &[String]) -> BTreeSet<Capability>`（并集，未知名字忽略）与 `grantable_capabilities(actor: &BTreeSet<Capability>, requested: &[Capability]) -> Result<(), Capability>`（返回第一个自己没有的）。
-  - 授权规则（design §8.11 的"作用域"列，实现于 `authz.rs` 的 `grant_allows`）：`P` platform_admin 全部，`O` 仅本组织（含私有资源），`T` 仅本团队，`M` 仅 `owner_user = 自己`，`B` billing_admin 只有 `spend`、`billing`、`budget-adjustments`、`analytics`、`request_logs:read`（设计 §8.11.8 的 `request-logs` 行 B 可列表）的读与 `billing:resolve`、`billing:adjust`，不含 `request_logs:read_body` 与任何租户写，`platform_viewer` 读一切但不含 `request_logs:read_body`。项目借用 `Teams` 授权的旧约定（`app::admin::tenancy` 注释称项目没有独立资源）由本任务新增的 `AdminResource::Projects` 取代，`team_admin` 对本团队的项目可写，`project_admin` 只对本项目的 key 与限额，`viewer` 只读。
+  - 授权规则（design §8.11 的"作用域"列，实现于 `authz.rs` 的 `grant_allows`）：`P` platform_admin 全部，`O` 仅本组织（含私有资源），`T` 仅本团队，`M` 仅 `owner_user = 自己`，`B` billing_admin 只有 `spend`、`billing`、`budget-adjustments`、`analytics`、`request_logs:read`（设计 §8.11.8 的 `request-logs` 行 B 可列表）的读与 `billing:resolve`、`billing:adjust`，不含 `request_logs:read_body` 与任何租户写，`platform_viewer` 读一切但不含 `request_logs:read_body`，**`org_admin`、`team_admin`、`member` 同样没有 `request_logs:read_body`（只有 `P`，D23；设计 §8.11.8 原写 O；T；M 的 body 范围已回写更正）**。`ProviderConnections` 对任何 console session 的自己的对象开放，与角色无关（D26）。项目借用 `Teams` 授权的旧约定（`app::admin::tenancy` 注释称项目没有独立资源）由本任务新增的 `AdminResource::Projects` 取代，`team_admin` 对本团队的项目可写，`project_admin` 只对本项目的 key 与限额，`viewer` 只读。
 
 - [ ] **Step 1: 写失败测试**：
   - `authz_matrix::every_role_scope_resource_action_cell_matches_the_table`：读取 `fixtures/admin/authz_matrix.toml`，每行 `(role, scope_relation, resource, action, expected)`，`scope_relation ∈ {platform, own_org, other_org, own_team, other_team_same_org, own_project, other_project_same_team, own_object, other_object}`，由测试把关系构造成 `Subject` 与 `Target`，断言 `authorize` 结果。矩阵必须覆盖 `platform_admin`、`platform_viewer`、`org_admin`、`team_admin`、`project_admin`、`member`、`viewer`、`billing_admin` 八个角色（含 `projects:read/write`）。`AdminResource` 的新增变体与 P9 Task 4 按字母序取并集合并，同名不重复。表由 design §8.11.1 至 §8.11.9 的"作用域"列逐行手写，文件头注明来源行号。
   - `authz_matrix::org_admin_cannot_reach_platform_or_other_orgs`（`org = None` 的全局目标、他组织目标、`owner_reach` 缺失，对每个 P10 资源的 Read 与 Write 全部 Deny）。
-  - `authz_matrix::platform_viewer_never_reads_request_log_bodies`、`authz_matrix::billing_admin_lists_request_logs_but_has_no_body_or_tenant_write`、`authz_matrix::project_admin_is_limited_to_own_project_and_viewer_is_read_only`、`authz_matrix::team_admin_writes_projects_of_own_team_only`。
+  - `authz_matrix::platform_viewer_never_reads_request_log_bodies`、`authz_matrix::org_admin_cannot_read_request_log_bodies`（`oa_body`，D23）、`authz_matrix::provider_connections_are_every_console_sessions_own_and_nobody_elses`（D26）、`authz_matrix::billing_admin_lists_request_logs_but_has_no_body_or_tenant_write`、`authz_matrix::project_admin_is_limited_to_own_project_and_viewer_is_read_only`、`authz_matrix::team_admin_writes_projects_of_own_team_only`。
   - `authz_matrix::key_caller_needs_admin_scope_before_grants_apply`（只有 `inference` scope 的 key 对任何管理动作 `MissingKeyScope`）。
   - `permissions::permission_names_follow_resource_action_form`（对 `AdminResource::ALL` 与全部 `Action` 断言名字匹配 `^[a-z_]+:[a-z_]+$`，且集合与 design §8.11 出现的权限名全集一致：`organizations`、`teams`、`projects`、`users`、`service_accounts`、`memberships`、`end_users`、`tags`、`access_groups`、`grants`、`settings`、`limits`、`keys`（含 `keys:rotate`）、`billing`（含 `billing:adjust`、`billing:resolve`）、`models`、`health`（含 `health:run`）、`credentials`、`pricing`、`catalog`、`routing`、`passthrough`、`spend`、`request_logs`（含 `read_body`、`erase`）、`analytics`、`audit`、`system`、`ui_settings`、`vector_stores`、`tools`）。
   - `permissions::permissions_of_matches_authorize_for_every_name`（对一组代表主体，`permissions_of` 含某名当且仅当对应 `authorize` Allow）。
@@ -450,7 +458,7 @@
 - Consumes: Task 4 的 `RouteTable`、`registry::all_specs()`，P6 路由，P7、P8、P9 路由（未合入则按入口矩阵豁免）。
 - Produces:
   - `api_http::admin::openapi::{ApiDoc, admin_document() -> serde_json::Value}`（`openapi = "3.1.0"`，每个 operation 有唯一 `operationId`，响应体 schema 不含 secret 字段名，创建 key 的响应是唯一例外并在 schema 描述里标明"仅此一次"），`GET /admin/v1/openapi.json`（需任一管理主体）。
-  - `api_http::docs::{data_plane_document() -> serde_json::Value}`（OD-3：由数据面路由表生成），`GET /v1/openapi.json`（公开，只含路径、方法、摘要与认证要求）。
+  - `api_http::docs::{data_plane_document() -> serde_json::Value}`（OD-3：由数据面路由表生成），`GET /v1/openapi.json`（需任一有效网关凭证，匿名 401，用户裁定（按推荐方案，2026-12-03）；只含路径、方法、摘要与认证要求）。
   - 重定向：`GET /swagger`、`GET /redoc` 为 302 到 `/ui/api-reference`，`GET /`（`ROOT_REDIRECT_URL` 等价项为 `[console] root_redirect`，默认 `/ui`）。
   - `litellm-server openapi [--data-plane]`，`xtask openapi [--check]`（运行构建好的 server 二进制取文档，写入 `console/openapi/admin.json` 与 `data_plane.json`，`--check` 只比较）。
 
@@ -463,6 +471,7 @@
   - `docs::swagger_redoc_and_root_redirect`、`docs::admin_cors_is_closed_by_default`（带 `Origin` 的预检在默认配置下不返回 `access-control-allow-origin`）。
   - `xtask_openapi::generated_files_match_the_server_documents`（`--check` 通过，改动一个 handler 注解后失败）。
   - `openapi::legacy_docs_and_ops_rows_parity`（A.2-g50 文档行与 g49 中归 P10 的行，OD-8 的处置逐行写入 fixture）。
+  - **裁定（用户裁定（按推荐方案，2026-12-03））**：`g50-docs.toml` 逐行记设计表（A.2 运行时注册路由，11 行）的处置，`a2_rows` 与 908 条不变；专用用例 `p10_closure::runtime_registered_route_rows_have_exactly_one_disposition_each` 取代上一条中"A.2-g50 文档行"的集合相等检查。`/openapi.json` 转 `GET /admin/v1/openapi.json`（HTTP 路由已实现，与 `openapi` 子命令同一构造器），`/redoc` 与 `/` 按已提供路由，`/docs/oauth2-redirect` 不适用，挂载与透传行只记 `other_phase`。
 - [ ] **Step 2: 红灯。** **Step 3: 实现。** **Step 4: 绿灯** `http_admin::openapi::`、`http_admin::csrf::`、`http_admin::docs::`、`xtask::openapi::`，`cargo build --profile release-fast -p litellm-server`（子命令需要二进制）。**Step 5: 提交** 两个，`feat(api): utoipa document, docs routes and openapi subcommand` 与 `feat(xtask): openapi generate and check`。
 
 ---
@@ -479,7 +488,7 @@
 - Consumes: 现有 `Tenancy<R, G>`、`TenancyRepo::{load_target, member_grants, membership_user, set_limit_policy}`、`domain::authz::{role_ceiling_allows, may_manage_member, owner_reach}`、Task 3 的 `grantable_capabilities`、P4 Task 5 的 `domain::responses::StorePolicy`（未合入则本任务不含 `store_policy` 字段，由 P4 合入后补一个提交）、Task 5b 的 `audit_entry`。
 - Produces:
   - `app::admin::scope::TargetLoader<R: TenancyRepo>::target_of(&self, t: LimitTarget) -> Result<Target, AdminFailure>`（包装 `load_target`，缺失或已删除为 `NotFound`，调用方按 D3 决定对外呈现）。
-  - `ports::tenancy::{OrgPatch, TeamPatch, ProjectPatch}`（全部字段 `Option`，`deny_unknown_fields`）：`OrgPatch { name, allowed_models, end_user_auto_create, end_user_cap, end_user_default_policy }`，`TeamPatch { name, allowed_models, model_aliases, blocked, allowed_tags, default_tags, end_user_sources, priority_class, ptu_share, capabilities, joinable, store_policy, policies, allowed_prompts, allowed_plugins, allowed_search_tools, allowed_harnesses }`（后五项是 P9 Task 1 加的 `text[]` 列，依赖 P9 合入，写入经 `Gate::check_write`（`FeatureId::ScopedPolicies`、`ScopedPrompts` 等，对应 P6 的 `GatedConfig` 形态），同事务 bump 组织 revision，空数组语义"不受限"），`ProjectPatch { name, allowed_models, priority_class }`。
+  - `ports::tenancy::{OrgPatch, TeamPatch, ProjectPatch}`（全部字段 `Option`，`deny_unknown_fields`）：`OrgPatch { name, allowed_models, end_user_auto_create, end_user_cap, end_user_default_policy }`，`TeamPatch { name, allowed_models, model_aliases, blocked, allowed_tags, default_tags, end_user_sources, priority_class, ptu_share, joinable, store_policy, policies, allowed_prompts, allowed_plugins, allowed_search_tools, allowed_harnesses }`（后五项是 P9 Task 1 加的 `text[]` 列，依赖 P9 合入，写入经 `Gate::check_write`（`FeatureId::ScopedPolicies`、`ScopedPrompts` 等，对应 P6 的 `GatedConfig` 形态），同事务 bump 组织 revision，空数组语义"不受限"），`ProjectPatch { name, allowed_models, priority_class }`。
   - `TenancyRepo` 新增 `update_org`、`update_team`、`update_project`（均 `(audit, id, expected_version, &Patch) -> Result<u64, TenancyError>`，同事务写审计、bump 受影响组织 revision，`end_user_default_policy` 写入同事务递增 `organizations.version`），`list_orgs`、`list_teams`、`list_projects`、`list_members`（均 `(&VisibleScope, &Filter, &PageRequest) -> Result<Page<Row>, TenancyError>`，可见性谓词在 SQL 里），`get_org`、`get_team`、`get_project`，`update_membership_role(audit, id, expected_version, role)`。
   - `Tenancy::{get_*, list_*, update_org, update_team, update_project, update_member_role}`，授权先于存在性与归属检查，`Target` 一律经 `TargetLoader`。
   - `domain::admin::VisibleScope { Platform, Orgs(BTreeSet<OrgId>), Teams(BTreeSet<TeamId>), SelfOnly(UserId) }` 与 `visible_scope(subject: &Subject, resource: AdminResource) -> VisibleScope`（纯函数，列表接口用它）。
@@ -491,7 +500,7 @@
   - `tenancy_admin::org_default_end_user_policy_write_bumps_org_version`（P2 E-T20-5）。
   - `tenancy_admin::team_alias_to_unknown_or_foreign_group_is_validation_error`。
   - `tenancy_admin::store_policy_round_trips_through_the_domain_type_and_rejects_unknown_fields`（P4 合入后）。
-  - `tenancy_admin::capabilities_cannot_exceed_the_actors_own`（OD-17）。
+  - ~~`tenancy_admin::capabilities_cannot_exceed_the_actors_own`~~（OD-17 不采纳，D28）。`OrgPatch` 的 `name` 走 `organizations:update_profile`，其余字段走 `organizations:write`（D25），测试 `tenancy_orgs::org_admin_updates_only_the_name_of_its_own_organization`。
   - `tenancy_admin::object_permission_fields_write_bumps_revision_and_is_gated`（`policies`、`allowed_prompts`、`allowed_plugins`、`allowed_search_tools`、`allowed_harnesses`，依赖 P9 与 P6）。
   - `tenancy_admin::role_ceiling_on_member_writes`（`team_admin` 不能授予 `org_admin`，`org_admin` 不能修改平台管理员的成员关系）。
   - `tenancy_admin::targets_come_from_rows_not_request_ids`（请求声明的 team 属于别的组织则 `Forbidden`，且无任何写入）。
@@ -520,7 +529,7 @@
   - `tenancy_admin::org_admin_cannot_modify_platform_or_multi_org_users`、`tenancy_admin::org_admin_can_modify_a_user_only_in_this_org`。
   - `tenancy_admin::last_platform_admin_cannot_be_removed_or_disabled`（禁用、软删、降级三路径各一次，均 `LastPlatformAdmin`，且有第二个管理员时放行）。
   - `tenancy_admin::bulk_create_is_one_transaction_with_per_item_results`、`tenancy_admin::bulk_over_cap_is_rejected_before_any_write`（`[admin.limits] bulk_max_items`，OD-7）。
-  - `tenancy_admin::user_create_over_max_users_is_refused`（P6 硬点，依赖 P6）。
+  - `app::license::admin_create_over_limit_succeeds_and_enters_grace`、`app::license::bulk_create_users_over_max_users_succeeds_and_enters_grace`（设计 §8.17.9 与 L-1：管理 API 创建用户越过 `max_users` 时允许写入并进入 `over_limit` 宽限，不拒绝；依赖 P6）。
   - `tags::delete_cleans_key_and_team_references_in_one_transaction_and_bumps_revisions`、`tags::default_tags_of_deleted_tag_no_longer_break_admission`（删除后用该 key 发准入请求不再 400）。
   - `end_users_admin::delete_decrements_quota_and_block_is_noop_when_unchanged`、`end_users_admin::org_admin_manages_only_own_org_end_users`。
   - `tenancy_admin::service_account_role_cannot_exceed_creator`、`tenancy_admin::unblock_user_restores_access_and_is_noop_when_unchanged`、`tenancy_admin::unblock_of_an_owner_disabled_key_block_reason_follows_the_cascade_matrix`（`unblock_user` 只清除 `owner_disabled` 阻断原因，`admin` 原因保留）。
@@ -564,7 +573,7 @@
 
 **Interfaces:**
 - Consumes: 现有 `Tenancy::{grant, revoke_grant}`、`TenancyRepo::{load_grant, model_group_owner}`、P7 的 `access_groups` 与 `access_group_members`（成员列含 `model_group_id`）及 `grants` 的 MCP 资源端。
-- Produces: `Tenancy::{list_grants(filter: GrantFilter { grantee_org, grantee_team, grantee_project, resource_kind }, page), get_grant}`；访问组的模型组成员增删与列表（`access-groups` 资源的 `members`），成员校验：全局访问组只能含全局模型组，组织私有访问组可含本组织私有模型组与已授权给该组织的全局模型组；访问组预算经 `limit_policy` 写入（`budget-balances?resource_kind=access_group`）。
+- Produces: `Tenancy::{list_grants(filter: GrantFilter { grantee_org, grantee_team, grantee_project, resource_kind }, page), get_grant}`；访问组的模型组成员增删与列表（`access-groups` 资源的 `members`），成员校验：全局访问组只能含全局模型组，组织私有访问组可含本组织私有模型组与已授权给该组织的全局模型组；访问组预算只读（2026-12-02 裁定）：访问组不持有限额，没有写路由，只经 `budget-balances?resource_kind=access_group` 读各 scope 上的访问组余额；上文"经 limit_policy 写入"不再适用。
 
 - [ ] **Step 1: 写失败测试**：
   - `grants_admin::org_admin_grants_global_model_group_to_own_team_but_not_to_other_orgs`、`grants_admin::org_admin_cannot_grant_a_group_owned_by_another_org`。
@@ -622,14 +631,14 @@
   - `GET /memberships`。`GET/POST /service-accounts`、`GET/PATCH/DELETE /service-accounts/{id}`。
   - `GET/POST /end-users`、`GET/PATCH/DELETE /end-users/{id}`、`POST /end-users/{id}/block|unblock`（旧 `/customer/*` 与 `/end_user/*` 同一资源）。
   - `GET/POST /tags`、`GET/PATCH/DELETE /tags/{id}`。
-  - `GET/PUT /tenant-defaults/team`、`GET/PUT /tenant-defaults/user`（`settings` 的 `tenant-defaults.team|user` namespace，D18，创建新 team 或 user 时作为默认 LimitPolicy、默认角色与默认模型）。
+  - `GET/PUT /tenant-defaults/team`、`GET/PUT /tenant-defaults/user`（`settings` 的 `tenant-defaults.team|user` namespace，D18，创建新 team 或 user 时作为默认 LimitPolicy、默认角色与默认模型）。**D27**：`tenant-defaults.user` 的 `platform_role` 只能是 `platform_viewer` 或不设（`billing_admin` 与管理员角色 422），用户默认值只有平台一行，组织覆盖只存在于 team 默认值；默认值不得宽于组织自己的限额与模型白名单（拒绝，不截断）。
   - `GET/POST /limit-policy-templates`、`GET/PATCH/DELETE /limit-policy-templates/{id}`。
   - `GET/POST /access-groups`、`GET/PATCH/DELETE /access-groups/{id}`、`PUT /access-groups/{id}/members`、`GET/POST /grants`、`DELETE /grants/{id}`。
   - `GET /meta/roles`（角色清单与各自权限名，来自 `domain::permissions`）。
 
 - [ ] **Step 1: 写失败测试**：
   - `users::bulk_above_cap_is_413`、`users::bulk_create_is_atomic_with_per_item_results`、`users::org_admin_cannot_write_platform_or_multi_org_users`、`users::last_platform_admin_cannot_be_removed_or_disabled`。
-  - `users::user_create_over_max_users_is_refused_with_license_limit`（依赖 P6）。
+  - `app::license::bulk_create_users_over_max_users_succeeds_and_enters_grace`（设计 §8.17.9 与 L-1：越线允许并进入 `over_limit`，不拒绝；依赖 P6）。
   - `tenant_objects::tag_delete_cleans_references`、`tenant_objects::end_user_delete_decrements_quota`、`tenant_objects::end_user_alias_customer_routes_answer`。
   - `tenant_objects::tenant_defaults_apply_to_a_new_team_and_a_new_user`（默认 LimitPolicy、角色、模型）、`tenant_objects::tenant_defaults_org_override_is_org_admin_only`。
   - `tenant_objects::limit_template_edit_propagates_and_referenced_delete_is_409`。
@@ -651,8 +660,8 @@
 - Consumes: 现有 `Keys::{create, rotate, claim, revoke, block, unblock}`、`KeyRepo`、Task 3 的 `grantable_capabilities`、P6 的 `Gate::check_write`（`KeyDurationPolicy`、`EnforcedParams` 等受控字段，具体 `GatedConfig` 形态以 P6 `crates/domain/src/license/feature.rs` 为准）。
 - Produces:
   - `Keys::{list(actor, filter: KeyFilter { q, state, owner, project, team, org }, page) -> Page<KeyView>, get(actor, id) -> KeyView, update(actor, id, expected_version, patch: KeyPatch) -> Result<u64, KeyError>, bulk_update(actor, ids: Vec<ApiKeyId>, patch: KeyPatch) -> Vec<ItemResult>}`。
-  - `KeyView` 只含 `id, name, key_prefix, state, owner, scopes, allowed_models, allowed_tags, default_tags, end_user_sources, priority_class, capabilities, expires_at, rotation_interval, limit_template_id, version, 时间戳`，**没有 `key_hash`、没有 secret**，类型上不存在这两个字段。
-  - `KeyPatch { name, allowed_models, allowed_tags, default_tags, end_user_sources, priority_class, scopes, capabilities, expires_at, rotation_interval, allowed_cidrs, allowed_routes, allowed_passthrough_routes, denied_passthrough_routes, policies, allowed_prompts, allowed_plugins, allowed_search_tools, allowed_harnesses }`（后五项即 api-keys 页的"object 权限"，P9 Task 1 的列，依赖 P9，经 `Gate::check_write`），每次编辑同事务 bump 组织 revision（P2 E-T21-4），`limit_policy` 仍只经 `set_limit_policy`。
+  - `KeyView` 只含 `id, name, key_prefix, state, owner, scopes, allowed_models, allowed_tags, default_tags, end_user_sources, priority_class, expires_at, rotation_interval, limit_template_id, version, 时间戳`（D28：无 `capabilities`），**没有 `key_hash`、没有 secret**，类型上不存在这两个字段。
+  - `KeyPatch { name, allowed_models, allowed_tags, default_tags, end_user_sources, priority_class, scopes, expires_at, rotation_interval, allowed_cidrs, allowed_routes, allowed_passthrough_routes, denied_passthrough_routes, policies, allowed_prompts, allowed_plugins, allowed_search_tools, allowed_harnesses }`（后五项即 api-keys 页的"object 权限"，P9 Task 1 的列，依赖 P9，经 `Gate::check_write`），每次编辑同事务 bump 组织 revision（P2 E-T21-4），`limit_policy` 仍只经 `set_limit_policy`。
   - `app::admin::keys::check_mint_ceiling(caller: &Caller, req: &KeyRequest or &KeyPatch) -> Result<(), KeyError>`：`Caller::Key` 与 `Caller::External` 的请求 scope 必须是自身 scope 的子集，请求的团队与项目必须在调用方所属范围内，请求的 `allowed_models` 不得放宽调用方 key 自身的模型限制，`limit_policy` 与 `capabilities` 不得超过自身，`allowed_cidrs`、`allowed_routes`、`allowed_passthrough_routes` 只能取与调用方自身对应集合的交集（调用方为 `None` 即不受限时才可任意，按 P6 E-T25-1），`expires_at` 不得晚于调用方自身的到期时间，`rotation_interval` 不得长于调用方自身的轮换间隔（调用方没有则不限），object 权限五个字段同样只能取交集。`Keys::create` 与 `update` 调用它。
 
 - [ ] **Step 1: 写失败测试**：
@@ -661,7 +670,7 @@
   - `keys_admin::member_edits_only_own_keys`、`keys_admin::project_admin_edits_only_project_keys`。
   - `keys_admin::list_filters_q_state_owner_project_in_sql`、`keys_admin::list_never_returns_hash_or_secret`（`KeyView` 序列化字段名全集断言）、`keys_admin::state_deleted_view_is_scope_filtered`。
   - `keys_admin::bulk_update_is_all_or_nothing_and_capped`。
-  - `keys_admin::capabilities_ceiling`（OD-17，写入者不能授予自己没有的能力）。
+  - ~~`keys_admin::capabilities_ceiling`~~（OD-17 不采纳，D28：key 没有 `capabilities` 列，`KeyPatch` 无该字段）。
   - `keys_admin::version_conflict_on_update`。
   - `keys_admin::gated_fields_narrow_only_without_license`（依赖 P6）。
   - 回归：`app::keys::` 既有用例通过。
@@ -709,6 +718,7 @@
   - `GET /me/provider-connections`（元素 `{credential_name, provider, connected, github_login, connected_at}`）、`POST /me/provider-connections/{credential_name}/start`（返回 `{user_code, verification_uri, expires_in, interval, flow_handle}`，`flow_handle` 是绑定 `(user, credential, host, expires_at)` 的 AEAD 令牌）、`POST …/poll`（状态集 `pending|slow_down|expired|denied|no_copilot_seat|connected`）、`DELETE …`（先作废缓存再删行，失败 503，幂等）。个人令牌用 team DEK 加密（`TeamSealer`），只在 `user_provider_connections.ciphertext`。
 
 - [ ] **Step 1: 写失败测试**：
+  - **授权（D26）**：`me/provider-connections` 对任何 console session 的自己的对象开放，与角色无关（`self_service_allows`，key、外部调用方与 master key 一律不可），因此无任何角色的用户的 `/me` 也列出 `provider_connections:read|write`；测试 `domain::authz_matrix::provider_connections_are_every_console_sessions_own_and_nobody_elses`、`http_identity::admin_ops::provider_connection_routes_list_start_poll_delete_and_never_show_the_token`。
   - `me_http::permissions_equal_permissions_of_for_every_role`（每个角色的主体调用 `/me`，与 domain 函数逐项一致）、`me_http::features_reflect_the_license_evaluation`、`me_http::me_never_includes_other_users_or_secrets`。
   - `me_http::mcp_servers_list_contains_no_credential_material`（依赖 P7）。
   - `provider_connections::start_poll_connected_flow_against_a_local_fake_device_endpoint`（本机假设备授权服务，只验证本仓请求，真实 GitHub 为 live 用例 `live::provider_connections::github_device_flow`）、`provider_connections::flow_handle_is_bound_to_user_credential_and_host_and_expires`、`provider_connections::poll_states_cover_the_documented_set`。
@@ -1140,7 +1150,7 @@
   - `GET /request-logs/{request_id}/body`（解密后的正文，已过期或未保存为 404，需要 `request_logs:read_body`，**每次读取写一条审计**含操作人与 request_id，响应 `Content-Type: application/json`、`X-Content-Type-Options: nosniff`、`Cache-Control: no-store`）。
   - `GET /sessions/{session_id}/request-logs`（必须带时间区间，默认最近 7 天）。
   - `POST /request-logs/erasure`（`request_logs:erase`，P、O，必须带幂等键，body `{user_id}` 或 `{end_user_id}`，创建擦除请求行，执行在 Task 32，写审计）。
-  - 可见范围：platform 角色全部，`org_admin` 本组织，`team_admin` 本团队，`member` 只能看 `user_id` 等于自己或 `key_id` 属于自己的记录，认证失败的记录（无租户）只有 platform 角色可见，`billing_admin` 可列表但不含 body，`platform_viewer` 读元数据但无 `read_body`。可见谓词在 SQL 里。
+  - 可见范围：platform 角色全部，`org_admin` 本组织，`team_admin` 本团队，`member` 只能看 `user_id` 等于自己或 `key_id` 属于自己的记录，认证失败的记录（无租户）只有 platform 角色可见，`billing_admin` 可列表但不含 body，`platform_viewer` 读元数据但无 `read_body`，**`request_logs:read_body` 只有 platform_admin，`org_admin` 与 `team_admin` 看得到行但读不到正文（D23）**。可见谓词在 SQL 里。
 
 - [ ] **Step 1: 写失败测试**：
   - `request_logs_http::window_over_7_days_requires_a_selective_filter`、`request_logs_http::query_over_the_statement_timeout_is_503_query_timeout`、`request_logs_http::trace_id_filter_returns_only_that_trace`、
@@ -1233,6 +1243,7 @@
   - `ui_settings_http::branding_is_gated_by_ui_customization_and_narrowing_is_allowed`（依赖 P6）。
   - `settings_http::logo_over_512_kib_is_413`、`settings_http::svg_or_magic_byte_mismatch_is_415`、`settings_http::public_logo_has_nosniff_sandbox_csp_and_etag`。
   - `settings_http::ui_config_is_public_minimal_and_has_a_fixed_key_set`（键集合精确断言，不含内部配置）、`settings_http::ui_config_is_no_cache`。
+  - **从未写入的设置（D21）**：`GET /settings/{namespace}`、`/ui-settings`、`/hub-settings` 在没有任何行时答 404，服务端不返回默认值；控制台 `SettingData` 把 404 当作"尚未写入"，显示空文档 `{}`，首次 `PUT` 不带 `If-Match`。测试 `http_identity::admin_settings` 钉 404，控制台页面套件钉空文档。
   - `settings_http::hub_settings_round_trip_and_org_admin_is_forbidden`（`hub-settings` GET、PUT，platform_admin，`settings:write`，namespace `hub`）。
   - `settings_http::ui_assets_table_is_the_single_source_of_the_logo`（`/ui/v1/logo`、`/get_logo_url` 能力与 `ui-settings` 的 logo 都读同一 `ui_assets` 行，不存在第二份 logo 存储，Task 1 的表注释写明 SSOT）。
   - `settings_http::legacy_public_catalog_ui_config_route_parity`（A.2-g43 公开目录组中 `/.well-known/litellm-ui-config` 与 `/litellm/.well-known/litellm-ui-config` 两条由 `GET /ui/v1/config` 取代，其余 `/public/*` 行 `other_phase`（P9），fixture `parity/g43-ui-config.toml`）。
@@ -1339,7 +1350,7 @@
 
 ### Task 37: 顶层页面与 change-password（设计 §8.25.2 A，14 个页面加 `change-password`）
 
-**拆分（修订）。** 37a（login、onboarding、change-password、connect、mcp/oauth/callback、model_hub、model_hub_table、moyai，8 页）与 37b（chat 与 chat/api-keys、usage、models、integrations、logs、credentials，7 页），各自 `pages_top_{a,b}.rs`、一个提交。
+**拆分（修订）。** 37a（login、onboarding、change-password、connect、model_hub、model_hub_table、moyai，7 页）与 37b（chat 与 chat/api-keys、usage、models、integrations、logs、credentials，7 页），各自 `pages_top_{a,b}.rs`、一个提交。
 
 **Files:** `console/src/pages/{login, onboarding, chat, chat_api_keys, chat_usage, chat_models, chat_integrations, chat_logs, chat_credentials, connect, mcp_oauth_callback, model_hub, model_hub_table, moyai, change-password}/`、`console/e2e/*`、`tests/test_suite/suite/console/pages_top.rs`
 
@@ -1358,7 +1369,6 @@
 | `chat/logs` | `my_request_logs` | `request_logs:read` 自己 | 无 | 无 |
 | `chat/credentials` | `list_connections`、`start_device_flow`、`poll_states`、`disconnect` | 自己 | 无 | P5 |
 | `connect` | `pick_server`、`per_server_oauth_or_byok`、`client_config` | 自己 | 无 | P7 |
-| `mcp/oauth/callback` | `exchange_and_close` | 无 | 无 | P7 |
 | `model_hub`、`model_hub_table` | `public_catalog_cards`、`table_view`、`works_without_login_when_enabled` | 无 | 无 | P9 |
 | `moyai` | `flag_gated_connect_code`（OD-14，默认只显示未启用） | 无 | 无 | A.4 |
 | `change-password` | `change_password` | 已登录 | 无 | P6 |
@@ -1572,7 +1582,7 @@
   - `p10_wiring::request_log_writer_runs_on_data_plane_roles_and_flushes_on_sigterm_within_grace`。
   - `p10_wiring::full_request_step_order_with_request_log_enqueue`（路线图 Review Focus：完整请求步骤顺序测试，第 10 步入队不改变其他步骤的顺序与失败语义）。
   - `p10_wiring::bad_p10_config_exits_2_with_key_paths_only`。
-  - `p10_wiring::rbac_capabilities_replace_the_platform_table`（team 的 `capabilities` 含 `deployment_pin` 时该 team 的 key 可钉 deployment，不含则被拒；OD-17）。
+  - `p10_wiring::rbac_capabilities_replace_the_platform_table`（**D28 改写**：team 与 key 没有 `capabilities` 列，测试改为 `app::inference::controls::rbac_capabilities_replace_the_platform_table`，钉住"平台表是每个 principal 的基线"的形态；原文"team 的 `capabilities` 含 `deployment_pin` 时该 team 的 key 可钉 deployment"不写）。
   - `p10_wiring::admin_throttle_and_idempotency_work_across_two_instances`（计数与幂等记录跨实例共享）。
   - `p10_wiring::openapi_subcommand_prints_the_document_without_starting_the_server`、`p10_wiring::split_roles_serve_console_and_data_plane_with_cross_origin_playground_call`（D12b）。
 - [ ] **Step 2: 红灯。** **Step 3: 实现**，`cargo build --profile release-fast -p litellm-server`。**Step 4: 绿灯** `server::p10_wiring::`。**Step 5: 提交** `feat(server): wire admin api, console, request log writer and p10 jobs`。
@@ -1590,12 +1600,12 @@
 - Consumes: `app::ops::readiness::{ReadyStatus, ReadinessHandle}`、`app::admission::AdmissionFailure`、`ports::billing::BillingRepo`（`billing_operations` 与 `spend_events` 的幂等 upsert 由本任务在仓储新增 `import_operation` 与 `import_spend_event`，键为原 `operation_id`、`event_id`）、Task 5 的幂等。
 - Produces:
   - 引导配置 `billing.maintenance`（默认 `false`）。为真时数据面拒绝新的计费调用（503 `maintenance`，不创建 operation）并暂停 billing 恢复重放，`/health/ready` 的 `status` 暴露 `maintenance`（就绪为 not ready，供编排系统摘流），推理以外的管理面照常。
-  - `app::admin::billing_import::BillingImport::{import(actor, batch: Vec<ImportedOperation>) -> Vec<ImportItemResult>}`：只在维护模式下执行，权限 `billing_admin`（`billing:resolve` 与 `billing:import`，Task 3 新增动作 `ImportBilling`），按原 `operation_id` 与 `event_id` 幂等，已存在且内容相同为 `AlreadyImported`，同键内容不同为 `Conflict`（不覆盖），每项独立事务并写审计 `billing.import`，不重放已结算金额到预算账户之外的任何地方（预算账户 settled 由导入的 `spend_events` 同事务累加，与 rollup 一致）。
-  - `POST /admin/v1/billing-imports`（必须带幂等键，`billing_admin`，每批不超过 `[admin.limits] bulk_max_items`）与 `litellm-server billing-import --file <jsonl> --actor <billing_admin 邮箱>`（直接调用同一用例，actor 必须是库中 active 的 `billing_admin` 用户，非维护模式拒绝）。P11 的 `litellm` CLI 只包装该 HTTP 路由。
+  - `app::admin::billing_import::BillingImport::{import(actor, batch: Vec<ImportedOperation>) -> Vec<ImportItemResult>}`：只在维护模式下执行，权限只有 `platform_admin`（`billing:import`，Task 3 新增动作 `ImportBilling`；**执行期裁定 D24：原文写 `billing_admin`，与设计 §8.11.8 与 `domain::authz` 不符，更正为 platform_admin，`billing_admin` 为 403**），按原 `operation_id` 与 `event_id` 幂等，已存在且内容相同为 `AlreadyImported`，同键内容不同为 `Conflict`（不覆盖），每项独立事务并写审计 `billing.import`，不重放已结算金额到预算账户之外的任何地方（预算账户 settled 由导入的 `spend_events` 同事务累加，与 rollup 一致）。
+  - `POST /admin/v1/billing-imports`（必须带幂等键，`platform_admin`，每批不超过 `[admin.limits] bulk_max_items`）与 `litellm-server billing-import --file <jsonl> --actor <platform_admin 邮箱>`（直接调用同一用例，actor 必须是库中 active 的 `platform_admin` 用户，非维护模式拒绝；D24）。P11 的 `litellm` CLI 只包装该 HTTP 路由。
 
 - [ ] **Step 1: 写失败测试**：
   - `p10_maintenance::maintenance_true_refuses_new_billable_calls_with_503_and_creates_no_operation`、`p10_maintenance::ready_endpoint_reports_maintenance_and_not_ready`、`p10_maintenance::billing_recovery_replay_is_paused_in_maintenance`、`p10_maintenance::leaving_maintenance_resumes_admission`。
-  - `billing_import::import_is_idempotent_by_operation_and_event_id`、`billing_import::same_id_with_different_content_is_conflict_and_not_overwritten`、`billing_import::refused_outside_maintenance_mode`、`billing_import::only_billing_admin_may_import`（platform_admin 与 org_admin 为 403）、`billing_import::imported_events_update_accounts_and_rollups_consistently`（与结算路径同一累加）、`billing_import::each_item_is_audited_and_requires_idempotency_key_over_http`、`billing_import::cli_requires_an_active_billing_admin_actor`。
+  - `billing_import::import_is_idempotent_by_operation_and_event_id`、`billing_import::same_id_with_different_content_is_conflict_and_not_overwritten`、`billing_import::refused_outside_maintenance_mode`、`billing_import::only_platform_admin_may_import`（billing_admin、platform_viewer、org_admin、team_admin、member 为 403；D24，原名 `only_billing_admin_may_import`）、`billing_import::imported_events_update_accounts_and_rollups_consistently`（与结算路径同一累加）、`billing_import::each_item_is_audited_and_requires_idempotency_key_over_http`、`billing_import::cli_requires_an_active_platform_admin_actor`（D24，原名含 `billing_admin`）。
 - P12 Task 36 的验收依赖本任务（维护开关与幂等导入）。
 - [ ] **Step 2: 红灯。** **Step 3: 实现**，`xtask sqlx-prepare`。**Step 4: 绿灯** `app::admin::billing_import::`、`server::p10_maintenance::`、`http_admin::billing_import::`（后者待 P6 合入）。**Step 5: 提交** 两个，`feat(billing): maintenance mode for out-of-band restores` 与 `feat(billing): idempotent ledger import for billing admins`。
 
@@ -1611,7 +1621,9 @@
 - Consumes: 全部任务的结论与 `fixtures/admin/parity/*.toml`。
 - Produces: 设计回写项（逐条标 [设计方决定] 并指向任务）。设计 §9 `settings` 键为 `(namespace, owner_org, owner_team)`（D18）。设计 §8.11.1 `invitations` 增 `POST /me/invitations/accept` 与 `POST /invitations/{id}/resend`（OD-5）。设计 §8.25.2 `onboarding` 页的实际路由（OD-10）。设计 §8.26.5 的 `client_kind` 分类表（Task 27）。设计 §8.23.18 末句"seed 管理的组"在 P1 D27 之后无对象（OD-20）。设计 §8.11.2 `teams` 的 `joinable` 与 `member-permissions` 语义（OD-18、OD-19）。设计 §8.11.8 `system/egress-ips` 的来源（OD-21）。设计 §8.12 `[inference] capabilities` 与 key、team 的 `capabilities` 列（OD-17）。附录 A.2 管理各组的行状态只把有 test_suite 用例 id 的行改为"已验收"，其余保持"实现中"。附录 A.3.11 每个页面行状态同理，Playwright 未运行的页面保持"实现中"并列欠账。路线图 P10 节回写范围调整（本计划"阶段边界"表）与 live 欠账行。
 
-- [ ] **Step 1: 逐条回写**，每条带任务号与用例 id。**Step 2: 写 ADR**（背景为设计 §8.26.3 的"尽力而为不走 outbox"，决定、后果、被否决的方案：写进业务事务、走 outbox）。**Step 3: 核对**：脚本化对照（`xtask parity` 在 P12 才落地，本任务用人工清单）。**Step 4: 提交** `docs: write back p10 design decisions and request log adr`。
+> **状态（2026-12-02）**：Step 1、2 已完成（设计 §8.11 收尾回写段与各行、§8.26.4、§8.26.5、§8.23.18、§8.25.2、§9、§14；计划 D21 至 D28 与对照表；路线图 P10 节与 live 表；`docs/adrs/adr_046_request_log_best_effort.md`）。Step 3 的人工清单即"P10 收尾记录"一节。附录 A 行状态保持"实现中"，见该节开头。Step 4 随本批文档提交。
+
+- [x] **Step 1: 逐条回写**，每条带任务号与用例 id。**Step 2: 写 ADR**（背景为设计 §8.26.3 的"尽力而为不走 outbox"，决定、后果、被否决的方案：写进业务事务、走 outbox）。**Step 3: 核对**：脚本化对照（`xtask parity` 在 P12 才落地，本任务用人工清单）。**Step 4: 提交** `docs: write back p10 design decisions and request log adr`。
 
 ---
 
@@ -1629,9 +1641,11 @@
   - `p10_closure::every_admin_route_requires_authentication_except_the_public_list`、`p10_closure::every_admin_route_uses_admin_caller`（静态读取 `crates/api-http/src/admin` 源码，除 P6 公共面外无自建凭证提取）。
   - `p10_closure::every_list_route_clamps_limit_and_uses_opaque_cursors`。
   - `p10_closure::money_comes_only_from_spend_tables`（静态）。
-  - `p10_closure::console_pages_matrix_is_complete`（`pages.json` 的 53 个页面各有 vitest 文件、e2e spec 文件，功能键与测试名一一对应，页面名集合等于设计 A.3.11）。
+  - `p10_closure::console_pages_matrix_is_complete`（`pages.json` 的 52 个页面各有 vitest 文件、e2e spec 文件，功能键与测试名一一对应，页面名集合等于设计 A.3.11）。
   - `p10_closure::single_api_authenticator_still_holds`（P6 R-9 扫描覆盖 `crates/api-http/src/admin`）。
   - `p10_closure::no_python_in_console_build_or_tests`。
+
+> **状态（2026-12-02）**：文档部分（每任务状态、未提供的控制台功能键、live 欠账指向、parity 状态、最终数字占位行）已写入本计划末尾"P10 收尾记录"。代码部分未做：`p10_closure.rs` 与九个聚合用例、`fixtures/admin/samples`、Step 4 的全量数字（协调者在集成检查点后填占位行）、Step 4b（依赖 P12 Task 5，顺延）。
 
 - [ ] **Step 1: 写失败测试。** **Step 2: 红灯。** **Step 3: 补齐缺口。**
 - [ ] **Step 4: 全量门禁（本阶段唯一一次全量）**：`cargo fmt --all -- --check`、`cargo clippy --profile release-fast --workspace --all-targets -- -D warnings`、`xtask sqlx-prepare --check`、`xtask zero-python`、`xtask deps`、`xtask console-check`、`xtask openapi --check`、`cargo build --profile release-fast --all-features`、`cargo test --profile release-fast --test test_suite`、对 `litellm-domain` 的 `cargo llvm-cov`（`domain::request_log`、`domain::permissions`、`domain::admin::fallback_graph` 行覆盖率 100%，整体不低于阶段入口值）。把本次被 skip 的用例名全集（Playwright 各批、Keycloak 相关页面、真实 GitHub 设备流、真实上游健康检查、`LITELLM_TEST_NETWORK` 下的 `npm audit`）写入 `dist/test_suite/skipped.tsv` 并列入下文"live 与欠账"。
@@ -1646,13 +1660,16 @@
 
 | 欠账 | 影响的任务 | 缺少的验证 | 清偿条件 |
 |---|---|---|---|
-| Playwright 浏览器 | Task 36 至 45 的全部 `e2e/*.spec.ts` | 真实 cookie 与 CSRF、CSP 违规、颜色对比与焦点可见、三态页面端到端（设计 §8.25.3 要求 Playwright） | 用户确认后执行 `npx playwright install chromium`，设置 `LITELLM_TEST_BROWSER=1`，在 `release` 模式跑 `console_e2e::` |；**状态（2026-12-01）**：用户已安装 playwright 1.65.1（Task 45），`LITELLM_TEST_BROWSER=1` 下 `console::e2e` 4/4 通过（shell、真实 cookie 会话流、aria、缺浏览器时的 skip 与 release 失败）；39 个页面的 spec 不存在（页面未合入，pending merge of feature/p10-pages），本行对页面仍是欠账
+| Playwright 浏览器 | Task 36 至 45 的全部 `e2e/*.spec.ts` | 真实 cookie 与 CSRF、CSP 违规、颜色对比与焦点可见、三态页面端到端（设计 §8.25.3 要求 Playwright） | 用户确认后执行 `npx playwright install chromium`，设置 `LITELLM_TEST_BROWSER=1`，在 `release` 模式跑 `console_e2e::` |
 | `LITELLM_TEST_NETWORK=1` 与 npm | Task 34 的 `npm audit`、依赖安装、类型生成校验，页面 vitest 的安装 | 前端供应链审计、`npm ci` | 开启开关，本机已有 `node` 与 `npm` |
 | 真实 GitHub 设备授权 | Task 14 `live::provider_connections::github_device_flow` | 真实 `github_copilot` 流程与 `no_copilot_seat` 状态 | 提供测试 GitHub 账号与开关 |
 | 真实上游健康检查 | Task 21 `live::health_admin::manual_check_against_a_real_upstream` | 手动检查产生真实费用并按系统 team 计费 | 凭证到位（同 P3 Part B） |
 | Keycloak 与 SSO 页面 | Task 37、39 中依赖真实 IdP 的功能用例 | 登录页 SSO 跳转、admin-panel IdP 测试 | 同 P6 欠账（Keycloak 26 与 JDK 21） |
 | 邀请邮件真实投递 | Task 15 的 `InvitationDelivery` 生产路径 | 真实 SMTP | 同 P8 欠账 |
 | 非本机 PG 副本 | Task 24、25、30、31 的 `replica_is_used_when_configured` 用副本库模拟，真实流复制副本延迟 | 副本滞后下的查询语义 | 同 P2 的 PG 故障切换环境 |
+| 无邮件传输的被测网关 | Task 15、44 的 Aria 邀请成功路径（台账"final gate"段） | 变更模式确认后真实发出邀请的端到端 | 配置邮件传输的被测网关（同 P8 欠账） |
+| 导入账本后的下游 usage 事件 | Task 46b（台账 second follow-up） | 没有 event-id 去重的目的地可能收到恢复前已投递事件的重复 | 登记册说明，目的地以 `imported: true` 与原 `event_id` 去重 |
+| Playwright 覆盖面 | Task 36 至 45 | 除壳、会话、Aria 与 credentials、cost-tracking、logs、spend-export 四个数据页批外，其余页面没有 e2e spec | 为各页补 spec 并在 `release` 模式跑 `console_e2e::` |
 
 ## 并行与交接给其他阶段的登记
 
@@ -1700,7 +1717,16 @@
 | §8.26.7 | 后台任务 | 32、25 | |
 | §8.16（P10 五个任务） | 日志分区清理、组织级短保留、请求日志擦除、spend 导出、导出产物清理 | 32、25 | 分区预创建也在 32 |
 | §9 | 管理面与请求日志表 | 1、2 | `settings` 键见 D18 |
-| 设计 ADR-040 | 请求日志尽力而为 | 47 | |
+| 设计 ADR-040 | 请求日志尽力而为 | 47 | 已写 `docs/adrs/adr_046_request_log_best_effort.md`，设计 §14 已登记对应 |
+| §8.11.8 `request-logs` 行（P10 回写） | `request_logs:read_body` 只有 P | 3、30、47 | D23；设计 §8.11.8 行与 §8.26.4 硬性规则已更正；`oa_body` 用例在 Task 3 |
+| §8.11.8 `billing-imports` 行（P10 回写） | 账本导入只有 P | 3、46b、47 | D24；设计新增该行；计划 Task 46b 与 Task 3 的 `billing_admin` 文字已更正 |
+| §8.11.2 `organizations` 行（P10 回写） | `organizations:update_profile` | 3、8、11、47 | D25；设计行已含，计划 Task 3 的 Action 列表已补 |
+| §8.11.1 `me`、§8.25.2 `/chat/credentials`（P10 回写） | 个人 provider 连接是自助资源 | 3、14、47 | D26；设计 §8.11 P10 收尾回写 |
+| §8.11.2 `tenant-defaults`（P10 回写） | user 默认角色只能是 `platform_viewer` 或不设；组织覆盖只存在于 team 默认值 | 12、47 | D27；设计 §8.11.2 回写已在 |
+| §8.11 总述（P10 收尾回写） | 列表空页与 403 的划分、从未写入的设置 404、P8 路由器 `AdminAuthority` 与拒绝形态、agent 路由挂载 | 4、33、47 | D21、D22；设计 §8.11 新增回写段 |
+| §8.12 `[inference].capabilities`（P10 回写） | 能力保持全局，两列不加，`RbacCapabilities` | 1、3、8、13、46、47 | D28；OD-17 记为不采纳；Task 1、8、13、46 的相关条目已划掉 |
+| §8.26.5（P10 回写） | 正文保存的护栏知识三态、掩码代数、block 清空 | 29、47 | D23；设计 §8.26.5 新增回写段，提交 `706a08704c`、`2cd6a98c3a`、`17e685f085` |
+| §8.11.1 `invitations`、§8.25.2 `/onboarding`、§9 `settings`、§8.23.18、§8.11.2 `teams`、§8.11.8 `system`（P10 回写） | `POST me/invitations/accept` 与 `invitations/{id}/resend`（OD-5）、onboarding 实际路径（OD-10）、`settings` 键（D18）、seed 管理的组无对象（OD-20）、`teams` 的 `joinable` 与 `member-permissions`（OD-18、OD-19）、`system/egress-ips` 来源（OD-21）、限额模板引用（D19）、`client_kind` 取值（Task 27） | 15、33、18、11、22、9b、27、47 | 设计对应行已逐处回写（§8.11.1、§8.25.2、§9、§8.23.18、§8.11 收尾回写段） |
 | A.2-g26 | Keys（16） | 13b | |
 | A.2-g27 | Users、Teams、Orgs、Customers、Projects（68） | 11、12 | |
 | A.2-g28 | Models、Credentials、Access groups（45） | 10、12、14、17 | MCP 种类访问组行 `other_phase`（P7） |
@@ -1736,7 +1762,7 @@
 | 34 至 45 | §8.25.1 至 §8.25.3，A.3.11，A.2-g48、g50 |
 | 46、47、48 | §8.12、§4.1、路线图"阶段收尾"，设计 ADR-040 |
 
-**页面到任务（A.3.11 与 §8.25.2，每页一项验收）。** 顶层：`/login`、`/onboarding`、`/chat`、`/chat/api-keys`、`/chat/usage`、`/chat/models`、`/chat/integrations`、`/chat/logs`、`/chat/credentials`、`/connect`、`/mcp/oauth/callback`、`/model_hub`、`/model_hub_table`、`/moyai` 在 Task 37，A.3.11 列出的 `dashboard` 是 `(dashboard)` 路由组的外壳，在 Task 36。控制台 39 页：`change-password` 在 37，`api-keys`、`access-groups`、`budgets`、`organizations`、`projects`、`tag-management`、`teams`、`users` 在 38，`admin-panel` 在 39，`models-and-endpoints`、`router-settings`、`cost-tracking`、`caching`、`api-reference`、`transform-request` 在 40，`home`、`usage`、`model-insights`、`logs`、`cost-optimization`、`guardrails-monitor`、`tool-policies`、`lens` 在 41，`logging-and-alerts`、`guardrails`、`policies`、`prompts`、`mcp-servers`、`vector-stores` 在 42，`agents`、`memory`、`skills`、`workflows`、`search-tools`、`model-hub-table`、`telemetry`、`ui-theme`、`playground` 在 43。合计 1 + 8 + 1 + 6 + 8 + 6 + 9 = 39。
+**页面到任务（A.3.11 与 §8.25.2，每页一项验收）。** 顶层：`/login`、`/onboarding`、`/chat`、`/chat/api-keys`、`/chat/usage`、`/chat/models`、`/chat/integrations`、`/chat/logs`、`/chat/credentials`、`/connect`、`/model_hub`、`/model_hub_table`、`/moyai` 在 Task 37，A.3.11 列出的 `dashboard` 是 `(dashboard)` 路由组的外壳，在 Task 36。控制台 39 页：`change-password` 在 37，`api-keys`、`access-groups`、`budgets`、`organizations`、`projects`、`tag-management`、`teams`、`users` 在 38，`admin-panel` 在 39，`models-and-endpoints`、`router-settings`、`cost-tracking`、`caching`、`api-reference`、`transform-request` 在 40，`home`、`usage`、`model-insights`、`logs`、`cost-optimization`、`guardrails-monitor`、`tool-policies`、`lens` 在 41，`logging-and-alerts`、`guardrails`、`policies`、`prompts`、`mcp-servers`、`vector-stores` 在 42，`agents`、`memory`、`skills`、`workflows`、`search-tools`、`model-hub-table`、`telemetry`、`ui-theme`、`playground` 在 43。合计 1 + 8 + 1 + 6 + 8 + 6 + 9 = 39。
 
 **核对范围与结论。** 范围：路线图 P10 节全部条目（覆盖项、Aria、Phase 0 Task 19 转来的两条安全约束、P2 转来的五项、入口与退出条件）、设计 §6.2、§8.7.1、§8.11 与 §8.11.1 至 §8.11.9 的每个资源行、§8.23.18、§8.25.1 至 §8.25.3、§8.26.1 至 §8.26.7、§8.16 中 P10 的五个任务、§9 管理面与请求日志表、附录 A.2 的 g26、g27、g28、g29、g32、g33、g34、g35、g38、g42、g48 全组与 g49、g50 中归 P10 的行、A.3.11 的 14 个顶层页面与 39 个控制台页面，以及 P3 至 P8 计划中写明"归 P10"的转来项。结论：正向与反向两个方向均无未处理项，没有凭空任务。有显式拆出的项：`mcp-openapi-specs` 与全部 `mcp-*`、`tools`、`oauth-clients`（P7 已含，路线图把 `mcp-openapi-specs` 登记给 P7，与任务说明不同，以 P7 计划与路线图为准）、集成与告警与 guardrail 资源（P8）、prompts、policies、agents 等平台资源（P9）。修订后仍待设计方决定的开放决策 14 个（见开放决策表的状态段），其中 OD-1（Playwright 与 Chromium 安装）影响全部页面任务的验收口径，其余只改单个任务。
 
@@ -1746,15 +1772,20 @@
 
 ## 入口核对结论（Task 0 回写）
 
-Task 0 的三张表（P6 骨架真实签名、P6 门控与会话、P4 至 P8 落点矩阵，以及基线 SHA）没有写入本节：已合入部分按 ledger 与真实符号核对（见设计 §8.11.10），未合入分支的任务各自在合并时补写。基线：合并提交 `98dc110af2`（`feature/p10-console` 合入 main）。
+执行于 2026-12-01，基线 `98dc110af2`（`feature/p10-tenancy`，含 P10 Task 3、5、7、8、13、13b、33 至 36、44、45）。
 
-## 实现期回写（Task 47，合入范围，2026-12-01）
+**P6 骨架（真实形态，与计划的名字有出入处已标注）。** `crates/api-http/src/admin/{mod.rs, extract.rs, error.rs}` 已合入：`AdminCaller { actor, ctx }`、`AdminAuthority`（`AdminAuth` 经 `ApiAuthentication` 与 `SessionFlows` 认证，`ctx.route` 取 `parts.uri.path()`）、`IdempotencyKey(Option<String>)`（`require()`）、`IfMatch(Option<u64>)`（`require()`）、`Page { cursor, limit }`（默认 50，上限 200）、`AdminError`、`Group<Au, T>`、各资源模块的 `router(auth, service, edge)`；`AdminFailure`（`app::admin::failure`）与其到 `AdminError` 的映射已在 `api-http/src/admin/error.rs`。**没有** `RouteTable`、`registry.rs`、`AppError::Admin`：路由登记由逐处理器 `#[utoipa::path]` 加 `openapi::TABLE_ROUTES`（Task 7）承担，Task 4 的 `RouteTable` 部分因此作废。
 
-唯一的回写落点是设计 §8.11.10（已合入任务的状态表、回写项、对等表摘要、fixture 与设计表偏差、未合入分支的 TODO 单行标记）与附录 A.2 各行状态，本计划不重复。已合入：Tasks 3、5、7、8（部分）、13、13b、33、34、35、36、44、45，授权补丁（TeamAdmin 与 ProjectAdmin 读 prompt、`UpdateOrgProfile`）。设计 ADR-040 已写为 `docs/adrs/adr_046_request_log_best_effort.md`（实现位于 `feature/p10-reqlogs`，待合并后核对）。设计回写的取舍：OD-10（Task 37）、OD-11（Task 23）、OD-19（Task 11）、OD-20（Task 18）的设计回写依赖未合入的任务，随 `feature/p10-pages`、`feature/p10-ops`、`feature/p10-tenancy`、`feature/p10-models` 合入后补，各分支的 TODO 见设计 §8.11.10。
+**P6 门控与会话。** `Gate::check_write` 在 `app::license::gate`；`FeatureId::{UiCustomization, PriorityReservation, PassthroughRouteAcl, ConsoleAdminAssistant}` 与 `Projects` 存在；`Sessions::authenticate`（`SessionFlows::authenticate`）与 `api_http::session::read_cookies` 存在。结论：P6 Task 29 已落地，依赖它的 HTTP 半部（Task 5b、6、11、12）不顺延。
 
-**与计划的偏差（已合入部分，均已在设计 §8.11.10 登记）**：Task 8 的 `team_admin` 不能改 team 字段（用例改名）；OD-17 的 `capabilities` 列不实现（设计 §8.12 全局键是唯一来源）；OD-18 的 `joinable` 已实现；`request_logs:read_body` 只有 platform_admin；`UpdateOrgProfile` 只含名称；TeamAdmin 与 ProjectAdmin 读 prompt；`BillingRepo::adjust_budget` 增加幂等参数；Task 34 的 TypeScript 取 5.9.3；Task 7 的旧管理模块经 `TABLE_ROUTES` 文档化；设置的组织覆盖在 Task 27 前一律拒绝。
-
-**未合入，待补**：Task 0 的入口三表；Tasks 1、2 的 DDL 校验（`feature/p10-spend`）；Task 4a、4b、6、9、9b、10、11、12、14 至 32、37 至 43、46、46b、48 及 Task 47 中依赖它们的回写项，见设计 §8.11.10 的 TODO 行（p10-tenancy、p10-ops、p10-models、p10-spend、p10-reqlogs、p10-pages、p10-pages-data、p10-maintenance）。其中 Task 46b：计划写 billing_admin 可导入，实现与裁定是只有 platform_admin（TODO(pending merge of feature/p10-maintenance)，合并时回写本计划 Task 46b 与设计 §8.7、§13.1）。
+| 项 | 状态 |
+|---|---|
+| P4 `domain::responses::StorePolicy`、`PassthroughConfigService` | 已合入 |
+| P5 `SpecAttestationRepo`、`AliasTable`、`check_extra_endpoints`（`domain::router::policy`）、`DeviceFlow`（`infra-cloud-auth`） | 已合入 |
+| P7 `AdminResource::McpOpenapiSpecs` | 已合入（`domain::authz`、`permissions`） |
+| P8 `PartitionedTable`（`ports::partitions`，现有 `SpendEvents`、`BillingOperationsArchive`） | 已合入；`request_logs` 等新表的日分区条目随 Task 27 加入 |
+| `schema.sql` 管理面表 | `settings`、`ui_assets`、`teams.joinable`、`api_keys.origin = 'playground'` 已在基线；本批补 `limit_policy_templates` 与三处 `limit_template_id`、`spend_exports`、`spend_export_chunks`、`system_warning_acks`、`cost_adjustments`、`user_provider_connections`、`audit_log` 只追加触发器与两个索引。`api_keys.capabilities` 与 `teams.capabilities` 不加：协调者裁定（设计 §8.12 全局 `[inference].capabilities` 是唯一来源，RBAC 能力来源晚于本批）。`settings` 的键空间与 `ui_assets` 的列沿用基线的形态（`ui-settings` namespace、`etag`、`updated_by`），与计划文字不同，以基线为准 |
+| `schema.sql` 请求与错误日志表 | 基线没有；本批补 `request_logs`（日分区，十三个索引含 trace、tool、mcp_server、tags、request_id 前缀）、`request_log_bodies`、`request_rollups`、`tool_call_rollups`、`deployment_health_checks`、`request_log_erasures`。`guardrail_rollups` 保持 P8 的形态（`subject_kind`、`subject_id`），不按计划改写 |
 
 ## 匹配性审查与修订记录
 
@@ -1778,3 +1809,78 @@ Task 0 的三张表（P6 骨架真实签名、P6 门控与会话、P4 至 P8 落
 **与其他阶段的接口，已采纳。** P9 Task 1 加 `organizations.request_log_retention_days` 与 `teams.body_retention_days`，P9 Task 4 定义 `RetentionCap`，P10 的 `RetentionPolicy` 消费它们，不重复定义（Task 27）。P9 Task 53b 的 `TraceReadRepo` 端口，P10 在 Task 30 实现 PG 版本并补 `infra_postgres::traces::*` 用例，不再自定义 trace 读取路由。`connected-apps`、`telemetry`、`lens`、`moyai` 在 P9 记不适用，P10 不排给 P9、也不实现，控制台 `telemetry` 与 `moyai` 页只做开关隐藏（OD-14），`lens` 页消费 P9 的 `/v1/traces*`。`AdminResource` 新增变体与 P9 Task 4 按字母序取并集。"导出产物清理"不重复 P9 `platform_retention` 已清理的 autorouter baseline 与 smart router rollup 表（Task 25）。
 
 **修订后的计数。** 任务标题 53 个（0 至 48，含 5b、9b、13b、46b），拆分后 64 个可独立评审单元（4a、4b，12a、12b，37a、37b，38a 至 38c，41a 至 41c，42a 至 42c，43a 至 43c）。开放决策仍待设计方决定 14 个，另有 1 个新增的设计方决定（PITR）。
+
+## P10 收尾记录（Task 47、48 的文档部分，2026-12-02）
+
+基线：`feature/p10-closeout`，自 `feature/integration` 的 `dd2f6ac37f` 切出。本节不运行任何 cargo、npm、vitest、playwright 命令，所有状态取自 P10 台账（`.superpowers/sdd/2026-11-06-rust-rewrite-p10-admin-console/progress.md`，下称台账）、`docs/superpowers/integration-notes-2026-12-01.md` 与当前树的源码核对。**任务状态里的"done"指代码与测试已写入并通过过集成检查点的筛选运行，不等于附录 A 行的"已验收"**：附录 A.2、A.3.11 的行状态保持"实现中"，直到 Task 48 Step 4b 的 `xtask parity --profile rc` 退出码 0（工具层依赖 P12 Task 5，未落地时顺延，见下文）。
+
+**写操作样例的静态数字（2026-12-03，audit-samples 车道，未编译未运行）：** 管理文档写操作 315 个，已有样例 267 个，仍待办 48 个（`samples_pending.toml` 逐组写明原因），样例步骤 328 个，分布在 48 个文件；运行数字仍待检查点。
+
+**最终验证数字（待协调者在集成检查点后填写，本行为占位）：** `CLOSEOUT-NUMBERS-PENDING`：全量 `cargo test --profile release-fast --test test_suite` 通过 / 失败 / 跳过 = `__ / __ / __`；`console::` 三个 vitest 套件与 `console::e2e` = `__`；`cargo clippy --workspace --all-targets -D warnings` = `__`；`xtask sqlx-prepare --check`、`xtask openapi --check`、`xtask console-check`、`xtask zero-python`、`xtask deps` = `__`；`domain::request_log`、`domain::permissions`、`domain::admin::fallback_graph` 行覆盖率 = `__`；`dist/test_suite/skipped.tsv` 条数 = `__`。台账中已有的最近记录：2026-12-01 的最终门（HEAD `b4cd6ac4e7`）筛选集 1883 通过 0 失败；之后又合入多批，数字以检查点为准。
+
+### 每任务状态
+
+状态词：**done**（完成，括号内为不影响退出的已知限制）、**partial**（有未做项，列出）、**blocked**（缺外部前提）。
+
+| 任务 | 状态 | 剩余项与依据 |
+|---|---|---|
+| 0 | done | 入口核对结论已写入本计划 |
+| 1、2 | done | `api_keys.capabilities`、`teams.capabilities` 两列不加（D28）；`deployment_health_checks` 与请求日志表的分区维护经 `PartitionedTable::REQUEST_LOG`（台账 Task 21、32） |
+| 3 | done | `RbacCapabilities` 已取代 `PlatformCapabilities`（集成笔记 Second pass 5）；按 key、按 team 的能力列表未做，设计 §8.12 待定（D28）；矩阵含 `oa_body`、`UpdateOrgProfile`、`ProviderConnections` 自助行 |
+| 4（4a、4b）、5、5b、6 | done | `RouteTable` 与 `registry.rs` 被 `#[utoipa::path]` 加 `TABLE_ROUTES` 取代（台账 Task 4）；`confirmed_lockout` 已记审计（台账 Task 6 follow-up） |
+| 7 | done（有欠账） | 三类 OpenAPI 文档与类型已生成并随 `feature/openapi-types`、`feature/openapi-mcp` 并入（台账 OpenAPI 各段）。欠账：数据面文档对 protocol 与 provider 类型仍是通用形、`settings/{namespace}` 等自由形请求体的允许清单、若干 `GENERIC_REPLY_PREFIXES` 回复类型、`Idempotent-Replayed` 头未文档化。集成笔记写 openapi-types "NOT MERGED" 已过时，以台账与 `git log`（`ab27d6c8e4`）为准 |
+| 8、9、9b、10 | done | Task 9 的超限用例按设计 §8.17.9 与 L-1 改为 over_limit 宽限（单个创建 `admin_create_over_limit_succeeds_and_enters_grace`，批量 `bulk_create_users_over_max_users_succeeds_and_enters_grace`），原名 `user_create_over_max_users_is_refused` 作废；Task 8 无 capabilities 补丁（D28） |
+| 11、12 | done | 含 tenant-defaults、`members/bulk`、`DELETE /projects/{id}`、legacy 路由 parity 夹具（台账 Tenancy remainder） |
+| 13、13b | done | PATCH 不加宽（scopes、有效期、网络控制用 rotate）；bulk-update 逐项版本 CAS 加幂等记录 |
+| 14 | done | `me/provider-connections` 已落地，`me/mcp-servers` 由 mcp-assembly 的 `/admin/v1/me/mcp-servers` 提供；真实 GitHub 设备授权是 live 欠账 |
+| 15 | done（有限制） | 带 key 创建的邀请（`created_by` 非用户 id）现有账户不可接受（失败关闭）；邮件真实投递是 live 欠账；Aria 邀请成功路径在无邮件传输的被测网关上无法端到端 |
+| 16、17、18、19、20 | done | Task 19 的 `StorageMeter` 与 `jobs/ptu` 按设计不走目录价（台账 Billing-path anchor rework）；价格路径的其他欠账见台账 Task 19 与"Billing-path"各段 |
+| 21 | done | 手动检查的 `org-system` 计费变体在本机不可测（组织私有 deployment 不能指向本机假上游） |
+| 22 | done（待检查点） | `SystemProbe::dropped_request_logs` 读请求日志丢弃计数（同一 Prometheus 计数器，`ServiceMetrics::request_log_dropped_total`），窗口与阈值是 `[request_log] drop_warning_window`、`drop_warning_threshold`；用例 `app::admin::system_admin::drops_inside_the_window_above_the_threshold_raise_the_warning_and_zero_drops_none`、`infra_telemetry::metrics::request_log_drops_are_read_back_from_the_counter_over_every_reason`；2026-12-02 补：系统警告的 DEFAULT 分区输入原只读五张账本表，现含请求日志五张表（`request_logs`、`request_log_bodies`、`request_rollups`、`tool_call_rollups`、`deployment_health_checks`），用例 `system_admin::default_partition_data_of_the_request_log_tables_is_visible_to_the_system_warning_input`。用户裁定（2026-12-02，写回设计 §8.11.8 之后"请求日志的记录范围与归因"）：secret 后端连接测试解析各后端配置段里可选的 `health_reference`（canary），不走读缓存（`ports::secrets::SecretProbe`，`Resolver` 实现），结果只有 `reachable`、`error_class`、`latency_ms`，没有 canary 的后端只报配置并标 `basis = configuration_only`；用例 `app::admin::system_admin::secret_backend_probe::*`、`server::config::a_health_reference_must_belong_to_the_backend_of_its_section`，`DependencyStatus` 增 `error_class` 与 `basis` 两个字段（`http_identity::admin_ops` 的固定字段断言随之更新）；真实的 aws、gcp、azure、vault、cyberark 探测是 live 欠账（登记册） |
+| 23 | done | `L2NamespaceRetired` 在主树无执行器，flush 自行做有界 SCAN 加 UNLINK |
+| 24、25、26 | done（有限制） | `scope_type=agent` 为 422（`spend_rollups` 无 agent 维度，待 P9 Task 30 的 agent rollup）；导出不加 csv crate（手写 RFC 4180 写入器，对计划的偏离）；`g33-spend.toml` 中 `aggregated/*` 与 spend logs 的处置为"other_phase"，待复核 |
+| 27、28 | done | 池大小、队列、写入器参数已成 `[request_log]` 与 `[postgres.pools] logging` 配置键 |
+| 29 | done | 护栏知识三态、掩码代数、block 清空（设计 §8.26.5 回写）；MCP 入站路由端到端的请求日志用例是否覆盖，以检查点为准（台账 Task 29 写作"债"）；2026-12-02 补：`set_session`、`set_end_user` 原无调用方，`request_logs` 的 `session_id`、`trace_id`、`tags`、`end_user_id`、`requested_model`、`requested_group_id` 从未写入，现由管线（`freeze` 记请求模型与组、会话、W3C trace id）与准入（`pending`、`pending_tool` 记解析出的终端用户与已核验的有效 tag，合并不覆盖）写入；类别用例补 400、429、流中途上游失败。用户裁定（2026-12-02，写回设计）：MCP 按工具调用一条记录，由 `ToolCallPipeline::call` 写（`with_request_log`，`client_ip` 来自 `McpPrincipal`，`request_id` 与账本共用，批内每个调用各一条，非工具方法不写，已在被记录请求之内的调用不另写（没有客户端地址的调用照常记录，地址列为空），正文只在 hook 报告无 guardrail 时保存），用例 `app::mcp::call::tool_policy::{a_tool_call_is_recorded_with_its_tool_server_principal_cost_and_the_billing_request_id, a_batch_of_two_calls_gives_two_records_with_two_request_ids, a_refused_tool_call_is_recorded_under_errors_only_with_its_refusal, a_guardrail_refused_tool_call_that_was_never_sent_is_recorded_as_403_tool_refused, a_call_inside_a_logged_request_adds_no_record_of_its_own_and_a_caller_without_an_address_is_recorded_with_none}`；`agent_id` 由 `AgentCalls::call`、`chat` 的返回值带回边缘（`api_http::a2a_routes::the_agent_a_call_and_an_agent_chat_resolved_to_is_recorded`）；`set_route` 与 `set_requested` 合并为 `set_route`（服务端为 `None` 时不抹掉已记的），裁判调用不覆盖请求模型由 `app::guardrails::model_caller::a_judge_call_made_for_the_request_never_replaces_the_requested_model_of_its_record` 钉住；WebSocket 在 HTTP 层的用例 `api_http::realtime_routes::websocket_session_logs_one_record_on_close`。未做：管线步骤序黄金记录（P3 无此黄金，`the_record_is_enqueued_after_the_ledger_settled_the_call` 是替代）；`agent_id` 对找不到 agent 或在找到前被拒的调用为空；MCP 在 Guardrail hook 报告 Bound 或 Unknown 时不保存正文 |
+| 30 | done（待检查点） | `GET /admin/v1/tools/{id}/logs` 读请求日志（`api_http::admin::tools::logs_router`，用例 `http_mcp::admin_catalog::tool_logs_return_that_tools_calls_inside_the_visible_scope_and_the_window`）；trace 读取路由（P9 Task 53b 的端口、用例、路由与 PG 实现）已写：`domain::platform::traces`、`ports::platform::TraceReadRepo`、`app::platform::traces`、`infra_postgres::traces`、`api_http::inference::traces`，用例 `domain::traces::`、`app::platform::traces::`、`api_http::traces_routes::`；2026-12-02 补用例：游标分页、team_admin 范围、billing_admin 与 platform_viewer 读不到正文、范围外与不存在同为 404（含正文路由）、会话默认 7 天窗口、语句超时为 `RequestLogError::Timeout`（infra 层，锁表制造超时）。trace 链接由控制台按 `settings/observability.trace_url_template` 生成（设计 §8.25 `lens` 行，`TraceLink.tsx`），详情只返回 `trace_id` |
+| 31 | done | `analytics/overview`、`requests`、`errors`（含 `top_deployments`）、`cache`、`model-insights`、`tags`、`user-agents`、`tools`、`guardrails(/{id})`、`prompt-caching(/leaky-keys)` 均已有路由；2026-12-02 补用例：错误榜前 25（key、team、user、group、deployment）、缓存命中率、DAU/WAU/MAU、tools、guardrails 与单个 guardrail、leaky-keys 的写入无读取判定（`the_error_cache_client_tool_guardrail_and_leaky_key_reports_read_their_rollups`）。用户裁定（2026-12-02，写回设计）：`leaky-keys` 与 `prompt-caching` 一样按 `sample_weight` 加权（请求数、写入量、读取量），用例 `leaky_keys_are_weighted_by_the_sample_weight_like_prompt_caching`；剩余限制（被采样丢弃的成功行里的读取读不到）写在设计里，报表只作线索 |
+| 32 | done | 四个后台任务加擦除任务；`default_partition_data_is_visible_to_the_system_warning_input` 未写 |
+| 33 | done | org 覆盖仅 `request-logging`（只收紧）；从未写入的设置 404（D21） |
+| 34、35 | done | rust-embed 已加；`console/dist` 缺省 `allow_missing` |
+| 36 | done | 导航由 `/me` 的 `permissions` 与 `features` 驱动 |
+| 37 | partial | 见下表"控制台未提供的功能键"（`model_hub` 与 `model_hub_table` 三键、`moyai`） |
+| 38 | partial | `access-groups` 的 `group_budget`、`budgets` 的 `referrers_update_together`、`organizations` 的 `teams_under_org`、`projects` 的 `model_quota`、`teams` 的 `team_keys` |
+| 39 | partial | `admin-panel` 的 `plugin_list_and_enable`（`/ui-plugins` 无路由；`/plugins` 是请求插件） |
+| 40 | partial | `models-and-endpoints` 的 `smart_router_config_test_validate`（`router-profiles` 归 P9）；`api-reference` 读捆绑的两份文档，不读 `GET /admin/v1/openapi.json`（无此路由） |
+| 41 | partial | `usage` 的 `subscription_accounts`、`cost-optimization` 的 `router_benchmarks` 与 `shadow_eval`、`guardrails-monitor` 的 `compliance_checks`（`evaluation_settings` 按用户裁定 2026-12-04 改为只在浏览器保存的前端表单，`EvaluationSettings` 部件）；`lens` 只是基于请求日志的基础 trace 浏览，不读 `/v1/traces*` |
+| 42 | partial | `guardrails` 的 `cel_rule_test` 与 `realtime_test`、`vector-stores` 的 `rag_ingest`、`retrieval_test`、`credentials_selector`（`rag_ingest` 等 P9 Task 33，其余设计无路由或种类）、`mcp-servers` 以集成后的路由接线。已接线（vector-prompts 通道，2026-12-02）：`vector-stores.register_create_edit_delete` 为托管 store 的列表与删除（`GET` 列表与单条、`DELETE`，设计 §8.11.7 回写，外部索引登记为设计缺口），`prompts.external_source_sync_status` 为 `GET /admin/v1/prompts/sync-status`（P9 Task 54 的同步任务与 `prompt_sync_runs`） |
+| 43 | partial | `agents` 的 `identity_providers`、`agent_keys`、`agent_spend`，`memory`、`skills`、`workflows`、`claude-code-plugins` 的功能键，`model-hub-table` 的 `claude_code_plugin_toggle`；`playground` 的 agent builder、compliance、systemone、realtime 与 MCP、向量库挂接列为不可用 |
+| 44 | done（有限制） | 管理（变更）模式的邀请确认在无邮件传输的被测网关上无成功路径 |
+| 45 | done（待检查点运行） | 每个页面批一个 spec：`top`、`tenancy`、`admin-panel`、`models`、`usage`、`integrations`、`platform`（`console/e2e/<batch>.spec.ts`，共用 `support/pages.ts`，页面、权限与函数键取自 `pages.json` 与 `/admin/v1/me`），跨页 `routes.spec.ts`（`csp_has_zero_violations_on_every_route`、`color_contrast_and_focus_visibility`、`three_states_for_every_page`），Rust 侧 `console_e2e::{top, tenancy, admin_panel, models, usage, integrations, platform, csp_has_zero_violations_on_every_route, color_contrast_and_focus_visibility, three_states_for_every_page}`。未运行（无 node_modules）；写入流程只有 api-keys、credentials、cost-tracking、logs、prompts、spend-export、change-password、aria 有专门 spec |
+| 46 | done | 九个计划用例已写（`p10_wiring`）；`rbac_capabilities_replace_the_platform_table` 改写为 `app::inference::controls` 下的平台表形态用例（D28）；`/admin/v1/access-groups` 只挂租户路由（集成笔记 Second pass 2）；agent 路由挂在管理侧（D22） |
+| 46b | done | 只有 platform_admin 可导入（D24）；`billing_import_records` 摘要表；已知限制：`shadow_eval_job` 作用域 id 假设为 job ULID，无生产者可核对 |
+| 47 | done（文档） | 设计回写已落入设计各处、计划 D21 至 D28、路线图 P10 节与 live 表、`adr_046`；附录 A 的行状态保持"实现中"（见开头说明） |
+| 48 | done（待检查点） | `tests/test_suite/suite/p10_closure.rs`（九个聚合用例中的八个）与 `fixtures/admin/samples/audit.toml` 已写；需要运行网关的两个用例（每个写样例写一条审计、secret canary）在 `http_identity::admin_samples`，因为其 rig 只在该模块可见；Step 4 数字待填，Step 4b 的 `xtask parity` 工具层已在树内（`xtask::parity`），回填 `docs/parity/ledger.toml` 未做 |
+
+### 控制台未提供的功能键（来源：`console/src/pages/specs/*.ts` 中的 `unavailable(...)`）
+
+这些功能键在页面里显示"not available"并写明缺少的路由，且各自计入欠账。`access-groups.group_budget`、`budgets.referrers_update_together`、`organizations.teams_under_org`、`projects.model_quota`、`teams.team_keys`、`admin-panel.plugin_list_and_enable`、`models-and-endpoints.smart_router_config_test_validate`、`usage.subscription_accounts`、`cost-optimization.router_benchmarks`、`cost-optimization.shadow_eval`、`guardrails-monitor.compliance_checks`、`guardrails.cel_rule_test`、`guardrails.realtime_test`、`vector-stores.rag_ingest`、`vector-stores.retrieval_test`、`vector-stores.credentials_selector`、`agents.identity_providers`、`agents.agent_keys`、`agents.agent_spend`、`memory.list_edit_delete_by_user_and_team`、`skills.hosted_skills`、`skills.plugin_marketplace_register_toggle_delete`、`model-hub-table.claude_code_plugin_toggle`、`workflows.runs_list_detail_events_messages`、`connect.client_config`、`mcp-oauth-callback.exchange_and_close`、`model_hub` 与 `model_hub_table` 的 `public_catalog_cards`、`table_view`、`works_without_login_when_enabled`。另有页面级缺口：`chat` 的 `mcp_attach`（无挂接契约）、`moyai` 与 `telemetry`（只做开关隐藏，OD-14）。每一项缺少的路由名在对应 spec 行与台账 pages-wiring 段（"Still not available"）里。
+
+### live 欠账
+
+见上文"live 与欠账"表，登记处为 `docs/superpowers/live-acceptance-register.md`：§95（P10 控制台脚手架）、§98（页面批）、§99（运维面）、§100（请求日志链）、§103（数据页批）。**未在登记册里有 P10 专节的批次**：p10-tenancy、p10-spend、p10-models、p10-maintenance 的 live 或未验证项（台账各段"debts"、`Mutants of SQL text were not run`、导入后下游 usage 事件重复）只写在台账里，应在检查点后补登记册或明确"无欠账"。
+
+### parity 状态
+
+- 夹具：`tests/test_suite/fixtures/admin/parity/` 已有 g11、g26、g27（两份）、g28（三份）、g29、g32、g33（四份）、g34、g35、g38、g42（两份）、g43、g48、g49（两份）共 22 份，各自配 `api_http::legacy_route_parity` 一类用例（行数、唯一性、处置值、`route` 目标在管理文档中存在）。**没有** g50 的文档与根路径夹具，没有 `fixtures/admin/samples/*.toml`，没有 `p10_closure` 聚合测试。
+- 附录 A.2、A.3.11 行状态：未改。回填 `docs/parity/ledger.toml`（现仅 31 字节）与运行 `xtask parity --profile rc` 依赖 P12 Task 5 的工具层，**工具层落地后补做**（Task 48 Step 4b 的顺延记录）；阶段退出条件含本步的顺延记录。
+- 待复核的处置（台账原文）：`g33-spend.toml` 中 `aggregated/*` 与 spend logs 行；`/tag/{distinct,list,new,update,delete,info}` 指向 `branch:p10-tenancy`，合并后需核对目标存在；`/management/v1/teams/{id}/members/bulk_delete|bulk_update`、`/team/permissions_*`、`/team/metadata_schema`、`/access_group/{g}/budget`、`/budget/settings` 为 `not_applicable`；`/provider/budgets` 为 `other_phase`。
+
+### 需要代码改动的项（2026-12-02 已写，等待检查点编译与运行）
+
+1. 已写：`ops_wiring.rs` 的 `ServerProbe` 读丢弃计数（`DropWindow`），配置键 `[request_log] drop_warning_window`、`drop_warning_threshold`。
+2. 已写：`tools/{id}/logs` 接到请求日志查询（`tools::logs_router`），trace 读取路由按 P9 Task 53b 写成。
+3. 已写：`p10_closure.rs`、`suite/main.rs` 挂接、`fixtures/admin/samples/audit.toml`、`http_identity::admin_samples`。
+4. `AdminResource::McpAccessGroups`：集成笔记写它无使用者，核对当前树（`git grep McpAccessGroups -- crates tests` 无命中）该变体已不存在，无需处理。
+5. 设计与代码对照：agent 管理路由挂在 `Role::All` 与 `Role::Admin`（`crates/server/src/startup.rs:923-933`、`1033`、`2655-2665`），不是只有 `Role::All`；设计与 D22 已按代码写。若要收紧到只有 `Role::All`，需改 `startup.rs`。
+
+**订正（2026-12-02，收尾文档批）**：第 1872 行"`docs/parity/ledger.toml`（现仅 31 字节）"已过期。树 `989c3bd317` 里该文件为 148,737 字节，`xtask parity` 的工具层也已在树里（`xtask/src/parity/`），所以"工具层落地后补做"的前提已满足；该顺延项现在只差在合并后的树上运行 `xtask parity --profile rc`（尚未运行，整棵合并树尚未编译）。台账行与 A.2 状态的对应关系见 P12 账本"2026-12-02 status correction"一节。上文原句保留，不回改。

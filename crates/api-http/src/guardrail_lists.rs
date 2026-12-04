@@ -7,6 +7,7 @@ use std::future::Future;
 use std::str::FromStr;
 use std::sync::Arc;
 
+use crate::admin::extract::AdminAuthority;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path, Request, State};
@@ -24,26 +25,20 @@ use litellm_app::guardrails::usage::{
     GuardrailUsage, GuardrailUsageRepo, ResultLogCursor, ResultLogFilter, ResultLogRow,
     UsageBucket, UsageDayBucket, UsageTotals, UsageWindow, usage_window,
 };
-use litellm_app::identity::api_auth::ApiAuthentication;
 use litellm_domain::ids::{ContentFilterListId, GuardrailId, OrgId, RequestId};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use crate::client_ip::TrustedProxies;
-use crate::guardrails::{
-    AdminEdge, Fault, ListQuery, Reply, authenticate, bad_request, parse_id, read_json,
-};
+use crate::admin::{data_page_reply, data_reply, shape};
+use crate::guardrails::{Fault, ListQuery, Reply, authenticate, bad_request, parse_id, read_json};
 use crate::ops::json_response;
 
 const PREFIX: &str = "/admin/v1";
 
-pub struct GuardrailListsApi<A: ApiAuthentication, L, U> {
-    pub auth: Arc<A>,
+pub struct GuardrailListsApi<A: AdminAuthority, L, U> {
+    pub auth: A,
     pub lists: Arc<ContentFilterLists<L>>,
     pub usage: Arc<GuardrailUsage<U>>,
-    pub trusted_proxies: TrustedProxies,
-    pub identity_header_names: Vec<String>,
-    pub webhook_header_names: Vec<String>,
 }
 
 struct Call<L, U> {
@@ -54,24 +49,14 @@ struct Call<L, U> {
     body: Body,
 }
 
-async fn run<A, L, U, F, Fut>(
-    api: &GuardrailListsApi<A, L, U>,
-    req: Request,
-    route: &'static str,
-    work: F,
-) -> Response
+async fn run<A, L, U, F, Fut>(api: &GuardrailListsApi<A, L, U>, req: Request, work: F) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     F: FnOnce(Call<L, U>) -> Fut,
     Fut: Future<Output = Reply>,
 {
     let (parts, body) = req.into_parts();
-    let edge = AdminEdge {
-        trusted_proxies: &api.trusted_proxies,
-        identity_header_names: &api.identity_header_names,
-        webhook_header_names: &api.webhook_header_names,
-    };
-    let actor = match authenticate(api.auth.as_ref(), edge, &parts, route).await {
+    let actor = match authenticate(&api.auth, &parts).await {
         Ok(actor) => actor,
         Err(response) => return *response,
     };
@@ -88,47 +73,57 @@ where
     }
 }
 
+fn size_of(row: &ContentFilterListRow) -> u64 {
+    u64::try_from(row.content.len()).unwrap_or(u64::MAX)
+}
+
 fn list_meta(row: &ContentFilterListRow) -> Value {
-    json!({
-        "id": row.id.to_string(),
-        "owner_org": row.owner_org.map(|o| o.to_string()),
-        "kind": row.kind,
-        "name": row.name,
-        "sha256": row.sha256,
-        "size_bytes": row.content.len(),
+    shape(&ContentFilterListMeta {
+        id: row.id.to_string(),
+        owner_org: row.owner_org.map(|o| o.to_string()),
+        kind: row.kind.clone(),
+        name: row.name.clone(),
+        sha256: row.sha256.clone(),
+        size_bytes: size_of(row),
     })
 }
 
 fn list_full(row: &ContentFilterListRow) -> Result<Value, Fault> {
     let content = String::from_utf8(row.content.clone())
         .map_err(|_| Fault::from(GuardrailAdminError::Unavailable))?;
-    let mut value = list_meta(row);
-    if let Some(map) = value.as_object_mut() {
-        map.insert("content".to_owned(), Value::String(content));
-    }
-    Ok(value)
+    Ok(shape(&ContentFilterListFull {
+        id: row.id.to_string(),
+        owner_org: row.owner_org.map(|o| o.to_string()),
+        kind: row.kind.clone(),
+        name: row.name.clone(),
+        sha256: row.sha256.clone(),
+        size_bytes: size_of(row),
+        content,
+    }))
 }
 
 fn validation_json(verdict: &ListValidation) -> Value {
-    json!({
-        "valid": verdict.valid(),
-        "errors": verdict.errors,
-        "count": verdict.count,
+    shape(&ContentFilterValidationReply {
+        valid: verdict.valid(),
+        errors: verdict.errors.clone(),
+        count: u64::try_from(verdict.count).unwrap_or(u64::MAX),
     })
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct CreateBody {
+#[schema(as = ContentFilterListCreateBody)]
+pub(crate) struct CreateBody {
     owner_org: Option<String>,
     kind: String,
     name: String,
     content: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct ValidateBody {
+#[schema(as = ContentFilterListValidateBody)]
+pub(crate) struct ValidateBody {
     kind: String,
     #[serde(default)]
     name: String,
@@ -140,31 +135,26 @@ async fn list_lists<A, L, U>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     L: ContentFilterListRepo + 'static,
     U: GuardrailUsageRepo + 'static,
 {
-    run(
-        &api,
-        req,
-        "/admin/v1/content-filter-lists",
-        |call| async move {
-            let query = ListQuery::parse(&call.parts)?;
-            let after = query
-                .cursor
-                .as_deref()
-                .map(parse_id::<ContentFilterListId>)
-                .transpose()?;
-            let page = call.lists.list(&call.actor, after, query.limit).await?;
-            Ok(json_response(
-                StatusCode::OK,
-                &json!({
-                    "data": page.items.iter().map(list_meta).collect::<Vec<_>>(),
-                    "next_cursor": page.next.map(|id| id.to_string()),
-                }),
-            ))
-        },
-    )
+    run(&api, req, |call| async move {
+        let query = ListQuery::parse(&call.parts)?;
+        let after = query
+            .cursor
+            .as_deref()
+            .map(parse_id::<ContentFilterListId>)
+            .transpose()?;
+        let page = call.lists.list(&call.actor, after, query.limit).await?;
+        Ok(json_response(
+            StatusCode::OK,
+            &data_page_reply(
+                page.items.iter().map(list_meta).collect(),
+                page.next.map(|id| id.to_string()),
+            ),
+        ))
+    })
     .await
 }
 
@@ -173,35 +163,30 @@ async fn create_list<A, L, U>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     L: ContentFilterListRepo + 'static,
     U: GuardrailUsageRepo + 'static,
 {
-    run(
-        &api,
-        req,
-        "/admin/v1/content-filter-lists",
-        |call| async move {
-            let body: CreateBody = read_json(call.body).await?;
-            let owner = body
-                .owner_org
-                .map(|raw| raw.parse::<OrgId>().map_err(|_| bad_request()))
-                .transpose()?;
-            let row = call
-                .lists
-                .create(
-                    &call.actor,
-                    NewContentFilterList {
-                        owner,
-                        kind: body.kind,
-                        name: body.name,
-                        content: body.content,
-                    },
-                )
-                .await?;
-            Ok(json_response(StatusCode::CREATED, &list_meta(&row)))
-        },
-    )
+    run(&api, req, |call| async move {
+        let body: CreateBody = read_json(call.body).await?;
+        let owner = body
+            .owner_org
+            .map(|raw| raw.parse::<OrgId>().map_err(|_| bad_request()))
+            .transpose()?;
+        let row = call
+            .lists
+            .create(
+                &call.actor,
+                NewContentFilterList {
+                    owner,
+                    kind: body.kind,
+                    name: body.name,
+                    content: body.content,
+                },
+            )
+            .await?;
+        Ok(json_response(StatusCode::CREATED, &list_meta(&row)))
+    })
     .await
 }
 
@@ -210,22 +195,17 @@ async fn validate_list<A, L, U>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     L: ContentFilterListRepo + 'static,
     U: GuardrailUsageRepo + 'static,
 {
-    run(
-        &api,
-        req,
-        "/admin/v1/content-filter-lists/validate",
-        |call| async move {
-            let body: ValidateBody = read_json(call.body).await?;
-            let verdict =
-                call.lists
-                    .validate(&call.actor, &body.kind, &body.name, &body.content)?;
-            Ok(json_response(StatusCode::OK, &validation_json(&verdict)))
-        },
-    )
+    run(&api, req, |call| async move {
+        let body: ValidateBody = read_json(call.body).await?;
+        let verdict = call
+            .lists
+            .validate(&call.actor, &body.kind, &body.name, &body.content)?;
+        Ok(json_response(StatusCode::OK, &validation_json(&verdict)))
+    })
     .await
 }
 
@@ -235,20 +215,15 @@ async fn get_list<A, L, U>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     L: ContentFilterListRepo + 'static,
     U: GuardrailUsageRepo + 'static,
 {
-    run(
-        &api,
-        req,
-        "/admin/v1/content-filter-lists/{id}",
-        |call| async move {
-            let id = parse_id::<ContentFilterListId>(&id)?;
-            let row = call.lists.get(&call.actor, id).await?;
-            Ok(json_response(StatusCode::OK, &list_full(&row)?))
-        },
-    )
+    run(&api, req, |call| async move {
+        let id = parse_id::<ContentFilterListId>(&id)?;
+        let row = call.lists.get(&call.actor, id).await?;
+        Ok(json_response(StatusCode::OK, &list_full(&row)?))
+    })
     .await
 }
 
@@ -258,31 +233,35 @@ async fn delete_list<A, L, U>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     L: ContentFilterListRepo + 'static,
     U: GuardrailUsageRepo + 'static,
 {
-    run(
-        &api,
-        req,
-        "/admin/v1/content-filter-lists/{id}",
-        |call| async move {
-            let id = parse_id::<ContentFilterListId>(&id)?;
-            call.lists.delete(&call.actor, id).await?;
-            Ok(json_response(StatusCode::NO_CONTENT, &Value::Null))
-        },
-    )
+    run(&api, req, |call| async move {
+        let id = parse_id::<ContentFilterListId>(&id)?;
+        call.lists.delete(&call.actor, id).await?;
+        Ok(json_response(StatusCode::NO_CONTENT, &Value::Null))
+    })
     .await
 }
 
 fn names_json(names: &[&'static str]) -> Response {
-    json_response(StatusCode::OK, &json!({ "data": names }))
+    json_response(
+        StatusCode::OK,
+        &shape(&ContentFilterNamesReply {
+            data: names.iter().map(|name| (*name).to_owned()).collect(),
+        }),
+    )
 }
 
 fn file_json(name: &str, content: &str) -> Response {
     json_response(
         StatusCode::OK,
-        &json!({ "name": name, "file_type": "json", "content": content }),
+        &shape(&ContentFilterFileReply {
+            name: name.to_owned(),
+            file_type: "json".to_owned(),
+            content: content.to_owned(),
+        }),
     )
 }
 
@@ -291,16 +270,13 @@ async fn builtin_categories<A, L, U>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     L: ContentFilterListRepo + 'static,
     U: GuardrailUsageRepo + 'static,
 {
-    run(
-        &api,
-        req,
-        "/admin/v1/content-filter-lists/builtin/categories",
-        |call| async move { Ok(names_json(&call.lists.builtin_categories(&call.actor)?)) },
-    )
+    run(&api, req, |call| async move {
+        Ok(names_json(&call.lists.builtin_categories(&call.actor)?))
+    })
     .await
 }
 
@@ -310,19 +286,14 @@ async fn builtin_category<A, L, U>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     L: ContentFilterListRepo + 'static,
     U: GuardrailUsageRepo + 'static,
 {
-    run(
-        &api,
-        req,
-        "/admin/v1/content-filter-lists/builtin/categories/{name}",
-        |call| async move {
-            let content = call.lists.builtin_category(&call.actor, &name)?;
-            Ok(file_json(&name, content))
-        },
-    )
+    run(&api, req, |call| async move {
+        let content = call.lists.builtin_category(&call.actor, &name)?;
+        Ok(file_json(&name, content))
+    })
     .await
 }
 
@@ -331,16 +302,13 @@ async fn builtin_templates<A, L, U>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     L: ContentFilterListRepo + 'static,
     U: GuardrailUsageRepo + 'static,
 {
-    run(
-        &api,
-        req,
-        "/admin/v1/content-filter-lists/builtin/templates",
-        |call| async move { Ok(names_json(&call.lists.builtin_templates(&call.actor)?)) },
-    )
+    run(&api, req, |call| async move {
+        Ok(names_json(&call.lists.builtin_templates(&call.actor)?))
+    })
     .await
 }
 
@@ -350,19 +318,14 @@ async fn builtin_template<A, L, U>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     L: ContentFilterListRepo + 'static,
     U: GuardrailUsageRepo + 'static,
 {
-    run(
-        &api,
-        req,
-        "/admin/v1/content-filter-lists/builtin/templates/{name}",
-        |call| async move {
-            let content = call.lists.builtin_template(&call.actor, &name)?;
-            Ok(file_json(&name, content))
-        },
-    )
+    run(&api, req, |call| async move {
+        let content = call.lists.builtin_template(&call.actor, &name)?;
+        Ok(file_json(&name, content))
+    })
     .await
 }
 
@@ -371,19 +334,14 @@ async fn builtin_airlines<A, L, U>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     L: ContentFilterListRepo + 'static,
     U: GuardrailUsageRepo + 'static,
 {
-    run(
-        &api,
-        req,
-        "/admin/v1/content-filter-lists/builtin/major-airlines",
-        |call| async move {
-            let content = call.lists.major_airlines(&call.actor)?;
-            Ok(file_json("major_airlines", content))
-        },
-    )
+    run(&api, req, |call| async move {
+        let content = call.lists.major_airlines(&call.actor)?;
+        Ok(file_json("major_airlines", content))
+    })
     .await
 }
 
@@ -439,41 +397,41 @@ impl UsageQuery {
     }
 }
 
-fn totals_json(totals: &UsageTotals) -> Value {
-    json!({
-        "count": totals.count,
-        "duration_ms_sum": totals.duration_ms_sum,
-        "score_sum": totals.score_sum,
-    })
+fn totals_view(totals: &UsageTotals) -> GuardrailUsageTotals {
+    GuardrailUsageTotals {
+        count: totals.count,
+        duration_ms_sum: totals.duration_ms_sum,
+        score_sum: totals.score_sum,
+    }
 }
 
 fn bucket_json(bucket: &UsageBucket) -> Value {
-    json!({
-        "guardrail_id": bucket.guardrail.to_string(),
-        "decision": bucket.decision,
-        "totals": totals_json(&bucket.totals),
+    shape(&GuardrailUsageBucketView {
+        guardrail_id: bucket.guardrail.to_string(),
+        decision: shape(&bucket.decision),
+        totals: totals_view(&bucket.totals),
     })
 }
 
-fn day_json(bucket: &UsageDayBucket) -> Value {
-    json!({
-        "day": bucket.day.to_string(),
-        "decision": bucket.decision,
-        "totals": totals_json(&bucket.totals),
-    })
+fn day_view(bucket: &UsageDayBucket) -> GuardrailUsageDayView {
+    GuardrailUsageDayView {
+        day: bucket.day.to_string(),
+        decision: shape(&bucket.decision),
+        totals: totals_view(&bucket.totals),
+    }
 }
 
 fn result_json(row: &ResultLogRow) -> Value {
-    json!({
-        "created_micros": row.created_micros,
-        "request_id": row.request_id.to_string(),
-        "guardrail_id": row.guardrail.to_string(),
-        "mode": row.mode,
-        "status": row.status,
-        "duration_ms": row.duration_ms,
-        "cost": row.cost,
-        "org_id": row.org.to_string(),
-        "team_id": row.team.map(|t| t.to_string()),
+    shape(&GuardrailResultLogView {
+        created_micros: row.created_micros,
+        request_id: row.request_id.to_string(),
+        guardrail_id: row.guardrail.to_string(),
+        mode: row.mode.clone(),
+        status: row.status.clone(),
+        duration_ms: row.duration_ms,
+        cost: row.cost.clone(),
+        org_id: row.org.to_string(),
+        team_id: row.team.map(|t| t.to_string()),
     })
 }
 
@@ -504,23 +462,18 @@ async fn usage_overview<A, L, U>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     L: ContentFilterListRepo + 'static,
     U: GuardrailUsageRepo + 'static,
 {
-    run(
-        &api,
-        req,
-        "/admin/v1/guardrail-usage/overview",
-        |call| async move {
-            let window = UsageQuery::parse(&call.parts)?.window()?;
-            let buckets = call.usage.overview(&call.actor, window).await?;
-            Ok(json_response(
-                StatusCode::OK,
-                &json!({ "data": buckets.iter().map(bucket_json).collect::<Vec<_>>() }),
-            ))
-        },
-    )
+    run(&api, req, |call| async move {
+        let window = UsageQuery::parse(&call.parts)?.window()?;
+        let buckets = call.usage.overview(&call.actor, window).await?;
+        Ok(json_response(
+            StatusCode::OK,
+            &data_reply(buckets.iter().map(bucket_json).collect()),
+        ))
+    })
     .await
 }
 
@@ -530,27 +483,22 @@ async fn usage_detail<A, L, U>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     L: ContentFilterListRepo + 'static,
     U: GuardrailUsageRepo + 'static,
 {
-    run(
-        &api,
-        req,
-        "/admin/v1/guardrail-usage/{id}",
-        |call| async move {
-            let id = parse_id::<GuardrailId>(&id)?;
-            let window = UsageQuery::parse(&call.parts)?.window()?;
-            let days = call.usage.detail(&call.actor, id, window).await?;
-            Ok(json_response(
-                StatusCode::OK,
-                &json!({
-                    "guardrail_id": id.to_string(),
-                    "data": days.iter().map(day_json).collect::<Vec<_>>(),
-                }),
-            ))
-        },
-    )
+    run(&api, req, |call| async move {
+        let id = parse_id::<GuardrailId>(&id)?;
+        let window = UsageQuery::parse(&call.parts)?.window()?;
+        let days = call.usage.detail(&call.actor, id, window).await?;
+        Ok(json_response(
+            StatusCode::OK,
+            &shape(&GuardrailUsageDetailReply {
+                guardrail_id: id.to_string(),
+                data: days.iter().map(day_view).collect(),
+            }),
+        ))
+    })
     .await
 }
 
@@ -559,41 +507,36 @@ async fn usage_logs<A, L, U>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     L: ContentFilterListRepo + 'static,
     U: GuardrailUsageRepo + 'static,
 {
-    run(
-        &api,
-        req,
-        "/admin/v1/guardrail-usage/logs",
-        |call| async move {
-            let query = UsageQuery::parse(&call.parts)?;
-            let window = query.window()?;
-            let after = query.cursor.as_deref().map(decode_cursor).transpose()?;
-            let filter = ResultLogFilter {
-                guardrail: query.guardrail,
-                request: query.request,
-            };
-            let page = call
-                .usage
-                .logs(&call.actor, &filter, window, after.as_ref(), query.limit)
-                .await?;
-            Ok(json_response(
-                StatusCode::OK,
-                &json!({
-                    "data": page.items.iter().map(result_json).collect::<Vec<_>>(),
-                    "next_cursor": page.next.as_ref().map(encode_cursor),
-                }),
-            ))
-        },
-    )
+    run(&api, req, |call| async move {
+        let query = UsageQuery::parse(&call.parts)?;
+        let window = query.window()?;
+        let after = query.cursor.as_deref().map(decode_cursor).transpose()?;
+        let filter = ResultLogFilter {
+            guardrail: query.guardrail,
+            request: query.request,
+        };
+        let page = call
+            .usage
+            .logs(&call.actor, &filter, window, after.as_ref(), query.limit)
+            .await?;
+        Ok(json_response(
+            StatusCode::OK,
+            &data_page_reply(
+                page.items.iter().map(result_json).collect(),
+                page.next.as_ref().map(encode_cursor),
+            ),
+        ))
+    })
     .await
 }
 
 pub fn router<A, L, U>(api: GuardrailListsApi<A, L, U>) -> Router
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     L: ContentFilterListRepo + 'static,
     U: GuardrailUsageRepo + 'static,
 {
@@ -638,4 +581,95 @@ where
         .route(&p("/guardrail-usage/logs"), get(usage_logs::<A, L, U>))
         .route(&p("/guardrail-usage/{id}"), get(usage_detail::<A, L, U>))
         .with_state(Arc::new(api))
+}
+
+/// A content filter list without its content.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct ContentFilterListMeta {
+    pub id: String,
+    pub owner_org: Option<String>,
+    pub kind: String,
+    pub name: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+}
+
+/// A content filter list with its content.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct ContentFilterListFull {
+    pub id: String,
+    pub owner_org: Option<String>,
+    pub kind: String,
+    pub name: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub content: String,
+}
+
+/// What validating a list found: `valid` is true when `errors` is empty; `count` is the number of
+/// entries.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct ContentFilterValidationReply {
+    pub valid: bool,
+    pub errors: Vec<String>,
+    pub count: u64,
+}
+
+/// The names of the built-in categories or templates.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct ContentFilterNamesReply {
+    pub data: Vec<String>,
+}
+
+/// A built-in file: its `content` is a JSON document in text form.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct ContentFilterFileReply {
+    pub name: String,
+    pub file_type: String,
+    pub content: String,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct GuardrailUsageTotals {
+    pub count: u64,
+    pub duration_ms_sum: u64,
+    pub score_sum: f64,
+}
+
+/// Totals of one guardrail over the window, per decision.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct GuardrailUsageBucketView {
+    pub guardrail_id: String,
+    #[schema(value_type = String)]
+    pub decision: Value,
+    pub totals: GuardrailUsageTotals,
+}
+
+/// Totals of one day, per decision.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct GuardrailUsageDayView {
+    pub day: String,
+    #[schema(value_type = String)]
+    pub decision: Value,
+    pub totals: GuardrailUsageTotals,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct GuardrailUsageDetailReply {
+    pub guardrail_id: String,
+    pub data: Vec<GuardrailUsageDayView>,
+}
+
+/// One guardrail result of one request; `cost` is a decimal string.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct GuardrailResultLogView {
+    pub created_micros: i64,
+    pub request_id: String,
+    pub guardrail_id: String,
+    pub mode: String,
+    pub status: String,
+    pub duration_ms: u32,
+    pub cost: String,
+    pub org_id: String,
+    pub team_id: Option<String>,
 }

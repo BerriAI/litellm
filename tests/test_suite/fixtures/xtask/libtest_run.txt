@@ -1,0 +1,41 @@
+
+running 36 tests
+test harness::database_names_are_namespaced_and_foreign_names_are_refused ... ok
+test harness::keycloak_realm_is_created_and_deleted ... ok
+test harness::browser_completes_keycloak_password_login ... ok
+test harness::live_gate_skips_with_reason_in_local_mode_and_fails_in_release ... ok
+test harness::record_mode_fails_like_release ... ok
+test harness::replay::compare_accepts_volatile_differences_only ... ok
+test harness::replay::compare_checks_usage_cost_settlement_and_error ... ok
+test harness::replay::compare_collapses_deltas_and_requires_one_final_terminal_event ... ok
+test harness::replay::compare_reports_a_changed_value_a_missing_path_and_a_status ... ok
+test harness::redis_keys_are_prefixed_and_cleaned ... ok
+test harness::concurrent_skip_records_stay_whole_rows ... ok
+test harness::kill_client_only_kills_given_connection ... ok
+test harness::faults::reset_on_connect_fails_the_request ... ok
+test harness::faults::fault_proxy_cuts_after_frames ... ok
+test harness::faults::capture_then_reset_records_body ... ok
+test harness::empty_test_db_is_created_reachable_and_dropped ... ok
+test harness::replay::abandoning_a_replay_after_an_error_does_not_panic ... ok
+test harness::replay::dropping_an_unfinished_replay_fails_the_test ... ok
+test harness::faults::delay_first_byte_holds_the_response ... ok
+test harness::skip_log_is_truncated_once_per_process ... ok
+test harness::skip_opportunistic_writes_the_fixed_reason_in_every_mode ... ok
+test harness::span_capture_records_fields ... ok
+test harness::browser_follows_ten_redirects_keeps_cookies_and_submits_forms ... ok
+test harness::test_keys_sign_and_verify ... ok
+test harness::unlink_case_keys_keeps_other_prefixes ... ok
+test harness::replay::unused_exchange_fails ... ok
+test harness::replay::recorded_stream_frames_replay_in_order ... ok
+test harness::replay::replay_applies_the_capture_redaction_to_the_incoming_body ... ok
+test harness::replay::replay_serves_through_a_fault_proxy ... ok
+test harness::webhook_peer_checks_and_signs ... ok
+test harness::terminate_own_backends_spares_other_databases ... ok
+test harness::replay::matching_ignores_json_key_order_and_whitespace_and_serves_recorded_bytes ... ok
+test harness::replay::replay_matches_multipart_bodies_through_the_capture_redaction ... ok
+test harness::replay::unmatched_outbound_fails ... ok
+test harness::replay::method_and_path_are_part_of_the_match ... ok
+test harness::replay::recorded_gaps_are_compressed_but_order_is_kept ... ok
+
+test result: ok. 36 passed; 0 failed; 0 ignored; 0 measured; 11613 filtered out; finished in 2.04s
+

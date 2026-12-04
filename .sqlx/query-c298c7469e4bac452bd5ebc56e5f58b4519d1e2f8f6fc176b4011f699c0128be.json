@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT mode, status\n               FROM guardrail_results\n              WHERE request_id = $1 AND org_id = $2\n              ORDER BY created_at, guardrail_id, mode",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "mode",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "status",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "c298c7469e4bac452bd5ebc56e5f58b4519d1e2f8f6fc176b4011f699c0128be"
+}

@@ -142,7 +142,6 @@ fn app_of(site: &Site, edge: Arc<dyn SkillEdge>) -> Router {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_local_selector_serves_the_gateway_and_every_other_request_falls_through() {
     bounded(async {
         let site = Site::open("http_skills_local", Setup::default(), 100).await;
@@ -275,7 +274,6 @@ async fn skill_rows_live(site: &Site) -> i64 {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn anthropic_provider_requests_are_not_handled_locally() {
     bounded(async {
         let site = Site::open("http_skills_anthropic", Setup::default(), 100).await;
@@ -305,7 +303,6 @@ async fn anthropic_provider_requests_are_not_handled_locally() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn upload_errors_are_the_documented_statuses() {
     bounded(async {
         let site = Site::open("http_skills_errors", Setup::default(), 100).await;
@@ -377,7 +374,6 @@ fn public_app(site: &Site, per_minute: u64, edge: Arc<dyn SkillEdge>) -> Router 
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_public_index_lists_what_is_published_and_serves_only_listed_archives() {
     bounded(async {
         let site = Site::open("http_skills_public", Setup::default(), 100).await;
@@ -428,6 +424,12 @@ async fn the_public_index_lists_what_is_published_and_serves_only_listed_archive
         let listed = json_of(&body);
         assert_eq!(listed["skills"].as_array().unwrap().len(), 1);
         assert_eq!(listed["skills"][0]["archive"], zip);
+        let alias = format!("/.well-known/agent-skills/index.json?org={org}");
+        let (status, headers, again) =
+            send(&public, request("GET", &alias, None, Body::empty())).await;
+        assert_eq!(status, StatusCode::OK, "the second discovery path");
+        assert_eq!(headers[header::CACHE_CONTROL], "max-age=3600");
+        assert_eq!(json_of(&again), listed, "both paths list the same index");
         let (_, _, global) = send(
             &public,
             request("GET", "/.well-known/skills/index.json", None, Body::empty()),
@@ -466,7 +468,6 @@ async fn the_public_index_lists_what_is_published_and_serves_only_listed_archive
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_public_routes_are_throttled_per_ip_and_fail_closed() {
     bounded(async {
         let site = Site::open("http_skills_throttle", Setup::default(), 100).await;

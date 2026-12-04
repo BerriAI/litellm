@@ -1,0 +1,46 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT warning_id, scope, kind, acked_by,\n                      (extract(epoch from until) * 1000000)::bigint AS \"until_us!\"\n                 FROM system_warning_acks\n                WHERE until > timestamptz 'epoch' + $1::bigint * interval '1 microsecond'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "warning_id",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "scope",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "kind",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "acked_by",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "until_us!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "54fe898fa237353e9808bc485ad05f861ca4b913dd95569442117f5f46de3de4"
+}

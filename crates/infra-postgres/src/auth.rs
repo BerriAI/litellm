@@ -13,7 +13,7 @@ use ipnet::IpNet;
 use litellm_domain::admission::end_user::EndUserSource;
 use litellm_domain::authz::{KeyScope, Role};
 use litellm_domain::ids::{
-    ApiKeyId, MembershipId, OrgId, ProjectId, ServiceAccountId, TeamId, UserId,
+    AgentId, ApiKeyId, MembershipId, OrgId, ProjectId, ServiceAccountId, TeamId, UserId,
 };
 use litellm_domain::integrations::policy::LoggingPolicy;
 use litellm_domain::keys::KeyHash;
@@ -189,6 +189,7 @@ macro_rules! key_record {
         Ok(Some(PrincipalRecord {
             key: KeyRecord {
                 id: ApiKeyId::new(from_uuid(r.id)),
+                agent: r.agent_id.map(|a| AgentId::new(from_uuid(a))),
                 lineage_root: ApiKeyId::new(from_uuid(r.lineage_root_id)),
                 org: OrgId::new(from_uuid(r.org_id)),
                 team: TeamId::new(from_uuid(r.team_id)),
@@ -212,10 +213,12 @@ macro_rules! key_record {
                     .map(serde_json::from_value::<LoggingPolicy>)
                     .transpose()
                     .map_err(|_| persistence("stored logging policy is invalid"))?,
+                disable_global_guardrails: r.disable_global_guardrails,
                 expires_at: ts(r.expires_us)?,
                 grace_until: ts(r.grace_us)?,
                 allowed_cidrs: cidrs(r.allowed_cidrs)?,
                 allowed_routes: r.allowed_routes,
+                allowed_cache_controls: r.allowed_cache_controls,
                 session_key: r.session_key,
             },
             scope_live: r.scope_live,
@@ -234,11 +237,12 @@ async fn lookup(
         r#"SELECT k.id, k.lineage_root_id, k.org_id, k.team_id, k.project_id,
                   k.key_hash AS "key_hash!", k.state,
                   k.block_reasons, k.scopes, k.allowed_models, k.allowed_prompts, k.allowed_search_tools, k.policies,
-                  k.name AS "key_name?", k.allowed_tags, k.default_tags,
-                  k.end_user_sources, k.priority_class, r.limit_policy, r.limit_version,
+                  k.name AS "key_name?", k.agent_id, k.allowed_tags, k.default_tags,
+                  k.end_user_sources, k.priority_class, COALESCE(r.limit_policy, rt.policy) AS limit_policy, r.limit_version,
                   r.logging_policy,
+                  k.disable_global_guardrails,
                   k.bound_role, k.owner_user_id, k.owner_service_account_id,
-                  k.allowed_cidrs::text[] AS "allowed_cidrs?", k.allowed_routes AS "allowed_routes?",
+                  k.allowed_cidrs::text[] AS "allowed_cidrs?", k.allowed_routes AS "allowed_routes?", k.allowed_cache_controls AS "allowed_cache_controls?",
                   (k.kind = 'sandbox_session') AS "session_key!",
                   (extract(epoch from k.expires_at) * 1000000)::bigint AS "expires_us",
                   (extract(epoch from k.grace_until) * 1000000)::bigint AS "grace_us",
@@ -249,6 +253,7 @@ async fn lookup(
                   sa.status AS "sa_status?"
              FROM api_keys k
              JOIN api_keys r ON r.id = k.lineage_root_id
+             LEFT JOIN limit_policy_templates rt ON rt.id = r.limit_template_id AND rt.deleted_at IS NULL
              JOIN organizations o ON o.id = k.org_id
              JOIN teams t ON t.id = k.team_id
              LEFT JOIN projects p ON p.id = k.project_id
@@ -269,11 +274,12 @@ async fn lookup_id(
         r#"SELECT k.id, k.lineage_root_id, k.org_id, k.team_id, k.project_id,
                   k.key_hash AS "key_hash!", k.state,
                   k.block_reasons, k.scopes, k.allowed_models, k.allowed_prompts, k.allowed_search_tools, k.policies,
-                  k.name AS "key_name?", k.allowed_tags, k.default_tags,
-                  k.end_user_sources, k.priority_class, r.limit_policy, r.limit_version,
+                  k.name AS "key_name?", k.agent_id, k.allowed_tags, k.default_tags,
+                  k.end_user_sources, k.priority_class, COALESCE(r.limit_policy, rt.policy) AS limit_policy, r.limit_version,
                   r.logging_policy,
+                  k.disable_global_guardrails,
                   k.bound_role, k.owner_user_id, k.owner_service_account_id,
-                  k.allowed_cidrs::text[] AS "allowed_cidrs?", k.allowed_routes AS "allowed_routes?",
+                  k.allowed_cidrs::text[] AS "allowed_cidrs?", k.allowed_routes AS "allowed_routes?", k.allowed_cache_controls AS "allowed_cache_controls?",
                   (k.kind = 'sandbox_session') AS "session_key!",
                   (extract(epoch from k.expires_at) * 1000000)::bigint AS "expires_us",
                   (extract(epoch from k.grace_until) * 1000000)::bigint AS "grace_us",
@@ -284,6 +290,7 @@ async fn lookup_id(
                   sa.status AS "sa_status?"
              FROM api_keys k
              JOIN api_keys r ON r.id = k.lineage_root_id
+             LEFT JOIN limit_policy_templates rt ON rt.id = r.limit_template_id AND rt.deleted_at IS NULL
              JOIN organizations o ON o.id = k.org_id
              JOIN teams t ON t.id = k.team_id
              LEFT JOIN projects p ON p.id = k.project_id

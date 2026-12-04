@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use ulid::Ulid;
 
-use super::{Req, body_json, ctx, edge};
+use super::{Base, Req, body_json, ctx, edge};
 use crate::support::bounded;
 
 #[derive(Clone)]
@@ -123,7 +123,6 @@ async fn code_of(reply: axum::response::Response) -> String {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn tools_are_created_granted_updated_and_shown_without_a_credential() {
     bounded(async {
         let env = env("search_http_lifecycle").await;
@@ -231,7 +230,6 @@ async fn tools_are_created_granted_updated_and_shown_without_a_credential() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn refusals_are_mapped_and_the_provider_list_names_the_served_providers() {
     bounded(async {
         let env = env("search_http_refusals").await;
@@ -290,6 +288,37 @@ async fn refusals_are_mapped_and_the_provider_list_names_the_served_providers() 
         env.close().await;
     })
     .await;
+}
+
+/// The search tool routes over the services of `base`: the tools and their grants, the allowance
+/// lists of teams, projects and users, and the test connection, which a scripted probe answers
+/// (the real probe reads the provider registry and the price catalog of a running server).
+pub(super) fn routes<Au: AdminAuthority>(
+    base: &Base,
+    auth: Au,
+    edge: litellm_api_http::session::PublicEdge,
+) -> axum::Router {
+    let providers = BTreeSet::from(["brave", "perplexity"].map(str::to_owned));
+    let tools = Arc::new(SearchToolService::new(
+        PgSearchToolRepo::new(&base.pools),
+        UlidGen,
+        providers,
+    ));
+    let probe = Arc::new(ScriptedProbe(Ok(ProbeReport::Ready {
+        provider: "brave".to_owned(),
+        base_host: "api.search.brave.com".to_owned(),
+    })));
+    let allowances = Arc::new(litellm_app::inference::search::SearchAllowances::new(
+        PgSearchToolRepo::new(&base.pools),
+        UlidGen,
+    ));
+    search_tools::router(auth.clone(), tools, edge.clone())
+        .merge(search_tools::probe_router(
+            auth.clone(),
+            probe,
+            edge.clone(),
+        ))
+        .merge(search_tools::allowances_router(auth, allowances, edge))
 }
 
 struct ScriptedProbe(Result<ProbeReport, ProbeError>);

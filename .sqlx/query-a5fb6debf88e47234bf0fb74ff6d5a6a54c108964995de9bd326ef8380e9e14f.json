@@ -1,0 +1,82 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, provider, model_group_id, margin, discount,\n                      (extract(epoch from effective_from) * 1000000)::bigint AS \"from_us!\",\n                      (extract(epoch from effective_to) * 1000000)::bigint AS \"to_us\",\n                      overrides_revision, created_by, version,\n                      (extract(epoch from created_at) * 1000000)::bigint AS \"created_us!\"\n                 FROM cost_adjustments WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "provider",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "model_group_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 3,
+        "name": "margin",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 4,
+        "name": "discount",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 5,
+        "name": "from_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 6,
+        "name": "to_us",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 7,
+        "name": "overrides_revision",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 8,
+        "name": "created_by",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 9,
+        "name": "version",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 10,
+        "name": "created_us!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      true,
+      false,
+      false,
+      null,
+      null,
+      false,
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "a5fb6debf88e47234bf0fb74ff6d5a6a54c108964995de9bd326ef8380e9e14f"
+}

@@ -44,8 +44,8 @@ use crate::logins::{add_grant, remove_grant};
 use crate::pools::PgPools;
 use crate::revision::bump;
 use crate::tenancy::{
-    Audited, LockedKey, apply_key_cascade, key_state, locked_key, release_usage, user_counters,
-    write_audit_details,
+    Audited, LockedKey, apply_key_cascade, key_state, locked_key, purge_user_mcp_state,
+    release_usage, user_counters, write_audit_details,
 };
 
 /// SCIM persistence through the admin pool.
@@ -580,6 +580,7 @@ async fn deactivate(
     .execute(&mut *conn)
     .await
     .map_err(db)?;
+    purge_user_mcp_state(conn, user).await.map_err(db)?;
     let keys: Vec<LockedKey> = sqlx::query!(
         "SELECT id, org_id, state, block_reasons FROM api_keys
           WHERE owner_user_id = $1 AND state NOT IN ('expired','revoked') AND deleted_at IS NULL

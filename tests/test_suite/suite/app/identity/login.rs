@@ -160,6 +160,7 @@ impl<W: SsoWebhookClient> Rig<W> {
             RedisSessionStore::new(client, KeySpace::new(redis.prefix())),
             directory.clone(),
             fx.clock.clone(),
+            Arc::new(litellm_infra_postgres::audit::PgAuditSink::new(&fx.h.pools)),
         ));
         let keys = TestKeys::load().unwrap();
         let license_repo = PgLicenseRepo::new(&fx.h.pools, Arc::new(UlidGen));
@@ -462,7 +463,6 @@ pub(super) async fn rig(case: &str) -> Rig<NoSsoWebhook> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn existing_link_logs_in_without_email_lookup() {
     bounded(async {
         let rig = rig("login_existing_link").await;
@@ -527,7 +527,6 @@ async fn existing_link_logs_in_without_email_lookup() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn platform_jit_creates_roleless_user() {
     bounded(async {
         let rig = rig("login_platform_jit").await;
@@ -570,7 +569,6 @@ async fn platform_jit_creates_roleless_user() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn org_jit_requires_verified_domain_and_trusted_email() {
     bounded(async {
         let rig = rig("login_org_jit").await;
@@ -624,7 +622,6 @@ async fn org_jit_requires_verified_domain_and_trusted_email() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn same_email_from_second_provider_is_not_linked() {
     bounded(async {
         let rig = rig("login_same_email").await;
@@ -667,7 +664,6 @@ async fn same_email_from_second_provider_is_not_linked() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn concurrent_first_logins_create_one_user_and_one_link() {
     bounded(async {
         let rig = rig("login_first_race").await;
@@ -699,7 +695,6 @@ async fn concurrent_first_logins_create_one_user_and_one_link() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn role_downgrade_by_sync_invalidates_sessions() {
     bounded(async {
         let rig = rig("login_downgrade").await;
@@ -770,7 +765,6 @@ async fn role_downgrade_by_sync_invalidates_sessions() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn sync_cannot_remove_last_platform_admin() {
     bounded(async {
         let rig = rig("login_last_admin").await;
@@ -847,7 +841,6 @@ async fn sync_cannot_remove_last_platform_admin() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn manual_platform_role_is_never_touched_by_sync() {
     bounded(async {
         let rig = rig("login_manual_platform_role").await;
@@ -892,7 +885,6 @@ async fn manual_platform_role_is_never_touched_by_sync() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn mapping_above_provider_max_role_is_not_applied() {
     bounded(async {
         let rig = rig("login_max_role").await;
@@ -932,7 +924,6 @@ async fn mapping_above_provider_max_role_is_not_applied() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn controlled_jit_hits_license_limit() {
     bounded(async {
         let rig = rig("login_license_limit").await;
@@ -965,7 +956,6 @@ async fn controlled_jit_hits_license_limit() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn required_groups_and_allowed_domains_enforced() {
     bounded(async {
         let rig = rig("login_admission").await;
@@ -1004,7 +994,6 @@ async fn required_groups_and_allowed_domains_enforced() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn organization_policy_and_status_gate_existing_users() {
     bounded(async {
         let rig = rig("login_policy").await;
@@ -1053,7 +1042,6 @@ async fn organization_policy_and_status_gate_existing_users() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn configured_sso_webhook_without_client_fails_closed() {
     bounded(async {
         let rig = rig("login_webhook_closed").await;
@@ -1084,7 +1072,6 @@ async fn configured_sso_webhook_without_client_fails_closed() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn sso_webhook_selects_groups_only_through_mappings() {
     bounded(async {
         let rig = Rig::new(
@@ -1122,7 +1109,6 @@ async fn sso_webhook_selects_groups_only_through_mappings() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn custom_sso_webhook_only_selects_mapped_groups() {
     bounded(async {
         let peer = WebhookPeer::start(SECRET, |_| {
@@ -1207,7 +1193,6 @@ async fn custom_sso_webhook_only_selects_mapped_groups() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unknown_or_disabled_provider_is_not_provisioned() {
     bounded(async {
         let rig = rig("login_unknown_provider").await;
@@ -1242,7 +1227,6 @@ async fn unknown_or_disabled_provider_is_not_provisioned() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn untrusted_email_never_takes_a_users_email() {
     bounded(async {
         let rig = rig("login_untrusted_email").await;
@@ -1322,7 +1306,6 @@ async fn untrusted_email_never_takes_a_users_email() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn soft_limit_login_succeeds_and_records_the_overage() {
     bounded(async {
         let rig = rig("login_soft_limit").await;
@@ -1342,7 +1325,6 @@ async fn soft_limit_login_succeeds_and_records_the_overage() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn shadow_sso_webhook_is_not_called_and_enriches_nothing() {
     bounded(async {
         let peer = WebhookPeer::start(SECRET, |_| {
@@ -1479,7 +1461,6 @@ impl<W: SsoWebhookClient> Rig<W> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn first_sso_login_of_an_invited_address_creates_the_invited_member() {
     bounded(async {
         let rig = rig("login_invited_first").await;
@@ -1553,7 +1534,6 @@ async fn first_sso_login_of_an_invited_address_creates_the_invited_member() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn platform_idp_consumes_an_invitation_only_for_a_verified_domain_of_the_inviting_org() {
     bounded(async {
         let rig = rig("login_invited_platform").await;
@@ -1603,7 +1583,6 @@ async fn platform_idp_consumes_an_invitation_only_for_a_verified_domain_of_the_i
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_unverified_or_untrusted_email_never_consumes_an_invitation() {
     bounded(async {
         let rig = rig("login_invited_untrusted").await;
@@ -1657,7 +1636,6 @@ async fn an_unverified_or_untrusted_email_never_consumes_an_invitation() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn expired_revoked_and_foreign_invitations_do_not_match() {
     bounded(async {
         let rig = rig("login_invited_not_pending").await;
@@ -1696,7 +1674,6 @@ async fn expired_revoked_and_foreign_invitations_do_not_match() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_invitation_never_links_an_existing_account_and_stays_pending() {
     bounded(async {
         let rig = rig("login_invited_existing_account").await;
@@ -1734,7 +1711,6 @@ async fn an_invitation_never_links_an_existing_account_and_stays_pending() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn placeholder_invalid_and_non_ascii_look_alike_addresses_never_match() {
     bounded(async {
         let rig = rig("login_invited_lookalike").await;
@@ -1783,7 +1759,6 @@ async fn placeholder_invalid_and_non_ascii_look_alike_addresses_never_match() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn organization_policy_keeps_a_refused_invitation_pending() {
     bounded(async {
         let rig = rig("login_invited_policy").await;
@@ -1818,7 +1793,6 @@ async fn organization_policy_keeps_a_refused_invitation_pending() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn invited_login_at_the_user_limit_is_refused_and_leaves_the_invitation_pending() {
     bounded(async {
         let rig = rig("login_invited_limit").await;
@@ -1843,7 +1817,6 @@ async fn invited_login_at_the_user_limit_is_refused_and_leaves_the_invitation_pe
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn one_invitation_is_consumed_once_by_concurrent_logins() {
     bounded(async {
         let rig = rig("login_invited_race").await;
@@ -1887,7 +1860,6 @@ async fn one_invitation_is_consumed_once_by_concurrent_logins() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_org_idp_cannot_consume_an_invitation_for_a_domain_its_org_has_not_verified() {
     bounded(async {
         let rig = rig("login_invited_unverified_domain").await;
@@ -1950,7 +1922,6 @@ async fn an_org_idp_cannot_consume_an_invitation_for_a_domain_its_org_has_not_ve
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_invitation_authorizes_the_account_even_when_jit_is_off() {
     bounded(async {
         let rig = rig("login_invited_jit_off").await;
@@ -1992,7 +1963,6 @@ async fn an_invitation_authorizes_the_account_even_when_jit_is_off() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn logout_sends_the_browser_to_the_end_session_endpoint_of_the_session_provider() {
     bounded(async {
         let rig = Rig::new("login_logout_end_session", NoSsoWebhook).await;
@@ -2043,7 +2013,6 @@ async fn logout_sends_the_browser_to_the_end_session_endpoint_of_the_session_pro
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn repository_failures_during_a_login_are_unavailable_and_create_nobody() {
     bounded(async {
         let rig = rig("login_repo_faults").await;
@@ -2060,6 +2029,9 @@ async fn repository_failures_during_a_login_are_unavailable_and_create_nobody() 
             ),
             rig.directory.clone(),
             rig.fx.clock.clone(),
+            Arc::new(litellm_infra_postgres::audit::PgAuditSink::new(
+                &rig.fx.h.pools,
+            )),
         ));
         let login = LoginOrchestrator::new(
             Arc::clone(&sessions),

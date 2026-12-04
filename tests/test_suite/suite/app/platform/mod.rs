@@ -1,4 +1,12 @@
+mod admin_resources;
+mod beta_headers;
+pub(crate) mod compression;
 mod decisions;
+mod marketplace;
 mod memory;
+mod plugin_admin;
 mod skills;
+pub(crate) mod skills_injection;
+mod traces;
+mod ui_plugins;
 mod workflows;

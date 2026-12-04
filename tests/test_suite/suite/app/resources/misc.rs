@@ -39,7 +39,7 @@ use litellm_protocol::{assistants, containers, evals, skills};
 use serde_json::{Value, json};
 use ulid::Ulid;
 
-use super::super::inference::rig::{Api, Rig, closed_base};
+use super::super::inference::rig::{Api, Rig, closed_base, offset_from_now, price_content};
 use super::{Kind, LEAK, leaky};
 use crate::app::admission::e2e::Setup;
 use crate::support::{bounded, capture_logs};
@@ -1378,7 +1378,6 @@ fn eval_run_status_literals_are_recognised_or_unknown_never_finished() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn assistant_ids_and_model_are_rewritten_for_the_deployment_and_mapped_back() {
     bounded(async {
         let env = env("misc_assistant_rewrite").await;
@@ -1431,7 +1430,6 @@ async fn assistant_ids_and_model_are_rewritten_for_the_deployment_and_mapped_bac
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unknown_provider_ids_in_views_are_withheld_and_logged() {
     bounded(async {
         let env = env("misc_withheld").await;
@@ -1457,7 +1455,6 @@ async fn unknown_provider_ids_in_views_are_withheld_and_logged() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn another_tenants_file_cannot_be_referenced_from_any_entry_point() {
     bounded(async {
         let mut env = env("misc_foreign_refs").await;
@@ -1606,7 +1603,6 @@ async fn another_tenants_file_cannot_be_referenced_from_any_entry_point() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn every_entry_point_enforces_ownership_with_one_404() {
     bounded(async {
         let mut env = env("misc_entry_points").await;
@@ -1795,7 +1791,6 @@ async fn call_entry(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn owner_reaches_every_entry_point_so_the_404s_are_the_gate_and_not_a_broken_path() {
     bounded(async {
         let env = env("misc_owner_paths").await;
@@ -1861,7 +1856,6 @@ async fn owner_reaches_every_entry_point_so_the_404s_are_the_gate_and_not_a_brok
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_id_of_another_kind_or_another_parent_is_404() {
     bounded(async {
         let env = env("misc_kind_parent").await;
@@ -1960,7 +1954,6 @@ async fn an_id_of_another_kind_or_another_parent_is_404() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn update_sends_only_listed_fields_and_rewrites_references() {
     bounded(async {
         let env = env("misc_update_fields").await;
@@ -2012,7 +2005,6 @@ async fn update_sends_only_listed_fields_and_rewrites_references() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn thread_and_assistant_must_share_a_deployment() {
     bounded(async {
         let env = env("misc_same_deployment").await;
@@ -2060,7 +2052,6 @@ async fn thread_and_assistant_must_share_a_deployment() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_message_follows_its_thread_and_dies_with_it() {
     bounded(async {
         let env = env("misc_message_parent").await;
@@ -2121,7 +2112,6 @@ async fn a_message_follows_its_thread_and_dies_with_it() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn container_limits_are_default_deny_and_nothing_is_admitted_for_a_refusal() {
     bounded(async {
         let env = env("misc_container_limits").await;
@@ -2160,7 +2150,6 @@ async fn container_limits_are_default_deny_and_nothing_is_admitted_for_a_refusal
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn container_create_settles_a_ledger_operation_and_activates_resource_in_one_transaction() {
     bounded(async {
         let env = env("misc_container_settle").await;
@@ -2202,7 +2191,6 @@ async fn container_create_settles_a_ledger_operation_and_activates_resource_in_o
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_container_that_was_not_created_is_settled_as_zero_and_never_active() {
     bounded(async {
         let env = env("misc_container_failed").await;
@@ -2256,7 +2244,6 @@ async fn a_container_that_was_not_created_is_settled_as_zero_and_never_active() 
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn container_files_follow_parent_binding() {
     bounded(async {
         let env = env("misc_container_files").await;
@@ -2324,7 +2311,6 @@ async fn container_files_follow_parent_binding() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn eval_status_literals_are_passed_through_unchanged() {
     bounded(async {
         let env = env("misc_eval_status").await;
@@ -2365,7 +2351,6 @@ async fn eval_status_literals_are_passed_through_unchanged() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn eval_run_visibility_follows_parent_eval() {
     bounded(async {
         let mut env = env("misc_eval_run_visibility").await;
@@ -2401,7 +2386,6 @@ async fn eval_run_visibility_follows_parent_eval() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn skill_visibility_same_404_for_missing_and_foreign() {
     bounded(async {
         let mut env = env("misc_skill_visibility").await;
@@ -2436,7 +2420,6 @@ async fn skill_visibility_same_404_for_missing_and_foreign() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn assistants_rpm_only_no_operation() {
     bounded(async {
         let env = env("misc_rpm_only").await;
@@ -2464,7 +2447,6 @@ async fn assistants_rpm_only_no_operation() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn upstream_failures_reach_the_client_without_their_text() {
     bounded(async {
         let env = env("misc_client_safe").await;
@@ -2491,6 +2473,89 @@ async fn upstream_failures_reach_the_client_without_their_text() {
             "{rows:?}"
         );
         assert!(!logs.text().contains("prov-asst"), "{}", logs.text());
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_margin_and_an_org_override_price_a_containers_bound_and_settlement() {
+    use litellm_domain::money::Money;
+    bounded(async {
+        let mut env = env("misc_container_margin_override").await;
+        let org = env.rig.org();
+        let private = env.rig.private_group(org, "misc-private").await;
+        // An organization's own deployment may not name a loopback or private address (the snapshot
+        // loader drops one that does), so it names a public host the stub upstream never dials.
+        env.rig
+            .deployment(
+                private,
+                PROVIDER,
+                url::Url::parse("https://private.example.test/").unwrap(),
+                UPSTREAM_MODEL,
+            )
+            .await;
+        env.rig.bump_org(org).await;
+        env.rig.publish().await;
+        // A container is priced as the service `container` of its provider: the catalog's own key.
+        const CONTAINER_ENTRY: &str = "openai/container";
+        let session_rates = |per_session: f64| {
+            json!({
+                "input_cost_per_token": 0.0,
+                "output_cost_per_token": 0.0,
+                "code_interpreter_cost_per_session": per_session,
+            })
+        };
+        let mut content = price_content(
+            Some((PROVIDER, "1", (offset_from_now(3600), None))),
+            Some((org, CONTAINER_ENTRY, session_rates(0.01))),
+        );
+        content["model_price_overrides"] = json!({ CONTAINER_ENTRY: session_rates(0.05) });
+        env.rig.publish_price_content(content).await;
+        let owner = env.owner().await;
+        {
+            let snapshot = env.rig.svc.snapshot.load();
+            let held = snapshot
+                .orgs
+                .get(&org)
+                .map(|config| (config.model_groups.len(), config.deployments.len()));
+            assert!(
+                held.is_some_and(|(groups, deployments)| groups > 0 && deployments > 0),
+                "the organization configuration holds the private group and its deployment: {held:?}"
+            );
+        }
+
+        env.misc
+            .create_container(&owner, MODEL, container_body())
+            .await
+            .unwrap();
+        env.misc
+            .create_container(&owner, "misc-private", container_body())
+            .await
+            .unwrap();
+        let dec = |text: &str| text.parse::<rust_decimal::Decimal>().unwrap();
+        let settled = locked(&env.rig.settled).clone();
+        assert_eq!(settled.len(), 2);
+        assert_eq!(
+            settled[0].cost.total,
+            Money::new(dec("0.10")),
+            "a gateway-wide deployment: the gateway price with the margin"
+        );
+        assert_eq!(
+            settled[1].cost.total,
+            Money::new(dec("0.02")),
+            "the organization's private deployment: its own price with the margin"
+        );
+        let bounds =
+            sqlx::query_scalar!("SELECT upper_bound FROM billing_operations ORDER BY event_at")
+                .fetch_all(&env.rig.stack.fx.h.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            bounds,
+            vec![dec("0.10"), dec("0.02")],
+            "the bounds carry both"
+        );
         env.close().await;
     })
     .await;

@@ -23,7 +23,9 @@ use std::time::Duration;
 use ipnet::IpNet;
 use jiff::Timestamp;
 use litellm_domain::authz::{KeyScope, Role, Target};
-use litellm_domain::ids::{ApiKeyId, EventId, OrgId, ProjectId, ServiceAccountId, TeamId, UserId};
+use litellm_domain::ids::{
+    AgentId, ApiKeyId, EventId, OrgId, ProjectId, ServiceAccountId, TeamId, UserId,
+};
 use litellm_domain::keys::{KeyHash, KeyPrefix, KeyTimes};
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::limits::LimitPolicy;
@@ -68,16 +70,23 @@ pub struct NewKey {
     pub allowed_cidrs: Option<Vec<IpNet>>,
     /// The routes the key may call (`key_route_acl`); `None` allows every route.
     pub allowed_routes: Option<Vec<String>>,
+    /// The agent the key acts as (§8.23.7); `None` for every other key. A rotation keeps it.
+    pub agent: Option<AgentId>,
+    /// The cache controls the key may set on a request (`cache_control_check`); `None` allows
+    /// every cache control, an empty list none.
+    pub allowed_cache_controls: Option<Vec<String>>,
     pub kind: KeyKind,
     pub origin: KeyOrigin,
 }
 
-/// How a key came to exist: through the management API (`Manual`) or minted for the console's
-/// playground and assistant (`Playground`: short-lived, one live key per user and team).
+/// How a key came to exist: through the management API (`Manual`), minted for the console's
+/// playground and assistant (`Playground`: short-lived, one live key per user and team) or issued
+/// to a user by the CLI login flow (`CliLogin`: one live key per user and integration name).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyOrigin {
     Manual,
     Playground,
+    CliLogin,
 }
 
 impl KeyOrigin {
@@ -85,8 +94,18 @@ impl KeyOrigin {
         match self {
             KeyOrigin::Manual => "manual",
             KeyOrigin::Playground => "playground",
+            KeyOrigin::CliLogin => "cli_login",
         }
     }
+}
+
+/// Which keys of the same owner, origin and name a new session-issued key replaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplaceScope {
+    /// Only those of the same team (the playground: one key per user and team).
+    SameTeam,
+    /// Those of every team (the CLI login: one key per user and integration name).
+    AnyTeam,
 }
 
 /// What a key is for: `SandboxSession` keys are issued with a harness session and are never
@@ -246,6 +265,13 @@ pub trait KeyRepo: Send + Sync {
     /// The tags a key of the live `team` may carry (`NotFound` if missing or deleted).
     fn team_tags(&self, team: TeamId) -> impl Future<Output = Result<TeamTags, KeyError>> + Send;
 
+    /// The owner of a live agent: `None` for a gateway-wide one; `NotFound` if the agent is
+    /// missing or deleted.
+    fn agent_owner(
+        &self,
+        agent: AgentId,
+    ) -> impl Future<Output = Result<Option<OrgId>, KeyError>> + Send;
+
     /// A live ServiceAccount (`NotFound` if missing or deleted).
     fn service_account(
         &self,
@@ -261,15 +287,16 @@ pub trait KeyRepo: Send + Sync {
         idem: &IdempotencyKey,
     ) -> impl Future<Output = Result<(), KeyError>> + Send;
 
-    /// Issues the playground key `k` (origin `Playground`) after revoking every other live
-    /// playground key of the same owner and team, in one transaction serialized per owner and
-    /// team. `next_write` supplies the audit and event ids of each revocation. Returns the keys
-    /// it revoked.
-    fn replace_playground(
+    /// Issues the user-owned key `k` (origin `Playground` or `CliLogin`) after revoking every
+    /// other live key of the same owner, origin and name (`scope` says whether the team must match
+    /// too), in one transaction serialized per owner and name. `next_write` supplies the audit and
+    /// event ids of each revocation. Returns the keys it revoked.
+    fn replace_session_key(
         &self,
         w: &KeyWrite,
         k: &NewKey,
         s: &IssuedSecret,
+        scope: ReplaceScope,
         next_write: &(dyn Fn() -> KeyWrite + Send + Sync),
     ) -> impl Future<Output = Result<Vec<ApiKeyId>, KeyError>> + Send;
 
@@ -385,8 +412,15 @@ pub struct KeyRow {
     pub allowed_models: Vec<String>,
     pub allowed_tags: Vec<String>,
     pub default_tags: Vec<String>,
+    /// The agents the key may reach; `None` is unrestricted.
+    pub allowed_agents: Option<Vec<AgentId>>,
     pub expires_at: Option<Timestamp>,
     pub origin: String,
+    /// The key opts out of every `default_on` global guardrail (license `guardrail_opt_out`).
+    pub disable_global_guardrails: bool,
+
+    /// The agent the key acts as; `None` for every other key.
+    pub agent: Option<AgentId>,
     pub version: u64,
     pub deleted: bool,
 }
@@ -399,7 +433,10 @@ pub struct KeyListFilter {
     /// Shows the deleted keys only.
     pub deleted: bool,
     pub project: Option<ProjectId>,
+    pub team: Option<TeamId>,
     pub owner: Option<UserId>,
+    /// Only the keys of this agent.
+    pub agent: Option<AgentId>,
 }
 
 /// The fields of a key an administrator may change in place; `None` leaves a field alone. Wider
@@ -413,9 +450,22 @@ pub struct KeyPatch {
     pub policies: Option<Vec<String>>,
     pub allowed_prompts: Option<Vec<String>>,
     pub allowed_search_tools: Option<Vec<String>>,
+    /// The passthrough route ACL: the outer `Option` says whether to change the list, the inner
+    /// `None` clears it back to the default (no ACL). A licensed feature to set or widen.
+    pub allowed_passthrough_routes: Option<Option<Vec<String>>>,
+    pub denied_passthrough_routes: Option<Option<Vec<String>>>,
+    /// Opts the key out of the `default_on` global guardrails. Guardrail governance: only an actor
+    /// who may write teams of the key's organization may change it.
+    pub disable_global_guardrails: Option<bool>,
+    /// The agents the key may reach: the outer `Option` says whether to change the list, the inner
+    /// `None` lifts the restriction (every agent the team allows). An empty list reaches none.
+    pub allowed_agents: Option<Option<Vec<AgentId>>>,
 }
 
 /// Listing, reading and editing keys for the management API (design §8.11.3).
+/// A key's passthrough route ACL as stored: `(allowed, denied)`, `None` for no list.
+pub type PassthroughAcl = (Option<Vec<String>>, Option<Vec<String>>);
+
 pub trait KeyAdminRepo: Send + Sync {
     /// The keys `scope` can see, narrowed by `filter`, ordered by id after `after`; the
     /// visibility predicate is part of the query.
@@ -428,6 +478,12 @@ pub trait KeyAdminRepo: Send + Sync {
     ) -> impl Future<Output = Result<Vec<KeyRow>, KeyError>> + Send;
 
     fn get_key(&self, id: ApiKeyId) -> impl Future<Output = Result<KeyRow, KeyError>> + Send;
+
+    /// The key's passthrough route ACL as stored: `(allowed, denied)`, `None` for no list.
+    fn passthrough_acl(
+        &self,
+        id: ApiKeyId,
+    ) -> impl Future<Output = Result<PassthroughAcl, KeyError>> + Send;
 
     /// Updates the key at `expected_version` (`Validation` naming the version when it moved),
     /// audits the write and bumps its organization's revision; returns the new version.

@@ -145,7 +145,6 @@ fn ws_responses_config_accepts_only_60_to_7200_seconds() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn ws_responses_model_fixed_by_first_frame() {
     bounded(async {
         let w = world("ws_resp_model").await;
@@ -185,7 +184,6 @@ async fn ws_responses_model_fixed_by_first_frame() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn ws_responses_model_from_the_query_takes_the_permit_before_any_frame() {
     bounded(async {
         let w = world("ws_resp_query_model").await;
@@ -204,7 +202,6 @@ async fn ws_responses_model_from_the_query_takes_the_permit_before_any_frame() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn ws_responses_rejected_frame_writes_zero_amount_audit_row_and_no_ledger_row() {
     bounded(async {
         let w = world_with("ws_resp_reject", vec![binding(Edit::Reject)]).await;
@@ -241,7 +238,6 @@ async fn ws_responses_rejected_frame_writes_zero_amount_audit_row_and_no_ledger_
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn ws_responses_frames_that_are_not_one_response_create_are_refused_without_a_call() {
     bounded(async {
         let w = world("ws_resp_shapes").await;
@@ -280,7 +276,6 @@ async fn ws_responses_frames_that_are_not_one_response_create_are_refused_withou
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn ws_responses_concurrent_response_create_is_error_event() {
     bounded(async {
         let w = world("ws_resp_active").await;
@@ -310,7 +305,6 @@ async fn ws_responses_concurrent_response_create_is_error_event() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn ws_responses_each_frame_settles_independently_and_stores_with_previous_response_id() {
     bounded(async {
         let w = world("ws_resp_turns").await;

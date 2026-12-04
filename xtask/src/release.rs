@@ -3,12 +3,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use jiff::Timestamp;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::XtaskError;
 use crate::gates::verdict::Verdict;
-use crate::parity::cli::{Args as ParityArgs, run as run_parity};
-use crate::parity::gate::{ParityFinding, ParityRule, Profile};
+use crate::parity::cli::{
+    Args as ParityArgs, build_run_artifact, load_run_artifact, run_with_current as run_parity,
+};
+use crate::parity::gate::{ParityFinding, ParityRule, Profile, RunArtifact, passed_in};
+use crate::parity::ledger::{Waiver, load_waivers};
 use crate::parity::results::{Run, SkipRow, TestOutcome, load as load_run};
 use crate::repo::{git_text, source_tip, tip_valid};
 use crate::strict_scan::scan as strict_scan;
@@ -16,8 +20,14 @@ use crate::strict_scan::scan as strict_scan;
 pub const SKIPPED_FILE: &str = "skipped.tsv";
 pub const OPPORTUNISTIC_REASON: &str = "missing: no opportunistic sample (adr_010 §2)";
 pub const TEST_MODE_VARIABLE: &str = "LITELLM_TEST_MODE";
+const ROOT_MANIFEST: &str = "Cargo.toml";
+const CLEANUP_ATTESTATION_PATH: &str = "docs/release/cleanup-attestation.toml";
 const DESIGN_PATH: &str = "docs/superpowers/specs/2026-10-31-rust-rewrite-design.md";
 const LEDGER_PATH: &str = "docs/parity/ledger.toml";
+const WAIVERS_PATH: &str = "docs/parity/waivers.toml";
+const LIVE_DEBTS_PATH: &str = "docs/parity/live_debts.toml";
+const REQUIRED_DRILLS_PATH: &str = "docs/parity/required_drills.toml";
+const DRILL_RECORDS_DIR: &str = "docs/release/drills";
 const BENCH_RESULTS_DIR: &str = "docs/bench/results";
 const CATALOG_PATH: &str = "crates/infra-catalog/data/model_prices_and_context_window.json";
 const SDK_LOCK_PATH: &str = "tests/test_suite/sdk/package-lock.json";
@@ -222,6 +232,197 @@ pub struct Report {
     pub n_min: Option<u64>,
     pub replay_samples: Option<u64>,
     pub open_rows: Vec<String>,
+    pub cutover: Option<Cutover>,
+}
+
+/// The ten cutover conditions of the go-live checklist, computed from one `release-gate` run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cutover {
+    pub gates_green: bool,
+    pub no_open_rows: bool,
+    pub artifacts_valid: bool,
+    pub replay_fresh: bool,
+    pub bench_conforming: bool,
+    pub drills_recorded: bool,
+    pub live_debts_cleared: bool,
+    pub python_free_path: bool,
+    pub version_ga: bool,
+    pub cleanup_attested: bool,
+}
+
+const GATE_STAGES: [Stage; 5] = [
+    Stage::Static,
+    Stage::Build,
+    Stage::StrictRun,
+    Stage::Coverage,
+    Stage::StrictScan,
+];
+
+fn stage_ok(stages: &[StageResult], stage: Stage) -> bool {
+    stages.iter().any(|s| s.stage == stage && s.ok)
+}
+
+/// A stage that did not run counts as not ok.
+pub fn cutover(
+    stages: &[StageResult],
+    open_rows: &[String],
+    version_ga: bool,
+    cleanup_attested: bool,
+) -> Cutover {
+    Cutover {
+        gates_green: GATE_STAGES.iter().all(|stage| stage_ok(stages, *stage)),
+        no_open_rows: open_rows.is_empty() && stage_ok(stages, Stage::Parity),
+        artifacts_valid: stage_ok(stages, Stage::Parity),
+        replay_fresh: stage_ok(stages, Stage::ReplayGate),
+        bench_conforming: stage_ok(stages, Stage::BenchVerdicts),
+        drills_recorded: stage_ok(stages, Stage::DrillRecords),
+        live_debts_cleared: stage_ok(stages, Stage::LiveDebts),
+        python_free_path: stage_ok(stages, Stage::Preconditions)
+            && stage_ok(stages, Stage::ImageScan),
+        version_ga,
+        cleanup_attested,
+    }
+}
+
+impl Cutover {
+    pub fn items(&self) -> [(&'static str, bool); 10] {
+        [
+            ("gates_green", self.gates_green),
+            ("no_open_rows", self.no_open_rows),
+            ("artifacts_valid", self.artifacts_valid),
+            ("replay_fresh", self.replay_fresh),
+            ("bench_conforming", self.bench_conforming),
+            ("drills_recorded", self.drills_recorded),
+            ("live_debts_cleared", self.live_debts_cleared),
+            ("python_free_path", self.python_free_path),
+            ("version_ga", self.version_ga),
+            ("cleanup_attested", self.cleanup_attested),
+        ]
+    }
+
+    pub fn failing(&self) -> Vec<&'static str> {
+        self.items()
+            .into_iter()
+            .filter(|(_, ok)| !ok)
+            .map(|(name, _)| name)
+            .collect()
+    }
+
+    pub fn all_green(&self) -> bool {
+        self.failing().is_empty()
+    }
+}
+
+/// Whether `[workspace.package] version` of the root manifest is at least 1.0.0 (client, CLI and
+/// server are versioned together at GA).
+pub fn workspace_version_is_ga(cargo_toml: &str) -> Result<bool, XtaskError> {
+    let manifest: toml::Value = toml::from_str(cargo_toml)
+        .map_err(|err| XtaskError::Parity(format!("root manifest: {err}")))?;
+    let version = manifest
+        .get("workspace")
+        .and_then(|w| w.get("package"))
+        .and_then(|p| p.get("version"))
+        .and_then(toml::Value::as_str)
+        .ok_or_else(|| {
+            XtaskError::Parity("root manifest has no workspace.package.version".to_owned())
+        })?;
+    let major = version
+        .split('.')
+        .next()
+        .and_then(|major| major.parse::<u64>().ok())
+        .ok_or_else(|| XtaskError::Parity(format!("workspace version `{version}` has no major")))?;
+    Ok(major >= 1)
+}
+
+/// One environment's post-cutover check that no Python LiteLLM remains.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CleanupEnvironment {
+    pub name: String,
+    pub checked_by: String,
+    pub checked_at: String,
+    pub python_instances: u64,
+    pub python_images: u64,
+    pub python_deploy_configs: u64,
+    pub python_ops_scripts: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCleanup {
+    #[serde(default)]
+    expected: Vec<String>,
+    #[serde(default)]
+    environment: Vec<CleanupEnvironment>,
+}
+
+/// Checks the cleanup attestation: at least one entry, one entry for every name in `expected`,
+/// no duplicate or blank field, a parsable date, and zero Python leftovers everywhere.
+pub fn check_cleanup_attestation(text: &str) -> Result<(), XtaskError> {
+    let raw: RawCleanup = toml::from_str(text)
+        .map_err(|err| XtaskError::Parity(format!("cleanup attestation: {err}")))?;
+    let fail = |detail: String| Err(XtaskError::Parity(format!("cleanup attestation: {detail}")));
+    if raw.environment.is_empty() {
+        return fail("no environment has been attested".to_owned());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in &raw.environment {
+        if !seen.insert(entry.name.as_str()) {
+            return fail(format!("environment `{}` is listed twice", entry.name));
+        }
+        if [&entry.name, &entry.checked_by, &entry.checked_at]
+            .iter()
+            .any(|field| field.trim().is_empty())
+        {
+            return fail(format!("environment `{}` has a blank field", entry.name));
+        }
+        if entry.checked_at.parse::<jiff::civil::Date>().is_err()
+            && entry.checked_at.parse::<Timestamp>().is_err()
+        {
+            return fail(format!(
+                "environment `{}` has the unreadable date `{}`",
+                entry.name, entry.checked_at
+            ));
+        }
+        let leftovers = [
+            entry.python_instances,
+            entry.python_images,
+            entry.python_deploy_configs,
+            entry.python_ops_scripts,
+        ];
+        if leftovers.iter().any(|count| *count != 0) {
+            return fail(format!(
+                "environment `{}` still has Python LiteLLM",
+                entry.name
+            ));
+        }
+    }
+    match raw
+        .expected
+        .iter()
+        .find(|name| !seen.contains(name.as_str()))
+    {
+        Some(missing) => fail(format!("environment `{missing}` has no entry")),
+        None => Ok(()),
+    }
+}
+
+fn cutover_inputs(ctx: &Context) -> (bool, bool, Vec<String>) {
+    let mut problems = Vec::new();
+    let version_ga = std::fs::read_to_string(ctx.root.join(ROOT_MANIFEST))
+        .map_err(XtaskError::from)
+        .and_then(|text| workspace_version_is_ga(&text))
+        .unwrap_or_else(|err| {
+            problems.push(err.to_string());
+            false
+        });
+    let cleanup = std::fs::read_to_string(ctx.root.join(CLEANUP_ATTESTATION_PATH))
+        .map_err(XtaskError::from)
+        .and_then(|text| check_cleanup_attestation(&text));
+    if let Err(err) = &cleanup {
+        problems.push(err.to_string());
+    }
+    (version_ga, cleanup.is_ok(), problems)
 }
 
 fn profile_name(profile: Profile) -> &'static str {
@@ -302,6 +503,7 @@ fn report_json(report: &Report) -> serde_json::Value {
         "n_min": report.n_min,
         "replay_samples": report.replay_samples,
         "open_rows": report.open_rows,
+        "cutover": report.cutover.map(|c| c.items().into_iter().map(|(name, ok)| (name.to_owned(), serde_json::Value::from(ok))).collect::<serde_json::Map<_, _>>()),
     })
 }
 
@@ -327,8 +529,16 @@ fn report_markdown(report: &Report) -> String {
         })
         .collect();
     let waivers: String = report.waivers.iter().map(|w| format!("- {w}\n")).collect();
+    let cutover: String = report.cutover.map_or_else(String::new, |state| {
+        let rows: String = state
+            .items()
+            .into_iter()
+            .map(|(name, ok)| format!("- {name}: {}\n", if ok { "ok" } else { "FAILED" }))
+            .collect();
+        format!("## Cutover\n\n{rows}\n")
+    });
     format!(
-        "# Release report ({})\n\nsource tip: {}\nhead: {}\nstarted at: {}\ncatalog sha256: {}\nimage digests: {}\n\ntests: {} passed, {} failed, {} ignored, {} skipped\nopen rows: {}\n\n## Stages\n\n{stages}\n{}{}## Waivers\n\n{waivers}",
+        "# Release report ({})\n\nsource tip: {}\nhead: {}\nstarted at: {}\ncatalog sha256: {}\nimage digests: {}\n\ntests: {} passed, {} failed, {} ignored, {} skipped\nopen rows: {}\n\n## Stages\n\n{stages}\n{}{}{cutover}## Waivers\n\n{waivers}",
         profile_name(report.profile),
         report.source_tip,
         report.head,
@@ -559,23 +769,37 @@ pub fn coverage_stage(ctx: &Context) -> StageResult {
     }
 }
 
+/// The run in progress as evidence: its libtest files exist after the strict run, its `report.json`
+/// only after the report stage, so the start time and the source tip come from the gate itself.
+pub fn current_run_artifact(
+    ctx: &Context,
+    run_dir: &Path,
+    started_at: Timestamp,
+    head: &str,
+) -> Result<RunArtifact, XtaskError> {
+    build_run_artifact(&ctx.root, run_dir, head, started_at, source_tip(&ctx.root)?)
+}
+
 pub fn parity_stage(
     ctx: &Context,
     run_dir: &Path,
     started_at: Timestamp,
+    head: &str,
 ) -> (StageResult, Vec<String>) {
-    let mut runs = vec![run_dir.to_path_buf()];
-    runs.extend(ctx.runs.iter().cloned());
+    let current = match current_run_artifact(ctx, run_dir, started_at, head) {
+        Ok(current) => current,
+        Err(err) => return (result(Stage::Parity, false, err.to_string()), Vec::new()),
+    };
     let args = ParityArgs {
         profile: ctx.profile,
         design: ctx.root.join(DESIGN_PATH),
         ledger: ctx.root.join(LEDGER_PATH),
-        runs,
+        runs: ctx.runs.clone(),
         against: None,
         rc_report: ctx.rc_report.clone(),
         out: None,
     };
-    match run_parity(&ctx.root, &args, started_at) {
+    match run_parity(&ctx.root, &args, started_at, Some(current)) {
         Ok(report) => (
             result(
                 Stage::Parity,
@@ -644,9 +868,272 @@ pub fn bench_verdicts_stage(ctx: &Context, head: &str) -> StageResult {
         ),
     }
 }
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveDebt {
+    pub test: String,
+    pub group: String,
+    #[serde(default)]
+    pub waived_by: String,
+}
 
-pub fn pending_stage(stage: Stage, ctx: &Context, reason: &str) -> StageResult {
-    result(stage, ctx.profile == Profile::Rc, reason)
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawLiveDebts {
+    #[serde(default)]
+    debt: Vec<LiveDebt>,
+}
+
+pub fn parse_live_debts(text: &str) -> Result<Vec<LiveDebt>, XtaskError> {
+    let raw: RawLiveDebts = toml::from_str(text)
+        .map_err(|err| XtaskError::Parity(format!("{LIVE_DEBTS_PATH}: {err}")))?;
+    let mut seen = std::collections::BTreeSet::new();
+    for debt in &raw.debt {
+        if debt.test.trim().is_empty() || debt.group.trim().is_empty() {
+            return Err(XtaskError::Parity(format!(
+                "{LIVE_DEBTS_PATH}: a debt has an empty test id or group"
+            )));
+        }
+        if !seen.insert(debt.test.as_str()) {
+            return Err(XtaskError::Parity(format!(
+                "{LIVE_DEBTS_PATH}: duplicate test id `{}`",
+                debt.test
+            )));
+        }
+    }
+    Ok(raw.debt)
+}
+
+/// Debts that are not paid: the test is not in the list of any run, or it has no passing, listed and
+/// unskipped result in a run on a valid source tip, or it names a waiver record that does not exist.
+/// A waived debt with a matching record is not a finding. Findings block in cutover and only report in rc.
+pub fn live_debts_findings(
+    debts: &[LiveDebt],
+    runs: &[RunArtifact],
+    waivers: &[Waiver],
+    profile: Profile,
+) -> Vec<ParityFinding> {
+    let blocking = profile == Profile::Cutover;
+    let finding = |rule, debt: &LiveDebt, detail: String| ParityFinding {
+        rule,
+        row: Some(debt.group.clone()),
+        detail,
+        blocking,
+    };
+    debts
+        .iter()
+        .filter_map(|debt| {
+            if !runs.iter().any(|run| run.run.listed.contains(&debt.test)) {
+                return Some(finding(
+                    ParityRule::R3EvidenceMissing,
+                    debt,
+                    format!("live debt `{}` is not in the test list of any run", debt.test),
+                ));
+            }
+            if !debt.waived_by.is_empty() {
+                return (!waivers.iter().any(|waiver| waiver.row == debt.waived_by)).then(|| {
+                    finding(
+                        ParityRule::R4NoWaiver,
+                        debt,
+                        format!(
+                            "live debt `{}` names waiver `{}` which is not in waivers.toml",
+                            debt.test, debt.waived_by
+                        ),
+                    )
+                });
+            }
+            let paid = runs
+                .iter()
+                .any(|run| run.tip_valid && passed_in(&run.run, &debt.test));
+            (!paid).then(|| {
+                finding(
+                    ParityRule::R3TestNotPassed,
+                    debt,
+                    format!(
+                        "live debt `{}` has no passing, listed, unskipped run on a valid source tip",
+                        debt.test
+                    ),
+                )
+            })
+        })
+        .collect()
+}
+
+pub fn load_live_debts(root: &Path) -> Result<Vec<LiveDebt>, XtaskError> {
+    parse_live_debts(&std::fs::read_to_string(root.join(LIVE_DEBTS_PATH))?)
+}
+
+/// Reads the debts, the waivers, the runs given with `--runs` and the run in progress.
+pub fn live_debts_stage(
+    ctx: &Context,
+    run_dir: &Path,
+    started_at: Timestamp,
+    head: &str,
+) -> StageResult {
+    let outcome = (|| -> Result<(usize, Vec<ParityFinding>), XtaskError> {
+        let debts = load_live_debts(&ctx.root)?;
+        let waivers = load_waivers(&ctx.root.join(WAIVERS_PATH))?;
+        let mut runs = ctx
+            .runs
+            .iter()
+            .map(|dir| load_run_artifact(&ctx.root, dir, head))
+            .collect::<Result<Vec<_>, _>>()?;
+        runs.push(current_run_artifact(ctx, run_dir, started_at, head)?);
+        let findings = live_debts_findings(&debts, &runs, &waivers, ctx.profile);
+        Ok((debts.len(), findings))
+    })();
+    match outcome {
+        Ok((total, findings)) => result(
+            Stage::LiveDebts,
+            !findings.iter().any(|finding| finding.blocking),
+            format!("{total} debts, {} unpaid", findings.len()),
+        ),
+        Err(err) => result(Stage::LiveDebts, false, err.to_string()),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DrillEntry {
+    pub case: String,
+    pub artifact: String,
+}
+
+/// One committed drill record, `docs/release/drills/<date>.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DrillRecord {
+    pub source_tip: String,
+    pub environment: String,
+    pub date: jiff::civil::Date,
+    #[serde(default)]
+    pub drills: Vec<DrillEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequiredDrills {
+    cases: Vec<String>,
+}
+
+/// What the drill records of a checkout cover.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrillCoverage {
+    pub records: usize,
+    pub stale_records: usize,
+    pub missing: Vec<String>,
+}
+
+fn drill_error(message: impl std::fmt::Display) -> XtaskError {
+    XtaskError::Drill(message.to_string())
+}
+
+fn artifact_is_inside(root: &Path, artifact: &str) -> bool {
+    let path = Path::new(artifact);
+    path.is_relative()
+        && !path
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+        && root.join(path).is_file()
+}
+
+fn load_drill_record(root: &Path, path: &Path) -> Result<DrillRecord, XtaskError> {
+    let record: DrillRecord = toml::from_str(&std::fs::read_to_string(path)?)
+        .map_err(|err| drill_error(format!("{}: {err}", path.display())))?;
+    let stem = path.file_stem().and_then(OsStr::to_str).unwrap_or_default();
+    if stem != record.date.to_string() {
+        return Err(drill_error(format!(
+            "{}: the file name is not the record date {}",
+            path.display(),
+            record.date
+        )));
+    }
+    if record.environment.trim().is_empty() || record.drills.is_empty() {
+        return Err(drill_error(format!(
+            "{}: the record has no environment or no drill",
+            path.display()
+        )));
+    }
+    for entry in &record.drills {
+        if !artifact_is_inside(root, &entry.artifact) {
+            return Err(drill_error(format!(
+                "{}: artifact `{}` of `{}` is not an existing file inside the repository",
+                path.display(),
+                entry.artifact,
+                entry.case
+            )));
+        }
+    }
+    Ok(record)
+}
+
+/// Loads every record of `docs/release/drills`, ignores the ones whose source tip is not valid for
+/// `head`, and lists the cases of `docs/parity/required_drills.toml` that no valid record covers.
+/// A malformed record, or one whose artifact is missing, is an error and never silently skipped.
+pub fn check_drill_records(root: &Path, head: &str) -> Result<DrillCoverage, XtaskError> {
+    let required: RequiredDrills =
+        toml::from_str(&std::fs::read_to_string(root.join(REQUIRED_DRILLS_PATH))?)
+            .map_err(|err| drill_error(format!("{REQUIRED_DRILLS_PATH}: {err}")))?;
+    if required.cases.is_empty() {
+        return Err(drill_error(format!("{REQUIRED_DRILLS_PATH} lists no case")));
+    }
+    let dir = root.join(DRILL_RECORDS_DIR);
+    let mut paths: Vec<PathBuf> = if dir.is_dir() {
+        std::fs::read_dir(&dir)?
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension() == Some(OsStr::new("toml")))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    paths.sort();
+    let mut covered = std::collections::BTreeSet::new();
+    let mut stale_records = 0;
+    for path in &paths {
+        let record = load_drill_record(root, path)?;
+        if tip_valid(root, &record.source_tip, head)? {
+            covered.extend(record.drills.into_iter().map(|entry| entry.case));
+        } else {
+            stale_records += 1;
+        }
+    }
+    Ok(DrillCoverage {
+        records: paths.len(),
+        stale_records,
+        missing: required
+            .cases
+            .into_iter()
+            .filter(|case| !covered.contains(case))
+            .collect(),
+    })
+}
+
+/// Missing coverage is a finding that blocks in cutover and only reports in rc; an unreadable or
+/// malformed record fails in both profiles.
+pub fn drill_records_stage(ctx: &Context, head: &str) -> StageResult {
+    match check_drill_records(&ctx.root, head) {
+        Ok(coverage) if coverage.missing.is_empty() => result(
+            Stage::DrillRecords,
+            true,
+            format!(
+                "{} records, {} stale",
+                coverage.records, coverage.stale_records
+            ),
+        ),
+        Ok(coverage) => result(
+            Stage::DrillRecords,
+            ctx.profile == Profile::Rc,
+            format!(
+                "{} records, {} stale, no valid record for: {}",
+                coverage.records,
+                coverage.stale_records,
+                coverage.missing.join(", ")
+            ),
+        ),
+        Err(err) => result(Stage::DrillRecords, false, err.to_string()),
+    }
 }
 
 pub fn image_scan_stage(ctx: &Context) -> (StageResult, Vec<String>) {
@@ -692,6 +1179,7 @@ pub fn assemble_report(
     run: &Run,
     open_rows: Vec<String>,
     image_digests: Vec<String>,
+    cutover: Option<Cutover>,
 ) -> Result<Report, XtaskError> {
     Ok(Report {
         source_tip: source_tip(&ctx.root)?,
@@ -711,6 +1199,7 @@ pub fn assemble_report(
         n_min: None,
         replay_samples: None,
         open_rows,
+        cutover,
     })
 }
 
@@ -733,7 +1222,7 @@ pub fn run_gate(ctx: &Context) -> Result<Vec<StageResult>, XtaskError> {
             Stage::StrictRun => strict_run_stage(ctx, &run_dir),
             Stage::Coverage => coverage_stage(ctx),
             Stage::Parity => {
-                let (outcome, open) = parity_stage(ctx, &run_dir, started_at);
+                let (outcome, open) = parity_stage(ctx, &run_dir, started_at, &head);
                 open_rows = open;
                 outcome
             }
@@ -743,12 +1232,8 @@ pub fn run_gate(ctx: &Context) -> Result<Vec<StageResult>, XtaskError> {
                 child_command(&xtask_exe()?.to_string_lossy(), &["replay-gate"], &ctx.root),
             ),
             Stage::BenchVerdicts => bench_verdicts_stage(ctx, &head),
-            Stage::DrillRecords => {
-                pending_stage(stage, ctx, "drill record loader is not in this build")
-            }
-            Stage::LiveDebts => {
-                pending_stage(stage, ctx, "live debt register check is not in this build")
-            }
+            Stage::DrillRecords => drill_records_stage(ctx, &head),
+            Stage::LiveDebts => live_debts_stage(ctx, &run_dir, started_at, &head),
             Stage::ImageScan => {
                 let (outcome, found) = image_scan_stage(ctx);
                 digests = found;
@@ -764,6 +1249,9 @@ pub fn run_gate(ctx: &Context) -> Result<Vec<StageResult>, XtaskError> {
                         .then(|| run_dir.join(SKIPPED_FILE))
                         .as_deref(),
                 )?;
+                let (version_ga, attested, problems) = cutover_inputs(ctx);
+                let state = (ctx.profile == Profile::Cutover)
+                    .then(|| cutover(&stages, &open_rows, version_ga, attested));
                 let report = assemble_report(
                     ctx,
                     started_at,
@@ -771,9 +1259,24 @@ pub fn run_gate(ctx: &Context) -> Result<Vec<StageResult>, XtaskError> {
                     &run,
                     open_rows.clone(),
                     digests.clone(),
+                    state,
                 )?;
                 write_report(&report, &run_dir)?;
-                result(Stage::Report, true, run_dir.display().to_string())
+                match state
+                    .map(|s| s.failing())
+                    .filter(|failing| !failing.is_empty())
+                {
+                    Some(failing) => result(
+                        Stage::Report,
+                        false,
+                        format!(
+                            "cutover not green: {}; {}",
+                            failing.join(", "),
+                            problems.join("; ")
+                        ),
+                    ),
+                    None => result(Stage::Report, true, run_dir.display().to_string()),
+                }
             }
         };
         stages.push(outcome);

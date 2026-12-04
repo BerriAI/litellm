@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE users SET status = 'disabled' WHERE email = 'root@example.test'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "8ee34302410ae380df5d595fca5e56e47954f969409edfc3bd8187d7f15f1d40"
+}

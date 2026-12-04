@@ -1,0 +1,58 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT g.id, g.org_id, g.team_id, g.project_id, g.created_by_user_id AS created_by,\n                      CASE WHEN g.model_group_id IS NOT NULL THEN 'model_group'\n                           WHEN g.access_group_id IS NOT NULL THEN 'access_group'\n                           WHEN g.mcp_server_id IS NOT NULL THEN 'mcp_server'\n                           WHEN g.mcp_toolset_id IS NOT NULL THEN 'mcp_toolset'\n                           WHEN g.search_tool_id IS NOT NULL THEN 'search_tool'\n                           WHEN g.claude_code_plugin_id IS NOT NULL THEN 'claude_code_plugin'\n                           WHEN g.prompt_id IS NOT NULL THEN 'prompt'\n                           WHEN g.skill_id IS NOT NULL THEN 'skill'\n                           WHEN g.agent_id IS NOT NULL THEN 'agent'\n                           ELSE 'sandbox_profile' END AS \"kind!\",\n                      COALESCE(g.model_group_id, g.access_group_id, g.mcp_server_id,\n                               g.mcp_toolset_id, g.search_tool_id, g.claude_code_plugin_id,\n                               g.prompt_id, g.skill_id, g.agent_id, g.sandbox_profile_id) AS \"resource!\"\n                 FROM grants g WHERE g.id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "team_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 3,
+        "name": "project_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 4,
+        "name": "created_by",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 5,
+        "name": "kind!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "resource!",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      true,
+      true,
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "90f138801667ebcf79bfc7c81e40a49b72b5aa3202e1cfaa12e8834b79d6b17a"
+}

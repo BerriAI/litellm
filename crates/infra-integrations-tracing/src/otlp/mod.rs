@@ -35,7 +35,7 @@ use export::ExporterPool;
 use metrics_out::{aggregate, points as metric_points};
 use presets::{Preset, PresetConfig};
 use span::Span;
-use span_synth::{SynthOptions, synthesize, usage_of};
+use span_synth::{SynthOptions, readable, synthesize};
 use token::TokenCache;
 
 pub use presets::{
@@ -43,7 +43,11 @@ pub use presets::{
     Newrelic, Signoz, Traceloop, WeaveOtel,
 };
 
-pub const CONSUMED: [EventKind; 2] = [EventKind::Usage, EventKind::UsageFailed];
+pub const CONSUMED: [EventKind; 3] = [
+    EventKind::Usage,
+    EventKind::UsageFailed,
+    EventKind::RequestEnd,
+];
 const MAX_EVENTS: usize = 512;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_LINGER: std::time::Duration = std::time::Duration::from_secs(5);
@@ -268,7 +272,7 @@ impl OtlpDriver {
             .enumerate()
             .filter(|(_, event)| CONSUMED.contains(&event.kind))
             .collect();
-        if let Some((index, _)) = consumed.iter().find(|(_, event)| usage_of(event).is_none()) {
+        if let Some((index, _)) = consumed.iter().find(|(_, event)| !readable(event)) {
             return Err(DeliveryError::PermanentEvent {
                 index: Some(*index),
             });

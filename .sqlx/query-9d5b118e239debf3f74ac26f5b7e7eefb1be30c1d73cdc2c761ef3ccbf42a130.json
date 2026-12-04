@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO request_log_bodies (started_at, request_id, team_id, dek_id, request_body,\n                                           response_body, upstream_request, truncated, redactions)\n           SELECT timestamptz 'epoch' + t.started * interval '1 microsecond', t.request_id, t.team::uuid,\n                  $9::text, t.request, t.response, NULLIF(t.upstream, ''::bytea), t.truncated, t.redactions::jsonb\n             FROM UNNEST($1::bigint[], $2::text[], $3::text[], $4::bytea[], $5::bytea[], $6::bytea[],\n                         $7::bool[], $8::text[])\n                  AS t(started, request_id, team, request, response, upstream, truncated, redactions)\n           ON CONFLICT (started_at, request_id) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8Array",
+        "TextArray",
+        "TextArray",
+        "ByteaArray",
+        "ByteaArray",
+        "ByteaArray",
+        "BoolArray",
+        "TextArray",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9d5b118e239debf3f74ac26f5b7e7eefb1be30c1d73cdc2c761ef3ccbf42a130"
+}

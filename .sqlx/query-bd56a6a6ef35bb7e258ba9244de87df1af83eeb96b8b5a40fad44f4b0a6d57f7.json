@@ -1,0 +1,76 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, doc_kind, content_sha256, specs_sha256, entry_count, source, source_url,\n                      is_active,\n                      (extract(epoch from created_at) * 1000000)::bigint AS \"created_us!\",\n                      (extract(epoch from activated_at) * 1000000)::bigint AS \"activated_us\"\n                 FROM catalog_versions WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "doc_kind",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "content_sha256",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "specs_sha256",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "entry_count",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 5,
+        "name": "source",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "source_url",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 7,
+        "name": "is_active",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 8,
+        "name": "created_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 9,
+        "name": "activated_us",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "bd56a6a6ef35bb7e258ba9244de87df1af83eeb96b8b5a40fad44f4b0a6d57f7"
+}

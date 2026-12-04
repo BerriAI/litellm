@@ -43,6 +43,7 @@ fn the_document_is_openapi_3_1_and_lists_every_p10_route() {
         "POST /admin/v1/teams/{id}/join",
         "GET /admin/v1/me",
         "POST /admin/v1/me/playground-keys",
+        "POST /admin/v1/me/cli-keys",
         "GET /ui/v1/config",
         "GET /ui/v1/logo",
         "GET /ui/v1/favicon",
@@ -69,16 +70,17 @@ fn writes_that_must_be_idempotent_declare_the_header_and_no_reply_carries_a_hash
     }
     let text = doc.to_string();
     assert!(!text.contains("key_hash"), "no schema exposes a key hash");
-    // Only the issuing replies carry a secret.
+    // Only the issuing replies carry a secret: a member named `secret` that is a string. The
+    // variable states of an MCP server have a boolean `secret` that says the variable is secret.
     let schemas = doc["components"]["schemas"].as_object().unwrap();
     let with_secret: BTreeSet<&str> = schemas
         .iter()
-        .filter(|(_, schema)| schema["properties"].get("secret").is_some())
+        .filter(|(_, schema)| schema["properties"]["secret"]["type"] == "string")
         .map(|(name, _)| name.as_str())
         .collect();
     assert_eq!(
         with_secret,
-        BTreeSet::from(["IssuedSecret", "PlaygroundKeyReply"])
+        BTreeSet::from(["CliLoginKeyReply", "IssuedSecret", "PlaygroundKeyReply"])
     );
 }
 
@@ -355,4 +357,992 @@ fn the_documents_are_disjoint_and_every_operation_has_an_id_and_a_reply() {
             }
         }
     }
+}
+
+/// Routes whose JSON body is a free-form document by design: `(method, path, why)`.
+const FREE_FORM_BODIES: &[(&str, &str, &str)] = &[
+    (
+        "put",
+        "/admin/v1/settings/{namespace}",
+        "the value of a setting: its members depend on the namespace",
+    ),
+    (
+        "put",
+        "/admin/v1/ui-settings",
+        "the value of the `ui-settings` setting, validated by the use case",
+    ),
+    (
+        "put",
+        "/admin/v1/hub-settings",
+        "the value of the `hub` setting, validated by the use case",
+    ),
+    (
+        "patch",
+        "/admin/v1/platform-settings/auth",
+        "a merge patch of the authentication settings, validated against the merged document",
+    ),
+    (
+        "put",
+        "/admin/v1/routing-defaults",
+        "the value of the `routing-defaults` setting, validated by the use case",
+    ),
+    (
+        "put",
+        "/admin/v1/tenant-defaults/{kind}",
+        "the value of a tenant defaults setting; its members depend on `team` or `user`",
+    ),
+    (
+        "put",
+        "/admin/v1/model-groups/{id}/routing-policy",
+        "the domain `RoutingPolicy` document (twelve nested sections), checked by the domain on write",
+    ),
+    (
+        "put",
+        "/admin/v1/mcp-settings/{section}",
+        "the document of the section (`tool-search`, `client-allowlist` or `public-catalog`), whose members depend on the section",
+    ),
+    (
+        "put",
+        "/admin/v1/organizations/{id}/mcp-settings/{section}",
+        "an organization's override of the section, whose members depend on the section",
+    ),
+];
+
+/// Path prefixes whose annotated operations still document their reply as a generic object (they
+/// were annotated with `body = Object` where they were written, not in this table): `(prefix, why)`.
+/// Each is a debt of the module that owns the handlers, recorded in the progress ledger.
+const GENERIC_REPLY_PREFIXES: &[(&str, &str)] = &[
+    (
+        "/admin/v1/analytics/",
+        "aggregates built from SQL rows by the analytics handlers",
+    ),
+    (
+        "/admin/v1/request-logs",
+        "request log rows and their bodies",
+    ),
+    ("/admin/v1/sessions/", "the request logs of a session"),
+    (
+        "/admin/v1/openapi.json",
+        "the OpenAPI document itself, whose schema is the OpenAPI specification's own",
+    ),
+    (
+        "/admin/v1/price-overrides",
+        "price override entries and revisions",
+    ),
+    ("/admin/v1/cost-adjustments", "cost adjustments"),
+    (
+        "/admin/v1/pricing/estimate",
+        "the price breakdown of an estimate",
+    ),
+    ("/admin/v1/catalog-versions", "catalog versions"),
+    (
+        "/public/litellm_model_cost_map",
+        "the price catalog document, whose entries are the catalog's own",
+    ),
+    (
+        "/public/endpoints",
+        "the endpoint support matrix built from the bundled provider data",
+    ),
+    (
+        "/public/providers/fields",
+        "the bundled provider create fields",
+    ),
+    ("/public/agents/fields", "the bundled agent create fields"),
+    (
+        "/public/litellm_blog_posts",
+        "the posts of the docs feed or the bundled backup",
+    ),
+    (
+        "/public/autorouter_presets",
+        "the preset catalog, fetched or bundled",
+    ),
+    (
+        "/public/complexity_router/",
+        "the shipped scorer defaults and Fuse presets",
+    ),
+];
+
+/// Routes whose success reply is not JSON: `(method, path, why)`.
+const RAW_REPLIES: &[(&str, &str, &str)] = &[
+    ("get", "/ui/v1/logo", "the logo image"),
+    ("get", "/ui/v1/favicon", "the favicon image"),
+];
+
+/// Whether a schema says nothing about the document it describes.
+fn says_nothing(schema: &Value) -> bool {
+    ![
+        "$ref",
+        "properties",
+        "items",
+        "oneOf",
+        "anyOf",
+        "allOf",
+        "additionalProperties",
+        "enum",
+        "const",
+    ]
+    .iter()
+    .any(|keyword| schema.get(keyword).is_some())
+}
+
+fn json_schema(content: &Value) -> Option<&Value> {
+    content
+        .get("application/json")
+        .map(|media| &media["schema"])
+}
+
+fn operations(doc: &Value) -> Vec<(String, String, &Value)> {
+    let mut found = Vec::new();
+    for (path, item) in doc["paths"].as_object().unwrap() {
+        for (method, operation) in item.as_object().unwrap() {
+            found.push((method.clone(), path.clone(), operation));
+        }
+    }
+    found
+}
+
+#[test]
+fn no_admin_operation_has_an_untyped_json_body_off_the_allowlist() {
+    let doc = document();
+    let mut untyped = Vec::new();
+    let mut free_form = BTreeSet::new();
+    for (method, path, operation) in operations(&doc) {
+        let free_listed = FREE_FORM_BODIES
+            .iter()
+            .any(|(m, p, _)| *m == method && *p == path);
+        if let Some(schema) = json_schema(&operation["requestBody"]["content"])
+            && says_nothing(schema)
+        {
+            free_form.insert((method.clone(), path.clone()));
+            if !free_listed {
+                untyped.push(format!("{} {path}: request body", method.to_uppercase()));
+            }
+        }
+        let raw_listed = RAW_REPLIES
+            .iter()
+            .any(|(m, p, _)| *m == method && *p == path);
+        for (status, reply) in operation["responses"].as_object().unwrap() {
+            if !status.starts_with('2') || matches!(status.as_str(), "202" | "204") {
+                continue;
+            }
+            match reply.get("content") {
+                None if !raw_listed => {
+                    untyped.push(format!(
+                        "{} {path}: {status} reply has no body",
+                        method.to_uppercase()
+                    ));
+                }
+                Some(content) => {
+                    let generic_listed = GENERIC_REPLY_PREFIXES
+                        .iter()
+                        .any(|(prefix, _)| path.starts_with(prefix));
+                    if json_schema(content).is_some_and(says_nothing) && !generic_listed {
+                        untyped.push(format!(
+                            "{} {path}: {status} reply is a generic object",
+                            method.to_uppercase()
+                        ));
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    assert!(untyped.is_empty(), "untyped operations: {untyped:#?}");
+    let listed: BTreeSet<(String, String)> = FREE_FORM_BODIES
+        .iter()
+        .map(|(m, p, _)| ((*m).to_owned(), (*p).to_owned()))
+        .collect();
+    assert_eq!(
+        free_form, listed,
+        "the free-form allowlist and the document differ"
+    );
+}
+
+fn collect_refs(value: &Value, refs: &mut BTreeSet<String>) {
+    match value {
+        Value::Object(map) => {
+            for (key, inner) in map {
+                match (key.as_str(), inner) {
+                    ("$ref", Value::String(target)) => {
+                        refs.insert(target.clone());
+                    }
+                    _ => collect_refs(inner, refs),
+                }
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| collect_refs(item, refs)),
+        _ => {}
+    }
+}
+
+#[test]
+fn every_schema_reference_of_the_admin_document_resolves() {
+    let doc = document();
+    let mut refs = BTreeSet::new();
+    collect_refs(&doc, &mut refs);
+    let schemas = doc["components"]["schemas"].as_object().unwrap();
+    let missing: Vec<&String> = refs
+        .iter()
+        .filter(|target| {
+            target
+                .strip_prefix("#/components/schemas/")
+                .is_none_or(|name| !schemas.contains_key(name))
+        })
+        .collect();
+    assert!(missing.is_empty(), "unresolved references: {missing:#?}");
+}
+
+#[test]
+fn table_routes_name_their_request_body_and_their_reply() {
+    let doc = document();
+    let schema_of = |method: &str, path: &str, place: &str| -> Value {
+        let operation = &doc["paths"][path][method];
+        assert!(operation.is_object(), "{method} {path} is not documented");
+        match place {
+            "request" => operation["requestBody"]["content"]["application/json"]["schema"].clone(),
+            status => {
+                operation["responses"][status]["content"]["application/json"]["schema"].clone()
+            }
+        }
+    };
+    assert_eq!(
+        schema_of("post", "/admin/v1/agents", "request")["$ref"],
+        "#/components/schemas/AgentBody"
+    );
+    assert_eq!(
+        schema_of("post", "/admin/v1/agents", "201")["$ref"],
+        "#/components/schemas/AgentView"
+    );
+    assert_eq!(
+        schema_of("get", "/admin/v1/agents", "200")["$ref"],
+        "#/components/schemas/AgentViewPage"
+    );
+    assert_eq!(
+        schema_of("get", "/admin/v1/agents", "default")["$ref"],
+        "#/components/schemas/ErrorEnvelope"
+    );
+    assert_eq!(
+        schema_of("get", "/admin/v1/integrations", "200")["$ref"],
+        "#/components/schemas/IntegrationViewDataPage"
+    );
+    assert!(
+        doc["paths"]["/admin/v1/agents/{id}"]["delete"]["responses"]["204"].is_object(),
+        "a delete answers 204"
+    );
+    assert!(
+        doc["paths"]["/admin/v1/exports/{integration_id}/run"]["post"]["responses"]["202"]
+            .is_object(),
+        "an export run is accepted with 202"
+    );
+    assert!(
+        doc["paths"]["/admin/v1/agents/{id}/make-public"]["post"]["requestBody"].is_null(),
+        "a call without a body documents none"
+    );
+    let page = &doc["components"]["schemas"]["AgentViewPage"];
+    assert_eq!(
+        page["properties"]["items"]["items"]["$ref"],
+        "#/components/schemas/AgentView"
+    );
+    assert!(page["properties"]["next_cursor"].is_object());
+    let required: BTreeSet<&str> = page["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(required, BTreeSet::from(["items", "next_cursor"]));
+}
+
+fn header_parameter<'a>(operation: &'a Value, name: &str) -> Option<&'a Value> {
+    operation["parameters"]
+        .as_array()?
+        .iter()
+        .find(|parameter| parameter["name"] == name && parameter["in"] == "header")
+}
+
+#[test]
+fn table_routes_document_the_headers_their_handlers_read_and_write() {
+    let doc = document();
+    let operation = |method: &str, path: &str| doc["paths"][path][method].clone();
+    let required = |parameter: Option<&Value>| parameter.map(|p| p["required"] == true);
+    // A version-checked update must carry If-Match; a create may carry an idempotency key, the
+    // import of licenses must.
+    for (method, path) in [
+        ("put", "/admin/v1/agents/{id}"),
+        ("post", "/admin/v1/agents/{id}/make-public"),
+        ("patch", "/admin/v1/policies/{id}"),
+        ("patch", "/admin/v1/integrations/{id}"),
+        ("patch", "/admin/v1/guardrails/{id}"),
+    ] {
+        assert_eq!(
+            required(header_parameter(&operation(method, path), "If-Match")),
+            Some(true),
+            "{method} {path}"
+        );
+    }
+    assert_eq!(
+        required(header_parameter(
+            &operation("put", "/admin/v1/mcp-settings/semantic-filter"),
+            "If-Match"
+        )),
+        Some(false),
+        "the first write has no version"
+    );
+    assert_eq!(
+        required(header_parameter(
+            &operation("post", "/admin/v1/licenses"),
+            "Idempotency-Key"
+        )),
+        Some(true)
+    );
+    assert_eq!(
+        required(header_parameter(
+            &operation("post", "/admin/v1/agents"),
+            "Idempotency-Key"
+        )),
+        Some(false)
+    );
+    assert!(
+        header_parameter(&operation("delete", "/admin/v1/agents/{id}"), "If-Match").is_none(),
+        "a delete carries no version"
+    );
+    assert!(
+        header_parameter(&operation("get", "/admin/v1/agents"), "Idempotency-Key").is_none(),
+        "a read carries no idempotency key"
+    );
+    // The replies that carry the version as ETag.
+    for (method, path, status) in [
+        ("get", "/admin/v1/integrations/{id}", "200"),
+        ("post", "/admin/v1/integrations", "201"),
+        ("post", "/admin/v1/guardrails", "201"),
+        ("get", "/admin/v1/ui-settings", "200"),
+    ] {
+        assert!(
+            operation(method, path)["responses"][status]["headers"]["ETag"].is_object(),
+            "{method} {path} {status} documents ETag"
+        );
+    }
+    assert!(
+        operation("get", "/admin/v1/agents/{id}")["responses"]["200"]["headers"].is_null(),
+        "a reply without a version header documents none"
+    );
+}
+
+#[test]
+fn the_list_wrappers_the_code_builds_have_the_members_of_the_generated_components() {
+    use litellm_api_http::admin::{data_page_reply, data_reply};
+    let doc = document();
+    let members = |component: &str| -> BTreeSet<String> {
+        doc["components"]["schemas"][component]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect()
+    };
+    let built =
+        |value: Value| -> BTreeSet<String> { value.as_object().unwrap().keys().cloned().collect() };
+    assert_eq!(
+        built(data_reply(Vec::new())),
+        members("AlertChannelViewData")
+    );
+    assert_eq!(
+        built(data_page_reply(Vec::new(), None)),
+        members("IntegrationViewDataPage")
+    );
+}
+
+fn legacy_rows(file: &str) -> Vec<(String, String, String)> {
+    let text = std::fs::read_to_string(
+        workspace_root()
+            .join("tests/test_suite/fixtures/admin/parity")
+            .join(file),
+    )
+    .unwrap();
+    let table: toml::Table = text.parse().unwrap();
+    table["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            let cell = |i: usize| row[i].as_str().unwrap().to_owned();
+            assert!(["route", "branch"].contains(&cell(2).as_str()), "{row}");
+            (cell(0), cell(1), format!("{} {}", cell(2), cell(3)))
+        })
+        .collect()
+}
+
+/// Every row is a row of appendix A.2 of the design (never invented), and the route it names is an
+/// operation of the management API's document.
+fn legacy_rows_are_inventoried_and_land_on_documented_routes(file: &str) {
+    let design = std::fs::read_to_string(
+        workspace_root().join("docs/superpowers/specs/2026-10-31-rust-rewrite-design.md"),
+    )
+    .unwrap();
+    let inventory = xtask::parity::rows::extract_a1_a2(&design).unwrap();
+    let doc = document();
+    let rows = legacy_rows(file);
+    assert!(!rows.is_empty());
+    for (method, path, target) in rows {
+        let wanted = format!(":{method} {path}");
+        assert!(
+            inventory
+                .rows
+                .iter()
+                .any(|r| r.id.0.starts_with("A2-") && r.id.0.ends_with(&wanted)),
+            "{method} {path} is not a row of appendix A.2"
+        );
+        let (kind, target) = target.split_once(' ').unwrap();
+        if kind == "branch" {
+            assert!(
+                target.starts_with("branch:"),
+                "{method} {path}: a row in another branch names it"
+            );
+            continue;
+        }
+        let (target_method, target_path) = target.split_once(' ').unwrap();
+        let operation = doc["paths"][target_path][target_method.to_lowercase()].clone();
+        assert!(
+            !operation.is_null(),
+            "{method} {path} points at {target}, which the document does not have"
+        );
+    }
+}
+
+#[test]
+fn legacy_spend_logs_route_parity() {
+    legacy_rows_are_inventoried_and_land_on_documented_routes("g33-spend-logs.toml");
+}
+
+#[test]
+fn legacy_gateway_model_metric_and_tag_route_parity() {
+    legacy_rows_are_inventoried_and_land_on_documented_routes("g33-analytics.toml");
+}
+
+#[test]
+fn mcp_admin_routes_name_their_bodies_replies_and_headers() {
+    let doc = document();
+    let reference = |method: &str, path: &str, place: &str| -> Value {
+        let operation = &doc["paths"][path][method];
+        assert!(operation.is_object(), "{method} {path} is not documented");
+        match place {
+            "request" => {
+                operation["requestBody"]["content"]["application/json"]["schema"]["$ref"].clone()
+            }
+            status => {
+                operation["responses"][status]["content"]["application/json"]["schema"]["$ref"]
+                    .clone()
+            }
+        }
+    };
+    let schema = |name: &str| format!("#/components/schemas/{name}");
+    for (method, path, request, status, reply) in [
+        (
+            "post",
+            "/admin/v1/mcp-servers",
+            "McpServerBody",
+            "201",
+            "McpServerView",
+        ),
+        (
+            "put",
+            "/admin/v1/mcp-servers/{id}",
+            "McpServerBody",
+            "200",
+            "McpServerView",
+        ),
+        (
+            "patch",
+            "/admin/v1/mcp-servers/{id}",
+            "McpListingBody",
+            "200",
+            "McpServerView",
+        ),
+        (
+            "post",
+            "/admin/v1/mcp-server-submissions",
+            "McpServerBody",
+            "201",
+            "McpServerSubmitted",
+        ),
+        (
+            "post",
+            "/admin/v1/mcp-servers:test-connection",
+            "McpProbeBody",
+            "200",
+            "McpConnectionTestReply",
+        ),
+        (
+            "post",
+            "/admin/v1/mcp-server-drafts/{id}/oauth/register",
+            "McpDraftClientBody",
+            "201",
+            "McpDraftClientView",
+        ),
+        (
+            "post",
+            "/admin/v1/mcp-server-drafts/{id}/oauth/authorize",
+            "McpDraftAuthorizeBody",
+            "200",
+            "McpDraftAuthorizeReply",
+        ),
+        (
+            "post",
+            "/admin/v1/mcp-servers/{id}/oauth-client/register",
+            "McpDraftClientBody",
+            "201",
+            "McpDraftClientView",
+        ),
+        (
+            "put",
+            "/admin/v1/mcp-toolsets/{id}",
+            "McpToolsetReplaceBody",
+            "200",
+            "McpToolsetView",
+        ),
+        (
+            "post",
+            "/admin/v1/mcp-grants",
+            "McpGrantBody",
+            "201",
+            "McpGrantView",
+        ),
+        (
+            "put",
+            "/admin/v1/tools/{id}/policy",
+            "ToolPolicyBody",
+            "200",
+            "ToolPolicyReply",
+        ),
+    ] {
+        assert_eq!(
+            reference(method, path, "request"),
+            schema(request),
+            "{method} {path} request"
+        );
+        assert_eq!(
+            reference(method, path, status),
+            schema(reply),
+            "{method} {path} {status}"
+        );
+    }
+    // A write that creates the row without a version and replaces it with one answers both.
+    for path in [
+        "/admin/v1/mcp-permissions/{subject_kind}/{subject_id}",
+        "/admin/v1/tools/{id}/policy",
+    ] {
+        assert!(
+            doc["paths"][path]["put"]["responses"]["201"]["content"]["application/json"]["schema"]
+                ["$ref"]
+                .is_string(),
+            "{path} documents the create"
+        );
+    }
+    // An import that did not commit answers its report with 422.
+    assert_eq!(
+        reference("post", "/admin/v1/mcp-servers:import", "422"),
+        schema("McpImportReply")
+    );
+    assert_eq!(
+        reference("post", "/admin/v1/mcp-servers:import", "201"),
+        schema("McpImportReply")
+    );
+    assert!(
+        doc["paths"]["/admin/v1/mcp-servers/{id}/pin"]["delete"]["responses"]["204"].is_object()
+    );
+    let required = |method: &str, path: &str, name: &str| {
+        header_parameter(&doc["paths"][path][method], name).map(|p| p["required"] == true)
+    };
+    for (method, path) in [
+        ("put", "/admin/v1/mcp-servers/{id}"),
+        ("patch", "/admin/v1/mcp-servers/{id}"),
+        ("put", "/admin/v1/mcp-toolsets/{id}"),
+        ("post", "/admin/v1/mcp-openapi-specs/{id}/refresh"),
+    ] {
+        assert_eq!(
+            required(method, path, "If-Match"),
+            Some(true),
+            "{method} {path}"
+        );
+    }
+    for (method, path) in [
+        (
+            "put",
+            "/admin/v1/mcp-permissions/{subject_kind}/{subject_id}",
+        ),
+        ("put", "/admin/v1/tools/{id}/policy"),
+        ("put", "/admin/v1/mcp-settings/{section}"),
+    ] {
+        assert_eq!(
+            required(method, path, "If-Match"),
+            Some(false),
+            "{method} {path}: the first write has no version"
+        );
+    }
+    for (method, path) in [
+        ("post", "/admin/v1/mcp-servers"),
+        ("post", "/admin/v1/mcp-server-submissions"),
+        ("post", "/admin/v1/mcp-server-drafts/{id}/save"),
+    ] {
+        assert_eq!(
+            required(method, path, "Idempotency-Key"),
+            Some(false),
+            "{method} {path}"
+        );
+    }
+}
+
+#[test]
+fn mcp_replies_show_names_and_states_never_header_values_or_credentials() {
+    let doc = document();
+    let members = |component: &str| -> BTreeSet<String> {
+        doc["components"]["schemas"][component]["properties"]
+            .as_object()
+            .unwrap_or_else(|| panic!("{component} has no properties"))
+            .keys()
+            .cloned()
+            .collect()
+    };
+    let server = members("McpServerView");
+    assert!(server.contains("static_header_names"));
+    assert!(
+        !server.contains("static_headers"),
+        "a reply shows header names only"
+    );
+    // The body of a write is where the header values are, and the draft's server body is the
+    // write body with them reduced to names (`McpDraftView.server` is an object).
+    assert!(members("McpServerBody").contains("static_headers"));
+    for component in [
+        "McpCredentialInfoView",
+        "McpUserCredentialView",
+        "McpOwnServerView",
+        "McpVisibleServerView",
+        "McpAuthorizationStatus",
+        "McpVariableStateView",
+        "McpDraftClientView",
+        "McpDraftView",
+    ] {
+        let found = members(component);
+        for forbidden in [
+            "key",
+            "api_key",
+            "token",
+            "access_token",
+            "refresh_token",
+            "value",
+            "values",
+            "client_secret",
+        ] {
+            assert!(
+                !found.contains(forbidden),
+                "{component} carries `{forbidden}`"
+            );
+        }
+    }
+    assert_eq!(
+        doc["components"]["schemas"]["McpVariableStateView"]["properties"]["secret"]["type"],
+        "boolean"
+    );
+    // The write-only bodies are bodies only.
+    assert!(members("McpKeyBody").contains("key"));
+    assert!(members("McpVariablesBody").contains("values"));
+}
+
+fn data_plane() -> Value {
+    serde_json::from_str(&data_plane_document().unwrap()).unwrap()
+}
+
+#[test]
+fn every_schema_reference_of_the_data_plane_document_resolves() {
+    let doc = data_plane();
+    let mut refs = BTreeSet::new();
+    collect_refs(&doc, &mut refs);
+    assert!(!refs.is_empty(), "the typed routes refer to components");
+    let schemas = doc["components"]["schemas"].as_object().unwrap();
+    let missing: Vec<&String> = refs
+        .iter()
+        .filter(|target| {
+            target
+                .strip_prefix("#/components/schemas/")
+                .is_none_or(|name| !schemas.contains_key(name))
+        })
+        .collect();
+    assert!(missing.is_empty(), "unresolved references: {missing:#?}");
+}
+
+/// The routes of the MCP transports and of the OAuth server, which the document types: their
+/// bodies and replies have schemas.
+fn is_mcp_or_oauth_route(path: &str) -> bool {
+    path.starts_with("/mcp")
+        || path.starts_with("/toolset/")
+        || path.starts_with("/.well-known/oauth")
+        || path == "/.well-known/jwks.json"
+        || path == "/.well-known/litellm-cli-auth"
+        || path.starts_with("/oauth/")
+        || path == "/register"
+        || path.starts_with("/authorize")
+        || path == "/callback"
+        || path == "/token"
+        || path == "/revoke"
+        || path == "/introspect"
+        || path.starts_with("/v1/mcp/oauth/")
+        || path == "/registry.json"
+        || path == "/public/mcp_hub"
+        || (path.starts_with("/{server}/")
+            && ["mcp", "authorize", "token", "register"]
+                .iter()
+                .any(|tail| path.ends_with(&format!("/{tail}"))))
+}
+
+/// Replies of those routes that are successes without a body by design: `(method, path, why)`.
+const EMPTY_REPLIES: &[(&str, &str, &str)] = &[(
+    "post",
+    "/revoke",
+    "RFC 7009: a revocation answers an empty 200",
+)];
+
+#[test]
+fn mcp_and_oauth_routes_have_typed_bodies_and_replies() {
+    let doc = data_plane();
+    let mut checked = 0;
+    for (method, path, operation) in operations(&doc) {
+        if !is_mcp_or_oauth_route(&path) {
+            continue;
+        }
+        checked += 1;
+        for media in operation["requestBody"]["content"]
+            .as_object()
+            .into_iter()
+            .flatten()
+        {
+            assert!(
+                media.1["schema"]["$ref"].is_string(),
+                "{method} {path}: the {} request body names no schema",
+                media.0
+            );
+        }
+        for (status, reply) in operation["responses"].as_object().unwrap() {
+            if !status.starts_with('2') || matches!(status.as_str(), "202" | "204") {
+                continue;
+            }
+            let empty_listed = EMPTY_REPLIES
+                .iter()
+                .any(|(m, p, _)| *m == method && *p == path);
+            let content = reply["content"].as_object();
+            assert!(
+                content.is_some() || empty_listed,
+                "{method} {path}: the {status} reply has no body"
+            );
+            for (media, schema) in content.into_iter().flatten() {
+                assert!(
+                    media != "application/json" || !says_nothing(&schema["schema"]),
+                    "{method} {path}: the {status} JSON reply is a generic object"
+                );
+            }
+        }
+    }
+    assert!(
+        checked > 50,
+        "{checked} MCP and OAuth operations: the filter no longer finds them"
+    );
+}
+
+#[test]
+fn oauth_endpoints_document_their_wire_shapes() {
+    let doc = data_plane();
+    let token = &doc["paths"]["/token"]["post"];
+    assert_eq!(
+        token["requestBody"]["content"]["application/x-www-form-urlencoded"]["schema"]["$ref"],
+        "#/components/schemas/TokenRequestForm"
+    );
+    assert!(token["requestBody"]["content"]["application/json"].is_null());
+    assert_eq!(
+        token["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/TokenReply"
+    );
+    assert_eq!(
+        token["responses"]["default"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/OAuthErrorBody"
+    );
+    assert_eq!(
+        token["security"],
+        serde_json::json!([]),
+        "the token endpoint takes no gateway key"
+    );
+    let schemas = &doc["components"]["schemas"];
+    let required: BTreeSet<&str> = schemas["TokenReply"]["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(
+        required,
+        BTreeSet::from(["access_token", "expires_in", "token_type"]),
+        "refresh_token, scope and issued_token_type are optional"
+    );
+    assert_eq!(
+        schemas["OAuthErrorBody"]["required"],
+        serde_json::json!(["error"])
+    );
+    assert!(schemas["TokenRequestForm"]["properties"]["grant_type"].is_object());
+    assert!(schemas["JsonWebKey"]["properties"]["use"].is_object());
+    // The registration answers 201 with the registered client.
+    assert_eq!(
+        doc["paths"]["/register"]["post"]["responses"]["201"]["content"]["application/json"]["schema"]
+            ["$ref"],
+        "#/components/schemas/ClientRegistrationReply"
+    );
+    // The browser steps redirect or answer a page.
+    let authorize = &doc["paths"]["/authorize"]["get"];
+    assert!(authorize["responses"]["303"]["headers"]["Location"].is_object());
+    assert!(authorize["responses"]["200"]["content"]["text/html"].is_object());
+    let names: BTreeSet<&str> = authorize["parameters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|parameter| parameter["name"].as_str())
+        .collect();
+    assert!(names.is_superset(&BTreeSet::from([
+        "response_type",
+        "client_id",
+        "code_challenge",
+        "code_challenge_method",
+    ])));
+    // Introspection and the MCP transports need the gateway credential: no override of the
+    // document's bearer requirement.
+    assert!(doc["paths"]["/introspect"]["post"]["security"].is_null());
+    assert!(doc["paths"]["/mcp"]["post"]["security"].is_null());
+    // The public routes say so.
+    for (path, method) in [
+        ("/.well-known/oauth-protected-resource", "get"),
+        ("/.well-known/jwks.json", "get"),
+        ("/registry.json", "get"),
+        ("/revoke", "post"),
+    ] {
+        assert_eq!(
+            doc["paths"][path][method]["security"],
+            serde_json::json!([]),
+            "{method} {path}"
+        );
+    }
+}
+
+#[test]
+fn mcp_transports_document_streams_sessions_and_both_trailing_slashes() {
+    let doc = data_plane();
+    for path in ["/mcp", "/mcp/", "/mcp/{server}", "/toolset/{name}/mcp"] {
+        let post = &doc["paths"][path]["post"];
+        let reply = &post["responses"]["200"]["content"];
+        assert!(reply["application/json"].is_object(), "post {path}");
+        assert!(reply["text/event-stream"].is_object(), "post {path}");
+        assert!(post["responses"]["202"].is_object(), "post {path}");
+        assert_eq!(
+            post["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/JsonRpcBody"
+        );
+        assert!(header_parameter(post, "Mcp-Session-Id").is_some());
+        assert!(
+            doc["paths"][path]["get"]["responses"]["200"]["content"]["text/event-stream"]
+                .is_object(),
+            "get {path}"
+        );
+        assert!(doc["paths"][path]["delete"]["responses"]["202"].is_object());
+    }
+    assert_ne!(
+        doc["paths"]["/mcp"]["post"]["operationId"],
+        doc["paths"]["/mcp/"]["post"]["operationId"]
+    );
+    let sse = &doc["paths"]["/mcp/sse"]["get"]["responses"]["200"]["content"];
+    assert!(sse["text/event-stream"].is_object());
+    let message = &doc["paths"]["/mcp/sse/messages"]["post"];
+    assert!(message["responses"]["202"].is_object());
+    let session = message["parameters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "session_id")
+        .expect("the message route names its session");
+    assert_eq!(session["in"], "query");
+    assert_eq!(session["required"], true);
+    // The REST face fails with its own shape or a refusal.
+    assert_eq!(
+        doc["paths"]["/mcp-rest/tools/call"]["post"]["responses"]["default"]["content"]["application/json"]
+            ["schema"]["$ref"],
+        "#/components/schemas/McpRestFailure"
+    );
+    assert_eq!(
+        doc["paths"]["/mcp-rest/tools/call"]["post"]["requestBody"]["content"]["application/json"]
+            ["schema"]["$ref"],
+        "#/components/schemas/McpRestCallBody"
+    );
+    assert_eq!(
+        doc["paths"]["/mcp-rest/test/connection"]["post"]["responses"]["default"]["content"]["application/json"]
+            ["schema"]["$ref"],
+        "#/components/schemas/ErrorEnvelope",
+        "the connection tests fail with the management API's error"
+    );
+}
+
+#[test]
+fn oauth_and_mcp_replies_serialize_to_the_members_the_document_names() {
+    use litellm_api_http::oauth::{
+        ActiveIntrospection, InactiveIntrospection, IntrospectionReply, TokenReply,
+    };
+    let doc = data_plane();
+    let members = |component: &str| -> BTreeSet<String> {
+        doc["components"]["schemas"][component]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect()
+    };
+    let keys =
+        |value: Value| -> BTreeSet<String> { value.as_object().unwrap().keys().cloned().collect() };
+    let full = TokenReply {
+        access_token: "a".to_owned(),
+        token_type: "Bearer".to_owned(),
+        expires_in: 60,
+        refresh_token: Some("r".to_owned()),
+        scope: Some("mcp".to_owned()),
+        issued_token_type: Some("urn:ietf:params:oauth:token-type:access_token".to_owned()),
+    };
+    assert_eq!(
+        keys(serde_json::to_value(&full).unwrap()),
+        members("TokenReply")
+    );
+    let bare = TokenReply {
+        refresh_token: None,
+        scope: None,
+        issued_token_type: None,
+        ..full
+    };
+    assert_eq!(
+        keys(serde_json::to_value(&bare).unwrap()),
+        BTreeSet::from([
+            "access_token".to_owned(),
+            "expires_in".to_owned(),
+            "token_type".to_owned()
+        ]),
+        "an absent optional member is not sent"
+    );
+    let active = IntrospectionReply::Active(ActiveIntrospection {
+        active: true,
+        token_type: "Bearer".to_owned(),
+        sub: None,
+        client_id: Some("c".to_owned()),
+        scope: None,
+        exp: Some(1),
+    });
+    assert_eq!(
+        keys(serde_json::to_value(&active).unwrap()),
+        members("ActiveIntrospection"),
+        "an active token answers every member, null when unknown"
+    );
+    let inactive = IntrospectionReply::Inactive(InactiveIntrospection { active: false });
+    assert_eq!(
+        serde_json::to_value(&inactive).unwrap(),
+        serde_json::json!({"active": false})
+    );
 }

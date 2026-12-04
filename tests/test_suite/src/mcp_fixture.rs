@@ -221,3 +221,123 @@ impl Drop for ServedRouter {
         self.task.abort();
     }
 }
+
+/// What a [`HoldingMcpUpstream`] has seen of its tool `slow`.
+#[derive(Debug, Default)]
+pub struct HoldingState {
+    started: AtomicUsize,
+    completed: AtomicUsize,
+    release: tokio::sync::Notify,
+}
+
+#[derive(Clone)]
+struct HoldingHandler {
+    state: Arc<HoldingState>,
+}
+
+impl ServerHandler for HoldingHandler {
+    fn get_info(&self) -> InitializeResult {
+        InitializeResult::new(ServerCapabilities::builder().enable_tools().build())
+    }
+
+    async fn initialize(
+        &self,
+        request: InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<InitializeResult, McpError> {
+        context.peer.set_peer_info(request.clone());
+        self.negotiate_initialize(&request)
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        let tools = json!([{
+            "name": "slow",
+            "description": "holds until released",
+            "inputSchema": {"type": "object"},
+        }]);
+        serde_json::from_value(json!({ "tools": tools }))
+            .map_err(|e| McpError::internal_error(e.to_string(), None))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        if request.name.as_ref() != "slow" {
+            return Err(McpError::invalid_params(
+                format!("unknown tool {}", request.name),
+                None,
+            ));
+        }
+        self.state.started.fetch_add(1, Ordering::SeqCst);
+        self.state.release.notified().await;
+        self.state.completed.fetch_add(1, Ordering::SeqCst);
+        Ok(CallToolResult::success(vec![ContentBlock::text("done")]).into())
+    }
+}
+
+/// An rmcp streamable HTTP upstream with one tool, `slow`, that runs until the test releases it:
+/// the in-flight tool call of the fault injection cases.
+pub struct HoldingMcpUpstream {
+    addr: SocketAddr,
+    state: Arc<HoldingState>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl HoldingMcpUpstream {
+    pub async fn start() -> Result<HoldingMcpUpstream, SupportError> {
+        let listener = tokio::net::TcpListener::bind((IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await?;
+        let addr = listener.local_addr()?;
+        let state = Arc::new(HoldingState::default());
+        let handler_state = Arc::clone(&state);
+        let mut config = StreamableHttpServerConfig::default();
+        config.legacy_session_mode = true;
+        config.sse_keep_alive = None;
+        let service = StreamableHttpService::new(
+            move || {
+                Ok(HoldingHandler {
+                    state: Arc::clone(&handler_state),
+                })
+            },
+            Arc::new(LocalSessionManager::default()),
+            config,
+        );
+        let app = Router::new().nest_service("/mcp", service);
+        let task = tokio::spawn(async move {
+            if let Err(err) = axum::serve(listener, app).await {
+                eprintln!("holding mcp upstream stopped: {err}");
+            }
+        });
+        Ok(HoldingMcpUpstream { addr, state, task })
+    }
+
+    pub fn url(&self) -> String {
+        format!("http://{}/mcp", self.addr)
+    }
+
+    /// How many calls of `slow` have started.
+    pub fn started(&self) -> usize {
+        self.state.started.load(Ordering::SeqCst)
+    }
+
+    /// How many calls of `slow` ran to the end.
+    pub fn completed(&self) -> usize {
+        self.state.completed.load(Ordering::SeqCst)
+    }
+
+    /// Lets every waiting call of `slow` finish.
+    pub fn release(&self) {
+        self.state.release.notify_waiters();
+    }
+}
+
+impl Drop for HoldingMcpUpstream {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}

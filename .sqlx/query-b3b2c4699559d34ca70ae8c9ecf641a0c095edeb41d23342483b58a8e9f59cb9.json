@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO teams (id, org_id, name) VALUES ($1, $2, 'team-a')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b3b2c4699559d34ca70ae8c9ecf641a0c095edeb41d23342483b58a8e9f59cb9"
+}

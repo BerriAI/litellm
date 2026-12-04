@@ -112,7 +112,6 @@ async fn audit_count(pool: &PgPool) -> i64 {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn only_a_platform_admin_reads_or_writes_settings() {
     bounded(async {
         let env = env("mcp_settings_authz").await;
@@ -145,7 +144,6 @@ async fn only_a_platform_admin_reads_or_writes_settings() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn platform_settings_default_until_written_and_versions_guard_every_replace() {
     bounded(async {
         let env = env("mcp_settings_versions").await;
@@ -199,7 +197,6 @@ async fn platform_settings_default_until_written_and_versions_guard_every_replac
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn org_override_can_only_narrow_and_a_later_platform_change_clamps_it() {
     bounded(async {
         let env = env("mcp_settings_override").await;
@@ -259,7 +256,6 @@ async fn org_override_can_only_narrow_and_a_later_platform_change_clamps_it() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_disabled_platform_ignores_overrides_and_unreadable_settings_fail_closed() {
     bounded(async {
         let env = env("mcp_settings_closed").await;

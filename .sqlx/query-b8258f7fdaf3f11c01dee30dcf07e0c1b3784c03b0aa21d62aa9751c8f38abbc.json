@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO adaptive_router_cells\n           (router_profile_id, request_type, model_group_id, alpha_delta, beta_delta, total_samples)\n         VALUES ($1, 'writing', $2, 3, 1.5, 4)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b8258f7fdaf3f11c01dee30dcf07e0c1b3784c03b0aa21d62aa9751c8f38abbc"
+}

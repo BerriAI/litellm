@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT c.content FROM spend_export_chunks c\n               JOIN spend_exports e ON e.id = c.export_id\n              WHERE c.export_id = $1 AND c.seq = $2 AND e.state = 'succeeded'\n                AND (e.expires_at IS NULL OR e.expires_at > now())",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "content",
+        "type_info": "Bytea"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "0d9fe45c0f6c690907613a6ddcf30dd26c1d9652b7a82a34fce1b5741579b5da"
+}

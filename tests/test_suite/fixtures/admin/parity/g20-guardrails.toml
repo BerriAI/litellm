@@ -1,0 +1,28 @@
+# Legacy guardrail routes (appendix A.2 g20) and where they went (design 8.20, 8.22.6, the guardrails page table of 8.25).
+# disposition: route (the served route that replaces the legacy one). Only routes that the management or data-plane document lists are mapped; a legacy route with no served equivalent has no row and is on the P12 gap list.
+rows = [
+  ["POST", "/guardrails", "route", "POST /admin/v1/guardrails"],
+  ["POST", "/guardrails/register", "route", "POST /admin/v1/guardrails"],
+  ["GET", "/guardrails/list", "route", "GET /admin/v1/guardrails"],
+  ["GET", "/v2/guardrails/list", "route", "GET /admin/v1/guardrails"],
+  ["GET", "/guardrails/submissions", "route", "GET /admin/v1/guardrails"],
+  ["GET", "/guardrails/submissions/{guardrail_id}", "route", "GET /admin/v1/guardrails/{id}"],
+  ["POST", "/guardrails/submissions/{guardrail_id}/approve", "route", "POST /admin/v1/guardrails/{id}/approve"],
+  ["POST", "/guardrails/submissions/{guardrail_id}/reject", "route", "POST /admin/v1/guardrails/{id}/reject"],
+  ["GET", "/guardrails/{guardrail_id}", "route", "GET /admin/v1/guardrails/{id}"],
+  ["GET", "/guardrails/{guardrail_id}/info", "route", "GET /admin/v1/guardrails/{id}"],
+  ["PATCH", "/guardrails/{guardrail_id}", "route", "PATCH /admin/v1/guardrails/{id}"],
+  ["PUT", "/guardrails/{guardrail_id}", "route", "PATCH /admin/v1/guardrails/{id}"],
+  ["DELETE", "/guardrails/{guardrail_id}", "route", "DELETE /admin/v1/guardrails/{id}"],
+  ["POST", "/guardrails/test_custom_code", "route", "POST /admin/v1/guardrails/test"],
+  ["POST", "/guardrails/validate_blocked_words_file", "route", "POST /admin/v1/content-filter-lists/validate"],
+  ["GET", "/guardrails/ui/add_guardrail_settings", "route", "GET /admin/v1/guardrail-drivers"],
+  ["GET", "/guardrails/ui/provider_specific_params", "route", "GET /admin/v1/guardrail-drivers"],
+  ["GET", "/guardrails/ui/category_yaml/{category_name}", "route", "GET /admin/v1/content-filter-lists/builtin/categories/{name}"],
+  ["GET", "/guardrails/ui/major_airlines", "route", "GET /admin/v1/content-filter-lists/builtin/major-airlines"],
+  ["GET", "/guardrails/usage/overview", "route", "GET /admin/v1/guardrail-usage/overview"],
+  ["GET", "/guardrails/usage/logs", "route", "GET /admin/v1/guardrail-usage/logs"],
+  ["GET", "/guardrails/usage/detail/{guardrail_id}", "route", "GET /admin/v1/guardrail-usage/{id}"],
+  ["POST", "/guardrails/apply_guardrail", "route", "POST /v1/guardrails/{name}/apply"],
+  ["POST", "/apply_guardrail", "route", "POST /v1/guardrails/{name}/apply"],
+]

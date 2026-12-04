@@ -811,7 +811,7 @@ fn owner_reach_from_grants() {
 }
 
 #[test]
-fn email_domain_revoke_is_platform_admin_only() {
+fn email_domain_revoke_of_a_verified_claim_is_platform_admin_only() {
     let claim = target(At::OwnOrg, false);
     assert_eq!(
         authorize(
@@ -1043,7 +1043,6 @@ fn openapi_spec_manage_follows_server_ownership() {
     assert_eq!(roles_at(w, At::OtherOrg), vec![Who::PlatformAdmin]);
     for r in [
         R::McpToolsets,
-        R::McpAccessGroups,
         R::McpGrants,
         R::McpPermissions,
         R::McpToolPrices,
@@ -1188,7 +1187,10 @@ fn user_credential_revoke_any_confined_to_own_org_users_and_servers() {
     );
     for reach in [
         Some(OwnerReach::AlsoOtherOrgs),
-        Some(OwnerReach::NotInOrg), Some(OwnerReach::Platform), None] {
+        Some(OwnerReach::NotInOrg),
+        Some(OwnerReach::Platform),
+        None,
+    ] {
         assert_eq!(
             with(At::OwnOrg, reach),
             vec![Who::PlatformAdmin],
@@ -1324,6 +1326,7 @@ fn gateway_oauth_method_is_exhaustively_handled() {
             AuthMethod::Webhook { .. } => "webhook",
             AuthMethod::TrustedHeader { .. } => "trusted_header",
             AuthMethod::GatewayOAuth { .. } => "gateway_oauth",
+            AuthMethod::BridgeEnvelope { .. } => "bridge_envelope",
             AuthMethod::System => "system",
         }
     }

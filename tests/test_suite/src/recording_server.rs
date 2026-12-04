@@ -7,6 +7,7 @@
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
@@ -52,6 +53,8 @@ pub struct Reply {
     pub content_type: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// How long the server holds the answer back after recording the request.
+    pub delay: Duration,
 }
 
 impl Reply {
@@ -61,6 +64,7 @@ impl Reply {
             content_type: "application/json".to_owned(),
             headers: Vec::new(),
             body: body.to_string().into_bytes(),
+            delay: Duration::ZERO,
         }
     }
 
@@ -70,6 +74,7 @@ impl Reply {
             content_type: content_type.to_owned(),
             headers: Vec::new(),
             body: body.to_vec(),
+            delay: Duration::ZERO,
         }
     }
 
@@ -80,6 +85,11 @@ impl Reply {
             .map(|data| format!("data: {data}\n\n"))
             .collect();
         Reply::bytes("text/event-stream", body.as_bytes())
+    }
+
+    pub fn with_delay(mut self, delay: Duration) -> Reply {
+        self.delay = delay;
+        self
     }
 
     pub fn with_header(mut self, name: &str, value: &str) -> Reply {
@@ -144,6 +154,9 @@ async fn handle(State(shared): State<Arc<Shared>>, request: Request) -> Response
             .clone()
             .unwrap_or_else(|| Reply::json(200, &Value::Object(serde_json::Map::new()))),
     };
+    if !reply.delay.is_zero() {
+        tokio::time::sleep(reply.delay).await;
+    }
     let mut response = Response::new(Body::from(reply.body));
     *response.status_mut() = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::OK);
     if let Ok(content_type) = HeaderValue::from_str(&reply.content_type) {

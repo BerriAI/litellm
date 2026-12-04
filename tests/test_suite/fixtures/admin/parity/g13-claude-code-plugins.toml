@@ -1,0 +1,12 @@
+# Legacy Claude Code marketplace routes (appendix A.2 g13) and where they went (design 8.23.16, 8.23.26). The targets exist on feature/memory-skills until it merges.
+# disposition: route (the served route that replaces the legacy one). Only routes that the management or data-plane document lists are mapped; a legacy route with no served equivalent has no row and is on the P12 gap list.
+rows = [
+  ["GET", "/claude-code/marketplace.json", "route", "GET /claude-code/marketplace.json"],
+  ["GET", "/claude-code/plugins", "route", "GET /admin/v1/claude-code-plugins"],
+  ["POST", "/claude-code/plugins", "route", "POST /admin/v1/claude-code-plugins"],
+  ["DELETE", "/claude-code/plugins/{plugin_name}", "route", "DELETE /admin/v1/claude-code-plugins/{id}"],
+  ["GET", "/claude-code/plugins/{plugin_name}", "route", "GET /admin/v1/claude-code-plugins/{id}"],
+  ["PUT", "/claude-code/plugins/{plugin_name}", "route", "PUT /admin/v1/claude-code-plugins/{id}"],
+  ["POST", "/claude-code/plugins/{plugin_name}/disable", "route", "POST /admin/v1/claude-code-plugins/{id}/disable"],
+  ["POST", "/claude-code/plugins/{plugin_name}/enable", "route", "POST /admin/v1/claude-code-plugins/{id}/enable"],
+]

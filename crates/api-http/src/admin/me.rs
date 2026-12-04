@@ -8,7 +8,7 @@ use axum::extract::{Request, State};
 use axum::response::Response;
 use axum::routing::{get, post};
 use http::StatusCode;
-use litellm_app::admin::me::{KeyError, PlaygroundFlows};
+use litellm_app::admin::me::{KeyError, MeFlows, PlaygroundFlows};
 use litellm_app::identity::local::LocalFlows;
 use litellm_domain::authz::{Caller, RoleScope};
 use litellm_domain::ids::TeamId;
@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use super::error::AdminError;
 use super::extract::{AdminAuthority, AdminCaller, Group, json_body};
 use super::identity::own_user;
-use super::{created, ok, parsed};
+use super::{created, ok, parsed, shape};
 use crate::session::{PublicEdge, set_session_cookies};
 
 pub fn router<Au, Lo>(auth: Au, service: Arc<Lo>, edge: PublicEdge) -> Router
@@ -28,8 +28,22 @@ where
     Lo: LocalFlows,
 {
     Router::new()
-        .route("/admin/v1/me", get(me::<Au, Lo>))
         .route("/admin/v1/me/password", post(change_password::<Au, Lo>))
+        .with_state(Group {
+            auth,
+            service,
+            edge,
+        })
+}
+
+/// `GET /admin/v1/me`: the caller, its grants, permissions and licensed features.
+pub fn profile_router<Au, P>(auth: Au, service: Arc<P>, edge: PublicEdge) -> Router
+where
+    Au: AdminAuthority,
+    P: MeFlows,
+{
+    Router::new()
+        .route("/admin/v1/me", get(me::<Au, P>))
         .with_state(Group {
             auth,
             service,
@@ -56,11 +70,12 @@ fn caller_kind(caller: &Caller) -> &'static str {
 }
 
 #[utoipa::path(get, path = "/admin/v1/me", tag = "me", responses((status = 200, body = crate::admin::openapi::MeReply), (status = 401, body = crate::admin::openapi::ErrorEnvelope)))]
-async fn me<Au: AdminAuthority, Lo: LocalFlows>(
-    State(_): State<Group<Au, Lo>>,
+async fn me<Au: AdminAuthority, P: MeFlows>(
+    State(st): State<Group<Au, P>>,
     caller: AdminCaller,
 ) -> Result<Response, AdminError> {
     let actor = &caller.actor;
+    let profile = st.service.profile(actor).await;
     let grants: Vec<Value> = actor
         .subject
         .grants
@@ -71,13 +86,22 @@ async fn me<Au: AdminAuthority, Lo: LocalFlows>(
         "caller": caller_kind(&actor.subject.caller),
         "user_id": own_user(actor),
         "grants": grants,
+        "permissions": profile.permissions,
+        "features": profile.features,
+        "orgs": profile.orgs,
+        "teams": profile.teams,
+        "roles": profile.roles.iter()
+            .map(|grant| json!({"role": grant.role.name(), "scope": scope_json(grant.scope)}))
+            .collect::<Vec<_>>(),
     })))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct PasswordBody {
+pub(crate) struct PasswordBody {
+    #[schema(value_type = String)]
     current_password: SecretValue,
+    #[schema(value_type = String)]
     new_password: SecretValue,
 }
 
@@ -97,7 +121,9 @@ async fn change_password<Au: AdminAuthority, Lo: LocalFlows>(
             &caller.ctx,
         )
         .await?;
-    let mut resp = ok(&json!({"expires_at": issued.absolute_expires_at.to_string()}));
+    let mut resp = ok(&shape(&PasswordChangeReply {
+        expires_at: issued.absolute_expires_at.to_string(),
+    }));
     set_session_cookies(&mut resp, &issued, &st.edge.cookies)
         .map_err(|error| AdminError::internal(&error))?;
     Ok(resp)
@@ -140,7 +166,8 @@ impl From<KeyError> for AdminError {
 }
 
 /// `POST /admin/v1/me/playground-keys` (design §8.11.3, §8.25.1; plan Task 13b): the calling
-/// console user's short-lived key for the playground and the assistant.
+/// console user's short-lived key for the playground and the assistant, and
+/// `POST /admin/v1/me/cli-keys` (design §8.11.3, §8.27.1): the CLI login key.
 pub fn playground_router<Au, P>(auth: Au, service: Arc<P>, edge: PublicEdge) -> Router
 where
     Au: AdminAuthority,
@@ -151,6 +178,7 @@ where
             "/admin/v1/me/playground-keys",
             post(playground_key::<Au, P>),
         )
+        .route("/admin/v1/me/cli-keys", post(cli_login_key::<Au, P>))
         .with_state(Group {
             auth,
             service,
@@ -179,4 +207,42 @@ async fn playground_key<Au: AdminAuthority, P: PlaygroundFlows>(
         "secret": issued.secret.expose(),
         "expires_at": issued.expires_at.to_string(),
     })))
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+struct CliLoginKeyBody {
+    team_id: String,
+    /// `integration:<agent>:<host>`; issuing again under the same name replaces the earlier key.
+    name: String,
+    #[serde(default)]
+    admin_read: bool,
+}
+
+#[utoipa::path(post, path = "/admin/v1/me/cli-keys", tag = "me", request_body = CliLoginKeyBody, responses((status = 201, description = "A key with scope inference (and admin:read when asked for and allowed) that expires after the configured lifetime; no-store", body = crate::admin::openapi::CliLoginKeyReply), (status = 403, body = crate::admin::openapi::ErrorEnvelope)))]
+async fn cli_login_key<Au: AdminAuthority, P: PlaygroundFlows>(
+    State(st): State<Group<Au, P>>,
+    caller: AdminCaller,
+    req: Request,
+) -> Result<Response, AdminError> {
+    let (parts, body) = req.into_parts();
+    let body: CliLoginKeyBody = json_body(&parts.headers, body).await?;
+    let team: TeamId = parsed(&body.team_id, "team_id")?;
+    let issued = st
+        .service
+        .issue_cli_login_key(&caller.actor, team, &body.name, body.admin_read)
+        .await?;
+    Ok(created(&json!({
+        "key_id": issued.key,
+        "secret": issued.secret.expose(),
+        "expires_at": issued.expires_at.to_string(),
+        "scopes": issued.scopes.iter().map(|scope| scope.name()).collect::<Vec<_>>(),
+        "replaced_key_ids": issued.replaced,
+    })))
+}
+
+/// The session that replaces the one the password change ended; its cookies ride on the response.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct PasswordChangeReply {
+    pub expires_at: String,
 }

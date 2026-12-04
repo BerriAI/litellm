@@ -11,19 +11,17 @@
 use std::ops::Range;
 use std::sync::atomic::Ordering;
 
+use litellm_app::auth::Principal;
 use litellm_app::error::AppError;
-use litellm_app::integrations::RequestEventControls;
 use litellm_app::inference::{
     CallResponse, EmbeddingsEndpoint, ResponseBody, convert_encoding, effective_batch,
     merge_embeddings, split_embeddings,
 };
+use litellm_app::integrations::RequestEventControls;
 use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::billing::BillingEvent;
-use litellm_app::auth::Principal;
-use litellm_domain::controls::RequestControls;
 use litellm_domain::controls::ControlError;
-use litellm_domain::usage::event::EventControls;
-use litellm_ports::billing::AdmitEffect;
+use litellm_domain::controls::RequestControls;
 use litellm_domain::controls::rules::Capability;
 use litellm_domain::cost::apply::{PricingContext, apply};
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
@@ -34,6 +32,8 @@ use litellm_domain::router::policy::{
     ClientCredentials, ClientCredentialsMode, DeploymentParams, RoutingPolicy,
 };
 use litellm_domain::usage::Usage;
+use litellm_domain::usage::event::EventControls;
+use litellm_ports::billing::AdmitEffect;
 use litellm_ports::provider::{Capabilities, ParamMatrix, UpstreamError};
 use litellm_protocol::embeddings::{Embedding, EncodingFormat, Response, Vector};
 use litellm_test_suite::faults::{Fault, FaultProxy};
@@ -365,7 +365,6 @@ fn spans(cap: &SpanCapture) -> (usize, usize, usize) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn fan_out_plan_2048_parts_one_admission() {
     bounded(async {
         let mut rig = open("emb_2048", Setup::default(), 2048, 8).await;
@@ -420,7 +419,6 @@ impl RequestEventControls for Asks {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_fanned_out_call_is_admitted_with_what_the_request_asked_of_the_destinations() {
     bounded(async {
         let mut rig = open("emb_fan_controls", Setup::default(), 8, 2).await;
@@ -431,7 +429,8 @@ async fn a_fanned_out_call_is_admitted_with_what_the_request_asked_of_the_destin
             mask_input: true,
             ..EventControls::default()
         };
-        rig.event_controls.install(std::sync::Arc::new(Asks(asked.clone())));
+        rig.event_controls
+            .install(std::sync::Arc::new(Asks(asked.clone())));
         let (_, outcome) = embed(&rig, body("embedder", &texts(3))).await;
         outcome.unwrap();
         let plans = rig.plans.lock().unwrap().clone();
@@ -451,7 +450,6 @@ async fn a_fanned_out_call_is_admitted_with_what_the_request_asked_of_the_destin
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn embeddings_max_batch_1_is_2_plus_1_txns() {
     bounded(async {
         let mut rig = open("emb_batch_1", Setup::default(), 2048, 8).await;
@@ -487,7 +485,6 @@ async fn embeddings_max_batch_1_is_2_plus_1_txns() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn batches_follow_the_smallest_batch_of_the_group() {
     bounded(async {
         let mut rig = open("emb_group_min", Setup::default(), 2048, 8).await;
@@ -529,7 +526,6 @@ async fn batches_follow_the_smallest_batch_of_the_group() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn inputs_within_one_batch_are_one_plain_call() {
     bounded(async {
         let mut rig = open("emb_plain", Setup::default(), 2048, 8).await;
@@ -561,7 +557,6 @@ fn failure(sent: bool) -> UpstreamError {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn embeddings_sub_batch_failure_fails_whole_and_bills_successes() {
     bounded(async {
         let mut rig = open("emb_partial", Setup::default(), 2048, 1).await;
@@ -620,7 +615,6 @@ async fn embeddings_sub_batch_failure_fails_whole_and_bills_successes() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_error_body_names_nothing_the_upstream_said() {
     bounded(async {
         let mut rig = open("emb_error", Setup::default(), 2048, 1).await;
@@ -642,7 +636,6 @@ async fn the_error_body_names_nothing_the_upstream_said() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_failed_attempt_without_a_success_is_tried_on_another_deployment() {
     bounded(async {
         let mut rig = open("emb_retry", Setup::default(), 2048, 8).await;
@@ -676,7 +669,6 @@ async fn a_failed_attempt_without_a_success_is_tried_on_another_deployment() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_part_that_answers_short_fails_the_call_but_bills_its_usage() {
     bounded(async {
         let mut rig = open("emb_short", Setup::default(), 2048, 8).await;
@@ -700,7 +692,6 @@ async fn a_part_that_answers_short_fails_the_call_but_bills_its_usage() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_encoding_the_client_asked_for_is_what_it_gets() {
     bounded(async {
         let mut rig = open("emb_encoding", Setup::default(), 2048, 8).await;
@@ -727,7 +718,6 @@ async fn the_encoding_the_client_asked_for_is_what_it_gets() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn inputs_beyond_the_limit_are_refused_before_admission() {
     bounded(async {
         let mut rig = open("emb_limit", Setup::default(), 3, 8).await;
@@ -757,7 +747,6 @@ async fn inputs_beyond_the_limit_are_refused_before_admission() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn key_models_gate_embeddings_like_every_other_path() {
     bounded(async {
         let mut rig = open(
@@ -787,7 +776,6 @@ async fn key_models_gate_embeddings_like_every_other_path() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn another_organizations_private_group_is_not_found() {
     bounded(async {
         let mut rig = open("emb_private", Setup::default(), 2048, 8).await;
@@ -818,7 +806,6 @@ async fn recorder() -> FaultProxy {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn byok_follows_the_same_rules_as_chat() {
     bounded(async {
         let mut rig = open("emb_byok", Setup::default(), 2048, 8).await;
@@ -886,7 +873,6 @@ async fn byok_follows_the_same_rules_as_chat() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_mock_settles_the_root_and_releases_every_part() {
     bounded(async {
         let mut rig = open("emb_mock", Setup::default(), 2048, 8).await;
@@ -916,7 +902,6 @@ async fn a_mock_settles_the_root_and_releases_every_part() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_cache_hit_settles_the_root_and_releases_every_part() {
     bounded(async {
         let mut rig = open("emb_cache", Setup::default(), 2048, 8).await;
@@ -942,7 +927,6 @@ async fn a_cache_hit_settles_the_root_and_releases_every_part() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_token_limit_counts_the_whole_request_once() {
     bounded(async {
         let mut rig = open(
@@ -983,7 +967,6 @@ async fn plugged(case: &str, edit: Edit) -> Rig {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_plugin_that_rejects_still_bills_the_parts_that_ran() {
     bounded(async {
         let rig = plugged("emb_plugin_reject", Edit::RejectDuring).await;
@@ -1004,7 +987,6 @@ async fn a_plugin_that_rejects_still_bills_the_parts_that_ran() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_plugin_that_stops_the_upstream_leaves_the_parts_unknown() {
     bounded(async {
         let rig = plugged("emb_plugin_stop", Edit::RejectDuring).await;
@@ -1023,7 +1005,6 @@ async fn a_plugin_that_stops_the_upstream_leaves_the_parts_unknown() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_unpriceable_part_settles_every_operation_as_unknown() {
     bounded(async {
         let mut rig = open("emb_overflow", Setup::default(), 2048, 8).await;
@@ -1044,7 +1025,6 @@ async fn an_unpriceable_part_settles_every_operation_as_unknown() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_client_that_leaves_stops_the_parts_not_yet_started() {
     bounded(async {
         let mut rig = open("emb_client_gone", Setup::default(), 2048, 1).await;
@@ -1079,7 +1059,6 @@ async fn a_client_that_leaves_stops_the_parts_not_yet_started() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn fan_out_calls_are_never_hedged() {
     bounded(async {
         let mut rig = open("emb_hedge", Setup::default(), 2048, 8).await;
@@ -1145,7 +1124,6 @@ fn merge_refuses_indexes_that_are_not_the_parts_positions() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_part_that_numbers_its_embeddings_wrongly_fails_the_call_but_bills_its_usage() {
     bounded(async {
         let mut rig = open("emb_index", Setup::default(), 2048, 8).await;
@@ -1181,7 +1159,6 @@ async fn a_part_that_numbers_its_embeddings_wrongly_fails_the_call_but_bills_its
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_deployment_that_does_not_embed_does_not_set_the_batch() {
     bounded(async {
         let mut rig = open("emb_non_native", Setup::default(), 2048, 8).await;
@@ -1202,7 +1179,6 @@ async fn a_deployment_that_does_not_embed_does_not_set_the_batch() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_part_that_cannot_be_bounded_is_refused_under_a_hard_budget() {
     bounded(async {
         let mut rig = open(
@@ -1235,7 +1211,6 @@ async fn a_part_that_cannot_be_bounded_is_refused_under_a_hard_budget() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_estimated_part_makes_the_calls_usage_estimated() {
     bounded(async {
         let mut rig = open("emb_estimated", Setup::default(), 2048, 8).await;
@@ -1270,7 +1245,6 @@ async fn an_estimated_part_makes_the_calls_usage_estimated() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_fan_out_is_one_request_and_its_root_operation_is_not_counted() {
     bounded(async {
         let mut rig = open("emb_metrics", Setup::default(), 2048, 8).await;
@@ -1292,7 +1266,7 @@ async fn a_fan_out_is_one_request_and_its_root_operation_is_not_counted() {
         );
         let text = rig.metrics.render();
         let group = format!(
-            r#"model_group="embedder",org="global",protocol="embeddings",provider="{STUB_EMBED}""#
+            r#"endpoint_family="embeddings",model_group="embedder",org="global",protocol="embeddings",provider="{STUB_EMBED}""#
         );
         assert_eq!(
             value_of(
@@ -1312,10 +1286,13 @@ async fn a_fan_out_is_one_request_and_its_root_operation_is_not_counted() {
         );
         let series =
             format!(r#"{{model_group="embedder",protocol="embeddings",provider="{STUB_EMBED}"}}"#);
+        let request_series = format!(
+            r#"{{endpoint_family="embeddings",model_group="embedder",protocol="embeddings",provider="{STUB_EMBED}"}}"#
+        );
         assert_eq!(
             value_of(
                 &text,
-                &format!("litellm_request_duration_seconds_count{series}")
+                &format!("litellm_request_duration_seconds_count{request_series}")
             ),
             1.0,
             "{text}"
@@ -1334,7 +1311,6 @@ async fn a_fan_out_is_one_request_and_its_root_operation_is_not_counted() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_failed_fan_out_still_counts_the_parts_it_billed() {
     bounded(async {
         let mut rig = open("emb_metrics_partial", Setup::default(), 2048, 1).await;
@@ -1349,7 +1325,7 @@ async fn a_failed_fan_out_still_counts_the_parts_it_billed() {
             "{outcome:?}"
         );
         let text = rig.metrics.render();
-        let group = r#"model_group="embedder",org="global",protocol="embeddings",provider="none""#;
+        let group = r#"endpoint_family="embeddings",model_group="embedder",org="global",protocol="embeddings",provider="none""#;
         assert_eq!(
             value_of(
                 &text,

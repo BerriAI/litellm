@@ -1,0 +1,32 @@
+[package]
+name = "litellm-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Typed Rust client for the LiteLLM gateway admin and data plane APIs"
+readme = "README.md"
+repository = "https://github.com/BerriAI/litellm"
+keywords = ["litellm", "llm", "gateway", "client"]
+categories = ["api-bindings"]
+
+[lints]
+workspace = true
+
+[dependencies]
+litellm-util.workspace = true
+litellm-protocol.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_path_to_error.workspace = true
+thiserror.workspace = true
+url.workspace = true
+http.workspace = true
+bytes.workspace = true
+tokio = { workspace = true, features = ["time"] }
+tokio-util.workspace = true
+futures-util.workspace = true
+ulid.workspace = true
+rand.workspace = true

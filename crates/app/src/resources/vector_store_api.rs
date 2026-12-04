@@ -42,7 +42,6 @@ use super::vector_stores::{
 use crate::admission::{AdmissionFailure, AdmissionShape, CallPlan, PlannedOp};
 use crate::auth::{Principal, resolve_requested_model};
 use crate::billing::{Pricing, settle_item_for_end};
-use crate::catalog::lookup;
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
 use crate::inference::count_tokens::counted_in_rate;
@@ -113,12 +112,25 @@ fn search_usage(request: &SearchRequest) -> Option<Usage> {
     })
 }
 
+/// A search as it is priced: see [`VectorStoreResources::search_pricing`].
+pub struct SearchPricing {
+    pub store: VectorStoreId,
+    pub deployment: DeploymentRow,
+    pub usage: Usage,
+    pub prices: litellm_domain::cost::price::Prices,
+    pub adjustments: litellm_domain::cost::price::Adjustments,
+    pub bound: UpperBound,
+    pub unboundable: Option<Unboundable>,
+    pub price: litellm_domain::cost::version::PriceVersion,
+    pub priced_at: jiff::Timestamp,
+}
+
 fn search_plan(
     group: ModelGroupId,
     deployment: &DeploymentRow,
     store: VectorStoreId,
     key: OperationKey,
-    bound: UpperBound,
+    (bound, priced_at): (UpperBound, jiff::Timestamp),
     unboundable: Option<Unboundable>,
 ) -> CallPlan {
     CallPlan {
@@ -150,6 +162,7 @@ fn search_plan(
             contract: SettlementContract::Metered,
             charge: ChargePolicy::Billable,
             bound,
+            priced_at,
         }],
         admit_effects: Vec::new(),
     }
@@ -260,34 +273,40 @@ impl<A: ApiAuthentication + 'static> VectorStoreResources<A> {
             .await
     }
 
-    pub async fn search(
+    /// What a search of the store `id` is priced as: the store and deployment that serve it, the
+    /// usage the bound is computed on and the bound itself. The store is looked up as the
+    /// principal's own, so one it may not use is not found.
+    pub async fn search_pricing(
         &self,
         p: &Principal,
         id: &str,
-        body: SearchRequest,
-    ) -> Result<Read<Value>, AppError> {
-        let group = self.store_group(p, id).await?;
+        body: &SearchRequest,
+    ) -> Result<SearchPricing, AppError> {
         let (store, deployment) = self.stores.search_target(p, id).await?;
-        let usage = search_usage(&body).ok_or(AdmissionFailure::Unboundable(Unboundable {
+        let usage = search_usage(body).ok_or(AdmissionFailure::Unboundable(Unboundable {
             unit: "search_queries",
             reason: "query_not_boundable",
         }))?;
         let svc = &*self.svc;
         let snapshot = svc.snapshot.load();
         let price = price_version(&snapshot)?;
-        let entry = snapshot.catalog.as_deref().and_then(|catalog| {
-            lookup(
-                catalog,
-                &deployment.provider,
-                &upstream_model_of(&deployment, None),
-            )
-        });
-        let prices = entry.map(|e| e.lowered.prices.clone()).unwrap_or_default();
+        // One instant prices the call: the entry the bound and the settlement share is resolved at it.
+        let priced_at = svc.clock.now();
+        let entry = snapshot.priced_entry(
+            &deployment,
+            &upstream_model_of(&deployment, None),
+            priced_at,
+        );
+        let prices = entry
+            .as_ref()
+            .map(|e| e.lowered.prices.clone())
+            .unwrap_or_default();
         let adjustments = entry
+            .as_ref()
             .map(|e| e.lowered.adjustments.clone())
             .unwrap_or_default();
         let ctx = PricingContext {
-            at: svc.clock.now(),
+            at: priced_at,
             explicit_cache: false,
             price_version: price,
         };
@@ -295,13 +314,70 @@ impl<A: ApiAuthentication + 'static> VectorStoreResources<A> {
             Ok(bound) => (bound, None),
             Err(reason) => (zero_bound(price), Some(reason)),
         };
+        Ok(SearchPricing {
+            store,
+            deployment,
+            usage,
+            prices,
+            adjustments,
+            bound,
+            unboundable,
+            price,
+            priced_at,
+        })
+    }
+
+    /// The group a request on the store `id` is counted under; the store is looked up as the
+    /// principal's own, so one it may not use is not found.
+    pub async fn search_group(&self, p: &Principal, id: &str) -> Result<ModelGroupId, AppError> {
+        self.store_group(p, id).await
+    }
+
+    /// The search of the store `id` without admission or settlement of its own: it is admitted by
+    /// the attached plan of the request it belongs to (the RAG retrieval, after the store's group
+    /// was counted in the rate and the store looked up as the principal's own) and settles there.
+    pub(crate) async fn search_unmetered(
+        &self,
+        p: &Principal,
+        id: &str,
+        body: SearchRequest,
+    ) -> Result<Value, AppError> {
+        json(self.stores.search(p, id, body).await?.response)
+    }
+
+    pub async fn search(
+        &self,
+        p: &Principal,
+        id: &str,
+        body: SearchRequest,
+    ) -> Result<Read<Value>, AppError> {
+        let group = self.store_group(p, id).await?;
+        let SearchPricing {
+            store,
+            deployment,
+            usage,
+            prices,
+            adjustments,
+            bound,
+            unboundable,
+            price,
+            priced_at,
+        } = self.search_pricing(p, id, &body).await?;
+        let svc = &*self.svc;
         let key = OperationKey {
             request_id: RequestId::from_ulid(svc.ids.ulid()),
             attempt_index: 0,
             part_index: 0,
             slot: Slot::PRIMARY,
         };
-        let plan = search_plan(group, &deployment, store, key, bound, unboundable);
+        let plan = search_plan(
+            group,
+            &deployment,
+            store,
+            key,
+            (bound, priced_at),
+            unboundable,
+        );
         let mut ticket = svc
             .admission
             .admit(p, AdmissionShape::VECTOR_STORE_SEARCH, plan)

@@ -69,7 +69,9 @@ pub fn request(
         logit_bias: None,
         presence_penalty: None,
         frequency_penalty: None,
-        metadata: src.metadata.clone(),
+        // Responses `metadata` annotates the stored response and is echoed by the gateway; it is
+        // never sent to the provider (user ruling 2026-12-04, Python parity).
+        metadata: None,
         store: None,
         service_tier: src.service_tier.clone(),
         modalities: None,

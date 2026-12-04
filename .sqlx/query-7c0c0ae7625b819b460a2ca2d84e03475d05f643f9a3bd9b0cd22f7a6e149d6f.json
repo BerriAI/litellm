@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT m.minute_us AS \"minute_us!\", count(j.job_id) AS \"jobs!\"\n             FROM generate_series($1::bigint, $2::bigint - 60000000, 60000000) AS m(minute_us)\n             LEFT JOIN async_jobs j\n               ON j.state_changed_at >= timestamptz 'epoch' + m.minute_us * interval '1 microsecond'\n              AND j.state_changed_at < timestamptz 'epoch' + (m.minute_us + 60000000) * interval '1 microsecond'\n            GROUP BY m.minute_us\n            ORDER BY m.minute_us",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "minute_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "jobs!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "7c0c0ae7625b819b460a2ca2d84e03475d05f643f9a3bd9b0cd22f7a6e149d6f"
+}

@@ -1,0 +1,46 @@
+# ADR 047: Upstream credentials are bound to an owner and an origin, and stdio MCP servers are registered only by the platform
+
+Status: Accepted
+
+Design number: ADR-014 (the stdio part), design §8.10.9 ("凭证不外泄"), §8.10.13, §8.10.20. Written at P7 closeout (plan Task 43, decision D9). Numbering note: `adr_038` and `adr_039` already exist for P5, so the three P7 ADRs take the next free numbers, `adr_047` to `adr_049`.
+
+## Context
+
+The old gateway forwarded upstream credentials by header lists and let an administrator-supplied configuration start any local command (`MCP_STDIO_ALLOWED_COMMANDS` was a command-name allowlist; the child inherited the parent environment). Two failure classes follow from that and both are cross-tenant:
+
+1. A credential that is valid for one upstream reaches another one. Causes seen in the old code and in the reference gateway: a caller `Authorization` header forwarded as if it were the upstream's own token, a `static_headers` template naming a credential header, an OAuth discovery document that points the token request at an internal address, and a pooled upstream connection opened with credential A that serves a request carrying credential B.
+2. An organization administrator (or whoever can write a server row) obtains code execution next to the gateway's secrets, because stdio is an arbitrary command.
+
+The P7 scope has 12 upstream authentication variants (design §8.10.9) and per-user credentials (BYOK, per-user OAuth tokens, SSO assertions), so the rules below have to hold for all of them, not per variant.
+
+## Decision
+
+### 1. Credentials have an owner and an allowed origin; the owner of the credential must equal the owner of the server
+
+- A server's `credential_id` must resolve to a credential of exactly the server's owner scope: a global server (`owner_org` null) only uses platform credentials, an organization server only uses credentials of the same organization, anything else is `CredentialOrgMismatch` (domain rule, E-T3-4 (4); the write path in Task 31 and the read path in `ServerCredentialResolver`, E-T18c-1, both enforce it). The writer of a global-owned credential must be `platform_admin` (Task 6 RBAC).
+- The credential's `allowed_origins` must cover the origin of the server `url` (design §6.3). Header construction is bound to that origin: `HeaderBuilder::build` fails the whole build with `OriginMismatch` when the target origin differs from the configured one, it never drops headers silently (E-T11-1 (3)). OpenAPI servers with a credential must have a `url`; the spec's `servers[0]` never receives a credential (E-P7T29-1, branch `feature/mcp-openapi-jobs`, UNMERGED).
+- Gateway credentials are never forwarded. The authentication layer lists every header it consumed as a gateway credential (`InboundHeaders.consumed`, E-T11-1 (2), E-T12-3, E-T18-1); consumed headers are not forwarded whatever the configuration says. `authorization`, `cookie`, `x-litellm-*`, `x-mcp-*` and transport headers can never be in `forward_headers`; `static_headers` can never carry `authorization`. Only `OauthDelegate`, `OauthPassthrough` and `TruePassthrough` forward the caller's `authorization`, and only when it was not consumed and the target origin equals the configured origin. The forbidden-header set is the P3 passthrough `client_floor`, not a second list (E-T3-4 (1)). The LLM tool bridge builds its MCP principal with the same split, so a tool loop cannot carry gateway credentials upstream (E-T37-4, branch `feature/tool-bridge`, UNMERGED).
+- Discovery endpoints (authorization, token, registration, jwks, introspection) are used only when they are on the issuer's origin or inside the server's `allowed_origins` (design §8.10.20; E-T13-1 (1) "corroboration"). Every outbound URL goes through `UrlPolicy`.
+- Connections are isolated by credential. The pooled upstream client is keyed by (owner org and name, upstream session id, credential fingerprint); the fingerprint is a domain-separated SHA-256 over the credential source, all outbound header names and values and the signing identity, and a pooled client is reused only if the fingerprint and the server definition digest still match (E-T10-1). Commit `15089cdc26` is the origin-binding security fix recorded in the P7 ledger for Task 10. Organization-private servers refuse platform credentials and other organizations' credentials.
+- Per-user credentials are sealed under the organization DEK (new `org_deks`, D7), with AAD binding user, server, kind and version. An OAuth credential carries an identity binding digest (E-T13-1 (4)): in `enforce` mode a credential obtained by another principal is refused with `PrincipalMismatch`, and a missing or unverified id_token is `IdentityUnverified`.
+
+### 2. stdio MCP servers exist only as platform-registered, immutable specs, and never run in the gateway process
+
+- `mcp_stdio_specs` rows are written only by `platform_admin` (capability `mcp_stdio:manage`), are immutable and versioned (`UNIQUE (name, version)`, `deprecated_at`), and servers reference a concrete version. The DDL states it: `CHECK (transport <> 'stdio' OR owner_org IS NULL)`, so no organization-owned server can be stdio, and `CHECK ((transport = 'stdio') = (stdio_spec_id IS NOT NULL))`.
+- The gateway process spawns nothing and holds no Docker socket, no Kubernetes create-Pod right and no sandbox backend key (ADR 048). A source scan test (`gateway_crates_have_no_spawn_or_docker_socket_path`) keeps it that way. Without a runner, a stdio server answers 503 `stdio_runner_unavailable` and is `unhealthy`; there is no in-process fallback (E-T36-5).
+- A spec is validated in the domain and validated again by the runner with the same function (E-T33-1). Rules: `command` is a file name from an allowlist (default `npx`, `uvx`, `python`, `python3`, `node`, `deno`; `docker` is not in it), characters `[A-Za-z0-9._+-]`, no leading `-`, argv never goes through a shell. `env` is an explicit allowlist (`literal`, `credential_ref`, `variable`, `request_header`) over an empty base environment; names that change what runs are refused (`PATH`, `NODE_PATH`, `PYTHONHOME`, `BASH_ENV`, prefixes `LD_` and `DYLD_`; E-T5-1). `request_header` values come from `x-` headers only, at most 4 KiB, no NUL or newline. A spec that reads a `user` variable or a `request_header` must not be `isolation = shared`, because two users' secrets must not enter one process. Images need a digest and a runner-allowlisted registry; packages need an exact version and integrity. `egress` host names are syntax-checked, internal and metadata names are refused, and numeric host forms that a resolver would normalize to a loopback or private address (`127.1`, `0x7f000001`, `2130706433`, `017700000001`) are refused (E-T5-2, security fix `77f0c003ce`, E-T5-5); the runner checks the resolved address again at connect time.
+- Secrets reach the process only as a one-time envelope: an AES-256-GCM data key wrapped for the runner's RSA public key, AAD bound to the instance key digest, and the envelope's names must equal exactly the set of non-literal names of the spec (E-T33-2), so the gateway cannot inject variables the spec does not declare.
+
+## Alternatives considered
+
+- **Header allowlists only, no owner or origin binding** (the old model). Rejected: it does not stop a credential reaching a different origin through redirects, discovery documents or pooled connections, and it cannot express "this credential belongs to this organization".
+- **Organization administrators may register stdio servers that run in sandboxes.** Rejected for P7: the runner's isolation is deliberately weaker than a hypervisor boundary on the `local` backend, and an organization-owned command could then read per-user secrets of its own organization through the env allowlist. Platform registration keeps the command set reviewable. A later extension needs its own ADR.
+- **Run stdio in the gateway process with a scrubbed environment.** Rejected: a code-execution bug in a child, or a bad spec, would sit next to the KEK-derived keys and every other tenant's sealed credentials.
+- **Bind credentials to the server row only (one credential, many origins).** Rejected: a server whose `url` is edited later would silently send the credential to the new origin; binding is checked at use, against `allowed_origins`.
+
+## Consequences
+
+- Every outbound credential path has one construction point (`HeaderBuilder`) and one fingerprint, so a new upstream authentication variant gets origin binding and pool isolation by construction; tests are in `infra_mcp::auth`, `infra_mcp::upstream`, `domain::mcp` and `app::mcp::server_credentials`.
+- Platform administrators are the only source of stdio commands, which makes stdio unavailable to organizations that cannot ask one. This is accepted for P7.
+- Known debt: a `per_session` stdio instance whose gateway session ends on another gateway instance than the one that holds the connector pool is not stopped by the session-end hook, only by the instance idle TTL (E-T36-5; recorded again in the P7 ledger as a debt, branch `feature/mcp-debts` item 6 (c), UNMERGED).
+- Live verification of the Docker and Kubernetes backends (G18, G19) and of real third-party servers (G9 and the public-server case) is in the live acceptance register.

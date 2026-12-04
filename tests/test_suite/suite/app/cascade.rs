@@ -1120,6 +1120,8 @@ async fn no_child_is_left_attached_to_a_deleted_parent() {
             let t = NewTeam {
                 org,
                 name: "late".to_owned(),
+                limit_policy: None,
+                allowed_models: None,
             };
             children.create_team(&h.root, t).await
         };

@@ -104,6 +104,12 @@ fn error_response(error: &OnboardingError) -> Response {
         OnboardingError::InvalidRole
         | OnboardingError::InvalidEmail(_)
         | OnboardingError::InvalidExpiry => error_reply(StatusCode::BAD_REQUEST, "invalid_request"),
+        OnboardingError::RateLimited { retry_after } => {
+            let mut resp = error_reply(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+            resp.headers_mut()
+                .insert(RETRY_AFTER, (*retry_after).into());
+            resp
+        }
         OnboardingError::DeliveryFailed | OnboardingError::Unavailable => {
             error_reply(StatusCode::SERVICE_UNAVAILABLE, "unavailable")
         }

@@ -47,13 +47,14 @@ use litellm_domain::admission::scopes::{
 use litellm_domain::admission::tags::{TagCheck, check_request_tags};
 use litellm_domain::authz::{Action, Decision, Target, authorize};
 use litellm_domain::billing::{
-    BillingOpState, ChargePolicy, OperationRole, SettlementContract, UsageOrigin, evidence_basis,
+    BillingEvent, BillingOpState, ChargePolicy, OperationRole, SettlementContract, UsageOrigin,
+    evidence_basis,
 };
 use litellm_domain::cost::bound::{Unboundable, UpperBound, output_cap};
 use litellm_domain::error::DomainError;
 use litellm_domain::ids::{
     DeploymentId, EndUserId, InstanceId, McpServerId, McpToolId, ModelGroupId, OperationId, OrgId,
-    TagId,
+    ShadowEvalJobId, TagId,
 };
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::limits::{Budget, BudgetPeriod, LimitScope, RateLimits, ScopeKind, TpmBasis};
@@ -62,6 +63,7 @@ use litellm_domain::mcp::server::ApprovalStatus;
 use litellm_domain::money::Money;
 use litellm_domain::ratelimit::{InputTokens, RetryAfter, reserved_tokens};
 use litellm_domain::resource::ResourceRef;
+use litellm_domain::usage::detail::UsageDetail;
 use litellm_ports::alerting::SettlementObserver;
 use litellm_ports::async_jobs::{NewAsyncJob, StreamedRun};
 use litellm_ports::billing::{
@@ -69,12 +71,14 @@ use litellm_ports::billing::{
     BillingRepo, Dispatched, EffectError, Lease, OperationKey, OperationSpec, SettleEffect,
     SettleItem, Settled, SettledItem, SettlementBatch,
 };
+use litellm_ports::budget_window::{DeploymentSpend, SettledSpend};
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::config::{DeploymentRow, McpServerRow, OrgConfig, OrgRow, TeamRow};
 use litellm_ports::end_users::{EndUserError, EndUserRepo, EndUserRow};
 use litellm_ports::limits::{
     ConcurrencyLimiter, LimitKind, PriorityCheck, RateLimiter, ScopeGrant, ScopeRequest,
 };
+use litellm_ports::telemetry::{ServiceMetrics, ShapeLabel};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::auth::{KeyAdmission, Principal};
@@ -102,6 +106,8 @@ const TOKEN_OVERFLOW: Unboundable = Unboundable {
 /// Which limits a request shape counts (§8.2, §8.18.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AdmissionShape {
+    /// The shape's name, the `shape` label of a rate-limit refusal (a closed set).
+    pub name: ShapeLabel,
     pub counts_rpm: bool,
     pub counts_tpm: bool,
     pub counts_concurrency: bool,
@@ -116,6 +122,7 @@ impl AdmissionShape {
     /// `/v1/messages/count_tokens` and its peers (§8.2): rpm only; no tokens, no permit, no
     /// billing operation.
     pub const COUNT_TOKENS: AdmissionShape = AdmissionShape {
+        name: ShapeLabel::CountTokens,
         counts_rpm: true,
         counts_tpm: false,
         counts_concurrency: false,
@@ -126,6 +133,7 @@ impl AdmissionShape {
     /// tpm and tpd and its operations are billable. The batch itself took the request and the
     /// permit when its job was created, and a permit held for the whole run would block the key.
     pub const BATCH_LINES: AdmissionShape = AdmissionShape {
+        name: ShapeLabel::BatchLines,
         counts_rpm: false,
         counts_tpm: true,
         counts_concurrency: false,
@@ -134,6 +142,7 @@ impl AdmissionShape {
     };
     /// A model call (§4.2): every limit, a concurrency permit and its billing operations.
     pub const CALL: AdmissionShape = AdmissionShape {
+        name: ShapeLabel::Call,
         counts_rpm: true,
         counts_tpm: true,
         counts_concurrency: true,
@@ -142,6 +151,7 @@ impl AdmissionShape {
     };
     /// The session itself (§8.18.5.1): one request and one concurrency permit, no operation.
     pub const SESSION: AdmissionShape = AdmissionShape {
+        name: ShapeLabel::Session,
         counts_rpm: true,
         counts_tpm: false,
         counts_concurrency: true,
@@ -151,6 +161,7 @@ impl AdmissionShape {
     /// One turn of a session (§8.18.5.2, OD-14): its tokens count against tpm and tpd, its
     /// operation is billable, and rpm and the permit were taken by the session.
     pub const TURN: AdmissionShape = AdmissionShape {
+        name: ShapeLabel::Turn,
         counts_rpm: false,
         counts_tpm: true,
         counts_concurrency: false,
@@ -160,6 +171,7 @@ impl AdmissionShape {
     /// One WebRTC call (§8.18.3): one request and one operation settled on its bound, no tokens
     /// and no permit because the media never passes the gateway.
     pub const WEBRTC_CALL: AdmissionShape = AdmissionShape {
+        name: ShapeLabel::WebrtcCall,
         counts_rpm: true,
         counts_tpm: false,
         counts_concurrency: false,
@@ -169,6 +181,7 @@ impl AdmissionShape {
     /// A search of a vector store the caller owns (§8.18.3 A): one request and one operation
     /// settled on its queries, no tokens and no permit, judged by ownership and not by model.
     pub const VECTOR_STORE_SEARCH: AdmissionShape = AdmissionShape {
+        name: ShapeLabel::VectorStoreSearch,
         counts_rpm: true,
         counts_tpm: false,
         counts_concurrency: false,
@@ -179,7 +192,19 @@ impl AdmissionShape {
     /// on the units the vendor billed, no tokens and no permit, judged by the guardrail and not by
     /// a model.
     pub const GUARDRAIL_APPLY: AdmissionShape = AdmissionShape {
+        name: ShapeLabel::GuardrailApply,
         counts_rpm: true,
+        counts_tpm: false,
+        counts_concurrency: false,
+        billable: true,
+        checks_model_access: false,
+    };
+    /// The check of a `logging_only` guardrail on a request that already ran (§8.20.5): one
+    /// operation of that request, billed against its scopes, that is not a request of its own and
+    /// takes no tokens and no permit.
+    pub const LOGGING_CHECK: AdmissionShape = AdmissionShape {
+        name: ShapeLabel::LoggingCheck,
+        counts_rpm: false,
         counts_tpm: false,
         counts_concurrency: false,
         billable: true,
@@ -188,6 +213,7 @@ impl AdmissionShape {
     /// A tool call that has no price (§8.10.8 step 4): the principal's and the server's rpm and
     /// concurrency, no tokens and no operation unless a hard budget applies.
     pub const TOOL_CALL: AdmissionShape = AdmissionShape {
+        name: ShapeLabel::ToolCall,
         counts_rpm: true,
         counts_tpm: false,
         counts_concurrency: true,
@@ -197,12 +223,14 @@ impl AdmissionShape {
     /// A tool call that may reserve (§8.10.8 step 5): [`TOOL_CALL`](Self::TOOL_CALL) with its
     /// operation admitted when the call is priced or a hard budget applies.
     pub const TOOL_CALL_BILLED: AdmissionShape = AdmissionShape {
+        name: ShapeLabel::ToolCallBilled,
         billable: true,
         ..AdmissionShape::TOOL_CALL
     };
     /// The read, delete and cancel of a stored resource (§8.15, §4.2 Resource shape): rpm only, no
     /// operation, no model permission check.
     pub const OWNED_READ: AdmissionShape = AdmissionShape {
+        name: ShapeLabel::OwnedRead,
         counts_rpm: true,
         counts_tpm: false,
         counts_concurrency: false,
@@ -236,6 +264,27 @@ fn session_scope(org: OrgId, session: &SessionLimits) -> Option<EffectiveScope> 
     })
 }
 
+/// The hard budget of one shadow evaluation leg (design §8.24.7): one account for the life of the
+/// leg, shared by its replays and its judge calls whoever they are booked to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobBudget {
+    pub leg: ShadowEvalJobId,
+    pub hard_limit: Money,
+}
+
+fn job_scope(job: &JobBudget) -> EffectiveScope {
+    EffectiveScope {
+        scope: LimitScope::owner(ScopeKind::ShadowEvalJob, job.leg.to_string()),
+        budget: Some(Budget {
+            hard_limit: Some(job.hard_limit),
+            soft_limit: None,
+            period: BudgetPeriod::Total,
+        }),
+        rate: None,
+        policy_version: 0,
+    }
+}
+
 /// One operation of a call plan (§8.18.8: the main call, its attached operations, fan-out parts).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlannedOp {
@@ -247,6 +296,9 @@ pub struct PlannedOp {
     pub contract: SettlementContract,
     pub charge: ChargePolicy,
     pub bound: UpperBound,
+    /// The instant the bound was priced at, which the settlement resolves the cost adjustment at
+    /// too (§8.8).
+    pub priced_at: jiff::Timestamp,
 }
 
 /// What step 2 froze for one call (§4.2): the served model group and deployment, the request's
@@ -372,6 +424,10 @@ pub enum AdmissionFailure {
     /// 503: the configuration snapshot is not confirmed current.
     #[error("configuration not ready")]
     NotReady,
+    /// 503 `maintenance`: the instance runs in maintenance mode (`billing.maintenance`, the
+    /// out-of-band restore window); no new operation is created, work in flight settles as usual.
+    #[error("maintenance")]
+    Maintenance,
     /// 503: the request's billing lease was lost (taken over, or its reservations cancelled by
     /// recovery): nothing more may be dispatched (E-T11-1).
     #[error("the billing lease was lost")]
@@ -433,6 +489,7 @@ impl AdmissionFailure {
             | AdmissionFailure::RateLimiterUnavailable
             | AdmissionFailure::PersistenceUnavailable
             | AdmissionFailure::NotReady
+            | AdmissionFailure::Maintenance
             | AdmissionFailure::LeaseLost
             | AdmissionFailure::InvalidPlan(_) => None,
         }
@@ -448,6 +505,7 @@ impl AdmissionFailure {
                 | AdmissionFailure::RateLimiterUnavailable
                 | AdmissionFailure::PersistenceUnavailable
                 | AdmissionFailure::NotReady
+                | AdmissionFailure::Maintenance
                 | AdmissionFailure::LeaseLost
         )
     }
@@ -477,6 +535,7 @@ impl AdmissionFailure {
             AdmissionFailure::RateLimiterUnavailable => "ratelimit_unavailable",
             AdmissionFailure::PersistenceUnavailable => "persistence_unavailable",
             AdmissionFailure::NotReady => "not_ready",
+            AdmissionFailure::Maintenance => "maintenance",
             AdmissionFailure::LeaseLost => "lease_lost",
             AdmissionFailure::Unboundable(_) => "cost_unbounded",
             AdmissionFailure::PreviousResponseNotFound => "previous_response_not_found",
@@ -680,6 +739,9 @@ pub struct AdmissionConfig {
     pub fail_open: bool,
     /// Also produce the per-scope `x-ratelimit-<scope>-*` headers (D-H1).
     pub per_scope_headers: bool,
+    /// Maintenance mode (`billing.maintenance`): `admit`, `admit_session` and `admit_tool` refuse with
+    /// [`AdmissionFailure::Maintenance`] after the readiness check, before any limiter or ledger write.
+    pub maintenance: bool,
 }
 
 /// What an [`AdmissionService`] runs on.
@@ -1064,6 +1126,17 @@ fn with_tags(
     Ok((facts, tags))
 }
 
+/// Tells the request log whom the call is attributed to: the resolved end user and the effective
+/// tags `with_tags` accepted. Both are checked values; the request's raw ones never reach the log.
+fn note_attribution(end_user: Option<EndUserId>, tags: &[(TagId, String)]) {
+    crate::request_log::RequestLogContext::with_current(|log| {
+        log.set_attribution(
+            end_user,
+            tags.iter().map(|(_, name)| name.clone()).collect(),
+        );
+    });
+}
+
 /// Orchestrates admission, dispatch, settlement and cleanup of calls (module docs).
 pub struct AdmissionService<
     B: BillingRepo,
@@ -1085,6 +1158,8 @@ pub struct AdmissionService<
     cfg: AdmissionConfig,
     alarm: DegradedAlarm,
     settlements: Option<Arc<dyn SettlementObserver>>,
+    settled_spend: Option<Arc<dyn SettledSpend>>,
+    refusals: Option<Arc<dyn ServiceMetrics>>,
 }
 
 impl<B, L, E, C, G> AdmissionService<B, L, E, C, G>
@@ -1110,13 +1185,35 @@ where
             cfg,
             alarm: DegradedAlarm::default(),
             settlements: None,
+            settled_spend: None,
+            refusals: None,
         }
+    }
+
+    /// Tells `sink` what the model calls of every committed settlement cost (§8.24.8).
+    pub fn with_settled_spend(mut self, sink: Arc<dyn SettledSpend>) -> Self {
+        self.settled_spend = Some(sink);
+        self
     }
 
     /// Reports every settlement transaction's outcome to `observer`.
     pub fn with_settlement_observer(mut self, observer: Arc<dyn SettlementObserver>) -> Self {
         self.settlements = Some(observer);
         self
+    }
+
+    /// Counts every rate-limit refusal in `litellm_ratelimit_rejections_total{scope_type, shape}`.
+    pub fn with_refusal_metrics(mut self, metrics: Arc<dyn ServiceMetrics>) -> Self {
+        self.refusals = Some(metrics);
+        self
+    }
+
+    /// Counts a rate-limit refusal of a request of `shape`; any other failure is not counted here.
+    fn count_refusal(&self, shape: AdmissionShape, failure: &AdmissionFailure) {
+        if let (Some(metrics), AdmissionFailure::RateLimited(rejection)) = (&self.refusals, failure)
+        {
+            metrics.ratelimit_rejected(rejection.scope.kind.as_str(), shape.name);
+        }
     }
 
     /// The output cap of a call to `served` (appendix A.3.3.1 D-T3, domain `output_cap`): the
@@ -1147,7 +1244,7 @@ where
         shape: AdmissionShape,
         plan: CallPlan,
     ) -> Result<Ticket, AdmissionFailure> {
-        let pending = self.pending(p, shape, plan, None).await?;
+        let pending = self.pending(p, shape, plan, (None, None)).await?;
         self.write(pending).await
     }
 
@@ -1161,7 +1258,20 @@ where
         plan: CallPlan,
         session: &SessionLimits,
     ) -> Result<Ticket, AdmissionFailure> {
-        let pending = self.pending(p, shape, plan, Some(session)).await?;
+        let pending = self.pending(p, shape, plan, (Some(session), None)).await?;
+        self.write(pending).await
+    }
+
+    /// [`admit`](Self::admit) for a call made for a shadow evaluation: the hard budget of its leg is
+    /// one more scope the operations reserve against, so the leg can never be taken past its limit.
+    pub async fn admit_job(
+        &self,
+        p: &Principal,
+        shape: AdmissionShape,
+        plan: CallPlan,
+        job: &JobBudget,
+    ) -> Result<Ticket, AdmissionFailure> {
+        let pending = self.pending(p, shape, plan, (None, Some(job))).await?;
         self.write(pending).await
     }
 
@@ -1181,6 +1291,31 @@ where
         self.write(pending).await
     }
 
+    /// A held upstream listen of an MCP server (design §8.10.10): one request against the server's
+    /// `rpm` and one of its concurrency permits, with no operation and no price. The listen belongs
+    /// to no tool, so the plan names a nil tool id that no operation refers to. The holder gives the
+    /// ticket back with `abandon` when the listen ends.
+    pub async fn admit_listen(
+        &self,
+        p: &Principal,
+        server: McpServerId,
+    ) -> Result<Ticket, AdmissionFailure> {
+        let plan = ToolCallPlan {
+            server,
+            tool: McpToolId::new(ulid::Ulid::nil()),
+            tags: Vec::new(),
+            end_user: litellm_domain::admission::end_user::RequestIdentities {
+                header: None,
+                body_user: None,
+                anthropic_user_id: None,
+                safety_identifier: None,
+            },
+            price: None,
+            ops: Vec::new(),
+        };
+        self.admit_tool(p, AdmissionShape::SESSION, plan).await
+    }
+
     async fn pending_tool(
         &self,
         p: &Principal,
@@ -1188,6 +1323,7 @@ where
         plan: ToolCallPlan,
     ) -> Result<Pending, AdmissionFailure> {
         let snap = self.ready(p, &Action::Mcp)?;
+        self.refuse_in_maintenance()?;
         let (org, team) = chain(&snap, p)?;
         let server = tool_server(&snap, org, plan.server)?;
         check_tool_plan(shape, &plan)?;
@@ -1197,6 +1333,7 @@ where
         let end_user = self
             .bind_end_user(p, org, team, &plan.end_user, &mut facts)
             .await?;
+        note_attribution(end_user, &tags);
         let scopes = [
             principal_scopes(&facts).map_err(rejected)?,
             server_limits(server).into_iter().collect(),
@@ -1228,7 +1365,10 @@ where
             precheck_only: false,
             upstream_pressure,
         };
-        let (limited, armed, headers) = self.grant(&request, &token).await?;
+        let (limited, armed, headers) = self
+            .grant(&request, &token)
+            .await
+            .inspect_err(|failure| self.count_refusal(shape, failure))?;
         Ok(Pending {
             token,
             shape,
@@ -1248,12 +1388,15 @@ where
         p: &Principal,
         shape: AdmissionShape,
         plan: CallPlan,
-        session: Option<&SessionLimits>,
+        (session, job): (Option<&SessionLimits>, Option<&JobBudget>),
     ) -> Result<Pending, AdmissionFailure> {
         let snap = self.ready(p, &Action::Inference)?;
+        self.refuse_in_maintenance()?;
         let (org, team) = chain(&snap, p)?;
         if let Some(session) = session {
-            self.count_iteration(p, session).await?;
+            self.count_iteration(p, session)
+                .await
+                .inspect_err(|failure| self.count_refusal(shape, failure))?;
         }
         let team_scope = p.facts.team.scope.clone();
         let (mut facts, tags) = with_tags(&p.facts, org, team, &p.key_admission, &plan.tags)?;
@@ -1261,12 +1404,14 @@ where
         let end_user = self
             .bind_end_user(p, org, team, &plan.end_user, &mut facts)
             .await?;
+        note_attribution(end_user, &tags);
         let scopes = [
             scopes_of(shape, &facts, plan.served_group).map_err(rejected)?,
             session
                 .and_then(|session| session_scope(p.org, session))
                 .into_iter()
                 .collect(),
+            job.map(job_scope).into_iter().collect(),
         ]
         .concat();
         if let Some(reason) = &plan.unboundable
@@ -1311,7 +1456,10 @@ where
         let request = self
             .limit_request(&scopes, shape, &plan, priority, token.clone())
             .await?;
-        let (limited, armed, headers) = self.grant(&request, &token).await?;
+        let (limited, armed, headers) = self
+            .grant(&request, &token)
+            .await
+            .inspect_err(|failure| self.count_refusal(shape, failure))?;
         let budgets = [scopes, attached_budget_scopes(&facts, &plan)].concat();
         Ok(Pending {
             token,
@@ -1444,7 +1592,7 @@ where
         shape: AdmissionShape,
         plan: CallPlan,
     ) -> Result<Ticket, AdmissionFailure> {
-        let pending = self.pending(p, shape, plan, None).await?;
+        let pending = self.pending(p, shape, plan, (None, None)).await?;
         let Some(batch) = pending.batch.clone() else {
             return Err(AdmissionFailure::InvalidPlan(
                 "a turn to arm has billable operations".to_owned(),
@@ -1480,7 +1628,7 @@ where
         next: CallPlan,
         actual_tokens: u64,
     ) -> Result<Ticket, Box<NotArmed>> {
-        let pending = match self.pending(p, shape, next, None).await {
+        let pending = match self.pending(p, shape, next, (None, None)).await {
             Ok(pending) => pending,
             Err(failure) => return Err(Box::new(NotArmed { prev, failure })),
         };
@@ -1766,6 +1914,9 @@ where
                 Err(SettleError::Failed(error))
             }
             Ok((settled, uncertain)) => {
+                if let Some(sink) = &self.settled_spend {
+                    sink.settled(model_spend(&written));
+                }
                 self.finish_settled(t, actual_tokens).await;
                 if uncertain.is_empty() {
                     Ok(settled)
@@ -1909,6 +2060,15 @@ where
             );
         }
         release_limits(&*self.limiter, &self.local, &t.limited, &t.token, counted).await;
+    }
+
+    /// Maintenance mode refuses every admission that would create an operation; the lightweight
+    /// gate and the settlement of work in flight are not admissions and stay open.
+    fn refuse_in_maintenance(&self) -> Result<(), AdmissionFailure> {
+        if self.cfg.maintenance {
+            return Err(AdmissionFailure::Maintenance);
+        }
+        Ok(())
     }
 
     /// The snapshot, once it is admissible and `p` may take `action` (`authorize`, the second
@@ -2119,6 +2279,7 @@ fn spec(op: &PlannedOp, plan: &CallPlan) -> OperationSpec {
         contract: op.contract,
         charge: op.charge,
         bound: op.bound.clone(),
+        priced_at: op.priced_at,
     }
 }
 
@@ -2137,6 +2298,7 @@ fn spec_for_tool(op: &PlannedOp, server: McpServerId) -> OperationSpec {
         contract: op.contract,
         charge: op.charge,
         bound: op.bound.clone(),
+        priced_at: op.priced_at,
     }
 }
 
@@ -2276,4 +2438,21 @@ fn priority_scope(
             capacity_tpm,
         }),
     }))
+}
+
+/// What the model calls among settled `items` cost, per deployment, for the budget windows.
+/// Only a settlement that charged counts; a free or refunded one adds nothing.
+fn model_spend(items: &[SettleItem]) -> Vec<DeploymentSpend> {
+    items
+        .iter()
+        .filter(|item| matches!(item.event, BillingEvent::Settle { .. }))
+        .filter_map(|item| match &item.usage_detail {
+            UsageDetail::Llm { deployment, .. } => Some(DeploymentSpend {
+                deployment: *deployment,
+                amount: item.cost.total.amount(),
+            }),
+            _ => None,
+        })
+        .filter(|spend| spend.amount > rust_decimal::Decimal::ZERO)
+        .collect()
 }

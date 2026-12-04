@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE deployments SET admin_state = 'disabled', version = version + 1, updated_at = now()\n              WHERE id = ANY($1) AND deleted_at IS NULL AND admin_state = 'enabled'\n              RETURNING id, owner_org",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "owner_org",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "007f5120888222646705f2468de9b85185761cb9139ecce6ed0f010d8f8e075a"
+}

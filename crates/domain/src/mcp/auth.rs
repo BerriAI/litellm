@@ -28,6 +28,29 @@ pub enum ClientAuthMethod {
     PrivateKeyJwt,
 }
 
+impl ClientAuthMethod {
+    /// The method a registered client (RFC 7591) can have, by its wire name; a registered client
+    /// never authenticates with a key.
+    pub fn registered(name: &str) -> Option<ClientAuthMethod> {
+        match name {
+            "none" => Some(ClientAuthMethod::None),
+            "client_secret_basic" => Some(ClientAuthMethod::ClientSecretBasic),
+            "client_secret_post" => Some(ClientAuthMethod::ClientSecretPost),
+            _ => None,
+        }
+    }
+
+    /// The wire name of a method a client can be registered with.
+    pub fn registered_name(self) -> Option<&'static str> {
+        match self {
+            ClientAuthMethod::None => Some("none"),
+            ClientAuthMethod::ClientSecretBasic => Some("client_secret_basic"),
+            ClientAuthMethod::ClientSecretPost => Some("client_secret_post"),
+            ClientAuthMethod::PrivateKeyJwt => Option::None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiscoveryMode {
@@ -193,7 +216,18 @@ pub enum UpstreamAuth {
     Byok {
         scheme: StaticScheme,
     },
+    /// The gateway signs an RS256 JWT for the upstream on every request (design §8.10.9): `iss`
+    /// and `aud` come from here, `sub` from the authenticated caller, and the signing key is the
+    /// server's `oauth_private_key` credential.
+    JwtSigner {
+        issuer: String,
+        audience: String,
+        ttl_secs: u32,
+    },
 }
+
+/// The longest lifetime of a JWT the gateway signs for an upstream.
+pub const JWT_SIGNER_MAX_TTL_SECS: u32 = 300;
 
 fn default_aws_service() -> String {
     "bedrock-agentcore".to_owned()
@@ -246,6 +280,9 @@ impl UpstreamAuth {
                 CredentialKind::OauthClientCredentials,
                 CredentialKind::OauthPrivateKey,
             ]),
+            UpstreamAuth::JwtSigner { .. } => {
+                CredentialRule::Required(&[CredentialKind::OauthPrivateKey])
+            }
             UpstreamAuth::None
             | UpstreamAuth::TruePassthrough
             | UpstreamAuth::OauthDelegate { .. }
@@ -337,6 +374,11 @@ pub enum AuthInvalid {
         "a client id belongs in the auth parameters only for private_key_jwt and none, the credential carries it otherwise"
     )]
     ClientIdNotAllowed,
+    #[error(
+        "the JWT signer lifetime must be between 1 and {} seconds",
+        JWT_SIGNER_MAX_TTL_SECS
+    )]
+    TtlOutOfRange,
     #[error(
         "a SAML login issues no refresh token, so `refresh_token` cannot be the subject source"
     )]
@@ -452,6 +494,22 @@ fn check_fields(auth: &UpstreamAuth) -> Result<(), AuthInvalid> {
             header_name: Some(name),
             ..
         } if name.is_empty() => Err(AuthInvalid::Empty("header_name")),
+        UpstreamAuth::JwtSigner {
+            issuer,
+            audience,
+            ttl_secs,
+        } => {
+            if issuer.trim().is_empty() {
+                return Err(AuthInvalid::Empty("issuer"));
+            }
+            if audience.trim().is_empty() {
+                return Err(AuthInvalid::Empty("audience"));
+            }
+            if !(1..=JWT_SIGNER_MAX_TTL_SECS).contains(ttl_secs) {
+                return Err(AuthInvalid::TtlOutOfRange);
+            }
+            Ok(())
+        }
         UpstreamAuth::Oauth2ClientCredentials {
             client_id: Some(id),
             token_endpoint_auth,

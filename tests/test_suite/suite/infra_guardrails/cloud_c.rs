@@ -1112,7 +1112,6 @@ mod google_text_license {
     }
 
     #[tokio::test]
-    #[serial_test::serial(pg_heavy)]
     async fn unlicensed_google_text_moderation_blocks_in_scope_requests_with_403() {
         bounded(async {
             let mut w = GuardrailWorld::new("gr_google_text_license").await;

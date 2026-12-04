@@ -118,7 +118,6 @@ fn run<E: EventLogRepo + 'static>(
 type PgI = litellm_infra_postgres::integrations::PgIntegrations;
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn runs_with_the_same_lease_and_cursor_rules_as_destinations() {
     bounded(async {
         let env = setup("internal_lease_cursor").await;
@@ -149,7 +148,6 @@ async fn runs_with_the_same_lease_and_cursor_rules_as_destinations() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn failure_retries_with_backoff_and_does_not_advance() {
     bounded(async {
         let env = setup("internal_retry").await;
@@ -181,7 +179,6 @@ async fn failure_retries_with_backoff_and_does_not_advance() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn cannot_be_disabled_by_request_header() {
     bounded(async {
         let env = setup("internal_not_disabled").await;
@@ -218,7 +215,6 @@ async fn cannot_be_disabled_by_request_header() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn sees_events_whose_request_asked_no_log_or_named_it_in_the_disable_set() {
     bounded(async {
         let env = setup("internal_no_log").await;
@@ -352,7 +348,6 @@ fn text(value: &Value) -> String {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn sees_only_masked_content_when_the_request_masks_input_or_output() {
     bounded(async {
         let env = setup("internal_masked").await;
@@ -402,7 +397,6 @@ async fn sees_only_masked_content_when_the_request_masks_input_or_output() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn upsert_by_name_is_idempotent_across_two_instances() {
     bounded(async {
         let env = setup("internal_upsert").await;
@@ -451,7 +445,6 @@ async fn upsert_by_name_is_idempotent_across_two_instances() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn consumes_filter_limits_the_event_kinds_it_sees() {
     bounded(async {
         let env = setup("internal_consumes").await;
@@ -515,7 +508,6 @@ impl AlertRepo for BrokenRoutes {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn router_cursor_lag_does_not_affect_other_destinations() {
     bounded(async {
         let env = setup("alert_router_lag").await;

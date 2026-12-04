@@ -12,7 +12,7 @@ use super::admin_identity::{AdminRig, Browser, code};
 use super::body_json;
 
 /// A monthly account of the fixture team with a hard limit of 1.00.
-async fn account(rig: &AdminRig) {
+pub(super) async fn account(rig: &AdminRig) {
     // The id an admission derives for this account: an adjustment finds the row by it.
     let team = rig.base.team.to_string();
     let id = Uuid::from_bytes(account_id(&AccountKey {

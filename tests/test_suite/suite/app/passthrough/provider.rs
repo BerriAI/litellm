@@ -75,7 +75,6 @@ fn owners(w: &World) -> Vec<(Option<OrgId>, CredentialId)> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_provider_route_serves_the_deployment_of_the_named_group_with_its_own_credential() {
     bounded(async {
         let mut w = world("ptp_serve").await;
@@ -150,7 +149,6 @@ async fn a_provider_route_serves_the_deployment_of_the_named_group_with_its_own_
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn anthropic_headers_cross_and_a_provider_cannot_be_reached_through_another_providers_route()
 {
     bounded(async {
@@ -202,7 +200,6 @@ async fn anthropic_headers_cross_and_a_provider_cannot_be_reached_through_anothe
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_request_without_a_readable_model_is_a_400_and_reaches_nothing() {
     bounded(async {
         let w = world("ptp_nomodel").await;
@@ -238,7 +235,6 @@ async fn a_request_without_a_readable_model_is_a_400_and_reaches_nothing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_model_the_caller_cannot_use_does_not_exist_for_it() {
     bounded(async {
         let mut w = world("ptp_hidden").await;
@@ -278,7 +274,6 @@ async fn a_model_the_caller_cannot_use_does_not_exist_for_it() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_deployment_without_its_own_credential_is_unavailable_and_never_borrows_another() {
     bounded(async {
         let mut w = world("ptp_nocred").await;
@@ -323,7 +318,6 @@ async fn a_deployment_without_its_own_credential_is_unavailable_and_never_borrow
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_organization_deployment_injects_only_its_own_organizations_credential() {
     bounded(async {
         let mut w = world("ptp_private").await;
@@ -356,7 +350,6 @@ async fn an_organization_deployment_injects_only_its_own_organizations_credentia
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_deployment_is_chosen_by_weight_then_by_id() {
     bounded(async {
         let mut w = world("ptp_order").await;
@@ -422,7 +415,6 @@ async fn the_deployment_is_chosen_by_weight_then_by_id() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_caller_cannot_leave_the_deployments_origin_or_the_provider_prefix() {
     bounded(async {
         let mut w = world("ptp_escape").await;

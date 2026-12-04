@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO workflow_events (id, run_id, event_type, step_name, sequence_number)\n         VALUES ($1, $2, $3, 'step-1', $4)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "71b60f97c69a896c886c94c80ce5b27e769850e8b072b02d2d058a09ada32600"
+}

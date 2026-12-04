@@ -236,7 +236,6 @@ fn upload(path: &str, key: &str, raw: Vec<u8>) -> axum::http::Request<Body> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn file_routes_authenticate_first_and_answer_every_unknown_id_with_one_404() {
     bounded(async {
         let f = open("http_files_prefixes").await;
@@ -279,7 +278,6 @@ async fn file_routes_authenticate_first_and_answer_every_unknown_id_with_one_404
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_upload_over_http_is_stored_listed_read_back_and_deleted() {
     bounded(async {
         let f = open("http_files_roundtrip").await;
@@ -362,7 +360,6 @@ async fn an_upload_over_http_is_stored_listed_read_back_and_deleted() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_file_is_invisible_to_another_team_over_http() {
     bounded(async {
         let mut f = open("http_files_foreign").await;
@@ -408,7 +405,6 @@ async fn a_file_is_invisible_to_another_team_over_http() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn upload_refusals_have_their_protocol_status() {
     bounded(async {
         let f = open("http_files_refusals").await;

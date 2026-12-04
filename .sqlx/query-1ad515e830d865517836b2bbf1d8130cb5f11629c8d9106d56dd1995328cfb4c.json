@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT COALESCE(sum(settled), 0) AS \"settled!\", COALESCE(sum(reserved), 0) AS \"reserved!\"\n             FROM budget_accounts",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "settled!",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 1,
+        "name": "reserved!",
+        "type_info": "Numeric"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "1ad515e830d865517836b2bbf1d8130cb5f11629c8d9106d56dd1995328cfb4c"
+}

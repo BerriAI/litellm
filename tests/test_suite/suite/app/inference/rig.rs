@@ -12,16 +12,22 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use litellm_app::admission::{
-    AdmissionFailure, AdmissionShape, CallPlan, SessionLimits, SettleError, SettleRetry, Ticket,
+    AdmissionFailure, AdmissionShape, CallPlan, JobBudget, SessionLimits, SettleError, SettleRetry,
+    Ticket,
 };
 use litellm_app::auth::{Credentials, Principal, RequestContext};
+use litellm_app::cache::semantic::{
+    Embed, NoSemantic, QueryEmbedding, SemanticCache, SemanticConfig, SemanticLayer, SemanticLookup,
+};
 use litellm_app::cache::{
     Bypass, CacheControls, CacheDecision, CacheRequest, CachedResponse, KeyedControls, MissReason,
 };
 use litellm_app::catalog::SnapshotPrices;
 use litellm_app::config::SnapshotHandle;
 use litellm_app::error::AppError;
-use litellm_app::guardrails::binder::{BindCtx, BoundGuardrails, GuardrailBinder, NoGuardrails};
+use litellm_app::guardrails::binder::{
+    BindCtx, BoundGuardrails, EarlyBindCtx, GuardrailBinder, NoGuardrails,
+};
 use litellm_app::guardrails::resolver::GuardrailBindError;
 use litellm_app::identity::api_auth::ApiAuthenticator;
 use litellm_app::inference::{
@@ -76,6 +82,7 @@ use litellm_ports::session_summary::{
     SessionDelta, SessionKey, SessionSummary, SessionSummaryError, SessionSummaryFallback,
     SessionSummaryStore,
 };
+use litellm_ports::telemetry::ServiceMetrics;
 use litellm_test_suite::redis::TestRedis;
 use litellm_test_suite::tenant::{GroupPolicy, ModelFixture};
 use litellm_util::secret::SecretValue;
@@ -153,6 +160,8 @@ impl CredentialResolver for Keys {
         let key = request_key.map_or_else(|| SecretValue::new(PROVIDER_KEY), Clone::clone);
         let credentials = if [
             STUB,
+            ANTHROPIC_STUB,
+            OPENAI_STUB,
             STUB_MESSAGES,
             STUB_EMBED,
             STUB_RESPONSES,
@@ -213,6 +222,8 @@ struct SeenCache {
     seen: Arc<Mutex<Vec<CacheSeen>>>,
     slot: Arc<Mutex<Option<CachedResponse>>>,
     reuse: Arc<AtomicBool>,
+    /// A miss reports that the lookup ran (`NotFound`) instead of that the group does not cache.
+    runs: Arc<AtomicBool>,
 }
 
 impl CallCache for SeenCache {
@@ -242,6 +253,7 @@ impl CallCache for SeenCache {
                 provider: STUB.to_owned(),
                 entry: Box::new(entry),
             },
+            _ if self.runs.load(Ordering::SeqCst) => CacheDecision::Miss(MissReason::NotFound),
             _ => CacheDecision::Miss(MissReason::NotEnabled),
         };
         Box::pin(std::future::ready(decision))
@@ -337,6 +349,20 @@ impl CallAdmission for Admission {
         session: &'a SessionLimits,
     ) -> BoxFuture<'a, Result<Ticket, AdmissionFailure>> {
         self.inner.admit_session(p, shape, plan, session)
+    }
+
+    fn admit_job<'a>(
+        &'a self,
+        p: &'a Principal,
+        shape: AdmissionShape,
+        plan: CallPlan,
+        job: &'a JobBudget,
+    ) -> BoxFuture<'a, Result<Ticket, AdmissionFailure>> {
+        self.plans
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(plan.clone());
+        self.inner.admit_job(p, shape, plan, job)
     }
 
     fn dispatch<'a>(
@@ -571,14 +597,161 @@ impl HealthStore for Store {
     }
 }
 
+/// The semantic layer of the rig's services: swappable, so a test installs one after the rig is
+/// built. It starts as `NoSemantic`.
+pub(crate) struct SemanticSlot(Mutex<Arc<dyn SemanticLayer>>);
+
+impl SemanticSlot {
+    fn current(&self) -> Arc<dyn SemanticLayer> {
+        Arc::clone(&self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+impl SemanticLayer for SemanticSlot {
+    fn lookup<'a>(
+        &'a self,
+        p: &'a Principal,
+        req: CacheRequest<'a>,
+        controls: &'a CacheControls,
+        embed: Embed<'a>,
+    ) -> BoxFuture<'a, SemanticLookup> {
+        let inner = self.current();
+        Box::pin(async move { inner.lookup(p, req, controls, embed).await })
+    }
+
+    fn store<'a>(
+        &'a self,
+        p: &'a Principal,
+        req: CacheRequest<'a>,
+        controls: &'a CacheControls,
+        query: &'a QueryEmbedding,
+        response: &'a CachedResponse,
+    ) -> BoxFuture<'a, ()> {
+        let inner = self.current();
+        Box::pin(async move { inner.store(p, req, controls, query, response).await })
+    }
+}
+
+/// The smart routing the rig serves with: none until a case sets one.
+pub(in crate::app) struct SwitchSmart {
+    inner: Mutex<Arc<dyn litellm_app::router::smart::hook::SmartRouting>>,
+}
+
+impl Default for SwitchSmart {
+    fn default() -> SwitchSmart {
+        SwitchSmart {
+            inner: Mutex::new(Arc::new(litellm_app::router::smart::hook::NoSmartRouting)),
+        }
+    }
+}
+
+impl SwitchSmart {
+    pub(in crate::app) fn set(
+        &self,
+        smart: Arc<dyn litellm_app::router::smart::hook::SmartRouting>,
+    ) {
+        *self.inner.lock().unwrap_or_else(PoisonError::into_inner) = smart;
+    }
+
+    fn current(&self) -> Arc<dyn litellm_app::router::smart::hook::SmartRouting> {
+        Arc::clone(&self.inner.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+impl litellm_app::router::smart::hook::SmartRouting for SwitchSmart {
+    fn candidates(
+        &self,
+        snapshot: &litellm_app::config::Snapshot,
+        principal: &litellm_app::auth::Principal,
+        router: &litellm_ports::config::ModelGroupRow,
+    ) -> Result<Vec<ModelGroupId>, litellm_app::router::smart::hook::SmartFailure> {
+        self.current().candidates(snapshot, principal, router)
+    }
+
+    fn route<'a>(
+        &'a self,
+        request: litellm_app::router::smart::hook::SmartRequest<'a>,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<
+            litellm_app::router::smart::hook::SmartOutcome,
+            litellm_app::router::smart::hook::SmartFailure,
+        >,
+    > {
+        let inner = self.current();
+        Box::pin(async move { inner.route(request).await })
+    }
+
+    fn learns(&self, kind: litellm_domain::smart_routing::profile::RouterKind) -> bool {
+        self.current().learns(kind)
+    }
+
+    fn observe<'a>(
+        &'a self,
+        turn: litellm_app::router::smart::hook::SmartTurn,
+    ) -> futures_util::future::BoxFuture<'a, ()> {
+        let inner = self.current();
+        Box::pin(async move { inner.observe(turn).await })
+    }
+}
+
+/// The shadow staging a case plugs into the rig: none until a case sets one.
+pub(in crate::app) struct SwitchShadow {
+    inner: Mutex<Arc<dyn litellm_app::router::smart::shadow_stage::ShadowStaging>>,
+}
+impl Default for SwitchShadow {
+    fn default() -> SwitchShadow {
+        SwitchShadow {
+            inner: Mutex::new(Arc::new(
+                litellm_app::router::smart::shadow_stage::NoShadowStaging,
+            )),
+        }
+    }
+}
+impl SwitchShadow {
+    pub(in crate::app) fn set(
+        &self,
+        shadow: Arc<dyn litellm_app::router::smart::shadow_stage::ShadowStaging>,
+    ) {
+        *self.inner.lock().unwrap_or_else(PoisonError::into_inner) = shadow;
+    }
+
+    fn current(&self) -> Arc<dyn litellm_app::router::smart::shadow_stage::ShadowStaging> {
+        Arc::clone(&self.inner.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+impl litellm_app::router::smart::shadow_stage::ShadowStaging for SwitchShadow {
+    fn wants(&self, principal: &litellm_app::auth::Principal) -> bool {
+        self.current().wants(principal)
+    }
+
+    fn stage<'a>(
+        &'a self,
+        turn: litellm_app::router::smart::shadow_stage::ShadowTurn,
+    ) -> futures_util::future::BoxFuture<'a, ()> {
+        let inner = self.current();
+        Box::pin(async move { inner.stage(turn).await })
+    }
+}
+
 pub(crate) struct Rig {
     pub(crate) stack: Stack,
     pub(in crate::app) pipe: Pipe,
     pub(in crate::app) svc: Arc<PipelineServices<Api>>,
+    pub(in crate::app) smart: Arc<SwitchSmart>,
+    pub(in crate::app) shadow: Arc<SwitchShadow>,
     pub(in crate::app) attached: Arc<super::attached::ScriptedAttached>,
     pub(in crate::app) event_controls: Arc<EventControlSlot>,
+    pub(in crate::app) content: Arc<ContentSlot>,
     pub(crate) stub: Arc<StubChat>,
+    /// Chat stubs registered under the provider ids `anthropic` and `openai`, for the cases whose
+    /// request depends on who serves it.
+    pub(in crate::app) stub_anthropic: Arc<StubChat>,
+    pub(in crate::app) stub_openai: Arc<StubChat>,
     pub(in crate::app) stub_messages: Arc<StubMessages>,
+    /// A messages-native stub under the provider id `anthropic`; registered in place of the chat
+    /// stub of that id by [`Rig::open_messages_native_anthropic`].
+    pub(in crate::app) stub_messages_anthropic: Arc<StubMessages>,
     pub(in crate::app) stub_embed: Arc<StubEmbeddings>,
     pub(in crate::app) stub_count: Arc<StubCount>,
     pub(crate) stub_gemini: Arc<super::gemini_native::StubGemini>,
@@ -593,6 +766,10 @@ pub(crate) struct Rig {
     pub(in crate::app) store_counts: Arc<StoreCounts>,
     pub(in crate::app) cache_slot: Arc<Mutex<Option<CachedResponse>>>,
     pub(in crate::app) cache_reuse: Arc<AtomicBool>,
+    /// The semantic layer the services use; `NoSemantic` until a test installs one.
+    pub(in crate::app) semantic: Arc<SemanticSlot>,
+    pub(in crate::app) semantic_sealer: Arc<TeamSealer<KeyRing, PgTeamDekRepo>>,
+    pub(in crate::app) cache_runs: Arc<AtomicBool>,
     pub(in crate::app) settle_retries: Arc<AtomicU64>,
     pub(in crate::app) settled: Arc<Mutex<Vec<SettleItem>>>,
     pub(in crate::app) dropped_at_settle: Arc<Mutex<Vec<usize>>>,
@@ -628,6 +805,39 @@ impl RuntimeGate for PromptGate {
     }
 }
 
+/// The content store of the rig: keeps nothing until a test installs one.
+pub(in crate::app) struct ContentSlot(Mutex<Arc<dyn litellm_app::integrations::CallContent>>);
+
+impl ContentSlot {
+    pub(in crate::app) fn install(&self, content: Arc<dyn litellm_app::integrations::CallContent>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = content;
+    }
+
+    fn current(&self) -> Arc<dyn litellm_app::integrations::CallContent> {
+        Arc::clone(&self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+impl litellm_app::integrations::CallContent for ContentSlot {
+    fn plan(
+        &self,
+        principal: &litellm_app::auth::Principal,
+        request: Option<litellm_domain::integrations::policy::RequestOverride>,
+    ) -> Option<litellm_app::integrations::ContentPlan> {
+        self.current().plan(principal, request)
+    }
+
+    fn seal<'a>(
+        &'a self,
+        plan: &'a litellm_app::integrations::ContentPlan,
+        request: &'a serde_json::Value,
+        response: &'a serde_json::Value,
+    ) -> BoxFuture<'a, Option<litellm_ports::event_payloads::SealedPayload>> {
+        let inner = self.current();
+        Box::pin(async move { inner.seal(plan, request, response).await })
+    }
+}
+
 /// The guardrail binder of the rig: none until a test installs one.
 pub(crate) struct GuardrailSlot(Mutex<Arc<dyn GuardrailBinder>>);
 
@@ -644,6 +854,11 @@ impl GuardrailBinder for GuardrailSlot {
     ) -> BoxFuture<'a, Result<BoundGuardrails, GuardrailBindError>> {
         let inner = Arc::clone(&self.0.lock().unwrap_or_else(PoisonError::into_inner));
         Box::pin(async move { inner.bind(ctx).await })
+    }
+
+    fn none_apply<'a>(&'a self, ctx: &'a EarlyBindCtx<'a>) -> BoxFuture<'a, bool> {
+        let inner = Arc::clone(&self.0.lock().unwrap_or_else(PoisonError::into_inner));
+        Box::pin(async move { inner.none_apply(ctx).await })
     }
 }
 
@@ -686,6 +901,61 @@ pub(crate) fn closed_base() -> Url {
 
 pub(in crate::app) fn base_of(addr: SocketAddr) -> Url {
     Url::parse(&format!("http://{addr}/v1")).unwrap()
+}
+
+impl Rig {
+    /// Installs a real semantic cache over `store`, sealed with the rig's team keys, and makes
+    /// the exact cache report that its lookups ran, as a cache of a caching group does.
+    pub(in crate::app) fn install_semantic(
+        &self,
+        store: Arc<dyn litellm_ports::semantic_cache::SemanticStore>,
+    ) {
+        let layer = SemanticCache::new(
+            store,
+            Arc::clone(&self.semantic_sealer),
+            self.stack.running.handle.clone(),
+            Arc::new(SystemClock),
+            Arc::new(Unlimited),
+            SemanticConfig {
+                max_query_bytes: 4096,
+                max_payload_bytes: 65_536,
+                candidates: 3,
+                embed_timeout: Duration::from_secs(10),
+            },
+        );
+        *self
+            .semantic
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Arc::new(layer);
+        self.cache_runs.store(true, Ordering::SeqCst);
+    }
+
+    /// A gateway-wide group served by the embeddings stub, granted to the caller.
+    pub(in crate::app) async fn semantic_embedder(&self) -> ModelGroupId {
+        let group = self
+            .group("embedder", ModelGroupKind::Exact, Default::default())
+            .await;
+        self.deployment(group, STUB_EMBED, closed_base(), "text-embedding-3-small")
+            .await;
+        group
+    }
+}
+
+/// Retention that limits nothing.
+struct Unlimited;
+
+impl litellm_ports::cache::RetentionSource for Unlimited {
+    fn limits<'a>(
+        &'a self,
+        _: litellm_domain::ids::OrgId,
+        _: litellm_domain::ids::TeamId,
+    ) -> BoxFuture<
+        'a,
+        Result<litellm_domain::cache::RetentionLimits, litellm_ports::cache::RetentionError>,
+    > {
+        Box::pin(async { Ok(litellm_domain::cache::RetentionLimits::default()) })
+    }
 }
 
 impl Rig {
@@ -771,6 +1041,74 @@ impl Rig {
         prometheus: &PrometheusConfig,
         whitelist_caller: bool,
     ) -> Rig {
+        Rig::open_assembled(
+            case,
+            setup,
+            allow_fault_injection,
+            plugins,
+            stream_write_timeout,
+            tune,
+            prometheus,
+            whitelist_caller,
+            None,
+            false,
+        )
+        .await
+    }
+
+    /// As [`Rig::open`], with the provider id `anthropic` served by a messages-native stub
+    /// ([`Rig::stub_messages_anthropic`]) instead of the chat stub.
+    pub(in crate::app) async fn open_messages_native_anthropic(case: &str, setup: Setup) -> Rig {
+        Rig::open_assembled(
+            case,
+            setup,
+            false,
+            Vec::new(),
+            Duration::from_secs(30),
+            |_| {},
+            &PrometheusConfig::default(),
+            false,
+            None,
+            true,
+        )
+        .await
+    }
+
+    /// As [`Rig::open`], with the router attached to a priority queue of `limits` over the rig's
+    /// Redis (design §8.24.8).
+    pub(in crate::app) async fn open_queued(
+        case: &str,
+        setup: Setup,
+        limits: litellm_domain::router::priority_queue::QueueLimits,
+    ) -> Rig {
+        Rig::open_assembled(
+            case,
+            setup,
+            false,
+            Vec::new(),
+            Duration::from_secs(30),
+            |_| {},
+            &PrometheusConfig::default(),
+            false,
+            Some(limits),
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)] // the rig's knobs, kept apart rather than boxed
+    async fn open_assembled(
+        case: &str,
+        setup: Setup,
+        allow_fault_injection: bool,
+        plugins: Vec<PluginBinding>,
+        stream_write_timeout: Duration,
+        tune: impl FnOnce(&mut InferenceConfig),
+        prometheus: &PrometheusConfig,
+        whitelist_caller: bool,
+        queue: Option<litellm_domain::router::priority_queue::QueueLimits>,
+        anthropic_messages_native: bool,
+    ) -> Rig {
         let mut stack = Stack::open(case, setup).await;
         stack.running.caught_up(&stack.fx).await;
         let responses_kek = KekId("responses-kek".to_owned());
@@ -808,7 +1146,15 @@ impl Rig {
         });
         let clock = Arc::new(SystemClock);
         let stub = Arc::new(StubChat::default());
+        let stub_anthropic = Arc::new(StubChat::named(ANTHROPIC_STUB));
+        let stub_openai = Arc::new(StubChat::named(OPENAI_STUB));
         let stub_messages = Arc::new(StubMessages::default());
+        let stub_messages_anthropic = Arc::new(StubMessages::named(ANTHROPIC_STUB));
+        let anthropic_ports = if anthropic_messages_native {
+            stub_messages_anthropic.ports()
+        } else {
+            stub_anthropic.ports()
+        };
         let stub_embed = Arc::new(StubEmbeddings::default());
         let stub_count = Arc::new(StubCount::default());
         let stub_gemini = Arc::new(super::gemini_native::StubGemini::default());
@@ -822,6 +1168,8 @@ impl Rig {
                     .into_iter()
                     .chain([
                         stub.ports(),
+                        anthropic_ports,
+                        stub_openai.ports(),
                         stub_messages.ports(),
                         stub_embed.ports(),
                         stub_count.ports(),
@@ -837,14 +1185,26 @@ impl Rig {
             .unwrap(),
         );
         let health = Arc::new(HealthView::new(store.clone(), clock.clone()));
-        let router = Arc::new(Router::new(
+        let mut router = Router::new(
             handle.clone(),
             Arc::clone(&providers),
             Arc::clone(&health),
             store,
             clock.clone(),
             Arc::new(Zero),
-        ));
+        );
+        if let Some(limits) = queue {
+            let queue = litellm_infra_redis::RedisPriorityQueue::new(
+                connect(&health_redis).await,
+                KeySpace::new(health_redis.prefix()),
+            );
+            router = router.with_priority_queue(litellm_app::router::queue::QueueRuntime::new(
+                Arc::new(queue),
+                limits,
+                "rig".to_owned(),
+            ));
+        }
+        let router = Arc::new(router);
         let whitelist = if whitelist_caller {
             BTreeSet::from([stack.fx.org])
         } else {
@@ -854,6 +1214,9 @@ impl Rig {
         let attached = Arc::new(super::attached::ScriptedAttached::default());
         let event_controls = Arc::new(EventControlSlot(Mutex::new(Arc::new(
             litellm_app::integrations::NoEventControls,
+        ))));
+        let content = Arc::new(ContentSlot(Mutex::new(Arc::new(
+            litellm_app::integrations::NoContent,
         ))));
         let guardrails = Arc::new(GuardrailSlot(Mutex::new(Arc::new(NoGuardrails))));
         let prompt_gate = Arc::new(PromptGate(Mutex::new(RuntimeDecision::Allowed)));
@@ -865,6 +1228,8 @@ impl Rig {
         let cache_seen = Arc::new(Mutex::new(Vec::new()));
         let cache_slot = Arc::new(Mutex::new(None));
         let cache_reuse = Arc::new(AtomicBool::new(false));
+        let cache_runs = Arc::new(AtomicBool::new(false));
+        let semantic = Arc::new(SemanticSlot(Mutex::new(Arc::new(NoSemantic))));
         let settle_retries = Arc::new(AtomicU64::new(0));
         let settled = Arc::new(Mutex::new(Vec::new()));
         let dropped_at_settle = Arc::new(Mutex::new(Vec::new()));
@@ -920,6 +1285,7 @@ impl Rig {
                 KeySpace::new(health_redis.prefix()),
             )),
         };
+        let semantic_sealer = Arc::clone(&team_sealer);
         let bindings_sealer: Arc<dyn litellm_app::resources::BindingSealer> = team_sealer;
         let resources_repo = Arc::new(litellm_infra_postgres::resources::PgResourceRepo::new(
             &stack.pools,
@@ -955,7 +1321,11 @@ impl Rig {
         };
         tune(&mut cfg);
         let admission: Arc<dyn CallAdmission> = Arc::new(Admission {
-            inner: Arc::new(stack.service_with(stack.cfg)),
+            inner: Arc::new(
+                stack
+                    .service_with(stack.cfg)
+                    .with_refusal_metrics(Arc::clone(&metrics) as Arc<dyn ServiceMetrics>),
+            ),
             plans: Arc::clone(&plans),
             delay: Arc::clone(&admit_delay),
             window: Arc::clone(&admit_window),
@@ -985,6 +1355,8 @@ impl Rig {
             },
             litellm_app::jobs::async_jobs::JobsConfig::default(),
         ));
+        let smart = Arc::new(SwitchSmart::default());
+        let shadow = Arc::new(SwitchShadow::default());
         let svc = PipelineServices {
             auth: ApiAuthenticator::new(stack.running.authenticator()),
             admission,
@@ -993,7 +1365,9 @@ impl Rig {
                 seen: Arc::clone(&cache_seen),
                 slot: Arc::clone(&cache_slot),
                 reuse: Arc::clone(&cache_reuse),
+                runs: Arc::clone(&cache_runs),
             }),
+            semantic: Arc::clone(&semantic) as Arc<dyn SemanticLayer>,
             plugins: Arc::from(plugins),
             guardrails: Arc::clone(&guardrails) as Arc<dyn GuardrailBinder>,
             prompts: Arc::new(RepoPromptExpander::new(
@@ -1016,6 +1390,9 @@ impl Rig {
             sealer: Arc::clone(&sealer) as Arc<_>,
             metrics: metrics.clone(),
             service_metrics: metrics.clone(),
+            request_end: Arc::new(
+                litellm_infra_postgres::integrations::PgRequestEndWriter::new(&stack.pools),
+            ),
             clock,
             ids: Arc::new(UlidGen),
             rng: Arc::new(Zero),
@@ -1025,7 +1402,7 @@ impl Rig {
             responses,
             resources,
             jobs,
-            content: Arc::new(litellm_app::integrations::NoContent),
+            content: Arc::clone(&content) as Arc<_>,
             event_controls: Arc::clone(&event_controls) as Arc<_>,
             cfg,
             sessions: Arc::new(SessionSummaries::new(
@@ -1035,12 +1412,27 @@ impl Rig {
                 tasks.clone(),
             )),
             tasks,
+            prompt_cache: Some(Arc::new(
+                litellm_app::inference::PromptCacheObservations::with_keys(
+                    Arc::new(litellm_infra_redis::prompt_cache::RedisPromptCache::new(
+                        connect(&health_redis).await,
+                        KeySpace::new(health_redis.prefix()),
+                    )),
+                    vec![zeroize::Zeroizing::new(PROMPT_CACHE_KEY)],
+                ),
+            )),
+            smart: Arc::clone(&smart) as Arc<dyn litellm_app::router::smart::hook::SmartRouting>,
+            shadow: Arc::clone(&shadow)
+                as Arc<dyn litellm_app::router::smart::shadow_stage::ShadowStaging>,
         };
         let svc = Arc::new(svc);
         Rig {
             pipe: CallPipeline::new(Arc::clone(&svc)),
+            smart,
+            shadow,
             attached,
             event_controls,
+            content,
             svc,
             sealer,
             responses_repo,
@@ -1051,7 +1443,10 @@ impl Rig {
             stub_responses,
             stub_realtime,
             stub,
+            stub_anthropic,
+            stub_openai,
             stub_messages,
+            stub_messages_anthropic,
             stub_embed,
             stub_count,
             stub_gemini,
@@ -1059,6 +1454,9 @@ impl Rig {
             stub_media,
             cache_slot,
             cache_reuse,
+            semantic,
+            semantic_sealer,
+            cache_runs,
             settle_retries,
             settled,
             dropped_at_settle,
@@ -1122,33 +1520,81 @@ impl Rig {
 
     /// A gateway-wide smart router group granted to the caller's organization.
     pub(in crate::app) async fn smart_router_group(&self, name: &str) -> ModelGroupId {
-        let pool = &self.stack.fx.h.pool;
-        let profile = ModelFixture::router_profile(
-            pool,
-            None,
+        self.smart_router_group_of(
             name,
             "quality",
             serde_json::json!({"available_models": ["unused"]}),
         )
         .await
-        .unwrap();
-        let id = ModelFixture::smart_router_group(pool, None, name, profile)
+    }
+
+    /// A gateway-wide smart router group over a profile of `kind` stored as `config`.
+    pub(in crate::app) async fn smart_router_group_of(
+        &self,
+        name: &str,
+        kind: &str,
+        config: serde_json::Value,
+    ) -> ModelGroupId {
+        self.smart_router_group_in(None, name, kind, config, true)
+            .await
+    }
+
+    /// A smart router group of `owner` (`None` = gateway-wide) over a profile of `kind` stored as
+    /// `config`; `granted` is whether the caller's organization is granted it (a private group of
+    /// the caller's own organization needs no grant, one of another organization can never be).
+    pub(in crate::app) async fn smart_router_group_in(
+        &self,
+        owner: Option<litellm_domain::ids::OrgId>,
+        name: &str,
+        kind: &str,
+        config: serde_json::Value,
+        granted: bool,
+    ) -> ModelGroupId {
+        let pool = &self.stack.fx.h.pool;
+        let profile = ModelFixture::router_profile(pool, owner, name, kind, config)
             .await
             .unwrap();
+        let id = ModelFixture::smart_router_group(pool, owner, name, profile)
+            .await
+            .unwrap();
+        // The router group opts in to the callers' routing hints (`smart_routing_hints`).
         sqlx::query!(
-            "INSERT INTO grants (id, model_group_id, org_id, team_id, project_id, created_by_user_id) \
-             VALUES ($1, $2, $3, $4, $5, $6)",
-            to_uuid(Ulid::new()),
+            "UPDATE model_groups SET routing_policy = $2 WHERE id = $1",
             to_uuid(id.ulid()),
-            Some(to_uuid(self.stack.fx.org.ulid())),
-            None::<uuid::Uuid>,
-            None::<uuid::Uuid>,
-            to_uuid(self.stack.fx.owner.ulid())
+            serde_json::json!({ "flags": ["smart_routing_hints"] })
         )
         .execute(pool)
         .await
         .unwrap();
+        if granted {
+            sqlx::query!(
+                "INSERT INTO grants (id, model_group_id, org_id, team_id, project_id, created_by_user_id) \
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+                to_uuid(Ulid::new()),
+                to_uuid(id.ulid()),
+                Some(to_uuid(self.stack.fx.org.ulid())),
+                None::<uuid::Uuid>,
+                None::<uuid::Uuid>,
+                to_uuid(self.stack.fx.owner.ulid())
+            )
+            .execute(pool)
+            .await
+            .unwrap();
+        }
         id
+    }
+
+    /// Sets the `default_target` column of the gateway-wide router profile `profile` (the single
+    /// source of a profile's default target, design §8.24.1); publish afterwards.
+    pub(in crate::app) async fn set_default_target(&self, profile: &str, target: &str) {
+        sqlx::query!(
+            "UPDATE router_profiles SET default_target = $2 WHERE name = $1 AND owner_org IS NULL",
+            profile,
+            target
+        )
+        .execute(&self.stack.fx.h.pool)
+        .await
+        .unwrap();
     }
 
     pub(in crate::app) async fn wildcard(
@@ -1210,6 +1656,18 @@ impl Rig {
         bump(&mut tx, &ConfigScope::Global).await.unwrap();
         tx.commit().await.unwrap();
         self.stack.running.caught_up(&self.stack.fx).await;
+    }
+
+    /// The principal the rig's key authenticates as.
+    pub(in crate::app) async fn principal(&self) -> Arc<Principal> {
+        let inbound = self.inbound(json!({}), &[]);
+        litellm_app::identity::api_auth::ApiAuthentication::authenticate_inference(
+            &self.svc.auth,
+            inbound.creds.as_ref(),
+            &inbound.ctx,
+        )
+        .await
+        .unwrap()
     }
 
     pub(in crate::app) fn inbound(&self, body: Value, headers: &[(&str, &str)]) -> Inbound {
@@ -1420,11 +1878,20 @@ pub(in crate::app) fn binding(edit: Edit) -> PluginBinding {
 /// The provider id of [`StubChat`].
 pub(crate) const STUB: &str = "stubchat";
 
+/// The key the rig fingerprints prompt-cache prefixes under.
+pub(in crate::app) const PROMPT_CACHE_KEY: [u8; 32] = [5; 32];
+
+/// The provider ids a request-shaping gate keys on, answered by a chat stub.
+pub(in crate::app) const ANTHROPIC_STUB: &str = "anthropic";
+pub(in crate::app) const OPENAI_STUB: &str = "openai";
+
 /// A typed `ChatProvider` injected through the port (plan E-T21-1, the narrow exception to D2):
 /// it returns `Outcome::Complete` with a usage the test chooses, only so that the repository's
 /// settlement arithmetic, headers, cache write and plugin flow run. It imitates no provider's
 /// bytes; real-byte replays belong to Task 33.
 pub(crate) struct StubChat {
+    /// The provider id the stub answers to (`STUB` unless it stands in for a named provider).
+    pub(in crate::app) id: &'static str,
     pub(crate) calls: AtomicUsize,
     pub(in crate::app) usage: litellm_domain::usage::Usage,
     /// The usage the next complete calls report instead of `usage`.
@@ -1455,6 +1922,10 @@ pub(crate) struct StubChat {
     pub(in crate::app) no_prefill: AtomicBool,
     /// What each input token adds to the cost bound the stub reports (zero: a fixed bound).
     pub(in crate::app) bound_per_input_token: Mutex<rust_decimal::Decimal>,
+    /// The assistant messages the next complete calls answer with, one per call (a message that
+    /// carries `tool_calls` makes the call a tool-calling turn); a call with none left answers
+    /// with the plain text `original`.
+    pub(crate) answers: Mutex<VecDeque<Value>>,
 }
 
 /// One step of a scripted upstream stream.
@@ -1519,6 +1990,7 @@ pub(in crate::app) fn default_script(usage: &litellm_domain::usage::Usage) -> Ve
 impl Default for StubChat {
     fn default() -> StubChat {
         StubChat {
+            id: STUB,
             calls: AtomicUsize::new(0),
             usage: litellm_domain::usage::Usage {
                 input_uncached: 10,
@@ -1539,6 +2011,17 @@ impl Default for StubChat {
             stream_options: AtomicBool::new(true),
             no_prefill: AtomicBool::new(false),
             bound_per_input_token: Mutex::new(rust_decimal::Decimal::ZERO),
+            answers: Mutex::new(VecDeque::new()),
+        }
+    }
+}
+
+impl StubChat {
+    /// A stub registered under the provider id `id`.
+    fn named(id: &'static str) -> StubChat {
+        StubChat {
+            id,
+            ..StubChat::default()
         }
     }
 }
@@ -1561,7 +2044,7 @@ impl StubChat {
 
 impl litellm_ports::provider::Provider for StubChat {
     fn id(&self) -> litellm_ports::provider::ProviderId {
-        litellm_ports::provider::ProviderId(STUB.to_owned())
+        litellm_ports::provider::ProviderId(self.id.to_owned())
     }
 
     /// The stub declares 422 as a status it does not bill.
@@ -1746,17 +2229,31 @@ impl litellm_ports::provider::ChatProvider for StubChat {
         if call.request.stream == Some(true) {
             return Box::pin(std::future::ready(Ok(self.stream())));
         }
-        let response = serde_json::from_value(json!({
-            "id": "stub-1", "object": "chat.completion", "created": 1, "model": call.request.model,
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": "original"},
-                         "finish_reason": "stop"}],
-        }));
+        let message = self
+            .answers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front()
+            .unwrap_or_else(|| json!({"role": "assistant", "content": "original"}));
+        let finish_reason = if message.get("tool_calls").is_some() {
+            "tool_calls"
+        } else {
+            "stop"
+        };
         let mut usage = self
             .reported
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
             .unwrap_or_else(|| self.usage.clone());
+        let prompt = usage.input_uncached.saturating_add(usage.cache_read);
+        let response = serde_json::from_value(json!({
+            "id": "stub-1", "object": "chat.completion", "created": 1, "model": call.request.model,
+            "choices": [{"index": 0, "message": message,
+                         "finish_reason": finish_reason}],
+            "usage": {"prompt_tokens": prompt, "completion_tokens": usage.output_text,
+                      "total_tokens": prompt.saturating_add(usage.output_text)},
+        }));
         if self.overflow.load(Ordering::SeqCst) {
             usage.input_uncached = u64::MAX;
             usage.cache_read = 1;
@@ -1882,7 +2379,15 @@ impl Rig {
         field: &str,
         value: serde_json::Value,
     ) {
-        let content = serde_json::json!({ "model_price_overrides": { model: { field: value } } });
+        self.publish_price_content(
+            serde_json::json!({ "model_price_overrides": { model: { field: value } } }),
+        )
+        .await;
+    }
+
+    /// Publishes `content` as the next price-override version (it may also hold
+    /// `org_price_overrides` and `cost_adjustments`) and waits for the snapshot to carry it.
+    pub(in crate::app) async fn publish_price_content(&self, content: serde_json::Value) {
         let mut tx = self.stack.fx.h.pool.begin().await.unwrap();
         let revision = sqlx::query_scalar!(
             r#"INSERT INTO price_override_versions (revision, content)
@@ -1903,20 +2408,80 @@ impl Rig {
     }
 }
 
+/// `seconds` before (negative: after) now.
+pub(in crate::app) fn offset_from_now(seconds: i64) -> jiff::Timestamp {
+    let at = jiff::Timestamp::now()
+        .checked_sub(jiff::SignedDuration::from_secs(seconds))
+        .unwrap();
+    // The ledger stores instants in microseconds.
+    jiff::Timestamp::from_microsecond(at.as_microsecond()).unwrap()
+}
+
+/// An override version holding one margin of `provider` over `window` (start, optional end) and,
+/// when given, the price fields `org_prices` of `model` for `org`.
+/// A margin: the provider, its percentage and the window it holds over.
+pub(in crate::app) type Margin<'a> = (&'a str, &'a str, (jiff::Timestamp, Option<jiff::Timestamp>));
+
+pub(in crate::app) fn price_content(
+    margin: Option<Margin<'_>>,
+    org_prices: Option<(litellm_domain::ids::OrgId, &str, serde_json::Value)>,
+) -> serde_json::Value {
+    let mut content = serde_json::Map::new();
+    if let Some((provider, margin, (from, to))) = margin {
+        content.insert(
+            "cost_adjustments".to_owned(),
+            serde_json::json!([{
+                "id": format!("margin-{provider}"),
+                "provider": provider,
+                "margin": margin,
+                "discount": "0",
+                "effective_from": from.to_string(),
+                "effective_to": to.map(|end| end.to_string()),
+            }]),
+        );
+    }
+    if let Some((org, model, fields)) = org_prices {
+        content.insert(
+            "org_price_overrides".to_owned(),
+            serde_json::json!({ org.to_string(): { model: fields } }),
+        );
+    }
+    serde_json::Value::Object(content)
+}
+
 /// The provider id of [`StubMessages`].
 pub(in crate::app) const STUB_MESSAGES: &str = "stubmessages";
 
 /// A typed `MessagesProvider` injected through the port (same D2 exception as [`StubChat`]): it
 /// yields the stream events a test scripts, only to drive the repository's commit point,
 /// settlement and ending for the Messages protocol. It imitates no provider's bytes.
-#[derive(Default)]
 pub(in crate::app) struct StubMessages {
+    /// The provider id the stub answers to (`STUB_MESSAGES` unless it stands in for a named one).
+    id: &'static str,
     pub(in crate::app) calls: AtomicUsize,
     pub(in crate::app) seen: Mutex<Vec<litellm_protocol::messages::Request>>,
+    /// The upstream model of the deployment each call went to, in call order.
+    pub(in crate::app) served: Mutex<Vec<String>>,
     pub(in crate::app) scripts: Mutex<VecDeque<Vec<Scripted>>>,
 }
 
+impl Default for StubMessages {
+    fn default() -> StubMessages {
+        StubMessages::named(STUB_MESSAGES)
+    }
+}
+
 impl StubMessages {
+    fn named(id: &'static str) -> StubMessages {
+        StubMessages {
+            id,
+            calls: AtomicUsize::new(0),
+            seen: Mutex::default(),
+            served: Mutex::default(),
+            scripts: Mutex::default(),
+        }
+    }
+
     fn ports(self: &Arc<StubMessages>) -> litellm_ports::provider::ProviderPorts {
         litellm_ports::provider::ProviderPorts {
             chat: None,
@@ -1934,7 +2499,7 @@ impl StubMessages {
 
 impl litellm_ports::provider::Provider for StubMessages {
     fn id(&self) -> litellm_ports::provider::ProviderId {
-        litellm_ports::provider::ProviderId(STUB_MESSAGES.to_owned())
+        litellm_ports::provider::ProviderId(self.id.to_owned())
     }
 
     fn capabilities(
@@ -1985,6 +2550,16 @@ impl litellm_ports::provider::MessagesProvider for StubMessages {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(call.request.clone());
+        self.served
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(
+                litellm_ports::provider::upstream_model_of(
+                    call.deployment.row,
+                    call.deployment.captured_model,
+                )
+                .into_owned(),
+            );
         let script = self
             .scripts
             .lock()
@@ -2082,6 +2657,25 @@ impl Rig {
                 delta(json!({"role": "assistant", "content": ""})),
                 delta(json!({"content": "hello"})),
                 Scripted::Stall,
+            ]);
+    }
+
+    /// The next streaming call answers two chunks and then fails upstream with an overload.
+    pub(crate) fn fail_next_stream_midway(&self) {
+        self.stub
+            .scripts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_back(vec![
+                delta(json!({"role": "assistant", "content": ""})),
+                delta(json!({"content": "hello"})),
+                Scripted::Fail(litellm_ports::provider::UpstreamError {
+                    class: litellm_domain::router::UpstreamErrorClass::Overloaded,
+                    status: Some(529),
+                    provider_code: None,
+                    retry_after: None,
+                    sent: true,
+                }),
             ]);
     }
 
@@ -3029,6 +3623,19 @@ impl litellm_app::responses::ResponseStore for CountingStore {
         Result<litellm_ports::responses::SealedBytes, litellm_ports::responses::ResponseStoreError>,
     > {
         self.inner.seal_envelope(team, id, envelope)
+    }
+
+    fn persist_terminal<'a>(
+        &'a self,
+        record: &'a litellm_ports::responses::ResponseRecord,
+    ) -> BoxFuture<
+        'a,
+        Result<
+            litellm_ports::responses::PersistOutcome,
+            litellm_ports::responses::ResponseStoreError,
+        >,
+    > {
+        self.inner.persist_terminal(record)
     }
 
     fn open_envelope<'a>(

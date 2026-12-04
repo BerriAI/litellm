@@ -12,7 +12,7 @@ use litellm_domain::billing::{BillingEvent, BillingOpState, SettlementBasis};
 use litellm_domain::cost::apply::{CostBreakdown, PricingContext, apply};
 use litellm_domain::cost::price::{Adjustments, Prices};
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
-use litellm_domain::ids::{DeploymentId, EventId, InstanceId, OperationId, UserId};
+use litellm_domain::ids::{DeploymentId, EventId, InstanceId, OperationId, OrgId, UserId};
 use litellm_domain::limits::ScopeKind;
 use litellm_domain::money::Money;
 use litellm_domain::usage::Usage;
@@ -949,6 +949,161 @@ async fn backfill_skips_an_event_it_cannot_price() {
         assert_eq!(adjustments.len(), 1);
         assert_eq!(adjustments[0].operation_id, to_uuid(good.ulid()));
         assert_eq!(rig.backfilled_revision().await, 1);
+        rig.close().await;
+    })
+    .await;
+}
+
+impl Rig {
+    /// A model group and a deployment of the fixture organization alone, serving `MODEL`.
+    async fn private_deployment(&self) -> DeploymentId {
+        let org = to_uuid(self.l.tenant.org);
+        let group = Ulid::new();
+        sqlx::query!(
+            "INSERT INTO model_groups (id, owner_org, name) VALUES ($1, $2, $3)",
+            to_uuid(group),
+            org,
+            format!("private-group-{group}")
+        )
+        .execute(&self.l.pool)
+        .await
+        .unwrap();
+        let id = Ulid::new();
+        sqlx::query!(
+            "INSERT INTO deployments (id, model_group_id, owner_org, provider, endpoint, upstream_model)
+             VALUES ($1, $2, $3, 'openai',
+                     '{\"kind\":\"url\",\"base_url\":\"https://api.openai.com\"}'::jsonb, $4)",
+            to_uuid(id),
+            to_uuid(group),
+            org,
+            MODEL
+        )
+        .execute(&self.l.pool)
+        .await
+        .unwrap();
+        DeploymentId::new(id)
+    }
+
+    /// One call of `chat_usage` on `deployment`, admitted as priced at `priced_at` and settled by
+    /// the ledger with no prices.
+    async fn settle_unpriced_priced_at(
+        &self,
+        deployment: DeploymentId,
+        priced_at: jiff::Timestamp,
+    ) -> OperationId {
+        let mut batch = self
+            .l
+            .batch(vec![self.l.budget(ScopeKind::Team, monthly("100"))], "1");
+        batch.ops[0].deployment = Some(deployment);
+        batch.ops[0].provider = Some("openai".to_owned());
+        batch.ops[0].priced_at = priced_at;
+        let admitted = self.l.repo.admit(batch).await.unwrap();
+        let op = admitted.ops[0].id;
+        let dispatched = self
+            .l
+            .repo
+            .dispatch(&[op], InstanceId::new(Ulid::new()))
+            .await
+            .unwrap();
+        let item = self.unpriced_item(
+            op,
+            deployment,
+            chat_usage(),
+            admitted.ops[0].event_at,
+            false,
+            SettlementBasis::Authoritative,
+        );
+        settle_item(&self.l, Some(dispatched.lease), item)
+            .await
+            .unwrap();
+        op
+    }
+
+    /// What the adjustment event of `op` came to.
+    async fn adjusted_cost(&self, op: OperationId) -> Decimal {
+        sqlx::query_scalar!(
+            r#"SELECT cost FROM spend_events
+                WHERE kind = 'spend_adjustment' AND operation_id = $1"#,
+            to_uuid(op.ulid())
+        )
+        .fetch_one(&self.l.pool)
+        .await
+        .unwrap()
+    }
+}
+
+/// The override version both backfill cases publish: the gateway-wide rates of `both_priced`, the
+/// fixture organization's own (1e-6 per token both ways) and a margin of 100% on `openai` that
+/// ended an hour ago.
+fn margin_and_org_prices(rig: &Rig) -> serde_json::Value {
+    let now = jiff::Timestamp::now();
+    let at = |seconds: i64| {
+        now.checked_add(jiff::SignedDuration::from_secs(seconds))
+            .unwrap()
+            .to_string()
+    };
+    serde_json::json!({
+        "model_price_overrides": { MODEL: both_priced() },
+        "org_price_overrides": {
+            OrgId::new(rig.l.tenant.org).to_string(): { MODEL: {
+                "mode": "chat",
+                "input_cost_per_token": 0.000001,
+                "output_cost_per_token": 0.000001
+            } }
+        },
+        "cost_adjustments": [{
+            "id": "backfill-margin",
+            "provider": "openai",
+            "margin": "1",
+            "discount": "0",
+            "effective_from": at(-7200),
+            "effective_to": at(-3600)
+        }]
+    })
+}
+
+#[tokio::test]
+async fn backfill_charges_what_settlement_would_with_an_org_override_and_the_margin_of_the_pricing_instant()
+ {
+    bounded(async {
+        let rig = Rig::open("pricing_org_margin").await;
+        let private = rig.private_deployment().await;
+        let ninety_minutes_ago = ts_from_micros(
+            (jiff::Timestamp::now() - jiff::SignedDuration::from_secs(5400)).as_microsecond(),
+        )
+        .unwrap();
+        // Priced while the margin was in force; it ended before the event settled.
+        let marked = rig
+            .settle_unpriced_priced_at(private, ninety_minutes_ago)
+            .await;
+        // Priced after the margin ended, on the gateway-wide deployment.
+        let plain = rig
+            .settle_unpriced_priced_at(
+                rig.deployment,
+                ts_from_micros(jiff::Timestamp::now().as_microsecond()).unwrap(),
+            )
+            .await;
+        let content = margin_and_org_prices(&rig);
+        sqlx::query!(
+            "INSERT INTO price_override_versions (revision, content) VALUES (1, $1)",
+            content
+        )
+        .execute(&rig.l.pool)
+        .await
+        .unwrap();
+        let lease = rig.elect(1).await;
+        rig.job(MONTH).run_once(&lease).await.unwrap();
+
+        assert_eq!(
+            rig.adjusted_cost(marked).await,
+            dec("0.0022"),
+            "the organization's rates (0.0011) with the margin of the instant it was priced at"
+        );
+        assert_eq!(
+            rig.adjusted_cost(plain).await,
+            full_cost(),
+            "an event priced after the margin ended gets the gateway rates and no markup"
+        );
         rig.close().await;
     })
     .await;

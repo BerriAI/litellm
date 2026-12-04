@@ -2,6 +2,8 @@
 //! registry of compiled-in implementations and the ports a spec's declared services fill. The
 //! images and audio services of a spec without `native` speak the OpenAI wire.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -13,17 +15,19 @@ use litellm_domain::decisions::ir::{IrRequest, IrResponse};
 use litellm_domain::money::Quantity;
 use litellm_domain::router::{Timeouts, UpstreamErrorClass};
 use litellm_domain::usage::{ServiceUnit, Usage, UsageSource};
+use litellm_infra_http::HttpDocumentFetcher;
+use litellm_ports::config::DeploymentRow;
 use litellm_ports::decisions::{
     DecisionsCall, DecisionsCaps, DecisionsProvider, ExtractionCall, ExtractionProvider,
     ImageLimits,
 };
-use litellm_ports::media::{image_unit, pixels_of};
+use litellm_ports::media::{DocumentFetcher, FetchScope, image_unit, pixels_of};
 use litellm_ports::provider::{
     AudioProvider, BatchesProvider, Call, CallResult, CancelAck, Created, DeleteOutcome,
-    DeploymentView, FilesProvider, ImageStreamEvent, ImagesProvider, JobPoll, ModerationsProvider,
-    OcrProvider, Outcome, ProviderFuture, ProviderJobRef, ProviderResourceRef, RerankProvider,
-    ResolvedCredentials, StreamItem, UnaryResult, Upload, UploadPart, UpstreamError, VideoProvider,
-    VideoRequest,
+    DeploymentView, FilesProvider, ImageStreamEvent, ImagesProvider, JobPoll, ModelFlags,
+    ModerationsProvider, OcrProvider, Outcome, ProviderFuture, ProviderJobRef, ProviderResourceRef,
+    RerankProvider, ResolvedCredentials, StreamItem, UnaryResult, Upload, UploadPart,
+    UpstreamError, VideoProvider, VideoRequest,
 };
 use litellm_ports::search::SearchProvider;
 use litellm_protocol::decisions::ExtractionResponse;
@@ -36,7 +40,8 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::adapter::{
-    ANY_CONTENT, CompatAdapter, JSON, ResourcePath, ResourceRequest, ServiceBody,
+    ANY_CONTENT, CompatAdapter, JSON, Outbound, ResourcePath, ResourceRequest, ServiceBody,
+    is_plain_segment,
 };
 use crate::deadline::{attempt_deadline, complete_by, stream_by};
 use crate::decisions::{Wire, answer, extraction_answer, request_body};
@@ -48,6 +53,7 @@ use crate::spec::{ServiceUnits, SpecService, model_of};
 use crate::stream::MAX_NDJSON_LINE_BYTES;
 use crate::transport::PodRoute;
 
+const IMAGE_FIELDS: [&str; 2] = ["image", "image[]"];
 const IMAGE_EDIT_FIELDS: [&str; 3] = ["image", "image[]", MASK];
 const IMAGE_VARIATION_FIELDS: [&str; 1] = ["image"];
 const AUDIO_FIELDS: [&str; 1] = ["file"];
@@ -55,6 +61,7 @@ const OCTET_STREAM: &str = "application/octet-stream";
 const MASK: &str = "mask";
 const SSE: &str = "sse";
 const POLL_INTERVAL: Duration = Duration::from_millis(1500);
+const CLEANUP_WINDOW: Duration = Duration::from_secs(10);
 const MAX_POLLS: u32 = 200;
 const ANNOTATION_FIELDS: [&str; 2] = ["bbox_annotation_format", "document_annotation_format"];
 
@@ -100,9 +107,29 @@ pub trait ServiceImpl: Send + Sync {
         request
     }
 
+    /// Whether the upstream route can be built for `model`; a model that cannot be carried in it
+    /// is refused before anything is sent.
+    fn serves_model(&self, _model: &str) -> bool {
+        true
+    }
+
+    /// The whole path on the deployment's host that serves `model`, when it is not below the
+    /// service's declared path (`base_path` is the path of the deployment's base URL).
+    fn absolute_path(&self, _base_path: &str, _model: &str) -> Option<String> {
+        None
+    }
+
     /// The model the request body names for the deployment's `model`.
     fn request_model(&self, model: &str) -> String {
         model.to_owned()
+    }
+
+    /// Where the job `job` of a video service is polled when that is not below the service's
+    /// declared path: path segments from the root of the deployment's host and a query (a task
+    /// path such as `/api/v1/tasks/{id}`, or a query parameter that names the job). The URL is
+    /// built on the deployment's own origin, so the key goes to no other host.
+    fn job_location(&self, _job: &str) -> Option<JobLocation> {
+        None
     }
 
     fn cancel_segments(&self, id: &str) -> Vec<String> {
@@ -173,6 +200,91 @@ pub trait ServiceImpl: Send + Sync {
     fn form_fields(&self, fields: Value) -> Result<Value, UpstreamError> {
         Ok(fields)
     }
+
+    /// Whether an edit's files are read whole, within `MAX_BUFFERED_EDIT_BYTES`, and written into
+    /// the JSON body `edit_request` builds instead of streamed as multipart parts.
+    fn buffers_upload(&self) -> bool {
+        false
+    }
+
+    /// The JSON body of an edit from its canonical fields and its buffered `image` parts.
+    fn edit_request(
+        &self,
+        _fields: Value,
+        _images: Vec<BufferedFile>,
+    ) -> Result<Value, UpstreamError> {
+        Err(refusal(UpstreamErrorClass::BadRequest))
+    }
+
+    /// Whether the answer of a speech call is the address of the audio, not the audio: the
+    /// engine then fetches it without the vendor credential, through the outbound URL policy,
+    /// when `result_url_allowed` allows the address.
+    fn fetches_result(&self) -> bool {
+        false
+    }
+
+    /// Whether the audio may be fetched at `url`. Every other address is refused, the call has
+    /// already run, so the failure is a sent one.
+    fn result_url_allowed(&self, _url: &Url) -> bool {
+        false
+    }
+
+    /// Where the audio of a transcription is stored before its job is created, when the upstream
+    /// takes the file in a call of its own: path segments from the root of the deployment's host.
+    /// Such a transcription is `upload_location`, `uploaded`, `staged_request`, the submit and the
+    /// polls (`polls`, `PollStep::Fetch`, `poll_finished`), `staged_response`, then
+    /// `staged_cleanup`.
+    fn upload_location(&self) -> Option<JobLocation> {
+        None
+    }
+
+    /// The id the upstream gave the stored audio, from the answer of the upload.
+    fn uploaded(&self, _wire: Bytes) -> Result<String, UpstreamError> {
+        Err(refusal(UpstreamErrorClass::Server))
+    }
+
+    /// The JSON body that creates the job from the upstream fields `form_fields` validated and the
+    /// id of the stored audio.
+    fn staged_request(&self, _fields: Value, _file: &str) -> Result<Value, UpstreamError> {
+        Err(refusal(UpstreamErrorClass::BadRequest))
+    }
+
+    /// The document `staged_response` reads, from the poll answer `held` that said the job is done
+    /// and the answer of the read `PollStep::Fetch` named.
+    fn poll_finished(&self, _held: Bytes, _polled: Bytes) -> Result<Bytes, UpstreamError> {
+        Err(refusal(UpstreamErrorClass::Server))
+    }
+
+    /// The canonical transcription from the document `poll_finished` built, shaped by the
+    /// canonical request (its `response_format`).
+    fn staged_response(&self, _answer: Bytes, _request: &Value) -> Result<Bytes, UpstreamError> {
+        Err(refusal(UpstreamErrorClass::Server))
+    }
+
+    /// What is deleted once the transcription ended, in order, whether it succeeded or not: the
+    /// job (when the submit answer `submitted` named one) and the stored audio `file`.
+    fn staged_cleanup(&self, _file: &str, _submitted: Option<&Bytes>) -> Vec<JobLocation> {
+        Vec::new()
+    }
+
+    /// Whether the upstream prices a transcription's audio seconds on its output side as well: the
+    /// seconds are then bounded and settled as input and as output seconds.
+    fn bills_output_seconds(&self) -> bool {
+        false
+    }
+}
+
+/// The largest result the engine fetches on a vendor's link.
+pub const MAX_FETCHED_RESULT_BYTES: usize = 64 * 1024 * 1024;
+
+/// The largest total of file bytes an edit that is read whole may carry; one byte more and the
+/// call is refused, no file is cut short.
+pub const MAX_BUFFERED_EDIT_BYTES: usize = 32 * 1024 * 1024;
+
+/// One uploaded file, read whole.
+pub struct BufferedFile {
+    pub content_type: Option<String>,
+    pub bytes: Bytes,
 }
 
 pub struct RawBody {
@@ -188,6 +300,44 @@ pub struct ServiceTarget {
     pub query: Vec<(String, String)>,
 }
 
+/// The poll address of a video job on the deployment's host (`ServiceImpl::job_location`).
+pub struct JobLocation {
+    pub segments: Vec<String>,
+    pub query: Vec<(String, String)>,
+}
+
+/// `location` on the origin of `base`: the id and every other segment is one escaped path segment
+/// that cannot change the path.
+fn job_url(base: &Url, location: &JobLocation) -> Result<Url, UpstreamError> {
+    if !location
+        .segments
+        .iter()
+        .all(|segment| is_plain_segment(segment))
+    {
+        return Err(refusal(UpstreamErrorClass::BadRequest));
+    }
+    let mut url = base.clone();
+    url.set_query(None);
+    url.path_segments_mut()
+        .map_err(|()| refusal(UpstreamErrorClass::Server))?
+        .clear()
+        .extend(&location.segments);
+    if !location.query.is_empty() {
+        url.query_pairs_mut().extend_pairs(&location.query);
+    }
+    Ok(url)
+}
+
+/// The whole path on the deployment's host a native service names for `d`'s model, as a URL on the
+/// deployment's origin.
+fn host_path_url(native: Option<&dyn ServiceImpl>, d: &DeploymentView<'_>) -> Option<Url> {
+    let path = native?.absolute_path(d.base_url.path(), &model_of(d))?;
+    let mut url = d.base_url.clone();
+    url.set_path(&path);
+    url.set_query(None);
+    Some(url)
+}
+
 /// Where the first poll reads: a URL the upstream named, or segments below the service path of the
 /// deployment.
 pub enum PollTarget {
@@ -196,11 +346,13 @@ pub enum PollTarget {
 }
 
 /// What one poll answer says: the job still runs, its result lives at another URL the next poll
-/// reads (held to the deployment's origin like the first), or it is done with the canonical
-/// response.
+/// reads (held to the deployment's origin like the first), the job is done and its result is read
+/// at `target` (the answer `held` is handed to `ServiceImpl::poll_finished` with that read), or it
+/// is done with the canonical response.
 pub enum PollStep {
     Running,
     Next(String),
+    Fetch { target: PollTarget, held: Bytes },
     Done(Bytes),
 }
 
@@ -688,61 +840,117 @@ impl CompatAdapter {
         target: &ServiceTarget,
     ) -> Result<Bytes, UpstreamError> {
         let native = self.native(service)?;
-        let out = match native.filter(|native| native.polls()) {
-            Some(native) => {
-                let segments = native.submit_path(&model_of(env.d))?;
-                let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
-                let target = ResourceRequest {
-                    method: Method::POST,
-                    path: ResourcePath::Under(&segments),
-                    query: &[],
-                    accept: JSON,
-                    streaming: false,
-                };
-                self.resource_outbound(env.d, env.credentials, env.route, service, &target, body)?
-            }
-            None => {
-                let by_model = if target.segments.is_empty() {
-                    native.map_or_else(Vec::new, |native| native.model_segments(&model_of(env.d)))
-                } else {
-                    Vec::new()
-                };
-                let segments: Vec<&str> = target
-                    .segments
-                    .iter()
-                    .chain(&by_model)
-                    .map(String::as_str)
-                    .collect();
-                let query: Vec<(&str, &str)> = target
-                    .query
-                    .iter()
-                    .map(|(name, value)| (name.as_str(), value.as_str()))
-                    .collect();
-                let accept = if service == SpecService::AudioSpeech
-                    || native.is_some_and(|native| native.binary_answer())
-                {
-                    ANY_CONTENT
-                } else {
-                    JSON
-                };
-                let request = ResourceRequest {
-                    method: Method::POST,
-                    path: ResourcePath::Under(&segments),
-                    query: &query,
-                    accept,
-                    streaming: false,
-                };
-                self.resource_outbound(env.d, env.credentials, env.route, service, &request, body)?
-            }
+        if let Some(native) = native.filter(|native| native.polls()) {
+            let submitted = self.submit_job(env, service, native, body).await?;
+            return self.poll_job(env, service, native, submitted).await;
+        }
+        let by_model = if target.segments.is_empty() {
+            native.map_or_else(Vec::new, |native| native.model_segments(&model_of(env.d)))
+        } else {
+            Vec::new()
         };
+        let segments: Vec<&str> = target
+            .segments
+            .iter()
+            .chain(&by_model)
+            .map(String::as_str)
+            .collect();
+        let query: Vec<(&str, &str)> = target
+            .query
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        let accept = if service == SpecService::AudioSpeech
+            || native.is_some_and(|native| native.binary_answer())
+        {
+            ANY_CONTENT
+        } else {
+            JSON
+        };
+        let on_host = host_path_url(native, env.d);
+        let request = ResourceRequest {
+            method: Method::POST,
+            path: match &on_host {
+                Some(url) => ResourcePath::Vendor(url),
+                None => ResourcePath::Under(&segments),
+            },
+            query: &query,
+            accept,
+            streaming: false,
+        };
+        let out =
+            self.resource_outbound(env.d, env.credentials, env.route, service, &request, body)?;
         let wire = self
             .exchange(out, service.protocol(), &env.timeouts, env.budget)
             .await?;
         match native {
-            Some(native) if native.polls() => self.poll_job(env, service, native, wire).await,
             Some(native) => native.response(wire),
             None => Ok(wire),
         }
+    }
+
+    /// The answer of the call that creates the job a polling service runs, below the segments the
+    /// native names for the deployment's model.
+    async fn submit_job(
+        &self,
+        env: &Env<'_>,
+        service: SpecService,
+        native: &dyn ServiceImpl,
+        body: ServiceBody,
+    ) -> Result<Bytes, UpstreamError> {
+        let segments = native.submit_path(&model_of(env.d))?;
+        let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
+        let target = ResourceRequest {
+            method: Method::POST,
+            path: ResourcePath::Under(&segments),
+            query: &[],
+            accept: JSON,
+            streaming: false,
+        };
+        let out =
+            self.resource_outbound(env.d, env.credentials, env.route, service, &target, body)?;
+        self.exchange(out, service.protocol(), &env.timeouts, env.budget)
+            .await
+    }
+
+    /// The result a speech answer names by address: fetched by the outbound URL policy of the
+    /// deployment's scope (an organization's is public-only), with no credential and no redirect,
+    /// from an address the native allows, within the attempt's window and
+    /// `MAX_FETCHED_RESULT_BYTES`. The synthesis already ran, so every failure here is a sent one.
+    async fn fetch_result(
+        &self,
+        env: &Env<'_>,
+        native: &dyn ServiceImpl,
+        answer: &Bytes,
+    ) -> Result<Bytes, UpstreamError> {
+        let url = std::str::from_utf8(answer)
+            .ok()
+            .and_then(|text| Url::parse(text).ok())
+            .ok_or_else(malformed)?;
+        if !native.result_url_allowed(&url) {
+            tracing::error!(spec = %self.spec().spec().id, "compat_result_address_refused");
+            return Err(sent_failure(UpstreamErrorClass::Server));
+        }
+        let scope = env
+            .d
+            .row
+            .owner_org
+            .map_or(FetchScope::Platform, FetchScope::Org);
+        let fetcher =
+            HttpDocumentFetcher::new(Arc::new(self.http.clone()), self.global_policy.clone());
+        let deadline = attempt_deadline(Instant::now(), env.timeouts.total_non_stream, env.budget);
+        let fetch = async {
+            let max = u64::try_from(MAX_FETCHED_RESULT_BYTES).unwrap_or(u64::MAX);
+            fetcher
+                .fetch(scope, &url, max)
+                .await
+                .map(|fetched| fetched.data)
+                .map_err(|error| {
+                    tracing::warn!(%error, "compat_result_fetch_failed");
+                    sent_failure(UpstreamErrorClass::Server)
+                })
+        };
+        complete_by(fetch, deadline).await
     }
 
     /// Polls the job a submit answer started until it is done, within the attempt's window and at
@@ -755,6 +963,7 @@ impl CompatAdapter {
         submitted: Bytes,
     ) -> Result<Bytes, UpstreamError> {
         let mut location = native.polling_url(submitted)?;
+        let mut held: Option<Bytes> = None;
         let deadline = attempt_deadline(Instant::now(), env.timeouts.total_non_stream, env.budget);
         let polling = async {
             for _ in 0..MAX_POLLS {
@@ -791,8 +1000,19 @@ impl CompatAdapter {
                     .exchange(out, service.protocol(), &env.timeouts, env.budget)
                     .await
                     .map_err(sent)?;
-                match native.poll_result(wire)? {
+                let step = match held.take() {
+                    Some(held) => PollStep::Done(native.poll_finished(held, wire)?),
+                    None => native.poll_result(wire)?,
+                };
+                match step {
                     PollStep::Done(done) => return Ok(done),
+                    PollStep::Fetch {
+                        target,
+                        held: carried,
+                    } => {
+                        held = Some(carried);
+                        location = target;
+                    }
                     PollStep::Next(next) => {
                         if matches!(&location, PollTarget::Url(current) if *current == next) {
                             return Err(malformed());
@@ -853,6 +1073,44 @@ impl CompatAdapter {
         let usage = image_usage(units, &tier, &response, tier.input_images);
         Ok(Outcome::Complete(response, usage))
     }
+}
+
+/// The `image` parts of an edit read whole. Any other part (a mask) is refused before a byte is
+/// read, and a total over `MAX_BUFFERED_EDIT_BYTES` is refused, never truncated.
+async fn buffer_images(
+    files: Vec<UploadPart>,
+    cancel: &CancellationToken,
+) -> Result<Vec<BufferedFile>, UpstreamError> {
+    if files
+        .iter()
+        .any(|part| !IMAGE_FIELDS.contains(&part.field.as_str()))
+    {
+        return Err(refusal(UpstreamErrorClass::BadRequest));
+    }
+    let mut total = 0usize;
+    let mut images = Vec::with_capacity(files.len());
+    for part in files {
+        let mut body = part.body;
+        let mut bytes = Vec::new();
+        loop {
+            let next = cancel
+                .run_until_cancelled(body.next())
+                .await
+                .ok_or_else(|| refusal(UpstreamErrorClass::Connection))?;
+            let Some(chunk) = next else { break };
+            let chunk = chunk.map_err(|_| refusal(UpstreamErrorClass::BadRequest))?;
+            total = total.saturating_add(chunk.len());
+            if total > MAX_BUFFERED_EDIT_BYTES {
+                return Err(refusal(UpstreamErrorClass::BadRequest));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        images.push(BufferedFile {
+            content_type: part.content_type,
+            bytes: Bytes::from(bytes),
+        });
+    }
+    Ok(images)
 }
 
 struct ImageTier {
@@ -929,6 +1187,396 @@ fn transcript_usage(units: ServiceUnits, response: &audio::TranscriptionResponse
     }))
 }
 
+impl CompatAdapter {
+    /// A transcription whose audio the upstream stores first: the request is validated, the audio
+    /// is streamed to the upstream's store (within `MAX_UPLOAD_BYTES`, never buffered), the job is
+    /// created from the stored audio's id and polled, and the stored audio and the job are deleted
+    /// afterwards whatever the outcome, a cancelled call included. Once the upload went, every
+    /// failure is a sent one.
+    ///
+    /// The upload, once sent, is not interrupted (user ruling 2026-12-04): it runs in a task of
+    /// its own to its answer within the attempt's limit, whatever the caller does. When the call
+    /// was cancelled or went away by then, that task deletes the stored audio and the call ends as
+    /// cancelled, so no stored audio is left at the upstream.
+    async fn staged_transcription(
+        &self,
+        env: &Env<'_>,
+        native: &'static dyn ServiceImpl,
+        fields: &audio::TranscriptionRequest,
+        files: Vec<UploadPart>,
+    ) -> Result<Outcome<audio::TranscriptionResponse, audio::TranscriptEvent>, UpstreamError> {
+        let service = SpecService::AudioTranscription;
+        let location = native
+            .upload_location()
+            .ok_or_else(|| self.unserved_error(service))?;
+        let canonical =
+            serde_json::to_value(fields).map_err(|_| refusal(UpstreamErrorClass::Server))?;
+        let wire_fields = native.form_fields(canonical.clone())?;
+        let stored_at = job_url(env.d.base_url, &location)?;
+        let uninterrupted = Env {
+            cancel: CancellationToken::new(),
+            ..*env
+        };
+        let body = self.upload(
+            &uninterrupted,
+            &serde_json::Map::new(),
+            files,
+            &AUDIO_FIELDS,
+        )?;
+        let target = ResourceRequest {
+            method: Method::POST,
+            path: ResourcePath::Vendor(&stored_at),
+            query: &[],
+            accept: JSON,
+            streaming: false,
+        };
+        let out =
+            self.resource_outbound(env.d, env.credentials, env.route, service, &target, body)?;
+        let owner = StagedOwner::of(self, env, service, native);
+        let (handoff, delivered) = tokio::sync::oneshot::channel();
+        tokio::spawn(staged_upload(owner, out, env.cancel.clone(), handoff));
+        let file = match delivered.await {
+            Ok(Ok(uploaded)) => uploaded.adopt(),
+            Ok(Err(error)) => return Err(error),
+            Err(_) => return Err(sent_failure(UpstreamErrorClass::Server)),
+        };
+        let mut staged = StagedCleanup {
+            adapter: self,
+            env,
+            service,
+            native,
+            file: &file,
+            submitted: None,
+            armed: true,
+        };
+        let answer = async {
+            let body = json_body(&native.staged_request(wire_fields, &file)?)?;
+            let created = self.submit_job(env, service, native, body).await?;
+            staged.submitted = Some(created.clone());
+            self.poll_job(env, service, native, created).await
+        }
+        .await;
+        staged.finish().await;
+        let shaped = native
+            .staged_response(answer.map_err(sent)?, &canonical)
+            .map_err(sent)?;
+        let response: audio::TranscriptionResponse = parse_json(&shaped)?;
+        let units = self.units(service).unwrap_or(ServiceUnits::Seconds);
+        let mut usage = transcript_usage(units, &response);
+        if native.bills_output_seconds()
+            && let Some(seconds) = usage.service.get(&ServiceUnit::AudioInSeconds).copied()
+        {
+            usage.service.insert(ServiceUnit::AudioOutSeconds, seconds);
+        }
+        Ok(Outcome::Complete(response, usage))
+    }
+}
+
+/// One delete of a staged transcription, built and ready to send.
+struct StagedDelete {
+    path: String,
+    out: Outbound,
+}
+
+/// What a staged transcription left at the upstream. `finish` deletes it inline when the call
+/// ended; a guard dropped while armed (the call was cancelled) hands the same deletes to a
+/// detached task, so the upstream's job and stored audio never outlive a client that went away.
+struct StagedCleanup<'a, 'e> {
+    adapter: &'a CompatAdapter,
+    env: &'a Env<'e>,
+    service: SpecService,
+    native: &'a dyn ServiceImpl,
+    file: &'a str,
+    submitted: Option<Bytes>,
+    armed: bool,
+}
+
+/// The deletes `native` names for `file` (and the job `submitted`, if any), in its order. A
+/// delete that cannot be built is logged and skipped.
+fn staged_deletes(
+    adapter: &CompatAdapter,
+    env: &Env<'_>,
+    service: SpecService,
+    native: &dyn ServiceImpl,
+    file: &str,
+    submitted: Option<&Bytes>,
+) -> Vec<StagedDelete> {
+    let mut deletes = Vec::new();
+    for location in native.staged_cleanup(file, submitted) {
+        let built = job_url(env.d.base_url, &location).and_then(|url| {
+            let target = ResourceRequest {
+                method: Method::DELETE,
+                path: ResourcePath::Vendor(&url),
+                query: &[],
+                accept: JSON,
+                streaming: false,
+            };
+            adapter
+                .resource_outbound(
+                    env.d,
+                    env.credentials,
+                    env.route,
+                    service,
+                    &target,
+                    ServiceBody::Empty,
+                )
+                .map(|out| StagedDelete {
+                    path: url.path().to_owned(),
+                    out,
+                })
+        });
+        match built {
+            Ok(delete) => deletes.push(delete),
+            Err(error) => tracing::warn!(
+                spec = %adapter.spec().spec().id,
+                file = %file,
+                class = ?error.class,
+                "compat_staged_cleanup_failed"
+            ),
+        }
+    }
+    deletes
+}
+
+/// The parts of a staged transcription's call its upload task owns: the upload outlives a caller
+/// that went away, so what deletes the stored audio cannot borrow from the call.
+struct StagedOwner {
+    adapter: CompatAdapter,
+    row: DeploymentRow,
+    captured_model: Option<String>,
+    base_url: Url,
+    provider_params: BTreeMap<String, String>,
+    flags: Option<ModelFlags>,
+    credentials: ResolvedCredentials,
+    session: Option<String>,
+    attempt_index: u16,
+    timeouts: Timeouts,
+    budget: Instant,
+    service: SpecService,
+    native: &'static dyn ServiceImpl,
+}
+
+impl StagedOwner {
+    fn of(
+        adapter: &CompatAdapter,
+        env: &Env<'_>,
+        service: SpecService,
+        native: &'static dyn ServiceImpl,
+    ) -> StagedOwner {
+        StagedOwner {
+            adapter: adapter.clone(),
+            row: env.d.row.clone(),
+            captured_model: env.d.captured_model.map(str::to_owned),
+            base_url: env.d.base_url.clone(),
+            provider_params: env.d.provider_params.clone(),
+            flags: env.d.flags,
+            credentials: env.credentials.clone(),
+            session: env.route.session.map(str::to_owned),
+            attempt_index: env.route.attempt_index,
+            timeouts: env.timeouts,
+            budget: env.budget,
+            service,
+            native,
+        }
+    }
+
+    /// Deletes the stored audio `file` within `CLEANUP_WINDOW`; nothing else was created.
+    async fn delete(self, file: String) {
+        let d = DeploymentView {
+            row: &self.row,
+            captured_model: self.captured_model.as_deref(),
+            base_url: &self.base_url,
+            provider_params: &self.provider_params,
+            flags: self.flags,
+        };
+        let env = Env {
+            d: &d,
+            credentials: &self.credentials,
+            timeouts: self.timeouts,
+            budget: self.budget,
+            route: PodRoute {
+                session: self.session.as_deref(),
+                attempt_index: self.attempt_index,
+            },
+            cancel: CancellationToken::new(),
+        };
+        let deletes = staged_deletes(&self.adapter, &env, self.service, self.native, &file, None);
+        let spec = self.adapter.spec().spec().id.clone();
+        send_staged_deletes(spec, file, deletes, self.timeouts).await;
+    }
+}
+
+/// The stored audio's id handed from the upload task to the call. Dropped undelivered (the call
+/// went away between the send and the receive), it deletes the stored audio from a detached task.
+struct UploadedFile {
+    file: String,
+    owner: Option<StagedOwner>,
+}
+
+impl UploadedFile {
+    /// The id, now the call's own to clean up.
+    fn adopt(mut self) -> String {
+        self.owner = None;
+        std::mem::take(&mut self.file)
+    }
+}
+
+impl Drop for UploadedFile {
+    fn drop(&mut self) {
+        let Some(owner) = self.owner.take() else {
+            return;
+        };
+        let file = std::mem::take(&mut self.file);
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(owner.delete(file));
+            }
+            Err(_) => tracing::error!(
+                spec = %owner.adapter.spec().spec().id,
+                file = %file,
+                "compat_staged_cleanup_not_spawned"
+            ),
+        }
+    }
+}
+
+/// Sends the upload and reads the stored audio's id within the attempt's limit, never cut short
+/// by the caller. A call cancelled or gone by then gets its stored audio deleted here and ends as
+/// cancelled; otherwise the id is handed over.
+async fn staged_upload(
+    owner: StagedOwner,
+    out: Outbound,
+    cancel: CancellationToken,
+    handoff: tokio::sync::oneshot::Sender<Result<UploadedFile, UpstreamError>>,
+) {
+    let stored = owner
+        .adapter
+        .exchange(out, None, &owner.timeouts, owner.budget)
+        .await
+        .and_then(|stored| owner.native.uploaded(stored));
+    let file = match stored {
+        Ok(file) => file,
+        Err(error) => {
+            if handoff.send(Err(error)).is_err() {
+                tracing::debug!(
+                    spec = %owner.adapter.spec().spec().id,
+                    "compat_staged_upload_failed_after_the_call_went_away"
+                );
+            }
+            return;
+        }
+    };
+    if cancel.is_cancelled() || handoff.is_closed() {
+        tracing::info!(
+            spec = %owner.adapter.spec().spec().id,
+            file = %file,
+            "compat_staged_upload_cancelled"
+        );
+        owner.delete(file).await;
+        if handoff
+            .send(Err(sent_failure(UpstreamErrorClass::Connection)))
+            .is_err()
+        {
+            tracing::debug!("compat_staged_upload_cancelled_after_the_call_went_away");
+        }
+        return;
+    }
+    let uploaded = UploadedFile {
+        file,
+        owner: Some(owner),
+    };
+    if let Err(Ok(mut undelivered)) = handoff.send(Ok(uploaded))
+        && let Some(owner) = undelivered.owner.take()
+    {
+        owner.delete(std::mem::take(&mut undelivered.file)).await;
+    }
+}
+
+impl StagedCleanup<'_, '_> {
+    fn deletes(&self) -> Vec<StagedDelete> {
+        staged_deletes(
+            self.adapter,
+            self.env,
+            self.service,
+            self.native,
+            self.file,
+            self.submitted.as_ref(),
+        )
+    }
+
+    fn sender(&self, deletes: Vec<StagedDelete>) -> impl Future<Output = ()> + Send + use<> {
+        send_staged_deletes(
+            self.adapter.spec().spec().id.clone(),
+            self.file.to_owned(),
+            deletes,
+            self.env.timeouts,
+        )
+    }
+
+    /// Deletes inline, within a window of its own (the request's may be spent by then).
+    async fn finish(mut self) {
+        self.armed = false;
+        let deletes = self.deletes();
+        self.sender(deletes).await;
+    }
+}
+
+impl Drop for StagedCleanup<'_, '_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let deletes = self.deletes();
+        let sending = self.sender(deletes);
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(sending);
+            }
+            Err(_) => tracing::error!(
+                spec = %self.adapter.spec().spec().id,
+                file = %self.file,
+                "compat_staged_cleanup_not_spawned"
+            ),
+        }
+    }
+}
+
+/// Sends the deletes one after another within `CLEANUP_WINDOW` in all. A 404 means the object is
+/// gone already; any other failure is logged with the paths (which carry the job and file ids),
+/// never an error of the call.
+async fn send_staged_deletes(
+    spec: String,
+    file: String,
+    deletes: Vec<StagedDelete>,
+    timeouts: Timeouts,
+) {
+    let deadline = Instant::now()
+        .checked_add(CLEANUP_WINDOW)
+        .unwrap_or_else(Instant::now);
+    for StagedDelete { path, out } in deletes {
+        let attempt = async {
+            let sent = out.transport.send(out.request, &timeouts).await?;
+            match sent.response.status.as_u16() {
+                status if sent.response.status.is_success() || status == NOT_FOUND => Ok(()),
+                status => Err(UpstreamError {
+                    status: Some(status),
+                    ..sent_failure(UpstreamErrorClass::Server)
+                }),
+            }
+        };
+        if let Err(error) = complete_by(attempt, deadline).await {
+            tracing::warn!(
+                spec = %spec,
+                file = %file,
+                path = %path,
+                class = ?error.class,
+                status = ?error.status,
+                "compat_staged_cleanup_failed"
+            );
+        }
+    }
+}
+
 impl ImagesProvider for CompatAdapter {
     fn generate<'a>(
         &'a self,
@@ -989,7 +1637,19 @@ impl ImagesProvider for CompatAdapter {
                 quality: fields.quality.clone(),
                 input_images: u64::try_from(inputs).ok(),
             };
-            let body = self.upload(&env, &fields, files, &IMAGE_EDIT_FIELDS)?;
+            let body = match self
+                .native(SpecService::ImagesEdit)?
+                .filter(|native| native.buffers_upload())
+            {
+                Some(native) => {
+                    let canonical = serde_json::to_value(&fields)
+                        .map_err(|_| refusal(UpstreamErrorClass::Server))?;
+                    let images = buffer_images(files, &env.cancel).await?;
+                    let wire = native.edit_request(canonical, images)?;
+                    json_body(&wire)?
+                }
+                None => self.upload(&env, &fields, files, &IMAGE_EDIT_FIELDS)?,
+            };
             self.image_call(
                 &env,
                 SpecService::ImagesEdit,
@@ -1047,6 +1707,14 @@ impl AudioProvider for CompatAdapter {
             }
             fields.model = model_of(env.d).into_owned();
             let service = SpecService::AudioTranscription;
+            if let Some(native) = self
+                .native(service)?
+                .filter(|native| native.upload_location().is_some())
+            {
+                return self
+                    .staged_transcription(&env, native, &fields, files)
+                    .await;
+            }
             let target = self.service_target(service, &fields)?;
             let raw = self
                 .native(service)?
@@ -1093,7 +1761,14 @@ impl AudioProvider for CompatAdapter {
                     self.events(&env, service, body, wire::speech_event).await?,
                 ));
             }
-            let audio = self.unary(&env, service, body, &target).await?;
+            let answer = self.unary(&env, service, body, &target).await?;
+            let audio = match self
+                .native(service)?
+                .filter(|native| native.fetches_result())
+            {
+                Some(native) => self.fetch_result(&env, native, &answer).await?,
+                None => answer,
+            };
             Ok(Outcome::Complete(audio, wire::requested()))
         })
     }
@@ -1218,6 +1893,12 @@ impl RerankProvider for CompatAdapter {
             let mut request = call.request;
             request.model = model_of(env.d).into_owned();
             let service = SpecService::Rerank;
+            if self
+                .native(service)?
+                .is_some_and(|native| !native.serves_model(&request.model))
+            {
+                return Err(refusal(UpstreamErrorClass::BadRequest));
+            }
             let response: rerank::Response = self.json_service(&env, service, &request).await?;
             let units = self.units(service).unwrap_or(ServiceUnits::SearchUnits);
             let usage = rerank_usage(units, &response);
@@ -1242,7 +1923,10 @@ impl CompatAdapter {
             .services
             .get(&SpecService::Decisions)
             .is_none_or(|service| service.models.is_empty() || service.models.contains(model));
-        if served {
+        let carried = self
+            .native(SpecService::Decisions)?
+            .is_none_or(|native| native.serves_model(model));
+        if served && carried {
             return Ok(());
         }
         Err(refusal(UpstreamErrorClass::BadRequest))
@@ -1285,6 +1969,10 @@ impl DecisionsProvider for CompatAdapter {
             self.serves_decisions_model(&model)?;
             let wire_model = self.wire_model(SpecService::Decisions, &model)?;
             let body = request_body(Wire::SystemOne, &wire_model, &request)?;
+            let body = match self.native(SpecService::Decisions)? {
+                Some(native) => native.request(body)?,
+                None => body,
+            };
             let bytes = self
                 .unary(
                     &env,
@@ -1590,6 +2278,9 @@ impl VideoProvider for CompatAdapter {
                         self.service_body(SpecService::VideoCreate, &request)?,
                     )
                 }
+                VideoRequest::CreateFromReference { .. } | VideoRequest::Character { .. } => {
+                    return Err(refusal(UpstreamErrorClass::BadRequest));
+                }
                 VideoRequest::Remix { source, request } => (
                     vec![source.expose().to_owned(), "remix".to_owned()],
                     json_body(&request)?,
@@ -1610,14 +2301,13 @@ impl VideoProvider for CompatAdapter {
                 }
             };
             let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
+            let on_host = host_path_url(native, env.d);
+            let path = match &on_host {
+                Some(url) => ResourcePath::Vendor(url),
+                None => ResourcePath::Under(&segments),
+            };
             let started = self
-                .video_json(
-                    &env,
-                    Method::POST,
-                    ResourcePath::Under(&segments),
-                    body,
-                    None,
-                )
+                .video_json(&env, Method::POST, path, body, None)
                 .await?;
             Ok(ProviderJobRef::new(started.id))
         })
@@ -1630,11 +2320,21 @@ impl VideoProvider for CompatAdapter {
         job: &'a ProviderJobRef,
     ) -> ProviderFuture<'a, JobPoll<video::Video>> {
         Box::pin(async move {
+            let located = self
+                .native(SpecService::VideoCreate)?
+                .and_then(|native| native.job_location(job.expose()))
+                .map(|location| job_url(d.base_url, &location))
+                .transpose()?;
+            let under = [job.expose()];
+            let path = match &located {
+                Some(url) => ResourcePath::Vendor(url),
+                None => ResourcePath::Under(&under),
+            };
             let polled = self
                 .video_json(
                     &Env::bare(d, c),
                     Method::GET,
-                    ResourcePath::Under(&[job.expose()]),
+                    path,
                     ServiceBody::Empty,
                     Some(job.expose()),
                 )

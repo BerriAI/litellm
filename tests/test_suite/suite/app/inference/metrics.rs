@@ -58,7 +58,9 @@ pub(super) fn close(left: f64, right: f64) -> bool {
 /// The labels of a request series of `group` served by the chat stub (`org` is `global` for the
 /// rig's global groups).
 pub(super) fn group_labels(group: &str) -> String {
-    format!(r#"model_group="{group}",org="global",protocol="chat",provider="stubchat""#)
+    format!(
+        r#"endpoint_family="chat",model_group="{group}",org="global",protocol="chat",provider="stubchat""#
+    )
 }
 
 /// The `litellm_tokens_total` series of one direction.
@@ -78,8 +80,15 @@ pub(super) fn series_labels(group: &str) -> String {
     format!(r#"{{model_group="{group}",protocol="chat",provider="stubchat"}}"#)
 }
 
+/// The labels of a `litellm_request_duration_seconds` series: the group labels and the endpoint
+/// family.
+pub(super) fn request_series_labels(group: &str) -> String {
+    format!(
+        r#"{{endpoint_family="chat",model_group="{group}",protocol="chat",provider="stubchat"}}"#
+    )
+}
+
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_served_call_counts_one_request_with_its_tokens_spend_and_durations() {
     bounded(async {
         let mut rig = Rig::open("met_ok", Setup::default()).await;
@@ -128,8 +137,18 @@ async fn a_served_call_counts_one_request_with_its_tokens_spend_and_durations() 
             ),
             "{text}"
         );
+        assert_eq!(
+            value_of(
+                &text,
+                &format!(
+                    "litellm_request_duration_seconds_count{}",
+                    request_series_labels("metered")
+                )
+            ),
+            1.0,
+            "{text}"
+        );
         for histogram in [
-            "litellm_request_duration_seconds",
             "litellm_upstream_duration_seconds",
             "litellm_gateway_overhead_seconds",
         ] {
@@ -147,7 +166,6 @@ async fn a_served_call_counts_one_request_with_its_tokens_spend_and_durations() 
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_stream_adds_its_first_token_time_and_counts_once() {
     bounded(async {
         let mut rig = Rig::open("met_stream", Setup::default()).await;
@@ -165,11 +183,18 @@ async fn a_stream_adds_its_first_token_time_and_counts_once() {
             1.0,
             "{text}"
         );
-        for histogram in [
-            "litellm_ttft_seconds",
-            "litellm_upstream_duration_seconds",
-            "litellm_request_duration_seconds",
-        ] {
+        assert_eq!(
+            value_of(
+                &text,
+                &format!(
+                    "litellm_request_duration_seconds_count{}",
+                    request_series_labels("metered")
+                )
+            ),
+            1.0,
+            "{text}"
+        );
+        for histogram in ["litellm_ttft_seconds", "litellm_upstream_duration_seconds"] {
             assert_eq!(
                 value_of(&text, &format!("{histogram}_count{series}")),
                 1.0,
@@ -204,7 +229,6 @@ pub(super) async fn wait_for_series(rig: &Rig, series: &str) -> String {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_client_that_leaves_a_stream_is_cancelled_not_failed() {
     bounded(async {
         let mut rig = Rig::open("met_stream_left", Setup::default()).await;
@@ -245,7 +269,6 @@ async fn a_client_that_leaves_a_stream_is_cancelled_not_failed() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_client_that_leaves_before_dispatch_is_cancelled_not_failed() {
     bounded(async {
         let mut rig = Rig::open("met_plain_left", Setup::default()).await;
@@ -258,7 +281,8 @@ async fn a_client_that_leaves_before_dispatch_is_cancelled_not_failed() {
             "{outcome:?}"
         );
         let text = rig.metrics.render();
-        let labels = r#"model_group="metered",org="global",protocol="chat",provider="none""#;
+        let labels =
+            r#"endpoint_family="chat",model_group="metered",org="global",protocol="chat",provider="none""#;
         assert_eq!(
             value_of(
                 &text,
@@ -277,7 +301,6 @@ async fn a_client_that_leaves_before_dispatch_is_cancelled_not_failed() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn affinity_decisions_are_counted_as_hits_and_misses() {
     bounded(async {
         let mut rig = Rig::open("met_affinity", Setup::default()).await;
@@ -327,7 +350,6 @@ async fn affinity_decisions_are_counted_as_hits_and_misses() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_cache_hit_is_counted_under_the_provider_of_its_cache_lookup() {
     bounded(async {
         let mut rig = Rig::open("met_cache_labels", Setup::default()).await;
@@ -385,7 +407,6 @@ fn sum_of(text: &str, name: &str) -> f64 {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn deployment_counters_and_latency_per_output_token_follow_attempt_settlement() {
     bounded(async {
         let mut rig = Rig::open("met_attempts", Setup::default()).await;
@@ -445,7 +466,6 @@ async fn deployment_counters_and_latency_per_output_token_follow_attempt_settlem
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_fallback_that_serves_or_fails_is_counted_once() {
     bounded(async {
         let mut rig = Rig::open("met_fallback", Setup::default()).await;
@@ -510,7 +530,6 @@ async fn a_fallback_that_serves_or_fails_is_counted_once() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn zero_cost_counter_excludes_cache_hits() {
     bounded(async {
         let mut rig = Rig::open("met_zero_cost", Setup::default()).await;
@@ -559,8 +578,7 @@ async fn zero_cost_counter_excludes_cache_hits() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
-async fn a_rate_limit_refusal_is_counted_by_scope_type() {
+async fn a_rate_limit_refusal_is_counted_by_scope_type_and_shape() {
     bounded(async {
         let mut rig = Rig::open(
             "met_ratelimit",
@@ -584,7 +602,7 @@ async fn a_rate_limit_refusal_is_counted_by_scope_type() {
         };
         let text = rig.metrics.render();
         let series = format!(
-            r#"litellm_ratelimit_rejections_total{{scope_type="{}"}}"#,
+            r#"litellm_ratelimit_rejections_total{{scope_type="{}",shape="call"}}"#,
             rejection.scope.kind.as_str()
         );
         assert_eq!(value_of(&text, &series), 1.0, "{text}");
@@ -624,7 +642,6 @@ fn forged_end_user(model: &str) -> serde_json::Value {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_whitelisted_callers_team_and_user_label_the_request_counters_but_not_the_end_user() {
     bounded(async {
         let mut rig = open_tenant_rig("met_tenant", true).await;
@@ -645,7 +662,6 @@ async fn a_whitelisted_callers_team_and_user_label_the_request_counters_but_not_
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_caller_outside_the_whitelist_gets_org_private_tenant_labels() {
     bounded(async {
         let mut rig = open_tenant_rig("met_tenant_private", false).await;
@@ -695,7 +711,6 @@ async fn wait_for_sum(rig: &Rig, name: &str, want: f64) -> String {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_stream_and_a_plain_call_carry_the_same_tenant_labels() {
     bounded(async {
         for (case, whitelisted) in [
@@ -733,7 +748,6 @@ async fn a_stream_and_a_plain_call_carry_the_same_tenant_labels() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_extra_token_directions_count_for_plain_calls_and_streams() {
     bounded(async {
         let mut rig = Rig::open("met_directions", Setup::default()).await;
@@ -790,7 +804,6 @@ async fn the_extra_token_directions_count_for_plain_calls_and_streams() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_stream_counts_latency_zero_cost_and_media_units_like_a_plain_call() {
     bounded(async {
         let mut rig = Rig::open("met_stream_service", Setup::default()).await;
@@ -853,6 +866,87 @@ async fn a_stream_counts_latency_zero_cost_and_media_units_like_a_plain_call() {
             ),
             2.0,
             "{text}"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_tool_loop_counts_one_request_and_the_tokens_and_spend_of_every_round() {
+    use litellm_app::mcp::round::{ToolLoopEntry, ToolLoopReply, ToolWire};
+
+    use crate::app::mcp::round::{ScriptedMcp, calling_message, principal_of, service};
+    use crate::app::subcall::{drained, stocked};
+
+    bounded(async {
+        let rig = stocked("met_tool_loop", Setup::default()).await;
+        rig.stub
+            .answers
+            .lock()
+            .unwrap()
+            .push_back(calling_message(&["c1"]));
+        let body = json!({
+            "model": "chat",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "tools": [{ "type": "mcp", "server_url": "litellm_proxy", "require_approval": "never" }],
+        });
+        let mcp = ScriptedMcp::new("found");
+        let reply = service(&rig, &mcp)
+            .serve(
+                ToolWire::Chat,
+                principal_of(&rig).await,
+                rig.inbound(body, &[]),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(reply, ToolLoopReply::Complete(_)));
+        drained(&rig).await;
+        assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 2, "two rounds");
+        let usage = rig.stub.usage.clone();
+        let text = rig.metrics.render();
+        assert_eq!(
+            value_of(
+                &text,
+                &format!(
+                    "litellm_requests_total{{{},status_class=\"2xx\"}}",
+                    group_labels("chat")
+                )
+            ),
+            1.0,
+            "the loop is one request: {text}"
+        );
+        assert_eq!(
+            value_of(&text, &tokens_series("input", "chat", "chat", "stubchat")),
+            2.0 * input_of(&usage),
+            "{text}"
+        );
+        assert_eq!(
+            value_of(&text, &tokens_series("output", "chat", "chat", "stubchat")),
+            2.0 * output_of(&usage),
+            "{text}"
+        );
+        let cost = expected_cost(&rig).amount().to_f64().unwrap();
+        assert!(
+            close(
+                value_of(
+                    &text,
+                    &format!("litellm_spend_total{}", series_labels("chat"))
+                ),
+                2.0 * cost
+            ),
+            "{text}"
+        );
+        assert_eq!(
+            value_of(
+                &text,
+                &format!(
+                    "litellm_request_duration_seconds_count{}",
+                    request_series_labels("chat")
+                )
+            ),
+            1.0,
+            "a later round adds no duration sample: {text}"
         );
         rig.close().await;
     })

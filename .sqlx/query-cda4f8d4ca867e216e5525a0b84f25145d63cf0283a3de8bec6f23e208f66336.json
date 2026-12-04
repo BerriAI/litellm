@@ -1,0 +1,88 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT a.owner_org, a.enabled, a.execution_mode, a.identity_managed,\n                      i.active AS \"active?\", i.issuer AS \"issuer?\", i.tenant_id AS \"tenant_id?\",\n                      i.client_id AS \"client_id?\", i.service_principal_id,\n                      i.required_roles AS \"required_roles?\", i.required_scopes AS \"required_scopes?\",\n                      i.revision AS \"revision?\"\n                 FROM agents a LEFT JOIN agent_identities i ON i.agent_id = a.id\n                WHERE a.id = $1 AND a.deleted_at IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "owner_org",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "enabled",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 2,
+        "name": "execution_mode",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "identity_managed",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 4,
+        "name": "active?",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 5,
+        "name": "issuer?",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "tenant_id?",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 7,
+        "name": "client_id?",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 8,
+        "name": "service_principal_id",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 9,
+        "name": "required_roles?",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 10,
+        "name": "required_scopes?",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 11,
+        "name": "revision?",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "cda4f8d4ca867e216e5525a0b84f25145d63cf0283a3de8bec6f23e208f66336"
+}

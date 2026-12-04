@@ -10,7 +10,7 @@ use futures_util::StreamExt;
 use futures_util::stream;
 use litellm_app::responses::background::{
     BackgroundRegistry, Close, ReserveError, SEQ_KEY, SeqTable, Stop, close_generating,
-    generating_body, listen_for_cancels, stored_body,
+    fold_output, generating_body, listen_for_cancels, stored_body,
 };
 use litellm_app::responses::{Event, ResponsesService};
 use litellm_domain::ids::ResponseId;
@@ -226,7 +226,6 @@ async fn cancel_stops_only_the_local_execution_of_that_response() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn events_are_batched_by_250ms_or_64_and_sequence_is_dense() {
     bounded(async {
         let w = world("bg_batches").await;
@@ -258,7 +257,6 @@ async fn events_are_batched_by_250ms_or_64_and_sequence_is_dense() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn events_reach_the_store_within_the_flush_interval_and_open_the_response() {
     bounded(async {
         let w = world("bg_interval").await;
@@ -292,7 +290,6 @@ async fn events_reach_the_store_within_the_flush_interval_and_open_the_response(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_late_executor_writes_no_events_after_the_response_ended() {
     bounded(async {
         let w = world("bg_late_events").await;
@@ -317,7 +314,6 @@ async fn a_late_executor_writes_no_events_after_the_response_ended() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn poll_returns_partial_output_folded_from_persisted_events() {
     bounded(async {
         let w = world("bg_poll").await;
@@ -344,8 +340,147 @@ async fn poll_returns_partial_output_folded_from_persisted_events() {
     .await;
 }
 
+/// The events of an output item at `index` that was opened and grew to `text` without being
+/// finished, from `seq` on.
+pub(super) fn open_message(seq: u64, index: u64, text: &[&str]) -> Vec<Event> {
+    let id = format!("msg_open_{index}");
+    let mut events = vec![
+        event(
+            seq,
+            "response.output_item.added",
+            json!({"output_index": index, "item": {"id": id, "type": "message", "status": "in_progress", "role": "assistant", "content": []}}),
+        ),
+        event(
+            seq + 1,
+            "response.content_part.added",
+            json!({"item_id": id, "output_index": index, "content_index": 0, "part": {"type": "output_text", "text": "", "annotations": []}}),
+        ),
+    ];
+    for (offset, piece) in (seq + 2..).zip(text) {
+        events.push(event(
+            offset,
+            "response.output_text.delta",
+            json!({"item_id": id, "output_index": index, "content_index": 0, "delta": piece, "logprobs": []}),
+        ));
+    }
+    events
+}
+
+/// The message an open item folds to, with `status`.
+pub(super) fn folded_message(index: u64, text: &str, status: &str) -> Value {
+    json!({
+        "id": format!("msg_open_{index}"), "type": "message", "status": status, "role": "assistant",
+        "content": [{"type": "output_text", "text": text, "annotations": []}],
+    })
+}
+
+/// User ruling 2026-12-04 (design §8.18.4.1): an item that is still open folds from its persisted
+/// deltas with the status `in_progress`, after the finished items, which keep their shape.
+#[test]
+fn an_open_item_folds_from_its_deltas_as_in_progress_after_the_finished_ones() {
+    let mut events = vec![event(0, "response.created", json!({})), item_done(1, "A")];
+    events.extend(open_message(2, 1, &["ke", "pt"]));
+    assert_eq!(
+        fold_output(&events),
+        vec![message("A"), folded_message(1, "kept", "in_progress")]
+    );
+
+    let mut finished = events.clone();
+    finished.push(event(
+        6,
+        "response.output_item.done",
+        json!({"output_index": 1, "item": message("kept")}),
+    ));
+    assert_eq!(
+        fold_output(&finished),
+        vec![message("A"), message("kept")],
+        "the done event replaces the open item in its place"
+    );
+}
+
+#[test]
+fn open_reasoning_and_function_call_items_fold_their_deltas() {
+    let events = [
+        event(
+            0,
+            "response.output_item.added",
+            json!({"output_index": 0, "item": {"id": "rs_0", "type": "reasoning", "status": "in_progress", "summary": []}}),
+        ),
+        event(
+            1,
+            "response.reasoning_summary_part.added",
+            json!({"item_id": "rs_0", "output_index": 0, "summary_index": 0, "part": {"type": "summary_text", "text": ""}}),
+        ),
+        event(
+            2,
+            "response.reasoning_summary_text.delta",
+            json!({"item_id": "rs_0", "output_index": 0, "summary_index": 0, "delta": "think"}),
+        ),
+        event(
+            3,
+            "response.output_item.added",
+            json!({"output_index": 1, "item": {"id": "fc_1", "type": "function_call", "status": "in_progress", "call_id": "c1", "name": "f", "arguments": ""}}),
+        ),
+        event(
+            4,
+            "response.function_call_arguments.delta",
+            json!({"item_id": "fc_1", "output_index": 1, "delta": "{\"a\":"}),
+        ),
+        event(
+            5,
+            "response.function_call_arguments.delta",
+            json!({"item_id": "fc_1", "output_index": 1, "delta": "1}"}),
+        ),
+    ];
+    assert_eq!(
+        fold_output(&events),
+        vec![
+            json!({"id": "rs_0", "type": "reasoning", "status": "in_progress", "summary": [{"type": "summary_text", "text": "think"}]}),
+            json!({"id": "fc_1", "type": "function_call", "status": "in_progress", "call_id": "c1", "name": "f", "arguments": "{\"a\":1}"}),
+        ]
+    );
+}
+
+#[test]
+fn a_delta_for_an_item_that_was_never_opened_changes_nothing() {
+    let events = [
+        item_done(0, "A"),
+        event(
+            1,
+            "response.output_text.delta",
+            json!({"output_index": 0, "content_index": 0, "delta": "late"}),
+        ),
+        event(
+            2,
+            "response.output_text.delta",
+            json!({"output_index": 7, "content_index": 0, "delta": "orphan"}),
+        ),
+    ];
+    assert_eq!(fold_output(&events), vec![message("A")]);
+}
+
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
+async fn poll_folds_the_open_item_of_a_generating_resource() {
+    bounded(async {
+        let w = world("bg_poll_open_item").await;
+        let id = queued(&w, "in_progress").await;
+        let mut events = vec![event(0, "response.created", json!({}))];
+        events.extend(open_message(1, 0, &["kept"]));
+        append(&w, &id, &events, true).await;
+        let current = row(&w, &id).await;
+        let body = generating_body(&*w.rig.svc.responses.store, &current, current.status, 2)
+            .await
+            .unwrap();
+        assert_eq!(
+            body["output"],
+            json!([folded_message(0, "kept", "in_progress")])
+        );
+        w.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn second_instance_resumes_stream_with_starting_after_with_continuous_seq() {
     bounded(async {
         let w = world("bg_resume").await;
@@ -411,7 +546,6 @@ fn unreachable_wake(prefix: &str) -> RedisEventWake {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn redis_down_falls_back_to_pg_polling() {
     bounded(async {
         let w = world("bg_redis_down").await;
@@ -438,7 +572,6 @@ async fn redis_down_falls_back_to_pg_polling() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn terminal_deletes_events_and_replay_from_row_keeps_original_seq() {
     bounded(async {
         let w = world("bg_replay").await;
@@ -517,7 +650,6 @@ async fn terminal_deletes_events_and_replay_from_row_keeps_original_seq() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn request_cancel_marks_the_row_and_stops_the_local_execution() {
     bounded(async {
         let w = world("bg_request_cancel").await;
@@ -554,7 +686,6 @@ async fn request_cancel_marks_the_row_and_stops_the_local_execution() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_cancel_announced_on_pg_stops_the_execution_of_another_instance() {
     bounded(async {
         let w = world("bg_cancel_notify").await;
@@ -654,7 +785,6 @@ async fn basis_of_operations(w: &World) -> Vec<String> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn create_returns_queued_after_admission_commit_and_no_id_on_admission_failure() {
     bounded(async {
         let w = super::world_limited("bg_create_limited", 1).await;
@@ -684,7 +814,6 @@ async fn create_returns_queued_after_admission_commit_and_no_id_on_admission_fai
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn background_requires_store_and_an_owner() {
     bounded(async {
         let w = world("bg_requires_store").await;
@@ -707,7 +836,6 @@ async fn background_requires_store_and_an_owner() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn client_disconnect_does_not_stop_execution() {
     bounded(async {
         let w = world("bg_disconnect").await;
@@ -742,7 +870,6 @@ async fn client_disconnect_does_not_stop_execution() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn completed_background_response_replays_with_the_seq_of_its_live_events() {
     bounded(async {
         let w = world("bg_seq_table").await;
@@ -813,7 +940,6 @@ async fn completed_background_response_replays_with_the_seq_of_its_live_events()
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn cancel_terminates_upstream_and_settles_partial() {
     bounded(async {
         let w = world("bg_cancel").await;
@@ -854,7 +980,6 @@ async fn cancel_terminates_upstream_and_settles_partial() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn cancel_is_400_on_non_background_and_foreign_viewer_is_404() {
     bounded(async {
         let mut w = world("bg_cancel_rules").await;
@@ -902,7 +1027,6 @@ async fn cancel_is_400_on_non_background_and_foreign_viewer_is_404() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn foreground_in_flight_resource_is_identified_by_its_operation() {
     bounded(async {
         let mut w = world("bg_in_flight").await;
@@ -954,7 +1078,6 @@ async fn foreground_in_flight_resource_is_identified_by_its_operation() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_background_call_that_fails_before_its_stream_fails_the_row() {
     bounded(async {
         let w = world("bg_fails").await;
@@ -979,7 +1102,6 @@ async fn a_background_call_that_fails_before_its_stream_fails_the_row() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn shutdown_grace_cancels_and_settles() {
     bounded(async {
         let w = world("bg_shutdown").await;
@@ -1013,7 +1135,6 @@ async fn shutdown_grace_cancels_and_settles() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn over_max_background_executions_is_429_and_nothing_is_admitted() {
     bounded(async {
         let w = world("bg_capacity").await;
@@ -1045,7 +1166,6 @@ async fn over_max_background_executions_is_429_and_nothing_is_admitted() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn following_a_running_background_response_ends_with_its_closing_event() {
     bounded(async {
         let w = world("bg_follow_pipeline").await;
@@ -1111,7 +1231,6 @@ fn client_message_never_carries_internal_detail() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_failed_background_response_stores_only_the_client_safe_message() {
     bounded(async {
         let w = world("bg_safe_message").await;
@@ -1136,7 +1255,6 @@ async fn a_failed_background_response_stores_only_the_client_safe_message() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn concurrency_permit_is_renewed_for_the_whole_execution() {
     bounded(async {
         let setup = crate::app::admission::e2e::Setup {

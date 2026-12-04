@@ -1,0 +1,39 @@
+[package]
+name = "litellm-infra-providers-media"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+litellm-infra-providers-core.workspace = true
+litellm-infra-http.workspace = true
+litellm-domain.workspace = true
+litellm-ports.workspace = true
+litellm-protocol.workspace = true
+litellm-util.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+http.workspace = true
+hyper-util.workspace = true
+prost.workspace = true
+rust_decimal.workspace = true
+rubato.workspace = true
+serde_json.workspace = true
+symphonia.workspace = true
+tokio.workspace = true
+tonic.workspace = true
+tonic-prost.workspace = true
+tower-service.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[build-dependencies]
+prost-build.workspace = true
+protoc-bin-vendored.workspace = true
+tonic-prost-build.workspace = true

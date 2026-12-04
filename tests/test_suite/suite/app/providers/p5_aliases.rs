@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use litellm_app::providers::aliases::{
-    AliasError, AliasTable, AliasTarget, AliasedSource, Declared,
+    AliasError, AliasTable, AliasTarget, AliasedSource, CapabilitySwitches, Declared,
 };
 use litellm_domain::credential::CredentialKind;
 use litellm_domain::ids::{CredentialId, DeploymentId, ModelGroupId, OrgId};
@@ -199,6 +199,9 @@ fn deployment_of(provider: &str, org: Option<OrgId>) -> DeploymentRow {
         tpm: None,
         ptu_count: None,
         cost_per_ptu_per_hour: None,
+        subscription_account: None,
+
+        lar1_type: None,
     }
 }
 
@@ -235,6 +238,7 @@ fn aliased_rows() -> (Rows, AliasTable) {
         ],
         model_groups: Vec::new(),
         active_catalog: None,
+        active_beta_headers: None,
         kek: None,
         overrides_revision: 0,
         price_overrides: None,
@@ -333,4 +337,108 @@ async fn a_partial_load_names_every_provider_by_its_id_in_both_scopes() {
     let org = data.orgs[&org].as_ref().unwrap();
     assert_eq!(org.deployments[0].provider, "acme");
     assert_eq!(org.credentials[0].allowed_provider.as_deref(), Some("acme"));
+}
+
+/// Rows with a guardrail mount and a router profile in both scopes, to see what a switch removes.
+fn switchable_rows() -> (Rows, AliasTable) {
+    use litellm_domain::ids::{GuardrailId, RouterProfileId};
+    use litellm_ports::config::{GuardrailMountRow, MountScope, RouterProfileRow};
+    let (mut rows, table) = aliased_rows();
+    let org = rows.org;
+    let mount = |scope| GuardrailMountRow {
+        scope,
+        guardrail: GuardrailId::new(Ulid::new()),
+    };
+    let profile = |owner_org| RouterProfileRow {
+        id: RouterProfileId::new(Ulid::new()),
+        owner_org,
+        name: "auto".to_owned(),
+        kind: litellm_domain::smart_routing::profile::RouterKind::Semantic,
+        config: None,
+        default_target: None,
+        tags: Vec::new(),
+        version: 1,
+    };
+    rows.full
+        .global
+        .guardrails
+        .mounts
+        .push(mount(MountScope::Org(org)));
+    rows.full.global.router_profiles.push(profile(None));
+    let config = rows.full.orgs.get_mut(&org).unwrap();
+    config.guardrails.mounts.push(mount(MountScope::Org(org)));
+    config.router_profiles.push(profile(Some(org)));
+    (rows, table)
+}
+
+#[tokio::test]
+async fn everything_is_on_unless_a_switch_says_otherwise() {
+    let (rows, table) = switchable_rows();
+    let org = rows.org;
+    let switches = CapabilitySwitches::new(Vec::new(), &table, true, true);
+    let data = AliasedSource::new(rows, table)
+        .with_switches(switches)
+        .load_full()
+        .await
+        .unwrap();
+    assert_eq!(data.global.deployments.len(), 3);
+    assert_eq!(data.global.guardrails.mounts.len(), 1);
+    assert_eq!(data.global.router_profiles.len(), 1);
+    assert_eq!(data.orgs[&org].guardrails.mounts.len(), 1);
+    assert_eq!(data.orgs[&org].router_profiles.len(), 1);
+}
+
+#[tokio::test]
+async fn a_disabled_provider_leaves_only_its_own_deployments_in_both_scopes_and_both_load_paths() {
+    let (rows, table) = switchable_rows();
+    let org = rows.org;
+    // Named by an alias: the provider it stands for is switched off, nothing else.
+    let switches = CapabilitySwitches::new(["acme_alt".to_owned()], &table, true, true);
+    let source = AliasedSource::new(rows, table).with_switches(switches);
+    let full = source.load_full().await.unwrap();
+    assert_eq!(providers_of(&full.global), ["unrelated"]);
+    assert!(full.orgs[&org].deployments.is_empty());
+    assert_eq!(full.global.guardrails.mounts.len(), 1);
+    assert_eq!(full.global.router_profiles.len(), 1);
+    let partial = source
+        .load_scopes(&BTreeSet::from([
+            ConfigScope::Global,
+            ConfigScope::Org(org),
+        ]))
+        .await
+        .unwrap();
+    assert_eq!(providers_of(&partial.global.unwrap()), ["unrelated"]);
+    assert!(partial.orgs[&org].as_ref().unwrap().deployments.is_empty());
+}
+
+#[tokio::test]
+async fn switching_guardrails_off_removes_only_the_guardrails() {
+    let (rows, table) = switchable_rows();
+    let org = rows.org;
+    let switches = CapabilitySwitches::new(Vec::new(), &table, false, true);
+    let data = AliasedSource::new(rows, table)
+        .with_switches(switches)
+        .load_full()
+        .await
+        .unwrap();
+    assert!(data.global.guardrails.mounts.is_empty());
+    assert!(data.orgs[&org].guardrails.mounts.is_empty());
+    assert_eq!(data.global.deployments.len(), 3);
+    assert_eq!(data.global.router_profiles.len(), 1);
+}
+
+#[tokio::test]
+async fn switching_smart_routing_off_removes_only_the_router_profiles() {
+    let (rows, table) = switchable_rows();
+    let org = rows.org;
+    let switches = CapabilitySwitches::new(Vec::new(), &table, true, false);
+    let data = AliasedSource::new(rows, table)
+        .with_switches(switches)
+        .load_full()
+        .await
+        .unwrap();
+    assert!(data.global.router_profiles.is_empty());
+    assert!(data.orgs[&org].router_profiles.is_empty());
+    assert_eq!(data.global.deployments.len(), 3);
+    assert_eq!(data.global.guardrails.mounts.len(), 1);
 }

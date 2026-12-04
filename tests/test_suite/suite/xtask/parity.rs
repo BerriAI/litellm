@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use ::xtask::parity::rows::{Inventory, RowStatus, extract_a1_a2};
+use ::xtask::parity::rows::{
+    Inventory, RowStatus, extract_a1_a2, extract_a3_a4, extract_all, extract_base_rows, extract_s11,
+};
 use litellm_test_suite::workspace_root;
 
 fn design() -> String {
@@ -547,6 +549,42 @@ fn an_enterprise_route_is_flagged_and_a_plain_one_is_not() {
 mod results_parsing {
     use ::xtask::parity::results::{SkipRow, TestOutcome, parse_list, parse_run, parse_skipped};
 
+    const FIXTURE_HINT: &str = "capture it as fixtures/xtask/CAPTURE.md says";
+
+    fn captured(name: &str) -> String {
+        let path = litellm_test_suite::fixture_path(&format!("xtask/{name}"));
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("{}: {err}; {FIXTURE_HINT}", path.display()))
+    }
+
+    #[test]
+    fn the_captured_list_output_names_every_harness_test() {
+        let text = captured("libtest_list.txt");
+        let listed = parse_list(&text);
+        let test_lines = text.lines().filter(|line| line.ends_with(": test")).count();
+        assert!(!listed.is_empty());
+        assert_eq!(listed.len(), test_lines);
+        assert!(
+            listed.iter().all(|id| id.starts_with("harness::")),
+            "{listed:?}"
+        );
+    }
+
+    #[test]
+    fn the_captured_run_output_accounts_for_the_listed_tests() {
+        let listed = parse_list(&captured("libtest_list.txt"));
+        let outcomes = parse_run(&captured("libtest_run.txt")).unwrap();
+        assert!(!outcomes.is_empty());
+        assert!(
+            outcomes.keys().all(|id| listed.contains(id)),
+            "a test ran that the list does not name"
+        );
+        assert!(
+            listed.iter().all(|id| outcomes.contains_key(id)),
+            "a listed test has no result line, so the run was filtered or cut short"
+        );
+    }
+
     #[test]
     fn list_parser_reads_only_test_entries() {
         let listed = parse_list(
@@ -678,6 +716,7 @@ mod gate_rules {
             enterprise: false,
             credentials_ready: None,
             marker: false,
+            endpoints: Vec::new(),
         }
     }
 
@@ -1199,5 +1238,525 @@ mod git_rules {
         assert!(introducing_author(&dir, "docs/parity/waivers.toml", "A1:missing").is_err());
         assert!(is_ancestor(&dir, &first, &second).unwrap());
         assert!(!is_ancestor(&dir, &second, &first).unwrap());
+    }
+
+    use ::xtask::parity::cli::{parse_args, run};
+    use ::xtask::parity::gate::{ParityRule, Report};
+    use ::xtask::parity::rows::{RowStatus, extract_all};
+
+    fn accepted_row_id() -> String {
+        extract_all(&super::design())
+            .unwrap()
+            .rows
+            .into_iter()
+            .find(|row| row.status.0 == RowStatus::Accepted)
+            .unwrap()
+            .id
+            .0
+    }
+
+    fn ledger_text(row: &str, tests: &str) -> String {
+        format!(
+            "[meta]\nbaseline = \"a713ed6bab\"\n[[evidence]]\nid = \"e1\"\nrows = [\"{row}\"]\ntests = [{tests}]\nkind = \"local\"\nfresh = \"hours72\"\n"
+        )
+    }
+
+    const LEDGER: &str = "docs/parity/ledger.toml";
+
+    /// A repository with the design, an approver and a ledger giving `row` two tests. Returns the
+    /// repository and the commit holding that ledger.
+    fn baseline_repo(name: &str, row: &str) -> (PathBuf, String) {
+        let dir = repo(name);
+        commit(&dir, "docs/design.md", &super::design(), "alice");
+        commit(&dir, "docs/parity/waivers.toml", "waiver = []\n", "alice");
+        commit(
+            &dir,
+            "docs/parity/approvers.toml",
+            "approvers = [\"lead\"]\n",
+            "alice",
+        );
+        let baseline = commit(
+            &dir,
+            LEDGER,
+            &ledger_text(row, "\"t::one\", \"t::two\""),
+            "alice",
+        );
+        (dir, baseline)
+    }
+
+    fn rc_report(dir: &Path, head: &str) -> PathBuf {
+        let path = dir.join("rc.json");
+        std::fs::write(
+            &path,
+            format!("{{\"source_tip\":\"x\",\"head_at_report\":\"{head}\"}}"),
+        )
+        .unwrap();
+        path
+    }
+
+    fn parity(dir: &Path, flags: &[&str]) -> Result<Report, ::xtask::XtaskError> {
+        let mut all = vec![
+            "--design".to_owned(),
+            dir.join("docs/design.md").to_string_lossy().into_owned(),
+            "--ledger".to_owned(),
+            dir.join(LEDGER).to_string_lossy().into_owned(),
+        ];
+        all.extend(flags.iter().map(|s| (*s).to_owned()));
+        run(dir, &parse_args(&all)?, jiff::Timestamp::now())
+    }
+
+    fn ratchet_findings(report: &Report) -> usize {
+        report
+            .findings
+            .iter()
+            .filter(|finding| finding.rule == ParityRule::R8Ratchet)
+            .count()
+    }
+
+    #[test]
+    fn cutover_has_no_against_argument_and_uses_the_rc_report_head() {
+        let row = accepted_row_id();
+        let (dir, rc_head) = baseline_repo("parity_cutover_rc_head", &row);
+        commit(&dir, LEDGER, &ledger_text(&row, "\"t::one\""), "alice");
+        let report = rc_report(&dir, &rc_head);
+        let flags = [
+            "--profile",
+            "cutover",
+            "--rc-report",
+            report.to_str().unwrap(),
+        ];
+        let shrunk = parity(&dir, &flags).unwrap();
+        assert_eq!(ratchet_findings(&shrunk), 1, "{:?}", shrunk.findings);
+        let mut with_against = flags.to_vec();
+        with_against.extend(["--against", "HEAD"]);
+        assert!(parity(&dir, &with_against).is_err());
+    }
+
+    #[test]
+    fn rc_report_head_that_is_not_an_ancestor_of_head_fails() {
+        let row = accepted_row_id();
+        let (dir, _) = baseline_repo("parity_rc_head_not_ancestor", &row);
+        let later = commit(&dir, "docs/notes.md", "later", "alice");
+        git(&dir, &["reset", "-q", "--hard", "HEAD~1"]);
+        let report = rc_report(&dir, &later);
+        let err = parity(
+            &dir,
+            &[
+                "--profile",
+                "cutover",
+                "--rc-report",
+                report.to_str().unwrap(),
+            ],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("not an ancestor"), "{err}");
+    }
+
+    #[test]
+    fn against_head_in_rc_is_a_noop_and_never_accepted_in_cutover() {
+        let row = accepted_row_id();
+        let (dir, rc_head) = baseline_repo("parity_against_head", &row);
+        commit(&dir, LEDGER, &ledger_text(&row, "\"t::one\""), "alice");
+        let noop = parity(&dir, &["--profile", "rc", "--against", "HEAD"]).unwrap();
+        assert_eq!(ratchet_findings(&noop), 0, "{:?}", noop.findings);
+        let real = parity(&dir, &["--profile", "rc", "--against", &rc_head]).unwrap();
+        assert_eq!(ratchet_findings(&real), 1, "{:?}", real.findings);
+        let report = rc_report(&dir, &rc_head);
+        assert!(
+            parity(
+                &dir,
+                &[
+                    "--profile",
+                    "cutover",
+                    "--rc-report",
+                    report.to_str().unwrap(),
+                    "--against",
+                    "HEAD"
+                ],
+            )
+            .is_err()
+        );
+    }
+}
+
+mod a3_a4_tables {
+    use super::*;
+    use ::xtask::parity::rows::Row;
+
+    struct Section {
+        token: String,
+        body: Vec<String>,
+    }
+
+    fn split_sections(lines: Vec<&str>, prefix: &str, lead: Option<&str>) -> Vec<Section> {
+        let mut out: Vec<Section> = lead
+            .map(|token| Section {
+                token: token.to_owned(),
+                body: Vec::new(),
+            })
+            .into_iter()
+            .collect();
+        for line in lines {
+            if line.starts_with('#') {
+                let word = line
+                    .trim_start_matches('#')
+                    .split_whitespace()
+                    .next()
+                    .unwrap();
+                let token = if word.starts_with(prefix) { word } else { "" };
+                out.push(Section {
+                    token: token.to_owned(),
+                    body: Vec::new(),
+                });
+            } else if let Some(section) = out.last_mut() {
+                section.body.push(line.to_owned());
+            }
+        }
+        out.retain(|section| !section.token.is_empty());
+        out
+    }
+
+    fn sections(design: &str) -> Vec<Section> {
+        let mut out = split_sections(section_lines(design, "### A.3 ", "### A.4 "), "A.3.", None);
+        let a4: Vec<&str> = design
+            .lines()
+            .skip_while(|line| !line.starts_with("### A.4 "))
+            .skip(1)
+            .collect();
+        out.extend(split_sections(a4, "A.4.", Some("A.4")));
+        out
+    }
+
+    fn id_prefix(token: &str) -> String {
+        match token {
+            "A.4.1" => "A41:".to_owned(),
+            other => format!("{}:", other.replacen("A.", "A", 1)),
+        }
+    }
+
+    fn own_rows<'a>(rows: &'a [Row], token: &str) -> Vec<&'a Row> {
+        let prefix = id_prefix(token);
+        rows.iter()
+            .filter(|row| row.id.0.starts_with(&prefix))
+            .collect()
+    }
+
+    fn stated_count(body: &[String]) -> Option<usize> {
+        body.iter().find_map(|line| {
+            let (_, rest) = line.split_once("共 ")?;
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            rest.get(digits.len()..)?
+                .starts_with(" 项")
+                .then(|| digits.parse().ok())?
+        })
+    }
+
+    /// (header, rows) of every table of `body`.
+    fn tables_of(body: &[String]) -> Vec<(Vec<String>, Vec<Vec<String>>)> {
+        let mut out: Vec<(Vec<String>, Vec<Vec<String>>)> = Vec::new();
+        let mut open = false;
+        for line in body {
+            if !line.starts_with('|') {
+                open = false;
+                continue;
+            }
+            let row: Vec<String> = cells(line).into_iter().map(str::to_owned).collect();
+            if !open {
+                out.push((row, Vec::new()));
+                open = true;
+            } else if let Some((_, rows)) = out.last_mut() {
+                rows.push(row);
+            }
+        }
+        for (_, rows) in &mut out {
+            rows.remove(0);
+        }
+        out
+    }
+
+    fn column(body: &[String], name: &str) -> Vec<String> {
+        let mut values = Vec::new();
+        for (header, rows) in tables_of(body) {
+            if let Some(at) = header.iter().position(|cell| cell == name) {
+                values.extend(rows.iter().filter_map(|row| row.get(at).cloned()));
+            }
+        }
+        values
+    }
+
+    fn body_of<'a>(sections: &'a [Section], token: &str) -> &'a [String] {
+        &sections.iter().find(|s| s.token == token).unwrap().body
+    }
+
+    fn mini(a3: &str) -> String {
+        format!("### A.3 x\n\n{a3}\n### A.4 y\n\n| k | 状态 |\n|---|---|\n| a | 未开始 |\n")
+    }
+
+    #[test]
+    fn every_a3_section_is_a_table_with_a_unique_key_column_and_a_status_column() {
+        let design = design();
+        let rows = extract_a3_a4(&design).unwrap();
+        let sections = sections(&design);
+        assert!(sections.len() >= 25, "{} sections", sections.len());
+        for section in &sections {
+            let has_children = sections
+                .iter()
+                .any(|other| other.token.starts_with(&format!("{}.", section.token)));
+            assert!(
+                !own_rows(&rows, &section.token).is_empty() || has_children,
+                "{} has no status table",
+                section.token
+            );
+        }
+        for section in sections.iter().filter(|s| s.token.starts_with("A.3.")) {
+            let own = own_rows(&rows, &section.token);
+            let keys: BTreeSet<&str> = own.iter().map(|row| row.id.0.as_str()).collect();
+            assert_eq!(keys.len(), own.len(), "{} repeats a key", section.token);
+        }
+    }
+
+    #[test]
+    fn every_a3_section_states_its_item_count_and_the_table_has_that_many_rows() {
+        let design = design();
+        let rows = extract_a3_a4(&design).unwrap();
+        let sections = sections(&design);
+        for section in &sections {
+            let own = own_rows(&rows, &section.token);
+            if own.is_empty() {
+                continue;
+            }
+            let stated = stated_count(&section.body)
+                .unwrap_or_else(|| panic!("{} states no item count", section.token));
+            assert_eq!(stated, own.len(), "{}", section.token);
+        }
+    }
+
+    #[test]
+    fn a3_section_row_counts_equal_the_counts_each_section_states() {
+        let design = design();
+        let rows = extract_a3_a4(&design).unwrap();
+        let stated: usize = sections(&design)
+            .iter()
+            .filter(|s| s.token.starts_with("A.3."))
+            .filter_map(|s| stated_count(&s.body))
+            .sum();
+        let a3 = rows
+            .iter()
+            .filter(|row| row.id.0.starts_with("A3."))
+            .count();
+        assert_eq!(a3, stated);
+    }
+
+    #[test]
+    fn a4_1_rows_have_a_status() {
+        let design = design();
+        let rows = extract_a3_a4(&design).unwrap();
+        let a41: Vec<&Row> = rows.iter().filter(|r| r.id.0.starts_with("A41:")).collect();
+        assert!(a41.len() > 10);
+        for row in a41 {
+            assert_eq!(
+                row.reason_cell.is_some(),
+                row.status.0 == RowStatus::NotApplicable,
+                "{}",
+                row.id.0
+            );
+        }
+    }
+
+    #[test]
+    fn no_a3_section_is_prose_or_a_grid() {
+        let design = design();
+        let sections = sections(&design);
+        for section in sections.iter().filter(|s| s.token.starts_with("A.3.")) {
+            for (header, _) in tables_of(&section.body) {
+                let distinct: BTreeSet<&String> = header.iter().collect();
+                assert_eq!(distinct.len(), header.len(), "{} has a grid", section.token);
+                if !header.iter().any(|cell| cell == "状态") {
+                    assert_eq!(
+                        section.token, "A.3.3.1",
+                        "status-less table in {}",
+                        section.token
+                    );
+                }
+            }
+        }
+        let a31 = body_of(&sections, "A.3.1");
+        let literal = column(a31, "来源")
+            .iter()
+            .filter(|c| *c == "Literal")
+            .count();
+        assert_eq!(literal, number_after(&a31.join("\n"), "可注册名称（"));
+        let a32 = body_of(&sections, "A.3.2");
+        let registered = column(a32, "类别")
+            .iter()
+            .filter(|c| *c == "可注册名称")
+            .count();
+        assert_eq!(registered, number_before(&a32.join("\n"), " 个可注册名称"));
+        let a38 = body_of(&sections, "A.3.8");
+        let text = a38.join("\n");
+        let categories = column(a38, "类别");
+        assert_eq!(
+            categories.iter().filter(|c| *c == "旧系统告警类型").count(),
+            number_after(&text, "旧系统告警类型 ")
+        );
+        assert_eq!(
+            categories
+                .iter()
+                .filter(|c| c.starts_with("运维告警"))
+                .count(),
+            number_after(&text, "`ops_*` 组 ")
+        );
+    }
+
+    #[test]
+    fn a3_3_1_cases_carry_status_from_the_design() {
+        let rows = extract_a3_a4(&design()).unwrap();
+        let status = |key: &str| {
+            rows.iter()
+                .find(|row| row.id.0 == format!("A3.3.1:{key}"))
+                .unwrap_or_else(|| panic!("{key} missing"))
+                .status
+                .0
+        };
+        assert_eq!(status("D-W1"), RowStatus::Accepted);
+        assert_eq!(status("D-S1"), RowStatus::Accepted);
+        assert_eq!(status("D-BT1"), RowStatus::Accepted);
+    }
+
+    #[test]
+    fn a4_and_a4_1_rows_are_extracted_with_their_status_cells() {
+        let design = design();
+        let rows = extract_a3_a4(&design).unwrap();
+        let a4: Vec<&Row> = rows.iter().filter(|r| r.id.0.starts_with("A4:")).collect();
+        assert_eq!(
+            a4.len(),
+            stated_count(body_of(&sections(&design), "A.4")).unwrap()
+        );
+        let sdk = a4
+            .iter()
+            .find(|row| row.id.0.starts_with("A4:Python SDK"))
+            .unwrap();
+        assert_eq!(sdk.status.0, RowStatus::NotApplicable);
+        assert!(sdk.reason_cell.is_some());
+        let tokenizer = rows
+            .iter()
+            .find(|row| row.id.0.starts_with("A41:create_pretrained_tokenizer"))
+            .unwrap();
+        assert_eq!(tokenizer.status.0, RowStatus::NotApplicable);
+        assert!(tokenizer.marker);
+    }
+
+    #[test]
+    fn s11_table_rows_are_extracted_and_ids_are_unique() {
+        let design = design();
+        let rows = extract_s11(&design).unwrap();
+        let table_lines = design
+            .lines()
+            .skip_while(|line| !line.starts_with("**集成与故障注入**"))
+            .skip(1)
+            .skip_while(|line| !line.starts_with('|'))
+            .take_while(|line| line.starts_with('|'))
+            .count();
+        assert_eq!(rows.len(), table_lines - 2);
+        let ids: BTreeSet<&str> = rows.iter().map(|row| row.id.0.as_str()).collect();
+        assert_eq!(ids.len(), rows.len());
+        assert!(rows.iter().all(|row| row.status.0 == RowStatus::NotStarted));
+    }
+
+    #[test]
+    fn every_extracted_id_has_a_known_prefix() {
+        let design = design();
+        let mut rows = extract_a3_a4(&design).unwrap();
+        rows.extend(extract_s11(&design).unwrap());
+        for row in &rows {
+            assert!(
+                ["A3.", "A4:", "A41:", "S11:"]
+                    .iter()
+                    .any(|prefix| row.id.0.starts_with(prefix)),
+                "{}",
+                row.id.0
+            );
+        }
+    }
+
+    #[test]
+    fn a3_row_ids_are_unique_across_sections() {
+        let rows = extract_a3_a4(&design()).unwrap();
+        let ids: BTreeSet<&str> = rows.iter().map(|row| row.id.0.as_str()).collect();
+        assert_eq!(ids.len(), rows.len());
+    }
+
+    #[test]
+    fn a_malformed_table_fails_instead_of_being_skipped() {
+        let text = mini("#### A.3.1 s\n\n| k | 状态 |\n|---|---|\n| a | 未开始 | extra |\n");
+        assert!(extract_a3_a4(&text).is_err());
+    }
+
+    #[test]
+    fn a_duplicate_key_within_a_section_fails() {
+        let text =
+            mini("#### A.3.1 s\n\n| k | 状态 |\n|---|---|\n| a | 未开始 |\n| `a` | 实现中 |\n");
+        assert!(extract_a3_a4(&text).is_err());
+    }
+
+    #[test]
+    fn a_section_without_a_status_table_fails() {
+        let text = mini("#### A.3.1 s\n\n| k | v |\n|---|---|\n| a | b |\n");
+        assert!(extract_a3_a4(&text).is_err());
+    }
+
+    #[test]
+    fn an_unknown_status_word_fails() {
+        let text = mini("#### A.3.1 s\n\n| k | 状态 |\n|---|---|\n| a | 归 P4 |\n");
+        assert!(extract_a3_a4(&text).is_err());
+    }
+
+    #[test]
+    fn a_parent_section_needs_no_table_when_its_subsections_have_one() {
+        let text = mini(
+            "#### A.3.13 p\n\ntext\n\n##### A.3.13.1 c\n\n| k | 状态 |\n|---|---|\n| a | 未开始 |\n",
+        );
+        let rows = extract_a3_a4(&text).unwrap();
+        assert!(rows.iter().any(|row| row.id.0 == "A3.13.1:a"));
+    }
+
+    #[test]
+    fn the_enterprise_marker_is_cut_from_the_key_and_recorded_and_pipes_can_be_escaped() {
+        let text = mini(
+            "#### A.3.1 s\n\n| k | 状态 |\n|---|---|\n| `pagerduty` [ENT] | 未开始 |\n| a\\|b | 不适用（x）**[设计方决定]** |\n",
+        );
+        let rows = extract_a3_a4(&text).unwrap();
+        let pagerduty = rows.iter().find(|r| r.id.0 == "A3.1:pagerduty").unwrap();
+        assert!(pagerduty.enterprise);
+        let escaped = rows.iter().find(|r| r.id.0 == "A3.1:a\\|b").unwrap();
+        assert_eq!(escaped.status.0, RowStatus::NotApplicable);
+        assert!(escaped.marker);
+    }
+
+    #[test]
+    fn extract_all_is_the_union_of_the_extractors_and_keeps_the_a2_counts() {
+        let design = design();
+        let all = extract_all(&design).unwrap();
+        let a1a2 = extract_a1_a2(&design).unwrap();
+        let expected = a1a2.rows.len()
+            + extract_a3_a4(&design).unwrap().len()
+            + extract_s11(&design).unwrap().len();
+        assert_eq!(all.rows.len(), expected);
+        assert_eq!(all.a2_domain_counts, a1a2.a2_domain_counts);
+        assert_eq!(all.baseline_commit, a1a2.baseline_commit);
+        let ids: BTreeSet<&str> = all.rows.iter().map(|row| row.id.0.as_str()).collect();
+        assert_eq!(ids.len(), all.rows.len());
+    }
+
+    #[test]
+    fn a_base_revision_without_keyed_a3_tables_yields_no_a3_rows_but_must_parse_the_rest() {
+        let design = design();
+        let old = design.replacen("| 名称 | 来源 | 状态 |", "| 名称 | 来源 | 备注 |", 1);
+        assert!(extract_a3_a4(&old).is_err());
+        let rows = extract_base_rows(&old).unwrap();
+        assert!(rows.iter().all(|row| !row.id.0.starts_with("A3.")));
+        assert!(rows.iter().any(|row| row.id.0.starts_with("A1:")));
+        assert!(rows.iter().any(|row| row.id.0.starts_with("S11:")));
     }
 }

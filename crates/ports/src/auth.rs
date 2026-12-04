@@ -12,7 +12,7 @@ use jiff::Timestamp;
 use litellm_domain::admission::end_user::EndUserSource;
 use litellm_domain::authz::{KeyScope, Role};
 use litellm_domain::ids::{
-    ApiKeyId, MembershipId, OrgId, ProjectId, ServiceAccountId, TeamId, UserId,
+    AgentId, ApiKeyId, MembershipId, OrgId, ProjectId, ServiceAccountId, TeamId, UserId,
 };
 use litellm_domain::integrations::policy::LoggingPolicy;
 use litellm_domain::keys::KeyHash;
@@ -25,6 +25,8 @@ use crate::tenancy::AuditEntry;
 #[derive(Debug, Clone)]
 pub struct KeyRecord {
     pub id: ApiKeyId,
+    /// The agent the key acts as (§8.23.7); `None` for every other key.
+    pub agent: Option<AgentId>,
     /// The first key of the key's rotation lineage (itself for a key issued fresh): the owner of
     /// the key-level budget accounts and rate-limit counters, shared by every rotated successor
     /// (E-FR-1 ②).
@@ -61,6 +63,8 @@ pub struct KeyRecord {
     /// The lineage root's logging policy (§8.19.8), shared by every key of the lineage like the
     /// limit.
     pub logging_policy: Option<LoggingPolicy>,
+    /// The key opts out of every `default_on` global guardrail (`api_keys.disable_global_guardrails`).
+    pub disable_global_guardrails: bool,
     pub expires_at: Option<Timestamp>,
     /// Set while `rotating`: the predecessor authenticates until then (D27).
     pub grace_until: Option<Timestamp>,
@@ -68,6 +72,9 @@ pub struct KeyRecord {
     pub allowed_cidrs: Option<Vec<IpNet>>,
     /// The routes the key may call (`key_route_acl`); `None` allows every route.
     pub allowed_routes: Option<Vec<String>>,
+    /// The cache controls the key may set on a request (`cache_control_check`); `None` allows
+    /// every cache control, an empty list none.
+    pub allowed_cache_controls: Option<Vec<String>>,
     /// The key was issued with a harness session (`api_keys.kind = 'sandbox_session'`).
     pub session_key: bool,
 }

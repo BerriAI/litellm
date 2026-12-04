@@ -1,0 +1,49 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO billing_operations\n             (id, request_id, attempt_index, part_index, slot, role, attached_role,\n              parent_operation_id, charge_policy, origin, settlement_contract, state,\n              settlement_basis, resolved_by_resolution, org_id, team_id, project_id, key_id,\n              user_id, end_user_id, membership_id, tags, tag_ids, resource_kind, resource_id,\n              deployment_id, provider, catalog_version_id, overrides_revision, upper_bound,\n              bound_units, period_anchor, event_id, event_at, terminal_at, settled_amount,\n              evidence)\n           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'settled', $12, $13, $14, $15,\n                   $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30,\n                   timestamptz 'epoch' + $31::bigint * interval '1 microsecond', $32,\n                   timestamptz 'epoch' + $33::bigint * interval '1 microsecond',\n                   timestamptz 'epoch' + $34::bigint * interval '1 microsecond', $35, $36)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int4",
+        "Int8",
+        "Int4",
+        "Text",
+        "Text",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Bool",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "TextArray",
+        "UuidArray",
+        "Text",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Int8",
+        "Numeric",
+        "Jsonb",
+        "Int8",
+        "Uuid",
+        "Int8",
+        "Int8",
+        "Numeric",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "999055237e9891ea7618807c6e4cb1bd4106601e32cc4a412fed1b1fc91ea317"
+}

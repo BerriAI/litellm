@@ -34,16 +34,16 @@ use super::delivery::{Env, Rig, WIDE, setup, start};
 use crate::support::bounded;
 
 const JOB: JobName = JobName("event_log_retention");
-const SEVEN_DAYS: Duration = Duration::from_secs(7 * 86_400);
+pub(crate) const SEVEN_DAYS: Duration = Duration::from_secs(7 * 86_400);
 
-pub(super) struct Clk(AtomicI64);
+pub(crate) struct Clk(AtomicI64);
 
 impl Clk {
-    pub(super) fn at(t: Timestamp) -> Arc<Clk> {
+    pub(crate) fn at(t: Timestamp) -> Arc<Clk> {
         Arc::new(Clk(AtomicI64::new(t.as_microsecond())))
     }
 
-    pub(super) fn set(&self, t: Timestamp) {
+    pub(crate) fn set(&self, t: Timestamp) {
         self.0.store(t.as_microsecond(), Ordering::SeqCst);
     }
 }
@@ -54,19 +54,19 @@ impl Clock for Clk {
     }
 }
 
-pub(super) fn ts(text: &str) -> Timestamp {
+pub(crate) fn ts(text: &str) -> Timestamp {
     text.parse().unwrap()
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Window {
+pub(crate) enum Window {
     Feb2026,
     YearEnd,
     Leap2028,
 }
 
 impl Window {
-    pub(super) fn days(self) -> Vec<Date> {
+    pub(crate) fn days(self) -> Vec<Date> {
         let (from, to) = match self {
             Window::Feb2026 => (date(2026, 2, 20), date(2026, 3, 10)),
             Window::YearEnd => (date(2026, 12, 20), date(2027, 1, 10)),
@@ -83,7 +83,7 @@ impl Window {
 }
 
 /// Creates the `event_log` partitions of every day of `window`.
-pub(super) async fn attach(pool: &PgPool, window: Window) {
+pub(crate) async fn attach(pool: &PgPool, window: Window) {
     match window {
         Window::Feb2026 => {
             sqlx::query!(
@@ -124,13 +124,13 @@ pub(super) async fn attach(pool: &PgPool, window: Window) {
     }
 }
 
-pub(super) fn log_partition(day: Date) -> String {
+pub(crate) fn log_partition(day: Date) -> String {
     format!("event_log_p{}", day.strftime("%Y%m%d"))
 }
 
 /// Writes `per_day` events into each day's partition, numbering the seqs from 1 in day order,
 /// and moves the watermark to the last one. Returns the last seq of each day.
-pub(super) async fn seed_days(pool: &PgPool, days: &[Date], per_day: i64) -> Vec<i64> {
+pub(crate) async fn seed_days(pool: &PgPool, days: &[Date], per_day: i64) -> Vec<i64> {
     let mut last = Vec::new();
     for (index, day) in days.iter().enumerate() {
         let from = i64::try_from(index).unwrap() * per_day + 1;
@@ -156,7 +156,7 @@ pub(super) async fn seed_days(pool: &PgPool, days: &[Date], per_day: i64) -> Vec
     last
 }
 
-pub(super) async fn log_partitions(pool: &PgPool) -> Vec<String> {
+pub(crate) async fn log_partitions(pool: &PgPool) -> Vec<String> {
     sqlx::query_scalar!(
         r#"SELECT c.relname::text AS "name!"
              FROM pg_inherits inh JOIN pg_class c ON c.oid = inh.inhrelid
@@ -168,7 +168,7 @@ pub(super) async fn log_partitions(pool: &PgPool) -> Vec<String> {
     .unwrap()
 }
 
-pub(super) async fn elect(pool: &PgPool, epoch: i64) -> LeaderLease {
+pub(crate) async fn elect(pool: &PgPool, epoch: i64) -> LeaderLease {
     sqlx::query!(
         "INSERT INTO job_runs (job_name, leader_epoch) VALUES ($1, $2)
          ON CONFLICT (job_name) DO UPDATE SET leader_epoch = EXCLUDED.leader_epoch",
@@ -186,7 +186,7 @@ pub(super) async fn elect(pool: &PgPool, epoch: i64) -> LeaderLease {
     }
 }
 
-pub(super) fn job(
+pub(crate) fn job(
     pools: &PgPools,
     clock: Arc<Clk>,
     retention: Duration,
@@ -199,7 +199,7 @@ pub(super) fn job(
     )
 }
 
-async fn set_cursor(pool: &PgPool, id: IntegrationId, seq: i64, state: &str) {
+pub(crate) async fn set_cursor(pool: &PgPool, id: IntegrationId, seq: i64, state: &str) {
     sqlx::query!(
         "UPDATE integration_cursors SET cursor_seq = $2, state = $3 WHERE integration_id = $1",
         to_uuid(id.ulid()),
@@ -211,7 +211,7 @@ async fn set_cursor(pool: &PgPool, id: IntegrationId, seq: i64, state: &str) {
     .unwrap();
 }
 
-async fn stalled_alerts(pool: &PgPool) -> Vec<String> {
+pub(crate) async fn stalled_alerts(pool: &PgPool) -> Vec<String> {
     sqlx::query_scalar!(
         r#"SELECT metadata->>'summary' AS "summary!" FROM event_outbox
             WHERE kind = 'ops' AND metadata->>'alert_type' = 'integration_stalled'
@@ -222,29 +222,28 @@ async fn stalled_alerts(pool: &PgPool) -> Vec<String> {
     .unwrap()
 }
 
-fn mentions(alerts: &[String], id: IntegrationId) -> bool {
+pub(crate) fn mentions(alerts: &[String], id: IntegrationId) -> bool {
     alerts
         .iter()
         .any(|summary| summary.contains(&id.to_string()))
 }
 
-async fn add(env: &Env, name: &str) -> IntegrationId {
+pub(crate) async fn add(env: &Env, name: &str) -> IntegrationId {
     env.add(name, IntegrationScope::Global, "http://127.0.0.1:9/ingest")
         .await
 }
 
 /// The February 2026 window with ten events a day: seqs 1..=190, the first six days (to seq 60)
 /// ended at least seven days before 2026-03-05 12:00 UTC.
-async fn seeded_february(env: &Env) -> Vec<i64> {
+pub(crate) async fn seeded_february(env: &Env) -> Vec<i64> {
     attach(&env.pool, Window::Feb2026).await;
     seed_days(&env.pool, &Window::Feb2026.days(), 10).await
 }
 
-const MARCH_5_NOON: &str = "2026-03-05T12:00:00Z";
-const DROPPED_HIGH: i64 = 60;
+pub(crate) const MARCH_5_NOON: &str = "2026-03-05T12:00:00Z";
+pub(crate) const DROPPED_HIGH: i64 = 60;
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn partition_dropped_only_after_all_cursors_pass() {
     bounded(async {
         let env = setup("retention_after_cursors").await;
@@ -289,7 +288,6 @@ async fn partition_dropped_only_after_all_cursors_pass() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn lagging_destination_is_stalled_and_gap_recorded() {
     bounded(async {
         let env = setup("retention_stalled_gap").await;
@@ -416,7 +414,6 @@ async fn lagging_destination_is_stalled_and_gap_recorded() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn stalled_destination_is_fenced_out_and_never_claimed() {
     bounded(async {
         let env = setup("retention_stalled_fence").await;
@@ -461,7 +458,6 @@ async fn stalled_destination_is_fenced_out_and_never_claimed() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn stalled_destination_resumes_and_never_reads_dropped_partitions() {
     bounded(async {
         let env = setup("retention_resume").await;
@@ -499,7 +495,6 @@ async fn stalled_destination_resumes_and_never_reads_dropped_partitions() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn cursor_at_head_blocks_no_drop() {
     bounded(async {
         let env = setup("retention_head").await;
@@ -532,7 +527,6 @@ async fn cursor_at_head_blocks_no_drop() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn deferred_cursor_never_triggers_integration_stalled() {
     bounded(async {
         let env = setup("retention_deferred_alert").await;
@@ -559,7 +553,6 @@ async fn deferred_cursor_never_triggers_integration_stalled() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn deferred_cursor_does_not_block_partition_drop_and_gap_reason_is_deferred_evicted() {
     bounded(async {
         let env = setup("retention_deferred_drop").await;
@@ -660,6 +653,7 @@ async fn utc_pools(env: &Env) -> PgPools {
             admin: 2,
             jobs: 4,
             analytics: 2,
+            logging: 1,
         },
         acquire_timeout: Duration::from_secs(10),
         analytics_statement_timeout: Duration::from_secs(30),
@@ -681,7 +675,6 @@ async fn utc_pools(env: &Env) -> PgPools {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn retention_boundary_is_exact_across_months_years_and_leap_days() {
     bounded(async {
         {
@@ -813,7 +806,6 @@ async fn stray_rows(pool: &PgPool) -> i64 {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn partition_names_outside_the_rule_are_never_dropped() {
     bounded(async {
         let env = setup("retention_stray_names").await;
@@ -858,7 +850,6 @@ async fn partition_names_outside_the_rule_are_never_dropped() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_partition_name_the_drop_would_act_on_but_the_rule_rejects_stops_everything() {
     bounded(async {
         let env = setup("retention_refused_name").await;
@@ -925,7 +916,6 @@ async fn a_partition_name_the_drop_would_act_on_but_the_rule_rejects_stops_every
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn retention_failure_text_carries_no_sql_or_connection_details() {
     bounded(async {
         let env = setup("retention_error_text").await;
@@ -972,7 +962,6 @@ async fn retention_failure_text_carries_no_sql_or_connection_details() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_deposed_leader_changes_nothing() {
     bounded(async {
         let env = setup("retention_fenced").await;
@@ -1009,7 +998,6 @@ async fn a_deposed_leader_changes_nothing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn expired_dedup_rows_are_deleted_by_the_retention_job() {
     bounded(async {
         let env = setup("retention_dedup").await;
@@ -1052,7 +1040,6 @@ async fn expired_dedup_rows_are_deleted_by_the_retention_job() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn purges_work_off_a_backlog_in_batches() {
     bounded(async {
         let env = setup("retention_backlog").await;
@@ -1144,7 +1131,6 @@ fn sorted(mut refs: Vec<Uuid>) -> Vec<Uuid> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn payloads_expire_on_schedule() {
     bounded(async {
         let env = setup("retention_payloads").await;
@@ -1197,7 +1183,6 @@ async fn payloads_expire_on_schedule() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn payload_deletion_is_isolated_between_teams() {
     bounded(async {
         let env = setup("retention_payload_teams").await;
@@ -1266,7 +1251,6 @@ async fn payload_deletion_is_isolated_between_teams() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn payload_outlives_the_event_log_partition_of_its_day() {
     bounded(async {
         let env = setup("retention_payload_outlives").await;
@@ -1298,7 +1282,6 @@ async fn payload_outlives_the_event_log_partition_of_its_day() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn partition_lead_is_set_per_granularity() {
     bounded(async {
         let env = setup("retention_partition_lead").await;

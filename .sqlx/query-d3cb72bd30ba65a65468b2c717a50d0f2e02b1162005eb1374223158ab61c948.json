@@ -1,0 +1,57 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT date_trunc($6::text, period_start::timestamp)::date::text AS \"period!\",\n                      resource_id, provider,\n                      COALESCE(sum(cost), 0) AS \"cost!\",\n                      COALESCE(sum(input_tokens), 0)::bigint AS \"input!\",\n                      COALESCE(sum(output_tokens), 0)::bigint AS \"output!\"\n                 FROM spend_rollups\n                WHERE scope_type = $1 AND ($2 OR scope_id = ANY($3))\n                  AND period_type = 'day' AND resource_kind = 'model_group'\n                  AND period_start >= $4::text::date AND period_start < $5::text::date\n                GROUP BY 1, 2, 3",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "period!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "resource_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "provider",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "cost!",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 4,
+        "name": "input!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 5,
+        "name": "output!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Bool",
+        "TextArray",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      false,
+      false,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "d3cb72bd30ba65a65468b2c717a50d0f2e02b1162005eb1374223158ab61c948"
+}

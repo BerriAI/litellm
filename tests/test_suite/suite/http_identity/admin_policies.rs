@@ -96,6 +96,51 @@ fn root_user(w: &GuardrailWorld) -> UserId {
     }
 }
 
+/// The policy, attachment, preview and direct attachment routes over the services of `base`
+/// (the admin sample rig). The dry run of a pipeline is the stand-in of this file, which runs no
+/// guardrail; the license decisions are those of `base`'s licenses.
+pub(super) fn rig_routes<Au: AdminAuthority>(
+    base: &super::Base,
+    snapshot: litellm_app::config::SnapshotHandle,
+    auth: Au,
+    edge: litellm_api_http::session::PublicEdge,
+) -> axum::Router {
+    let gate = || {
+        litellm_app::license::Gate::new(
+            base.license.clone(),
+            litellm_infra_postgres::license::PgLicenseRepo::new(&base.pools, Arc::new(UlidGen)),
+            UlidGen,
+            Arc::new(litellm_app::license::GateCounters::default()),
+        )
+    };
+    let admin = Arc::new(PolicyAdmin::new(PgPolicyRepo::new(&base.pools), UlidGen));
+    let bindings = Arc::new(PolicyBindings::new(
+        PgPolicyRepo::new(&base.pools),
+        gate(),
+        UlidGen,
+    ));
+    let preview = Arc::new(PolicyPreview::new(
+        snapshot,
+        PolicyResolver::new(
+            PgPolicyRepo::new(&base.pools),
+            Arc::new(NoCel),
+            Arc::new(gate()),
+            DraftCache {
+                capacity: 16,
+                ttl: Duration::from_secs(30),
+            },
+        ),
+        Echo,
+    ));
+    policies::router(auth.clone(), admin, edge.clone())
+        .merge(policies::bindings_router(
+            auth.clone(),
+            bindings,
+            edge.clone(),
+        ))
+        .merge(policies::preview_router(auth, preview, edge))
+}
+
 struct Routes {
     admin: axum::Router,
     other: axum::Router,
@@ -869,6 +914,130 @@ async fn test_pipeline_validates_the_pipeline_and_runs_it_for_the_callers_org() 
             .send(&r.other)
             .await;
         assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
+        w.close().await;
+    })
+    .await;
+}
+
+fn member_routes(w: &GuardrailWorld) -> axum::Router {
+    routes_for(
+        w,
+        actor(RoleGrant {
+            role: Role::Member,
+            scope: RoleScope::Org(w.a.org),
+        }),
+    )
+}
+
+#[tokio::test]
+async fn put_status_walks_draft_to_published_to_production_for_a_writer_only() {
+    bounded(async {
+        let w = GuardrailWorld::new("pol_http_status_route").await;
+        guard(&w, "g", Some(w.a.org)).await;
+        let r = routes(&w);
+        let member = member_routes(&w);
+        let created = create(&r.admin, &policy_body(&w, "p", &["g"])).await;
+        let id = created["policy"]["id"].as_str().unwrap().to_owned();
+
+        let by_member = Req::new(Method::PUT, &format!("/admin/v1/policies/{id}/status"))
+            .header("if-match", "1")
+            .json(&json!({ "status": "published" }))
+            .send(&member)
+            .await;
+        // A member holds no read of policies, so the policy is hidden from it (visible, then
+        // writable, design D3): either refusal, and the policy stays as it was (checked below).
+        assert!(
+            matches!(
+                by_member.status(),
+                StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+            ),
+            "{}",
+            by_member.status()
+        );
+        let by_other_org = Req::new(Method::PUT, &format!("/admin/v1/policies/{id}/status"))
+            .header("if-match", "1")
+            .json(&json!({ "status": "published" }))
+            .send(&r.other)
+            .await;
+        assert_eq!(by_other_org.status(), StatusCode::NOT_FOUND);
+        let untouched = body_json(
+            Req::get(&format!("/admin/v1/policies/{id}"))
+                .send(&r.admin)
+                .await,
+        )
+        .await;
+        assert_eq!(untouched["status"], "draft");
+
+        let published = Req::new(Method::PUT, &format!("/admin/v1/policies/{id}/status"))
+            .header("if-match", "1")
+            .json(&json!({ "status": "published" }))
+            .send(&r.admin)
+            .await;
+        assert_eq!(published.status(), StatusCode::OK);
+        let published = body_json(published).await;
+        assert_eq!(published["status"], "published");
+        let production = Req::new(Method::PUT, &format!("/admin/v1/policies/{id}/status"))
+            .header("if-match", &published["version"].to_string())
+            .json(&json!({ "status": "production" }))
+            .send(&r.admin)
+            .await;
+        assert_eq!(production.status(), StatusCode::OK);
+        assert_eq!(body_json(production).await["status"], "production");
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn posting_a_policy_with_an_existing_name_appends_the_next_version_for_a_writer_only() {
+    bounded(async {
+        let w = GuardrailWorld::new("pol_http_next_version").await;
+        guard(&w, "g", Some(w.a.org)).await;
+        let r = routes(&w);
+        let member = member_routes(&w);
+        let created = create(&r.admin, &policy_body(&w, "p", &["g"])).await;
+        let id = created["policy"]["id"].as_str().unwrap().to_owned();
+        move_to(&r.admin, &created, &["published", "production"]).await;
+
+        for denied in [&member, &r.other] {
+            let reply = Req::post("/admin/v1/policies")
+                .json(&policy_body(&w, "p", &["g"]))
+                .send(denied)
+                .await;
+            assert!(
+                matches!(
+                    reply.status(),
+                    StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+                ),
+                "{}",
+                reply.status()
+            );
+        }
+        let versions = body_json(
+            Req::get(&format!("/admin/v1/policies/{id}/versions"))
+                .send(&r.admin)
+                .await,
+        )
+        .await;
+        assert_eq!(versions["items"].as_array().unwrap().len(), 1);
+
+        let second = create(&r.admin, &policy_body(&w, "p", &["g"])).await;
+        assert_eq!(second["policy"]["version_no"], 2);
+        assert_eq!(second["policy"]["status"], "draft");
+        let versions = body_json(
+            Req::get(&format!("/admin/v1/policies/{id}/versions"))
+                .send(&r.admin)
+                .await,
+        )
+        .await;
+        let numbers: Vec<u64> = versions["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["version_no"].as_u64().unwrap())
+            .collect();
+        assert_eq!(numbers.len(), 2);
+        assert!(numbers.contains(&1) && numbers.contains(&2));
         w.close().await;
     })
     .await;

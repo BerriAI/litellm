@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO service_accounts (id, org_id, team_id, name, role, created_by_user_id) VALUES ($1, $2, $3, 'bot', 'member', $4)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "af21804a82cb3e3bcc23c3b0748345d83081e0efcf537d90c7248e1dc77b3563"
+}

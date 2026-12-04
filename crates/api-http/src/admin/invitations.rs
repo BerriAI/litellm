@@ -7,18 +7,22 @@ use std::sync::Arc;
 use axum::Router;
 use axum::extract::{Path, RawQuery, Request, State};
 use axum::response::Response;
-use axum::routing::get;
+use axum::routing::{get, post};
+use http::StatusCode;
 use jiff::Timestamp;
-use litellm_app::identity::onboarding::{InvitationAdminFlows, InvitationRow, InviteRequest};
+use litellm_app::identity::onboarding::{
+    AcceptExistingError, InvitationAdminFlows, InvitationRow, InviteRequest, OnboardingError,
+};
 use litellm_domain::authz::Role;
 use litellm_domain::ids::{InvitationId, OrgId, TeamId};
+use litellm_util::secret::SecretValue;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::error::AdminError;
 use super::extract::{AdminAuthority, AdminCaller, Group, Page, json_body};
-use super::{created, no_content, parsed, path_id, query_param};
-use crate::session::PublicEdge;
+use super::{created, no_content, ok, parsed, path_id, query_param, shape};
+use crate::session::{PublicEdge, read_cookies};
 
 /// Whether `POST /admin/v1/invitations` is mounted. An invitation link may only reach the invited
 /// address, so creation stays unmounted until a mail channel delivers it (E-T27-3).
@@ -48,6 +52,11 @@ where
             "/admin/v1/invitations/{id}",
             axum::routing::patch(update::<Au, In>).delete(revoke::<Au, In>),
         )
+        .route("/admin/v1/invitations/{id}/resend", post(resend::<Au, In>))
+        .route(
+            "/admin/v1/me/invitations/accept",
+            post(accept_existing::<Au, In>),
+        )
         .with_state(Group {
             auth,
             service,
@@ -56,17 +65,17 @@ where
 }
 
 fn invitation_json(row: &InvitationRow) -> Value {
-    json!({
-        "id": row.id,
-        "org_id": row.org,
-        "team_id": row.team,
-        "email": row.email,
-        "role": row.role.name(),
-        "expires_at": row.expires_at.to_string(),
-        "accepted_at": row.accepted_at.map(|at| at.to_string()),
-        "revoked_at": row.revoked_at.map(|at| at.to_string()),
-        "created_by": row.created_by,
-        "created_at": row.created_at.to_string(),
+    shape(&InvitationView {
+        id: row.id.to_string(),
+        org_id: row.org.to_string(),
+        team_id: row.team.map(|team| team.to_string()),
+        email: row.email.clone(),
+        role: row.role.name().to_owned(),
+        expires_at: row.expires_at.to_string(),
+        accepted_at: row.accepted_at.map(|at| at.to_string()),
+        revoked_at: row.revoked_at.map(|at| at.to_string()),
+        created_by: shape(&row.created_by),
+        created_at: row.created_at.to_string(),
     })
 }
 
@@ -82,10 +91,12 @@ async fn list<Au: AdminAuthority, In: InvitationAdminFlows>(
     Ok(page.reply(rows, |row| row.id.to_string(), invitation_json))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct InviteBody {
+pub(crate) struct InviteBody {
+    #[schema(value_type = String)]
     org_id: OrgId,
+    #[schema(value_type = Option<String>)]
     team_id: Option<TeamId>,
     email: String,
     role: String,
@@ -105,19 +116,20 @@ async fn create<Au: AdminAuthority, In: InvitationAdminFlows>(
         role: parsed(&body.role, "role")?,
     };
     let invitation = st.service.invite(&caller.actor, request).await?;
-    Ok(created(&json!({
-        "id": invitation.invitation,
-        "org_id": invitation.org,
-        "team_id": invitation.team,
-        "role": invitation.role.name(),
-        "email": invitation.email,
-        "expires_at": invitation.expires_at.to_string(),
+    Ok(created(&shape(&InvitationCreated {
+        id: invitation.invitation.to_string(),
+        org_id: invitation.org.to_string(),
+        team_id: invitation.team.map(|team| team.to_string()),
+        role: invitation.role.name().to_owned(),
+        email: invitation.email,
+        expires_at: invitation.expires_at.to_string(),
     })))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct UpdateBody {
+pub(crate) struct UpdateBody {
+    #[schema(value_type = String, format = DateTime)]
     expires_at: Timestamp,
     role: String,
 }
@@ -146,4 +158,104 @@ async fn revoke<Au: AdminAuthority, In: InvitationAdminFlows>(
     let id: InvitationId = path_id(&id)?;
     st.service.revoke(&caller.actor, id).await?;
     Ok(no_content())
+}
+
+/// An invitation as listed: no token and no link.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct InvitationView {
+    pub id: String,
+    pub org_id: String,
+    pub team_id: Option<String>,
+    pub email: String,
+    pub role: String,
+    pub expires_at: String,
+    pub accepted_at: Option<String>,
+    pub revoked_at: Option<String>,
+    #[schema(value_type = String)]
+    pub created_by: Value,
+    pub created_at: String,
+}
+
+/// An invitation created by this call.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct InvitationCreated {
+    pub id: String,
+    pub org_id: String,
+    pub team_id: Option<String>,
+    pub role: String,
+    pub email: String,
+    pub expires_at: String,
+}
+
+/// `POST /admin/v1/invitations/{id}/resend` (plan P10 Task 15): the link is replaced and sent to
+/// the invited address; the answer carries neither the link nor the address.
+async fn resend<Au: AdminAuthority, In: InvitationAdminFlows>(
+    State(st): State<Group<Au, In>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+) -> Result<Response, AdminError> {
+    let id: InvitationId = path_id(&id)?;
+    let row = match st.service.resend(&caller.actor, id).await {
+        Err(OnboardingError::DeliveryFailed) => {
+            return Err(AdminError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "delivery_failed",
+                "the invitation could not be delivered",
+            ));
+        }
+        other => other?,
+    };
+    Ok(ok(&shape(&InvitationResendReply {
+        id: row.id.to_string(),
+        expires_at: row.expires_at.to_string(),
+    })))
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+#[schema(as = InvitationAcceptBody)]
+pub(crate) struct AcceptBody {
+    #[schema(value_type = String)]
+    invitation_link: SecretValue,
+}
+
+/// `POST /admin/v1/me/invitations/accept` (plan P10 Task 15, OD-5): a signed-in account takes
+/// the membership of an invitation addressed to it. Only a console session can; the session
+/// cookie is what proves the address.
+async fn accept_existing<Au: AdminAuthority, In: InvitationAdminFlows>(
+    State(st): State<Group<Au, In>>,
+    caller: AdminCaller,
+    req: Request,
+) -> Result<Response, AdminError> {
+    let (parts, body) = req.into_parts();
+    let session = read_cookies(&parts.headers, &st.edge.cookies)
+        .session
+        .ok_or_else(AdminError::forbidden)?;
+    let body: AcceptBody = json_body(&parts.headers, body).await?;
+    match st
+        .service
+        .accept_existing(&caller.actor, &session, &body.invitation_link)
+        .await
+    {
+        Ok(()) => Ok(no_content()),
+        Err(AcceptExistingError::Forbidden) => Err(AdminError::forbidden()),
+        Err(AcceptExistingError::InvalidToken) => Err(AdminError::new(
+            StatusCode::NOT_FOUND,
+            "invalid_token",
+            "the invitation link is not valid",
+        )),
+        Err(AcceptExistingError::AlreadyMember) => Err(AdminError::new(
+            StatusCode::CONFLICT,
+            "already_member",
+            "the account is already a member",
+        )),
+        Err(AcceptExistingError::Unavailable) => Err(AdminError::unavailable()),
+    }
+}
+
+/// The invitation after a resend: its new expiry; neither the link nor the address.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct InvitationResendReply {
+    pub id: String,
+    pub expires_at: String,
 }

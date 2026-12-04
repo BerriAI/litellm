@@ -1,0 +1,94 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, request_id, org_id, team_id, role, origin, state, charge_policy,\n                      settlement_contract, upper_bound, settled_amount,\n                      to_char(event_at AT TIME ZONE 'UTC',\n                              'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS \"event_at!\"\n                 FROM billing_operations\n                WHERE event_at >= ($1::text || 'T00:00:00Z')::timestamptz\n                  AND event_at < ($2::text || 'T00:00:00Z')::timestamptz\n                  AND ($3::text IS NULL OR state = $3)\n                  AND ($4::uuid IS NULL OR org_id = $4)\n                  AND ($5::uuid IS NULL OR request_id = $5)\n                  AND ($6::uuid IS NULL OR id > $6)\n                ORDER BY id\n                LIMIT $7",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "request_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 3,
+        "name": "team_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 4,
+        "name": "role",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "origin",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "state",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 7,
+        "name": "charge_policy",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 8,
+        "name": "settlement_contract",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 9,
+        "name": "upper_bound",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 10,
+        "name": "settled_amount",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 11,
+        "name": "event_at!",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      null
+    ]
+  },
+  "hash": "6e27cd97eacf838d7f92ae8300454a693b857a48ed583dd60ccd1d5ef3635625"
+}

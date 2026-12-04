@@ -1,0 +1,59 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, servers, toolsets, tool_allow, tool_block, tool_search_enabled, version\n               FROM mcp_permissions WHERE subject_kind = $1 AND subject_id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "servers",
+        "type_info": "UuidArray"
+      },
+      {
+        "ordinal": 2,
+        "name": "toolsets",
+        "type_info": "UuidArray"
+      },
+      {
+        "ordinal": 3,
+        "name": "tool_allow",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 4,
+        "name": "tool_block",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 5,
+        "name": "tool_search_enabled",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 6,
+        "name": "version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "c841fbdfd89278a12a8c74001d497cdbf3c97f0b36f0a6b68c97e18ab03e3e70"
+}

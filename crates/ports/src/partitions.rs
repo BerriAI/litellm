@@ -48,6 +48,16 @@ pub enum PartitionedTable {
     EventPayloads,
     /// `guardrail_results`, partitioned on `created_at` (`timestamptz`); dropped by retention days.
     GuardrailResults,
+    /// `request_logs`, partitioned by day on `started_at` (`timestamptz`); dropped by retention days.
+    RequestLogs,
+    /// `request_log_bodies`, partitioned by day on `started_at` (`timestamptz`).
+    RequestLogBodies,
+    /// `request_rollups`, partitioned by month on `day` (`date`).
+    RequestRollups,
+    /// `tool_call_rollups`, partitioned by month on `day` (`date`).
+    ToolCallRollups,
+    /// `deployment_health_checks`, partitioned by month on `checked_at` (`timestamptz`).
+    DeploymentHealthChecks,
 }
 
 impl PartitionedTable {
@@ -62,6 +72,16 @@ impl PartitionedTable {
         PartitionedTable::GuardrailResults,
     ];
 
+    /// The tables of the request log (design §8.26): pre-created and dropped by their own jobs,
+    /// not by the ledger maintenance that walks `ALL`.
+    pub const REQUEST_LOG: [PartitionedTable; 5] = [
+        PartitionedTable::RequestLogs,
+        PartitionedTable::RequestLogBodies,
+        PartitionedTable::RequestRollups,
+        PartitionedTable::ToolCallRollups,
+        PartitionedTable::DeploymentHealthChecks,
+    ];
+
     /// The parent table name; partitions are named `<name>_pYYYYMM` or `<name>_pYYYYMMDD`.
     pub fn name(&self) -> &'static str {
         match self {
@@ -70,6 +90,11 @@ impl PartitionedTable {
             PartitionedTable::EventLog => "event_log",
             PartitionedTable::EventPayloads => "event_payloads",
             PartitionedTable::GuardrailResults => "guardrail_results",
+            PartitionedTable::RequestLogs => "request_logs",
+            PartitionedTable::RequestLogBodies => "request_log_bodies",
+            PartitionedTable::RequestRollups => "request_rollups",
+            PartitionedTable::ToolCallRollups => "tool_call_rollups",
+            PartitionedTable::DeploymentHealthChecks => "deployment_health_checks",
         }
     }
 
@@ -77,8 +102,14 @@ impl PartitionedTable {
         match self {
             PartitionedTable::SpendEvents
             | PartitionedTable::BillingArchive
-            | PartitionedTable::GuardrailResults => Granularity::Month,
-            PartitionedTable::EventLog | PartitionedTable::EventPayloads => Granularity::Day,
+            | PartitionedTable::GuardrailResults
+            | PartitionedTable::RequestRollups
+            | PartitionedTable::ToolCallRollups
+            | PartitionedTable::DeploymentHealthChecks => Granularity::Month,
+            PartitionedTable::EventLog
+            | PartitionedTable::EventPayloads
+            | PartitionedTable::RequestLogs
+            | PartitionedTable::RequestLogBodies => Granularity::Day,
         }
     }
 

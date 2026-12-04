@@ -14,7 +14,6 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
-use litellm_app::SystemClock;
 use litellm_app::admission::AdmissionFailure;
 use litellm_app::error::AppError;
 use litellm_app::guardrails::billing::GuardrailAttached;
@@ -45,7 +44,9 @@ use ulid::Ulid;
 use super::binder::{publish_all, wire};
 use crate::app::admission::e2e::{Setup, policy};
 use crate::app::inference::attached::{call, events, key_account, ops};
-use crate::app::inference::rig::{Rig, STUB, Scripted, closed_base, default_script, delta};
+use crate::app::inference::rig::{
+    Rig, STUB, Scripted, closed_base, default_script, delta, offset_from_now, price_content,
+};
 use crate::app::inference::success::{PRICED_MODEL, expected_cost};
 use crate::infra_postgres::billing::monthly;
 use crate::support::bounded;
@@ -144,6 +145,7 @@ impl GuardrailDriver for PaidDriver {
             }],
             in_spend: self.case.in_spend,
             free_on_failure: self.case.free_on_failure,
+            unit_prices: Default::default(),
         })
     }
 
@@ -258,7 +260,6 @@ async fn prepare_group(
     publish_all(&mut rig).await;
     wire(&rig, registry, Arc::new(NoModelCalls));
     rig.attached.delegate(Arc::new(GuardrailAttached::new(
-        Arc::new(SystemClock),
         case.output_chars_per_token,
     )));
     (rig, calls, guardrail)
@@ -322,7 +323,6 @@ fn amount(settled: Option<Decimal>) -> Decimal {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn priced_guardrail_is_admitted_and_settled_with_the_primary() {
     bounded(async {
         let ran = run("gr_bill_ok", Case::new(Answer::Units(2))).await;
@@ -362,7 +362,6 @@ async fn priced_guardrail_is_admitted_and_settled_with_the_primary() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unpriced_driver_adds_no_operation() {
     bounded(async {
         let ran = run(
@@ -382,7 +381,6 @@ async fn unpriced_driver_adds_no_operation() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn pre_block_cancels_primary_and_settles_attached() {
     bounded(async {
         let ran = run("gr_bill_block", Case::new(Answer::Block(1))).await;
@@ -407,7 +405,6 @@ async fn pre_block_cancels_primary_and_settles_attached() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unknown_units_settle_at_the_bound() {
     bounded(async {
         let ran = run("gr_bill_bound", Case::new(Answer::Silent)).await;
@@ -426,7 +423,6 @@ async fn unknown_units_settle_at_the_bound() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn metered_only_is_recorded_but_not_charged_to_the_budget() {
     bounded(async {
         let ran = run(
@@ -452,7 +448,6 @@ async fn metered_only_is_recorded_but_not_charged_to_the_budget() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_failed_check_costs_nothing_only_when_the_driver_declares_it_free() {
     bounded(async {
         let free = run(
@@ -489,7 +484,6 @@ async fn a_failed_check_costs_nothing_only_when_the_driver_declares_it_free() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_guardrail_without_a_catalog_price_refuses_the_request() {
     bounded(async {
         let ran = run(
@@ -516,7 +510,6 @@ async fn a_guardrail_without_a_catalog_price_refuses_the_request() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_paid_prompt_shield_without_a_catalog_price_refuses_the_request() {
     bounded(async {
         let ran = run(
@@ -544,7 +537,6 @@ async fn a_paid_prompt_shield_without_a_catalog_price_refuses_the_request() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_route_verdict_of_a_paid_check_refuses_the_request() {
     bounded(async {
         let ran = run("gr_bill_route", Case::new(Answer::Route)).await;
@@ -573,7 +565,6 @@ fn at(modes: &'static [Mode], answer: Answer) -> Case {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_during_check_settles_at_the_units_the_vendor_reported() {
     bounded(async {
         let ran = run("gr_bill_during", at(DURING, Answer::Units(2))).await;
@@ -609,7 +600,6 @@ async fn a_during_check_settles_at_the_units_the_vendor_reported() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_post_check_settles_at_the_reported_units_or_at_its_bound() {
     bounded(async {
         let counted = run("gr_bill_post_units", at(POST, Answer::Units(3))).await;
@@ -643,7 +633,6 @@ async fn a_post_check_settles_at_the_reported_units_or_at_its_bound() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_post_check_bound_follows_the_configured_characters_per_token() {
     bounded(async {
         let capped = json!({
@@ -669,7 +658,6 @@ async fn the_post_check_bound_follows_the_configured_characters_per_token() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_post_check_that_blocks_the_answer_is_still_paid_for() {
     bounded(async {
         let ran = run("gr_bill_post_block", at(POST, Answer::Block(2))).await;
@@ -709,7 +697,6 @@ async fn hit(name: &str, case: Case) -> (Ran, RequestId) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_response_cache_hit_runs_the_post_check_and_bills_its_units() {
     bounded(async {
         let (ran, _) = hit("gr_bill_hit", at(POST, Answer::Units(2))).await;
@@ -739,7 +726,6 @@ async fn a_response_cache_hit_runs_the_post_check_and_bills_its_units() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_response_cache_hit_whose_check_never_reached_the_vendor_settles_not_invoked() {
     bounded(async {
         let (ran, _) = hit(
@@ -771,7 +757,6 @@ async fn a_response_cache_hit_whose_check_never_reached_the_vendor_settles_not_i
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_response_cost_header_is_the_sum_of_the_billable_spend_events() {
     bounded(async {
         let cases = [
@@ -882,7 +867,6 @@ async fn settled_ops(rig: &Rig, n: i64) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_client_that_leaves_mid_stream_pays_for_the_checks_that_ran() {
     bounded(async {
         let (rig, calls, _) = prepare(
@@ -922,7 +906,6 @@ async fn a_client_that_leaves_mid_stream_pays_for_the_checks_that_ran() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_stream_a_guardrail_blocks_pays_for_the_check_that_blocked() {
     bounded(async {
         let (rig, calls, _) = prepare(
@@ -968,7 +951,6 @@ async fn a_stream_a_guardrail_blocks_pays_for_the_check_that_blocked() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_guardrail_that_blocks_before_any_frame_fails_the_call_with_its_own_error() {
     bounded(async {
         let (rig, calls, _) = prepare(
@@ -1003,7 +985,6 @@ async fn a_guardrail_that_blocks_before_any_frame_fails_the_call_with_its_own_er
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_finished_stream_settles_each_check_once() {
     bounded(async {
         let (rig, calls, _) = prepare(
@@ -1036,7 +1017,6 @@ async fn a_finished_stream_settles_each_check_once() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_stream_whose_checks_never_reached_the_vendor_settles_at_zero() {
     bounded(async {
         let skipped = Case {
@@ -1068,7 +1048,6 @@ async fn a_stream_whose_checks_never_reached_the_vendor_settles_at_zero() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_holdback_tail_is_sent_when_the_upstream_ends() {
     bounded(async {
         let case = Case {
@@ -1090,7 +1069,6 @@ async fn a_holdback_tail_is_sent_when_the_upstream_ends() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_stream_policy_the_gateway_cannot_run_refuses_only_streams() {
     bounded(async {
         for (label, policy) in [("unknown", "no_such_policy"), ("reversible", "reversible")] {
@@ -1122,7 +1100,6 @@ async fn a_stream_policy_the_gateway_cannot_run_refuses_only_streams() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_post_call_guardrail_keeps_a_cut_stream_from_continuing() {
     bounded(async {
         let mut routing = RoutingPolicy::default();
@@ -1172,7 +1149,6 @@ async fn a_post_call_guardrail_keeps_a_cut_stream_from_continuing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_guardrail_scoped_to_plain_calls_does_not_check_a_stream() {
     bounded(async {
         let case = Case {
@@ -1189,6 +1165,61 @@ async fn a_guardrail_scoped_to_plain_calls_does_not_check_a_stream() {
         );
         assert_eq!(calls.load(Ordering::SeqCst), 0, "the stream is not checked");
         rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_provider_margin_prices_the_guardrail_bound_and_its_settlement() {
+    bounded(async {
+        let (rig, _calls, _guardrail) =
+            prepare("gr_bill_margin", Case::new(Answer::Units(2))).await;
+        rig.publish_price_content(price_content(
+            Some(("bedrock", "1", (offset_from_now(3600), None))),
+            None,
+        ))
+        .await;
+        let (request, outcome) = call(&rig, input()).await;
+        outcome.as_ref().unwrap();
+        let rows = ops(&rig, request).await;
+        let check = &rows[1];
+        let settled = amount(check.10);
+        assert_eq!(
+            settled,
+            guardrail_cost(&rig, 2).amount() * Decimal::TWO,
+            "the check settles at the catalog price with the provider's margin"
+        );
+        assert_eq!(
+            check.11,
+            guardrail_cost(&rig, BOUND_UNITS).amount() * Decimal::TWO,
+            "the bound carries the same margin"
+        );
+        assert!(
+            settled <= check.11,
+            "the settlement never exceeds the bound"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_instance_price_override_replaces_the_catalog_price_at_settlement() {
+    bounded(async {
+        let mut case = Case::new(Answer::Units(2));
+        case.params = Some(r#"{"price_override": {"contentPolicyUnits": 0.5}}"#);
+        let ran = run("gr_bill_override", case).await;
+        ran.outcome.as_ref().unwrap();
+        let rows = ops(&ran.rig, ran.request).await;
+        let check = &rows[1];
+        assert_eq!(check.5.as_deref(), Some("authoritative"));
+        assert_eq!(
+            amount(check.10),
+            Decimal::ONE,
+            "two units at the instance's 0.5, not the catalog's rate"
+        );
+        assert_ne!(amount(check.10), guardrail_cost(&ran.rig, 2).amount());
+        ran.rig.close().await;
     })
     .await;
 }

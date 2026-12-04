@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n                 SELECT 1 FROM deployments\n                  WHERE owner_org = $1 AND deleted_at IS NULL\n                    AND (upstream_model = $2 OR provider || '/' || upstream_model = $2)\n               ) AS \"found!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "found!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "5b076813437477ecf8b9e97507e1385e39c46bad8c5c8698215bbff365cb5783"
+}

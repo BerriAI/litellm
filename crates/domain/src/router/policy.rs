@@ -21,6 +21,7 @@ use crate::net::is_internal_ip;
 use crate::usage::detail::EndpointFamily;
 
 use super::affinity::AffinityMode;
+use super::budget_window::RoutingBudget;
 use super::continuity::ContinuityPolicy;
 use super::error_class::UpstreamErrorClass;
 use super::fallback::FallbackPolicy;
@@ -56,7 +57,7 @@ const fn nz32(v: u32) -> NonZeroU32 {
 }
 
 /// Router settings of one model group; a missing field takes its default.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RoutingPolicy {
     pub strategy: Strategy,
@@ -73,6 +74,33 @@ pub struct RoutingPolicy {
     /// Continue a stream that broke after the client saw plain text on another deployment, with
     /// the text as an assistant prefill (D46). Off unless the group asks; a request cannot.
     pub mid_stream_continuation: bool,
+    /// Arguments of the strategy (`lar1`: `confidence_threshold_low`, `_medium`, `_high`).
+    pub strategy_args: serde_json::Map<String, serde_json::Value>,
+    /// A request from an agentic CLI (Claude Code, Codex) that sets no `drop_params` drops the
+    /// parameters a deployment cannot take instead of failing (design A.3.13.3, `user-agent` row).
+    /// On unless the group turns it off; the client cannot change it.
+    pub agentic_cli_drop_params: bool,
+}
+
+impl Default for RoutingPolicy {
+    fn default() -> RoutingPolicy {
+        RoutingPolicy {
+            strategy: Strategy::default(),
+            retry: RetryPolicy::default(),
+            fallbacks: FallbackPolicy::default(),
+            cooldown: CooldownPolicy::default(),
+            affinity: None,
+            timeouts: TimeoutPolicy::default(),
+            continuity_unavailable: ContinuityPolicy::default(),
+            allow_lossy_fallback: false,
+            flags: BTreeSet::new(),
+            fastest_response: None,
+            probe_interval_s: None,
+            mid_stream_continuation: false,
+            agentic_cli_drop_params: true,
+            strategy_args: serde_json::Map::new(),
+        }
+    }
 }
 
 /// `cooldown_ms` is how long a tripped deployment stays cooling down (§8.3). `allowed_fails`
@@ -194,10 +222,16 @@ pub enum PolicyError {
         "upstream_model must contain `{CAPTURE_PLACEHOLDER}` exactly once in a wildcard group and never in an exact one"
     )]
     UpstreamModel,
+    #[error("budget.max_budget must be greater than zero")]
+    RoutingBudget,
+    #[error("tag_regex `{0}` is not a valid pattern")]
+    TagRegex(String),
     #[error("max_call_seconds needs webrtc_allowed")]
     CallSecondsWithoutWebrtc,
     #[error("agent_max_cost must be greater than zero")]
     AgentMaxCost,
+    #[error("lar1 thresholds must satisfy 0 < low < medium < high < 1")]
+    Lar1Thresholds,
 }
 
 impl RoutingPolicy {
@@ -225,6 +259,11 @@ impl RoutingPolicy {
             && interval.get() < MIN_PROBE_INTERVAL_S
         {
             return Err(PolicyError::ProbeInterval(interval.get()));
+        }
+        if self.strategy == Strategy::Lar1
+            && super::lar1::Thresholds::from_args(&self.strategy_args).is_err()
+        {
+            return Err(PolicyError::Lar1Thresholds);
         }
         Ok(())
     }
@@ -443,6 +482,23 @@ pub struct DeploymentParams {
     pub agent_max_cost: Option<Decimal>,
     /// How a failed asynchronous job is settled; a video deployment must declare it.
     pub failed_job_billing: Option<FailedJobBilling>,
+    /// The deployment's own say in tag routing (§8.24.8).
+    pub tag_routing: DeploymentTagRouting,
+    /// The routing budget of the deployment (§8.24.8): above it the deployment is left out of
+    /// routing for the rest of the window. A routing preference, not the hard budget of §8.2.
+    pub budget: Option<RoutingBudget>,
+}
+
+/// Tag routing switches of one deployment (§8.24.8).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DeploymentTagRouting {
+    /// Switches tag filtering on for the whole group.
+    pub enable_tag_filtering: bool,
+    /// Patterns matched against `"User-Agent: <ua>"` when no tag matched.
+    pub tag_regex: Vec<String>,
+    /// Lets a request that matches no tag reach the group (bound by inherited tags).
+    pub allow_fail_open: bool,
 }
 
 /// Every extra endpoint of `params` must be priced (§7.3.3): `priced` says whether the catalog or an
@@ -494,6 +550,21 @@ impl DeploymentParams {
                 Ok(())
             }
         })?;
+        if self
+            .budget
+            .as_ref()
+            .is_some_and(|budget| !budget.is_valid())
+        {
+            return Err(PolicyError::RoutingBudget);
+        }
+        if let Some(pattern) = self
+            .tag_routing
+            .tag_regex
+            .iter()
+            .find(|pattern| regex::Regex::new(pattern).is_err())
+        {
+            return Err(PolicyError::TagRegex(pattern.clone()));
+        }
         self.clientside_credentials
             .as_ref()
             .map_or(Ok(()), ClientCredentials::validate)

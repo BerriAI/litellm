@@ -4,10 +4,11 @@ mod refresh;
 
 use std::sync::Arc;
 
+use litellm_domain::catalog::beta_headers::{self, Placed, Placement};
 use litellm_domain::cost::catalog::{CatalogDocument, CatalogEntry};
 use litellm_domain::cost::version::PriceVersion;
 use litellm_ports::config::DeploymentRow;
-use litellm_ports::provider::{PriceLookup, ProviderId, upstream_model_of};
+use litellm_ports::provider::{BetaPlacements, PriceLookup, ProviderId, upstream_model_of};
 
 use crate::config::SnapshotHandle;
 
@@ -51,11 +52,81 @@ impl PriceLookup for SnapshotPrices {
             return None;
         }
         snapshot
-            .catalog
-            .as_deref()
-            .and_then(|catalog| lookup(catalog, provider.0.as_str(), model))
-            .cloned()
+            .entry_for(None, provider.0.as_str(), model, None)
             .map(Arc::new)
+    }
+
+    fn model_at(
+        &self,
+        version: &PriceVersion,
+        provider: &ProviderId,
+        model: &str,
+        at: jiff::Timestamp,
+    ) -> Option<Arc<CatalogEntry>> {
+        let snapshot = self.snapshot.load();
+        let active = snapshot.global.active_catalog.as_ref()?;
+        if active.id != version.catalog {
+            return None;
+        }
+        let markup = snapshot.adjustment_for(provider.0.as_str(), None, at);
+        snapshot
+            .entry_for(None, provider.0.as_str(), model, markup)
+            .map(Arc::new)
+    }
+
+    fn model_for(
+        &self,
+        version: &PriceVersion,
+        row: &DeploymentRow,
+        provider: &ProviderId,
+        model: &str,
+        at: jiff::Timestamp,
+    ) -> Option<Arc<CatalogEntry>> {
+        let snapshot = self.snapshot.load();
+        let active = snapshot.global.active_catalog.as_ref()?;
+        if active.id != version.catalog {
+            return None;
+        }
+        let markup = snapshot.adjustment_for(&row.provider, Some(row.model_group_id), at);
+        snapshot
+            .entry_for(row.owner_org, provider.0.as_str(), model, markup)
+            .map(Arc::new)
+    }
+}
+
+/// The active beta header catalog of the snapshot, read at call time so a new version applies
+/// without a restart. No catalog loaded: every beta is stripped (fail closed).
+#[derive(Clone)]
+pub struct SnapshotBetaPlacements {
+    snapshot: SnapshotHandle,
+}
+
+impl SnapshotBetaPlacements {
+    pub fn new(snapshot: SnapshotHandle) -> SnapshotBetaPlacements {
+        SnapshotBetaPlacements { snapshot }
+    }
+}
+
+impl std::fmt::Debug for SnapshotBetaPlacements {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SnapshotBetaPlacements")
+            .finish_non_exhaustive()
+    }
+}
+
+impl BetaPlacements for SnapshotBetaPlacements {
+    fn placement(&self, provider: &str, beta: &str) -> Placement {
+        match &self.snapshot.load().beta_headers {
+            Some(catalog) => beta_headers::resolve(catalog, provider, beta),
+            None => Placement::Strip,
+        }
+    }
+
+    fn placed(&self, provider: &str, beta: &str) -> Placed {
+        match &self.snapshot.load().beta_headers {
+            Some(catalog) => beta_headers::place(catalog, provider, beta),
+            None => Placed::default(),
+        }
     }
 }
 

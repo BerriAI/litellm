@@ -77,3 +77,14 @@ pub trait PayloadRepo: Send + Sync {
         payload_ref: PayloadRef,
     ) -> BoxFuture<'a, Result<Option<StoredPayload>, PayloadRepoError>>;
 }
+
+/// Which payload an event of the log carries. The log read does not load content, so a consumer
+/// that needs the body of an event asks for its reference here and opens it through the payload
+/// store.
+pub trait PayloadRefs: Send + Sync {
+    /// The payload reference of the event at `seq`; `None` when the event kept no content.
+    fn payload_ref<'a>(
+        &'a self,
+        seq: u64,
+    ) -> BoxFuture<'a, Result<Option<PayloadRef>, PayloadRepoError>>;
+}

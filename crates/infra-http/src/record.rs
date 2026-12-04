@@ -1,9 +1,14 @@
 //! Exchange recording (§11, adr_010 §3): the exact outbound request and the raw upstream
 //! response of every attempt, redacted at capture so a secret never reaches a file, a log line
-//! or a `Debug` output. Each attempt writes `exchange-<request_id>-<attempt_index>.json` (request
-//! and response head) and `.frames` (every received body chunk with its arrival offset).
+//! or a `Debug` output. Each send writes `exchange-<request_id>-<attempt_index>-<sequence>.json`
+//! (request and response head) and `.frames` (every received body chunk with its arrival offset).
+//! `sequence` is the position of the send among those of the same request and attempt (the polls
+//! of a job, the sends of a hedge): the first free number is claimed with `create_new`, so an
+//! earlier exchange is never overwritten and names sort in send order.
 
 use std::fmt;
+use std::fs::OpenOptions;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -21,7 +26,9 @@ pub const REDACTED: &str = "<redacted>";
 
 const NON_UTF8: &str = "<non-utf8>";
 
-/// Header names whose values are credentials or account identifiers (lowercase).
+/// Header names whose values are credentials or account identifiers (lowercase). A header value
+/// an adapter marked sensitive (`HeaderValue::set_sensitive`) is redacted whatever its name, so a
+/// credential header a deployment names itself never reaches a recording.
 const SENSITIVE_HEADERS: [&str; 13] = [
     "authorization",
     "proxy-authorization",
@@ -38,7 +45,8 @@ const SENSITIVE_HEADERS: [&str; 13] = [
     "anthropic-organization-id",
 ];
 
-/// URL query parameter names whose values are credentials (compared case-insensitively).
+/// Names whose values are credentials in a form or multipart body (compared case-insensitively);
+/// a URL query is redacted by allowlist instead (`PLAIN_QUERY`).
 const SENSITIVE_QUERY: [&str; 9] = [
     "key",
     "api_key",
@@ -49,6 +57,24 @@ const SENSITIVE_QUERY: [&str; 9] = [
     "sig",
     "x-amz-signature",
     "x-amz-security-token",
+];
+
+/// URL query parameter names recorded verbatim (compared case-insensitively). Every other query
+/// value is redacted: a credential a deployment sends under a name of its own never reaches a
+/// recording, so adding a name here is the only way a query value is kept.
+const PLAIN_QUERY: [&str; 12] = [
+    "model",
+    "api-version",
+    "alt",
+    "version",
+    "uploadType",
+    "limit",
+    "cursor",
+    "pageToken",
+    "maxResults",
+    "start_time",
+    "end_time",
+    "bucket_width",
 ];
 
 /// Form and multipart field names redacted besides the query names (compared case-insensitively).
@@ -146,7 +172,7 @@ pub struct RecordedRequest {
     pub method: String,
     /// URL path.
     pub path: String,
-    /// Decoded query parameters in order, sensitive values redacted.
+    /// Decoded query parameters in order; every value but those of `PLAIN_QUERY` redacted.
     pub query: Vec<(String, String)>,
     /// Header `(name, value)` pairs sorted by name, sensitive values redacted.
     pub headers: Vec<(String, String)>,
@@ -163,13 +189,17 @@ pub struct RecordedResponse {
     pub headers: Vec<(String, String)>,
 }
 
-/// Contents of `exchange-<request_id>-<attempt_index>.json`.
+/// Contents of `exchange-<request_id>-<attempt_index>-<sequence>.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExchangeRecord {
     /// Gateway request id.
     pub request_id: String,
     /// Position of the attempt in the request's attempt sequence.
     pub attempt_index: u32,
+    /// Position of this send among the sends of the same request and attempt; a record written
+    /// before sequences existed reads as 0.
+    #[serde(default)]
+    pub sequence: u32,
     /// The deployment the attempt was sent to.
     pub deployment: String,
     /// The outbound request.
@@ -251,11 +281,17 @@ fn is_sensitive_query(name: &str) -> bool {
         .any(|sensitive| sensitive.eq_ignore_ascii_case(name))
 }
 
+fn is_plain_query(name: &str) -> bool {
+    PLAIN_QUERY
+        .iter()
+        .any(|plain| plain.eq_ignore_ascii_case(name))
+}
+
 fn redact_headers(headers: &http::HeaderMap) -> Vec<(String, String)> {
     let mut pairs: Vec<(String, String)> = headers
         .iter()
         .map(|(name, value)| {
-            let shown = if is_sensitive_header(name.as_str()) {
+            let shown = if value.is_sensitive() || is_sensitive_header(name.as_str()) {
                 REDACTED
             } else {
                 value.to_str().unwrap_or(NON_UTF8)
@@ -270,10 +306,10 @@ fn redact_headers(headers: &http::HeaderMap) -> Vec<(String, String)> {
 fn redact_query(url: &Url) -> Vec<(String, String)> {
     url.query_pairs()
         .map(|(name, value)| {
-            let shown = if is_sensitive_query(&name) {
-                REDACTED.to_owned()
-            } else {
+            let shown = if is_plain_query(&name) {
                 value.into_owned()
+            } else {
+                REDACTED.to_owned()
             };
             (name.into_owned(), shown)
         })
@@ -330,34 +366,47 @@ impl AttemptRecording {
         }
     }
 
-    fn stem(&self) -> String {
+    fn stem(&self, sequence: u32) -> String {
         format!(
-            "exchange-{}-{}",
+            "exchange-{}-{}-{sequence:06}",
             self.tag.request_id, self.tag.attempt_index
         )
     }
 
+    /// Claims the first free sequence number of the attempt with `create_new` (so two sends of
+    /// one attempt, or a run after a restart, never overwrite each other) and writes the record
+    /// into it. Returns the sequence number the exchange got.
     fn write_record(
         &self,
         request: RecordedRequest,
         response: Option<RecordedResponse>,
-    ) -> Result<(), RecordError> {
-        let record = ExchangeRecord {
+    ) -> Result<u32, RecordError> {
+        std::fs::create_dir_all(&self.dir)?;
+        let mut record = ExchangeRecord {
             request_id: self.tag.request_id.to_string(),
             attempt_index: self.tag.attempt_index,
+            sequence: 0,
             deployment: self.tag.deployment.to_string(),
             request,
             response,
         };
-        std::fs::create_dir_all(&self.dir)?;
-        let path = self.dir.join(format!("{}.json", self.stem()));
-        std::fs::write(path, serde_json::to_vec_pretty(&record)?)?;
-        Ok(())
+        for sequence in 0..=u32::MAX {
+            let path = self.dir.join(format!("{}.json", self.stem(sequence)));
+            let mut file = match OpenOptions::new().write(true).create_new(true).open(path) {
+                Ok(file) => file,
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err.into()),
+            };
+            record.sequence = sequence;
+            file.write_all(&serde_json::to_vec_pretty(&record)?)?;
+            return Ok(sequence);
+        }
+        Err(RecordError::Frames("no free exchange sequence number"))
     }
 
     /// The attempt failed before any response head arrived.
     pub(crate) fn no_response(self, request: RecordedRequest) -> Result<(), RecordError> {
-        self.write_record(request, None)
+        self.write_record(request, None).map(drop)
     }
 
     /// Writes the exchange head and returns the recorder of the body frames.
@@ -371,9 +420,9 @@ impl AttemptRecording {
             status: status.as_u16(),
             headers: redact_headers(headers),
         };
-        self.write_record(request, Some(response))?;
+        let sequence = self.write_record(request, Some(response))?;
         Ok(FrameRecorder {
-            path: self.dir.join(format!("{}.frames", self.stem())),
+            path: self.dir.join(format!("{}.frames", self.stem(sequence))),
             started: Instant::now(),
             frames: Vec::new(),
             written: false,

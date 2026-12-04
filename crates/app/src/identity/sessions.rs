@@ -13,11 +13,15 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jiff::{SignedDuration, Timestamp};
-use litellm_domain::authz::{Action, AdminResource, Caller, Decision, Subject, Target, authorize};
+use litellm_domain::authz::{
+    Action, AdminResource, Caller, Decision, Role, RoleScope, Subject, Target, authorize,
+    owner_reach,
+};
 use litellm_domain::identity::login::UserStatus;
 use litellm_domain::identity::session::{session_alive, ttl_for};
-use litellm_domain::ids::{IdentityProviderId, UserId};
+use litellm_domain::ids::{EventId, IdentityProviderId, OrgId, UserId};
 use litellm_domain::keys::{KeyHash, hash_matches, hash_token};
+use litellm_ports::audit::{AuditEntry, AuditSink};
 use litellm_ports::clock::{Clock, SecretRng};
 use litellm_ports::identity::{IdentityRepo, LoginRepo};
 use litellm_ports::sessions::{SessionHash, SessionRecord, SessionStore, SessionStoreError};
@@ -29,6 +33,7 @@ use zeroize::Zeroize;
 use super::directory::IdentityDirectory;
 use super::local::LoginError;
 use crate::OsSecretRng;
+use crate::admin::tenancy::audit_entry;
 use crate::auth::{AuthError, RequestContext};
 use litellm_domain::identity::provider::ProviderConfig;
 
@@ -67,11 +72,19 @@ pub struct SessionInfo {
     pub client_ip: IpAddr,
 }
 
+/// What happens to a user whose session ended by logout: the authorization server revokes the
+/// grants of that user (design §8.10.12). A failure is logged by the hook; logout is not undone.
+pub trait LogoutHook: Send + Sync {
+    fn logged_out(&self, user: UserId) -> futures_util::future::BoxFuture<'_, ()>;
+}
+
 pub struct Sessions<L, S, C, I> {
     repo: Arc<L>,
     store: S,
     directory: IdentityDirectory<I>,
     clock: C,
+    on_logout: Option<Arc<dyn LogoutHook>>,
+    audit: Arc<dyn AuditSink>,
 }
 
 pub(crate) fn random_token() -> SecretValue {
@@ -130,6 +143,23 @@ fn permit(actor: &Actor, action: Action, user: UserId) -> Result<(), SessionErro
     }
 }
 
+/// The organizations `actor` holds an organization-admin role in.
+fn administered_orgs(actor: &Actor) -> Vec<OrgId> {
+    let mut orgs: Vec<OrgId> = actor
+        .subject
+        .grants
+        .iter()
+        .filter(|grant| grant.role == Role::OrgAdmin)
+        .filter_map(|grant| match grant.scope {
+            RoleScope::Org(org) => Some(org),
+            RoleScope::Platform | RoleScope::Team(_) | RoleScope::Project(_) => None,
+        })
+        .collect();
+    orgs.sort();
+    orgs.dedup();
+    orgs
+}
+
 impl<L, S, C, I> Sessions<L, S, C, I>
 where
     L: LoginRepo,
@@ -142,13 +172,22 @@ where
         store: S,
         directory: IdentityDirectory<I>,
         clock: C,
+        audit: Arc<dyn AuditSink>,
     ) -> Sessions<L, S, C, I> {
         Sessions {
             repo,
             store,
             directory,
             clock,
+            on_logout: None,
+            audit,
         }
+    }
+
+    /// Runs `hook` for the user of every session that ends by logout.
+    pub fn with_logout_hook(mut self, hook: Arc<dyn LogoutHook>) -> Sessions<L, S, C, I> {
+        self.on_logout = Some(hook);
+        self
     }
 
     pub(crate) fn repo(&self) -> &L {
@@ -169,6 +208,18 @@ where
         &self,
         user: UserId,
         provider: Option<IdentityProviderId>,
+        ctx: &RequestContext,
+    ) -> Result<IssuedSession, LoginError> {
+        self.issue_asserting(user, provider, None, ctx).await
+    }
+
+    /// [`Sessions::issue`] for a single sign-on login: `sso_verified_email` is the address the
+    /// provider asserted as verified, kept on the session record.
+    pub async fn issue_asserting(
+        &self,
+        user: UserId,
+        provider: Option<IdentityProviderId>,
+        sso_verified_email: Option<String>,
         ctx: &RequestContext,
     ) -> Result<IssuedSession, LoginError> {
         let subject = self
@@ -199,6 +250,7 @@ where
             absolute_expires_at,
             csrf_sha256: token_hash(&csrf).0,
             client_ip: ctx.client_ip,
+            sso_verified_email,
         };
         let hash = SessionHash(token_hash(&session_id).0);
         self.store
@@ -214,6 +266,24 @@ where
             csrf,
             absolute_expires_at,
         })
+    }
+
+    /// The address the live session `session_id` was asserted verified for by its single sign-on
+    /// provider; `None` for a password session, an unknown, expired or malformed session.
+    pub async fn verified_email(&self, session_id: &SecretValue) -> Option<String> {
+        if !well_formed(session_id) {
+            return None;
+        }
+        let hash = SessionHash(token_hash(session_id).0);
+        let rec = self.store.get(&hash).await.map_err(store_failed).ok()??;
+        let now = self.clock.now();
+        let policy = self.directory.auth_settings().session;
+        if now >= rec.absolute_expires_at
+            || !session_alive(rec.created_at, rec.last_seen_at, now, &policy)
+        {
+            return None;
+        }
+        rec.sso_verified_email
     }
 
     /// The actor behind a session cookie. `Unauthenticated` for an unknown, expired or stale
@@ -311,6 +381,9 @@ where
             store_failed(error);
             SessionError::Unavailable
         })?;
+        if let (Some(hook), Some(rec)) = (&self.on_logout, &rec) {
+            hook.logged_out(rec.user_id).await;
+        }
         let Some(provider) = rec.and_then(|r| r.provider_id) else {
             return Ok(None);
         };
@@ -323,13 +396,15 @@ where
             }))
     }
 
-    /// The live sessions of `user`; a user sees their own, a platform admin everyone's.
+    /// The live sessions of `user`; a user sees their own, a platform admin everyone's, an
+    /// organization admin those of users whose roles lie in their organization (design §8.21.12).
     pub async fn list(
         &self,
         actor: &Actor,
         user: UserId,
     ) -> Result<Vec<SessionInfo>, SessionError> {
-        permit(actor, Action::Read(AdminResource::Sessions), user)?;
+        self.permit_user(actor, Action::Read(AdminResource::Sessions), user)
+            .await?;
         let live = self.store.list_for_user(user).await.map_err(|error| {
             store_failed(error);
             SessionError::Unavailable
@@ -347,6 +422,49 @@ where
             .collect())
     }
 
+    /// Whether `actor` may do `action` to the sessions of `user`: the user themselves and a
+    /// platform admin are decided from the actor alone. Otherwise each organization the actor
+    /// administers is tried with the roles `user` holds now, read from the database, so the
+    /// domain rule (`owner_reach`) decides whether `user` lies inside it. An unknown or deleted
+    /// user is refused the same way, so nothing says which users exist.
+    async fn permit_user(
+        &self,
+        actor: &Actor,
+        action: Action,
+        user: UserId,
+    ) -> Result<(), SessionError> {
+        if permit(actor, action, user).is_ok() {
+            return Ok(());
+        }
+        let orgs = administered_orgs(actor);
+        if orgs.is_empty() {
+            return Err(SessionError::Forbidden);
+        }
+        let held = self
+            .repo
+            .held_roles(user)
+            .await
+            .map_err(|error| {
+                tracing::error!(%error, "session owner roles read failed");
+                SessionError::Unavailable
+            })?
+            .ok_or(SessionError::Forbidden)?;
+        let allowed = orgs.into_iter().any(|org| {
+            let target = Target {
+                org: Some(org),
+                owner_user: Some(user),
+                owner_reach: Some(owner_reach(&held, org)),
+                ..Target::default()
+            };
+            matches!(authorize(&actor.subject, &action, &target), Decision::Allow)
+        });
+        if allowed {
+            Ok(())
+        } else {
+            Err(SessionError::Forbidden)
+        }
+    }
+
     /// Ends one session of a user the actor may administer.
     pub async fn revoke(&self, actor: &Actor, session: &SessionHash) -> Result<(), SessionError> {
         let rec = self
@@ -358,11 +476,34 @@ where
                 SessionError::Unavailable
             })?
             .ok_or(SessionError::NotFound)?;
-        permit(actor, Action::Write(AdminResource::Sessions), rec.user_id)?;
+        self.permit_user(actor, Action::Write(AdminResource::Sessions), rec.user_id)
+            .await?;
         self.store.delete(session).await.map_err(|error| {
             store_failed(error);
             SessionError::Unavailable
-        })
+        })?;
+        self.record_revocation(actor, session, rec.user_id).await;
+        Ok(())
+    }
+
+    /// The `audit_log` row of an administrator ending a session. A failed write is logged: the
+    /// session is already gone.
+    async fn record_revocation(&self, actor: &Actor, session: &SessionHash, user: UserId) {
+        let base = audit_entry(actor, EventId::new(ulid::Ulid::new()));
+        let hash: String = session.0.iter().map(|byte| format!("{byte:02x}")).collect();
+        let entry = AuditEntry {
+            id: base.id,
+            actor_kind: base.actor_kind,
+            actor_id: base.actor_id,
+            action: "session.revoke",
+            target_kind: "session",
+            target_id: hash,
+            org: None,
+            details: serde_json::json!({"user": user.to_string()}),
+        };
+        if self.audit.record(entry).await.is_err() {
+            tracing::error!(event = "session_revoke_audit_failed", user = %user);
+        }
     }
 }
 

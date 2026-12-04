@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE event_log SET enqueued_at = sequenced_at + interval '1 millisecond' WHERE seq = 1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "dff644c2bbfbd175fa13fdb88e611f2409d703899b85919cfa709b66426d6d0e"
+}

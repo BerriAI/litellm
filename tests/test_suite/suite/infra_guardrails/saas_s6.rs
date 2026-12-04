@@ -7,6 +7,7 @@
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::DriverFailure;
 use litellm_domain::guardrails::input::{Direction, Role};
+use litellm_domain::guardrails::retrieve::RetrieveTool;
 use litellm_domain::guardrails::verdict::Verdict;
 use litellm_infra_guardrails_saas::compresr::CompresrDriver;
 use litellm_infra_guardrails_saas::headroom::HeadroomDriver;
@@ -403,6 +404,12 @@ async fn no_rewrite_driver_declares_more_than_the_pre_call_text_edit() {
     for (driver, _) in all(&FakeGuardrailVendor::start().await.unwrap(), &json!({})) {
         let caps = driver.capabilities();
         assert!(caps.modify, "{}", driver.name());
+        assert_eq!(
+            caps.adds_tools,
+            matches!(driver.name(), "compresr" | "headroom"),
+            "only the drivers that keep originals may add a tool: {}",
+            driver.name()
+        );
         assert!(
             !(caps.block
                 || caps.mask
@@ -543,4 +550,44 @@ async fn a_call_without_text_makes_no_vendor_call_and_the_call_bound_holds() {
         vendor.requests().is_empty(),
         "over the bound nothing is sent"
     );
+}
+
+#[tokio::test]
+async fn compresr_and_headroom_ask_for_a_retrieve_tool_only_when_the_instance_enables_it() {
+    let vendor = FakeGuardrailVendor::start().await.unwrap();
+    let compresr_cfg = |extra: Value| keyed(compresr_config(&vendor, &extra));
+    let headroom_cfg = |extra: Value| instance(headroom_config(&vendor, &extra), None);
+    // Longer than the compressed text plus the retrieval marker, which counts toward "shorter".
+    let long = "a long tool output with many words in it ".repeat(20);
+
+    vendor.always(Behavior::Json(compressed("short")));
+    for (enabled, expected) in [(true, Some(RetrieveTool::Compresr)), (false, None)] {
+        let cfg = compresr_cfg(json!({ "enable_retrieval": enabled }));
+        assert_eq!(CompresrDriver::new().retrieve_tool(&cfg), expected);
+        let Ok(Verdict::Modify(edits)) =
+            rewrite(&CompresrDriver::new(), &vendor, &cfg, &[long.as_str()]).await
+        else {
+            panic!("a shorter text is a rewrite");
+        };
+        assert_eq!(edits.retrieval, expected);
+    }
+
+    vendor.always(Behavior::Json(headroom_answer(&["short"])));
+    for (enabled, expected) in [(true, Some(RetrieveTool::Headroom)), (false, None)] {
+        let cfg = headroom_cfg(json!({ "enable_retrieval": enabled }));
+        assert_eq!(HeadroomDriver::new().retrieve_tool(&cfg), expected);
+        let Ok(Verdict::Modify(edits)) =
+            rewrite(&HeadroomDriver::new(), &vendor, &cfg, &[long.as_str()]).await
+        else {
+            panic!("a shorter text is a rewrite");
+        };
+        assert_eq!(edits.retrieval, expected);
+    }
+}
+
+#[tokio::test]
+async fn typesafe_never_asks_for_a_retrieve_tool() {
+    let vendor = FakeGuardrailVendor::start().await.unwrap();
+    let cfg = keyed(typesafe_config(&vendor, &json!({})));
+    assert_eq!(TypesafeDriver::new().retrieve_tool(&cfg), None);
 }

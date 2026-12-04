@@ -1,17 +1,34 @@
 //! MCP gateway use cases (design §8.10).
 
+pub mod access;
 pub mod authz;
 pub mod bridge;
 pub mod call;
 pub mod catalog;
+pub mod continuation;
 pub mod credentials;
 pub mod discovery;
+pub mod draft_oauth;
+pub mod embedded_catalog;
 pub mod features;
-pub mod sandbox_instances;
-pub mod settings;
+pub mod jobs;
+pub mod me;
+pub mod openapi_specs;
+pub mod permissions;
+pub mod public_registry;
 pub mod round;
+pub mod sandbox_instances;
+pub mod semantic_filter;
 pub mod server_credentials;
+pub mod server_ops;
+pub mod servers;
+pub mod session;
+pub mod sessions;
+pub mod settings;
+pub mod stdio_inputs;
 pub mod stdio_specs;
+pub mod tool_registry;
+pub mod toolsets;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -29,6 +46,9 @@ use sha2::{Digest, Sha256};
 
 use crate::auth::Principal;
 
+/// The header that carries the gateway session of a streamable HTTP request.
+const SESSION_HEADER: &str = "mcp-session-id";
+
 /// The caller of an MCP request after authorization: who it is, what it may reach, and the
 /// caller supplied credential for the upstream when the server accepts one.
 #[derive(Clone)]
@@ -42,6 +62,8 @@ pub struct McpPrincipal {
     /// The downstream request headers, the source of the headers an upstream server is
     /// configured to receive.
     pub headers: HeaderMap,
+    /// The client address of the request, for the request log of a tool call made over HTTP.
+    pub client_ip: Option<std::net::IpAddr>,
 }
 
 impl fmt::Debug for McpPrincipal {
@@ -129,12 +151,44 @@ pub trait FrozenMcpHooks: Send + Sync {
         call: &'a HookCall<'a>,
         result: &'a serde_json::Value,
     ) -> BoxFuture<'a, PostVerdict>;
+
+    /// A cost the guardrail (a plugin) puts on a call that ran, in place of the tool's price.
+    /// It only counts up to what was reserved: the pipeline settles any excess at the reservation
+    /// and records the difference, so a plugin never pushes a hard budget over its limit.
+    fn cost_override<'a>(
+        &'a self,
+        _call: &'a HookCall<'a>,
+        _result: &'a serde_json::Value,
+    ) -> BoxFuture<'a, Option<litellm_domain::money::Money>> {
+        Box::pin(async { None })
+    }
+
+    /// Whether any guardrail applies to this call, as far as the hooks know after `pre_call` ran.
+    /// Anything but a settled `None` keeps the request log from storing the call's bodies.
+    fn guardrails(&self) -> HookGuardrails {
+        HookGuardrails::Unknown
+    }
+}
+
+/// What a frozen hook set knows of the guardrails of its call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookGuardrails {
+    /// Not resolved, or resolution failed: nothing is known.
+    Unknown,
+    /// Resolution completed and no guardrail applies.
+    None,
+    /// At least one guardrail applies.
+    Bound,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct NoFrozenHooks;
 
 impl FrozenMcpHooks for NoFrozenHooks {
+    fn guardrails(&self) -> HookGuardrails {
+        HookGuardrails::None
+    }
+
     fn pre_call<'a>(&'a self, _call: &'a HookCall<'a>) -> BoxFuture<'a, PreVerdict> {
         Box::pin(async { PreVerdict::Proceed })
     }
@@ -189,5 +243,38 @@ impl McpCallHooks for NoMcpHooks {
         _batch: &[ToolDef],
     ) -> Result<BTreeMap<String, ScanVerdict>, ScanUnavailable> {
         Ok(BTreeMap::new())
+    }
+}
+
+impl McpPrincipal {
+    /// What a stdio server's launch may depend on: the user and organization the call is made
+    /// for, the gateway session of the request (`Mcp-Session-Id`, which the ownership layer has
+    /// already proved belongs to this caller), and the downstream headers, without those that
+    /// carried gateway credentials. A request outside a session has none, so a per session spec
+    /// does not launch for it.
+    pub fn caller_scope(&self) -> litellm_ports::mcp::CallerScope {
+        litellm_ports::mcp::CallerScope {
+            org: Some(self.principal.org),
+            user: self.principal.user,
+            session: self
+                .headers
+                .get(SESSION_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
+            headers: self
+                .headers
+                .iter()
+                .filter(|(name, _)| !self.consumed.contains(*name))
+                .filter_map(|(name, value)| {
+                    value.to_str().ok().map(|text| {
+                        (
+                            name.as_str().to_owned(),
+                            litellm_util::secret::SecretValue::new(text),
+                        )
+                    })
+                })
+                .collect(),
+        }
     }
 }

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE beta_header_schedule\n                SET last_run_at = timestamptz 'epoch' + $1::bigint * interval '1 microsecond',\n                    last_error = $2\n              WHERE id = 1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e97e3435c345cc8ef0ae57b494fa236cea9ef62a98a7ad7ccc50460c8ec9f351"
+}

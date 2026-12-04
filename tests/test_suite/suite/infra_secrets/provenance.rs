@@ -377,3 +377,108 @@ fn warnings_are_rate_limited_per_reason() {
     let warnings = logs.text().matches("continuity_provenance_invalid").count();
     assert!((1..=40).contains(&warnings), "{warnings}");
 }
+
+fn wrapped_plain(s: &KeyRingSealer, team: TeamId, plain: &[u8]) -> String {
+    format!(
+        "lcp1:{}:opaque",
+        URL_SAFE_NO_PAD.encode(s.seal(team, plain).unwrap())
+    )
+}
+
+#[test]
+fn authenticated_but_undecodable_provenance_plaintext_has_no_provenance() {
+    let keys = ring("k1");
+    let s = sealer(&keys, "k1");
+    let t = team();
+    let good = encode_plain(&family(t));
+    let credential = encode_plain(&provenance(
+        t,
+        ContinuityDomain::Credential(CredentialId::new(Ulid::new())),
+    ));
+    let mut unknown_version = good.clone();
+    unknown_version[0] = 99;
+    let mut unknown_domain = good.clone();
+    unknown_domain[25] = 77;
+    let mut trailing = credential.clone();
+    trailing.push(0);
+    let mut bad_family = good.clone();
+    bad_family.extend_from_slice(&[0xff, 0xfe]);
+    let cases = [
+        ("empty", Vec::new()),
+        ("truncated header", good[..10].to_vec()),
+        ("truncated credential id", credential[..30].to_vec()),
+        ("unknown version", unknown_version),
+        ("unknown domain tag", unknown_domain),
+        ("trailing bytes after a credential id", trailing),
+        ("provider family that is not utf-8", bad_family),
+    ];
+    assert!(
+        matches!(
+            unwrap(&s, t, &wrapped_plain(&s, t, &good)),
+            Unwrapped::Valid { .. }
+        ),
+        "the unmodified plaintext decodes"
+    );
+    for (name, plain) in cases {
+        let wrapped = wrapped_plain(&s, t, &plain);
+        assert_eq!(
+            unwrap(&s, t, &wrapped),
+            Unwrapped::NoProvenance {
+                opaque_or_raw: &wrapped
+            },
+            "{name}"
+        );
+    }
+}
+
+/// A sealer whose every call fails with one error, to reach what a working key ring never does.
+struct FailingSealer(SealError);
+
+impl ProvenanceSealer for FailingSealer {
+    fn seal(&self, _team: TeamId, _plain: &[u8]) -> Result<Vec<u8>, SealError> {
+        Err(self.0.clone())
+    }
+
+    fn open(
+        &self,
+        _team: TeamId,
+        _sealed: &[u8],
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, SealError> {
+        Err(self.0.clone())
+    }
+}
+
+#[test]
+fn a_seal_failure_returns_the_bare_opaque_value_and_logs_an_error() {
+    let (logs, _guard) = capture_logs();
+    let failing = FailingSealer(SealError::KekIdTooLong);
+
+    let wrapped = wrap(&failing, &family(team()), "bare-opaque");
+
+    assert_eq!(
+        wrapped, "bare-opaque",
+        "the item loses its binding but is not lost"
+    );
+    let text = logs.text();
+    assert!(text.contains("continuity_provenance_seal_failed"), "{text}");
+    assert!(!text.contains("bare-opaque"), "{text}");
+}
+
+#[test]
+fn every_open_failure_of_the_sealer_leaves_the_value_without_provenance() {
+    let t = team();
+    let wrapped = format!("lcp1:{}:opaque", URL_SAFE_NO_PAD.encode([1u8, 2, 3]));
+    for error in [
+        SealError::UnknownKek("k9".to_owned()),
+        SealError::KekIdTooLong,
+        SealError::Invalid,
+    ] {
+        assert_eq!(
+            unwrap(&FailingSealer(error.clone()), t, &wrapped),
+            Unwrapped::NoProvenance {
+                opaque_or_raw: &wrapped
+            },
+            "{error}"
+        );
+    }
+}

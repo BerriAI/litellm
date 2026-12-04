@@ -109,6 +109,9 @@ fn row(provider: &str, base_url: &str, model: &str) -> DeploymentRow {
         tpm: None,
         ptu_count: None,
         cost_per_ptu_per_hour: None,
+        subscription_account: None,
+
+        lar1_type: None,
     }
 }
 
@@ -895,7 +898,7 @@ fn classify(id: &str, status: u16, body: &Value) -> Option<UpstreamErrorClass> {
     )
 }
 
-const PART_D_QUIRKS: [&str; 13] = [
+const PART_D_QUIRKS: [&str; 14] = [
     "bigmodel",
     "deepinfra",
     "docker_model_runner",
@@ -908,6 +911,7 @@ const PART_D_QUIRKS: [&str; 13] = [
     "perplexity",
     "sambanova",
     "tencent",
+    "text-completion-codestral",
     "zai",
 ];
 
@@ -1007,6 +1011,7 @@ fn builtin_specs_pin_every_provider_spec() {
         "perplexity",
         "sambanova",
         "tencent",
+        "text-completion-codestral",
         "together_ai",
         "xai",
         "zai",

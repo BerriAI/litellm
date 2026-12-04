@@ -247,6 +247,7 @@ fn admission(
             policy_version: effective.version,
         }],
         ops: vec![OperationSpec {
+            priced_at: jiff::Timestamp::UNIX_EPOCH,
             key: OperationKey {
                 request_id: request,
                 attempt_index: 0,
@@ -429,7 +430,6 @@ async fn unknown_user_is_created_before_admission() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial(pg_heavy)]
 async fn concurrent_unknown_users_respect_cap() {
     bounded(async {
         let e = Arc::new(env("end_users_cap_race", 8).await);
@@ -507,7 +507,6 @@ async fn concurrent_unknown_users_respect_cap() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial(pg_heavy)]
 async fn same_identity_never_takes_two_slots() {
     bounded(async {
         let e = Arc::new(env("end_users_same_identity", 8).await);
@@ -643,7 +642,6 @@ async fn wait_until(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn policy_change_evicts_cache() {
     bounded(async {
         let e = env("end_users_block_evicts", 2).await;
@@ -754,7 +752,6 @@ async fn policy_change_evicts_cache() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial(pg_heavy)]
 async fn deleted_or_missing_org_is_not_found() {
     bounded(async {
         let e = env("end_users_org_gone", 2).await;

@@ -2,22 +2,32 @@
 #![forbid(unsafe_code)]
 //! Shared helpers for the single `test_suite` target.
 
+pub mod async_job_seed;
+pub mod bench_dataset;
 pub mod billing;
 pub mod browser;
+pub mod canary;
 pub mod catalog_fixture;
 pub mod console;
+pub mod drill_probe;
 pub mod env;
+pub mod fake_anthropic;
+pub mod fake_azure_blob;
 pub mod fake_destination;
 pub mod fake_e2b;
+pub mod fake_gcs;
 pub mod fake_guardrail_vendor;
 pub mod fake_ollama;
 pub mod fake_opensandbox;
+pub mod fake_qdrant;
+pub mod fake_s3;
 pub mod fake_smtp;
 pub mod faults;
 pub mod http_fixture;
 pub mod keycloak;
 pub mod license_keys;
 pub mod live;
+pub mod mcp_client;
 pub mod mcp_fixture;
 pub mod oauth_fixture;
 pub mod outbox_injector;
@@ -28,13 +38,17 @@ pub mod redis;
 pub mod replay;
 pub mod runner_harness;
 pub mod sdk;
+pub mod sdk_replacement;
+pub mod semantic_store;
 pub mod sequencer_bench;
 pub mod server;
 pub mod sigv4;
 pub mod spans;
 pub mod sql_checks;
+pub mod stalled_sse_peer;
 pub mod stubs;
 pub mod tenant;
+pub mod ui_plugin_fakes;
 pub mod webhook_peer;
 
 use std::path::{Component, Path, PathBuf};
@@ -146,6 +160,8 @@ pub fn dist_dir(case: &str) -> Result<PathBuf, SupportError> {
         std::fs::remove_dir_all(&dir)?;
     }
     std::fs::create_dir_all(&dir)?;
+    // Owner-only whatever the umask: the CLI refuses a config or data directory wider than 0700.
+    std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
     Ok(dir)
 }
 

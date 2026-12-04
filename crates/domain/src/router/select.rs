@@ -31,17 +31,20 @@ pub struct CandidateFacts {
     pub remaining_rpm: Option<u64>,
     pub remaining_tpm: Option<u64>,
     pub unit_cost: Option<Decimal>,
+    /// The deployment type LAR-1 routing matches (§8.24.6).
+    pub lar1_type: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectionInput {
     pub candidates: Vec<CandidateFacts>,
     pub continuity: Option<ContinuityDomain>,
-    pub request_tags: Vec<String>,
     pub region: Option<String>,
     pub estimated_tokens: u64,
     pub affinity_target: Option<DeploymentId>,
     pub strategy: Strategy,
+    /// The deployment type the LAR-1 strategy looks for, from the request's `metadata.lar1`.
+    pub lar1_target: Option<&'static str>,
 }
 
 /// The first step that rejected a candidate.
@@ -53,7 +56,6 @@ pub enum FilterReason {
     CoolingDown { retry_at_ms: u64 },
     CapacityExhausted,
     ProtocolUnreachable,
-    TagMismatch,
     RegionMismatch,
     ContextWindowExceeded,
     UsageExhausted,
@@ -123,7 +125,7 @@ pub fn select(input: &SelectionInput, draw: u64) -> Selection {
         .map(|(c, _)| *c)
         .collect();
     let filtered = rejected(&verdicts);
-    match input.strategy.pick(&pool, draw) {
+    match input.strategy.pick(&pool, draw, input.lar1_target) {
         Some(deployment) => Selection::Chosen {
             deployment,
             affinity_hit: false,
@@ -223,13 +225,10 @@ fn capacity(c: &CandidateFacts) -> Result<(), FilterReason> {
     require(c.capacity_ok, FilterReason::CapacityExhausted)
 }
 
-/// Step ④: a tagged request needs a deployment carrying at least one of its tags.
+/// Step ④: the protocol, the region and the context window (tags are filtered before selection, by
+/// the router's tag routing).
 fn shape(input: &SelectionInput, c: &CandidateFacts) -> Result<(), FilterReason> {
     require(c.protocols_reachable, FilterReason::ProtocolUnreachable)?;
-    require(
-        input.request_tags.is_empty() || input.request_tags.iter().any(|t| c.tags.contains(t)),
-        FilterReason::TagMismatch,
-    )?;
     require(
         input.region.is_none() || input.region == c.region,
         FilterReason::RegionMismatch,

@@ -13,6 +13,7 @@ use futures_util::future::join_all;
 use ipnet::IpNet;
 use jiff::SignedDuration;
 use litellm_app::UlidGen;
+use litellm_app::admin::throttle::{AdminRateGate, AdminThrottle, AdminThrottleConfig};
 use litellm_app::auth::{AuthError, RequestContext};
 use litellm_app::identity::directory::IdentityDirectory;
 use litellm_app::identity::local::{LocalLogin, LoginError, LoginResult};
@@ -41,7 +42,9 @@ use litellm_infra_postgres::invitations::PgInvitationRepo;
 use litellm_infra_postgres::license::PgLicenseRepo;
 use litellm_infra_postgres::logins::PgLoginRepo;
 use litellm_infra_postgres::tenancy::PgTenancyRepo;
-use litellm_infra_redis::{KeySpace, RedisFlowStore, RedisLoginThrottle, RedisSessionStore};
+use litellm_infra_redis::{
+    KeySpace, RedisClient, RedisFlowStore, RedisLimiter, RedisLoginThrottle, RedisSessionStore,
+};
 use litellm_infra_secrets::{KeyRing, KeyRingSubkeys};
 use litellm_license_signer::sign_license;
 use litellm_ports::clock::Clock;
@@ -154,7 +157,7 @@ pub(in crate::app) fn subkeys(ring: &Arc<KeyRing>, state: &KekState) -> KeyRingS
 }
 
 #[derive(Clone, Default)]
-struct RecordingDelivery {
+pub(in crate::app) struct RecordingDelivery {
     sent: Arc<std::sync::Mutex<Vec<(String, SecretValue)>>>,
     fail: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -234,6 +237,27 @@ async fn hibp_stub() -> HibpStub {
     HibpStub { addr, task }
 }
 
+/// The per-actor invitation counter over the test Redis, `per_min` invitations a minute.
+fn invitation_throttle(
+    client: &RedisClient,
+    redis: &TestRedis,
+    per_min: u64,
+) -> Arc<dyn AdminRateGate> {
+    Arc::new(AdminThrottle::new(
+        Arc::new(RedisLimiter::new(
+            client.clone(),
+            KeySpace::new(redis.prefix()),
+            std::time::Duration::from_secs(30),
+        )),
+        AdminThrottleConfig {
+            read_per_min: 1_000,
+            write_per_min: 1_000,
+            expensive_per_min: 1_000,
+            invitation_per_min: per_min,
+        },
+    ))
+}
+
 fn stub_client(http: &HttpClients, stub: &HibpStub) -> HibpClient {
     let loopback: IpNet = "127.0.0.0/8".parse().unwrap();
     HibpClient::with_endpoint(
@@ -250,6 +274,7 @@ fn build_onboarding(
     breached: HibpClient,
     delivery: RecordingDelivery,
     license: LicenseHandle,
+    invite_throttle: Arc<dyn AdminRateGate>,
 ) -> Onb {
     Onboarding {
         invitations: PgInvitationRepo::new(&fx.h.pools),
@@ -262,6 +287,7 @@ fn build_onboarding(
         clock: fx.clock.clone(),
         ids: UlidGen,
         license,
+        invite_throttle,
         public_base_url: Url::parse(BASE).unwrap(),
     }
 }
@@ -279,6 +305,7 @@ pub(in crate::app) struct Rig {
     onboarding: Onb,
     pub(in crate::app) license: LicenseHandle,
     delivery: RecordingDelivery,
+    pub(in crate::app) invite_throttle: Arc<dyn AdminRateGate>,
     service: LicenseService<PgLicenseRepo, Ed25519Verifier, UlidGen>,
     evaluator: LicenseEvaluator<PgLicenseRepo, Ed25519Verifier>,
     keys_license: TestKeys,
@@ -286,6 +313,11 @@ pub(in crate::app) struct Rig {
 
 impl Rig {
     pub(in crate::app) async fn new(case: &str) -> Rig {
+        Rig::with_invitation_limit(case, 1_000).await
+    }
+
+    /// A rig whose actors may create `per_min` invitations a minute.
+    async fn with_invitation_limit(case: &str, per_min: u64) -> Rig {
         let fx = fixture(case).await;
         let redis = TestRedis::new(case).unwrap();
         let identity = PgIdentityRepo::new(&fx.h.pools);
@@ -294,11 +326,13 @@ impl Rig {
         let http = HttpClients::new(HttpConfig::default()).unwrap();
         let client = connect(&redis).await;
         let key_space = || KeySpace::new(redis.prefix());
+        let invite_throttle = invitation_throttle(&client, &redis, per_min);
         let sessions = Arc::new(Sessions::new(
             Arc::new(logins.clone()),
             RedisSessionStore::new(client.clone(), key_space()),
             directory.clone(),
             fx.clock.clone(),
+            Arc::new(litellm_infra_postgres::audit::PgAuditSink::new(&fx.h.pools)),
         ));
         let login = LocalLogin::new(
             Argon2Hasher::new(),
@@ -329,6 +363,7 @@ impl Rig {
             HibpClient::new(&http),
             delivery.clone(),
             handle.clone(),
+            Arc::clone(&invite_throttle),
         );
         Rig {
             service,
@@ -346,6 +381,7 @@ impl Rig {
             keys,
             onboarding,
             license: handle,
+            invite_throttle,
         }
     }
 
@@ -357,6 +393,7 @@ impl Rig {
             breached,
             self.delivery.clone(),
             self.onboarding.license.clone(),
+            Arc::clone(&self.invite_throttle),
         )
     }
 
@@ -446,7 +483,7 @@ impl Rig {
         let (mut settings, version) = self.identity.get_auth_settings().await.unwrap();
         change(&mut settings);
         self.identity
-            .update_auth_settings(&audit(), version, &settings)
+            .update_auth_settings(&audit(), version, &settings, false)
             .await
             .unwrap();
         self.directory.reload().await.unwrap();
@@ -637,7 +674,6 @@ impl Rig {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn invite_get_token_claim_end_to_end() {
     bounded(async {
         let rig = Rig::new("onb_e2e").await;
@@ -754,7 +790,6 @@ async fn invite_get_token_claim_end_to_end() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn claim_is_single_use_under_concurrency() {
     bounded(async {
         let rig = Rig::new("onb_concurrent").await;
@@ -787,7 +822,6 @@ async fn claim_is_single_use_under_concurrency() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn token_expires_after_fifteen_minutes() {
     bounded(async {
         let rig = Rig::new("onb_expiry").await;
@@ -820,7 +854,6 @@ async fn token_expires_after_fifteen_minutes() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn token_survives_kek_rotation_window() {
     bounded(async {
         let rig = Rig::new("onb_rotation").await;
@@ -854,7 +887,6 @@ async fn token_survives_kek_rotation_window() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn tampered_or_foreign_token_rejected() {
     bounded(async {
         let rig = Rig::new("onb_tamper").await;
@@ -938,7 +970,6 @@ async fn tampered_or_foreign_token_rejected() {
 const PHC: &str = "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHRzb21lc2FsdA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn password_policy_is_enforced_on_claim() {
     bounded(async {
         let rig = Rig::new("onb_policy").await;
@@ -979,7 +1010,6 @@ async fn password_policy_is_enforced_on_claim() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn breached_password_is_refused_on_claim() {
     bounded(async {
         let stub = hibp_stub().await;
@@ -1025,7 +1055,55 @@ async fn breached_password_is_refused_on_claim() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
+async fn invitations_are_rate_limited_per_actor() {
+    bounded(async {
+        let rig = Rig::with_invitation_limit("onb_rate_limit", 2).await;
+        let oa = rig.org_admin("oa@example.test", rig.org()).await;
+        let other = rig.org_admin("oa2@example.test", rig.org()).await;
+        for email in ["r1@example.test", "r2@example.test"] {
+            rig.invite(&oa, Some(rig.team()), email, Role::Member)
+                .await
+                .unwrap();
+        }
+        let refused = rig
+            .invite(&oa, Some(rig.team()), "r3@example.test", Role::Member)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(refused, OnboardingError::RateLimited { retry_after } if retry_after >= 1),
+            "{refused:?}"
+        );
+        assert_eq!(
+            rig.count("invitations").await,
+            2,
+            "the refused call stored nothing"
+        );
+        assert!(
+            rig.delivery
+                .sent()
+                .iter()
+                .all(|(to, _)| to != "r3@example.test"),
+            "the refused call sent nothing"
+        );
+        rig.invite(&other, Some(rig.team()), "r4@example.test", Role::Member)
+            .await
+            .expect("the limit is per actor");
+        let invalid = rig
+            .invite(&other, Some(rig.team()), "not-an-address", Role::Member)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(invalid, OnboardingError::InvalidEmail(_)),
+            "{invalid:?}"
+        );
+        rig.invite(&other, Some(rig.team()), "r5@example.test", Role::Member)
+            .await
+            .expect("a malformed request does not use up the limit");
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn team_admin_can_invite_only_into_own_team() {
     bounded(async {
         let rig = Rig::new("onb_team_admin").await;
@@ -1070,7 +1148,6 @@ async fn team_admin_can_invite_only_into_own_team() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn org_admin_cannot_invite_above_the_organization() {
     bounded(async {
         let rig = Rig::new("onb_ceiling").await;
@@ -1128,7 +1205,6 @@ fn request(org: OrgId, team: Option<TeamId>) -> InviteRequest {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn org_admin_cannot_invite_into_another_organization() {
     bounded(async {
         let rig = Rig::new("onb_cross_org").await;
@@ -1153,7 +1229,6 @@ async fn org_admin_cannot_invite_into_another_organization() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn stated_organization_must_be_the_one_the_rows_say() {
     bounded(async {
         let rig = Rig::new("onb_mismatch").await;
@@ -1186,7 +1261,6 @@ async fn stated_organization_must_be_the_one_the_rows_say() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn invitation_listing_is_scoped_to_what_the_actor_may_read() {
     bounded(async {
         let rig = Rig::new("onb_listing").await;
@@ -1218,7 +1292,6 @@ async fn invitation_listing_is_scoped_to_what_the_actor_may_read() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn invitations_can_only_be_revoked_or_changed_within_the_organization() {
     bounded(async {
         let rig = Rig::new("onb_scoped_writes").await;
@@ -1279,7 +1352,6 @@ async fn invitations_can_only_be_revoked_or_changed_within_the_organization() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn invitation_updates_obey_the_role_ceiling_and_expiry() {
     bounded(async {
         let rig = Rig::new("onb_update").await;
@@ -1330,7 +1402,6 @@ async fn invitation_updates_obey_the_role_ceiling_and_expiry() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn replayed_token_and_link_are_refused_after_the_claim() {
     bounded(async {
         let rig = Rig::new("onb_replay").await;
@@ -1356,7 +1427,6 @@ async fn replayed_token_and_link_are_refused_after_the_claim() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn revoked_invitation_cannot_be_claimed() {
     bounded(async {
         let rig = Rig::new("onb_revoked_claim").await;
@@ -1374,7 +1444,6 @@ async fn revoked_invitation_cannot_be_claimed() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn revoked_invitation_gets_no_token() {
     bounded(async {
         let rig = Rig::new("onb_revoked_token").await;
@@ -1409,7 +1478,6 @@ async fn soon_expiring(rig: &Rig) -> (InvitationCreated, SecretValue, SecretValu
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn expired_invitation_cannot_be_claimed_with_a_live_token() {
     bounded(async {
         let rig = Rig::new("onb_expired_claim").await;
@@ -1425,7 +1493,6 @@ async fn expired_invitation_cannot_be_claimed_with_a_live_token() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn expired_invitation_gets_no_token() {
     bounded(async {
         let rig = Rig::new("onb_expired_token").await;
@@ -1439,7 +1506,6 @@ async fn expired_invitation_gets_no_token() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn sso_enforced_org_gets_sso_link() {
     bounded(async {
         let rig = Rig::new("onb_sso").await;
@@ -1465,7 +1531,6 @@ async fn sso_enforced_org_gets_sso_link() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn sso_enforced_org_issues_no_onboarding_token() {
     bounded(async {
         let rig = Rig::new("onb_sso_get_token").await;
@@ -1480,7 +1545,6 @@ async fn sso_enforced_org_issues_no_onboarding_token() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn token_minted_before_sso_enforcement_cannot_set_a_password() {
     bounded(async {
         let rig = Rig::new("onb_sso_claim").await;
@@ -1503,7 +1567,6 @@ async fn token_minted_before_sso_enforcement_cannot_set_a_password() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn onboarding_secrets_never_logged_or_debug_printed() {
     bounded(async {
         let logs = LogBuf::default();
@@ -1546,7 +1609,6 @@ async fn onboarding_secrets_never_logged_or_debug_printed() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn onboarding_secrets_never_stored_beyond_hashes() {
     bounded(async {
         let rig = Rig::new("onb_no_storing").await;
@@ -1580,7 +1642,6 @@ async fn onboarding_secrets_never_stored_beyond_hashes() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn another_scopes_provider_is_not_an_organizations_sign_in() {
     bounded(async {
         let rig = Rig::new("onb_sso_scope").await;
@@ -1603,7 +1664,6 @@ async fn another_scopes_provider_is_not_an_organizations_sign_in() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn shadow_provider_is_not_an_organizations_sign_in() {
     bounded(async {
         let rig = Rig::new("onb_sso_shadow").await;
@@ -1622,7 +1682,6 @@ async fn shadow_provider_is_not_an_organizations_sign_in() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn token_sealed_for_another_purpose_is_rejected() {
     bounded(async {
         use aes_gcm::aead::{Aead, KeyInit, Payload};
@@ -1717,7 +1776,6 @@ async fn repo_claim(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn invite_responses_do_not_depend_on_whether_the_address_has_an_account() {
     bounded(async {
         let rig = Rig::new("onb_same_shape").await;
@@ -1811,7 +1869,6 @@ fn request_for(org: OrgId, team: Option<TeamId>, email: &str) -> InviteRequest {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn placeholder_and_malformed_addresses_cannot_be_invited() {
     bounded(async {
         let rig = Rig::new("onb_placeholder").await;
@@ -1835,7 +1892,6 @@ async fn placeholder_and_malformed_addresses_cannot_be_invited() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn several_organizations_can_invite_one_address_at_once() {
     bounded(async {
         let rig = Rig::new("onb_two_orgs").await;
@@ -1890,7 +1946,6 @@ async fn assert_claim_refused_for(rig: &Rig, email: &str, holder: UserId) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn claim_refuses_an_address_that_has_a_password_account() {
     bounded(async {
         let rig = Rig::new("onb_has_password").await;
@@ -1909,7 +1964,6 @@ async fn claim_refuses_an_address_that_has_a_password_account() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn claim_refuses_an_address_of_a_password_less_account() {
     bounded(async {
         let rig = Rig::new("onb_no_password").await;
@@ -1919,7 +1973,6 @@ async fn claim_refuses_an_address_of_a_password_less_account() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn claim_refuses_an_address_with_an_identity_link() {
     bounded(async {
         let rig = Rig::new("onb_linked").await;
@@ -1932,7 +1985,6 @@ async fn claim_refuses_an_address_with_an_identity_link() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn claim_refuses_a_provider_managed_address() {
     bounded(async {
         let rig = Rig::new("onb_managed").await;
@@ -1952,7 +2004,6 @@ async fn claim_refuses_a_provider_managed_address() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn claim_refuses_a_disabled_accounts_address() {
     bounded(async {
         let rig = Rig::new("onb_disabled").await;
@@ -1970,7 +2021,6 @@ async fn claim_refuses_a_disabled_accounts_address() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn claim_refuses_a_platform_administrators_address() {
     bounded(async {
         let rig = Rig::new("onb_platform").await;
@@ -1989,7 +2039,6 @@ async fn claim_refuses_a_platform_administrators_address() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn claim_refuses_the_address_of_another_organizations_member() {
     bounded(async {
         let rig = Rig::new("onb_other_org").await;
@@ -2006,7 +2055,6 @@ async fn claim_refuses_the_address_of_another_organizations_member() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_deleted_accounts_address_can_be_claimed_afresh() {
     bounded(async {
         let rig = Rig::new("onb_deleted_account").await;
@@ -2027,7 +2075,6 @@ async fn a_deleted_accounts_address_can_be_claimed_afresh() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn concurrent_claims_for_one_address_create_one_account() {
     bounded(async {
         let rig = Rig::new("onb_same_address").await;
@@ -2075,7 +2122,6 @@ async fn concurrent_claims_for_one_address_create_one_account() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_full_hard_user_limit_refuses_the_claim_and_leaves_nothing() {
     bounded(async {
         let rig = Rig::new("onb_limit").await;
@@ -2106,7 +2152,6 @@ async fn a_full_hard_user_limit_refuses_the_claim_and_leaves_nothing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn invitations_are_not_limited_by_seats_and_claims_are() {
     bounded(async {
         let rig = Rig::new("onb_invite_unlimited").await;
@@ -2122,7 +2167,6 @@ async fn invitations_are_not_limited_by_seats_and_claims_are() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn concurrent_claims_never_cross_the_user_limit() {
     bounded(async {
         let rig = Rig::new("onb_limit_race").await;
@@ -2152,7 +2196,6 @@ async fn concurrent_claims_never_cross_the_user_limit() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn revoke_only_voids_the_invitation() {
     bounded(async {
         let rig = Rig::new("onb_revoke_void").await;
@@ -2174,7 +2217,6 @@ async fn revoke_only_voids_the_invitation() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn claim_is_refused_when_the_organization_was_deleted_after_the_invitation() {
     bounded(async {
         let rig = Rig::new("onb_org_deleted").await;
@@ -2197,7 +2239,6 @@ async fn claim_is_refused_when_the_organization_was_deleted_after_the_invitation
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn claim_is_refused_when_the_team_was_deleted_after_the_invitation() {
     bounded(async {
         let rig = Rig::new("onb_team_deleted").await;
@@ -2219,7 +2260,6 @@ async fn claim_is_refused_when_the_team_was_deleted_after_the_invitation() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn claim_grants_no_verified_identity_or_domain_ownership() {
     bounded(async {
         let rig = Rig::new("onb_no_identity").await;
@@ -2254,7 +2294,6 @@ async fn claim_grants_no_verified_identity_or_domain_ownership() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_link_goes_to_the_invited_address_and_never_back_to_the_inviter() {
     bounded(async {
         let rig = Rig::new("onb_delivery").await;
@@ -2310,7 +2349,6 @@ async fn the_link_goes_to_the_invited_address_and_never_back_to_the_inviter() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_failed_delivery_fails_the_invite_and_removes_the_invitation() {
     bounded(async {
         let rig = Rig::new("onb_delivery_fails").await;
@@ -2341,7 +2379,6 @@ async fn a_failed_delivery_fails_the_invite_and_removes_the_invitation() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_full_hard_user_limit_refuses_the_claim_through_the_application() {
     bounded(async {
         let rig = Rig::new("onb_app_limit").await;
@@ -2361,4 +2398,86 @@ async fn a_full_hard_user_limit_refuses_the_claim_through_the_application() {
         );
     })
     .await;
+}
+
+/// What the invitation acceptance and re-send tests (`app::admin::invitation_accept`) need of the
+/// rig.
+impl Rig {
+    pub(in crate::app) fn onboarding(&self) -> &Onb {
+        &self.onboarding
+    }
+
+    pub(in crate::app) fn delivered(&self) -> Vec<(String, SecretValue)> {
+        self.delivery.sent()
+    }
+
+    pub(in crate::app) fn delivery_fails(&self, fail: bool) {
+        self.delivery.failing(fail);
+    }
+
+    pub(in crate::app) fn delivered_token(&self, email: &str) -> SecretValue {
+        query_of(&self.delivery.link_to(email), "invite")
+    }
+
+    pub(in crate::app) async fn invite_member(
+        &self,
+        actor: &Actor,
+        team: Option<TeamId>,
+        email: &str,
+        role: Role,
+    ) -> Result<InvitationCreated, OnboardingError> {
+        self.invite(actor, team, email, role).await
+    }
+
+    pub(in crate::app) async fn org_admin_actor(&self, email: &str) -> Actor {
+        self.org_admin(email, self.org()).await
+    }
+
+    pub(in crate::app) async fn was_accepted(&self, invitation: InvitationId) -> bool {
+        self.accepted(invitation).await
+    }
+
+    pub(in crate::app) async fn membership_rows(
+        &self,
+        user: UserId,
+    ) -> Vec<(String, Option<Ulid>)> {
+        self.memberships(user).await
+    }
+
+    pub(in crate::app) async fn password_of(&self, user: UserId) -> Option<String> {
+        self.password_hash(user).await
+    }
+
+    pub(in crate::app) async fn count_of(&self, table: &str) -> i64 {
+        self.count(table).await
+    }
+
+    pub(in crate::app) async fn set_sso_enforced(&self, enforced: bool) {
+        self.policy(enforced).await;
+    }
+
+    pub(in crate::app) async fn recorded(&self) -> String {
+        self.recorded_text().await
+    }
+
+    pub(in crate::app) fn advance_clock(&self, by: SignedDuration) {
+        self.advance(by);
+    }
+
+    pub(in crate::app) async fn issue_session(
+        &self,
+        user: UserId,
+        verified_email: Option<&str>,
+    ) -> SecretValue {
+        self.sessions
+            .issue_asserting(
+                user,
+                verified_email.map(|_| IdentityProviderId::new(Ulid::new())),
+                verified_email.map(str::to_owned),
+                &here(),
+            )
+            .await
+            .unwrap()
+            .session_id
+    }
 }

@@ -1,10 +1,10 @@
 //! Leader-elected background jobs (design §8.16).
 
-mod metrics;
 pub mod async_jobs;
 pub mod batches;
 pub mod executed_batch;
 pub mod fine_tuning;
+mod metrics;
 pub mod poll;
 pub mod runs;
 mod scheduler;
@@ -233,6 +233,14 @@ pub use model_info_refresh::{MODEL_INFO_PERIOD, ModelInfoCache, ModelInfoRefresh
 mod oauth_refresh;
 
 pub use oauth_refresh::OauthRefreshJob;
+
+mod platform_retention;
+
+pub use platform_retention::{PlatformRetention, PlatformRetentionDays};
+
+mod shadow_eval_close;
+
+pub use shadow_eval_close::ShadowEvalCloseJob;
 
 /// One enabled deployment of an available model group of the snapshot, as the jobs that call
 /// upstream see it.

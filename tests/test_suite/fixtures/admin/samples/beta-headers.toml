@@ -1,0 +1,26 @@
+# The refresh schedule of the Anthropic beta header catalog (platform only), and its reload on
+# demand. The rig's source serves the embedded document with one Bedrock name changed, which is a
+# new version: the reload activates it and writes one audit row (`beta_headers.reload`).
+
+[[step]]
+method = "PUT"
+path = "/admin/v1/catalogs/anthropic-beta-headers/schedule"
+caller = "platform"
+body = { interval_hours = 6 }
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/catalogs/anthropic-beta-headers/schedule"
+caller = "platform"
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/catalogs/anthropic-beta-headers/reload"
+caller = "platform"
+status = 200
+audit_rows = 1
+audit = { action = "beta_headers.reload", target_kind = "beta_header_catalog" }

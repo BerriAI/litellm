@@ -17,7 +17,7 @@ use jiff::Timestamp;
 use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::admission::models::Resolution;
 use litellm_domain::billing::{
-    CallEnd, ChargePolicy, OperationRole, SettlementBasis, SettlementContract, Slot, UsageOrigin,
+    CallEnd, OperationRole, SettlementBasis, SettlementContract, Slot, UsageOrigin,
 };
 use litellm_domain::cost::apply::{CostBreakdown, PricingContext};
 use litellm_domain::cost::bound::{Unboundable, UpperBound, price_upper_bound};
@@ -44,6 +44,7 @@ use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::config::DeploymentRow;
 use litellm_ports::provider::{
     CancelAck, JobPoll, ProviderJobRef, ProviderResourceRef, ResolvedCredentials, UpstreamError,
+    within_request,
 };
 use litellm_ports::responses::SealedBytes;
 use serde_json::Value;
@@ -51,11 +52,10 @@ use serde_json::Value;
 use crate::admission::{AdmissionFailure, AdmissionShape, CallPlan, PlannedOp};
 use crate::auth::{Principal, resolve_requested_model};
 use crate::billing::{Pricing, settle_item_for_end};
-use crate::catalog::lookup;
 use crate::config::{Snapshot, SnapshotHandle};
 use crate::error::AppError;
 use crate::inference::{
-    CallAdmission, CredentialResolver, OwnedPricing, failed, settle_with_retries,
+    CallAdmission, CredentialResolver, OwnedPricing, charge_of, failed, settle_with_retries,
 };
 use crate::resources::{BindingSealer, ManagedResourceService, owner_of};
 use crate::responses::expand::viewer_of;
@@ -430,7 +430,7 @@ pub(crate) fn job_store_error(error: JobStoreError) -> AppError {
 }
 
 /// The data a provider job reference is sealed to: the job.
-pub(crate) fn job_aad(job: &ManagedId) -> Vec<u8> {
+pub fn job_aad(job: &ManagedId) -> Vec<u8> {
     format!("job:{job}").into_bytes()
 }
 
@@ -530,9 +530,7 @@ pub(crate) fn service_bound(
     now: Timestamp,
 ) -> Result<UpperBound, Unboundable> {
     let entry = snapshot
-        .catalog
-        .as_deref()
-        .and_then(|catalog| lookup(catalog, &deployment.provider, model))
+        .priced_entry(deployment, model, now)
         .ok_or(Unboundable {
             unit: "cost",
             reason: "price_missing",
@@ -559,7 +557,7 @@ impl JobAdmission {
     /// bound when the units are priced, else a zero bound the hard budgets refuse.
     pub(crate) fn for_service(
         bound: Result<UpperBound, Unboundable>,
-        version: PriceVersion,
+        (version, priced_at): (PriceVersion, Timestamp),
         metadata: Value,
     ) -> JobAdmission {
         let (bound, unboundable) = match bound {
@@ -576,6 +574,7 @@ impl JobAdmission {
         JobAdmission {
             bound,
             unboundable,
+            priced_at,
             input: InputTokens {
                 uncached: 0,
                 cache_read: 0,
@@ -715,6 +714,9 @@ impl JobAccess {
 #[derive(Debug, Clone)]
 pub struct JobAdmission {
     pub bound: UpperBound,
+    /// The instant the bound was priced at, recorded on the job's operation: the settlement of the
+    /// job, whenever its poller reaches it, resolves the cost adjustment at it (§8.8).
+    pub priced_at: Timestamp,
     pub unboundable: Option<Unboundable>,
     pub input: InputTokens,
     pub max_output: u64,
@@ -917,8 +919,9 @@ impl AsyncJobService {
                 origin: UsageOrigin::User,
                 resource: ResourceRef::ModelGroup(group),
                 contract: SettlementContract::Metered,
-                charge: ChargePolicy::Billable,
+                charge: charge_of(Some(deployment)),
                 bound: admission.bound,
+                priced_at: admission.priced_at,
             }],
             admit_effects: admission.effects,
         };
@@ -937,14 +940,12 @@ impl AsyncJobService {
             self.admission.abandon(ticket).await;
             return Err(AppError::Admission(error));
         }
-        let pricing_entry = self.snapshot.load().catalog.clone();
-        let owned = OwnedPricing::new(
-            pricing_entry.as_deref().and_then(|catalog| {
-                lookup(catalog, &deployment.provider, &deployment.upstream_model)
-            }),
-            event_at,
-            price,
+        let pricing_entry = self.snapshot.load().priced_entry(
+            deployment,
+            &deployment.upstream_model,
+            admission.priced_at,
         );
+        let owned = OwnedPricing::new(pricing_entry.as_ref(), event_at, price);
         let credentials = match self.access.credentials.resolve(deployment, None).await {
             Ok(credentials) => credentials,
             Err(error) => {
@@ -965,7 +966,7 @@ impl AsyncJobService {
             org: owner.org,
             metadata: &admission.metadata,
         };
-        let reference = match endpoint.submit(&target, req).await {
+        let reference = match within_request(request_id, endpoint.submit(&target, req)).await {
             Ok(reference) => reference,
             Err(error) => {
                 tracing::warn!(event = "job_submit_failed", kind = E::KIND.name(),

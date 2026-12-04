@@ -42,7 +42,7 @@ use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-use crate::ids::{from_uuid, to_uuid, ts_from_micros};
+use crate::ids::{from_uuid, to_uuid, ts_from_micros, ts_to_micros};
 use crate::jobs::fence;
 use crate::license::{UsageChange, adjust_usage};
 use crate::pools::PgPools;
@@ -270,7 +270,8 @@ async fn fetch_providers(
 ) -> Result<Vec<ProviderRow>, IdentityRepoError> {
     let rows = sqlx::query!(
         "SELECT id, owner_org, name, kind, enabled, mode, config, credential_id, aux_credential_id,
-                max_role, role_sync, jit_enabled, created_by_role, version
+                max_role, role_sync, jit_enabled, created_by_role, version,
+                (extract(epoch FROM jwks_refreshed_at) * 1000000)::bigint AS \"jwks_refreshed_us?\"
            FROM identity_providers
           WHERE deleted_at IS NULL
             AND ($1::uuid IS NULL OR id = $1)
@@ -305,6 +306,11 @@ async fn fetch_providers(
                     .map(|role| parse("created_by_role", role))
                     .transpose()?,
                 version: version(r.version)?,
+                jwks_refreshed_at: r
+                    .jwks_refreshed_us
+                    .map(ts_from_micros)
+                    .transpose()
+                    .map_err(persistence)?,
             })
         })
         .collect()
@@ -609,6 +615,41 @@ impl IdentityRepo for PgIdentityRepo {
         .await?;
         commit(tx).await?;
         version(updated.version)
+    }
+
+    async fn mark_jwks_refreshed(
+        &self,
+        audit: &AuditEntry,
+        id: IdentityProviderId,
+        at: Timestamp,
+    ) -> Result<(), IdentityRepoError> {
+        let mut tx = begin(&self.pool).await?;
+        let owner = sqlx::query!(
+            "UPDATE identity_providers
+                SET jwks_refreshed_at = GREATEST(
+                        jwks_refreshed_at, 'epoch'::timestamptz + $2::bigint * interval '1 microsecond')
+              WHERE id = $1 AND deleted_at IS NULL RETURNING owner_org",
+            to_uuid(id.ulid()),
+            ts_to_micros(at)
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(persistence)?
+        .ok_or(IdentityRepoError::NotFound)?
+        .owner_org
+        .map(org_id);
+        bump_scope(&mut tx, owner).await?;
+        record(
+            &mut tx,
+            audit,
+            "identity_provider.jwks_refresh",
+            "identity_provider",
+            id.to_string(),
+            owner,
+            &json!({}),
+        )
+        .await?;
+        commit(tx).await
     }
 
     async fn delete_provider(
@@ -964,6 +1005,7 @@ impl IdentityRepo for PgIdentityRepo {
         audit: &AuditEntry,
         expected_version: u64,
         settings: &AuthSettings,
+        confirmed_lockout: bool,
     ) -> Result<u64, IdentityRepoError> {
         let expected = i64::try_from(expected_version).map_err(persistence)?;
         let stored = serde_json::to_value(settings).map_err(persistence)?;
@@ -986,7 +1028,11 @@ impl IdentityRepo for PgIdentityRepo {
             "platform_settings",
             "1".to_owned(),
             None,
-            &json!({}),
+            &if confirmed_lockout {
+                json!({"confirmed_lockout": true})
+            } else {
+                json!({})
+            },
         )
         .await?;
         commit(tx).await?;
@@ -1096,8 +1142,10 @@ impl IdentityRepo for PgIdentityRepo {
     async fn mapped_key(&self, key: ApiKeyId) -> Result<MappedKey, IdentityRepoError> {
         let mut conn = self.pool.acquire().await.map_err(persistence)?;
         let k = sqlx::query!(
-            "SELECT org_id, team_id, project_id, owner_user_id, owner_service_account_id
-               FROM api_keys WHERE id = $1 AND deleted_at IS NULL",
+            r#"SELECT org_id, team_id, project_id, owner_user_id, owner_service_account_id,
+                      (state IN ('active', 'rotating')
+                       AND (expires_at IS NULL OR expires_at > now())) AS "active!"
+               FROM api_keys WHERE id = $1 AND deleted_at IS NULL"#,
             to_uuid(key.ulid())
         )
         .fetch_optional(&mut *conn)
@@ -1114,6 +1162,8 @@ impl IdentityRepo for PgIdentityRepo {
         };
         Ok(MappedKey {
             org,
+            team: TeamId::new(from_uuid(k.team_id)),
+            active: k.active,
             owner_user: k.owner_user_id.map(|u| UserId::new(from_uuid(u))),
             held,
         })
@@ -1121,7 +1171,7 @@ impl IdentityRepo for PgIdentityRepo {
 }
 
 /// Every role row of `user`: the platform role and each membership with its organization.
-async fn user_grants(
+pub(crate) async fn user_grants(
     conn: &mut PgConnection,
     user: Uuid,
 ) -> Result<Vec<(RoleGrant, Option<OrgId>)>, IdentityRepoError> {
@@ -1527,18 +1577,24 @@ impl DomainRepo for PgDomainRepo {
         Ok(true)
     }
 
-    async fn revoke(&self, audit: &AuditEntry, id: EmailDomainClaimId) -> Result<(), DomainError> {
+    async fn revoke(
+        &self,
+        audit: &AuditEntry,
+        id: EmailDomainClaimId,
+        judged: ClaimStatus,
+    ) -> Result<(), DomainError> {
         let mut tx = self.admin.begin().await.map_err(domain_db)?;
         let claim = to_uuid(id.ulid());
         let row = sqlx::query!(
             "UPDATE org_email_domains SET status = 'revoked'
-              WHERE id = $1 AND status <> 'revoked' RETURNING org_id, domain",
-            claim
+              WHERE id = $1 AND status = $2 AND status <> 'revoked' RETURNING org_id, domain",
+            claim,
+            judged.name()
         )
         .fetch_optional(&mut *tx)
         .await
         .map_err(domain_db)?
-        .ok_or(DomainError::NotFound)?;
+        .ok_or(DomainError::StatusChanged)?;
         bump_claim_org(&mut tx, row.org_id).await?;
         let details = json!({ "domain": row.domain });
         audit_claim(

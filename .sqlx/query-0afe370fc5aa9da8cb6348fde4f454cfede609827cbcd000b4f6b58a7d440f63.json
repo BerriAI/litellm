@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT name AS \"name!\", description\n                 FROM mcp_servers\n                WHERE owner_org IS NULL AND public_listing AND network_exposure = 'public'\n                  AND approval_status = 'active' AND deleted_at IS NULL\n                ORDER BY name",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "description",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "0afe370fc5aa9da8cb6348fde4f454cfede609827cbcd000b4f6b58a7d440f63"
+}

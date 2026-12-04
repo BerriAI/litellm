@@ -1,18 +1,27 @@
 //! `litellm-server` as a child process (plan D26, D29, D30). Every test here is in the
 //! `pg_heavy` serial group: each server holds about eight PostgreSQL connections.
 
+mod code_exec_config;
 mod config;
-mod metrics_port;
+mod db_init;
+mod mcp_assembly;
+mod mcp_wiring;
+pub(crate) mod metrics_port;
+mod p10_maintenance;
+mod p10_wiring;
 mod p2_wiring;
 pub(crate) mod p3_wiring;
-mod p4_wiring;
+pub(crate) mod p4_wiring;
 mod p5_tokenizer_wiring;
 pub(crate) mod p6_wiring;
 mod p8_wiring;
-mod p9_wiring;
+pub(crate) mod p9_wiring;
+mod probe;
+mod probe_and_unserved_routes;
 mod roles;
 mod seed;
 mod startup;
+mod task_supervision;
 
 use std::time::Duration;
 
@@ -60,7 +69,7 @@ impl Fixture {
     }
 
     /// A fixture whose servers run on `db`, a database prepared by the caller.
-    fn with_db(case: &str, db: TestDb) -> Fixture {
+    pub(crate) fn with_db(case: &str, db: TestDb) -> Fixture {
         let mut key = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut key);
         Fixture {
@@ -69,6 +78,18 @@ impl Fixture {
             kek: STANDARD.encode(key),
             pg_password: format!("pw{}", ulid::Ulid::new()).to_lowercase(),
         }
+    }
+
+    /// This fixture with the KEK `k1` of another one: a database restored from that fixture's
+    /// backup holds secrets wrapped under it, so its servers must run with the same material.
+    pub(crate) fn with_kek(mut self, material: &str) -> Fixture {
+        self.kek = material.to_owned();
+        self
+    }
+
+    /// The base64 key material of the KEK `k1` the fixture hands to its servers (test only).
+    pub(crate) fn kek_material(&self) -> &str {
+        &self.kek
     }
 
     fn pg_url(&self) -> String {
@@ -137,6 +158,20 @@ probe_interval = "1s"
         let env = self.env();
         let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
         ServerProcess::spawn(case, &toml::to_string(config).unwrap(), args, &env).unwrap()
+    }
+
+    /// As [`Fixture::spawn`], with the given server binary (a previous release).
+    pub(crate) fn spawn_binary(
+        &self,
+        binary: &std::path::Path,
+        case: &str,
+        config: &toml::Table,
+        args: &[&str],
+    ) -> ServerProcess {
+        let env = self.env();
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        ServerProcess::spawn_binary(binary, case, &toml::to_string(config).unwrap(), args, &env)
+            .unwrap()
     }
 }
 

@@ -567,6 +567,7 @@ impl Db {
                 admin: 4,
                 jobs: 4,
                 analytics: 2,
+                logging: 1,
             },
             acquire_timeout: Duration::from_secs(10),
             analytics_statement_timeout: Duration::from_secs(30),
@@ -626,7 +627,6 @@ fn smtp_config(smtp: &FakeSmtp, cap: Option<usize>) -> Value {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn budget_email_goes_only_to_configured_recipients_up_to_the_cap() {
     bounded(async {
         let db = Db::open("alert_budget_mail").await;
@@ -671,7 +671,6 @@ async fn budget_email_goes_only_to_configured_recipients_up_to_the_cap() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn smtp_channel_sends_nothing_without_recipients_or_for_other_alert_types() {
     bounded(async {
         let db = Db::open("alert_budget_mail_refusals").await;
@@ -711,7 +710,6 @@ async fn smtp_channel_sends_nothing_without_recipients_or_for_other_alert_types(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn smtp_partial_failure_is_not_retried_into_duplicates() {
     bounded(async {
         let db = Db::open("alert_budget_mail_partial").await;
@@ -778,52 +776,53 @@ impl Clock for Now {
     }
 }
 
+/// Each of the 27 designed alert types reaches a webhook channel of a database without a license.
+pub(crate) async fn every_designed_alert_type_reaches_a_webhook_without_a_license() {
+    let db = Db::open("alert_no_license").await;
+    let channel = ChannelId::new(Ulid::new());
+    sqlx::query!(
+        "INSERT INTO alert_channels (id, kind, config) VALUES ($1, 'webhook', $2)",
+        to_uuid(channel.ulid()),
+        json!({ "endpoint": HOOK })
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let egress = Capture::answering(200);
+    let clock: Arc<dyn Clock> = Arc::new(Now);
+    let sender = ChannelSender::new(
+        db.repo.clone(),
+        vec![Arc::new(WebhookChannel)],
+        Arc::new(FixedEnv(egress.clone())),
+        Arc::new(PgOpsAlertWriter::new(&db.pools, clock.clone())),
+        clock,
+        RetryPolicy::default(),
+    );
+    let designed: Vec<AlertType> = AlertType::ALL
+        .into_iter()
+        .filter(|alert_type| !alert_type.is_ops())
+        .collect();
+    assert_eq!(designed.len(), 27);
+    for alert_type in &designed {
+        let outcome = sender.send(channel, &message(*alert_type)).await.unwrap();
+        assert_eq!(outcome, DELIVERED, "{alert_type:?}");
+    }
+    let events: Vec<String> = egress
+        .requests()
+        .iter()
+        .map(|req| {
+            let body: Value = serde_json::from_slice(req.body()).unwrap();
+            body["event"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    let expected: Vec<String> = designed.iter().map(|t| t.name().to_owned()).collect();
+    assert_eq!(events, expected);
+    db.close().await;
+}
+
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn all_twenty_seven_types_deliver_with_no_license() {
-    bounded(async {
-        let db = Db::open("alert_no_license").await;
-        let channel = ChannelId::new(Ulid::new());
-        sqlx::query!(
-            "INSERT INTO alert_channels (id, kind, config) VALUES ($1, 'webhook', $2)",
-            to_uuid(channel.ulid()),
-            json!({ "endpoint": HOOK })
-        )
-        .execute(&db.pool)
-        .await
-        .unwrap();
-        let egress = Capture::answering(200);
-        let clock: Arc<dyn Clock> = Arc::new(Now);
-        let sender = ChannelSender::new(
-            db.repo.clone(),
-            vec![Arc::new(WebhookChannel)],
-            Arc::new(FixedEnv(egress.clone())),
-            Arc::new(PgOpsAlertWriter::new(&db.pools, clock.clone())),
-            clock,
-            RetryPolicy::default(),
-        );
-        let designed: Vec<AlertType> = AlertType::ALL
-            .into_iter()
-            .filter(|alert_type| !alert_type.is_ops())
-            .collect();
-        assert_eq!(designed.len(), 27);
-        for alert_type in &designed {
-            let outcome = sender.send(channel, &message(*alert_type)).await.unwrap();
-            assert_eq!(outcome, DELIVERED, "{alert_type:?}");
-        }
-        let events: Vec<String> = egress
-            .requests()
-            .iter()
-            .map(|req| {
-                let body: Value = serde_json::from_slice(req.body()).unwrap();
-                body["event"].as_str().unwrap().to_owned()
-            })
-            .collect();
-        let expected: Vec<String> = designed.iter().map(|t| t.name().to_owned()).collect();
-        assert_eq!(events, expected);
-        db.close().await;
-    })
-    .await;
+    bounded(every_designed_alert_type_reaches_a_webhook_without_a_license()).await;
 }
 
 struct ScopeSecrets(Mutex<Vec<IntegrationScope>>);
@@ -855,7 +854,6 @@ fn test_message() -> RenderedAlert {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_channel_test_opens_the_channel_with_its_owner_scope_and_keeps_the_private_range_closed()
 {
     bounded(async {

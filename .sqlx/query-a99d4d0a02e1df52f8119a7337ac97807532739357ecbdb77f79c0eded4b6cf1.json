@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO spend_export_chunks (export_id, seq, content)\n             SELECT $1, $2, $3\n              WHERE EXISTS (SELECT 1 FROM spend_exports WHERE id = $1 AND state = 'running')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a99d4d0a02e1df52f8119a7337ac97807532739357ecbdb77f79c0eded4b6cf1"
+}

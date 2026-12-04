@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM mcp_pinned_catalogs WHERE server_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "570ccdbfe145cd4334bf5848853f8f1b69c2d4ec1b442c5c48a586e1f2bb3b7b"
+}

@@ -15,6 +15,8 @@ pub use delivery::{
     BACKOFF_BASE, BACKOFF_CAP, BatchPolicy, DeliveryError, RETRY_AFTER_CAP, backoff,
 };
 pub use event::{EventBody, EventContent, EventError, EventKind, IntegrationEvent};
-pub use kind_gen::{DeliveryMode, IntegrationFamily, IntegrationKind, LegacyTarget, legacy_target};
+pub use kind_gen::{
+    DeliveryMode, IntegrationFamily, IntegrationKind, LegacyTarget, ScopeLevel, legacy_target,
+};
 pub use scope::{IntegrationScope, delivers_to};
 pub use template::{Template, TemplateError, is_secret_name};

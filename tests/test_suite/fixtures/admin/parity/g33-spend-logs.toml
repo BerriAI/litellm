@@ -1,0 +1,11 @@
+# Legacy spend log and prompt caching routes (appendix A.2 g33) and where they went (plan P10 Tasks 30 and 31).
+# The targets are the equivalences design 8.26.5 and the cost-optimization row of 8.25 state.
+rows = [
+  ["GET", "/spend/logs", "route", "GET /admin/v1/request-logs"],
+  ["GET", "/spend/logs/v2", "route", "GET /admin/v1/request-logs"],
+  ["GET", "/spend/logs/ui", "route", "GET /admin/v1/request-logs"],
+  ["GET", "/spend/logs/ui/{request_id}", "route", "GET /admin/v1/request-logs/{request_id}"],
+  ["GET", "/spend/logs/session/ui", "route", "GET /admin/v1/sessions/{session_id}/request-logs"],
+  ["GET", "/cost_optimization/prompt_caching/requests", "route", "GET /admin/v1/analytics/prompt-caching"],
+  ["GET", "/user/daily/activity/aggregated/cache_leakage_keys", "route", "GET /admin/v1/analytics/prompt-caching/leaky-keys"],
+]

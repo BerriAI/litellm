@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE organizations\n                  SET name = COALESCE($3, name),\n                      allowed_models = COALESCE($4::text[], allowed_models),\n                      end_user_auto_create = COALESCE($5, end_user_auto_create),\n                      end_user_cap = COALESCE($6, end_user_cap),\n                      end_user_default_policy = CASE WHEN $7 THEN $8::jsonb ELSE end_user_default_policy END,\n                      blocked_end_users = COALESCE($9::text[], blocked_end_users),\n                      version = version + 1, updated_at = now()\n                WHERE id = $1 AND version = $2 AND deleted_at IS NULL\n            RETURNING version AS \"version!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "version!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Text",
+        "TextArray",
+        "Bool",
+        "Int4",
+        "Bool",
+        "Jsonb",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "bc26cb7ea1cef36d917e6b6475fef52ac2b4cad4d2387b3e1a0a7b41b841aad6"
+}

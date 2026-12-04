@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
+use http::HeaderValue;
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::router::UpstreamErrorClass;
@@ -20,12 +21,14 @@ use litellm_domain::usage::normalize::AnthropicUsage;
 use litellm_domain::usage::{Usage, UsageSource};
 use litellm_infra_cloud_auth::CloudAuthError;
 use litellm_infra_cloud_auth::gcp::GcpAuth;
+use litellm_infra_providers_core::betas::{self, PARAM_ANTHROPIC_BETA};
 use litellm_ports::provider::{
-    BatchesProvider, Call, CallResult, Capabilities, ChatProvider, CostBoundProvider,
-    CountTokensProvider, DeploymentView, EmbeddingsProvider, FamilyPorts, FilesProvider,
-    FineTuningProvider, FrozenBody, FrozenRequest, ImagesProvider, MessagesProvider, Outcome,
-    ParamMatrix, Protocol, ProtocolSet, Provider, ProviderId, ProviderPorts, RerankProvider,
-    ResolvedCredentials, UpstreamError, VideoProvider, upstream_model_of,
+    BatchesProvider, BetaPlacements, Call, CallResult, Capabilities, ChatProvider,
+    CostBoundProvider, CountTokensProvider, DeploymentView, EmbeddingsProvider, FamilyPorts,
+    FilesProvider, FineTuningProvider, FrozenBody, FrozenRequest, ImagesProvider, MessagesProvider,
+    NoBetaPlacements, Outcome, ParamMatrix, Protocol, ProtocolSet, Provider, ProviderId,
+    ProviderPorts, RerankProvider, ResolvedCredentials, UpstreamError, VideoProvider,
+    upstream_model_of,
 };
 use litellm_protocol::{chat, embeddings, messages};
 use litellm_util::framer::sse::SseEvent;
@@ -62,6 +65,8 @@ pub const SINGLE_INPUT_EMBEDDING_PREFIX: &str = "gemini-embedding";
 pub const NO_OWN_ACCOUNT: &str = "an organization's deployment has no service account of its own";
 const COUNT_TOKENS_MODEL: &str = "count-tokens";
 const GOOGLE: &str = "google";
+/// The provider of the beta header catalog whose column Claude on Vertex AI follows.
+const PROVIDER_VERTEX: &str = "vertex_ai";
 const ANTHROPIC: &str = "anthropic";
 const TOKEN_CACHE_CAPACITY: u64 = 256;
 const TOKEN_CACHE_IDLE: Duration = Duration::from_secs(3600);
@@ -311,15 +316,18 @@ fn encode(fields: &BTreeMap<String, Box<RawValue>>) -> Result<Bytes, UpstreamErr
 
 /// The Claude request body Vertex AI takes: the model is in the URL, not the body, the
 /// `anthropic_version` is Vertex's, a field the deployment drops is left out, and `stream` is set
-/// only for a stream.
+/// only for a stream. `betas` is the catalog's body list; a client's own `anthropic_beta` field
+/// never goes through.
 pub fn claude_body(
     req: &messages::Request,
     streaming: bool,
     dropped: &[String],
+    betas: &[String],
 ) -> Result<Bytes, UpstreamError> {
     let mut fields = fields_of(req)?;
     fields.remove("model");
     fields.remove("stream");
+    fields.remove(PARAM_ANTHROPIC_BETA);
     for name in dropped {
         fields.remove(name);
     }
@@ -332,6 +340,14 @@ pub fn claude_body(
             "stream".to_owned(),
             RawValue::from_string("true".to_owned())
                 .map_err(|_| refused(UpstreamErrorClass::Server))?,
+        );
+    }
+    if !betas.is_empty() {
+        let betas =
+            serde_json::to_string(betas).map_err(|_| refused(UpstreamErrorClass::Server))?;
+        fields.insert(
+            PARAM_ANTHROPIC_BETA.to_owned(),
+            RawValue::from_string(betas).map_err(|_| refused(UpstreamErrorClass::Server))?,
         );
     }
     encode(&fields)
@@ -455,6 +471,9 @@ impl Decoder for ClaudeDecoder {
 pub struct VertexAdapter {
     pub(crate) sender: Sender,
     tokens: moka::sync::Cache<[u8; 32], Arc<GcpAuth>>,
+    /// Places the `anthropic-beta` values of a Claude call (design §8.23.19); without a catalog
+    /// no beta is sent.
+    betas: Arc<dyn BetaPlacements>,
 }
 
 impl VertexAdapter {
@@ -465,7 +484,14 @@ impl VertexAdapter {
                 .max_capacity(TOKEN_CACHE_CAPACITY)
                 .time_to_idle(TOKEN_CACHE_IDLE)
                 .build(),
+            betas: Arc::new(NoBetaPlacements),
         }
+    }
+
+    /// This adapter placing the betas of Claude calls by `betas`.
+    pub fn with_betas(mut self, betas: Arc<dyn BetaPlacements>) -> VertexAdapter {
+        self.betas = betas;
+        self
     }
 
     /// The token goes only to a Google endpoint (or a host the deployment of the gateway names in
@@ -586,25 +612,41 @@ impl VertexAdapter {
         let model = upstream_model_of(d.row, d.captured_model);
         let streaming = call.request.stream == Some(true);
         let params = messages_params(&call.request);
-        let names: Vec<&str> = params.iter().map(String::as_str).collect();
+        // A client's `anthropic_beta` body field is never sent (the catalog's list replaces it in
+        // `claude_body`), so it is not a parameter the matrix judges.
+        let names: Vec<&str> = params
+            .iter()
+            .map(String::as_str)
+            .filter(|name| *name != PARAM_ANTHROPIC_BETA)
+            .collect();
         let dropped = claude_matrix()
             .check(&names, d.row.params.unsupported_params)
             .map_err(|unsupported| {
                 tracing::debug!(param = %unsupported.name, "google_parameter_refused");
                 refused(UpstreamErrorClass::BadRequest)
             })?;
-        let body = claude_body(&call.request, streaming, &dropped)?;
+        let requested = betas::requested(d, call.client_headers.anthropic_beta.as_deref());
+        let placed = betas::place(&*self.betas, PROVIDER_VERTEX, &requested);
+        let body = claude_body(&call.request, streaming, &dropped, &placed.body)?;
         let method = if streaming {
             "streamRawPredict"
         } else {
             "rawPredict"
         };
         let url = model_url(d, ANTHROPIC, &model, method, None)?;
-        let out = self.sender.post(
+        let header: Vec<(&'static str, HeaderValue)> = placed
+            .header_value()
+            .map(|value| (betas::BETA_HEADER, value))
+            .into_iter()
+            .collect();
+        let out = self.sender.request_with(
             &attempt,
+            http::Method::POST,
             &url,
             body,
+            Some(JSON),
             if streaming { EVENT_STREAM } else { JSON },
+            &header,
         )?;
         if streaming {
             let decoder = ClaudeDecoder {
@@ -676,6 +718,12 @@ impl Provider for VertexAdapter {
         key: &litellm_util::secret::SecretValue,
     ) -> Option<ResolvedCredentials> {
         Some(ResolvedCredentials::GcpToken(key.clone()))
+    }
+
+    /// A stored credential of Vertex AI is a GCP service account or the host's identity; a stored
+    /// api key is refused (user ruling 2026-12-04). A client key stays a ready access token.
+    fn takes_stored_api_key(&self) -> bool {
+        false
     }
 
     fn host_credentials<'a>(
@@ -795,7 +843,14 @@ impl CostBoundProvider for VertexAdapter {
         price: &PriceVersion,
     ) -> Result<UpperBound, Unboundable> {
         if let FrozenBody::Media(body) = &req.body {
-            return crate::media_bound(&self.sender.deps, &self.id(), d, body, price);
+            return crate::media_bound(
+                &self.sender.deps,
+                &self.id(),
+                d,
+                body,
+                price,
+                req.priced_at,
+            );
         }
         crate::bound(
             &self.sender.deps,

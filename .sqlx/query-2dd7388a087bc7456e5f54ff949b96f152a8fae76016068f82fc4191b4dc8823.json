@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id FROM model_groups\n              WHERE deleted_at IS NULL AND owner_org IS NOT DISTINCT FROM $1\n                AND (name = $2 OR $2 = ANY(aliases))\n              ORDER BY id LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "2dd7388a087bc7456e5f54ff949b96f152a8fae76016068f82fc4191b4dc8823"
+}

@@ -22,7 +22,9 @@ use sha2::{Sha256, Sha384, Sha512};
 use zeroize::Zeroizing;
 
 pub const MAX_TOKEN_BYTES: usize = 16 * 1024;
-const MIN_RSA_BITS: usize = 2048;
+/// The smallest RSA modulus an identity or token key may have: the one value every key check of
+/// the workspace uses (JWK Sets, PEM keys, SAML keys, envelopeKeySet::parse_reporting(document).ok().map(|(keys, _)| keys).
+pub const MIN_RSA_BITS: usize = 2048;
 const MAX_KEYS: usize = 50;
 
 /// The signature algorithms an id token may use (design §8.21.4).
@@ -107,48 +109,85 @@ fn b64(field: Option<&String>) -> Option<Vec<u8>> {
     URL_SAFE_NO_PAD.decode(field?).ok()
 }
 
+/// Why a JWK was not taken into a [`KeySet`]; it names the rule and never carries key material.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyRefusal {
+    /// Not a key for signature verification (an encryption key), or not a well-formed key.
+    NotUsable,
+    /// An RSA modulus below [`MIN_RSA_BITS`].
+    RsaTooSmall,
+    /// An elliptic curve other than P-256 and P-384.
+    CurveNotAllowed,
+    /// A key type this verifier does not support.
+    Unsupported,
+}
+
+impl KeyRefusal {
+    pub fn reason(self) -> &'static str {
+        match self {
+            KeyRefusal::NotUsable => "not_usable",
+            KeyRefusal::RsaTooSmall => "rsa_too_small",
+            KeyRefusal::CurveNotAllowed => "curve_not_allowed",
+            KeyRefusal::Unsupported => "unsupported_key_type",
+        }
+    }
+}
+
 impl Jwk {
-    /// The key of one JWK, `None` for a key that is not for signature verification or that this
-    /// verifier does not support (an encryption key, a short RSA key, an unknown curve).
-    fn parse(value: Value) -> Option<Jwk> {
-        let raw: RawJwk = serde_json::from_value(value).ok()?;
+    /// The key of one JWK, refused when it is not for signature verification or when this
+    /// verifier does not support it (an encryption key, a short RSA key, an unknown curve).
+    fn parse(value: Value) -> Result<Jwk, KeyRefusal> {
+        let raw: RawJwk = serde_json::from_value(value).map_err(|_| KeyRefusal::NotUsable)?;
         if raw.usage.as_deref().is_some_and(|u| u != "sig")
             || raw
                 .key_ops
                 .as_ref()
                 .is_some_and(|ops| !ops.iter().any(|o| o == "verify"))
         {
-            return None;
+            return Err(KeyRefusal::NotUsable);
         }
+        let field = |value: Option<&String>| b64(value).ok_or(KeyRefusal::NotUsable);
         let material = match raw.kty.as_str() {
             "RSA" => {
-                let n = BigUint::from_bytes_be(&b64(raw.n.as_ref())?);
-                let e = BigUint::from_bytes_be(&b64(raw.e.as_ref())?);
-                let key = RsaPublicKey::new(n, e).ok()?;
+                let n = BigUint::from_bytes_be(&field(raw.n.as_ref())?);
+                let e = BigUint::from_bytes_be(&field(raw.e.as_ref())?);
+                let key = RsaPublicKey::new(n, e).map_err(|_| KeyRefusal::NotUsable)?;
                 if key.n().bits() < MIN_RSA_BITS {
-                    return None;
+                    return Err(KeyRefusal::RsaTooSmall);
                 }
                 KeyMaterial::Rsa(key)
             }
             "EC" => {
-                let point = [&[0x04_u8][..], &b64(raw.x.as_ref())?, &b64(raw.y.as_ref())?].concat();
-                match raw.crv.as_deref()? {
-                    "P-256" => {
-                        KeyMaterial::P256(p256::ecdsa::VerifyingKey::from_sec1_bytes(&point).ok()?)
-                    }
-                    "P-384" => {
-                        KeyMaterial::P384(p384::ecdsa::VerifyingKey::from_sec1_bytes(&point).ok()?)
-                    }
-                    _ => return None,
+                let point = [
+                    &[0x04_u8][..],
+                    &field(raw.x.as_ref())?,
+                    &field(raw.y.as_ref())?,
+                ]
+                .concat();
+                match raw.crv.as_deref().ok_or(KeyRefusal::NotUsable)? {
+                    "P-256" => KeyMaterial::P256(
+                        p256::ecdsa::VerifyingKey::from_sec1_bytes(&point)
+                            .map_err(|_| KeyRefusal::NotUsable)?,
+                    ),
+                    "P-384" => KeyMaterial::P384(
+                        p384::ecdsa::VerifyingKey::from_sec1_bytes(&point)
+                            .map_err(|_| KeyRefusal::NotUsable)?,
+                    ),
+                    _ => return Err(KeyRefusal::CurveNotAllowed),
                 }
             }
             "OKP" if raw.crv.as_deref() == Some("Ed25519") => {
-                let bytes: [u8; 32] = b64(raw.x.as_ref())?.try_into().ok()?;
-                KeyMaterial::Ed25519(ed25519_dalek::VerifyingKey::from_bytes(&bytes).ok()?)
+                let bytes: [u8; 32] = field(raw.x.as_ref())?
+                    .try_into()
+                    .map_err(|_| KeyRefusal::NotUsable)?;
+                KeyMaterial::Ed25519(
+                    ed25519_dalek::VerifyingKey::from_bytes(&bytes)
+                        .map_err(|_| KeyRefusal::NotUsable)?,
+                )
             }
-            _ => return None,
+            _ => return Err(KeyRefusal::Unsupported),
         };
-        Some(Jwk {
+        Ok(Jwk {
             kid: raw.kid,
             alg: raw.alg,
             material,
@@ -210,16 +249,34 @@ pub struct KeySet {
 impl KeySet {
     /// The usable keys of `document`; `None` when it is not a JWK Set or holds no usable key.
     pub fn parse(document: &[u8]) -> Option<KeySet> {
+        KeySet::parse_reporting(document).ok().map(|(keys, _)| keys)
+    }
+
+    /// [`KeySet::parse`] that also names the rule each refused key broke, in document order, so a
+    /// caller can say why a key is not trusted (a short RSA key, a curve off the list). When no key
+    /// is usable the refusals are the error; an empty error means the document is not a JWK Set or
+    /// holds more than the allowed number of keys.
+    pub fn parse_reporting(document: &[u8]) -> Result<(KeySet, Vec<KeyRefusal>), Vec<KeyRefusal>> {
         #[derive(Deserialize)]
         struct Document {
             keys: Vec<Value>,
         }
-        let document: Document = serde_json::from_slice(document).ok()?;
+        let document: Document = serde_json::from_slice(document).map_err(|_| Vec::new())?;
         if document.keys.len() > MAX_KEYS {
-            return None;
+            return Err(Vec::new());
         }
-        let keys: Vec<Jwk> = document.keys.into_iter().filter_map(Jwk::parse).collect();
-        (!keys.is_empty()).then_some(KeySet { keys })
+        let (mut keys, mut refused) = (Vec::new(), Vec::new());
+        for value in document.keys {
+            match Jwk::parse(value) {
+                Ok(key) => keys.push(key),
+                Err(refusal) => refused.push(refusal),
+            }
+        }
+        if keys.is_empty() {
+            Err(refused)
+        } else {
+            Ok((KeySet { keys }, refused))
+        }
     }
 
     fn candidates<'a>(
@@ -365,6 +422,42 @@ impl SigningKey {
             SigningKey::P256(_) => Algorithm::Es256,
             SigningKey::Rsa(_) => Algorithm::Rs256,
         }
+    }
+
+    /// The public half of an Ed25519 key as a JWK for a JWK Set (RFC 8037); `None` for the other
+    /// families, which the gateway does not sign its own tokens with.
+    pub fn ed25519_public_jwk(&self, kid: &str) -> Option<Value> {
+        let SigningKey::Ed25519(key) = self else {
+            return None;
+        };
+        Some(serde_json::json!({
+            "kty": "OKP",
+            "crv": "Ed25519",
+            "x": URL_SAFE_NO_PAD.encode(key.verifying_key().to_bytes()),
+            "kid": kid,
+            "alg": Algorithm::EdDsa.name(),
+            "use": "sig",
+        }))
+    }
+
+    /// The public half of an RSA key as an `RS256` JWK for a JWK Set (RFC 7518 section 6.3);
+    /// `None` for the other families and for a key below the minimum size, which
+    /// [`sign_compact`] refuses to sign with.
+    pub fn rsa_public_jwk(&self, kid: &str) -> Option<Value> {
+        let SigningKey::Rsa(key) = self else {
+            return None;
+        };
+        if key.n().bits() < MIN_RSA_BITS {
+            return None;
+        }
+        Some(serde_json::json!({
+            "kty": "RSA",
+            "n": URL_SAFE_NO_PAD.encode(key.n().to_bytes_be()),
+            "e": URL_SAFE_NO_PAD.encode(key.e().to_bytes_be()),
+            "kid": kid,
+            "alg": Algorithm::Rs256.name(),
+            "use": "sig",
+        }))
     }
 
     /// Parses an unencrypted PEM private key: PKCS#8 of any family, SEC1 `EC PRIVATE KEY` (P-256)

@@ -7,7 +7,8 @@ use litellm_test_suite::console::{console_dir, ensure_installed};
 use litellm_test_suite::live::{evaluate, mode, skip_log};
 use serde_json::Value;
 use xtask::console::{
-    Rule, check, check_locales, check_lock, check_package, check_pages, check_source,
+    Rule, check, check_case_collisions, check_locales, check_lock, check_package, check_pages,
+    check_source,
 };
 
 use super::fixture_json;
@@ -75,7 +76,7 @@ fn npmrc_disables_install_scripts() {
     assert!(lines.contains(&"audit-level=high"));
 }
 
-const TOP: [&str; 14] = [
+const TOP: [&str; 13] = [
     "login",
     "onboarding",
     "chat",
@@ -86,7 +87,6 @@ const TOP: [&str; 14] = [
     "chat-logs",
     "chat-credentials",
     "connect",
-    "mcp-oauth-callback",
     "model_hub",
     "model_hub_table",
     "moyai",
@@ -135,7 +135,7 @@ const DASHBOARD: [&str; 39] = [
 ];
 
 #[test]
-fn pages_json_lists_the_14_top_and_39_dashboard_pages_exactly() {
+fn pages_json_lists_the_13_top_and_39_dashboard_pages_exactly() {
     let pages = real_pages();
     let ids = |group: &str| -> Vec<String> {
         pages["pages"]
@@ -307,6 +307,10 @@ fn build_output_has_no_inline_script_and_no_absolute_external_url() {
                 .chars()
                 .take_while(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
                 .collect();
+            // A bare scheme (`startsWith('https://')`, a guard on a link the console is handed) names no host.
+            if host.is_empty() {
+                continue;
+            }
             assert!(
                 INERT_HOSTS.contains(&host.as_str()),
                 "{}: absolute URL to {host}",
@@ -330,4 +334,12 @@ fn install_is_reproducible_and_skips_when_node_is_missing() {
                 .exists()
         );
     }
+}
+
+#[test]
+fn file_names_differing_only_by_case_are_refused() {
+    let names = |list: &[&str]| list.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+    assert!(check_case_collisions(&names(&["src/a/Page.tsx", "src/a/state.tsx"])).is_empty());
+    let clash = check_case_collisions(&names(&["src/a/Playground.tsx", "src/a/playground.tsx"]));
+    assert_eq!(rules(&clash), BTreeSet::from([Rule::CaseCollision]));
 }

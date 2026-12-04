@@ -12,12 +12,14 @@ workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+flate2.workspace = true
 toml.workspace = true
 thiserror.workspace = true
 ulid.workspace = true
 url.workspace = true
 sha2.workspace = true
 hex.workspace = true
+typify.workspace = true
 regex.workspace = true
 tokio.workspace = true
 ipnet.workspace = true
@@ -31,6 +33,7 @@ hyper-util = { workspace = true, features = ["client-legacy"] }
 http-body-util.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
+tokio-tungstenite.workspace = true
 humantime.workspace = true
 litellm-util.workspace = true
 litellm-infra-license.workspace = true

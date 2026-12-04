@@ -79,7 +79,7 @@ async fn select(
     ext: &EndUserRef,
 ) -> Result<Option<EndUserRow>, EndUserError> {
     let found = sqlx::query!(
-        "SELECT id, limit_policy, blocked, version FROM end_users
+        "SELECT id, COALESCE(limit_policy, (SELECT p.policy FROM limit_policy_templates p WHERE p.id = end_users.limit_template_id AND p.deleted_at IS NULL)) AS limit_policy, blocked, version FROM end_users
           WHERE org_id = $1 AND external_id = $2",
         to_uuid(org.ulid()),
         ext.as_str()

@@ -32,6 +32,7 @@ use litellm_ports::passthrough::{
     UpstreamFault, UpstreamScope, UpstreamSocket,
 };
 use litellm_ports::tenancy::AuditActorKind;
+use litellm_ports::telemetry::ShapeLabel;
 use litellm_protocol::realtime::ServerEvent;
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -55,6 +56,7 @@ use crate::session::{SESSION_LIMIT_CODE, realtime_usage};
 
 const HANDSHAKE_STATUS: u16 = 101;
 const SESSION_SHAPE: AdmissionShape = AdmissionShape {
+    name: ShapeLabel::PassthroughSession,
     counts_rpm: true,
     counts_tpm: false,
     counts_concurrency: true,
@@ -62,6 +64,7 @@ const SESSION_SHAPE: AdmissionShape = AdmissionShape {
     checks_model_access: false,
 };
 const WINDOW_SHAPE: AdmissionShape = AdmissionShape {
+    name: ShapeLabel::PassthroughWindow,
     counts_rpm: false,
     counts_tpm: false,
     counts_concurrency: false,
@@ -605,12 +608,26 @@ impl PassthroughSockets {
         let first = window_key(request_id, 0);
         let session_plan = CallPlan {
             ops: Vec::new(),
-            ..service.plan(target, first, version, Vec::new(), None)
+            ..service.plan(
+                target,
+                first,
+                version,
+                service.p.clock.now(),
+                Vec::new(),
+                None,
+            )
         };
         let session = admission
             .admit(principal, SESSION_SHAPE, session_plan)
             .await?;
-        let window_plan = service.plan(target, first, version, Vec::new(), None);
+        let window_plan = service.plan(
+            target,
+            first,
+            version,
+            service.p.clock.now(),
+            Vec::new(),
+            None,
+        );
         let ticket = match admission.arm(principal, WINDOW_SHAPE, window_plan).await {
             Ok(ticket) => ticket,
             Err(failure) => {
@@ -916,7 +933,7 @@ impl Driver {
         Rater::new(
             self.shared.service.p.snapshot.clone(),
             ledger.version,
-            ledger.op.event_at,
+            &ledger.op,
             &target.usage,
             target.cost.bound(),
             target.cost.max_per_request,
@@ -1020,6 +1037,7 @@ impl Driver {
             &self.live.target,
             window_key(self.live.request_id, part),
             billing.version,
+            service.p.clock.now(),
             Vec::new(),
             None,
         );

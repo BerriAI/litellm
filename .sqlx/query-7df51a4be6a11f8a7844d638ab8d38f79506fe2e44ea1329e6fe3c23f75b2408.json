@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO event_outbox (event_id, kind, org_id, team_id, metadata)\n           SELECT e.event_id, 'usage', $2, $3, e.metadata\n             FROM unnest($1::uuid[], $4::jsonb[]) AS e(event_id, metadata)\n           RETURNING event_id, (extract(epoch FROM created_at) * 1000000)::bigint AS \"inserted_us!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "event_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "inserted_us!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "Uuid",
+        "Uuid",
+        "JsonbArray"
+      ]
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "7df51a4be6a11f8a7844d638ab8d38f79506fe2e44ea1329e6fe3c23f75b2408"
+}

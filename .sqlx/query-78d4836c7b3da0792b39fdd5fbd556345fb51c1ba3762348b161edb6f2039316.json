@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT COALESCE(t.limit_policy, p.policy)\n           FROM teams t LEFT JOIN limit_policy_templates p ON p.id = t.limit_template_id\n          WHERE t.id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "coalesce",
+        "type_info": "Jsonb"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "78d4836c7b3da0792b39fdd5fbd556345fb51c1ba3762348b161edb6f2039316"
+}

@@ -209,3 +209,96 @@ pub trait Plugin: Send + Sync {
         proceed()
     }
 }
+
+/// One configured plugin instance (the `plugins` table): which plugin runs, for whom, in which
+/// order, with which parameters. Secrets are never parameters: a plugin that needs one names a
+/// credential.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginDraft {
+    /// `None`: a gateway-wide plugin.
+    pub owner_org: Option<litellm_domain::ids::OrgId>,
+    pub kind: String,
+    pub enabled: bool,
+    pub position: u32,
+    /// A JSON object.
+    pub params: serde_json::Value,
+    pub credential: Option<litellm_domain::ids::CredentialId>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginRow {
+    pub id: litellm_domain::ids::PluginId,
+    pub version: u64,
+    pub draft: PluginDraft,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PluginStoreError {
+    /// No live plugin of that id.
+    #[error("no such plugin")]
+    NotFound,
+    /// The plugin is at another version than the write expected.
+    #[error("the plugin changed since it was read")]
+    Conflict,
+    /// The database refused the values (a check or foreign key).
+    #[error("the plugin is not valid")]
+    Invalid,
+    #[error("plugin storage failed: {0}")]
+    Db(String),
+}
+
+/// Which plugin instances a listing may return: every one, or those of these organizations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PluginVisibility {
+    All,
+    Orgs(Vec<litellm_domain::ids::OrgId>),
+}
+
+/// Management reads and writes of plugin instances. Every write records its audit row and bumps
+/// the owner scope's configuration revision in the same transaction.
+pub trait PluginAdminRepo: Send + Sync {
+    fn get(
+        &self,
+        id: litellm_domain::ids::PluginId,
+    ) -> impl std::future::Future<Output = Result<PluginRow, PluginStoreError>> + Send;
+
+    fn list(
+        &self,
+        visible: &PluginVisibility,
+        after: Option<litellm_domain::ids::PluginId>,
+        limit: u32,
+    ) -> impl std::future::Future<Output = Result<Vec<PluginRow>, PluginStoreError>> + Send;
+
+    fn create(
+        &self,
+        audit: &crate::tenancy::AuditEntry,
+        id: litellm_domain::ids::PluginId,
+        draft: &PluginDraft,
+    ) -> impl std::future::Future<Output = Result<PluginRow, PluginStoreError>> + Send;
+
+    /// Replaces the plugin while it is at `expected_version`; the owner never changes.
+    fn update(
+        &self,
+        audit: &crate::tenancy::AuditEntry,
+        id: litellm_domain::ids::PluginId,
+        expected_version: u64,
+        draft: &PluginDraft,
+    ) -> impl std::future::Future<Output = Result<PluginRow, PluginStoreError>> + Send;
+
+    /// Deletes the plugin and the consents given for it.
+    fn delete(
+        &self,
+        audit: &crate::tenancy::AuditEntry,
+        id: litellm_domain::ids::PluginId,
+        expected_version: u64,
+    ) -> impl std::future::Future<Output = Result<(), PluginStoreError>> + Send;
+
+    /// The owner of a credential: `None` when there is no such credential, `Some(None)` for a
+    /// gateway-wide one.
+    fn credential_owner(
+        &self,
+        id: litellm_domain::ids::CredentialId,
+    ) -> impl std::future::Future<
+        Output = Result<Option<Option<litellm_domain::ids::OrgId>>, PluginStoreError>,
+    > + Send;
+}

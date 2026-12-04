@@ -1,9 +1,16 @@
 //! Platform features of design §8.23 and §8.24 (P9).
 
+pub mod beta_headers;
+pub mod claude_code_marketplace;
+pub mod compliance;
+pub mod compression;
 pub mod decisions;
 pub mod error;
 pub mod memory;
 pub mod skills;
+pub mod subscription_accounts;
+pub mod traces;
+pub mod ui_plugins;
 pub mod workflows;
 
 use litellm_domain::authz::{
@@ -45,7 +52,7 @@ pub(crate) fn allowed(actor: &Actor, action: Action, owner: Option<OrgId>) -> bo
 }
 
 /// The user behind `actor`, when there is one.
-pub(crate) fn acting_user(actor: &Actor) -> Option<UserId> {
+pub fn acting_user(actor: &Actor) -> Option<UserId> {
     match actor.subject.caller {
         Caller::Session { user }
         | Caller::Key {
@@ -74,4 +81,24 @@ pub(crate) fn actor_orgs(actor: &Actor) -> Vec<OrgId> {
             RoleScope::Platform | RoleScope::Team(_) | RoleScope::Project(_) => None,
         })
         .collect()
+}
+
+/// The part of the visible scope of `resource` that a platform repository can honour: every row
+/// for a platform role, the rows of these organizations for organization roles. Any other scope
+/// (a team, a project, own objects, nothing) is `None`, so the caller is refused.
+pub(crate) fn admin_reach(
+    actor: &Actor,
+    resource: litellm_domain::authz::AdminResource,
+) -> Option<litellm_ports::platform::AdminReach> {
+    use litellm_domain::admin::{VisibleScope, visible_scope};
+    use litellm_ports::platform::AdminReach;
+    match visible_scope(&actor.subject, resource) {
+        VisibleScope::Platform => Some(AdminReach::All),
+        VisibleScope::Orgs(orgs) => Some(AdminReach::Orgs(orgs.into_iter().collect())),
+        VisibleScope::Teams(_)
+        | VisibleScope::Projects(_)
+        | VisibleScope::Own { .. }
+        | VisibleScope::Scoped { .. }
+        | VisibleScope::Nothing => None,
+    }
 }

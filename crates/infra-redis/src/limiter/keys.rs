@@ -84,6 +84,10 @@ pub fn auth_failure_key(space: &KeySpace, scope: &AuthFailureScope) -> String {
         }
         AuthFailureScope::PassthroughIp(ip) => space.scoped("ptanon", "ip", &ip.to_string(), &[]),
         AuthFailureScope::SkillsIp(ip) => space.scoped("skillsanon", "ip", &ip.to_string(), &[]),
+        AuthFailureScope::AdminPrincipal { principal, class } => {
+            let id: String = principal.iter().map(|b| format!("{b:02x}")).collect();
+            space.scoped("adminrl", class.name(), &id, &[])
+        }
     }
 }
 

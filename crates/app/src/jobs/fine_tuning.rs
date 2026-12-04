@@ -456,6 +456,7 @@ impl FineTuningService {
             .first()
             .and_then(|file| file.bytes)
             .and_then(|bytes| training_tokens_bound(bytes, self.cfg.min_bytes_per_token, epochs));
+        let priced_at = self.clock.now();
         let bound = match tokens {
             Some(tokens) => service_bound(
                 &snapshot,
@@ -463,7 +464,7 @@ impl FineTuningService {
                 &model,
                 BTreeMap::from([(ServiceUnit::TrainingTokens, Quantity::from_u64(tokens))]),
                 version,
-                self.clock.now(),
+                priced_at,
             ),
             None => Err(litellm_domain::cost::bound::Unboundable {
                 unit: "training_tokens",
@@ -480,7 +481,7 @@ impl FineTuningService {
             "seed": req.seed,
             "metadata": req.metadata,
         });
-        let admission = JobAdmission::for_service(bound, version, metadata);
+        let admission = JobAdmission::for_service(bound, (version, priced_at), metadata);
         let job = self
             .jobs
             .create(

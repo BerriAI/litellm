@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT coalesce(sum(r.cost), 0) AS \"cost!\" FROM spend_rollups r\n                 JOIN mcp_tools t ON t.id = r.resource_id\n                WHERE r.scope_type = 'team' AND r.period_type = 'month'\n                  AND r.resource_kind = 'mcp_tool' AND t.server_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "cost!",
+        "type_info": "Numeric"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "98caed142f04109477a0417cdddc2f590af968151c66bd67c5bf538c9dff7f9e"
+}

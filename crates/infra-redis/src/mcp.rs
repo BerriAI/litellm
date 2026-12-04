@@ -33,8 +33,9 @@ use litellm_domain::mcp::session::{
 };
 use litellm_domain::state::mcp_session::McpSessionState;
 use litellm_ports::mcp::{
-    CapOutcome, InstanceMsg, InstanceStream, Lease, McpEventBus, McpSessionStore, McpStoreError,
-    Page, ReplayError, ReplayStream, SessionSummary, StreamClaim,
+    CapOutcome, IdentifiedSession, InstanceMsg, InstanceStream, Lease, LegacySender, McpEventBus,
+    McpSessionStore, McpStoreError, McpSubscriptions, Page, ReplayError, ReplayStream,
+    SessionSummary, StreamClaim,
 };
 use redis::Value;
 use serde_json::{Value as Json, json};
@@ -104,6 +105,7 @@ struct SlotKeys {
     pending: String,
     bind: String,
     tomb: String,
+    subs: String,
 }
 
 impl McpKeys {
@@ -116,6 +118,7 @@ impl McpKeys {
             pending: key("pending"),
             bind: key("bind"),
             tomb: key("tomb"),
+            subs: key("subs"),
         }
     }
 
@@ -427,6 +430,9 @@ struct SessionScripts {
     index_add: Script,
     index_remove: Script,
     index_page: Script,
+    sub_add: Script,
+    sub_remove: Script,
+    sub_list: Script,
 }
 
 impl SessionScripts {
@@ -445,6 +451,9 @@ impl SessionScripts {
             index_add: Script::new(include_str!("lua/mcp_index_add.lua")),
             index_remove: Script::new(include_str!("lua/mcp_index_remove.lua")),
             index_page: Script::new(include_str!("lua/mcp_index_page.lua")),
+            sub_add: Script::new(include_str!("lua/mcp_sub_add.lua")),
+            sub_remove: Script::new(include_str!("lua/mcp_sub_remove.lua")),
+            sub_list: Script::new(include_str!("lua/mcp_sub_list.lua")),
         }
     }
 }
@@ -904,6 +913,19 @@ impl McpSessionStore for RedisMcpSessions {
         cursor: Option<&str>,
         limit: usize,
     ) -> Result<Page<SessionSummary>, McpStoreError> {
+        let page = self.list_identified_by_org(org, cursor, limit).await?;
+        Ok(Page {
+            items: page.items.into_iter().map(|found| found.summary).collect(),
+            next: page.next,
+        })
+    }
+
+    async fn list_identified_by_org(
+        &self,
+        org: OrgId,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<Page<IdentifiedSession>, McpStoreError> {
         let limit = limit.min(MAX_PAGE);
         let key = self.keys.org_index(&org.to_string());
         let mut after = cursor.map(IndexCursor::decode).transpose()?;
@@ -918,7 +940,10 @@ impl McpSessionStore for RedisMcpSessions {
                 let sid = sid_of(&entry.member)?;
                 match self.load_full(&sid).await? {
                     Some(loaded) if loaded.rec.meta.org == Some(org) => {
-                        items.push(summary_of(&sid, &loaded));
+                        items.push(IdentifiedSession {
+                            summary: summary_of(&sid, &loaded),
+                            sid,
+                        });
                     }
                     _ => self.index_remove(key.clone(), &sid).await,
                 }
@@ -1053,6 +1078,7 @@ pub struct RedisMcpEvents {
     config: McpRedisConfig,
     tag_key: [u8; 32],
     scripts: Arc<EventScripts>,
+    metrics: Arc<dyn litellm_ports::telemetry::McpMetrics>,
 }
 
 impl fmt::Debug for RedisMcpEvents {
@@ -1072,6 +1098,16 @@ fn encode_msg(msg: &InstanceMsg) -> Vec<u8> {
         InstanceMsg::ClientResponse { sid, rpc_id, body } => {
             json!({"t": "client_response", "sid": sid.as_str(), "rpc_id": rpc_id, "body": body})
         }
+        InstanceMsg::LegacyMessage { sid, sender, body } => {
+            json!({
+                "t": "legacy_message",
+                "sid": sid.as_str(),
+                "owner": sender.owner.as_str(),
+                "principal": sender.principal_ref,
+                "generation": sender.generation,
+                "body": body,
+            })
+        }
     }
     .to_string()
     .into_bytes()
@@ -1089,6 +1125,15 @@ fn decode_msg(raw: &[u8]) -> Option<InstanceMsg> {
         "client_response" => Some(InstanceMsg::ClientResponse {
             sid,
             rpc_id: value.get("rpc_id")?.as_str()?.to_owned(),
+            body: value.get("body")?.clone(),
+        }),
+        "legacy_message" => Some(InstanceMsg::LegacyMessage {
+            sid,
+            sender: LegacySender {
+                owner: OwnerFp::parse(value.get("owner")?.as_str()?)?,
+                principal_ref: value.get("principal")?.as_str()?.to_owned(),
+                generation: value.get("generation")?.as_u64()?,
+            },
             body: value.get("body")?.clone(),
         }),
         _ => None,
@@ -1235,7 +1280,17 @@ impl RedisMcpEvents {
                 bind: Script::new(include_str!("lua/mcp_bind.lua")),
                 epoch: Script::new(include_str!("lua/mcp_epoch.lua")),
             }),
+            metrics: Arc::new(litellm_ports::telemetry::NoopMcpMetrics),
         }
+    }
+
+    /// Counts the replays that could not return what a client missed.
+    pub fn with_metrics(
+        mut self,
+        metrics: Arc<dyn litellm_ports::telemetry::McpMetrics>,
+    ) -> RedisMcpEvents {
+        self.metrics = metrics;
+        self
     }
 
     async fn session_epoch(&self, sid: &SessionId) -> Result<Option<u64>, McpStoreError> {
@@ -1304,21 +1359,24 @@ impl RedisMcpEvents {
                 }
                 (Some(stream), Some(id.stream_seq.clone()), None)
             }
-            None => (
-                None,
-                None,
-                Some((
-                    id.clone(),
-                    ServerEvent {
-                        method: "notifications/message".to_owned(),
-                        params: json!({
-                            "level": "warning",
-                            "logger": LOGGER_NAME,
-                            "data": REPLAY_WINDOW_WARNING,
-                        }),
-                    },
-                )),
-            ),
+            None => {
+                self.metrics.replay_gap();
+                (
+                    None,
+                    None,
+                    Some((
+                        id.clone(),
+                        ServerEvent {
+                            method: "notifications/message".to_owned(),
+                            params: json!({
+                                "level": "warning",
+                                "logger": LOGGER_NAME,
+                                "data": REPLAY_WINDOW_WARNING,
+                            }),
+                        },
+                    )),
+                )
+            }
         };
         Ok(ReplayCursor {
             events: self.clone(),
@@ -1446,5 +1504,75 @@ impl McpEventBus for RedisMcpEvents {
             }
             decoded
         })))
+    }
+}
+
+/// The most a session's subscription set keeps after the last change to it; the set is also gone
+/// with the session, because it is only ever read while the session record exists.
+const SUBSCRIPTION_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn subscription_member(server: McpServerId, uri: &str) -> Vec<u8> {
+    format!("{server}|{uri}").into_bytes()
+}
+
+fn subscription_of(raw: &Value) -> Option<(McpServerId, String)> {
+    let text = String::from_utf8(bytes(raw)?).ok()?;
+    let (server, uri) = text.split_once('|')?;
+    Some((McpServerId::from_str(server).ok()?, uri.to_owned()))
+}
+
+impl McpSubscriptions for RedisMcpSessions {
+    async fn add(
+        &self,
+        sid: &SessionId,
+        server: McpServerId,
+        uri: &str,
+    ) -> Result<(), McpStoreError> {
+        let slot = self.keys.slot(sid);
+        let reply = self
+            .run(
+                &self.scripts.sub_add,
+                &[slot.rec, slot.subs],
+                &[
+                    subscription_member(server, uri),
+                    millis(SUBSCRIPTION_TTL).to_string().into_bytes(),
+                ],
+            )
+            .await?;
+        match reply {
+            Value::Int(1) => Ok(()),
+            Value::Int(0) => Err(McpStoreError::Fenced),
+            _ => Err(invalid_reply()),
+        }
+    }
+
+    async fn remove(
+        &self,
+        sid: &SessionId,
+        server: McpServerId,
+        uri: &str,
+    ) -> Result<(), McpStoreError> {
+        let slot = self.keys.slot(sid);
+        self.run(
+            &self.scripts.sub_remove,
+            &[slot.rec, slot.subs],
+            &[subscription_member(server, uri)],
+        )
+        .await
+        .map(drop)
+    }
+
+    async fn list(&self, sid: &SessionId) -> Result<Vec<(McpServerId, String)>, McpStoreError> {
+        let slot = self.keys.slot(sid);
+        match self
+            .run(&self.scripts.sub_list, &[slot.rec, slot.subs], &[])
+            .await?
+        {
+            Value::Array(members) => members
+                .iter()
+                .map(|member| subscription_of(member).ok_or_else(invalid_reply))
+                .collect(),
+            _ => Err(invalid_reply()),
+        }
     }
 }

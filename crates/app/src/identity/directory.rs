@@ -184,6 +184,21 @@ impl<R: IdentityRepo> IdentityDirectory<R> {
         directory.providers.get(id).cloned()
     }
 
+    /// The active JWT providers of exactly `owner`: the gateway-wide ones for `None`, one
+    /// organization's own for `Some` (the issuers a managed agent of that owner may trust).
+    pub fn jwt_providers_of(&self, owner: Option<OrgId>) -> Vec<Arc<LoadedProvider>> {
+        self.inner
+            .current
+            .load()
+            .providers
+            .values()
+            .filter(|p| {
+                admits(p) && p.row.owner_org == owner && matches!(p.config, ProviderConfig::Jwt(_))
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Whether some enabled JWT provider accepts tokens of `issuer`, for whatever audience.
     pub fn jwt_issuer_known(&self, issuer: &str) -> bool {
         self.inner

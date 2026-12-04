@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE passthrough_endpoints\n             SET deleted_at = now(), version = version + 1, updated_at = now()\n             WHERE id = $1 AND version = $2 AND deleted_at IS NULL\n               AND org_id IS NOT DISTINCT FROM $3\n             RETURNING path",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "path",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "dcb4ddf7d4b3b5d05b1a2853bc8d3620d6c4d9bc955eb0a18a644c71c4f823d1"
+}

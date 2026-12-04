@@ -52,7 +52,7 @@
 |---|---|
 | 已写入代码、当前会被 skip 的 live 用例（A 与 C 合并去重） | 51 |
 | 其中 A 轨独有 / C 轨独有 / 两轨共有 | 9 / 14 / 28 |
-| 需要用户提供或搭建的环境与凭据项（第 1 节 G1 至 G17，G1 为开关，G17 为录制流程人力） | 17 |
+| 需要用户提供或搭建的环境与凭据项（第 1 节 G1 至 G17，G1 为开关，G17 为录制流程人力；P7 收尾另登记 G18 Docker、G19 Kubernetes，该行计数停留在 2026-11-05 基线，未重算） | 17 |
 | 计划中尚未编写、但同样依赖 live 环境的用例与测量（粗估，待核实） | 至少 16 个具名用例（Task 32 约 10 至 11、Task 43 的 5、Task 35 的 1），加上 Task 21、23、28、30 的 Keycloak 用例、Task 34 至 42 的录制矩阵与两项正式测量 |
 | 条件性 skip（机器无非回环网卡时才跳过，不计欠账） | 1（`infra_http::k8s::connects_to_pinned_pod_with_service_host`） |
 
@@ -105,6 +105,8 @@
 | G15 Ollama | 本机或可达的 Ollama 与模型，变量 `LITELLM_TEST_OLLAMA_URL`（基址，不含 `/v1`）、`LITELLM_TEST_OLLAMA_MODEL`（目录中有价格的聊天模型）、`LITELLM_TEST_OLLAMA_EMBED_MODEL`（`embeddings_live` 用）；缺变量时 local 模式 skip 并写 `skipped.tsv`，release/record 失败 | P3 首个端到端路径与真实流式用例 | 8 个已写入并 skip（P3 Task 32，E-T32-1）：`infra_providers::ollama::{chat_non_stream_and_stream_live, embeddings_live, generate_tc_live}`，`e2e::ollama::{chat_through_gateway_settles_authoritative, stream_disconnect_partial_evidence_live, hedge_loser_cancelled_and_settled_partial_live, sigterm_drains_inflight_stream_live, fault_proxy_cut_after_commit_live}` | P3 Task 32 验收行、D39 对冲败者结算、探活计费、SDK 流式的替代上游 | 否 | 用户已决定暂不安装。补验另含：org-private 发现与探活无法对本机假 ollama 演示（组织 deployment 的 endpoint 必须是公网地址，回环与私网被校验与 UrlPolicy 拒绝），需有可达的私有或公网 Ollama 的环境 |
 | G16 provider 凭证 | 15 个样板 provider 中除 Ollama 外 14 个的专用凭证：openai、azure（OpenAI）、anthropic、bedrock、vertex_ai、gemini、azure_ai、cohere、mistral、deepseek、xai、groq、fireworks_ai、together_ai | Task 33 至 44 的录制与回放，Task 40 至 43 依赖其录制 | 0（未写入） | P3 退出（`LITELLM_TEST_MODE=release` 下 Part B 全过）、P5 与 P12 对等 | 是，金额待核实 | 每个批次用专用凭证或专用项目、关闭时间窗，录制钩子在捕获时替换鉴权头。凭证只经 `SecretValue`，不得进日志与录制 |
 | G17 录制流程人力 | 录制审阅人，批次关闭 72 小时后的 provider 用量导出（adr_010 的 O2） | Task 33 的批次流程与对账 | 0 | P3 退出、P12 离线回放门禁（R6） | 否 | 无导出的 provider 只靠人工审阅，见 adr_010 |
+| G18 Docker（P7 Task 35，2026-12-02 登记） | Docker daemon（本机或远端）与 `LITELLM_TEST_DOCKER=1` | sandbox-runner 的 `docker` 后端：Docker Engine 客户端、`SandboxBackend` 实现，以及 `docker_container_has_limits_readonly_rootfs_no_caps_and_no_new_privileges`、`docker_egress_default_denies_and_allowlist_connect_works_and_metadata_is_blocked`。目前只有生成容器创建体的纯函数，runner 配置选 `docker` 时启动失败（`adr_048`） | 2（计划名，尚未写） | P7 阶段 live 验收行（A.2 stdio 相关行、设计 §8.10.13 egress 策略）；P9 harness 的 docker 路径 | 否 | 用例在一次性网络与容器中运行，只回收自己创建的资源；本机当前无 Docker |
+| G19 Kubernetes（P7 Task 35，2026-12-02 登记） | kubeconfig（一次性命名空间）与 `LITELLM_TEST_K8S_KUBECONFIG` | sandbox-runner 的 `kubernetes` 后端：客户端、`SandboxBackend` 实现，以及 `kubernetes_pod_security_context_and_network_policy_are_applied`、`kubernetes_egress_blocks_metadata_and_cluster_services_even_if_listed`；Pod 清单尚未带 `package` 运行时的镜像代理环境变量 | 2（计划名，尚未写） | 同 G18 | 否 | 需要 CNI 支持 NetworkPolicy 的集群；命名空间由用例创建并删除 |
 
 ## 2. 全量被 skip 用例清单
 
@@ -511,7 +513,7 @@ P4 协议示例缺口（本表第 2.6 节补-e）中 images、audio、OCR 的请
 
 ## 25. P4 Task 28 登记
 
-本机有 `node` 26 与锁定的 SDK 包（`openai` 7.41.0、`@anthropic-ai/sdk` 1.1.0，`npm ci --ignore-scripts` 已装），`LITELLM_TEST_NETWORK=1` 时 SDK 契约用例在本机运行。下列用例需要真实上游或 G3 环境，缺变量时 skip 并写入 `skipped.tsv`，变量齐备时在写完之前故意失败。
+本机有 `node` 26 与锁定的 SDK 包（`openai` 7.41.0、`@anthropic-ai/sdk` 1.1.0，`npm ci --ignore-scripts` 已装），`LITELLM_TEST_NETWORK=1` 时 SDK 契约用例在本机运行。下列用例需要真实上游或 G3 环境，缺变量时 skip 并写入 `skipped.tsv`；变量齐备但本机用例尚未写成时，local 模式同样记为 skip（原因 `the live provider run (live register section 25)`），release 与 record 模式失败，因此 skip 不会被当作通过。
 
 | 用例 | 变量 | 状态 |
 |---|---|---|
@@ -523,11 +525,11 @@ P4 协议示例缺口（本表第 2.6 节补-e）中 images、audio、OCR 的请
 | `e2e::p4_exit::managed_files_three_deployments_partial_failure_and_delete` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_FILES_DEPLOYMENTS` | 三个 deployment 上的托管文件部分失败与删除 |
 | G3 完整混合负载（`xtask/bench/g3_hot_account.js`） | 本机 `k6`，adr_007 第 2 节环境，`P4_MODEL`、`REALTIME_MODEL`、`WS_URL` | 脚本已声明四个 P4 场景（Background Responses、资源、AsyncJob、并行 realtime，占混合负载 16.5%，每分钟速率保证份额精确），`bench_g3::g3_mix_scenarios_are_declared` 只检查声明。本机无 k6 且用户未提供 G3 环境，未运行，不出结论。运行方式：`k6 run xtask/bench/g3_hot_account.js`，环境变量见脚本头部，本机结果恒为 `non_conforming`，正式运行由用户在 adr_007 第 2 节环境执行 |
 
-计划 `p4_exit.rs` 的另六个名字未写：`responses_cache_returns_distinct_ids`、`responses_incomplete_and_failed_are_stored_and_readable`、`service_account_continues_after_rotation`、`non_creator_reads_same_team_response_404_team_admin_200`、`background_responses_poll_resume_cancel_and_kill_9`、`embeddings_2048_parts_use_two_plus_one_pg_transactions`。其中前五项需要 Responses 上游或多 key 夹具，已由应用层用例覆盖同名行为（`app::responses::read::legacy_response_id_is_404`、`service_account_continues_after_key_rotation` 等），进程级版本是验证欠账。
+计划 `p4_exit.rs` 的另六个名字已写成进程级用例（真实服务进程、PG、Redis；上游是 `p3_wiring` 的本机 OpenAI 兼容端点，Responses 经 chat 桥 B5 到达，不需要 Responses 字节桩）：`responses_cache_returns_distinct_ids`、`responses_incomplete_is_stored_readable_and_not_continuable`（原名 `responses_incomplete_and_failed_are_stored_and_readable`，按设计 §8.15 与条件加结果命名）、`service_account_continues_after_rotation`、`non_creator_reads_same_team_response_404_team_admin_200`、`background_responses_poll_resume_cancel_and_kill_9`、`embeddings_2048_parts_use_two_plus_one_pg_transactions`。仍是验证欠账的只有 failed 终态的进程级读取：chat 上游经桥不产生 `status = failed` 的 Responses 答案，需要 OpenAI Responses 的真实字节（`e2e::p4_responses_live::create_continue_openai` 与 `background_openai` 的跑通），应用层 `app::responses::create::incomplete_and_failed_terminals_are_stored_and_readable` 已覆盖。
 
 ## 26. P3 Task 41 至 43 登记（路由、流式、缓存、批次与 SDK 流式契约）
 
-代码与用例已写全。缺录制样本或 SDK 环境时 skip 并写入 `skipped.tsv`，验收行保持"实现中"。录制样本放 `tests/test_suite/fixtures/replay/<provider>/<family>/<mode>/`，批次流程见该目录 README。录制到位后这些用例因网关级回放驱动（把多个录制交换喂给运行中的网关）尚未建成而失败，建成后才能验收。
+代码与用例已写全。缺录制样本或 SDK 环境时 skip 并写入 `skipped.tsv`，验收行保持"实现中"。录制样本放 `tests/test_suite/fixtures/replay/<provider>/<family>/<mode>/`，批次流程见该目录 README。网关级回放驱动（把多个录制交换喂给运行中的网关）已建成：通用的 `e2e::replay_all`（`tests/test_suite/suite/e2e/replay_all.rs`，含 b8 的 generateContent 与 b10 的 a2a 客户端）加上 `e2e/recorded/{routing,streaming,cache,embeddings,bridges}.rs` 里按 `Scenario` 写成的记录用例（`driver_pending` 壳已全部换成真实驱动）。缺样本时这些用例 skip 并写 `skipped.tsv`，有录制但没有所需形状的样本时同样写 `skipped.tsv`，不会空通过；它们验收的前提只剩录制样本与凭证。首批真实录制到位后，续写样本按末尾 assistant 消息识别、hedge 样本按两个相同请求体识别的形状判断要对着真实样本复核。
 
 | 用例 | 变量或样本 | 说明 |
 |---|---|---|
@@ -539,7 +541,7 @@ P4 协议示例缺口（本表第 2.6 节补-e）中 images、audio、OCR 的请
 | `e2e::recorded::cache::two_requests_same_cache_entry_settle_zero` | 样本 `replay/openai/chat/non_stream` | 命中缓存的第二个请求结算为零 |
 | `e2e::recorded::embeddings_cases::{embeddings_max_batch_1_is_2_plus_1_txns,embeddings_sub_batch_failure_fails_whole_and_bills_successes}` | 样本 `replay/openai/emb/non_stream`，需三个不同子批 | `embeddings_max_batch = 1` 时事务数为 2 加 1，子批失败整体失败并为成功部分计费 |
 | `sdk::{stream_openai_parses_chunks_and_usage,stream_post_commit_error_openai,cancel_mid_stream_settles_partial}` | `LITELLM_TEST_NETWORK=1`、`node` 与 `npm`（装官方 SDK） | 上游是 `FakeOllama`（D2 窄例外），不是录制。同名 `*_wire` 用例不需要 Node，已在本机运行。录制流到位后改用 Task 34、35 的流式样本作上游，才算验收 |
-| `sdk::{stream_anthropic_parses_events,stream_post_commit_error_anthropic}` | 样本 `replay/anthropic/msg/stream` | Messages 客户端经 Chat deployment（Ollama）现在返回 501 "bridge response direction that is not available yet"，桥接响应方向（Task 40a、40b）尚未接进流水线，所以不能用 FakeOllama 做上游。样本到位且回放驱动建成后验收 |
+| `sdk::{stream_anthropic_parses_events,stream_post_commit_error_anthropic}` | 样本 `replay/anthropic/msg/stream` | 上游是 `FakeAnthropic`（`tests/test_suite/src/fake_anthropic.rs`，按 Anthropic 流式文档示例写成的 SSE 形状，经 anthropic deployment 的网关），不是录制，不声称真实字节。样本到位后由网关级回放驱动验收 |
 | 发现 F-43-1：`include_usage` 的用量块（已关闭） | 无 | 用户裁定在流水线合成一次：客户端要求 usage 而上游只在带外报告时，流水线在 finish 之后、`[DONE]` 之前发一个空 choices 的用量块，数字与账本同源，上游已带用量块时不重复。OpenAI 形上游的真实字节仍待录制核对 |
 | SDK 脚本 `sdk/cases/stream_{openai,anthropic}.mjs` | 同上 | 未在本机执行过（无网络与 Node），首次运行时核对 openai 与 anthropic SDK 对流内 `error` 帧的异常类型，以及 `stream.controller.abort()` 的用法 |
 
@@ -1086,7 +1088,7 @@ P8 的 live 欠账汇总。代码与用例已写全的行缺环境变量时 skip
 | 用例 | 变量 | 说明 |
 |---|---|---|
 | snowflake chat | Snowflake 账号主机与令牌 | 输出上限参数名与是否强制（未核实，按 `max_tokens`），流式帧与错误 JSON 体（未核实），`response_format` 除 `json_schema` 外是否可用（未核实），会话令牌过期的 200 加 390112 响应，PAT、JWT、OAuth 三种令牌类型头可省略是否对三者都成立（页面说按令牌推断） |
-| 未实现：snowflake 的 messages 与 embeddings | 同上 | `/messages` 的用量字段名未核实，embeddings 没有 REST 端点 |
+| 未实现：snowflake 的 embeddings | 同上 | embeddings 在 `cortex/v1` 基址之外且答复要拆平嵌套列表（`/messages` 见 §76） |
 | 未实现：gigachat | Sber 授权密钥 | `RqUID` 令牌请求头、俄罗斯可信根证书、新旧主机、`functions` 与 `tools`，需要用户裁定引擎项 |
 | 未实现：sap | SAP AI Core 服务密钥 | 响应体、编排路径与用量字段没有官方证据 |
 | 未实现：aiohttp_openai、anthropic_text、cohere_chat、ollama_chat、text-completion-openai | 无 | 别名表没有生产装配，待裁定 |
@@ -1102,7 +1104,7 @@ P8 的 live 欠账汇总。代码与用例已写全的行缺环境变量时 skip
 | 未实现：azure_ai/doc-intelligence | Azure 文档智能密钥 | 异步作业加 `Operation-Location`，"页"计费单位未确认 |
 | 未实现：azure_text、sagemaker、sagemaker_chat、sagemaker_nova、azure_ai/agents | 各自凭证 | 变体行无别名装配，SageMaker 调用体与响应形、embedding 载荷未确认，agent 归 P9 |
 | 推迟：oci、watsonx | OCI 与 IBM 凭证 | oci 需要 HTTP 签名适配器，SSE 与错误体未确认，watsonx 的 IAM 交换、`version` 必需性、生成响应字段、stt 端点未确认 |
-| 未实现：gdc、vertex_ai/agent_engine、vertex_ai_beta | GDC 与 GCP 凭证 | 预测路径未读，agent 响应与流未确认，beta 是 `/v1beta1` 路径段的变体行 |
+| 未实现：vertex_ai/agent_engine、vertex_ai_beta | GCP 凭证 | agent 协议归 P9 桥接而 P9 尚无该桥，beta 是 `/v1beta1` 路径段的变体行（gdc 见 §76） |
 | 未实现：Task 38 至 43 各行 | 各自密钥 | 见设计"Task 36 至 43"回写段与各 research 文件的 UNCONFIRMED 清单，a2a 方法名冲突搁置 |
 
 ## 69. P5 Task 38、41、42 的已实现部分登记（jina_ai 与七个搜索适配器，E-P5T38-1、E-P5T41-1）
@@ -1113,8 +1115,8 @@ P8 的 live 欠账汇总。代码与用例已写全的行缺环境变量时 skip
 |---|---|---|
 | jina_ai embeddings 与 rerank | Jina 密钥 | 各模型接受哪些 embeddings 参数按模型而定，不合法的组合由上游拒绝，失败请求是否免费文档没写，rerank 用量按 token 读取、读不出时按准入上界结算 |
 | tavily、exa_ai、firecrawl、linkup、parallel_ai、you_com、fastcrw 搜索 | 各自密钥 | 一次查询计一个单位，不读厂商的 credits 与 costDollars，linkup 的 `depth` 固定 standard，exa_ai 的流式与 `outputSchema`、firecrawl 的 `scrapeOptions` 未声明，除 tavily 与 exa_ai 外的错误码表只有部分文档，fastcrw 的错误与用量未文档 |
-| 未实现：nimble、serper、brave、tinyfish、apiserpent、searchapi、searxng、dataforseo、google_pse、duckduckgo、bing_grounding | 各自密钥 | 字段只有示例或落地页、GET 型引擎不支持、响应体内状态码、2027-01-01 终止、无官方 API、agent 工具 |
-| 未实现：s3_vectors、milvus | 各自密钥 | 向量端口形状未核实（用户裁定） |
+| 未实现：bing_grounding | Azure 凭证 | 一次调用计搜索与部署 token 两个单位，后者无目录价格（google_pse 与 duckduckgo 见 §76） |
+| 未实现：s3_vectors、milvus | 各自密钥 | 向量端口形状未核实（用户裁定）；mongodb、opensearch、valkey 缺查询嵌入接缝，见 §76 |
 
 ## 70. P5 搜索适配器的计费订正（安全评审发现，按推荐项处理）
 
@@ -1236,3 +1238,245 @@ gigachat 来自仓库当前 Python 实现（gigachat/chat/transformation.py、au
 ## 95. P10 控制台脚手架（2026-11-30）
 
 欠账：(1) `playground::key_obeys_budgets_and_rate_limits`（超预算 402、限流）需要带上游的数据面，未写；(2) Playwright 端到端（Task 45）未做，浏览器安装未获确认；(3) `console/openapi/admin.json` 与生成的 `schema.d.ts` 待 Task 7；(4) 生产嵌入（rust-embed）待获准下载该 crate，当前由 `[console] dist_dir` 目录提供；(5) `/ui/v1/logo`、`/ui/v1/favicon` 待 Task 33；(6) `/admin/v1/me` 的 `permissions` 与 `features` 待 Task 3 与 14，Aria 许可路径在测试里补丁 `/me`；(7) 数据面角色下 `/ui` 为 404 未用数据面进程验证；(8) `npm audit` 需要 `LITELLM_TEST_NETWORK=1`。
+
+## 96. post_call pipeline 的流式缓冲阶段（2026-12-01）
+
+`StageSpec::Pipeline` 只读流的文本：整条消息缓冲到 `StreamLimits.max_buffer`，消息结束时对完整文本运行 pipeline，所以流式 tool call 的参数它读不到。这一缺口按失败关闭处理而没有留作放行：请求带非空 `tools` 或 `functions` 且有 post_call pipeline 缓冲该流时在准入前以 400 拒绝；流里仍出现 tool call 时该流以 `PIPELINE_TOOL_REASON` 结束。剩下的是能力缺口而不是放行：带工具的流式请求在这类策略下不可用，补齐需要让缓冲阶段持有 tool call 并把它们交给步骤，留作后续，不需要凭证。缓冲上限取网关的 `StreamLimits`，超过上限的消息以 503 `guardrail_unavailable` 结束。本节没有实机项：用例只用本地驱动与 stub 上游。
+
+## 97. 桥接 agent 的五个平台（2026-12-01，Python 参考，未录制）
+
+langgraph（`POST {base}/runs/wait`）、langflow（`POST {base}/api/v1/run/{flow_id}`）、databricks_agent（serving endpoint 的 `/invocations`、统一的 `/serving-endpoints/responses`、Databricks App 的 `/responses`）、watsonx_orchestrate（IBM Cloud IAM 或 CP4D 换令牌，`/orchestrate/cpd/instances/{id}/v1/orchestrate/runs` 提交并轮询）、agentcore（官方 `bedrock-agentcore.{region}.amazonaws.com` 的 `runtimes/{arn}/invocations`，A2A `message/send` 信封）的请求与应答形状全部来自仓库当前 Python 实现，只用本地 `RecordingServer` 回放自写的应答验证，没有对任何真实平台核对。待实机核对的分支：langgraph 的 `runs/wait` 应答是否总含 `messages` 或 `values.messages`、最后一条 ai 消息的 content 是否可能是内容块列表；langflow 的 flow 不以 Chat Output 结尾时的应答；databricks 的 `output` 项类型与 App 的 `/responses` 是否接受只含 `input` 的体、是否要求 `model`；watsonx 的 run 状态集合（`completed`、`succeeded`、`failed`、`error`、`cancelled`）、轮询 2 秒 90 次是否够用、CP4D `authorize` 与 IAM 的应答字段；agentcore 是否接受 `messageId` 取网关请求 id、`contextId` 与会话头同值、会话 id 33 至 256 字符的限制、SigV4 服务名 `bedrock-agentcore`（`AwsCredentials::sign` 由 `infra-providers-aws` 实现，这里只用测试里的签名替身）、`.amazonaws.com.cn` 主机对 `aws-cn` 分区是否正确。未做：Databricks OAuth M2M 取令牌（凭证只支持头注入）、watsonx 令牌缓存（每次调用换一次令牌）、原生流（`message/stream` 取整段答案后以四个事件发出）、A2A `metadata` 转发（参考实现会合并转发，这里不转）。平台参数在专用列 `agents.bridge_config`（按 kind 分型，登记时校验）。databricks 回答里的 `usage` 字段形状（`input_tokens`、`output_tokens`）同样只来自 Python 参考，待实机核对；其余平台没有用量字段，按文本估算结算。缺的是各平台的可调用端点与凭证。
+
+## 98. P10 页面批（p10-pages，Tasks 37、38、39、42、43，2026-12-01）
+
+欠账与未验证项：(1) SCIM 一次性明文：网关侧由 `http_identity::admin_scim::scim_token_plaintext_is_in_the_creating_response_only`（带 scim 授权的进程内 AdminRig）覆盖；页面侧 `pages_admin_panel::scim_token_plaintext_is_shown_once_and_not_after_reload` 里那一次 POST 的应答由测试按网关自己的形状给出，因为服务进程只信任生产授权公钥，进程里不可能存在带 scim 授权的提供方。(2) 自锁确认（allowlist 写入排除当前 IP）属 p10-tenancy 的 Task 6，页面保留"尚不可用"说明。(3) 所有"网关没有该路由"的功能页面显示"尚不可用"并列出所缺路由，路由到位后改成列表或表单，不虚构调用。(4) Playwright 三个页面用例只在浏览器可用时跑。(5) 未用真实应答验证的形状：`mcp-settings/semantic-filter` 与 `platform-settings/auth` 的版本号在应答体的 `version` 里（没有 ETag），已按处理器源码改为 If-Match 取自该字段。
+
+## 99. P10 运维面登记（Tasks 14、15、21、22、23；2026-12-01）
+
+欠账（均为代码已写、未经真实依赖验证）：(1) 邀请投递：测试网关没有邮件通道，`accept_existing` 与 `resend` 只经记录型假 `InvitationDelivery` 验证；真实 SMTP 或 API 投递后，需验证重发链接只到达被邀请地址、旧链接立即失效。(2) SSO 已验证邮箱：`SessionRecord.sso_verified_email` 只在可信 provider 断言 `email_verified = true` 的 SSO 登录写入（`LoginOrchestrator::asserted_verified_email`），需用真实 OIDC provider（如 Keycloak）走一遍“登录、接受邀请”；本批次没有为登录路径写 provider 级测试。(3) 手动健康检查：`ActiveProbe::check_now` 对真实上游的调用与计费（`platform-system`、`org-system` 团队）未经真实上游验证，live 用例 `live::health_admin::manual_check_against_a_real_upstream` 未写。(4) 手动检查每 deployment 每分钟 1 次：窗口以库中最近 `manual` 行与本实例内存共同判定，多个实例同一瞬间并发各可多放行 1 次。(5) K8s pod 发现：`GET /deployments/{id}/k8s-pods` 的新查询只经假 `PodLookup` 验证，未对真实 CoreDNS 验证。(6) Redis cache flush：用有界 `SCAN` + `UNLINK` 按 namespace 的 hash tag 清除；集群模式下的行为只经单节点 Redis 验证。(7) secret 后端连接测试：`POST /system/secret-backends:test` 只报告配置状态，因为各后端没有不解析引用的连通性接口，真实连通性未验证。(8) 个人 provider 连接（`/me/provider-connections`）整体未实现，原因见 progress ledger。
+
+(p10-ops 补充，2026-12-01) 个人 provider 连接：`live::provider_connections::github_device_flow`（真实 GitHub device flow、Copilot 席位检查与账户 login 查询）未写，现有测试只对本机假授权服务（`app::admin::provider_connections`）。手动健康检查的每分钟窗口由 Redis `SET NX PX` 保证，只经单个 Redis 与两个服务实例的测试验证；Redis 集群模式未验证。
+
+## 100. request log chain (P10 Tasks 27 to 32)
+
+欠账（实时或需要凭据）：(1) 请求日志写入器、PolicyCache 刷新与四个后台任务尚未接入 server 启动（需要 `[request_log]` 配置节与 `[postgres.pools] logging`），接入后需要一次带真实 PG 与 Redis 的端到端运行，核对 `request_logs` 行、rollup 精确计数与 `litellm_request_log_dropped_total`；(2) 正文加密只用可逆掩码替身测过，需要真实 `TeamSealer`（KEK 与 team DEK）读写的一次验收；(3) 流式请求的 served group、usage 与 cost、MCP、passthrough、A2A、WebSocket 关闭的请求日志钩子未接；(4) guardrail 决定与掩码正文没有调用方，正文在此之前不会保存；(5) 旧 `/spend/logs*`、`/gateway/*`、`/global/activity*`、`/model-insights*`、`/tag/*` 的对等 fixture 与 g33 行未写。
+
+## 101. 旧 guardrail 名字收尾（2026-12-01）
+
+javelin、aim、cato_networks、llm_shield_proxy 四个驱动来自 Python 参考（`git show a713ed6bab:litellm/proxy/guardrails/guardrail_hooks/<name>/`），没有厂商公开接口文档，只经本地假厂商验证，实机核对留给凭证到位后：(1) javelin：厂商已改名 Highflame，参考的默认主机 `api-dev.javelin.live` 是开发主机，驱动不设默认主机（`api_base` 必填）；待核对改名后 `/{version}/guardrail/{guard}/apply` 与 `x-javelin-apikey` 是否仍可用，以及干净应答是否省略 `assessments`（驱动按失败关闭，若实机省略需放宽）。(2) aim、cato_networks：`POST /fw/v1/analyze` 的请求与应答形状来自参考与 LiteLLM 公开页，Aim 自 2025-09 属 Cato；待核对 `api.aim.security`（Aim 页面仍列为默认主机，实机连通未验证）、两个厂商是否接受不带身份头（`x-*-user-email`、`x-*-gateway-key-alias`、`x-*-call-id` 因数据类别同意只发内容，不发送）的请求、post_call 只发回答不带请求时服务是否接受。WebSocket 流（`/fw/v1/analyze/stream`）不实现：驱动出口只有 HTTP，流式回答按流策略交给驱动的缓冲文本走 `/analyze`。(3) llm_shield_proxy：`/v1/guard/redact`、`/v1/guard/rehydrate` 只来自参考与仓库 README；`/v1/guard/rehydrate/stream` 不用，流式回答须选 `buffer_until_moderated`，否则占位符被切在两个窗口时会以碎片到达调用方（实机待验证）；参考对系统级文本用一次性 session（响应不还原），驱动里所有被检查文本共用请求的 session（`PiiVault::session_id`），系统提示里的原值若被模型复述会被还原，待核对。
+pangea、crowdstrike_aidr：按 `not_implemented.toml` 记录的 2026-11-30 终止支持日期设为 retired（保存时拒绝，`driver_retired_service_ended`）；2026-12-01 联网复核没有找到厂商的终止支持公告（只确认 Pangea 已并入 CrowdStrike、产品仍在 CrowdStrike marketplace 列出），日期仍是 2026-11-15 记录的来源；若实际仍在运营，应改为用参考实现的驱动。lakera（-> lakera_v2）、noma（-> noma_v2）为 retired。agent_365 为 blocked：驱动拿不到调用方入站 token（凭证类请求头不进 `RequestFacts`），出口也固定在单一 origin，到不了 Entra token 端点。
+pangea、crowdstrike_aidr 更正（2026-12-01，用户裁定覆盖上一段）：两者不再 retired，按 Python 参考实现驱动（`chat::AidrGuard`）。欠账：(1) 终止支持日期 2026-11-30 来自 2026-11-15 的记录，2026-12-01 联网复核没有找到厂商公告，服务是否仍在运营未知，两个驱动在服务终止后只会得到 transport 失败（按 `on_unreachable` 处理），需有凭证时实测。(2) 参考与文档不一致：参考读 `result.blocked`，文档写 `result.guard_output.blocked`；驱动两处任一为 true 即阻断，两处都没有布尔值则失败关闭（参考按放行）。(3) pangea 的 `/v1beta/guard` 不在文档页上；改写字段 pangea 读 `result.output.messages`，crowdstrike 读 `result.guard_output.messages`，来自参考，待实测；post_call 把回答作为 assistant 消息发 `event_type: output`（参考发 `input.choices`），服务是否接受待核对。(4) 不发 tools、model、user_id、extra_info（只发内容）。
+
+## 102. MCP 授权服务器：ID-JAG、token exchange、BYOK 与上游授权（2026-12-01，未联网）
+
+`app::oauth::exchange` 只经本地替身（`AssertionVerifier`、`PrincipalDirectory`、`ReplayGuard`）验证，没有对 Keycloak、Okta、Entra 的真实核对：ID-JAG 的 `aud` 取值（网关基址与 `{base}/mcp`）、`client_id` 声明是否必带、`cnf` 的出现形态、各 IdP 对 RFC 8693 `subject_token_type` 的接受范围，都按 RFC 7523、RFC 8693 与设计 §8.10.12 实现，待凭证到位后逐家核对。`/token` 的 HTTP Basic 客户端认证按 RFC 6749 §2.3.1（用户名与密码先做 form 编码），各客户端库的实际编码未核。`UpstreamConnect` 经 `AuthorizationCodeClient` 的授权码流在真实上游（带 DCR 或预注册客户端）上未跑过；CIMD（`client_id` 为 URL）只验证了本网关发布的文档形态与拉取侧的 URL 策略，没有对真实支持 CIMD 的授权服务器联调。
+## 103. P10 数据页批（p10-pages-data，Tasks 40、41，2026-12-01）
+
+这批页面按 feature/p10-models、p10-spend、p10-reqlogs、p10-ops、p10-tenancy 的路由处理器和 DTO 编写，那些分支合并前没有任何一页在真实网关上跑过，合并后要整批重跑 `console::pages_models`、`console::pages_usage` 与四个 Playwright 用例。欠账：(1) `pages_usage::request_body_viewer_requires_the_read_body_permission_and_renders_as_text` 与 `logs.spec.ts` 靠一次被网关拒绝的数据面请求（未知模型）产生带正文的请求日志，该请求是否进入请求日志、正文模式 `all` 下是否保存，只有合并后才能确认。(2) `spend-export.spec.ts` 等待后台任务把导出做成 `succeeded`，要求测试进程里的任务运行器在跑 `spend_export_build`。(3) `auto_router`、`passthrough_route_acl` 里只有后者有控件（key 的 `allowed_passthrough_routes`）；`router-profiles`、`tools`、`compliance-checks`、`subscription-accounts`、guardrail 评估设置在任何分支都没有路由，对应功能键显示“尚不可用”并列出设计里的路由名，`cost-optimization` 与 `models-and-endpoints` 的 `gated` 里因此不含 `auto_router`。(4) 价格覆盖的 PATCH 没有 If-Match（以 `revision` 为版本线），If-Match 的编辑路径由成本调整 `cost-adjustments` 承担。(5) 首页发行说明读 `console/src/pages/widgets/releaseNotes.json`，当前无条目，条目由发布流程写入。(6) `/utils/transform_request` 是数据面实际路由（设计写的是 `/v1/utils/transform_request`），能力 `transform_debug` 由网关判定。
+
+## 104. MCP OAuth package, completion pass 3 (2026-12-01, not compiled, no network)
+
+Bridge flow (`/{s}/authorize`, `/callback`, `/{s}/token`) against a real upstream authorization server with DCR or a pre-registered client: the upstream `state` and `iss` handling, the redirect URI the upstream accepts (the gateway callback), and the refresh token rotation of real upstreams are covered only by the in-memory fake. ID-JAG and token exchange against Keycloak, Okta and Entra with the production `IdentityAssertions` (audience values, `client_id` claim, `subject_token_type`) are covered only by the local fake IdP; the mapped key's limits are stored on the grant but no admission path reads them yet. A stdio tool call through the gateway with a real sandbox runner (`[sandbox_client]` with mTLS) is not run end to end: the connector against a real runner is tested without the production inputs, and the production inputs without a runner.
+
+## 105. MCP draft OAuth relay (2026-12-01, not compiled, no network)
+
+The draft relay (`/admin/v1/mcp-server-drafts/{id}/oauth/{register,authorize}` and the `/callback` hand-off) is covered against `FakeOAuthServer` and in-memory fakes only. Not run against a real authorization server with dynamic registration (Keycloak, Okta, Auth0, a real MCP server's own AS): which `error` codes real servers answer a refused RFC 7591 request with, whether they accept the gateway callback as the only redirect, whether they hand out `client_secret_expires_at` and registration management fields the gateway must ignore, and RFC 9728 resource documents whose `resource` differs from the server URL by a trailing slash or path. The admin console page that drives the relay (opens `authorization_url`, returns to `return_to`) is not part of this branch.
+
+## (number at merge) P5 provider wiring (2026-12-02, not compiled, no network)
+
+sagemaker_chat and sagemaker_nova: a real SageMaker endpoint per container (TGI Messages API, Nova): the real `PayloadPart` byte layout (raw event payload versus a JSON wrapper), whether `stream_options.include_usage` is honoured (otherwise every stream settles as estimated), the inference component header, the Nova body without `model`, and the catalog or override price of the endpoint name.
+
+reducto: the upload leg (`POST /upload?extension=` with an empty JSON body, then `PUT` of the document bytes to the presigned address) is the documented flow but the reference page does not say how the file is encoded; it is checked only against a fake server. Needs a Reducto key: the real upload answer and PUT content type, `reducto://{file_id}` as parse input, `usage.credits` presence per model, the `url` result form (`force_url_result` or a large answer), and `settings.model` values `r-1`, `r-1-mini`, `legacy` (the vendor's default moves on 2026-12-07). Pages of the answer are one page holding every chunk because the documented chunk fields carry no page number. azure_ai/doc-intelligence: a real resource key for the analyze 202, the `Operation-Location` host (must equal the deployment's host), `Retry-After` pacing, `base64Source` size limit, and the `ocr_cost_per_page` catalog prices. text-completion-codestral: a real Codestral key for the FIM chat-shaped answer and its streamed deltas. Spec attestations: a platform attestation of an appended spec and a real contract overage to exercise `provider_spec_review`; the leader job and the 10 s directory reload were never run in a started server. vertex_ai_beta: no v1beta1 route is served, to be revisited when context caching is served.
+
+## (number at merge) P6/P8 residuals (2026-12-02, not compiled, no network)
+
+- Azure Storage SharedKey (`azure_blob` with `account_name` and `account_key`) is checked against the documented signature strings and a recomputed HMAC only; no real storage account accepted a signed DFS create, append or flush call. The page gives no key for its example signature, so no end-to-end signature vector exists.
+- Trusted-header and authentication-webhook authentication on `/admin/v1` is covered with a context-reading fake authenticator; no real oauth2-proxy or webhook endpoint was used.
+
+## (number at merge) P9 cache backends (semantic stores and object store L2, not compiled, no network)
+
+Live cases not run, no credentials or services: `live::cache::{qdrant, valkey_semantic}` (a real Qdrant: collection creation with the first vector's dimension, the `has_id` and `range` filters, `score_threshold` semantics on cosine, API key header; a real Valkey: the five-key namespace scripts, `TIME` inside a script, `ZPOPMIN` eviction) and `live::cache::{s3, gcs, azure_blob}` (path-style addressing on real regional S3 endpoints and on S3-compatible stores, SigV4 with the host credential chain and with assumed roles; the GCS XML API with a real service account and ADC; Azure Blob with `x-ms-version` 2021-08-06 under a bearer token from a service principal and from the default chain). The fakes check the request construction, signing and error classification only; metadata header casing returned by the real services (`x-amz-meta-*`, `x-goog-meta-*`, `x-ms-meta-*` come back lowercased by HTTP/2 and as sent by HTTP/1) and the real status codes for expired credentials are unverified. Bucket lifecycle rules that reclaim expired objects are deployment configuration; the TTL check on read is authoritative.
+
+## (number at merge) request log remainders and secret backend canaries
+- `system/secret-backends:test` with a real `health_reference` against Vault, CyberArk, AWS Secrets Manager or KMS, GCP and Azure Key Vault: the suite proves the probe with a fake backend only (outcome, error class, latency, no value, no backend text). Needs a reachable backend with a canary secret per backend and credentials; record the error class of a wrong path (`not_found`) and of a refused token (`denied`).
+- An MCP tool call over a real upstream server leaves one request log record with its cost: the suite uses the fake connector of the MCP call rig.
+
+## (number at merge) workflows and compliance (2026-12-02, not compiled, no network)
+
+Compliance: the golden inputs are built from the rule's own branches, not taken from real spend logs (the design asks for real `guardrail_information` samples, plan P9 debt table); a desensitised sample set from the reference deployment would pin the mode judgement against real shapes (string, list, `{default, tags}`). The admin check rebuilds its input from the gateway's own stores, so `model` comes from the requested model group of the first spend event and `mode` from the row's actual mode; a live run with a real request that went through pre_call and post_call guardrails should confirm the report reads as an operator expects. Workflows: the `/v1/workflows/runs*` routes are now mounted, but no external orchestrator has written to them; a live run of an orchestrator with a `workflows:write` service-account key (event ordering, status mapping, run visibility from the console) is not done.
+
+## 106. MCP draft client secret migration (feature/mcp-debts, 2026-12-02, not compiled, no network)
+
+A confidential client registered at a real authorization server through the draft relay and then saved (`POST /admin/v1/mcp-server-drafts/{id}/save`) is covered only against `FakeOAuthServer`, in-memory fakes and a real PostgreSQL credential store (`http_mcp::admin_servers::a_confidential_clients_secret_is_saved_as_a_credential_of_the_server_owner`). Not run: a live DCR server that returns a `client_secret` and then accepts the saved server's per-user authorization with that secret (`client_secret_basic`, and `client_secret_post` which the gateway currently cannot select, see the ledger), and the `client_secret_expires_at` of such a client (the client row expires, the credential row does not). Needs a DCR capable authorization server (Keycloak with open registration, or a vendor MCP server).
+
+| `infra_mcp::fault_injection::adr008_s1_to_s8_on_redis_cluster` | 需要 `LITELLM_TEST_REDIS_CLUSTER_URLS`（G7）。两个 `litellm-server` 进程配置 `redis.mode = "cluster"`，跑 adr_008 S1 至 S8（持有流、未知会话 404、他实例服务并回放、他主体 404 无事件、第二条流使第一条结束）。local 模式 skip 并写 `skipped.tsv`，release 与 record 模式失败。进程写入的集群键靠 TTL 过期（单点前缀清理够不到集群） |
+
+## (number at merge) Semantic tool filter (2026-12-02, not compiled)
+
+The filter is covered only against a scripted embedding model, an in-memory index and a scripted tool source; the Redis index has its own test. Not run: a real embedding model group (context-overflow wording of each provider, which error maps to `EmbedFailure::ContextOverflow`), the Redis index under a real tool catalog, and the production tool source and embedder, which do not exist yet (see the P7 ledger).
+
+## (number at merge) Semantic tool filter production path (2026-12-02, not compiled)
+
+`SubCallRunner::embed_unbooked` and the `CatalogToolSource` classification run only against fakes: not run against a real embedding adapter (which upstream error class an over-long embedding input maps to, usage reporting of each adapter) nor against the real catalog and authorizer with a caller whose access differs from the platform's. The response headers `x-litellm-semantic-filter(-tools)` are covered by the typed pipeline only, not through a real proxy in front.
+
+## (number at merge) Semantic tool filter overflow alert (2026-12-02), accepted design gap
+
+The embedding-context-overflow alert of the semantic tool filter goes to `LogAlerts` (a structured `mcp_semantic_filter_context_overflow` warning), not to the alert router: the design defines no `AlertType` for it, so there is nothing to route. Accepted by the coordinator; an `AlertType` and its detector settings need a design decision first (design §8.10.11 asks for "退回不过滤并告警" without naming the alert).
+
+## (number at merge) Managed agent identity (Entra)
+
+Debt of P9 Task 31, 2026-12-02. The verification path (JWKS fetch, claim classification, owner-scope issuer trust, route allowlist) is covered by a local scripted provider; nothing ran against Microsoft Entra.
+
+| Case | What a live run must show | Needs |
+|---|---|---|
+| Application token of a registered Enterprise application | `azp`, `tid`, `oid` equal to the binding's service principal and `roles` carrying the required roles are accepted, on a JWK Set the real tenant publishes | An Entra tenant, an app registration with an app role, a service principal |
+| Delegated token | `scp` covers the required scopes and the person was registered as a verified subject by an interactive Microsoft login | The same tenant and a user |
+| Native agent-user token | `xms_sub_fct` containing 13 is refused | An Entra agent-user identity |
+
+## (number at merge) router controls: tag routing, provider budgets, priority queue
+
+- The User-Agent for the tag regex fallback comes from the inbound request headers; routings made without a client request (the realtime session engine) carry none and never match a regex.
+- Redis cluster-mode behaviour of the queue scripts (single slot per group) is untested against a real cluster.
+
+## (number at merge) P9 gateway misc: Claude Code gateway telemetry, beta header catalog, decisions for six providers (2026-12-02, not compiled, no network)
+
+Claude Code gateway (Task 53): the aliases were tested against typed stubs and the in-process inference router only; not run against a real Claude Code client (device flow through `/claude_code_gateway/oauth/*`, whether the client follows the issuer URLs the metadata names, which are the canonical ones). The telemetry sinks answer `{}` with 200; what OTLP exporters of the client do with that body is not recorded.
+
+Beta header catalog (Task 51): the embedded document is the reference file as of a713ed6bab, not fetched. A real refresh from `raw.githubusercontent.com/.../anthropic_beta_headers_config.json`, the size of the live file against `MAX_BETA_CATALOG_BYTES` (1 MiB) and the 500 per mille shrink guard against a real edit of the file are not run. Whether Anthropic accepts the renamed betas (`advanced-tool-use-2025-11-20` as `tool-search-tool-2025-10-19` on Bedrock and Vertex) is the reference's claim; only the Anthropic adapter consumes the catalog, so no real Bedrock or Vertex call exercises the mapping.
+
+Decisions (Task 15b), live cases `live::decisions_hosted_providers::<provider>` skip without credentials: openrouter `/alpha/decisions`, perplexity `/v1/decisions`, hosted_vllm and lm_studio `/v1/systemone` with images, databricks `ai_decide` (workspace root path, answer wrapper, `probability` rename) and serving endpoint `invocations`, azure_ai `/providers/microsoft/v1/systemone`. Open points: azure_ai accepts only deployment names starting with `microsoft-decision` (the reference accepts any name); a Databricks workspace behind a path prefix other than `/serving-endpoints`; whether openrouter reports `usage.cost` for decisions (not read on purpose); hosted_vllm and lm_studio image size limits (none declared, the reference declares none).
+
+## (number at merge) policy templates and agent guardrails
+- Remote policy template list: needs a reachable public URL and the real list format; the refresh runs once at startup (no periodic job). Live check: configure `[policy] templates_url`, start, `GET /admin/v1/policy-templates` shows the remote ids; a private address is refused.
+- `SubCallAssist` billing end to end (origin `policy_template_assist` on the system team of the caller's organization) needs a live model; the budget-denied path is covered with a stand-in only.
+- Databricks OAuth M2M for agents needs a live workspace and service principal; an agent on a Databricks App host is refused by the workspace binding.
+- Agent guardrails check the message only (`pre_call`); the agent's answer is not checked.
+- A stream of an agent with a `post_call` guardrail is held whole before it is sent (the client sees no event until the agent has finished); a live check measures the added latency against an agent that streams for long.
+
+## (number at merge) compression, skills injection and code execution (2026-12-02, not compiled)
+
+`live::skills::real_anthropic_skill_roundtrip` is not written: it needs an Anthropic key and a running sandbox runner with a `code_exec` backend, neither of which exists here. Owed at the first run with both: a request with `container.skills` of a stored skill with files against a real Claude model must (1) accept the Anthropic-format skill tools and the `litellm_code_execution` tool, (2) answer the model's `tool_use` through the real runner, and (3) return the final message with `litellm_generated_files`. Also owed: the Responses `code_interpreter` interception against a real OpenAI Responses model (the flat function tool format and the `function_call_output` rerun input), and the `compression_interception` retrieval rerun against a real `/v1/messages` model (the `tool_result` blocks and the `retrieval id` marker in the tool description must survive the provider unchanged). The plugins are not mounted in the server: mounting needs the pipeline's rerun path (`RerunModel`), see the ledger entry.
+
+## (number at merge) P11 client 与 CLI（2026-12-02，未编译，无真实网关）
+
+(1) `cli::login_e2e`（PKCE 登录、device 流程、`whoami`、`logout`、refresh token 复用撤销整个 family、停用用户的 refresh、CLI 令牌不能调用推理）没有在真实网关上跑过：现有的 `cli::login` 用例只用脚本化的 HTTP 对端回答 OAuth 线格式。需要真实 `litellm-server`、PG、Redis 与本地密码账户，并且依赖 feature/server-cli 的 `POST /admin/v1/me/cli-keys` 与管理面接受网关 OAuth 令牌（E-T1-6、E-T1-7，授权码流程的 grant audience 必须是聚合资源 `{public_base}/mcp`，登录入口已请求该资源，真实授权服务器是否把它写成 audience 待核对）。(2) Codex Stop hook 的输入 JSON 形状：`statusline --codex-hook` 假设含 `session_id`，没有对真实 Codex 核对（见 P11 计划 DESIGN-GAP P11-DG2）。(3) `client::sdk_replacement` 与 `client::data_plane` 对真实网关的 `/v1/utils/*`、`/v1/models/{id}?expand=model_info` 调用没有验证，本机用例只证明 client 发出的方法与路径。(4) OS keyring 只在 macOS 与 Windows 编译，没有在真实 Keychain 与 Credential Manager 上跑过；Linux 的 Secret Service 与 musl 构建证据（OD-5）未取得。(5) `webbrowser::open` 在真实桌面与 SSH 会话上的行为未核对。
+
+## (number at merge) Terraform provider (P11 Tasks 28 to 31, 2026-12-02)
+
+Debts: (1) P11-G5: Go and Terraform were not exercised: the provider was written without running `go` (no go.sum, nothing compiled, unit and acceptance tests never run); first GO step is `go mod tidy`, `go vet ./...`, `go test ./...`, then `client::terraform::acceptance_against_a_real_gateway` (needs `terraform`, network, PG and Redis). (2) P11-G4: `client::terraform::acceptance_against_a_containerized_gateway` is a live case with no start logic (needs the Task 32 image); it fails when the tools exist. (3) Wire shapes were taken from console/openapi/admin.json and the handler sources only; not verified against a running gateway: the ETag on read of every resource (the provider falls back to the body `version`), the service-account role that may hold `admin:write` (the Rust case uses `platform_admin`), and whether a revoked key's GET answers 404 or a view with `deleted`. (4) Not managed (separate routes with their own version): model-group aliases, fallbacks, routing-policy, cache-policy, visibility; access-group members; team, project and tenant limit-policy, logging-policy and policy attachments by route. (5) Release: Registry signing and publication need the maintainer's GPG key and Registry account (OD-9); `.goreleaser.yaml` is a draft that nothing runs.
+
+## P7 阶段收尾汇总（计划 Task 43，2026-12-02，MCP 网关与 sandbox-runner）
+
+本节只汇总，逐项细节在各引用节。变量只写名字与含义，不登记值。P7 的 A.2 验收行（MCP 与 Tool 管理）在设计附录 A.2 全部记"实现中"，没有"已验收"：Task 41、42 的验收用例写在分支 `feature/mcp-interop-tests` 的提交 `22fde9a734`，**该分支已合入树 `989c3bd317`（2026-12-02 订正）**，用例尚未在合并后的树上运行与通过（见下），且下列 live 项未清偿。
+
+| 项 | 用例或事项 | 变量与环境（含义） | 阻塞 | 登记位置 |
+|---|---|---|---|---|
+| Task 9、16、42 | `infra_redis::mcp::cluster_claim_publish_and_index_steps_do_not_crossslot`、`cluster_create_append_and_enforce_cap_run_on_three_slots`、`infra_mcp::sessions::s1_to_s8_on_redis_cluster`；Task 42 的 `infra_mcp::fault_injection::adr008_s1_to_s8_on_redis_cluster`（已写，`22fde9a734`，已合入树 `989c3bd317`，未运行） | `LITELLM_TEST_REDIS_CLUSTER_URLS`（G7，逗号分隔的集群节点 URL） | adr_008 后续测试 1 的集群部分 | 第 47 节 |
+| Task 10 | `infra_mcp::upstream::live_public_server_roundtrip` | `LITELLM_TEST_MCP_PUBLIC_URL`（一个无需认证的公共 streamable HTTP MCP server） | 上游客户端的真实互通；计划"公共第三方 MCP server 与其 OAuth 凭证"项 | 第 48 节 |
+| Task 12 | `infra_mcp::oauth::keycloak_client_credentials_roundtrip` | `LITELLM_TEST_KEYCLOAK_URL`、`..._ADMIN_USER`、`..._ADMIN_PASSWORD`（G9，Keycloak 26.x 加 JDK 21） | 上游 OAuth 出站验收 | 第 49 节 |
+| Task 13 | `infra_mcp::oauth::keycloak_authorization_code_with_identity_binding` | 同 G9；用例经 `Browser` 登录 | 授权码流程与身份绑定验收 | 第 50 节 |
+| Task 14 | `infra_mcp::oauth::live_okta_or_entra_token_exchange` | `LITELLM_TEST_IDP_EXCHANGE_URL`（IdP 的 token exchange 端点）、`LITELLM_TEST_IDP_CLIENT_ID`、`LITELLM_TEST_IDP_CLIENT_SECRET`、`LITELLM_TEST_IDP_SUBJECT_TOKEN`（待换的 subject token），可选 `LITELLM_TEST_IDP_AUDIENCE`、`LITELLM_TEST_IDP_PROFILE`（`entra_obo` 取 OBO，缺省 RFC 8693）。**计划写的变量名 `LITELLM_TEST_OKTA_*`、`LITELLM_TEST_ENTRA_*` 与代码不符，以代码为准**（P6 的 `LITELLM_TEST_ENTRA_*` 属 G10，是另一组用例） | token exchange 与 ID-JAG 的 IdP 侧验收；Okta 或 Entra 租户 | 本节；第 102、104 节 |
+| Task 28 | ID-JAG 与 token exchange 对网关授权服务器的 Keycloak 用例 `http_mcp::oauth::keycloak_idjag_and_token_exchange_against_gateway_as` 与 `live_okta_or_entra_idjag`：均**未写**（只有本地假 IdP 的 `http_mcp::oauth::idjag_and_token_exchange_issue_gateway_credentials_through_the_token_route`） | G9、`LITELLM_TEST_IDP_*` 同 Task 14，另需 Okta 或 Entra 的 ID-JAG 配置 | 授权服务器的真实 IdP 联动验收；各 IdP 对 `aud`、`client_id` 声明、`cnf`、`subject_token_type` 的取值核对 | 第 102、104 节 |
+| Task 28、25–27 | bridge 与 draft 中继对真实带 DCR 的授权服务器、CIMD 对真实支持方 | 带动态注册的授权服务器（Keycloak 开放注册、Auth0、厂商 MCP server 自带 AS） | 同上 | 第 104、105 节；分支 `feature/mcp-debts`（已合入树 `989c3bd317`）另有第 106 节（机密 client secret 迁移，`client_secret_post`） |
+| Task 1、33 | `infra_postgres::schema::sandbox_privileges_split_between_runner_and_gateway_roles`；`sandbox_runner::runner_db_role_cannot_read_gateway_business_tables`（未写） | 具备 `CREATEROLE` 的测试账号（或超级用户） | runner 与网关数据库角色边界的断言 | 第 46 节、P7 Tasks 33 至 37 节 |
+| Task 35 | Docker 与 Kubernetes 后端 | G18（`LITELLM_TEST_DOCKER=1`）、G19（`LITELLM_TEST_K8S_KUBECONFIG`） | `adr_048` 的隔离强度只对 `local` 后端有测试，容器后端只测到清单层 | 第 1 节 G18、G19；P7 Tasks 33 至 37 节 |
+| Task 34 | `sandbox_runner::resource_limits_are_enforced_on_linux`（计划 OD-3 的用例名，**测试套件中尚不存在**） | 一台 Linux 主机（macOS 上 `RLIMIT_AS`、`RLIMIT_NPROC` 不可靠，应记 skip 并写明原因，不当作通过） | local 后端 rlimit 的真实验证；P7 台账 Task 37 行记"Linux 上的资源限制强制是 live 欠账" | P7 台账 |
+| Task 36 | 带真实 runner 与 mTLS 的整条 stdio 工具调用（经网关全链路） | 一个运行中的 sandbox-runner 与证书 | 连接器对真实 runner 已测，整条链未测 | 第 104 节 |
+| Task 41 | `mcp_interop::matrix_cell_*`（11 个有效单元格）、`invalid_cells_are_rejected_explicitly`、`security_regression_*` | 无 live 变量；已写在分支 `feature/mcp-interop-tests` 的提交 `22fde9a734`（已合入树 `989c3bd317`，`tests/test_suite/suite/mcp_interop.rs`），无效单元格的生产修复是否完成未核对，用例通过前不记验收 | P7 退出条件"MCP 互操作矩阵"与 A.2 的"已验收" | 本节 |
+| Task 42 | `infra_mcp::fault_injection::sigkill_owner_then_resume_elsewhere`、`sigterm_drain_writes_retry_and_replays`、`three_instances_rolling_restart_keeps_sessions`、`redis_failover_midstream_fails_loudly_never_silently`（均已写，`22fde9a734`，已合入树 `989c3bd317`，未运行） | 真实 Redis；`redis_failover_midstream` 另需 `LITELLM_TEST_REDIS_FAILOVER_CMD`（一次性 Redis 的主从切换命令） | adr_008 后续测试 2、3（`sigkill_owner_then_resume_elsewhere`、`sigterm_drain_writes_retry_and_replays` 覆盖） | 本节；adr_008 文末 |
+
+**原依赖未合并分支的 live 欠账（以下分支均已合入树 `989c3bd317`，2026-12-02 订正，逐项仍待在合并后的树上核对）**：`feature/mcp-semantic-filter` 的三节登记（语义过滤对真实 embedding 模型组、上下文超限错误的各厂商措辞、`SubCallRunner::embed_unbooked` 对真实适配器、响应头经真实代理）；`feature/mcp-debts` 的第 106 节；`feature/mcp-features` 的 sampling、elicitation、订阅与 progress 只对替身上游与真实 rmcp 处理器测过，无真实上游登记；`feature/tool-bridge` 的工具循环只对 `StubChat` 测过，无经真实 HTTP 路由加假 MCP 上游的端到端用例。
+
+## (number at merge) P12 drill harness (Tasks 30 to 37, 2026-12-02, not compiled, no live environment)
+
+Written and runnable locally (skip rows when a binary is missing): the drill target policy, the RTO rule, `drill_probe`, the ledger check, a local PostgreSQL outage, a Redis total loss on a Redis the case starts, a rolling restart of two instances with `/health/drain`, a dump and restore, the capability switch and the scheduled task inventory. None of it has been compiled or run.
+
+BLOCKED-LIVE (cases written, need the environment of user input U4, G7, G8, G14; skipped in `local`, failing in `release`):
+- `e2e::drills::pg_failover_under_load_meets_the_frozen_rto_and_rpo`: a disposable primary with a synchronous standby, `LITELLM_TEST_PG_FAILOVER_CMD`, a drill gateway and database (`litellm_drill_*`, attestation, confirmation), optionally the 30% mixed load. The RTO bound is the proposal of OD-5 (120 s, not frozen). The "no upstream call during the refusal window" part is read from the upstream mock of the drill environment by hand (the harness has no access to it).
+- `e2e::drills::redis_cluster_failover_meets_the_frozen_rto_with_the_ledger_untouched`: a disposable Redis Cluster and `LITELLM_TEST_REDIS_FAILOVER_CMD`, a canary key with a rate limit. The RTO bound is the proposal of OD-5 (30 s, not frozen).
+- `e2e::drills::binary_swap_within_one_schema_version_keeps_the_ledger_consistent`: `LITELLM_TEST_PREVIOUS_SERVER_BIN`. The plan says the previous binary exits with code 2 on a different schema hash. The server exits with 3 (`Exit::Schema`, `schema_mismatch`), the case asserts 3.
+
+Not covered by any case (open, with the reason):
+- Redis total loss (design 13.1): UI session invalidation, MCP session metadata and event cache loss, cold cache start, cooldown and affinity rebuild. They need a console login and an MCP session in the case and were not written.
+- Rolling release (design 13): ordinary calls, background Responses, WebSocket sessions (passthrough over `WsUpstream`) and the async job hand-over (`app::async_jobs::poller`, typed stub) have cases. Process-level classes in `e2e/drills/rolling_sessions.rs` (written, not yet compiled or run): a realtime session over an OpenAI deployment pointed at the local `WsUpstream`, an MCP `Last-Event-ID` resume on another instance, and an async job (OpenAI video against a local HTTP fake) finished once by the replacement. Open: the Responses WebSocket has no local upstream (live case only). The plan id `rolling_restart_drains_each_connection_class` is deliberately not used.
+- Rollback: the switches design 13 asks for (design line 7292) now exist (endpoints, providers, guardrails, smart routing, see `docs/release/dr-drills.md` and the design write-back). Open: the endpoint family table covers every served route of the data-plane table except the surfaces listed as exempt in `api_http::capability_switch` (identity, health, MCP, decisions, memory, traces, workflows, harness sessions, guardrail apply, session summary), for which no switch is ruled; a policy that requires a guardrail the switch removed (or a deleted one, as a mount or as a pipeline step) is refused 503 `policy_unresolvable` and tested at resolver level; the policy engine is wired on `feature/policy-a2a` (`SnapshotPolicySource` over `PolicyResolver<PgPolicyRepo>` replaces `NoPolicySource` in `crates/server/src/p8_wiring.rs`); process-level policy case owed after merge; the guardrail switch is tested at the client (a blocked request passes with the switch off), the smart routing switch only as "a request naming a router profile is refused with the switch on and off", because the call pipeline refuses every smart router group (`inference/pipeline.rs`) and no request is routed by a profile. Configuration rollback has one contract, the catalog rollback (`config_rollback_through_catalog_version_rollback_restores_the_previous_version`).
+- KEK loss: covered by `kek_loss_without_backup_makes_the_instance_not_ready_and_leaves_the_ledger` (readiness and ledger only). Open: credential re-entry and Responses expiry after a KEK loss.
+- Backup: the DEK plaintext check is `a_team_data_key_in_plaintext_is_in_no_table_and_no_log` (unwraps the key with the test copy of the KEK and scans a data-only dump and the server output in hex and base64 forms).
+- Task 36 (closed 2026-12-02): lifting the maintenance mode is audited by `PgRestoreGate::record_maintenance`, the restore gate is `litellm-server restore-gate`; cases `lifting_maintenance_writes_an_audit_row` and `restore_never_resurrects_revoked_keys_or_deleted_resources`. Gate record types now also cover teams, projects, credentials, MCP servers, prompts, grants, memberships, model groups, deployments, search tools and agents (each repository has its delete, no DESIGN-GAP); still open: resources with no record type yet, and a hard refusal to lift without a verified gate (it is a WARN, design write-back in 13.1).
+- Task 36 permission: the plan says `billing_admin`, the design (8.11, ruling of 2026-12-01) and the code say `platform_admin` only. The existing cases assert the ruling.
+- Task 37: rows of A.3.10 and of the section 8.16 table without a `JobName` (per-instance loops and not implemented tasks) cannot be checked against the scheduler registry. They are listed in `app::jobs_inventory` (`InstanceLoop`, `NOT_A_SCHEDULED_JOB`) and stay open in the design (`未开始` rows 1, 2, 3, 14, 20). Design rows 1, 14 and 17 look stale against the code (the model info loop and the heartbeat cleanup exist). The roadmap prose list of job ownership is not parsed; the section 8.16 table is.
+- The frozen RTO values of plan OD-5 are still proposals: PostgreSQL 120 s, Redis 30 s.
+
+## (number at merge) P11 debt groups P11-G1 to P11-G12 (2026-12-02, filled at closeout; nothing was run)
+
+The P11 plan (Task 43 Step 7) asked for twelve groups numbered after the largest G number of the register. They are kept under the labels the P11 reports already use (P11-G1 to P11-G12) and do not take global G numbers: G18 and G19 belong to P7, and the P5 plan has reserved G22 to G25, so a sequential mapping would collide. Switches are the existing G1 switch group (`LITELLM_TEST_NETWORK=1`, `LITELLM_TEST_MODE`). Variables are named, never valued. None of the rows is cleared: every case below is written or specified and none has run on the merged tree.
+
+| Group | What is not verified | Case or command | Needs | State |
+|---|---|---|---|---|
+| P11-G1 | The real runs of the GitHub Actions workflows (`ci-linux`, `supply-chain`, `release`, `saml-xmlsec1-crosscheck` first success, aarch64, reproducible CLI build) | `deploy::ci` static cases; `deploy::release::two_builds_of_the_cli_are_byte_identical` on a Linux runner | A push to GitHub by the user. Only `.github/workflows/saml-xmlsec1-crosscheck.yml` exists; the other workflows are not written (ruling "CI later, not now", E-OD1-1, 2026-11-12) | BLOCKED-LIVE, mostly not written |
+| P11-G2 | First pass of the xmlsec1 cross-check (P6 E-T21-2 verification debt) | `saml-xmlsec1-crosscheck.yml` | GitHub runner with `xmlsec1` | BLOCKED-LIVE |
+| P11-G3 | Image build and run on Docker, `helm install` to kind, rolling upgrade, `db-init`, compose stack up, a real vulnerability scan and cosign verification | `deploy::docker`, `deploy::compose`, `deploy::helm` (static cases exist) | Docker, Kubernetes (kind), the user's OIDC and Rekor consent for cosign (P11 OD-8, not confirmed) | BLOCKED-LIVE |
+| P11-G4 | Terraform acceptance with a containerized gateway | `client::terraform::acceptance_against_a_containerized_gateway` (no start logic, fails when the tools exist) | The distroless image and a compose or testcontainers start | BLOCKED-LIVE |
+| P11-G5 | Go and Terraform were never run: no `go.sum`, `go vet`, `go test`; the AWS and GCP modules were never `terraform validate`d | `client::terraform::acceptance_against_a_real_gateway`; `client::terraform::*`; `deploy::terraform_modules` | `go`, `terraform`, network (module download), PG and Redis | BLOCKED-LIVE |
+| P11-G6 | VS Code host cases of the extension | `@vscode/test-electron` cases | A downloaded VS Code and network | BLOCKED-LIVE |
+| P11-G7 | Chart and image linting | `helm template`, `kubeconform`, `hadolint` cases | The three tools (installation needs the user's confirmation); they skip locally | BLOCKED-LIVE |
+| P11-G8 | Windows run of the CLI | Build target `x86_64-pc-windows-msvc` (compile only, P11 OD-13) | A Windows host | BLOCKED-LIVE |
+| P11-G9 | Real publication to every destination (crates.io, VS Code Marketplace, Open VSX, Terraform Registry, Homebrew tap, OCI registry) | Release workflow with `publish: false` default | The user's accounts, tokens and signing keys. `litellm-client` publication is deferred as a whole (`adr_045`) | BLOCKED-LIVE, user decision |
+| P11-G10 | Tool installs: `cargo-cyclonedx`, `cargo-llvm-cov`; the coverage numbers of the phase exit | `cargo llvm-cov` on the test suite | The user's confirmation to install | DEFERRED, not run |
+| P11-G11 | `docker compose config` against the compose file | Static Rust checks exist; the tool check does not | Docker | BLOCKED-LIVE |
+| P11-G12 | `npm ci`, `tsc` and `go mod download` need the network | `client::vscode::node_unit_tests_pass` and the SDK cases | `LITELLM_TEST_NETWORK=1`, `node`, `npm` | BLOCKED-LIVE; `src/extension.ts` has never been type-checked |
+
+Also open for P11, recorded in the P11 ledger and not duplicated here: the `client and CLI` section above (login end to end, Codex Stop hook input, keyring on real stores), the Terraform provider section, and section 92 (vsix).
+
+## (number at merge) P10 tenancy admin (Tasks 0 to 13, 2026-12-01; written, never compiled or run)
+
+No live dependency. Unverified items, each needs the one checkpoint at the compile slot: (1) the SQL texts of `PgTenancyAdminRepo`, the audit read repository, the user, service account and end user repositories and the grant repositories were written without `cargo sqlx prepare`; the offline metadata under `.sqlx/` must be regenerated and checked; (2) the SQL-text mutants of these repositories were not run; (3) the `UpdateOrgProfile` ruling (a new action, fail closed, user-confirmed through the coordinator on 2026-12-01), the typed tenant defaults and the joinable-team rules are covered by app-level cases only, not by a browser. The p10 admin console pages that call these routes are in section 98 and 103.
+
+## (number at merge) P10 spend, analytics and billing operations (Tasks 24 to 26, 2026-12-01; written, never compiled or run)
+
+No live dependency. Unverified: (1) the grouped-sum and keyset queries of `PgSpendReadRepo` ran against no database; they read the analytics pool (the replica when configured), so replica lag is not measured; (2) the spend export job (`spend_exports` and chunks, encoders) was not run end to end with a real object store; (3) the billing operations resolve is audited in one transaction (`AuditedResolver::resolve_audited`); the interleaving with settlement was not exercised under load; (4) the SQL-text mutants were not run.
+
+## (number at merge) P10 models, routing, pricing and passthrough admin (Tasks 16 to 20, 2026-12-01; written, never compiled or run)
+
+Live debts: (1) `deployments:test-connection` (saved and draft) against a real upstream was not run; the org-private redirect-to-metadata refusal cannot be exercised offline (the refusal is by address, before any connection), so only the no-follow rule is tested, with a global deployment and two fixture servers. (2) Org-scoped price overrides and cost adjustments (`org_price_overrides`, `Markup`) are covered by app and snapshot cases; the new `org_deployment_priced_by` query needs `sqlx prepare`. Code debts that are not live (from the P10 ledger): `PUT /admin/v1/settings/routing-defaults` skips the live-global-group check that `PUT /routing-defaults` makes; `GET /model-groups` carries no price or capability fields; a credential used by a deleted group's deployments stays undeletable.
+
+## (number at merge) P10 maintenance mode and billing import (Task 46b, 2026-12-01; written, never compiled or run)
+
+Debts: (1) Destinations without event-id deduplication can see a repeat of usage events that were delivered before the restore: the imported `usage` outbox row keeps the original `event_id` and its metadata carries `imported: true`, but deliveries of the original pre-restore events cannot be deduplicated by the gateway. (2) A past month with no `spend_events` partition is refused by design (`litellm_ensure_partitions` cannot create past months); a restore that needs one needs the partition the restored database already has. (3) The `shadow_eval_job` scope id format of an imported record is assumed to be the job ULID (no producer was found in the tree). (4) The `maintenance`, `billing.import` and `restore-gate` cases are written, none ran: `server::p10_maintenance::*`, `app::admission::e2e::maintenance_refuses_admission_and_still_settles_work_in_flight`; the SQL-text mutants were not run.
+
+## (number at merge) Amazon Transcribe passthrough (DESIGN-GAP, 2026-12-02)
+
+Item `A1:transcribe` (provider ledger row `transcribe`, `tests/test_suite/fixtures/provider_ledger.toml`, mode `deferred`, status `n/a`, `deferred_to = "P4"`). The ledger row stays unchanged: `deferred_rows_name_the_owning_phase` and the `note` pin in `suite/app/providers/p5_ledger.rs` forbid a note on any row but `assemblyai`.
+
+Findings against the tree at `989c3bd317` (read, nothing built):
+- The ledger text "no AWS Transcribe usage parser" is stale. `crates/domain/src/passthrough/usage/unit.rs` `Transcribe` (`applies` = POST with `X-Amz-Target: Transcribe.StartTranscriptionJob`) exists and answers `Unparsed::Pending`, so the job bills the declared bound at creation (task-25 report: "comprehend_medical, tinyfish and transcribe bill the bound until a rate source exists"). Route prefix `/transcribe` and the `x-amz-target` header declaration are in `crates/domain/src/passthrough/provider.rs`.
+- Transcribe is a passthrough route only (design appendix row, `llm_passthrough_endpoints.py:2018`), not an audio-transcription family provider: there is no spec TOML, no `AudioProvider` row, and no provider driver to extend. Job polling is not a provider-driver concern here; the design registers only provider batch creation as AsyncJob (design 8.18.9 usage paragraph), and Transcribe is not in that list.
+- Design 8.18.9 UD-28 item 4 rules that SigV4 credentials (`transcribe`, `comprehendmedical`) cannot be injected by `PassthroughCredentials` and fail closed (`crates/app/src/passthrough/mod.rs:565`, `ResolvedCredentials` has only Header and Query forms). A working Transcribe route therefore needs a SigV4 injection port for passthrough that the design does not define.
+- The Python reference (`a713ed6bab:litellm/proxy/pass_through_endpoints/llm_provider_handlers/transcribe_passthrough_logging_handler.py`, `llm_passthrough_endpoints.py:~1990-2080`) prices `StartTranscriptionJob` per second from the measured media length (S3 or HTTPS media fetch, soundfile probe, media-bucket allowlist, owner tags `litellm-owner`, job polling until COMPLETED/FAILED, refusal of unpriced operations and surcharge members). The Rust design has no contract for any of: media probing, owner-tagged jobs, the `transcribe_media_buckets` setting, the terminal-job poll, or a `transcribe/StartTranscriptionJob` per-second price entry. Implementing them would invent a contract, so nothing was written.
+
+Open decisions for the design owner (each needs a design line before code):
+1. Does the passthrough port gain SigV4 signing (reuse the existing SigV4 signer of `infra-providers-aws`), replacing the fail-closed rule of UD-28 item 4 for `transcribe`?
+2. Is billing by measured media seconds required (needs the media probe and bucket allowlist and a per-second price for `transcribe/StartTranscriptionJob`, unpriced refused at admission), or does the declared bound at creation stay the settlement until a rate source exists?
+3. Are `GetTranscriptionJob` and `DeleteTranscriptionJob` owner-scoped (Python tags jobs with the owner) and is a job poll registered as AsyncJob?
+
+Live debt (blocked until 1 and 2 are decided and a real AWS account exists): `StartTranscriptionJob` through `/transcribe` with real SigV4 credentials, the billed seconds against the AWS invoice, and the provider error mapping (`BadRequestException`, `NotFoundException`, throttling).
+
+Fake-server tests, the unpriced-model admission refusal and the error mapping tests named in the assignment were not written because no code path exists to exercise them (the route fails closed at credential injection before any upstream call).
+
+## (number at merge) P11 launchers, Codex Stop hook, release notes (2026-12-04, not compiled)
+
+Tests use real executables that print what they were started with, and a local HTTP server for `/v1/models`; no real agent CLI was started.
+
+1. `litellm opencode`: the `OPENCODE_CONFIG_CONTENT` provider shape (`@ai-sdk/openai-compatible`, `{env:OPENAI_API_KEY}`, `reasoning_options`, `variants`) follows the Python reference at `a713ed6bab`; whether current OpenCode 1.x and 2.x accept it is unchecked. Needs a real OpenCode.
+2. `litellm pi`: the `models.json` provider entry (`openai-completions`, `$LITELLM_PROXY_API_KEY`, `thinkingLevelMap`) follows the Python reference; whether current pi reads it, and that the `--model litellm/<id>` pin selects the model, is unchecked. Needs a real pi.
+3. Codex Stop hook: `-c hooks.Stop=[{hooks=[{type="command",command=...}]}]` and the `hooks.Stop` table written by `configure codex --statusline` follow the Python reference; the JSON a real Codex sends to a Stop hook (`session_id` assumed by `statusline --codex-hook`) is unchecked. Needs a real Codex.
+4. git-cliff: `cliff.toml` was written without running git-cliff; the template and parsers are unchecked against the pinned release. `xtask release-check changelog` checks the file's structure and the generated notes only.
+
+## 76. P5 缺口批（2026-12-04，Python 参考，未录制）
+
+google_pse、duckduckgo、gdc、pg_vector 与 snowflake 的 `/messages` 来自参考基线 `a713ed6bab` 的 Python 实现，没有对厂商页或实机的核对。需要实机核对的点：google_pse 的 `cx` 由调用字段给出（搜索工具参数可固定它），密钥在查询串里，网关不记录 URL；每日免费额度不抵扣，按 0.005 每查询计上界；该 API 2027-01-01 终止。duckduckgo 的 Instant Answer 不是网页搜索，答复常为空，空答复仍计一次免费查询；`format=json` 的内容类型可能是 `application/x-javascript`，网关只按字节解析。gdc 没有发参考实现的 `x-goog-user-project`（随部署变化，spec 只带静态头），需实机确认缺它是否被拒；GDC 主机多为私网地址，内置私网许可名单未授予 gdc，待裁定；基址由部署写成 `https://<host>/v1/projects/<project>/locations/<location>`。pg_vector 的 sidecar 是 `BerriAI/litellm-pgvector`，向量库单价目录没有，需按部署覆盖价表提供，否则计量单位无价准入拒绝；sidecar 是否在认证失败时返回 401 未核实，没有声明 `ProvenZero` 状态。snowflake `/messages` 的用量字段名按 Anthropic 形（input_tokens、output_tokens、缓存计数）读取，流式用量未核实、按估算，非 Claude 模型走此路由会被上游拒绝（参考实现按模型名分流，spec 不能）。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| 未实现：mongodb、opensearch、valkey | 各自凭证 | DESIGN-GAP：参考实现是对既有集合或索引的检索，网关先做查询嵌入；`VectorStoresProvider` 无查询嵌入接缝，也无登记既有索引的办法 |
+| 未实现：anthropic_text | Anthropic 密钥 | 参考基线价格表无 claude-2 与 claude-instant-1 文本模型价格，无价则准入拒绝 |

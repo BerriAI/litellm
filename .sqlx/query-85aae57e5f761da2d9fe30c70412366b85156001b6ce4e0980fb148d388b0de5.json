@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE billing_operations SET created_at = clock_timestamp() - interval '11 minutes'\n              WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "85aae57e5f761da2d9fe30c70412366b85156001b6ce4e0980fb148d388b0de5"
+}

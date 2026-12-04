@@ -76,6 +76,16 @@ pub(super) struct AdminRig {
     pub(super) base: Base,
     pub(super) app: Router,
     pub(super) delivery: Recording,
+    pub(super) plugins: super::admin_ui_plugins::Handles,
+    /// The gateway authorization server's grants and keys; its admission is attached to the
+    /// authenticator, so a token it issues is admitted at `/admin/v1`.
+    pub(super) oauth: crate::app::oauth::support::Rig,
+    /// The receiver the sample integrations deliver to; it lives as long as the rig.
+    pub(super) webhook: litellm_test_suite::fake_destination::FakeDestination,
+    /// The sandbox runner behind the sample instance routes; an instance listed here is live.
+    pub(super) sandbox_runner: super::admin_mcp_stdio::FakeRunner,
+    /// The remote catalog servers of the sample rig; they live as long as the rig.
+    _remote: Option<super::admin_collab_remote::Remote>,
 }
 
 struct NoWebhookSecrets;
@@ -171,6 +181,12 @@ impl Browser {
             .cookie(&self.cookies)
             .header("x-csrf-token", &self.csrf)
     }
+
+    /// The session cookies without the CSRF header: what a script that cannot read the console's
+    /// CSRF cookie sends.
+    pub(super) fn write_without_csrf(&self, method: Method, uri: &str) -> Req {
+        Req::new(method, uri).cookie(&self.cookies)
+    }
 }
 
 impl AdminRig {
@@ -179,14 +195,56 @@ impl AdminRig {
     }
 
     pub(super) async fn with_invitations(case: &str, creation: InvitationCreation) -> AdminRig {
+        AdminRig::build(case, creation, None, false, false).await
+    }
+
+    /// A rig whose management calls are counted against `limits` per principal.
+    pub(super) async fn with_throttle(
+        case: &str,
+        limits: litellm_app::admin::throttle::AdminThrottleConfig,
+    ) -> AdminRig {
+        AdminRig::build(
+            case,
+            InvitationCreation::Mounted,
+            Some(limits),
+            false,
+            false,
+        )
+        .await
+    }
+
+    /// A rig whose gateway runs in maintenance mode: ledger imports are accepted.
+    pub(super) async fn in_maintenance(case: &str) -> AdminRig {
+        AdminRig::build(case, InvitationCreation::Mounted, None, true, false).await
+    }
+
+    /// The rig of the sample runner (`admin_samples`): in maintenance mode, and the remote catalog
+    /// sources of a price catalog refresh and a beta header reload serve documents
+    /// (`admin_collab_remote`).
+    pub(super) async fn for_samples(case: &str) -> AdminRig {
+        AdminRig::build(case, InvitationCreation::Mounted, None, true, true).await
+    }
+
+    async fn build(
+        case: &str,
+        creation: InvitationCreation,
+        throttle: Option<litellm_app::admin::throttle::AdminThrottleConfig>,
+        maintenance: bool,
+        samples: bool,
+    ) -> AdminRig {
         let base = Base::new(case).await;
+        let remote = if samples {
+            Some(super::admin_collab_remote::start().await)
+        } else {
+            None
+        };
         let public_edge = edge(&[], true, None);
         let source = PgSnapshotSource::new(
             &base.pools,
             SecretValue::new(base._db.url()),
             format!("litellm-test-http-admin-{}", Ulid::new()),
         );
-        let (_reloader, snapshot) = Reloader::new(
+        let (mut reloader, snapshot) = Reloader::new(
             source,
             PgCatalogStore::new(&base.pools, Arc::new(UlidGen)),
             SystemClock,
@@ -195,6 +253,7 @@ impl AdminRig {
                 deadline: Duration::from_secs(120),
             },
         );
+        reloader.start().await.unwrap();
         let limiter = RedisLimiter::new(
             base.client.clone(),
             KeySpace::new(base.redis.prefix()),
@@ -204,7 +263,7 @@ impl AdminRig {
             Authenticator::new(
                 PgPrincipalRepo::new(&base.pools),
                 limiter,
-                snapshot,
+                snapshot.clone(),
                 SystemClock,
                 UlidGen,
                 AuthConfig {
@@ -243,22 +302,39 @@ impl AdminRig {
             OsSecretRng,
             BASE_URL,
         ));
+        let license_flows = Arc::new(LicenseApi::new(
+            Arc::clone(&base.service),
+            Arc::clone(&providers),
+        ));
         let (invitations, delivery) = build_onboarding(&base);
+        let api = Arc::new(ApiAuthenticator::new(Arc::clone(&authenticator)));
+        let oauth = crate::app::oauth::support::rig();
+        assert!(api.attach_admin_tokens(Arc::new(crate::app::oauth::admission::admission(&oauth))));
         let admin_auth = AdminAuth::new(
-            Arc::new(ApiAuthenticator::new(Arc::clone(&authenticator))),
+            Arc::clone(&api),
             Arc::clone(&base.sessions),
             public_edge.clone(),
         );
+        let admin_auth = match throttle {
+            Some(limits) => admin_auth.with_throttle(Arc::new(
+                litellm_app::admin::throttle::AdminThrottle::new(
+                    Arc::new(RedisLimiter::new(
+                        base.client.clone(),
+                        KeySpace::new(base.redis.prefix()),
+                        Duration::from_secs(30),
+                    )),
+                    limits,
+                ),
+            )),
+            None => admin_auth,
+        };
         let state = AdminState {
             auth: admin_auth.clone(),
             bootstrap: Arc::new(Bootstrapper::new(
                 Arc::clone(&authenticator),
                 Argon2Hasher::new(),
             )),
-            license: Arc::new(LicenseApi::new(
-                Arc::clone(&base.service),
-                Arc::clone(&providers),
-            )),
+            license: Arc::clone(&license_flows),
             providers,
             scim,
             domains: Arc::new(EmailDomains::new(
@@ -315,18 +391,66 @@ impl AdminRig {
             budgets,
             public_edge.clone(),
         );
-        let settings = Arc::new(litellm_app::admin::settings::SettingsAdmin::new(
-            litellm_infra_postgres::settings::PgSettingsRepo::new(&base.pools),
-            UlidGen,
-            gate(),
-            30,
-        ));
+        let billing_import_routes = litellm_api_http::admin::billing_import::router(
+            admin_auth.clone(),
+            Arc::new(litellm_app::admin::billing_import::BillingImport::new(
+                litellm_infra_postgres::billing::PgBillingRepo::new(
+                    &base.pools,
+                    litellm_infra_postgres::billing::BillingConfig {
+                        lease_ttl: Duration::from_secs(600),
+                        accrual_lookback_days: 7,
+                    },
+                    Arc::new(UlidGen),
+                ),
+                PgIdempotencyRepo::new(&base.pools),
+                UlidGen,
+                maintenance,
+                10,
+            )),
+            public_edge.clone(),
+        );
+        let settings = Arc::new(
+            litellm_app::admin::settings::SettingsAdmin::new(
+                litellm_infra_postgres::settings::PgSettingsRepo::new(&base.pools),
+                UlidGen,
+                gate(),
+                30,
+                Default::default(),
+            )
+            .with_global_groups(Arc::new(
+                litellm_infra_postgres::admin_models::PgModelAdminRepo::new(&base.pools),
+            )),
+        );
         let settings_routes = litellm_api_http::admin::settings::router(
             admin_auth.clone(),
             Arc::clone(&settings),
             public_edge.clone(),
         )
         .merge(litellm_api_http::admin::settings::public_router(settings));
+        let request_logs = Arc::new(litellm_app::admin::request_logs::RequestLogAdmin::new(
+            litellm_infra_postgres::request_log::PgRequestLogQuery::new(
+                &base.pools,
+                Duration::from_secs(10),
+            ),
+            Arc::new(RequestLogMask),
+            UlidGen,
+            SystemClock,
+        ));
+        let request_log_routes = litellm_api_http::admin::request_logs::router(
+            admin_auth.clone(),
+            request_logs,
+            public_edge.clone(),
+        )
+        .merge(litellm_api_http::admin::analytics::router(
+            admin_auth.clone(),
+            Arc::new(litellm_app::admin::analytics::AnalyticsAdmin::new(
+                litellm_infra_postgres::request_log::PgAnalytics::new(
+                    &base.pools,
+                    Duration::from_secs(10),
+                ),
+            )),
+            public_edge.clone(),
+        ));
         let key_views = Arc::new(litellm_app::admin::key_views::KeyViews::new(
             litellm_infra_postgres::admin_keys::PgKeyAdminRepo::new(&base.pools),
             PgIdempotencyRepo::new(&base.pools),
@@ -362,6 +486,16 @@ impl AdminRig {
                                     >(row.value)
                                     .ok()
                             });
+                        let hub = settings
+                            .get("hub", None, None)
+                            .await
+                            .map_err(|_| ())?
+                            .and_then(|row| {
+                                serde_json::from_value::<
+                                        litellm_domain::admin::settings::HubSettings,
+                                    >(row.value)
+                                    .ok()
+                            });
                         Ok(litellm_api_http::ui_config::UiConfigView {
                             theme: ui.as_ref().and_then(|u| u.theme.clone()),
                             banner: ui.as_ref().and_then(|u| u.banner.clone()),
@@ -383,7 +517,7 @@ impl AdminRig {
                                 .collect(),
                             bootstrap_initialized: auth.bootstrap_state().await.map_err(|_| ())?
                                 == litellm_ports::auth::BootstrapState::Initialized,
-                            public_catalog: false,
+                            public_catalog: hub.is_some_and(|h| h.public_catalog),
                             data_plane_base_url: String::new(),
                         })
                     })
@@ -391,22 +525,207 @@ impl AdminRig {
                 },
             )))
         };
-        let team_routes = litellm_api_http::admin::teams::router(
+        use litellm_api_http::admin as routes;
+        let tenancy_of = || {
+            litellm_app::admin::tenancy::Tenancy::new(
+                PgTenancyRepo::new(&base.pools),
+                UlidGen,
+                base.license.clone(),
+            )
+        };
+        let tenancy_admin = Arc::new(litellm_app::admin::tenancy::TenancyAdmin::new(
+            tenancy_of(),
+            litellm_infra_postgres::admin_tenancy::PgTenancyAdminRepo::new(&base.pools),
+            gate(),
+        ));
+        let team_routes = routes::teams::router(
             admin_auth.clone(),
-            Arc::new(litellm_app::admin::tenancy::TenancyAdmin::new(
-                litellm_app::admin::tenancy::Tenancy::new(
-                    PgTenancyRepo::new(&base.pools),
-                    UlidGen,
-                    base.license.clone(),
+            Arc::clone(&tenancy_admin),
+            public_edge.clone(),
+        )
+        .merge(routes::organizations::router(
+            admin_auth.clone(),
+            Arc::clone(&tenancy_admin),
+            public_edge.clone(),
+        ))
+        .merge(routes::projects::router(
+            admin_auth.clone(),
+            Arc::clone(&tenancy_admin),
+            public_edge.clone(),
+        ))
+        .merge(routes::members::router(
+            admin_auth.clone(),
+            tenancy_admin,
+            public_edge.clone(),
+        ))
+        .merge(routes::users::router(
+            admin_auth.clone(),
+            Arc::new(litellm_app::admin::users::UserAdmin::new(
+                tenancy_of(),
+                litellm_infra_postgres::admin_users::PgUserAdminRepo::new(&base.pools),
+                litellm_infra_postgres::admin_users::PgServiceAccountTagRepo::new(&base.pools),
+                3,
+            )),
+            Arc::new(litellm_app::admin::end_user_admin::EndUserAdmin::new(
+                tenancy_of(),
+                litellm_infra_postgres::admin_users::PgEndUserAdminRepo::new(&base.pools),
+                litellm_infra_postgres::end_users::PgEndUserRepo::new(
+                    &base.pools,
+                    Arc::new(UlidGen),
                 ),
-                litellm_infra_postgres::admin_tenancy::PgTenancyAdminRepo::new(&base.pools),
-                gate(),
+            )),
+            public_edge.clone(),
+        ))
+        .merge(routes::tenant_objects::router(
+            admin_auth.clone(),
+            Arc::new(litellm_app::admin::limits::LimitTemplateAdmin::new(
+                tenancy_of(),
+                litellm_infra_postgres::admin_limits::PgLimitTemplateRepo::new(&base.pools),
+            )),
+            Arc::new(litellm_app::admin::grants::GrantAdmin::new(
+                tenancy_of(),
+                litellm_infra_postgres::admin_grants::PgGrantAdminRepo::new(&base.pools),
+            )),
+            public_edge.clone(),
+        ))
+        .merge(routes::tenant_objects::roles_router(
+            admin_auth.clone(),
+            public_edge.clone(),
+        ));
+        let audit_routes = litellm_api_http::admin::audit::router(
+            admin_auth.clone(),
+            Arc::new(litellm_app::admin::audit::AuditAdmin::new(
+                litellm_infra_postgres::admin_audit::PgAuditReadRepo::new(&base.pools),
             )),
             public_edge.clone(),
         );
+        let spend_routes = litellm_api_http::admin::spend::router(
+            admin_auth.clone(),
+            Arc::new(litellm_app::admin::spend::SpendAdmin::new(
+                litellm_infra_postgres::spend_admin::PgSpendReadRepo::new(&base.pools),
+                PgTenancyRepo::new(&base.pools),
+            )),
+            public_edge.clone(),
+        )
+        .merge(litellm_api_http::admin::exports::router(
+            admin_auth.clone(),
+            Arc::new(litellm_app::admin::exports::ExportAdmin::new(
+                litellm_infra_postgres::spend_exports::PgSpendExports::new(&base.pools),
+                UlidGen,
+            )),
+            public_edge.clone(),
+        ))
+        .merge(litellm_api_http::admin::billing_ops::router(
+            admin_auth.clone(),
+            Arc::new(litellm_app::admin::billing_ops::BillingOpsAdmin::new(
+                litellm_infra_postgres::billing_ops::PgBillingOpsRepo::new(&base.pools),
+                litellm_app::billing::ManualResolution::new(
+                    litellm_infra_postgres::billing::PgBillingRepo::new(
+                        &base.pools,
+                        litellm_infra_postgres::billing::BillingConfig {
+                            lease_ttl: Duration::from_secs(600),
+                            accrual_lookback_days: 7,
+                        },
+                        Arc::new(UlidGen),
+                    ),
+                    litellm_domain::ids::InstanceId::new(Ulid::new()),
+                ),
+                PgIdempotencyRepo::new(&base.pools),
+                UlidGen,
+                litellm_util::redaction::SecretRedactor::new(16).unwrap(),
+                Arc::new(litellm_app::billing::HeartbeatWorkerCheck::new(
+                    litellm_infra_postgres::instances::PgInstanceRegistry::new(&base.pools),
+                    litellm_app::SystemClock,
+                    Duration::from_secs(600),
+                )),
+            )),
+            public_edge.clone(),
+        ));
+
+        let me_routes = litellm_api_http::admin::me::profile_router(
+            admin_auth.clone(),
+            Arc::new(litellm_app::admin::me::MeService::new(
+                PgTenancyRepo::new(&base.pools),
+                Arc::clone(&license_flows),
+            )),
+            public_edge.clone(),
+        );
+        let ops_routes = super::admin_ops::routes(
+            &base,
+            snapshot.clone(),
+            admin_auth.clone(),
+            public_edge.clone(),
+        );
+        let models_routes =
+            super::admin_models::routes(&base, admin_auth.clone(), public_edge.clone());
+        let health_routes = super::admin_models::legacy_routes::health_routes(
+            &base,
+            admin_auth.clone(),
+            public_edge.clone(),
+        );
+        let pricing_routes = super::admin_pricing::routes(
+            &base,
+            admin_auth.clone(),
+            public_edge.clone(),
+            remote.as_ref(),
+        );
+        let passthrough_routes =
+            super::admin_passthrough::routes(&base, admin_auth.clone(), public_edge.clone());
+        let workflow_routes = litellm_api_http::admin::workflows::router(
+            admin_auth.clone(),
+            Arc::new(litellm_app::platform::workflows::WorkflowService::new(
+                litellm_infra_postgres::workflows::PgWorkflowRepo::new(&base.pools),
+                UlidGen,
+            )),
+            public_edge.clone(),
+        );
+        let compliance_routes = litellm_api_http::admin::compliance::router(
+            admin_auth.clone(),
+            Arc::new(litellm_app::platform::compliance::ComplianceAdmin::new(
+                litellm_app::admin::spend::SpendAdmin::new(
+                    litellm_infra_postgres::spend_admin::PgSpendReadRepo::new(&base.pools),
+                    PgTenancyRepo::new(&base.pools),
+                ),
+                litellm_infra_postgres::compliance::PgComplianceRepo::new(&base.pools),
+            )),
+            public_edge.clone(),
+        );
+        let (plugin_routes, plugins) = super::admin_ui_plugins::routes(
+            &base,
+            admin_auth.clone(),
+            public_edge.clone(),
+            Arc::clone(&api),
+        );
+        let routing_subscription_routes = super::admin_routing_subscriptions::routes(
+            &base,
+            admin_auth.clone(),
+            public_edge.clone(),
+        );
+        let beta_header_routes = super::admin_branch_dependent_routes::beta_header_routes(
+            &base,
+            admin_auth.clone(),
+            public_edge.clone(),
+            remote.as_ref(),
+        );
+        let provider_budget_routes = super::admin_provider_budget_routes::routes(
+            &base,
+            admin_auth.clone(),
+            public_edge.clone(),
+        );
+        let (integration_routes, webhook) = crate::api_http::integrations::routes(
+            &base.pools,
+            Arc::new(gate()),
+            admin_auth.clone(),
+        )
+        .await;
+        let sandbox_runner = super::admin_mcp_stdio::FakeRunner::default();
         let app = admin_router(state)
+            .merge(workflow_routes)
+            .merge(compliance_routes)
+            .merge(me_routes)
+            .merge(ops_routes)
             .merge(playground_router(
-                admin_auth,
+                admin_auth.clone(),
                 Arc::clone(&playground_keys),
                 public_edge.clone(),
             ))
@@ -416,15 +735,118 @@ impl AdminRig {
                 public_edge.clone(),
             ))
             .merge(settings_routes)
+            .merge(request_log_routes)
             .merge(budget_routes)
+            .merge(spend_routes)
+            .merge(billing_import_routes)
             .merge(key_view_routes)
             .merge(team_routes)
+            .merge(audit_routes)
             .merge(ui_config_routes)
+            .merge(models_routes)
+            .merge(health_routes)
+            .merge(pricing_routes)
+            .merge(passthrough_routes)
+            .merge(plugin_routes)
+            .merge(routing_subscription_routes)
+            .merge(beta_header_routes)
+            .merge(provider_budget_routes)
+            .merge(super::admin_search_tools::routes(
+                &base,
+                admin_auth.clone(),
+                public_edge.clone(),
+            ))
+            .merge(super::admin_sandbox::routes(
+                &base,
+                admin_auth.clone(),
+                public_edge.clone(),
+            ))
+            .merge(super::admin_prompts::routes(
+                &base,
+                admin_auth.clone(),
+                public_edge.clone(),
+            ))
+            .merge(super::admin_claude_code_plugin_read::routes(
+                &base,
+                admin_auth.clone(),
+                public_edge.clone(),
+            ))
+            .merge(crate::http_mcp::admin_servers::routes(
+                &base,
+                admin_auth.clone(),
+                public_edge.clone(),
+            ))
+            .merge(crate::http_mcp::admin_catalog::routes(
+                &base,
+                admin_auth.clone(),
+                public_edge.clone(),
+            ))
+            .merge(crate::http_mcp::admin::sessions_routes(
+                &base,
+                admin_auth.clone(),
+                public_edge.clone(),
+            ))
+            .merge(super::admin_mcp_stdio::routes(
+                &base,
+                admin_auth.clone(),
+                public_edge.clone(),
+                sandbox_runner.clone(),
+            ))
+            .merge(crate::api_http::alerting::routes(
+                &base.pools,
+                Arc::new(gate()),
+                admin_auth.clone(),
+            ))
+            .merge(crate::api_http::guardrails::routes(
+                &base.pools,
+                gate(),
+                admin_auth.clone(),
+            ))
+            .merge(crate::api_http::guardrail_lists::routes(
+                &base.pools,
+                admin_auth.clone(),
+            ))
+            .merge(integration_routes)
+            .merge(super::admin_policies::rig_routes(
+                &base,
+                snapshot.clone(),
+                admin_auth.clone(),
+                public_edge.clone(),
+            ))
+            .merge(super::admin_policy_templates::rig_routes(
+                &base,
+                admin_auth.clone(),
+                public_edge.clone(),
+            ))
+            .merge(super::admin_collab_agents::routes(
+                &base,
+                snapshot.clone(),
+                admin_auth.clone(),
+                public_edge.clone(),
+            ))
+            .merge(super::admin_collab_resources::routes(
+                &base,
+                snapshot.clone(),
+                Arc::clone(&authenticator) as Arc<dyn litellm_app::auth::OwnerSeats>,
+                admin_auth.clone(),
+                public_edge.clone(),
+            ))
+            .merge(super::admin_collab_mcp::routes(
+                &base,
+                snapshot.clone(),
+                admin_auth.clone(),
+                public_edge.clone(),
+            ))
             .merge(public);
         AdminRig {
             base,
             app,
             delivery,
+            plugins,
+            oauth,
+            webhook,
+            sandbox_runner,
+            _remote: remote,
         }
     }
 
@@ -578,6 +1000,7 @@ impl AdminRig {
             rotation_interval: None,
             allowed_cidrs: None,
             allowed_routes: None,
+            allowed_cache_controls: None,
         };
         keys.create(
             &actor,
@@ -610,7 +1033,6 @@ fn oidc_body(name: &str) -> Value {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn bootstrap_then_login_then_manage() {
     bounded(async {
         let rig = AdminRig::new("admin_bootstrap_flow").await;
@@ -677,7 +1099,6 @@ async fn bootstrap_then_login_then_manage() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn csrf_required_for_cookie_writes_only() {
     bounded(async {
         let rig = AdminRig::new("admin_csrf").await;
@@ -734,7 +1155,6 @@ async fn csrf_required_for_cookie_writes_only() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn scim_token_plaintext_only_once() {
     bounded(async {
         let rig = AdminRig::new("admin_scim_token").await;
@@ -819,7 +1239,6 @@ async fn scim_token_plaintext_only_once() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn version_conflict_is_409() {
     bounded(async {
         let rig = AdminRig::new("admin_version_conflict").await;
@@ -875,7 +1294,6 @@ async fn version_conflict_is_409() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn lists_are_paged_by_cursor() {
     bounded(async {
         let rig = AdminRig::new("admin_paging").await;
@@ -918,7 +1336,6 @@ async fn lists_are_paged_by_cursor() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn legacy_jwt_mapping_and_sso_settings_parity() {
     bounded(async {
         let rig = AdminRig::new("admin_legacy_parity").await;
@@ -1122,7 +1539,6 @@ async fn legacy_jwt_mapping_and_sso_settings_parity() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn authorization_reads_rows_and_enforces_the_role_ceiling() {
     bounded(async {
         let rig = AdminRig::new("admin_authz_rows").await;
@@ -1264,7 +1680,6 @@ async fn authorization_reads_rows_and_enforces_the_role_ceiling() {
 /// organization-owned provider: platform_admin (yes, yes), platform_viewer (yes, no), org_admin of
 /// the owning org (yes, yes), every other role (no, no).
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_read_only_role_cannot_update_an_org_identity_provider() {
     bounded(async {
         let rig = AdminRig::new("admin_read_only_provider").await;
@@ -1374,7 +1789,6 @@ async fn a_read_only_role_cannot_update_an_org_identity_provider() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn mappings_settings_policy_guard_domains_and_links_are_served_through_the_admin_api() {
     bounded(async {
         let rig = AdminRig::new("admin_api_surface").await;
@@ -1510,4 +1924,36 @@ async fn mappings_settings_policy_guard_domains_and_links_are_served_through_the
         assert_eq!(merged.status(), StatusCode::NOT_FOUND);
     })
     .await;
+}
+
+/// Seals request log bodies with a reversible mask, so the tests can read stored bodies back
+/// through the API without a key hierarchy.
+pub(super) struct RequestLogMask;
+
+impl litellm_ports::blob::ChunkSealer for RequestLogMask {
+    fn seal<'a>(
+        &'a self,
+        _: litellm_domain::ids::TeamId,
+        _: &'a [u8],
+        plain: &'a [u8],
+    ) -> futures_util::future::BoxFuture<'a, Result<Vec<u8>, litellm_ports::blob::SealFailure>>
+    {
+        Box::pin(std::future::ready(Ok(plain
+            .iter()
+            .map(|b| b ^ 0x5a)
+            .collect())))
+    }
+
+    fn open<'a>(
+        &'a self,
+        _: litellm_domain::ids::TeamId,
+        _: &'a [u8],
+        sealed: &'a [u8],
+    ) -> futures_util::future::BoxFuture<'a, Result<Vec<u8>, litellm_ports::blob::SealFailure>>
+    {
+        Box::pin(std::future::ready(Ok(sealed
+            .iter()
+            .map(|b| b ^ 0x5a)
+            .collect())))
+    }
 }

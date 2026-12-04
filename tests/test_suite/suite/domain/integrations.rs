@@ -285,6 +285,7 @@ fn usage_event() -> UsageEvent {
         error: None,
         adjusts_event_id: None,
         controls: None,
+        imported: false,
         agent_actor_id: None,
         agent_target_id: None,
         agent_billing_id: None,

@@ -1,12 +1,16 @@
 mod catalog_sync;
+mod client_clippy;
+mod coverage_gate;
 mod db;
 mod deps;
 mod deps_p3;
+mod drill;
 mod gates;
 mod gen_guardrails;
-mod gen_integrations;
-mod guardrail_manifest;
+pub(crate) mod gen_integrations;
+pub(crate) mod guardrail_manifest;
 mod license;
+mod openapi_client;
 mod parity;
 mod release;
 pub(crate) mod release_check;

@@ -1,0 +1,46 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT c.request_type, mg.name AS model, c.alpha_delta, c.beta_delta, c.total_samples\n               FROM adaptive_router_cells c JOIN model_groups mg ON mg.id = c.model_group_id\n               WHERE c.router_profile_id = $1\n               ORDER BY c.request_type, mg.name",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "request_type",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "model",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "alpha_delta",
+        "type_info": "Float8"
+      },
+      {
+        "ordinal": 3,
+        "name": "beta_delta",
+        "type_info": "Float8"
+      },
+      {
+        "ordinal": 4,
+        "name": "total_samples",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "c6aa982c06eb108254fc762fab355e1a5b82c4141a0dcad40236701c2895eb9e"
+}

@@ -68,10 +68,16 @@ pub enum DriverKind {
     Hiddenlayer,
     Rubrik,
     Straiker,
+    Javelin,
+    Aim,
+    CatoNetworks,
+    LlmShieldProxy,
+    Pangea,
+    CrowdstrikeAidr,
 }
 
 impl DriverKind {
-    pub const ALL: [DriverKind; 62] = [
+    pub const ALL: [DriverKind; 68] = [
         DriverKind::McpEndUserPermission,
         DriverKind::McpJwtSigner,
         DriverKind::HideSecrets,
@@ -134,6 +140,12 @@ impl DriverKind {
         DriverKind::Hiddenlayer,
         DriverKind::Rubrik,
         DriverKind::Straiker,
+        DriverKind::Javelin,
+        DriverKind::Aim,
+        DriverKind::CatoNetworks,
+        DriverKind::LlmShieldProxy,
+        DriverKind::Pangea,
+        DriverKind::CrowdstrikeAidr,
     ];
 
     pub fn name(self) -> &'static str {
@@ -200,6 +212,12 @@ impl DriverKind {
             DriverKind::Hiddenlayer => "hiddenlayer",
             DriverKind::Rubrik => "rubrik",
             DriverKind::Straiker => "straiker",
+            DriverKind::Javelin => "javelin",
+            DriverKind::Aim => "aim",
+            DriverKind::CatoNetworks => "cato_networks",
+            DriverKind::LlmShieldProxy => "llm_shield_proxy",
+            DriverKind::Pangea => "pangea",
+            DriverKind::CrowdstrikeAidr => "crowdstrike_aidr",
         }
     }
 
@@ -272,6 +290,12 @@ impl DriverKind {
             "hiddenlayer" => Some(DriverKind::Hiddenlayer),
             "rubrik" => Some(DriverKind::Rubrik),
             "straiker" => Some(DriverKind::Straiker),
+            "javelin" => Some(DriverKind::Javelin),
+            "aim" => Some(DriverKind::Aim),
+            "cato_networks" => Some(DriverKind::CatoNetworks),
+            "llm_shield_proxy" => Some(DriverKind::LlmShieldProxy),
+            "pangea" => Some(DriverKind::Pangea),
+            "crowdstrike_aidr" => Some(DriverKind::CrowdstrikeAidr),
             _ => None,
         }
     }
@@ -340,6 +364,12 @@ impl DriverKind {
             DriverKind::Hiddenlayer => &[DataCategory::Content],
             DriverKind::Rubrik => &[DataCategory::Content],
             DriverKind::Straiker => &[DataCategory::Content],
+            DriverKind::Javelin => &[DataCategory::Content],
+            DriverKind::Aim => &[DataCategory::Content],
+            DriverKind::CatoNetworks => &[DataCategory::Content],
+            DriverKind::LlmShieldProxy => &[DataCategory::Content],
+            DriverKind::Pangea => &[DataCategory::Content],
+            DriverKind::CrowdstrikeAidr => &[DataCategory::Content],
         }
     }
 
@@ -407,6 +437,12 @@ impl DriverKind {
             DriverKind::Hiddenlayer => &[],
             DriverKind::Rubrik => &[],
             DriverKind::Straiker => &[],
+            DriverKind::Javelin => &[],
+            DriverKind::Aim => &[],
+            DriverKind::CatoNetworks => &[],
+            DriverKind::LlmShieldProxy => &[],
+            DriverKind::Pangea => &[],
+            DriverKind::CrowdstrikeAidr => &[],
         }
     }
 
@@ -474,6 +510,12 @@ impl DriverKind {
             DriverKind::Hiddenlayer => None,
             DriverKind::Rubrik => None,
             DriverKind::Straiker => None,
+            DriverKind::Javelin => None,
+            DriverKind::Aim => None,
+            DriverKind::CatoNetworks => None,
+            DriverKind::LlmShieldProxy => None,
+            DriverKind::Pangea => None,
+            DriverKind::CrowdstrikeAidr => None,
         }
     }
 
@@ -545,6 +587,12 @@ impl DriverKind {
             DriverKind::Hiddenlayer => None,
             DriverKind::Rubrik => None,
             DriverKind::Straiker => Some("https://api.prod.straiker.ai"),
+            DriverKind::Javelin => None,
+            DriverKind::Aim => Some("https://api.aim.security"),
+            DriverKind::CatoNetworks => Some("https://api.aisec.catonetworks.com"),
+            DriverKind::LlmShieldProxy => None,
+            DriverKind::Pangea => Some("https://ai-guard.aws.us.pangea.cloud"),
+            DriverKind::CrowdstrikeAidr => None,
         }
     }
 }

@@ -124,6 +124,7 @@ fn full_input() -> GuardrailInput {
             path: TextPath::new("/messages/0/content/1"),
             media_type: Some("image/png".to_owned()),
             size_bytes: Some(2048),
+            content: None,
         }],
         tools: vec![ToolDef {
             name: "lookup".to_owned(),
@@ -1019,6 +1020,7 @@ async fn contract_modes_and_inspects(make: fn(&Url) -> Case) {
         (caps.flag, "flag"),
         (caps.reversible_mask, "reversible_mask"),
         (caps.stream_incremental, "stream_incremental"),
+        (caps.adds_tools, "adds_tools"),
     ] {
         assert_eq!(flag, entry.capabilities.iter().any(|c| c == name), "{name}");
     }

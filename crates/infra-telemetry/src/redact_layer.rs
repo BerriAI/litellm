@@ -1,6 +1,7 @@
 use std::{fmt, io::Write};
 
 use litellm_util::redaction::{REDACTED, SecretRedactor};
+use regex::Regex;
 use serde_json::{Map, Value};
 use tracing::{
     Event, Subscriber,
@@ -9,8 +10,24 @@ use tracing::{
 };
 use tracing_subscriber::{Layer, fmt::MakeWriter, layer::Context, registry::LookupSpan};
 
+/// Library targets whose session ids (uuid text) are never written whole: the MCP transport library
+/// logs the id of every session it opens, which is the bearer handle of the downstream session.
+const SESSION_ID_TARGET_PREFIX: &str = "rmcp";
+
+/// A uuid in its canonical text form, the shape of every session id the transport library mints.
+pub(crate) const SESSION_ID_PATTERN: &str =
+    r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b";
+
+fn is_session_id_target(target: &str) -> bool {
+    target == SESSION_ID_TARGET_PREFIX
+        || target
+            .strip_prefix(SESSION_ID_TARGET_PREFIX)
+            .is_some_and(|rest| rest.starts_with("::"))
+}
+
 pub(crate) struct RedactJsonLayer<W> {
     pub(crate) redactor: SecretRedactor,
+    pub(crate) session_id: Regex,
     pub(crate) writer: W,
 }
 
@@ -21,23 +38,35 @@ struct SpanFields(Map<String, Value>);
 /// and a redaction failure becomes `REDACTED` (fail closed).
 struct FieldVisitor<'a> {
     redactor: &'a SecretRedactor,
+    /// Set for records of a target that logs session ids: every uuid in them becomes `REDACTED`.
+    session_id: Option<&'a Regex>,
     message: Option<String>,
     fields: Map<String, Value>,
 }
 
 impl<'a> FieldVisitor<'a> {
-    fn new(redactor: &'a SecretRedactor) -> Self {
+    fn new(redactor: &'a SecretRedactor, session_id: Option<&'a Regex>) -> Self {
         Self {
             redactor,
+            session_id,
             message: None,
             fields: Map::new(),
         }
     }
 
+    fn scrub_session_ids(&self, text: String) -> String {
+        match self.session_id {
+            Some(pattern) => pattern.replace_all(&text, REDACTED).into_owned(),
+            None => text,
+        }
+    }
+
     fn redact(&self, key: &str, text: &str) -> String {
-        self.redactor
+        let redacted = self
+            .redactor
             .try_redact_structured(Some(key), text)
-            .unwrap_or_else(|_| REDACTED.to_owned())
+            .unwrap_or_else(|_| REDACTED.to_owned());
+        self.scrub_session_ids(redacted)
     }
 
     /// Keeps a number or bool typed unless its key name makes the value a secret.
@@ -57,7 +86,7 @@ impl<'a> FieldVisitor<'a> {
                 .redactor
                 .try_redact(text)
                 .unwrap_or_else(|_| REDACTED.to_owned());
-            self.message = Some(redacted);
+            self.message = Some(self.scrub_session_ids(redacted));
         } else {
             let redacted = self.redact(field.name(), text);
             self.fields
@@ -94,6 +123,10 @@ impl Visit for FieldVisitor<'_> {
 }
 
 impl<W> RedactJsonLayer<W> {
+    fn session_id_filter(&self, target: &str) -> Option<&Regex> {
+        is_session_id_target(target).then_some(&self.session_id)
+    }
+
     fn write_line(&self, line: &Value)
     where
         W: for<'a> MakeWriter<'a>,
@@ -113,14 +146,21 @@ where
 {
     fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
         let Some(span) = ctx.span(id) else { return };
-        let mut visitor = FieldVisitor::new(&self.redactor);
+        let mut visitor = FieldVisitor::new(
+            &self.redactor,
+            self.session_id_filter(attrs.metadata().target()),
+        );
         attrs.record(&mut visitor);
         span.extensions_mut().insert(SpanFields(visitor.fields));
     }
 
     fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
         let Some(span) = ctx.span(id) else { return };
-        let mut visitor = FieldVisitor::new(&self.redactor);
+        let mut visitor = FieldVisitor::new(
+            &self.redactor,
+            ctx.span(id)
+                .and_then(|span| self.session_id_filter(span.metadata().target())),
+        );
         values.record(&mut visitor);
         if let Some(stored) = span.extensions_mut().get_mut::<SpanFields>() {
             stored.0.extend(visitor.fields);
@@ -128,9 +168,10 @@ where
     }
 
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
-        let mut visitor = FieldVisitor::new(&self.redactor);
-        event.record(&mut visitor);
         let metadata = event.metadata();
+        let mut visitor =
+            FieldVisitor::new(&self.redactor, self.session_id_filter(metadata.target()));
+        event.record(&mut visitor);
         let mut line = Map::new();
         line.insert(
             "timestamp".to_owned(),

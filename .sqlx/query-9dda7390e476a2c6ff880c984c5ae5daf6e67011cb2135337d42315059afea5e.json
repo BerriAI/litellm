@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT seq, octet_length(content) AS \"size!\", substring(content from 1 for 2) AS \"magic!\"\n             FROM spend_export_chunks ORDER BY seq",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "seq",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 1,
+        "name": "size!",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 2,
+        "name": "magic!",
+        "type_info": "Bytea"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "9dda7390e476a2c6ff880c984c5ae5daf6e67011cb2135337d42315059afea5e"
+}

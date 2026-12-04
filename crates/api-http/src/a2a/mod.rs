@@ -17,6 +17,7 @@ use tokio_util::task::TaskTracker;
 use url::Url;
 
 use crate::client_ip::TrustedProxies;
+use crate::request_log_mw::LogEdge;
 
 pub struct A2aApi<A: ApiAuthentication, S> {
     pub auth: Arc<A>,
@@ -33,6 +34,8 @@ pub struct A2aApi<A: ApiAuthentication, S> {
     pub tasks: TaskTracker,
     /// The parent of every call's cancellation token.
     pub shutdown: CancellationToken,
+    /// The request log (design §8.26): every card and call gets a record of the `a2a` surface.
+    pub request_log: Option<Arc<litellm_app::request_log::RequestLogHook>>,
 }
 
 /// The route an agent call is authenticated under: a key's route allowlist, the platform's
@@ -54,13 +57,21 @@ where
     A: ApiAuthentication + 'static,
     S: AgentCalls,
 {
+    let log = api
+        .request_log
+        .clone()
+        .map(|hook| LogEdge::new(hook, api.trusted_proxies.clone()));
     let router = CARD_PATHS.into_iter().fold(Router::new(), |router, path| {
         router.route(path, get(routes::card::<A, S>))
     });
-    INVOKE_PATHS
+    let router = INVOKE_PATHS
         .into_iter()
         .fold(router, |router, path| {
             router.route(path, post(routes::invoke::<A, S>))
         })
         .with_state(Arc::new(api))
+        .layer(axum::middleware::from_fn(
+            crate::request_log_mw::stamp_request_id,
+        ));
+    crate::request_log_mw::attach(router, log)
 }

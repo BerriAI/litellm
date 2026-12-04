@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO spend_rollups\n           (scope_type, scope_id, period_type, period_start, resource_kind, resource_id, provider,\n            cost, requests)\n         VALUES ($1, $2, 'day', DATE '2026-03-10', 'model_group', $3, 'openai', $4::text::numeric, 1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7b7a192e040a58f0d2b09ec125b5a6b8a87dbdc0ed7ec7538de073d35dcb66e6"
+}

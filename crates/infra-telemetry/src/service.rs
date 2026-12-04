@@ -5,11 +5,13 @@
 use std::time::Duration;
 
 use litellm_domain::alerting::{AlertType, Level};
+use litellm_domain::billing::UsageOrigin;
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::GuardrailStatus;
 use litellm_ports::telemetry::{
     AttemptOutcome, DeliveryOutcome, DeploymentLabel, MEDIA_IMAGES_GENERATED, MEDIA_VIDEO_SECONDS,
-    RequestLabels, ServiceMetrics, StatusClass, Suppressed,
+    PolicyResolutionOutcome, RequestLabels, ServiceMetrics, ShapeLabel, StatusClass,
+    SubCallOutcome, Suppressed,
 };
 use prometheus::{Counter, CounterVec, GaugeVec, HistogramOpts, HistogramVec, Opts, Registry};
 use rust_decimal::prelude::ToPrimitive;
@@ -160,6 +162,12 @@ pub(crate) struct ServiceFamilies {
     video_seconds: CounterVec,
     series_folded: CounterVec,
     session_summary_write_failures: Counter,
+    request_log_dropped: CounterVec,
+    request_log_written: Counter,
+    request_log_stream_body_over_bound: Counter,
+    subcalls: CounterVec,
+    policy_resolutions: CounterVec,
+    smart_routes: CounterVec,
 }
 
 impl ServiceFamilies {
@@ -251,8 +259,8 @@ impl ServiceFamilies {
             ratelimit_rejections: counter(
                 registry,
                 "litellm_ratelimit_rejections_total",
-                "Calls the rate limiter refused, by the kind of scope that refused.",
-                &["scope_type"],
+                "Calls the rate limiter refused, by refusing scope kind and admission shape.",
+                &["scope_type", "shape"],
             )?,
             dependency_latency: histogram(
                 registry,
@@ -290,6 +298,40 @@ impl ServiceFamilies {
                 registry,
                 "litellm_session_summary_write_failures_total",
                 "Session summary writes that failed or were dropped; the request itself was served.",
+            )?,
+            request_log_dropped: counter(
+                registry,
+                "litellm_request_log_dropped_total",
+                "Request log records dropped, by reason (queue_full, write_failed, shutdown).",
+                &["reason"],
+            )?,
+            request_log_written: plain_counter(
+                registry,
+                "litellm_request_log_written_total",
+                "Request log detail rows the writer stored.",
+            )?,
+            request_log_stream_body_over_bound: plain_counter(
+                registry,
+                "litellm_request_log_stream_body_over_bound_total",
+                "Streamed response bodies not kept by the request log because they outgrew the body bound.",
+            )?,
+            subcalls: counter(
+                registry,
+                "litellm_subcall_total",
+                "Booked subcalls by the origin of their usage and how they ended.",
+                &["origin", "outcome"],
+            )?,
+            policy_resolutions: counter(
+                registry,
+                "litellm_policy_resolution_total",
+                "Collections of the policies of a request by outcome.",
+                &["outcome"],
+            )?,
+            smart_routes: counter(
+                registry,
+                "litellm_smart_route_total",
+                "Smart router decisions by router type and cause.",
+                &["router_type", "cause"],
             )?,
         })
     }
@@ -416,7 +458,11 @@ impl ServiceMetrics for MetricsRegistry {
                 .with_label_values(&[provider])
                 .set(ratio),
             None => {
-                if let Err(error) = self.service.spend_capture_rate.remove_label_values(&[provider]) {
+                if let Err(error) = self
+                    .service
+                    .spend_capture_rate
+                    .remove_label_values(&[provider])
+                {
                     tracing::debug!(%error, provider, "capture rate series was not present");
                 }
             }
@@ -448,10 +494,10 @@ impl ServiceMetrics for MetricsRegistry {
         self.service.zero_cost.with_label_values(&[provider]).inc();
     }
 
-    fn ratelimit_rejected(&self, scope_type: &'static str) {
+    fn ratelimit_rejected(&self, scope_type: &'static str, shape: ShapeLabel) {
         self.service
             .ratelimit_rejections
-            .with_label_values(&[scope_type])
+            .with_label_values(&[scope_type, shape.label()])
             .inc();
     }
 
@@ -492,5 +538,55 @@ impl ServiceMetrics for MetricsRegistry {
 
     fn session_summary_write_failed(&self) {
         self.service.session_summary_write_failures.inc();
+    }
+
+    fn request_log_dropped(&self, reason: &'static str, records: u64) {
+        self.service
+            .request_log_dropped
+            .with_label_values(&[reason])
+            .inc_by(records as f64);
+    }
+
+    fn request_log_dropped_total(&self) -> u64 {
+        litellm_ports::request_log::DropReason::ALL
+            .iter()
+            .map(|reason| {
+                self.service
+                    .request_log_dropped
+                    .with_label_values(&[reason.name()])
+                    .get()
+            })
+            .sum::<f64>()
+            .to_u64()
+            .unwrap_or(0)
+    }
+
+    fn request_log_written(&self, rows: u64) {
+        self.service.request_log_written.inc_by(rows as f64);
+    }
+
+    fn request_log_stream_body_over_bound(&self) {
+        self.service.request_log_stream_body_over_bound.inc();
+    }
+
+    fn subcall(&self, origin: UsageOrigin, outcome: SubCallOutcome) {
+        self.service
+            .subcalls
+            .with_label_values(&[origin.name(), outcome.name()])
+            .inc();
+    }
+
+    fn policy_resolution(&self, outcome: PolicyResolutionOutcome) {
+        self.service
+            .policy_resolutions
+            .with_label_values(&[outcome.name()])
+            .inc();
+    }
+
+    fn smart_route(&self, router_type: &'static str, cause: &'static str) {
+        self.service
+            .smart_routes
+            .with_label_values(&[router_type, cause])
+            .inc();
     }
 }

@@ -7,13 +7,13 @@
 //! fixed code and message, the only caller text it can carry is the caller's own field path.
 
 use std::future::Future;
-use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::Arc;
 
+use crate::admin::extract::AdminAuthority;
 use axum::Router;
 use axum::body::{Body, to_bytes};
-use axum::extract::{ConnectInfo, Path, Request, State};
+use axum::extract::{Path, Request, State};
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -21,7 +21,6 @@ use http::{HeaderValue, StatusCode, header};
 use jiff::Timestamp;
 use litellm_app::auth::AuthError;
 use litellm_app::error::AppError;
-use litellm_app::identity::api_auth::ApiAuthentication;
 use litellm_app::integrations::{
     Actor, AdminError, AdminStore, Consent, CursorState, DLQ_PAGE_MAX, ExportCursor, ExportRun,
     IntegrationAdmin, IntegrationPatch, IntegrationRecord, IntegrationStatus, KindInfo,
@@ -36,8 +35,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use ulid::Ulid;
 
-use crate::auth::credentials;
-use crate::client_ip::{TrustedProxies, request_context};
+use crate::admin::{data_page_reply, data_reply, shape};
 use crate::error::ErrorProtocol;
 use crate::inference::fail;
 use crate::ops::json_response;
@@ -47,12 +45,9 @@ pub const MAX_BODY_BYTES: usize = 1_048_576;
 const PREFIX: &str = "/admin/v1";
 
 /// What the routes need besides the use cases.
-pub struct IntegrationsApi<A: ApiAuthentication, S> {
-    pub auth: Arc<A>,
+pub struct IntegrationsApi<A: AdminAuthority, S> {
+    pub auth: A,
     pub admin: Arc<IntegrationAdmin<S>>,
-    pub trusted_proxies: TrustedProxies,
-    pub identity_header_names: Vec<String>,
-    pub webhook_header_names: Vec<String>,
 }
 
 /// Everything a handler works with once the caller is authenticated.
@@ -161,19 +156,14 @@ fn admin_error(error: &AdminError) -> Response {
     }
 }
 
-async fn run<A, S, F, Fut>(
-    api: &IntegrationsApi<A, S>,
-    req: Request,
-    route: &'static str,
-    work: F,
-) -> Response
+async fn run<A, S, F, Fut>(api: &IntegrationsApi<A, S>, req: Request, work: F) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     F: FnOnce(Call<S>) -> Fut,
     Fut: Future<Output = Reply>,
 {
     let (parts, body) = req.into_parts();
-    let actor = match authenticate(api, &parts, route).await {
+    let actor = match authenticate(api, &parts).await {
         Ok(actor) => actor,
         Err(response) => return *response,
     };
@@ -192,30 +182,15 @@ where
 async fn authenticate<A, S>(
     api: &IntegrationsApi<A, S>,
     parts: &Parts,
-    route: &str,
 ) -> Result<Actor, Box<Response>>
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
 {
-    let refused = |error: AppError| Box::new(fail(&error, ErrorProtocol::OpenAi));
-    let creds = credentials(&parts.headers).map_err(|e| refused(e.into()))?;
-    let peer = parts
-        .extensions
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|connected| connected.0)
-        .ok_or_else(|| refused(AppError::Internal("the peer address is not available")))?;
-    let ctx = request_context(
-        parts,
-        peer,
-        &api.trusted_proxies,
-        route,
-        &api.identity_header_names,
-        &api.webhook_header_names,
-    );
     api.auth
-        .authenticate_admin(creds.as_ref(), &ctx)
+        .authenticate(parts)
         .await
-        .map_err(|e| refused(e.into()))
+        .map(|caller| caller.actor)
+        .map_err(|error| Box::new(error.into_response()))
 }
 
 async fn read_json<T: serde::de::DeserializeOwned>(body: Body) -> Result<T, Fault> {
@@ -293,36 +268,48 @@ fn timestamp(at: Timestamp) -> String {
     at.to_string()
 }
 
-fn scope_json(scope: &IntegrationScope) -> Value {
-    match scope {
-        IntegrationScope::Global => json!({ "type": "global" }),
-        IntegrationScope::Org(org) => json!({ "type": "org", "org_id": org.to_string() }),
-        IntegrationScope::Team { org, team } => {
-            json!({ "type": "team", "org_id": org.to_string(), "team_id": team.to_string() })
+fn scope_view(scope: &IntegrationScope) -> IntegrationScopeView {
+    let view = |kind: &str, org: Option<String>, team: Option<String>, key: Option<String>| {
+        IntegrationScopeView {
+            kind: kind.to_owned(),
+            org_id: org,
+            team_id: team,
+            key_id: key,
         }
-        IntegrationScope::Key { org, team, key } => json!({
-            "type": "key",
-            "org_id": org.to_string(),
-            "team_id": team.to_string(),
-            "key_id": key.to_string(),
-        }),
+    };
+    match scope {
+        IntegrationScope::Global => view("global", None, None, None),
+        IntegrationScope::Org(org) => view("org", Some(org.to_string()), None, None),
+        IntegrationScope::Team { org, team } => {
+            view("team", Some(org.to_string()), Some(team.to_string()), None)
+        }
+        IntegrationScope::Key { org, team, key } => view(
+            "key",
+            Some(org.to_string()),
+            Some(team.to_string()),
+            Some(key.to_string()),
+        ),
     }
 }
 
 fn record_json(rec: &IntegrationRecord) -> Value {
-    json!({
-        "id": rec.id.to_string(),
-        "kind": rec.kind.id(),
-        "scope": scope_json(&rec.scope),
-        "name": rec.name,
-        "enabled": rec.enabled,
-        "config": rec.config,
-        "credential_id": rec.credential_id.map(|c| c.to_string()),
-        "event_kinds": rec.event_kinds.iter().map(|k| k.as_str()).collect::<Vec<_>>(),
-        "suppress_inherited": rec.suppress_inherited,
-        "content": rec.content,
-        "version": rec.version,
-        "created_by": rec.created_by,
+    shape(&IntegrationView {
+        id: rec.id.to_string(),
+        kind: rec.kind.id().to_owned(),
+        scope: scope_view(&rec.scope),
+        name: rec.name.clone(),
+        enabled: rec.enabled,
+        config: rec.config.clone(),
+        credential_id: rec.credential_id.map(|c| c.to_string()),
+        event_kinds: rec
+            .event_kinds
+            .iter()
+            .map(|k| k.as_str().to_owned())
+            .collect(),
+        suppress_inherited: rec.suppress_inherited,
+        content: shape(&rec.content),
+        version: rec.version,
+        created_by: shape(&rec.created_by),
     })
 }
 
@@ -352,52 +339,60 @@ fn breaker_name(state: BreakerState) -> &'static str {
 }
 
 fn status_json(status: &IntegrationStatus) -> Value {
-    json!({
-        "enabled": status.enabled,
-        "state": state_name(status.state),
-        "cursor_seq": status.cursor_seq,
-        "watermark": status.watermark,
-        "lag": status.watermark.saturating_sub(status.cursor_seq),
-        "consecutive_failures": status.consecutive_failures,
-        "breaker": breaker_name(status.breaker),
-        "next_attempt_at": timestamp(status.next_attempt_at),
-        "last_error": status.last_error,
-        "dlq_depth": status.dlq_depth,
-        "gaps": status.gaps,
+    shape(&IntegrationStatusView {
+        enabled: status.enabled,
+        state: state_name(status.state).to_owned(),
+        cursor_seq: status.cursor_seq,
+        watermark: status.watermark,
+        lag: status.watermark.saturating_sub(status.cursor_seq),
+        consecutive_failures: status.consecutive_failures,
+        breaker: breaker_name(status.breaker).to_owned(),
+        next_attempt_at: timestamp(status.next_attempt_at),
+        last_error: status.last_error.clone(),
+        dlq_depth: status.dlq_depth,
+        gaps: status.gaps,
     })
 }
 
 fn kind_json(info: &KindInfo) -> Value {
-    json!({
-        "id": info.id,
-        "aliases": info.aliases,
-        "family": info.family,
-        "delivery": info.delivery,
-        "license_feature": info.feature,
-        "schema": info.schema,
+    shape(&IntegrationKindView {
+        id: info.id.to_owned(),
+        aliases: info
+            .aliases
+            .iter()
+            .map(|alias| (*alias).to_owned())
+            .collect(),
+        family: info.family.to_owned(),
+        delivery: info.delivery.to_owned(),
+        license_feature: info.feature.map(str::to_owned),
+        schema: info.schema.clone(),
     })
 }
 
 fn export_json(run: &ExportRun) -> Value {
-    json!({
-        "integration_id": run.integration_id.to_string(),
-        "window_start": timestamp(run.window_start),
-        "window_end": timestamp(run.window_end),
-        "status": run.status,
-        "rows": run.rows,
-        "started_at": timestamp(run.started_at),
-        "finished_at": run.finished_at.map(timestamp),
+    shape(&ExportRunView {
+        integration_id: run.integration_id.to_string(),
+        window_start: timestamp(run.window_start),
+        window_end: timestamp(run.window_end),
+        status: run.status.clone(),
+        rows: run.rows,
+        started_at: timestamp(run.started_at),
+        finished_at: run.finished_at.map(timestamp),
     })
 }
 
 fn consent_json(consent: &Consent) -> Value {
-    json!({
-        "org_id": consent.org.to_string(),
-        "target_kind": consent.target_kind.as_str(),
-        "target_id": consent.target_id.to_string(),
-        "data_categories": consent.data_categories.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
-        "consented_at": timestamp(consent.consented_at),
-        "consented_by": consent.consented_by,
+    shape(&PluginConsentView {
+        org_id: consent.org.to_string(),
+        target_kind: consent.target_kind.as_str().to_owned(),
+        target_id: consent.target_id.to_string(),
+        data_categories: consent
+            .data_categories
+            .iter()
+            .map(|c| c.as_str().to_owned())
+            .collect(),
+        consented_at: timestamp(consent.consented_at),
+        consented_by: shape(&consent.consented_by),
     })
 }
 
@@ -418,13 +413,23 @@ fn export_cursor_text(cursor: ExportCursor) -> String {
     )
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum ScopeBody {
+#[schema(as = IntegrationScopeBody)]
+pub(crate) enum ScopeBody {
     Global,
-    Org { org_id: OrgId },
-    Team { team_id: TeamId },
-    Key { key_id: ApiKeyId },
+    Org {
+        #[schema(value_type = String)]
+        org_id: OrgId,
+    },
+    Team {
+        #[schema(value_type = String)]
+        team_id: TeamId,
+    },
+    Key {
+        #[schema(value_type = String)]
+        key_id: ApiKeyId,
+    },
 }
 
 impl From<ScopeBody> for ScopeRef {
@@ -442,21 +447,26 @@ fn empty_config() -> Value {
     json!({})
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct CreateBody {
+#[schema(as = IntegrationCreateBody)]
+pub(crate) struct CreateBody {
     scope: ScopeBody,
     kind: String,
     name: String,
     #[serde(default = "empty_config")]
+    #[schema(value_type = Object)]
     config: Value,
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     credential_id: Option<CredentialId>,
     #[serde(default)]
     event_kinds: Vec<String>,
     #[serde(default)]
     suppress_inherited: bool,
+    /// `none`, `redacted` or `full`.
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     content: ContentMode,
 }
 
@@ -468,27 +478,34 @@ where
     Option::<T>::deserialize(deserializer).map(Some)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct PatchBody {
+#[schema(as = IntegrationPatchBody)]
+pub(crate) struct PatchBody {
     name: Option<String>,
+    #[schema(value_type = Option<Object>)]
     config: Option<Value>,
     #[serde(default, deserialize_with = "double_option")]
+    #[schema(value_type = Option<String>)]
     credential_id: Option<Option<CredentialId>>,
     event_kinds: Option<Vec<String>>,
     suppress_inherited: Option<bool>,
+    /// `none`, `redacted` or `full`.
+    #[schema(value_type = Option<String>)]
     content: Option<ContentMode>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct RewindBody {
+pub(crate) struct RewindBody {
     to_seq: u64,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct ConsentBody {
+#[schema(as = PluginConsentBody)]
+pub(crate) struct ConsentBody {
+    #[schema(value_type = String)]
     org_id: OrgId,
     target_kind: String,
     target_id: String,
@@ -503,10 +520,10 @@ type Api<A, S> = Arc<IntegrationsApi<A, S>>;
 
 async fn list_integrations<A, S>(State(api): State<Api<A, S>>, req: Request) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: AdminStore,
 {
-    run(&api, req, "/admin/v1/integrations", |call| async move {
+    run(&api, req, |call| async move {
         let query = ListQuery::parse(&call.parts)?;
         let after = query
             .cursor
@@ -516,10 +533,10 @@ where
         let page = call.admin.list(&call.actor, after, query.limit).await?;
         Ok(json_response(
             StatusCode::OK,
-            &json!({
-                "data": page.items.iter().map(record_json).collect::<Vec<_>>(),
-                "next_cursor": page.next.map(|id| id.to_string()),
-            }),
+            &data_page_reply(
+                page.items.iter().map(record_json).collect(),
+                page.next.map(|id| id.to_string()),
+            ),
         ))
     })
     .await
@@ -527,10 +544,10 @@ where
 
 async fn create_integration<A, S>(State(api): State<Api<A, S>>, req: Request) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: AdminStore,
 {
-    run(&api, req, "/admin/v1/integrations", |call| async move {
+    run(&api, req, |call| async move {
         let key = header_text(&call.parts, "idempotency-key").map(str::to_owned);
         let body: CreateBody = read_json(call.body).await?;
         let created = call
@@ -572,18 +589,13 @@ async fn get_integration<A, S>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: AdminStore,
 {
-    run(
-        &api,
-        req,
-        "/admin/v1/integrations/{id}",
-        |call| async move {
-            let rec = call.admin.get(&call.actor, parse_id(&id)?).await?;
-            Ok(record_response(StatusCode::OK, &rec))
-        },
-    )
+    run(&api, req, |call| async move {
+        let rec = call.admin.get(&call.actor, parse_id(&id)?).await?;
+        Ok(record_response(StatusCode::OK, &rec))
+    })
     .await
 }
 
@@ -593,36 +605,31 @@ async fn patch_integration<A, S>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: AdminStore,
 {
-    run(
-        &api,
-        req,
-        "/admin/v1/integrations/{id}",
-        |call| async move {
-            let id: IntegrationId = parse_id(&id)?;
-            let version = if_match(&call.parts)?;
-            let body: PatchBody = read_json(call.body).await?;
-            let rec = call
-                .admin
-                .update(
-                    &call.actor,
-                    id,
-                    version,
-                    IntegrationPatch {
-                        name: body.name,
-                        config: body.config,
-                        credential_id: body.credential_id,
-                        event_kinds: body.event_kinds,
-                        suppress_inherited: body.suppress_inherited,
-                        content: body.content,
-                    },
-                )
-                .await?;
-            Ok(record_response(StatusCode::OK, &rec))
-        },
-    )
+    run(&api, req, |call| async move {
+        let id: IntegrationId = parse_id(&id)?;
+        let version = if_match(&call.parts)?;
+        let body: PatchBody = read_json(call.body).await?;
+        let rec = call
+            .admin
+            .update(
+                &call.actor,
+                id,
+                version,
+                IntegrationPatch {
+                    name: body.name,
+                    config: body.config,
+                    credential_id: body.credential_id,
+                    event_kinds: body.event_kinds,
+                    suppress_inherited: body.suppress_inherited,
+                    content: body.content,
+                },
+            )
+            .await?;
+        Ok(record_response(StatusCode::OK, &rec))
+    })
     .await
 }
 
@@ -632,18 +639,13 @@ async fn delete_integration<A, S>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: AdminStore,
 {
-    run(
-        &api,
-        req,
-        "/admin/v1/integrations/{id}",
-        |call| async move {
-            call.admin.delete(&call.actor, parse_id(&id)?).await?;
-            Ok(StatusCode::NO_CONTENT.into_response())
-        },
-    )
+    run(&api, req, |call| async move {
+        call.admin.delete(&call.actor, parse_id(&id)?).await?;
+        Ok(StatusCode::NO_CONTENT.into_response())
+    })
     .await
 }
 
@@ -653,31 +655,26 @@ async fn test_integration<A, S>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: AdminStore,
 {
-    run(
-        &api,
-        req,
-        "/admin/v1/integrations/{id}/test",
-        |call| async move {
-            let summary = call.admin.test(&call.actor, parse_id(&id)?).await?;
-            let (delivered, phase) = match summary.verdict {
-                TestVerdict::Delivered => (true, None),
-                TestVerdict::Failed(phase) => (false, Some(phase)),
-            };
-            Ok(json_response(
-                StatusCode::OK,
-                &json!({
-                    "delivered": delivered,
-                    "phase": phase,
-                    "status": summary.status,
-                    "elapsed_ms": u64::try_from(summary.elapsed.as_millis()).unwrap_or(u64::MAX),
-                    "body": summary.body,
-                }),
-            ))
-        },
-    )
+    run(&api, req, |call| async move {
+        let summary = call.admin.test(&call.actor, parse_id(&id)?).await?;
+        let (delivered, phase) = match summary.verdict {
+            TestVerdict::Delivered => (true, None),
+            TestVerdict::Failed(phase) => (false, Some(phase)),
+        };
+        Ok(json_response(
+            StatusCode::OK,
+            &shape(&IntegrationTestReply {
+                delivered,
+                phase: shape(&phase),
+                status: summary.status,
+                elapsed_ms: u64::try_from(summary.elapsed.as_millis()).unwrap_or(u64::MAX),
+                body: summary.body,
+            }),
+        ))
+    })
     .await
 }
 
@@ -687,18 +684,13 @@ async fn integration_status<A, S>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: AdminStore,
 {
-    run(
-        &api,
-        req,
-        "/admin/v1/integrations/{id}/status",
-        |call| async move {
-            let status = call.admin.status(&call.actor, parse_id(&id)?).await?;
-            Ok(json_response(StatusCode::OK, &status_json(&status)))
-        },
-    )
+    run(&api, req, |call| async move {
+        let status = call.admin.status(&call.actor, parse_id(&id)?).await?;
+        Ok(json_response(StatusCode::OK, &status_json(&status)))
+    })
     .await
 }
 
@@ -708,18 +700,13 @@ async fn pause_integration<A, S>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: AdminStore,
 {
-    run(
-        &api,
-        req,
-        "/admin/v1/integrations/{id}/pause",
-        |call| async move {
-            let rec = call.admin.pause(&call.actor, parse_id(&id)?).await?;
-            Ok(record_response(StatusCode::OK, &rec))
-        },
-    )
+    run(&api, req, |call| async move {
+        let rec = call.admin.pause(&call.actor, parse_id(&id)?).await?;
+        Ok(record_response(StatusCode::OK, &rec))
+    })
     .await
 }
 
@@ -729,18 +716,13 @@ async fn resume_integration<A, S>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: AdminStore,
 {
-    run(
-        &api,
-        req,
-        "/admin/v1/integrations/{id}/resume",
-        |call| async move {
-            let rec = call.admin.resume(&call.actor, parse_id(&id)?).await?;
-            Ok(record_response(StatusCode::OK, &rec))
-        },
-    )
+    run(&api, req, |call| async move {
+        let rec = call.admin.resume(&call.actor, parse_id(&id)?).await?;
+        Ok(record_response(StatusCode::OK, &rec))
+    })
     .await
 }
 
@@ -750,23 +732,20 @@ async fn rewind_integration<A, S>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: AdminStore,
 {
-    run(
-        &api,
-        req,
-        "/admin/v1/integrations/{id}/rewind",
-        |call| async move {
-            let id: IntegrationId = parse_id(&id)?;
-            let body: RewindBody = read_json(call.body).await?;
-            call.admin.rewind(&call.actor, id, body.to_seq).await?;
-            Ok(json_response(
-                StatusCode::OK,
-                &json!({ "cursor_seq": body.to_seq }),
-            ))
-        },
-    )
+    run(&api, req, |call| async move {
+        let id: IntegrationId = parse_id(&id)?;
+        let body: RewindBody = read_json(call.body).await?;
+        call.admin.rewind(&call.actor, id, body.to_seq).await?;
+        Ok(json_response(
+            StatusCode::OK,
+            &shape(&IntegrationRewindReply {
+                cursor_seq: body.to_seq,
+            }),
+        ))
+    })
     .await
 }
 
@@ -776,37 +755,32 @@ async fn list_dead_letters<A, S>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: AdminStore,
 {
-    run(
-        &api,
-        req,
-        "/admin/v1/integrations/{id}/dlq",
-        |call| async move {
-            let query = ListQuery::parse(&call.parts)?;
-            let limit = query.limit.map(|limit| limit.min(DLQ_PAGE_MAX));
-            let entries = call
-                .admin
-                .dead_letters(&call.actor, parse_id(&id)?, limit)
-                .await?;
-            let data: Vec<Value> = entries
-                .iter()
-                .map(|view| {
-                    json!({
-                        "seq": view.seq,
-                        "event_id": view.entry.event.event_id.to_string(),
-                        "kind": view.entry.event.kind.as_str(),
-                        "reason": view.entry.reason,
-                        "attempts": view.entry.attempts,
-                        "parked_at": timestamp(view.entry.parked_at),
-                        "had_content": view.entry.had_content,
-                    })
+    run(&api, req, |call| async move {
+        let query = ListQuery::parse(&call.parts)?;
+        let limit = query.limit.map(|limit| limit.min(DLQ_PAGE_MAX));
+        let entries = call
+            .admin
+            .dead_letters(&call.actor, parse_id(&id)?, limit)
+            .await?;
+        let data: Vec<Value> = entries
+            .iter()
+            .map(|view| {
+                shape(&DeadLetterEntryView {
+                    seq: view.seq,
+                    event_id: view.entry.event.event_id.to_string(),
+                    kind: view.entry.event.kind.as_str().to_owned(),
+                    reason: shape(&view.entry.reason),
+                    attempts: shape(&view.entry.attempts),
+                    parked_at: timestamp(view.entry.parked_at),
+                    had_content: view.entry.had_content,
                 })
-                .collect();
-            Ok(json_response(StatusCode::OK, &json!({ "data": data })))
-        },
-    )
+            })
+            .collect();
+        Ok(json_response(StatusCode::OK, &data_reply(data)))
+    })
     .await
 }
 
@@ -816,24 +790,22 @@ async fn replay_dead_letter<A, S>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: AdminStore,
 {
-    run(
-        &api,
-        req,
-        "/admin/v1/integrations/{id}/dlq/{seq}/replay",
-        |call| async move {
-            let outcome = call
-                .admin
-                .replay_dead_letter(&call.actor, parse_id(&id)?, seq)
-                .await?;
-            Ok(json_response(
-                StatusCode::OK,
-                &json!({ "replayed": true, "content_expired": outcome.content_expired }),
-            ))
-        },
-    )
+    run(&api, req, |call| async move {
+        let outcome = call
+            .admin
+            .replay_dead_letter(&call.actor, parse_id(&id)?, seq)
+            .await?;
+        Ok(json_response(
+            StatusCode::OK,
+            &shape(&DeadLetterReplayReply {
+                replayed: true,
+                content_expired: outcome.content_expired,
+            }),
+        ))
+    })
     .await
 }
 
@@ -843,46 +815,36 @@ async fn discard_dead_letter<A, S>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: AdminStore,
 {
-    run(
-        &api,
-        req,
-        "/admin/v1/integrations/{id}/dlq/{seq}/discard",
-        |call| async move {
-            call.admin
-                .discard_dead_letter(&call.actor, parse_id(&id)?, seq)
-                .await?;
-            Ok(StatusCode::NO_CONTENT.into_response())
-        },
-    )
+    run(&api, req, |call| async move {
+        call.admin
+            .discard_dead_letter(&call.actor, parse_id(&id)?, seq)
+            .await?;
+        Ok(StatusCode::NO_CONTENT.into_response())
+    })
     .await
 }
 
 async fn integration_kinds<A, S>(State(api): State<Api<A, S>>, req: Request) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: AdminStore,
 {
-    run(
-        &api,
-        req,
-        "/admin/v1/integration-kinds",
-        |call| async move {
-            let kinds: Vec<Value> = call.admin.kinds().iter().map(kind_json).collect();
-            Ok(json_response(StatusCode::OK, &json!({ "data": kinds })))
-        },
-    )
+    run(&api, req, |call| async move {
+        let kinds: Vec<Value> = call.admin.kinds().iter().map(kind_json).collect();
+        Ok(json_response(StatusCode::OK, &data_reply(kinds)))
+    })
     .await
 }
 
 async fn list_exports<A, S>(State(api): State<Api<A, S>>, req: Request) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: AdminStore,
 {
-    run(&api, req, "/admin/v1/exports", |call| async move {
+    run(&api, req, |call| async move {
         let query = ListQuery::parse(&call.parts)?;
         let after = query.cursor.as_deref().map(export_cursor).transpose()?;
         let page = call
@@ -891,10 +853,10 @@ where
             .await?;
         Ok(json_response(
             StatusCode::OK,
-            &json!({
-                "data": page.items.iter().map(export_json).collect::<Vec<_>>(),
-                "next_cursor": page.next.map(export_cursor_text),
-            }),
+            &data_page_reply(
+                page.items.iter().map(export_json).collect(),
+                page.next.map(export_cursor_text),
+            ),
         ))
     })
     .await
@@ -906,18 +868,13 @@ async fn run_export<A, S>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: AdminStore,
 {
-    run(
-        &api,
-        req,
-        "/admin/v1/exports/{integration_id}/run",
-        |call| async move {
-            call.admin.run_export(&call.actor, parse_id(&id)?).await?;
-            Ok(StatusCode::ACCEPTED.into_response())
-        },
-    )
+    run(&api, req, |call| async move {
+        call.admin.run_export(&call.actor, parse_id(&id)?).await?;
+        Ok(StatusCode::ACCEPTED.into_response())
+    })
     .await
 }
 
@@ -936,19 +893,19 @@ async fn get_policy<A, S>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: AdminStore,
 {
-    run(
-        &api,
-        req,
-        "/admin/v1/{owner}/{id}/logging-policy",
-        |call| async move {
-            let owner = policy_ref(call.parts.uri.path(), &id)?;
-            let policy = call.admin.logging_policy(&call.actor, owner).await?;
-            Ok(json_response(StatusCode::OK, &json!({ "policy": policy })))
-        },
-    )
+    run(&api, req, |call| async move {
+        let owner = policy_ref(call.parts.uri.path(), &id)?;
+        let policy = call.admin.logging_policy(&call.actor, owner).await?;
+        Ok(json_response(
+            StatusCode::OK,
+            &shape(&LoggingPolicyReply {
+                policy: shape(&policy),
+            }),
+        ))
+    })
     .await
 }
 
@@ -958,35 +915,35 @@ async fn put_policy<A, S>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: AdminStore,
 {
-    run(
-        &api,
-        req,
-        "/admin/v1/{owner}/{id}/logging-policy",
-        |call| async move {
-            let owner = policy_ref(call.parts.uri.path(), &id)?;
-            let policy: Option<LoggingPolicy> = read_json(call.body).await?;
-            call.admin
-                .put_logging_policy(&call.actor, owner, policy.clone())
-                .await?;
-            Ok(json_response(StatusCode::OK, &json!({ "policy": policy })))
-        },
-    )
+    run(&api, req, |call| async move {
+        let owner = policy_ref(call.parts.uri.path(), &id)?;
+        let policy: Option<LoggingPolicy> = read_json(call.body).await?;
+        call.admin
+            .put_logging_policy(&call.actor, owner, policy.clone())
+            .await?;
+        Ok(json_response(
+            StatusCode::OK,
+            &shape(&LoggingPolicyReply {
+                policy: shape(&policy),
+            }),
+        ))
+    })
     .await
 }
 
 async fn list_consents<A, S>(State(api): State<Api<A, S>>, req: Request) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: AdminStore,
 {
-    run(&api, req, "/admin/v1/plugin-consents", |call| async move {
+    run(&api, req, |call| async move {
         let consents = call.admin.consents(&call.actor).await?;
         Ok(json_response(
             StatusCode::OK,
-            &json!({ "data": consents.iter().map(consent_json).collect::<Vec<_>>() }),
+            &data_reply(consents.iter().map(consent_json).collect()),
         ))
     })
     .await
@@ -994,10 +951,10 @@ where
 
 async fn put_consent<A, S>(State(api): State<Api<A, S>>, req: Request) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: AdminStore,
 {
-    run(&api, req, "/admin/v1/plugin-consents", |call| async move {
+    run(&api, req, |call| async move {
         let body: ConsentBody = read_json(call.body).await?;
         let consent = call
             .admin
@@ -1020,32 +977,27 @@ async fn delete_consent<A, S>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: AdminStore,
 {
-    run(
-        &api,
-        req,
-        "/admin/v1/plugin-consents/{org_id}/{target_kind}/{target_id}",
-        |call| async move {
-            call.admin
-                .delete_consent(
-                    &call.actor,
-                    parse_id(&org)?,
-                    consent_target(&kind)?,
-                    parse_ulid(&target)?,
-                )
-                .await?;
-            Ok(StatusCode::NO_CONTENT.into_response())
-        },
-    )
+    run(&api, req, |call| async move {
+        call.admin
+            .delete_consent(
+                &call.actor,
+                parse_id(&org)?,
+                consent_target(&kind)?,
+                parse_ulid(&target)?,
+            )
+            .await?;
+        Ok(StatusCode::NO_CONTENT.into_response())
+    })
     .await
 }
 
 /// The `/admin/v1` routes of integrations.
 pub fn router<A, S>(api: IntegrationsApi<A, S>) -> Router
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: AdminStore,
 {
     let p = |path: &str| format!("{PREFIX}{path}");
@@ -1116,4 +1068,172 @@ where
             axum::routing::delete(delete_consent::<A, S>),
         )
         .with_state(Arc::new(api))
+}
+
+/// Where an integration applies: `type` is `global`, `org`, `team` or `key`, with the ids of the
+/// levels down to it.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct IntegrationScopeView {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
+}
+
+/// An integration destination; the response also carries its version as `ETag`.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct IntegrationView {
+    pub id: String,
+    pub kind: String,
+    pub scope: IntegrationScopeView,
+    pub name: String,
+    pub enabled: bool,
+    #[schema(value_type = Object)]
+    pub config: Value,
+    pub credential_id: Option<String>,
+    pub event_kinds: Vec<String>,
+    pub suppress_inherited: bool,
+    #[schema(value_type = String)]
+    pub content: Value,
+    pub version: u64,
+    #[schema(value_type = Option<String>)]
+    pub created_by: Value,
+}
+
+/// The result of sending a test event; `phase` names where a failed delivery stopped.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct IntegrationTestReply {
+    pub delivered: bool,
+    #[schema(value_type = Option<String>)]
+    pub phase: Value,
+    pub status: Option<u16>,
+    pub elapsed_ms: u64,
+    pub body: String,
+}
+
+/// Delivery state of an integration; `state` is `active`, `stalled`, `misconfigured` or
+/// `deferred_unlicensed` and `breaker` is `closed`, `open` or `half_open`.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct IntegrationStatusView {
+    pub enabled: bool,
+    pub state: String,
+    pub cursor_seq: u64,
+    pub watermark: u64,
+    pub lag: u64,
+    pub consecutive_failures: u32,
+    pub breaker: String,
+    pub next_attempt_at: String,
+    pub last_error: Option<String>,
+    pub dlq_depth: u64,
+    pub gaps: u64,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct IntegrationRewindReply {
+    pub cursor_seq: u64,
+}
+
+/// An event parked in the dead-letter queue.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct DeadLetterEntryView {
+    pub seq: u64,
+    pub event_id: String,
+    pub kind: String,
+    #[schema(value_type = String)]
+    pub reason: Value,
+    #[schema(value_type = u32)]
+    pub attempts: Value,
+    pub parked_at: String,
+    pub had_content: bool,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct DeadLetterReplayReply {
+    pub replayed: bool,
+    pub content_expired: bool,
+}
+
+/// A destination kind the gateway can deliver to, with the JSON schema of its `config`.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct IntegrationKindView {
+    pub id: String,
+    pub aliases: Vec<String>,
+    pub family: String,
+    pub delivery: String,
+    pub license_feature: Option<String>,
+    #[schema(value_type = Option<Object>)]
+    pub schema: Option<Value>,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct ExportRunView {
+    pub integration_id: String,
+    pub window_start: String,
+    pub window_end: String,
+    pub status: String,
+    pub rows: u64,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+}
+
+/// A redaction rule of a logging policy: `type` is `secrets`, `pii` (with `entities`) or `cel`
+/// (with `expr`).
+#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RedactionRuleBody {
+    Secrets,
+    Pii { entities: Vec<String> },
+    Cel { expr: String },
+}
+
+/// A logging policy as sent: every member defaults. `PUT` with `null` removes the policy.
+#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct LoggingPolicyBody {
+    /// `none`, `redacted` or `full`.
+    pub content: Option<String>,
+    pub redaction: Option<Vec<RedactionRuleBody>>,
+    pub max_content_bytes: Option<u32>,
+    pub retention_days: Option<u16>,
+    pub exclude_fields: Option<Vec<String>>,
+    pub redact_identity: Option<bool>,
+    pub header_allowlist: Option<Vec<String>>,
+    pub allow_request_override: Option<bool>,
+    pub allow_request_disable: Option<bool>,
+}
+
+/// A logging policy as stored.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct LoggingPolicyView {
+    pub content: String,
+    pub redaction: Vec<RedactionRuleBody>,
+    pub max_content_bytes: u32,
+    pub retention_days: u16,
+    pub exclude_fields: Vec<String>,
+    pub redact_identity: bool,
+    pub header_allowlist: Vec<String>,
+    pub allow_request_override: bool,
+    pub allow_request_disable: bool,
+}
+
+/// The policy an organization, team or key sets itself; `policy` is null when it sets none.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct LoggingPolicyReply {
+    #[schema(value_type = Option<LoggingPolicyView>)]
+    pub policy: Value,
+}
+
+/// An organization's consent to share data categories with a plugin target.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct PluginConsentView {
+    pub org_id: String,
+    pub target_kind: String,
+    pub target_id: String,
+    pub data_categories: Vec<String>,
+    pub consented_at: String,
+    #[schema(value_type = String)]
+    pub consented_by: Value,
 }

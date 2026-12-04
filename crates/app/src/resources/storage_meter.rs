@@ -244,6 +244,9 @@ impl<B: BillingRepo, C: Clock> StorageMeter<B, C> {
                     units: BTreeMap::from([(Meter::Storage(kind), quantity)]),
                     price_version: pricing.version,
                 },
+                // A fixed table price (`vector_store_cost_per_gb_per_day`, §8.18.7.5): no cost
+                // adjustment applies, the accrual is priced at the day it covers.
+                priced_at: day.start,
             },
             detail: UsageDetail::Service {
                 family: EndpointFamily::VectorStores,
