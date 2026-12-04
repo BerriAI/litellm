@@ -28,9 +28,9 @@ from litellm.proxy._types import (
     LiteLLM_UserTable,
     UserAPIKeyAuth,
 )
+from litellm.proxy.auth.user_api_key_auth import reserve_budget_after_common_checks
 from litellm.proxy.common_utils.timezone_utils import BudgetResetSettings, get_budget_window_reset_fields
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-from litellm.proxy.auth.user_api_key_auth import reserve_budget_after_common_checks
 from litellm.proxy.spend_tracking import budget_reservation
 from litellm.proxy.spend_tracking.budget_reservation import (
     DEFAULT_MAX_OUTPUT_TOKENS_FALLBACK,
