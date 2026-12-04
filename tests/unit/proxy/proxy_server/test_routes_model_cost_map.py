@@ -419,7 +419,24 @@ def test_cancel_model_cost_map_reload_no_db_500(client, auth_as, monkeypatch):
     with auth_as(LitellmUserRoles.PROXY_ADMIN):
         response = client.delete("/schedule/model_cost_map_reload")
     assert response.status_code == 500
-    assert "Database connection not available" in response.json().get("detail", "")
+    assert response.json()["detail"] == "Database connection not available"
+
+
+def test_cancel_model_cost_map_reload_db_timeout_names_the_error(client, auth_as, monkeypatch, mock_prisma):
+    import httpx
+
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import LitellmUserRoles
+
+    table = _attach_litellm_config(mock_prisma)
+    table.update_many = AsyncMock(side_effect=httpx.ReadTimeout(""))
+    monkeypatch.setattr(ps, "prisma_client", mock_prisma)
+
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        response = client.delete("/schedule/model_cost_map_reload")
+
+    assert response.status_code == 500
+    assert response.json()["detail"] == "Failed to cancel model cost map reload: ReadTimeout"
 
 
 # ---------------------------------------------------------------------------

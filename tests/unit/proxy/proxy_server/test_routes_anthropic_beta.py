@@ -175,7 +175,7 @@ def test_reload_anthropic_beta_headers_fetch_error_names_its_class(client, auth_
     prisma.db.litellm_config.upsert.assert_not_awaited()
 
 
-def test_reload_anthropic_beta_headers_db_timeout_names_the_error_and_the_config_this_worker_serves(client, auth_as, monkeypatch):
+def test_reload_anthropic_beta_headers_db_timeout_names_the_error_without_promising_other_workers(client, auth_as, monkeypatch):
     import httpx
 
     from litellm.proxy._types import LitellmUserRoles
@@ -191,9 +191,8 @@ def test_reload_anthropic_beta_headers_db_timeout_names_the_error_and_the_config
     assert response.status_code == 500
     assert response.json()["detail"] == (
         "Could not confirm that the anthropic beta headers reload was saved to the database (ReadTimeout). "
-        "The proxy worker that handled this request now serves the new beta headers configuration. Other workers "
-        "and pods switch to it only if the database write still completes, otherwise they keep their current beta "
-        "headers configuration until the next successful reload."
+        "The proxy worker that handled this request reloaded its beta headers configuration, and other workers "
+        "and pods may keep their current one."
     )
 
 
@@ -267,6 +266,34 @@ def test_schedule_anthropic_beta_headers_reload_missing_hours_422(client, auth_a
     assert "detail" in response.json()
 
 
+def test_schedule_anthropic_beta_headers_reload_no_db_returns_500(client, auth_as, monkeypatch):
+    from litellm.proxy._types import LitellmUserRoles
+
+    _install_prisma(monkeypatch, None)
+
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        response = client.post("/schedule/anthropic_beta_headers_reload", params={"hours": 6})
+
+    assert response.status_code == 500
+    assert response.json()["detail"] == "Database connection not available"
+
+
+def test_schedule_anthropic_beta_headers_reload_db_timeout_names_the_error(client, auth_as, monkeypatch):
+    import httpx
+
+    from litellm.proxy._types import LitellmUserRoles
+
+    prisma = _make_prisma_with_config()
+    prisma.db.litellm_config.upsert = AsyncMock(side_effect=httpx.ReadTimeout(""))
+    _install_prisma(monkeypatch, prisma)
+
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        response = client.post("/schedule/anthropic_beta_headers_reload", params={"hours": 6})
+
+    assert response.status_code == 500
+    assert response.json()["detail"] == "Failed to schedule anthropic beta headers reload: ReadTimeout"
+
+
 # ---------------------------------------------------------------------------
 # DELETE /schedule/anthropic_beta_headers_reload
 # ---------------------------------------------------------------------------
@@ -316,7 +343,23 @@ def test_cancel_anthropic_beta_headers_reload_no_db_returns_500(
         response = client.delete("/schedule/anthropic_beta_headers_reload")
 
     assert response.status_code == 500
-    assert "Database connection not available" in response.json().get("detail", "")
+    assert response.json()["detail"] == "Database connection not available"
+
+
+def test_cancel_anthropic_beta_headers_reload_db_timeout_names_the_error(client, auth_as, monkeypatch):
+    import httpx
+
+    from litellm.proxy._types import LitellmUserRoles
+
+    prisma = _make_prisma_with_config()
+    prisma.db.litellm_config.delete = AsyncMock(side_effect=httpx.ReadTimeout(""))
+    _install_prisma(monkeypatch, prisma)
+
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        response = client.delete("/schedule/anthropic_beta_headers_reload")
+
+    assert response.status_code == 500
+    assert response.json()["detail"] == "Failed to cancel anthropic beta headers reload: ReadTimeout"
 
 
 # ---------------------------------------------------------------------------

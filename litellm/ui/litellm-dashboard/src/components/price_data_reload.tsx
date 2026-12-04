@@ -225,6 +225,8 @@ const PriceDataReload: React.FC<PriceDataReloadProps> = ({
         await fetchSourceInfo();
       } else {
         toast.error(t("priceDataReload.toasts.reloadFailed"), { description: deriveErrorMessage(response) });
+        fetchReloadStatus();
+        fetchSourceInfo();
       }
     } catch (error) {
       console.error("Error reloading price data:", error);
@@ -255,7 +257,7 @@ const PriceDataReload: React.FC<PriceDataReloadProps> = ({
         setShowScheduleModal(false);
         await fetchReloadStatus();
       } else {
-        toast.fromError(t("priceDataReload.toasts.scheduleFailed"));
+        toast.error(t("priceDataReload.toasts.scheduleFailed"), { description: deriveErrorMessage(response) });
       }
     } catch (error) {
       console.error("Error scheduling reload:", error);
@@ -279,7 +281,7 @@ const PriceDataReload: React.FC<PriceDataReloadProps> = ({
         toast.success(t("priceDataReload.toasts.cancelSuccess"));
         await fetchReloadStatus();
       } else {
-        toast.fromError(t("priceDataReload.toasts.cancelFailed"));
+        toast.error(t("priceDataReload.toasts.cancelFailed"), { description: deriveErrorMessage(response) });
       }
     } catch (error) {
       console.error("Error cancelling reload:", error);

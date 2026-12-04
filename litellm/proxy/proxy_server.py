@@ -5527,15 +5527,6 @@ def _exception_reason(error: Exception) -> str:
     return f"{type(error).__name__}: {message}" if message else type(error).__name__
 
 
-def _unconfirmed_reload_detail(reloaded: str, served: str, error: Exception) -> str:
-    return (
-        f"Could not confirm that the {reloaded} reload was saved to the database ({_exception_reason(error)}). "
-        f"The proxy worker that handled this request now serves the new {served}. Other workers and pods switch "
-        f"to it only if the database write still completes, otherwise they keep their current {served} until "
-        "the next successful reload."
-    )
-
-
 def _websearch_handler_params(stored: Mapping[str, object]) -> dict[str, object]:
     """
     Translate stored web search interception settings into handler kwargs.
@@ -22891,7 +22882,13 @@ async def reload_model_cost_map(
                 _exception_reason(e),
             )
             raise HTTPException(
-                status_code=500, detail=_unconfirmed_reload_detail("model cost map", "pricing data", e)
+                status_code=500,
+                detail=(
+                    "Could not confirm that the model cost map reload was saved to the database "
+                    f"({_exception_reason(e)}). The proxy worker that handled this request now serves the new "
+                    "pricing data. Other workers and pods switch to it only if the database write still completes, "
+                    "otherwise they keep their current pricing data until the next successful reload."
+                ),
             ) from e
 
         verbose_proxy_logger.info("Model cost map reloaded successfully in current pod. Models count: %s", models_count)
@@ -22996,9 +22993,11 @@ async def cancel_model_cost_map_reload(
             "status": "success",
             "timestamp": utc_now().isoformat(),
         }
+    except HTTPException:
+        raise
     except Exception as e:
-        verbose_proxy_logger.exception("Failed to cancel model cost map reload: %s", e)
-        raise HTTPException(status_code=500, detail=f"Failed to cancel model cost map reload: {e}")
+        verbose_proxy_logger.exception("Failed to cancel model cost map reload: %s", _exception_reason(e))
+        raise HTTPException(status_code=500, detail=f"Failed to cancel model cost map reload: {_exception_reason(e)}")
 
 
 @router.get(
@@ -23163,7 +23162,11 @@ async def reload_anthropic_beta_headers(
             )
             raise HTTPException(
                 status_code=500,
-                detail=_unconfirmed_reload_detail("anthropic beta headers", "beta headers configuration", e),
+                detail=(
+                    "Could not confirm that the anthropic beta headers reload was saved to the database "
+                    f"({_exception_reason(e)}). The proxy worker that handled this request reloaded its beta headers "
+                    "configuration, and other workers and pods may keep their current one."
+                ),
             ) from e
         await invalidate_config_param("anthropic_beta_headers_reload_config")
 
@@ -23237,11 +23240,13 @@ async def schedule_anthropic_beta_headers_reload(
             "interval_hours": hours,
             "timestamp": datetime.utcnow().isoformat(),
         }
+    except HTTPException:
+        raise
     except Exception as e:
-        verbose_proxy_logger.exception("Failed to schedule anthropic beta headers reload: %s", e)
+        verbose_proxy_logger.exception("Failed to schedule anthropic beta headers reload: %s", _exception_reason(e))
         raise HTTPException(
             status_code=500,
-            detail=f"Failed to schedule anthropic beta headers reload: {e}",
+            detail=f"Failed to schedule anthropic beta headers reload: {_exception_reason(e)}",
         )
 
 
@@ -23282,11 +23287,13 @@ async def cancel_anthropic_beta_headers_reload(
             "status": "success",
             "timestamp": datetime.utcnow().isoformat(),
         }
+    except HTTPException:
+        raise
     except Exception as e:
-        verbose_proxy_logger.exception("Failed to cancel anthropic beta headers reload: %s", e)
+        verbose_proxy_logger.exception("Failed to cancel anthropic beta headers reload: %s", _exception_reason(e))
         raise HTTPException(
             status_code=500,
-            detail=f"Failed to cancel anthropic beta headers reload: {e}",
+            detail=f"Failed to cancel anthropic beta headers reload: {_exception_reason(e)}",
         )
 
 

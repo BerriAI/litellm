@@ -138,6 +138,19 @@ describe("PriceDataReload", () => {
     );
   });
 
+  it("shows the revision this worker loaded right after a reload it could not confirm", async () => {
+    const user = userEvent.setup();
+    vi.mocked(reloadModelCostMap).mockResolvedValue({ detail: "Could not confirm the save" } as never);
+    render(<PriceDataReload accessToken="sk-test" />);
+    expect(await screen.findByText("Pricing Data Source")).toBeInTheDocument();
+    vi.mocked(getModelCostMapSource).mockResolvedValue({ ...remoteSource, ...provenance } as never);
+
+    await user.click(screen.getByRole("button", { name: /Reload Price Data/ }));
+    await user.click(screen.getByRole("button", { name: "Yes" }));
+
+    expect(await screen.findByText("4273ec544726")).toBeInTheDocument();
+  });
+
   it("schedules periodic reloads using the selected interval", async () => {
     const user = userEvent.setup();
     vi.mocked(scheduleModelCostMapReload).mockResolvedValue({ status: "success" } as never);
@@ -152,6 +165,20 @@ describe("PriceDataReload", () => {
 
     await waitFor(() => expect(scheduleModelCostMapReload).toHaveBeenCalledWith("sk-test", 12));
     expect(toast.success).toHaveBeenCalledWith("Periodic reload scheduled for every 12 hours");
+  });
+
+  it("shows the proxy's reason when scheduling a periodic reload fails", async () => {
+    const user = userEvent.setup();
+    const detail = "Failed to schedule model cost map reload: ReadTimeout";
+    vi.mocked(scheduleModelCostMapReload).mockResolvedValue({ detail } as never);
+    render(<PriceDataReload accessToken="sk-test" />);
+
+    await user.click(screen.getByRole("button", { name: /Set Up Periodic Reload/ }));
+    await user.click(screen.getByRole("button", { name: "Schedule" }));
+
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith("Failed to schedule periodic reload", { description: detail }),
+    );
   });
 
   it.each(["-1", "1.5", "169"])("should reject an invalid periodic reload interval of %s hours", async (interval) => {
@@ -188,5 +215,19 @@ describe("PriceDataReload", () => {
 
     await waitFor(() => expect(cancelModelCostMapReload).toHaveBeenCalledWith("sk-test"));
     expect(toast.success).toHaveBeenCalledWith("Periodic reload cancelled successfully");
+  });
+
+  it("shows the proxy's reason when cancelling a periodic reload fails", async () => {
+    const user = userEvent.setup();
+    const detail = "Failed to cancel model cost map reload: ReadTimeout";
+    vi.mocked(getModelCostMapReloadStatus).mockResolvedValue(scheduledStatus);
+    vi.mocked(cancelModelCostMapReload).mockResolvedValue({ detail } as never);
+    render(<PriceDataReload accessToken="sk-test" />);
+
+    await user.click(await screen.findByRole("button", { name: /Cancel Periodic Reload/ }));
+
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith("Failed to cancel periodic reload", { description: detail }),
+    );
   });
 });
