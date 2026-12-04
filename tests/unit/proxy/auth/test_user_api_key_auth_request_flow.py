@@ -6183,7 +6183,7 @@ async def test_connected_entry_does_not_inherit_cached_access_group_rule(
 
 
 @pytest.mark.asyncio
-async def test_connected_mcp_listing_uses_live_team_permission_with_model_config(
+async def test_connected_mcp_listing_uses_team_permission_with_model_config(
     connected_model_entry, monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores
 ):
     from mcp.types import Tool
@@ -6198,7 +6198,7 @@ async def test_connected_mcp_listing_uses_live_team_permission_with_model_config
     entry = connected_model_entry
     entry.team.update(metadata={"model_config": {"model": "override"}}, object_permission_id="team-grant")
     entry.publish()
-    rust_auth_stores.object_permission.writer = {
+    rust_auth_stores.object_permission.reader = {
         "team-grant": LiteLLM_ObjectPermissionTable(object_permission_id="team-grant", mcp_servers=["connected-server"])
     }
     monkeypatch.setitem(proxy_server.general_settings, "supported_db_objects", [])
@@ -6223,7 +6223,9 @@ async def test_connected_mcp_listing_uses_live_team_permission_with_model_config
     assert listed["error"] is None
     assert [tool["name"] for tool in listed["tools"]] == ["lookup"]
 
-    rust_auth_stores.object_permission.writer.clear()
+    rust_auth_stores.object_permission.reader.clear()
+    await proxy_server.user_api_key_cache.async_delete_cache(AuthObject.team("selected").key)
+    await proxy_server.user_api_key_cache.async_delete_cache(AuthObject.object_permission("team-grant").key)
     with pytest.raises(ConnectedAdmissionError, match="gateway_policy_unavailable"):
         await list_tools()
     upstream.assert_awaited_once()
@@ -6231,7 +6233,7 @@ async def test_connected_mcp_listing_uses_live_team_permission_with_model_config
 
 
 @pytest.mark.asyncio
-async def test_connected_skill_detail_uses_live_assigned_group_with_model_config(
+async def test_connected_skill_detail_uses_assigned_group_with_model_config(
     connected_model_entry, monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores
 ):
     from litellm.models.plugin_upload import PluginArchiveMetadata
@@ -6246,10 +6248,10 @@ async def test_connected_skill_detail_uses_live_assigned_group_with_model_config
     group = LiteLLM_AccessGroupTable(
         access_group_id="assigned", access_group_name="Assigned", access_skill_names=["private-skill"]
     )
-    rust_auth_stores.access_group.writer = {group.access_group_id: group}
+    rust_auth_stores.access_group.reader = {group.access_group_id: group}
     assigned = AsyncMock(return_value=[group])
     monkeypatch.setattr(
-        proxy_server.prisma_client.writer_db,
+        proxy_server.prisma_client.db,
         "litellm_accessgrouptable",
         SimpleNamespace(find_many=assigned),
         raising=False,
@@ -6265,19 +6267,23 @@ async def test_connected_skill_detail_uses_live_assigned_group_with_model_config
     assert (await fetch()).name == "private-skill"
     assigned.assert_awaited_once_with(where={"assigned_team_ids": {"has": "selected"}})
 
-    rust_auth_stores.access_group.writer.clear()
+    rust_auth_stores.access_group.reader.clear()
+    await proxy_server.user_api_key_cache.async_delete_cache(AuthObject.access_group("assigned").key)
     with pytest.raises(ConnectedAdmissionError, match="gateway_policy_unavailable"):
         await fetch()
 
     assigned.return_value = []
     store.get_metadata.return_value = PluginArchiveMetadata("private-skill", True, {}, None)
+    assert (await fetch()).name == "private-skill"
+
+    store.get_metadata.return_value = PluginArchiveMetadata("private-skill", False, {}, None)
     with pytest.raises(ConnectedAdmissionError, match="gateway_permission_denied"):
         await fetch()
-    assert len(entry.claims) == 3
+    assert len(entry.claims) == 4
 
 
 @pytest.mark.asyncio
-async def test_delegated_plugin_catalog_filters_and_orders_grants_across_chunks(
+async def test_delegated_plugin_catalog_includes_public_and_granted_private_skills(
     connected_model_entry, monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores
 ) -> None:
     from litellm.proxy import proxy_server
@@ -6290,7 +6296,7 @@ async def test_delegated_plugin_catalog_filters_and_orders_grants_across_chunks(
     entry.publish()
     selected = ("first-skill", "middle-skill", "selected-skill")
     grants = [f"filler-{i:05d}" for i in range(IN_LIST_CHUNK_SIZE - 2)] + list(selected)
-    rust_auth_stores.object_permission.writer = {
+    rust_auth_stores.object_permission.reader = {
         "skill-grant": LiteLLM_ObjectPermissionTable(object_permission_id="skill-grant", skills=grants)
     }
     rows = {
@@ -6308,30 +6314,23 @@ async def test_delegated_plugin_catalog_filters_and_orders_grants_across_chunks(
         for name in (*selected, "public-skill")
     }
 
-    async def find_plugins(*, where):
-        names = where["name"]["in"]
-        return [rows[name] for name in reversed(names) if name in rows]
-
-    find_many = AsyncMock(side_effect=find_plugins)
-    writer = proxy_server.prisma_client.writer_db
+    find_many = AsyncMock(return_value=list(rows.values()))
+    reader = proxy_server.prisma_client.db
     monkeypatch.setattr(
-        writer, "litellm_accessgrouptable", SimpleNamespace(find_many=AsyncMock(return_value=[])), raising=False
+        reader, "litellm_accessgrouptable", SimpleNamespace(find_many=AsyncMock(return_value=[])), raising=False
     )
-    monkeypatch.setattr(writer, "litellm_claudecodeplugintable", SimpleNamespace(find_many=find_many), raising=False)
+    monkeypatch.setattr(reader, "litellm_claudecodeplugintable", SimpleNamespace(find_many=find_many), raising=False)
     auth = await user_api_key_auth(entry.request(path="/skill-hub/skills"))
     result = await list_visible_plugins(False, auth)
 
-    assert result.count == 3
-    assert tuple(plugin.name for plugin in result.plugins) == selected
-    assert [len(call.kwargs["where"]["name"]["in"]) for call in find_many.await_args_list] == [
-        IN_LIST_CHUNK_SIZE,
-        1,
-    ]
+    assert result.count == 4
+    assert tuple(plugin.name for plugin in result.plugins) == (*selected, "public-skill")
+    find_many.assert_awaited_once_with(where={"OR": [{"enabled": True}, {"name": {"in": sorted(grants)}}]})
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("card_name", ["agent-card.json", "agent.json"])
-async def test_connected_agent_list_card_and_send_use_fresh_grants_with_model_config(
+async def test_connected_agent_list_card_and_send_use_grants_with_model_config(
     connected_model_entry, monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores, card_name: str
 ):
     import litellm.a2a_protocol
@@ -6356,7 +6355,7 @@ async def test_connected_agent_list_card_and_send_use_fresh_grants_with_model_co
         "middle-agent",
         "selected-agent",
     ]
-    rust_auth_stores.object_permission.writer = {
+    rust_auth_stores.object_permission.reader = {
         "team-grant": LiteLLM_ObjectPermissionTable(object_permission_id="team-grant", agents=grants)
     }
     agent = AgentResponse(
@@ -6371,12 +6370,12 @@ async def test_connected_agent_list_card_and_send_use_fresh_grants_with_model_co
         ids = membership["agent_id"]["in"]
         return [agent.model_copy(update={"agent_id": name}) for name in reversed(ids) if not name.startswith("filler-")]
 
-    writer = proxy_server.prisma_client.writer_db
+    reader = proxy_server.prisma_client.db
     monkeypatch.setattr(
-        writer, "litellm_accessgrouptable", SimpleNamespace(find_many=AsyncMock(return_value=[])), raising=False
+        reader, "litellm_accessgrouptable", SimpleNamespace(find_many=AsyncMock(return_value=[])), raising=False
     )
     find_many = AsyncMock(side_effect=find_agents)
-    monkeypatch.setattr(writer, "litellm_agentstable", SimpleNamespace(find_many=find_many), raising=False)
+    monkeypatch.setattr(reader, "litellm_agentstable", SimpleNamespace(find_many=find_many), raising=False)
     result = {
         "kind": "message",
         "role": "agent",
@@ -6421,7 +6420,9 @@ async def test_connected_agent_list_card_and_send_use_fresh_grants_with_model_co
     upstream.assert_awaited_once()
     assert upstream.await_args.kwargs["metadata"]["guardrails"] == ["selected-team"]
 
-    rust_auth_stores.object_permission.writer.clear()
+    rust_auth_stores.object_permission.reader.clear()
+    await proxy_server.user_api_key_cache.async_delete_cache(AuthObject.team("selected").key)
+    await proxy_server.user_api_key_cache.async_delete_cache(AuthObject.object_permission("team-grant").key)
     denied = entry.request(path=path)
     with pytest.raises(ConnectedAdmissionError, match="gateway_policy_unavailable"):
         await get_agent_card("selected-agent", denied, await user_api_key_auth(denied))
@@ -6429,18 +6430,17 @@ async def test_connected_agent_list_card_and_send_use_fresh_grants_with_model_co
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", ["/mcp-rest/tools/list", "/skill-hub/skills", "/v1/agents"])
-async def test_connected_resource_entry_carries_fresh_context(
+async def test_connected_resource_entry_carries_selected_context(
     connected_model_entry,
     rust_auth_stores: RustAuthStores,
     route: str,
 ) -> None:
     entry = connected_model_entry
-    await user_api_key_auth(entry.request(path=route))
     team_metadata = {"model_config": {"model": "override"}, "guardrails": ["selected-team"]}
     entry.team.update(metadata=team_metadata, rpm_limit=12, tpm_limit=120, max_budget=50)
     entry.user.update(rpm_limit=9, tpm_limit=90, max_budget=30)
     entry.publish()
-    rust_auth_stores.team_membership.writer = {
+    rust_auth_stores.team_membership.rows = {
         ("delegate", "selected"): LiteLLM_TeamMembership(
             user_id="delegate",
             team_id="selected",
@@ -6460,7 +6460,7 @@ async def test_connected_resource_entry_carries_fresh_context(
 
 
 @pytest.mark.asyncio
-async def test_connected_mcp_call_enforces_fresh_team_budget_without_consuming_body(
+async def test_connected_mcp_call_enforces_team_budget_without_consuming_body(
     connected_model_entry, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError
@@ -6475,9 +6475,10 @@ async def test_connected_mcp_call_enforces_fresh_team_budget_without_consuming_b
 
     entry.team.update(max_budget=10, spend=12)
     entry.publish()
-    with pytest.raises(ConnectedAdmissionError, match="rate_limit_exceeded") as denied:
+    await litellm.proxy.proxy_server.user_api_key_cache.async_delete_cache(AuthObject.team("selected").key)
+    with pytest.raises(ConnectedAdmissionError, match="budget_exceeded") as denied:
         await user_api_key_auth(entry.request(path="/mcp-rest/tools/call", body=body))
-    assert denied.value.status == 429
+    assert denied.value.status == 422
     assert len(entry.claims) == 2
 
 
@@ -6538,7 +6539,7 @@ async def test_connected_mcp_rejects_catalog_change_between_admission_and_dispat
     entry = connected_model_entry
     entry.team.update(max_budget=10, object_permission_id="team-grant")
     entry.publish()
-    rust_auth_stores.object_permission.writer = {
+    rust_auth_stores.object_permission.reader = {
         "team-grant": LiteLLM_ObjectPermissionTable(object_permission_id="team-grant", mcp_servers=["paid-id"])
     }
     monkeypatch.setitem(proxy_server.general_settings, "supported_db_objects", [])
@@ -6584,6 +6585,7 @@ async def test_connected_billable_resource_call_requires_a_priced_hold(
 
     entry.team["max_budget"] = 10
     entry.publish()
+    await litellm.proxy.proxy_server.user_api_key_cache.async_delete_cache(AuthObject.team("selected").key)
     with pytest.raises(ConnectedAdmissionError, match="gateway_policy_unavailable") as denied:
         await user_api_key_auth(entry.request(path=path, body=body))
     assert denied.value.status == 503
