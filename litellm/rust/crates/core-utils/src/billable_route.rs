@@ -19,7 +19,7 @@ pub enum Category {
 
 /// The POST inference surface that writes a SpendLogs row on success, matched by suffix. A longer
 /// suffix comes before a shorter one it ends with, e.g. `/chat/completions` before `/completions`.
-const LLM_ROUTE_SUFFIXES: [&str; 20] = [
+const LLM_ROUTE_SUFFIXES: [&str; 21] = [
     "/chat/completions",
     "/completions",
     "/embeddings",
@@ -38,6 +38,8 @@ const LLM_ROUTE_SUFFIXES: [&str; 20] = [
     "/ocr",
     // `/v1/search` and `/v1/vector_stores/{id}/search`.
     "/search",
+    // `/v1/fetch` and `/v1/tools/fetch` (DeepSeek fetch).
+    "/fetch",
     "/rag/query",
     "/rag/ingest",
     // Gemini-native `/v1beta/models/{model}:generateContent`.
@@ -201,6 +203,8 @@ mod tests {
         Some((Category::Llm, ":generateContent"))
     )]
     #[case::vector_store_search("/v1/vector_stores/vs_1/search", Some((Category::Llm, "/search")))]
+    #[case::fetch("/v1/fetch", Some((Category::Llm, "/fetch")))]
+    #[case::tools_fetch("/v1/tools/fetch", Some((Category::Llm, "/fetch")))]
     #[case::assistants_messages_do_not_count("/v1/threads/thread_1/messages", None)]
     #[case::interactions("/v1beta/interactions", Some((Category::Llm, "/v1beta/interactions")))]
     #[case::interaction_read_does_not_count("/v1beta/interactions/abc", None)]
