@@ -213,6 +213,33 @@ fn the_family_crates_register_every_native_provider_and_every_compat_spec() {
     assert_eq!(ids(&registry), expected);
 }
 
+/// The server's AWS token source serves a stored `aws` credential to the providers of
+/// `SIGNED_PROVIDERS` (and sagemaker); an AWS adapter missing from it, as `strands_decider` once
+/// was, refuses every stored AWS credential of its deployments.
+#[test]
+fn every_adapter_of_the_aws_crate_takes_a_stored_aws_credential() {
+    let bedrock = BedrockDeps {
+        http: http(),
+        global_policy: loopback(),
+        prices: Arc::new(RealCatalog),
+        clock: Arc::new(FixedClock),
+        ids: Arc::new(Ulids),
+        estimate_margin_permille: 0,
+    };
+    let registered: BTreeSet<String> =
+        litellm_infra_providers_aws::all(bedrock, Arc::new(NoBetaPlacements))
+            .unwrap()
+            .iter()
+            .map(|ports| ports.provider().id().0)
+            .collect();
+    let signed: BTreeSet<String> = litellm_infra_providers_aws::SIGNED_PROVIDERS
+        .iter()
+        .map(|id| (*id).to_owned())
+        .collect();
+    assert_eq!(registered, signed);
+    assert!(signed.contains(litellm_infra_providers_aws::DECIDER_ID));
+}
+
 fn assembled() -> ProviderRegistry {
     ProviderRegistry::new(every_family(&builtin_specs())).unwrap()
 }
