@@ -7,6 +7,7 @@ import secrets
 import ssl
 import time
 import zipfile
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 from uuid import uuid4
@@ -16,7 +17,6 @@ import jwt
 import psycopg
 from psycopg import sql
 from cryptography.hazmat.primitives.asymmetric import ec
-from playwright.sync_api import sync_playwright
 
 from litellm.proxy.auth.connected_app_proofs import sha256_b64
 from litellm.proxy.utils import hash_password
@@ -40,9 +40,37 @@ def check(response, expected):
     return response
 
 
+def verify_mcp_permission_change(
+    http: httpx.Client,
+    team: str,
+    admin_headers: Mapping[str, str],
+    ordinary_headers: Mapping[str, str],
+    connected_headers: Callable[[], Mapping[str, str]],
+) -> None:
+    check(
+        http.post(
+            "/team/update",
+            headers=admin_headers,
+            json={"team_id": team, "object_permission": {"mcp_servers": ["no-mcp-servers"]}},
+        ),
+        200,
+    )
+    deadline = time.monotonic() + 30
+    while True:
+        ordinary_status = http.get("/mcp-rest/tools/list", headers=ordinary_headers).status_code
+        connected_status = http.get("/mcp-rest/tools/list", headers=connected_headers()).status_code
+        if ordinary_status == connected_status == 403:
+            return
+        assert ordinary_status in (200, 403) and connected_status in (200, 403)
+        assert time.monotonic() < deadline, (ordinary_status, connected_status)
+        time.sleep(0.25)
+
+
 def run(
     base, certificate, screenshots, model, *, peer=None, team_context=False, filesystem=None, skills=False, agent=False
 ):
+    from playwright.sync_api import sync_playwright
+
     installation = str(uuid4())
     user = f"connected-qualification-{installation}"
     email = f"{user}@example.test"
@@ -336,10 +364,19 @@ def run(
                 and set(tool["mcp_info"]) <= {"server_id", "server_name", "alias"}
                 for tool in listing["tools"]
             )
+            ordinary_key = check(
+                http.post("/key/generate", headers=admin, json={"user_id": user, "team_id": team, "duration": "15m"}),
+                200,
+            ).json()["key"]
+            ordinary_headers = {"Authorization": "Bearer " + ordinary_key}
+
+            ordinary_tools = check(http.get(list_path, headers=ordinary_headers), 200).json()["tools"]
+            assert {
+                tool["name"] for tool in ordinary_tools if tool["mcp_info"]["server_id"] == "qualification-filesystem"
+            } == {tool["name"] for tool in listing["tools"]}
             logger.info("Connected filesystem MCP tools with inputSchema: %d", len(listing["tools"]))
             tools = {tool["name"].rsplit("-", 1)[-1]: tool["name"] for tool in listing["tools"]}
             target = filesystem / f"{installation}.txt"
-            denied_target = filesystem / f"{installation}-denied.txt"
             marker = f"Connected Gateway filesystem qualification {installation}"
 
             def call(tool, arguments):
@@ -353,12 +390,13 @@ def run(
             assert written.get("isError") is False and target.read_text() == marker
             read = check(call("read_text_file", {"path": str(target)}), 200).json()
             assert read.get("isError") is False and any(part.get("text") == marker for part in read["content"])
-            with psycopg.connect(os.environ["DATABASE_URL"]) as db:
-                db.execute('UPDATE "LiteLLM_TeamTable" SET object_permission_id = NULL WHERE team_id = %s', (team,))
-            denied = check(call("write_file", {"path": str(denied_target), "content": marker}), 403)
-            assert denied.headers["x-litellm-connected-app-admission"] == "denied" and not denied_target.exists()
+            assert team is not None
+            verify_mcp_permission_change(http, team, admin, ordinary_headers, lambda: headers("GET", list_path, access))
+            check(http.post("/key/delete", headers=admin, json={"keys": [ordinary_key]}), 200)
             target.unlink()
-            logger.info("Connected MCP filesystem list, write, read, and removed team grant denial passed")
+            logger.info(
+                "MCP filesystem list, write, read, and ordinary/Connected catalog parity after grant removal passed"
+            )
 
         if model:
             listing = check(http.get("/v1/models", headers=headers("GET", "/v1/models", access)), 200).json()
