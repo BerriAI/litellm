@@ -535,6 +535,7 @@ def handle_realtime_stream_cost_calculation(
     custom_pricing_model: str | None = None,
     base_pricing_model: str | None = None,
     deployment_models: Sequence[str | None] = (),
+    token_model_info: ModelInfo | None = None,
 ) -> float:
     """
     Handles the cost calculation for realtime stream responses.
@@ -547,6 +548,8 @@ def handle_realtime_stream_cost_calculation(
             custom rates, tried ahead of the session-reported model
         base_pricing_model: the deployment's resolved base_model, tried ahead of the
             session-reported model but after custom rates
+        token_model_info: the deployment's own prices, used for the token costs in place of a
+            lookup when the deployment names a provider other than the call's
     """
     received_model: Final = next(
         (
@@ -563,11 +566,21 @@ def handle_realtime_stream_cost_calculation(
         received_model,
         litellm_model_name,
     )
-    input_cost_per_token, output_cost_per_token = _first_priced_realtime_token_costs(
-        potential_model_names=potential_model_names,
-        combined_usage_object=combined_usage_object,
-        custom_llm_provider=custom_llm_provider,
-        data_residency=data_residency,
+    input_cost_per_token, output_cost_per_token = (
+        generic_cost_per_token(
+            model=litellm_model_name,
+            usage=combined_usage_object,
+            custom_llm_provider=custom_llm_provider,
+            data_residency=data_residency,
+            model_info=token_model_info,
+        )
+        if token_model_info is not None
+        else _first_priced_realtime_token_costs(
+            potential_model_names=potential_model_names,
+            combined_usage_object=combined_usage_object,
+            custom_llm_provider=custom_llm_provider,
+            data_residency=data_residency,
+        )
     )
     transcription_cost: Final = (
         handle_realtime_transcription_cost_calculation(
@@ -576,6 +589,7 @@ def handle_realtime_stream_cost_calculation(
             litellm_model_name=litellm_model_name,
             custom_pricing_model=custom_pricing_model,
             addon_pricing_models=_transcription_addon_pricing_models(litellm_logging_obj),
+            deployment_model_info=token_model_info,
         )
         if any(r.get("type") == _TRANSCRIPTION_COMPLETED_EVENT_TYPE for r in results)
         else 0.0
@@ -731,6 +745,7 @@ def handle_realtime_transcription_cost_calculation(
     litellm_model_name: str,
     custom_pricing_model: str | None = None,
     addon_pricing_models: Sequence[str] = (),
+    deployment_model_info: ModelInfo | None = None,
 ) -> float:
     """
     Cost for realtime transcription sessions (e.g. gpt-realtime-whisper).
@@ -756,7 +771,11 @@ def handle_realtime_transcription_cost_calculation(
         {model: _cost_map_model_info(model, custom_llm_provider) for model in frozenset(m for _, m in clip_models)}
     )
     override_info: Final = (
-        _cost_map_model_info(custom_pricing_model, custom_llm_provider) if custom_pricing_model is not None else None
+        deployment_model_info
+        if deployment_model_info is not None
+        else _cost_map_model_info(custom_pricing_model, custom_llm_provider)
+        if custom_pricing_model is not None
+        else None
     )
     base_cost: Final = sum(
         (_transcription_usage_cost(dict(usage), model_infos[model], override_info) for usage, model in clip_models),

@@ -201,6 +201,7 @@ class MintedProxyCredential(LiteLLMBaseModel):
     expires_in: int = Field(gt=0)
     user_id: str = Field(min_length=1)
     team_id: str | None = None
+    user_role: str | None = None
 
 
 class MintProxyCredential(Protocol):
@@ -1571,6 +1572,7 @@ class _ProxyCredentialTokenResponse(TypedDict):
     refresh_token: NotRequired[ReadOnly[str]]
     user_id: ReadOnly[str]
     team_id: ReadOnly[str | None]
+    user_role: ReadOnly[str | None]
     issued_token_type: NotRequired[ReadOnly[_IssuedTokenType]]
     scope: NotRequired[ReadOnly[str]]
 
@@ -1587,7 +1589,8 @@ def proxy_credential_response(
     login`` stores (accepted on every proxy route with user and team attribution), and
     the refresh token is a gateway-sealed rotating token bound to the team the credential
     was minted for, so a renewal keeps the team the user consented to, and to the rotation
-    chain (``family``) the presented token belonged to. A token exchange also states
+    chain (``family``) the presented token belonged to. ``user_role`` is the role the credential
+    carries, so an application that signs people in here can follow it. A token exchange also states
     ``issued_token_type``, which RFC 8693 section 2.2.1 requires."""
     bound_principal: Final = principal.model_copy(update=MappingProxyType({"team_id": minted.team_id}))
     refresh: Final = mint_session_refresh_token(bound_principal, signing.keys, signing.now, family=family)
@@ -1600,6 +1603,7 @@ def proxy_credential_response(
         "refresh_token": refresh.token.get_secret_value(),
         "user_id": minted.user_id,
         "team_id": minted.team_id,
+        "user_role": minted.user_role,
     }
     credential: Final[_ProxyCredentialTokenResponse] = renewable if scope is None else {**renewable, "scope": scope}
     if issued_token_type is None:
@@ -1617,6 +1621,7 @@ def assertion_credential_response(minted: MintedProxyCredential, scope: str | No
         "expires_in": minted.expires_in,
         "user_id": minted.user_id,
         "team_id": minted.team_id,
+        "user_role": minted.user_role,
     }
     credential: Final[_ProxyCredentialTokenResponse] = unscoped if scope is None else {**unscoped, "scope": scope}
     return JSONResponse(status_code=200, content=credential, headers=TOKEN_NO_CACHE_HEADERS)

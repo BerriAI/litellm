@@ -39,6 +39,7 @@ def per_second_pricing_cost_from_info(
     model_info: ModelInfoBase,
     response_time_ms: float | None,
     audio_seconds: float = 0.0,
+    bills_audio_seconds: bool = False,
 ) -> tuple[float, float] | None:
     if has_token_or_tiered_pricing(model_info) or not _bills_wall_clock_seconds(model_info):
         return None
@@ -57,7 +58,7 @@ def per_second_pricing_cost_from_info(
 
     seconds: Final = (
         audio_seconds
-        if audio_seconds > 0 and model_info.get("mode") == "audio_transcription"
+        if bills_audio_seconds or (audio_seconds > 0 and model_info.get("mode") == "audio_transcription")
         else (response_time_ms or 0.0) / 1000
     )
     verbose_logger.debug(

@@ -36,6 +36,7 @@ from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.model_cost_table import published
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.llm_response_utils.response_metadata import update_response_metadata
+from litellm.litellm_core_utils.reasoning_effort_capability import declared_reasoning_efforts_for_model
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
     convert_to_model_response_object,
 )
@@ -2344,6 +2345,336 @@ def test_per_query_priced_rerank_deployment_completion_cost_is_nonzero():
     )
 
     assert cost == pytest.approx(3 * 0.001)
+
+
+def _priced_deployment_id(model: str, prices: Mapping[str, float], declared_provider: str | None) -> str:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "priced-deployment",
+                "litellm_params": {
+                    "model": model,
+                    "api_base": "https://example.invalid",
+                    "api_key": "<API_KEY>",
+                    **prices,
+                },
+                "model_info": {} if declared_provider is None else {"litellm_provider": declared_provider},
+            },
+        ]
+    )
+    return router.registry().all()[0]["model_info"]["id"]
+
+
+def _cross_provider_priced_deployment_id(
+    model: str, declared_provider: str, input_cost_per_token: float, output_cost_per_token: float
+) -> str:
+    return _priced_deployment_id(
+        model,
+        {"input_cost_per_token": input_cost_per_token, "output_cost_per_token": output_cost_per_token},
+        declared_provider,
+    )
+
+
+def _transcription_lasting(seconds: float | None, response_ms: float = 2000) -> TranscriptionResponse:
+    transcription: Final = TranscriptionResponse(text="hello")
+    setattr(transcription, "duration", seconds)
+    setattr(transcription, "_response_ms", response_ms)
+    return transcription
+
+
+@pytest.mark.parametrize("declared_provider", (None, "groq"))
+@pytest.mark.parametrize(
+    ("model", "prices", "call_type", "response", "prompt", "expected_cost"),
+    (
+        pytest.param(
+            "openai/whisper-1",
+            {"input_cost_per_second": 0.0007},
+            "transcription",
+            lambda: _transcription_lasting(5),
+            "",
+            5 * 0.0007,
+            id="transcription-per-second",
+        ),
+        pytest.param(
+            "openai/whisper-1",
+            {"input_cost_per_second": 0.0007},
+            "transcription",
+            lambda: _transcription_lasting(None, response_ms=4000),
+            "",
+            0.0,
+            id="transcription-without-audio-duration",
+        ),
+        pytest.param(
+            "openai/tts-1",
+            {"input_cost_per_character": 7e-5},
+            "speech",
+            lambda: HttpxBinaryResponseContent(httpx.Response(200, content=b"audio")),
+            "a" * 600,
+            600 * 7e-5,
+            id="speech-per-character",
+        ),
+        pytest.param(
+            "cohere/rerank-v4.0-pro",
+            {"input_cost_per_query": 0.0125},
+            "rerank",
+            lambda: RerankResponse(id="rerank", results=[], meta={"billed_units": {"search_units": 2}}),
+            "",
+            2 * 0.0125,
+            id="rerank-per-query",
+        ),
+        pytest.param(
+            "mistral/mistral-ocr-latest",
+            {"ocr_cost_per_page": 0.01, "input_cost_per_token": 1e-6},
+            "ocr",
+            lambda: _ocr_response("mistral-ocr-latest", pages_processed=4),
+            "",
+            4 * 0.01,
+            id="ocr-page-and-token-prices",
+        ),
+    ),
+)
+def test_non_chat_deployment_prices_apply_whatever_provider_it_declares(
+    declared_provider: str | None,
+    model: str,
+    prices: Mapping[str, float],
+    call_type: Literal["transcription", "speech", "rerank", "ocr"],
+    response: Callable[[], object],
+    prompt: str,
+    expected_cost: float,
+) -> None:
+    deployment_id: Final = _priced_deployment_id(model, prices, declared_provider)
+    call_provider, _, bare_model = model.partition("/")
+
+    cost: Final = completion_cost(
+        completion_response=response(),
+        model=bare_model,
+        custom_llm_provider=call_provider,
+        call_type=call_type,
+        prompt=prompt,
+        custom_pricing=True,
+        router_model_id=deployment_id,
+    )
+
+    assert cost == pytest.approx(expected_cost)
+
+
+@pytest.mark.parametrize(
+    ("call_provider", "declared_provider", "input_cost_per_token", "output_cost_per_token"),
+    (
+        ("anthropic", "deepseek", 2.1e-6, 8.4e-6),
+        ("anthropic", "bigmodel", 2.1e-6, 8.4e-6),
+        ("anthropic", "deepseek", 0.0, 0.0),
+        ("openai", "huggingface", 2.1e-6, 8.4e-6),
+        ("openai", "lemonade", 2.1e-6, 8.4e-6),
+        ("openai", "scaledown", 2.1e-6, 8.4e-6),
+    ),
+)
+def test_deployment_prices_apply_when_its_declared_provider_differs_from_the_call(
+    call_provider: str, declared_provider: str, input_cost_per_token: float, output_cost_per_token: float
+) -> None:
+    deployment_id: Final = _cross_provider_priced_deployment_id(
+        f"{call_provider}/deepseek-v4-flash", declared_provider, input_cost_per_token, output_cost_per_token
+    )
+
+    cost: Final = completion_cost(
+        completion_response=ModelResponse(usage=Usage(prompt_tokens=1000, completion_tokens=200, total_tokens=1200)),
+        model="deepseek-v4-flash",
+        custom_llm_provider=call_provider,
+        custom_pricing=True,
+        router_model_id=deployment_id,
+    )
+
+    assert cost == pytest.approx(1000 * input_cost_per_token + 200 * output_cost_per_token)
+
+
+def test_deployment_prices_apply_when_the_caller_names_no_provider() -> None:
+    deployment_id: Final = _cross_provider_priced_deployment_id("anthropic/deepseek-v4-flash", "deepseek", 2.1e-6, 8.4e-6)
+
+    cost: Final = completion_cost(
+        completion_response=ModelResponse(usage=Usage(prompt_tokens=1000, completion_tokens=200, total_tokens=1200)),
+        model="anthropic/deepseek-v4-flash",
+        custom_pricing=True,
+        router_model_id=deployment_id,
+    )
+
+    assert cost == pytest.approx(1000 * 2.1e-6 + 200 * 8.4e-6)
+
+
+def test_cross_provider_deployment_takes_the_discount_of_the_provider_serving_the_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "cost_discount_config", {"anthropic": 0.5, "deepseek": 0.25})
+    deployment_id: Final = _cross_provider_priced_deployment_id("anthropic/deepseek-v4-flash", "deepseek", 2e-6, 8e-6)
+
+    cost: Final = completion_cost(
+        completion_response=ModelResponse(usage=Usage(prompt_tokens=1000, completion_tokens=200, total_tokens=1200)),
+        model="deepseek-v4-flash",
+        custom_llm_provider="anthropic",
+        custom_pricing=True,
+        router_model_id=deployment_id,
+    )
+
+    assert cost == pytest.approx((1000 * 2e-6 + 200 * 8e-6) * 0.5)
+
+
+@pytest.mark.parametrize("declared_provider", (None, "azure"))
+def test_realtime_session_bills_the_deployment_prices_whatever_provider_it_declares(
+    declared_provider: str | None,
+) -> None:
+    deployment_id: Final = _priced_deployment_id(
+        "openai/gpt-realtime-2.1", {"input_cost_per_token": 3e-6, "output_cost_per_token": 9e-6}, declared_provider
+    )
+    session: Final = LiteLLMRealtimeStreamLoggingObject(
+        usage=Usage(prompt_tokens=1000, completion_tokens=200, total_tokens=1200),
+        results=[
+            {"type": "session.created", "session": {"model": "gpt-realtime-2.1"}},
+            {
+                "type": "response.done",
+                "response": {"usage": {"input_tokens": 1000, "output_tokens": 200, "total_tokens": 1200}},
+            },
+        ],
+    )
+
+    cost: Final = completion_cost(
+        completion_response=session,
+        model="gpt-realtime-2.1",
+        call_type=CallTypes.arealtime.value,
+        custom_llm_provider="openai",
+        custom_pricing=True,
+        router_model_id=deployment_id,
+    )
+
+    assert cost == pytest.approx(1000 * 3e-6 + 200 * 9e-6)
+
+
+@pytest.mark.parametrize("declared_provider", (None, "azure"))
+def test_realtime_transcription_bills_the_deployment_prices_whatever_provider_it_declares(
+    declared_provider: str | None,
+) -> None:
+    deployment_id: Final = _priced_deployment_id(
+        "openai/gpt-realtime-2.1",
+        {"input_cost_per_token": 3e-6, "output_cost_per_token": 9e-6, "input_cost_per_second": 1e-3},
+        declared_provider,
+    )
+    session: Final = LiteLLMRealtimeStreamLoggingObject(
+        usage=Usage(prompt_tokens=1000, completion_tokens=200, total_tokens=1200),
+        results=[
+            {
+                "type": "session.created",
+                "session": {"model": "gpt-realtime-2.1", "input_audio_transcription": {"model": "gpt-4o-transcribe"}},
+            },
+            {
+                "type": "conversation.item.input_audio_transcription.completed",
+                "usage": {"type": "duration", "seconds": 10},
+            },
+            {
+                "type": "response.done",
+                "response": {"usage": {"input_tokens": 1000, "output_tokens": 200, "total_tokens": 1200}},
+            },
+        ],
+    )
+
+    cost: Final = completion_cost(
+        completion_response=session,
+        model="gpt-realtime-2.1",
+        call_type=CallTypes.arealtime.value,
+        custom_llm_provider="openai",
+        custom_pricing=True,
+        router_model_id=deployment_id,
+    )
+
+    assert cost == pytest.approx(1000 * 3e-6 + 200 * 9e-6 + 10 * 1e-3)
+
+
+def _gpt_deployment_ids(*declared_providers: str | None) -> tuple[str, ...]:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "priced-deployment",
+                "litellm_params": {
+                    "model": "openai/gpt-6.2-sol",
+                    "api_key": "<API_KEY>",
+                    "input_cost_per_token": 1e-6,
+                    "output_cost_per_token": 2e-6,
+                },
+                "model_info": {} if declared_provider is None else {"litellm_provider": declared_provider},
+            }
+            for declared_provider in declared_providers
+        ]
+    )
+    return tuple(deployment["model_info"]["id"] for deployment in router.registry().all())
+
+
+def _gpt_cost(usage: Usage, service_tier: str | None, router_model_id: str | None) -> float:
+    return completion_cost(
+        completion_response=ModelResponse(usage=usage),
+        model="gpt-6.2-sol",
+        custom_llm_provider="openai",
+        custom_pricing=router_model_id is not None,
+        router_model_id=router_model_id,
+        service_tier=service_tier,
+    )
+
+
+@pytest.mark.parametrize(
+    ("usage", "service_tier"),
+    (
+        pytest.param(
+            Usage(
+                prompt_tokens=1000,
+                completion_tokens=200,
+                total_tokens=1200,
+                prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=800),
+            ),
+            None,
+            id="cached-tokens",
+        ),
+        pytest.param(
+            Usage(prompt_tokens=1000, completion_tokens=200, total_tokens=1200), "priority", id="priority-tier"
+        ),
+    ),
+)
+def test_a_deployment_declaring_another_provider_leaves_the_other_prices_of_its_model_alone(
+    usage: Usage, service_tier: str | None
+) -> None:
+    catalog_cost: Final = _gpt_cost(usage, service_tier, router_model_id=None)
+    (alone_id,) = _gpt_deployment_ids(None)
+    alone_cost: Final = _gpt_cost(usage, service_tier, router_model_id=alone_id)
+    _, after_foreign_id = _gpt_deployment_ids("azure", None)
+
+    assert _gpt_cost(usage, service_tier, router_model_id=after_foreign_id) == pytest.approx(alone_cost)
+    assert _gpt_cost(usage, service_tier, router_model_id=None) == pytest.approx(catalog_cost)
+
+
+@pytest.mark.parametrize("plain_sibling_first", (True, False))
+def test_a_deployment_declaring_another_provider_leaves_the_catalog_row_of_its_model_alone(
+    plain_sibling_first: bool,
+) -> None:
+    catalog_info: Final = dict(litellm.get_model_info("gpt-6.1-sol", custom_llm_provider="openai"))
+    plain: Final = {"model_name": "plain-deployment", "litellm_params": {"model": "openai/gpt-6.1-sol"}}
+    foreign: Final = {
+        "model_name": "foreign-deployment",
+        "litellm_params": {"model": "openai/gpt-6.1-sol"},
+        "model_info": {"litellm_provider": "azure", "max_input_tokens": 7, "supports_vision": False},
+    }
+
+    litellm.Router(model_list=[plain, foreign] if plain_sibling_first else [foreign, plain])
+
+    assert litellm.get_model_info("gpt-6.1-sol", custom_llm_provider="openai") == catalog_info
+
+
+def test_a_deployment_declaring_another_provider_still_describes_a_model_the_cost_map_lacks() -> None:
+    litellm.Router(
+        model_list=[
+            {
+                "model_name": "gateway-custom",
+                "litellm_params": {"model": "clf_ai_gateway/gateway-custom-model"},
+                "model_info": {"litellm_provider": "openai", "reasoning_effort_levels": ["high"]},
+            }
+        ]
+    )
+
+    assert declared_reasoning_efforts_for_model("gateway-custom-model", "clf_ai_gateway") == ("high",)
 
 
 @pytest.mark.parametrize(
@@ -8990,6 +9321,26 @@ def test_azure_transcription_without_usage_bills_only_tokens_while_openai_bills_
         "Azure lists only token prices for this model, https://azure.microsoft.com/en-us/pricing/details/azure-openai/ "
         "(per the 2026-10-28 review)"
     )
+
+
+def test_vertex_gemini_transcribe_bills_text_input_tokens_like_the_gemini_route(_local_model_cost_map: None) -> None:
+    def cost_of(provider: str, text_tokens: int) -> float:
+        transcript: Final = TranscriptionResponse(text="Four score and seven years ago")
+        transcript.usage = Usage(
+            prompt_tokens=440 + text_tokens,
+            completion_tokens=59,
+            total_tokens=499 + text_tokens,
+            prompt_tokens_details=PromptTokensDetailsWrapper(audio_tokens=440, text_tokens=text_tokens),
+        )
+        return completion_cost(
+            completion_response=transcript,
+            model=f"{provider}/gemini-3.5-transcribe",
+            custom_llm_provider=provider,
+            call_type="atranscription",
+        )
+
+    assert cost_of("vertex_ai", 26) > cost_of("vertex_ai", 0)
+    assert cost_of("vertex_ai", 26) == pytest.approx(cost_of("gemini", 26))
 
 
 def test_gpt_image_2_azure_cost_tracking():

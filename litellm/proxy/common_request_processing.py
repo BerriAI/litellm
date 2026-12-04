@@ -150,6 +150,7 @@ from litellm.litellm_core_utils.streaming_handler import (
     backfill_missing_cache_usage_fields,
 )
 from litellm.litellm_core_utils.tool_fields import DropPolicy, MalformedField, drop_policy, resolve_tool_fields
+from litellm.llms.a2a.common_utils import extract_text_from_a2a_response
 from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
 from litellm.proxy._types import LiteLLMRoutes, LitellmUserRoles, ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.anthropic_endpoints.answered_status import is_provider_overload, with_openai_overload_status
@@ -3182,6 +3183,12 @@ def _content_text(fields: Mapping[str, object]) -> str:
     return str(fields.get("content", ""))
 
 
+def _streamed_dict_text(proxy_logging_obj: ProxyLogging, fields: Mapping[str, object]) -> str:
+    if proxy_logging_obj.is_a2a_streaming_response(fields):
+        return extract_text_from_a2a_response(fields)
+    return _content_text(fields)
+
+
 def _hold_stream_failures(logging_obj: LiteLLMLoggingObj | None) -> None:
     if logging_obj is not None:
         logging_obj.hold_stream_failures()
@@ -6074,7 +6081,7 @@ class ProxyBaseLLMRequestProcessing:
                         except Exception:
                             pass
                     elif is_str_keyed_dict(chunk):
-                        str_so_far += str(chunk.get("content", ""))
+                        str_so_far += _streamed_dict_text(proxy_logging_obj, chunk)
 
                     model_name = request_data.get("model", "")
                     chunk = process_chunk_with_cost_injection(

@@ -58,6 +58,18 @@ SEARCH_CALL_TYPES: Final = frozenset(
 )
 
 
+CALL_TYPES_WITH_DEDICATED_PRICING: Final = frozenset(
+    {
+        CallTypes.ocr.value,
+        CallTypes.aocr.value,
+        CallTypes.retrieve_batch.value,
+        CallTypes.aretrieve_batch.value,
+        CallTypes.vector_store_search.value,
+        CallTypes.avector_store_search.value,
+    }
+)
+
+
 AREALTIME_CALL_TYPE: Final = CallTypes.arealtime.value
 
 

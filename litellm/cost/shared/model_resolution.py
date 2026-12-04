@@ -15,7 +15,10 @@ from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.types.utils import LlmProvidersSet, ModelInfo, is_server_derived_pricing_key
 from litellm.utils import (
+    ModelInfoLookupMiss,
     cached_cost_map_key,
+    cost_map_entry_foreign_provider,
+    lookup_catalog_model_info,
     mapped_model_fill_missing,
     pricing_with_overrides,
     runtime_model_cost_registrations,
@@ -522,6 +525,29 @@ def priced_candidates_before_unpriced_rules(candidates: tuple[_CostCandidate, ..
 def raw_cost_map_entry(key: str) -> Mapping[str, object] | None:
     raw_entry: Final = litellm.model_cost.get(key)
     return raw_entry if isinstance(raw_entry, Mapping) else None
+
+
+def serving_provider(completion_response: object, model: str | None) -> str | None:
+    return get_hidden_str_for_cost_calc(
+        getattr(completion_response, "_hidden_params", None), "custom_llm_provider"
+    ) or get_provider_for_cost_calc(model or _get_response_model(completion_response))
+
+
+def foreign_deployment_model_info(
+    router_model_id: str | None, custom_pricing: bool | None, request_provider: str | None
+) -> ModelInfo | None:
+    if custom_pricing is not True or router_model_id is None:
+        return None
+    entry: Final = raw_cost_map_entry(router_model_id)
+    if entry is None or not cost_map_entry_prices_anything(entry):
+        return None
+    declared_provider: Final = cost_map_entry_foreign_provider(entry, request_provider)
+    if declared_provider is None:
+        return None
+    info: Final = lookup_catalog_model_info(router_model_id, declared_provider)
+    if isinstance(info, ModelInfoLookupMiss):
+        return None
+    return ModelInfo(**info, supported_openai_params=None)
 
 
 def pricing_entry_for_cost_calc(

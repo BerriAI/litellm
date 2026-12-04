@@ -24,6 +24,7 @@ from litellm.cost.realtime.calculator import (
 from litellm.cost.shared.constants import A2A_CALL_TYPES as _A2A_CALL_TYPES
 from litellm.cost.shared.constants import AREALTIME_CALL_TYPE as _AREALTIME_CALL_TYPE
 from litellm.cost.shared.constants import ATTRIBUTE_VALUE as _ATTRIBUTE_VALUE
+from litellm.cost.shared.constants import CALL_TYPES_WITH_DEDICATED_PRICING as _CALL_TYPES_WITH_DEDICATED_PRICING
 from litellm.cost.shared.constants import MCP_CALL_TYPE as _MCP_CALL_TYPE
 from litellm.cost.shared.constants import NO_HIDDEN_VALUE as _NO_HIDDEN_VALUE
 from litellm.cost.shared.constants import RERANK_CALL_TYPES as _RERANK_CALL_TYPES
@@ -43,6 +44,7 @@ from litellm.cost.shared.model_resolution import base_model_pricing_provider as 
 from litellm.cost.shared.model_resolution import bedrock_pricing_info as _bedrock_pricing_info
 from litellm.cost.shared.model_resolution import configured_search_cost_per_query as _configured_search_cost_per_query
 from litellm.cost.shared.model_resolution import deployment_model_info as _deployment_model_info
+from litellm.cost.shared.model_resolution import foreign_deployment_model_info as _foreign_deployment_model_info
 from litellm.cost.shared.model_resolution import get_provider_for_cost_calc as _get_provider_for_cost_calc
 from litellm.cost.shared.model_resolution import invoked_model_id_for_cost as _invoked_model_id_for_cost
 from litellm.cost.shared.model_resolution import (
@@ -55,6 +57,7 @@ from litellm.cost.shared.model_resolution import request_api_base as _request_ap
 from litellm.cost.shared.model_resolution import request_api_key as _request_api_key
 from litellm.cost.shared.model_resolution import response_api_base as _response_api_base
 from litellm.cost.shared.model_resolution import routed_model_pricing_provider as _routed_model_pricing_provider
+from litellm.cost.shared.model_resolution import serving_provider as _serving_provider
 from litellm.cost.shared.model_resolution import subscription_api_rate_model as _subscription_api_rate_model
 from litellm.cost.shared.provider_costs import get_additional_costs as _get_additional_costs
 from litellm.cost.shared.receipt import store_cost_breakdown_in_logging_obj as _store_cost_breakdown_in_logging_obj
@@ -290,6 +293,16 @@ def completion_cost(
         )
         requested_model: Final = model
         request_pricing_provider: Final = custom_llm_provider if isinstance(custom_llm_provider, str) else None
+        deployment_model_info: Final = (
+            _foreign_deployment_model_info(
+                router_model_id,
+                custom_pricing,
+                request_pricing_provider or _serving_provider(completion_response, model),
+            )
+            if requested_model_info_override is None and call_type not in _CALL_TYPES_WITH_DEDICATED_PRICING
+            else None
+        )
+        model_info_override: Final = requested_model_info_override or deployment_model_info
         raw_candidates: Final = (
             (
                 selected_model,
@@ -324,7 +337,7 @@ def completion_cost(
             if pricing_provider_override is None
             and custom_cost_per_token is None
             and custom_cost_per_second is None
-            and requested_model_info_override is None
+            and model_info_override is None
             else None
         )
         if rust_priced is not None:
@@ -571,6 +584,7 @@ def completion_cost(
                             selected_model if priced_base_model is not None and not custom_pricing else None
                         ),
                         deployment_models=(priced_base_model, requested_model),
+                        token_model_info=model_info_override,
                     )
                 elif call_type == _MCP_CALL_TYPE:
                     from litellm.cost.tools.mcp import (
@@ -655,7 +669,7 @@ def completion_cost(
                     region_name=None if explicit_pricing else region_name,
                     custom_cost_per_second=custom_cost_per_second,
                     custom_cost_per_token=custom_cost_per_token,
-                    requested_model_info_override=requested_model_info_override,
+                    requested_model_info_override=model_info_override,
                     prompt_characters=prompt_characters,
                     completion_characters=completion_characters,
                     cache_creation_input_tokens=cache_creation_input_tokens,
@@ -733,7 +747,7 @@ def completion_cost(
                     data_residency=data_residency,
                     vertex_location=vertex_location,
                     custom_cost_per_token=custom_cost_per_token,
-                    bedrock_model_info=bedrock_model_info,
+                    bedrock_model_info=deployment_model_info or bedrock_model_info,
                     api_base=_request_api_base(litellm_logging_obj, response_api_base),
                     api_key=_request_api_key(litellm_logging_obj),
                 )

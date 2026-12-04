@@ -14,7 +14,7 @@ def _rerank_model_info(model: str, custom_llm_provider: str) -> ModelInfo | None
             ),
             supported_openai_params=None,
         )
-    except Exception:
+    except Exception:  # noqa: BLE001  # the lookup raises plain Exception for an unmapped model
         return None
 
 
@@ -22,6 +22,7 @@ def rerank_cost(
     model: str,
     custom_llm_provider: str | None,
     billed_units: RerankBilledUnits | None = None,
+    model_info: ModelInfo | None = None,
 ) -> tuple[float, float]:
     _, provider, _, _ = litellm.get_llm_provider(model=model, custom_llm_provider=custom_llm_provider)
     config: Final = ProviderConfigManager.get_provider_rerank_config(
@@ -34,5 +35,5 @@ def rerank_cost(
         model=model,
         custom_llm_provider=provider,
         billed_units=billed_units,
-        model_info=_rerank_model_info(model, provider),
+        model_info=model_info or _rerank_model_info(model, provider),
     )
