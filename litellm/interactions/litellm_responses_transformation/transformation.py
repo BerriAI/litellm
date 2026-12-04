@@ -7,6 +7,7 @@ This module handles transforming between:
 """
 
 from collections.abc import Mapping, Sequence
+from functools import reduce
 from types import MappingProxyType
 from typing import Final, Protocol, cast
 
@@ -24,7 +25,10 @@ from litellm.types.llms.openai import (
     ResponsesAPIResponse,
 )
 
-_STEP_TYPE_ROLES: Final = MappingProxyType({"user_input": "user", "model_output": "assistant"})
+_SYSTEM_INPUT_STEP: Final = "system_input"
+_STEP_TYPE_ROLES: Final = MappingProxyType(
+    {"user_input": "user", "model_output": "assistant", _SYSTEM_INPUT_STEP: "system"}
+)
 
 
 class _IsoFormattable(Protocol):
@@ -64,9 +68,11 @@ class LiteLLMResponsesInteractionsConfig:
         if optional_params.get("system_instruction"):
             responses_request["instructions"] = optional_params["system_instruction"]
 
-        # Transform tools (similar format, pass through for now)
-        if optional_params.get("tools"):
-            responses_request["tools"] = optional_params["tools"]
+        tools: Final = LiteLLMResponsesInteractionsConfig._apply_system_input_tool_changes(
+            optional_params.get("tools"), input
+        )
+        if tools:
+            responses_request["tools"] = list(tools)
 
         # Transform generation_config to temperature, top_p, etc.
         generation_config: Final = optional_params.get("generation_config")
@@ -119,6 +125,7 @@ class LiteLLMResponsesInteractionsConfig:
                     LiteLLMResponsesInteractionsConfig._transform_history_item(item)
                     for item in input
                     if LiteLLMResponsesInteractionsConfig._is_history_item(item)
+                    and not LiteLLMResponsesInteractionsConfig._is_tool_only_system_input(item)
                 ]
                 if any(LiteLLMResponsesInteractionsConfig._is_history_item(item) for item in input)
                 else [
@@ -150,6 +157,48 @@ class LiteLLMResponsesInteractionsConfig:
         if isinstance(item, Turn):
             return True
         return isinstance(item, dict) and ("role" in item or item.get("type") in _STEP_TYPE_ROLES)
+
+    @staticmethod
+    def _is_tool_only_system_input(item: object) -> bool:
+        return isinstance(item, Mapping) and item.get("type") == _SYSTEM_INPUT_STEP and not item.get("content")
+
+    @staticmethod
+    def _apply_system_input_tool_changes(tools: object, input: InteractionInput | None) -> Sequence[object]:
+        """Apply each system_input step's removed_tools and added_tools, in order, to the request-level tools."""
+        system_inputs: Final = (
+            tuple(item for item in input if isinstance(item, Mapping) and item.get("type") == _SYSTEM_INPUT_STEP)
+            if isinstance(input, list)
+            else ()
+        )
+        return reduce(
+            LiteLLMResponsesInteractionsConfig._apply_tool_change,
+            system_inputs,
+            tuple(tools) if isinstance(tools, list) else (),
+        )
+
+    @staticmethod
+    def _apply_tool_change(tools: tuple[object, ...], system_input: Mapping[str, object]) -> tuple[object, ...]:
+        removed: Final = LiteLLMResponsesInteractionsConfig._tool_list(system_input.get("removed_tools"))
+        added: Final = LiteLLMResponsesInteractionsConfig._tool_list(system_input.get("added_tools"))
+        replaced: Final = (*removed, *added)
+        kept: Final = tuple(
+            tool
+            for tool in tools
+            if not any(LiteLLMResponsesInteractionsConfig._is_same_tool(tool, other) for other in replaced)
+        )
+        return (*kept, *added)
+
+    @staticmethod
+    def _tool_list(value: object) -> tuple[object, ...]:
+        return tuple(value) if isinstance(value, list) else ()
+
+    @staticmethod
+    def _is_same_tool(tool: object, other: object) -> bool:
+        if not isinstance(tool, Mapping) or not isinstance(other, Mapping):
+            return False
+        if tool.get("type") != other.get("type"):
+            return False
+        return other.get("name") is None or tool.get("name") == other.get("name")
 
     @staticmethod
     def _transform_history_item(item: object) -> Mapping[str, object]:
