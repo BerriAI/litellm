@@ -7651,43 +7651,97 @@ def test_an_unpaired_tool_output_reaches_the_model_after_the_tool_results_of_its
     ]
 
 
-def test_an_unpaired_tool_output_on_a_stored_follow_up_reaches_the_model_after_the_answered_call() -> None:
+_SHELL_TOOL: Final = {
+    "type": "function",
+    "name": "shell",
+    "parameters": {"type": "object", "properties": {"command": {"type": "string"}}},
+}
+_STORED_SHELL_CALL: Final = {"id": "a", "type": "function", "function": {"name": "shell", "arguments": "{}"}}
+_STORED_SHELL_TURN: Final = {"role": "assistant", "content": None, "tool_calls": [_STORED_SHELL_CALL]}
+
+
+def _stored_tool_output(call_id: str, content: str) -> dict[str, object]:
+    return {"role": "tool", "tool_call_id": call_id, "content": content}
+
+
+@pytest.mark.parametrize("worker_cached_the_call", (False, True), ids=("another_worker", "same_worker"))
+@pytest.mark.parametrize(
+    ("unpaired_item", "unpaired_message", "unpaired_text"),
+    (
+        pytest.param(
+            _shell_output("stale"), _stored_tool_output("stale", "output of stale"), "output of stale", id="stale"
+        ),
+        pytest.param(_heartbeat_output(None), _stored_tool_output("", _HEARTBEAT), _HEARTBEAT, id="heartbeat"),
+    ),
+)
+@pytest.mark.parametrize("unpaired_turn", ("new_input", "replayed_history"))
+def test_an_unpaired_tool_output_on_a_stored_follow_up_reaches_the_model_after_the_answered_call(
+    worker_cached_the_call: bool,
+    unpaired_item: dict[str, object],
+    unpaired_message: dict[str, object],
+    unpaired_text: str,
+    unpaired_turn: str,
+) -> None:
+    cached_call_turn: Final = (
+        ({"role": "assistant", "tool_calls": [_STORED_SHELL_CALL]},) if worker_cached_the_call else ()
+    )
+    replayed: Final = unpaired_turn == "replayed_history"
+    answered_turn: Final = (
+        (
+            unpaired_message,
+            *cached_call_turn,
+            _stored_tool_output("a", "output of a"),
+            {"role": "assistant", "content": "Done."},
+        )
+        if replayed
+        else ()
+    )
+
     async def session_lookup(previous_response_id: str) -> ChatCompletionSession:
         return ChatCompletionSession(
-            messages=[
-                {"role": "user", "content": "list the files"},
-                {
-                    "role": "assistant",
-                    "content": None,
-                    "tool_calls": [
-                        {"id": "a", "type": "function", "function": {"name": "shell", "arguments": "{}"}},
-                    ],
-                },
-            ],
+            messages=[{"role": "user", "content": "list the files"}, _STORED_SHELL_TURN, *answered_turn],
             litellm_session_id=None,
         )
 
-    input_items: Final = cast(ResponseInputParam, [_shell_output("stale"), _shell_output("a")])
-    chat_request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
-        model="anthropic/claude-opus-5-5",
-        input=input_items,
-        responses_api_request={"previous_response_id": "resp_stored"},
-        custom_llm_provider="anthropic",
+    input_items: Final = cast(
+        ResponseInputParam,
+        [{"type": "message", "role": "user", "content": "and now?"}]
+        if replayed
+        else [unpaired_item, _shell_output("a")],
     )
-
-    request: Final = asyncio.run(
-        LiteLLMCompletionResponsesConfig.async_responses_api_session_handler(
-            previous_response_id="resp_stored",
-            litellm_completion_request=chat_request,
-            instructions=None,
-            session_lookup=session_lookup,
-            request_input=input_items,
+    if worker_cached_the_call:
+        TOOL_CALLS_CACHE.set_cache(key="a", value=_STORED_SHELL_CALL)
+    try:
+        chat_request: Final = (
+            LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+                model="anthropic/claude-opus-5-5",
+                input=input_items,
+                responses_api_request={"previous_response_id": "resp_stored", "tools": [_SHELL_TOOL]},
+                custom_llm_provider="anthropic",
+            )
         )
-    )
+        request: Final = asyncio.run(
+            LiteLLMCompletionResponsesConfig.async_responses_api_session_handler(
+                previous_response_id="resp_stored",
+                litellm_completion_request=chat_request,
+                instructions=None,
+                session_lookup=session_lookup,
+                request_input=input_items,
+            )
+        )
+    finally:
+        TOOL_CALLS_CACHE.delete_cache(key="a")
 
+    later_turns: Final = [("assistant", "Done."), ("user", "and now?")] if replayed else []
     assert _roles_and_texts(request["messages"]) == [
         ("user", "list the files"),
         ("assistant", ""),
         ("tool", "output of a"),
-        ("user", "output of stale"),
+        ("user", unpaired_text),
+        *later_turns,
     ]
+    assert [
+        [message_field(call, "id") for call in message_field(message, "tool_calls") or ()]
+        for message in request["messages"]
+        if message_field(message, "role") == "assistant"
+    ][0] == ["a"]
