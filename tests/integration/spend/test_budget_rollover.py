@@ -879,3 +879,60 @@ async def test_a_metadata_replacement_keeps_the_reset_record_a_reset_wrote_aroun
         assert key_row["record"] == json.loads(_reset_record("key_list_transactions", token, _CLOSED))
         assert (team_row["spend"], team_row["note"]) == (0.0, "edited while a reset waits")
         assert team_row["record"] == json.loads(_reset_record("team_list_transactions", team, _CLOSED))
+
+
+async def test_a_metadata_write_waiting_behind_a_reset_keeps_the_record_that_reset_commits(
+    rollover_proxy: Gateway, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proxy: Final = rollover_proxy
+    assert proxy.database_url is not None
+    monkeypatch.setenv("DATABASE_URL", proxy.database_url)
+    monkeypatch.delenv("DATABASE_URL_READ_REPLICA", raising=False)
+    with proxy.scenario() as scenario:
+        team: Final = scenario.team()
+        write_rows(
+            'UPDATE "LiteLLM_TeamTable" SET metadata = %s::jsonb WHERE team_id = %s',
+            (_UNRELATED_METADATA, team),
+            database_url=proxy.database_url,
+        )
+        record: Final = _reset_record("team_list_transactions", team, _CLOSED)
+
+        async with connected_proxy_prisma() as client:
+            with psycopg.connect(proxy.database_url) as reset:
+                reset.execute(
+                    "UPDATE \"LiteLLM_TeamTable\" SET metadata = jsonb_set(metadata, '{litellm_budget_reset}', %s::jsonb) "
+                    "WHERE team_id = %s",
+                    (record, team),
+                )
+                edit: Final = asyncio.create_task(
+                    budget_limits_repository.write_preserving_reset_record(
+                        client,
+                        "LiteLLM_TeamTable",
+                        team,
+                        {"metadata": json.dumps({"note": "edited while a reset commits"})},
+                        lambda tx, preserved: tx.litellm_teamtable.update(where={"team_id": team}, data=preserved),
+                    )
+                )
+                try:
+                    reset_pid: Final = str(reset.info.backend_pid)
+                    await asyncio.to_thread(
+                        eventually,
+                        lambda: proxy.rows(
+                            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE %s::int = ANY(pg_blocking_pids(pid)))"
+                            " AS blocked",
+                            (reset_pid,),
+                        ),
+                        lambda rows: rows == [{"blocked": True}],
+                    )
+                    assert not edit.done()
+                    reset.commit()
+                    await edit
+                finally:
+                    edit.cancel()
+                    await asyncio.gather(edit, return_exceptions=True)
+
+        assert proxy.rows(
+            "SELECT metadata->>'note' AS note, metadata->'litellm_budget_reset' AS record "
+            'FROM "LiteLLM_TeamTable" WHERE team_id = %s',
+            (team,),
+        ) == [{"note": "edited while a reset commits", "record": json.loads(record)}]
