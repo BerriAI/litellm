@@ -46972,6 +46972,8 @@ export interface components {
             contents?: {
                 [key: string]: unknown;
             }[] | null;
+            /** Drop Params */
+            drop_params?: boolean | null;
             /** Messages */
             messages?: {
                 [key: string]: unknown;
