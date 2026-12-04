@@ -113,6 +113,7 @@ from litellm.types.utils import (
 from litellm.utils import (
     CustomStreamWrapper,
     ModelResponse,
+    catalog_with_runtime_registrations,
     is_base64_encoded,
     is_explicitly_disabled_factory,
     supports_factory,
@@ -2331,15 +2332,23 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 return
 
     def _drops_logprobs(
-        self, model: str, drop_params: bool, allowed_openai_params: Sequence[str], *, streams: bool
+        self,
+        model: str,
+        drop_params: bool,
+        allowed_openai_params: Sequence[str],
+        *,
+        streams: bool,
+        deployment_supports_logprobs: bool | None,
     ) -> bool:
         if not drops_unsupported_params(drop_params) or {"logprobs", "top_logprobs"} & set(allowed_openai_params):
             return False
         if streams:
             return True
-        rows: Final = cast(Mapping[str, Mapping[str, object]], litellm.model_cost)  # cast-ok: JSON rows by model id
+        if deployment_supports_logprobs is not None:
+            return not deployment_supports_logprobs
+        catalog: Final = catalog_with_runtime_registrations()
         bare: Final = model.split("/")[-1]
-        row: Final = next((rows[key] for key in (f"{self._route}/{bare}", bare) if key in rows), None)
+        row: Final = next((catalog[key] for key in (f"{self._route}/{bare}", bare) if key in catalog), None)
         if row is None:
             return not bare.isdigit()
         return row.get("supports_logprobs") is False
@@ -2444,6 +2453,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         *,
         allowed_openai_params: Sequence[str] = (),
         allow_unsupported_n: bool = False,
+        deployment_supports_logprobs: bool | None = None,
     ) -> dict:
         request_params: Final = tool_params_without_hosted_mcp(
             non_default_params,
@@ -2461,7 +2471,11 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         supports_sampling_params: Final = self.supports_sampling_params(model)
         typed_request_params: Final = _REQUEST_PARAMS.validate_python(request_params)
         drops_logprobs: Final = self._drops_logprobs(
-            model, drop_params, allowed_openai_params, streams=typed_request_params.get("stream") is True
+            model,
+            drop_params,
+            allowed_openai_params,
+            streams=typed_request_params.get("stream") is True,
+            deployment_supports_logprobs=deployment_supports_logprobs,
         )
         candidate_params: Final = _CANDIDATE_COUNT_PARAMS.validate_python(typed_request_params)
         candidate_count: Final = gemini_image_candidate_count(
