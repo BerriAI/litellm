@@ -449,7 +449,8 @@ impl<H: RouterHost> Call<'_, H> {
         }
         let scope = StrategyScope::Default;
         let ctx = self.context(snapshot, op, request, &resolution.group, name, scope);
-        let kept = if inputs.fallback_hop && name != request.model {
+        let hop_to = inputs.requested.as_deref().unwrap_or(name);
+        let kept = if inputs.fallback_hop && hop_to != request.model {
             Ok(shared)
         } else {
             self.authorized(&ctx, shared).await

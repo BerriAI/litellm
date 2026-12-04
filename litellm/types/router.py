@@ -1388,7 +1388,7 @@ class CandidateAccessCheck(Protocol):
     Answers which of the deployments `model` resolved to (`candidate_ids`) the caller behind `request_kwargs` may
     use, or None for a caller that may use whatever `model` resolves to.
 
-    The router asks it, on every resolution, for a request whose caller named a deployment's
+    The router asks it, each time it resolves the requested name, for a request whose caller named a deployment's
     `litellm_params.model`: no model access check keys by that name, so access is decided per resolved
     deployment. `denied` is the error a request left with no deployment raises.
     """

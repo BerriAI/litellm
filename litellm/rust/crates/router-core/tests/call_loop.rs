@@ -6111,7 +6111,10 @@ async fn a_fallback_to_another_name_is_not_narrowed_by_the_access_check() {
 
     assert_eq!(served.as_deref().ok(), Some("b1"), "{served:?}");
     let asked = router.host.access_checks.lock().concat();
-    assert!(asked.iter().all(|id| id == "g1"), "{asked:?}");
+    assert!(
+        !asked.is_empty() && asked.iter().all(|id| id == "g1"),
+        "{asked:?}"
+    );
 }
 
 #[tokio::test]

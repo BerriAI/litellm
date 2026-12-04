@@ -92,11 +92,13 @@ class _ContextWithoutAccessGroups:
 
 @pytest.mark.asyncio
 async def test_the_check_keeps_nothing_when_an_authorization_lookup_breaks() -> None:
+    ctx: Final = _ContextWithoutAccessGroups(_router()._core_ctx)
+
     answer: Final = await router_candidate_access_check(
         model=SHARED,
         candidate_ids=(GROUP_A_ID,),
         request_kwargs=_request("group-a"),
-        ctx=_ContextWithoutAccessGroups(_router()._core_ctx),  # pyright: ignore[reportArgumentType]  # a context whose access group lookup fails
+        ctx=ctx,  # pyright: ignore[reportArgumentType]  # a context whose access group lookup fails
     )
 
     assert answer == ()
