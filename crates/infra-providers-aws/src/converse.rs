@@ -860,6 +860,20 @@ fn tool_call_of(call: ReplyToolUse) -> chat::ToolCall {
     }
 }
 
+/// The text of a Converse reply that may hold text blocks only, as a transcription's is: a tool
+/// call or reasoning block is a malformed reply, never dropped.
+pub(crate) fn transcript_text(bytes: &[u8]) -> Result<String, UpstreamError> {
+    let reply: Reply = serde_json::from_slice(bytes).map_err(|_| malformed())?;
+    let mut text = String::new();
+    for block in reply.output.message.content {
+        if block.tool_use.is_some() || block.reasoning_content.is_some() {
+            return Err(malformed());
+        }
+        text.push_str(&block.text.ok_or_else(malformed)?);
+    }
+    Ok(text)
+}
+
 /// The chat response of a Converse reply body and the usage it reports.
 pub(crate) fn response(
     bytes: &[u8],
