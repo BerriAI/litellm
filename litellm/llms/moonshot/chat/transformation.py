@@ -3,8 +3,10 @@ Translates from OpenAI's `/v1/chat/completions` to Moonshot AI's `/v1/chat/compl
 """
 
 import re
-from collections.abc import Coroutine, Mapping, Sequence
+from collections.abc import Coroutine, Mapping
 from typing import Final, Literal, cast, overload
+
+from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
@@ -34,11 +36,15 @@ def _is_kimi_k3(model: str) -> bool:
     return _KIMI_K3.search(model.lower()) is not None
 
 
+_MAPPING: Final = TypeAdapter(Mapping[str, object])
+_TOOLS: Final = TypeAdapter(list[object])
+
+
 def _get(value: object, key: str) -> object:
-    if not isinstance(value, Mapping):
+    try:
+        return _MAPPING.validate_python(value).get(key)
+    except ValidationError:
         return None
-    mapping: Final[Mapping[object, object]] = value
-    return mapping.get(key)
 
 
 def _thinking_is_off(optional_params: Mapping[str, object]) -> bool:
@@ -52,11 +58,13 @@ def _named_tool_as_required(optional_params: Mapping[str, object]) -> Mapping[st
     """Kimi K3 answers a named tool_choice with 400 "tool_choice 'specified' is incompatible with
     thinking enabled", so the same call is forced by offering only that tool with "required"."""
     name: Final = _get(_get(optional_params.get("tool_choice"), "function"), "name")
-    tools: Final = optional_params.get("tools")
-    if not isinstance(name, str) or not isinstance(tools, Sequence):
+    if not isinstance(name, str):
         return {}
-    offered: Final[Sequence[object]] = tools
-    named_tools: Final = list(filter(lambda tool: _get(_get(tool, "function"), "name") == name, offered))
+    try:
+        tools: Final = _TOOLS.validate_python(optional_params.get("tools"))
+    except ValidationError:
+        return {}
+    named_tools: Final = [tool for tool in tools if _get(_get(tool, "function"), "name") == name]
     return {"tools": named_tools, "tool_choice": "required"} if named_tools else {}
 
 
