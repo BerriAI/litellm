@@ -1894,6 +1894,14 @@ impl Provider for CompatAdapter {
         ProviderId(self.upstream.spec.spec().id.clone())
     }
 
+    fn caller_credential(&self) -> litellm_ports::provider::CallerCredential {
+        if self.upstream.spec.spec().auth.personal_connection {
+            litellm_ports::provider::CallerCredential::PersonalConnection
+        } else {
+            litellm_ports::provider::CallerCredential::Deployment
+        }
+    }
+
     fn capabilities(&self, d: &DeploymentView<'_>) -> Capabilities {
         self.upstream.spec.capabilities(d)
     }

@@ -2820,6 +2820,9 @@ pub(crate) struct OauthSection {
     pub(crate) refresh: bool,
     /// Where a GitHub token is exchanged for a Copilot token; GitHub.com when unset.
     pub(crate) copilot_token_url: Option<Url>,
+    /// GHE.com hosts (`<name>.ghe.com`) a GitHub Copilot personal connection may be made on besides
+    /// GitHub.com ([用户裁定 2026-12-04：ruling 28]); any other host is refused.
+    pub(crate) github_enterprise_hosts: Vec<String>,
     /// Ed25519 keys the gateway signs its tokens with, oldest first: the last signs, all verify.
     pub(crate) signing_keys: Vec<OauthSigningKey>,
     /// `host[:port]` or `*.suffix[:port]` of https origins a downstream client may redirect to.
@@ -2854,6 +2857,7 @@ impl Default for OauthSection {
         OauthSection {
             refresh: true,
             copilot_token_url: None,
+            github_enterprise_hosts: Vec::new(),
             signing_keys: Vec::new(),
             trusted_redirect_origins: Vec::new(),
             native_callbacks: Vec::new(),
@@ -2902,6 +2906,22 @@ impl OauthSection {
             return Err(invalid(
                 "oauth.idjag_apps",
                 "client ids must be non-empty and unique",
+            ));
+        }
+        let copilot_url = match &self.copilot_token_url {
+            Some(url) => url.clone(),
+            None => Url::parse(litellm_infra_cloud_auth::device_flow::COPILOT_TOKEN_URL)
+                .map_err(|_| invalid("oauth.copilot_token_url", "must be a url"))?,
+        };
+        if litellm_infra_cloud_auth::device_flow::PersonalOrigins::new(
+            &self.github_enterprise_hosts,
+            copilot_url,
+        )
+        .is_err()
+        {
+            return Err(invalid(
+                "oauth.github_enterprise_hosts",
+                "copilot_token_url must be on api.github.com, each host `<name>.ghe.com`",
             ));
         }
         Ok(())

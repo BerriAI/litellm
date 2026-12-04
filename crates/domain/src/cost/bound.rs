@@ -144,6 +144,7 @@ pub enum BoundUnit {
     TextCharsIn,
     ImageInCount,
     ImageOutPixels,
+    Tasks,
     Requests,
 }
 
@@ -195,6 +196,7 @@ impl BoundUnit {
             BoundUnit::TextCharsIn => "text_chars_in",
             BoundUnit::ImageInCount => "image_in_count",
             BoundUnit::ImageOutPixels => "image_out_pixels",
+            BoundUnit::Tasks => "tasks",
             BoundUnit::Requests => "requests",
         }
     }
@@ -271,7 +273,10 @@ pub fn unit_upper_bound(unit: BoundUnit, inp: &BoundInputs) -> Result<Quantity, 
             count(unit.mul(documents.div_ceil(RERANK_DOCUMENTS_PER_UNIT), queries)?)
         }
         BoundUnit::StorageGbDays => count(0),
-        BoundUnit::CodeInterpreterSessions | BoundUnit::SandboxSessions => count(1),
+        // One call starts one session or one agent task.
+        BoundUnit::CodeInterpreterSessions | BoundUnit::SandboxSessions | BoundUnit::Tasks => {
+            count(1)
+        }
         BoundUnit::Requests => count(REQUESTS_PER_CALL),
         BoundUnit::FileSearchCalls => count(unit.need(inp.file_search_max_calls)?),
         BoundUnit::ServerToolCalls => count(unit.need(inp.server_tool_max_calls)?),
@@ -578,6 +583,7 @@ pub fn meter_label(meter: &Meter) -> &'static str {
             InputUnit::TextMessage => "input_text_messages",
             InputUnit::AudioSecond => "input_audio_seconds",
             InputUnit::VideoSecond { .. } => "input_video_seconds",
+            InputUnit::Task => "input_tasks",
         },
         Meter::Output(unit) => match unit {
             OutputUnit::Token(TokenKind::Text) => "output_text_tokens",

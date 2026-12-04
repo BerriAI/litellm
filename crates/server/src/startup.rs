@@ -136,6 +136,7 @@ use litellm_infra_postgres::models::PgDiscoveryRepo;
 use litellm_infra_postgres::partitions::{PartitionedTable, PgPartitionMaintenance};
 use litellm_infra_postgres::platform_stats::PgPlatformStats;
 use litellm_infra_postgres::pools::{PgPools, failure_class};
+use litellm_infra_postgres::provider_connections::PgPersonalConnections;
 use litellm_infra_postgres::pricing::PgPricingRepo;
 use litellm_infra_postgres::prompts::PgPromptRepo;
 use litellm_infra_postgres::provider_budgets::PgProviderBudgetRepo;
@@ -166,7 +167,7 @@ use litellm_infra_redis::{
     KeySpace, RedisClient, RedisEmbeddingIndex, RedisEventWake, RedisHealthStore, RedisLimiter,
     RedisMode, RedisOauthTokens, RedisSessionSummaries, RedisStatus,
 };
-use litellm_infra_redis::{RedisBudgetWindow, RedisPriorityQueue};
+use litellm_infra_redis::{RedisBudgetWindow, RedisPersonalTokens, RedisPriorityQueue};
 use litellm_infra_secrets::provenance::KeyRingSealer;
 use litellm_infra_secrets::{KeyRing, Resolver};
 use litellm_infra_telemetry::budget_sources::{COUNTS_TTL, OrgBudgetSource, PlatformCountsSource};
@@ -904,7 +905,33 @@ async fn start(
         .with_metrics(Arc::clone(&metrics) as Arc<dyn PlatformMetrics>);
     let health_store = Arc::new(RedisHealthStore::new(redis.clone(), keys.clone()));
     register_scrape_sources(&metrics, cfg, &pools, &snapshot, &health_store);
-    let providers = provider_services(&boot, &secrets, &snapshot, &metrics, &credential_service)?;
+    let team_sealer = Arc::new(TeamSealer::new(
+        Arc::clone(&secrets.keyring),
+        PgTeamDekRepo::new(&pools),
+        snapshot.clone(),
+        TEAM_DEK_TTL,
+        TEAM_DEK_CAPACITY,
+    ));
+    let delegated = providers::LateDelegated::default();
+    let callers = caller_tokens(CallerParts {
+        cfg,
+        boot: &boot,
+        pools: &pools,
+        snapshot: &snapshot,
+        redis: &redis,
+        keys: &keys,
+        credential_service: &credential_service,
+        team_sealer: &team_sealer,
+        delegated: delegated.clone(),
+    })?;
+    let providers = provider_services(
+        &boot,
+        &secrets,
+        &snapshot,
+        &metrics,
+        &credential_service,
+        callers,
+    )?;
     check_disabled_providers(cfg, &providers.registry, &boot.aliases)?;
     let search_providers = p9_wiring::search_providers(&providers.registry);
     spec_reload_loop(&boot, attestations, life.tasks());
@@ -919,13 +946,6 @@ async fn start(
     );
     let adaptive = Arc::new(AdaptiveAccumulator::default());
     adaptive_flush_loop(&pools, Arc::clone(&adaptive), life.tasks());
-    let team_sealer = Arc::new(TeamSealer::new(
-        Arc::clone(&secrets.keyring),
-        PgTeamDekRepo::new(&pools),
-        snapshot.clone(),
-        TEAM_DEK_TTL,
-        TEAM_DEK_CAPACITY,
-    ));
     let responses_store: Arc<dyn ResponseStore> = Arc::new(StoredResponses::new(
         PgResponseRepo::new(&pools),
         Arc::clone(&team_sealer),
@@ -1194,6 +1214,7 @@ async fn start(
                         &inference.services,
                     ))),
                     models: Arc::clone(&inference.edge.models),
+                    delegated,
                 },
                 life.tasks(),
             )
@@ -1631,12 +1652,50 @@ impl K8sObserver for K8sMetrics {
     }
 }
 
+/// What the calling users' own tokens of the call path are built from (design §7.3.5, user ruling
+/// 28 of 2026-12-04).
+struct CallerParts<'a> {
+    cfg: &'a BootstrapConfig,
+    boot: &'a Bootstrap,
+    pools: &'a PgPools,
+    snapshot: &'a SnapshotHandle,
+    redis: &'a RedisClient,
+    keys: &'a KeySpace,
+    credential_service: &'a Arc<CredentialService<PgCredentialRepo, Arc<KeyRing>>>,
+    team_sealer: &'a Arc<PgTeamSealer>,
+    delegated: providers::LateDelegated,
+}
+
+/// Personal connections are read from the same table, sealed under the same team keys and cached
+/// under the same key space the `/me/provider-connections` routes write and evict.
+fn caller_tokens(
+    parts: CallerParts<'_>,
+) -> Result<Arc<dyn litellm_app::providers::CallerTokens>, StartupError> {
+    let exchange = ops_wiring::ConnectionFlows {
+        snapshot: parts.snapshot.clone(),
+        credentials: Arc::clone(parts.credential_service),
+        connector: ops_wiring::personal_connector(parts.cfg, parts.boot.http.clone(), SCHEDULER)?,
+    };
+    let personal = litellm_app::admin::provider_connections::PersonalTokens::new(
+        PgPersonalConnections::new(parts.pools),
+        ops_wiring::SharedSealer(Arc::clone(parts.team_sealer)),
+        RedisPersonalTokens::new(parts.redis.clone(), parts.keys.clone()),
+        exchange,
+        SystemClock,
+    );
+    Ok(Arc::new(providers::ServerCallerTokens {
+        personal,
+        delegated: parts.delegated,
+    }))
+}
+
 fn provider_services(
     boot: &Bootstrap,
     secrets: &Secrets,
     snapshot: &SnapshotHandle,
     metrics: &Arc<MetricsRegistry>,
     service: &Arc<CredentialService<PgCredentialRepo, Arc<KeyRing>>>,
+    callers: Arc<dyn litellm_app::providers::CallerTokens>,
 ) -> Result<ProviderServices, StartupError> {
     let cfg = &boot.loaded.config;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
@@ -1718,6 +1777,7 @@ fn provider_services(
         snapshot.clone(),
         Arc::clone(service),
         Arc::clone(&secrets.resolver),
+        callers,
     );
     let served = credentials.provider_count();
     let credentials = Arc::new(credentials);

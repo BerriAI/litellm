@@ -107,6 +107,10 @@ rows = [
   ["viewer", "other_object", "ProviderConnections", "write", "deny"],
   ["billing_admin", "own_object", "ProviderConnections", "read", "allow"],
   ["billing_admin", "other_object", "ProviderConnections", "write", "deny"],
+  # [用户裁定 2026-12-04：ruling 28] the chatgpt and github_copilot device flows start and poll under this same
+  # own-object write; a call only ever uses the calling user's own connection (tests app::providers::p5_assembly)
+  ["platform_viewer", "own_object", "ProviderConnections", "write", "allow"],
+  ["platform_viewer", "other_object", "ProviderConnections", "write", "deny"],
   ["member", "own_team", "Projects", "read", "deny"],
   # viewer: read only
   ["viewer", "own_team", "Projects", "read", "allow"],

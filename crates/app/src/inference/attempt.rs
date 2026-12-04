@@ -938,7 +938,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .ok_or(AppError::Internal("the deployment has no usable url"))?;
         let credentials = svc
             .credentials
-            .resolve(deployment, byok.as_ref().map(|b| b.key))
+            .resolve_for(deployment, byok.as_ref().map(|b| b.key), f.principal.user)
             .await?;
         let request = if stripped {
             svc.metrics.bridge_lossy("continuity_strip", "opaque_state");

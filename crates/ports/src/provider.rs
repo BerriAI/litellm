@@ -553,6 +553,21 @@ pub fn recording_request() -> RequestId {
 
 pub type CallResult<'a, R, C> = BoxFuture<'a, Result<Outcome<R, C>, UpstreamError>>;
 
+/// Whose credential a call to an adapter is made with (design §7.3.5, user ruling 28 of
+/// 2026-12-04).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CallerCredential {
+    /// The deployment's own credential, a client key or the host identity.
+    #[default]
+    Deployment,
+    /// The calling user's own personal connection (`user_provider_connections`) to the
+    /// deployment's `per_user_oauth` credential.
+    PersonalConnection,
+    /// The calling user's own delegated OAuth token, kept by the MCP per-user credential store
+    /// for the MCP server the deployment names.
+    DelegatedOauth,
+}
+
 pub trait Provider: Send + Sync {
     fn id(&self) -> ProviderId;
     fn capabilities(&self, d: &DeploymentView<'_>) -> Capabilities;
@@ -569,6 +584,13 @@ pub trait Provider: Send + Sync {
     /// client key still goes through [`Provider::credentials_for`].
     fn takes_stored_api_key(&self) -> bool {
         true
+    }
+
+    /// Whose credential a call is made with. Anything but `Deployment` is served only for a call
+    /// whose principal is a user, with that user's own token; it never falls back to a client
+    /// key, the deployment's credential, another user's token or the host identity.
+    fn caller_credential(&self) -> CallerCredential {
+        CallerCredential::Deployment
     }
 
     /// The host's own cloud identity for a deployment that carries no credential. `None` when the
@@ -1658,6 +1680,10 @@ impl Provider for JoinedProvider {
 
     fn takes_stored_api_key(&self) -> bool {
         self.base.takes_stored_api_key()
+    }
+
+    fn caller_credential(&self) -> CallerCredential {
+        self.base.caller_credential()
     }
 
     fn host_credentials<'a>(

@@ -209,6 +209,7 @@ fn service_meter(unit: &ServiceUnit) -> Meter {
         ServiceUnit::TextCharsIn => Meter::Input(InputUnit::Character),
         ServiceUnit::ImageInCount => Meter::Input(InputUnit::Image),
         ServiceUnit::ImageOutPixels => Meter::Output(OutputUnit::Pixel),
+        ServiceUnit::Tasks => Meter::Input(InputUnit::Task),
     }
 }
 

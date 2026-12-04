@@ -19,11 +19,15 @@ use ipnet::IpNet;
 use jiff::SignedDuration;
 use litellm_app::UlidGen;
 use litellm_app::admin::failure::AdminFailure;
-use litellm_app::admin::provider_connections::{PollState, ProviderConnections};
+use litellm_app::admin::provider_connections::{
+    PersonalTokenError, PersonalTokens, PollState, ProviderConnections,
+};
 use litellm_app::config::{ReloadConfig, Reloader};
 use litellm_app::secrets::TeamSealer;
 use litellm_domain::ids::{CredentialId, UserId};
-use litellm_infra_cloud_auth::device_flow::{CopilotTokenExchange, DeviceFlow, GithubPersonalFlow};
+use litellm_infra_cloud_auth::device_flow::{
+    CopilotExchangeError, CopilotTokenExchange, DeviceFlow, GithubPersonalFlow,
+};
 use litellm_infra_cloud_auth::token_http::TokenEgress;
 use litellm_infra_http::{Egress, HttpClients, HttpConfig, UrlPolicy};
 use litellm_infra_postgres::catalog::PgCatalogStore;
@@ -34,8 +38,8 @@ use litellm_infra_postgres::snapshot::PgSnapshotSource;
 use litellm_infra_postgres::team_deks::PgTeamDekRepo;
 use litellm_infra_secrets::KeyRing;
 use litellm_ports::provider_connections::{
-    ConnectionRepoError, FlowError, PersonalCredential, PersonalFlow, PersonalFlows,
-    PersonalTokenCache,
+    AccessGrant, ConnectionRepoError, ExchangeError, FlowError, PersonalCredential, PersonalFlow,
+    PersonalFlows, PersonalTokenCache, PersonalTokenExchange,
 };
 use litellm_ports::secrets::{Envelope, KekId, KekStore, TeamDekRepo};
 use litellm_util::secret::SecretValue;
@@ -63,6 +67,7 @@ struct Upstream {
     poll: Mutex<Poll>,
     seat: AtomicBool,
     polls: AtomicUsize,
+    seat_checks: AtomicUsize,
 }
 
 /// A JSON answer (axum is built without its `json` feature).
@@ -103,6 +108,7 @@ async fn access_token(State(up): State<Arc<Upstream>>) -> impl IntoResponse {
 }
 
 async fn copilot(State(up): State<Arc<Upstream>>) -> impl IntoResponse {
+    up.seat_checks.fetch_add(1, Ordering::SeqCst);
     if up.seat.load(Ordering::SeqCst) {
         json_reply(
             StatusCode::OK,
@@ -130,6 +136,7 @@ async fn fake_server() -> FakeServer {
         poll: Mutex::new(Poll::Pending),
         seat: AtomicBool::new(true),
         polls: AtomicUsize::new(0),
+        seat_checks: AtomicUsize::new(0),
     });
     let app = Router::new()
         .route("/login/device/code", post(device_code))
@@ -189,11 +196,64 @@ impl PersonalFlows for Flows {
     }
 }
 
-/// Records what was invalidated and can refuse.
+/// The call-time exchange of the GitHub Copilot connection: the real `CopilotTokenExchange` over
+/// the fake server, as the server's `ConnectionFlows` drives it for `github_copilot`. Like the
+/// production connector it answers `Rebound`, sending nothing, when the credential's endpoint no
+/// longer names the host the connection was made with (`moved`).
+struct CopilotExchange {
+    addr: SocketAddr,
+    moved: Arc<AtomicBool>,
+}
+
+impl PersonalTokenExchange for CopilotExchange {
+    fn exchange<'a>(
+        &'a self,
+        _credential: &'a PersonalCredential,
+        bound_host: &'a str,
+        token: &'a SecretValue,
+    ) -> BoxFuture<'a, Result<AccessGrant, ExchangeError>> {
+        Box::pin(async move {
+            let current = if self.moved.load(Ordering::SeqCst) {
+                "moved.example".to_owned()
+            } else {
+                self.addr.ip().to_string()
+            };
+            if bound_host != current {
+                return Err(ExchangeError::Rebound);
+            }
+            let loopback: IpNet = "127.0.0.0/8".parse().unwrap();
+            let egress = TokenEgress::new(
+                HttpClients::new(HttpConfig::default()).unwrap(),
+                UrlPolicy::with_allowed(vec![loopback]),
+                Egress::Direct,
+            );
+            let url = Url::parse(&format!("http://{}/copilot_internal/v2/token", self.addr))
+                .unwrap();
+            match CopilotTokenExchange::new(egress, url)
+                .unwrap()
+                .exchange(token)
+                .await
+            {
+                Ok(granted) => Ok(AccessGrant {
+                    access_token: granted.token,
+                    expires_at: granted.expires_at,
+                    rotated: None,
+                }),
+                Err(CopilotExchangeError::Rejected) => Err(ExchangeError::Revoked),
+                Err(CopilotExchangeError::Failed(error)) => {
+                    Err(ExchangeError::Unavailable(error.to_string()))
+                }
+            }
+        })
+    }
+}
+
+/// Records what was invalidated and can refuse; keeps what the call path caches.
 #[derive(Default)]
 struct Cache {
     calls: Mutex<Vec<(UserId, CredentialId)>>,
     refuse: AtomicBool,
+    stored: Mutex<Vec<((UserId, CredentialId), Vec<u8>)>>,
 }
 
 /// The rig keeps its own handle on the cache; the service holds this wrapper.
@@ -212,6 +272,11 @@ impl PersonalTokenCache for SharedCache {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push((user, credential));
+            cache
+                .stored
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|(pair, _)| *pair != (user, credential));
             if cache.refuse.load(Ordering::SeqCst) {
                 Err(ConnectionRepoError::Db("cache down".to_owned()))
             } else {
@@ -219,15 +284,55 @@ impl PersonalTokenCache for SharedCache {
             }
         })
     }
+
+    fn load(
+        &self,
+        user: UserId,
+        credential: CredentialId,
+    ) -> BoxFuture<'_, Result<Option<Vec<u8>>, ConnectionRepoError>> {
+        Box::pin(async move {
+            Ok(self
+                .0
+                .stored
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .find(|(pair, _)| *pair == (user, credential))
+                .map(|(_, sealed)| sealed.clone()))
+        })
+    }
+
+    fn store<'a>(
+        &'a self,
+        user: UserId,
+        credential: CredentialId,
+        sealed: &'a [u8],
+        _ttl: Duration,
+    ) -> BoxFuture<'a, Result<(), ConnectionRepoError>> {
+        Box::pin(async move {
+            let mut stored = self.0.stored.lock().unwrap_or_else(PoisonError::into_inner);
+            stored.retain(|(pair, _)| *pair != (user, credential));
+            stored.push(((user, credential), sealed.to_vec()));
+            Ok(())
+        })
+    }
 }
 
 type Service = ProviderConnections<
     PgPersonalConnections,
     Flows,
-    TeamSealer<KeyRing, PgTeamDekRepo>,
+    TeamSealer<Arc<KeyRing>, PgTeamDekRepo>,
     SharedCache,
     TestClock,
     UlidGen,
+>;
+
+type Tokens = PersonalTokens<
+    PgPersonalConnections,
+    TeamSealer<Arc<KeyRing>, PgTeamDekRepo>,
+    SharedCache,
+    CopilotExchange,
+    TestClock,
 >;
 
 struct Rig {
@@ -235,7 +340,10 @@ struct Rig {
     server: FakeServer,
     cache: Arc<Cache>,
     service: Service,
+    tokens: Tokens,
     credential: CredentialId,
+    /// Moves the credential's endpoint off the host connections were made with.
+    moved: Arc<AtomicBool>,
 }
 
 fn material() -> SecretValue {
@@ -275,7 +383,7 @@ async fn rig(case: &str) -> Rig {
     let fx = fixture(case).await;
     let server = fake_server().await;
     let kek = KekId("kek-a".to_owned());
-    let ring = KeyRing::from_material(kek.clone(), material()).unwrap();
+    let ring = Arc::new(KeyRing::from_material(kek.clone(), material()).unwrap());
     // The team data key is created up front; the snapshot below never loaded a KEK state.
     PgKekStore::new(&fx.h.pools).initialize(&kek).await.unwrap();
     let repo = PgTeamDekRepo::new(&fx.h.pools);
@@ -300,26 +408,42 @@ async fn rig(case: &str) -> Rig {
     );
     let cache = Arc::new(Cache::default());
     let credential = credential(&fx, NAME, true, "oauth_device", "github_copilot").await;
+    let moved = Arc::new(AtomicBool::new(false));
+    let sealer = || {
+        TeamSealer::new(
+            Arc::clone(&ring),
+            PgTeamDekRepo::new(&fx.h.pools),
+            snapshot.clone(),
+            Duration::from_secs(60),
+            16,
+        )
+    };
     let service = ProviderConnections::new(
         PgPersonalConnections::new(&fx.h.pools),
         Flows { addr: server.addr },
-        TeamSealer::new(
-            ring,
-            PgTeamDekRepo::new(&fx.h.pools),
-            snapshot,
-            Duration::from_secs(60),
-            16,
-        ),
+        sealer(),
         SharedCache(Arc::clone(&cache)),
         fx.clock.clone(),
         UlidGen,
+    );
+    let tokens = PersonalTokens::new(
+        PgPersonalConnections::new(&fx.h.pools),
+        sealer(),
+        SharedCache(Arc::clone(&cache)),
+        CopilotExchange {
+            addr: server.addr,
+            moved: Arc::clone(&moved),
+        },
+        fx.clock.clone(),
     );
     Rig {
         fx,
         server,
         cache,
         service,
+        tokens,
         credential,
+        moved,
     }
 }
 
@@ -704,6 +828,250 @@ async fn a_started_flow_writes_one_audit_row_and_a_refused_start_writes_none() {
             [(rig.credential.to_string(), me.audit_id.clone())]
         );
         assert_eq!(rows(&rig).await, 0, "a start still stores no connection");
+    })
+    .await;
+}
+
+async fn state(rig: &Rig) -> Vec<String> {
+    sqlx::query_scalar!("SELECT state FROM user_provider_connections ORDER BY user_id")
+        .fetch_all(&rig.fx.h.pool)
+        .await
+        .unwrap()
+}
+
+/// A second member of the fixture's team, as an actor and its user id.
+async fn second_member(rig: &Rig, email: &str) -> (litellm_ports::tenancy::Actor, UserId) {
+    let user = rig.fx.h.user(email, None).await;
+    let actor = rig
+        .fx
+        .h
+        .member(
+            user,
+            rig.fx.org,
+            Some(rig.fx.team),
+            litellm_domain::authz::Role::Member,
+        )
+        .await;
+    (actor, user)
+}
+
+#[tokio::test]
+async fn a_call_gets_the_callers_own_exchanged_copilot_token_and_the_cache_serves_the_next() {
+    bounded(async {
+        let rig = rig("pc_call_token").await;
+        connect(&rig, &rig.fx.member).await;
+        let checks = rig.server.up.seat_checks.load(Ordering::SeqCst);
+        let token = rig.tokens.token(rig.fx.owner, rig.credential).await.unwrap();
+        assert_eq!(token.expose(), "tid=x", "the Copilot token, never the GitHub token");
+        assert_eq!(rig.server.up.seat_checks.load(Ordering::SeqCst), checks + 1);
+        let again = rig.tokens.token(rig.fx.owner, rig.credential).await.unwrap();
+        assert_eq!(again.expose(), "tid=x");
+        assert_eq!(
+            rig.server.up.seat_checks.load(Ordering::SeqCst),
+            checks + 1,
+            "the sealed cached token served the second call"
+        );
+        let cached = rig.cache.stored.lock().unwrap().clone();
+        assert_eq!(cached.len(), 1);
+        assert!(
+            !String::from_utf8_lossy(&cached[0].1).contains("tid=x"),
+            "the cached token is sealed"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_user_without_a_connection_is_refused_and_never_gets_another_users_token() {
+    bounded(async {
+        let rig = rig("pc_call_other").await;
+        connect(&rig, &rig.fx.member).await;
+        rig.tokens.token(rig.fx.owner, rig.credential).await.unwrap();
+        let (_, stranger) = second_member(&rig, "stranger@example.test").await;
+        let checks = rig.server.up.seat_checks.load(Ordering::SeqCst);
+        assert_eq!(
+            rig.tokens.token(stranger, rig.credential).await,
+            Err(PersonalTokenError::NotConnected)
+        );
+        assert_eq!(
+            rig.server.up.seat_checks.load(Ordering::SeqCst),
+            checks,
+            "a refused call reaches no provider"
+        );
+        assert_eq!(
+            rig.tokens
+                .token(rig.fx.owner, CredentialId::new(Ulid::new()))
+                .await,
+            Err(PersonalTokenError::NotConnected),
+            "a credential the user has no connection to is refused"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_connection_to_a_credential_no_longer_marked_per_user_is_refused() {
+    bounded(async {
+        let rig = rig("pc_call_unmarked").await;
+        connect(&rig, &rig.fx.member).await;
+        sqlx::query!(
+            "UPDATE credentials SET per_user_oauth = false WHERE id = $1",
+            to_uuid(rig.credential.ulid())
+        )
+        .execute(&rig.fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rig.tokens.token(rig.fx.owner, rig.credential).await,
+            Err(PersonalTokenError::NotConnected)
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_credential_of_an_organization_the_user_is_not_in_serves_none_of_their_calls() {
+    bounded(async {
+        let rig = rig("pc_call_other_org").await;
+        connect(&rig, &rig.fx.member).await;
+        rig.tokens.token(rig.fx.owner, rig.credential).await.unwrap();
+        rig.cache.stored.lock().unwrap().clear();
+        let elsewhere = rig.fx.h.org("elsewhere").await;
+        sqlx::query!(
+            "UPDATE credentials SET owner_org = $2 WHERE id = $1",
+            to_uuid(rig.credential.ulid()),
+            to_uuid(elsewhere.ulid())
+        )
+        .execute(&rig.fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rig.tokens.token(rig.fx.owner, rig.credential).await,
+            Err(PersonalTokenError::NotConnected)
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_token_the_provider_refuses_marks_the_connection_for_reauthorization() {
+    bounded(async {
+        let rig = rig("pc_call_revoked").await;
+        connect(&rig, &rig.fx.member).await;
+        rig.server.up.seat.store(false, Ordering::SeqCst);
+        assert_eq!(
+            rig.tokens.token(rig.fx.owner, rig.credential).await,
+            Err(PersonalTokenError::ReauthRequired)
+        );
+        assert_eq!(state(&rig).await, ["reauth_required"]);
+        assert!(
+            rig.cache
+                .calls
+                .lock()
+                .unwrap()
+                .contains(&(rig.fx.owner, rig.credential)),
+            "the cached token is evicted"
+        );
+        rig.server.up.seat.store(true, Ordering::SeqCst);
+        assert_eq!(
+            rig.tokens.token(rig.fx.owner, rig.credential).await,
+            Err(PersonalTokenError::NotConnected),
+            "a connection marked for reauthorization serves no call until the user connects again"
+        );
+        assert!(!rig.service.list(&rig.fx.member).await.unwrap()[0].connected);
+        connect(&rig, &rig.fx.member).await;
+        assert_eq!(state(&rig).await, ["connected"]);
+        assert_eq!(
+            rig.tokens
+                .token(rig.fx.owner, rig.credential)
+                .await
+                .unwrap()
+                .expose(),
+            "tid=x"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_unreachable_provider_is_unavailable_and_leaves_the_connection_connected() {
+    bounded(async {
+        let rig = rig("pc_call_down").await;
+        connect(&rig, &rig.fx.member).await;
+        rig.server.task.abort();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            rig.tokens.token(rig.fx.owner, rig.credential).await,
+            Err(PersonalTokenError::Unavailable)
+        );
+        assert_eq!(state(&rig).await, ["connected"]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_cached_token_does_not_open_after_the_user_connects_again() {
+    bounded(async {
+        let rig = rig("pc_call_version").await;
+        connect(&rig, &rig.fx.member).await;
+        rig.tokens.token(rig.fx.owner, rig.credential).await.unwrap();
+        let before = rig.server.up.seat_checks.load(Ordering::SeqCst);
+        connect(&rig, &rig.fx.member).await;
+        let after_connect = rig.server.up.seat_checks.load(Ordering::SeqCst);
+        assert_eq!(after_connect, before + 1, "the new device flow checks the seat");
+        rig.tokens.token(rig.fx.owner, rig.credential).await.unwrap();
+        assert_eq!(
+            rig.server.up.seat_checks.load(Ordering::SeqCst),
+            after_connect + 1,
+            "the token cached under the previous row version is not used"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_connection_whose_credential_moved_host_is_refused_and_its_token_is_not_sent() {
+    bounded(async {
+        let rig = rig("pc_call_moved").await;
+        connect(&rig, &rig.fx.member).await;
+        let checks = rig.server.up.seat_checks.load(Ordering::SeqCst);
+        rig.moved.store(true, Ordering::SeqCst);
+        assert_eq!(
+            rig.tokens.token(rig.fx.owner, rig.credential).await,
+            Err(PersonalTokenError::ReauthRequired)
+        );
+        assert_eq!(
+            rig.server.up.seat_checks.load(Ordering::SeqCst),
+            checks,
+            "the stored token never leaves for the moved endpoint"
+        );
+        assert_eq!(state(&rig).await, ["reauth_required"]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_connection_whose_credential_changed_provider_is_refused_even_with_a_cached_token() {
+    bounded(async {
+        let rig = rig("pc_call_rebound").await;
+        connect(&rig, &rig.fx.member).await;
+        rig.tokens.token(rig.fx.owner, rig.credential).await.unwrap();
+        let checks = rig.server.up.seat_checks.load(Ordering::SeqCst);
+        sqlx::query!(
+            "UPDATE credentials SET allowed_provider = 'chatgpt' WHERE id = $1",
+            to_uuid(rig.credential.ulid())
+        )
+        .execute(&rig.fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rig.tokens.token(rig.fx.owner, rig.credential).await,
+            Err(PersonalTokenError::ReauthRequired),
+            "a connection made for github_copilot never serves a chatgpt call"
+        );
+        assert_eq!(rig.server.up.seat_checks.load(Ordering::SeqCst), checks);
+        assert_eq!(state(&rig).await, ["reauth_required"]);
+        assert!(rig.cache.stored.lock().unwrap().is_empty(), "the cached token is evicted");
     })
     .await;
 }

@@ -199,9 +199,10 @@ CREATE TABLE credentials (
   -- P5 Task 16：refresh token 轮换中途失败或 invalid_grant 之后失败关闭，直到重新授权
   reauth_required boolean NOT NULL DEFAULT false,
   -- P10 Task 14：个人 OAuth 连接（§8.11.1 me/provider-connections）：每个用户各自走一遍 device flow，令牌存 user_provider_connections
+  -- [用户裁定 2026-12-04：ruling 28] chatgpt 与 github_copilot 只走个人连接，调用只用调用者本人的令牌，不回退到他人或平台令牌
   per_user_oauth boolean NOT NULL DEFAULT false,
   CHECK (owner_user_id IS NULL OR owner_org IS NOT NULL),
-  CHECK (NOT per_user_oauth OR (credential_kind = 'oauth_device' AND owner_user_id IS NULL AND allowed_provider = 'github_copilot')),
+  CHECK (NOT per_user_oauth OR (credential_kind = 'oauth_device' AND owner_user_id IS NULL AND allowed_provider IN ('github_copilot', 'chatgpt'))),
   CHECK (credential_kind <> 'workload_identity' OR owner_org IS NULL)
 );
 CREATE UNIQUE INDEX credentials_owner_name ON credentials (owner_org, name) NULLS NOT DISTINCT;
