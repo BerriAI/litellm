@@ -622,15 +622,15 @@ async def _first_callable_model(
             await can_agent_call_model(
                 candidate, valid_token, llm_router, prisma_client, user_api_key_cache, proxy_logging_obj
             )
-            await _can_personal_key_owner_call_model(candidate, valid_token, llm_router)
+            await can_personal_key_owner_call_model(candidate, valid_token, llm_router)
         except (ProxyException, HTTPException):
             continue
         return candidate
     return candidates[-1]
 
 
-async def _can_personal_key_owner_call_model(
-    model: str, valid_token: UserAPIKeyAuth, llm_router: litellm.Router
+async def can_personal_key_owner_call_model(
+    model: str, valid_token: UserAPIKeyAuth, llm_router: litellm.Router | None
 ) -> None:
     from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
 
