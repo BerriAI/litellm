@@ -18,7 +18,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.exceptions import BadRequestError, UnsupportedParamsError
+from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
@@ -84,6 +84,7 @@ from litellm.types.llms.vertex_ai import (
 from litellm.types.utils import LlmProviders
 
 from ..common_utils import (
+    SpeechMetadataRejected,
     check_text_in_content,
     gemini_fetches_url_itself,
     gemini_media_capability,
@@ -92,6 +93,7 @@ from ..common_utils import (
     get_supports_response_schema,
     get_supports_system_message,
     normalize_youtube_url,
+    raise_speech_metadata_rejected,
     with_forced_bare_root_unions_on_parameters,
     with_integer_enums_that_fit,
     youtube_video_mime_type,
@@ -1117,7 +1119,7 @@ def _speech_metadata(value: object) -> SpeechMetadataType | None:
 
 def _gemini_user_text_part(
     element: ChatCompletionTextObject, model: str | None, custom_llm_provider: str | None, drop_params: bool
-) -> PartType:
+) -> PartType | SpeechMetadataRejected:
     text_part: Final = PartType(text=element["text"])
     if element.get("speech_metadata") is None or model is None:
         return text_part
@@ -1128,14 +1130,10 @@ def _gemini_user_text_part(
         return PartType(text=element["text"], speechMetadata=metadata)
     if drop_params:
         return text_part
-    raise UnsupportedParamsError(
-        message=(
-            f"{model} does not support speech_metadata. Remove it, or set drop_params to ignore it."
-            if metadata is not None
-            else "speech_metadata takes only string style and speaker fields. Fix it, or set drop_params to ignore it."
-        ),
-        model=model,
-        llm_provider=custom_llm_provider,
+    return SpeechMetadataRejected(
+        f"{model} does not support speech_metadata. Remove it, or set drop_params to ignore it."
+        if metadata is not None
+        else "speech_metadata takes only string style and speaker fields. Fix it, or set drop_params to ignore it."
     )
 
 
@@ -1198,6 +1196,8 @@ def gemini_convert_messages_with_history(
                         if element["type"] == "text" and "text" in element and len(element["text"]) > 0:
                             element = cast(ChatCompletionTextObject, element)
                             _part = _gemini_user_text_part(element, model, custom_llm_provider, drop_params)
+                            if isinstance(_part, SpeechMetadataRejected):
+                                raise_speech_metadata_rejected(_part, model, custom_llm_provider)
                             _parts.append(_part)
                         elif (
                             media_part := _gemini_history_media_part(

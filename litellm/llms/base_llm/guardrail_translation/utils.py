@@ -3,7 +3,13 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from itertools import chain
-from typing import Final, TypeVar, cast  # noqa: TID251  # a rebuilt chat row has no typed constructor across roles
+from typing import (
+    Final,
+    Literal,
+    TypeAlias,
+    TypeVar,
+    cast,  # noqa: TID251  # a rebuilt chat row has no typed constructor across roles
+)
 
 from openai.types.responses import ResponseFunctionWebSearch
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
@@ -154,6 +160,40 @@ def stream_item_field(item: object, field: str) -> object | None:
     if fields is not None:
         return fields.get(field)
     return getattr(item, field, None)
+
+
+SpeechMetadataField: TypeAlias = Literal["style", "speaker"]
+MessageTextSlot: TypeAlias = tuple[int, int | None] | tuple[int, int, SpeechMetadataField]
+_SPEECH_METADATA_FIELDS: Final[tuple[SpeechMetadataField, ...]] = ("style", "speaker")
+
+
+def _content_items(message: object) -> Sequence[object]:
+    return _list_or_none(stream_item_field(message, "content")) or ()
+
+
+def _speech_metadata(content_item: object) -> Mapping[object, object] | None:
+    fields: Final = _dict_or_none(content_item)
+    return _dict_or_none(fields.get("speech_metadata")) if fields is not None else None
+
+
+def _speech_metadata_texts(content_item: object) -> Iterator[tuple[SpeechMetadataField, str]]:
+    speech_metadata: Final = _speech_metadata(content_item) or {}
+    return ((field, text) for field in _SPEECH_METADATA_FIELDS if isinstance(text := speech_metadata.get(field), str))
+
+
+def message_speech_metadata_texts(message: object) -> tuple[tuple[int, SpeechMetadataField, str], ...]:
+    return tuple(
+        chain.from_iterable(
+            ((content_idx, field, text) for field, text in _speech_metadata_texts(content_item))
+            for content_idx, content_item in enumerate(_content_items(message))
+        )
+    )
+
+
+def with_speech_metadata_text(
+    message: object, content_idx: int, field: SpeechMetadataField, text: str
+) -> Mapping[object, object]:
+    return {**(_speech_metadata(_content_items(message)[content_idx]) or {}), field: text}
 
 
 def web_search_call(item: object) -> ResponseFunctionWebSearch | None:

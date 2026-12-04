@@ -2,14 +2,16 @@
 OpenAI Text-to-Speech Handler for Unified Guardrails
 
 This module provides guardrail translation support for OpenAI's text-to-speech endpoint.
-The handler processes the 'input' text parameter (output is audio, so no text to guardrail).
+The handler processes the 'input' and 'instructions' text parameters (output is audio, so no text to guardrail).
 """
 
 from collections.abc import Mapping
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
 from litellm._logging import verbose_proxy_logger
 from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
+from litellm.llms.base_llm.guardrail_translation.utils import unappliable_request_rewrite
 from litellm.types.utils import GenericGuardrailAPIInputs
 
 if TYPE_CHECKING:
@@ -32,7 +34,7 @@ class OpenAITextToSpeechHandler(BaseTranslation):
 
     async def process_input_messages(
         self,
-        data: dict,
+        data: dict[str, object],  # mutable-ok: BaseTranslation contract passes the proxy's request dict through
         guardrail_to_apply: "CustomGuardrail",
         litellm_logging_obj: "LiteLLMLoggingObj | None" = None,
     ) -> Mapping[str, object]:
@@ -51,31 +53,39 @@ class OpenAITextToSpeechHandler(BaseTranslation):
             verbose_proxy_logger.debug("OpenAI Text-to-Speech: No input text found in request data")
             return data
 
-        if isinstance(input_text, str):
-            inputs: Final = GenericGuardrailAPIInputs(texts=[input_text])
-            # Include model information if available (voice model)
-            model: Final = data.get("model")
-            if model:
-                inputs["model"] = model
-            guardrailed_inputs: Final = await guardrail_to_apply.apply_guardrail(
-                inputs=inputs,
-                request_data=data,
-                input_type="request",
-                logging_obj=litellm_logging_obj,
-            )
-            guardrailed_texts: Final = guardrailed_inputs.get("texts", [])
-            data["input"] = guardrailed_texts[0] if guardrailed_texts else input_text
-
-            verbose_proxy_logger.debug(
-                "OpenAI Text-to-Speech: Applied guardrail to input text. Original length: %d, New length: %d",
-                len(input_text),
-                len(data["input"]),
-            )
-        else:
+        if not isinstance(input_text, str):
             verbose_proxy_logger.debug(
                 "OpenAI Text-to-Speech: Unexpected input type: %s. Expected string.",
                 type(input_text),
             )
+            return data
+
+        instructions: Final = data.get("instructions")
+        texts_by_key: Final = MappingProxyType(
+            {"input": input_text, "instructions": instructions}
+            if isinstance(instructions, str)
+            else {"input": input_text}
+        )
+        inputs: Final = GenericGuardrailAPIInputs(texts=list(texts_by_key.values()))
+        model: Final = data.get("model")
+        if model and isinstance(model, str):
+            inputs["model"] = model
+        guardrailed_inputs: Final = await guardrail_to_apply.apply_guardrail(
+            inputs=inputs,
+            request_data=data,
+            input_type="request",
+            logging_obj=litellm_logging_obj,
+        )
+        guardrailed_texts: Final = guardrailed_inputs.get("texts") or list(texts_by_key.values())
+        if len(guardrailed_texts) != len(texts_by_key):
+            raise unappliable_request_rewrite(guardrail_to_apply.guardrail_name)
+        data.update(zip(texts_by_key, guardrailed_texts, strict=True))
+
+        verbose_proxy_logger.debug(
+            "OpenAI Text-to-Speech: Applied guardrail to input text. Original length: %d, New length: %d",
+            len(input_text),
+            len(guardrailed_texts[0]),
+        )
 
         return data
 

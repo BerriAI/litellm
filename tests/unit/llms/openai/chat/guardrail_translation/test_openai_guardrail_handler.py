@@ -17,6 +17,7 @@ from openai.types.responses import ResponseFunctionWebSearch
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.base_llm.guardrail_translation.base_translation import StreamingScanKey
+from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
 from litellm.llms.openai.chat.guardrail_translation.handler import (
     OpenAIChatCompletionsHandler,
 )
@@ -2989,3 +2990,76 @@ class TestRefusalText:
         )
 
         assert chunk.choices[0].delta.refusal == "write to <EMAIL>"
+
+
+class _FirstTextOnlyGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: Mapping[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: object = None,
+    ) -> GenericGuardrailAPIInputs:
+        return {**inputs, "texts": inputs.get("texts", [])[:1]}
+
+
+class TestSpeechMetadataInput:
+    @pytest.mark.asyncio
+    async def test_style_and_speaker_are_guardrailed_into_a_new_speech_metadata(self) -> None:
+        caller_speech_metadata: Final = {"style": "Cheerful, like alice@example.com", "speaker": "alice@example.com"}
+        data: Final = {
+            "model": "gemini/gemini-3.8-flash-tts",
+            "messages": [
+                {"role": "system", "content": "Mail alice@example.com"},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Hi alice@example.com", "speech_metadata": caller_speech_metadata},
+                        {"type": "text", "text": "Bye alice@example.com"},
+                    ],
+                },
+            ],
+        }
+
+        await OpenAIChatCompletionsHandler().process_input_messages(
+            data=data, guardrail_to_apply=_EmailMaskingGuardrail(guardrail_name="mask")
+        )
+
+        assert data["messages"] == [
+            {"role": "system", "content": "Mail <EMAIL>"},
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "Hi <EMAIL>",
+                        "speech_metadata": {"style": "Cheerful, like <EMAIL>", "speaker": "<EMAIL>"},
+                    },
+                    {"type": "text", "text": "Bye <EMAIL>"},
+                ],
+            },
+        ]
+        assert caller_speech_metadata == {"style": "Cheerful, like alice@example.com", "speaker": "alice@example.com"}
+
+    @pytest.mark.asyncio
+    async def test_a_guardrail_that_skips_the_speech_metadata_texts_is_rejected(self) -> None:
+        data: Final = {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "Hi", "speech_metadata": {"style": "like alice@example.com"}}],
+                }
+            ]
+        }
+
+        with pytest.raises(UnappliableRequestRewrite):
+            await OpenAIChatCompletionsHandler().process_input_messages(
+                data=data, guardrail_to_apply=_FirstTextOnlyGuardrail(guardrail_name="first-only")
+            )
+
+        assert data["messages"] == [
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": "Hi", "speech_metadata": {"style": "like alice@example.com"}}],
+            }
+        ]

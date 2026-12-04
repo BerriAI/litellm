@@ -12,6 +12,7 @@ from litellm.types.files import FILE_MIME_TYPES, FileType
 
 if TYPE_CHECKING:
     from litellm import Logging as LiteLLMLoggingObj
+    from litellm.llms.vertex_ai.common_utils import SpeechMetadataRejected
     from litellm.types.llms.openai import (
         ChatCompletionTextObject,
         ChatCompletionUserMessage,
@@ -138,40 +139,43 @@ class SpeechToCompletionBridgeTransformationHandler:
         instructions: object,
         voice: str | Mapping[str, object] | None,
         drop_params: bool,
-    ) -> str | None:
+    ) -> "str | SpeechMetadataRejected | None":
         import litellm
 
         tts_model: Final = litellm.model_alias_map.get(model, model)
         if instructions is None or instructions == "" or not self._is_gemini_tts_model(tts_model):
             return None
-        from litellm.exceptions import UnsupportedParamsError
-        from litellm.llms.vertex_ai.common_utils import gemini_takes_speech_metadata
+        from litellm.llms.vertex_ai.common_utils import SpeechMetadataRejected, gemini_takes_speech_metadata
         from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import mapped_gemini_speech_config
 
         if not isinstance(instructions, str):
-            if drop_params:
-                return None
-            raise UnsupportedParamsError(
-                message=f"{model} needs instructions to be a string. Send one, or set drop_params to ignore it.",
-                model=model,
-                llm_provider=custom_llm_provider,
+            return (
+                None
+                if drop_params
+                else SpeechMetadataRejected(
+                    f"{model} needs instructions to be a string. Send one, or set drop_params to ignore it."
+                )
             )
-        multi_speaker: Final = isinstance(voice, Mapping) and "multiSpeakerVoiceConfig" in mapped_gemini_speech_config(
-            voice
-        )
+        if isinstance(voice, Mapping) and "multiSpeakerVoiceConfig" in mapped_gemini_speech_config(voice):
+            return (
+                None
+                if drop_params
+                else SpeechMetadataRejected(
+                    "/v1/audio/speech cannot send instructions with a multi-speaker voice, since "
+                    f"{model} needs a speaker on each text part. Use /v1/chat/completions with one text block "
+                    "per speaker carrying speech_metadata, or set drop_params to ignore them."
+                )
+            )
         catalog_provider: Final = "gemini" if custom_llm_provider == "gemini" else "vertex_ai"
-        if not multi_speaker and gemini_takes_speech_metadata(tts_model, catalog_provider):
+        if gemini_takes_speech_metadata(tts_model, catalog_provider):
             return instructions
-        if drop_params:
-            return None
-        raise UnsupportedParamsError(
-            message=(
-                f"{model} on {custom_llm_provider} does not support instructions"
-                f"{' with a multi-speaker voice' if multi_speaker else ''}. "
+        return (
+            None
+            if drop_params
+            else SpeechMetadataRejected(
+                f"{model} on {custom_llm_provider} does not support instructions. "
                 "Remove them, or set drop_params to ignore them."
-            ),
-            model=model,
-            llm_provider=custom_llm_provider,
+            )
         )
 
     def _user_message(self, input: str, style: str | None) -> "ChatCompletionUserMessage":
@@ -202,6 +206,10 @@ class SpeechToCompletionBridgeTransformationHandler:
         style: Final = self._speech_style(
             model, custom_llm_provider, optional_params.get("instructions"), voice, drop_params
         )
+        from litellm.llms.vertex_ai.common_utils import SpeechMetadataRejected, raise_speech_metadata_rejected
+
+        if isinstance(style, SpeechMetadataRejected):
+            raise_speech_metadata_rejected(style, model, custom_llm_provider)
         return_kwargs: Final = {
             "model": model,
             "messages": [self._user_message(input, style)],
