@@ -79,25 +79,40 @@ def test_unsupported_response_lifecycle_operation_fails_before_http(provider: Pr
     assert calls == ()
 
 
-@pytest.mark.parametrize(
-    "operation",
-    (litellm.delete_responses, litellm.get_responses, litellm.cancel_responses, litellm.list_input_items),
+_BY_ID_OPERATIONS: Final = (
+    litellm.delete_responses,
+    litellm.get_responses,
+    litellm.cancel_responses,
+    litellm.list_input_items,
 )
-def test_azure_ai_claude_response_operation_by_id_fails_before_http(operation: Callable[..., object]) -> None:
+
+
+@pytest.mark.parametrize("operation", _BY_ID_OPERATIONS)
+@pytest.mark.parametrize(
+    ("provider", "model", "provider_kwargs"),
+    (
+        ("azure_ai", "claude-sonnet-4-6", {"api_base": "https://example-resource.services.ai.azure.com"}),
+        ("bedrock", "us.openai.gpt-5.4", {"aws_region_name": "us-east-1"}),
+        ("bedrock_mantle", "openai.gpt-5.4", {"aws_region_name": "us-east-1"}),
+    ),
+)
+def test_response_operation_by_id_fails_before_http_when_deployment_cannot_serve_it(
+    operation: Callable[..., object], provider: str, model: str, provider_kwargs: dict[str, str]
+) -> None:
     with respx.mock() as mock_router:
         with pytest.raises(litellm.APIConnectionError) as exc_info:
             operation(
                 response_id="chatcmpl-bridged",
-                custom_llm_provider="azure_ai",
-                model="claude-sonnet-4-6",
-                api_base="https://example-resource.services.ai.azure.com",
+                custom_llm_provider=provider,
+                model=model,
                 api_key="test-key",
+                **provider_kwargs,
             )
         calls: Final = tuple(mock_router.calls)
 
     assert exc_info.value.status_code == 500
-    assert "not supported for azure_ai" in str(exc_info.value)
-    assert calls == (), "an azure_ai Claude deployment has no native Responses API to forward the id to"
+    assert f"not supported for {provider}" in str(exc_info.value)
+    assert calls == (), f"{provider} {model} cannot serve a stored response, so nothing may be sent upstream"
 
 
 @pytest.mark.parametrize(
