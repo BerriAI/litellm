@@ -4637,7 +4637,7 @@
         "supports_xhigh_reasoning_effort": true
     },
     "azure_ai/gpt-astra-latest": {
-        "alias_of": "azure_ai/gpt-6-astra"
+        "alias_of": "azure_ai/gpt-6.2-astra"
     },
     "azure_ai/gpt-6-luna": {
         "deprecation_date": "2028-03-11",
@@ -4795,7 +4795,7 @@
         "supports_xhigh_reasoning_effort": true
     },
     "azure_ai/gpt-sol-latest": {
-        "alias_of": "azure_ai/gpt-6.1-sol"
+        "alias_of": "azure_ai/gpt-6.2-sol"
     },
     "azure_ai/gpt-6.1-terra": {
         "deprecation_date": "2027-10-26",
@@ -9825,7 +9825,7 @@
         "output_cost_per_token_above_272k_tokens_flex": 3.75e-05
     },
     "azure/gpt-astra-latest": {
-        "alias_of": "azure/gpt-6-astra"
+        "alias_of": "azure/gpt-6.2-astra"
     },
     "azure/gpt-6-astra-2026-09-03": {
         "cache_creation_input_token_cost": 1.25e-05,
@@ -10223,7 +10223,7 @@
         "cache_creation_input_token_cost_above_272k_tokens_flex": 2.5e-06
     },
     "azure/gpt-sol-latest": {
-        "alias_of": "azure/gpt-6.1-sol"
+        "alias_of": "azure/gpt-6.2-sol"
     },
     "azure/gpt-6.1-sol-2026-09-29": {
         "cache_creation_input_token_cost": 2.5e-06,
@@ -36288,7 +36288,7 @@
         "supports_vision": true
     },
     "github_copilot/gpt-astra-latest": {
-        "alias_of": "github_copilot/gpt-6-astra"
+        "alias_of": "github_copilot/gpt-6.2-astra"
     },
     "github_copilot/gpt-6-luna": {
         "cache_creation_input_token_cost": 1.25e-07,
@@ -36363,7 +36363,7 @@
         "supports_vision": true
     },
     "github_copilot/gpt-sol-latest": {
-        "alias_of": "github_copilot/gpt-6.1-sol"
+        "alias_of": "github_copilot/gpt-6.2-sol"
     },
     "github_copilot/kimi-k3": {
         "cache_read_input_token_cost": 3e-07,
@@ -39751,7 +39751,7 @@
         "supports_xhigh_reasoning_effort": true
     },
     "gpt-astra-latest": {
-        "alias_of": "gpt-6-astra"
+        "alias_of": "gpt-6.2-astra"
     },
     "gpt-6-sol": {
         "cache_creation_input_token_cost": 2.5e-06,
@@ -66406,7 +66406,7 @@
         "supports_web_search": true
     },
     "bedrock_mantle/gpt-astra-latest": {
-        "alias_of": "bedrock_mantle/openai.gpt-6-astra"
+        "alias_of": "bedrock_mantle/openai.gpt-6.2-astra"
     },
     "bedrock_mantle/openai.gpt-6-sol": {
         "input_cost_per_token": 2.2e-06,
@@ -66664,7 +66664,7 @@
         ]
     },
     "bedrock/gpt-astra-latest": {
-        "alias_of": "global.openai.gpt-6-astra"
+        "alias_of": "global.openai.gpt-6.2-astra"
     },
     "openai.gpt-6-sol": {
         "input_cost_per_token": 2e-06,
@@ -85553,7 +85553,7 @@
         "supports_xhigh_reasoning_effort": true
     },
     "gpt-sol-latest": {
-        "alias_of": "gpt-6.1-sol"
+        "alias_of": "gpt-6.2-sol"
     },
     "global.openai.gpt-6.1-sol": {
         "cache_creation_input_token_cost": 2.5e-06,
@@ -85603,7 +85603,7 @@
         "supports_xhigh_reasoning_effort": true
     },
     "bedrock/gpt-sol-latest": {
-        "alias_of": "global.openai.gpt-6.1-sol"
+        "alias_of": "global.openai.gpt-6.2-sol"
     },
     "bedrock_mantle/openai.gpt-6.1-sol": {
         "cache_creation_input_token_cost": 2.75e-06,
@@ -85654,7 +85654,7 @@
         "use_openai_responses_path": true
     },
     "bedrock_mantle/gpt-sol-latest": {
-        "alias_of": "bedrock_mantle/openai.gpt-6.1-sol"
+        "alias_of": "bedrock_mantle/openai.gpt-6.2-sol"
     },
     "us.openai.gpt-6.1-sol": {
         "cache_creation_input_token_cost": 2.75e-06,
