@@ -21,7 +21,7 @@ use sqlx::PgPool;
 use ulid::Ulid;
 use url::Url;
 
-use super::support::{chat, require_binary};
+use super::support::{assert_pg_clients_match_the_server, chat, require_binary};
 use crate::server::p3_wiring::{DEFAULT_UPSTREAM_MODEL, Gateway, Upstream};
 use crate::server::{Fixture, STARTUP, is_step, set};
 
@@ -210,6 +210,7 @@ async fn restore_never_resurrects_revoked_keys_or_deleted_resources() {
     let ids = gateway.ids();
     let (status, _, body) = chat(gateway.port(), &key).await;
     assert_eq!(status, 200, "the key works before the backup: {body}");
+    assert_pg_clients_match_the_server(gateway.pool(), &["pg_dump", "pg_restore"]).await;
     sqlx::query!(
         "INSERT INTO users (id, email, platform_role) VALUES ($1, $2, 'platform_admin')",
         to_uuid(Ulid::new()),
