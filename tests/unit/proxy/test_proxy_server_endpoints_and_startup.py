@@ -6695,12 +6695,10 @@ async def test_tag_cache_update_multiple_tags():
 
 
 @pytest.mark.asyncio
-async def test_update_cache_pipeline_honors_user_api_key_cache_ttl():
+async def test_update_cache_adds_spend_without_moving_the_entry_deadline():
     """
-    Regression for LIT-3338: the spend-update writeback must honor
-    ``user_api_key_cache_ttl`` (configured as ``default_in_memory_ttl``) instead of
-    a hardcoded 60s, otherwise every priced request resets an active key's cache
-    entry back to 60s and the configured TTL is never observed.
+    Regression for LIT-3338: a priced request must not reset an active entry's
+    deadline, so the entry expires on the TTL it was loaded with.
     """
     cache, fake = shared_cache(default_in_memory_ttl=300)
     cache.set_local(AuthObject.tag("active-tag"), {"tag_name": "active-tag", "spend": 1.0}, 60)
@@ -6716,10 +6714,36 @@ async def test_update_cache_pipeline_honors_user_api_key_cache_ttl():
         cache=cache,
     )
 
-    stored, ttl = fake.memory["tag:active-tag"]
-    assert ttl == 300
-    assert stored["spend"] == 6.0
+    assert fake.memory["tag:active-tag"] == ({"tag_name": "active-tag", "spend": 6.0}, 60)
     assert fake.commands == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key", "ids"),
+    [
+        pytest.param(AuthObject.user("u1"), {"user_id": "u1"}, id="user"),
+        pytest.param(AuthObject.end_user("e1"), {"end_user_id": "e1"}, id="end_user"),
+        pytest.param(AuthObject.team("t1"), {"team_id": "t1"}, id="team"),
+        pytest.param(AuthObject.tag("g1"), {"tags": ["g1"]}, id="tag"),
+    ],
+)
+async def test_update_cache_does_not_recreate_an_evicted_object(key: AuthObject, ids: dict[str, object]):
+    """An object a peer's update evicted must stay evicted when a finished request adds its spend."""
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+
+    cache = UserApiKeyCache()
+    cache.set_local(key, {"models": ["old-model"], "spend": 1.0}, None)
+    cache.delete_local(key.key)
+
+    await litellm.proxy.proxy_server.update_cache(
+        **{"token": None, "user_id": None, "end_user_id": None, "team_id": None, **ids},
+        response_cost=5.0,
+        parent_otel_span=None,
+        cache=cache,
+    )
+
+    assert cache.get_local(key) is None
 
 
 @pytest.mark.asyncio
@@ -7618,7 +7642,7 @@ async def test_async_data_generator_cleanup_on_early_exit():
     from litellm.proxy.proxy_server import async_data_generator
     from litellm.proxy.utils import ProxyLogging
 
-    mock_user_api_key_dict = MagicMock(spec=UserAPIKeyAuth)
+    mock_user_api_key_dict = UserAPIKeyAuth()
     mock_request_data = {
         "model": "gpt-3.5-turbo",
         "messages": [{"role": "user", "content": "test"}],
@@ -7767,7 +7791,7 @@ async def test_async_data_generator_closes_the_guardrail_chain_before_returning_
             cleanup_ran.append(True)
 
     with patch("litellm.proxy.proxy_server.proxy_logging_obj", _guarded_chain_logging(guarded_chain)):
-        gen = async_data_generator(MagicMock(), MagicMock(spec=UserAPIKeyAuth), {"model": "gpt-4o-mini"})
+        gen = async_data_generator(MagicMock(), UserAPIKeyAuth(), {"model": "gpt-4o-mini"})
         first_chunk = await gen.__anext__()
         await gen.aclose()
 
@@ -7828,7 +7852,7 @@ async def test_async_data_generator_closes_the_guardrail_chain_while_a_keepalive
         patch.object(litellm, "sse_keepalive_ping_interval_seconds", 1.0),
         patch("litellm.proxy.proxy_server.proxy_logging_obj", _guarded_chain_logging(guarded_chain)),
     ):
-        gen = async_data_generator(MagicMock(), MagicMock(spec=UserAPIKeyAuth), {"model": "gpt-4o-mini"})
+        gen = async_data_generator(MagicMock(), UserAPIKeyAuth(), {"model": "gpt-4o-mini"})
         first_chunk = await gen.__anext__()
         heartbeat = await gen.__anext__()
         await gen.aclose()

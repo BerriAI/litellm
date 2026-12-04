@@ -870,6 +870,16 @@ def test_input_events_reach_the_replacement_and_not_the_global_callback_it_repla
     assert events == ["replacement pre", "replacement post"]
 
 
+def test_a_request_param_named_call_type_does_not_change_the_call_type_callbacks_see(
+    logging_obj: LitellmLogging,
+) -> None:
+    logging_obj.update_environment_variables(
+        litellm_params={}, optional_params={"call_type": CallTypes.pass_through.value}
+    )
+
+    assert logging_obj.model_call_details["call_type"] == "completion"
+
+
 def test_get_masked_api_base(logging_obj):
     api_base = "https://api.openai.com/v1"
     masked_api_base = logging_obj._get_masked_api_base(api_base)
@@ -15096,6 +15106,37 @@ def test_get_model_cost_information_keeps_a_priced_response_model_that_echoes_wi
     assert result["model_map_key"] == "sol-snapshot-test"
     assert result["model_map_value"] is not None
     assert result["model_map_value"]["input_cost_per_token"] == served_row["input_cost_per_token"]
+
+
+@pytest.mark.usefixtures("_vcr_outcome_gate", "drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+def test_get_model_cost_information_reports_deployment_prices_declared_under_another_provider() -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "cross-provider-priced",
+                "litellm_params": {
+                    "model": "anthropic/deepseek-v4-flash",
+                    "api_base": "https://example.invalid",
+                    "api_key": "<API_KEY>",
+                    "input_cost_per_token": 2.1e-6,
+                    "output_cost_per_token": 8.4e-6,
+                },
+                "model_info": {"litellm_provider": "deepseek"},
+            },
+        ]
+    )
+
+    result: Final = StandardLoggingPayloadSetup.get_model_cost_information(
+        base_model=None,
+        custom_pricing=True,
+        custom_llm_provider="anthropic",
+        init_response_obj=ModelResponse(model="deepseek-v4-flash", choices=[]),
+        router_model_id=router.registry().all()[0]["model_info"]["id"],
+    )
+
+    assert result["model_map_value"] is not None
+    assert result["model_map_value"]["input_cost_per_token"] == 2.1e-6
+    assert result["model_map_value"]["output_cost_per_token"] == 8.4e-6
 
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")

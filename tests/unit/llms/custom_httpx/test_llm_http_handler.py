@@ -5798,6 +5798,90 @@ async def test_responses_agentic_followup_sends_the_plans_request_param_over_a_s
     assert followup_calls[0]["prompt_cache_key"] == "from-plan-params"
 
 
+def _responses_round(response_id: str, input_tokens: int, output_tokens: int) -> dict[str, object]:
+    return {
+        "id": response_id,
+        "object": "response",
+        "created_at": 1,
+        "model": "served-model",
+        "status": "completed",
+        "output": [],
+        "parallel_tool_calls": True,
+        "tool_choice": "auto",
+        "tools": [],
+        "usage": {
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "total_tokens": input_tokens + output_tokens,
+        },
+    }
+
+
+class _FailingPostLoopHook(CustomLogger):
+    async def async_post_agentic_loop_response_hook(
+        self, response: object, plan: AgenticLoopPlan, kwargs: Mapping[str, object]
+    ) -> object:
+        raise RuntimeError("post hook failed")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "callback", [CustomLogger(), _FailingPostLoopHook()], ids=["post_hook_answers", "post_hook_raises"]
+)
+async def test_responses_agentic_followup_keeps_its_own_usage_for_a_plan_that_does_not_bill_every_round(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, callback: CustomLogger
+):
+    from datetime import timezone
+
+    from litellm.types.integrations.custom_logger import AgenticLoopRequestPatch
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [])
+    provider: Final = respx_mock.post("https://fake-vllm.test/v1/responses").mock(
+        return_value=httpx.Response(200, json=_responses_round("resp_follow_up", 11, 4))
+    )
+
+    served: Final = await BaseLLMHTTPHandler()._execute_responses_agentic_plan(
+        plan=AgenticLoopPlan(
+            run_agentic_loop=True,
+            request_patch=AgenticLoopRequestPatch(
+                model="hosted_vllm/served-model",
+                messages=[{"role": "user", "content": "x"}],
+                kwargs={
+                    "api_base": "https://fake-vllm.test/v1",
+                    "api_key": "transport-only",
+                    "input_cost_per_token": 0.001,
+                    "output_cost_per_token": 0.002,
+                },
+            ),
+        ),
+        model="hosted_vllm/served-model",
+        response_api_optional_request_params={},
+        logging_obj=LiteLLMLoggingObj(
+            model="served-model",
+            messages=[{"role": "user", "content": "x"}],
+            stream=False,
+            call_type="aresponses",
+            start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            litellm_call_id="call-1",
+            function_id="call-1",
+        ),
+        kwargs={},
+        depth=0,
+        max_loops=3,
+        fingerprints=[],
+        fingerprint="fp",
+        callback=callback,
+        first_round=ResponsesAPIResponse.model_validate(_responses_round("resp_first", 5, 3)),
+    )
+
+    assert provider.call_count == 1
+    assert isinstance(served, ResponsesAPIResponse)
+    assert (served.usage.input_tokens, served.usage.output_tokens) == (11, 4)
+    assert served.usage.cost == pytest.approx(11 * 0.001 + 4 * 0.002)
+    assert served._hidden_params["response_cost"] == pytest.approx(11 * 0.001 + 4 * 0.002)
+
+
 def _messages_reply(message_id: str, input_tokens: int, output_tokens: int) -> dict[str, object]:
     return {
         "id": message_id,

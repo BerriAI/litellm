@@ -373,29 +373,46 @@ def _loads(body: bytes) -> object:
     return _DECODED_BODY.validate_python(orjson.loads(body))
 
 
-def _route_of(scope: Mapping[str, object]) -> str:
-    return str(scope.get("path", ""))
+def _route_of(scope: Scope) -> str:
+    from starlette._utils import get_route_path
+
+    return get_route_path(scope)
 
 
 async def _form_object(scope: Scope, body: bytes) -> Mapping[str, object]:
-    """The form's ``metadata`` field. A form that does not parse names no trace and is left for the route to
-    reject."""
-    from starlette.datastructures import Headers
+    """The form's ``metadata`` field, or on a route that reads its JSON body from one form part, that part's JSON.
+    A form that does not parse names no trace and is left for the route to reject."""
+    import sys
+
+    from starlette.datastructures import Headers, UploadFile
     from starlette.formparsers import MultiPartException
     from starlette.requests import Request
 
     from litellm.proxy._types import ProxyException
-    from litellm.proxy.common_utils.http_parsing_utils import parse_form_metadata
+    from litellm.proxy.common_utils.http_parsing_utils import (
+        FORM_JSON_PART,
+        parse_form_metadata,
+        route_takes_form_json_part,
+    )
 
     async def receive() -> Message:
         return {"type": "http.request", "body": body, "more_body": False}
 
+    json_part_route: Final = route_takes_form_json_part(_route_of(scope))
     request: Final = Request({"type": "http", "method": "POST", "headers": Headers(scope=scope).raw}, receive)
     try:
-        form: Final = await request.form()
+        form: Final = await (request.form(max_part_size=sys.maxsize) if json_part_route else request.form())
     except (MultiPartException, ValueError):
         return _NO_BODY
     try:
+        if json_part_route:
+            match form.get(FORM_JSON_PART):
+                case str() as text:
+                    return _json_object(text.encode())
+                case UploadFile() as file:
+                    return _json_object(await file.read())
+                case None:
+                    return _NO_BODY
         metadata: Final = form.get("metadata")
         return MappingProxyType({"metadata": parse_form_metadata(metadata)}) if isinstance(metadata, str) else _NO_BODY
     except (ProxyException, ValueError, RecursionError):
