@@ -170,17 +170,23 @@ def _redacted_answer_response(
     response: DecisionsResponse | OpenAIDecisionResponse | ExtractionResponse,
 ) -> DecisionsResponse | OpenAIDecisionResponse | ExtractionResponse:
     """Rebuild from the non-content fields only, so provider extras such as citations never reach a callback."""
+    redacted: Final = _without_answer_content(response)
+    redacted.set_hidden_params(response.hidden_params)
+    return redacted
+
+
+def _without_answer_content(
+    response: DecisionsResponse | OpenAIDecisionResponse | ExtractionResponse,
+) -> DecisionsResponse | OpenAIDecisionResponse | ExtractionResponse:
     match response:
         case ExtractionResponse():
-            redacted = ExtractionResponse(
+            return ExtractionResponse(
                 model=response.model, answers={}, truncated=response.truncated, usage=response.usage
             )
         case OpenAIDecisionResponse():
-            redacted = OpenAIDecisionResponse(model=response.model, answers=(), usage=response.usage)
+            return OpenAIDecisionResponse(model=response.model, answers=(), usage=response.usage)
         case DecisionsResponse():
-            redacted = DecisionsResponse(model=response.model, answers={}, usage=response.usage)
-    redacted.set_hidden_params(response.hidden_params)
-    return redacted
+            return DecisionsResponse(model=response.model, answers={}, usage=response.usage)
 
 
 def _redacted_streaming_response_copy(streaming_response: object) -> object:
