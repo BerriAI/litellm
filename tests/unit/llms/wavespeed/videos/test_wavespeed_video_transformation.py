@@ -14,7 +14,11 @@ from litellm.litellm_core_utils.url_utils import SSRFError
 from litellm.llms.wavespeed.common_utils import WaveSpeedError
 from litellm.llms.wavespeed.videos.transformation import WaveSpeedVideoConfig
 from litellm.types.router import GenericLiteLLMParams
-from litellm.types.videos.utils import extract_original_video_id
+from litellm.types.videos.utils import (
+    decode_video_id_with_provider,
+    encode_video_id_with_provider,
+    extract_original_video_id,
+)
 
 MODEL = "bytedance/seedance-2.5/text-to-video"
 API_BASE = "https://api.wavespeed.ai"
@@ -180,6 +184,24 @@ class TestWaveSpeedVideoMisc:
 
         assert video.status == "in_progress"
         assert extract_original_video_id(video.id) == "pred-123"
+
+    def test_status_retrieve_response_keeps_the_model_of_the_polled_id(self):
+        polled_id = encode_video_id_with_provider("pred-123", "wavespeed", MODEL)
+        logging_obj = Mock(litellm_params={"video_id": polled_id})
+
+        video = self.config.transform_video_status_retrieve_response(
+            raw_response=httpx.Response(200, json=prediction("processing")),
+            logging_obj=logging_obj,
+            custom_llm_provider="wavespeed",
+        )
+
+        decoded = decode_video_id_with_provider(video.id)
+        assert (decoded["custom_llm_provider"], decoded["model_id"], decoded["video_id"]) == (
+            "wavespeed",
+            MODEL,
+            "pred-123",
+        )
+        assert video.model == MODEL
 
     def test_unknown_status_falls_back_to_queued(self):
         video = self.config.transform_video_status_retrieve_response(

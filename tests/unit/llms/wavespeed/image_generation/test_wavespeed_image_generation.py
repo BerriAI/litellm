@@ -129,6 +129,25 @@ def test_non_200_envelope_code_raises(generate):
         generate()
 
     assert "invalid api key" in str(exc_info.value)
+    assert exc_info.value.status_code == 401
+
+
+def test_completed_prediction_without_outputs_is_not_retryable():
+    """The task was already accepted, so a retryable status would make the Router submit (and bill) another."""
+    raw = httpx.Response(200, json=prediction("completed", outputs=[]))
+    with pytest.raises(WaveSpeedError) as exc_info:
+        WaveSpeedImageGenerationConfig().transform_image_generation_response(
+            model=MODEL,
+            raw_response=raw,
+            model_response=ImageResponse(),
+            logging_obj=MagicMock(),
+            request_data={},
+            optional_params={},
+            litellm_params={},
+            encoding=None,
+        )
+    assert exc_info.value.status_code == POST_SUBMIT_ERROR_STATUS_CODE
+    assert not litellm._should_retry(exc_info.value.status_code)
 
 
 @pytest.mark.asyncio

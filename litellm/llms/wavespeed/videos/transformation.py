@@ -34,6 +34,7 @@ from litellm.llms.base_llm.videos.transformation import BaseVideoConfig
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.videos.main import VideoCreateOptionalRequestParams, VideoObject
 from litellm.types.videos.utils import (
+    decode_video_id_with_provider,
     encode_video_id_with_provider,
     extract_original_video_id,
 )
@@ -84,6 +85,16 @@ def _to_error(prediction: WaveSpeedPrediction, error: str | None) -> Mapping[str
     if not error:
         return None
     return MappingProxyType({"code": prediction.get("status", "failed"), "message": error})
+
+
+def _polled_model_id(logging_obj: object) -> str | None:
+    """The model encoded in the id being polled, so the id returned by a status poll still routes per model."""
+    litellm_params: Final[object] = getattr(logging_obj, "litellm_params", None)
+    match litellm_params:
+        case {"video_id": str(video_id)}:
+            return decode_video_id_with_provider(video_id).get("model_id") or None
+        case _:
+            return None
 
 
 def _to_video_object(prediction: WaveSpeedPrediction, model: str | None) -> VideoObject:
@@ -207,9 +218,10 @@ class WaveSpeedVideoConfig(BaseVideoConfig):
         logging_obj: LiteLLMLoggingObj,
         custom_llm_provider: str | None = None,
     ) -> VideoObject:
-        video_obj: Final = _to_video_object(unwrap_envelope(raw_response), None)
+        model: Final = _polled_model_id(logging_obj)
+        video_obj: Final = _to_video_object(unwrap_envelope(raw_response), model)
         if custom_llm_provider and video_obj.id:
-            video_obj.id = encode_video_id_with_provider(video_obj.id, custom_llm_provider, None)
+            video_obj.id = encode_video_id_with_provider(video_obj.id, custom_llm_provider, model)
         return video_obj
 
     def transform_video_content_request(

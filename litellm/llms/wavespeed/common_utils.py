@@ -229,6 +229,16 @@ def build_result_url(api_base: str | None, prediction_id: str) -> str:
     return f"{get_api_base(api_base)}/api/v3/predictions/{encoded_id}/result"
 
 
+_BAD_GATEWAY_STATUS_CODE: Final = 502
+
+
+def _envelope_error_status(code: object) -> int:
+    """HTTP status for a failed envelope: its own 4xx/5xx ``code`` (e.g. 401), else 502 for an unusable one."""
+    if isinstance(code, int) and not isinstance(code, bool) and 400 <= code <= 599:
+        return code
+    return _BAD_GATEWAY_STATUS_CODE
+
+
 def unwrap_envelope(raw_response: httpx.Response) -> WaveSpeedPrediction:
     """Return ``data`` from a WaveSpeed envelope, raising on transport or platform-level failure."""
     if raw_response.status_code >= 400:
@@ -242,14 +252,14 @@ def unwrap_envelope(raw_response: httpx.Response) -> WaveSpeedPrediction:
         envelope: Final[object] = raw_response.json()
     except ValueError as e:
         raise WaveSpeedError(
-            status_code=raw_response.status_code,
+            status_code=_BAD_GATEWAY_STATUS_CODE,
             message=f"Could not parse WaveSpeed response: {e}",
             headers=raw_response.headers,
         )
 
     if not isinstance(envelope, Mapping):
         raise WaveSpeedError(
-            status_code=raw_response.status_code,
+            status_code=_BAD_GATEWAY_STATUS_CODE,
             message=f"Unexpected WaveSpeed response body: {raw_response.text}",
             headers=raw_response.headers,
         )
@@ -257,7 +267,7 @@ def unwrap_envelope(raw_response: httpx.Response) -> WaveSpeedPrediction:
     code: Final = envelope.get("code")
     if code != 200:
         raise WaveSpeedError(
-            status_code=raw_response.status_code,
+            status_code=_envelope_error_status(code),
             message=str(envelope.get("message") or f"WaveSpeed returned code {code}"),
             headers=raw_response.headers,
         )
@@ -265,7 +275,7 @@ def unwrap_envelope(raw_response: httpx.Response) -> WaveSpeedPrediction:
     data: Final = envelope.get("data")
     if not isinstance(data, Mapping):
         raise WaveSpeedError(
-            status_code=raw_response.status_code,
+            status_code=_BAD_GATEWAY_STATUS_CODE,
             message=f"WaveSpeed response is missing `data`: {raw_response.text}",
             headers=raw_response.headers,
         )

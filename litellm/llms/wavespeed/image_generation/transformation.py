@@ -28,6 +28,7 @@ from litellm.types.llms.openai import (
 from litellm.types.utils import ImageObject, ImageResponse
 
 from ..common_utils import (
+    POST_SUBMIT_ERROR_STATUS_CODE,
     WaveSpeedError,
     build_headers,
     build_submit_url,
@@ -161,8 +162,9 @@ class WaveSpeedImageGenerationConfig(BaseImageGenerationConfig):
         outputs: Final = get_outputs(prediction)
 
         if not outputs:
+            # The task was already accepted and billed: a retryable status would make Router resubmit it.
             raise WaveSpeedError(
-                status_code=500,
+                status_code=POST_SUBMIT_ERROR_STATUS_CODE,
                 message=f"WaveSpeed prediction {prediction.get('id', '')} completed without any outputs",
             )
 
