@@ -77,6 +77,7 @@ mod settings;
 mod shadow_replay;
 mod smart_adaptive;
 mod smart_baseline;
+mod smart_classifier_prompt;
 mod smart_classifiers;
 mod smart_complexity;
 mod smart_post_rules;

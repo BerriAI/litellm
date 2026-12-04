@@ -4,10 +4,14 @@
 //! the text a prompt sweep scored, so each shape is written out rather than assembled from shared
 //! fragments.
 
+use std::collections::BTreeMap;
+
+use crate::smart_routing::ConfigIssue;
 use crate::smart_routing::profile::{
-    ClassificationRubric, ClassifierLlmCfg, ComplexityCfg, ComplexityTier,
+    ClassificationRubric, ClassifierLlmCfg, ComplexityCfg, ComplexityTier, check_operator_sections,
+    check_tier_labels,
 };
-use crate::smart_routing::tiers::TierDefinition;
+use crate::smart_routing::tiers::{TierDefinition, TierDefinitions};
 
 pub const CALIBRATION_EXAMPLES_HEADING: &str = "Calibration examples:";
 
@@ -153,6 +157,13 @@ fn built_in_tier(name: &str) -> Option<ComplexityTier> {
 
 /// Every built-in tier of the profile's ladder with the name the operator shows it under.
 pub fn labeled_tiers(cfg: &ComplexityCfg) -> Vec<(ComplexityTier, String)> {
+    labeled_from(&cfg.tier_labels, cfg.enable_non_reasoning_tier)
+}
+
+fn labeled_from(
+    labels: &BTreeMap<ComplexityTier, String>,
+    enable_non_reasoning_tier: bool,
+) -> Vec<(ComplexityTier, String)> {
     [
         ComplexityTier::NonReasoning,
         ComplexityTier::Simple,
@@ -161,10 +172,9 @@ pub fn labeled_tiers(cfg: &ComplexityCfg) -> Vec<(ComplexityTier, String)> {
         ComplexityTier::Reasoning,
     ]
     .into_iter()
-    .filter(|tier| cfg.enable_non_reasoning_tier || *tier != ComplexityTier::NonReasoning)
+    .filter(|tier| enable_non_reasoning_tier || *tier != ComplexityTier::NonReasoning)
     .map(|tier| {
-        let label = cfg
-            .tier_labels
+        let label = labels
             .get(&tier)
             .map(|label| label.trim())
             .filter(|label| !label.is_empty())
@@ -278,7 +288,12 @@ fn operator_examples(text: Option<&str>) -> Option<String> {
     text.map(|text| format!("{CALIBRATION_EXAMPLES_HEADING}\n{text}"))
 }
 
-fn custom_tier_prompt(definitions: &[TierDefinition], cfg: &ComplexityCfg) -> String {
+fn custom_tier_prompt(
+    definitions: &[TierDefinition],
+    prompt: Option<&str>,
+    examples: Option<&str>,
+    window: u32,
+) -> String {
     let bullets = definitions
         .iter()
         .map(|definition| {
@@ -293,48 +308,107 @@ fn custom_tier_prompt(definitions: &[TierDefinition], cfg: &ComplexityCfg) -> St
         .collect::<Vec<_>>()
         .join("\n");
     sectioned(
-        cfg.classification_prompt
-            .as_deref()
-            .unwrap_or(PREAMBLE_BODY),
+        prompt.unwrap_or(PREAMBLE_BODY),
         &bullets,
-        operator_examples(cfg.classification_examples.as_deref()).as_deref(),
-        closing(cfg.classifier_context_window_size),
+        operator_examples(examples).as_deref(),
+        closing(window),
+    )
+}
+
+/// What a classifier's system role is assembled from, without the operator's wholesale prompt.
+struct Sections<'a> {
+    definitions: Option<&'a [TierDefinition]>,
+    labeled: Vec<(ComplexityTier, String)>,
+    preset: ClassificationRubric,
+    prompt: Option<&'a str>,
+    examples: Option<&'a str>,
+    window: u32,
+}
+
+/// A custom tier set's prompt, the shipped rubric of the preset when the operator wrote neither
+/// section, or the preset's rubric with the operator's own instruction and example sections.
+fn assembled(sections: &Sections<'_>) -> String {
+    if let Some(definitions) = sections.definitions {
+        return custom_tier_prompt(
+            definitions,
+            sections.prompt,
+            sections.examples,
+            sections.window,
+        );
+    }
+    let (labeled, preset, window) = (&sections.labeled, sections.preset, sections.window);
+    if sections.prompt.is_none() && sections.examples.is_none() {
+        return shipped_prompt(labeled, preset, closing(window));
+    }
+    let default_instructions = if preset == ClassificationRubric::Legacy {
+        INSTRUCTIONS_LEGACY
+    } else {
+        PREAMBLE_BODY
+    };
+    sectioned(
+        sections.prompt.unwrap_or(default_instructions),
+        &bullets(labeled, preset),
+        operator_examples(sections.examples)
+            .or_else(|| examples_of(preset, labeled))
+            .as_deref(),
+        closing(window),
     )
 }
 
 /// The classifier's whole system role for the `llm`, `heuristic_first` and `hybrid` classifiers:
-/// the operator's wholesale prompt when one is configured, a custom tier set's prompt, or the
-/// rubric of the chosen preset with the operator's own instruction and example sections.
+/// a custom tier set's prompt, else the operator's wholesale prompt when one is configured, else
+/// the rubric of the chosen preset with the operator's own instruction and example sections.
 pub fn system_prompt(cfg: &ComplexityCfg, llm: &ClassifierLlmCfg) -> String {
-    if let Some(definitions) = &cfg.tier_definitions {
-        return custom_tier_prompt(&definitions.0, cfg);
+    if cfg.tier_definitions.is_none()
+        && let Some(wholesale) = llm.system_prompt.as_deref()
+    {
+        return wholesale.to_owned();
     }
-    let labeled = labeled_tiers(cfg);
-    let window = cfg.classifier_context_window_size;
-    let preset = llm.classification_rubric.unwrap_or(DEFAULT_RUBRIC);
-    match llm.system_prompt.as_deref() {
-        Some(wholesale) => wholesale.to_owned(),
-        None if cfg.classification_prompt.is_none() && cfg.classification_examples.is_none() => {
-            shipped_prompt(&labeled, preset, closing(window))
-        }
-        None => {
-            let default_instructions = if preset == ClassificationRubric::Legacy {
-                INSTRUCTIONS_LEGACY
-            } else {
-                PREAMBLE_BODY
-            };
-            sectioned(
-                cfg.classification_prompt
-                    .as_deref()
-                    .unwrap_or(default_instructions),
-                &bullets(&labeled, preset),
-                operator_examples(cfg.classification_examples.as_deref())
-                    .or_else(|| examples_of(preset, &labeled))
-                    .as_deref(),
-                closing(window),
-            )
-        }
+    assembled(&Sections {
+        definitions: cfg.tier_definitions.as_ref().map(|d| d.0.as_slice()),
+        labeled: labeled_tiers(cfg),
+        preset: llm.classification_rubric.unwrap_or(DEFAULT_RUBRIC),
+        prompt: cfg.classification_prompt.as_deref(),
+        examples: cfg.classification_examples.as_deref(),
+        window: cfg.classifier_context_window_size,
+    })
+}
+
+/// What the prompt preview of the dashboard is asked for: the pieces of a profile that shape the
+/// classifier's system role (the profile's other sections never reach it).
+pub struct PromptPreview<'a> {
+    pub tier_definitions: Option<&'a TierDefinitions>,
+    pub tier_labels: &'a BTreeMap<ComplexityTier, String>,
+    pub classification_rubric: Option<ClassificationRubric>,
+    pub context_window_size: u32,
+    pub classification_prompt: Option<&'a str>,
+    pub classification_examples: Option<&'a str>,
+}
+
+/// The system role a classifier with these settings sends, built by the same code the live
+/// classifier uses so the preview cannot drift from it. The ladder is the default one (without
+/// the non-reasoning tier). The labels and the operator's sections are checked by the rules of a
+/// profile; nothing else is: whether the tier set as a whole is valid is the profile validation's
+/// job.
+pub fn preview_prompt(preview: &PromptPreview<'_>) -> Result<String, Vec<ConfigIssue>> {
+    let mut issues = Vec::new();
+    check_tier_labels(preview.tier_labels, false, &mut issues);
+    check_operator_sections(
+        preview.classification_prompt,
+        preview.classification_examples,
+        &mut issues,
+    );
+    if !issues.is_empty() {
+        return Err(issues);
     }
+    Ok(assembled(&Sections {
+        definitions: preview.tier_definitions.map(|d| d.0.as_slice()),
+        labeled: labeled_from(preview.tier_labels, false),
+        preset: preview.classification_rubric.unwrap_or(DEFAULT_RUBRIC),
+        prompt: preview.classification_prompt,
+        examples: preview.classification_examples,
+        window: preview.context_window_size,
+    }))
 }
 
 /// The strict response format of the tier classifier: one `tier` that is one of `labels`.
