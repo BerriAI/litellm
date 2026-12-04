@@ -16,6 +16,8 @@ _BLOCKED_KEY: Final = "Authentication Error, Key is blocked. Update via `/key/un
 _OTHER_AUTH: Final = "Authentication Error, Key is over a limit this mapper does not own."
 _BUDGET: Final = "Budget has been exceeded! Key=alias Current cost: 1.5, Max budget: 1.0"
 _EXPIRED: Final = "Authentication Error - Expired Key. Key Expiry time 2020-01-01 and current time 2026-01-01"
+_RATE_LIMITED: Final = "Rate limit exceeded for api_key: alias. Limit type: requests. Current limit: 1, Remaining: 0."
+_PARALLEL_LIMITED: Final = "Rate limit exceeded for api_key: alias. Limit type: max_parallel_requests. Current limit: 1."
 _MODEL_ACCESS: Final = (
     "The requested model 'tripo/task' is not available for this API key, or the model name is invalid. "
     "Check the models available to you and try again."
@@ -137,6 +139,8 @@ async def test_malformed_json_on_tripo_route_uses_tripo_body() -> None:
         (_EXPIRED, ProxyErrorTypes.expired_key, 401, 9103, "Use a key that has not expired"),
         (_MODEL_ACCESS, ProxyErrorTypes.key_model_access_denied, 403, 9104, "Grant this caller access to the model"),
         (_MODEL_ACCESS, ProxyErrorTypes.team_model_access_denied, 403, 9104, "Grant this caller access to the model"),
+        (_RATE_LIMITED, "throttling_error", 429, 1007, "Retry after the limit resets"),
+        (_PARALLEL_LIMITED, "rate_limit_error", 429, 1007, "Retry after the limit resets"),
     ],
 )
 async def test_proxy_gate_failures_on_tripo_routes_keep_the_status_and_original_message(
@@ -228,13 +232,13 @@ async def test_rate_limit_on_other_routes_and_other_http_errors_on_tripo_keep_th
     )
     unavailable: Final = await otlp_http_exception_handler(
         _request("/cn.tripo/v3/generation/text-to-model"),
-        HTTPException(status_code=503, detail="No Tripo use_in_pass_through deployment configured for cn"),
+        HTTPException(status_code=503, detail="No Tripo deployment configured for cn"),
     )
 
     assert limited is not None and unavailable is not None
     assert json.loads(limited.body) == {"detail": "Rate limit exceeded for api_key: alias."}
     assert json.loads(unavailable.body) == {
-        "detail": "No Tripo use_in_pass_through deployment configured for cn"
+        "detail": "No Tripo deployment configured for cn"
     }
 
 

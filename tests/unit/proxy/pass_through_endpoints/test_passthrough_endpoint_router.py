@@ -237,6 +237,26 @@ def test_tripo_region_matching_keeps_domain_and_key_paired():
     )
 
 
+def test_tripo_deployment_added_without_the_pass_through_flag_serves_the_tripo_routes() -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "tripo-global",
+                "litellm_params": {
+                    "model": "tripo/task", "api_key": "sk-global", "api_base": "https://openapi.tripo3d.ai/v3",
+                },
+            },
+        ]
+    )
+    passthrough_router: Final = _passthrough_router(router)
+
+    credentials: Final = passthrough_router.get_credentials_with_api_base("tripo", "global")
+
+    assert credentials is not None
+    assert (credentials.api_key, credentials.api_base) == ("sk-global", "https://openapi.tripo3d.ai/v3")
+    assert passthrough_router.get_credentials_with_api_base("tripo", "cn") is None
+
+
 @pytest.mark.parametrize("region,domain", [("cn", "openapi.tripo3d.com"), ("global", "openapi.tripo3d.ai")])
 @pytest.mark.parametrize("include_global", [False, True])
 def test_tripo_credentials_exclude_team_deployments(region: str, domain: str, include_global: bool) -> None:

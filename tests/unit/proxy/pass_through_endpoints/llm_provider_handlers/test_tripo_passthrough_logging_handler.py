@@ -366,6 +366,54 @@ async def test_in_flight_polls_wait_together_then_both_bill() -> None:
     assert costs == [pytest.approx(1.0), pytest.approx(1.0)]
 
 
+@pytest.mark.asyncio
+async def test_task_is_billed_at_the_price_its_deployment_had_when_it_was_submitted() -> None:
+    repriced: Final = asyncio.Event()
+    billed: Final[asyncio.Future[object]] = asyncio.get_running_loop().create_future()
+    at_submission: Final = litellm.Router(
+        model_list=[
+            _tripo_deployment("priced-at-submit", "https://openapi.tripo3d.ai/v3", output_cost_per_billable_unit=0.05)
+        ]
+    )
+    after_edit: Final = litellm.Router(
+        model_list=[
+            _tripo_deployment("priced-after-edit", "https://openapi.tripo3d.ai/v3", output_cost_per_billable_unit=0.09)
+        ]
+    )
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        repriced.set()
+        return _task_response(request, "success", 20)
+
+    async def record(**kwargs: object) -> None:
+        billed.set_result(kwargs["response_cost"])
+
+    handler: Final = TripoPassthroughLoggingHandler(
+        client_getter=_client(upstream),
+        sleep=_no_wait,
+        credentials_router=PassthroughEndpointRouter(
+            llm_router_getter=lambda: after_edit if repriced.is_set() else at_submission
+        ),
+    )
+
+    assert handler.schedule(
+        _submission(GLOBAL_SUBMISSION_URL),
+        {"code": 0, "data": {"task_id": "repriced-task"}},
+        _call_log("repriced-task"),
+        datetime(2026, 1, 1),
+        record,
+        {},
+    )
+    await asyncio.gather(*tuple(handler.pending))
+
+    assert repriced.is_set()
+    assert billed.result() == pytest.approx(20 * 0.05)
+
+
+async def _no_slot(_: Logging) -> None:
+    return None
+
+
 def _logged_rows(rows: list[StandardLoggingPayload]) -> Callable[..., Awaitable[None]]:
     async def record(**kwargs: object) -> None:
         rows.append(TypeAdapter(StandardLoggingPayload).validate_python(kwargs["standard_logging_object"]))
@@ -409,6 +457,80 @@ async def test_task_that_does_not_succeed_is_logged_as_a_failure_with_its_consum
     assert final_status in str(payload["error_str"])
     assert (spend_row["status"], spend_row["spend"]) == ("failure", pytest.approx(0.2))
     assert final_status in str(spend_row["metadata"])
+
+
+@pytest.mark.asyncio
+async def test_task_whose_status_checks_keep_failing_is_logged_as_a_failure_with_unknown_cost() -> None:
+    rows: Final[list[StandardLoggingPayload]] = []  # mutable-ok: records logged rows
+    handler: Final = TripoPassthroughLoggingHandler(
+        client_getter=_client(lambda request: httpx.Response(500, request=request)),
+        sleep=_no_wait,
+        credentials_router=_router_with(
+            _tripo_deployment("priced-global", "https://openapi.tripo3d.ai/v3", output_cost_per_billable_unit=0.05)
+        ),
+        release_request_slot=_no_slot,
+    )
+
+    await handler.handle_response(
+        _submission(GLOBAL_SUBMISSION_URL),
+        {"code": 0, "data": {"task_id": "unreachable-task"}},
+        _call_log("unreachable-task"),
+        datetime(2026, 1, 1),
+        _logged_rows(rows),
+        {},
+    )
+    await asyncio.gather(*tuple(handler.pending))
+
+    assert [(row["status"], row["response_cost"]) for row in rows] == [("failure", 0.0)]
+    assert "outcome unknown" in str(rows[0]["error_str"])
+
+
+@pytest.mark.asyncio
+async def test_request_slot_is_freed_when_tripo_answers_while_the_task_is_still_running() -> None:
+    finished: Final = asyncio.Event()
+    released: Final[list[str]] = []  # mutable-ok: records whose request slot was released
+    rows: Final[list[StandardLoggingPayload]] = []  # mutable-ok: records logged rows
+
+    async def release(logging_obj: Logging) -> None:
+        released.append(logging_obj.litellm_call_id)
+
+    async def wait_for_the_task(_: float) -> None:
+        await finished.wait()
+
+    handler: Final = TripoPassthroughLoggingHandler(
+        client_getter=_client(
+            lambda request: _task_response(request, "success" if finished.is_set() else "running", 20)
+        ),
+        sleep=wait_for_the_task,
+        credentials_router=_router_with(
+            _tripo_deployment("priced-global", "https://openapi.tripo3d.ai/v3", output_cost_per_billable_unit=0.05)
+        ),
+        release_request_slot=release,
+    )
+    status_read: Final = {"code": 0, "data": {"task_id": "slow-task", "status": "running"}}
+
+    await handler.handle_response(
+        httpx.Response(200, json=status_read, request=httpx.Request("GET", "https://openapi.tripo3d.ai/v3/tasks/t1")),
+        status_read,
+        _call_log("status-read"),
+        datetime(2026, 1, 1),
+        _logged_rows(rows),
+        {},
+    )
+    await handler.handle_response(
+        _submission(GLOBAL_SUBMISSION_URL),
+        {"code": 0, "data": {"task_id": "slow-task"}},
+        _call_log("slow-task"),
+        datetime(2026, 1, 1),
+        _logged_rows(rows),
+        {},
+    )
+
+    assert released == ["status-read", "slow-task"]
+    assert handler.pending and not rows
+    finished.set()
+    await asyncio.gather(*tuple(handler.pending))
+    assert [(row["status"], row["response_cost"]) for row in rows] == [("success", pytest.approx(20 * 0.05))]
 
 
 @pytest.mark.asyncio

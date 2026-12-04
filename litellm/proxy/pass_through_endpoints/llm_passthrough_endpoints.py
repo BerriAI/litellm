@@ -961,9 +961,7 @@ async def tripo_proxy_route(
     region: Final = "cn" if route.startswith("/cn.tripo/") else "global"
     credentials: Final = credentials_router.get_credentials_with_api_base("tripo", region)
     if credentials is None or credentials.api_base is None:
-        return tripo_error_response(
-            tripo_proxy_misconfigured(f"No Tripo use_in_pass_through deployment configured for {region}")
-        )
+        return tripo_error_response(tripo_proxy_misconfigured(f"No Tripo deployment configured for {region}"))
     if not credentials.model_name:
         return tripo_error_response(
             tripo_proxy_misconfigured("Tripo deployment must have a model_name for access checks")

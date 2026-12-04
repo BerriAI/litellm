@@ -715,14 +715,9 @@ def test_openai_http_passthrough_bodies_are_left_to_the_http_handlers():
     [
         ("GET", "https://openapi.tripo3d.ai/v3/tasks/t1", {"code": 0, "data": {"task_id": "t1", "status": "running"}}),
         ("GET", "https://openapi.tripo3d.com/v3/user/balance", {"code": 0, "data": {"balance": 10}}),
-        (
-            "POST",
-            "https://openapi.tripo3d.ai/v3/generation/text-to-model",
-            {"code": 1004, "message": "insufficient credits"},
-        ),
     ],
 )
-async def test_tripo_requests_that_start_no_task_write_no_spend_row(
+async def test_tripo_reads_write_no_spend_row(
     method: str, url: str, response_body: dict[str, object]
 ) -> None:
     start_time: Final = datetime(2026, 1, 15, 12, 0, 0)

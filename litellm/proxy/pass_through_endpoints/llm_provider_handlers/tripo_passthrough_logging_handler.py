@@ -31,6 +31,7 @@ from litellm.types.passthrough_endpoints.tripo import (
 from litellm.types.utils import StandardLoggingPayloadErrorInformation, StandardPassThroughResponseObject
 
 _MAPPING_ADAPTER: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(Mapping[str, object] | None)
+TRIPO_UNKNOWN_OUTCOME_ERROR: Final = "Tripo task outcome unknown after polling stopped"
 
 
 def _failed_task_litellm_params(litellm_params: object, error: str) -> Mapping[str, object]:
@@ -85,6 +86,18 @@ def _tripo_poll_client() -> AsyncHTTPHandler:
     return get_async_httpx_client(llm_provider=httpxSpecialProvider.PassThroughEndpoint, params={"timeout": 30.0})
 
 
+async def _release_request_parallel_slot(logging_obj: LiteLLMLoggingObj) -> None:
+    from litellm.proxy.proxy_server import proxy_logging_obj
+
+    await proxy_logging_obj.arelease_slot_before_logging(logging_obj)
+
+
+def _task_error(task: TripoTaskData | None) -> str | None:
+    if task is None:
+        return TRIPO_UNKNOWN_OUTCOME_ERROR
+    return None if task.status == "success" else f"Tripo task ended with status {task.status}"
+
+
 async def _fetch_tripo_task(
     client: AsyncHTTPHandler, target: str, authorization: str, task_id: str
 ) -> TripoTaskData | None:
@@ -133,11 +146,27 @@ class TripoPassthroughLoggingHandler:
         client_getter: Callable[[], AsyncHTTPHandler] = _tripo_poll_client,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         credentials_router: PassthroughEndpointRouter | None = None,
+        release_request_slot: Callable[[LiteLLMLoggingObj], Awaitable[None]] = _release_request_parallel_slot,
     ) -> None:
         self.client_getter: Final = client_getter
         self.sleep: Final = sleep
         self.credentials_router: Final = credentials_router or PassthroughEndpointRouter()
+        self.release_request_slot: Final = release_request_slot
         self.pending: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: holds running poll tasks until done
+
+    async def handle_response(
+        self,
+        response: httpx.Response,
+        response_body: object,
+        logging_obj: LiteLLMLoggingObj,
+        start_time: datetime,
+        dispatch: PassThroughLogDispatch,
+        kwargs: Mapping[str, object],
+    ) -> None:
+        await self.release_request_slot(logging_obj)
+        if self.schedule(response, response_body, logging_obj, start_time, dispatch, kwargs):
+            return
+        await self.log_call_without_task(response, response_body, logging_obj, start_time, dispatch, kwargs)
 
     def schedule(
         self,
@@ -158,6 +187,7 @@ class TripoPassthroughLoggingHandler:
                 response.request.url,
                 next(iter(response.request.headers.get_list("authorization")), ""),
                 task.task_id,
+                tripo_cost_per_credit(response.request.url, self.credentials_router),
                 logging_obj,
                 start_time,
                 dispatch,
@@ -197,6 +227,7 @@ class TripoPassthroughLoggingHandler:
         url: httpx.URL,
         authorization: str,
         task_id: str,
+        cost_per_credit: float | None,
         logging_obj: LiteLLMLoggingObj,
         start_time: datetime,
         dispatch: PassThroughLogDispatch,
@@ -204,7 +235,7 @@ class TripoPassthroughLoggingHandler:
     ) -> None:
         try:
             task: Final = await poll_tripo_task(url, authorization, task_id, self.client_getter(), self.sleep)
-            cost: Final = tripo_task_cost(task, tripo_cost_per_credit(url, self.credentials_router))
+            cost: Final = tripo_task_cost(task, cost_per_credit)
             if cost is None:
                 verbose_proxy_logger.warning("Tripo task finished without known cost")
             await self._log(
@@ -212,7 +243,7 @@ class TripoPassthroughLoggingHandler:
                     response=task.model_dump(mode="json") if task is not None else {"task_id": task_id}
                 ),
                 cost,
-                None if task is None or task.status == "success" else f"Tripo task ended with status {task.status}",
+                _task_error(task),
                 logging_obj,
                 start_time,
                 dispatch,

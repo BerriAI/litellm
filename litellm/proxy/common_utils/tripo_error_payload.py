@@ -179,6 +179,8 @@ def _fault_for_proxy_exception(exc: ProxyException) -> _TripoClientFault | None:
         return _gate_fault(exc, _EXPIRED_CODE, _EXPIRED_SUGGESTION)
     if exc.type in _MODEL_ACCESS_DENIED:
         return _gate_fault(exc, _MODEL_ACCESS_CODE, _MODEL_ACCESS_SUGGESTION)
+    if status_code == status.HTTP_429_TOO_MANY_REQUESTS:
+        return _gate_fault(exc, _RATE_LIMIT_CODE, _RATE_LIMIT_SUGGESTION)
     if exc.type == ProxyErrorTypes.token_not_found_in_db and status_code == status.HTTP_401_UNAUTHORIZED:
         return _AUTH_FAILED
     if exc.type == ProxyErrorTypes.auth_error and status_code == status.HTTP_401_UNAUTHORIZED:

@@ -68,6 +68,13 @@ def _declared_pricing(deployment: Mapping[str, object]) -> frozenset[tuple[str, 
     )
 
 
+_PASS_THROUGH_ONLY_PROVIDERS: Final = frozenset({"tripo"})
+
+
+def _serves_pass_through(litellm_params: LiteLLMParamsTypedDict, custom_llm_provider: str) -> bool:
+    return custom_llm_provider in _PASS_THROUGH_ONLY_PROVIDERS or litellm_params.get("use_in_pass_through") is True
+
+
 def _deployment_id(deployment: Mapping[str, object]) -> str | None:
     model_id: Final = _str_keyed(deployment.get("model_info")).get("id")
     return model_id if isinstance(model_id, str) else None
@@ -264,7 +271,7 @@ class PassthroughEndpointRouter:
         custom_llm_provider: str,
         region_name: str | None,
     ) -> _PassThroughCredentials | None:
-        if litellm_params.get("use_in_pass_through") is not True:
+        if not _serves_pass_through(litellm_params, custom_llm_provider):
             return None
         if self._get_deployment_provider(litellm_params) != custom_llm_provider:
             return None
