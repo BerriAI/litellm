@@ -61,6 +61,10 @@ That's it! The provider will be automatically loaded and available.
     },
     
     // Optional: Special handling flags
+    // web_search_options_as_tool sends web_search_options as a
+    // {"type": "web_search"} tool next to the request's function tools
+    // web_search_sources_as_annotations turns each message.web_search source
+    // the answer cites as [n] or [n](url) into a url_citation annotation
     "special_handling": {
       "convert_content_list_to_string": true
     }
