@@ -1949,7 +1949,7 @@ def _ensure_parent_otel_span_on_request_state(request: Request) -> None:
 
 async def read_request_body_deferring_parse_failure(
     request: Request,
-) -> tuple[dict[str, object], ProxyException | None]:
+) -> tuple[dict[str, object], ProxyException | None]:  # mutable-ok: auth consumes and normalizes the parsed body
     """Parse the body, returning a parse failure instead of raising it.
 
     A body that fails to parse is still a request from a known caller, so auth
@@ -2682,7 +2682,7 @@ async def _inherit_org_identity(
         return None
     if already_populated or prisma_client is None:
         return None
-    org_object = await get_org_object_for_request(  # rebind-ok: delegated organization policy is hydrated below
+    org_object: Final = await get_org_object_for_request(
         org_id=user_api_key_auth_obj.org_id,
         prisma_client=prisma_client,
         user_api_key_cache=user_api_key_cache,
@@ -2697,15 +2697,18 @@ async def _inherit_org_identity(
         permission: Final = await _load_principal_object_permission(
             org_object.object_permission_id, prisma_client, user_api_key_cache
         )
-        org_object = org_object.model_copy(update={"object_permission": permission})
-    user_api_key_auth_obj.organization_alias = org_object.organization_alias
-    user_api_key_auth_obj.organization_metadata = org_object.metadata
-    budget: Final = org_object.litellm_budget_table
+        hydrated_org: Final = org_object.model_copy(update={"object_permission": permission})
+        authorized_org = hydrated_org  # rebind-ok: branch initialization
+    else:
+        authorized_org = org_object  # rebind-ok: branch initialization
+    user_api_key_auth_obj.organization_alias = authorized_org.organization_alias
+    user_api_key_auth_obj.organization_metadata = authorized_org.metadata
+    budget: Final = authorized_org.litellm_budget_table
     if budget is not None:
         user_api_key_auth_obj.organization_max_budget = budget.max_budget
         user_api_key_auth_obj.organization_tpm_limit = budget.tpm_limit
         user_api_key_auth_obj.organization_rpm_limit = budget.rpm_limit
-    return org_object
+    return authorized_org
 
 
 def is_no_auth_dev_mode(master_key: str | None, general_settings: Mapping[str, object]) -> bool:
@@ -3026,65 +3029,75 @@ async def run_centralized_common_checks(
     # else branch. After the for-loop above, the only BaseException that
     # can still appear here is HTTPException (other listed re-raises were
     # propagated; non-listed exceptions were already swallowed to None).
-    team_object: LiteLLM_TeamTableCachedObj | None
+    fetched_team: LiteLLM_TeamTableCachedObj | None
     if isinstance(team_result, BaseException):
         # Token-derived fallback only valid when a team_id is set;
         # _team_obj_from_token asserts that precondition.
         if user_api_key_auth_obj.team_id is None:
-            team_object = None
+            fetched_team = None  # rebind-ok: branch initialization
         elif not delegated and _token_can_vouch_for_team(user_api_key_auth_obj, team_result):
-            team_object = _team_obj_from_token(user_api_key_auth_obj)
+            fetched_team = _team_obj_from_token(user_api_key_auth_obj)  # rebind-ok: branch initialization
         else:
             raise team_result
     else:
-        team_object = (
+        fetched_team = (  # rebind-ok: branch initialization
             _team_obj_from_token(user_api_key_auth_obj)
             if user_api_key_auth_obj.team_id == UI_TEAM_ID
-            else cast(
+            else cast(  # cast-ok: gather results preserve positional types
                 LiteLLM_TeamTableCachedObj | None, team_result
-            )  # cast-ok: gather results preserve positional types
+            )
         )
 
-    user_object: LiteLLM_UserTable | None = user_result if isinstance(user_result, LiteLLM_UserTable) else None
+    fetched_user: Final = user_result if isinstance(user_result, LiteLLM_UserTable) else None
     delegated_model_path: Final = (
         delegated and (route if route.startswith("/v1/") else f"/v1{route}") in _DELEGATED_MODEL_PATHS
     )
     delegated_membership_loaded: Final = (
-        delegated and team_object is not None and user_api_key_auth_obj.user_id is not None
+        delegated and fetched_team is not None and user_api_key_auth_obj.user_id is not None
     )
     delegated_membership: Final = (
         await get_team_membership(
             user_id=user_api_key_auth_obj.user_id,
-            team_id=team_object.team_id,
+            team_id=fetched_team.team_id,
             prisma_client=prisma_client,
             user_api_key_cache=user_api_key_cache,
             proxy_logging_obj=proxy_logging_obj,
         )
-        if delegated_membership_loaded and team_object is not None and user_api_key_auth_obj.user_id is not None
+        if delegated_membership_loaded and fetched_team is not None and user_api_key_auth_obj.user_id is not None
         else None
     )
-    access_groups: tuple[LiteLLM_AccessGroupTable, ...] = ()
     if delegated:
-        if (user_api_key_auth_obj.user_id is not None and user_object is None) or (
-            user_api_key_auth_obj.team_id is not None and team_object is None
+        if (user_api_key_auth_obj.user_id is not None and fetched_user is None) or (
+            user_api_key_auth_obj.team_id is not None and fetched_team is None
         ):
             raise HTTPException(status_code=503, detail="Principal policy is unavailable")
-        user_object, access_groups = await _load_principal_permissions(
-            user_api_key_auth_obj, team_object, user_object, prisma_client, user_api_key_cache
+        principal_permissions = await _load_principal_permissions(  # rebind-ok: branch initialization
+            user_api_key_auth_obj, fetched_team, fetched_user, prisma_client, user_api_key_cache
         )
-    if delegated and team_object is not None:
-        grants: Final = team_grants(team_object, delegated_membership, user_api_key_auth_obj.user_id)
+    else:
+        principal_permissions = (fetched_user, ())  # rebind-ok: branch initialization
+    principal_user, access_groups = principal_permissions
+    team_object: LiteLLM_TeamTableCachedObj | None
+    if delegated and fetched_team is not None:
+        grants: Final = team_grants(fetched_team, delegated_membership, user_api_key_auth_obj.user_id)
         metadata: Final = grants.get("team_metadata")
         if delegated_model_path and metadata and metadata.get("model_config"):
             raise HTTPException(
                 status_code=503, detail="Team credential overrides are not supported for delegated models"
             )
-        if team_object.object_permission_id is not None:
+        if fetched_team.object_permission_id is not None:
             team_permission: Final = await _load_principal_object_permission(
-                team_object.object_permission_id, prisma_client, user_api_key_cache
+                fetched_team.object_permission_id, prisma_client, user_api_key_cache
             )
-            team_object = team_object.model_copy(update={"object_permission": team_permission})
+            team_object = fetched_team.model_copy(  # rebind-ok: branch initialization
+                update={"object_permission": team_permission}
+            )
+        else:
+            team_object = fetched_team  # rebind-ok: branch initialization
         user_api_key_auth_obj.apply_delegated_team_grants(grants, object_permission=team_object.object_permission)
+    else:
+        team_object = fetched_team  # rebind-ok: branch initialization
+    user_object: LiteLLM_UserTable | None = principal_user
     if user_object is not None:
         if user_api_key_auth_obj.is_delegated:
             user_api_key_auth_obj.apply_delegated_user_rate_limits(user_object.rpm_limit, user_object.tpm_limit)

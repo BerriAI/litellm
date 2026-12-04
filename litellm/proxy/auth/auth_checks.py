@@ -1863,12 +1863,12 @@ class DelegatedModelPermissions:
     access_groups: tuple[LiteLLM_AccessGroupTable, ...] | None
 
 
-def _principal_user_models(user: LiteLLM_UserTable) -> list[str]:
-    return [name for name in as_object_list(attribute_or_none(user, "models")) or () if isinstance(name, str)]
+def _principal_user_models(user: LiteLLM_UserTable) -> tuple[str, ...]:
+    return tuple(name for name in as_object_list(attribute_or_none(user, "models")) or () if isinstance(name, str))
 
 
 async def check_principal_model_access(
-    model: str | list[str],
+    model: str | list[str],  # mutable-ok: passes model batches to the shared model access checks
     router: Router | None,
     policy: DelegatedModelPermissions,
     auth: UserAPIKeyAuth | None,
@@ -1924,7 +1924,7 @@ async def check_principal_model_access(
 
 
 def _check_delegated_model_permissions(
-    model: str | list[str],
+    model: str | list[str],  # mutable-ok: passes model batches to the shared model access checks
     llm_router: Router | None,
     user: LiteLLM_UserTable | None,
     team: LiteLLM_TeamTable | None,
@@ -1949,7 +1949,9 @@ def _check_delegated_model_permissions(
         )
 
 
-def _delegated_default_model_denial(model: str | list[str]) -> ModelAccessDeniedProxyException:
+def _delegated_default_model_denial(
+    model: str | list[str],  # mutable-ok: the shared denial formatter takes list[str]
+) -> ModelAccessDeniedProxyException:
     return ModelAccessDeniedProxyException(
         message=model_access_denied_client_message(model=model),
         internal_message="Delegated model scope does not allow default models",
@@ -7724,7 +7726,7 @@ async def check_team_member_model_access(
 
 
 def _check_loaded_team_member_model_access(
-    model: str | list[str],
+    model: str | list[str],  # mutable-ok: passes model batches to the shared model access checks
     team_object: LiteLLM_TeamTable,
     llm_router: RegistryReader | None,
     loaded_membership: LiteLLM_TeamMembership | None,
