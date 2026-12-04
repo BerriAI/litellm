@@ -1083,3 +1083,40 @@ def test_azure_ai_non_claude_web_search_keeps_generic_fallback() -> None:
 def test_built_in_tool_lookups_ignore_malformed_request_values(kwargs: dict[str, object]) -> None:
     assert StandardBuiltInToolCostTracking.get_web_search_options(kwargs) is None
     assert StandardBuiltInToolCostTracking.get_file_search_tool_call(kwargs) is None
+
+
+@pytest.mark.parametrize("model", ["gpt-4.1", "gpt-4o-mini"])
+def test_openai_web_search_preview_bills_its_own_rate_and_web_search_and_bridged_chat_bill_the_web_search_rate(
+    local_model_cost_map: None, model: str
+) -> None:
+    from litellm.types.utils import ServerToolUse, Usage
+
+    row: Final = litellm.model_cost[model]
+    web_search_price: Final = row["search_context_cost_per_query"]["search_context_size_medium"]
+    preview_price: Final = row["web_search_preview_cost_per_query"]["search_context_size_medium"]
+    web_search_call: Final[dict[str, object]] = {"type": "web_search_call", "id": "ws_1", "status": "completed"}
+    bridged_usage: Final = Usage(
+        prompt_tokens=10, completion_tokens=5, total_tokens=15, server_tool_use=ServerToolUse(web_search_requests=1)
+    )
+
+    def responses_search_cost(tool_type: str) -> float:
+        return StandardBuiltInToolCostTracking.get_cost_for_built_in_tools(
+            model=model,
+            response_object=_openai_responses_response(model, [web_search_call], tools=[{"type": tool_type}]),
+            custom_llm_provider="openai",
+            standard_built_in_tools_params=None,
+        )
+
+    bridged_chat_cost: Final = StandardBuiltInToolCostTracking.get_cost_for_built_in_tools(
+        model=model,
+        response_object=ModelResponse(model=model, usage=bridged_usage),
+        usage=bridged_usage,
+        custom_llm_provider="openai",
+        standard_built_in_tools_params=StandardBuiltInToolsParams(web_search_options=WebSearchOptions()),
+    )
+
+    assert preview_price != web_search_price
+    assert responses_search_cost("web_search") == pytest.approx(web_search_price)
+    assert responses_search_cost("web_search_preview") == pytest.approx(preview_price)
+    assert responses_search_cost("web_search_preview_2025_03_11") == pytest.approx(preview_price)
+    assert bridged_chat_cost == pytest.approx(web_search_price)

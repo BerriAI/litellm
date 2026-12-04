@@ -73,6 +73,20 @@ def _web_search_call_items(response_object: object) -> int:
     return sum(1 for output_item in output_items if _output_item_type(output_item) == "web_search_call")
 
 
+def _sent_web_search_preview(response_object: object) -> bool:
+    if not isinstance(response_object, ResponsesAPIResponse):
+        return False
+    tools: Final[Sequence[object]] = cast(Sequence[object], response_object.tools or ())  # cast-ok: dict tool union
+    return any((_output_item_type(tool) or "").startswith("web_search_preview") for tool in tools)
+
+
+def _with_web_search_preview_pricing(model_info: ModelInfo | None, response_object: object) -> ModelInfo | None:
+    preview_pricing: Final = None if model_info is None else model_info.get("web_search_preview_cost_per_query")
+    if model_info is None or preview_pricing is None or not _sent_web_search_preview(response_object):
+        return model_info
+    return {**model_info, "search_context_cost_per_query": preview_pricing}
+
+
 def responses_web_search_requests(response_object: object) -> int:
     reported: Final = _reported_web_search_requests(response_object)
     return reported if reported is not None else _web_search_call_items(response_object)
@@ -234,7 +248,7 @@ class StandardBuiltInToolCostTracking:
 
         per_call_cost = StandardBuiltInToolCostTracking.get_cost_for_web_search(
             web_search_options=standard_built_in_tools_params.get("web_search_options", None),
-            model_info=model_info,
+            model_info=_with_web_search_preview_pricing(model_info, response_object),
         )
         return per_call_cost * StandardBuiltInToolCostTracking._billable_web_search_calls(
             resolved_usage, response_object
