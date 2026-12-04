@@ -457,7 +457,10 @@ PUBLISHED_RATES: Final = {
     "coralbricks/deepseek-v4.1-flash-fast-fp4": (0.45, 0.009, 1.80),
     "coralbricks/deepseek-v4.1-flash": (0.19, 0.008, 0.60),
     "coralbricks/deepseek-v4.1-flash-value": (0.005, 0.003, 0.57),
+    "coralbricks/amazon-ergo-1.0-value": (0.60, 0.018, 1.80),
 }
+# Output-token limit per model; every model reads up to 1M input tokens.
+MAX_OUTPUT_TOKENS: Final = {key: 393_216 for key in PUBLISHED_RATES} | {"coralbricks/amazon-ergo-1.0-value": 131_072}
 
 
 def test_coralbricks_cost_map_lists_only_served_models_at_published_rates():
@@ -471,7 +474,7 @@ def test_coralbricks_cost_map_lists_only_served_models_at_published_rates():
         # A cache write carries no surcharge: written tokens cost the input rate.
         assert row["cache_creation_input_token_cost"] == row["input_cost_per_token"], key
         assert row["max_input_tokens"] == 1_048_576, key
-        assert row["max_output_tokens"] == 393_216, key
+        assert row["max_output_tokens"] == MAX_OUTPUT_TOKENS[key], key
 
 
 def test_coralbricks_streaming_chat_cost_includes_cache_write_and_cached_read():
