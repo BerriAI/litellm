@@ -44,7 +44,19 @@ from httpx import Proxy
 from httpx._utils import get_environment_proxies
 from openai.lib import _parsing, _pydantic  # pyright: ignore[reportPrivateUsage]  # OpenAI parser module is private
 from openai.types.chat.completion_create_params import ResponseFormat
-from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError, with_config
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    JsonValue,
+    StrictFloat,
+    StrictInt,
+    StrictStr,
+    StringConstraints,
+    TypeAdapter,
+    ValidationError,
+    with_config,
+)
 
 import litellm
 import litellm.litellm_core_utils
@@ -307,7 +319,7 @@ except (ImportError, AttributeError, TypeError):
 claude_json_str = json.dumps(json_data)
 import importlib.metadata
 from collections.abc import AsyncIterator, Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeVar, cast, runtime_checkable
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Protocol, TypeVar, cast, runtime_checkable
 
 from typing_extensions import assert_never
 
@@ -1821,6 +1833,10 @@ def client(original_function):
                 logging_obj, kwargs = function_setup(
                     call_type, rules_obj, start_time, *args, is_async_call=False, **kwargs
                 )
+            else:
+                logging_obj.set_priced_start(  # pyright: ignore[reportUnknownMemberType]  # alias is unknown in a cycle
+                    start_time
+                )
 
             # Type assertion: logging_obj is guaranteed to be non-None after function_setup
             assert logging_obj is not None, "logging_obj should not be None after function_setup"
@@ -2097,6 +2113,10 @@ def client(original_function):
         try:
             if logging_obj is None:
                 logging_obj, kwargs = function_setup(call_type, rules_obj, start_time, *args, **kwargs)
+            else:
+                logging_obj.set_priced_start(  # pyright: ignore[reportUnknownMemberType]  # alias is unknown in a cycle
+                    start_time
+                )
 
             # Type assertion: logging_obj is guaranteed to be non-None after function_setup
             assert logging_obj is not None, "logging_obj should not be None after function_setup"
@@ -3656,6 +3676,14 @@ def _registration_attempt(
 
 
 _OFF_PEAK_PRICING: Final = TypeAdapter(OffPeakPricing)
+_OFF_PEAK_FIELDS: Final = OffPeakPricing.__required_keys__ | OffPeakPricing.__optional_keys__
+_OFF_PEAK_RATES: Final = "|".join(sorted(name for name in _OFF_PEAK_FIELDS if "cost" in name and "_above_" not in name))
+_OFF_PEAK_BANDS: Final = TypeAdapter(
+    dict[
+        Annotated[str, StringConstraints(pattern=rf"^({_OFF_PEAK_RATES})_above_\d+k?_tokens$")],
+        StrictInt | StrictFloat | Annotated[StrictStr, AfterValidator(float)],
+    ]
+)
 _REGISTRATION_ROWS: Final = TypeAdapter(Mapping[str, Mapping[str, object]])
 
 
@@ -3664,7 +3692,8 @@ def _off_peak_problem(registration: Mapping[str, object]) -> ValidationError | N
     if block is None:
         return None
     try:
-        _OFF_PEAK_PRICING.validate_python(block)
+        parsed: Final = _OFF_PEAK_PRICING.validate_python(block)
+        _OFF_PEAK_BANDS.validate_python({key: value for key, value in parsed.items() if key not in _OFF_PEAK_FIELDS})
     except ValidationError as problem:
         return problem
     return None

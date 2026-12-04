@@ -733,3 +733,81 @@ async def test_an_anthropic_pass_through_call_prices_at_its_start_when_its_row_a
         )
 
     assert [call["response_cost"] for call in dispatched] == [pytest.approx(expected_cost)]
+
+
+@pytest.mark.asyncio
+async def test_a_vertex_ai_live_session_prices_at_its_finish_even_when_its_row_asks_for_the_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm._internal_context import pinned_billing_time
+
+    model: Final = "gemini-live-off-peak-session-test"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {
+            "input_cost_per_token": 0.01,
+            "output_cost_per_token": 0.02,
+            "litellm_provider": "vertex_ai",
+            "mode": "chat",
+            "off_peak_pricing": {
+                "hours_utc": "23:00-00:00",
+                "priced_at": "request_start",
+                "input_cost_per_token": 0.001,
+                "output_cost_per_token": 0.002,
+            },
+        },
+    )
+    started: Final = (_OFF_PEAK_OPENS - timedelta(minutes=5)).astimezone().replace(tzinfo=None)
+    finished: Final = _OFF_PEAK_OPENS + timedelta(minutes=30)
+    logging_obj: Final = LiteLLMLoggingObj(
+        model=model,
+        messages=[],
+        stream=True,
+        call_type="pass_through_endpoint",
+        start_time=started,
+        litellm_call_id="off-peak-live-session",
+        function_id="off-peak-live-session",
+    )
+    logging_obj.update_environment_variables(
+        model=model, custom_llm_provider="vertex_ai", optional_params={}, litellm_params={}
+    )
+    dispatched: Final[list[dict[str, object]]] = []
+
+    async def record(**kwargs: object) -> None:
+        dispatched.append(kwargs)
+
+    url: Final = "/vertex_ai/live"
+    session_messages: Final = [
+        {
+            "type": "response.done",
+            "usageMetadata": {
+                "promptTokenCount": 100,
+                "candidatesTokenCount": 10,
+                "totalTokenCount": 110,
+                "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 100}],
+                "candidatesTokensDetails": [{"modality": "TEXT", "tokenCount": 10}],
+            },
+        }
+    ]
+    with pinned_billing_time(finished):
+        await PassThroughEndpointLogging(log_dispatch=record).pass_through_async_success_handler(
+            httpx_response=httpx.Response(101, request=httpx.Request("GET", "wss://aiplatform.googleapis.com/ws")),
+            response_body=session_messages,
+            logging_obj=logging_obj,
+            url_route=url,
+            result="",
+            start_time=started,
+            end_time=finished.astimezone().replace(tzinfo=None),
+            cache_hit=False,
+            request_body={},
+            passthrough_logging_payload=PassthroughStandardLoggingPayload(
+                url=url, request_body={}, request_method="GET"
+            ),
+            custom_llm_provider="vertex_ai",
+            model=model,
+        )
+
+    assert [call["standard_logging_response_object"]._hidden_params["response_cost"] for call in dispatched] == [
+        pytest.approx(_OFF_PEAK_COST)
+    ]

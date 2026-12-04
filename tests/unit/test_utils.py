@@ -5087,7 +5087,9 @@ class _EntryReadDuringARegistration(dict[str, object]):
 
 
 @pytest.mark.parametrize("walk", ["fal_ai", "fireworks_ai", "ollama", "gpt-5", "case-insensitive scan"])
-def test_request_path_cost_map_walks_survive_a_registration_mid_walk(monkeypatch: pytest.MonkeyPatch, walk: str) -> None:
+def test_request_path_cost_map_walks_survive_a_registration_mid_walk(
+    monkeypatch: pytest.MonkeyPatch, walk: str
+) -> None:
     from litellm.llms.fal_ai.cost_calculator import _keyed_rows
     from litellm.llms.fireworks_ai.chat.transformation import FireworksAIConfig
     from litellm.llms.ollama.common_utils import OllamaModelInfo
@@ -7369,7 +7371,9 @@ def test_get_model_info_gemini(monkeypatch):
             assert info.get("rpm") is not None, f"{model} does not have rpm"
 
 
-def test_register_model_without_a_provider_never_inherits_another_providers_entry(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_register_model_without_a_provider_never_inherits_another_providers_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from litellm.utils import _invalidate_model_cost_lowercase_map
 
     key: Final = "azure/claude-sonnet-4-6"
@@ -7920,6 +7924,7 @@ def test_openai_non_text_embedding_3_without_allowed_openai_params_raises():
             )
     finally:
         litellm.drop_params = prev_drop_params
+
 
 @pytest.mark.usefixtures(
     "_vcr_outcome_gate_local_testing",
@@ -10333,10 +10338,31 @@ async def test_pre_call_deployment_hook_hands_responses_compact_its_call_type(mo
 
 
 @pytest.mark.parametrize(
-    ("priced_at", "warns"), (("request_start", False), ("request-start", True)), ids=("valid", "misspelled")
+    ("block_fields", "named_field"),
+    (
+        ({"priced_at": "request_start", "input_cost_per_token_above_200k_tokens": 5e-07}, None),
+        ({"input_cost_per_token_above_200k_tokens": "5e-07"}, None),
+        ({"priced_at": "request-start", "input_cost_per_token_above_200k_tokens": 5e-07}, "priced_at"),
+        ({"input_cost_per_token_above_200k_tokens": "invalid"}, "input_cost_per_token_above_200k_tokens"),
+        ({"input_cost_per_token_above_200k_tokens": True}, "input_cost_per_token_above_200k_tokens"),
+        ({"input_cost_per_token_above_200k_tokens_flex": 5e-07}, "input_cost_per_token_above_200k_tokens_flex"),
+        ({"input_cost_per_tokn": 5e-07}, "input_cost_per_tokn"),
+    ),
+    ids=(
+        "valid",
+        "band_as_numeric_string",
+        "misspelled_priced_at",
+        "band_not_a_number",
+        "band_as_a_bool",
+        "band_with_a_tier",
+        "misspelled_rate",
+    ),
 )
 def test_register_model_warns_about_an_off_peak_block_it_cannot_read(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, priced_at: str, warns: bool
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    block_fields: dict[str, object],
+    named_field: str | None,
 ) -> None:
     from litellm.utils import _invalidate_model_cost_lowercase_map
 
@@ -10352,11 +10378,7 @@ def test_register_model_warns_about_an_off_peak_block_it_cannot_read(
                         "input_cost_per_token": 1e-06,
                         "output_cost_per_token": 2e-06,
                         "cache_read_input_token_cost": 1e-07,
-                        "off_peak_pricing": {
-                            "hours_utc": "23:00-00:00",
-                            "priced_at": priced_at,
-                            "input_cost_per_token_above_200k_tokens": 5e-07,
-                        },
+                        "off_peak_pricing": {"hours_utc": "23:00-00:00", **block_fields},
                     }
                 },
                 persist_across_reloads=False,
@@ -10365,5 +10387,5 @@ def test_register_model_warns_about_an_off_peak_block_it_cannot_read(
         _invalidate_model_cost_lowercase_map()
 
     warnings: Final = [record.getMessage() for record in caplog.records if "off_peak_pricing" in record.getMessage()]
-    assert len(warnings) == (1 if warns else 0)
-    assert all(key in warning and "priced_at" in warning for warning in warnings)
+    assert len(warnings) == (0 if named_field is None else 1)
+    assert all(key in warning and f"{named_field}" in warning for warning in warnings)
