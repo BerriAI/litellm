@@ -58,6 +58,23 @@ pub struct DecisionReply {
     pub cost: Option<Money>,
 }
 
+/// What a router-level compaction asks: the native compaction request (a Messages body without
+/// the operation fields) to the group that serves it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SummaryRequest {
+    pub group: String,
+    /// The Messages body (`messages`, `max_tokens`, optional `system` and `tools`).
+    pub body: Extra,
+    pub timeout: Duration,
+}
+
+/// The provider's whole answer to a native compaction request, and what the call cost.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SummaryReply {
+    pub response: Value,
+    pub cost: Option<Money>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClassifierReply {
     pub text: String,
@@ -122,9 +139,50 @@ pub trait ClassifierCaller: Send + Sync {
             "decisions_unsupported",
         ))))
     }
+    /// A native compaction request as a child of `parent`. A caller that cannot make one fails
+    /// the call.
+    fn summarize<'a>(
+        &'a self,
+        _parent: &'a SubCallParent,
+        _request: &'a SummaryRequest,
+    ) -> BoxFuture<'a, Result<SummaryReply, SubCallError>> {
+        Box::pin(std::future::ready(Err(SubCallError::Internal(
+            "compaction_unsupported",
+        ))))
+    }
 }
 
 impl<A: ApiAuthentication + 'static> ClassifierCaller for SubCallRunner<A> {
+    fn summarize<'a>(
+        &'a self,
+        parent: &'a SubCallParent,
+        request: &'a SummaryRequest,
+    ) -> BoxFuture<'a, Result<SummaryReply, SubCallError>> {
+        Box::pin(async move {
+            let mut body = request.body.clone();
+            body.insert("model".to_owned(), Value::String(request.group.clone()));
+            body.insert("stream".to_owned(), Value::Bool(false));
+            body.insert("compaction".to_owned(), json!({ "type": "summarize" }));
+            let messages = serde_json::from_value(Value::Object(body.into_iter().collect()))
+                .map_err(|_| SubCallError::Internal("unreadable_request"))?;
+            let (response, cost) = self
+                .summarize(
+                    parent,
+                    messages,
+                    SubCallOpts {
+                        timeout: request.timeout,
+                        shape: SubCallShape::Independent,
+                    },
+                )
+                .await?;
+            Ok(SummaryReply {
+                response: serde_json::to_value(response)
+                    .map_err(|_| SubCallError::Internal("unreadable_reply"))?,
+                cost,
+            })
+        })
+    }
+
     fn decide<'a>(
         &'a self,
         parent: &'a SubCallParent,
@@ -260,6 +318,16 @@ impl Classifiers {
     ) -> Result<DecisionReply, ClassifierFailure> {
         self.guarded(breaker, self.caller.decide(parent, request))
             .await
+    }
+
+    /// A native compaction request, under no breaker: a failed summary is a request that is not
+    /// compacted, never a classifier that is down.
+    pub async fn summarize(
+        &self,
+        parent: &SubCallParent,
+        request: &SummaryRequest,
+    ) -> Result<SummaryReply, SubCallError> {
+        self.caller.summarize(parent, request).await
     }
 
     async fn guarded<T>(
@@ -409,6 +477,17 @@ pub fn classifier_parent(cx: &SmartCtx<'_>) -> SubCallParent {
 }
 
 impl ClassifierCaller for Late<dyn ClassifierCaller> {
+    fn summarize<'a>(
+        &'a self,
+        parent: &'a SubCallParent,
+        request: &'a SummaryRequest,
+    ) -> BoxFuture<'a, Result<SummaryReply, SubCallError>> {
+        match self.get() {
+            Some(inner) => inner.summarize(parent, request),
+            None => Box::pin(std::future::ready(Err(SubCallError::Internal("not_ready")))),
+        }
+    }
+
     fn decide<'a>(
         &'a self,
         parent: &'a SubCallParent,

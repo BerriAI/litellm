@@ -34,6 +34,7 @@ pub(crate) mod smart_adaptive;
 pub(crate) mod smart_affinity;
 pub(crate) mod smart_baseline;
 mod smart_classifiers;
+mod smart_compaction;
 pub(crate) mod smart_complexity;
 pub(crate) mod smart_feedback;
 pub(crate) mod smart_freeze;

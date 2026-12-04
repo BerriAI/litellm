@@ -29,6 +29,7 @@ use litellm_domain::smart_routing::tiers::TierDefinitions;
 use litellm_ports::clock::IdGen;
 use litellm_ports::idempotency::{IdemOutcome, IdempotencyKey, IdempotencyLedger};
 use litellm_ports::license::LicenseRepo;
+use litellm_ports::provider::Protocol;
 pub use litellm_ports::router_profiles::ProfileRow;
 use litellm_ports::router_profiles::{
     ProfileDraft, ProfileVisibility, RouterProfileAdminRepo, RouterProfileStoreError,
@@ -829,6 +830,8 @@ where
                 snapshot: &seat.snapshot,
                 principal: &seat.principal,
                 router,
+                protocol: Protocol::Chat,
+                caller_max_tokens: super::params::callers_output_cap(&query.body),
                 body: &query.body,
                 tags: &[],
                 session_id: None,

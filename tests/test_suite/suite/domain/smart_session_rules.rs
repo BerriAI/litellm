@@ -3,8 +3,8 @@
 //! `context_compaction.py`.
 
 use litellm_domain::smart_routing::complexity::compaction::{
-    Plan, Refusal, SUMMARY_PREFIX, client_managed, input_budget, plan, split_history,
-    summary_message,
+    COMPACTION_BETA, Plan, Refusal, SUMMARY_PREFIX, client_managed, compacted_history,
+    extract_summary, input_budget, plan, split_history, summary_message,
 };
 use litellm_domain::smart_routing::rollup::{
     Bucket, Miss, apply, bounded_session_id, cache_facts, classify_turn, write_ttl_seconds,
@@ -479,4 +479,61 @@ fn compaction_only_summarises_a_closed_older_history() {
         plan(&request, &open, 10, Some(1)),
         Plan::Refused(Refusal::NoClosedHistory)
     );
+}
+
+fn compaction_answer(blocks: Value) -> Value {
+    json!({"stop_reason": "compaction", "content": blocks})
+}
+
+#[test]
+fn a_native_compaction_answer_with_one_signed_block_is_the_summary() {
+    let answer = compaction_answer(
+        json!([{"type": "compaction", "signature": "sig", "content": " the gist "}]),
+    );
+
+    assert_eq!(extract_summary(&answer).as_deref(), Some(" the gist "));
+}
+
+#[test]
+fn an_answer_that_is_not_exactly_one_signed_compaction_block_is_no_summary() {
+    let block = json!({"type": "compaction", "signature": "sig", "content": "gist"});
+    let text = json!({"type": "text", "text": "gist"});
+    let cases = [
+        json!({"stop_reason": "end_turn", "content": [block.clone()]}),
+        json!({"content": [block.clone()]}),
+        compaction_answer(json!([block.clone(), block.clone()])),
+        compaction_answer(json!([])),
+        compaction_answer(json!([text])),
+        compaction_answer(json!([{"type": "compaction", "content": "gist"}])),
+        compaction_answer(json!([{"type": "compaction", "signature": "", "content": "gist"}])),
+        compaction_answer(json!([{"type": "compaction", "signature": "sig", "content": "  "}])),
+        compaction_answer(json!([{"type": "compaction", "signature": "sig", "content": 7}])),
+        compaction_answer(json!({"type": "compaction"})),
+    ];
+
+    for case in cases {
+        assert_eq!(extract_summary(&case), None, "{case}");
+    }
+}
+
+#[test]
+fn the_compacted_history_keeps_instructions_then_the_summary_then_the_tail() {
+    let instructions = [json!({"role": "system", "content": "rules"})];
+    let tail = [json!({"role": "user", "content": "now"})];
+
+    let history = compacted_history(&instructions, "gist", &tail);
+
+    assert_eq!(
+        history,
+        vec![
+            instructions[0].clone(),
+            summary_message("gist"),
+            tail[0].clone()
+        ]
+    );
+}
+
+#[test]
+fn the_compaction_beta_is_the_dated_header_value_the_catalog_places() {
+    assert_eq!(COMPACTION_BETA, "compact-2026-09-04");
 }

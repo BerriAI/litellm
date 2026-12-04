@@ -48,6 +48,10 @@ pub struct SmartRequest<'a> {
     pub snapshot: &'a Snapshot,
     pub principal: &'a Arc<Principal>,
     pub router: &'a ModelGroupRow,
+    /// The endpoint the request came in on: the shape of `body`.
+    pub protocol: Protocol,
+    /// The output limit the caller asked for, before any cap was set on the request.
+    pub caller_max_tokens: Option<u64>,
     /// The request as the endpoint's JSON, after the plugins ran.
     pub body: &'a Value,
     pub tags: &'a [String],
@@ -71,6 +75,9 @@ pub struct SmartOutcome {
     pub affinity_ttl: Option<Duration>,
     /// Labels only, never content (`x-litellm-adaptive-router-model`, `x-litellm-quality-router-*`).
     pub response_headers: Vec<(String, String)>,
+    /// The request the target is called with when the strategy rewrote it (a compacted history):
+    /// the endpoint's JSON, which the pipeline counts again and freezes in place of the original.
+    pub rewritten_body: Option<Value>,
 }
 
 /// What a call a smart router routed leaves for the router to learn from, owned so the learning
@@ -205,6 +212,8 @@ pub struct StrategyDecision {
     pub params: TierParams,
     pub affinity_ttl: Option<Duration>,
     pub response_headers: Vec<(String, String)>,
+    /// See [`SmartOutcome::rewritten_body`].
+    pub rewritten_body: Option<Value>,
 }
 
 impl StrategyDecision {
@@ -219,6 +228,7 @@ impl StrategyDecision {
             params: TierParams::default(),
             affinity_ttl: None,
             response_headers: Vec::new(),
+            rewritten_body: None,
         }
     }
 }
@@ -241,6 +251,8 @@ pub struct SmartCtx<'a> {
     pub config: &'a RouterProfileConfig,
     pub snapshot: &'a Snapshot,
     pub principal: &'a Arc<Principal>,
+    pub protocol: Protocol,
+    pub caller_max_tokens: Option<u64>,
     pub body: &'a Value,
     pub messages: &'a [Message],
     pub tags: &'a [String],
@@ -465,6 +477,8 @@ impl SmartRouting for SmartRuntime {
                 config,
                 snapshot: request.snapshot,
                 principal: request.principal,
+                protocol: request.protocol,
+                caller_max_tokens: request.caller_max_tokens,
                 body: request.body,
                 messages: &messages,
                 tags: request.tags,
@@ -553,6 +567,7 @@ impl SmartRouting for SmartRuntime {
                 params: decided.params,
                 affinity_ttl: decided.affinity_ttl,
                 response_headers: decided.response_headers,
+                rewritten_body: decided.rewritten_body,
             })
         })
     }
