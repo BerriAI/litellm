@@ -11,6 +11,7 @@ Ops that are not inference (``get_model_info``, ``should_retry``, ...) are litel
 """
 
 import dataclasses
+import inspect
 import itertools
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from types import MethodType
@@ -63,7 +64,8 @@ INFERENCE_OPS: Final = frozenset(
 Outcome = object
 """What a scripted call answers: a ``BaseException`` instance is raised, a callable is called with
 the request's keyword arguments (and its result used in turn), anything else is returned as is.
-``None`` builds a default response for the op."""
+``None`` builds a default response for the op. An awaitable result (``litellm.acompletion``) is
+awaited, so litellm itself serves an async call and its own logging logs it."""
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -447,6 +449,8 @@ class ScriptedHost(PythonHost):
 
     async def _answer_async(self, op: str, args: tuple[object, ...], kwargs: Mapping[str, object]) -> object:
         call, outcome = self._outcome(op, args, kwargs)
+        if inspect.isawaitable(outcome):
+            return await outcome
         error, response = self._finish(op, call, outcome)
         if error is not None:
             await self.log_async(call, error, response)

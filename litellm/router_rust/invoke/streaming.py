@@ -665,7 +665,7 @@ def _apply_fallback_hidden_params_to_item(
         fallback_item,
         {
             **item_hidden_params,
-            **fallback_hidden_params,
+            **without(fallback_hidden_params, "response_cost"),
             "additional_headers": {**cast("dict[str, object]", item_headers), **fallback_headers},  # cast-ok: checked
         },
     )

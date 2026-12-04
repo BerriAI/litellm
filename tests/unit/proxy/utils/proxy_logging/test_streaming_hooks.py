@@ -1184,9 +1184,12 @@ async def test_stream_blocked_after_a_mid_stream_fallback_bills_the_fallbacks_to
     request_logging_obj: Final = request_logging(_CUT_MODEL)
     host: Final = ScriptedHost()
     host.answer("openai/a", _stream_on_the_request_logging(_CUT_MODEL, role_chunk(), error=rate_limit()))
-    host.answer("openai/b", _stream_on_the_request_logging(_FALLBACK_MODEL, text_chunk(_CUT_REPLY), text_chunk("!")))
+    host.answer(_FALLBACK_MODEL, litellm.acompletion)
     core: Final = rust_core(
-        host, model_list=[deployment("a", "a"), deployment("b", "b")], fallbacks=[{"a": ["b"]}], num_retries=0
+        host,
+        model_list=[deployment("a", "a"), deployment("b", "b", model=_FALLBACK_MODEL, mock_response=_CUT_REPLY)],
+        fallbacks=[{"a": ["b"]}],
+        num_retries=0,
     )
     stream: Final = await core.acompletion(  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]  # endpoint method
         model="a",
@@ -1206,7 +1209,7 @@ async def test_stream_blocked_after_a_mid_stream_fallback_bills_the_fallbacks_to
     rates: Final = litellm.model_cost[_FALLBACK_MODEL]
     fallback_prompt_tokens: Final = usage.prompt_tokens - primary_usage.prompt_tokens
     assert (host.deployments_called(), events, primary_usage.completion_tokens) == (["a", "b"], [], 0)
-    assert usage.completion_tokens == litellm.token_counter(model=_FALLBACK_MODEL, text=_CUT_REPLY)
+    assert 0 < usage.completion_tokens < litellm.token_counter(model=_FALLBACK_MODEL, text=_CUT_REPLY)
     assert failure_row["response_cost"] - primary_cost == pytest.approx(
         fallback_prompt_tokens * rates["input_cost_per_token"]
         + usage.completion_tokens * rates["output_cost_per_token"]
