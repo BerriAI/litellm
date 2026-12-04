@@ -763,12 +763,6 @@ class OpenTelemetryV2(CustomLogger):
         # as a root; anything with a parent emits regardless.
         if error_override is None and start_time is None and end_time is None and parent_otel_span is None:
             return None
-        if not self.emits_background_service_spans and not is_recordable_span(
-            get_current_span(resolve_parent_context(parent_otel_span))
-        ):
-            return None
-        if error_override is not None and data.error is None:
-            data = replace(data, error=SpanError(message=error_override))
         # Parent like every other span: ambient context first (so identity Baggage
         # rides along and the call nests under whatever request phase is active —
         # e.g. a DB lookup under the live ``auth`` span), falling back to the
@@ -777,6 +771,10 @@ class OpenTelemetryV2(CustomLogger):
         # that finished after the request span ended (linked back to it).
         end_time_ns: Final = to_ns(end_time)
         parent_context, links = resolve_service_span_context(threaded=parent_otel_span, end_time_ns=end_time_ns)
+        if not self.emits_background_service_spans and not is_recordable_span(get_current_span(parent_context)):
+            return None
+        if error_override is not None and data.error is None:
+            data = replace(data, error=SpanError(message=error_override))
         return self._emitter.emit(
             role,
             data,
@@ -865,6 +863,9 @@ class OpenTelemetryV2(CustomLogger):
         response-cache write is one small trace rather than a scatter of roots.
         """
         parent_context, links = resolve_service_span_context()
+        if links and not self.emits_background_service_spans:
+            yield INVALID_SPAN
+            return
         span: Final = self._emitter.start_span(SpanRole.SERVICE, name, parent_context=parent_context, links=links)
         with (
             use_span(span, end_on_exit=True),

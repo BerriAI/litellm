@@ -30,7 +30,7 @@ from opentelemetry.sdk.trace import ReadableSpan  # noqa: E402  # imported after
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (  # noqa: E402
     InMemorySpanExporter,
 )
-from opentelemetry.trace import SpanKind  # noqa: E402
+from opentelemetry.trace import INVALID_SPAN, SpanKind  # noqa: E402
 from opentelemetry.trace.status import StatusCode  # noqa: E402
 
 from litellm._internal_context import (  # noqa: E402
@@ -2689,6 +2689,81 @@ def test_disabled_background_service_spans_drop_parentless_successes_and_failure
     assert exporter.get_finished_spans() == ()
 
 
+def _logger_without_background_service_spans():
+    return _logger(config=OpenTelemetryV2Config(exporter="in_memory", emit_background_service_spans=False))
+
+
+@pytest.mark.parametrize("parent_source", ["ambient", "threaded"])
+@pytest.mark.parametrize("detached_by", ["post_response_phase", "ended_request"])
+def test_disabled_background_service_spans_drop_service_calls_detached_from_their_request(parent_source, detached_by):
+    logger, exporter = _logger_without_background_service_spans()
+    server = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    payload = _ServicePayload("redis", "async_set_cache")
+    parent = server if parent_source == "threaded" else None
+    ambient = server if parent_source == "ambient" else None
+    if detached_by == "post_response_phase":
+        try:
+            _service_hook_from_post_response_task(logger, payload, parent=parent, ambient=ambient, end_time=_REQUEST_END)
+        finally:
+            server.end(end_time=to_ns(_REQUEST_END + 1))
+    else:
+        server.end(end_time=to_ns(_REQUEST_END))
+        hook = logger.async_service_success_hook(
+            payload=payload, parent_otel_span=parent, start_time=_REQUEST_END + 0.1, end_time=_REQUEST_END + 0.5
+        )
+        with trace.use_span(ambient or INVALID_SPAN, end_on_exit=False):
+            asyncio.run(hook)
+
+    assert [s.name for s in exporter.get_finished_spans()] == [LITELLM_PROXY_REQUEST_SPAN_NAME]
+
+
+def test_disabled_background_service_spans_drop_the_post_response_cache_write_but_keep_request_cache_reads():
+    logger, exporter = _logger_without_background_service_spans()
+    server = _service_parent(logger)
+
+    async def _write_task():
+        with logger.start_phase_span("cache.set llm_response"):
+            await logger.async_service_success_hook(
+                payload=_ServicePayload("redis", "async_set_cache", target="llm_response"),
+                parent_otel_span=server,
+            )
+
+    async def _request():
+        with logger.start_phase_span("cache.get llm_response"):
+            await logger.async_service_success_hook(
+                payload=_ServicePayload("redis", "async_get_cache", target="llm_response"),
+                parent_otel_span=server,
+            )
+        with post_response_phase():
+            task = asyncio.create_task(_write_task())
+        await task
+
+    try:
+        with trace.use_span(server, end_on_exit=False):
+            asyncio.run(_request())
+    finally:
+        server.end()
+    spans = {s.name: s for s in exporter.get_finished_spans()}
+    assert set(spans) == {LITELLM_PROXY_REQUEST_SPAN_NAME, "cache.get llm_response", "redis.get llm_response"}
+    assert spans["cache.get llm_response"].parent.span_id == server.get_span_context().span_id
+    assert spans["redis.get llm_response"].parent.span_id == spans["cache.get llm_response"].context.span_id
+
+
+def test_disabled_background_service_spans_keep_phase_spans_outside_a_proxy_request():
+    logger, exporter = _logger_without_background_service_spans()
+
+    async def _sdk_call():
+        with logger.start_phase_span("route chat-model"):
+            await logger.async_service_success_hook(
+                payload=_ServicePayload("redis", "async_get_cache"), start_time=1.0, end_time=2.0
+            )
+
+    asyncio.run(_sdk_call())
+    spans = {s.name: s for s in exporter.get_finished_spans()}
+    assert spans["route chat-model"].parent is None
+    assert spans["redis.get"].parent.span_id == spans["route chat-model"].context.span_id
+
+
 @pytest.mark.parametrize("yaml_setting", [None, True])
 def test_admin_background_service_span_toggle_updates_existing_logger_unless_yaml_configures_it(
     monkeypatch, yaml_setting
@@ -2957,17 +3032,11 @@ def _service_hook_from_post_response_task(logger, payload, *, parent, ambient, e
 
 
 @pytest.mark.parametrize("parent_source", ["ambient", "threaded"])
-@pytest.mark.parametrize("emit_background", ["true", "false"])
-def test_service_call_from_the_post_response_phase_detaches_before_the_server_span_ends(
-    monkeypatch,
-    parent_source,
-    emit_background,
-):
+def test_service_call_from_the_post_response_phase_detaches_before_the_server_span_ends(parent_source):
     """The streaming tail: the response-cache write and the success callbacks run
     after the client has the whole response but before the ASGI server span closes,
     so the call ends before its parent does. Timing alone would keep it a child;
     being dispatched from the post-response phase is what detaches it, with a link."""
-    monkeypatch.setenv("LITELLM_OTEL_EMIT_BACKGROUND_SERVICE_SPANS", emit_background)
     logger, exporter = _logger()
     server = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
     assert server.is_recording()
