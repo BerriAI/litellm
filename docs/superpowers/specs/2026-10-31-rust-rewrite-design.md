@@ -5043,9 +5043,6 @@ MCP 入站认证复用本节的解析链：virtual key、JWT、OAuth2，均受�
 | 平台级 identity provider 及其 mappings 的读写 | 写 | 读 | — | — | — | — |
 | 组织级 identity provider 及其 mappings | 写（任意组织） | 读 | 写（本组织，需 `org_idp`） | — | — | — |
 | `org_email_domains` 的认领与查看 | 批准、撤销（含已验证的） | 读 | 发起认领、撤销本组织尚未验证（pending）的认领 | — | — | — |
-
-**[实现期回写 2026-12-04，按设计推导（原表只写“发起认领”，org_admin 无法撤回自己发起的 pending 认领；撤回与发起是同一份 `Write(EmailDomains)` 能力，且 pending 认领无证明价值），待用户复核]** `POST /admin/v1/org-email-domains/{id}/revoke`：pending 认领用 `Write(EmailDomains)` 判定（本组织的 org_admin 或平台管理员；别的组织的 org_admin 得到 403），已验证（verified）与已撤销认领仍用 `ApproveEmailDomain`（仅平台管理员，已验证的域名是平台担保的证明）。无新增 Action 变体，矩阵行不变，测试：`app::identity::domains::an_org_admin_withdraws_its_own_pending_claim_and_nothing_else`、`domain::authz_identity::email_domain_revoke_of_a_verified_claim_is_platform_admin_only`。
-
 | SCIM token 的创建、轮换、吊销 | 平台级 provider | 读元数据 | 本组织 provider | — | — | — |
 | SCIM 熔断的批准与重置 | ✓ | — | 本组织 provider | — | — | — |
 | `/scim/v2/*` | — | — | — | — | — | 仅限本 provider |
@@ -5055,6 +5052,8 @@ MCP 入站认证复用本节的解析链：virtual key、JWT、OAuth2，均受�
 | `platform_settings`（认证相关部分） | 写 | 读 | — | — | — | — |
 | `organizations.auth_policy` | 写 | 读 | 写（本组织） | — | — | — |
 | 会话查看与吊销 | 全部 | — | 本组织成员 | — | 自己的 | — |
+
+**[实现期回写 2026-12-04，按设计推导（原表只写“发起认领”，org_admin 无法撤回自己发起的 pending 认领；撤回与发起是同一份 `Write(EmailDomains)` 能力，且 pending 认领无证明价值），待用户复核]** `POST /admin/v1/org-email-domains/{id}/revoke`：pending 认领用 `Write(EmailDomains)` 判定（本组织的 org_admin 或平台管理员；别的组织的 org_admin 得到 403），已验证（verified）与已撤销认领仍用 `ApproveEmailDomain`（仅平台管理员，已验证的域名是平台担保的证明）。无新增 Action 变体，矩阵行不变，测试：`app::identity::domains::an_org_admin_withdraws_its_own_pending_claim_and_nothing_else`、`domain::authz_identity::email_domain_revoke_of_a_verified_claim_is_platform_admin_only`。
 
 #### 8.21.13 测试要点（`test_suite`）
 
