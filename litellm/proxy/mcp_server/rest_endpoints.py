@@ -99,6 +99,18 @@ def _stamp_mcp_tool_metadata(logging_obj: "LiteLLMLoggingObj | None", server_id:
     logging_obj.model_call_details["mcp_tool_call_metadata"] = metadata
 
 
+def _reject_form_encoded_body(headers: Headers) -> None:
+    if request_body_kind(headers.get("content-type", "")) != "form":
+        return
+    raise HTTPException(
+        status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+        detail={
+            "error": "unsupported_media_type",
+            "message": "Send the request body as JSON with the header 'Content-Type: application/json'",
+        },
+    )
+
+
 MCP_AVAILABLE: bool = True
 try:
     importlib.import_module("mcp")
@@ -1351,14 +1363,7 @@ if MCP_AVAILABLE:
         )
 
         reject_disallowed_mcp_client(request.headers, user_api_key_dict)
-        if request_body_kind(request.headers.get("content-type", "")) == "form":
-            raise HTTPException(
-                status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
-                detail={
-                    "error": "unsupported_media_type",
-                    "message": "Send the request body as JSON with the header 'Content-Type: application/json'",
-                },
-            )
+        _reject_form_encoded_body(request.headers)
         try:
             user_api_key_dict = await acting_user_auth(user_api_key_dict)
             body: Final = await request.json()
