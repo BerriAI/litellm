@@ -234,6 +234,15 @@ rows = [
   ["org_admin", "platform", "McpServers", "write", "deny"],
   ["team_admin", "own_team", "McpServers", "write", "deny"],
   ["member", "own_team", "McpServers", "write", "deny"],
+  # jwt_signer signing keys (design §8.10.9 E-JWT-4, user ruling 2026-12-04): listing the keys of a
+  # server is McpServers read at the server's owner, adding and promoting a key McpServers write;
+  # platform_viewer reads every resource but a few (role_allows), org_admin reads what org_manages
+  # lists inside its own organization only (grant_reaches), so a platform server is not its own.
+  ["platform_viewer", "platform", "McpServers", "read", "allow"],
+  ["platform_viewer", "platform", "McpServers", "write", "deny"],
+  ["org_admin", "own_org", "McpServers", "read", "allow"],
+  ["org_admin", "other_org", "McpServers", "read", "deny"],
+  ["org_admin", "platform", "McpServers", "read", "deny"],
 
   # router profiles and subscription accounts (design 8.11.4 routing:write P;O, 8.23.26 platform_admin / org_admin, read allows platform_viewer): a global row is the platform's, an organization's row its own org_admin's
   ["platform_admin", "platform", "RouterProfiles", "write", "allow"],

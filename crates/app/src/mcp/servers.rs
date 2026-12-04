@@ -7,8 +7,10 @@
 use std::future::Future;
 use std::time::Duration;
 
+use jiff::Timestamp;
 use litellm_domain::authz::{Action, AdminResource, Decision, Role, RoleScope, Target, authorize};
-use litellm_domain::ids::{EventId, McpServerId, ModelGroupId, OrgId, UserId};
+use litellm_domain::ids::{CredentialId, EventId, McpServerId, ModelGroupId, OrgId, UserId};
+use litellm_domain::mcp::auth::{JWT_SIGNER_MAX_TTL_SECS, UpstreamAuth};
 use litellm_domain::mcp::server::{
     ApprovalStatus, McpServerDef, ServerInvalid, ServerWriteContext, validate_server,
 };
@@ -16,9 +18,10 @@ use litellm_ports::clock::IdGen;
 pub use litellm_ports::config::McpServerRow;
 use litellm_ports::config::{ServerFeatures, ServerSettings};
 use litellm_ports::idempotency::{IdempotencyKey, principal_id};
-use litellm_ports::mcp::{McpServerRepo, ServerRepoError};
+use litellm_ports::mcp::{McpServerRepo, ServerRepoError, SigningKeyRepo, SigningKeyState};
 use litellm_ports::tenancy::Actor;
 
+use super::server_credentials::{SecretFailure, ServerSecrets, signing_jwk};
 use crate::admin::tenancy::audit_entry;
 pub use crate::agents::service::IdempotencyRequest;
 use crate::platform::{acting_user, allowed};
@@ -57,6 +60,21 @@ pub enum ServerAdminError {
     /// the draft is kept so that the client can be registered again.
     #[error("the client registered for the draft cannot be saved")]
     DraftClientUnusable,
+    /// A signing key is rotated only on a `jwt_signer` server.
+    #[error("the server does not sign tokens")]
+    NotJwtSigner,
+    /// The credential cannot sign for the server: not a private key bound to its owner, no `kid`,
+    /// not RSA of at least 2048 bits, or a `kid` the server already uses.
+    #[error("the credential cannot be a signing key: {0}")]
+    SigningKeyUnusable(&'static str),
+    #[error("the server already has a next signing key")]
+    NextKeyExists,
+    #[error("the server has no next signing key to promote")]
+    NoNextKey,
+    /// The credential is the current key of a server or was a next or retired key already: a
+    /// retired private key never signs again.
+    #[error("the credential is or was a signing key already")]
+    SigningKeyTaken,
     #[error("the upstream check failed: {0}")]
     ProbeFailed(&'static str),
     #[error("the service is unavailable")]
@@ -71,6 +89,9 @@ impl From<ServerRepoError> for ServerAdminError {
             ServerRepoError::PrefixTaken => ServerAdminError::PrefixTaken,
             ServerRepoError::VersionConflict => ServerAdminError::VersionConflict,
             ServerRepoError::OauthClientExists => ServerAdminError::OauthClientExists,
+            ServerRepoError::NextKeyExists => ServerAdminError::NextKeyExists,
+            ServerRepoError::NoNextKey => ServerAdminError::NoNextKey,
+            ServerRepoError::SigningKeyTaken => ServerAdminError::SigningKeyTaken,
 
             ServerRepoError::InvalidSettings => {
                 ServerAdminError::InvalidSettings("sampling_default_model_group")
@@ -418,5 +439,238 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
             .repo
             .review(&audit, id, by, approve, notes.as_deref())
             .await?)
+    }
+}
+
+/// The place of a signing key of a `jwt_signer` server in its rotation (design §8.10.9 E-JWT-4).
+/// Only the current key signs; next and retired keys are published, never used to sign.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SigningKeyRole {
+    Current,
+    Next,
+    Retired,
+}
+
+impl SigningKeyRole {
+    pub fn name(self) -> &'static str {
+        match self {
+            SigningKeyRole::Current => "current",
+            SigningKeyRole::Next => "next",
+            SigningKeyRole::Retired => "retired",
+        }
+    }
+}
+
+/// One signing key of a server as the management API shows it: the credential and its `kid`,
+/// never key material. `kid` is `None` when the credential can no longer be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SigningKeyView {
+    pub role: SigningKeyRole,
+    pub credential: CredentialId,
+    pub kid: Option<String>,
+    pub retired_at: Option<Timestamp>,
+    pub publish_until: Option<Timestamp>,
+}
+
+/// The two-phase `kid` rotation of a `jwt_signer` server (design §8.10.9 E-JWT-4): an
+/// administrator adds a next key, which is published but does not sign; promoting it makes it the
+/// current, signing key and retires the old current key, whose public half stays published for
+/// the overlap window. Reading needs read access to the server, the writes write access.
+pub trait SigningKeyFlows: Send + Sync + 'static {
+    /// The current key first, then the next key, then the retired keys newest first.
+    fn signing_keys(
+        &self,
+        actor: &Actor,
+        server: McpServerId,
+    ) -> impl Future<Output = Result<Vec<SigningKeyView>, ServerAdminError>> + Send;
+
+    fn add_next_key(
+        &self,
+        actor: &Actor,
+        server: McpServerId,
+        credential: CredentialId,
+    ) -> impl Future<Output = Result<Vec<SigningKeyView>, ServerAdminError>> + Send;
+
+    fn promote_next_key(
+        &self,
+        actor: &Actor,
+        server: McpServerId,
+    ) -> impl Future<Output = Result<Vec<SigningKeyView>, ServerAdminError>> + Send;
+}
+
+pub struct SigningKeyService<R, Sec, G> {
+    repo: R,
+    secrets: Sec,
+    ids: G,
+    overlap: Duration,
+}
+
+impl<R: McpServerRepo + SigningKeyRepo, Sec: ServerSecrets, G: IdGen> SigningKeyService<R, Sec, G> {
+    /// `jwks_cache` is the longest time an upstream keeps a JWK Set (`[mcp]
+    /// jwt_signer_jwks_cache`). A retired key stays published for the longest token lifetime plus
+    /// that time, so that every token it signed before the promotion still verifies at an
+    /// upstream that refreshed its JWK Set just before the promotion.
+    pub fn new(
+        repo: R,
+        secrets: Sec,
+        ids: G,
+        jwks_cache: Duration,
+    ) -> SigningKeyService<R, Sec, G> {
+        SigningKeyService {
+            repo,
+            secrets,
+            ids,
+            overlap: Duration::from_secs(u64::from(JWT_SIGNER_MAX_TTL_SECS)) + jwks_cache,
+        }
+    }
+
+    /// The `jwt_signer` server `id` the actor may write.
+    async fn writable(
+        &self,
+        actor: &Actor,
+        id: McpServerId,
+    ) -> Result<(McpServerRow, UserId), ServerAdminError> {
+        let row = visible(&self.repo, actor, id).await?;
+        check(
+            actor,
+            Action::Write(AdminResource::McpServers),
+            row.def.owner_org,
+        )?;
+        let by = acting_user(actor).ok_or(ServerAdminError::Forbidden)?;
+        if !matches!(row.def.auth, UpstreamAuth::JwtSigner { .. }) {
+            return Err(ServerAdminError::NotJwtSigner);
+        }
+        Ok((row, by))
+    }
+
+    /// The `kid` of `credential` as a signing key of `row`, or why it cannot sign for it.
+    async fn usable_kid(
+        &self,
+        row: &McpServerRow,
+        credential: CredentialId,
+    ) -> Result<String, ServerAdminError> {
+        let opened = match self.secrets.open_credential(row, credential).await {
+            Ok(opened) => opened,
+            Err(SecretFailure::Unavailable) => return Err(ServerAdminError::Unavailable),
+            Err(SecretFailure::NotFound | SecretFailure::Invalid) => {
+                return Err(ServerAdminError::SigningKeyUnusable("credential_id"));
+            }
+        };
+        signing_jwk(&opened)
+            .map(|(kid, _)| kid)
+            .ok_or(ServerAdminError::SigningKeyUnusable(
+                "rsa_private_key_with_kid",
+            ))
+    }
+
+    async fn kid_of(&self, row: &McpServerRow, credential: CredentialId) -> Option<String> {
+        let opened = self.secrets.open_credential(row, credential).await.ok()?;
+        signing_jwk(&opened).map(|(kid, _)| kid)
+    }
+
+    async fn views(&self, row: &McpServerRow) -> Result<Vec<SigningKeyView>, ServerAdminError> {
+        let mut views = Vec::new();
+        if let Some(credential) = row.credential_id {
+            views.push(SigningKeyView {
+                role: SigningKeyRole::Current,
+                credential,
+                kid: self.kid_of(row, credential).await,
+                retired_at: None,
+                publish_until: None,
+            });
+        }
+        for key in self.repo.signing_keys(row.id).await? {
+            views.push(SigningKeyView {
+                role: match key.state {
+                    SigningKeyState::Next => SigningKeyRole::Next,
+                    SigningKeyState::Retired => SigningKeyRole::Retired,
+                },
+                credential: key.credential,
+                kid: self.kid_of(row, key.credential).await,
+                retired_at: key.retired_at,
+                publish_until: key.publish_until,
+            });
+        }
+        Ok(views)
+    }
+}
+
+impl<R, Sec, G> SigningKeyFlows for SigningKeyService<R, Sec, G>
+where
+    R: McpServerRepo + SigningKeyRepo + 'static,
+    Sec: ServerSecrets + 'static,
+    G: IdGen + 'static,
+{
+    async fn signing_keys(
+        &self,
+        actor: &Actor,
+        server: McpServerId,
+    ) -> Result<Vec<SigningKeyView>, ServerAdminError> {
+        let row = visible(&self.repo, actor, server).await?;
+        if !matches!(row.def.auth, UpstreamAuth::JwtSigner { .. }) {
+            return Err(ServerAdminError::NotJwtSigner);
+        }
+        self.views(&row).await
+    }
+
+    async fn add_next_key(
+        &self,
+        actor: &Actor,
+        server: McpServerId,
+        credential: CredentialId,
+    ) -> Result<Vec<SigningKeyView>, ServerAdminError> {
+        let (row, by) = self.writable(actor, server).await?;
+        let kid = self.usable_kid(&row, credential).await?;
+        // A key of this server again is refused as taken (the store refuses one of another
+        // server). The upstream picks the verification key by `kid`: a key the server publishes
+        // or published under the same `kid` would make the two indistinguishable.
+        let existing = self.views(&row).await?;
+        if existing.iter().any(|view| view.credential == credential) {
+            return Err(ServerAdminError::SigningKeyTaken);
+        }
+        if existing
+            .iter()
+            .any(|view| view.kid.as_deref() == Some(&kid))
+        {
+            return Err(ServerAdminError::SigningKeyUnusable("kid_in_use"));
+        }
+        let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
+        self.repo
+            .add_next_signing_key(&audit, server, credential, by)
+            .await?;
+        tracing::info!(%server, %credential, %kid, "mcp_jwt_signer_next_key_added");
+        self.views(&row).await
+    }
+
+    async fn promote_next_key(
+        &self,
+        actor: &Actor,
+        server: McpServerId,
+    ) -> Result<Vec<SigningKeyView>, ServerAdminError> {
+        let (row, by) = self.writable(actor, server).await?;
+        let next = self
+            .repo
+            .signing_keys(server)
+            .await?
+            .into_iter()
+            .find(|key| key.state == SigningKeyState::Next)
+            .ok_or(ServerAdminError::NoNextKey)?;
+        // The key is read again: a credential changed or removed since it was added must not
+        // become the signing key.
+        let kid = self.usable_kid(&row, next.credential).await?;
+        let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
+        let promoted = self
+            .repo
+            .promote_signing_key(&audit, server, next.credential, by, self.overlap)
+            .await?;
+        tracing::info!(
+            %server,
+            credential = %next.credential,
+            %kid,
+            retired = ?row.credential_id,
+            overlap_secs = self.overlap.as_secs(),
+            "mcp_jwt_signer_key_promoted"
+        );
+        self.views(&promoted).await
     }
 }

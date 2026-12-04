@@ -934,6 +934,55 @@ async fn authorize_carries_the_credential_and_consumed_headers() {
         Some("upstream")
     );
     assert_eq!(granted.access.tool_search, TriState::Inherit);
+    assert_eq!(granted.agent, None, "no agent session, no agent");
+    rig.close().await;
+}
+
+#[tokio::test]
+async fn authorize_carries_the_agent_whose_layer_it_applied_and_ignores_agent_headers() {
+    let (a, b) = (row("a", |_| {}), row("b", |_| {}));
+    let mut world = World::new();
+    world.mcp_global.servers = vec![a.clone(), b.clone()];
+    let rig = Rig::new("authz_authorize_agent", world).await;
+    let agent = AgentId::new(Ulid::new());
+    let forged = AgentId::new(Ulid::new());
+    rig.put("agent", agent.ulid(), &servers_only(&[a.id])).await;
+    let authenticated = || McpAuthenticated {
+        principal: Arc::new(rig.keyed()),
+        upstream_credential: None,
+        consumed: HashSet::new(),
+        client_id: None,
+    };
+    let aggregate = RouteScope::Aggregate;
+    let context = ctx(INTERNAL);
+    let forged = forged.to_string();
+    let hostile = headers(&[
+        ("x-litellm-agent-id", forged.as_str()),
+        ("x-agent-id", forged.as_str()),
+    ]);
+
+    let as_agent = McpRequest {
+        agent: Some(agent),
+        ..request(&context, &aggregate, &hostile)
+    };
+    let granted = rig
+        .authz
+        .authorize(authenticated(), &as_agent)
+        .await
+        .unwrap();
+    assert_eq!(granted.agent, Some(agent));
+    assert_eq!(
+        granted.access.servers,
+        ids(&[&a]),
+        "the agent layer applied"
+    );
+
+    let granted = rig
+        .authz
+        .authorize(authenticated(), &request(&context, &aggregate, &hostile))
+        .await
+        .unwrap();
+    assert_eq!(granted.agent, None, "a header never names the agent");
     rig.close().await;
 }
 

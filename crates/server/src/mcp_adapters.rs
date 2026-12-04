@@ -105,8 +105,9 @@ impl<T: UpstreamTokens> UpstreamTokens for Shared<T> {
         server: &litellm_domain::mcp::server::McpServerDef,
         key: &litellm_ports::mcp::ClientKey,
         sub: &str,
+        agent: Option<litellm_domain::ids::AgentId>,
     ) -> Result<SecretValue, UpstreamTokenError> {
-        self.0.jwt_signer(server, key, sub)
+        self.0.jwt_signer(server, key, sub, agent)
     }
 }
 

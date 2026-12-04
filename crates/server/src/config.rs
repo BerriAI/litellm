@@ -5351,6 +5351,11 @@ pub(crate) struct McpSection {
     pub(crate) semantic_filter_fetch_limit: usize,
     /// The longest `x-litellm-semantic-filter-tools` response header value.
     pub(crate) semantic_filter_tools_header_max: usize,
+    /// The longest time an upstream keeps the gateway's JWK Set before it reads it again. A retired
+    /// `jwt_signer` key stays published for the longest token lifetime plus this time (design
+    /// §8.10.9 E-JWT-4).
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) jwt_signer_jwks_cache: Duration,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -5384,6 +5389,7 @@ impl Default for McpSection {
             semantic_filter_index_ttl: Duration::from_secs(24 * 60 * 60),
             semantic_filter_fetch_limit: 1000,
             semantic_filter_tools_header_max: 150,
+            jwt_signer_jwks_cache: Duration::from_secs(10 * 60),
         }
     }
 }
@@ -5448,6 +5454,12 @@ impl McpSection {
             self.semantic_filter_tools_header_max,
             1,
             8192,
+        )?;
+        within(
+            "mcp.jwt_signer_jwks_cache",
+            self.jwt_signer_jwks_cache.as_secs(),
+            0,
+            604_800,
         )?;
         if self.semantic_filter_index_ttl.is_zero() {
             return Err(invalid(

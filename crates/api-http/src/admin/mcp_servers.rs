@@ -14,8 +14,11 @@ use axum::routing::{get, post};
 use http::StatusCode;
 use litellm_app::mcp::servers::{
     IdempotencyRequest, McpServerRow, ServerAdminError, ServerFlows, ServerSettingsPatch,
+    SigningKeyFlows, SigningKeyView,
 };
-use litellm_domain::ids::{McpOpenapiSpecId, McpServerId, McpStdioSpecId, ModelGroupId, OrgId};
+use litellm_domain::ids::{
+    CredentialId, McpOpenapiSpecId, McpServerId, McpStdioSpecId, ModelGroupId, OrgId,
+};
 use litellm_domain::mcp::auth::UpstreamAuth;
 use litellm_domain::mcp::server::{
     ApprovalStatus, McpServerDef, NetworkExposure, ProtocolPin, ProtocolVersion, UpstreamTransport,
@@ -127,6 +130,32 @@ impl From<ServerAdminError> for AdminError {
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "draft_client_unusable",
                 "the client registered for this draft cannot be saved; register it again",
+            ),
+            ServerAdminError::NotJwtSigner => AdminError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "not_jwt_signer",
+                "only a jwt_signer server has signing keys",
+            ),
+            ServerAdminError::SigningKeyUnusable(reason) => AdminError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "signing_key_unusable",
+                "the credential cannot be a signing key of this server",
+            )
+            .with_details(json!({"reason": reason})),
+            ServerAdminError::NextKeyExists => AdminError::new(
+                StatusCode::CONFLICT,
+                "next_key_exists",
+                "the server already has a next signing key; promote it first",
+            ),
+            ServerAdminError::NoNextKey => AdminError::new(
+                StatusCode::CONFLICT,
+                "no_next_key",
+                "the server has no next signing key to promote",
+            ),
+            ServerAdminError::SigningKeyTaken => AdminError::new(
+                StatusCode::CONFLICT,
+                "signing_key_taken",
+                "the credential is or was a signing key already",
             ),
             ServerAdminError::ProbeFailed(class) => AdminError::new(
                 StatusCode::BAD_GATEWAY,
@@ -550,4 +579,111 @@ async fn reject<Au: AdminAuthority, S: ServerFlows>(
     request: Request,
 ) -> Result<Response, AdminError> {
     decide(&st, &caller, &id, request, false).await
+}
+
+/// `/admin/v1/mcp-servers/{id}/signing-keys` (design §8.10.9 E-JWT-4): the two-phase `kid`
+/// rotation of a `jwt_signer` server. Adding a next key publishes it without letting it sign;
+/// promoting it makes it the signing key and retires the old one for the overlap window.
+pub fn signing_keys_router<Au, S>(
+    auth: Au,
+    service: Arc<S>,
+    edge: crate::session::PublicEdge,
+) -> Router
+where
+    Au: AdminAuthority,
+    S: SigningKeyFlows,
+{
+    Router::new()
+        .route(
+            "/admin/v1/mcp-servers/{id}/signing-keys",
+            get(list_signing_keys::<Au, S>).post(add_signing_key::<Au, S>),
+        )
+        .route(
+            "/admin/v1/mcp-servers/{id}/signing-keys/promote",
+            post(promote_signing_key::<Au, S>),
+        )
+        .with_state(Group {
+            auth,
+            service,
+            edge,
+        })
+}
+
+/// The next signing key to add: an `oauth_private_key` credential of the server's owner holding
+/// an RSA key of at least 2048 bits and a `key_id` the server does not use.
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+#[schema(as = McpSigningKeyBody)]
+pub(super) struct SigningKeyBody {
+    credential_id: String,
+}
+
+/// A signing key of a server: its role, credential and `kid`, never key material.
+/// `publish_until` is when a retired key leaves the JWK Set.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct McpSigningKeyView {
+    pub state: String,
+    pub credential_id: String,
+    pub kid: Option<String>,
+    pub retired_at: Option<String>,
+    pub publish_until: Option<String>,
+}
+
+/// The signing keys of a server: the current key first, then the next key, then the retired keys
+/// newest first.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct McpSigningKeyList {
+    pub keys: Vec<McpSigningKeyView>,
+}
+
+fn signing_key_list(keys: &[SigningKeyView]) -> Value {
+    shape(&McpSigningKeyList {
+        keys: keys
+            .iter()
+            .map(|key| McpSigningKeyView {
+                state: key.role.name().to_owned(),
+                credential_id: key.credential.to_string(),
+                kid: key.kid.clone(),
+                retired_at: key.retired_at.map(|at| at.to_string()),
+                publish_until: key.publish_until.map(|at| at.to_string()),
+            })
+            .collect(),
+    })
+}
+
+async fn list_signing_keys<Au: AdminAuthority, S: SigningKeyFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+) -> Result<Response, AdminError> {
+    let id: McpServerId = path_id(&id)?;
+    let keys = st.service.signing_keys(&caller.actor, id).await?;
+    Ok(ok(&signing_key_list(&keys)))
+}
+
+async fn add_signing_key<Au: AdminAuthority, S: SigningKeyFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+    request: Request,
+) -> Result<Response, AdminError> {
+    let id: McpServerId = path_id(&id)?;
+    let (parts, body) = request.into_parts();
+    let body: SigningKeyBody = json_body(&parts.headers, body).await?;
+    let credential: CredentialId = parsed(&body.credential_id, "credential_id")?;
+    let keys = st
+        .service
+        .add_next_key(&caller.actor, id, credential)
+        .await?;
+    Ok(created(&signing_key_list(&keys)))
+}
+
+async fn promote_signing_key<Au: AdminAuthority, S: SigningKeyFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+) -> Result<Response, AdminError> {
+    let id: McpServerId = path_id(&id)?;
+    let keys = st.service.promote_next_key(&caller.actor, id).await?;
+    Ok(ok(&signing_key_list(&keys)))
 }

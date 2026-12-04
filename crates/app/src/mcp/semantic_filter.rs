@@ -798,6 +798,7 @@ where
                 consumed: Default::default(),
                 headers,
                 client_ip: None,
+                agent: None,
             };
             let visible = match self.catalog.all_tools(&principal, &scope).await {
                 Ok(visible) => visible,

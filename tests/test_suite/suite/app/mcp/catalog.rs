@@ -656,6 +656,7 @@ impl Rig {
             consumed: HashSet::new(),
             headers: HeaderMap::new(),
             client_ip: None,
+            agent: None,
         };
         Rig {
             svc,
@@ -687,6 +688,7 @@ impl Rig {
             consumed: HashSet::new(),
             headers: HeaderMap::new(),
             client_ip: None,
+            agent: None,
         }
     }
 

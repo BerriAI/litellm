@@ -8,7 +8,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use litellm_domain::credential::CredentialPayload;
-use litellm_domain::ids::{McpServerId, ServiceAccountId, UserId};
+use litellm_domain::ids::{AgentId, CredentialId, McpServerId, ServiceAccountId, UserId};
 use litellm_domain::mcp::auth::{ClientAuthMethod, UpstreamAuth};
 use litellm_domain::mcp::server::{ApprovalStatus, McpServerDef, UpstreamTransport};
 use litellm_domain::mcp::variable::{Resolved, VarScope, merge};
@@ -18,7 +18,8 @@ use litellm_ports::credentials::CredentialRepo;
 use litellm_ports::mcp::{
     AwsIdentity, AwsKeys, ClientKey, CredentialSource, CredentialUser, CredentialUsers,
     HeaderBuildFailure, HeaderRequest, InboundHeaders, OAuthClientSecret, ResolvedCredential,
-    UpstreamHeaders, UpstreamSecret, UpstreamTokenError, UpstreamTokens,
+    SigningKeyRepo, SigningKeyRow, UpstreamHeaders, UpstreamSecret, UpstreamTokenError,
+    UpstreamTokens,
 };
 use litellm_ports::secrets::{Envelope, SecretError, SecretResolver};
 use litellm_util::jws::SigningKey;
@@ -70,6 +71,15 @@ pub trait ServerSecrets: Send + Sync {
     fn open(
         &self,
         server: &McpServerRow,
+    ) -> impl Future<Output = Result<ServerSecret, SecretFailure>> + Send;
+
+    /// `credential` opened as a credential of `server`, bound to the server's owner exactly like
+    /// the server's own credential: the next and retired signing keys of a `jwt_signer` server
+    /// (design §8.10.9 E-JWT-4) are read through it, for their public half and their `kid` only.
+    fn open_credential(
+        &self,
+        server: &McpServerRow,
+        credential: CredentialId,
     ) -> impl Future<Output = Result<ServerSecret, SecretFailure>> + Send;
 
     /// The value a global variable of a platform server references.
@@ -158,6 +168,14 @@ impl<R: CredentialRepo, E: Envelope, S: SecretResolver, C: CredentialRows> Serve
         let Some(id) = server.credential_id else {
             return Ok(ServerSecret::None);
         };
+        self.open_credential(server, id).await
+    }
+
+    async fn open_credential(
+        &self,
+        server: &McpServerRow,
+        id: CredentialId,
+    ) -> Result<ServerSecret, SecretFailure> {
         let row = self.rows.row(id).ok_or(SecretFailure::NotFound)?;
         if row.owner_org != server.def.owner_org || row.owner_user_id.is_some() {
             return Err(SecretFailure::NotFound);
@@ -216,6 +234,9 @@ fn owner_source(def: &McpServerDef) -> CredentialSource {
 pub(crate) struct Caller<'a> {
     user: Option<UserId>,
     service_account: Option<ServiceAccountId>,
+    /// The agent the gateway resolved for the caller's session; `None` outside an agent session
+    /// and for an administrator or the gateway itself.
+    agent: Option<AgentId>,
     idp: Option<IdentityProviderId>,
     downstream: Option<&'a SecretValue>,
     headers: &'a HeaderMap,
@@ -228,6 +249,7 @@ impl<'a> Caller<'a> {
         Caller {
             user: principal.principal.user,
             service_account: principal.principal.service_account,
+            agent: principal.agent,
             idp: idp_of(&principal.principal.via),
             downstream: principal.upstream_credential.as_ref(),
             headers: &principal.headers,
@@ -249,6 +271,7 @@ impl<'a> Caller<'a> {
         Caller {
             user: None,
             service_account: None,
+            agent: None,
             idp: None,
             downstream: None,
             headers,
@@ -270,6 +293,7 @@ impl<'a> Caller<'a> {
         Caller {
             user: Some(user),
             service_account: None,
+            agent: None,
             idp: None,
             downstream: None,
             headers,
@@ -518,7 +542,10 @@ where
     }
 
     /// The JWT the gateway signs for the caller. The subject is the authenticated principal, the
-    /// user or else the service account; a caller with neither has no identity to sign for.
+    /// user or else the service account; a caller with neither has no identity to sign for. The
+    /// key is the server's own credential, its current key: a next or retired key of the rotation
+    /// (design §8.10.9 E-JWT-4) is never read here. Inside an agent session the agent the gateway
+    /// resolved is the outermost actor of `act`; no client value reaches the signer.
     async fn jwt_signer(
         &self,
         principal: &Caller<'_>,
@@ -537,7 +564,7 @@ where
             .ok_or_else(|| internal(row, "the caller has no identity to sign for"))?;
         let token = self
             .tokens
-            .jwt_signer(&row.def, &key, &sub)
+            .jwt_signer(&row.def, &key, &sub, principal.agent)
             .map_err(|error| token_issue(row, error))?;
         Ok(UpstreamSecret::Value(token))
     }
@@ -793,7 +820,12 @@ fn scope_of(principal: &Caller<'_>, row: &McpServerRow, user: Option<UserId>) ->
     let caller_dependent = def.auth.forwards_caller_credential()
         || !def.forward_headers.is_empty()
         || row.allow_caller_credential_override;
+    // A signed token that names an agent in `act` is the agent's, not its user's: a catalog read
+    // under it is never shared with the user's own calls.
+    let agent_token =
+        matches!(def.auth, UpstreamAuth::JwtSigner { .. }) && principal.agent.is_some();
     match (per_user, user.or(principal.user)) {
+        (true, _) if agent_token => CredentialScope::Principal(principal.digest),
         (true, Some(user)) => CredentialScope::User(user),
         (true, None) => CredentialScope::Principal(principal.digest),
         (false, _) if caller_dependent => CredentialScope::Principal(principal.digest),
@@ -865,65 +897,115 @@ where
     }
 }
 
+/// Whether the gateway publishes the keys of `row`: an active platform `jwt_signer` server. An
+/// organization's key is not exposed on the gateway's shared origin (design §8.10.9 E-JWT-3).
+fn publishes(row: &McpServerRow) -> bool {
+    row.def.owner_org.is_none()
+        && matches!(row.def.auth, UpstreamAuth::JwtSigner { .. })
+        && row.def.approval_status == ApprovalStatus::Active
+}
+
+/// The `kid` and public JWK of a signing key: an RSA private key of at least 2048 bits with a
+/// non-empty `kid`. `None` for anything else, which is neither published nor accepted as a next
+/// key.
+pub(crate) fn signing_jwk(secret: &ServerSecret) -> Option<(String, serde_json::Value)> {
+    let ServerSecret::Key(key) = secret else {
+        return None;
+    };
+    let kid = key.kid.as_deref().filter(|kid| !kid.is_empty())?;
+    let jwk = SigningKey::from_pem(key.pem.expose())?.rsa_public_jwk(kid)?;
+    Some((kid.to_owned(), jwk))
+}
+
+/// Adds the public half of one opened key to `published`, unless it cannot be published or its
+/// `kid` is taken: the same material under the same `kid` is published once, and different
+/// material under a `kid` already published is left out, because the first key of the order wins.
+fn offer(
+    published: &mut Vec<serde_json::Value>,
+    row: &McpServerRow,
+    state: &'static str,
+    opened: Result<ServerSecret, SecretFailure>,
+) {
+    let Some((_, jwk)) = opened.ok().as_ref().and_then(signing_jwk) else {
+        tracing::error!(server = %row.id, state, "mcp_jwt_signer_key_unpublishable");
+        return;
+    };
+    match published
+        .iter()
+        .find(|have| have.get("kid") == jwk.get("kid"))
+    {
+        Some(have) if *have == jwk => {}
+        Some(_) => tracing::error!(server = %row.id, state, "mcp_jwt_signer_kid_collision"),
+        None => published.push(jwk),
+    }
+}
+
 /// The public keys of the active platform `jwt_signer` servers among `servers`, the keys an upstream
-/// verifies the gateway's JWTs with (design §8.10.9). A server whose key cannot be read, is not RSA
-/// or has no `kid` is left out and logged; so is a second key under a `kid` another server already
-/// published with different key material.
+/// verifies the gateway's JWTs with (design §8.10.9 E-JWT-3, E-JWT-4). For each server the current
+/// key (the server's credential) comes first, then its keys in `rotated` in their order: the next
+/// key, published before it signs, and the retired keys whose window is still open. A key that
+/// cannot be read, is not RSA or has no `kid` is left out and logged; so is a second key under a
+/// `kid` already published with different key material. Publishing a key never makes it sign:
+/// only the current key signs (`ServerCredentialResolver::jwt_signer`).
 pub async fn published_signing_keys<Sec: ServerSecrets>(
     secrets: &Sec,
     servers: &[McpServerRow],
+    rotated: &[SigningKeyRow],
 ) -> Vec<serde_json::Value> {
     let mut published: Vec<serde_json::Value> = Vec::new();
-    for row in servers.iter().filter(|row| {
-        row.def.owner_org.is_none()
-            && matches!(row.def.auth, UpstreamAuth::JwtSigner { .. })
-            && row.def.approval_status == ApprovalStatus::Active
-    }) {
-        let Some(jwk) = public_jwk(secrets, row).await else {
-            tracing::error!(server = %row.id, "mcp_jwt_signer_key_unpublishable");
-            continue;
-        };
-        match published
-            .iter()
-            .find(|have| have.get("kid") == jwk.get("kid"))
-        {
-            Some(have) if *have == jwk => {}
-            Some(_) => tracing::error!(server = %row.id, "mcp_jwt_signer_kid_collision"),
-            None => published.push(jwk),
+    for row in servers.iter().filter(|row| publishes(row)) {
+        offer(&mut published, row, "current", secrets.open(row).await);
+        for key in rotated.iter().filter(|key| key.server == row.id) {
+            let opened = secrets.open_credential(row, key.credential).await;
+            offer(&mut published, row, key.state.name(), opened);
         }
     }
     published
 }
 
-async fn public_jwk<Sec: ServerSecrets>(
-    secrets: &Sec,
-    row: &McpServerRow,
-) -> Option<serde_json::Value> {
-    let ServerSecret::Key(key) = secrets.open(row).await.ok()? else {
-        return None;
-    };
-    let kid = key.kid.as_deref().filter(|kid| !kid.is_empty())?;
-    SigningKey::from_pem(key.pem.expose())?.rsa_public_jwk(kid)
-}
-
-/// The keys the gateway publishes for the platform's `jwt_signer` servers. Only platform servers
-/// are published: an organization's key is not exposed on the gateway's shared origin.
-pub struct SignerJwks<Sec> {
+/// The keys the gateway publishes for the platform's `jwt_signer` servers: their current keys from
+/// the snapshot and their next and retired keys from the signing key store, read on every request
+/// so that a retired key disappears when its window ends. Only platform servers are published.
+pub struct SignerJwks<Sec, K> {
     secrets: Sec,
+    keys: K,
     snapshot: SnapshotHandle,
 }
 
-impl<Sec: ServerSecrets> SignerJwks<Sec> {
-    pub fn new(secrets: Sec, snapshot: SnapshotHandle) -> SignerJwks<Sec> {
-        SignerJwks { secrets, snapshot }
+impl<Sec: ServerSecrets, K: SigningKeyRepo> SignerJwks<Sec, K> {
+    pub fn new(secrets: Sec, keys: K, snapshot: SnapshotHandle) -> SignerJwks<Sec, K> {
+        SignerJwks {
+            secrets,
+            keys,
+            snapshot,
+        }
     }
 }
 
-impl<Sec: ServerSecrets> UpstreamSigningKeys for SignerJwks<Sec> {
+impl<Sec: ServerSecrets, K: SigningKeyRepo> UpstreamSigningKeys for SignerJwks<Sec, K> {
     fn keys(&self) -> BoxFuture<'_, Vec<serde_json::Value>> {
         Box::pin(async move {
             let snapshot = self.snapshot.load();
-            published_signing_keys(&self.secrets, &snapshot.global.mcp.servers).await
+            let servers = &snapshot.global.mcp.servers;
+            let ids: Vec<McpServerId> = servers
+                .iter()
+                .filter(|row| publishes(row))
+                .map(|row| row.id)
+                .collect();
+            // A store failure publishes the current keys only: an upstream then refuses a token of
+            // a retired key early, which fails closed, instead of the JWKS route failing.
+            let rotated = if ids.is_empty() {
+                Vec::new()
+            } else {
+                self.keys
+                    .published_signing_keys(&ids)
+                    .await
+                    .unwrap_or_else(|error| {
+                        tracing::error!(%error, "mcp_jwt_signer_rotated_keys_unreadable");
+                        Vec::new()
+                    })
+            };
+            published_signing_keys(&self.secrets, servers, &rotated).await
         })
     }
 }
