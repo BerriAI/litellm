@@ -26,6 +26,17 @@ headers = { if-match = "${stool_version}" }
 body = { provider = "brave", params = {} }
 status = 200
 audit_rows = 1
+capture = { stool_updated = "version" }
+
+# A fallback must name another live tool of the same owner (user ruling 2026-12-04).
+[[step]]
+method = "PUT"
+path = "/admin/v1/search-tools/${stool_tool}"
+caller = "platform"
+headers = { if-match = "${stool_updated}" }
+body = { provider = "brave", fallbacks = ["stool-missing"] }
+status = 400
+audit_rows = 0
 
 [[step]]
 method = "POST"

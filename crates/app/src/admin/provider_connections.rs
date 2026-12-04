@@ -324,6 +324,14 @@ where
             )
             .await
             .map_err(|error| seal_failure(error, "a flow handle could not be sealed"))?;
+        self.repo
+            .record_start(
+                &audit_entry(actor, EventId::new(self.ids.ulid())),
+                &credential,
+                team,
+            )
+            .await
+            .map_err(repo_failure)?;
         Ok(StartReply {
             user_code: started.user_code,
             verification_uri: started.verification_uri,

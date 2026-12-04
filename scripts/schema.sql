@@ -572,6 +572,9 @@ CREATE TABLE search_tools (
   id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), name text NOT NULL CHECK (name <> ''),
   provider text NOT NULL CHECK (provider <> ''), credential_id uuid REFERENCES credentials (id),
   params jsonb NOT NULL DEFAULT '{}', info jsonb NOT NULL DEFAULT '{}',
+  -- Ordered names of tools of the same owner tried after a failure proven unbilled; never itself, no
+  -- cycle, at most [search] max_fallbacks (checked on write, user ruling 2026-12-04).
+  fallbacks text[] NOT NULL DEFAULT '{}' CHECK (NOT (name = ANY (fallbacks))),
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz
 );
@@ -1401,6 +1404,7 @@ CREATE TABLE async_jobs (
   next_poll_at timestamptz, poll_owner uuid, poll_generation bigint NOT NULL DEFAULT 0 CHECK (poll_generation >= 0), poll_lease_until timestamptz,
   deadline_at timestamptz NOT NULL, cancel_requested_at timestamptz, last_error text,
   created_at timestamptz NOT NULL DEFAULT now(), finalized_at timestamptz,
+  state_changed_at timestamptz NOT NULL DEFAULT now(),               -- 每次 state 变化时更新（插入时与 created_at 同值）；P12 G5 async-minute-buckets 按它分桶（用户裁定 2026-12-04）
   FOREIGN KEY (job_id, internal_id) REFERENCES managed_resources (id, internal_id),
   CHECK (num_nonnulls(owner_user_id, owner_service_account_id) = 1),
   CHECK (provider_job_ref IS NOT NULL OR state IN ('submitting','failed_to_submit'))

@@ -1266,6 +1266,7 @@ async fn start(
         snapshot: &snapshot,
         prompt_limits: cfg.prompts.engine_limits(),
         search_providers: search_providers.clone(),
+        search_max_fallbacks: cfg.search.max_fallbacks(),
         providers: probe_providers,
         provider_credentials: probe_credentials,
         team_sealer: Arc::clone(&agents_sealer),
@@ -1336,6 +1337,7 @@ async fn start(
             &inference.edge,
             search_providers,
             cfg.search.retry(),
+            cfg.search.max_fallbacks(),
         )
         .merge(plane.routes)
         .merge(p9_wiring::trace_routes(
@@ -1914,7 +1916,8 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         },
     )
     .with_settlement_observer(p8.settlements())
-    .with_settled_spend(Arc::new(budget_windows));
+    .with_settled_spend(Arc::new(budget_windows))
+    .with_refusal_metrics(Arc::clone(&service_metrics));
     let sealer = KeyRingSealer::new(&secrets.keyring, active_kek).map_err(fail(
         SCHEDULER,
         Exit::Other,

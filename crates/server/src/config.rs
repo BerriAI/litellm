@@ -53,6 +53,7 @@ use litellm_domain::ids::OrgId;
 use litellm_domain::integrations::IntegrationKind;
 use litellm_domain::keys::RotationPolicy;
 use litellm_domain::platform::limits::{DEFAULT_PDF_BUFFER_BYTES, DEFAULT_PDF_EXTRACTIONS};
+use litellm_domain::platform::search::{DEFAULT_MAX_FALLBACKS, MAX_FALLBACKS_LIMIT};
 use litellm_domain::router::retry::RetryPolicy as RouterRetryPolicy;
 use litellm_domain::secret_ref::{SecretField, SecretRef};
 use litellm_domain::session::limits::SessionLimits;
@@ -3766,14 +3767,26 @@ impl SmartRoutingSection {
     }
 }
 
-/// `[search]` (design §8.23.9): how a search call is repeated after a failure that cost nothing.
-/// Counts are per error class (`rate_limited`, `timeout`, `server`, `overloaded`, `connection`; a
-/// class left out is not retried, `auth` is never retried by a search), the backoff doubles from
-/// `base_ms` up to `max_ms`. The defaults are the router's own.
-#[derive(Debug, Default, Deserialize)]
+/// `[search]` (design §8.23.9): how a search call is repeated after a failure that cost nothing, and
+/// the most fallbacks one search tool may list (user ruling 2026-12-04). Retry counts are per error
+/// class (`rate_limited`, `timeout`, `server`, `overloaded`, `connection`; a class left out is not
+/// retried, `auth` is never retried by a search), the backoff doubles from `base_ms` up to
+/// `max_ms`, and the defaults are the router's own. A tool write that lists more fallbacks than
+/// `max_fallbacks` is refused, never shortened.
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub(crate) struct SearchSection {
     retry: RouterRetryPolicy,
+    max_fallbacks: usize,
+}
+
+impl Default for SearchSection {
+    fn default() -> Self {
+        SearchSection {
+            retry: RouterRetryPolicy::default(),
+            max_fallbacks: DEFAULT_MAX_FALLBACKS,
+        }
+    }
 }
 
 impl SearchSection {
@@ -3797,11 +3810,21 @@ impl SearchSection {
                 0,
                 MAX_SEARCH_RETRIES,
             )
-        })
+        })?;
+        within(
+            "search.max_fallbacks",
+            self.max_fallbacks,
+            0,
+            MAX_FALLBACKS_LIMIT,
+        )
     }
 
     pub(crate) fn retry(&self) -> RouterRetryPolicy {
         self.retry.clone()
+    }
+
+    pub(crate) fn max_fallbacks(&self) -> usize {
+        self.max_fallbacks
     }
 }
 
@@ -5055,7 +5078,7 @@ impl Default for ResourcesSection {
         ResourcesSection {
             cache_ttl_seconds: 30,
             reconcile_interval_minutes: 5,
-            no_deleter_timeout_minutes: 60,
+            no_deleter_timeout_minutes: 15,
             vector_store_gb_day_price: None,
         }
     }

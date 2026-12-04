@@ -720,6 +720,12 @@ impl Provider for VertexAdapter {
         Some(ResolvedCredentials::GcpToken(key.clone()))
     }
 
+    /// A stored credential of Vertex AI is a GCP service account or the host's identity; a stored
+    /// api key is refused (user ruling 2026-12-04). A client key stays a ready access token.
+    fn takes_stored_api_key(&self) -> bool {
+        false
+    }
+
     fn host_credentials<'a>(
         &'a self,
         d: &'a litellm_ports::config::DeploymentRow,

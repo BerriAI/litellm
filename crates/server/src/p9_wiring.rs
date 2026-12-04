@@ -222,16 +222,16 @@ pub(crate) fn search_routes<A>(
     edge: &Edge,
     providers: BTreeSet<String>,
     retry: litellm_domain::router::retry::RetryPolicy,
+    max_fallbacks: usize,
 ) -> Router
 where
     A: ApiAuthentication + Clone + 'static,
 {
     let caller = SearchCaller::new(SearchCallParts {
-        tools: Arc::new(SearchToolService::new(
-            PgSearchToolRepo::new(pools),
-            UlidGen,
-            providers,
-        )),
+        tools: Arc::new(
+            SearchToolService::new(PgSearchToolRepo::new(pools), UlidGen, providers)
+                .with_max_fallbacks(max_fallbacks),
+        ),
         providers: Arc::clone(&services.providers),
         credentials: Arc::clone(&services.credentials),
         prices: Arc::new(SnapshotPrices::new(services.snapshot.clone())),
@@ -476,6 +476,8 @@ pub(crate) struct AdminParts<'a> {
     pub(crate) snapshot: &'a SnapshotHandle,
     pub(crate) prompt_limits: EngineLimits,
     pub(crate) search_providers: BTreeSet<String>,
+    /// The most fallbacks a search tool may list (`[search] max_fallbacks`).
+    pub(crate) search_max_fallbacks: usize,
     pub(crate) providers: Arc<ProviderRegistry>,
     pub(crate) provider_credentials: Arc<dyn CredentialResolver>,
     pub(crate) team_sealer: Arc<PgTeamSealer>,
@@ -547,6 +549,7 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         snapshot,
         prompt_limits,
         search_providers,
+        search_max_fallbacks,
         providers,
         provider_credentials,
         team_sealer,
@@ -558,11 +561,10 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         test_routing_timeout,
     } = parts;
     let resource_routes = platform_resource_routes(identity, pools, &team_sealer);
-    let tools = Arc::new(SearchToolService::new(
-        PgSearchToolRepo::new(pools),
-        UlidGen,
-        search_providers,
-    ));
+    let tools = Arc::new(
+        SearchToolService::new(PgSearchToolRepo::new(pools), UlidGen, search_providers)
+            .with_max_fallbacks(search_max_fallbacks),
+    );
     let vector_store_routes = vector_store_admin_routes(
         identity,
         pools,

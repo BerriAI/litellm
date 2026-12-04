@@ -1103,3 +1103,62 @@ async fn a_streamed_run_that_stops_for_input_hands_its_operation_over_and_waits(
     })
     .await;
 }
+
+/// Seconds since the job's last recorded state change.
+async fn state_change_age_secs(l: &Ledger, id: &ManagedId) -> f64 {
+    sqlx::query_scalar!(
+        r#"SELECT extract(epoch FROM now() - state_changed_at)::float8 AS "age!"
+             FROM async_jobs WHERE job_id = $1"#,
+        id.as_str()
+    )
+    .fetch_one(&l.pool)
+    .await
+    .unwrap()
+}
+
+async fn backdate_state_change(l: &Ledger, id: &ManagedId) {
+    sqlx::query!(
+        "UPDATE async_jobs SET state_changed_at = now() - interval '1 hour' WHERE job_id = $1",
+        id.as_str()
+    )
+    .execute(&l.pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn state_changed_at_moves_on_a_state_change_and_stays_on_a_claim_or_reschedule() {
+    bounded(async {
+        let (l, repo) = open("jobs_state_changed_at").await;
+        let job = accepted(&l).await;
+        let at_insert = sqlx::query_scalar!(
+            r#"SELECT (state_changed_at = created_at) AS "same!" FROM async_jobs WHERE job_id = $1"#,
+            job.id.as_str()
+        )
+        .fetch_one(&l.pool)
+        .await
+        .unwrap();
+        assert!(at_insert, "the insert records the first state");
+
+        backdate_state_change(&l, &job.id).await;
+        let claim = claim_one(&repo).await;
+        let kept = repo
+            .reschedule(&claim, Duration::ZERO, LastError::Keep)
+            .await
+            .unwrap();
+        assert_eq!(kept, Write::Applied(JS::Running));
+        assert!(
+            state_change_age_secs(&l, &job.id).await >= 3599.0,
+            "neither the claim nor the reschedule changes the state"
+        );
+
+        let claim = claim_one(&repo).await;
+        to_finalizing(&repo, &claim).await;
+        assert!(
+            state_change_age_secs(&l, &job.id).await < 60.0,
+            "the move to finalizing records the change"
+        );
+        l.close().await;
+    })
+    .await;
+}

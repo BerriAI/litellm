@@ -4,6 +4,7 @@ import { useMe } from '../../auth/AuthProvider';
 import type { WidgetPanel } from '../kit/types';
 import { ApiReference } from './ApiReference';
 import { ClientConfig } from './ClientConfig';
+import { EvaluationSettings } from './EvaluationSettings';
 import { ProviderConnections } from './ProviderConnections';
 import { ReleaseNotes } from './ReleaseNotes';
 import { SpendExport } from './SpendExport';
@@ -29,6 +30,8 @@ function Body({ name }: { name: WidgetPanel['name'] }) {
       return <UiPlugins />;
     case 'trace_link':
       return <TraceLink />;
+    case 'evaluation_settings':
+      return <EvaluationSettings />;
   }
 }
 

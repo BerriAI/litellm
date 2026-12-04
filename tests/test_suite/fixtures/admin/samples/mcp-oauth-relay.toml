@@ -1,8 +1,10 @@
 # The OAuth relay of MCP servers (design §8.10.15): a draft registers an OAuth client and starts an
 # authorization with the upstream before it is saved, and a saved server registers its client. The
 # upstream authorization server is the rig's fake, so no step reaches a network. A draft lives in
-# Redis only, so its steps write no audit row; the registration of a saved server's client is an
-# audit row of the server, written by the default administrator.
+# Redis only; creating and deleting it write no audit row, while each relay step that succeeds
+# (registering a client upstream, starting an authorization) writes one row naming the draft (user
+# ruling 2026-12-04). The registration of a saved server's client is an audit row of the server,
+# written by the default administrator.
 
 [[step]]
 method = "POST"
@@ -18,14 +20,16 @@ method = "POST"
 path = "/admin/v1/mcp-server-drafts/${mcpoauth_draft}/oauth/register"
 body = {}
 status = 201
-audit_rows = 0
+audit_rows = 1
+audit = { action = "mcp_server_draft.oauth_register", target_kind = "mcp_server_draft", target_id = "${mcpoauth_draft}", actor_kind = "user", actor_id = "${oa_user}" }
 
 [[step]]
 method = "POST"
 path = "/admin/v1/mcp-server-drafts/${mcpoauth_draft}/oauth/authorize"
 body = { return_to = "/ui/servers", scopes = ["mcp.read"] }
 status = 200
-audit_rows = 0
+audit_rows = 1
+audit = { action = "mcp_server_draft.oauth_authorize", target_kind = "mcp_server_draft", target_id = "${mcpoauth_draft}", actor_kind = "user", actor_id = "${oa_user}" }
 
 [[step]]
 method = "DELETE"

@@ -83,6 +83,15 @@ pub trait PersonalConnectionRepo: Send + Sync {
         user: UserId,
         credential: &PersonalCredential,
     ) -> impl Future<Output = Result<bool, ConnectionRepoError>> + Send;
+
+    /// Audits the start of the user's device flow for `credential` (sealed with `team`'s key);
+    /// nothing else is stored, the flow state travels in the sealed handle.
+    fn record_start(
+        &self,
+        audit: &AuditEntry,
+        credential: &PersonalCredential,
+        team: TeamId,
+    ) -> impl Future<Output = Result<(), ConnectionRepoError>> + Send;
 }
 
 /// Where a cached copy of a user's access token lives, so a deleted connection stops working at

@@ -225,7 +225,8 @@ mod sql_checks {
     use ::xtask::bench_outbox::TargetPolicy;
     use litellm_test_suite::pg::TestDb;
     use litellm_test_suite::sql_checks::{
-        BacklogArgs, OutboxLagArgs, backlog, outbox_lag, run_backlog, run_outbox_lag,
+        BacklogArgs, MinuteBucketsArgs, OutboxLagArgs, backlog, outbox_lag, run_backlog,
+        run_minute_buckets, run_outbox_lag,
     };
 
     fn flags(args: &[&str]) -> Vec<String> {
@@ -454,6 +455,71 @@ mod sql_checks {
         .unwrap();
         assert!(run_outbox_lag(&args).await.is_err());
     }
+
+    #[test]
+    fn minute_bucket_arguments_need_an_ordered_window_on_whole_minutes() {
+        let ok = MinuteBucketsArgs::parse(&flags(&[
+            "async-minute-buckets",
+            "--db-url",
+            "postgres://h/litellm_bench_x",
+            "--from",
+            "2026-03-10T00:00:00Z",
+            "--to",
+            "2026-03-10T00:05:00Z",
+        ]))
+        .unwrap();
+        assert_eq!(ok.policy, TargetPolicy::BenchDatabase);
+        assert!(ok.from < ok.to);
+        let url = "postgres://h/x";
+        for (from, to) in [
+            ("2026-03-10T00:05:00Z", "2026-03-10T00:00:00Z"),
+            ("2026-03-10T00:00:00Z", "2026-03-10T00:00:00Z"),
+            ("2026-03-10T00:00:30Z", "2026-03-10T00:05:00Z"),
+            ("2026-03-10T00:00:00Z", "2026-03-10T00:05:00.5Z"),
+            ("yesterday", "2026-03-10T00:05:00Z"),
+        ] {
+            let bad = flags(&[
+                "async-minute-buckets",
+                "--db-url",
+                url,
+                "--from",
+                from,
+                "--to",
+                to,
+            ]);
+            assert!(MinuteBucketsArgs::parse(&bad).is_err(), "{from} {to}");
+        }
+        for bad in [
+            &["async-minute-buckets", "--db-url", url][..],
+            &[
+                "outbox-lag",
+                "--db-url",
+                url,
+                "--from",
+                "2026-03-10T00:00:00Z",
+                "--to",
+                "2026-03-10T00:05:00Z",
+            ],
+        ] {
+            assert!(MinuteBucketsArgs::parse(&flags(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn minute_buckets_refuse_a_case_database_under_the_bench_policy() {
+        let db = TestDb::fresh("bench_sql_checks_buckets_policy").unwrap();
+        let args = MinuteBucketsArgs::parse(&flags(&[
+            "async-minute-buckets",
+            "--db-url",
+            &db.url(),
+            "--from",
+            "2026-03-10T00:00:00Z",
+            "--to",
+            "2026-03-10T00:05:00Z",
+        ]))
+        .unwrap();
+        assert!(run_minute_buckets(&args).await.is_err());
+    }
 }
 
 mod seeder {
@@ -648,6 +714,7 @@ mod seed_async_jobs {
     use litellm_test_suite::async_job_seed::{SeedJobsArgs, run_seed_jobs};
     use litellm_test_suite::dist_dir;
     use litellm_test_suite::pg::TestDb;
+    use litellm_test_suite::sql_checks::minute_buckets;
     use litellm_test_suite::tenant::{FixtureOrg, FixtureTeam, TenantFixture};
     use litellm_util::secret::SecretValue;
     use rand::RngCore;
@@ -841,6 +908,60 @@ mod seed_async_jobs {
                 "another team's data key must not open the reference"
             );
         }
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(pg_heavy)]
+    async fn minute_buckets_report_the_smallest_bucket() {
+        let db = TestDb::fresh("seed_jobs_buckets").unwrap();
+        let pool = db.pool().await.unwrap();
+        TenantFixture::insert_tenants(&pool, &orgs(2))
+            .await
+            .unwrap();
+        let cfg = config("seed_jobs_buckets");
+        run_seed_jobs(&args(&db, &cfg, "6", "owned-test-case"))
+            .await
+            .unwrap();
+        let at_insert = sqlx::query_scalar!(
+            r#"SELECT count(*) FILTER (WHERE state_changed_at = created_at) AS "n!" FROM async_jobs"#
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(at_insert, 6, "an inserted job records its state change at its creation");
+
+        // Three jobs changed state in the first minute, two in the second, one in the third and
+        // none in the fourth.
+        let base = 1_773_100_800_000_000_i64;
+        sqlx::query!(
+            "UPDATE async_jobs j
+                SET state_changed_at = timestamptz 'epoch'
+                    + ($1::bigint + o.slot * 60000000 + 30000000) * interval '1 microsecond'
+               FROM (SELECT job_id,
+                            CASE WHEN row_number() OVER (ORDER BY job_id) <= 3 THEN 0::bigint
+                                 WHEN row_number() OVER (ORDER BY job_id) <= 5 THEN 1::bigint
+                                 ELSE 2::bigint END AS slot
+                       FROM async_jobs) o
+              WHERE o.job_id = j.job_id",
+            base
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let at = |minutes: i64| jiff::Timestamp::from_microsecond(base + minutes * 60_000_000).unwrap();
+
+        let busy = minute_buckets(&pool, at(0), at(3)).await.unwrap();
+        assert_eq!((busy.minutes, busy.min_per_minute, busy.total), (3, 1, 6));
+        assert_eq!(busy.to_toml(), "minutes = 3\nmin_per_minute = 1\ntotal = 6\n");
+        let with_idle = minute_buckets(&pool, at(0), at(4)).await.unwrap();
+        assert_eq!(
+            (with_idle.minutes, with_idle.min_per_minute, with_idle.total),
+            (4, 0, 6),
+            "a minute without a state change is a zero bucket"
+        );
+        let first = minute_buckets(&pool, at(0), at(1)).await.unwrap();
+        assert_eq!((first.minutes, first.min_per_minute, first.total), (1, 3, 3));
         pool.close().await;
     }
 }

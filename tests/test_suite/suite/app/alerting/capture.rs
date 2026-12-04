@@ -110,7 +110,7 @@ impl ServiceMetrics for Gauge {
     ) {
     }
     fn zero_cost_request(&self, _: &litellm_ports::telemetry::DeploymentLabel) {}
-    fn ratelimit_rejected(&self, _: &'static str) {}
+    fn ratelimit_rejected(&self, _: &'static str, _: litellm_ports::telemetry::ShapeLabel) {}
     fn dependency_latency(&self, _: &'static str, _: std::time::Duration) {}
     fn overhead_with_guardrails(
         &self,

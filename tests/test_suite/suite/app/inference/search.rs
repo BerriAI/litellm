@@ -11,7 +11,7 @@ use litellm_app::inference::search::{
 };
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::ids::{CredentialId, OrgId, SearchToolId, TeamId, UserId};
-use litellm_domain::platform::search::{ParamsInvalid, SearchToolAllowance};
+use litellm_domain::platform::search::{FallbacksInvalid, ParamsInvalid, SearchToolAllowance};
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
 use litellm_infra_postgres::search_tools::PgSearchToolRepo;
@@ -125,6 +125,7 @@ fn request(owner: Option<OrgId>, name: &str, provider: &str) -> CreateSearchTool
         credential: None,
         params: Map::new(),
         info: Map::new(),
+        fallbacks: Vec::new(),
     }
 }
 
@@ -371,6 +372,7 @@ async fn a_credential_must_belong_to_the_tools_owner_and_allow_its_provider() {
                     credential: Some(org_b_key),
                     params: Map::new(),
                     info: Map::new(),
+                    fallbacks: Vec::new(),
                 },
             )
             .await;
@@ -483,6 +485,7 @@ async fn a_tool_of_another_org_or_an_ungranted_global_tool_is_not_found() {
                         credential: None,
                         params: Map::new(),
                         info: Map::new(),
+                        fallbacks: Vec::new(),
                     },
                 )
                 .await
@@ -525,6 +528,7 @@ async fn a_tool_of_another_org_or_an_ungranted_global_tool_is_not_found() {
                         credential: None,
                         params: Map::new(),
                         info: Map::new(),
+                        fallbacks: Vec::new(),
                     },
                 )
                 .await
@@ -619,6 +623,7 @@ async fn writes_bump_the_config_revision_of_their_scope_and_delete_drops_the_gra
                     credential: None,
                     params: params_of(json!({"country": "us"})),
                     info: Map::new(),
+                    fallbacks: Vec::new(),
                 },
             )
             .await
@@ -665,6 +670,7 @@ async fn an_update_needs_the_version_it_was_read_at() {
             credential: None,
             params: Map::new(),
             info: Map::new(),
+            fallbacks: Vec::new(),
         };
         let next = env
             .svc
@@ -682,6 +688,185 @@ async fn an_update_needs_the_version_it_was_read_at() {
             .get(&env.admin_a, SearchToolId::new(Ulid::new()))
             .await;
         assert_eq!(missing.unwrap_err(), SearchToolError::NotFound);
+        env.close().await;
+    })
+    .await;
+}
+
+fn with_fallbacks(mut request: CreateSearchTool, fallbacks: &[&str]) -> CreateSearchTool {
+    request.fallbacks = fallbacks.iter().map(|name| (*name).to_owned()).collect();
+    request
+}
+
+fn settings_with_fallbacks(fallbacks: &[&str]) -> SearchToolSettings {
+    SearchToolSettings {
+        provider: "perplexity".to_owned(),
+        credential: None,
+        params: Map::new(),
+        info: Map::new(),
+        fallbacks: fallbacks.iter().map(|name| (*name).to_owned()).collect(),
+    }
+}
+
+#[tokio::test]
+async fn fallbacks_of_the_same_owner_are_kept_in_order_on_create_and_update() {
+    bounded(async {
+        let env = env("search_fallbacks_kept").await;
+        env.private_a("first").await;
+        env.private_a("second").await;
+        let tool = env
+            .svc
+            .create(
+                &env.admin_a,
+                with_fallbacks(
+                    request(Some(env.org_a()), "main", "perplexity"),
+                    &["second", "first"],
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tool.fallbacks, ["second", "first"]);
+        let next = env
+            .svc
+            .update(
+                &env.admin_a,
+                tool.id,
+                tool.version,
+                settings_with_fallbacks(&["first"]),
+            )
+            .await
+            .unwrap();
+        let read = env.svc.get(&env.admin_a, tool.id).await.unwrap();
+        assert_eq!(read.fallbacks, ["first"]);
+        assert_eq!(read.version, next);
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn fallbacks_naming_an_unknown_tool_or_another_orgs_tool_are_refused_and_nothing_is_written() {
+    bounded(async {
+        let env = env("search_fallbacks_unknown").await;
+        env.svc
+            .create(
+                &env.admin_b,
+                request(Some(env.org_b()), "theirs", "perplexity"),
+            )
+            .await
+            .unwrap();
+        env.global("shared").await;
+        for fallbacks in [["missing"], ["theirs"], ["shared"]] {
+            let refused = env
+                .svc
+                .create(
+                    &env.admin_a,
+                    with_fallbacks(request(Some(env.org_a()), "main", "perplexity"), &fallbacks),
+                )
+                .await;
+            assert_eq!(
+                refused.unwrap_err(),
+                SearchToolError::InvalidFallbacks(FallbacksInvalid::Unknown),
+                "{fallbacks:?}"
+            );
+        }
+        let listed = env.svc.list(&env.admin_a).await.unwrap();
+        assert!(listed.iter().all(|tool| tool.name != "main"), "{listed:?}");
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_self_reference_a_repeated_name_or_a_list_over_the_limit_is_refused_and_never_trimmed() {
+    bounded(async {
+        let env = env("search_fallbacks_list").await;
+        for name in ["f1", "f2", "f3", "f4"] {
+            env.private_a(name).await;
+        }
+        let create = |fallbacks: &[&str]| {
+            with_fallbacks(request(Some(env.org_a()), "main", "perplexity"), fallbacks)
+        };
+        let cases = [
+            (create(&["main"]), FallbacksInvalid::SelfReference),
+            (create(&["f1", "f1"]), FallbacksInvalid::Duplicate),
+            (create(&["f1", "f2", "f3", "f4"]), FallbacksInvalid::TooMany(3)),
+            (create(&["not a name"]), FallbacksInvalid::InvalidName),
+        ];
+        for (request, expected) in cases {
+            let refused = env.svc.create(&env.admin_a, request).await;
+            assert_eq!(
+                refused.unwrap_err(),
+                SearchToolError::InvalidFallbacks(expected)
+            );
+        }
+        let tool = env.private_a("main").await;
+        let refused = env
+            .svc
+            .update(
+                &env.admin_a,
+                tool.id,
+                tool.version,
+                settings_with_fallbacks(&["main"]),
+            )
+            .await;
+        assert_eq!(
+            refused.unwrap_err(),
+            SearchToolError::InvalidFallbacks(FallbacksInvalid::SelfReference)
+        );
+        let limited = SearchToolService::new(
+            PgSearchToolRepo::new(&env.pools),
+            UlidGen,
+            BTreeSet::from(["perplexity".to_owned()]),
+        )
+        .with_max_fallbacks(1);
+        let refused = limited
+            .update(
+                &env.admin_a,
+                tool.id,
+                tool.version,
+                settings_with_fallbacks(&["f1", "f2"]),
+            )
+            .await;
+        assert_eq!(
+            refused.unwrap_err(),
+            SearchToolError::InvalidFallbacks(FallbacksInvalid::TooMany(1))
+        );
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_update_that_closes_a_cycle_through_other_tools_is_refused() {
+    bounded(async {
+        let env = env("search_fallbacks_cycle").await;
+        let a = env.private_a("a").await;
+        env.svc
+            .create(
+                &env.admin_a,
+                with_fallbacks(request(Some(env.org_a()), "b", "perplexity"), &["a"]),
+            )
+            .await
+            .unwrap();
+        env.svc
+            .create(
+                &env.admin_a,
+                with_fallbacks(request(Some(env.org_a()), "c", "perplexity"), &["b"]),
+            )
+            .await
+            .unwrap();
+        let refused = env
+            .svc
+            .update(&env.admin_a, a.id, a.version, settings_with_fallbacks(&["c"]))
+            .await;
+        assert_eq!(
+            refused.unwrap_err(),
+            SearchToolError::InvalidFallbacks(FallbacksInvalid::Cycle)
+        );
+        let unchanged = env.svc.get(&env.admin_a, a.id).await.unwrap();
+        assert!(unchanged.fallbacks.is_empty());
+        assert_eq!(unchanged.version, a.version);
         env.close().await;
     })
     .await;

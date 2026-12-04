@@ -1,6 +1,6 @@
-import { cleanup, screen, waitFor, within } from '@testing-library/react';
+import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ApiError } from '../api/errors';
 import { dataPlaneRequest, request, runtime } from '../api/request';
@@ -10,6 +10,14 @@ import { definePageCases, entryOf, openAs, say, sectionOf, settled, wire } from 
 import { panelsOf } from './kit/types';
 import { defaultWindow, windowFault } from './kit/window';
 import { specs } from './registry';
+import {
+  DEFAULT_PROMPT,
+  DEFAULT_SCHEMA,
+  DEFAULTS,
+  EvaluationSettings,
+  STORAGE_KEY,
+  readSettings,
+} from './widgets/EvaluationSettings';
 
 beforeEach(async () => {
   await strictI18n();
@@ -334,7 +342,7 @@ describe('usage', () => {
     expect(panel?.kind === 'report' ? panel.filters : []).toEqual(['start_date', 'end_date', 'api_key_id', 'user_id']);
   });
 
-  it('pages_usage::shadow_eval_starts_lists_and_stops_jobs_on_the_live_routes_and_settings_stay_unavailable', () => {
+  it('pages_usage::shadow_eval_starts_lists_and_stops_jobs_on_the_live_routes', () => {
     const panels = panelsOf(specs['cost-optimization']?.['shadow_eval']);
     expect(panels).toHaveLength(1);
     const panel = panels[0];
@@ -350,8 +358,6 @@ describe('usage', () => {
     // No client-side permission: the gateway decides who may start or stop and the console shows its refusal.
     expect(panel.create?.needs).toBeUndefined();
     expect(panel.rowActions?.[0]?.needs).toBeUndefined();
-    const settings = panelsOf(specs['guardrails-monitor']?.['evaluation_settings']);
-    expect(settings.map((entry) => entry.kind)).toEqual(['unavailable']);
   });
 
   it('pages_usage::subscription_accounts_show_their_fixed_cost_and_an_org_admin_cannot_write_a_global_account', async () => {
@@ -390,5 +396,76 @@ describe('usage', () => {
       idempotencyKey: crypto.randomUUID(),
     }).catch((error: unknown) => error);
     expect((refused as { status?: number }).status).toBe(403);
+  });
+});
+
+describe('guardrail evaluation settings', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    try {
+      window.localStorage.removeItem(STORAGE_KEY);
+    } catch {
+      // A test that made storage throw has restored it above.
+    }
+  });
+
+  it('pages_usage::evaluation_settings_is_a_browser_only_widget_with_no_route', () => {
+    const panels = panelsOf(specs['guardrails-monitor']?.['evaluation_settings']);
+    expect(panels).toEqual([{ kind: 'widget', name: 'evaluation_settings' }]);
+  });
+
+  it('pages_usage::evaluation_settings_without_stored_values_show_the_reference_defaults', () => {
+    render(<EvaluationSettings />);
+    expect(screen.getByLabelText(say('widgets.evaluation_settings_prompt'))).toHaveValue(DEFAULT_PROMPT);
+    expect(screen.getByLabelText(say('widgets.evaluation_settings_schema'))).toHaveValue(DEFAULT_SCHEMA);
+    expect(screen.getByLabelText(say('widgets.evaluation_settings_model'))).toHaveValue('');
+  });
+
+  it('pages_usage::evaluation_settings_saved_are_read_back_and_never_reach_the_gateway', async () => {
+    const calls = spy();
+    const user = userEvent.setup();
+    render(<EvaluationSettings />);
+    const model = screen.getByLabelText(say('widgets.evaluation_settings_model'));
+    await user.type(model, 'judge-group');
+    await user.click(screen.getByRole('button', { name: say('actions.save') }));
+    expect(screen.getByRole('status')).toHaveTextContent(say('widgets.evaluation_settings_saved'));
+    expect(readSettings()).toEqual({ prompt: DEFAULT_PROMPT, schema: DEFAULT_SCHEMA, model: 'judge-group' });
+    cleanup();
+    render(<EvaluationSettings />);
+    expect(screen.getByLabelText(say('widgets.evaluation_settings_model'))).toHaveValue('judge-group');
+    expect(calls).toEqual([]);
+  });
+
+  it('pages_usage::evaluation_settings_reset_prompt_restores_the_default_prompt', async () => {
+    const user = userEvent.setup();
+    render(<EvaluationSettings />);
+    const prompt = screen.getByLabelText(say('widgets.evaluation_settings_prompt'));
+    await user.clear(prompt);
+    await user.type(prompt, 'short');
+    await user.click(screen.getByRole('button', { name: say('widgets.evaluation_settings_reset_prompt') }));
+    expect(prompt).toHaveValue(DEFAULT_PROMPT);
+  });
+
+  it('pages_usage::evaluation_settings_stored_malformed_fall_back_to_defaults_field_by_field', () => {
+    window.localStorage.setItem(STORAGE_KEY, 'not json');
+    expect(readSettings()).toEqual(DEFAULTS);
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify([1, 2]));
+    expect(readSettings()).toEqual(DEFAULTS);
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ prompt: 7, schema: 'kept', model: null }));
+    expect(readSettings()).toEqual({ prompt: DEFAULT_PROMPT, schema: 'kept', model: '' });
+  });
+
+  it('pages_usage::evaluation_settings_with_storage_refused_show_defaults_and_say_the_save_was_refused', async () => {
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+      throw new Error('storage disabled');
+    });
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('storage disabled');
+    });
+    const user = userEvent.setup();
+    render(<EvaluationSettings />);
+    expect(screen.getByLabelText(say('widgets.evaluation_settings_prompt'))).toHaveValue(DEFAULT_PROMPT);
+    await user.click(screen.getByRole('button', { name: say('actions.save') }));
+    expect(screen.getByRole('alert')).toHaveTextContent(say('widgets.evaluation_settings_refused'));
   });
 });
