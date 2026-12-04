@@ -1776,27 +1776,34 @@ Model Info:
         if not self.log_queue:
             return
 
-        redis: Final = self.internal_usage_cache.redis_cache
         await asyncio.gather(
             *(
-                self._budget_chat_delivery["slack"].deliver(
-                    key=receipt,
-                    send=partial(
-                        self._post_budget_alert,
-                        squashed.item["url"],
-                        squashed.item["headers"],
-                        json.dumps(squashed.item["payload"]),
-                        squashed.item["payload"]["text"],
-                    ),
-                    ttl=self.alerting_args.budget_alert_ttl,
-                    lease=RedisDeliveryLease(redis) if redis is not None else None,
-                )
+                self._send_budget_digest(squashed.item, receipt)
                 if (receipt := squashed.item.get("receipt"))
                 else send_to_webhook(slackAlertingInstance=self, item=squashed.item, count=squashed.count)
                 for squashed in squash_payloads(self.log_queue)
             )
         )
         self.log_queue.clear()
+
+    async def _send_budget_digest(self, item: AlertQueueItem, receipt: str) -> None:
+        """The bucket stays until its alert is delivered here or by another worker, so the next flush retries it."""
+        redis: Final = self.internal_usage_cache.redis_cache
+        delivery: Final = self._budget_chat_delivery["slack"]
+        outcome: Final = await delivery.deliver(
+            key=receipt,
+            send=partial(
+                self._post_budget_alert,
+                item["url"],
+                item["headers"],
+                json.dumps(item["payload"]),
+                item["payload"]["text"],
+            ),
+            ttl=self.alerting_args.budget_alert_ttl,
+            lease=RedisDeliveryLease(redis) if redis is not None else None,
+        )
+        if outcome == "sent" or await delivery.already_sent(receipt):
+            self.digest_buckets.pop(receipt, None)
 
     async def _flush_digest_buckets(self):
         """Flush any digest buckets whose interval has expired.
@@ -1860,7 +1867,8 @@ Model Info:
                             "receipt": entry.get("receipt"),
                         }
                     )
-                flushed_keys.append(key)
+                if entry.get("receipt") is None:
+                    flushed_keys.append(key)
 
             for key in flushed_keys:
                 del self.digest_buckets[key]

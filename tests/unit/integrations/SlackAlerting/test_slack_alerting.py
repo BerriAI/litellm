@@ -166,9 +166,9 @@ async def test_budget_delivery_preserves_endpoint_entity_and_event_identity(budg
         assert all(bucket["count"] == 1 for bucket in alerts.digest_buckets.values())
         assert all(post.url.path == "/webhook" for post in budget_io.requests)
         await alerts._flush_digest_buckets()
-        assert not alerts.digest_buckets
         assert len(alerts.log_queue) == 2 * len(events)
         await alerts.async_send_batch()
+        assert not alerts.digest_buckets
     webhooks: Final = tuple(
         WebhookEvent.model_validate_json(post.content) for post in budget_io.requests if post.url.path == "/webhook"
     )
@@ -192,7 +192,7 @@ async def test_budget_delivery_preserves_endpoint_entity_and_event_identity(budg
             assert sum(f"*{field}:* `{name}`" in text and message in text for text in texts) == 1
 
 
-@pytest.mark.parametrize("flush,posts", [("accepted", 1), ("rejected", 2), ("lost", 1)])
+@pytest.mark.parametrize("flush,posts", [("accepted", 1), ("rejected", 3), ("lost", 1)])
 async def test_digest_alerts_are_receipted_only_when_slack_accepts_the_flush(
     budget_io: _BudgetIO, flush: str, posts: int
 ) -> None:
@@ -206,7 +206,26 @@ async def test_digest_alerts_are_receipted_only_when_slack_accepts_the_flush(
             alerts.digest_buckets.clear()
         await alerts._flush_digest_buckets()
         await alerts.async_send_batch()
+    budget_io.status = 200
+    await alerts._flush_digest_buckets()
+    await alerts.async_send_batch()
     assert [json.loads(post.content)["text"].count("Count: `1`") for post in budget_io.requests] == [1] * posts
+    assert not alerts.digest_buckets
+
+
+async def test_digest_alerts_beyond_the_delivery_bound_wait_for_the_next_flush(budget_io: _BudgetIO) -> None:
+    budget_io.blocked = "slack"
+    alerts: Final = budget_io.alerts(["slack"])
+    alerts.alert_type_config[AlertType.budget_alerts.value] = AlertTypeConfig(digest=True, digest_interval=0)
+    for index in range(130):
+        await alerts.budget_alerts("team_budget", _TEAM.model_copy(update={"team_id": f"team-{index}"}))
+    for delivered in (128, 130):
+        await alerts._flush_digest_buckets()
+        sending = asyncio.create_task(alerts.async_send_batch())
+        await budget_io.slack_started.get()
+        budget_io.release.set()
+        await sending
+        assert len(budget_io.requests) == delivered
 
 
 @pytest.mark.parametrize(

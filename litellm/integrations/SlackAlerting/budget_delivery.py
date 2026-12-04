@@ -133,7 +133,7 @@ class BudgetDelivery:
         self._sending.add(key)
         try:
             async with self._slots:
-                if await self._already_sent(key):
+                if await self.already_sent(key):
                     return "skipped"
                 owner: Final = str(uuid4())
                 try:
@@ -146,7 +146,7 @@ class BudgetDelivery:
                         else None
                     )
                     try:
-                        if await self._already_sent(key):
+                        if await self.already_sent(key):
                             return "skipped"
                         outcome: Final = await send()
                         if outcome == "sent":
@@ -178,7 +178,7 @@ class BudgetDelivery:
             except Exception:  # noqa: BLE001  # renewal failures must neither cancel the send nor expose secrets
                 verbose_proxy_logger.warning("Budget alert lease renewal failed; delivery remains best effort")
 
-    async def _already_sent(self, key: str) -> bool:
+    async def already_sent(self, key: str) -> bool:
         try:
             with service_target(_TARGET):
                 expiry: Final = _MARKER.validate_python(
