@@ -220,6 +220,7 @@ fn input_unit(unit: &str) -> Option<InputUnit> {
         "request" => Some(InputUnit::Request),
         "second" => Some(InputUnit::Second),
         "text_message" => Some(InputUnit::TextMessage),
+        "task" => Some(InputUnit::Task),
         "audio_per_second" => Some(InputUnit::AudioSecond),
         "video_per_second" => Some(InputUnit::VideoSecond { over_seconds: None }),
         _ => None,
