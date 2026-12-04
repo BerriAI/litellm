@@ -1851,8 +1851,15 @@ class _GrantIssuer:
             case _:
                 assert_never(principal.audience)
 
-    async def token_endpoint_proof(self) -> DpopProof | None:
-        return await _unreplayed_proof(self._request, self._guard, "/token")
+    async def token_endpoint_proof(self, bound_key: str | None = None) -> DpopProof | Response:
+        """This token request's proof, or the refusal for one that is missing, invalid, replayed or
+        signed by another key than the grant is bound to."""
+        proof: Final = await _unreplayed_proof(self._request, self._guard, "/token")
+        if isinstance(proof, DpopProof) and (bound_key is None or hmac.compare_digest(proof.jkt, bound_key)):
+            return proof
+        if proof == "unavailable":
+            return _oauth_error(503, "temporarily_unavailable", _CLAIM_UNAVAILABLE_DESCRIPTION)
+        return _oauth_error(400, "invalid_dpop_proof", _DPOP_REQUIRED_DESCRIPTION)
 
     async def _issue_session_pair(
         self, principal: SessionPrincipal, claim_key: str, claim_ttl_seconds: int, replayed: str, family: str | None
@@ -1974,8 +1981,8 @@ async def _authorization_code_grant(
         return _oauth_error(400, "invalid_grant", "PKCE verification failed")
     hosted: Final = parsed.audience is not None and not is_loopback_redirect_host(urlparse(parsed.redirect_uri))
     proof: Final = await issue.token_endpoint_proof() if hosted else None
-    if hosted and proof is None:
-        return _oauth_error(400, "invalid_dpop_proof", _DPOP_REQUIRED_DESCRIPTION)
+    if isinstance(proof, Response):
+        return proof
     # The marker's TTL derives from the code's own remaining lifetime so it outlives
     # whichever lifetime the code was minted with.
     return await issue(
@@ -1995,9 +2002,10 @@ async def _authorization_code_grant(
 
 async def _unreplayed_proof(
     request: Request, guard: _SingleUseGuard, route: str, access_token: str | None = None
-) -> DpopProof | None:
+) -> DpopProof | Literal["invalid", "unavailable"]:
     """The request's DPoP proof when it is valid for this exact method, URL and credential and its
-    ``jti`` has not been presented before, on the token endpoint and the API alike."""
+    ``jti`` has not been presented before, on the token endpoint and the API alike. A claim the shared
+    store could not record is ``unavailable``, never ``invalid``, so the client keeps its grant and retries."""
     proof: Final = open_dpop_proof(
         request.headers.get("dpop"),
         method=request.method,
@@ -2006,20 +2014,28 @@ async def _unreplayed_proof(
         access_token=access_token,
     )
     if proof is None:
-        return None
+        return "invalid"
     claimed: Final = await guard.claim(
         f"{_DPOP_REPLAY_CACHE_PREFIX}{proof.jkt}:{proof.jti}", 2 * DPOP_PROOF_WINDOW_SECONDS
     )
-    return proof if claimed == "first" else None
+    return proof if claimed == "first" else "invalid" if claimed == "replayed" else "unavailable"
 
 
-async def admits_dpop_bound_request(
+async def require_dpop_proof(
     request: Request, route: str, access_token: str, dpop_jkt: object, cache: DualCache
-) -> bool:
-    """Whether a request carrying a key-bound proxy credential also carries a fresh, unreplayed proof
-    signed by the key the credential is bound to."""
+) -> None:
+    """Refuse a request carrying a key-bound proxy credential unless it also carries a fresh, unreplayed
+    proof signed by the key the credential is bound to."""
     proof: Final = await _unreplayed_proof(request, _SingleUseGuard(cache), route, access_token)
-    return proof is not None and isinstance(dpop_jkt, str) and hmac.compare_digest(proof.jkt, dpop_jkt)
+    if isinstance(proof, DpopProof) and isinstance(dpop_jkt, str) and hmac.compare_digest(proof.jkt, dpop_jkt):
+        return
+    if proof == "unavailable":
+        raise HTTPException(status_code=503, detail=_CLAIM_UNAVAILABLE_DESCRIPTION)
+    raise HTTPException(
+        status_code=401,
+        detail="This credential is bound to a client key: send a fresh DPoP proof for this request",
+        headers={"WWW-Authenticate": f'DPoP error="invalid_dpop_proof", algs="{DPOP_ALGORITHM}"'},
+    )
 
 
 def _open_presented_refresh_token(
@@ -2047,8 +2063,9 @@ async def _refresh_token_grant(
     if _resource_conflicts_with_scope(request, resource, opened.principal.resource_server_ids):
         return _oauth_error(400, "invalid_target", "resource does not match the scope this token was issued for")
     bound_key: Final = opened.principal.dpop_jkt
-    if bound_key is not None and getattr(await issue.token_endpoint_proof(), "jkt", None) != bound_key:
-        return _oauth_error(400, "invalid_dpop_proof", _DPOP_REQUIRED_DESCRIPTION)
+    unproven: Final = await issue.token_endpoint_proof(bound_key) if bound_key is not None else None
+    if isinstance(unproven, Response):
+        return unproven
     # Refresh-token rotation (OAuth 2.0 Security BCP section 4.13): the presented refresh token is
     # single-use, so a captured or replayed refresh token cannot mint a second pair after the
     # legitimate holder rotated. A replay refuses only itself, never the chain (section 4.13.2's

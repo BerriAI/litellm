@@ -21,6 +21,7 @@ from starlette.responses import Response
 
 from litellm.caching.caching import DualCache
 from litellm.llms.base_llm.auth.jwt_signing import rfc7638_thumbprint
+from litellm.proxy.auth.dpop import access_token_hash
 from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
 from litellm.proxy.mcp_server.gateway_dcr_flow import (
     _AUTH_CODE_DEBUG_KEY,
@@ -59,6 +60,7 @@ from litellm.proxy.mcp_server.gateway_dcr_flow import (
     native_client_authorize,
     open_gateway_dcr_client,
     register_aggregate_client,
+    require_dpop_proof,
     revoke_refresh_token,
     supported_grant_types,
 )
@@ -1985,7 +1987,7 @@ MOYAI_KEY = ec.generate_private_key(ec.SECP256R1())
 MOYAI_JKT = rfc7638_thumbprint(MOYAI_KEY.public_key())
 
 
-def _token_request(key=MOYAI_KEY):
+def _token_request(key=MOYAI_KEY, **claims):
     """A token request carrying an RFC 9449 proof signed by ``key``, or none at all."""
     if key is None:
         return _request("/token", method="POST")
@@ -1995,6 +1997,7 @@ def _token_request(key=MOYAI_KEY):
             "htm": "POST",
             "htu": "https://llm.example.com/token",
             "iat": int(time.time()),
+            **claims,
         },
         key,
         algorithm="ES256",
@@ -2003,15 +2006,10 @@ def _token_request(key=MOYAI_KEY):
     return _request("/token", method="POST", headers=[(b"dpop", proof.encode())])
 
 
-@pytest.mark.asyncio
-async def test_connected_moyai_login_mints_a_short_lived_key_bound_team_credential_for_inference_routes():
-    """The Moyai deployment an admin connected signs a user in through the same consent flow as
-    ``lite login``. Its credential lives on Moyai's server, so it is minted for the inference routes
-    only, for ten minutes, and bound to the key Moyai proves at the token endpoint. A refresh keeps the
-    team, the limits and the key, and neither grant is answered without a proof from that key."""
+async def _moyai_code(cache):
+    """A hosted Moyai client, its approved authorization code, and the rest of its token request."""
     callback = "https://moyai.example/auth/litellm/callback"
     client_id = (await _register([callback]))["client_id"]
-    cache, minter = DualCache(), _Minter()
     consent = await _native_authorize(
         client_id, redirect_uri=callback, lookup_hosted_redirect_origin=_connected("https://moyai.example/")
     )
@@ -2020,11 +2018,45 @@ async def test_connected_moyai_login_mints_a_short_lived_key_bound_team_credenti
     approved = await _complete_consent(consent, cache=cache, decision="approve", team_id="team-b")
     assert approved.status_code == 303
     assert approved.headers["location"].startswith(f"{callback}?code=")
-    grant = {"cache": cache, "redirect_uri": callback, "resource": PROXY_API_RESOURCE, "mint_proxy_credential": minter}
+    return client_id, _code_from(approved), {"redirect_uri": callback, "resource": PROXY_API_RESOURCE}
 
-    unproven = await _redeem(_code_from(approved), client_id, request=_token_request(None), **grant)
+
+@pytest.mark.asyncio
+async def test_a_store_that_cannot_record_a_proof_answers_unavailable_and_leaves_the_grant_usable():
+    """A shared store outage is a 503 on the token endpoint and the API alike, never a bad-proof
+    refusal, so the client retries with its still-valid code instead of sending the user to sign in."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from fastapi import HTTPException
+
+    cache, minter, down = DualCache(), _Minter(), DualCache()
+    down.redis_cache = MagicMock()
+    down.redis_cache.async_increment = AsyncMock(side_effect=ConnectionError("redis down"))
+    client_id, code, grant = await _moyai_code(cache)
+    grant = {**grant, "mint_proxy_credential": minter}
+    outage = await _redeem(code, client_id, request=_token_request(), cache=down, **grant)
+    assert (outage.status_code, json.loads(outage.body)["error"]) == (503, "temporarily_unavailable")
+    assert (await _redeem(code, client_id, request=_token_request(), cache=cache, **grant)).status_code == 200
+    proven = _token_request(ath=access_token_hash("credential"))
+    with pytest.raises(HTTPException) as unavailable:
+        await require_dpop_proof(proven, "/token", "credential", MOYAI_JKT, down)
+    assert unavailable.value.status_code == 503
+    assert await require_dpop_proof(proven, "/token", "credential", MOYAI_JKT, cache) is None
+
+
+@pytest.mark.asyncio
+async def test_connected_moyai_login_mints_a_short_lived_key_bound_team_credential_for_inference_routes():
+    """The Moyai deployment an admin connected signs a user in through the same consent flow as
+    ``lite login``. Its credential lives on Moyai's server, so it is minted for the inference routes
+    only, for ten minutes, and bound to the key Moyai proves at the token endpoint. A refresh keeps the
+    team, the limits and the key, and neither grant is answered without a proof from that key."""
+    cache, minter = DualCache(), _Minter()
+    client_id, code, grant = await _moyai_code(cache)
+    grant = {**grant, "cache": cache, "mint_proxy_credential": minter}
+
+    unproven = await _redeem(code, client_id, request=_token_request(None), **grant)
     assert (unproven.status_code, json.loads(unproven.body)["error"]) == (400, "invalid_dpop_proof")
-    redeemed = await _redeem(_code_from(approved), client_id, request=_token_request(), **grant)
+    redeemed = await _redeem(code, client_id, request=_token_request(), **grant)
     assert redeemed.status_code == 200
     payload = json.loads(redeemed.body)
     assert (payload["token_type"], payload["user_id"], payload["team_id"]) == ("DPoP", "u1", "team-b")
