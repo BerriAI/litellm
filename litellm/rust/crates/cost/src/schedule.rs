@@ -99,9 +99,14 @@ fn minute_of_day(clock: &str) -> Option<u16> {
     if hour.len() != 2 || minute.len() != 2 {
         return None;
     }
-    let hour: u16 = hour.parse().ok().filter(|hour| *hour < 24)?;
+    let hour: u16 = hour.parse().ok()?;
     let minute: u16 = minute.parse().ok().filter(|minute| *minute < 60)?;
-    Some(hour * 60 + minute)
+    // `24:00` is ISO 8601's end of day. As an end it reads as one minute after `23:59`; as a
+    // start it covers nothing before midnight, so `contains` treats it like `00:00`.
+    if hour == 24 && minute == 0 {
+        return Some(24 * 60);
+    }
+    (hour < 24).then_some(hour * 60 + minute)
 }
 
 impl Weekday {
@@ -204,7 +209,7 @@ mod schema {
         fn json_schema(_: &mut SchemaGenerator) -> Schema {
             json_schema!({
                 "type": "string",
-                "pattern": r"^([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d$"
+                "pattern": r"^(([01]\d|2[0-3]):[0-5]\d|24:00)-(([01]\d|2[0-3]):[0-5]\d|24:00)$"
             })
         }
     }
@@ -240,6 +245,10 @@ mod tests {
     #[case::same_day("10:00-18:30", Some((600, 1110)))]
     #[case::wraps_midnight("22:00-02:00", Some((1320, 120)))]
     #[case::whole_day("00:00-00:00", Some((0, 0)))]
+    #[case::end_of_day("16:30-24:00", Some((990, 1440)))]
+    #[case::end_of_day_as_start("24:00-02:00", Some((1440, 120)))]
+    #[case::whole_day_ending_at_end_of_day("00:00-24:00", Some((0, 1440)))]
+    #[case::end_of_day_minute_out_of_range("16:30-24:01", None)]
     #[case::hour_out_of_range("25:00-01:00", None)]
     #[case::minute_out_of_range("10:60-11:00", None)]
     #[case::one_digit_hour("9:00-10:00", None)]
@@ -310,6 +319,15 @@ mod tests {
     #[case::equal_ends_cover_the_morning("00:00-00:00", "2026-01-01T03:00:00Z", true)]
     #[case::equal_ends_cover_the_evening("10:00-10:00", "2026-01-01T23:59:59Z", true)]
     #[case::equal_ends_cover_their_own_minute("10:00-10:00", "2026-01-01T10:00:00Z", true)]
+    #[case::end_of_day_covers_before_midnight("16:30-24:00", "2026-01-01T23:59:59Z", true)]
+    #[case::end_of_day_stops_at_midnight("16:30-24:00", "2026-01-02T00:00:00Z", false)]
+    #[case::end_of_day_is_closed_at_midday("16:30-24:00", "2026-01-01T12:00:00Z", false)]
+    #[case::end_of_day_start_covers_after_midnight("24:00-02:00", "2026-01-01T00:30:00Z", true)]
+    #[case::end_of_day_start_is_closed_before_midnight(
+        "24:00-02:00",
+        "2026-01-01T22:00:00Z",
+        false
+    )]
     #[case::an_offset_is_read_in_utc("01:00-05:00", "2026-01-01T09:00:00+08:00", true)]
     #[case::an_offset_can_land_on_the_previous_day(
         "01:00-05:00",
