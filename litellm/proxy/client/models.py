@@ -12,6 +12,9 @@ from .exceptions import NotFoundError, UnauthorizedError
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object], config=ConfigDict(strict=True))
 _DECODED_JSON: Final = TypeAdapter(object)
 _MODEL_ROWS: Final = TypeAdapter(list[dict[str, object]])
+_MODEL_INFO: Final = TypeAdapter[list[dict[str, object]] | Mapping[str, object]](
+    list[dict[str, object]] | Mapping[str, object]
+)
 
 
 class ModelsManagementClient:
@@ -218,7 +221,9 @@ class ModelsManagementClient:
             )
         )
 
-    def info(self, return_request: bool = False) -> builtins.list[dict[str, object]] | requests.Request:
+    def info(
+        self, return_request: bool = False
+    ) -> builtins.list[dict[str, object]] | Mapping[str, object] | requests.Request:
         """
         Get detailed information about all models from the server.
 
@@ -226,8 +231,9 @@ class ModelsManagementClient:
             return_request (bool): If True, returns the prepared request object instead of executing it
 
         Returns:
-            Union[List[Dict[str, Any]], requests.Request]: Either a list of model information dictionaries
-            or a prepared request object if return_request is True
+            list[dict[str, object]] | Mapping[str, object] | requests.Request: The model information dictionaries,
+            the single deployment's dictionary when the proxy was started with --model, or a prepared request object
+            if return_request is True
 
         Raises:
             UnauthorizedError: If the request fails with a 401 status code
@@ -244,7 +250,7 @@ class ModelsManagementClient:
         try:
             response: Final = session.send(request.prepare(), timeout=self._timeout)
             response.raise_for_status()
-            return _MODEL_ROWS.validate_python(response.json()["data"])
+            return _MODEL_INFO.validate_python(response.json()["data"])
         except requests.exceptions.HTTPError as e:
             if e.response.status_code == 401:
                 raise UnauthorizedError(e)
