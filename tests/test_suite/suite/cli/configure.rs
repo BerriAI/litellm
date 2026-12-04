@@ -188,6 +188,7 @@ fn codex_patch() -> CodexPatch {
     CodexPatch {
         base_url: "https://gw.example.test/v1".into(),
         env_key: "LITELLM_API_KEY".into(),
+        stop_hook_command: None,
     }
 }
 
@@ -216,6 +217,72 @@ fn codex_unedit_keeps_a_provider_the_user_repointed() {
     assert_eq!(kept, ["model_provider"]);
     assert!(restored.contains("model_provider = \"other\""));
     assert!(!restored.contains("[model_providers.litellm]"));
+}
+
+const HOOK_COMMAND: &str = "litellm statusline --codex-hook";
+
+fn codex_patch_with_hook() -> CodexPatch {
+    CodexPatch {
+        stop_hook_command: Some(HOOK_COMMAND.into()),
+        ..codex_patch()
+    }
+}
+
+#[test]
+fn codex_stop_hook_is_written_as_a_command_hook_and_undone_with_the_rest() {
+    let (text, touched) = edit(CODEX_EXISTING, None, &codex_patch_with_hook()).unwrap();
+    let parsed: toml::Table = toml::from_str(&text).unwrap();
+    let command = parsed["hooks"]["Stop"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap();
+    assert_eq!(command, HOOK_COMMAND);
+    assert_eq!(
+        parsed["hooks"]["Stop"][0]["hooks"][0]["type"].as_str(),
+        Some("command")
+    );
+    assert!(text.contains("# my codex settings"));
+    let (restored, kept) = unedit(&text, &record(touched)).unwrap();
+    assert!(kept.is_empty());
+    assert_eq!(restored.trim_end(), CODEX_EXISTING.trim_end());
+}
+
+#[test]
+fn codex_edit_keeps_the_hooks_the_user_declared() {
+    let existing = format!(
+        "{CODEX_EXISTING}\n[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = \"command\"\ncommand = \"my-hook\"\n"
+    );
+    let (text, touched) = edit(&existing, None, &codex_patch_with_hook()).unwrap();
+    assert!(
+        touched
+            .iter()
+            .all(|t| t.path.first().map(String::as_str) != Some("hooks")),
+        "no hook entry is recorded when the user's own hooks stay"
+    );
+    assert!(text.contains("command = \"my-hook\""));
+    assert!(!text.contains(HOOK_COMMAND));
+}
+
+#[test]
+fn codex_unedit_keeps_a_stop_hook_the_user_changed_since() {
+    let (text, touched) = edit(CODEX_EXISTING, None, &codex_patch_with_hook()).unwrap();
+    let changed = text.replace(HOOK_COMMAND, "my-own-line");
+    let (restored, kept) = unedit(&changed, &record(touched)).unwrap();
+    assert_eq!(kept, ["hooks.Stop"]);
+    assert!(restored.contains("my-own-line"));
+}
+
+#[test]
+fn declares_hooks_sees_every_form_and_ignores_text_that_does_not_parse() {
+    use litellm_cli::settings::codex::declares_hooks;
+    for text in [
+        "[hooks]\n",
+        "hooks.Stop = []\n",
+        "[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = \"command\"\ncommand = \"x\"\n",
+    ] {
+        assert!(declares_hooks(text), "{text}");
+    }
+    assert!(!declares_hooks("model = \"o3\"\n"));
+    assert!(!declares_hooks("this is = = not toml"));
 }
 
 #[test]
