@@ -2495,15 +2495,38 @@ async fn moonshot_drops_temperature_and_fills_reasoning_content_for_a_reasoning_
 }
 
 #[tokio::test]
-async fn bigmodel_sends_thinking_as_the_client_wrote_it_whatever_the_catalog_says() {
+async fn bigmodel_rewrites_disabled_thinking_only_for_a_thinking_always_on_model() {
     let disabled = json!({"thinking": {"type": "disabled"}});
-    for flags in [Some(only("thinking_always_on")), Some(PLAIN), None] {
+    let (result, server) = send_flagged(
+        "bigmodel",
+        Some(only("thinking_always_on")),
+        disabled.clone(),
+    )
+    .await;
+    result.unwrap();
+    let body = server.requests()[0].json();
+    assert_eq!(body["thinking"], json!({"type": "enabled"}));
+    assert_eq!(body["reasoning_effort"], "low");
+    let kept = json!({"thinking": {"type": "disabled"}, "reasoning_effort": "high"});
+    let (result, server) = send_flagged("bigmodel", Some(only("thinking_always_on")), kept).await;
+    result.unwrap();
+    let body = server.requests()[0].json();
+    assert_eq!(body["thinking"], json!({"type": "enabled"}));
+    assert_eq!(body["reasoning_effort"], "high");
+    for flags in [Some(PLAIN), None] {
         let (result, server) = send_flagged("bigmodel", flags, disabled.clone()).await;
         result.unwrap();
         let body = server.requests()[0].json();
         assert_eq!(body["thinking"]["type"], "disabled", "{flags:?}");
         assert!(body.get("reasoning_effort").is_none(), "{flags:?}");
     }
+    let enabled = json!({"thinking": {"type": "enabled"}});
+    let (result, server) =
+        send_flagged("bigmodel", Some(only("thinking_always_on")), enabled).await;
+    result.unwrap();
+    let body = server.requests()[0].json();
+    assert_eq!(body["thinking"], json!({"type": "enabled"}));
+    assert!(body.get("reasoning_effort").is_none());
 }
 
 #[tokio::test]
