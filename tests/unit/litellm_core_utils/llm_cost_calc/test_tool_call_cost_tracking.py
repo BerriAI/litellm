@@ -1086,7 +1086,7 @@ def test_built_in_tool_lookups_ignore_malformed_request_values(kwargs: dict[str,
 
 
 @pytest.mark.parametrize("model", ["gpt-4.1", "gpt-4o-mini"])
-def test_openai_web_search_preview_bills_its_own_rate_and_web_search_and_bridged_chat_bill_the_web_search_rate(
+def test_openai_web_search_preview_bills_its_own_rate_on_responses_and_bridged_chat(
     local_model_cost_map: None, model: str
 ) -> None:
     from litellm.types.utils import ServerToolUse, Usage
@@ -1107,16 +1107,24 @@ def test_openai_web_search_preview_bills_its_own_rate_and_web_search_and_bridged
             standard_built_in_tools_params=None,
         )
 
-    bridged_chat_cost: Final = StandardBuiltInToolCostTracking.get_cost_for_built_in_tools(
-        model=model,
-        response_object=ModelResponse(model=model, usage=bridged_usage),
-        usage=bridged_usage,
-        custom_llm_provider="openai",
-        standard_built_in_tools_params=StandardBuiltInToolsParams(web_search_options=WebSearchOptions()),
-    )
+    def bridged_chat_search_cost(request: dict[str, object]) -> float:
+        return StandardBuiltInToolCostTracking.get_cost_for_built_in_tools(
+            model=model,
+            response_object=ModelResponse(model=model, usage=bridged_usage),
+            usage=bridged_usage,
+            custom_llm_provider="openai",
+            standard_built_in_tools_params=StandardBuiltInToolsParams(
+                web_search_options=StandardBuiltInToolCostTracking.get_web_search_options(request)
+            ),
+        )
 
     assert preview_price != web_search_price
     assert responses_search_cost("web_search") == pytest.approx(web_search_price)
     assert responses_search_cost("web_search_preview") == pytest.approx(preview_price)
     assert responses_search_cost("web_search_preview_2025_03_11") == pytest.approx(preview_price)
-    assert bridged_chat_cost == pytest.approx(web_search_price)
+    assert bridged_chat_search_cost({"web_search_options": {}}) == pytest.approx(web_search_price)
+    assert bridged_chat_search_cost({"tools": [{"type": "web_search"}]}) == pytest.approx(web_search_price)
+    assert bridged_chat_search_cost({"tools": [{"type": "web_search_preview"}]}) == pytest.approx(preview_price)
+    assert bridged_chat_search_cost({"tools": [{"type": "web_search_preview_2025_03_11"}]}) == pytest.approx(
+        preview_price
+    )
