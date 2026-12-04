@@ -4,6 +4,7 @@
 //! `on_stream_chunk` is not subscribed: streams go through [`super::stream::StreamGuard`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -80,6 +81,8 @@ pub struct GuardrailPlugin {
     pre_attached: bool,
     metered: bool,
     retrieval: Option<Retrieval>,
+    /// The request is the gateway's own rerun of one whose retrieve tool call was answered.
+    continuation: AtomicBool,
     results: Mutex<Vec<(Mode, GuardrailResult)>>,
     route: Mutex<Option<ModelGroupId>>,
 }
@@ -182,6 +185,7 @@ impl GuardrailPlugin {
             pre_attached: spec.pre_attached,
             metered: spec.metered,
             retrieval: None,
+            continuation: AtomicBool::new(false),
             results: Mutex::new(Vec::new()),
             route: Mutex::new(None),
         }
@@ -452,10 +456,17 @@ impl GuardrailPlugin {
     /// Whether `request` is the gateway's own continuation of one whose texts this guardrail
     /// already shortened: it offers the retrieve tool of the instance, with the retrieved
     /// originals in it, which the guardrail must not shorten again.
+    /// A rerun answers nothing itself: the loop of the outermost call is the only one that
+    /// iterates, so the reruns of one request never exceed `retrieval_max_reruns` in total.
     fn continues_retrieval(&self, request: &serde_json::Value) -> bool {
-        self.retrieval
+        let continues = self
+            .retrieval
             .as_ref()
-            .is_some_and(|retrieval| retrieval.continues(request))
+            .is_some_and(|retrieval| retrieval.continues(request));
+        if continues {
+            self.continuation.store(true, Ordering::SeqCst);
+        }
+        continues
     }
 
     /// Writes the accepted edits into `body`. When the driver asked for its retrieve tool the
@@ -602,6 +613,9 @@ impl Plugin for GuardrailPlugin {
             // A driver that adds a tool supports `pre_call` only, so the plugin that serves its
             // tool has no response check to run.
             if let Some(retrieval) = &self.retrieval {
+                if self.continuation.load(Ordering::SeqCst) {
+                    return Ok(PluginOutcome::CONTINUE);
+                }
                 return Ok(retrieval.answer(ctx, out).await);
             }
             let outcome = self

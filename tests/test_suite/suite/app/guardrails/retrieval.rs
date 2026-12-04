@@ -631,3 +631,74 @@ async fn a_driver_that_does_not_declare_adds_tools_never_gets_the_tool_into_the_
     assert_eq!(ctx.request, before, "no tool reaches the request");
     assert!(rig.store.is_empty());
 }
+
+/// A model whose every answer calls the retrieve tool again, and whose rerun runs the plugin of
+/// the rerun call the way the pipeline does: `pre_call` on the rerun request, then `post_call`
+/// on the answer.
+struct Nesting {
+    upstream: AtomicUsize,
+    seat: std::sync::OnceLock<(Arc<RetrievalBackend>, Arc<GuardrailRunner>)>,
+}
+
+impl RerunModel for Nesting {
+    fn rerun<'a>(
+        &'a self,
+        ctx: &'a CallContextView,
+        request: Value,
+        _part_index: u32,
+    ) -> BoxFuture<'a, Result<Value, RerunFailure>> {
+        Box::pin(async move {
+            self.upstream.fetch_add(1, Ordering::SeqCst);
+            let (backend, runner) = self.seat.get().ok_or(RerunFailure::Failed)?;
+            let plugin = GuardrailPlugin::new(Arc::clone(runner), spec(Protocol::Chat))
+                .map_err(|_| RerunFailure::Failed)?
+                .with_retrieval(
+                    Retrieval::new(
+                        Arc::clone(backend),
+                        ctx.principal.clone(),
+                        (RetrieveTool::Headroom, Protocol::Chat),
+                    )
+                    .ok_or(RerunFailure::Failed)?,
+                );
+            let mut inner = view(&ctx.principal, request);
+            plugin
+                .pre_call(&mut inner)
+                .await
+                .map_err(|_| RerunFailure::Failed)?;
+            let mut out = chat_calls(&[("again", &content_hash(&bulk()))]);
+            plugin
+                .post_call(&inner, &mut out)
+                .await
+                .map_err(|_| RerunFailure::Failed)?;
+            Ok(out.body)
+        })
+    }
+}
+
+#[tokio::test]
+async fn reruns_that_call_the_tool_again_never_exceed_the_bound_in_total_and_are_refused() {
+    let nesting = Arc::new(Nesting {
+        upstream: AtomicUsize::new(0),
+        seat: std::sync::OnceLock::new(),
+    });
+    let mut rig = rig();
+    let backend = Arc::new(RetrievalBackend::new(
+        (rig.store.clone(), Arc::new(Sealer)),
+        Arc::new(Retention(RetentionLimits::default())),
+        (Arc::new(UlidGen), nesting.clone()),
+        RetrievalSettings {
+            ttl: Duration::from_secs(15 * 60),
+            max_reruns: 3,
+            timeout: Duration::from_secs(60),
+        },
+    ));
+    rig.backend = Arc::clone(&backend);
+    assert!(nesting.seat.set((backend, Arc::clone(&rig.runner))).is_ok());
+    let who = principal(1, 1);
+    let ctx = shortened_chat(&rig, &who).await;
+    let plugin = plugin_for(&rig, Protocol::Chat, &who, true);
+    let mut out = chat_calls(&[("first", &content_hash(&bulk()))]);
+    let done = plugin.post_call(&ctx, &mut out).await.unwrap();
+    assert!(rejected_with(&done.action, 502));
+    assert_eq!(nesting.upstream.load(Ordering::SeqCst), 3);
+}
