@@ -514,6 +514,9 @@ class BaseConfig(ABC):
     def hosted_mcp_tool_handling(self, model: str) -> HostedMcpToolHandling:
         return "forwards"
 
+    def ignores_disabled_parallel_tool_calls(self, model: str) -> bool:
+        return False
+
     def post_stream_processing(self, stream: object) -> object:
         """Hook for providers to post-process streaming responses. Default: pass-through."""
         return stream

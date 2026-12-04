@@ -14,7 +14,11 @@ USAGE: Final = object_value(GEMINI_2_5_FLASH_TEST_CASE.expected_litellm_response
 GEMINI_2_5_FLASH_TOP_LOGPROBS_TEST_CASE: Final = replace(
     GEMINI_2_5_FLASH_TEST_CASE,
     scenario="top_logprobs",
-    litellm_request={**GEMINI_2_5_FLASH_TEST_CASE.litellm_request, "top_logprobs": 2},
+    litellm_request={
+        **GEMINI_2_5_FLASH_TEST_CASE.litellm_request,
+        "top_logprobs": 2,
+        "include": ["message.output_text.logprobs"],
+    },
     expected_provider_request={
         **GEMINI_2_5_FLASH_TEST_CASE.expected_provider_request,
         "generationConfig": {**GENERATION_CONFIG, "responseLogprobs": True, "logprobs": 2},

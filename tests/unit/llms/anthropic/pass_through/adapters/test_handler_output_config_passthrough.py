@@ -401,15 +401,28 @@ def test_drop_params_drops_mcp_servers_instead_of_forwarding_them(
     assert completion_kwargs["messages"] == MESSAGES
 
 
+_CHAT_ROUTES_FORWARDING_UNKNOWN_PARAMS: Final = pytest.mark.parametrize(
+    ("route", "model"),
+    [
+        ("azure", "gpt-5.4"),
+        ("openai", "gpt-5.4"),
+        ("groq", "openai/gpt-oss-120b"),
+        ("mistral", "mistral-medium-latest"),
+        ("openrouter", "anthropic/claude-sonnet-4.6"),
+        ("azure_ai", "Kimi-K2.5"),
+    ],
+)
+
+
 @pytest.mark.parametrize("drop_params", list(_DROP_FORMS))
-@pytest.mark.parametrize("route", ["azure", "openai"])
-def test_drop_params_drops_mcp_servers_and_their_toolsets_on_gpt_chat_routes(
-    monkeypatch: pytest.MonkeyPatch, route: str, drop_params: str
+@_CHAT_ROUTES_FORWARDING_UNKNOWN_PARAMS
+def test_drop_params_drops_mcp_servers_and_their_toolsets_on_every_chat_route(
+    monkeypatch: pytest.MonkeyPatch, route: str, model: str, drop_params: str
 ) -> None:
     monkeypatch.setattr(litellm, "drop_params", drop_params == "global")
     completion_kwargs, _ = _call_prepare(
         extra_kwargs={"mcp_servers": [_DEEPWIKI_SERVER], "custom_llm_provider": route, **_DROP_FORMS[drop_params]},
-        model="gpt-5.4",
+        model=model,
         tools=[_DEEPWIKI_TOOLSET, _WEATHER_TOOL],
     )
 
@@ -417,11 +430,30 @@ def test_drop_params_drops_mcp_servers_and_their_toolsets_on_gpt_chat_routes(
     assert [tool["function"]["name"] for tool in completion_kwargs["tools"]] == ["get_weather"]
 
 
-@pytest.mark.parametrize("route", ["azure", "openai"])
-def test_gpt_chat_routes_forward_mcp_servers_without_drop_params(monkeypatch: pytest.MonkeyPatch, route: str) -> None:
+@_CHAT_ROUTES_FORWARDING_UNKNOWN_PARAMS
+def test_chat_routes_forward_mcp_servers_without_drop_params(
+    monkeypatch: pytest.MonkeyPatch, route: str, model: str
+) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
     completion_kwargs, _ = _call_prepare(
-        extra_kwargs={"mcp_servers": [_DEEPWIKI_SERVER], "custom_llm_provider": route}, model="gpt-5.4"
+        extra_kwargs={"mcp_servers": [_DEEPWIKI_SERVER], "custom_llm_provider": route}, model=model
+    )
+
+    assert completion_kwargs["mcp_servers"] == [_DEEPWIKI_SERVER]
+
+
+@pytest.mark.parametrize("drop_params", list(_DROP_FORMS))
+def test_drop_params_forwards_mcp_servers_to_a_litellm_proxy_that_may_run_them(
+    monkeypatch: pytest.MonkeyPatch, drop_params: str
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", drop_params == "global")
+    completion_kwargs, _ = _call_prepare(
+        extra_kwargs={
+            "mcp_servers": [_DEEPWIKI_SERVER],
+            "custom_llm_provider": "litellm_proxy",
+            **_DROP_FORMS[drop_params],
+        },
+        model="claude-sonnet-4-6",
     )
 
     assert completion_kwargs["mcp_servers"] == [_DEEPWIKI_SERVER]

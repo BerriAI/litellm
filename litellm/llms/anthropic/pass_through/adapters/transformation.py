@@ -205,7 +205,7 @@ from litellm.types.llms.openai import (
     ChatCompletionUserMessage,
     ToolMessageContentPart,
 )
-from litellm.types.utils import Choices, ModelResponse, StreamingChoices, Usage
+from litellm.types.utils import Choices, LlmProviders, ModelResponse, StreamingChoices, Usage
 from litellm.utils import supports_mid_conversation_system
 
 from .streaming_iterator import AnthropicSSEStream, AnthropicStreamWrapper
@@ -1152,6 +1152,7 @@ class LiteLLMAnthropicMessagesAdapter:
         anthropic_message_request: AnthropicMessagesRequest,
         new_kwargs: ChatCompletionRequest,
         custom_llm_provider: str | None = None,
+        drop_params: bool = True,
     ) -> None:
         """Translate Anthropic tool_choice to OpenAI format."""
         if "tool_choice" not in anthropic_message_request:
@@ -1161,10 +1162,42 @@ class LiteLLMAnthropicMessagesAdapter:
             return
         anthropic_tool_choice: Final = cast(AnthropicMessagesToolChoice, tool_choice)
         new_kwargs["tool_choice"] = self.translate_anthropic_tool_choice_to_openai(tool_choice=anthropic_tool_choice)
-        if anthropic_tool_choice.get("disable_parallel_tool_use") is True and self._target_declares(
-            "parallel_tool_calls", anthropic_message_request["model"], custom_llm_provider
-        ):
+        model: Final = anthropic_message_request["model"]
+        if anthropic_tool_choice.get("disable_parallel_tool_use") is not True or not model or not custom_llm_provider:
+            return
+        if not self._target_ignores_disabled_parallel_tool_calls(model, custom_llm_provider):
             new_kwargs["parallel_tool_calls"] = False  # rebind-ok: out-param store like tool_choice above
+            return
+        if not drop_params:
+            raise litellm.UnsupportedParamsError(
+                message=(
+                    f"{model} on {custom_llm_provider} cannot turn off parallel tool calls, so LiteLLM cannot honor "
+                    "`tool_choice.disable_parallel_tool_use`. To drop it instead, set `litellm.drop_params=True` "
+                    "or for proxy:\n\n`litellm_settings:\n drop_params: true`\n"
+                ),
+                model=model,
+                llm_provider=custom_llm_provider,
+            )
+        verbose_logger.warning(
+            "Dropping tool_choice.disable_parallel_tool_use for model=%s on %s (drop_params=True) because the target "
+            "cannot turn off parallel tool calls.",
+            model,
+            custom_llm_provider,
+        )
+
+    @staticmethod
+    def _target_ignores_disabled_parallel_tool_calls(model: str, custom_llm_provider: str) -> bool:
+        from litellm.utils import ProviderConfigManager
+
+        if not LiteLLMAnthropicMessagesAdapter._target_declares("parallel_tool_calls", model, custom_llm_provider):
+            return True
+        try:
+            chat_config: Final = ProviderConfigManager.get_provider_chat_config(
+                model=model, provider=LlmProviders(custom_llm_provider)
+            )
+        except ValueError:
+            return False
+        return chat_config is not None and chat_config.ignores_disabled_parallel_tool_calls(model)
 
     @staticmethod
     def _target_declares(
@@ -1577,6 +1610,7 @@ class LiteLLMAnthropicMessagesAdapter:
             anthropic_message_request=anthropic_message_request,
             new_kwargs=new_kwargs,
             custom_llm_provider=custom_llm_provider,
+            drop_params=drop_params,
         )
         ## CONVERT TOOLS
         deferral_model_info: Final = (

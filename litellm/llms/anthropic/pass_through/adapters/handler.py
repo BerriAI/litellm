@@ -26,7 +26,6 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
 )
 from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_level
 from litellm.litellm_core_utils.tool_fields import (
-    ROUTES_REFUSING_MCP_SERVERS,
     ROUTES_WITHOUT_MCP_SERVERS,
     drops_mcp_servers,
     tools_without_mcp_servers,
@@ -854,12 +853,12 @@ class LiteLLMMessagesToCompletionTransformationHandler:
         target_provider: Final = custom_llm_provider if isinstance(custom_llm_provider, str) else None
         api_base: Final = provider_kwargs.get("api_base")
         drop_params: Final = drops_unsupported_params(provider_kwargs.get("drop_params"))
-        routes_stripping_mcp_servers: Final = (
-            ROUTES_WITHOUT_MCP_SERVERS | ROUTES_REFUSING_MCP_SERVERS
-            if drops_mcp_servers(provider_kwargs)
-            else ROUTES_WITHOUT_MCP_SERVERS
+        route_stripping_mcp_servers: Final = (
+            target_provider
+            if target_provider in ROUTES_WITHOUT_MCP_SERVERS
+            or (target_provider not in (None, "litellm_proxy") and drops_mcp_servers(provider_kwargs))
+            else None
         )
-        strips_mcp_servers: Final = target_provider in routes_stripping_mcp_servers
         drops_inference_geo: Final = (
             drop_params and target_provider != "litellm_proxy" and provider_kwargs.get("inference_geo") is not None
         )
@@ -868,10 +867,10 @@ class LiteLLMMessagesToCompletionTransformationHandler:
                 provider_kwargs.get("mcp_servers"),
                 tools or (),
                 model=model,
-                route=target_provider,
+                route=route_stripping_mcp_servers,
                 drop_params=drops_mcp_servers(provider_kwargs),
             )
-            if strips_mcp_servers
+            if route_stripping_mcp_servers is not None
             else tools
         )
 
@@ -987,7 +986,11 @@ class LiteLLMMessagesToCompletionTransformationHandler:
         excluded_keys: Final = (
             ANTHROPIC_ONLY_REQUEST_KEYS
             | CONVERTED_STREAM_KEYS
-            | ({"anthropic_messages", "mcp_servers"} if strips_mcp_servers else {"anthropic_messages"})
+            | (
+                {"anthropic_messages", "mcp_servers"}
+                if route_stripping_mcp_servers is not None
+                else {"anthropic_messages"}
+            )
             | ({"inference_geo"} if drops_inference_geo else frozenset[str]())
             | (
                 {"reasoning_effort"}

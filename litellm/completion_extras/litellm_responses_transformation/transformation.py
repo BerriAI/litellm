@@ -34,6 +34,8 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import (
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, get_or_create_hidden_params
+from litellm.litellm_core_utils.llm_cost_calc.tool_call_cost_tracking import responses_web_search_requests
+from litellm.litellm_core_utils.llm_cost_calc.utils import get_web_search_requests_from_usage
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     is_unrendered_block_without_text,
     responses_reasoning_items_from_thinking_blocks,
@@ -74,7 +76,9 @@ from litellm.types.utils import (
     GenericStreamingChunk,
     LlmProviders,
     ModelResponseStream,
+    ServerToolUse,
     StreamingChoices,
+    Usage,
 )
 
 if TYPE_CHECKING:
@@ -338,6 +342,15 @@ def responses_provider_metadata(response_fields: Mapping[str, object] | None) ->
             if value is not None and key not in _CHAT_COMPLETION_FIELDS and key not in _HIDDEN_RESPONSES_FIELDS
         }
     )
+
+
+def chat_usage_with_web_searches(usage: Usage, responses_api_response: object) -> Usage:
+    if get_web_search_requests_from_usage(usage) is not None:
+        return usage
+    web_search_requests: Final = responses_web_search_requests(responses_api_response)
+    if web_search_requests == 0:
+        return usage
+    return usage.model_copy(update={"server_tool_use": ServerToolUse(web_search_requests=web_search_requests)})
 
 
 def _upstream_response_id(response_id: str | None) -> str | None:
@@ -1818,7 +1831,9 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         setattr(
             model_response,
             "usage",
-            ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(raw_response.usage),
+            chat_usage_with_web_searches(
+                ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(raw_response.usage), raw_response
+            ),
         )
 
         model_response.id = _upstream_response_id(raw_response.id) or raw_response.id
@@ -2538,7 +2553,10 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
             if response_data.get("usage"):
                 from litellm.responses.utils import ResponseAPILoggingUtils
 
-                usage = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(response_data.get("usage"))
+                usage = chat_usage_with_web_searches(
+                    ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(response_data.get("usage")),
+                    _STREAM_ITEM.validate_python(response_data),
+                )
             provider_metadata: Final = responses_provider_metadata(response_data)
             served_service_tier: Final = response_data.get("service_tier")
             return ModelResponseStream(

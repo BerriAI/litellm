@@ -1574,7 +1574,14 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         if streams:
             return True
         rows: Final = cast(Mapping[str, Mapping[str, object]], litellm.model_cost)  # cast-ok: JSON rows by model id
-        return rows.get(f"{self._route}/{model.split('/')[-1]}", {}).get("supports_logprobs") is False
+        bare: Final = model.split("/")[-1]
+        row: Final = next((rows[key] for key in (f"{self._route}/{bare}", bare) if key in rows), None)
+        if row is None:
+            return not bare.isdigit()
+        return row.get("supports_logprobs") is False
+
+    def ignores_disabled_parallel_tool_calls(self, model: str) -> bool:
+        return True
 
     def hosted_mcp_tool_handling(self, model: str) -> HostedMcpToolHandling:
         return "drops"
@@ -1641,6 +1648,8 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         gemini_sampling_params_warned: bool = False
         for param, value in request_params.items():
             if param in ("logprobs", "top_logprobs") and drops_logprobs:
+                continue
+            if param == "top_logprobs" and typed_request_params.get("logprobs") is False:
                 continue
             if param == "temperature":
                 if VertexGeminiConfig._is_gemini_3_or_newer(model):

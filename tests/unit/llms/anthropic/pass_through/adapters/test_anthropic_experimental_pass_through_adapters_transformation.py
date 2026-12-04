@@ -6770,6 +6770,8 @@ def test_unsigned_thinking_is_still_replayed_to_an_open_model_through_the_chat_a
         ({"type": "auto", "disable_parallel_tool_use": False}, "gpt-5.4", "openai", None),
         ({"type": "auto"}, "gpt-5.4", "openai", None),
         ({"type": "auto", "disable_parallel_tool_use": True}, "command-a-03-2025", "cohere_chat", None),
+        ({"type": "auto", "disable_parallel_tool_use": True}, "gemini-3.5-flash", "gemini", None),
+        ({"type": "auto", "disable_parallel_tool_use": True}, "gemini-3.5-flash", "vertex_ai", None),
         ({"type": "auto", "disable_parallel_tool_use": True}, "gpt-5.4", None, None),
     ],
     ids=[
@@ -6778,7 +6780,9 @@ def test_unsigned_thinking_is_still_replayed_to_an_open_model_through_the_chat_a
         "groq-auto-disabled",
         "openai-auto-enabled",
         "openai-auto-omitted",
-        "cohere-declares-no-parallel-tool-calls-stays-behind",
+        "cohere-declares-no-parallel-tool-calls-dropped",
+        "gemini-ignores-parallel-tool-calls-false-dropped",
+        "vertex-gemini-ignores-parallel-tool-calls-false-dropped",
         "no-provider-stays-behind",
     ],
 )
@@ -6803,6 +6807,40 @@ def test_translate_anthropic_to_openai_disable_parallel_tool_use_sets_parallel_t
     )
 
     assert translated.get("parallel_tool_calls") == expected_parallel_tool_calls
+
+
+def _parallel_tool_use_disabled_request(model: str) -> AnthropicMessagesRequest:
+    return AnthropicMessagesRequest(
+        model=model,
+        max_tokens=64,
+        messages=[{"role": "user", "content": "What is the weather in Paris and Rome?"}],
+        tools=[{"name": "lookup_weather", "input_schema": {"type": "object", "properties": {}}}],
+        tool_choice={"type": "auto", "disable_parallel_tool_use": True},
+    )
+
+
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider"),
+    [("gemini-3.5-flash", "gemini"), ("gemini-3.5-flash", "vertex_ai"), ("command-a-03-2025", "cohere_chat")],
+)
+def test_disable_parallel_tool_use_without_drop_params_is_a_400_on_a_target_that_cannot_turn_parallel_calls_off(
+    model: str, custom_llm_provider: str
+) -> None:
+    with pytest.raises(litellm.UnsupportedParamsError) as raised:
+        LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
+            _parallel_tool_use_disabled_request(model), custom_llm_provider=custom_llm_provider, drop_params=False
+        )
+
+    assert raised.value.status_code == 400
+    assert "disable_parallel_tool_use" in raised.value.message
+
+
+def test_disable_parallel_tool_use_without_drop_params_still_turns_parallel_calls_off_where_the_target_can() -> None:
+    translated, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
+        _parallel_tool_use_disabled_request("openai/gpt-oss-120b"), custom_llm_provider="groq", drop_params=False
+    )
+
+    assert translated.get("parallel_tool_calls") is False
 
 
 def _deferred_tool_request(model: str = "claude-sonnet-5-5") -> AnthropicMessagesRequest:
