@@ -1141,14 +1141,17 @@ def _base_model_pricing_provider(base_model: str, custom_llm_provider: str | Non
 
 
 def _subscription_api_rate_model(model: str | None, custom_llm_provider: object) -> str | None:
-    """The API-priced model a subscription-backed deployment is billed as when
-    ``litellm.price_subscriptions_at_api_rates`` is on, e.g. ``chatgpt/gpt-5.5`` as ``gpt-5.5``"""
     if not litellm.price_subscriptions_at_api_rates or model is None:
         return None
-    provider: Final = _get_provider_for_cost_calc(
-        model=model, custom_llm_provider=custom_llm_provider if isinstance(custom_llm_provider, str) else None
+    provider: Final = next(
+        (
+            candidate
+            for candidate in SUBSCRIPTION_BACKED_PROVIDERS
+            if custom_llm_provider == candidate or model.startswith(f"{candidate}/")
+        ),
+        None,
     )
-    if provider not in SUBSCRIPTION_BACKED_PROVIDERS:
+    if provider is None:
         return None
     api_model: Final = model.removeprefix(f"{provider}/")
     return api_model if _base_model_pricing_provider(api_model, provider) is not None else None
