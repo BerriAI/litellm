@@ -24,3 +24,4 @@ pub mod spec;
 pub mod stream;
 pub mod transport;
 pub mod validate;
+pub mod vector_search;

@@ -1,0 +1,29 @@
+[package]
+name = "litellm-infra-providers-vector"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+litellm-infra-providers-core.workspace = true
+litellm-infra-http.workspace = true
+litellm-domain.workspace = true
+litellm-ports.workspace = true
+litellm-protocol.workspace = true
+litellm-util.workspace = true
+hex.workspace = true
+http.workspace = true
+redis.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true
+url.workspace = true

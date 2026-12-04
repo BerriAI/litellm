@@ -60,7 +60,9 @@ impl HttpSocketDialer {
     }
 }
 
-fn tls_config() -> Result<rustls::ClientConfig, HttpError> {
+/// The TLS client configuration of a socket the gateway dials itself: the platform's root
+/// certificates with full certificate and host name verification.
+pub fn tls_config() -> Result<rustls::ClientConfig, HttpError> {
     let loaded = rustls_native_certs::load_native_certs();
     let mut roots = rustls::RootCertStore::empty();
     let (added, _) = roots.add_parsable_certificates(loaded.certs);
