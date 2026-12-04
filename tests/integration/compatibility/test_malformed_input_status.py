@@ -6,7 +6,8 @@ from __future__ import annotations
 from typing import Final
 
 import pytest
-from integration._support.client import Gateway, Scenario
+from integration._support.client import Gateway, Scenario, eventually
+from integration._support.database import read_rows
 from integration.compatibility._status_code_audit import (
     CHAT,
     MESSAGE,
@@ -262,3 +263,32 @@ def test_single_input_item_object_still_reaches_a_bridged_provider(gateway: Gate
     assert one_outbound(gateway, identity)["messages"] == [
         {"role": "user", "content": [{"type": "text", "text": "Hello"}]}
     ]
+
+
+@pytest.mark.parametrize(
+    ("path", "body", "call_type"),
+    (
+        pytest.param("/v1/chat/completions", {"messages": 123}, "acompletion", id="chat"),
+        pytest.param("/v1/messages", {"messages": 123, "max_tokens": 16}, "anthropic_messages", id="messages"),
+        pytest.param("/v1/responses", {"input": 123}, "aresponses", id="responses"),
+    ),
+)
+def test_wrong_typed_conversation_is_logged_as_its_endpoint_call(
+    gateway: Gateway, scenario: Scenario, path: str, body: dict[str, JsonValue], call_type: str
+) -> None:
+    identity, handle = register(scenario, "wrong-typed-logged", json_response(MESSAGE))
+    model: Final = scenario.model(model="anthropic/claude-haiku-4-5", api_base=handle.api_base(), api_key=identity)
+
+    invalid_request(post(gateway, path, {"model": model, **body}, headers={"User-Agent": "wrong-typed-probe/1.0"}))
+
+    rows: Final = eventually(
+        lambda: read_rows(
+            'SELECT call_type, request_tags FROM "LiteLLM_SpendLogs" WHERE model_group=%s AND status=%s',
+            (model, "failure"),
+        ),
+        lambda values: len(values) == 1,
+        seconds=70,
+    )
+    assert rows[0]["call_type"] == call_type, rows
+    assert "User-Agent: wrong-typed-probe/1.0" in str(rows[0]["request_tags"]), rows
+    assert_no_provider_call(gateway, identity)

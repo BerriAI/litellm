@@ -3573,7 +3573,6 @@ class ProxyBaseLLMRequestProcessing:
                 param="model",
                 code=status.HTTP_400_BAD_REQUEST,
             )
-        raise_if_body_param_mistyped(route_type, raw_request_fields)
         if route_type != "call_mcp_tool":
             await refuse_s3_media_the_key_may_not_read(
                 raw_request_fields,
@@ -3710,6 +3709,7 @@ class ProxyBaseLLMRequestProcessing:
         )
 
         self.data["litellm_logging_obj"] = logging_obj
+        raise_if_body_param_mistyped(route_type, _REQUEST_FIELDS.validate_python(self.data))
 
         # Merge model-level guardrails before pre_call_hook so DB/UI-configured
         # guardrails actually execute on pre_call. Without this, guardrails set
