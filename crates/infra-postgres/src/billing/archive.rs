@@ -105,8 +105,10 @@ pub(super) async fn archive_batch(
 /// transaction. The delete is a second statement, so it sees every reservation committed before
 /// the locks were taken: an account with a held reservation stays (its operation settles or
 /// releases it exactly once through the billing state machine, which touches the account again).
-/// The rest go with their settled and released reservation rows and their adjustments. Returns
-/// how many accounts were deleted.
+/// The rest go with their settled and released reservation rows, which are bookkeeping of the
+/// operations (`billing_operations`, `spend_events` and the audit log reference no account and stay,
+/// as for `archive_batch`). An account an administrator adjusted keeps its `budget_adjustments`
+/// rows, the credit record, and is not reclaimed. Returns how many accounts were deleted.
 pub(super) async fn reclaim_idle_sessions(
     pool: &PgPool,
     lease: &LeaderLease,
@@ -128,8 +130,10 @@ pub(super) async fn reclaim_idle_sessions(
             WHERE a.scope_kind = 'agent_session'
               AND a.updated_at < clock_timestamp() - $1::bigint * interval '1 microsecond'
               AND a.reserved = 0
+              AND a.adjustments = 0
               AND NOT EXISTS (SELECT 1 FROM budget_reservations r
                                WHERE r.account_id = a.id AND r.state = 'held')
+              AND NOT EXISTS (SELECT 1 FROM budget_adjustments j WHERE j.account_id = a.id)
             ORDER BY a.updated_at
             LIMIT $2
               FOR UPDATE OF a SKIP LOCKED"#,
@@ -150,11 +154,10 @@ pub(super) async fn reclaim_idle_sessions(
              SELECT i.id
                FROM unnest($1::uuid[]) AS i(id)
               WHERE NOT EXISTS (SELECT 1 FROM budget_reservations r
-                                 WHERE r.account_id = i.id AND r.state = 'held')),
+                                 WHERE r.account_id = i.id AND r.state = 'held')
+                AND NOT EXISTS (SELECT 1 FROM budget_adjustments j WHERE j.account_id = i.id)),
            released AS (
              DELETE FROM budget_reservations r USING idle WHERE r.account_id = idle.id),
-           adjusted AS (
-             DELETE FROM budget_adjustments j USING idle WHERE j.account_id = idle.id),
            gone AS (
              DELETE FROM budget_accounts a USING idle WHERE a.id = idle.id RETURNING a.id)
            SELECT count(*) AS "deleted!" FROM gone"#,

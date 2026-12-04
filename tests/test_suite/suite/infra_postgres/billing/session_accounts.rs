@@ -7,7 +7,8 @@ use std::time::Duration;
 use litellm_app::agents::session::SessionBudgetReclaimJob;
 use litellm_app::jobs::{Job, Schedule};
 use litellm_domain::billing::SettlementBasis;
-use litellm_domain::ids::{InstanceId, OperationId};
+use litellm_domain::ids::{InstanceId, OperationId, UserId};
+use litellm_domain::limits::account::AccountKey;
 use litellm_domain::limits::{Budget, BudgetPeriod, LimitScope, ScopeKind};
 use litellm_infra_postgres::jobs::PgJobLock;
 use litellm_ports::billing::{
@@ -115,6 +116,23 @@ async fn session_account(
     accounts.first().map(|a| (a.1, a.2))
 }
 
+/// `(settled operations, summed spend event cost)`: what the session's calls left in the ledger.
+async fn ledger_evidence(l: &Ledger) -> (i64, rust_decimal::Decimal) {
+    let operations = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM billing_operations WHERE state = 'settled'"#
+    )
+    .fetch_one(&l.pool)
+    .await
+    .unwrap();
+    let cost = sqlx::query_scalar!(
+        r#"SELECT COALESCE(sum(cost), 0) AS "cost!" FROM spend_events WHERE kind = 'usage'"#
+    )
+    .fetch_one(&l.pool)
+    .await
+    .unwrap();
+    (operations, cost)
+}
+
 async fn reclaim(l: &Ledger, lease: &LeaderLease) -> u64 {
     l.repo
         .reclaim_idle_session_accounts(lease, TTL, BATCH)
@@ -136,6 +154,12 @@ async fn idle_session_account_is_deleted_once_with_its_settled_reservations() {
         assert_eq!(l.count(Table::Reservations).await, 2);
 
         let events = l.count(Table::SpendEvents).await;
+        let evidence = ledger_evidence(&l).await;
+        assert_eq!(
+            evidence.1,
+            dec("0.05"),
+            "the session's spend is in the ledger"
+        );
         idle_for(&l, "s1", 2).await;
         assert_eq!(reclaim(&l, &lease).await, 1);
         assert_eq!(session_account(&l, "s1").await, None);
@@ -146,6 +170,11 @@ async fn idle_session_account_is_deleted_once_with_its_settled_reservations() {
         );
         assert_eq!(l.reserved(ScopeKind::Team).await, dec("0"));
         assert_eq!(l.count(Table::SpendEvents).await, events);
+        assert_eq!(
+            ledger_evidence(&l).await,
+            evidence,
+            "operations, spend events and their costs are untouched by the reclaim"
+        );
         assert_eq!(
             reclaim(&l, &lease).await,
             0,
@@ -189,6 +218,46 @@ async fn activity_within_the_ttl_keeps_the_account() {
 
         idle_for(&l, "s1", 2).await;
         assert_eq!(reclaim(&l, &lease).await, 1);
+        lock.release(&lease).await.unwrap();
+        lock.close().await;
+        l.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn account_an_administrator_adjusted_keeps_its_credit_record() {
+    bounded(async {
+        let l = Ledger::open("billing_session_reclaim_adjusted", 2).await;
+        let (lock, lease, _) = leases(&l).await;
+        settled_call(&l, "s1", "0.10", "0.05").await;
+        l.repo
+            .adjust_budget(
+                AccountKey {
+                    scope: LimitScope::owner(ScopeKind::AgentSession, scope_id(&l, "s1")),
+                    period: BudgetPeriod::Total,
+                    period_start: "1970-01-01".parse().unwrap(),
+                },
+                money("0.50"),
+                "granted headroom".to_owned(),
+                UserId::new(l.tenant.user),
+                None,
+            )
+            .await
+            .unwrap();
+        idle_for(&l, "s1", 2).await;
+        assert_eq!(reclaim(&l, &lease).await, 0, "the credit record is kept");
+        let credits = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM budget_adjustments j
+                 JOIN budget_accounts a ON a.id = j.account_id
+                WHERE a.scope_kind = 'agent_session' AND a.scope_id = $1"#,
+            scope_id(&l, "s1")
+        )
+        .fetch_one(&l.pool)
+        .await
+        .unwrap();
+        assert_eq!(credits, 1);
         lock.release(&lease).await.unwrap();
         lock.close().await;
         l.close().await;
