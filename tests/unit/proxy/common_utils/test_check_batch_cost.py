@@ -2495,6 +2495,25 @@ class TestBatchCostAttribution:
         assert metadata["tags"] == ["env:prod"]
 
     @pytest.mark.asyncio
+    async def test_metadata_carries_the_creating_keys_project(self):
+        """A batch created by a project key bills to that project, so the cost event names
+        the project and its alias like the creating request did."""
+        from types import SimpleNamespace
+
+        instance = self._instance(
+            key_row=SimpleNamespace(
+                key_alias="prod-key",
+                project_id="project-1",
+                litellm_project_table=SimpleNamespace(project_alias="Project One"),
+            ),
+        )
+
+        metadata = await instance.batch_metadata(self._job(), "batch-1")
+
+        assert metadata["user_api_key_project_id"] == "project-1"
+        assert metadata["user_api_key_project_alias"] == "Project One"
+
+    @pytest.mark.asyncio
     async def test_metadata_tolerates_legacy_row_without_columns(self):
         """Rows created before the columns existed carry only created_by/team_id and must
         still produce an attributed row rather than raising."""
@@ -2973,6 +2992,7 @@ class TestPollPageStarvation:
                 created_at=now - age,
                 updated_at=now,
                 status="in_progress",
+                file_object={},
             )
             for name, age in (("old", timedelta(days=3)), ("new", timedelta(hours=1)))
         )
@@ -2999,6 +3019,7 @@ class TestPollPageStarvation:
                 created_at=now - age,
                 updated_at=now,
                 status="in_progress",
+                file_object={},
             )
             for name, age in ages.items()
         )
@@ -3892,6 +3913,30 @@ class TestMultiPodBatchCostClaim:
         assert journal == ["fetch", "claim", "bill"]
         assert row.batch_processed is True
         await self._run_deletion_guard(prisma, _CLAIM_OUTPUT_FILE_ID)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("has_batch_processed_column", (True, False))
+    async def test_billing_a_batch_keeps_the_endpoint_it_was_created_for(self, has_batch_processed_column: bool) -> None:
+        from litellm.types.utils import LiteLLMBatch
+
+        row: Final = _FakeManagedObjectRow()
+        row.file_object = LiteLLMBatch(
+            id="batch-456",
+            status="in_progress",
+            input_file_id="file-input-1",
+            endpoint="/v1/embeddings",
+            completion_window="24h",
+            created_at=1,
+            object="batch",
+        ).model_dump_json()
+        instance: Final = self._instance(self._prisma(row, []), self._router())
+        instance._has_batch_processed_column = has_batch_processed_column
+
+        with self._billing_patches([]):
+            await instance.check_batch_cost()
+
+        assert row.status == "complete"
+        assert json.loads(row.file_object)["endpoint"] == "/v1/embeddings"
 
     @pytest.mark.asyncio
     async def test_schema_without_batch_processed_still_bills(self):

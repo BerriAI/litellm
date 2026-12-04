@@ -1,6 +1,7 @@
 import asyncio
 import time
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -13,11 +14,14 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import Request
 
+import litellm
 from litellm import Router
+from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
+from litellm_enterprise.enterprise_callbacks.send_emails.smtp_email import SMTPEmailLogger
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.redis_batch import request_redis_batch_scope
 from litellm.llms.custom_httpx.httpx_handler import HTTPHandler
-from litellm.models.team import LiteLLM_TeamTableCachedObj
+from litellm.models.team import LiteLLM_TeamTableCachedObj, Member
 from litellm.models.user import LiteLLM_UserTable
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_JWTAuth, LiteLLM_TeamTable
@@ -25,19 +29,32 @@ from litellm.proxy.auth import core
 from litellm.proxy.auth import denial as auth_denial
 from litellm.proxy.auth import jwt as proxy_jwt
 from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
-from litellm.proxy.auth.host.facts import AliasMissing, EndUserRow, RegisteredAgentFacts, TeamMissing
+from litellm.proxy.auth.host.facts import (
+    AliasMissing,
+    EndUserRow,
+    FoundTeam,
+    RegisteredAgentFacts,
+    TeamMissing,
+)
 from litellm.proxy.auth.host.python import AgentLookup, HttpCall, NoRegisteredAgents, PythonAuthHost, SharedFetches
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-from litellm.proxy.hooks.model_max_budget_limiter import PROXY_VirtualKeyModelMaxBudgetLimiter
+from litellm.proxy.auth.host import identity as auth_identity
+from litellm.proxy.hooks.model_max_budget_limiter import (
+    PROXY_VirtualKeyModelMaxBudgetLimiter,
+    model_budget_spend_cache_key,
+)
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.redis.stores.spend_counters import SpendCounterStore
 from litellm.redis.stores.router_cooldowns import RouterCooldownStore
 from litellm.router_utils.cooldown_cache import CooldownCache
-from litellm.rust_bridge._native import RustAuth, RustAuthSettings, RustIdentity
+from litellm.rust_bridge._rust import RustAuth, RustAuthSettings, RustDenial, RustIdentity
 from litellm.types.agents import AgentResponse
+from litellm.types.integrations.slack_alerting import Litellm_EntityType
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.proxy.auth.user_roles import LitellmUserRoles
 from tests.unit.caching.redis_batch_double import FakeNatives, fake_send
+from tests.unit.proxy.auth import test_budget_refusal_alert as refusal_tests
 from tests.unit.proxy.rust_auth_stores import FakeTeamStore, RustAuthStores, install_rust_auth_stores
 from tests.unit.redis.stores.auth_cache_double import shared_cache
 from tests.unit.redis.stores.test_router_cooldowns import FakeCooldowns
@@ -45,6 +62,7 @@ from tests.unit.redis.stores.test_router_cooldowns import FakeCooldowns
 JWKS_URL: Final = "https://idp.example/jwks"
 JWT_AUTH: Final = LiteLLM_JWTAuth(user_id_jwt_field="sub")
 SIGNING_KEY: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+store: Final = refusal_tests.store
 
 
 def _request(path: str) -> Request:
@@ -89,6 +107,68 @@ def _host(
         shared_fetches=shared_fetches or SharedFetches(),
         api_key=api_key,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cached,spent,inference,threshold,soft,owners", [
+    (0, 100, True, "100", None, 1),
+    (0, 100, True, "50", None, 2),
+    (0, 85, True, None, None, 1),
+    (0, 79, True, None, None, 0),
+    (85, 100, False, None, None, 1),
+    (0, 100, True, None, None, 1),
+    (60, 60, True, None, 50, 1),
+    (85, 85, True, None, 50, 2),
+])
+async def test_key_budget_dispatch_preserves_spend_and_one_sender_per_email_event(
+    store: SpendCounterStore, monkeypatch: pytest.MonkeyPatch, cached: float, spent: float,
+    inference: bool, threshold: str | None, soft: float | None, owners: int,
+) -> None:
+    smtp: Final = MagicMock()
+    monkeypatch.setattr("smtplib.SMTP", smtp)
+    monkeypatch.setenv("SMTP_HOST", "smtp.example.test")
+    monkeypatch.setenv("SMTP_SENDER_EMAIL", "alerts@example.test")
+    monkeypatch.setenv("SMTP_TLS", "False")
+    monkeypatch.setattr(litellm, "default_key_max_budget_alert_emails", None)
+    store.set_local("spend:key:budget-key", spent)
+    host: Final = _host()
+    sender: Final = SlackAlerting(alerting=["email"])
+    sender.periodic_started = True
+    host.proxy_logging_obj.alerting = ["email"]
+    host.proxy_logging_obj.slack_alerting_instance = sender
+    host.proxy_logging_obj.email_logging_instance = SMTPEmailLogger()
+    key: Final = UserAPIKeyAuth(
+        token="budget-key", spend=cached, max_budget=100, soft_budget=soft,
+        metadata={"max_budget_alert_emails": {threshold: ["configured@example.test"]}} if threshold else {},
+    )
+    refused: Final = inference and spent >= 100
+    with pytest.raises(litellm.BudgetExceededError) if refused else nullcontext():
+        await host.key_budgets(key, LiteLLM_UserTable(user_id="owner", user_email="owner@example.test"), inference)
+    for coroutine in ("ProxyLogging.budget_alerts", "send_email"):
+        await asyncio.gather(*(task for task in asyncio.all_tasks() if task.get_coro().__qualname__ == coroutine))
+    messages: Final = smtp.return_value.__enter__.return_value.send_message.call_args_list
+    assert sorted(call.kwargs["to_addrs"] for call in messages) == (
+        ["configured@example.test"] * bool(threshold) + ["owner@example.test"] * owners
+    )
+    bodies: Final = tuple(call.kwargs["msg"].get_payload()[0].get_payload(decode=True).decode() for call in messages)
+    assert sum("API requests will be rejected until" in body for body in bodies) == int(refused and threshold != "100")
+    expected_spend: Final = f"<b>Current Spend:</b> ${spent if inference else cached}"
+    assert all(expected_spend in body for body in bodies if "<b>Current Spend:" in body)
+    assert key.spend == cached
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spent,refused", [(50, False), (110, True)])
+async def test_malformed_percentage_alert_config_never_changes_key_admission(
+    store: SpendCounterStore, monkeypatch: pytest.MonkeyPatch, spent: float, refused: bool
+) -> None:
+    monkeypatch.setattr(litellm, "default_key_max_budget_alert_emails", None)
+    store.set_local("spend:key:budget-key", spent)
+    key: Final = UserAPIKeyAuth(
+        token="budget-key", spend=0, max_budget=100, metadata={"max_budget_alert_emails": "ops@example.test"}
+    )
+    with pytest.raises(litellm.BudgetExceededError) if refused else nullcontext():
+        await _host().key_budgets(key, None, True)
 
 
 @pytest.mark.asyncio
@@ -249,7 +329,7 @@ async def test_admin_scope_authorizes_a_proxy_admin_from_the_fetched_jwks() -> N
         _token({"sub": "admin-1", "scope": "litellm_proxy_admin"}), "/key/generate", UserApiKeyCache(), jwks
     )
 
-    assert not outcome.denied
+    assert not outcome.is_denied
     identity: Final = outcome.identity
     assert isinstance(identity, RustIdentity.Jwt)
     assert identity.is_proxy_admin is True
@@ -282,7 +362,7 @@ async def test_concurrent_requests_share_one_jwks_fetch() -> None:
         _authorize(token, "/key/generate", cache, jwks, shared_fetches),
     )
 
-    assert not any(outcome.denied for outcome in outcomes)
+    assert not any(outcome.is_denied for outcome in outcomes)
     assert jwks.fetches == 1
 
 
@@ -370,7 +450,7 @@ async def test_a_token_signed_by_another_key_is_denied_with_the_proxy_message() 
 
     outcome: Final = await _authorize(forged, "/key/generate", UserApiKeyCache(), _Jwks())
 
-    assert outcome.denied
+    assert outcome.is_denied
     with pytest.raises(Exception, match="Validation fails"):
         auth_denial.raise_denial(outcome)
 
@@ -486,6 +566,34 @@ async def test_a_refused_userinfo_call_fails_with_the_endpoints_status() -> None
 @pytest.mark.asyncio
 async def test_a_team_alias_cannot_be_resolved_without_a_database() -> None:
     assert await _host().team_by_alias("platform") == AliasMissing.NO_DB
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("by_alias", [False, True], ids=["team-id", "team-alias"])
+async def test_jwt_projects_only_the_effective_member_from_the_team_it_read(by_alias: bool) -> None:
+    cache: Final = UserApiKeyCache()
+    key: Final = AuthObject.team_alias("platform") if by_alias else AuthObject.team("team-a")
+    caller: Final = Member(user_id="canonical-user", role="admin")
+    roster: Final = [Member(user_id="claim-subject", role="user"), caller]
+    team: Final = LiteLLM_TeamTableCachedObj(team_id="team-a", team_alias="platform", members_with_roles=roster)
+    await cache.async_set_cache(key, team, model_type=LiteLLM_TeamTableCachedObj)
+    host: Final = _host(cache=cache, prisma_client=MagicMock(spec=PrismaClient))
+
+    result: Final = await host.team_by_alias("platform") if by_alias else await host.team("team-a", upsert=False)
+    assert isinstance(result, FoundTeam)
+    assert (result.row.members_with_roles, result.facts.members) == ([], ())
+    assert result.facts.roster is not None
+    cache.delete_local(key.key)
+    replacement: Final = team.model_copy(update={"members_with_roles": roster[:1]})
+    await cache.async_set_cache(key, replacement, model_type=LiteLLM_TeamTableCachedObj)
+
+    first: Final = await host.bind_team_member(result.row, result.facts.roster, "canonical-user")
+    assert (first.row.members_with_roles, first.facts.members) == ([caller], ("canonical-user",))
+    first.row.members_with_roles[0].role = "user"
+    second: Final = await host.bind_team_member(result.row, result.facts.roster, "canonical-user")
+    missing: Final = await host.bind_team_member(result.row, result.facts.roster, "nonmember")
+    assert second.row.members_with_roles == [caller]
+    assert missing.facts.members == ()
 
 
 @pytest.mark.asyncio
@@ -607,3 +715,58 @@ async def test_the_auth_prefetch_reads_from_the_proxy_router_current_when_it_rea
     await _run(prefetch, replace(_host(request_data={"model": "claude"}, cache=cache), llm_router=captured))
 
     assert (_declared(captured_handle), _declared(current_handle)) == ([], [frozenset({"dep-a"})])
+
+
+_MODEL_BUDGET: Final = {"gpt-a": {"budget_limit": 1.0, "time_period": "1mo"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("spend", "price", "refused"),
+    [(5.0, 1e-6, True), (0.25, 1e-6, False), (5.0, 0.0, False)],
+    ids=["over_budget", "within_budget", "over_budget_on_a_free_model"],
+)
+async def test_a_jwt_user_over_its_model_budget_is_refused_and_one_within_it_carries_the_budget(
+    spend: float, price: float, refused: bool
+) -> None:
+    cache: Final = UserApiKeyCache()
+    await cache.async_set_cache(
+        key=AuthObject.user("u1"),
+        value=LiteLLM_UserTable(user_id="u1", user_role="internal_user", model_max_budget=_MODEL_BUDGET),
+        model_type=LiteLLM_UserTable,
+    )
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+    await limiter.dual_cache.async_set_cache(
+        key=model_budget_spend_cache_key(Litellm_EntityType.USER, "u1", "gpt-a", "1mo"), value=spend, ttl=600
+    )
+    token: Final = _token({"sub": "u1"})
+    host: Final = replace(
+        _host(request_data={"model": "gpt-a"}, cache=cache, http_handler=_Jwks(), api_key=token),  # pyright: ignore[reportArgumentType]  # serves only the GET the host makes
+        model_max_budget_limiter=limiter,
+        llm_router=Router(
+            model_list=[
+                {
+                    "model_name": "gpt-a",
+                    "litellm_params": {
+                        "model": "openai/gpt-a",
+                        "input_cost_per_token": price,
+                        "output_cost_per_token": price,
+                    },
+                }
+            ]
+        ),
+    )
+    settings: Final = RustAuthSettings(
+        {"enable_jwt_auth": True}, JWT_AUTH, core.HostFacts(master_key=None, premium=True, has_db=True)
+    )
+
+    outcome: Final = await core.drive(
+        RustAuth.authenticate_jwt(core.request(token, "/chat/completions", "POST", model="gpt-a"), settings), host
+    )
+
+    if refused:
+        assert isinstance(outcome.denial, RustDenial.BudgetExceeded)
+        assert (outcome.denial.entity_type, outcome.denial.entity_id) == ("user", "u1")
+        return
+    projected: Final = await auth_identity.project(outcome, host)
+    assert (projected.user_id, projected.user_model_max_budget) == ("u1", _MODEL_BUDGET)

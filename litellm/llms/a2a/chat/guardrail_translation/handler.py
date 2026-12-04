@@ -13,7 +13,7 @@ A2A Protocol Format:
 import json
 from collections.abc import Mapping, Sequence
 from functools import reduce
-from typing import TYPE_CHECKING, Any, Final, Optional, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Final, Literal, Optional, Protocol, runtime_checkable
 
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
@@ -73,6 +73,12 @@ class _A2ATextPart(TypedDict, total=False):
     text: ReadOnly[str]
 
 
+class _A2AResult(Protocol):
+    def __contains__(self, key: object, /) -> bool: ...
+
+    def __getitem__(self, key: Literal["parts"], /) -> Sequence[_A2ATextPart]: ...
+
+
 class A2AGuardrailHandler(BaseTranslation):
     """
     Handler for processing A2A Protocol messages with guardrails.
@@ -91,7 +97,7 @@ class A2AGuardrailHandler(BaseTranslation):
         data: dict,
         guardrail_to_apply: "CustomGuardrail",
         litellm_logging_obj: Optional["LiteLLMLoggingObj"] = None,
-    ) -> dict:
+    ) -> dict[str, object]:
         """
         Process A2A input messages by applying guardrails to text content.
 
@@ -161,7 +167,7 @@ class A2AGuardrailHandler(BaseTranslation):
         guardrail_to_apply: "CustomGuardrail",
         litellm_logging_obj: Optional["LiteLLMLoggingObj"] = None,
         user_api_key_dict: Optional["UserAPIKeyAuth"] = None,
-        request_data: dict | None = None,
+        request_data: dict[str, object] | None = None,
     ) -> object:
         """
         Process A2A output response by applying guardrails to text content.
@@ -256,7 +262,7 @@ class A2AGuardrailHandler(BaseTranslation):
         guardrail_to_apply: "CustomGuardrail",
         litellm_logging_obj: Optional["LiteLLMLoggingObj"] = None,
         user_api_key_dict: Optional["UserAPIKeyAuth"] = None,
-        request_data: dict | None = None,
+        request_data: dict[str, object] | None = None,
     ) -> list[object]:
         """
         Process A2A streaming output by applying guardrails to accumulated text.
@@ -386,7 +392,7 @@ class A2AGuardrailHandler(BaseTranslation):
 
     def _extract_texts_from_result(
         self,
-        result: dict[str, Any],
+        result: _A2AResult,
         texts_to_check: list[str],
         task_mappings: list[tuple[tuple[str, ...], int]],
     ) -> None:

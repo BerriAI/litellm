@@ -60,7 +60,7 @@ impl AuditLogRepository {
     async fn insert_rows(&self, call: Call, rows: &[NewAuditLog]) -> Result<(), litellm_db::Error> {
         self.database
             .run(call, || async {
-                let mut session = self.database.session(Side::Writer).await?;
+                let mut session = self.database.open_session(Side::Writer).await?;
                 queries::insert_audit_logs(session.executor(), rows).await
             })
             .await

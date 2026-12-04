@@ -27,6 +27,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.routing_common_utils import is_proxy_admin_request
 from litellm.litellm_core_utils.total_deadline import enforce_total_timeout_scope
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
+from litellm.proxy.auth.auth_utils import model_name_holds_a_newline
 from litellm.proxy.openai_files_endpoints.common_utils import (
     TeamProviderDeployment,
     carries_explicit_credentials,
@@ -355,6 +356,84 @@ class ProxyMissingParamWithoutLoadedModelError(ProxyMissingRequiredParamError):
     pass
 
 
+@dataclass(frozen=True, slots=True)
+class BodyParamShape:
+    accepted: tuple[type, ...]
+    description: str
+    null_allowed: bool = True
+
+
+_ARRAY: Final = BodyParamShape(accepted=(list,), description="an array")
+_REQUIRED_ARRAY: Final = BodyParamShape(accepted=(list,), description="an array", null_allowed=False)
+# A single input item object is still accepted because the bridged providers wrap it into a one-item list.
+_RESPONSES_INPUT: Final = BodyParamShape(accepted=(str, list, Mapping), description="a string or an array")
+
+BODY_PARAM_SHAPES_BY_ROUTE: Final[Mapping[str, Mapping[str, BodyParamShape]]] = MappingProxyType(
+    {
+        "acompletion": MappingProxyType({"messages": _ARRAY}),
+        "anthropic_messages": MappingProxyType({"messages": _REQUIRED_ARRAY}),
+        "aresponses": MappingProxyType({"input": _RESPONSES_INPUT}),
+    }
+)
+
+
+def _json_type_description(value: object) -> str:
+    match value:
+        case None:
+            return "null"
+        case bool():
+            return "a boolean"
+        case int():
+            return "an integer"
+        case float():
+            return "a decimal"
+        case str():
+            return "a string"
+        case list():
+            return "an array"
+        case Mapping():
+            return "an object"
+        case _:
+            return type(value).__name__
+
+
+class ProxyMistypedBodyParamError(ProxyException):
+    def __init__(self, route: str, param: str, expected: str, received: object) -> None:
+        super().__init__(
+            message=(
+                f"{route}: Invalid type for '{param}': expected {expected}, "
+                f"but got {_json_type_description(received)} instead."
+            ),
+            type="invalid_request_error",
+            param=param,
+            code=status.HTTP_400_BAD_REQUEST,
+        )
+
+
+def _fits(value: object, shape: BodyParamShape) -> bool:
+    return isinstance(value, shape.accepted) or (value is None and shape.null_allowed)
+
+
+def raise_if_body_param_mistyped(route_type: str, data: Mapping[str, object]) -> None:
+    mistyped: Final = next(
+        (
+            (param, shape)
+            for param, shape in BODY_PARAM_SHAPES_BY_ROUTE.get(route_type, MappingProxyType({})).items()
+            if param in data and not _fits(data[param], shape)
+        ),
+        None,
+    )
+    if mistyped is None:
+        return
+    param, shape = mistyped
+    raise ProxyMistypedBodyParamError(
+        route=ROUTE_ENDPOINT_MAPPING.get(route_type, route_type),
+        param=param,
+        expected=shape.description,
+        received=data.get(param),
+    )
+
+
 class ProxyCommaSeparatedModelsStreamError(ProxyException):
     def __init__(self) -> None:
         super().__init__(
@@ -495,6 +574,17 @@ def _validated_deployment_litellm_params(deployment: Mapping[str, object]) -> di
         return None
 
 
+def raise_if_a_model_name_holds_a_newline(route_type: str, data: Mapping[str, object]) -> None:
+    model: Final = data.get("model")
+    if not model_name_holds_a_newline(model):
+        return
+    raise ProxyModelNotFoundError(
+        route=ROUTE_ENDPOINT_MAPPING.get(route_type, route_type),
+        model_name=str(model),
+        retryable_with_model_read_through=False,
+    )
+
+
 def raise_if_required_body_param_missing(
     route_type: str,
     data: Mapping[str, object],
@@ -524,7 +614,7 @@ def endpoint_unsupported_by_model(
     if not isinstance(model, str) or llm_router is None:
         return False
     metadata: Final = data.get("metadata")
-    request_kwargs: Final = {
+    request_kwargs: Final[dict[str, object]] = {
         **data,
         "metadata": {
             **(metadata if isinstance(metadata, Mapping) else {}),
@@ -603,7 +693,7 @@ def _get_shared_session_lock() -> asyncio.Lock:
     return _shared_session_lock
 
 
-async def add_shared_session_to_data(data: dict) -> None:
+async def add_shared_session_to_data(data: dict[str, object]) -> None:
     """
     Add shared aiohttp session for connection reuse (prevents cold starts).
     If the session was closed (e.g. due to network interruption or idle timeout),
@@ -845,6 +935,10 @@ def _with_team_deployment_attribution(
     }
 
 
+def per_request_router_settings(router_settings: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: router_settings[key] for key in _PER_REQUEST_ROUTER_SETTINGS if router_settings.get(key) is not None}
+
+
 def router_settings_override_updates(data: Mapping[str, object]) -> Mapping[str, object]:
     drop_params: Final = litellm.drop_params is True or normalize_drop_params(data.get("drop_params")) is True
     router_settings_override_adapter: Final = (
@@ -864,14 +958,10 @@ def router_settings_override_updates(data: Mapping[str, object]) -> Mapping[str,
     user_config: Final = _JSON_OBJECT_OR_DROPPED_ADAPTER.validate_python(data.get("user_config"))
     router_settings_from_override: Final = MappingProxyType(
         {
-            key: router_settings_override[key]
-            for key in _PER_REQUEST_ROUTER_SETTINGS
-            if router_settings_override.get(key) is not None
-            and key not in data
-            and (user_config is None or key not in user_config)
+            key: value
+            for key, value in per_request_router_settings(router_settings_override or {}).items()
+            if key not in data and (user_config is None or key not in user_config)
         }
-        if router_settings_override is not None
-        else {}
     )
     return router_settings_from_override
 
@@ -889,7 +979,7 @@ def _merge_router_settings_override(
 
 
 async def route_request(
-    data: dict,
+    data: dict[str, object],
     llm_router: LitellmRouter | None,
     user_model: str | None,
     route_type: RouteType,
@@ -942,6 +1032,7 @@ async def _route_request_single_attempt(
     router_only_settings_from_override: frozenset[str],
     user_api_key_dict: UserAPIKeyAuth | None = None,
 ) -> Awaitable[object]:
+    raise_if_a_model_name_holds_a_newline(route_type=route_type, data=data)  # pyright: ignore[reportUnknownArgumentType]  # route_request takes an untyped dict body
     raise_if_required_body_param_missing(route_type=route_type, data=data, llm_router=llm_router)
 
     await add_shared_session_to_data(data)

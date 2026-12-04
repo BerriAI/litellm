@@ -333,6 +333,37 @@ def test_bedrock_invoke_messages_transform_adds_name_when_tool_missing_name():
     assert result["tools"][0]["name"] == "litellm_unnamed_tool_0"
 
 
+def test_bedrock_invoke_messages_transform_names_only_custom_tools() -> None:
+    from litellm.types.router import GenericLiteLLMParams
+
+    cfg: Final = AmazonAnthropicClaudeMessagesConfig()
+    result: Final = cfg.transform_anthropic_messages_request(
+        model="us.anthropic.claude-sonnet-5-5",
+        messages=[{"role": "user", "content": "Take a screenshot"}],
+        anthropic_messages_optional_request_params={
+            "max_tokens": 128,
+            "tools": [
+                {"type": "computer_toolset_20260801"},
+                {"type": "browser_toolset_20260801"},
+                {"type": "text_editor_20250728"},
+                {"type": "bash_20250124", "name": "bash"},
+                {"type": "custom", "input_schema": {"type": "object", "properties": {}}},
+                {"input_schema": {"type": "object", "properties": {}}},
+            ],
+        },
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
+    )
+    assert result["tools"] == [
+        {"type": "computer_toolset_20260801"},
+        {"type": "browser_toolset_20260801"},
+        {"type": "text_editor_20250728"},
+        {"type": "bash_20250124", "name": "bash"},
+        {"type": "custom", "input_schema": {"type": "object", "properties": {}}, "name": "litellm_unnamed_tool_4"},
+        {"input_schema": {"type": "object", "properties": {}}, "name": "litellm_unnamed_tool_5"},
+    ]
+
+
 def test_bedrock_invoke_messages_skips_thinking_injection_when_already_enabled(
     local_model_cost_map,
 ):
@@ -1839,6 +1870,170 @@ def test_bedrock_invoke_transform_forwards_per_turn_control_beta_with_message_ou
 
     assert result["messages"] == messages
     assert result["anthropic_beta"].count("per-turn-control-2026-07-01") == 1
+
+
+BEDROCK_PROFILE_ARN: Final = "arn:aws:bedrock:us-east-1:000000000000:application-inference-profile/abc123"
+
+
+@pytest.mark.parametrize(
+    ("model", "litellm_params", "sent_system"),
+    [
+        pytest.param(
+            "us.anthropic.claude-opus-5-5",
+            {"drop_params": True},
+            [{"role": "system", "content": [], "output_config": {"effort": "low"}}],
+            id="model_with_per_turn_effort_keeps_it",
+        ),
+        pytest.param("us.anthropic.claude-opus-5", {"drop_params": True}, [], id="opus_5_fallback_loses_it"),
+        pytest.param("eu.anthropic.claude-sonnet-5", {"drop_params": True}, [], id="sonnet_5_fallback_loses_it"),
+        pytest.param(
+            "us.anthropic.claude-opus-5",
+            {},
+            [{"role": "system", "content": [], "output_config": {"effort": "low"}}],
+            id="without_drop_params_it_is_sent_as_is",
+        ),
+        pytest.param(
+            "us.anthropic.claude-opus-5",
+            {"drop_params": True, "model_info": {"supports_per_turn_effort": True}},
+            [{"role": "system", "content": [], "output_config": {"effort": "low"}}],
+            id="deployment_turns_it_on",
+        ),
+        pytest.param(
+            "us.anthropic.claude-opus-5-5",
+            {"drop_params": True, "model_info": {"supports_per_turn_effort": False}},
+            [],
+            id="deployment_turns_it_off",
+        ),
+    ],
+)
+def test_bedrock_invoke_sends_message_output_config_only_to_a_model_with_per_turn_effort(
+    model: str,
+    litellm_params: dict[str, object],
+    sent_system: list[dict[str, object]],
+    local_model_cost_map: None,
+    local_beta_headers_config: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bedrock takes per-turn-control-2026-07-01 on Opus 5 and Sonnet 5 and still answers 400 "Extra inputs are
+    not permitted" to a message ``output_config`` (live InvokeModel calls, us-east-1, 2026-12-02), so the
+    accepted beta must not decide whether the field is sent."""
+    from litellm.types.router import GenericLiteLLMParams
+
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    result: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
+        model=model,
+        messages=[
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "hello"},
+            {"role": "system", "content": [], "output_config": {"effort": "low"}},
+            {"role": "user", "content": "continue"},
+        ],
+        anthropic_messages_optional_request_params={
+            "max_tokens": 256,
+            "stream": False,
+            "output_config": {"effort": "high"},
+        },
+        litellm_params=GenericLiteLLMParams(**litellm_params),
+        headers={"anthropic-beta": "per-turn-control-2026-07-01"},
+    )
+
+    assert (result["messages"], result["output_config"]) == (
+        [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "hello"},
+            *sent_system,
+            {"role": "user", "content": "continue"},
+        ],
+        {"effort": "high"},
+    )
+
+
+@pytest.mark.parametrize(
+    ("base_model", "kept"),
+    [
+        pytest.param("us.anthropic.claude-opus-5-5", True, id="base_model_with_per_turn_effort"),
+        pytest.param("us.anthropic.claude-opus-5", False, id="base_model_without_per_turn_effort"),
+        pytest.param(None, False, id="no_base_model"),
+    ],
+)
+def test_bedrock_inference_profile_reads_per_turn_effort_off_its_base_model(
+    base_model: str | None, kept: bool, local_model_cost_map: None
+) -> None:
+    from litellm.llms.bedrock.common_utils import bedrock_supports_per_turn_effort
+
+    assert bedrock_supports_per_turn_effort(BEDROCK_PROFILE_ARN, {"base_model": base_model}) is kept
+
+
+SERVER_SIDE_FALLBACK_BETA: Final = "server-side-fallback-2026-06-01"
+BEDROCK_OPUS_4_1: Final = "us.anthropic.claude-opus-4-1-20250805-v1:0"
+BEDROCK_HAIKU_4_5: Final = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+
+
+@pytest.mark.parametrize(
+    ("model", "litellm_params", "expected_betas"),
+    [
+        pytest.param(BEDROCK_OPUS_4_1, {"drop_params": True}, [], id="opus_4_1_under_drop_params"),
+        pytest.param(BEDROCK_OPUS_4_1, {}, [SERVER_SIDE_FALLBACK_BETA], id="opus_4_1_without_drop_params"),
+        pytest.param(
+            f"invoke/{BEDROCK_OPUS_4_1}", {"drop_params": True}, [], id="invoke_routed_opus_4_1_under_drop_params"
+        ),
+        pytest.param(BEDROCK_HAIKU_4_5, {"drop_params": True}, [SERVER_SIDE_FALLBACK_BETA], id="haiku_4_5"),
+        pytest.param(
+            "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            {"drop_params": True},
+            [SERVER_SIDE_FALLBACK_BETA],
+            id="sonnet_4_5",
+        ),
+        pytest.param(
+            BEDROCK_HAIKU_4_5,
+            {"drop_params": True, "model_info": {"supports_server_side_fallback": False}},
+            [],
+            id="deployment_turns_it_off",
+        ),
+        pytest.param(
+            BEDROCK_OPUS_4_1,
+            {"drop_params": True, "model_info": {"supports_server_side_fallback": True}},
+            [SERVER_SIDE_FALLBACK_BETA],
+            id="deployment_turns_it_on",
+        ),
+        pytest.param(
+            BEDROCK_PROFILE_ARN,
+            {"drop_params": True, "base_model": f"bedrock/{BEDROCK_HAIKU_4_5}"},
+            [SERVER_SIDE_FALLBACK_BETA],
+            id="profile_arn_with_a_supporting_base_model",
+        ),
+        pytest.param(
+            BEDROCK_PROFILE_ARN,
+            {"drop_params": True, "base_model": BEDROCK_OPUS_4_1},
+            [],
+            id="profile_arn_with_an_opus_4_1_base_model",
+        ),
+    ],
+)
+def test_bedrock_invoke_drops_the_server_side_fallback_beta_under_drop_params_where_the_model_lacks_it(
+    local_model_cost_map: None,
+    local_beta_headers_config: None,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    litellm_params: Mapping[str, object],
+    expected_betas: list[str],
+) -> None:
+    """Bedrock Invoke answers 400 invalid beta flag to server-side-fallback-2026-06-01 on Opus 4.1 and takes it on
+    Haiku 4.5, Sonnet 4.5 and newer Claude, so drop_params drops it only where the model lacks it."""
+    from litellm.types.router import GenericLiteLLMParams
+
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    result: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        anthropic_messages_optional_request_params={"max_tokens": 256, "stream": False},
+        litellm_params=GenericLiteLLMParams(**litellm_params),
+        headers={"anthropic-beta": SERVER_SIDE_FALLBACK_BETA},
+    )
+
+    assert result.get("anthropic_beta", []) == expected_betas
 
 
 def test_bedrock_invoke_transform_converts_mid_conversation_system_for_older_claude(local_model_cost_map):
@@ -3354,7 +3549,7 @@ def test_bedrock_messages_keeps_mid_conversation_output_config_its_auto_added_be
         {"role": "user", "content": [{"type": "text", "text": "Go on"}]},
     ]
     result: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
-        model="anthropic.claude-opus-4-8-v1:0",
+        model="us.anthropic.claude-opus-5-5",
         messages=messages,
         anthropic_messages_optional_request_params={"max_tokens": 4096},
         litellm_params=GenericLiteLLMParams(drop_params=True),
