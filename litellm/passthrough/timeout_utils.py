@@ -6,6 +6,7 @@ from typing import Final, SupportsFloat, SupportsIndex
 from pydantic import TypeAdapter
 from typing_extensions import Buffer
 
+from litellm.litellm_core_utils.completion_timeout import CompletionTimeout
 from litellm.litellm_core_utils.request_timeout_resolver import (
     get_configured_request_timeout,
     get_service_tier_timeout,
@@ -88,5 +89,8 @@ def resolve_llm_passthrough_timeout(
         router_timeout,
         get_configured_request_timeout(),
     )
-    winner: Final = next((val for val in candidates if val is not None), None)
+    winner: Final = next(
+        (val for val in candidates if val is not None and not CompletionTimeout.is_blank(val)),
+        None,
+    )
     return resolve_pass_through_request_timeout() if winner is None else _SECONDS.validate_python(winner)
