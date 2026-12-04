@@ -343,8 +343,12 @@ def test_a_provider_bad_request_on_the_queue_route_keeps_its_own_message(
 
 @pytest.mark.parametrize(
     "body_tags,caller_tags",
-    [(None, ("header-tag",)), (["body-tag", "header-tag"], ("header-tag", "body-tag"))],
-    ids=["header_tags", "header_and_body_tags"],
+    [
+        (None, ("header-tag",)),
+        (["body-tag"], ("header-tag", "body-tag")),
+        (["body-tag", "header-tag"], ("header-tag", "body-tag")),
+    ],
+    ids=["header_tags", "header_and_body_tags", "header_tag_repeated_in_body"],
 )
 def test_queued_chat_carries_key_team_and_caller_tags_and_the_budget_reservation(
     client: TestClient,
