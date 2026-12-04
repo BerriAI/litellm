@@ -58,6 +58,10 @@ def _rate_limited_names(name: str, llm_router: RegistryReader) -> frozenset[str]
 
 
 def _model_rate_limits(valid_token: UserAPIKeyAuth) -> Iterator[Mapping[str, object]]:
+    if valid_token.customer_hierarchy is not None:
+        for scope in valid_token.customer_hierarchy.scopes:
+            yield scope.model_rpm_limit or {}
+            yield scope.model_tpm_limit or {}
     for bucket in (
         scope_metadata(valid_token),
         valid_token.team_metadata,

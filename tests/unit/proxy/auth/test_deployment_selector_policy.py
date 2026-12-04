@@ -29,6 +29,7 @@ from litellm.proxy.hooks.model_max_budget_limiter import (
 from litellm.proxy.policy_engine.attachment_registry import get_attachment_registry
 from litellm.proxy.policy_engine.policy_registry import get_policy_registry
 from litellm.proxy.request_auth_context import REQUEST_AUTH
+from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyAuth, CustomerScopeAuth
 from litellm.types.proxy.auth.user_api_key_auth import DeploymentSelector
 from litellm.types.proxy.policy_engine import PolicyMatchContext
 
@@ -292,6 +293,10 @@ def _key(**fields: object) -> UserAPIKeyAuth:
     return UserAPIKeyAuth(api_key="hashed", models=["group-a", "group-b"], **fields)
 
 
+def _customer_key(scope: CustomerScopeAuth) -> UserAPIKeyAuth:
+    return _key(customer_hierarchy=CustomerHierarchyAuth(scopes=(scope,)))
+
+
 async def _no_budgeted_groups(names: Sequence[str]) -> Sequence[str]:
     return ()
 
@@ -301,6 +306,16 @@ async def _no_budgeted_groups(names: Sequence[str]) -> Sequence[str]:
     ("token", "router"),
     [
         pytest.param(_key(), _two_names(guardrails=["pii"]), id="the same guardrail on both names"),
+        pytest.param(
+            _customer_key(CustomerScopeAuth(key="customer_org", entity_id="org", model_rpm_limit={"name-a": 3})),
+            _two_names(),
+            id="customer organization rpm on the first public name",
+        ),
+        pytest.param(
+            _customer_key(CustomerScopeAuth(key="app", entity_id="app", model_tpm_limit={"name-b": 300})),
+            _two_names(),
+            id="app tpm on the second public name",
+        ),
         pytest.param(_key(model_max_budget={"name-*": BUDGET}), _two_names(), id="one budget account for both names"),
         pytest.param(_key(model_max_budget={"name-b": BUDGET}), _two_names(), id="a key budget on one name"),
         pytest.param(_key(model_max_budget={"name-b": {"rpm_limit": 5}}), _two_names(), id="rpm-only budget entry"),
@@ -354,6 +369,13 @@ async def test_several_public_names_are_refused_when_an_access_group_that_grants
     ("selector", "token", "router", "expected_denial"),
     [
         pytest.param(BOTH, _key(), _two_names(), None, id="no control on either name"),
+        pytest.param(
+            BOTH,
+            _customer_key(CustomerScopeAuth(key="customer_org", entity_id="org", model_rpm_limit={"name-c": 3})),
+            _two_names(),
+            None,
+            id="customer rate limit only on an unrelated public name",
+        ),
         pytest.param(
             BOTH, _key(model_max_budget={"name-c": BUDGET}), _two_names(), None, id="a budget on another name"
         ),
