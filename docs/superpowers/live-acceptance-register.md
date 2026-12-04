@@ -1118,7 +1118,7 @@ P8 的 live 欠账汇总。代码与用例已写全的行缺环境变量时 skip
 | jina_ai embeddings 与 rerank | Jina 密钥 | 各模型接受哪些 embeddings 参数按模型而定，不合法的组合由上游拒绝，失败请求是否免费文档没写，rerank 用量按 token 读取、读不出时按准入上界结算 |
 | tavily、exa_ai、firecrawl、linkup、parallel_ai、you_com、fastcrw 搜索 | 各自密钥 | 一次查询计一个单位，不读厂商的 credits 与 costDollars，linkup 的 `depth` 固定 standard，exa_ai 的流式与 `outputSchema`、firecrawl 的 `scrapeOptions` 未声明，除 tavily 与 exa_ai 外的错误码表只有部分文档，fastcrw 的错误与用量未文档 |
 | 未实现：bing_grounding | Azure 凭证 | 一次调用计搜索与部署 token 两个单位，后者无目录价格（google_pse 与 duckduckgo 见 §76） |
-| 未实现：s3_vectors、milvus | 各自密钥 | 向量端口形状未核实（用户裁定）；mongodb、opensearch、valkey 缺查询嵌入接缝，见 §76 |
+| ~~未实现：s3_vectors、milvus~~ | 各自密钥 | **[用户裁定 2026-12-04：已按 Python 参考实现只读检索，见 §107]** |
 
 ## 70. P5 搜索适配器的计费订正（安全评审发现，按推荐项处理）
 
@@ -1480,5 +1480,18 @@ google_pse、duckduckgo、gdc、pg_vector 与 snowflake 的 `/messages` 来自�
 
 | 用例 | 变量 | 说明 |
 |---|---|---|
-| 未实现：mongodb、opensearch、valkey | 各自凭证 | DESIGN-GAP：参考实现是对既有集合或索引的检索，网关先做查询嵌入；`VectorStoresProvider` 无查询嵌入接缝，也无登记既有索引的办法 |
+| ~~未实现：mongodb、opensearch、valkey~~ | 各自凭证 | **[用户裁定 2026-12-04：已补查询嵌入接缝并实现只读检索，见 §107]** |
 | 未实现：anthropic_text | Anthropic 密钥 | 参考基线价格表无 claude-2 与 claude-instant-1 文本模型价格，无价则准入拒绝 |
+
+## 107. 向量检索接缝与 Bedrock 知识库（2026-12-04，Python 参考，未录制）
+
+**[用户裁定 2026-12-04：第 24 条与第 25 条的向量库部分，按 Python 参考实现只读检索]** mongodb、opensearch、valkey、milvus、s3_vectors 与 Bedrock 知识库的请求形状来自参考基线 `a713ed6bab` 的 Python 实现（`litellm/llms/<provider>/vector_stores/transformation.py`），用例只对本机假服务核对请求，答复由测试写出，不声称是厂商字节。查询嵌入是调用方的子调用，用部署声明的 `embedding_model`，其价格与准入走 embeddings 的既有路径。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| mongodb sidecar 检索 | sidecar 地址与 Bearer 密钥，既有 Atlas 集合与向量索引 | sidecar 是参考实现的 BETA 服务，答复形状（OpenAI 形检索页）与 `timeout_ms` 语义未核实；`mongodb_num_candidates` 缺省为结果数的 10 倍落在 100 至 10000 |
+| opensearch knn 检索 | AWS 身份（`es` 或 `aoss`），既有 k-NN 索引 | knn 查询体、`_source.excludes` 与命中字段映射未核实；Serverless 按账户端点需要集合头而被拒；basic 认证未实现 |
+| valkey `FT.SEARCH` | 服务器地址与密码，既有带向量字段的索引 | KNN 表达式、`DIALECT 2`、距离转分数 `1 - vector_distance` 未核实；`rediss` 走平台根证书校验，明文 `redis` 只给平台部署连回环或允许的私网，托管服务（证书主机名与 SNI）待实机核对 |
+| milvus 检索 | Milvus 或 Zilliz 端点与 Bearer 密钥，既有集合 | 向量字段与文本字段由部署给出；`code` 非 0 的错误码表、`distance` 的方向（越大越近或越小越近随度量而定）未核实 |
+| s3_vectors `QueryVectors` | AWS 身份（`s3vectors`），既有向量桶与索引 | 只保留带 `metadata.source_text` 的命中，`topK` 缺省 5，分数 `1 - distance` 截在 0 至 1；元数据字段名沿用参考实现写入时的约定，未核实 |
+| Bedrock 知识库 Retrieve | AWS 身份（`bedrock`），既有知识库 | 过滤运算符映射与 `andAll`/`orAll` 至少两个元素的规则来自参考实现与 AWS 文档描述，未对实机核对；命中的 `x-amz-bedrock-kb-*` 元数据键未核实 |

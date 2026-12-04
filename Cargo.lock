@@ -4992,6 +4992,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "litellm-infra-providers-vector"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "http",
+ "litellm-domain",
+ "litellm-infra-http",
+ "litellm-infra-providers-core",
+ "litellm-ports",
+ "litellm-protocol",
+ "litellm-util",
+ "redis",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "litellm-infra-redis"
 version = "0.1.0"
 dependencies = [
@@ -5242,6 +5265,7 @@ dependencies = [
  "litellm-infra-providers-media",
  "litellm-infra-providers-native",
  "litellm-infra-providers-openai",
+ "litellm-infra-providers-vector",
  "litellm-infra-redis",
  "litellm-infra-sandbox-client",
  "litellm-infra-secrets",
@@ -5332,6 +5356,7 @@ dependencies = [
  "litellm-infra-providers-media",
  "litellm-infra-providers-native",
  "litellm-infra-providers-openai",
+ "litellm-infra-providers-vector",
  "litellm-infra-redis",
  "litellm-infra-sandbox-client",
  "litellm-infra-secrets",

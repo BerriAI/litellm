@@ -1427,6 +1427,63 @@ pub trait VectorStoresProvider: Provider {
         store: &'a ProviderResourceRef,
         call: Call<'a, vector_stores::SearchRequest>,
     ) -> UnaryResult<'a, vector_stores::SearchResponse>;
+
+    /// Whether the provider searches by a query vector the gateway computes, with the embedding
+    /// model the deployment declares in [`PARAM_EMBEDDING_MODEL`] (user ruling 2026-12-04 #24).
+    /// Such a store is searched only through [`VectorStoresProvider::search_vector_on`].
+    fn searches_by_vector(&self) -> bool {
+        false
+    }
+
+    /// The search of a store whose provider does not embed the query. A provider that embeds it
+    /// itself refuses it before anything is sent.
+    fn search_vector_on<'a>(
+        &'a self,
+        _store: &'a ProviderResourceRef,
+        _call: Call<'a, VectorQuery>,
+    ) -> UnaryResult<'a, vector_stores::SearchResponse> {
+        Box::pin(std::future::ready(Err(UpstreamError {
+            class: UpstreamErrorClass::BadRequest,
+            status: None,
+            provider_code: None,
+            retry_after: None,
+            sent: false,
+        })))
+    }
+}
+
+/// Deployment parameter of a store searched by a gateway query vector: the model group the
+/// gateway embeds the query with, the one that produced the vectors of the store.
+pub const PARAM_EMBEDDING_MODEL: &str = "embedding_model";
+
+/// A search by a query vector: the client's request, the query text the vector was computed from
+/// (the strings of `request.query` joined by a space) and the vector. The embedding was admitted
+/// and settled as a call of the caller before the provider sees this.
+#[derive(Clone, Debug)]
+pub struct VectorQuery {
+    pub request: vector_stores::SearchRequest,
+    pub text: String,
+    pub vector: Vec<f32>,
+}
+
+impl VectorQuery {
+    /// The longest query text a store searched by vector takes, in characters.
+    pub const MAX_TEXT_CHARS: usize = 32_000;
+
+    /// The query text of `request`: a string, or the strings of an array joined by a space.
+    /// `None` for a query that is not text, is blank or is over [`Self::MAX_TEXT_CHARS`].
+    pub fn text_of(request: &vector_stores::SearchRequest) -> Option<String> {
+        let text = match &request.query {
+            serde_json::Value::String(text) => text.clone(),
+            serde_json::Value::Array(items) => items
+                .iter()
+                .map(serde_json::Value::as_str)
+                .collect::<Option<Vec<_>>>()?
+                .join(" "),
+            _ => return None,
+        };
+        (!text.trim().is_empty() && text.chars().count() <= Self::MAX_TEXT_CHARS).then_some(text)
+    }
 }
 
 pub trait SkillsProvider: Provider {

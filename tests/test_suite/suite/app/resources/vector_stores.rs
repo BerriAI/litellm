@@ -32,7 +32,7 @@ use litellm_ports::provider::{
     Call, Capabilities, Created, DeleteOutcome, DeploymentView, FamilyPorts, FilesProvider,
     ParamMatrix, ProtocolSet, Provider, ProviderFuture, ProviderId, ProviderPorts,
     ProviderRegistry, ProviderResourceRef, ResolvedCredentials, UnaryResult, UpstreamError,
-    VectorStoresProvider,
+    VectorQuery, VectorStoresProvider,
 };
 use litellm_ports::resources::ResourceRepo;
 use litellm_protocol::vector_stores::{
@@ -69,6 +69,9 @@ struct StubStores {
     fail_attach: AtomicBool,
     file_status: Mutex<Option<String>>,
     answer: Mutex<Option<SearchResponse>>,
+    /// The stub searches by the query vector the gateway computes.
+    by_vector: AtomicBool,
+    vector_searches: Mutex<Vec<(String, VectorQuery)>>,
 }
 
 impl StubStores {
@@ -276,6 +279,32 @@ impl VectorStoresProvider for StubStores {
                 extra: Extra::new(),
             });
             Ok((answer, Usage::default()))
+        })
+    }
+
+    fn searches_by_vector(&self) -> bool {
+        self.by_vector.load(Ordering::SeqCst)
+    }
+
+    fn search_vector_on<'a>(
+        &'a self,
+        store: &'a ProviderResourceRef,
+        call: Call<'a, VectorQuery>,
+    ) -> UnaryResult<'a, SearchResponse> {
+        Box::pin(async move {
+            self.touch();
+            locked(&self.vector_searches).push((store.expose().to_owned(), call.request.clone()));
+            Ok((
+                SearchResponse {
+                    object: Some("vector_store.search_results.page".to_owned()),
+                    search_query: None,
+                    data: Vec::new(),
+                    has_more: Some(false),
+                    next_page: Nullable::Null,
+                    extra: Extra::new(),
+                },
+                Usage::default(),
+            ))
         })
     }
 }
@@ -2375,5 +2404,6 @@ async fn a_file_id_or_another_kind_of_resource_is_not_a_vector_store_to_the_mana
     .await;
 }
 
+mod query_embedding;
 mod rag_ingest;
 mod rag_retrieval;

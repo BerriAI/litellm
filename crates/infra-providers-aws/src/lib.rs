@@ -23,10 +23,12 @@ pub mod event_stream;
 mod files;
 mod images;
 mod invoke;
+mod knowledge_base;
 mod polly;
 mod rerank;
 mod responses;
 mod s3;
+mod s3_vectors;
 mod sagemaker_chat;
 pub mod sigv4;
 mod textract;
@@ -43,13 +45,14 @@ use litellm_infra_cloud_auth::aws::AwsAuth;
 use litellm_infra_http::{HttpClients, UrlPolicy};
 pub use litellm_infra_providers_core::adapter::BuildError;
 use litellm_infra_providers_core::adapter::CompatAdapter;
+use litellm_infra_providers_core::vector_search::ports_of;
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::provider::{
     BatchesProvider, BetaPlacements, Call, CallResult, Capabilities, ChatProvider,
     CountTokensProvider, DeploymentView, FamilyPorts, FilesProvider, ImagesProvider,
     MessagesProvider, NoBetaPlacements, ParamMatrix, PriceLookup, Protocol, ProtocolSet, Provider,
     ProviderId, ProviderPorts, RerankProvider, ResolvedCredentials, ResponsesProvider,
-    UpstreamError, signature_family, upstream_model_of,
+    UpstreamError, VectorStoresProvider, signature_family, upstream_model_of,
 };
 use litellm_protocol::{chat, messages};
 use litellm_util::secret::SecretValue;
@@ -64,6 +67,7 @@ pub use crate::decider::{
 pub use crate::polly::{PROVIDER_ID as POLLY_ID, PollyAdapter};
 pub use crate::s3::PARAM_S3_BUCKET;
 pub use crate::s3::object_url as s3_object_url;
+pub use crate::s3_vectors::{PROVIDER_ID as S3_VECTORS_ID, S3VectorsAdapter};
 pub use crate::sagemaker_chat::{
     CHAT_ID as SAGEMAKER_CHAT_ID, NOVA_ID as SAGEMAKER_NOVA_ID, PARAM_HF_MODEL_NAME,
     PARAM_INFERENCE_COMPONENT, SagemakerChatAdapter,
@@ -143,6 +147,7 @@ impl BedrockAdapter {
                 files: Some(Arc::clone(&adapter) as Arc<dyn FilesProvider>),
                 batches: Some(Arc::clone(&adapter) as Arc<dyn BatchesProvider>),
                 rerank: Some(Arc::clone(&adapter) as Arc<dyn RerankProvider>),
+                vector_stores: Some(Arc::clone(&adapter) as Arc<dyn VectorStoresProvider>),
                 ..FamilyPorts::default()
             },
             bound: adapter,
@@ -416,6 +421,7 @@ pub fn all(
         DeciderAdapter::new(deps.clone())?.ports(),
         TextractAdapter::new(deps.clone())?.ports(),
         SagemakerChatAdapter::chat(deps.clone())?.ports(),
+        ports_of(S3VectorsAdapter::new(&deps)),
         SagemakerChatAdapter::nova(deps)?.ports(),
     ])
 }
