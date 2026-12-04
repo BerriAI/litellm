@@ -15903,46 +15903,19 @@
       "release": "已安装 v{{version}}",
       "version": "v{{version}}",
       "cardTitle": "我的 {{year}}",
-      "story": {
-        "navigation": "年度回顾进度",
-        "previous": "上一页",
-        "next": "下一页",
-        "share": "用一张卡记录这一年",
-        "shareDescription": "下载卡片，即可将其添加到 LinkedIn 或 X 帖子中。",
+      "insights": {
+        "growth": "请求增长",
+        "growthMonths": "{{first}}至{{last}}",
+        "breakout": "请求峰值日",
+        "typical": "相当于平常活跃日的倍数",
+        "streak": "最长连续活跃",
+        "days_one": "{{count}} 天",
+        "days_other": "{{count}} 天",
+        "loyalty": "首选模型请求占比",
+        "tool": "最常用的 AI 工具",
+        "topModels": "请求最多的模型",
         "multiple": "{{value}} 倍",
-        "scale": {
-          "title": "你的 AI 这一年",
-          "tokens": "个词元经由网关处理。AI 可没少动脑。",
-          "spend": "是今年的 AI 支出。",
-          "requests": "你的网关处理了 {{value}} 次请求。"
-        },
-        "momentum": {
-          "title": "你的 AI 使用提速了",
-          "growth": "{{last}}的请求量是{{first}}的这么多倍。",
-          "breakout": "{{date}}迎来峰值：请求量是平常活跃日的 {{value}} 倍。",
-          "streak_one": "最长连续活跃 {{count}} 天。",
-          "streak_other": "最长连续活跃 {{count}} 天。"
-        },
-        "portfolio": {
-          "title": "看看你的 AI 阵容",
-          "mix": "使用了来自 {{providers}} 家提供商的 {{models}} 个模型。",
-          "loyalty": "{{name}} 最受青睐，占请求量的 {{value}}。",
-          "tool": "{{name}} 是请求最多的 AI 编程工具，共 {{value}} 次。",
-          "agent": "{{name}} 是请求最多的智能体，共 {{value}} 次。"
-        },
-        "efficiency": {
-          "title": "缓存帮你省了不少",
-          "spend": "由提示词缓存节省。",
-          "tokens": "的预计原始支出由提示词缓存节省。"
-        },
-        "card": {
-          "kicker": "AI 年度回顾",
-          "models": "热门模型",
-          "providers": "热门提供商",
-          "tokens": "路由词元数",
-          "tool": "最常用的 AI 工具",
-          "momentum": "请求增长"
-        }
+        "cacheBaseline": "占预计未使用缓存时支出的比例"
       },
       "title": "你的网关 {{year}} 年度回顾",
       "description": "查看团队今年通过此 LiteLLM 网关处理的用量。你可以分享统计数据或下载年度回顾。",
