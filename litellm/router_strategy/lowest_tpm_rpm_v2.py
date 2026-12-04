@@ -13,7 +13,7 @@ from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
-from litellm._internal_context import with_service_target
+from litellm._internal_context import managed_turn_tpm_owner, with_service_target
 from litellm._logging import verbose_logger, verbose_router_logger
 from litellm.constants import USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY
 from litellm.exceptions import (
@@ -376,7 +376,11 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
             model: Final = standard_logging_object["hidden_params"]["litellm_model_name"]
             model_id: Final = standard_logging_object.get("model_id")
             total_tokens: Final = standard_logging_object.get("total_tokens")
-            if model_group is None or not isinstance(model_id, (str, int)):
+            if (
+                model_group is None
+                or not isinstance(model_id, (str, int))
+                or str(model_id) == managed_turn_tpm_owner.get()
+            ):
                 return
             own_tokens: Final = max(0, total_tokens - tokens_of_image_answers_billed_on_failure(kwargs))
             counted_tokens: Final = get_counted_usage_tokens(

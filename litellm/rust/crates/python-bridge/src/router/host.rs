@@ -146,6 +146,25 @@ pub(crate) enum CacheCall {
     CountSuccess { id: String },
     /// Answered with `None`.
     CountFailure { id: String },
+    /// Answered with the counter's count, or `None` when it has none.
+    LimitUsage { counter: LimitCounter, limit: f64 },
+    /// Answered with the count after the increment, or `None` when it was not recorded.
+    AddLimitUsage {
+        counter: LimitCounter,
+        amount: i64,
+        ttl: f64,
+    },
+    /// Answered with each count after the increments, in order, or `None` when they were not
+    /// recorded.
+    AddLimitUsages { increments: Vec<LimitIncrement> },
+}
+
+/// One increment of an [`CacheCall::AddLimitUsages`].
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub(crate) struct LimitIncrement {
+    counter: LimitCounter,
+    amount: i64,
+    ttl: f64,
 }
 
 /// The `op` of a `cache` step.
@@ -171,6 +190,12 @@ pub(crate) enum CacheOp {
     CountSuccess,
     #[strum(serialize = "count_failure")]
     CountFailure,
+    #[strum(serialize = "limit_usage")]
+    LimitUsage,
+    #[strum(serialize = "add_limit_usage")]
+    AddLimitUsage,
+    #[strum(serialize = "add_limit_usages")]
+    AddLimitUsages,
 }
 
 impl CacheCall {
@@ -186,6 +211,9 @@ impl CacheCall {
             Self::Outcomes { .. } => CacheOp::Outcomes,
             Self::CountSuccess { .. } => CacheOp::CountSuccess,
             Self::CountFailure { .. } => CacheOp::CountFailure,
+            Self::LimitUsage { .. } => CacheOp::LimitUsage,
+            Self::AddLimitUsage { .. } => CacheOp::AddLimitUsage,
+            Self::AddLimitUsages { .. } => CacheOp::AddLimitUsages,
         }
     }
 
@@ -212,12 +240,16 @@ impl CacheOutcome {
     fn serves(&self, op: CacheOp) -> bool {
         matches!(
             (self, op),
-            (Self::Value(_), CacheOp::HealthStates)
-                | (
-                    Self::Values(_),
-                    CacheOp::Cooldowns | CacheOp::Usage | CacheOp::Outcomes
-                )
-                | (Self::Number(_), CacheOp::IncrementAllowedFails)
+            (
+                Self::Value(_),
+                CacheOp::HealthStates
+                    | CacheOp::LimitUsage
+                    | CacheOp::AddLimitUsage
+                    | CacheOp::AddLimitUsages
+            ) | (
+                Self::Values(_),
+                CacheOp::Cooldowns | CacheOp::Usage | CacheOp::Outcomes
+            ) | (Self::Number(_), CacheOp::IncrementAllowedFails)
                 | (
                     Self::Stored,
                     CacheOp::PutCooldown
@@ -793,29 +825,48 @@ impl RouterCache for PythonRouterCache {
         store_in_cache(CacheCall::CountFailure { id: id.to_owned() }).await
     }
 
-    /// Python's `ModelRateLimitingCheck` counts the model rate limits on this host.
     async fn limit_usage(
         &self,
-        _counter: &LimitCounter,
-        _limit: f64,
+        counter: &LimitCounter,
+        limit: f64,
     ) -> Result<Option<f64>, litellm_cache::Error> {
-        Ok(None)
+        let count = read_value(CacheCall::LimitUsage {
+            counter: counter.clone(),
+            limit,
+        })
+        .await?;
+        Ok(count.and_then(|count| count.as_f64()))
     }
 
     async fn add_limit_usage(
         &self,
-        _counter: &LimitCounter,
-        _amount: i64,
-        _ttl: Duration,
+        counter: &LimitCounter,
+        amount: i64,
+        ttl: Duration,
     ) -> Result<Option<f64>, litellm_cache::Error> {
-        Ok(None)
+        let count = read_value(CacheCall::AddLimitUsage {
+            counter: counter.clone(),
+            amount,
+            ttl: ttl.as_secs_f64(),
+        })
+        .await?;
+        Ok(count.and_then(|count| count.as_f64()))
     }
 
     async fn add_limit_usages(
         &self,
-        _increments: &[(LimitCounter, i64, Duration)],
+        increments: &[(LimitCounter, i64, Duration)],
     ) -> Result<Option<Vec<f64>>, litellm_cache::Error> {
-        Ok(None)
+        let increments = increments
+            .iter()
+            .map(|(counter, amount, ttl)| LimitIncrement {
+                counter: counter.clone(),
+                amount: *amount,
+                ttl: ttl.as_secs_f64(),
+            })
+            .collect();
+        let counts = read_value(CacheCall::AddLimitUsages { increments }).await?;
+        Ok(counts.and_then(|counts| serde_json::from_value(counts).ok()))
     }
 }
 
@@ -1446,6 +1497,37 @@ mod tests {
                     CacheCall::CountFailure { id } => {
                         cache.count_failure(id).await?;
                         CacheOutcome::Stored
+                    }
+                    CacheCall::LimitUsage { counter, limit } => CacheOutcome::Value(
+                        cache.limit_usage(counter, *limit).await?.map(Value::from),
+                    ),
+                    CacheCall::AddLimitUsage {
+                        counter,
+                        amount,
+                        ttl,
+                    } => CacheOutcome::Value(
+                        cache
+                            .add_limit_usage(counter, *amount, seconds(*ttl))
+                            .await?
+                            .map(Value::from),
+                    ),
+                    CacheCall::AddLimitUsages { increments } => {
+                        let increments: Vec<_> = increments
+                            .iter()
+                            .map(|increment| {
+                                (
+                                    increment.counter.clone(),
+                                    increment.amount,
+                                    seconds(increment.ttl),
+                                )
+                            })
+                            .collect();
+                        CacheOutcome::Value(
+                            cache
+                                .add_limit_usages(&increments)
+                                .await?
+                                .map(|counts| json!(counts)),
+                        )
                     }
                 })
             };

@@ -71,6 +71,10 @@ async def record_deployment_turn_usage(
     deployment_metadata: Final = find_deployment_metadata(turn_litellm_params)
     if deployment_metadata is None:
         return False
+    try:
+        await core.router.settle_turn_usage(deployment_metadata, total_tokens)
+    except Exception as e:  # noqa: BLE001  # accounting failures must not fail a finished websocket turn
+        verbose_router_logger.debug("record_deployment_turn_usage: token limits not settled. Got - %s", e)
     parent_otel_span: Final = get_parent_otel_span_from_kwargs(dict(request_kwargs))
     counted_request: Final = await _counted_early(
         core.router.increment_deployment_usage_before_callbacks(
@@ -191,6 +195,7 @@ async def admit_deployment_turn(
                 category=litellm_exceptions.RateLimitErrorCategory.LITELLM_RATE_LIMIT,
             ) from e
     await _admit_turn_through_routing_strategy(core, model_group, deployment, request_kwargs)
+    await core.router.admit_turn(deployment)
     await core.router.async_routing_strategy_pre_call_checks(
         deployment=dict(without_io_token_limits(deployment)), parent_otel_span=None
     )

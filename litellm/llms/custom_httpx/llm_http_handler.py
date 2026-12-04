@@ -49,7 +49,7 @@ import litellm
 import litellm.litellm_core_utils
 import litellm.types
 import litellm.types.utils
-from litellm._internal_context import internal_sub_call
+from litellm._internal_context import ManagedTurnAccounting, internal_sub_call
 from litellm._logging import redact_string, verbose_logger
 from litellm.anthropic_beta_headers_manager import (
     aload_beta_headers_config,
@@ -7447,6 +7447,7 @@ class BaseLLMHTTPHandler:
         request_defaults: ResponsesWebSocketRequestDefaults | None = None,
         turn_admission: "ResponsesWsTurnAdmission | None" = None,
         turn_usage_recorder: "ResponsesWsTurnUsageRecorder | None" = None,
+        managed_turn_accounting: ManagedTurnAccounting | None = None,
         frame_guard: "ResponsesWsFrameGuard | None" = None,
         on_unfinished_turn: Callable[[], None] | None = None,
         **kwargs: object,
@@ -7520,6 +7521,7 @@ class BaseLLMHTTPHandler:
                 guardrail_callbacks=_ws_guardrail_callbacks,  # pyright: ignore[reportUnknownArgumentType]  # duck-typed callbacks from litellm.callbacks
                 frame_guard=frame_guard,
                 on_unfinished_turn=on_unfinished_turn,
+                managed_turn_accounting=managed_turn_accounting,
                 **kwargs,
             )
             return await handler.run()

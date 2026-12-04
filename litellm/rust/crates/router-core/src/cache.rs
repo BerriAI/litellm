@@ -52,7 +52,18 @@ pub struct Outcomes {
 }
 
 /// What a [`LimitCounter`] counts, as the model rate limit check names it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, strum::IntoStaticStr, strum::VariantArray)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    serde::Serialize,
+    strum::IntoStaticStr,
+    strum::VariantArray,
+)]
+#[serde(rename_all = "lowercase")]
 pub enum LimitKind {
     #[strum(serialize = "tpm")]
     Tpm,
@@ -66,7 +77,7 @@ pub enum LimitKind {
 
 /// A deployment's counter the model rate limit check reads (`UsageCounter.for_deployment`):
 /// `window` is `HH-MM` in UTC for a per-minute kind, the day for a per-day one.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize)]
 pub struct LimitCounter {
     pub deployment_id: String,
     pub model: String,

@@ -51,6 +51,9 @@ enum ErrorKind {
     NoHealthyDeployments,
     #[strum(serialize = "attempt")]
     Attempt,
+    /// `enforce_model_rate_limits` refused the deployment.
+    #[strum(serialize = "rate_limited")]
+    RateLimited,
     #[strum(serialize = "cache")]
     Cache,
     #[strum(serialize = "retired")]
@@ -101,6 +104,7 @@ impl From<&Error> for ErrorKind {
             Error::Config(_) => Self::Config,
             Error::UnknownModel { .. } => Self::UnknownModel,
             Error::NoHealthyDeployments { .. } => Self::NoHealthyDeployments,
+            Error::Attempt { .. } if error.as_refused().is_some() => Self::RateLimited,
             Error::Attempt { .. } | Error::Refused(_) => Self::Attempt,
             Error::Cache(_) => Self::Cache,
             Error::Retired => Self::Retired,
@@ -522,6 +526,30 @@ impl RouterCoreHandle {
                 .await
                 .map(|counted| Finish::SuccessCounted { counted })
         }))
+    }
+
+    /// Admit a later turn of a Responses websocket open on `deployment_id`; ends with `done`, or
+    /// `failed` with the refusal.
+    fn admit_turn(&self, deployment_id: &str) -> RouterCall {
+        let router = self.router.clone();
+        let deployment_id = deployment_id.to_owned();
+        RouterCall::new(async move {
+            router
+                .admit_turn(&PythonRouterCache, &deployment_id)
+                .await
+                .map(|()| Finish::Counted { key: None })
+        })
+    }
+
+    fn settle_turn_usage(&self, deployment_id: &str, total_tokens: u64) -> RouterCall {
+        let router = self.router.clone();
+        let deployment_id = deployment_id.to_owned();
+        RouterCall::new(async move {
+            router
+                .settle_turn_usage(&PythonRouterCache, &deployment_id, total_tokens)
+                .await;
+            Ok(Finish::Counted { key: None })
+        })
     }
 
     /// Every configured deployment, as `model_list` entries with their ids, in config order.
@@ -1346,7 +1374,10 @@ fn cache_outcome(op: CacheOp, outcome: Option<Bound<'_, PyAny>>) -> PyResult<Cac
     let outcome = outcome.filter(|outcome| !outcome.is_none());
     let json = |value: Option<Value>| value.filter(|value| !value.is_null());
     match op {
-        CacheOp::HealthStates => outcome
+        CacheOp::HealthStates
+        | CacheOp::LimitUsage
+        | CacheOp::AddLimitUsage
+        | CacheOp::AddLimitUsages => outcome
             .map(|outcome| from_py_argument::<Value>(&outcome))
             .transpose()
             .map(|value| CacheOutcome::Value(json(value))),
@@ -1452,6 +1483,7 @@ pub(crate) fn attempt_outcome(
     failure.status_absent = item::<bool>(outcome, "status_absent")?.unwrap_or(false);
     failure.uncounted_request = item::<bool>(outcome, "uncounted_request")?.unwrap_or(false);
     failure.billed_response = typed(outcome, "billed_response")?;
+    failure.unsent = item::<bool>(outcome, "unsent")?.unwrap_or(false);
     failure.caller_scoped = item::<bool>(outcome, "caller_scoped")?.unwrap_or(false);
     failure.classes = item::<Vec<String>>(outcome, "classes")?
         .unwrap_or_default()
@@ -1533,6 +1565,13 @@ fn error_items(dict: &Bound<'_, PyDict>, error: &Error) -> PyResult<()> {
         Error::ModelInfo { exception, detail } => {
             dict.set_item("error_exception", *exception)?;
             dict.set_item("error_detail", detail)
+        }
+        Error::Attempt { failure, .. } if let Some(refused) = error.as_refused() => {
+            let resets_in = refused.resets_in;
+            let retry_after = resets_in.as_secs() + u64::from(resets_in.subsec_nanos() > 0);
+            dict.set_item("error_model", &refused.deployment_id)?;
+            dict.set_item("error_detail", failure.detail.as_deref())?;
+            dict.set_item("error_retry_after", retry_after)
         }
         _ => Ok(()),
     }

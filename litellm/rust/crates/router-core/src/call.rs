@@ -17,8 +17,8 @@ use crate::{
     fallback::{FallbackKeys, FallbackTarget, Fallbacks, fallback_lookup_groups},
     health::{GroupShape, should_retry_status, team_model_has_alternatives},
     host::{
-        Attempt, Blocked, PickError, RetryCause, RouterEvent, RouterHost, RouterRequest, Served,
-        UncountedRetries,
+        Attempt, AttemptFailure, Blocked, PickError, RetryCause, RouterEvent, RouterHost,
+        RouterRequest, Served, UncountedRetries,
     },
     host_index::id_text,
     lookup::Lookup,
@@ -1470,22 +1470,35 @@ impl<H: RouterHost> Call<'_, H> {
         // (`increment_deployment_usage_for_response`), its success or failure when the host reports
         // the stream's end.
         let checks = &self.core.config.pre_call_checks;
-        let ran =
-            match self.host.prepare(&attempt).await {
-                Err(failure) => Err(self.record_attempt_failure(failure, Some(&deployment.id))),
-                Ok(()) => match checks
-                    .admit(self.host.cache(), &deployment, self.core.clock.now())
-                    .await
-                {
-                    Err(refusal) => {
-                        self.host.release(&attempt).await;
-                        Err(refusal)
+        let ran = match self.host.prepare(&attempt).await {
+            Err(failure) => Err(self.record_attempt_failure(failure, Some(&deployment.id))),
+            Ok(()) => match checks
+                .admit(self.host.cache(), &deployment, self.core.clock.now())
+                .await
+            {
+                Err(refusal) => {
+                    self.host.release(&attempt).await;
+                    Err(refusal)
+                }
+                Ok(admitted) => match self.host.attempt(&attempt).await {
+                    Ok(output) => Ok(output),
+                    Err(failure) => {
+                        if let AttemptFailure::Failed { facts, .. } = &failure
+                            && facts.unsent
+                        {
+                            checks
+                                .settle(
+                                    self.host.cache(),
+                                    Settled::Unsent(&admitted),
+                                    self.core.clock.now(),
+                                )
+                                .await;
+                        }
+                        Err(self.record_attempt_failure(failure, Some(&deployment.id)))
                     }
-                    Ok(()) => self.host.attempt(&attempt).await.map_err(|failure| {
-                        self.record_attempt_failure(failure, Some(&deployment.id))
-                    }),
                 },
-            };
+            },
+        };
         match ran {
             Ok(output) => {
                 if let Some(used) = output.used.filter(|_| !output.deferred) {
