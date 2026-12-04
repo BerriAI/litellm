@@ -52,7 +52,7 @@ attributes! {
     /// Other names this entry is served under.
     aliases: Vec<String>,
     audio_transcription_config: String,
-    bedrock_converse_redacted_reasoning_signer: String,
+    bedrock_converse_reasoning_signer: String,
     bedrock_converse_supports_strict_tools: bool,
     /// Highest reasoning effort the Bedrock output_config accepts for this model.
     bedrock_output_config_effort_ceiling: EffortLevel,
@@ -318,8 +318,8 @@ mod tests {
     #[case::successor_model_not_a_name("successor_model", json!(["gpt-6-luna"]), false)]
     #[case::routes_to_successor("routes_to_successor", json!(true), true)]
     #[case::routes_to_successor_not_a_flag("routes_to_successor", json!("yes"), false)]
-    #[case::redacted_reasoning_signer("bedrock_converse_redacted_reasoning_signer", json!("oai"), true)]
-    #[case::redacted_reasoning_signer_not_a_name("bedrock_converse_redacted_reasoning_signer", json!(["oai"]), false)]
+    #[case::reasoning_signer("bedrock_converse_reasoning_signer", json!("oai"), true)]
+    #[case::reasoning_signer_not_a_name("bedrock_converse_reasoning_signer", json!(["oai"]), false)]
     #[case::deprecation_source("deprecation_source", json!("https://developers.openai.com/api/docs/deprecations"), true)]
     #[case::deprecation_source_not_a_url_string("deprecation_source", json!(7), false)]
     #[case::thinking_on_by_default("thinking_on_by_default", json!(true), true)]
