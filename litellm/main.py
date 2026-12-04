@@ -10279,26 +10279,24 @@ async def acount_tokens(
 
     # Try to get provider-specific token counter
     try:
-        llm_provider_enum: Final = LlmProviders(custom_llm_provider)
-        provider_model_info = ProviderConfigManager.get_provider_model_info(model=model, provider=llm_provider_enum)
-
-        if provider_model_info is not None:
-            token_counter_instance: Final = provider_model_info.get_token_counter()
-            if token_counter_instance is not None and token_counter_instance.should_use_token_counting_api(
-                custom_llm_provider
-            ):
-                result: Final = await token_counter_instance.count_tokens(
-                    model_to_use=resolved_model,
-                    messages=messages,
-                    contents=None,
-                    deployment=deployment,
-                    request_model=model,
-                    tools=tools,
-                    system=system,
-                    messages_format="openai",
-                )
-                if result is not None and not result.error:
-                    return result
+        token_counter_instance: Final = ProviderConfigManager.get_provider_token_counter(
+            model=model, provider=LlmProviders(custom_llm_provider)
+        )
+        if token_counter_instance is not None and token_counter_instance.should_use_token_counting_api(
+            custom_llm_provider
+        ):
+            result: Final = await token_counter_instance.count_tokens(
+                model_to_use=resolved_model,
+                messages=messages,
+                contents=None,
+                deployment=deployment,
+                request_model=model,
+                tools=tools,
+                system=system,
+                messages_format="openai",
+            )
+            if result is not None and not result.error:
+                return result
     except Exception as e:
         verbose_logger.debug("Provider token counting failed for model=%s, falling back to local: %s", model, e)
 
