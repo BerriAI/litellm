@@ -313,7 +313,7 @@ def _aligned_schema_lists(
     return tuple(list(aligned[start:end]) for start, end in bounds)
 
 
-@lru_cache(maxsize=1)
+@lru_cache(maxsize=8)
 def _aligned_schema_json(schema_json: str) -> str | UnloadableJsonSchema:
     json_schema: Final = _JSON_OBJECT.validate_json(schema_json)
     if _nests_deeper_than(json_schema, DEFAULT_MAX_RECURSE_DEPTH):
