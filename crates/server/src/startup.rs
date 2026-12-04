@@ -2030,6 +2030,8 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
             Arc::clone(&credentials) as Arc<dyn CredentialResolver>,
         ),
     );
+    let prompt_cache =
+        pricing_wiring::prompt_cache_observations(&redis, &keys, &*identity.subkeys());
     let services = Arc::new(PipelineServices {
         auth: api,
         admission,
@@ -2071,11 +2073,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
             .inference_config(ESTIMATE_TOKENIZER, PLUGIN_POLICY_VERSION),
         tasks,
         sessions,
-        prompt_cache: pricing_wiring::prompt_cache_observations(
-            &redis,
-            &keys,
-            &*identity.subkeys(),
-        ),
+        prompt_cache: prompt_cache.clone(),
         smart: p9_wiring::smart_routing(p9_wiring::SmartRoutingParts {
             cfg,
             pools,
@@ -2094,6 +2092,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
             adaptive,
             baseline_counter,
             fingerprint_key: pricing_wiring::baseline_fingerprint_key(&*identity.subkeys()),
+            prompt_cache,
         }),
         shadow: shadow_staging,
     });

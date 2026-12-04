@@ -24,6 +24,15 @@ pub fn messages_of(body: &Value) -> Vec<Message> {
     }
 }
 
+/// The smallest positive output limit the caller sent under any of its three names.
+pub fn callers_output_cap(body: &Value) -> Option<u64> {
+    ["max_tokens", "max_completion_tokens", "max_output_tokens"]
+        .iter()
+        .filter_map(|key| body.get(*key).and_then(Value::as_u64))
+        .filter(|cap| *cap > 0)
+        .min()
+}
+
 fn message_of(item: &Value) -> Message {
     let role = match item.get("role").and_then(Value::as_str) {
         Some("user") => Role::User,

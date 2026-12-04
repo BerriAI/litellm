@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 
+use litellm_domain::admission::models::ResolvedModel;
 use litellm_domain::router::health::HealthState;
 use litellm_domain::smart_routing::complexity::post::{GroupFacts, message_text};
 use litellm_ports::health::HealthKey;
@@ -15,6 +16,8 @@ use litellm_ports::provider::upstream_model_of;
 use litellm_ports::tokenizer::Tokenizer;
 use serde_json::Value;
 
+use crate::auth::Principal;
+use crate::config::Snapshot;
 use crate::router::group_deployments;
 use crate::router::health::HealthView;
 use crate::router::smart::hook::SmartCtx;
@@ -38,6 +41,58 @@ pub struct Facts {
     pub output_ceiling: Option<u64>,
 }
 
+/// The smallest output ceiling of the deployments the caller may use in `resolved`; `None` when the
+/// group has no deployment or any of them declares none.
+pub fn output_ceiling(
+    snapshot: &Snapshot,
+    principal: &Principal,
+    resolved: &ResolvedModel,
+) -> Option<u64> {
+    let rows = group_deployments(snapshot, principal, resolved.group);
+    let mut ceiling: Option<u64> = None;
+    for row in &rows {
+        let model = upstream_model_of(row, resolved.captured.as_deref());
+        let tokens = snapshot
+            .catalog_for(row.owner_org)
+            .and_then(|catalog| catalog.entry(&model))
+            .and_then(|entry| entry.capabilities.max_output_tokens)?;
+        ceiling = Some(ceiling.map_or(tokens, |known| known.min(tokens)));
+    }
+    ceiling
+}
+
+/// The provider whose deployments compact natively (Messages, the `compaction` operation).
+const NATIVE_COMPACTION_PROVIDER: &str = "anthropic";
+/// The catalog capability flag that declares native compaction.
+const NATIVE_COMPACTION: &str = "anthropic_compaction";
+
+/// The input window of `resolved` as a compactor: the smallest window of its deployments, when
+/// every one of them is a native Messages deployment whose model the catalog declares able to
+/// compact natively and states a window for. `None` for any other group.
+pub fn native_compaction_window(
+    snapshot: &Snapshot,
+    principal: &Principal,
+    resolved: &ResolvedModel,
+) -> Option<u64> {
+    let rows = group_deployments(snapshot, principal, resolved.group);
+    let mut window: Option<u64> = None;
+    for row in &rows {
+        if row.provider != NATIVE_COMPACTION_PROVIDER {
+            return None;
+        }
+        let model = upstream_model_of(row, resolved.captured.as_deref());
+        let entry = snapshot
+            .catalog_for(row.owner_org)
+            .and_then(|catalog| catalog.entry(&model))?;
+        if !entry.capabilities.supports.contains(NATIVE_COMPACTION) {
+            return None;
+        }
+        let tokens = entry.capabilities.max_input_tokens?;
+        window = Some(window.map_or(tokens, |known| known.min(tokens)));
+    }
+    window
+}
+
 /// The facts of the group `name` for the caller, or `None` when the caller may not be routed to it.
 pub async fn group_facts(env: Option<&RouteEnv>, cx: &SmartCtx<'_>, name: &str) -> Option<Facts> {
     let resolved = cx.resolve(name)?;
@@ -45,8 +100,6 @@ pub async fn group_facts(env: Option<&RouteEnv>, cx: &SmartCtx<'_>, name: &str) 
     let mut window: Option<u64> = None;
     let mut window_unknown = rows.is_empty();
     let mut images = !rows.is_empty();
-    let mut ceiling: Option<u64> = None;
-    let mut ceiling_unknown = rows.is_empty();
     let mut healthy = env.is_none();
     for row in &rows {
         let model = upstream_model_of(row, resolved.captured.as_deref());
@@ -57,10 +110,6 @@ pub async fn group_facts(env: Option<&RouteEnv>, cx: &SmartCtx<'_>, name: &str) 
         match entry.and_then(|entry| entry.capabilities.max_input_tokens) {
             Some(tokens) => window = Some(window.map_or(tokens, |known| known.min(tokens))),
             None => window_unknown = true,
-        }
-        match entry.and_then(|entry| entry.capabilities.max_output_tokens) {
-            Some(tokens) => ceiling = Some(ceiling.map_or(tokens, |known| known.min(tokens))),
-            None => ceiling_unknown = true,
         }
         images &= entry.is_some_and(|entry| entry.capabilities.supports.contains(VISION));
         if let Some(env) = env {
@@ -79,7 +128,7 @@ pub async fn group_facts(env: Option<&RouteEnv>, cx: &SmartCtx<'_>, name: &str) 
             accepts_images: images,
             healthy,
         },
-        output_ceiling: if ceiling_unknown { None } else { ceiling },
+        output_ceiling: output_ceiling(cx.snapshot, cx.principal, &resolved),
     })
 }
 

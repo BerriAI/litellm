@@ -1885,6 +1885,9 @@ pub(crate) struct SmartRoutingParts<'a> {
     /// fingerprint subkey); `None` when it cannot be derived, which makes every comparison
     /// uncertain.
     pub(crate) fingerprint_key: Option<zeroize::Zeroizing<[u8; 32]>>,
+    /// What each deployment's prompt cache holds for a caller, read by cache-aware routing; `None`
+    /// when the fingerprint key cannot be derived, which keeps every placement.
+    pub(crate) prompt_cache: Option<Arc<litellm_app::inference::PromptCacheObservations>>,
 }
 
 /// Step 0 of the pipeline (design §8.24.1): one strategy per profile kind. With
@@ -1917,6 +1920,7 @@ pub(crate) fn smart_routing(
         adaptive: accumulator,
         baseline_counter,
         fingerprint_key,
+        prompt_cache,
     } = parts;
     if !cfg.routing.smart_enabled {
         return Arc::new(NoSmartRouting);
@@ -1951,24 +1955,24 @@ pub(crate) fn smart_routing(
             keys.clone(),
         )),
     );
-    strategies.insert(
-        RouterKind::Complexity,
-        Arc::new(
-            ComplexityStrategy::new()
-                .with_classifiers(classifiers)
-                .with_env(RouteEnv { health, tokenizer })
-                .with_sessions(SessionStates::new(
-                    Arc::new(litellm_infra_redis::RedisSmartSession::new(
-                        redis.clone(),
-                        keys.clone(),
-                    )),
-                    Arc::clone(&sealer),
-                    Arc::new(SnapshotRetention::new(snapshot.clone(), retention)),
-                ))
-                .with_adaptive(adaptive)
-                .with_semantic_keywords(keyword_embedder, cfg.smart_routing.semantic_query_timeout),
-        ),
-    );
+    let complexity = ComplexityStrategy::new()
+        .with_classifiers(classifiers)
+        .with_env(RouteEnv { health, tokenizer })
+        .with_sessions(SessionStates::new(
+            Arc::new(litellm_infra_redis::RedisSmartSession::new(
+                redis.clone(),
+                keys.clone(),
+            )),
+            Arc::clone(&sealer),
+            Arc::new(SnapshotRetention::new(snapshot.clone(), retention)),
+        ))
+        .with_adaptive(adaptive)
+        .with_semantic_keywords(keyword_embedder, cfg.smart_routing.semantic_query_timeout);
+    let complexity = match prompt_cache {
+        Some(observations) => complexity.with_prompt_cache(observations),
+        None => complexity,
+    };
+    strategies.insert(RouterKind::Complexity, Arc::new(complexity));
     match QualityStrategy::new() {
         Ok(strategy) => {
             strategies.insert(RouterKind::Quality, Arc::new(strategy));

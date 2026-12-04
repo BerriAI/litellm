@@ -271,12 +271,7 @@ fn check_not_blank_list(issues: &mut Vec<ConfigIssue>, path: &str, list: Option<
     }
 }
 
-fn check_operator_text(
-    issues: &mut Vec<ConfigIssue>,
-    path: &str,
-    text: Option<&String>,
-    cap: usize,
-) {
+fn check_operator_text(issues: &mut Vec<ConfigIssue>, path: &str, text: Option<&str>, cap: usize) {
     let Some(text) = text else { return };
     let stripped = text.trim();
     if stripped.is_empty() {
@@ -284,6 +279,26 @@ fn check_operator_text(
     } else if stripped.chars().count() > cap {
         push(issues, path, IssueCode::TooLong);
     }
+}
+
+/// The rules of the operator-written classifier sections: neither may be blank or over its cap.
+pub fn check_operator_sections(
+    prompt: Option<&str>,
+    examples: Option<&str>,
+    issues: &mut Vec<ConfigIssue>,
+) {
+    check_operator_text(
+        issues,
+        "classification_prompt",
+        prompt,
+        MAX_CLASSIFICATION_PROMPT_CHARS,
+    );
+    check_operator_text(
+        issues,
+        "classification_examples",
+        examples,
+        MAX_CLASSIFICATION_EXAMPLES_CHARS,
+    );
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1124,7 +1139,7 @@ impl LlmV2Cfg {
             check_operator_text(
                 issues,
                 &format!("{at}.{field}"),
-                text.as_ref(),
+                text.as_deref(),
                 MAX_PROFILE_TEXT_CHARS,
             );
             if preset.as_deref().is_some_and(blank) {
@@ -1254,8 +1269,11 @@ fn default_tier_distance_penalty() -> f64 {
     0.5
 }
 
+/// The number of earlier turns a classifier is shown when a profile sets none.
+pub const DEFAULT_CLASSIFIER_CONTEXT_WINDOW_SIZE: u32 = 3;
+
 fn default_classifier_context_window() -> u32 {
-    3
+    DEFAULT_CLASSIFIER_CONTEXT_WINDOW_SIZE
 }
 
 fn default_classifier_context_budget() -> u32 {
@@ -1715,17 +1733,10 @@ impl ComplexityCfg {
         if self.fallback_tier.as_deref().is_some_and(blank) {
             push(issues, "fallback_tier", IssueCode::Blank);
         }
-        check_operator_text(
+        check_operator_sections(
+            self.classification_prompt.as_deref(),
+            self.classification_examples.as_deref(),
             issues,
-            "classification_prompt",
-            self.classification_prompt.as_ref(),
-            MAX_CLASSIFICATION_PROMPT_CHARS,
-        );
-        check_operator_text(
-            issues,
-            "classification_examples",
-            self.classification_examples.as_ref(),
-            MAX_CLASSIFICATION_EXAMPLES_CHARS,
         );
         let names = self.tier_names();
         let unknown_keys = self
@@ -1869,34 +1880,7 @@ impl ComplexityCfg {
     }
 
     fn validate_tier_labels(&self, issues: &mut Vec<ConfigIssue>) {
-        for (tier, label) in &self.tier_labels {
-            let at = format!("tier_labels.{}", tier.name());
-            let stripped = label.trim();
-            if stripped.is_empty() {
-                push(issues, &at, IssueCode::Blank);
-            } else if stripped.to_uppercase() != tier.name()
-                && built_in_tiers(true).contains(&stripped.to_uppercase().as_str())
-            {
-                push(issues, &at, IssueCode::Conflict);
-            }
-        }
-        let shown: Vec<String> = built_in_tiers(self.enable_non_reasoning_tier)
-            .into_iter()
-            .map(|canonical| self.label_of(canonical).to_lowercase())
-            .collect();
-        let distinct: BTreeSet<&String> = shown.iter().collect();
-        if !self.tier_labels.is_empty() && distinct.len() != shown.len() {
-            push(issues, "tier_labels", IssueCode::Duplicate);
-        }
-    }
-
-    fn label_of<'a>(&'a self, canonical: &'a str) -> &'a str {
-        self.tier_labels
-            .iter()
-            .find(|(tier, _)| tier.name() == canonical)
-            .map(|(_, label)| label.trim())
-            .filter(|label| !label.is_empty())
-            .unwrap_or(canonical)
+        check_tier_labels(&self.tier_labels, self.enable_non_reasoning_tier, issues);
     }
 
     fn validate_plan_mode_tier(&self, names: &[&str], issues: &mut Vec<ConfigIssue>) {
@@ -2208,5 +2192,43 @@ fn validate_compaction(cfg: &ContextCompactionCfg, issues: &mut Vec<ConfigIssue>
             format!("{at}.timeout_seconds"),
             IssueCode::OutOfRange,
         );
+    }
+}
+
+fn label_in<'a>(labels: &'a BTreeMap<ComplexityTier, String>, canonical: &'a str) -> &'a str {
+    labels
+        .iter()
+        .find(|(tier, _)| tier.name() == canonical)
+        .map(|(_, label)| label.trim())
+        .filter(|label| !label.is_empty())
+        .unwrap_or(canonical)
+}
+
+/// The rules of a `tier_labels` map: no blank label, no label that is another built-in tier's
+/// name, and no two shown names alike. The one owner of these rules, for a profile and for the
+/// classifier prompt preview.
+pub fn check_tier_labels(
+    labels: &BTreeMap<ComplexityTier, String>,
+    enable_non_reasoning_tier: bool,
+    issues: &mut Vec<ConfigIssue>,
+) {
+    for (tier, label) in labels {
+        let at = format!("tier_labels.{}", tier.name());
+        let stripped = label.trim();
+        if stripped.is_empty() {
+            push(issues, &at, IssueCode::Blank);
+        } else if stripped.to_uppercase() != tier.name()
+            && built_in_tiers(true).contains(&stripped.to_uppercase().as_str())
+        {
+            push(issues, &at, IssueCode::Conflict);
+        }
+    }
+    let shown: Vec<String> = built_in_tiers(enable_non_reasoning_tier)
+        .into_iter()
+        .map(|canonical| label_in(labels, canonical).to_lowercase())
+        .collect();
+    let distinct: BTreeSet<&String> = shown.iter().collect();
+    if !labels.is_empty() && distinct.len() != shown.len() {
+        push(issues, "tier_labels", IssueCode::Duplicate);
     }
 }

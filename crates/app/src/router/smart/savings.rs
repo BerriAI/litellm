@@ -55,7 +55,7 @@ impl SavingsBaselines {
     }
 }
 
-fn version_of(snapshot: &Snapshot) -> Option<PriceVersion> {
+pub(super) fn version_of(snapshot: &Snapshot) -> Option<PriceVersion> {
     Some(PriceVersion {
         catalog: snapshot.global.active_catalog.as_ref()?.id,
         overrides: OverridesRevision(snapshot.global.overrides_revision),

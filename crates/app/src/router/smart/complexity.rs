@@ -7,9 +7,10 @@
 //! replace the picked group by a model of a nearby tier. A classifier that cannot answer never
 //! leaves the request unrouted; see [`classification`].
 //!
-//! The model classifiers (llm, capability, llm_v2, heuristic_first, hybrid) run only when the
-//! strategy was given [`Classifiers`]; without them, and for `oss_classifier` (no contract in the
-//! design), a profile is unavailable and is never routed by a classifier it was not configured with.
+//! The model classifiers (llm, capability, llm_v2, heuristic_first, hybrid, oss_classifier) run
+//! only when the strategy was given [`Classifiers`]; without them, and for an `oss_classifier`
+//! profile that names no `deployment_name`, a profile is unavailable and is never routed by a
+//! classifier it was not configured with.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -30,25 +31,32 @@ use litellm_domain::smart_routing::complexity::post::{
 use litellm_domain::smart_routing::complexity::soft_floor::{self, SoftCandidate, SoftInput};
 use litellm_domain::smart_routing::decision::Cause;
 use litellm_domain::smart_routing::profile::{
-    ClassificationMode, ComplexityCfg, RouterProfileConfig,
+    ClassificationMode, ComplexityCfg, MaxTokensFromTier, RouterProfileConfig,
 };
 use litellm_domain::smart_routing::semantic::{DEFAULT_TOP_K, RouteVectors, decide};
 use litellm_domain::smart_routing::tiers::{TierParams, TierTarget};
 use litellm_ports::config::RouterProfileRow;
+
 use serde_json::Value;
 use ulid::Ulid;
 
+use crate::auth::Principal;
+use crate::config::Snapshot;
+use crate::inference::PromptCacheObservations;
+
 use self::classification::{Classified, Conversation, classify};
 use self::classifier::Classifiers;
-use self::facts::{Facts, RouteEnv, count_tokens, group_facts, prompt_text};
+use self::facts::{Facts, RouteEnv, count_tokens, group_facts, output_ceiling, prompt_text};
 use self::session::{SessionScope, SessionState, SessionStates};
 use super::Embedder;
 use super::adaptive::{AdaptiveCellSource, MODEL_HEADER, prefs_of};
 use super::affinity::is_stand_in;
-use super::hook::{SmartCtx, SmartError, SmartStrategy, StrategyDecision};
+use super::hook::{SmartCtx, SmartError, SmartStrategy, StrategyDecision, resolve_target};
 
+pub mod cache_aware;
 pub mod classification;
 pub mod classifier;
+pub mod compaction;
 pub mod facts;
 pub mod session;
 
@@ -73,6 +81,7 @@ pub struct ComplexityStrategy {
     sessions: Option<SessionStates>,
     adaptive: Option<Arc<dyn AdaptiveCellSource>>,
     semantic: Option<SemanticKeywords>,
+    prompt_cache: Option<Arc<PromptCacheObservations>>,
     compiled: Mutex<HashMap<(RouterProfileId, u64), Arc<Compiled>>>,
     keyword_vectors: Mutex<KeywordVectors>,
     draws: Mutex<SplitMix64>,
@@ -86,6 +95,7 @@ impl Default for ComplexityStrategy {
             sessions: None,
             adaptive: None,
             semantic: None,
+            prompt_cache: None,
             compiled: Mutex::new(HashMap::new()),
             keyword_vectors: Mutex::new(HashMap::new()),
             draws: Mutex::new(SplitMix64(Ulid::new().random() as u64)),
@@ -132,6 +142,16 @@ impl ComplexityStrategy {
         timeout: Duration,
     ) -> ComplexityStrategy {
         self.semantic = Some(SemanticKeywords { embedder, timeout });
+        self
+    }
+
+    /// The observations of what each deployment's prompt cache holds for a caller, read by
+    /// `cache_aware_routing`. Without them no profile routes on cache cost.
+    pub fn with_prompt_cache(
+        mut self,
+        observations: Arc<PromptCacheObservations>,
+    ) -> ComplexityStrategy {
+        self.prompt_cache = Some(observations);
         self
     }
 
@@ -428,13 +448,13 @@ fn params_of(cfg: &ComplexityCfg, tier: &str, group: &str) -> TierParams {
         .unwrap_or_default()
 }
 
-/// The smallest positive output limit the caller sent under any of its three names.
-fn callers_output_cap(body: &Value) -> Option<u64> {
-    ["max_tokens", "max_completion_tokens", "max_output_tokens"]
-        .iter()
-        .filter_map(|key| body.get(*key).and_then(Value::as_u64))
-        .filter(|cap| *cap > 0)
-        .min()
+/// The output caps the tiers write beside their models, any of which may be above the caller's.
+fn explicit_output_caps(target: &TierTarget) -> Vec<u64> {
+    match target {
+        TierTarget::Model(_) => Vec::new(),
+        TierTarget::Object { params, .. } => params.max_tokens.map(u64::from).into_iter().collect(),
+        TierTarget::Pool(entries) => entries.iter().flat_map(explicit_output_caps).collect(),
+    }
 }
 
 fn decision_of(placed: &Placed, classified: &Classified, params: TierParams) -> StrategyDecision {
@@ -636,6 +656,23 @@ impl SmartStrategy for ComplexityStrategy {
                     placed.tier = Some(model_tier);
                 }
             }
+            if let Some(observations) = self.prompt_cache.as_deref() {
+                let selection = cache_aware::Selection {
+                    cx,
+                    env: self.env.as_ref(),
+                    observations,
+                    cfg,
+                    ladder: &ladder,
+                    pools: &pools,
+                    facts: &group_facts_of,
+                    has_images: input.has_images,
+                };
+                if let Some(switch) = cache_aware::cheaper_model(&selection, &placed).await {
+                    placed.group = switch.group;
+                    placed.tier = Some(switch.tier);
+                    placed.cause = Cause::PromptCacheCost;
+                }
+            }
             let mut params = placed
                 .tier
                 .as_deref()
@@ -647,11 +684,36 @@ impl SmartStrategy for ComplexityStrategy {
                     .and_then(|found| found.output_ceiling);
                 params.max_tokens = tier_output_cap(
                     cfg.max_tokens_from_tier_model,
-                    callers_output_cap(cx.body),
+                    cx.caller_max_tokens,
                     ceiling,
                 )
                 .and_then(|cap| u32::try_from(cap).ok());
             }
+            let rewritten_body = match (cfg.context_compaction.as_ref(), self.classifiers.as_ref())
+            {
+                (Some(compaction_cfg), Some(classifiers)) => {
+                    let placed_facts = group_facts_of.get(&placed.group);
+                    let candidates = self.candidate_groups(cx.profile);
+                    let placement = compaction::Placement {
+                        window: placed_facts.and_then(|found| found.group.window),
+                        output: params
+                            .max_tokens
+                            .map(u64::from)
+                            .or(cx.caller_max_tokens)
+                            .or(placed_facts.and_then(|found| found.output_ceiling)),
+                        candidates: &candidates,
+                    };
+                    compaction::compacted_body(
+                        cx,
+                        self.env.as_ref(),
+                        classifiers,
+                        compaction_cfg,
+                        &placement,
+                    )
+                    .await
+                }
+                _ => None,
+            };
             if cfg.classification_mode == ClassificationMode::UserTurn
                 && !cx.dry_run
                 && !is_stand_in(placed.cause)
@@ -669,8 +731,59 @@ impl SmartStrategy for ComplexityStrategy {
             }
             let mut decision = decision_of(&placed, &classified, params);
             decision.response_headers = headers;
+            decision.rewritten_body = rewritten_body;
             Ok(decision)
         })
+    }
+
+    fn displaces_pin<'a>(
+        &'a self,
+        cx: &'a SmartCtx<'a>,
+        pinned: &'a StrategyDecision,
+    ) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            let RouterProfileConfig::Complexity(cfg) = cx.config else {
+                return false;
+            };
+            if !(cfg.modality_pin_override
+                && cfg.modality_routing
+                && contains_image(&conversation_of(cx.body)))
+            {
+                return false;
+            }
+            // A group whose facts are unknown, or that does not declare vision on every
+            // deployment, takes no image (fail closed).
+            !group_facts(self.env.as_ref(), cx, &pinned.target)
+                .await
+                .is_some_and(|found| found.group.accepts_images)
+        })
+    }
+
+    fn output_allowance(
+        &self,
+        snapshot: &Snapshot,
+        principal: &Principal,
+        profile: &RouterProfileRow,
+        caller: Option<u64>,
+    ) -> Option<u64> {
+        let Some(RouterProfileConfig::Complexity(cfg)) = &profile.config else {
+            return None;
+        };
+        let written = cfg.tiers.values().flat_map(explicit_output_caps);
+        // The tier model's cap only lowers a caller's cap, so it can exceed the request only when the
+        // caller sent none.
+        let from_tier = (cfg.max_tokens_from_tier_model != MaxTokensFromTier::Off
+            && caller.is_none())
+        .then(|| {
+            self.candidate_groups(profile)
+                .iter()
+                .filter_map(|name| resolve_target(snapshot, principal, name))
+                .filter_map(|resolved| output_ceiling(snapshot, principal, &resolved))
+                .collect::<Vec<u64>>()
+        })
+        .into_iter()
+        .flatten();
+        written.chain(from_tier).max()
     }
 
     fn tier_params(&self, config: &RouterProfileConfig, tier: &str) -> TierParams {
