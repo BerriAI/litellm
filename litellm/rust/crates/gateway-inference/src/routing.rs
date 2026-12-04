@@ -19,6 +19,7 @@ use litellm_gateway_auth_core::{
     record::Record,
 };
 use litellm_inference::Error as InferenceError;
+use litellm_llms::anthropic::common_utils::is_raw_encrypted_reasoning_block;
 use litellm_router_core::{
     Attempt, AttemptError, AttemptFailure, CallError, Deployment, FailureKind, Op, Router,
     RouterHost, RouterRequest, RouterResponse, Served, call::NoResponse, resolve,
@@ -133,6 +134,14 @@ pub trait RouteAttempt: Send + Sync {
 pub enum Prompt<'a> {
     /// A Messages body: its `system`, its `messages` and its `tools`.
     Messages(&'a Map<String, Value>),
+}
+
+impl Prompt<'_> {
+    /// Whether the route takes `block` out of the prompt before a provider sees it, as it does
+    /// the encrypted reasoning the proxy wrapped.
+    pub fn leaves_out(block: &Value) -> bool {
+        is_raw_encrypted_reasoning_block(block)
+    }
 }
 
 /// One attempt of `route` as router-core hears it. A complete outcome is served with the tokens
