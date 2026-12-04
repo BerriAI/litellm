@@ -55,11 +55,14 @@ _RESET_RECORD_CLEAR: Final = (
 _ZERO_SPEND_RESET_SET: Final = (
     " SET budget_reset_at = $2::timestamp, updated_at = (NOW() AT TIME ZONE 'UTC')"
     ", metadata = CASE WHEN jsonb_typeof(metadata) <> 'object' THEN metadata"
-    " WHEN $5::text IS NULL THEN metadata - 'litellm_budget_reset'"
-    " ELSE jsonb_set(metadata, '{litellm_budget_reset}', $5::text::jsonb) END"
+    " WHEN $7::text IS NULL THEN metadata - 'litellm_budget_reset'"
+    " ELSE jsonb_set(metadata, '{litellm_budget_reset}', $7::text::jsonb) END"
 )
 _ZERO_SPEND_RESET_WHERE: Final = (
-    " AND budget_reset_at IS NOT DISTINCT FROM $3::timestamp AND budget_duration IS NOT DISTINCT FROM $4::text"
+    " AND budget_reset_at IS NOT DISTINCT FROM $3::timestamp"
+    " AND (max_budget IS NOT DISTINCT FROM $4::text::double precision"
+    " OR ABS(max_budget - $4::text::double precision) <= $5::text::double precision)"
+    " AND budget_duration IS NOT DISTINCT FROM $6::text"
 )
 _KEY_SPEND_RESET_SQL: Final = (
     'UPDATE "LiteLLM_VerificationToken"'
@@ -153,7 +156,7 @@ def _queue_guarded_spend_reset(
             identity,
             _reset_timestamp(budget_reset_at),
             _reset_timestamp(expected_reset_at),
-            expected_budget_duration,
+            *_budget_config_guard(expected_max_budget, expected_budget_duration),
             reset_record,
         )
         return True

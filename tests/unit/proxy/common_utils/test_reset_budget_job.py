@@ -269,7 +269,7 @@ def _raw_reset_write(query: str, args: Sequence[object]) -> dict[str, object] | 
             "budget_reset_at": datetime.fromisoformat(expected_reset_at).replace(tzinfo=timezone.utc)
             if expected_reset_at is not None
             else None,
-            **({"budget_duration": args[3]} if zero_spend else {}),
+            **({"budget_duration": args[5]} if zero_spend else {}),
         },
         "data": {
             "spend": {"decrement": float(decrement)},

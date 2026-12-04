@@ -6660,7 +6660,7 @@ async def _spend_queued_by_a_request(
 ) -> list[SpendUpdateQueueItem]:
     monkeypatch.setattr(litellm, "max_budget", 100.0)
     monkeypatch.setattr(litellm, "budget_rollover", rollover)
-    db_writer: Final = DBSpendUpdateWriter(wall_clock=lambda: _PERIOD_TWO + timedelta(days=365))
+    db_writer: Final = DBSpendUpdateWriter()
     prisma: Final = _tool_usage_prisma()
     prisma.get_request_status = MagicMock(return_value="success")
     with (
@@ -6932,36 +6932,21 @@ _PERIOD_ONE_REVERSALS: Final = {
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "now, rollover, secret, reversals",
+    "rollover, secret, reversals",
     [
         pytest.param(
-            _PERIOD_TWO + timedelta(seconds=1),
             False,
             _RESET_SECRET,
             _PERIOD_ONE_REVERSALS
             | {("LiteLLM_VerificationToken", "key", "3.0", *_recorded("key_list_transactions", "key", _PERIOD_TWO))},
-            id="both boundaries passed",
+            id="every signed boundary is checked against the stored reset record",
         ),
-        pytest.param(
-            _PERIOD_ONE + timedelta(seconds=1), False, _RESET_SECRET, _PERIOD_ONE_REVERSALS, id="second boundary ahead"
-        ),
-        pytest.param(_PERIOD_ONE, False, _RESET_SECRET, set(), id="at the boundary"),
-        pytest.param(
-            _PERIOD_TWO + timedelta(seconds=1), True, _RESET_SECRET, set(), id="global rollover carries closed spend"
-        ),
-        pytest.param(_PERIOD_TWO + timedelta(seconds=1), False, None, set(), id="no salt key to check a reset record"),
-        pytest.param(
-            datetime.min.replace(tzinfo=timezone(timedelta(hours=14))),
-            False,
-            _RESET_SECRET,
-            set(),
-            id="a wall clock with no UTC reading takes nothing back",
-        ),
+        pytest.param(True, _RESET_SECRET, set(), id="global rollover carries closed spend"),
+        pytest.param(False, None, set(), id="no salt key to check a reset record"),
     ],
 )
 async def test_closed_period_spend_is_taken_back_from_the_resettable_counter_after_the_full_increment(
     monkeypatch: pytest.MonkeyPatch,
-    now: datetime,
     rollover: bool,
     secret: str | None,
     reversals: set[tuple[str, ...]],
@@ -6971,7 +6956,7 @@ async def test_closed_period_spend_is_taken_back_from_the_resettable_counter_aft
     prisma: Final = MagicMock()
     prisma.db.tx = MagicMock(return_value=_good_tx(batcher))
 
-    await DBSpendUpdateWriter(wall_clock=lambda: now, reset_record_secret=lambda: secret)._commit_spend_updates_to_db(
+    await DBSpendUpdateWriter(reset_record_secret=lambda: secret)._commit_spend_updates_to_db(
         prisma_client=prisma,
         n_retry_times=0,
         proxy_logging_obj=MagicMock(),
@@ -6990,6 +6975,36 @@ async def test_closed_period_spend_is_taken_back_from_the_resettable_counter_aft
         "user": {"increment": 3.0},
         "proxy-budget": {"increment": 3.0},
     }
+
+
+@pytest.mark.asyncio
+async def test_a_boundary_ahead_of_this_proxys_clock_is_still_checked_against_the_stored_reset_record(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "budget_rollover", False)
+    batcher: Final = MagicMock()
+    prisma: Final = MagicMock()
+    prisma.db.tx = MagicMock(return_value=_good_tx(batcher))
+    far_boundary: Final = datetime(9999, 1, 1, tzinfo=timezone.utc)
+
+    await DBSpendUpdateWriter(reset_record_secret=lambda: _RESET_SECRET)._commit_spend_updates_to_db(
+        prisma_client=prisma,
+        n_retry_times=0,
+        proxy_logging_obj=MagicMock(),
+        db_spend_update_transactions={
+            **_empty_spend_transactions(key_list_transactions={"key": 2.0}),
+            "budget_period_charges": (
+                _period_charge("key_list_transactions", "key", "9999-01-01T00:00:00.000000", 2.0),
+            ),
+        },
+    )
+
+    raw: Final = [args for name, args, _ in batcher.mock_calls if name == "execute_raw"]
+    assert [(_updated_table(sql), *params) for sql, *params in raw] == [
+        ("LiteLLM_VerificationToken", "key", "2.0", *_recorded("key_list_transactions", "key", far_boundary))
+    ]
+    key_writes: Final = batcher.litellm_verificationtoken.update_many.call_args_list
+    assert [write.kwargs["data"]["spend"] for write in key_writes] == [{"increment": 2.0}]
 
 
 def test_a_partially_committed_flush_requeues_only_the_budget_periods_of_tables_still_owed() -> None:

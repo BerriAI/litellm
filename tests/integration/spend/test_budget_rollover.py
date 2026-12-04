@@ -526,7 +526,6 @@ _RESET_SECRET: Final = "integration-reset-record-secret"
 _CLOSED: Final = datetime(2030, 1, 1, tzinfo=timezone.utc)
 _EARLIER: Final = datetime(2029, 12, 1, tzinfo=timezone.utc)
 _NEXT: Final = datetime(2030, 1, 31, tzinfo=timezone.utc)
-_FLUSHED_AT: Final = datetime(2030, 1, 15, tzinfo=timezone.utc)
 _UNRELATED_METADATA: Final = '{"note": "kept"}'
 
 
@@ -543,7 +542,7 @@ def _late_charge(field: str, entity_id: str) -> dict[str, object]:
 async def _flush_late_charges(
     client: PrismaClient, keys: Sequence[str] = (), users: Sequence[str] = (), teams: Sequence[str] = ()
 ) -> None:
-    writer: Final = DBSpendUpdateWriter(wall_clock=lambda: _FLUSHED_AT, reset_record_secret=lambda: _RESET_SECRET)
+    writer: Final = DBSpendUpdateWriter(reset_record_secret=lambda: _RESET_SECRET)
     await writer._commit_spend_updates_to_db(
         prisma_client=client,
         n_retry_times=0,
@@ -605,6 +604,7 @@ async def test_a_late_charge_is_taken_back_only_after_a_signed_reset_closed_its_
             "reset",
             "zero",
             "zero_duration_changed",
+            "zero_budget_changed",
             "admin",
             "budget_changed",
             "forged",
@@ -621,7 +621,7 @@ async def test_a_late_charge_is_taken_back_only_after_a_signed_reset_closed_its_
                 (
                     "0" if name.startswith("zero") else "99",
                     "7d" if name == "zero_duration_changed" else "30d",
-                    "200" if name == "budget_changed" else "100",
+                    "200" if name in ("budget_changed", "zero_budget_changed") else "100",
                     "2030-01-01T00:00:00",
                     _UNRELATED_METADATA,
                     token,
@@ -660,6 +660,7 @@ async def test_a_late_charge_is_taken_back_only_after_a_signed_reset_closed_its_
                     _key_reset(keys["reset"], 99.0, _CLOSED),
                     _key_reset(keys["zero"], 0.0, _CLOSED),
                     _key_reset(keys["zero_duration_changed"], 0.0, _CLOSED),
+                    _key_reset(keys["zero_budget_changed"], 0.0, _CLOSED),
                     _key_reset(keys["budget_changed"], 99.0, _CLOSED),
                     _key_reset(keys["mismatch"], 99.0, _EARLIER),
                 )
@@ -694,6 +695,7 @@ async def test_a_late_charge_is_taken_back_only_after_a_signed_reset_closed_its_
             "reset": 0.0,
             "zero": 0.0,
             "zero_duration_changed": 2.0,
+            "zero_budget_changed": 2.0,
             "admin": 101.0,
             "budget_changed": 101.0,
             "forged": 101.0,

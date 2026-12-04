@@ -877,10 +877,6 @@ def _iso_timestamp(value: datetime | str) -> str:
     return value.isoformat() if isinstance(value, datetime) else value
 
 
-def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
-
-
 class DBSpendUpdateWriter:
     """
     Module responsible for
@@ -894,11 +890,9 @@ class DBSpendUpdateWriter:
         redis_cache: RedisCache | None = None,
         accounting_clock: Callable[[], float] = time.monotonic,
         session_spend_totals: SessionSpendTotals | None = None,
-        wall_clock: Callable[[], datetime] = _utc_now,
         reset_record_secret: Callable[[], str | None] = get_salt_key,
     ):
         self.redis_cache = redis_cache
-        self.wall_clock: Final = wall_clock
         self.reset_record_secret: Final = reset_record_secret
         self.session_spend_totals: Final = session_spend_totals
         self.accounting_storage_checks = Cadence(accounting_clock)
@@ -2721,7 +2715,6 @@ class DBSpendUpdateWriter:
 
         period_charges: Final = charges_in(db_spend_update_transactions)
         rollover_enabled: Final = litellm.budget_rollover is True
-        reversal_time: Final = self.wall_clock()
         reset_record_secret: Final = self.reset_record_secret() if period_charges else None
 
         ### UPDATE ORG TABLE ###
@@ -2814,7 +2807,6 @@ class DBSpendUpdateWriter:
                                 team_list_transactions,
                                 period_charges,
                                 rollover_enabled=rollover_enabled,
-                                now=reversal_time,
                                 secret=reset_record_secret,
                             )
                     break
@@ -2856,7 +2848,6 @@ class DBSpendUpdateWriter:
                                 user_list_transactions,
                                 period_charges,
                                 rollover_enabled=rollover_enabled,
-                                now=reversal_time,
                                 secret=reset_record_secret,
                             )
                     break
@@ -2965,7 +2956,6 @@ class DBSpendUpdateWriter:
                                 key_list_transactions,
                                 period_charges,
                                 rollover_enabled=rollover_enabled,
-                                now=reversal_time,
                                 secret=reset_record_secret,
                             )
                     break

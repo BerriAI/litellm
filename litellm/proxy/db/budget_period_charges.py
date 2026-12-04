@@ -351,16 +351,13 @@ def queue_period_reversals(
     charges: Sequence[BudgetPeriodCharge],
     *,
     rollover_enabled: bool,
-    now: datetime,
     secret: str | None,
 ) -> None:
-    """Runs after the batch's increments, so each reversal only takes back spend this batch just added."""
+    """Runs after the batch's increments, so each reversal only takes back spend this batch just added. Whether a
+    charge's period closed is decided by the database's signed reset record alone, never by this proxy's clock."""
     if rollover_enabled or not secret or not charges:
         return
-    current: Final = canonical_period_end(now)
-    if current is None:
-        return
-    for charge, boundary in _closed_charges(consistent_charges(charges, field, totals), current):
+    for charge, boundary in _signed_boundaries(consistent_charges(charges, field, totals)):
         batcher.execute_raw(
             _REVERSAL_SQL[field],
             charge["entity_id"],
@@ -370,10 +367,9 @@ def queue_period_reversals(
         )
 
 
-def _closed_charges(charges: Iterable[BudgetPeriodCharge], current: str) -> Iterator[tuple[BudgetPeriodCharge, str]]:
+def _signed_boundaries(charges: Iterable[BudgetPeriodCharge]) -> Iterator[tuple[BudgetPeriodCharge, str]]:
     return (
         (charge, boundary)
         for charge in charges
         if (boundary := reset_record_boundary(charge["budget_period_end"])) is not None
-        and charge["budget_period_end"] < current
     )
