@@ -1,6 +1,6 @@
 import asyncio
 import json
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import datetime, timedelta
 from types import SimpleNamespace
@@ -4194,15 +4194,19 @@ class _TransactionExpired(Exception):
 
 
 class _RowLockedDb:
-    """A Prisma `db` whose interactive transaction expires, as Prisma's does, once the row lock its first statement
-    waits for is held longer than the transaction's timeout. The locked row holds no reset record."""
+    """A Prisma `db` whose interactive transaction fails to start, as Prisma's does, when every pooled connection stays
+    busy past its max_wait, and expires once the row lock its first statement waits for is held past its timeout. The
+    locked row holds no reset record."""
 
-    def __init__(self, table_attr: str, lock_held_for: timedelta) -> None:
+    def __init__(self, table_attr: str, lock_held_for: timedelta, pool_busy_for: timedelta = timedelta(0)) -> None:
         self.upserts: Final[list[Mapping[str, Mapping[str, object]]]] = []  # mutable-ok: records writes in order
         self._table_attr: Final = table_attr
         self._lock_held_for: Final = lock_held_for
+        self._pool_busy_for: Final = pool_busy_for
 
     def tx(self, *, max_wait: timedelta, timeout: timedelta) -> AbstractAsyncContextManager[SimpleNamespace]:
+        if self._pool_busy_for > max_wait:
+            raise _TransactionExpired(f"no pooled connection within {max_wait}")
         return self._transaction(timeout)
 
     @asynccontextmanager
@@ -4243,6 +4247,65 @@ async def test_a_metadata_write_waits_out_a_row_lock_longer_than_the_default_tra
 
     assert written == {"user_id": "user-1"}
     assert [json.loads(upsert["update"]["metadata"]) for upsert in db.upserts] == [{"owner": "platform"}]
+
+
+def _team_metadata_write(db: _RowLockedDb) -> Awaitable[object]:
+    from litellm.repositories import budget_limits_repository
+
+    return budget_limits_repository.write_preserving_reset_record(
+        _client_on(db),
+        "LiteLLM_TeamTable",
+        "team-1",
+        {"metadata": json.dumps({"owner": "platform"})},
+        lambda tx, preserved: tx.litellm_teamtable.upsert(
+            where={"team_id": "team-1"}, data={"create": preserved, "update": preserved}
+        ),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("database_url", "pool_busy_for"),
+    [
+        pytest.param("postgresql://db.invalid:5432/litellm", timedelta(seconds=6), id="prisma default pool wait"),
+        pytest.param(
+            "postgresql://db.invalid:5432/litellm?pool_timeout=0", timedelta(seconds=25), id="url turns the limit off"
+        ),
+    ],
+)
+async def test_a_metadata_write_waits_for_a_pooled_connection_as_long_as_a_standalone_write_would(
+    monkeypatch: pytest.MonkeyPatch, database_url: str, pool_busy_for: timedelta
+):
+    monkeypatch.setenv("DATABASE_URL", database_url)
+    db: Final = _RowLockedDb("litellm_teamtable", lock_held_for=timedelta(0), pool_busy_for=pool_busy_for)
+
+    assert await _team_metadata_write(db) == {"team_id": "team-1"}
+    assert [json.loads(upsert["update"]["metadata"]) for upsert in db.upserts] == [{"owner": "platform"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("database_url", "pool_busy_for"),
+    [
+        pytest.param(
+            "postgresql://db.invalid:5432/litellm?pool_timeout=3", timedelta(seconds=6), id="shorter url limit"
+        ),
+        pytest.param(
+            "postgresql://db.invalid:5432/litellm?pool_timeout=60",
+            timedelta(seconds=45),
+            id="never past the statement timeout",
+        ),
+    ],
+)
+async def test_a_metadata_write_gives_up_on_a_busy_pool_when_a_standalone_write_would(
+    monkeypatch: pytest.MonkeyPatch, database_url: str, pool_busy_for: timedelta
+):
+    monkeypatch.setenv("DATABASE_URL", database_url)
+    db: Final = _RowLockedDb("litellm_teamtable", lock_held_for=timedelta(0), pool_busy_for=pool_busy_for)
+
+    with pytest.raises(_TransactionExpired):
+        await _team_metadata_write(db)
+    assert db.upserts == []
 
 
 @pytest.mark.asyncio

@@ -21888,7 +21888,7 @@ async def test_regenerate_key_repoints_access_group_assigned_key_ids(monkeypatch
     from litellm.proxy.utils import hash_token
 
     new_token_hash = hash_token("sk-newtoken1234ab12")
-    stored_record = {"closed": "2030-01-02T00:00:00.000", "sig": "record-the-locked-row-holds"}
+    stored_record: Final = {"closed": "2030-01-02T00:00:00.000", "sig": "record-the-locked-row-holds"}
     existing_key = LiteLLM_VerificationToken(
         token="abc123",
         user_id="user-1",
@@ -21956,7 +21956,7 @@ async def test_regenerate_key_repoints_access_group_assigned_key_ids(monkeypatch
         for call in mock_prisma_client.db.litellm_verificationtoken.update.await_args_list
         if call.kwargs["where"] == {"token": "abc123"}
     ]
-    saved_metadata = json.loads(saved) if isinstance(saved, str) else saved
+    saved_metadata: Final = json.loads(saved) if isinstance(saved, str) else saved
     assert saved_metadata["owner"] == "platform"
     assert saved_metadata["litellm_budget_reset"] == stored_record
 

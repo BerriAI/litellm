@@ -270,6 +270,7 @@ from litellm.proxy.db.db_transaction_queue.redis_update_buffer import RedisUpdat
 from litellm.proxy.db.db_url_settings import (
     DatabaseURLSettings,
     add_missing_query_params,
+    connection_params_from_url,
     token_refresh_params_from_url,
 )
 from litellm.proxy.db.exception_handler import (
@@ -6280,13 +6281,44 @@ _PRISMA_DEFAULT_TX_MAX_WAIT: Final = timedelta(seconds=2)
 _TEAM_DELETE_TX_BUDGET: Final = timedelta(seconds=TEAM_DELETE_TRANSACTION_TIMEOUT_SECONDS)
 _SPEND_LOG_READ_STATEMENT_TIMEOUT: Final = timedelta(seconds=SPEND_LOG_READ_STATEMENT_TIMEOUT_SECONDS)
 _STATEMENT_TIMEOUT_TRANSACTION_GRACE: Final = timedelta(seconds=5)
-# The proxy's Prisma client passes no HttpConfig, so every statement it sends gets prisma-client-py's default 30s HTTP
-# timeout (0.11.0, prisma/http_abstract.py DEFAULT_CONFIG, read 2026-12-04).
+# prisma-client-py's default HTTP timeout, which bounds each statement when no HttpConfig sets one (0.11.0,
+# prisma/http_abstract.py DEFAULT_CONFIG, read 2026-12-04).
 _PRISMA_HTTP_STATEMENT_TIMEOUT: Final = timedelta(seconds=30)
-# A metadata write that keeps the budget reset record waits for the row lock inside an interactive transaction, which
-# Prisma expires after 5s by default. The single update it replaced could wait for the whole statement timeout, so the
-# transaction gets that bound plus the commit grace.
-_RESET_RECORD_TX_TIMEOUT: Final = _PRISMA_HTTP_STATEMENT_TIMEOUT + _STATEMENT_TIMEOUT_TRANSACTION_GRACE
+# How long Prisma's engine waits for a pooled connection when the URL sets no pool_timeout (Prisma connection URL
+# reference, read 2026-12-04).
+_PRISMA_DEFAULT_POOL_TIMEOUT: Final = timedelta(seconds=10)
+
+
+def _http_statement_timeout(http_client: "HttpConfig | None") -> timedelta:
+    configured: Final = (http_client or {}).get("timeout")
+    if isinstance(configured, httpx.Timeout) and configured.read is not None and configured.read > 0:
+        return timedelta(seconds=configured.read)
+    if isinstance(configured, (int, float)) and not isinstance(configured, bool) and configured > 0:
+        return timedelta(seconds=configured)
+    return _PRISMA_HTTP_STATEMENT_TIMEOUT
+
+
+def _pool_timeout(database_url: str | None) -> timedelta | None:
+    """The URL's pool_timeout, Prisma's default when it sets none, or None when 0 turns the limit off."""
+    raw: Final = str(connection_params_from_url(database_url).get("pool_timeout", "")) if database_url else ""
+    try:
+        seconds: Final = float(raw)
+    except ValueError:
+        return _PRISMA_DEFAULT_POOL_TIMEOUT
+    if not math.isfinite(seconds) or seconds < 0:
+        return _PRISMA_DEFAULT_POOL_TIMEOUT
+    return None if seconds == 0 else timedelta(seconds=seconds)
+
+
+def reset_record_transaction_limits(
+    database_url: str | None, statement_timeout: timedelta
+) -> tuple[timedelta, timedelta]:
+    """The (max_wait, timeout) of a transaction that replaced one standalone write, so it waits as long as that write
+    did. The write waited for a pooled connection up to the URL's pool_timeout and for its row lock up to the statement
+    timeout, while Prisma's transaction defaults would stop at 2s and 5s."""
+    pool: Final = _pool_timeout(database_url)
+    max_wait: Final = statement_timeout if pool is None else min(pool, statement_timeout)
+    return max_wait, statement_timeout + _STATEMENT_TIMEOUT_TRANSACTION_GRACE
 
 
 class _ReadTransactionClient(Protocol):
@@ -6560,6 +6592,7 @@ class PrismaClient:
     # reconnect budget an outage-hung `connect()` runs under, so a real outage
     # is never waited out.
     PLANNED_ENGINE_REPLACEMENT_SETTLE_SECONDS: ClassVar[float] = 5.0
+    http_timeout: timedelta = _PRISMA_HTTP_STATEMENT_TIMEOUT
 
     def __init__(
         self,
@@ -6574,6 +6607,7 @@ class PrismaClient:
         self.baseline_accounting_lock: Final = asyncio.Lock()
         self.baseline_accounting_recovery_due_at = 0.0
         self.proxy_logging_obj = proxy_logging_obj
+        self.http_timeout = _http_statement_timeout(http_client)
         self.token_auth: DatabaseTokenAuth | None = resolve_database_token_auth()
         verbose_proxy_logger.debug("Creating Prisma Client..")
         try:
@@ -6753,9 +6787,10 @@ class PrismaClient:
         self,
     ) -> "contextlib.AbstractAsyncContextManager[budget_limits_repository.ResetRecordTransaction]":
         """A writer transaction typed for the budget reset record helper."""
+        max_wait, timeout = reset_record_transaction_limits(os.getenv("DATABASE_URL"), self.http_timeout)
         return cast(  # cast-ok: Prisma's transaction implements raw queries and these table actions
             "contextlib.AbstractAsyncContextManager[budget_limits_repository.ResetRecordTransaction]",
-            self.tx(timeout=_RESET_RECORD_TX_TIMEOUT),
+            self.tx(timeout=timeout, max_wait=max_wait),
         )
 
     def get_request_status(self, payload: dict | SpendLogsPayload) -> Literal["success", "failure"]:
