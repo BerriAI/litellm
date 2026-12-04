@@ -461,7 +461,7 @@ class MCPServerConfig(TypedDict, total=False):
     available_on_public_internet: bool
     delegate_auth_to_upstream: bool
     oauth_passthrough: bool
-    forward_client_meta: ReadOnly[bool]
+    forward_client_meta: ReadOnly[object]
     allow_sampling: bool
     allow_elicitation: bool
     aws_access_key_id: str
@@ -507,6 +507,16 @@ def _blank_to_none(value: str | None) -> str | None:
     if not isinstance(value, str):
         return None
     return value.strip() or None
+
+
+def _config_forward_client_meta(server_config: MCPServerConfig, server_ref: str) -> bool:
+    match server_config.get("forward_client_meta", False):
+        case bool() as enabled:
+            return enabled
+        case other:
+            raise ValueError(
+                f"Invalid config for MCP server '{server_ref}': forward_client_meta must be a boolean (got {other!r})."
+            )
 
 
 def _config_per_server_oauth_discovery(
@@ -3035,7 +3045,7 @@ class MCPServerManager:
                 available_on_public_internet=bool(server_config.get("available_on_public_internet", True)),
                 delegate_auth_to_upstream=bool(server_config.get("delegate_auth_to_upstream", False)),
                 oauth_passthrough=bool(server_config.get("oauth_passthrough", False)),
-                forward_client_meta=bool(server_config.get("forward_client_meta", False)),
+                forward_client_meta=_config_forward_client_meta(server_config, server_name or server_id),
                 dcr_bridge=config_dcr_bridge,
                 per_server_oauth_discovery=config_per_server_oauth_discovery,
                 # AWS SigV4 fields

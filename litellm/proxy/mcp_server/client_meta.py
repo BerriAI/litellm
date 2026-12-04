@@ -62,7 +62,7 @@ def client_meta_for_upstream(server: MCPServer, request_ctx: object) -> RequestP
     if not forwarded:
         return None
     try:
-        size: Final = len(json.dumps(forwarded, default=str).encode())
+        size: Final = len(json.dumps(forwarded).encode())
     except (TypeError, ValueError):
         verbose_logger.warning("MCP: client _meta for %s is not JSON-serialisable; not forwarded", server.name)
         return None
