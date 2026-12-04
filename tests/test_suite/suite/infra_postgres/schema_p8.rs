@@ -24,6 +24,7 @@ const NEW_TABLES: &[(&str, &[&str])] = &[
             "metadata",
             "payload_ref",
             "sequenced_at",
+            "enqueued_at",
         ],
     ),
     (
