@@ -2588,7 +2588,10 @@ async def ui_view_spend_logs(
     ),
     session_id: str | None = fastapi.Query(
         default=None,
-        description="Filter spend logs by exact session_id. A blank value returns every log that has a session id",
+        description=(
+            "Filter spend logs by exact session_id. "
+            "A blank value returns every log whose session_id is not null, an empty one included"
+        ),
     ),
     team_id: str | None = fastapi.Query(
         default=None,

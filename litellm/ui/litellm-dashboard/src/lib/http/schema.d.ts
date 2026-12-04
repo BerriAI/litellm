@@ -82721,7 +82721,7 @@ export interface operations {
                 user_id?: string | null;
                 /** @description request_id to get spend logs for specific request_id */
                 request_id?: string | null;
-                /** @description Filter spend logs by exact session_id. A blank value returns every log that has a session id */
+                /** @description Filter spend logs by exact session_id. A blank value returns every log whose session_id is not null, an empty one included */
                 session_id?: string | null;
                 /** @description Filter spend logs by team_id */
                 team_id?: string | null;
@@ -82843,7 +82843,7 @@ export interface operations {
                 user_id?: string | null;
                 /** @description request_id to get spend logs for specific request_id */
                 request_id?: string | null;
-                /** @description Filter spend logs by exact session_id. A blank value returns every log that has a session id */
+                /** @description Filter spend logs by exact session_id. A blank value returns every log whose session_id is not null, an empty one included */
                 session_id?: string | null;
                 /** @description Filter spend logs by team_id */
                 team_id?: string | null;
