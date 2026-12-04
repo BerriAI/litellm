@@ -275,3 +275,37 @@ pub(crate) fn socket(
         sent,
     )
 }
+
+/// A shipped spec's adapter wired to a deployment on a local recording server, with the key the
+/// adapter resolved from the test secret. `chat_base` is the path the deployment's base URL
+/// carries below the server.
+pub(crate) struct ServiceRig {
+    pub(crate) server: litellm_test_suite::recording_server::RecordingServer,
+    pub(crate) target: Target,
+    pub(crate) adapter: litellm_infra_providers_compat::adapter::CompatAdapter,
+    pub(crate) creds: ResolvedCredentials,
+}
+
+impl ServiceRig {
+    pub(crate) async fn new(provider: &str, chat_base: &str, model: &str) -> ServiceRig {
+        let server = litellm_test_suite::recording_server::RecordingServer::start()
+            .await
+            .unwrap();
+        let base = format!("{}{chat_base}", server.base_url());
+        let text = litellm_infra_providers_compat::BUILTIN_SPECS
+            .iter()
+            .find(|(spec, _)| *spec == provider)
+            .map(|(_, text)| *text)
+            .unwrap();
+        let adapter = super::p5_services::adapter(text);
+        let creds = adapter
+            .credentials_for(None, &SecretValue::new(SECRET))
+            .unwrap();
+        ServiceRig {
+            target: Target::new(provider, &base, model),
+            server,
+            adapter,
+            creds,
+        }
+    }
+}
