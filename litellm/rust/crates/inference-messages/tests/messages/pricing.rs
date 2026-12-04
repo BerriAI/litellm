@@ -122,7 +122,11 @@ impl Pricing for OffPeakAtRequestStart {
     fn price(&self, call: &PricedCall) -> Option<Receipt> {
         let context = litellm_model_catalog::PricingContext::default();
         let lookup = litellm_model_catalog::CostLookup::new(self.0.catalog(), &context);
-        litellm_inference_messages::price_call(&lookup, call, "2026-08-26T07:00:05Z".parse().unwrap())
+        litellm_inference_messages::price_call(
+            &lookup,
+            call,
+            "2026-08-26T07:00:05Z".parse().unwrap(),
+        )
     }
 }
 
@@ -141,7 +145,8 @@ fn off_peak_at_request_start() -> OffPeakAtRequestStart {
     }});
     let limits = litellm_model_catalog::IntegrityLimits::new(0, 0.0).unwrap();
     OffPeakAtRequestStart(
-        litellm_model_catalog::CostMap::read(document.to_string().as_bytes(), None, limits).unwrap(),
+        litellm_model_catalog::CostMap::read(document.to_string().as_bytes(), None, limits)
+            .unwrap(),
     )
 }
 
