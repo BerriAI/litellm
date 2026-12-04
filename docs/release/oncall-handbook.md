@@ -92,7 +92,7 @@ Verify. `litellm_outbox_depth` and the cursor lag fall, and no new dead letter r
 
 Symptom. `litellm_request_control_rejected_total` rises for one control, or alerts for license state (`license_expiring`, `license_grace`, `license_over_limit`, `license_lapsed`, `license_clock_rollback`, `license_feature_blocked`), `scim_change_guard_tripped`, `break_glass_used`, or the MCP alerts `mcp_tool_description_blocked` and `mcp_pinned_tools_changed`.
 
-First action. A rise in one rejected control usually follows a policy or budget change, so check the last audit rows. A license alert needs a new license file from the project owner, imported through `/admin/v1/licenses`. `break_glass_used` means the `master_key` was used, so find out who used it and why, and rotate it if the use was not planned. The MCP metric names are not registered yet (the prefix `litellm_mcp_` is reserved), so for now read the MCP alerts and the audit log.
+First action. A rise in one rejected control usually follows a policy or budget change, so check the last audit rows. A license alert needs a new license file from the project owner, imported through `/admin/v1/licenses`. `break_glass_used` means the `master_key` was used, so find out who used it and why, and rotate it if the use was not planned. For MCP, read `litellm_mcp_tool_calls_total`, `litellm_mcp_upstream_latency_seconds`, `litellm_mcp_sessions_active`, `litellm_mcp_stream_handoffs_total`, `litellm_mcp_replay_gap_total` and `litellm_mcp_oauth_refresh_total`, together with the MCP alerts and the audit log.
 
 Verify. The rejected counter stops rising, the license state is back to valid, and the next audit rows show only expected actors.
 
@@ -128,6 +128,6 @@ Catalog versions are versioned and audited. No other configuration revert route 
 
 ## Draining an instance
 
-Before stopping an instance for a deploy or a restart, call `GET /health/drain` with operator access or the `x-drain-token` header. The instance stops taking new inference work and waits for work in flight. The expected response is `{"status": "drained"}`. A `timeout` status lists the remaining requests, so wait or find the stuck request before stopping. Plain streams finish within `shutdown_grace` (default 30 seconds), WebSocket connections are settled when they disconnect, and background Responses that are still running when the grace ends are cancelled and settled as partial evidence with the reason `gateway_shutdown`.
+Before stopping an instance for a deploy or a restart, call `GET /health/drain` with operator access or the `x-drain-token` header. The instance stops taking new inference work and waits for work in flight. The expected response is `{"status": "drained", "drained_requests": <n>}`. A `timeout` status reports `remaining_requests`, so wait or find the stuck request before stopping. Plain streams finish within `shutdown_grace` (default 30 seconds), WebSocket connections are settled when they disconnect, and background Responses that are still running when the grace ends are cancelled and settled as partial evidence with the reason `gateway_shutdown`.
 
 Verify. `GET /health/backlog` shows zero in-flight requests before the stop, and the other instances stay ready.
