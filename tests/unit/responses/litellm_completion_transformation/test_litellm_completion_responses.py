@@ -7790,6 +7790,10 @@ def test_responses_bridge_media_input_for_github_copilot_starts_no_device_login(
             {"type": "input_audio", "input_audio": {"data": "c291bmQ=", "format": "wav"}, "audio_metadata": "60s"},
             id="beside-input_audio",
         ),
+        pytest.param(
+            {"type": "input_file", "file_data": "data:application/pdf;base64,JVBERg==", "document_metadata": []},
+            id="empty-list-beside-input_file",
+        ),
     ],
 )
 def test_responses_to_gemini_answers_400_on_a_slice_that_is_not_an_object(

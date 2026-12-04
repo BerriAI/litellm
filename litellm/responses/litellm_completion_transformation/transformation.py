@@ -2506,7 +2506,7 @@ class LiteLLMCompletionResponsesConfig:
             file_dict["file_data"] = item["file_data"]
         if item.get("filename"):
             file_dict["filename"] = item["filename"]
-        file_dict.update({key: item[key] for key in _RESPONSES_FILE_INSPECTION_KEYS if item.get(key)})
+        file_dict.update({key: item[key] for key in _RESPONSES_FILE_INSPECTION_KEYS if item.get(key) is not None})
         media_format: Final = item.get("format")
         if media_format is not None:
             file_dict["format"] = media_format
