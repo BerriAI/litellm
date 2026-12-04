@@ -14,7 +14,11 @@ use std::{sync::Arc, time::SystemTime};
 use litellm_router_types::OptionalPreCallCheck;
 use serde::Deserialize;
 
-use crate::{cache::RouterCache, error::Error, registry::Deployment};
+use crate::{
+    cache::RouterCache,
+    error::Error,
+    registry::{Deployment, Registry},
+};
 
 /// The `optional_pre_call_checks` entries the core runs itself, in the order listed.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -92,6 +96,7 @@ impl PreCallChecks {
     /// Each check's `filter` stage (`async_filter_deployments`), before the pick.
     pub(crate) fn filter(
         &self,
+        registry: &Registry,
         candidates: Vec<Arc<Deployment>>,
         facts: &FilterFacts<'_>,
     ) -> Vec<Arc<Deployment>> {
@@ -99,7 +104,7 @@ impl PreCallChecks {
             .iter()
             .fold(candidates, |kept, check| match check {
                 PreCallCheck::EncryptedContentAffinity => {
-                    encrypted_content_affinity::filter(kept, facts)
+                    encrypted_content_affinity::filter(registry, kept, facts)
                 }
                 PreCallCheck::EnforceModelRateLimits(_) => kept,
             })

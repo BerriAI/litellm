@@ -50,19 +50,28 @@ async fn answering(status: u16) -> MockServer {
     upstream
 }
 
+fn deployment(group: &str, id: &str, upstream: &MockServer, weight: u32) -> Value {
+    json!({"model_name": group, "model_info": {"id": id},
+        "litellm_params": {"model": "anthropic/test-model", "api_base": upstream.uri(),
+            "api_key": "test-key", "timeout": 5, "weight": weight}})
+}
+
 /// The shuffle only ever picks the deployment with a weight, while both are candidates.
 fn weighted(usual: (&MockServer, u32), origin: (&MockServer, u32)) -> Value {
-    let deployment = |id: &str, (upstream, weight): (&MockServer, u32)| {
-        json!({"model_name": "public/model", "model_info": {"id": id},
-            "litellm_params": {"model": "anthropic/test-model", "api_base": upstream.uri(),
-                "api_key": "test-key", "timeout": 5, "weight": weight}})
-    };
-    json!([deployment("usual", usual), deployment("origin", origin)])
+    json!([
+        deployment("public/model", "usual", usual.0, usual.1),
+        deployment("public/model", "origin", origin.0, origin.1),
+    ])
 }
 
 /// `usual` takes every pick the shuffle makes, so only a pin reaches `origin`.
 fn model_list(usual: &MockServer, origin: &MockServer) -> Value {
     weighted((usual, 1), (origin, 0))
+}
+
+fn declaring(boundary: &str, mut deployment: Value) -> Value {
+    deployment["model_info"]["encrypted_content_boundary"] = json!(boundary);
+    deployment
 }
 
 fn served_by(response: &Response) -> (u16, Option<&str>) {
@@ -139,4 +148,41 @@ async fn a_retry_leaves_the_deployment_that_produced_the_reasoning_once_it_faile
         ),
         ((200, Some("usual")), 1)
     );
+}
+
+/// `origin` serves another group, so the turn can only go to a deployment of its own group. `peer`
+/// is never the shuffle's pick, and `usual` calls another `api_base`.
+#[rstest]
+#[case::calling_the_same_endpoint_with_the_same_key(None, None, "peer")]
+#[case::declaring_the_same_boundary(Some("account-a"), Some("account-a"), "peer")]
+#[case::declaring_another_boundary(Some("account-a"), Some("account-b"), "usual")]
+#[tokio::test]
+async fn a_turn_replaying_another_groups_reasoning_is_served_on_its_encryption_boundary(
+    #[case] origin_declares: Option<&str>,
+    #[case] peer_declares: Option<&str>,
+    #[case] served: &str,
+) {
+    let (usual, shared) = (answering(200).await, answering(200).await);
+    let declared = |boundary: Option<&str>, deployment: Value| match boundary {
+        Some(boundary) => declaring(boundary, deployment),
+        None => deployment,
+    };
+    let app = support::app_with_models(
+        json!([
+            deployment("public/model", "usual", &usual, 1),
+            declared(
+                peer_declares,
+                deployment("public/model", "peer", &shared, 0)
+            ),
+            declared(
+                origin_declares,
+                deployment("other/model", "origin", &shared, 1)
+            ),
+        ]),
+        json!({"optional_pre_call_checks": ["encrypted_content_affinity"]}),
+    );
+
+    let response = support::post(app, "/v1/messages", replaying_thinking_from("origin")).await;
+
+    assert_eq!(served_by(&response), (200, Some(served)));
 }

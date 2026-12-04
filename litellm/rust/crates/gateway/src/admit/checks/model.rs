@@ -36,12 +36,14 @@ const HONORED_EXTRA_PARAMS: [&str; 3] = ["weight", "additional_drop_params", "re
 /// models a caller other than the master key may call, and `max_input_tokens` is the context
 /// window the pre-call checks hold a prompt to. `db_model` only marks a model the database stores,
 /// and `blocked`, which boot copies from its row, is honored while it is `false`.
-const HONORED_MODEL_INFO: [&str; 5] = [
+/// `encrypted_content_boundary` names the account `encrypted_content_affinity` keeps a turn on.
+const HONORED_MODEL_INFO: [&str; 6] = [
     "id",
     "access_groups",
     "max_input_tokens",
     "db_model",
     "blocked",
+    "encrypted_content_boundary",
 ];
 const BLOCKED: &str = "blocked";
 

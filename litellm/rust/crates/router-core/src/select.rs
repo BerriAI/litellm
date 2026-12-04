@@ -547,7 +547,11 @@ impl<H: RouterHost> Call<'_, H> {
                 excluded_ids: &inputs.excluded_ids,
                 skipped_ids: &inputs.failed_ids,
             };
-            healthy = self.core.config.pre_call_checks.filter(healthy, &facts);
+            healthy = self
+                .core
+                .config
+                .pre_call_checks
+                .filter(registry, healthy, &facts);
         }
         let preferred = if settings.callback_filters && filters_callbacks {
             let mut ctx = self.context(

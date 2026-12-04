@@ -3,6 +3,9 @@
 # (`litellm_encrypted_reasoning:litellm_enc:<base64 of model_id:<id>>;`), and router-core reads the
 # id and runs the check itself, so a config naming it stays in Rust whatever a turn replays. The
 # Rust route strips the wrapped block before the provider sees it, as Python's does.
+#
+# When that deployment cannot serve the turn, the check keeps it on the deployments that share its
+# encryption boundary, which a deployment names in `model_info.encrypted_content_boundary`.
 config:
   model_list:
     - model_name: claude
@@ -17,6 +20,13 @@ config:
         api_key: provider-key
       model_info:
         id: second
+    - model_name: bounded
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+      model_info:
+        id: third
+        encrypted_content_boundary: account-a
   router_settings:
     optional_pre_call_checks: [encrypted_content_affinity]
   general_settings:
@@ -69,4 +79,9 @@ requests:
             - {type: redacted_thinking, data: 'litellm_encrypted_reasoning:litellm_enc:bW9kZWxfaWQ6ZWxzZXdoZXJl;gAAAA'}
             - {type: text, text: hello}
         - {role: user, content: again}
+    expect: rust
+
+  - name: a group whose deployment declares its encryption boundary
+    headers: {authorization: Bearer gateway-key}
+    body: {model: bounded, max_tokens: 16, messages: [{role: user, content: hi}]}
     expect: rust
