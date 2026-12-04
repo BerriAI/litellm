@@ -281,7 +281,7 @@ async def test_direct_and_connected_model_access_and_budget_on_new_requests(monk
         async def receive():
             return {
                 "type": "http.request",
-                "body": b'{"model":"alias","messages":[{"role":"user","content":"Hello"}]}',
+                "body": b'{"model":"served","messages":[{"role":"user","content":"Hello"}]}',
             }
 
         return Request(
@@ -451,7 +451,7 @@ async def test_direct_and_connected_model_access_and_budget_on_new_requests(monk
                 with psycopg.connect(dsn) as conn:
                     conn.execute("""UPDATE "LiteLLM_TeamTable" SET models = ARRAY['other'] WHERE team_id = 't'""")
                 await cache.async_delete_cache(AuthObject.team("t").key)
-                await cache.async_delete_cache(AuthObject.virtual_key(hash_token(direct_token)).key)
+                await cache.async_delete_cache(hash_token(direct_token))
                 for connected in (False, True):
                     response = await call(connected)
                     assert response.status_code == 403, (connected, response.text)
@@ -461,7 +461,7 @@ async def test_direct_and_connected_model_access_and_budget_on_new_requests(monk
                         """UPDATE "LiteLLM_TeamTable" SET models = ARRAY['served'], spend = 11 WHERE team_id = 't'"""
                     )
                 await cache.async_delete_cache(AuthObject.team("t").key)
-                await cache.async_delete_cache(AuthObject.virtual_key(hash_token(direct_token)).key)
+                await cache.async_delete_cache(hash_token(direct_token))
                 await counters.set(team_counter("t"), 11)
                 for connected in (False, True):
                     response = await call(connected)

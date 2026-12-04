@@ -45,6 +45,7 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.auth_utils import get_model_from_request
+from litellm.proxy.auth.budget_refusal_alert import alert_budget_refusal
 from litellm.proxy.auth.budget_throttle import should_throttle_budget_exceeded
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.common_utils.timezone_utils import (
@@ -317,7 +318,6 @@ async def reserve_budget_for_request(
         end_user_id=end_user_id,
         end_user_object=end_user_object,
         apply_user_budget_to_team_keys=apply_user_budget_to_team_keys,
-        strict_policy=valid_token.requires_fresh_policy,
         team_membership=team_membership,
         team_membership_loaded=team_membership_loaded,
     )
@@ -361,6 +361,7 @@ async def reserve_budget_for_request(
             hold.input_cost, key_customer_cost_margin(valid_token, valid_token.customer_hierarchy)
         ),
         fail_closed_budget_enforcement=fail_closed_budget_enforcement or requires_hold,
+        proxy_logging_obj=proxy_logging_obj,
     )
     if reservation is None and requires_hold:
         _raise_reservation_unavailable(counter_key=counters[0].counter_key)
@@ -526,6 +527,7 @@ async def _native_budget_plan(
     input_token_counts: Mapping[str, int | None],
     input_cost: float | None,
     fail_closed_budget_enforcement: bool,
+    proxy_logging_obj: ProxyLogging,
 ) -> dict[str, object] | None:  # mutable-ok: settlement stamps finalized on the reservation it returns
     with _counters_batch_scope(frozenset(counter.counter_key for counter in counters)):
         reservable: Final = await _initialize_reservation_counters(
@@ -560,6 +562,12 @@ async def _native_budget_plan(
         },
         valid_token,
         {counter.counter_key: counter.reset_at.isoformat() for counter in reservable if counter.reset_at is not None},
+        on_refusal=partial(
+            alert_budget_refusal,
+            counters=reservable,
+            valid_token=valid_token,
+            proxy_logging_obj=proxy_logging_obj,
+        ),
     )
 
 
@@ -708,7 +716,6 @@ async def _get_budget_counters(
     end_user_id: str | None = None,
     end_user_object: object = None,
     apply_user_budget_to_team_keys: bool = False,
-    strict_policy: bool = False,
     team_membership: LiteLLM_TeamMembership | None = None,
     team_membership_loaded: bool = False,
 ) -> list[_BudgetCounter]:
@@ -808,7 +815,6 @@ async def _get_budget_counters(
             prisma_client=prisma_client,
             user_api_key_cache=user_api_key_cache,
             proxy_logging_obj=proxy_logging_obj,
-            strict_policy=strict_policy,
         )
     )
 
@@ -817,7 +823,6 @@ async def _get_budget_counters(
             valid_token=valid_token,
             prisma_client=prisma_client,
             user_api_key_cache=user_api_key_cache,
-            strict_policy=strict_policy,
         )
     )
 
@@ -826,8 +831,6 @@ async def _get_budget_counters(
         team_object=team_object,
         user_object=user_object,
         user_api_key_cache=user_api_key_cache,
-        prisma_client=prisma_client,
-        strict_policy=strict_policy,
         team_membership=team_membership,
         team_membership_loaded=team_membership_loaded,
     )
@@ -838,8 +841,6 @@ async def _get_budget_counters(
         valid_token=valid_token,
         team_object=team_object,
         user_api_key_cache=user_api_key_cache,
-        prisma_client=prisma_client,
-        strict_policy=strict_policy,
     )
     if org_counter is not None:
         counters.append(org_counter)
@@ -847,8 +848,6 @@ async def _get_budget_counters(
     project_counter: Final = await _get_project_budget_counter(
         valid_token=valid_token,
         user_api_key_cache=user_api_key_cache,
-        prisma_client=prisma_client,
-        strict_policy=strict_policy,
     )
     if project_counter is not None:
         counters.append(project_counter)
@@ -892,8 +891,6 @@ async def _get_tag_budget_counters(
     prisma_client: PrismaClient | None,
     user_api_key_cache: UserApiKeyCache,
     proxy_logging_obj: ProxyLogging,
-    *,
-    strict_policy: bool = False,
 ) -> list[_BudgetCounter]:
     from litellm.proxy.auth.auth_checks import get_tag_objects_batch
     from litellm.proxy.common_utils.http_parsing_utils import get_tags_from_request_body
@@ -907,7 +904,6 @@ async def _get_tag_budget_counters(
         prisma_client=prisma_client,
         user_api_key_cache=user_api_key_cache,
         proxy_logging_obj=proxy_logging_obj,
-        check_db_only=strict_policy,
     )
 
     counters: Final[list[_BudgetCounter]] = []
@@ -936,8 +932,6 @@ async def _get_model_access_group_budget_counters(
     valid_token: UserAPIKeyAuth,
     prisma_client: PrismaClient | None,
     user_api_key_cache: UserApiKeyCache,
-    *,
-    strict_policy: bool = False,
 ) -> list[_BudgetCounter]:
     """Reservation counters for the model access groups that authorized this request.
 
@@ -955,7 +949,6 @@ async def _get_model_access_group_budget_counters(
         access_group_names=group_names,
         prisma_client=prisma_client,
         user_api_key_cache=user_api_key_cache,
-        check_db_only=strict_policy,
     )
     candidates: Final = (_model_access_group_counter(group, budgets.get(group)) for group in group_names)
     return [counter for counter in candidates if counter is not None]
@@ -993,8 +986,6 @@ async def _get_team_member_budget_counter(
     user_object: LiteLLM_UserTable | None,
     user_api_key_cache: UserApiKeyCache,
     *,
-    prisma_client: PrismaClient | None = None,
-    strict_policy: bool = False,
     team_membership: LiteLLM_TeamMembership | None = None,
     team_membership_loaded: bool = False,
 ) -> _BudgetCounter | None:
@@ -1004,18 +995,10 @@ async def _get_team_member_budget_counter(
     membership_cache_key: Final = AuthObject.team_membership_reservation(
         user_id=valid_token.user_id, team_id=team_object.team_id
     )
-    from litellm.proxy.auth.auth_checks import get_team_member_default_budget, get_team_membership
-
     membership_value: Final = (
         team_membership
         if team_membership_loaded
-        else (
-            await get_team_membership(
-                valid_token.user_id, team_object.team_id, prisma_client, user_api_key_cache, check_db_only=True
-            )
-            if strict_policy
-            else _CACHED_VALUE.validate_python(await user_api_key_cache.async_get_cache(key=membership_cache_key))
-        )
+        else _CACHED_VALUE.validate_python(await user_api_key_cache.async_get_cache(key=membership_cache_key))
     )
     membership: Final = (
         LiteLLM_TeamMembership.model_validate(membership_value)
@@ -1032,20 +1015,20 @@ async def _get_team_member_budget_counter(
         team_member_budget = membership.effective_budget_with_rollover(now=now)
     else:
         default_budget_id: Final = (team_object.metadata or {}).get("team_member_budget_id")
-        default_cap: float | None = None
-        if isinstance(default_budget_id, str):
-            default_budget: Final = (
-                await get_team_member_default_budget(
-                    default_budget_id, prisma_client, user_api_key_cache, check_db_only=True
-                )
-                if strict_policy
-                else _CACHED_VALUE.validate_python(
-                    await user_api_key_cache.async_get_cache(
-                        key=AuthObject.team_member_default_budget(default_budget_id)
-                    )
-                )
+        default_cap: Final = (
+            _to_float(
+                _get_value(
+                    _CACHED_VALUE.validate_python(
+                        await user_api_key_cache.async_get_cache(
+                            key=AuthObject.team_member_default_budget(default_budget_id)
+                        )
+                    ),
+                    "max_budget",
+                ),
             )
-            default_cap = _to_float(_get_value(default_budget, "max_budget"))
+            if isinstance(default_budget_id, str)
+            else None
+        )
         team_member_budget = (default_cap if default_cap is not None and default_cap > 0 else 0.0) + (
             member_budget_row.active_temp_budget_increase(now=now) if member_budget_row is not None else 0.0
         )
@@ -1069,9 +1052,6 @@ async def _get_org_budget_counter(
     valid_token: UserAPIKeyAuth,
     team_object: LiteLLM_TeamTable | None,
     user_api_key_cache: UserApiKeyCache,
-    *,
-    prisma_client: PrismaClient | None = None,
-    strict_policy: bool = False,
 ) -> _BudgetCounter | None:
     org_id: str | None = None
     if valid_token.org_id is not None:
@@ -1081,14 +1061,8 @@ async def _get_org_budget_counter(
     if org_id is None:
         return None
 
-    from litellm.proxy.auth.auth_checks import get_org_object
-
-    org_table: Final = (
-        await get_org_object(org_id, prisma_client, user_api_key_cache, include_budget_table=True, check_db_only=True)
-        if strict_policy
-        else _CACHED_VALUE.validate_python(
-            await user_api_key_cache.async_get_cache(key=AuthObject.org_with_budget(org_id))
-        )
+    org_table: Final = _CACHED_VALUE.validate_python(
+        await user_api_key_cache.async_get_cache(key=AuthObject.org_with_budget(org_id))
     )
     if org_table is None:
         return None
@@ -1116,25 +1090,13 @@ async def _get_org_budget_counter(
 async def _get_project_budget_counter(
     valid_token: UserAPIKeyAuth,
     user_api_key_cache: UserApiKeyCache,
-    *,
-    prisma_client: PrismaClient | None = None,
-    strict_policy: bool = False,
 ) -> _BudgetCounter | None:
-    from litellm.proxy.auth.auth_checks import get_project_object
-
     if valid_token.project_id is None:
         return None
 
     source_cache_key: Final = AuthObject.project(valid_token.project_id)
-    project_object: Final = (
-        await get_project_object(
-            project_id=valid_token.project_id,
-            prisma_client=prisma_client,
-            user_api_key_cache=user_api_key_cache,
-            check_db_only=True,
-        )
-        if strict_policy
-        else _CACHED_VALUE.validate_python(await user_api_key_cache.async_get_cache(key=source_cache_key))
+    project_object: Final = _CACHED_VALUE.validate_python(
+        await user_api_key_cache.async_get_cache(key=source_cache_key)
     )
     if project_object is None:
         return None
