@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import os
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeVar
+from typing import TYPE_CHECKING, Final, Literal, Protocol
 from urllib.parse import urlparse
 from uuid import uuid4
 
@@ -197,27 +198,21 @@ def _is_blocked(response: httpx.Response) -> bool:
     return _header_value(response.headers, "hl-runtime-action", "").lower() == "block"
 
 
-_Outcome = TypeVar("_Outcome")
-
-
-def _successes(outcomes: Sequence[_Outcome | BaseException]) -> tuple[_Outcome, ...]:
-    return tuple(outcome for outcome in outcomes if not isinstance(outcome, BaseException))
-
-
-def _first_failure(outcomes: Sequence[object]) -> BaseException | None:
-    return next((outcome for outcome in outcomes if isinstance(outcome, BaseException)), None)
-
-
-def _mask_left_unplaced(texts: Sequence[str], masked_texts: Sequence[str], masked_reply: str) -> bool:
-    return any(
-        text not in masked_reply and masked not in masked_reply
-        for text, masked in zip(texts, masked_texts, strict=True)
-    )
+def _masked_pieces(masked_reply: str, texts: Sequence[str]) -> tuple[str, ...] | None:
+    if len(texts) == 1:
+        return (masked_reply,)
+    lines: Final = masked_reply.split("\n")
+    line_counts: Final = tuple(text.count("\n") + 1 for text in texts)
+    if len(lines) != sum(line_counts):
+        return None
+    bounds: Final = tuple(itertools.accumulate(line_counts, initial=0))
+    return tuple("\n".join(lines[start:end]) for start, end in itertools.pairwise(bounds))
 
 
 def _unmaskable_reply(block: HTTPException) -> HTTPException:
     verbose_proxy_logger.warning(
-        "HiddenLayer asked to mask the reply but could not mask each of its parts, so the reply is blocked"
+        "HiddenLayer changed the reply's line count while masking it, so the masked text cannot be split back "
+        "onto the reply's parts and the reply is blocked"
     )
     return block
 
@@ -444,42 +439,8 @@ class HiddenlayerGuardrail(CustomGuardrail):
             raise _v1_block_exception(whole)
         if action != HiddenlayerAction.REDACT:
             return inputs
-        if len(texts) == 1:
-            return {**inputs, "texts": [_redacted_output(whole, texts[0])]}
-        return await self._scan_each_response_text(
-            project_id, metadata, inputs, texts, whole, _redacted_output(whole, whole_text)
-        )
-
-    async def _scan_each_response_text(
-        self,
-        project_id: str | None,
-        metadata: Mapping[str, str],
-        inputs: GenericGuardrailAPIInputs,
-        texts: Sequence[str],
-        whole: _HiddenlayerResponse,
-        masked_reply: str,
-    ) -> GenericGuardrailAPIInputs:
-        outcomes: Final = await asyncio.gather(
-            *(
-                self._call_hiddenlayer(
-                    project_id, metadata, {"messages": [{"role": "user", "content": text}]}, "response"
-                )
-                for text in texts
-            ),
-            return_exceptions=True,
-        )
-        results: Final = _successes(outcomes)
-        blocked: Final = next(
-            (result for result in results if result.get("evaluation", {}).get("action") == HiddenlayerAction.BLOCK),
-            None,
-        )
-        if blocked is not None:
-            raise _v1_block_exception(blocked)
-        failure: Final = _first_failure(outcomes)
-        if failure is not None:
-            raise failure
-        masked_texts: Final = tuple(_redacted_output(result, text) for text, result in zip(texts, results, strict=True))
-        if _mask_left_unplaced(texts, masked_texts, masked_reply):
+        masked_texts: Final = _masked_pieces(_redacted_output(whole, whole_text), texts)
+        if masked_texts is None:
             raise _unmaskable_reply(_v1_block_exception(whole))
         return {**inputs, "texts": list(masked_texts)}
 
@@ -688,32 +649,8 @@ class HiddenlayerGuardrailV2(CustomGuardrail):
         whole: Final = await self._call_hiddenlayer(_assistant_reply(whole_text), "response", hl_headers)
         if _is_blocked(whole):
             raise _v2_block_exception()
-        if len(texts) == 1:
-            return {**inputs, "texts": [_last_choice_content(whole)]}
-        masked_reply: Final = _last_choice_content(whole)
-        if masked_reply == whole_text:
-            return inputs
-        return await self._evaluate_each_response_text(inputs, texts, hl_headers, masked_reply)
-
-    async def _evaluate_each_response_text(
-        self,
-        inputs: GenericGuardrailAPIInputs,
-        texts: Sequence[str],
-        hl_headers: Mapping[str, str],
-        masked_reply: str,
-    ) -> GenericGuardrailAPIInputs:
-        outcomes: Final = await asyncio.gather(
-            *(self._call_hiddenlayer(_assistant_reply(text), "response", hl_headers) for text in texts),
-            return_exceptions=True,
-        )
-        responses: Final = _successes(outcomes)
-        if any(_is_blocked(response) for response in responses):
-            raise _v2_block_exception()
-        failure: Final = _first_failure(outcomes)
-        if failure is not None:
-            raise failure
-        masked_texts: Final = tuple(_last_choice_content(response) for response in responses)
-        if _mask_left_unplaced(texts, masked_texts, masked_reply):
+        masked_texts: Final = _masked_pieces(_last_choice_content(whole), texts)
+        if masked_texts is None:
             raise _unmaskable_reply(_v2_block_exception())
         return {**inputs, "texts": list(masked_texts)}
 

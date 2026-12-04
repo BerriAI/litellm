@@ -4,7 +4,7 @@ import os
 import threading
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Final, List, Literal, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1411,99 +1411,6 @@ async def test_v2_blocks_a_converse_reply_whose_card_number_is_in_a_middle_tool_
         )
 
 
-def _v1_verdict(request: Request) -> Response:
-    content: Final = json.loads(request.content)["output"]["messages"][-1]["content"]
-    if "\n" in content:
-        return Response(200, json={"evaluation": {"action": "Redact"}})
-    if content == "checkout done":
-        return Response(429)
-    return Response(200, json={"evaluation": {"action": "Block" if _CARD in content else "Allow"}})
-
-
-def _v2_verdict(request: Request) -> Response:
-    content: Final = json.loads(request.content)["choices"][-1]["message"]["content"]
-    if content == "checkout done":
-        return Response(429)
-    action: Final = "redact" if "\n" in content else "block" if _CARD in content else "allow"
-    return Response(
-        200,
-        json={"choices": [{"message": {"role": "assistant", "content": content.replace(_CARD, "[CARD]")}}]},
-        headers={"hl-runtime-action": action},
-    )
-
-
-async def test_v1_blocks_a_redacted_converse_reply_even_when_scanning_another_tool_call_fails(
-    httpx_transport: None, respx_mock: respx.MockRouter
-) -> None:
-    respx_mock.post("https://my.hiddenlayer/detection/v1/interactions").mock(side_effect=_v1_verdict)
-    guardrail: Final = HiddenlayerGuardrail(api_base="https://my.hiddenlayer", guardrail_name="hiddenlayer")
-
-    with pytest.raises(HTTPException) as blocked:
-        await BedrockPassthroughGuardrailHandler().process_output_response(
-            response=_converse_reply_with_tool_calls(), guardrail_to_apply=guardrail
-        )
-
-    assert blocked.value.status_code == 400
-
-
-async def test_v2_blocks_a_redacted_converse_reply_even_when_scanning_another_tool_call_fails(
-    httpx_transport: None, respx_mock: respx.MockRouter
-) -> None:
-    respx_mock.post("https://my.hiddenlayer/detection/v2/response-evaluations").mock(side_effect=_v2_verdict)
-    guardrail: Final = HiddenlayerGuardrailV2(api_base="https://my.hiddenlayer", guardrail_name="hiddenlayer")
-
-    with pytest.raises(HTTPException) as blocked:
-        await BedrockPassthroughGuardrailHandler().process_output_response(
-            response=_converse_reply_with_tool_calls(), guardrail_to_apply=guardrail
-        )
-
-    assert blocked.value.status_code == 400
-
-
-async def test_v1_raises_the_vendor_error_when_masking_one_converse_tool_call_fails(
-    httpx_transport: None, respx_mock: respx.MockRouter
-) -> None:
-    def evaluate(request: Request) -> Response:
-        content: Final = json.loads(request.content)["output"]["messages"][-1]["content"]
-        if content == "checkout done":
-            return Response(429)
-        return Response(200, json={"evaluation": {"action": "Redact" if "\n" in content else "Allow"}})
-
-    respx_mock.post("https://my.hiddenlayer/detection/v1/interactions").mock(side_effect=evaluate)
-    guardrail: Final = HiddenlayerGuardrail(api_base="https://my.hiddenlayer", guardrail_name="hiddenlayer")
-
-    with pytest.raises(HTTPStatusError) as failed:
-        await BedrockPassthroughGuardrailHandler().process_output_response(
-            response=_converse_reply_with_tool_calls(), guardrail_to_apply=guardrail
-        )
-
-    assert failed.value.response.status_code == 429
-
-
-async def test_v2_raises_the_vendor_error_when_masking_one_converse_tool_call_fails(
-    httpx_transport: None, respx_mock: respx.MockRouter
-) -> None:
-    def evaluate(request: Request) -> Response:
-        content: Final = json.loads(request.content)["choices"][-1]["message"]["content"]
-        if content == "checkout done":
-            return Response(429)
-        return Response(
-            200,
-            json={"choices": [{"message": {"role": "assistant", "content": content.replace(_CARD, "[CARD]")}}]},
-            headers={"hl-runtime-action": "redact" if _CARD in content else "allow"},
-        )
-
-    respx_mock.post("https://my.hiddenlayer/detection/v2/response-evaluations").mock(side_effect=evaluate)
-    guardrail: Final = HiddenlayerGuardrailV2(api_base="https://my.hiddenlayer", guardrail_name="hiddenlayer")
-
-    with pytest.raises(HTTPStatusError) as failed:
-        await BedrockPassthroughGuardrailHandler().process_output_response(
-            response=_converse_reply_with_tool_calls(), guardrail_to_apply=guardrail
-        )
-
-    assert failed.value.response.status_code == 429
-
-
 async def test_v1_scans_a_clean_converse_reply_in_one_call(
     httpx_transport: None, respx_mock: respx.MockRouter
 ) -> None:
@@ -1536,89 +1443,10 @@ async def test_v2_scans_a_clean_converse_reply_in_one_call(
     assert _tool_inputs(reply) == ({"email": "ana@example.com"}, {"card_number": _CARD}, {"note": "checkout done"})
 
 
-async def test_v1_redacts_only_the_converse_tool_call_that_carried_the_card_number(
-    httpx_transport: None, respx_mock: respx.MockRouter
-) -> None:
+def _v1_masking(mask: Callable[[str], str]) -> Callable[[Request], Response]:
     def evaluate(request: Request) -> Response:
         content: Final = json.loads(request.content)["output"]["messages"][-1]["content"]
-        if _CARD not in content:
-            return Response(200, json={"evaluation": {"action": "Allow"}})
-        return Response(
-            200,
-            json={
-                "evaluation": {"action": "Redact"},
-                "modified_data": {
-                    "output": {"messages": [{"role": "user", "content": content.replace(_CARD, "[CARD]")}]}
-                },
-            },
-        )
-
-    respx_mock.post("https://my.hiddenlayer/detection/v1/interactions").mock(side_effect=evaluate)
-    guardrail: Final = HiddenlayerGuardrail(api_base="https://my.hiddenlayer", guardrail_name="hiddenlayer")
-
-    reply: Final = await BedrockPassthroughGuardrailHandler().process_output_response(
-        response=_converse_reply_with_tool_calls(), guardrail_to_apply=guardrail
-    )
-
-    assert _tool_inputs(reply) == ({"email": "ana@example.com"}, {"card_number": "[CARD]"}, {"note": "checkout done"})
-
-
-async def test_v2_redacts_only_the_converse_tool_call_that_carried_the_card_number(
-    httpx_transport: None, respx_mock: respx.MockRouter
-) -> None:
-    def evaluate(request: Request) -> Response:
-        content: Final = json.loads(request.content)["choices"][-1]["message"]["content"]
-        return Response(
-            200,
-            json={"choices": [{"message": {"role": "assistant", "content": content.replace(_CARD, "[CARD]")}}]},
-            headers={"hl-runtime-action": "redact" if _CARD in content else "allow"},
-        )
-
-    respx_mock.post("https://my.hiddenlayer/detection/v2/response-evaluations").mock(side_effect=evaluate)
-    guardrail: Final = HiddenlayerGuardrailV2(api_base="https://my.hiddenlayer", guardrail_name="hiddenlayer")
-
-    reply: Final = await BedrockPassthroughGuardrailHandler().process_output_response(
-        response=_converse_reply_with_tool_calls(), guardrail_to_apply=guardrail
-    )
-
-    assert _tool_inputs(reply) == ({"email": "ana@example.com"}, {"card_number": "[CARD]"}, {"note": "checkout done"})
-
-
-_SSN: Final = "123-45-6789"
-
-
-def _converse_reply_with_an_ssn_split_across_tool_calls(second_note: str) -> Mapping[str, object]:
-    return {
-        "output": {
-            "message": {
-                "role": "assistant",
-                "content": [
-                    {"toolUse": {"toolUseId": "t1", "name": "log_note", "input": {"note": "Patient SSN:"}}},
-                    {"toolUse": {"toolUseId": "t2", "name": "log_note", "input": {"note": second_note}}},
-                ],
-            }
-        },
-        "stopReason": "tool_use",
-    }
-
-
-def _masks_an_ssn_only_beside_its_label(content: str) -> str:
-    masked_email: Final = content.replace("jane@example.com", "[EMAIL]")
-    return masked_email.replace(_SSN, "[SSN]") if "SSN" in content else masked_email
-
-
-_SECOND_NOTES: Final = pytest.mark.parametrize(
-    "second_note", [_SSN, f"{_SSN}, reach me at jane@example.com"], ids=["ssn_alone", "ssn_beside_an_email"]
-)
-
-
-@_SECOND_NOTES
-async def test_v1_blocks_a_reply_whose_masked_value_no_single_tool_call_shows(
-    second_note: str, httpx_transport: None, respx_mock: respx.MockRouter
-) -> None:
-    def evaluate(request: Request) -> Response:
-        content: Final = json.loads(request.content)["output"]["messages"][-1]["content"]
-        masked: Final = _masks_an_ssn_only_beside_its_label(content)
+        masked: Final = mask(content)
         if masked == content:
             return Response(200, json={"evaluation": {"action": "Allow"}})
         return Response(
@@ -1629,36 +1457,161 @@ async def test_v1_blocks_a_reply_whose_masked_value_no_single_tool_call_shows(
             },
         )
 
-    respx_mock.post("https://my.hiddenlayer/detection/v1/interactions").mock(side_effect=evaluate)
-    guardrail: Final = HiddenlayerGuardrail(api_base="https://my.hiddenlayer", guardrail_name="hiddenlayer")
-
-    with pytest.raises(HTTPException) as blocked:
-        await BedrockPassthroughGuardrailHandler().process_output_response(
-            response=_converse_reply_with_an_ssn_split_across_tool_calls(second_note), guardrail_to_apply=guardrail
-        )
-
-    assert blocked.value.status_code == 400
+    return evaluate
 
 
-@_SECOND_NOTES
-async def test_v2_blocks_a_reply_whose_masked_value_no_single_tool_call_shows(
-    second_note: str, httpx_transport: None, respx_mock: respx.MockRouter
-) -> None:
+def _v2_masking(mask: Callable[[str], str]) -> Callable[[Request], Response]:
     def evaluate(request: Request) -> Response:
         content: Final = json.loads(request.content)["choices"][-1]["message"]["content"]
-        masked: Final = _masks_an_ssn_only_beside_its_label(content)
+        masked: Final = mask(content)
         return Response(
             200,
             json={"choices": [{"message": {"role": "assistant", "content": masked}}]},
             headers={"hl-runtime-action": "allow" if masked == content else "redact"},
         )
 
-    respx_mock.post("https://my.hiddenlayer/detection/v2/response-evaluations").mock(side_effect=evaluate)
+    return evaluate
+
+
+def _masks_the_card(content: str) -> str:
+    return content.replace(_CARD, "[CARD]")
+
+
+async def test_v1_redacts_only_the_converse_tool_call_that_carried_the_card_number_in_one_call(
+    httpx_transport: None, respx_mock: respx.MockRouter
+) -> None:
+    route: Final = respx_mock.post("https://my.hiddenlayer/detection/v1/interactions").mock(
+        side_effect=_v1_masking(_masks_the_card)
+    )
+    guardrail: Final = HiddenlayerGuardrail(api_base="https://my.hiddenlayer", guardrail_name="hiddenlayer")
+
+    reply: Final = await BedrockPassthroughGuardrailHandler().process_output_response(
+        response=_converse_reply_with_tool_calls(), guardrail_to_apply=guardrail
+    )
+
+    assert route.call_count == 1
+    assert _tool_inputs(reply) == ({"email": "ana@example.com"}, {"card_number": "[CARD]"}, {"note": "checkout done"})
+
+
+async def test_v2_redacts_only_the_converse_tool_call_that_carried_the_card_number_in_one_call(
+    httpx_transport: None, respx_mock: respx.MockRouter
+) -> None:
+    route: Final = respx_mock.post("https://my.hiddenlayer/detection/v2/response-evaluations").mock(
+        side_effect=_v2_masking(_masks_the_card)
+    )
+    guardrail: Final = HiddenlayerGuardrailV2(api_base="https://my.hiddenlayer", guardrail_name="hiddenlayer")
+
+    reply: Final = await BedrockPassthroughGuardrailHandler().process_output_response(
+        response=_converse_reply_with_tool_calls(), guardrail_to_apply=guardrail
+    )
+
+    assert route.call_count == 1
+    assert _tool_inputs(reply) == ({"email": "ana@example.com"}, {"card_number": "[CARD]"}, {"note": "checkout done"})
+
+
+_SSN: Final = "123-45-6789"
+
+
+def _converse_reply_with_notes(*notes: str) -> Mapping[str, object]:
+    return {
+        "output": {
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"toolUse": {"toolUseId": f"t{index}", "name": "log_note", "input": {"note": note}}}
+                    for index, note in enumerate(notes)
+                ],
+            }
+        },
+        "stopReason": "tool_use",
+    }
+
+
+def _masks_the_first_ssn_only_after_its_label(content: str) -> str:
+    masked_email: Final = content.replace("jane@example.com", "[EMAIL]")
+    return masked_email.replace(_SSN, "[SSN]", 1) if "SSN:" in content else masked_email
+
+
+_SSN_NOTES: Final = pytest.mark.parametrize(
+    ("notes", "masked_notes"),
+    [
+        (("Patient SSN:", _SSN), ("Patient SSN:", "[SSN]")),
+        (
+            ("Patient SSN:", f"{_SSN}, reach me at jane@example.com"),
+            ("Patient SSN:", "[SSN], reach me at [EMAIL]"),
+        ),
+        (
+            ("Patient SSN:", _SSN, f"Public example {_SSN}"),
+            ("Patient SSN:", "[SSN]", f"Public example {_SSN}"),
+        ),
+    ],
+    ids=["ssn_alone", "ssn_beside_an_email", "same_number_repeated_in_a_later_note"],
+)
+
+
+@_SSN_NOTES
+async def test_v1_masks_an_ssn_in_the_tool_call_after_its_label(
+    notes: tuple[str, ...], masked_notes: tuple[str, ...], httpx_transport: None, respx_mock: respx.MockRouter
+) -> None:
+    respx_mock.post("https://my.hiddenlayer/detection/v1/interactions").mock(
+        side_effect=_v1_masking(_masks_the_first_ssn_only_after_its_label)
+    )
+    guardrail: Final = HiddenlayerGuardrail(api_base="https://my.hiddenlayer", guardrail_name="hiddenlayer")
+
+    reply: Final = await BedrockPassthroughGuardrailHandler().process_output_response(
+        response=_converse_reply_with_notes(*notes), guardrail_to_apply=guardrail
+    )
+
+    assert _tool_inputs(reply) == tuple({"note": note} for note in masked_notes)
+
+
+@_SSN_NOTES
+async def test_v2_masks_an_ssn_in_the_tool_call_after_its_label(
+    notes: tuple[str, ...], masked_notes: tuple[str, ...], httpx_transport: None, respx_mock: respx.MockRouter
+) -> None:
+    respx_mock.post("https://my.hiddenlayer/detection/v2/response-evaluations").mock(
+        side_effect=_v2_masking(_masks_the_first_ssn_only_after_its_label)
+    )
+    guardrail: Final = HiddenlayerGuardrailV2(api_base="https://my.hiddenlayer", guardrail_name="hiddenlayer")
+
+    reply: Final = await BedrockPassthroughGuardrailHandler().process_output_response(
+        response=_converse_reply_with_notes(*notes), guardrail_to_apply=guardrail
+    )
+
+    assert _tool_inputs(reply) == tuple({"note": note} for note in masked_notes)
+
+
+def _masks_a_card_split_across_two_lines(content: str) -> str:
+    return content.replace("4111 1111\n1111 1111", "[CARD]")
+
+
+async def test_v1_blocks_a_reply_whose_mask_joined_two_tool_calls(
+    httpx_transport: None, respx_mock: respx.MockRouter
+) -> None:
+    respx_mock.post("https://my.hiddenlayer/detection/v1/interactions").mock(
+        side_effect=_v1_masking(_masks_a_card_split_across_two_lines)
+    )
+    guardrail: Final = HiddenlayerGuardrail(api_base="https://my.hiddenlayer", guardrail_name="hiddenlayer")
+
+    with pytest.raises(HTTPException) as blocked:
+        await BedrockPassthroughGuardrailHandler().process_output_response(
+            response=_converse_reply_with_notes("Card 4111 1111", "1111 1111 paid"), guardrail_to_apply=guardrail
+        )
+
+    assert blocked.value.status_code == 400
+
+
+async def test_v2_blocks_a_reply_whose_mask_joined_two_tool_calls(
+    httpx_transport: None, respx_mock: respx.MockRouter
+) -> None:
+    respx_mock.post("https://my.hiddenlayer/detection/v2/response-evaluations").mock(
+        side_effect=_v2_masking(_masks_a_card_split_across_two_lines)
+    )
     guardrail: Final = HiddenlayerGuardrailV2(api_base="https://my.hiddenlayer", guardrail_name="hiddenlayer")
 
     with pytest.raises(HTTPException) as blocked:
         await BedrockPassthroughGuardrailHandler().process_output_response(
-            response=_converse_reply_with_an_ssn_split_across_tool_calls(second_note), guardrail_to_apply=guardrail
+            response=_converse_reply_with_notes("Card 4111 1111", "1111 1111 paid"), guardrail_to_apply=guardrail
         )
 
     assert blocked.value.status_code == 400

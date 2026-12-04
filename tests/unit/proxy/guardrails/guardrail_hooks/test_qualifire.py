@@ -934,6 +934,28 @@ async def test_the_quality_check_call_leaves_out_earlier_pieces_of_the_reply(
     assert all(_CARD.encode() not in body for body in quality_calls)
 
 
+async def test_a_saved_evaluation_gets_every_piece_of_the_reply_in_one_call(
+    httpx_transport: None, respx_mock: respx.MockRouter
+) -> None:
+    from litellm.llms.bedrock.passthrough.guardrail_translation.handler import BedrockPassthroughGuardrailHandler
+    from litellm.proxy.guardrails.guardrail_hooks.qualifire.qualifire import QualifireGuardrail
+
+    route: Final = respx_mock.post("https://qualifire.test/api/evaluation/invoke").mock(
+        return_value=_evaluation(False)
+    )
+    guardrail: Final = QualifireGuardrail(
+        api_key="test_key", api_base="https://qualifire.test", guardrail_name="test_guardrail", evaluation_id="ev_123"
+    )
+
+    await BedrockPassthroughGuardrailHandler().process_output_response(
+        response=_converse_reply_with_tool_calls(), guardrail_to_apply=guardrail
+    )
+
+    assert [_EVALUATE_PAYLOAD.validate_json(call.request.content)["output"] for call in route.calls] == [
+        f"{_CARD}\ncheckout done"
+    ]
+
+
 async def test_an_assertion_grades_every_responses_reasoning_text(
     httpx_transport: None, respx_mock: respx.MockRouter
 ) -> None:
