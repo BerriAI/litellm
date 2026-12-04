@@ -1,6 +1,7 @@
 import hashlib
 import os
 import queue
+import re
 import secrets
 import shutil
 import subprocess
@@ -52,6 +53,7 @@ requires_db: Final = pytest.mark.skipif(
 REPO: Final = Path(__file__).resolve().parents[4]
 PACKAGE: Final = REPO / "litellm" / "proxy-extras" / "litellm_proxy_extras"
 PARTITION_SCRIPT: Final = REPO / "litellm/scripts" / "db" / "partition_spend_logs.sql"
+UNPARTITION_SCRIPT: Final = PARTITION_SCRIPT.with_name("unpartition_spend_logs.sql")
 END_USER_RESTRICTED_QUERY: Final = (
     REPO / "litellm/rust/crates/repositories/src/end_user/queries/find_restricted_end_user_ids.sql"
 ).read_text()
@@ -62,6 +64,7 @@ AGENT_IDENTITY_MIGRATION: Final = "20260921190000_agent_identity"
 KILLED_MIGRATION: Final = "20991231000000_killed_at_the_deploy_time_limit"
 API_KEY_INDEX: Final = "LiteLLM_SpendLogs_api_key_startTime_idx"
 CALL_ID_INDEX: Final = "LiteLLM_SpendLogs_litellm_call_id_idx"
+SPEND_LOG_INDEXES: Final = tuple(index for index in REQUEST_LOG_INDEXES if index.table == "LiteLLM_SpendLogs")
 PARTITIONED_PARENT_ERROR: Final = 'cannot create index on partitioned table "LiteLLM_SpendLogs" concurrently'
 ORIGINAL_MIGRATION_SQL: Final = MappingProxyType(
     {
@@ -1025,22 +1028,39 @@ def test_spend_runbooks_report_view_lock_contention_without_deadlocking(
 
 
 @requires_db
-def test_partitioning_a_table_the_index_job_already_covered_moves_its_call_id_index_aside(
-    scratch_database: str,
-) -> None:
-    """The runbook renames the Prisma indexes off the legacy table so the partitioned table can take their
-    names. The call-id index is built by the index job, not Prisma, and a deployment that partitions after
-    that job ran kept the name on the legacy table, so every later job run reported it as on another table."""
+def test_partitioning_a_table_the_index_job_already_covered_moves_its_indexes_aside(scratch_database: str) -> None:
+    """The runbook renames the indexes off the legacy table so the partitioned table can take their names.
+    An index the job built that the runbook leaves on the legacy table keeps its name there, so every later
+    job run reports it as on another table and never builds it on the partitions."""
     assert ensure_request_log_indexes(scratch_database, "public") is True
-    assert _indexed_table(scratch_database, CALL_ID_INDEX) == "LiteLLM_SpendLogs"
+    assert {_indexed_table(scratch_database, index.name) for index in SPEND_LOG_INDEXES} == {"LiteLLM_SpendLogs"}
 
     _partition_spend_logs(scratch_database)
 
-    assert (
-        _indexed_table(scratch_database, "LiteLLM_SpendLogs_legacy_litellm_call_id_idx") == "LiteLLM_SpendLogs_legacy"
-    )
     assert ensure_request_log_indexes(scratch_database, "public") is True
-    _assert_index_covers_every_partition(scratch_database, CALL_ID_INDEX, "litellm_call_id_idx")
+    for index in SPEND_LOG_INDEXES:
+        _assert_index_covers_every_partition(
+            scratch_database, index.name, index.name.removeprefix("LiteLLM_SpendLogs_")
+        )
+
+
+@requires_db
+def test_unpartitioning_restores_every_index_the_partition_runbook_builds(partitioned_database: str) -> None:
+    """The rollback renames the partitioned table's indexes aside before it creates the plain table's. An index
+    the partition runbook builds but the rollback misses stays off the plain table until a later boot rebuilds it,
+    and one it creates without renaming aside first is skipped and then dropped with the partitioned table."""
+    partition_indexes: Final = frozenset(
+        re.findall(r'CREATE INDEX IF NOT EXISTS "([^"]+)"', PARTITION_SCRIPT.read_text())
+    )
+    assert ensure_request_log_indexes(partitioned_database, "public") is True
+
+    with psycopg.connect(partitioned_database, autocommit=True) as conn:
+        conn.execute(UNPARTITION_SCRIPT.read_bytes())
+
+    assert {name: _indexed_table(partitioned_database, name) for name in partition_indexes} == dict.fromkeys(
+        partition_indexes, "LiteLLM_SpendLogs"
+    )
+    assert ensure_request_log_indexes(partitioned_database, "public") is True
 
 
 @requires_db
