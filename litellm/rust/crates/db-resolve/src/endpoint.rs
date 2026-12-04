@@ -68,7 +68,7 @@ impl<'a> Tls<'a> {
         let verifies = matches!(mode, SslModeText::VerifyCa | SslModeText::VerifyFull);
         let libpq = verifies || params.sslrootcert.is_some();
         Self {
-            mode: if verifies { SslModeText::Require } else { mode },
+            mode,
             strict: params
                 .sslaccept
                 .as_deref()
@@ -86,15 +86,19 @@ impl<'a> Tls<'a> {
             return (SslMode::Disable, None);
         }
         if self.strict {
-            return (SslMode::VerifyFull, self.root_cert.map(PathBuf::from));
+            let verified = match self.mode {
+                SslModeText::VerifyCa => SslMode::VerifyCa,
+                _ => SslMode::VerifyFull,
+            };
+            return (verified, self.root_cert.map(PathBuf::from));
         }
         match self.mode {
-            SslModeText::Require => (SslMode::Require, None),
-            SslModeText::Disable
-            | SslModeText::Prefer
-            | SslModeText::VerifyCa
-            | SslModeText::VerifyFull
-            | SslModeText::Unknown => (SslMode::Prefer, None),
+            SslModeText::Require | SslModeText::VerifyCa | SslModeText::VerifyFull => {
+                (SslMode::Require, None)
+            }
+            SslModeText::Disable | SslModeText::Prefer | SslModeText::Unknown => {
+                (SslMode::Prefer, None)
+            }
         }
     }
 }

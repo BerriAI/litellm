@@ -1138,6 +1138,7 @@ def test_libpq_verify_ca_becomes_prisma_strict(monkeypatch):
     assert _query(os.environ["DATABASE_URL"]) == {
         "sslmode": ["require"],
         "sslaccept": ["strict"],
+        "libpq_sslmode": ["verify-ca"],
         "max_idle_connection_lifetime": ["60"],
     }
 

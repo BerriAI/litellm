@@ -35,7 +35,7 @@ impl EndUserRepository {
     ) -> Result<Option<EndUserRecord>, litellm_db::Error> {
         self.database
             .run(GET_END_USER_OBJECT, || async {
-                let mut session = self.database.session(Side::Read).await?;
+                let mut session = self.database.open_session(Side::Read).await?;
                 queries::find_end_user_record(session.executor(), end_user_id).await
             })
             .await
@@ -45,7 +45,7 @@ impl EndUserRepository {
     pub async fn find_restricted_ids(&self, limit: i64) -> Result<Vec<String>, litellm_db::Error> {
         self.database
             .run(FIND_RESTRICTED_END_USER_IDS, || async {
-                let mut session = self.database.session(Side::Read).await?;
+                let mut session = self.database.open_session(Side::Read).await?;
                 queries::find_restricted_end_user_ids(session.executor(), limit).await
             })
             .await

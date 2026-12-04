@@ -13,7 +13,7 @@ A2A Protocol Format:
 import json
 from collections.abc import Mapping, Sequence
 from functools import reduce
-from typing import TYPE_CHECKING, Any, Final, Optional, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Final, Literal, Optional, Protocol, runtime_checkable
 
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
@@ -71,6 +71,12 @@ class _A2ATextPart(TypedDict, total=False):
 
     kind: ReadOnly[str]
     text: ReadOnly[str]
+
+
+class _A2AResult(Protocol):
+    def __contains__(self, key: object, /) -> bool: ...
+
+    def __getitem__(self, key: Literal["parts"], /) -> Sequence[_A2ATextPart]: ...
 
 
 class A2AGuardrailHandler(BaseTranslation):
@@ -386,7 +392,7 @@ class A2AGuardrailHandler(BaseTranslation):
 
     def _extract_texts_from_result(
         self,
-        result: dict[str, Any],
+        result: _A2AResult,
         texts_to_check: list[str],
         task_mappings: list[tuple[tuple[str, ...], int]],
     ) -> None:

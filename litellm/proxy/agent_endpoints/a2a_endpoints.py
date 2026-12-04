@@ -10,6 +10,7 @@ Allows clients to invoke agents through LiteLLM using the A2A protocol.
 The A2A SDK can point to LiteLLM's URL and invoke agents registered with LiteLLM.
 """
 
+import hashlib
 import json
 from collections.abc import AsyncGenerator, Callable, Coroutine, Mapping
 from types import MappingProxyType
@@ -132,6 +133,11 @@ def _httpx_url(url: object) -> str | httpx.URL:
     return httpx.URL(url)  # pyright: ignore[reportArgumentType]  # httpx.URL raises its own TypeError
 
 
+def _post_url(url: object) -> str:
+    target: Final = _httpx_url(url)
+    return target if isinstance(target, str) else str(target)
+
+
 def _sse_event(payload: object) -> str:
     """Frame a JSON-RPC object as a single A2A SSE event (``data: <json>\\n\\n``)."""
     return f"data: {json.dumps(payload)}\n\n"
@@ -216,6 +222,22 @@ def _caller_identity_headers(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, 
             if value
         }
     )
+
+
+def _bridge_session_principal(auth: UserAPIKeyAuth, method: str | None, provider: object, model: object) -> str | None:
+    from litellm.a2a_protocol.providers.config_manager import is_bedrock_agentcore
+
+    key: Final = auth.api_key
+    user_id: Final = auth.user_id if auth.authenticated_by_custom_auth else None
+    if method in ("message/send", "message/stream") and user_id and is_bedrock_agentcore(provider, model):
+        principal: Final = json.dumps(["custom_auth", key or None, user_id]).encode("utf-8")
+        digest: Final = hashlib.sha256(principal).hexdigest()
+        if not key:
+            from litellm.a2a_protocol.providers.bedrock_agentcore.transformation import KeylessAgentCoreSessionPrincipal
+
+            return KeylessAgentCoreSessionPrincipal(digest)
+        return digest
+    return key
 
 
 async def _resolve_backend_auth(
@@ -386,7 +408,7 @@ def _jsonrpc_body(response: _JsonRpcResponse) -> dict[str, object]:
 
 
 async def _forward_jsonrpc(
-    agent_url: str,
+    agent_url: object,
     body: dict[str, object],
     extra_headers: Mapping[str, str] | None = None,
 ) -> dict[str, object]:
@@ -398,7 +420,7 @@ async def _forward_jsonrpc(
         llm_provider=httpxSpecialProvider.A2A,
         params={"timeout": 60.0},
     )
-    resp: Final = await handler.post(agent_url, json=body, headers=headers)
+    resp: Final = await handler.post(_post_url(agent_url), json=body, headers=headers)
     try:
         result: Final = _jsonrpc_body(resp)
     except Exception:
@@ -915,18 +937,16 @@ async def invoke_agent_a2a(
         litellm_params: dict[str, object] = agent.litellm_params or {}
         custom_llm_provider: Final = litellm_params.get("custom_llm_provider")
 
-        # Hand the authenticated key hash to the completion bridge so provider
-        # configs can scope provider-side session state per key (e.g. LangFlow
-        # session memory) instead of trusting the client-supplied A2A contextId.
-        if custom_llm_provider and user_api_key_dict.api_key:
+        if custom_llm_provider:
             from litellm.a2a_protocol.litellm_completion_bridge.handler import (
                 A2A_USER_API_KEY_HASH_PARAM,
             )
 
-            litellm_params = {
-                **litellm_params,
-                A2A_USER_API_KEY_HASH_PARAM: user_api_key_dict.api_key,
-            }
+            session_principal: Final = _bridge_session_principal(
+                user_api_key_dict, method, custom_llm_provider, litellm_params.get("model")
+            )
+            if session_principal:
+                litellm_params = {**litellm_params, A2A_USER_API_KEY_HASH_PARAM: session_principal}
 
         # URL is required unless using completion bridge with a provider that derives endpoint from model
         # (e.g., bedrock/agentcore derives endpoint from ARN in model string)
@@ -1123,7 +1143,8 @@ async def invoke_agent_a2a(
             "tasks/pushNotificationConfig/delete",
             "agent/getAuthenticatedExtendedCard",
         }:
-            if not agent_url:
+            task_url: Final[object] = agent_url
+            if not task_url:
                 return _jsonrpc_error(request_id, -32000, f"Agent '{agent_id}' has no URL configured", 500)
             if is_str_keyed_dict(params):
                 params = normalize_request_params(params, served_version, method=method)
@@ -1154,7 +1175,7 @@ async def invoke_agent_a2a(
                 "method": method,
                 "params": params,
             }
-            result = await _forward_jsonrpc(agent_url, forward_body, extra_headers=agent_extra_headers)
+            result = await _forward_jsonrpc(task_url, forward_body, extra_headers=agent_extra_headers)
             if method == "agent/getAuthenticatedExtendedCard":
                 card: Final = result.get("result")
                 if isinstance(card, dict):

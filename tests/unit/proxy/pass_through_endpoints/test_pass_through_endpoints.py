@@ -93,6 +93,7 @@ from litellm.proxy.spend_tracking.spend_tracking_utils import get_spend_logs_id
 from litellm.proxy.utils import InternalUsageCache, ProxyLogging, hash_token
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.rate_limits import RateLimitScope
+from litellm.router_strategy.least_busy import LeastBusyLoggingHandler
 from litellm.types import utils as types_utils
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import CallTypes
@@ -6582,8 +6583,11 @@ async def test_pass_through_request_propagates_active_trace_context(span_source:
     assert propagated.get_span_context().span_id == span.get_span_context().span_id
 
 
-async def _relay_with_trace_headers(inbound_headers: dict[str, str], forward_headers: bool):
+async def _relay_with_trace_headers(
+    inbound_headers: dict[str, str] | Headers, forward_headers: bool, *, preserve_trace_context: bool = False
+):
     from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
     captured: dict[str, httpx.Headers] = {}
 
@@ -6596,16 +6600,17 @@ async def _relay_with_trace_headers(inbound_headers: dict[str, str], forward_hea
     try:
         with ExitStack() as stack:
             _enter_relay_logging_mocks(stack, {})
-            span = tracer.start_span("litellm_request")
+            span = tracer.start_span("litellm_request", context=TraceContextTextMapPropagator().extract(inbound_headers))
             stack.callback(span.end)
             request = _relay_client_request(method="POST")
-            request.headers = Headers(inbound_headers)
+            request.headers = inbound_headers if isinstance(inbound_headers, Headers) else Headers(inbound_headers)
             response = await pass_through_request(
                 request=request,
                 target="http://internal-api.test/v1/generate",
                 custom_headers={},
                 user_api_key_dict=UserAPIKeyAuth(api_key="sk-test", parent_otel_span=span),
                 forward_headers=forward_headers,
+                preserve_trace_context=preserve_trace_context,
             )
     finally:
         cleanup()
@@ -6627,6 +6632,44 @@ async def test_pass_through_request_keeps_x_pass_trace_headers_when_otel_span_is
     assert upstream_headers["traceparent"] == caller_traceparent
     assert upstream_headers["tracestate"] == "vendor=caller"
     assert format(span.get_span_context().trace_id, "032x") not in upstream_headers["traceparent"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("forward_headers", [False, True])
+async def test_pass_through_request_preserves_caller_trace_context_when_enabled(forward_headers: bool):
+    caller_traceparent = "00-11111111111111111111111111111111-2222222222222222-01"
+    upstream_headers, _ = await _relay_with_trace_headers(
+        {"traceparent": caller_traceparent, "tracestate": "vendor=caller", "baggage": "key=value"},
+        forward_headers=forward_headers,
+        preserve_trace_context=True,
+    )
+
+    assert upstream_headers["traceparent"] == caller_traceparent
+    assert upstream_headers["tracestate"] == "vendor=caller"
+    assert upstream_headers.get("baggage") == ("key=value" if forward_headers else None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("forward_headers", [False, True])
+async def test_pass_through_request_preserves_multiple_tracestate_values(forward_headers: bool):
+    upstream_headers, _ = await _relay_with_trace_headers(
+        Headers(raw=[(b"tracestate", b"first=value"), (b"tracestate", b"second=value")]),
+        forward_headers=forward_headers,
+        preserve_trace_context=True,
+    )
+
+    assert upstream_headers["tracestate"] == "first=value,second=value"
+
+
+@pytest.mark.asyncio
+async def test_pass_through_request_does_not_inject_proxy_trace_context_when_preserving():
+    upstream_headers, _ = await _relay_with_trace_headers(
+        {"x-pass-anthropic-beta": "beta-1"}, forward_headers=False, preserve_trace_context=True
+    )
+
+    assert "traceparent" not in upstream_headers
+    assert "tracestate" not in upstream_headers
+    assert upstream_headers["anthropic-beta"] == "beta-1"
 
 
 @pytest.mark.asyncio
@@ -10946,6 +10989,39 @@ def test_builtin_passthrough_pins_model_group_to_the_resolved_model(metadata_slo
     assert kwargs["litellm_params"]["metadata"]["model_group"] == "gemini-2.5-flash"
 
 
+@pytest.mark.parametrize("metadata_slot", ["metadata", "litellm_metadata"])
+def test_a_passthrough_body_cannot_choose_the_least_busy_group_its_call_counts_under(metadata_slot: str) -> None:
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/gemini/v1beta/models/gemini-2.5-flash:generateContent",
+            "headers": [],
+            "query_string": b"",
+        }
+    )
+    kwargs: Final = HttpPassThroughEndpointHelpers._init_kwargs_for_pass_through_endpoint(
+        request=request,
+        user_api_key_dict=UserAPIKeyAuth(token="hash", user_id="u-1"),
+        passthrough_logging_payload=MagicMock(),
+        logging_obj=MagicMock(),
+        _parsed_body={
+            "contents": [],
+            metadata_slot: {"model_info": {"id": "dep-a"}, "deployment_model_name": "another-team-group"},
+        },
+        litellm_call_id="steering-call",
+    )
+    least_busy: Final = LeastBusyLoggingHandler(router_cache=DualCache())
+    deployment_a: Final = {"model_info": {"id": "dep-a"}}
+
+    least_busy.log_pre_api_call(model="gemini-2.5-flash", messages=[], kwargs=kwargs)
+
+    assert (
+        least_busy.get_available_deployments("another-team-group", [deployment_a, {"model_info": {"id": "dep-b"}}])
+        is deployment_a
+    )
+
+
 @pytest.mark.parametrize(
     "handler_name",
     [
@@ -13937,6 +14013,32 @@ def test_init_kwargs_client_metadata_cannot_mark_a_pass_through_call_as_a_silent
     )
     assert "is_silent_experiment" not in json.loads(row["metadata"])
     assert result["litellm_params"]["metadata"]["client_key"] == "kept"
+
+
+@pytest.mark.parametrize("client_metadata_key", ["litellm_metadata", "metadata"])
+def test_init_kwargs_client_metadata_cannot_set_the_routing_decision_of_a_pass_through_call(
+    client_metadata_key: str, mock_user_api_key_dict: UserAPIKeyAuth
+) -> None:
+    result: Final = HttpPassThroughEndpointHelpers._init_kwargs_for_pass_through_endpoint(
+        request=Request({"type": "http", "method": "POST", "path": "/test", "headers": [], "query_string": b""}),
+        user_api_key_dict=mock_user_api_key_dict,
+        passthrough_logging_payload=PassthroughStandardLoggingPayload(url="https://test.com", request_body={}),
+        litellm_call_id="test-call-id",
+        logging_obj=LiteLLMLoggingObj(
+            model="test-model",
+            messages=[],
+            stream=False,
+            call_type="test-call-type",
+            start_time=datetime(2026, 1, 15, 12, 0, 0),
+            litellm_call_id="test-call-id",
+            function_id="test-function-id",
+        ),
+        _parsed_body={client_metadata_key: {"routing_decision": {"tier": "CALLER"}, "client_key": "kept"}},
+    )
+
+    metadata: Final = result["litellm_params"]["metadata"]
+    assert "routing_decision" not in metadata
+    assert metadata["client_key"] == "kept"
 
 
 @pytest.mark.asyncio
