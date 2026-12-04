@@ -4990,9 +4990,15 @@ def _assistant_calling(name: str) -> ChatCompletionAssistantMessage:
         ),
         pytest.param(
             [{"type": "text_editor_20250124", "function": {"name": "edit.file"}}],
-            [],
+            [_assistant_calling("str.replace.editor")],
             {},
-            id="computer-use-tool-without-its-own-name-not-renamed",
+            id="computer-use-tool-named-only-in-function-sent-under-default-name",
+        ),
+        pytest.param(
+            [{"type": "text_editor_20250124"}],
+            [_assistant_calling("str.replace.editor")],
+            {},
+            id="computer-use-tool-without-a-name-sent-under-default-name",
         ),
         pytest.param([_weather_function("")], [], {}, id="unnamed-function-tool"),
         pytest.param(
