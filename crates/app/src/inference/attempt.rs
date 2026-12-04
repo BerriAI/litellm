@@ -1068,9 +1068,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                         &upstream_model_of(&prepared.row, target.captured.as_deref()),
                     )
                 })
-                .map(|entry| {
-                    litellm_ports::provider::ModelFlags::from_supports(&entry.capabilities.supports)
-                }),
+                .map(|entry| litellm_ports::provider::ModelFlags::of_catalog(&entry.capabilities)),
         };
         let span = tracing::info_span!(
             "provider.call",

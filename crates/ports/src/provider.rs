@@ -153,9 +153,23 @@ pub struct DeploymentView<'a> {
 }
 
 /// What the price catalog says a model can do, read-only for adapters and hooks. A flag the
-/// catalog entry does not carry is `false`.
+/// catalog entry does not carry is `false`; `unsupported` tells a flag the entry states false
+/// apart from one it leaves out.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ModelFlags {
+    pub reasoning: bool,
+    pub thinking_always_on: bool,
+    pub adaptive_thinking: bool,
+    pub function_calling: bool,
+    pub response_schema: bool,
+    pub unsupported: UnsupportedFlags,
+}
+
+/// The flags a catalog entry states false (`supports_function_calling: false`). A flag neither
+/// set in [`ModelFlags`] nor here is unknown: the entry does not say, or the catalog does not list
+/// the model (§8.8 tri-state).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UnsupportedFlags {
     pub reasoning: bool,
     pub thinking_always_on: bool,
     pub adaptive_thinking: bool,
@@ -164,15 +178,25 @@ pub struct ModelFlags {
 }
 
 impl ModelFlags {
-    /// The flags among a catalog entry's `supports` names.
-    pub fn from_supports(supports: &std::collections::BTreeSet<String>) -> ModelFlags {
-        let has = |name: &str| supports.contains(name);
+    /// The flags of a catalog entry: those it sets true, and those it states false.
+    pub fn of_catalog(capabilities: &litellm_domain::cost::catalog::Capabilities) -> ModelFlags {
+        use litellm_domain::cost::catalog::Support;
+        let is = |name: &str, wanted: Support| capabilities.support(name) == wanted;
+        let has = |name: &str| is(name, Support::Supported);
+        let lacks = |name: &str| is(name, Support::Unsupported);
         ModelFlags {
             reasoning: has("reasoning"),
             thinking_always_on: has("thinking_always_on"),
             adaptive_thinking: has("adaptive_thinking"),
             function_calling: has("function_calling"),
             response_schema: has("response_schema"),
+            unsupported: UnsupportedFlags {
+                reasoning: lacks("reasoning"),
+                thinking_always_on: lacks("thinking_always_on"),
+                adaptive_thinking: lacks("adaptive_thinking"),
+                function_calling: lacks("function_calling"),
+                response_schema: lacks("response_schema"),
+            },
         }
     }
 }
