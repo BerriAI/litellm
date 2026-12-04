@@ -1577,18 +1577,24 @@ impl DomainRepo for PgDomainRepo {
         Ok(true)
     }
 
-    async fn revoke(&self, audit: &AuditEntry, id: EmailDomainClaimId) -> Result<(), DomainError> {
+    async fn revoke(
+        &self,
+        audit: &AuditEntry,
+        id: EmailDomainClaimId,
+        judged: ClaimStatus,
+    ) -> Result<(), DomainError> {
         let mut tx = self.admin.begin().await.map_err(domain_db)?;
         let claim = to_uuid(id.ulid());
         let row = sqlx::query!(
             "UPDATE org_email_domains SET status = 'revoked'
-              WHERE id = $1 AND status <> 'revoked' RETURNING org_id, domain",
-            claim
+              WHERE id = $1 AND status = $2 AND status <> 'revoked' RETURNING org_id, domain",
+            claim,
+            judged.name()
         )
         .fetch_optional(&mut *tx)
         .await
         .map_err(domain_db)?
-        .ok_or(DomainError::NotFound)?;
+        .ok_or(DomainError::StatusChanged)?;
         bump_claim_org(&mut tx, row.org_id).await?;
         let details = json!({ "domain": row.domain });
         audit_claim(

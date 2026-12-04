@@ -796,6 +796,9 @@ pub enum DomainError {
     Invalid,
     #[error("not found")]
     NotFound,
+    /// The claim is no longer in the status an action was authorized against.
+    #[error("the claim changed status")]
+    StatusChanged,
     #[error(transparent)]
     Fenced(JobError),
     #[error("persistence failed: {0}")]
@@ -904,11 +907,14 @@ pub trait DomainRepo: Send + Sync {
         id: EmailDomainClaimId,
     ) -> impl Future<Output = Result<bool, DomainError>> + Send;
 
-    /// `NotFound` for a claim that is already revoked.
+    /// Revokes a claim only while it is still in `judged`, the status the caller's right to revoke
+    /// was decided on; a claim that has moved on (a verification committed in between) is
+    /// `StatusChanged` and stays as it is.
     fn revoke(
         &self,
         audit: &AuditEntry,
         id: EmailDomainClaimId,
+        judged: ClaimStatus,
     ) -> impl Future<Output = Result<(), DomainError>> + Send;
 }
 
