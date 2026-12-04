@@ -364,6 +364,7 @@ from litellm.proxy.v2_proxy_fields import (
     post_call_facts,
     proxy_call_facts,
 )
+from litellm.repositories import budget_limits_repository
 from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.config_repository import ConfigRepository
 from litellm.repositories.end_user_repository import EndUserRepository
@@ -6741,6 +6742,14 @@ class PrismaClient:
             "TransactionManager", self.db.tx(max_wait=max_wait, timeout=timeout)
         )
 
+    def reset_record_tx(
+        self,
+    ) -> "contextlib.AbstractAsyncContextManager[budget_limits_repository.ResetRecordTransaction]":
+        """A writer transaction typed for the budget reset record helper."""
+        return cast(  # cast-ok: Prisma's transaction implements raw queries and these table actions
+            "contextlib.AbstractAsyncContextManager[budget_limits_repository.ResetRecordTransaction]", self.tx()
+        )
+
     def get_request_status(self, payload: dict | SpendLogsPayload) -> Literal["success", "failure"]:
         """
         Determine if a request was successful or failed based on payload metadata.
@@ -7440,10 +7449,22 @@ class PrismaClient:
                 token = hash_token_if_needed(token=token)
                 db_data["token"] = token
                 include_object_permission: Final[LiteLLM_VerificationTokenInclude] = {"object_permission": True}
-                response: Final = await VerificationTokenRepository(self).table.update(
-                    where={"token": token},
-                    data=with_settings_updated_at(db_data),
-                    include=include_object_permission,
+                response: Final = (
+                    await budget_limits_repository.write_preserving_reset_record(
+                        self,
+                        "LiteLLM_VerificationToken",
+                        token,
+                        with_settings_updated_at(db_data),
+                        lambda tx, preserved: tx.litellm_verificationtoken.update(
+                            where={"token": token}, data=preserved, include=include_object_permission
+                        ),
+                    )
+                    if "metadata" in db_data
+                    else await VerificationTokenRepository(self).table.update(
+                        where={"token": token},
+                        data=with_settings_updated_at(db_data),
+                        include=include_object_permission,
+                    )
                 )
                 verbose_proxy_logger.debug("\033[91m" + f"DB Token Table update succeeded {response}" + "\033[0m")
                 _data: Mapping[str, object] = {}
@@ -7464,12 +7485,24 @@ class PrismaClient:
                         update_key_values = update_key_values_custom_query
                     else:
                         update_key_values = db_data
-                update_user_row: Final = await UserRepository(self).table.upsert(
-                    where={"user_id": user_id},
-                    data={
-                        "create": {**db_data},
-                        "update": {**update_key_values},  # just update user-specified values, if it already exists
-                    },
+                update_user_row: Final = (
+                    await budget_limits_repository.write_preserving_reset_record(
+                        self,
+                        "LiteLLM_UserTable",
+                        user_id,
+                        update_key_values,
+                        lambda tx, preserved: tx.litellm_usertable.upsert(
+                            where={"user_id": user_id}, data={"create": {**db_data}, "update": {**preserved}}
+                        ),
+                    )
+                    if "metadata" in update_key_values
+                    else await UserRepository(self).table.upsert(
+                        where={"user_id": user_id},
+                        data={
+                            "create": {**db_data},
+                            "update": {**update_key_values},  # just update user-specified values, if it already exists
+                        },
+                    )
                 )
                 verbose_proxy_logger.info(
                     "\033[91m" + f"DB User Table - update succeeded {update_user_row}" + "\033[0m"
@@ -7491,12 +7524,24 @@ class PrismaClient:
                     update_key_values["members_with_roles"], list
                 ):
                     update_key_values["members_with_roles"] = json.dumps(update_key_values["members_with_roles"])
-                update_team_row: Final = await TeamRepository(self).table.upsert(
-                    where={"team_id": team_id},
-                    data={
-                        "create": {**db_data},
-                        "update": {**update_key_values},  # just update user-specified values, if it already exists
-                    },
+                update_team_row: Final = (
+                    await budget_limits_repository.write_preserving_reset_record(
+                        self,
+                        "LiteLLM_TeamTable",
+                        team_id,
+                        update_key_values,
+                        lambda tx, preserved: tx.litellm_teamtable.upsert(
+                            where={"team_id": team_id}, data={"create": {**db_data}, "update": {**preserved}}
+                        ),
+                    )
+                    if "metadata" in update_key_values and team_id is not None
+                    else await TeamRepository(self).table.upsert(
+                        where={"team_id": team_id},
+                        data={
+                            "create": {**db_data},
+                            "update": {**update_key_values},  # just update user-specified values, if it already exists
+                        },
+                    )
                 )
                 verbose_proxy_logger.info(
                     "\033[91m" + f"DB Team Table - update succeeded {update_team_row}" + "\033[0m"

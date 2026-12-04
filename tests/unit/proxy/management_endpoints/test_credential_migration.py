@@ -9,14 +9,15 @@ proof-of-fix (real proxy + DB) is performed separately on the repro server.
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import timedelta
 from types import SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from pydantic import BaseModel, ConfigDict
 
 from litellm._service_logger import ServiceTypes
 from litellm.proxy import proxy_server
@@ -26,6 +27,7 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     encrypt_value_helper,
 )
 from litellm.proxy.management_endpoints import credential_migration as cm
+from litellm.proxy.utils import PrismaClient
 from tests.unit.proxy.db.fake_prisma_engine import engine_call
 
 
@@ -401,6 +403,81 @@ async def test_callback_vars_walker_migrates_callback_settings_shape(
     )
     inner = written["callback_settings"]["callback_vars"]["gcs_path_service_account"]
     assert "v2:gcm:" in inner
+
+
+class _CallbackVarsRow(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    team_id: str | None = None
+    token: str | None = None
+    metadata: dict[str, object]  # mutable-ok: Prisma reads Json columns as dict, the shape the migration accepts
+
+
+class _LockedRowDb:
+    """A Prisma `db` whose rows can only be written inside a transaction, which reports the locked row's record."""
+
+    def __init__(self, table_attr: str, row: _CallbackVarsRow, locked_record: Mapping[str, str]) -> None:
+        self.events: Final[list[tuple[object, ...]]] = []  # mutable-ok: records the transaction's calls in order
+        self._table_attr: Final = table_attr
+        self._locked_record: Final = locked_record
+        setattr(self, table_attr, SimpleNamespace(find_many=AsyncMock(return_value=[row])))
+
+    def tx(self, *, max_wait: timedelta, timeout: timedelta) -> AbstractAsyncContextManager[SimpleNamespace]:
+        return self._transaction()
+
+    @asynccontextmanager
+    async def _transaction(self) -> AsyncIterator[SimpleNamespace]:
+        yield SimpleNamespace(query_raw=self._lock, **{self._table_attr: SimpleNamespace(update=self._update)})
+        self.events.append(("commit",))
+
+    async def _lock(self, query: str, row_id: str) -> Sequence[Mapping[str, object]]:
+        self.events.append(("lock", row_id))
+        return [{"record": self._locked_record}]
+
+    async def _update(self, *, where: Mapping[str, str], data: Mapping[str, str]) -> None:
+        self.events.append(("update", where, json.loads(data["metadata"])))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("table_name", "table_attr", "pk"),
+    [("team", "litellm_teamtable", "team_id"), ("verification_token", "litellm_verificationtoken", "token")],
+)
+async def test_callback_vars_migration_keeps_the_reset_record_of_the_locked_row(
+    salt_key, monkeypatch, table_name, table_attr, pk
+):
+    from litellm.proxy.common_utils.callback_utils import (
+        decrypt_callback_vars,
+        encrypt_callback_vars,
+    )
+
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    scanned_record: Final = {"closed": "2030-01-01T00:00:00.000", "sig": "record-the-scan-saw"}
+    locked_record: Final = {"closed": "2030-01-02T00:00:00.000", "sig": "record-a-reset-wrote-since"}
+    legacy_meta: Final = encrypt_callback_vars(
+        {
+            "logging": [{"callback_vars": {"gcs_path_service_account": "sa-secret"}}],
+            "owner": "platform",
+            "litellm_budget_reset": scanned_record,
+        }
+    )
+    _enable_aes(monkeypatch)
+    db: Final = _LockedRowDb(table_attr, _CallbackVarsRow(**{pk: "row-1"}, metadata=legacy_meta), locked_record)
+    client: Final = PrismaClient.__new__(PrismaClient)
+    client.db = db
+
+    report: Final = await cm._migrate_callback_vars_table(client, table_name, dry_run=False)
+
+    assert report.migrated == 1
+    assert [event[0] for event in db.events] == ["lock", "update", "commit"]
+    assert db.events[0] == ("lock", "row-1")
+    _, where, written = db.events[1]
+    assert where == {pk: "row-1"}
+    assert written["litellm_budget_reset"] == locked_record
+    assert written["owner"] == "platform"
+    ciphertext: Final = written["logging"][0]["callback_vars"]["gcs_path_service_account"]
+    assert "v2:gcm:" in ciphertext
+    assert decrypt_callback_vars(written)["logging"][0]["callback_vars"]["gcs_path_service_account"] == "sa-secret"
 
 
 @pytest.mark.asyncio

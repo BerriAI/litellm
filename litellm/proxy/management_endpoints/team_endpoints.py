@@ -257,8 +257,13 @@ from litellm.proxy.utils import (
 )
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.spend_counters import team_counter, team_window_counter
+from litellm.repositories import budget_limits_repository
 from litellm.repositories.access_group_repository import AccessGroupRepository
-from litellm.repositories.budget_limits_repository import BudgetLimitsTransaction, rebase_budget_limits_update
+from litellm.repositories.budget_limits_repository import (
+    BudgetLimitsTransaction,
+    preserve_reset_record,
+    rebase_budget_limits_update,
+)
 from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.chunked_in import delete_many_in, find_many_in, update_many_in
 from litellm.repositories.daily_activity_buckets import api_key_from_bucket
@@ -1616,10 +1621,23 @@ async def _write_team_update(
     if ("budget_limits" in team_update_data or "budget_duration" in team_update_data) and prisma_client is not None:
         async with prisma_client.tx() as tx_ctx:
             tx: Final = cast("_TeamUpdateTx", tx_ctx)  # cast-ok: transaction exposes the same table actions
-            rebased: Final = await rebase_budget_limits_update(
-                tx, "LiteLLM_TeamTable", team_id, original_windows, team_update_data
+            rebased: Final = await preserve_reset_record(
+                tx,
+                "LiteLLM_TeamTable",
+                team_id,
+                await rebase_budget_limits_update(tx, "LiteLLM_TeamTable", team_id, original_windows, team_update_data),
             )
             return await _write_team_update_on_table(tx.litellm_teamtable, team_id, rebased, max_budget_guard)
+    if "metadata" in team_update_data and prisma_client is not None:
+        return await budget_limits_repository.write_preserving_reset_record(
+            prisma_client,
+            "LiteLLM_TeamTable",
+            team_id,
+            team_update_data,
+            lambda tx, preserved: _write_team_update_on_table(
+                tx.litellm_teamtable, team_id, preserved, max_budget_guard
+            ),
+        )
     return await _write_team_update_on_table(_team_db(prisma_client), team_id, team_update_data, max_budget_guard)
 
 

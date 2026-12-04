@@ -111,8 +111,10 @@ from litellm.redis.stores.spend_counters import (
     user_counter,
     user_window_counter,
 )
+from litellm.repositories import budget_limits_repository
 from litellm.repositories.budget_limits_repository import (
     BudgetLimitsTransaction,
+    preserve_reset_record,
     rebase_budget_limits_update,
 )
 from litellm.repositories.chunked_in import find_many_in, update_many_in
@@ -1731,8 +1733,20 @@ async def _write_user_update(
             await prisma_client.update_data(user_id=user_id, data=data, table_name="user"),
         )
     if data.keys() & ROLLOVER_BUDGET_FIELDS == {"max_budget"} and "budget_limits" not in data:
-        uncapped: Final = await _user_table(prisma_client).update(
-            where={"user_id": user_id, "rollover_max_budget": None}, data=prisma_client.jsonify_object(data)
+        uncapped: Final = (
+            await budget_limits_repository.write_preserving_reset_record(
+                prisma_client,
+                "LiteLLM_UserTable",
+                user_id,
+                prisma_client.jsonify_object(data),
+                lambda tx, preserved: tx.litellm_usertable.update(
+                    where={"user_id": user_id, "rollover_max_budget": None}, data=preserved
+                ),
+            )
+            if "metadata" in data
+            else await _user_table(prisma_client).update(
+                where={"user_id": user_id, "rollover_max_budget": None}, data=prisma_client.jsonify_object(data)
+            )
         )
         if uncapped is not None:
             return {"user_id": user_id, "data": uncapped}
@@ -1741,12 +1755,17 @@ async def _write_user_update(
         if changes_rollover:
             rows: Final = await lock_tx.query_raw(_LOCK_USER_ROLLOVER_SQL, user_id)
             validate_rollover_budget_patch(data, rows[0] if rows else {})
-        rebased: Final = await rebase_budget_limits_update(
+        rebased: Final = await preserve_reset_record(
             lock_tx,
             "LiteLLM_UserTable",
             user_id,
-            original.budget_limits if original is not None else None,
-            prisma_client.jsonify_object(data),
+            await rebase_budget_limits_update(
+                lock_tx,
+                "LiteLLM_UserTable",
+                user_id,
+                original.budget_limits if original is not None else None,
+                prisma_client.jsonify_object(data),
+            ),
         )
         row: Final = await user_tx_db(transaction).upsert(
             where={"user_id": user_id}, data={"create": rebased, "update": rebased}

@@ -21498,6 +21498,8 @@ def _access_group_table_mocks(monkeypatch, mock_prisma_client, access_groups):
         return moved
 
     async def _query_raw(query, *args):
+        if "litellm_budget_reset" in query and query.rstrip().endswith("FOR UPDATE"):
+            return []
         if query == _REPOINT_KEY_SQL:
             moved = _repoint(*args)
         elif query == _ATTACH_KEY_SQL:
@@ -21900,7 +21902,7 @@ async def test_regenerate_key_repoints_access_group_assigned_key_ids(monkeypatch
     }
 
     mock_prisma_client = _make_regenerate_mock_prisma()
-    _access_group_table_mocks(monkeypatch, mock_prisma_client, access_groups)
+    raw_queries = _access_group_table_mocks(monkeypatch, mock_prisma_client, access_groups)
 
     with (
         patch(
@@ -21944,6 +21946,11 @@ async def test_regenerate_key_repoints_access_group_assigned_key_ids(monkeypatch
     assert (
         await _authorized_models_for_key(access_groups, "abc123", ["ag-keep"]) == []
     )
+    assert [
+        call.args[1:]
+        for call in raw_queries.await_args_list
+        if "litellm_budget_reset" in call.args[0]
+    ] == [("abc123",)]
 
 
 @pytest.mark.asyncio

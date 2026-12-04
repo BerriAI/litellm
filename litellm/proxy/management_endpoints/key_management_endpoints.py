@@ -228,10 +228,12 @@ from litellm.redis.stores.spend_counters import (
     key_counter,
     key_window_counter,
 )
+from litellm.repositories import budget_limits_repository
 from litellm.repositories.base_repository import BaseRepository, SupportsDict, SupportsModelDump, record_to_dict
 from litellm.repositories.budget_limits_repository import (
     BudgetLimitsTransaction,
     lock_budget_limits,
+    preserve_reset_record,
     rebase_budget_limits_update,
 )
 from litellm.repositories.budget_repository import BudgetRepository
@@ -3281,13 +3283,18 @@ async def _update_key_row_assigning_project(
             table=tx.litellm_verificationtoken,
             hashed_token=hashed_token,
             existing_key_row=existing_key_row,
-            data=await rebase_budget_limits_update(
+            data=await preserve_reset_record(
                 tx,
                 "LiteLLM_VerificationToken",
                 hashed_token,
-                existing_key_row.budget_limits,
-                with_settings_updated_at(
-                    prisma_client.jsonify_object(MappingProxyType({**update_values, "token": hashed_token}))
+                await rebase_budget_limits_update(
+                    tx,
+                    "LiteLLM_VerificationToken",
+                    hashed_token,
+                    existing_key_row.budget_limits,
+                    with_settings_updated_at(
+                        prisma_client.jsonify_object(MappingProxyType({**update_values, "token": hashed_token}))
+                    ),
                 ),
             ),
         )
@@ -3331,13 +3338,18 @@ async def _update_key_row_with_soft_budget(
             changed_by=changed_by,
         )
         include_object_permission: Final[prisma.types.LiteLLM_VerificationTokenInclude] = {"object_permission": True}
-        update_payload: Final = await rebase_budget_limits_update(
+        update_payload: Final = await preserve_reset_record(
             tx,
             "LiteLLM_VerificationToken",
             hashed_token,
-            existing_key_row.budget_limits,
-            with_settings_updated_at(
-                prisma_client.jsonify_object(MappingProxyType({**update_values, "token": hashed_token}))
+            await rebase_budget_limits_update(
+                tx,
+                "LiteLLM_VerificationToken",
+                hashed_token,
+                existing_key_row.budget_limits,
+                with_settings_updated_at(
+                    prisma_client.jsonify_object(MappingProxyType({**update_values, "token": hashed_token}))
+                ),
             ),
         )
         updated_row: Final = (
@@ -3369,13 +3381,28 @@ async def _write_key_update(
     include: Mapping[str, object] | None = None,
 ) -> "prisma_models.LiteLLM_VerificationToken | None":
     if "budget_limits" not in data and "budget_duration" not in data:
+        if "metadata" in data:
+            return await budget_limits_repository.write_preserving_reset_record(
+                prisma_client,
+                "LiteLLM_VerificationToken",
+                hashed_token,
+                data,
+                lambda tx, preserved: tx.litellm_verificationtoken.update(
+                    where={"token": hashed_token}, data=preserved, include=include
+                ),
+            )
         return await VerificationTokenRepository(prisma_client).table.update(
             where={"token": hashed_token}, data=data, include=include
         )
     async with prisma_client.tx() as tx_ctx:
         tx: Final = cast("_KeyUpdateTx", tx_ctx)  # cast-ok: transaction exposes the same table actions
-        rebased: Final = await rebase_budget_limits_update(
-            tx, "LiteLLM_VerificationToken", hashed_token, existing_key_row.budget_limits, data
+        rebased: Final = await preserve_reset_record(
+            tx,
+            "LiteLLM_VerificationToken",
+            hashed_token,
+            await rebase_budget_limits_update(
+                tx, "LiteLLM_VerificationToken", hashed_token, existing_key_row.budget_limits, data
+            ),
         )
         return await tx.litellm_verificationtoken.update(where={"token": hashed_token}, data=rebased, include=include)
 
