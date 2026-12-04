@@ -4990,7 +4990,7 @@ impl Default for ResourcesSection {
         ResourcesSection {
             cache_ttl_seconds: 30,
             reconcile_interval_minutes: 5,
-            no_deleter_timeout_minutes: 60,
+            no_deleter_timeout_minutes: 15,
             vector_store_gb_day_price: None,
         }
     }
