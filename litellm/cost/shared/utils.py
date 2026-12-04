@@ -1637,6 +1637,7 @@ class CostCalculatorUtils:
         deployment prices all apply while provider logic (token-first billing, grounding surcharges,
         image counting) stays in one place. An unparseable price is logged and ignored.
         """
+        from litellm.cost.image.calculator import default_image_cost_calculator
         from litellm.cost.image.providers.azure_ai import (
             cost_calculator as azure_ai_image_cost_calculator,
         )
@@ -1649,7 +1650,6 @@ class CostCalculatorUtils:
         from litellm.cost.image.providers.vertex_ai import (
             cost_calculator as vertex_ai_image_cost_calculator,
         )
-        from litellm.cost.image.calculator import default_image_cost_calculator
 
         resolved_size: Final = (
             size or completion_response.size or _requested_image_size(optional_params) or "1024-x-1024"
