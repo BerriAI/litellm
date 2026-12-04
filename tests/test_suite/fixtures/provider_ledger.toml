@@ -1565,7 +1565,7 @@ task = "Task 39（G2）"
 tier = "T1"
 status = "implemented"
 deferred_to = ""
-note = "gRPC streaming ASR (tonic, vendored Riva protos), audio decoded with symphonia and resampled with rubato to 16 kHz mono PCM16, connector under the outbound URL policy, user ruling 2026-12-04; the catalog has no Riva price, so a model is refused at admission until one is added"
+note = "gRPC streaming ASR (tonic, vendored Riva protos), audio decoded with symphonia and resampled with rubato to 16 kHz mono PCM16, connector under the outbound URL policy, user ruling 2026-12-04, plaintext http only for a global deployment without a credential (fail closed); the catalog has no Riva price, so a model is refused at admission until one is added"
 live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]

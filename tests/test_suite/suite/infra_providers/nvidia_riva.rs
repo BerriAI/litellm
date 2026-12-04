@@ -42,7 +42,7 @@ use tonic::{Code, Request, Response, Status, Streaming};
 use ulid::Ulid;
 
 use super::p5_services::frozen;
-use super::wire::{FixedClock, RealCatalog, SECRET, Target, bearer, call, loopback, price};
+use super::wire::{FixedClock, RealCatalog, Target, bearer, call, loopback, price};
 
 const MODEL: &str = "parakeet-ctc-1_1b-asr";
 const RATE: u32 = 16_000;
@@ -257,6 +257,18 @@ impl Rig {
         filename: &str,
         extra: Value,
     ) -> Result<(audio::TranscriptionResponse, Usage), UpstreamError> {
+        self.transcribe_with(&ResolvedCredentials::None, target, audio, filename, extra)
+            .await
+    }
+
+    async fn transcribe_with(
+        &self,
+        creds: &ResolvedCredentials,
+        target: &Target,
+        audio: Vec<u8>,
+        filename: &str,
+        extra: Value,
+    ) -> Result<(audio::TranscriptionResponse, Usage), UpstreamError> {
         let mut fields = json!({"model": MODEL});
         if let (Some(fields), Some(extra)) = (fields.as_object_mut(), extra.as_object()) {
             fields.extend(extra.clone());
@@ -273,10 +285,9 @@ impl Rig {
         };
         let span = tracing::Span::none();
         let view = target.view();
-        let creds: ResolvedCredentials = bearer();
         match self
             .adapter
-            .transcribe(call(upload, &view, &creds, &span))
+            .transcribe(call(upload, &view, creds, &span))
             .await?
         {
             Outcome::Complete(response, usage) => Ok((response, usage)),
@@ -346,10 +357,7 @@ async fn a_transcription_streams_slices_with_the_metadata_and_keeps_only_final_r
     rig.seen(|seen| {
         assert_eq!(seen.streaming_calls, 1);
         assert_eq!(seen.offline_calls, 0);
-        assert_eq!(
-            seen.authorization.as_deref(),
-            Some(format!("Bearer {SECRET}").as_str())
-        );
+        assert_eq!(seen.authorization, None);
         assert_eq!(seen.function_id.as_deref(), Some("fn-1"));
         assert_eq!(seen.interim_results, Some(false));
         assert_eq!(seen.audio_bytes, 16_000);
@@ -458,7 +466,7 @@ async fn the_connector_refuses_a_private_address_of_an_organizations_deployment(
     let rig = Rig::new(final_results()).await;
     let org = Target::owned(
         PROVIDER_ID,
-        &rig.base,
+        &rig.base.replace("http:", "https:"),
         MODEL,
         Some(OrgId::new(Ulid::new())),
         DeploymentParams::default(),
@@ -552,4 +560,44 @@ async fn a_model_without_a_catalog_price_is_refused_at_admission() {
         .unwrap_err();
     assert_eq!((refused.unit, refused.reason), ("cost", "price_missing"));
     assert_eq!(rig.adapter.id().0, PROVIDER_ID);
+}
+
+#[tokio::test]
+async fn plaintext_is_refused_for_an_organization_and_for_a_credential() {
+    let rig = Rig::new(final_results()).await;
+    let org = Target::owned(
+        PROVIDER_ID,
+        &rig.base,
+        MODEL,
+        Some(OrgId::new(Ulid::new())),
+        DeploymentParams::default(),
+    );
+    let global = rig.target();
+    let refused = [
+        rig.transcribe(&org, wav(RATE, 0.1), "clip.wav", json!({}))
+            .await,
+        rig.transcribe_with(&bearer(), &global, wav(RATE, 0.1), "clip.wav", json!({}))
+            .await,
+    ];
+    for result in refused {
+        let error = result.unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::BadRequest, false)
+        );
+    }
+    rig.seen(|seen| assert_eq!(seen.streaming_calls, 0));
+}
+
+#[tokio::test]
+async fn plaintext_is_allowed_for_a_global_deployment_without_a_credential() {
+    let rig = Rig::new(final_results()).await;
+    let global = rig.target();
+    rig.transcribe(&global, wav(RATE, 0.1), "clip.wav", json!({}))
+        .await
+        .unwrap();
+    rig.seen(|seen| {
+        assert_eq!(seen.streaming_calls, 1);
+        assert_eq!(seen.authorization, None);
+    });
 }
