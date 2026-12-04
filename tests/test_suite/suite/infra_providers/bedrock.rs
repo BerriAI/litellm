@@ -1932,3 +1932,183 @@ async fn client_supplied_storage_locations_are_never_forwarded() {
     }
     assert!(fake.requests().is_empty());
 }
+
+// ---- Betas of hosted Claude (design 8.23.19) ----
+
+const BETAS_ASKED: &str =
+    "computer-use-2025-01-24, advanced-tool-use-2025-11-20, bash_20241022, not-in-the-catalog";
+
+fn converse_reply() -> Value {
+    json!({
+        "output": { "message": { "role": "assistant", "content": [{ "text": "ok" }] } },
+        "stopReason": "end_turn",
+        "usage": { "inputTokens": 10, "outputTokens": 5 }
+    })
+}
+
+impl Target {
+    fn with_betas(mut self) -> Target {
+        self.adapter = self
+            .adapter
+            .with_betas(super::anthropic::embedded_placements());
+        self
+    }
+
+    fn forwarding_beta_header(mut self) -> Target {
+        self.row
+            .params
+            .forward_headers
+            .insert("anthropic-beta".to_owned());
+        self
+    }
+
+    async fn messages_from_client(
+        &self,
+        body: Value,
+        client_beta: &str,
+    ) -> Result<Outcome<messages::Response, messages::StreamEvent>, UpstreamError> {
+        let view = self.view();
+        let span = tracing::Span::none();
+        let credentials = none();
+        let mut c = call(
+            serde_json::from_value(body).unwrap(),
+            &view,
+            &credentials,
+            &span,
+        );
+        c.client_headers.anthropic_beta = Some(client_beta.to_owned());
+        self.adapter.messages(c).await
+    }
+
+    async fn chat_from_client(
+        &self,
+        body: Value,
+        client_beta: &str,
+    ) -> Result<Outcome<chat::Response, chat::Chunk>, UpstreamError> {
+        let view = self.view();
+        let span = tracing::Span::none();
+        let credentials = none();
+        let mut c = call(
+            serde_json::from_value(body).unwrap(),
+            &view,
+            &credentials,
+            &span,
+        );
+        c.client_headers.anthropic_beta = Some(client_beta.to_owned());
+        self.adapter.chat(c).await
+    }
+}
+
+#[tokio::test]
+async fn invoke_sends_only_the_betas_the_catalog_names_for_bedrock_in_the_body() {
+    let fake = Fake::start(vec![json_reply(&anthropic_reply())]).await;
+    let target = Target::new(&fake.base, CLAUDE, &[("anthropic_beta", BETAS_ASKED)]).with_betas();
+    complete(target.messages(claude_messages(json!({})), &none()).await);
+    let recorded = fake.only();
+    assert_eq!(
+        recorded.json()["anthropic_beta"],
+        json!(["computer-use-2025-01-24", "tool-search-tool-2025-10-19"]),
+        "null and unknown betas are dropped, a renamed beta is sent under the provider's name"
+    );
+    assert!(
+        !recorded.headers.contains_key("anthropic-beta"),
+        "{:?}",
+        recorded.headers
+    );
+}
+
+#[tokio::test]
+async fn invoke_without_a_catalog_sends_no_beta() {
+    let fake = Fake::start(vec![json_reply(&anthropic_reply())]).await;
+    let target = Target::new(&fake.base, CLAUDE, &[("anthropic_beta", BETAS_ASKED)]);
+    complete(target.messages(claude_messages(json!({})), &none()).await);
+    assert!(fake.only().json().get("anthropic_beta").is_none());
+}
+
+#[tokio::test]
+async fn invoke_client_beta_header_without_forward_headers_adds_nothing() {
+    let fake = Fake::start(vec![json_reply(&anthropic_reply())]).await;
+    let target = Target::new(&fake.base, CLAUDE, &[]).with_betas();
+    complete(
+        target
+            .messages_from_client(claude_messages(json!({})), "computer-use-2025-01-24")
+            .await,
+    );
+    assert!(fake.only().json().get("anthropic_beta").is_none());
+}
+
+#[tokio::test]
+async fn invoke_forwarded_client_beta_header_is_still_narrowed_by_the_catalog() {
+    let fake = Fake::start(vec![json_reply(&anthropic_reply())]).await;
+    let target = Target::new(&fake.base, CLAUDE, &[])
+        .with_betas()
+        .forwarding_beta_header();
+    complete(
+        target
+            .messages_from_client(claude_messages(json!({})), BETAS_ASKED)
+            .await,
+    );
+    assert_eq!(
+        fake.only().json()["anthropic_beta"],
+        json!(["computer-use-2025-01-24", "tool-search-tool-2025-10-19"])
+    );
+}
+
+#[tokio::test]
+async fn invoke_client_body_beta_field_never_reaches_the_provider() {
+    let fake = Fake::start(vec![json_reply(&anthropic_reply())]).await;
+    let target = Target::new(&fake.base, CLAUDE, &[]).with_betas();
+    let request = claude_messages(json!({ "anthropic_beta": ["advisor-tool-2026-03-01"] }));
+    let outcome = target.messages(request, &none()).await;
+    if let Ok(Outcome::Complete(..)) = outcome {
+        assert!(fake.only().json().get("anthropic_beta").is_none());
+    } else {
+        assert!(
+            fake.requests().is_empty(),
+            "a refused field sends nothing upstream"
+        );
+    }
+}
+
+#[tokio::test]
+async fn converse_sends_only_the_betas_the_catalog_names_for_converse_in_the_additional_fields() {
+    let fake = Fake::start(vec![json_reply(&converse_reply())]).await;
+    let target = Target::new(&fake.base, CLAUDE, &[("anthropic_beta", BETAS_ASKED)]).with_betas();
+    complete(target.chat(simple_request(CLAUDE), &none()).await);
+    let recorded = fake.only();
+    assert!(recorded.path.ends_with("/converse"), "{}", recorded.path);
+    assert_eq!(
+        recorded.json()["additionalModelRequestFields"]["anthropic_beta"],
+        json!(["computer-use-2025-01-24"]),
+        "advanced-tool-use is null for bedrock_converse"
+    );
+}
+
+#[tokio::test]
+async fn converse_client_beta_header_needs_forward_headers_and_the_catalog() {
+    let fake = Fake::start(vec![
+        json_reply(&converse_reply()),
+        json_reply(&converse_reply()),
+    ])
+    .await;
+    let closed = Target::new(&fake.base, CLAUDE, &[]).with_betas();
+    complete(
+        closed
+            .chat_from_client(simple_request(CLAUDE), "computer-use-2025-01-24")
+            .await,
+    );
+    let open = Target::new(&fake.base, CLAUDE, &[]).forwarding_beta_header();
+    complete(
+        open.chat_from_client(simple_request(CLAUDE), "computer-use-2025-01-24")
+            .await,
+    );
+    for recorded in fake.requests() {
+        assert!(
+            recorded
+                .json()
+                .pointer("/additionalModelRequestFields/anthropic_beta")
+                .is_none(),
+            "{recorded:?}"
+        );
+    }
+}

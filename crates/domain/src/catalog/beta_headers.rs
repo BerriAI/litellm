@@ -236,6 +236,41 @@ pub fn resolve(catalog: &Catalog, provider: &str, header: &str) -> Placement {
     }
 }
 
+/// The names a beta is sent under for one provider, per place it may travel (the reference's
+/// `header` and `body` placements of `anthropic_beta_headers_manager.py`). `None` for a place the
+/// provider does not accept the beta in.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Placed {
+    /// In the `anthropic-beta` HTTP header: the provider column overlaid by `<provider>_header_only`.
+    pub header: Option<String>,
+    /// In the `anthropic_beta` body field: the provider column without the header-only betas.
+    pub body: Option<String>,
+}
+
+/// Where `beta` may travel for `provider` (an alias is resolved first), and under which name. A
+/// provider or beta the catalog does not name travels nowhere.
+pub fn place(catalog: &Catalog, provider: &str, beta: &str) -> Placed {
+    let provider = catalog.provider_of(provider);
+    let beta = beta.trim();
+    let header_only = catalog.header_only.get(provider);
+    let column = catalog
+        .providers
+        .get(provider)
+        .and_then(|column| column.get(beta))
+        .cloned()
+        .flatten();
+    match header_only.and_then(|only| only.get(beta)) {
+        Some(mapped) => Placed {
+            header: mapped.clone(),
+            body: None,
+        },
+        None => Placed {
+            header: column.clone(),
+            body: column,
+        },
+    }
+}
+
 /// The shrink guard of a refresh: a document that lists fewer than `min_retained_permille` of the
 /// previous version's entries is refused.
 pub fn check_integrity(

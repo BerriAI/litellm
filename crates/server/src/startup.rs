@@ -1334,6 +1334,7 @@ async fn start(
             &inference.services,
             &inference.edge,
             search_providers,
+            cfg.search.retry(),
         )
         .merge(plane.routes)
         .merge(p9_wiring::trace_routes(
@@ -1694,6 +1695,7 @@ fn provider_services(
         native,
         BetaPolicy::new(cfg.providers.anthropic.betas.iter().cloned())
             .with_catalog(Arc::new(SnapshotBetaPlacements::new(snapshot.clone()))),
+        Arc::new(SnapshotBetaPlacements::new(snapshot.clone())),
     )
     .map_err(fail(SCHEDULER, Exit::Other, "providers_invalid"))?;
     let registry = Arc::clone(&built.registry);
@@ -2929,6 +2931,12 @@ fn scheduler(
     jobs.register(Box::new(litellm_app::jobs::ShadowEvalCloseJob {
         repo: litellm_infra_postgres::shadow_evals::PgShadowEvalRunRepo::new(pools),
     }));
+    jobs.register(Box::new(
+        litellm_app::agents::session::SessionBudgetReclaimJob {
+            repo: billing.clone(),
+            idle: cfg.a2a.session_ttl(),
+        },
+    ));
     for job in p4_wiring::leader_jobs(cfg, pools, billing, &upstream.snapshot) {
         jobs.register(job);
     }

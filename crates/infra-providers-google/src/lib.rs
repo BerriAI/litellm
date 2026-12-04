@@ -739,11 +739,12 @@ pub(crate) fn messages_params(req: &messages::Request) -> Vec<String> {
 pub fn all(
     deps: GoogleDeps,
     native: GoogleNativeDeps,
+    betas: Arc<dyn litellm_ports::provider::BetaPlacements>,
 ) -> Vec<litellm_ports::provider::ProviderPorts> {
     vec![
         gemini::GeminiAdapter::new(deps.clone())
             .ports()
             .join(GoogleAdapter::new(native).ports()),
-        vertex::VertexAdapter::new(deps).ports(),
+        vertex::VertexAdapter::new(deps).with_betas(betas).ports(),
     ]
 }

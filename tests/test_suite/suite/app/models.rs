@@ -316,6 +316,15 @@ async fn x_litellm_fields_from_catalog() {
             facts.capabilities.iter().cloned().collect::<BTreeSet<_>>(),
             entry.capabilities.supports
         );
+        assert_eq!(
+            facts
+                .unsupported_capabilities
+                .iter()
+                .cloned()
+                .collect::<BTreeSet<_>>(),
+            entry.capabilities.unsupported,
+            "a flag the catalog sets to false is listed apart from the unknown ones"
+        );
         assert!(
             facts.input_cost_per_mtok.is_some(),
             "the active catalog prices the model"

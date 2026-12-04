@@ -766,6 +766,26 @@ retrieval_timeout = "10m"
 # seconds).
 # shadow_eval_call_timeout = "60s"
 
+[a2a]
+# How long the budget account of an agent session may go untouched before it is closed; the next
+# call of that session id starts a fresh budget (1 minute to 30 days).
+# session_ttl = "1h"
+
+[search]
+# How a search call is repeated after a failure that cost nothing (the request never left, or the
+# provider declares the status unbilled). Counts are per error class, 0 to 10; a class left out
+# is not retried and `auth` is never retried. The backoff doubles from base_ms up to max_ms (1 to
+# 60000). The values below are the defaults.
+# [search.retry]
+# base_ms = 500
+# max_ms = 8000
+# [search.retry.per_class]
+# rate_limited = 2
+# timeout = 2
+# server = 2
+# overloaded = 2
+# connection = 2
+
 # Facts about this deployment that the console shows (`GET /admin/v1/system/egress-ips`).
 [system]
 # The addresses outbound traffic leaves from, for customers who allow-list them.

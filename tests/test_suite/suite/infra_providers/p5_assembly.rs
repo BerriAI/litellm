@@ -20,8 +20,8 @@ use litellm_infra_providers_openai::OpenAiDeps;
 use litellm_infra_tokenizer::builtin_names;
 use litellm_ports::passthrough::{FaultKind, UpstreamFault};
 use litellm_ports::provider::{
-    Capabilities, CostBoundProvider, DeploymentView, FrozenRequest, Provider, ProviderId,
-    ProviderPorts, ProviderRegistry,
+    Capabilities, CostBoundProvider, DeploymentView, FrozenRequest, NoBetaPlacements, Provider,
+    ProviderId, ProviderPorts, ProviderRegistry,
 };
 
 use super::wire::{FixedClock, RealCatalog, ScriptedDialer, Ulids, http, loopback};
@@ -136,9 +136,9 @@ fn every_family(specs: &SpecSet) -> Vec<ProviderPorts> {
         litellm_infra_providers_agents::all(agents_deps()),
         litellm_infra_providers_anthropic::all(anthropic, skills),
         litellm_infra_providers_openai::all(&deps, openai).unwrap(),
-        litellm_infra_providers_google::all(google, google_native),
-        litellm_infra_providers_aws::all(bedrock).unwrap(),
-        litellm_infra_providers_azure_ai::all(&deps).unwrap(),
+        litellm_infra_providers_google::all(google, google_native, Arc::new(NoBetaPlacements)),
+        litellm_infra_providers_aws::all(bedrock, Arc::new(NoBetaPlacements)).unwrap(),
+        litellm_infra_providers_azure_ai::all(&deps, Arc::new(NoBetaPlacements)).unwrap(),
         litellm_infra_providers_compat::all(&deps, specs).unwrap(),
     ]
     .concat()

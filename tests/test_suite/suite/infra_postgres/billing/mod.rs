@@ -49,6 +49,7 @@ mod metrics;
 mod p8_events;
 pub(crate) mod payload_txn;
 mod schema;
+mod session_accounts;
 mod settle_and_arm;
 mod transitions;
 

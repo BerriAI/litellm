@@ -53,6 +53,7 @@ use litellm_domain::ids::OrgId;
 use litellm_domain::integrations::IntegrationKind;
 use litellm_domain::keys::RotationPolicy;
 use litellm_domain::platform::limits::{DEFAULT_PDF_BUFFER_BYTES, DEFAULT_PDF_EXTRACTIONS};
+use litellm_domain::router::retry::RetryPolicy as RouterRetryPolicy;
 use litellm_domain::secret_ref::{SecretField, SecretRef};
 use litellm_domain::session::limits::SessionLimits;
 use litellm_infra_a2a::A2aLimits;
@@ -288,6 +289,8 @@ pub(crate) struct BootstrapConfig {
     #[serde(default)]
     pub(crate) a2a: A2aSection,
     #[serde(default)]
+    pub(crate) search: SearchSection,
+    #[serde(default)]
     pub(crate) policy: PolicySection,
     #[serde(default)]
     pub(crate) harness: HarnessSection,
@@ -500,6 +503,7 @@ impl BootstrapConfig {
         self.prompts.check()?;
         self.smart_routing.check()?;
         self.a2a.check()?;
+        self.search.check()?;
         self.policy.check()?;
         self.harness.check(self.server.public_base_url())?;
         self.ui_plugins.check()?;
@@ -3762,6 +3766,49 @@ impl SmartRoutingSection {
     }
 }
 
+/// `[search]` (design §8.23.9): how a search call is repeated after a failure that cost nothing.
+/// Counts are per error class (`rate_limited`, `timeout`, `server`, `overloaded`, `connection`; a
+/// class left out is not retried, `auth` is never retried by a search), the backoff doubles from
+/// `base_ms` up to `max_ms`. The defaults are the router's own.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct SearchSection {
+    retry: RouterRetryPolicy,
+}
+
+impl SearchSection {
+    fn check(&self) -> Result<(), ConfigError> {
+        within(
+            "search.retry.base_ms",
+            self.retry.base_ms,
+            MIN_SEARCH_RETRY_MS,
+            MAX_SEARCH_RETRY_MS,
+        )?;
+        within(
+            "search.retry.max_ms",
+            self.retry.max_ms,
+            self.retry.base_ms.max(MIN_SEARCH_RETRY_MS),
+            MAX_SEARCH_RETRY_MS,
+        )?;
+        self.retry.per_class.iter().try_for_each(|(class, count)| {
+            within(
+                &format!("search.retry.per_class.{}", class.name()),
+                *count,
+                0,
+                MAX_SEARCH_RETRIES,
+            )
+        })
+    }
+
+    pub(crate) fn retry(&self) -> RouterRetryPolicy {
+        self.retry.clone()
+    }
+}
+
+const MIN_SEARCH_RETRY_MS: u64 = 1;
+const MAX_SEARCH_RETRY_MS: u64 = 60_000;
+const MAX_SEARCH_RETRIES: u32 = 10;
+
 /// `[a2a]` (plan P9 Task 54, design §8.23.7): the bounds of the agent-to-agent routes. The routes
 /// need `server.public_base_url`, which the agent cards name; without it they are not mounted.
 #[derive(Debug, Deserialize)]
@@ -3772,6 +3819,9 @@ pub(crate) struct A2aSection {
     #[serde(deserialize_with = "de_duration")]
     pub(crate) sse_keepalive: Duration,
     response_max_bytes: usize,
+    /// How long the budget account of an agent session may go untouched before it is closed.
+    #[serde(deserialize_with = "de_duration")]
+    session_ttl: Duration,
 }
 
 impl Default for A2aSection {
@@ -3780,6 +3830,7 @@ impl Default for A2aSection {
             forward_timeout: AgentCallConfig::default().forward_timeout,
             sse_keepalive: Duration::from_secs(15),
             response_max_bytes: A2aLimits::default().response_bytes,
+            session_ttl: Duration::from_secs(DEFAULT_A2A_SESSION_TTL_SECONDS),
         }
     }
 }
@@ -3803,7 +3854,17 @@ impl A2aSection {
             self.response_max_bytes,
             MIN_A2A_RESPONSE_BYTES,
             MAX_A2A_RESPONSE_BYTES,
+        )?;
+        within(
+            "a2a.session_ttl",
+            self.session_ttl.as_secs(),
+            MIN_A2A_SESSION_TTL_SECONDS,
+            MAX_A2A_SESSION_TTL_SECONDS,
         )
+    }
+
+    pub(crate) fn session_ttl(&self) -> Duration {
+        self.session_ttl
     }
 
     pub(crate) fn call_config(&self) -> AgentCallConfig {
@@ -3826,6 +3887,10 @@ const MAX_A2A_FORWARD_SECONDS: u64 = 3600;
 const MAX_A2A_KEEPALIVE_SECONDS: u64 = 300;
 const MIN_A2A_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_A2A_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
+/// The legacy per-session budget counter expired after one hour.
+const DEFAULT_A2A_SESSION_TTL_SECONDS: u64 = 3600;
+const MIN_A2A_SESSION_TTL_SECONDS: u64 = 60;
+const MAX_A2A_SESSION_TTL_SECONDS: u64 = 30 * 86_400;
 
 /// `[harness]` (plan P9 Task 25, design §8.23.6): how the gateway reaches the sandbox runner. Without
 /// `runner_url` there is no runner, so the harness API is not mounted and no session is reaped.

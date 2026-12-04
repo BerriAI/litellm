@@ -9,6 +9,7 @@
 use std::sync::Arc;
 
 use litellm_domain::admission::models::ResolvedModel;
+use litellm_domain::cost::catalog::Support;
 use litellm_domain::router::health::HealthState;
 use litellm_domain::smart_routing::complexity::post::{GroupFacts, message_text};
 use litellm_ports::health::HealthKey;
@@ -111,7 +112,8 @@ pub async fn group_facts(env: Option<&RouteEnv>, cx: &SmartCtx<'_>, name: &str) 
             Some(tokens) => window = Some(window.map_or(tokens, |known| known.min(tokens))),
             None => window_unknown = true,
         }
-        images &= entry.is_some_and(|entry| entry.capabilities.supports.contains(VISION));
+        images &=
+            entry.is_some_and(|entry| entry.capabilities.support(VISION) == Support::Supported);
         if let Some(env) = env {
             let key = HealthKey {
                 deployment: row.id,
