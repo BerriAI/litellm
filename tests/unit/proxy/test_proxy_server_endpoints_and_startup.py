@@ -1189,6 +1189,16 @@ async def test_initialize_scheduled_jobs_registers_cleanup_when_retention_lives_
                 proxy_logging_obj=mock_proxy_logging,
             )
             assert scheduler.get_job("spend_log_cleanup_job") is not None, "DB-only retention was not scheduled at boot"
+            prune_job = scheduler.get_job("prune_connected_replay_claims_job")
+            assert prune_job is not None
+            with patch.object(
+                proxy_server_module.ConnectedAppRepository, "prune_replay", new_callable=AsyncMock
+            ) as prune:
+                await prune_job.func(*prune_job.args)
+                prune.assert_not_awaited()
+                db_settings.apply_db_row("general_settings", {"enable_connected_apps": True})
+                await prune_job.func(*prune_job.args)
+                prune.assert_awaited_once_with(batch_size=10_000)
     finally:
         scheduler.shutdown(wait=False)
 

@@ -506,6 +506,7 @@ from litellm.proxy.auth.auth_utils import (
 )
 from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError, ConnectedAppBoundary
 from litellm.proxy.auth.connected_app_browser import router as connected_app_protocol_router
+from litellm.proxy.auth.connected_app_oauth import feature_enabled as connected_apps_enabled
 from litellm.proxy.auth.connected_app_oauth import initialize_local_qualification, resource_error
 from litellm.proxy.auth.fallback_budget import RouterFallbackBudgetCheck, router_fallback_budget_check
 from litellm.proxy.auth.fallback_model_access import router_fallback_access_check
@@ -5780,6 +5781,11 @@ _SPEND_LOG_CLEANUP_POLLS: Final = (
     (_SPEND_LOG_CLEANUP_JOB_ID, _wants_retention_job, SPEND_LOG_RETENTION_JOB),
     (_SPEND_LOG_SIZE_CHECK_JOB_ID, _wants_size_check_job, SPEND_LOG_SIZE_CHECK_JOB),
 )
+
+
+async def _prune_connected_replay_claims(db: PrismaClient) -> None:
+    if connected_apps_enabled():
+        await ConnectedAppRepository(db).prune_replay(batch_size=10_000)
 
 
 def _register_spend_log_cleanup_jobs(
@@ -12250,6 +12256,16 @@ class ProxyStartupEvent:
         _register_spend_log_cleanup_jobs(scheduler, prisma_client, cleanup_settings)  # pyright: ignore[reportUnknownArgumentType, reportArgumentType]  # apscheduler is untyped
         if _wants_cleanup_jobs(cleanup_settings):
             proxy_config.record_cleanup_schedule_attempt(cleanup_settings)
+
+        scheduler.add_job(  # pyright: ignore[reportUnknownMemberType]  # apscheduler is untyped
+            traced_background_job("prune_connected_replay_claims", _prune_connected_replay_claims),
+            "interval",
+            seconds=batch_writing_interval,
+            args=[prisma_client],
+            id="prune_connected_replay_claims_job",
+            replace_existing=True,
+            misfire_grace_time=APSCHEDULER_MISFIRE_GRACE_TIME,
+        )
         ### CHECK BATCH COST ###
         if llm_router is not None and PROXY_BATCH_POLLING_ENABLED:
             try:
