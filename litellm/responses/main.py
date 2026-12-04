@@ -909,7 +909,7 @@ def _stored_response_provider_config(
     if model is None:
         return provider_config
     model_config: Final = ProviderConfigManager.get_provider_responses_api_config(
-        model=model, provider=provider, api_base=api_base
+        model=model.removeprefix(f"{provider}/"), provider=provider, api_base=api_base
     )
     if provider in _PROVIDERS_ADDRESSING_STORED_RESPONSES_BY_MODEL:
         return model_config

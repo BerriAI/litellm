@@ -733,3 +733,14 @@ class TestStoredResponseLifecycle:
 
         assert str(request.url) == f"{_STORED_RESPONSE_URL}?include=reasoning.encrypted_content"
         assert request.headers["authorization"].endswith(f"Signature={_sigv4_signature_of(request)}")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("model", ["us.openai.gpt-5.4", "bedrock/us.openai.gpt-5.4"])
+    @pytest.mark.parametrize(("operation", "method", "url", "body"), _STORED_RESPONSE_OPERATIONS)
+    async def test_request_for_a_routed_deployment_model_reaches_bedrock_runtime(
+        self, operation: str, method: str, url: str, body: bytes, model: str
+    ):
+        request: Final = await self._dispatched_request(operation, is_async=False, api_key=None, model=model)
+
+        assert (request.method, str(request.url), request.content) == (method, url, body)
+        assert request.headers["authorization"].endswith(f"Signature={_sigv4_signature_of(request)}")

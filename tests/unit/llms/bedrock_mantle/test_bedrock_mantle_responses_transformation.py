@@ -2120,6 +2120,7 @@ _STORED_RESPONSE_OPERATIONS: Final = (
 _STORED_RESPONSE_MODEL_ROUTES: Final = (
     ("openai.gpt-5.4", "https://bedrock-mantle.eu-west-3.api.aws/openai/v1/responses"),
     ("openai.gpt-oss-120b", "https://bedrock-mantle.eu-west-3.api.aws/v1/responses"),
+    ("bedrock_mantle/openai.gpt-5.4", "https://bedrock-mantle.eu-west-3.api.aws/openai/v1/responses"),
 )
 
 
