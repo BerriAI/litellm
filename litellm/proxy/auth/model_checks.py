@@ -1062,7 +1062,11 @@ def routed_model_name(llm_router: Router, listed_name: str) -> str:
     return llm_router.registry().resolve(listed_name, kind="alias") or listed_name
 
 
-def model_info_cost_map_entry(model: str) -> Mapping[str, object]:
+def model_info_cost_map_entry(model: str, custom_llm_provider: str | None = None) -> Mapping[str, object]:
+    if custom_llm_provider:
+        return cost_map_entry(model, custom_llm_provider=custom_llm_provider) or cost_map_entry(
+            model.rsplit("/", 1)[-1], custom_llm_provider=custom_llm_provider
+        )
     provider, _, _ = model.partition("/")
     return cost_map_entry(model) or cost_map_entry(model.rsplit("/", 1)[-1], custom_llm_provider=provider)
 
