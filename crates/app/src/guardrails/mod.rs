@@ -12,6 +12,7 @@ pub mod mcp_hooks;
 pub mod model_caller;
 pub mod plugin;
 pub mod resolver;
+pub mod retrieval;
 pub mod runner;
 mod stage;
 pub mod stream;

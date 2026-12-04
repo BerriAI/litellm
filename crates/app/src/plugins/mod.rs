@@ -20,11 +20,23 @@ use futures_util::stream::FuturesUnordered;
 use futures_util::{FutureExt, StreamExt};
 use litellm_ports::plugin::{
     CallContextView, ChunkView, Plugin, PluginAction, PluginOutcome, PluginResult,
-    PluginSettlement, RejectDetail, ResponseView,
+    PluginSettlement, PrincipalSummary, RejectDetail, ResponseView,
 };
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
 use tokio_util::sync::CancellationToken;
+
+/// The summary of `principal` a plugin sees: the key, team and organization authorization
+/// depends on.
+pub fn principal_summary(principal: &crate::auth::Principal) -> PrincipalSummary {
+    PrincipalSummary {
+        key_id: principal
+            .key
+            .unwrap_or_else(|| litellm_domain::ids::ApiKeyId::new(ulid::Ulid::nil())),
+        team_id: Some(principal.team),
+        org_id: Some(principal.org),
+    }
+}
 
 /// How a plugin's own failure or timeout is folded into a verdict (§6.6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

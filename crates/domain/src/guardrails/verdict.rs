@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 
 use super::input::{GuardrailInput, TextPath, TextRef};
+use super::retrieve::RetrieveTool;
 use crate::ids::ModelGroupId;
 
 pub const MAX_EDITED_TEXT_BYTES: usize = 1024 * 1024;
@@ -132,6 +133,10 @@ pub struct GuardrailEdits {
     pub texts: Vec<TextEdit>,
     /// Tool definitions or calls to remove from the body, each by the path the input gave it.
     pub drop_tool_calls: Vec<TextPath>,
+    /// Asks the gateway to keep the original of every edited text and to offer the model the
+    /// retrieve tool for it. Only a driver whose manifest declares `adds_tools` is heard, and the
+    /// request is never given a tool the driver defines.
+    pub retrieval: Option<RetrieveTool>,
     pub model: Option<ModelGroupId>,
     pub metadata: BTreeMap<String, String>,
 }
@@ -156,10 +161,28 @@ pub enum EditError {
     ModelChange,
     #[error("a guardrail cannot change request metadata")]
     MetadataChange,
+    #[error("a guardrail cannot add a tool unless its driver declares `adds_tools`")]
+    ToolNotDeclared,
 }
 
 impl GuardrailEdits {
+    /// [`GuardrailEdits::apply_for`] for a driver that may not add a tool.
     pub fn apply(self, input: &GuardrailInput) -> Result<AppliedEdits, EditError> {
+        self.apply_for(input, false).map(|(applied, _)| applied)
+    }
+
+    /// Checks the edits against `input` and returns them with the retrieve tool they ask for.
+    /// `may_add_tools` is whether the driver declares `adds_tools`; a request for a tool from one
+    /// that does not is refused.
+    pub fn apply_for(
+        self,
+        input: &GuardrailInput,
+        may_add_tools: bool,
+    ) -> Result<(AppliedEdits, Option<RetrieveTool>), EditError> {
+        if self.retrieval.is_some() && !may_add_tools {
+            return Err(EditError::ToolNotDeclared);
+        }
+        let retrieval = self.retrieval;
         if self.model.is_some() {
             return Err(EditError::ModelChange);
         }
@@ -207,10 +230,13 @@ impl GuardrailEdits {
             }
             dropped.push(path);
         }
-        Ok(AppliedEdits {
-            texts: applied,
-            dropped,
-        })
+        Ok((
+            AppliedEdits {
+                texts: applied,
+                dropped,
+            },
+            retrieval,
+        ))
     }
 }
 

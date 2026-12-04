@@ -9,10 +9,13 @@
 //! The call is from the public API reference (https://compresr.ai/docs/api-reference/compress-qs,
 //! read 2026-11-21). The key goes in `X-API-Key`. The reference implementation's `source` field
 //! (not in the reference) and its `dynamic: true` default (the vendor default is false) are not
-//! used, and `latte_v1` with `dynamic` is refused at save time (the vendor answers 422). Not
-//! implemented: the retrieve tool the reference implementation injects so the model can fetch
-//! the original (deferred: needs response-side agentic loop), the batch endpoint and the
-//! streaming endpoint. Unverified:
+//! used, and `latte_v1` with `dynamic` is refused at save time (the vendor answers 422). With
+//! `enable_retrieval` on, the gateway keeps the original of every text this driver shortens and
+//! offers the model the `compresr_retrieve` tool, which the gateway answers itself from those
+//! originals (off by default: the tool list the client sees changes only when the operator asks
+//! for it; streams, protocols other than chat and messages and callers without a team are
+//! left as they came; the marker counts toward "strictly shorter"). Not implemented: the batch endpoint and the streaming
+//! endpoint. Unverified:
 //! whether unknown request fields are rejected, prices (billing is per compressed token, nothing
 //! is reported in a priced unit, so no metering is declared).
 
@@ -22,6 +25,7 @@ use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::driver_kind::DriverKind;
 use litellm_domain::guardrails::failure::DriverFailure;
 use litellm_domain::guardrails::input::TextRef;
+use litellm_domain::guardrails::retrieve::RetrieveTool;
 use litellm_domain::guardrails::verdict::Verdict;
 use litellm_infra_guardrails_core::config::{invalid, parse};
 use litellm_infra_guardrails_core::native::{
@@ -36,7 +40,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::shrink::{query, shortened};
+use crate::shrink::{query, shortened_retrievable};
 
 const KEY_HEADER: &str = "x-api-key";
 const API_KEY: &str = "api_key";
@@ -75,6 +79,8 @@ struct Config {
     #[serde(default)]
     allow_insecure_http: bool,
     max_calls_per_request: Option<usize>,
+    #[serde(default)]
+    enable_retrieval: bool,
 }
 
 struct Settings {
@@ -83,6 +89,7 @@ struct Settings {
     ratio: Option<f64>,
     dynamic: bool,
     max_calls: usize,
+    retrieval: Option<RetrieveTool>,
 }
 
 fn settings(cfg: &ResolvedGuardrail) -> Result<Settings, ConfigError> {
@@ -110,6 +117,7 @@ fn settings(cfg: &ResolvedGuardrail) -> Result<Settings, ConfigError> {
         ratio: wire.target_compression_ratio,
         dynamic: wire.dynamic,
         max_calls: max_calls(wire.max_calls_per_request)?,
+        retrieval: wire.enable_retrieval.then_some(RetrieveTool::Compresr),
     })
 }
 
@@ -134,8 +142,13 @@ impl GuardrailDriver for CompresrDriver {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             modify: true,
+            adds_tools: true,
             ..Capabilities::default()
         }
+    }
+
+    fn retrieve_tool(&self, cfg: &ResolvedGuardrail) -> Option<RetrieveTool> {
+        settings(cfg).ok().and_then(|s| s.retrieval)
     }
 
     fn check<'a>(
@@ -185,7 +198,7 @@ impl GuardrailDriver for CompresrDriver {
                     .ok_or(DriverFailure::Error)?;
                 compressed.push(Some(out.to_owned()));
             }
-            Ok(shortened(&texts, compressed))
+            Ok(shortened_retrievable(&texts, compressed, s.retrieval))
         })
     }
 

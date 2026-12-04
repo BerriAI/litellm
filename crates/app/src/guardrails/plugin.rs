@@ -4,6 +4,7 @@
 //! `on_stream_chunk` is not subscribed: streams go through [`super::stream::StreamGuard`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -13,6 +14,7 @@ use litellm_domain::guardrails::block::{GuardrailBlocked, GuardrailRef};
 use litellm_domain::guardrails::failure::{DriverFailure, GuardrailUnavailable, OnFail};
 use litellm_domain::guardrails::input::{Direction, GuardrailInput, ScanScope};
 use litellm_domain::guardrails::mounts::{FrozenGuardrailSet, FrozenMember};
+use litellm_domain::guardrails::retrieve::{RetrieveTool, content_hash};
 use litellm_domain::guardrails::verdict::{AppliedEdits, BlockPresentation, Verdict};
 use litellm_domain::ids::{GuardrailId, ModelGroupId};
 use litellm_domain::request_log::record::GuardrailDecision;
@@ -23,9 +25,10 @@ use litellm_ports::plugin::{
 use litellm_ports::provider::Protocol;
 use std::sync::Arc;
 
+use super::retrieval::Retrieval;
 use super::runner::{GuardrailInstance, GuardrailResult, GuardrailRunner, RunCtx, RunOutcome};
 use super::stage::{rewritten, window_input};
-use super::view::{GuardrailProtocolUnsupported, GuardrailView, require_view};
+use super::view::{AddedTool, GuardrailProtocolUnsupported, GuardrailView, require_view};
 use crate::inference::AttachedReject;
 use crate::plugins::{DuringScope, FailureMode, PluginBinding, PluginMode};
 use crate::request_log::RequestLogContext;
@@ -77,6 +80,9 @@ pub struct GuardrailPlugin {
     streaming: bool,
     pre_attached: bool,
     metered: bool,
+    retrieval: Option<Retrieval>,
+    /// The request is the gateway's own rerun of one whose retrieve tool call was answered.
+    continuation: AtomicBool,
     results: Mutex<Vec<(Mode, GuardrailResult)>>,
     route: Mutex<Option<ModelGroupId>>,
 }
@@ -178,9 +184,17 @@ impl GuardrailPlugin {
             streaming: spec.streaming,
             pre_attached: spec.pre_attached,
             metered: spec.metered,
+            retrieval: None,
+            continuation: AtomicBool::new(false),
             results: Mutex::new(Vec::new()),
             route: Mutex::new(None),
         }
+    }
+
+    /// The plugin with the retrieve tool its driver asks for served by the gateway.
+    pub fn with_retrieval(mut self, retrieval: Retrieval) -> GuardrailPlugin {
+        self.retrieval = Some(retrieval);
+        self
     }
 
     /// The binding the chain runs this plugin under: a failure of the plugin itself is fail-open
@@ -202,6 +216,12 @@ impl GuardrailPlugin {
                 )
             },
         );
+        // A plugin that serves the tool holds the response for the reruns, and a response that
+        // still asks for a tool only the gateway can answer must never reach the client.
+        let (failure_mode, timeout) = match &self.retrieval {
+            Some(retrieval) => (FailureMode::FailClosed, timeout.max(retrieval.timeout())),
+            None => (failure_mode, timeout),
+        };
         PluginBinding {
             plugin: Arc::clone(self) as Arc<dyn Plugin>,
             failure_mode,
@@ -287,6 +307,13 @@ impl GuardrailPlugin {
     /// Runs the `pre_call` check on `request`. A `Route` verdict cannot be honoured once the
     /// request is admitted to a model group, so it refuses the request.
     pub async fn check_pre(&self, request: &serde_json::Value) -> PreCheck {
+        if self.continues_retrieval(request) {
+            return PreCheck {
+                reject: None,
+                rewrite: None,
+                settlement: settlement_of(&[]),
+            };
+        }
         let outcome = self.run(Mode::PreCall, Direction::Request, request).await;
         let settlement = settlement_of(&outcome.results);
         let routed = matches!(outcome.verdict, Ok(Verdict::Route(_)));
@@ -303,7 +330,7 @@ impl GuardrailPlugin {
         }
         if refusal.is_none() && outcome.edits.is_some() {
             let mut body = request.clone();
-            match self.write_back(&mut body, outcome.edits.as_ref()) {
+            match self.rewrite(&mut body, &outcome).await {
                 Ok(PluginOutcome {
                     action: PluginAction::Modify,
                     ..
@@ -426,6 +453,84 @@ impl GuardrailPlugin {
         }
     }
 
+    /// Whether `request` is the gateway's own continuation of one whose texts this guardrail
+    /// already shortened: it offers the retrieve tool of the instance, with the retrieved
+    /// originals in it, which the guardrail must not shorten again.
+    /// A rerun answers nothing itself: the loop of the outermost call is the only one that
+    /// iterates, so the reruns of one request never exceed `retrieval_max_reruns` in total.
+    fn continues_retrieval(&self, request: &serde_json::Value) -> bool {
+        let continues = self
+            .retrieval
+            .as_ref()
+            .is_some_and(|retrieval| retrieval.continues(request));
+        if continues {
+            self.continuation.store(true, Ordering::SeqCst);
+        }
+        continues
+    }
+
+    /// Writes the accepted edits into `body`. When the driver asked for its retrieve tool the
+    /// originals are kept and the tool is offered first; when that cannot be done the request
+    /// goes out as it came, because a marker that names a tool the model does not have misleads it.
+    async fn rewrite(&self, body: &mut serde_json::Value, outcome: &RunOutcome) -> PluginResult {
+        let Some(edits) = outcome.edits.as_ref() else {
+            return Ok(PluginOutcome::CONTINUE);
+        };
+        if let Some(asked) = outcome.retrieval
+            && !self.offer_retrieval(body, asked, edits).await
+        {
+            return Ok(PluginOutcome::CONTINUE);
+        }
+        self.write_back(body, Some(edits))
+    }
+
+    /// Keeps the originals of the texts `edits` replace and adds the retrieve tool for them to
+    /// `body`; `false` when the gateway cannot serve the tool for this request.
+    async fn offer_retrieval(
+        &self,
+        body: &mut serde_json::Value,
+        asked: RetrieveTool,
+        edits: &AppliedEdits,
+    ) -> bool {
+        let Some(retrieval) = self.retrieval.as_ref().filter(|r| r.tool() == asked) else {
+            tracing::warn!(
+                guardrail = %self.guardrail,
+                tool = asked.name(),
+                "a retrieve tool was asked for where the gateway cannot serve it"
+            );
+            return false;
+        };
+        let input = self
+            .view
+            .extract(body, Direction::Request, &self.scan, self.model);
+        let originals: BTreeMap<String, String> = edits
+            .texts
+            .iter()
+            .filter_map(|edit| input.texts.iter().find(|text| text.path == edit.path))
+            .map(|text| (content_hash(&text.text), text.text.clone()))
+            .collect();
+        let Some(call) = retrieval.keep(&originals).await else {
+            tracing::warn!(guardrail = %self.guardrail, "the originals could not be kept");
+            return false;
+        };
+        let description = asked.description(&call);
+        let tool = AddedTool {
+            name: asked.name(),
+            description: &description,
+            parameters: asked.parameters(),
+        };
+        if self.view.append_tool(body, &tool).is_err() {
+            tracing::warn!(
+                guardrail = %self.guardrail,
+                tool = asked.name(),
+                "the request cannot take the retrieve tool"
+            );
+            return false;
+        }
+        retrieval.note_added(&self.name);
+        true
+    }
+
     fn write_back(
         &self,
         body: &mut serde_json::Value,
@@ -463,13 +568,16 @@ impl Plugin for GuardrailPlugin {
         HookSet {
             pre_call: self.modes.contains(&Mode::PreCall) && !self.pre_attached,
             during_call: self.modes.contains(&Mode::DuringCall),
-            post_call: self.modes.contains(&Mode::PostCall),
+            post_call: self.modes.contains(&Mode::PostCall) || self.retrieval.is_some(),
             on_stream_chunk: false,
         }
     }
 
     fn pre_call<'a>(&'a self, ctx: &'a mut CallContextView) -> BoxFuture<'a, PluginResult> {
         Box::pin(async move {
+            if self.continues_retrieval(&ctx.request) {
+                return Ok(PluginOutcome::CONTINUE.settled(self.metered.then(|| settlement_of(&[]))));
+            }
             let outcome = self
                 .run(Mode::PreCall, Direction::Request, &ctx.request)
                 .await;
@@ -477,7 +585,8 @@ impl Plugin for GuardrailPlugin {
             if let Some(reject) = self.verdict(Mode::PreCall, &outcome) {
                 return Ok(reject.settled(stated));
             }
-            self.write_back(&mut ctx.request, outcome.edits.as_ref())
+            self.rewrite(&mut ctx.request, &outcome)
+                .await
                 .map(|done| done.settled(stated))
         })
     }
@@ -497,10 +606,18 @@ impl Plugin for GuardrailPlugin {
 
     fn post_call<'a>(
         &'a self,
-        _ctx: &'a CallContextView,
+        ctx: &'a CallContextView,
         out: &'a mut ResponseView,
     ) -> BoxFuture<'a, PluginResult> {
         Box::pin(async move {
+            // A driver that adds a tool supports `pre_call` only, so the plugin that serves its
+            // tool has no response check to run.
+            if let Some(retrieval) = &self.retrieval {
+                if self.continuation.load(Ordering::SeqCst) {
+                    return Ok(PluginOutcome::CONTINUE);
+                }
+                return Ok(retrieval.answer(ctx, out).await);
+            }
             let outcome = self
                 .run(Mode::PostCall, Direction::Response, &out.body)
                 .await;

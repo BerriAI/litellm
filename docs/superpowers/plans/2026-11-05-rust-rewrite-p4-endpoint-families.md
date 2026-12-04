@@ -44,7 +44,7 @@
 | 客户端断开不悬挂预占、不留在途许可 | Task 7（流式存储）、10、11、13（上传中断）、24 |
 | 未认证面的读超时与大小限 | Task 11（WebSocket 握手先认证后 accept，握手头与首帧限长）、13（multipart 字段 64 KiB、总读超时）、24（`auth=none`） |
 | 错误表达统一走 `AppError` 与 api-http 映射，不另造错误体 | 全部 api 任务，新增错误 `ResourceNotReady`、`JobNotCancellable`、`BackgroundRequiresStore`、`SessionLimitReached`、`UnsupportedMediaType`、`PreviousResponseNotCompleted` 已在 `domain::error`，Task 8 补映射 |
-| 指标标签基数 | Task 27（新标签只用 `endpoint_family`、`shape`、`state` 封闭集合，资源 id、response id、deployment 之外的自由文本不入标签） |
+| 指标标签基数 | Task 27（新标签只用 `endpoint_family`、`shape`、`state` 封闭集合，资源 id、response id、deployment 之外的自由文本不入标签）。**[DESIGN-GAP 2026-12-04]** `endpoint_family`、`shape` 在 Python 参考与设计 §8.9 目录里没有任何指标，无来源，不实现；`state` 已有生产者（`litellm_billing_operations`、`litellm_sandbox_instances`），设计 §8.18.9 末尾已记 |
 | 秘密不入日志、span、`Debug` | Global Constraints 的 Secret 纪律，Task 12、16、24 各有一条"Debug 与日志不含密文字段"用例 |
 | 迟到写入围栏与幂等 | Task 9（lease generation）、16（`poll_generation`）、12（绑定 generation） |
 | 每条安全或计费断言有"改坏版本必须被杀"的对照 | 各任务 Step 1 用括号标出被杀的改坏版本 |

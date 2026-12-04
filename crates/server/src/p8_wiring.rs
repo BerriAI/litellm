@@ -20,6 +20,7 @@ use litellm_app::alerting::{
     SidecarTargets, SlowDetector, SpendCaptureCheck, SpendReports, SpendSettings,
     StateAlertSweeper, TrackingDetector, UserSpendDetector,
 };
+use litellm_app::cache::retention::{RetentionDefaults, SnapshotRetention};
 use litellm_app::config::SnapshotHandle;
 use litellm_app::guardrails::admin::{
     AdminServices as GuardrailAdminServices, GuardrailAdmin, GuardrailWriteGate,
@@ -33,6 +34,7 @@ use litellm_app::guardrails::logging::{
 };
 use litellm_app::guardrails::model_caller::PipelineModels;
 use litellm_app::guardrails::resolver::{GuardrailResolver, ManifestDrivers};
+use litellm_app::guardrails::retrieval::RetrievalBackend;
 use litellm_app::guardrails::runner::RequestModels;
 use litellm_app::guardrails::runner::{BoundInstanceSecrets, GuardrailRunner};
 use litellm_app::guardrails::stream::StreamLimits;
@@ -46,6 +48,8 @@ use litellm_app::integrations::{
 };
 use litellm_app::jobs::{DynJob, Job, Schedule};
 use litellm_app::license::{RuntimeDecision, RuntimeGate};
+use litellm_app::plugins::rerun::RerunModel;
+use litellm_app::plugins::runtime::Late;
 use litellm_app::policy::{PolicyResolver, SnapshotPolicySource};
 use litellm_app::router::smart::rollup::SmartRollupConsumer;
 use litellm_app::secrets::CredentialService;
@@ -78,7 +82,7 @@ use litellm_infra_postgres::pools::PgPools;
 use litellm_infra_postgres::smart_rollups::PgSmartRollupStore;
 use litellm_infra_postgres::spend_alerts::PgSpendAlerts;
 use litellm_infra_redis::{
-    KeySpace, RedisAlertWindows, RedisClient, RedisRoutePins, RedisSidecarClaims,
+    KeySpace, RedisAlertWindows, RedisClient, RedisOriginals, RedisRoutePins, RedisSidecarClaims,
 };
 use litellm_infra_secrets::{KeyRing, Resolver};
 use litellm_infra_telemetry::metrics::MetricsRegistry;
@@ -88,6 +92,7 @@ use litellm_ports::alerting::{
     FailedJobs, Mail, OpsAlertWriter, ProblemCursors, RecipientRepo, SettlementObserver,
     SpendAlertSource,
 };
+use litellm_ports::blob::ChunkSealer;
 use litellm_ports::clock::{Clock, IdGen, RandomDraw};
 use litellm_ports::egress::{DriverRegistry, EgressProvider, EndpointPolicy, GuardrailRegistry};
 use litellm_ports::guardrail::RoutePins;
@@ -315,6 +320,10 @@ pub(crate) struct P8Parts<'a> {
     pub(crate) openai_bill_key: Option<SecretValue>,
     /// Samples the settled user turns for shadow evaluations; `None` without smart routing.
     pub(crate) shadow_consumer: Option<Arc<dyn InternalConsumer>>,
+    /// Seals the originals behind the retrieve tool a guardrail adds.
+    pub(crate) sealer: Arc<dyn ChunkSealer>,
+    /// The model the retrieve tool is answered through, bound once the pipeline services exist.
+    pub(crate) rerun: Late<dyn RerunModel>,
 }
 
 /// The P8 services of one instance.
@@ -625,6 +634,21 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
             },
         )
         .with_default_timeout(cfg.guardrails.default_timeout)
+        .with_retrieval(Arc::new(RetrievalBackend::new(
+            (
+                Arc::new(RedisOriginals::new(parts.redis.clone(), parts.keys.clone())),
+                Arc::clone(&parts.sealer),
+            ),
+            Arc::new(SnapshotRetention::new(
+                parts.snapshot.clone(),
+                RetentionDefaults {
+                    request_log_days: cfg.retention.request_log_days,
+                    body_days: cfg.retention.body_days,
+                },
+            )),
+            (Arc::clone(&ids), Arc::new(parts.rerun.clone())),
+            cfg.guardrails.retrieval_settings(),
+        )))
         .with_verdict_sink(VerdictSink {
             writer: Arc::new(PgGuardrailVerdictWriter::new(
                 parts.pools,
