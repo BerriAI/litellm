@@ -5892,6 +5892,13 @@ def _configured_db_callbacks(litellm_settings: Mapping[str, object], setting_key
     return tuple((setting_key, callback) for callback in callbacks if isinstance(callback, str))
 
 
+@dataclass(frozen=True, slots=True)
+class _RegistryReload:
+    prisma: PrismaClient
+    rows: ConnectedRegistryRows
+    environment_read: int
+
+
 class ProxyConfig:
     """
     Abstraction class on top of config loading/updating logic. Gives us one place to control all config updating logic.
@@ -5900,6 +5907,7 @@ class ProxyConfig:
     def __init__(self) -> None:
         self.config: Mapping[str, object] = MappingProxyType({})
         self.connected_startup_digest: str | None = None
+        self.connected_startup_config: Mapping[str, object] = MappingProxyType({})
         self.connected_startup_credentials: tuple[CredentialItem, ...] = ()
         self.connected_loaded_registry: tuple[Router, int, str, str] | None = None
         self.auto_router_db_catalog: tuple[AutoRouterCatalogEntry, ...] | None = None
@@ -6541,7 +6549,29 @@ class ProxyConfig:
             llm_router.apply(ChangeSet(assign={"cache_responses": True}))
             verbose_proxy_logger.debug("Set router.cache_responses=True after initializing cache")
 
-    async def get_config(self, config_file_path: str | None = None) -> dict:
+    async def _read_source_config(self, config_file_path: str | None) -> dict:
+        bucket_name: Final = os.environ.get("LITELLM_CONFIG_BUCKET_NAME")
+        if bucket_name is None:
+            return await self._get_config_from_file(config_file_path=config_file_path)
+        object_key: Final = os.environ.get("LITELLM_CONFIG_BUCKET_OBJECT_KEY")
+        bucket_type: Final = os.environ.get("LITELLM_CONFIG_BUCKET_TYPE")
+        verbose_proxy_logger.debug("bucket_name: %s, object_key: %s", bucket_name, object_key)
+        if object_key is None:
+            raise Exception("LITELLM_CONFIG_BUCKET_OBJECT_KEY must be set to load the config from a bucket.")
+        config: Final = await get_config_from_bucket(
+            bucket_type=bucket_type, bucket_name=bucket_name, object_key=object_key
+        )
+        if config is None:
+            raise Exception("Unable to load config from given source.")
+        return config
+
+    async def get_config(
+        self,
+        config_file_path: str | None = None,
+        *,
+        registry_reload: _RegistryReload | None = None,
+        capture_connected_startup: bool = False,
+    ) -> dict:
         """
         Load config file
         Supports reading from:
@@ -6559,31 +6589,25 @@ class ProxyConfig:
         global prisma_client, store_model_in_db
         # Load existing config
 
-        bucket_name: Final = os.environ.get("LITELLM_CONFIG_BUCKET_NAME")
-        if bucket_name is not None:
-            object_key: Final = os.environ.get("LITELLM_CONFIG_BUCKET_OBJECT_KEY")
-            bucket_type: Final = os.environ.get("LITELLM_CONFIG_BUCKET_TYPE")
-            verbose_proxy_logger.debug("bucket_name: %s, object_key: %s", bucket_name, object_key)
-            if object_key is None:
-                raise Exception("LITELLM_CONFIG_BUCKET_OBJECT_KEY must be set to load the config from a bucket.")
+        config = (
+            {key: copy.deepcopy(value) for key, value in self.connected_startup_config.items()}
+            if registry_reload is not None
+            else await self._read_source_config(config_file_path)
+        )
 
-            config = await get_config_from_bucket(
-                bucket_type=bucket_type,
-                bucket_name=bucket_name,
-                object_key=object_key,
-            )
-
-            if config is None:
-                raise Exception("Unable to load config from given source.")
-        else:
-            # default to file
-
-            config = await self._get_config_from_file(config_file_path=config_file_path)
-
+        if capture_connected_startup:
+            self.connected_startup_config = MappingProxyType(copy.deepcopy(config))
         self._load_yaml_settings_stores(config)
 
         ## UPDATE CONFIG WITH DB
-        if prisma_client is not None and store_model_in_db is True:
+        if registry_reload is not None and store_model_in_db is True:
+            config = await self._update_config_from_db(
+                config=config,
+                prisma_client=registry_reload.prisma,
+                store_model_in_db=True,
+                registry_reload=registry_reload,
+            )
+        elif prisma_client is not None and store_model_in_db is True:
             config = await self._update_config_from_db(
                 config=config,
                 prisma_client=prisma_client,
@@ -6592,6 +6616,14 @@ class ProxyConfig:
         else:
             for section, store in self._settings_stores.items():
                 _clear_db_settings_beside_pass_through_endpoints(section, store)
+            if registry_reload is not None:
+                await self._apply_db_environment_variables_row(
+                    registry_reload.prisma,
+                    registry_reload.rows.config.get("environment_variables"),
+                    self._captured_environment_before_db(),
+                    registry_reload.environment_read,
+                    strict=True,
+                )
 
         config = self._config_with_resolved_settings(config)
 
@@ -6808,7 +6840,7 @@ class ProxyConfig:
             proxy_config_reload_interval_seconds, \
             config_passthrough_endpoints
 
-        config: Final[dict] = await self.get_config(config_file_path=config_file_path)
+        config: Final[dict] = await self.get_config(config_file_path=config_file_path, capture_connected_startup=True)
         self.connected_loaded_registry = None
         self.connected_startup_digest = None
         if _as_settings_mapping(config.get("general_settings")).get("enable_connected_apps") is True:
@@ -8020,8 +8052,14 @@ class ProxyConfig:
                 added_models += 1
         return added_models
 
-    def add_deployments_and_refresh_model_info(self, db_models: Sequence[_ProxyModelRow]) -> int:
-        added: Final = self._add_deployment(db_models=list(db_models))
+    def add_deployments_and_refresh_model_info(
+        self, db_models: Sequence[_ProxyModelRow], *, snapshot_router: Router | None = None
+    ) -> int:
+        added: Final = (
+            self._apply_model_snapshot(snapshot_router, db_models)
+            if snapshot_router is not None
+            else self._add_deployment(db_models=list(db_models))
+        )
         if added > 0:
             ProxyStartupEvent.schedule_model_info_refresh()
         return added
@@ -8035,33 +8073,40 @@ class ProxyConfig:
 
         return _model_list
 
-    async def _apply_registry_snapshot_settings(self, router: Router, snapshot: ConnectedRegistryRows) -> None:
+    async def _apply_registry_snapshot_overrides(self, snapshot: ConnectedRegistryRows) -> None:
         if self._should_load_db_object(object_type="config_overrides"):
             overrides: Final = {row["config_type"]: row["config_value"] for row in snapshot.overrides}
             await self._init_hashicorp_vault_config_override(
                 None, strict=True, snapshot_value=overrides.get("hashicorp_vault")
             )
             await self._init_cyberark_config_override(None, strict=True, snapshot_value=overrides.get("cyberark"))
-        environment: Final = snapshot.environment or {}
-        revision: Final = environment.get("reload_revision")
-        self._apply_db_environment_variables(
-            environment.get("param_value"),
-            revision if isinstance(revision, int) else -1,
-            self._captured_environment_before_db(),
-            next(self._environment_read_numbers),
-            strict=True,
-        )
-        await self.get_credentials(snapshot=snapshot.credentials)
-        self._apply_db_router_settings(router, _as_settings_mapping(snapshot.router_settings), strict=True)
+
+    async def _prepare_registry_reload(self, registry_reload: _RegistryReload) -> tuple[Router, str]:
+        self.connected_loaded_registry = None
+        router: Final = llm_router
+        startup_digest: Final = self.connected_startup_digest
+        if router is None or startup_digest is None:
+            raise ConnectedAppPolicyUnavailable("No connected startup registry")
+        if registry_reload.environment_read < self._latest_applied_environment_read:
+            raise ConnectedAppPolicyUnavailable("Connected environment snapshot was superseded")
+        await self._apply_registry_snapshot_overrides(registry_reload.rows)
+        return router, startup_digest
 
     async def _router_reload_config(
         self,
+        registry_reload: _RegistryReload | None = None,
     ) -> tuple[Mapping[str, Any] | None, Sequence[SearchToolTypedDict] | None]:
         config_data: Mapping[str, Any] | None = None  # rebind-ok: keep loaded config if only search parsing fails
         try:
-            config_data = await proxy_config.get_config()  # rebind-ok: keep loaded config if only search parsing fails
+            config_data = (  # rebind-ok: keep loaded config if only search parsing fails
+                await self.get_config(registry_reload=registry_reload)
+                if registry_reload is not None
+                else await proxy_config.get_config()
+            )
             return config_data, self.parse_search_tools(config_data)
         except Exception as exc:
+            if registry_reload is not None:
+                raise
             verbose_proxy_logger.warning(
                 "Failed to load config in _update_llm_router: %s. "
                 "Proceeding with model loading using cached/empty config.",
@@ -8069,91 +8114,94 @@ class ProxyConfig:
             )
             return config_data, None
 
+    async def _apply_router_reload_models(
+        self,
+        new_models: Sequence[_ProxyModelRow] | None,
+        proxy_logging_obj: ProxyLogging,
+        search_tools: Sequence[SearchToolTypedDict] | None,
+        snapshot_router: Router | None,
+    ) -> frozenset[str] | None:
+        global llm_router
+        models_list: Final = (
+            list(new_models or ()) if snapshot_router is not None or isinstance(new_models, list) else []
+        )
+        verbose_proxy_logger.debug("len new_models: %s", len(models_list))
+        if llm_router is None and master_key is not None:
+            model_list: Final = self.decrypt_model_list_from_db(new_models=models_list)
+            if model_list or search_tools:
+                llm_router = litellm.Router.from_config(
+                    build_router_config(
+                        router_arguments(
+                            model_list=model_list,
+                            router_general_settings=RouterGeneralSettings(async_only_mode=True),
+                            search_tools=list(search_tools) if search_tools is not None else None,
+                            ignore_invalid_deployments=True,
+                            fallback_access_check=router_fallback_access_check,
+                            fallback_budget_check=RouterFallbackBudgetCheck(
+                                is_enforced=router_fallback_budget_check.is_enforced,
+                                team_member_model_budget_limiter=model_max_budget_limiter,
+                            ),
+                            fallback_rate_limit_check=RouterFallbackRateLimitCheck(
+                                limiter=lambda: proxy_logging_obj.get_proxy_hook("parallel_request_limiter"),
+                            ),
+                            auto_router_capability_limit=_license_check.auto_router_capability_limit,
+                        )
+                    )
+                )
+                verbose_proxy_logger.debug("updated llm_router: %s", llm_router)
+                ProxyStartupEvent.schedule_model_info_refresh()
+            return None
+        if search_tools is not None and llm_router is not None:
+            llm_router.apply(ChangeSet(assign={"search_tools": list(search_tools)}))
+        if snapshot_router is None:
+            still_desired_ids: Final = await self._delete_deployment(db_models=models_list)
+            self.add_deployments_and_refresh_model_info(db_models=models_list)
+            return still_desired_ids
+        if new_models is not None:
+            self.add_deployments_and_refresh_model_info(db_models=models_list, snapshot_router=snapshot_router)
+        return frozenset(snapshot_router.registry().names(kind="ids"))
+
     async def _update_llm_router(
         self,
         new_models: Sequence[_ProxyModelRow] | None,
         proxy_logging_obj: ProxyLogging,
         *,
-        snapshot: ConnectedRegistryRows | None = None,
+        registry_reload: _RegistryReload | None = None,
     ) -> frozenset[str] | None:
         global llm_router
 
-        if snapshot is not None:
-            self.connected_loaded_registry = None
-            startup_digest: Final = self.connected_startup_digest
-            if startup_digest is None or llm_router is None:
-                raise ConnectedAppPolicyUnavailable("No connected startup registry")
-            await self._apply_registry_snapshot_settings(llm_router, snapshot)
-            snapshot_ids: Final = self._apply_model_snapshot(llm_router, new_models)
-            self._publish_router_models(llm_router)
-            self.auto_router_db_catalog = build_auto_router_catalog(snapshot.models)
-            self.connected_loaded_registry = (
-                llm_router,
-                llm_router.registry().version,
-                self._connected_credential_digest(),
-                registry_generation(snapshot.database_generation, startup_digest),
-            )
-            return snapshot_ids
+        snapshot_router, startup_digest = (
+            await self._prepare_registry_reload(registry_reload) if registry_reload is not None else (None, None)
+        )
 
         still_desired_ids: frozenset[str] | None = None  # rebind-ok: replaced by the model reconciliation result
         # Load config separately so a timeout here doesn't block model loading
-        config_data, search_tools = await self._router_reload_config()
+        config_data, search_tools = await self._router_reload_config(registry_reload)
+        if registry_reload is not None and snapshot_router is not None:
+            await self.get_credentials(snapshot=registry_reload.rows.credentials)
+            if (
+                snapshot_router is not llm_router
+                or registry_reload.environment_read != self._latest_applied_environment_read
+            ):
+                raise ConnectedAppPolicyUnavailable("Connected registry snapshot was superseded")
 
         try:
             # new_models is None when _get_models_from_db failed (transient DB error).
             # Skip the update entirely so we don't evict valid deployments.
-            if new_models is None:
+            if new_models is None and registry_reload is None:
                 verbose_proxy_logger.warning(
                     "_update_llm_router: DB model fetch returned None (transient failure). "
                     "Skipping router update to preserve existing deployments."
                 )
                 return
 
-            models_list: Final[list[_ProxyModelRow]] = list(new_models) if isinstance(new_models, list) else []
-            if llm_router is None and master_key is not None:
-                verbose_proxy_logger.debug("len new_models: %s", len(models_list))
-
-                _model_list: Final = self.decrypt_model_list_from_db(new_models=models_list)
-                # Only create router if we have models or search_tools to route
-                # Router can function with model_list=[] if search_tools are configured
-                if len(_model_list) > 0 or search_tools:
-                    verbose_proxy_logger.debug("_model_list: %s", _model_list)
-                    llm_router = litellm.Router.from_config(
-                        build_router_config(
-                            router_arguments(
-                                model_list=_model_list,
-                                router_general_settings=RouterGeneralSettings(
-                                    async_only_mode=True  # only init async clients
-                                ),
-                                search_tools=list(search_tools) if search_tools is not None else None,
-                                ignore_invalid_deployments=True,
-                                fallback_access_check=router_fallback_access_check,
-                                fallback_budget_check=RouterFallbackBudgetCheck(
-                                    is_enforced=router_fallback_budget_check.is_enforced,
-                                    team_member_model_budget_limiter=model_max_budget_limiter,
-                                ),
-                                fallback_rate_limit_check=RouterFallbackRateLimitCheck(
-                                    limiter=lambda: proxy_logging_obj.get_proxy_hook("parallel_request_limiter"),
-                                ),
-                                auto_router_capability_limit=_license_check.auto_router_capability_limit,
-                            )
-                        )
-                    )
-                    verbose_proxy_logger.debug("updated llm_router: %s", llm_router)
-                    ProxyStartupEvent.schedule_model_info_refresh()
-            else:
-                verbose_proxy_logger.debug("len new_models: %s", len(models_list))
-                if search_tools is not None and llm_router is not None:
-                    llm_router.apply(ChangeSet(assign={"search_tools": list(search_tools)}))
-                ## DELETE MODEL LOGIC
-                still_desired_ids = await self._delete_deployment(  # rebind-ok: result of model reconciliation
-                    db_models=models_list
-                )
-
-                ## ADD MODEL LOGIC
-                self.add_deployments_and_refresh_model_info(db_models=models_list)
+            still_desired_ids = await self._apply_router_reload_models(  # rebind-ok: result of model reconciliation
+                new_models, proxy_logging_obj, search_tools, snapshot_router
+            )
 
         except Exception as e:
+            if registry_reload is not None:
+                raise
             verbose_proxy_logger.exception("Error adding/deleting model to llm_router: %s", e)
 
         if llm_router is not None:
@@ -8163,7 +8211,18 @@ class ProxyConfig:
             self._add_callbacks_from_db_config(config_data)
 
         # router settings
-        await self._add_router_settings_from_db_config(llm_router=llm_router, prisma_client=prisma_client)
+        if registry_reload is None:
+            await self._add_router_settings_from_db_config(llm_router=llm_router, prisma_client=prisma_client)
+        elif snapshot_router is not None and startup_digest is not None:
+            snapshot: Final = registry_reload.rows
+            self._apply_db_router_settings(snapshot_router, _as_settings_mapping(snapshot.router_settings), strict=True)
+            self.auto_router_db_catalog = build_auto_router_catalog(snapshot.models)
+            self.connected_loaded_registry = (
+                snapshot_router,
+                snapshot_router.registry().version,
+                self._connected_credential_digest(),
+                registry_generation(snapshot.database_generation, startup_digest),
+            )
 
         return still_desired_ids
 
@@ -8655,15 +8714,23 @@ class ProxyConfig:
         prisma_client: PrismaClient,
         config: dict[str, object],
         store_model_in_db: bool | None,
+        *,
+        registry_reload: _RegistryReload | None = None,
     ):
         if store_model_in_db is not True:
             verbose_proxy_logger.info("'store_model_in_db' is not True, skipping db updates")
             return config
 
         environment_before_db: Final = self._captured_environment_before_db()
-        environment_read: Final = next(self._environment_read_numbers)
+        environment_read: Final = (
+            next(self._environment_read_numbers) if registry_reload is None else registry_reload.environment_read
+        )
         sections: Final = tuple(self._settings_stores)
-        responses: Final = await asyncio.gather(*(get_config_param(prisma_client, section) for section in sections))
+        responses: Final[Sequence[_ConfigParamValueRow | None]] = (
+            await asyncio.gather(*(get_config_param(prisma_client, section) for section in sections))
+            if registry_reload is None
+            else tuple(registry_reload.rows.config.get(section) for section in sections)
+        )
         general_settings_response: Final[_ConfigParamValueRow | None] = responses[sections.index("general_settings")]
         general_settings_value: Final[Mapping[str, SettingsJsonValue]] = (
             self._prepared_db_settings_values("general_settings", general_settings_response.param_value)
@@ -8672,9 +8739,22 @@ class ProxyConfig:
         )
         self._settings_stores["general_settings"].apply_db_row("general_settings", general_settings_value)
 
+        if registry_reload is not None:
+            await self._apply_db_environment_variables_row(
+                prisma_client,
+                registry_reload.rows.config.get("environment_variables"),
+                environment_before_db,
+                environment_read,
+                strict=True,
+            )
+        skip_sections: Final = (
+            ("general_settings", "environment_variables", "router_settings")
+            if registry_reload is not None
+            else ("general_settings",)
+        )
         response: _ConfigParamValueRow | None
         for section, response in zip(sections, responses):
-            if section == "general_settings":
+            if section in skip_sections:
                 continue
             if response is None:
                 self._settings_stores[section].apply_db_row(section, _EMPTY_SETTINGS_MAPPING)
@@ -8707,9 +8787,30 @@ class ProxyConfig:
         return self._config_with_resolved_settings(config)
 
     async def _apply_db_environment_variables_row(
-        self, prisma_client: PrismaClient, row: object, environment_before_db: Mapping[str, str], read: int
+        self,
+        prisma_client: PrismaClient,
+        row: object,
+        environment_before_db: Mapping[str, str],
+        read: int,
+        *,
+        strict: bool = False,
     ) -> None:
         current: Final = await self._environment_row_not_behind_the_applied_one(prisma_client, row)
+        if strict:
+            if (
+                read < self._latest_applied_environment_read
+                or _config_row_revision(current) != _config_row_revision(row)
+                or getattr(current, "param_value", None) != getattr(row, "param_value", None)
+            ):
+                raise ConnectedAppPolicyUnavailable("Connected environment snapshot was superseded")
+            self._apply_db_environment_variables(
+                getattr(row, "param_value", None),
+                _config_row_revision(row) if row is not None else -1,
+                environment_before_db,
+                read,
+                strict=True,
+            )
+            return
         if current is None:
             return
         param_value: Final[object] = getattr(current, "param_value", None)
@@ -8921,23 +9022,17 @@ class ProxyConfig:
         except (TypeError, ValueError):
             return None
 
-    def _apply_model_snapshot(self, router: Router, models: Sequence[_ProxyModelRow] | None) -> frozenset[str]:
-        deployments: Final = (
-            tuple(deployment for row in models if (deployment := self._db_deployment(row, strict=True)) is not None)
-            if models is not None
-            else ()
+    def _apply_model_snapshot(self, router: Router, models: Sequence[_ProxyModelRow]) -> int:
+        deployments: Final = tuple(
+            deployment for row in models if (deployment := self._db_deployment(row, strict=True)) is not None
         )
         registry: Final = router.registry()
         existing: Final = tuple(Deployment.model_validate(item) for item in registry.deployments() or ())
         desired_ids: Final = frozenset(item.model_info.id for item in deployments)
-        deleted_ids: Final = (
-            tuple(
-                item.model_info.id
-                for item in existing
-                if item.model_info.db_model and item.model_info.id not in desired_ids and item.model_info.id is not None
-            )
-            if models is not None
-            else ()
+        deleted_ids: Final = tuple(
+            item.model_info.id
+            for item in existing
+            if item.model_info.db_model and item.model_info.id not in desired_ids and item.model_info.id is not None
         )
         router.apply(ChangeSet(upsert=deployments, delete=deleted_ids))
         for expected in deployments:
@@ -8951,11 +9046,7 @@ class ProxyConfig:
                 or actual.model_info.blocked != expected.model_info.blocked
             ):
                 raise ConnectedAppPolicyUnavailable("Router did not install its connected model snapshot")
-        return frozenset(
-            item.model_info.id
-            for item in (*existing, *deployments)
-            if item.model_info.id is not None and item.model_info.id not in deleted_ids
-        )
+        return len(deployments)
 
     @staticmethod
     def _publish_router_models(router: Router) -> None:
@@ -8970,12 +9061,13 @@ class ProxyConfig:
         )
         self.connected_loaded_registry = None
         if general_settings_view().get("enable_connected_apps") is True and llm_router is not None:
+            environment_read: Final = next(self._environment_read_numbers)
             async with ConnectedAppRepository(prisma_client).transaction(issuance=True) as tx:
                 source: Final = await read_registry_rows(tx)
             return await self._update_llm_router(
                 new_models=source.models if should_load_models else None,
                 proxy_logging_obj=proxy_logging_obj,
-                snapshot=source,
+                registry_reload=_RegistryReload(prisma_client, source, environment_read),
             )
         new_models: Final = await self.get_models_from_db(prisma_client=prisma_client) if should_load_models else None
         await self.get_credentials(prisma_client=prisma_client)

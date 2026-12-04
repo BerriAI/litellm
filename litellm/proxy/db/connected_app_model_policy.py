@@ -15,12 +15,18 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True, slots=True)
+class RegistryConfigRow:
+    param_value: object
+    reload_revision: int | None
+
+
+@dataclass(frozen=True, slots=True)
 class ConnectedRegistryRows:
     database_generation: str
     models: "Sequence[LiteLLM_ProxyModelTable]" = field(repr=False)
     credentials: "Sequence[Mapping[str, object]]" = field(repr=False)
     router_settings: object = field(repr=False)
-    environment: "Mapping[str, object] | None" = field(default=None, repr=False)
+    config: "Mapping[str, RegistryConfigRow]" = field(default_factory=dict, repr=False)
     overrides: "Sequence[Mapping[str, object]]" = field(default=(), repr=False)
 
 
@@ -32,20 +38,11 @@ def registry_generation(database_generation: str, startup_config_digest: str) ->
     return registry_input_digest((database_generation, startup_config_digest))
 
 
-_REGISTRY_GENERATION: Final = """
-    SELECT encode(sha256(convert_to(jsonb_build_array(
-        (SELECT jsonb_agg(to_jsonb(m) ORDER BY m.model_id) FROM "LiteLLM_ProxyModelTable" m),
-        (SELECT jsonb_agg(to_jsonb(c) ORDER BY c.credential_name) FROM "LiteLLM_CredentialsTable" c),
-        (SELECT jsonb_agg(jsonb_build_array(param_name, param_value) ORDER BY param_name)
-         FROM "LiteLLM_Config" WHERE param_name IN ('router_settings', 'model_list', 'environment_variables')),
-        (SELECT jsonb_agg(jsonb_build_array(config_type, config_value) ORDER BY config_type)
-         FROM "LiteLLM_ConfigOverrides")
-    )::text, 'UTF8')), 'hex') AS generation
-"""
-
-
 async def read_registry_generation(tx: "PrismaTransaction") -> str:
-    row: Final = await tx.query_first(_REGISTRY_GENERATION)
+    row: Final = await tx.query_first(
+        """SELECT reload_revision::text AS generation FROM "LiteLLM_Config"
+           WHERE param_name = 'connected_app_registry'"""
+    )
     generation: Final = row.get("generation") if row else None
     if not isinstance(generation, str):
         raise ConnectedAppPolicyUnavailable("No authoritative model registry generation")
@@ -59,21 +56,26 @@ async def read_registry_rows(tx: "PrismaTransaction") -> ConnectedRegistryRows:
         """SELECT credential_name, display_name, credential_values, COALESCE(credential_info, '{}'::jsonb)
                   AS credential_info FROM "LiteLLM_CredentialsTable" ORDER BY credential_name"""
     )
-    settings: Final = await tx.query_first(
-        """SELECT param_value FROM "LiteLLM_Config" WHERE param_name = 'router_settings'"""
-    )
-    environment: Final = await tx.query_first(
-        """SELECT param_value, to_jsonb(c)->'reload_revision' AS reload_revision
-           FROM "LiteLLM_Config" c WHERE param_name = 'environment_variables'"""
+    config_rows: Final = await tx.query_raw(
+        """SELECT param_name, param_value, (to_jsonb(c)->>'reload_revision')::bigint AS reload_revision
+           FROM "LiteLLM_Config" c
+           WHERE param_name IN ('router_settings', 'environment_variables', 'general_settings', 'litellm_settings')"""
     )
     overrides: Final = await tx.query_raw(
         """SELECT config_type, config_value FROM "LiteLLM_ConfigOverrides" ORDER BY config_type"""
     )
+    config: Final[dict[str, RegistryConfigRow]] = {}
+    for row in config_rows:
+        name = row["param_name"]
+        revision = row["reload_revision"]
+        if isinstance(name, str):
+            config[name] = RegistryConfigRow(row["param_value"], revision if isinstance(revision, int) else None)
+    settings: Final = config.get("router_settings")
     return ConnectedRegistryRows(
         generation,
         tuple(models),
         tuple(credentials),
-        settings["param_value"] if settings else None,
-        environment,
+        settings.param_value if settings else None,
+        config,
         tuple(overrides),
     )
