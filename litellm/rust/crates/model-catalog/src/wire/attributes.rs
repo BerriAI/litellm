@@ -128,8 +128,8 @@ attributes! {
     vertex_ai_audio_api: VertexAiAudioApi,
     /// Whether web search is billed per query or per prompt.
     web_search_billing_unit: WebSearchBillingUnit,
-    /// USD cost per web_search_preview call, keyed by search context size, where it differs from web_search.
-    web_search_preview_cost_per_query: SearchContextCostPerQuery,
+    /// USD cost per call of the GA web_search tool, keyed by search context size, where it differs from search_context_cost_per_query.
+    web_search_tool_cost_per_query: SearchContextCostPerQuery,
 }
 
 /// The model whose provider token counter counts tokens for this entry.

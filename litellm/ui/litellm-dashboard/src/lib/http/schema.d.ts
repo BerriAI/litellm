@@ -39874,6 +39874,7 @@ export interface components {
             vertex_project?: string | null;
             /** Watsonx Region Name */
             watsonx_region_name?: string | null;
+            web_search_tool_cost_per_query?: components["schemas"]["SearchContextCostPerQuery"] | null;
         } & {
             [key: string]: unknown;
         };
@@ -57499,6 +57500,7 @@ export interface components {
             vertex_project?: string | null;
             /** Watsonx Region Name */
             watsonx_region_name?: string | null;
+            web_search_tool_cost_per_query?: components["schemas"]["SearchContextCostPerQuery"] | null;
         } & {
             [key: string]: unknown;
         };

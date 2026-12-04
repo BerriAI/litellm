@@ -811,7 +811,8 @@
       "tpm": null,
       "uses_embed_content": null,
       "vertex_ai_audio_api": null,
-      "web_search_billing_unit": null
+      "web_search_billing_unit": null,
+      "web_search_tool_cost_per_query": null
      }
     },
     "model_parameters": {
@@ -1343,7 +1344,8 @@
       "tpm": null,
       "uses_embed_content": null,
       "vertex_ai_audio_api": null,
-      "web_search_billing_unit": null
+      "web_search_billing_unit": null,
+      "web_search_tool_cost_per_query": null
      }
     },
     "model_parameters": {},
@@ -1837,7 +1839,8 @@
       "tpm": null,
       "uses_embed_content": null,
       "vertex_ai_audio_api": null,
-      "web_search_billing_unit": null
+      "web_search_billing_unit": null,
+      "web_search_tool_cost_per_query": null
      }
     },
     "model_parameters": {},
@@ -2331,7 +2334,8 @@
       "tpm": null,
       "uses_embed_content": null,
       "vertex_ai_audio_api": null,
-      "web_search_billing_unit": null
+      "web_search_billing_unit": null,
+      "web_search_tool_cost_per_query": null
      }
     },
     "model_parameters": {},
@@ -2825,7 +2829,8 @@
       "tpm": null,
       "uses_embed_content": null,
       "vertex_ai_audio_api": null,
-      "web_search_billing_unit": null
+      "web_search_billing_unit": null,
+      "web_search_tool_cost_per_query": null
      }
     },
     "model_parameters": {},
@@ -3321,7 +3326,8 @@
       "tpm": null,
       "uses_embed_content": null,
       "vertex_ai_audio_api": null,
-      "web_search_billing_unit": null
+      "web_search_billing_unit": null,
+      "web_search_tool_cost_per_query": null
      }
     },
     "model_parameters": {},
@@ -3815,7 +3821,8 @@
       "tpm": null,
       "uses_embed_content": null,
       "vertex_ai_audio_api": null,
-      "web_search_billing_unit": null
+      "web_search_billing_unit": null,
+      "web_search_tool_cost_per_query": null
      }
     },
     "model_parameters": {},
@@ -5575,7 +5582,8 @@
       "tpm": null,
       "uses_embed_content": null,
       "vertex_ai_audio_api": null,
-      "web_search_billing_unit": null
+      "web_search_billing_unit": null,
+      "web_search_tool_cost_per_query": null
      }
     },
     "model_parameters": {},

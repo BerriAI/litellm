@@ -563,6 +563,10 @@ def _web_search_sibling_price(prices: Mapping[str, dict], provider: str) -> obje
     return prices["azure/gpt-5.2" if provider == "azure" else "gpt-5.2"]["search_context_cost_per_query"]
 
 
+def _web_search_tool_price(row: Mapping[str, object]) -> object:
+    return row.get("web_search_tool_cost_per_query") or row.get("search_context_cost_per_query")
+
+
 @pytest.mark.parametrize("model", _MODELS_THAT_RUN_WEB_SEARCH)
 def test_rows_whose_model_runs_web_search_price_it_like_their_sibling_rows(prices: dict, model: str):
     rows: Final = {
@@ -575,9 +579,9 @@ def test_rows_whose_model_runs_web_search_price_it_like_their_sibling_rows(price
     assert rows
     assert all(_web_search_sibling_price(prices, provider) for provider in ("openai", "azure"))
     unpriced: Final = {
-        key: row.get("search_context_cost_per_query")
+        key: _web_search_tool_price(row)
         for key, row in rows.items()
-        if row.get("search_context_cost_per_query") != _web_search_sibling_price(prices, row["litellm_provider"])
+        if _web_search_tool_price(row) != _web_search_sibling_price(prices, row["litellm_provider"])
     }
     assert unpriced == {}
 

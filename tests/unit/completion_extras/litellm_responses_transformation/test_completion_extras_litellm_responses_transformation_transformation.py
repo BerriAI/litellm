@@ -462,6 +462,54 @@ async def test_bridged_chat_reply_bills_every_web_search_that_ran(
     assert logged.payload["response_cost"] == pytest.approx(native_cost)
 
 
+@pytest.mark.parametrize("stream", [False, True], ids=["non-stream", "stream"])
+@pytest.mark.parametrize(
+    ("search_request", "sent_tool"),
+    [
+        ({"tools": [{"type": "web_search"}]}, "web_search"),
+        ({"web_search_options": {}}, "web_search"),
+        ({"tools": [{"type": "web_search_preview"}]}, "web_search_preview"),
+        ({"tools": [{"type": "web_search_preview_2025_03_11"}]}, "web_search_preview_2025_03_11"),
+    ],
+    ids=["web_search", "web_search_options", "web_search_preview", "web_search_preview_dated"],
+)
+@pytest.mark.asyncio
+async def test_bridged_chat_reply_bills_the_search_tool_it_sent(
+    monkeypatch: pytest.MonkeyPatch, stream: bool, search_request: Mapping[str, object], sent_tool: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    row: Final = litellm.model_cost["gpt-4.1"]
+    assert row["web_search_tool_cost_per_query"] != row["search_context_cost_per_query"]
+    response_body: Final = {**_searched_responses_body("gpt-4.1"), "tools": [{"type": sent_tool}]}
+    upstream_reply: Final = (
+        httpx.Response(200, text=_responses_sse(response_body), headers={"content-type": "text/event-stream"})
+        if stream
+        else httpx.Response(200, json=response_body)
+    )
+    request: Final = {
+        "model": "openai/responses/gpt-4.1",
+        "messages": [{"role": "user", "content": "ping"}],
+        "api_key": "test-key",
+        "cache": {"no-cache": True},
+        "stream": stream,
+        **search_request,
+    }
+
+    with respx.mock(assert_all_called=True) as router:
+        upstream: Final = router.post(url__startswith="https://api.openai.com/v1/responses").mock(
+            return_value=upstream_reply
+        )
+        served: Final = await _served_reply("completion", request)
+
+    native_cost: Final = litellm.completion_cost(
+        completion_response=ResponsesAPIResponse.model_validate(response_body), model="openai/gpt-4.1"
+    )
+    sent_tools: Final = json.loads(upstream.calls.last.request.content)["tools"]
+    assert [tool["type"] for tool in sent_tools] == [sent_tool]
+    assert isinstance(served, ModelResponse)
+    assert litellm.completion_cost(completion_response=served) == pytest.approx(native_cost)
+
+
 @pytest.mark.parametrize(
     "background_kwargs",
     [

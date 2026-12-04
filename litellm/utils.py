@@ -8282,7 +8282,7 @@ def _look_up_model_info(
                 supports_regex_lookaround=_model_info.get("supports_regex_lookaround", None),
                 supports_computer_use=_model_info.get("supports_computer_use", None),
                 search_context_cost_per_query=_model_info.get("search_context_cost_per_query", None),
-                web_search_preview_cost_per_query=_model_info.get("web_search_preview_cost_per_query"),
+                web_search_tool_cost_per_query=_model_info.get("web_search_tool_cost_per_query"),
                 search_queries_cost_per_query=_model_info.get("search_queries_cost_per_query"),
                 web_search_billing_unit=_model_info.get("web_search_billing_unit", None),
                 search_free_requests=_model_info.get("search_free_requests", None),

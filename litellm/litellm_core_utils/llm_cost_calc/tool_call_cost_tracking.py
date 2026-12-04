@@ -11,6 +11,7 @@ from pydantic import ValidationError
 import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import OPENAI_FILE_SEARCH_COST_PER_1K_CALLS
+from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.litellm_core_utils.llm_cost_calc.utils import (
     generic_cost_per_token,
     get_web_search_requests_from_usage,
@@ -40,6 +41,7 @@ _IMAGE_TOOL_RATE_FIELDS: Final = (
     "output_cost_per_token",
 )
 _IMAGE_TOOL_RATE_SECTIONS: Final = ("litellm_params", "model_info")
+SENT_WEB_SEARCH_TOOLS: Final = "sent_web_search_tools"
 
 
 def _first_set(values: Iterable[object]) -> object:
@@ -92,29 +94,51 @@ def _web_search_call_items(response_object: object) -> int:
     return sum(1 for output_item in output_items if _output_item_type(output_item) == "web_search_call")
 
 
-def _sent_web_search_preview(response_object: object, web_search_options: object) -> bool:
-    response_tools: Final[Sequence[object]] = (
-        cast(Sequence[object], response_object.tools or ())  # cast-ok: dict tool union
-        if isinstance(response_object, ResponsesAPIResponse)
-        else ()
-    )
-    return any(
-        (_output_item_type(tool) or "").startswith("web_search_preview")
-        for tool in (*response_tools, web_search_options)
-    )
+def _is_web_search_preview(tool: object) -> bool:
+    return (_output_item_type(tool) or "").startswith("web_search_preview")
 
 
-def _with_web_search_preview_pricing(
+def _web_search_tool_type(tool: object) -> str | None:
+    tool_type: Final = _output_item_type(tool)
+    return tool_type if tool_type is not None and tool_type.startswith("web_search") else None
+
+
+def responses_web_search_tools(response_object: object) -> tuple[str, ...]:
+    if not isinstance(response_object, ResponsesAPIResponse):
+        return ()
+    tools: Final = cast(Sequence[object], response_object.tools or ())  # cast-ok: dict tool union
+    return tuple(tool_type for tool_type in map(_web_search_tool_type, tools) if tool_type is not None)
+
+
+def _bridged_web_search_tools(response_object: object) -> tuple[str, ...]:
+    stored: Final = (get_hidden_params(response_object) or {}).get(SENT_WEB_SEARCH_TOOLS)
+    if not isinstance(stored, (tuple, list)):
+        return ()
+    stored_items: Final = cast(Sequence[object], stored)  # cast-ok: narrowed by isinstance
+    return tuple(tool_type for tool_type in stored_items if isinstance(tool_type, str))
+
+
+def _sent_only_web_search_tool(response_object: object, web_search_options: object) -> bool:
+    requested: Final = _web_search_tool_type(web_search_options)
+    sent: Final = (
+        *responses_web_search_tools(response_object),
+        *_bridged_web_search_tools(response_object),
+        *(() if requested is None else (requested,)),
+    )
+    return bool(sent) and not any(tool_type.startswith("web_search_preview") for tool_type in sent)
+
+
+def _with_web_search_tool_pricing(
     model_info: ModelInfo | None, response_object: object, web_search_options: object
 ) -> ModelInfo | None:
-    preview_pricing: Final = None if model_info is None else model_info.get("web_search_preview_cost_per_query")
+    tool_pricing: Final = None if model_info is None else model_info.get("web_search_tool_cost_per_query")
     if (
         model_info is None
-        or preview_pricing is None
-        or not _sent_web_search_preview(response_object, web_search_options)
+        or tool_pricing is None
+        or not _sent_only_web_search_tool(response_object, web_search_options)
     ):
         return model_info
-    return {**model_info, "search_context_cost_per_query": preview_pricing}
+    return {**model_info, "search_context_cost_per_query": tool_pricing}
 
 
 def responses_web_search_requests(response_object: object) -> int:
@@ -278,7 +302,7 @@ class StandardBuiltInToolCostTracking:
         web_search_options: Final = standard_built_in_tools_params.get("web_search_options", None)
         per_call_cost = StandardBuiltInToolCostTracking.get_cost_for_web_search(
             web_search_options=web_search_options,
-            model_info=_with_web_search_preview_pricing(model_info, response_object, web_search_options),
+            model_info=_with_web_search_tool_pricing(model_info, response_object, web_search_options),
         )
         return per_call_cost * StandardBuiltInToolCostTracking._billable_web_search_calls(
             resolved_usage, response_object
@@ -1075,7 +1099,7 @@ class StandardBuiltInToolCostTracking:
 
     @staticmethod
     def _is_web_search_tool_call(tool: Mapping[str, object]) -> bool:
-        if (_output_item_type(tool) or "").startswith("web_search_preview"):
+        if _is_web_search_preview(tool):
             return True
         if tool.get("type", None) == "web_search":
             return True
