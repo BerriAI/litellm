@@ -202,6 +202,26 @@ async def validate_budget_windows_update(db: object, budget_id: str) -> None:
         )
 
 
+_UNRELATED_BUDGET_REFERENCES: Final = """SELECT EXISTS (
+    SELECT 1 FROM "LiteLLM_TeamTable" WHERE metadata->>'team_member_budget_id' = $1
+    UNION ALL SELECT 1 FROM "LiteLLM_VerificationToken" WHERE metadata->>'end_user_budget_id' = $1
+    UNION ALL SELECT 1 FROM "LiteLLM_CustomerOrganizationTable" WHERE $1 = ANY(budget_template_ids)
+    UNION ALL SELECT 1 FROM "LiteLLM_Config"
+        WHERE param_name LIKE '%budget_group_ids' AND jsonb_exists(
+            CASE WHEN jsonb_typeof(param_value) = 'string' THEN (param_value #>> '{}')::jsonb ELSE param_value END, $1
+        )
+) AS referenced"""
+
+
+async def budget_is_named_outside_its_relations(db: object, budget_id: str) -> bool:
+    """Whether a default, a budget catalog, or an organization's templates name the budget without a foreign key."""
+    reader: Final = require_attributes(db, _BudgetReferenceReader, "query_raw")
+    rows: Final = _BUDGET_REFERENCE_ROWS.validate_python(
+        await reader.query_raw(_UNRELATED_BUDGET_REFERENCES, budget_id)
+    )
+    return litellm.max_end_user_budget_id == budget_id or any(row.get("referenced") is True for row in rows)
+
+
 def _team_membership_table(prisma_client: PrismaClient, tx: MemberWriteTx | None) -> _PrismaTeamMembershipTable:
     return tx.litellm_teammembership if tx is not None else TeamMembershipRepository(prisma_client).table
 
