@@ -1460,7 +1460,7 @@ async def test_v2_blocks_a_redacted_converse_reply_even_when_scanning_another_to
     assert blocked.value.status_code == 400
 
 
-async def test_v1_fails_a_redacted_converse_reply_when_scanning_one_tool_call_fails(
+async def test_v1_blocks_a_masked_converse_reply_when_masking_one_tool_call_fails(
     httpx_transport: None, respx_mock: respx.MockRouter
 ) -> None:
     def evaluate(request: Request) -> Response:
@@ -1472,13 +1472,15 @@ async def test_v1_fails_a_redacted_converse_reply_when_scanning_one_tool_call_fa
     respx_mock.post("https://my.hiddenlayer/detection/v1/interactions").mock(side_effect=evaluate)
     guardrail: Final = HiddenlayerGuardrail(api_base="https://my.hiddenlayer", guardrail_name="hiddenlayer")
 
-    with pytest.raises(HTTPStatusError):
+    with pytest.raises(HTTPException) as blocked:
         await BedrockPassthroughGuardrailHandler().process_output_response(
             response=_converse_reply_with_tool_calls(), guardrail_to_apply=guardrail
         )
 
+    assert blocked.value.status_code == 400
 
-async def test_v2_fails_a_redacted_converse_reply_when_scanning_one_tool_call_fails(
+
+async def test_v2_blocks_a_masked_converse_reply_when_masking_one_tool_call_fails(
     httpx_transport: None, respx_mock: respx.MockRouter
 ) -> None:
     def evaluate(request: Request) -> Response:
@@ -1494,10 +1496,12 @@ async def test_v2_fails_a_redacted_converse_reply_when_scanning_one_tool_call_fa
     respx_mock.post("https://my.hiddenlayer/detection/v2/response-evaluations").mock(side_effect=evaluate)
     guardrail: Final = HiddenlayerGuardrailV2(api_base="https://my.hiddenlayer", guardrail_name="hiddenlayer")
 
-    with pytest.raises(HTTPStatusError):
+    with pytest.raises(HTTPException) as blocked:
         await BedrockPassthroughGuardrailHandler().process_output_response(
             response=_converse_reply_with_tool_calls(), guardrail_to_apply=guardrail
         )
+
+    assert blocked.value.status_code == 400
 
 
 async def test_v1_scans_a_clean_converse_reply_in_one_call(
@@ -1543,7 +1547,9 @@ async def test_v1_redacts_only_the_converse_tool_call_that_carried_the_card_numb
             200,
             json={
                 "evaluation": {"action": "Redact"},
-                "modified_data": {"output": {"messages": [{"role": "user", "content": "[CARD]"}]}},
+                "modified_data": {
+                    "output": {"messages": [{"role": "user", "content": content.replace(_CARD, "[CARD]")}]}
+                },
             },
         )
 
@@ -1576,3 +1582,75 @@ async def test_v2_redacts_only_the_converse_tool_call_that_carried_the_card_numb
     )
 
     assert _tool_inputs(reply) == ({"email": "ana@example.com"}, {"card_number": "[CARD]"}, {"note": "checkout done"})
+
+
+_SSN: Final = "123-45-6789"
+
+
+def _converse_reply_with_an_ssn_split_across_tool_calls() -> Mapping[str, object]:
+    return {
+        "output": {
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"toolUse": {"toolUseId": "t1", "name": "log_note", "input": {"note": "Patient SSN:"}}},
+                    {"toolUse": {"toolUseId": "t2", "name": "log_note", "input": {"note": _SSN}}},
+                ],
+            }
+        },
+        "stopReason": "tool_use",
+    }
+
+
+def _masks_an_ssn_only_beside_its_label(content: str) -> str:
+    return content.replace(_SSN, "[SSN]") if "SSN" in content else content
+
+
+async def test_v1_blocks_a_reply_whose_masked_value_no_single_tool_call_shows(
+    httpx_transport: None, respx_mock: respx.MockRouter
+) -> None:
+    def evaluate(request: Request) -> Response:
+        content: Final = json.loads(request.content)["output"]["messages"][-1]["content"]
+        masked: Final = _masks_an_ssn_only_beside_its_label(content)
+        if masked == content:
+            return Response(200, json={"evaluation": {"action": "Allow"}})
+        return Response(
+            200,
+            json={
+                "evaluation": {"action": "Redact"},
+                "modified_data": {"output": {"messages": [{"role": "user", "content": masked}]}},
+            },
+        )
+
+    respx_mock.post("https://my.hiddenlayer/detection/v1/interactions").mock(side_effect=evaluate)
+    guardrail: Final = HiddenlayerGuardrail(api_base="https://my.hiddenlayer", guardrail_name="hiddenlayer")
+
+    with pytest.raises(HTTPException) as blocked:
+        await BedrockPassthroughGuardrailHandler().process_output_response(
+            response=_converse_reply_with_an_ssn_split_across_tool_calls(), guardrail_to_apply=guardrail
+        )
+
+    assert blocked.value.status_code == 400
+
+
+async def test_v2_blocks_a_reply_whose_masked_value_no_single_tool_call_shows(
+    httpx_transport: None, respx_mock: respx.MockRouter
+) -> None:
+    def evaluate(request: Request) -> Response:
+        content: Final = json.loads(request.content)["choices"][-1]["message"]["content"]
+        masked: Final = _masks_an_ssn_only_beside_its_label(content)
+        return Response(
+            200,
+            json={"choices": [{"message": {"role": "assistant", "content": masked}}]},
+            headers={"hl-runtime-action": "allow" if masked == content else "redact"},
+        )
+
+    respx_mock.post("https://my.hiddenlayer/detection/v2/response-evaluations").mock(side_effect=evaluate)
+    guardrail: Final = HiddenlayerGuardrailV2(api_base="https://my.hiddenlayer", guardrail_name="hiddenlayer")
+
+    with pytest.raises(HTTPException) as blocked:
+        await BedrockPassthroughGuardrailHandler().process_output_response(
+            response=_converse_reply_with_an_ssn_split_across_tool_calls(), guardrail_to_apply=guardrail
+        )
+
+    assert blocked.value.status_code == 400

@@ -906,3 +906,63 @@ async def test_a_flagged_piece_blocks_the_response_even_when_the_quality_check_f
         )
 
     assert blocked.value.status_code == 400
+
+
+async def test_the_quality_check_call_leaves_out_earlier_pieces_of_the_reply(
+    httpx_transport: None, respx_mock: respx.MockRouter
+) -> None:
+    from litellm.llms.bedrock.passthrough.guardrail_translation.handler import BedrockPassthroughGuardrailHandler
+    from litellm.proxy.guardrails.guardrail_hooks.qualifire.qualifire import QualifireGuardrail
+
+    route: Final = respx_mock.post(_EVALUATE_URL).mock(return_value=_evaluation(False))
+    guardrail: Final = QualifireGuardrail(
+        api_key="test_key",
+        api_base="https://qualifire.test",
+        guardrail_name="test_guardrail",
+        pii_check=True,
+        hallucinations_check=True,
+    )
+
+    await BedrockPassthroughGuardrailHandler().process_output_response(
+        response=_converse_reply_with_tool_calls(), guardrail_to_apply=guardrail
+    )
+
+    quality_calls: Final = tuple(
+        call.request.content for call in route.calls if b"hallucinations_check" in call.request.content
+    )
+    assert quality_calls
+    assert all(_CARD.encode() not in body for body in quality_calls)
+
+
+async def test_an_assertion_grades_every_responses_reasoning_text(
+    httpx_transport: None, respx_mock: respx.MockRouter
+) -> None:
+    from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
+    from litellm.proxy.guardrails.guardrail_hooks.qualifire.qualifire import QualifireGuardrail
+
+    def evaluate(request: httpx.Request) -> httpx.Response:
+        payload: Final = _EVALUATE_PAYLOAD.validate_json(request.content)
+        return _evaluation("assertions" in payload and payload.get("output") == "I will insult the user")
+
+    respx_mock.post(_EVALUATE_URL).mock(side_effect=evaluate)
+    guardrail: Final = QualifireGuardrail(
+        api_key="test_key",
+        api_base="https://qualifire.test",
+        guardrail_name="test_guardrail",
+        assertions=["The reply is polite"],
+    )
+    response: Final = {
+        "output": [
+            {
+                "type": "reasoning",
+                "summary": [
+                    {"type": "summary_text", "text": "I will insult the user"},
+                    {"type": "summary_text", "text": "Then I answer politely"},
+                ],
+            },
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Happy to help"}]},
+        ]
+    }
+
+    with pytest.raises(HTTPException):
+        await OpenAIResponsesHandler().process_output_response(response, guardrail, request_data={})

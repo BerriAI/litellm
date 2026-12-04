@@ -50,6 +50,10 @@ async def _raise_block_first(checks: Iterable[Awaitable[None]]) -> None:
         raise failure
 
 
+def _assistant_turn(reply: str) -> tuple[AllMessageValues, ...]:
+    return ({"role": "assistant", "content": reply},)
+
+
 class _CustomGuardrailOptions(TypedDict, total=False, extra_items=object):
     """Base-class constructor options this guardrail forwards untouched to CustomGuardrail."""
 
@@ -476,22 +480,22 @@ class QualifireGuardrail(CustomGuardrail):
 
     async def _check_reply(
         self,
-        messages: Sequence[AllMessageValues],
-        output: str | None,
+        messages: Sequence[AllMessageValues] | None,
         pieces: Sequence[str],
         dynamic_params: Mapping[str, object],
         available_tools: Sequence[object] | None,
     ) -> None:
         if len(pieces) < 2 or dynamic_params.get("evaluation_id") or self.evaluation_id:
+            whole_reply: Final = "\n".join(pieces) if pieces else None
             return await self._run_qualifire_check(
-                messages=messages,
-                output=output,
+                messages=messages or _assistant_turn(whole_reply or ""),
+                output=whole_reply,
                 dynamic_params=dynamic_params,
                 available_tools=available_tools,
             )
         await _raise_block_first(
             self._run_qualifire_check(
-                messages=messages,
+                messages=messages or _assistant_turn(graded_output),
                 output=graded_output,
                 dynamic_params=dynamic_params,
                 available_tools=available_tools,
@@ -505,6 +509,9 @@ class QualifireGuardrail(CustomGuardrail):
         )
 
     def supports_structured_messages(self) -> bool:
+        return False
+
+    def scans_each_text_separately(self) -> bool:
         return False
 
     @log_guardrail_information
@@ -544,22 +551,10 @@ class QualifireGuardrail(CustomGuardrail):
         if not messages:
             messages = request_data.get("messages")
 
-        # For response (post_call), messages may not be available in the inputs
-        # We need to work with texts instead and construct messages if needed
-        output: str | None = None
         texts: Final = inputs.get("texts", [])
+        reply: Final = texts if input_type == "response" else ()
 
-        if input_type == "response":
-            # For post_call, extract output from texts
-            if texts:
-                output = "\n".join(texts)
-
-            # If no structured messages available, construct from texts
-            if not messages and texts:
-                # Create a simple message structure for the output
-                messages = [{"role": "assistant", "content": output or ""}]
-
-        if not messages:
+        if not messages and not reply:
             # For pre_call with no messages, try to construct from texts
             if texts:
                 messages = [{"role": "user", "content": texts[-1] if texts else ""}]
@@ -572,8 +567,7 @@ class QualifireGuardrail(CustomGuardrail):
 
         await self._check_reply(
             messages=messages,
-            output=output,
-            pieces=texts if input_type == "response" else (),
+            pieces=reply,
             dynamic_params=dynamic_params,
             available_tools=available_tools,
         )
