@@ -262,6 +262,7 @@ from litellm.types.utils import (
     ModelInfoBase,
     ModelResponse,
     ModelResponseStream,
+    OffPeakPricing,
     ProviderField,
     ProviderSpecificModelInfo,
     RawRequestTypedDict,
@@ -3654,6 +3655,33 @@ def _registration_attempt(
     return write if final_attempt or litellm.model_cost is source else None
 
 
+_OFF_PEAK_PRICING: Final = TypeAdapter(OffPeakPricing)
+_REGISTRATION_ROWS: Final = TypeAdapter(Mapping[str, Mapping[str, object]])
+
+
+def _off_peak_problem(registration: Mapping[str, object]) -> ValidationError | None:
+    block: Final = registration.get("off_peak_pricing")
+    if block is None:
+        return None
+    try:
+        _OFF_PEAK_PRICING.validate_python(block)
+    except ValidationError as problem:
+        return problem
+    return None
+
+
+def _warn_unreadable_off_peak_pricing(
+    entries: Mapping[str, Mapping[str, object]], warning_display_name: str | None
+) -> None:
+    for key, registration in entries.items():
+        if (problem := _off_peak_problem(registration)) is not None:
+            verbose_logger.warning(
+                "register_model: model=%s has off_peak_pricing fields that are not valid, and pricing ignores them. An unknown priced_at prices the call at its completion time. %s",
+                warning_display_name or key,
+                problem,
+            )
+
+
 def _register_on_current_map(
     key: str, value: Mapping[str, object], custom_llm_provider: str | None, warning_display_name: str | None
 ) -> _RegistrationWrite:
@@ -3818,6 +3846,7 @@ def register_model(
                 _RATE_TABLE.validate_python(_registered_value),
             )
 
+    _warn_unreadable_off_peak_pricing(_REGISTRATION_ROWS.validate_python(loaded_model_cost), warning_display_name)
     for key, value in loaded_model_cost.items():
         write = _register_on_current_map(str(key), value, custom_llm_provider, warning_display_name)
 

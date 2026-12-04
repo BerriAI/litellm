@@ -621,7 +621,7 @@ def _is_async_success_callback(callback: str | Callable[..., object] | CustomLog
     return coroutine_checker.is_async_callable(callback) or callback in ("dynamodb", "s3")
 
 
-def _known_call_start(start_time: object) -> AbstractContextManager[None]:
+def billed_at_call_start(start_time: object) -> AbstractContextManager[None]:
     if isinstance(start_time, datetime.datetime):
         return call_started_at(start_time.astimezone(datetime.timezone.utc))
     return nullcontext()
@@ -2192,7 +2192,7 @@ class Logging(LiteLLMLoggingBaseClass):
 
         try:
             reported_cost: Final = self._provider_reported_cost
-            with _known_call_start(self.start_time):
+            with billed_at_call_start(self.start_time):
                 response_cost: Final = (
                     reported_cost
                     if isinstance(reported_cost, float)

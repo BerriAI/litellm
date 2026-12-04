@@ -2,9 +2,9 @@ import asyncio
 import json
 import logging
 from collections.abc import Iterator
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Final
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
@@ -403,3 +403,58 @@ async def test_a_streamed_non_anthropic_passthrough_call_keeps_provider_headers_
     details: Final = await asyncio.wait_for(logged_details.get(), timeout=5)
 
     assert "response_headers" not in details
+
+
+_OFF_PEAK_OPENS: Final = datetime(2026, 12, 2, 23, 0, tzinfo=timezone.utc)
+_OFF_PEAK_GEMINI_COST: Final = PROMPT_TOKENS * GEMINI_INPUT_RATE / 2 + COMPLETION_TOKENS * GEMINI_OUTPUT_RATE / 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("started", "finished", "expected_cost"),
+    (
+        (_OFF_PEAK_OPENS - timedelta(seconds=1), _OFF_PEAK_OPENS + timedelta(seconds=30), GEMINI_COST),
+        (_OFF_PEAK_OPENS + timedelta(minutes=30), _OFF_PEAK_OPENS + timedelta(minutes=90), _OFF_PEAK_GEMINI_COST),
+    ),
+    ids=("started before the window", "started in the window"),
+)
+async def test_a_streamed_pass_through_call_prices_at_its_start_when_its_row_asks(
+    monkeypatch: pytest.MonkeyPatch, started: datetime, finished: datetime, expected_cost: float
+) -> None:
+    from litellm._internal_context import pinned_billing_time
+
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"gemini/{MODEL}",
+        {
+            "input_cost_per_token": GEMINI_INPUT_RATE,
+            "output_cost_per_token": GEMINI_OUTPUT_RATE,
+            "litellm_provider": "gemini",
+            "mode": "chat",
+            "off_peak_pricing": {
+                "hours_utc": "23:00-00:00",
+                "priced_at": "request_start",
+                "input_cost_per_token": GEMINI_INPUT_RATE / 2,
+                "output_cost_per_token": GEMINI_OUTPUT_RATE / 2,
+            },
+        },
+    )
+    logging_obj: Final = _logging_obj()
+    logging_obj.litellm_params = {}
+    logging_obj.get_router_model_id.return_value = None
+    logging_obj.dispatch_success_handlers = AsyncMock()
+
+    with pinned_billing_time(finished):
+        await PassThroughStreamingHandler._route_streaming_logging_to_handler(
+            litellm_logging_obj=logging_obj,
+            passthrough_success_handler_obj=PassThroughEndpointLogging(),
+            url_route="/v1/streamGenerateContent",
+            request_body={},
+            endpoint_type=EndpointType.GEMINI,
+            start_time=started.astimezone().replace(tzinfo=None),
+            raw_bytes=[chunk.encode("utf-8") for chunk in _chunks()],
+            end_time=finished.astimezone().replace(tzinfo=None),
+            model=MODEL,
+        )
+
+    assert logging_obj.dispatch_success_handlers.await_args.kwargs["response_cost"] == pytest.approx(expected_cost)
