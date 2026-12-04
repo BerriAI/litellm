@@ -1,6 +1,7 @@
 import asyncio
 import time
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -13,7 +14,10 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import Request
 
+import litellm
 from litellm import Router
+from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
+from litellm_enterprise.enterprise_callbacks.send_emails.smtp_email import SMTPEmailLogger
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.redis_batch import request_redis_batch_scope
 from litellm.llms.custom_httpx.httpx_handler import HTTPHandler
@@ -41,6 +45,7 @@ from litellm.proxy.hooks.model_max_budget_limiter import (
 )
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.redis.stores.spend_counters import SpendCounterStore
 from litellm.redis.stores.router_cooldowns import RouterCooldownStore
 from litellm.router_utils.cooldown_cache import CooldownCache
 from litellm.rust_bridge._rust import RustAuth, RustAuthSettings, RustDenial, RustIdentity
@@ -49,6 +54,7 @@ from litellm.types.integrations.slack_alerting import Litellm_EntityType
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.proxy.auth.user_roles import LitellmUserRoles
 from tests.unit.caching.redis_batch_double import FakeNatives, fake_send
+from tests.unit.proxy.auth import test_budget_refusal_alert as refusal_tests
 from tests.unit.proxy.rust_auth_stores import FakeTeamStore, RustAuthStores, install_rust_auth_stores
 from tests.unit.redis.stores.auth_cache_double import shared_cache
 from tests.unit.redis.stores.test_router_cooldowns import FakeCooldowns
@@ -56,6 +62,7 @@ from tests.unit.redis.stores.test_router_cooldowns import FakeCooldowns
 JWKS_URL: Final = "https://idp.example/jwks"
 JWT_AUTH: Final = LiteLLM_JWTAuth(user_id_jwt_field="sub")
 SIGNING_KEY: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+store: Final = refusal_tests.store
 
 
 def _request(path: str) -> Request:
@@ -100,6 +107,68 @@ def _host(
         shared_fetches=shared_fetches or SharedFetches(),
         api_key=api_key,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cached,spent,inference,threshold,soft,owners", [
+    (0, 100, True, "100", None, 1),
+    (0, 100, True, "50", None, 2),
+    (0, 85, True, None, None, 1),
+    (0, 79, True, None, None, 0),
+    (85, 100, False, None, None, 1),
+    (0, 100, True, None, None, 1),
+    (60, 60, True, None, 50, 1),
+    (85, 85, True, None, 50, 2),
+])
+async def test_key_budget_dispatch_preserves_spend_and_one_sender_per_email_event(
+    store: SpendCounterStore, monkeypatch: pytest.MonkeyPatch, cached: float, spent: float,
+    inference: bool, threshold: str | None, soft: float | None, owners: int,
+) -> None:
+    smtp: Final = MagicMock()
+    monkeypatch.setattr("smtplib.SMTP", smtp)
+    monkeypatch.setenv("SMTP_HOST", "smtp.example.test")
+    monkeypatch.setenv("SMTP_SENDER_EMAIL", "alerts@example.test")
+    monkeypatch.setenv("SMTP_TLS", "False")
+    monkeypatch.setattr(litellm, "default_key_max_budget_alert_emails", None)
+    store.set_local("spend:key:budget-key", spent)
+    host: Final = _host()
+    sender: Final = SlackAlerting(alerting=["email"])
+    sender.periodic_started = True
+    host.proxy_logging_obj.alerting = ["email"]
+    host.proxy_logging_obj.slack_alerting_instance = sender
+    host.proxy_logging_obj.email_logging_instance = SMTPEmailLogger()
+    key: Final = UserAPIKeyAuth(
+        token="budget-key", spend=cached, max_budget=100, soft_budget=soft,
+        metadata={"max_budget_alert_emails": {threshold: ["configured@example.test"]}} if threshold else {},
+    )
+    refused: Final = inference and spent >= 100
+    with pytest.raises(litellm.BudgetExceededError) if refused else nullcontext():
+        await host.key_budgets(key, LiteLLM_UserTable(user_id="owner", user_email="owner@example.test"), inference)
+    for coroutine in ("ProxyLogging.budget_alerts", "send_email"):
+        await asyncio.gather(*(task for task in asyncio.all_tasks() if task.get_coro().__qualname__ == coroutine))
+    messages: Final = smtp.return_value.__enter__.return_value.send_message.call_args_list
+    assert sorted(call.kwargs["to_addrs"] for call in messages) == (
+        ["configured@example.test"] * bool(threshold) + ["owner@example.test"] * owners
+    )
+    bodies: Final = tuple(call.kwargs["msg"].get_payload()[0].get_payload(decode=True).decode() for call in messages)
+    assert sum("API requests will be rejected until" in body for body in bodies) == int(refused and threshold != "100")
+    expected_spend: Final = f"<b>Current Spend:</b> ${spent if inference else cached}"
+    assert all(expected_spend in body for body in bodies if "<b>Current Spend:" in body)
+    assert key.spend == cached
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spent,refused", [(50, False), (110, True)])
+async def test_malformed_percentage_alert_config_never_changes_key_admission(
+    store: SpendCounterStore, monkeypatch: pytest.MonkeyPatch, spent: float, refused: bool
+) -> None:
+    monkeypatch.setattr(litellm, "default_key_max_budget_alert_emails", None)
+    store.set_local("spend:key:budget-key", spent)
+    key: Final = UserAPIKeyAuth(
+        token="budget-key", spend=0, max_budget=100, metadata={"max_budget_alert_emails": "ops@example.test"}
+    )
+    with pytest.raises(litellm.BudgetExceededError) if refused else nullcontext():
+        await _host().key_budgets(key, None, True)
 
 
 @pytest.mark.asyncio

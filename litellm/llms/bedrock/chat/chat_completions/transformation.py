@@ -45,6 +45,7 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_row_rejects_sampling_params,
     bedrock_row_rejects_stop_sequences,
     bedrock_runtime_chat_completions_serves_reasoning_inline,
+    resolve_bedrock_service_tier,
     split_bedrock_region_path,
     strip_bedrock_routing_prefix,
     strip_bedrock_runtime_route_suffix,
@@ -505,16 +506,22 @@ class AmazonBedrockRuntimeChatCompletionsConfig(OpenAILikeChatConfig):
                 drop_params_gated=True,
             )
         rejected_stop: Final = frozenset(("stop",)) if bedrock_rejects_stop_sequences(model) else frozenset[str]()
+        tier: Final = resolve_bedrock_service_tier(mapped.get("service_tier"), model, drop_params)
         return dict(
             without_refused_reasoning_effort(
                 model,
                 with_max_completion_tokens(
                     _without_params(
-                        mapped, refused_while_reasoning | refused_temperature | malformed_effort | rejected_stop
+                        mapped,
+                        refused_while_reasoning
+                        | refused_temperature
+                        | malformed_effort
+                        | rejected_stop
+                        | {"service_tier"},
                     )
                 ),
             )
-        )
+        ) | ({"service_tier": tier} if tier is not None else {})
 
     def _keeps_content_part_prompt_cache_breakpoints(self, model: str, litellm_params: Mapping[str, object]) -> bool:
         """Keep native content-part breakpoints when the deployment or catalog declares support."""

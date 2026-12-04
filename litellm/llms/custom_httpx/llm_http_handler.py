@@ -99,7 +99,9 @@ from litellm.litellm_core_utils.audio_utils.subtitle_utils import (
 from litellm.litellm_core_utils.audio_utils.transcription_streaming import litellm_exception_mapper
 from litellm.litellm_core_utils.chat_completion_agentic_loop import (
     bill_first_round_on_failure,
+    billed_responses_follow_up,
     holds_a_call_the_choice_excludes,
+    replay_billed_for_every_round,
     run_chat_completion_agentic_hooks,
     runs_its_own_chat_completion_loop,
     with_caller_tool_choice,
@@ -3750,7 +3752,9 @@ class BaseLLMHTTPHandler:
             and converted_stream_requested(agentic_kwargs)
             and not agentic_kwargs.get("_agentic_loop_depth")
         ):
-            return replay_as_stream(response=self._completed_result_as_raw_response(result))
+            return replay_billed_for_every_round(
+                replay_as_stream(response=self._completed_result_as_raw_response(result)), result, logging_obj
+            )
         return result
 
     async def async_delete_response_api_handler(
@@ -6418,6 +6422,7 @@ class BaseLLMHTTPHandler:
         fingerprints: Sequence[str],
         fingerprint: str,
         callback: Optional["CustomLogger"] = None,
+        first_round: object = None,
     ) -> object:
         patch: Final = plan.request_patch or AgenticLoopRequestPatch()
         if patch.messages is None:
@@ -6463,7 +6468,7 @@ class BaseLLMHTTPHandler:
 
             if callback is not None:
                 try:
-                    return await callback.async_post_agentic_loop_response_hook(
+                    hooked: Final = await callback.async_post_agentic_loop_response_hook(
                         response=response, plan=plan, kwargs=kwargs
                     )
                 except Exception as e:
@@ -6475,8 +6480,10 @@ class BaseLLMHTTPHandler:
                         model,
                         str(e),
                     )
+                else:
+                    return billed_responses_follow_up(first_round, hooked, logging_obj, plan)
 
-            return response
+            return billed_responses_follow_up(first_round, response, logging_obj, plan)
         finally:
             if callback is not None:
                 await self._run_agentic_loop_cleanup(
@@ -6744,6 +6751,7 @@ class BaseLLMHTTPHandler:
                         fingerprints=fingerprints,
                         fingerprint=fingerprint,
                         callback=callback,
+                        first_round=response,
                     ),
                     logging_obj=logging_obj,
                     response=response,
