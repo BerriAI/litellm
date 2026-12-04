@@ -1988,7 +1988,17 @@ async def test_an_mcp_choice_forcing_a_gateway_server_answers_400_instead_of_rea
     call_tool.assert_not_awaited()
 
 
-def _chat_round_one_ending(finish_reason: str, arguments: str) -> Mapping[str, object]:
+def _chat_round_one_ending(finish_reason: str, *arguments: str) -> Mapping[str, object]:
+    calls: Final = tuple(
+        MappingProxyType(
+            {
+                "id": f"call_echo_{index}",
+                "type": "function",
+                "function": MappingProxyType({"name": "echo", "arguments": each}),
+            }
+        )
+        for index, each in enumerate(arguments)
+    )
     return MappingProxyType(
         {
             **_CHAT_ROUND_ONE,
@@ -1997,23 +2007,7 @@ def _chat_round_one_ending(finish_reason: str, arguments: str) -> Mapping[str, o
                     {
                         "index": 0,
                         "finish_reason": finish_reason,
-                        "message": MappingProxyType(
-                            {
-                                "role": "assistant",
-                                "content": None,
-                                "tool_calls": (
-                                    MappingProxyType(
-                                        {
-                                            "id": "call_echo",
-                                            "type": "function",
-                                            "function": MappingProxyType(
-                                                {"name": "echo", "arguments": arguments}
-                                            ),
-                                        }
-                                    ),
-                                ),
-                            }
-                        ),
+                        "message": MappingProxyType({"role": "assistant", "content": None, "tool_calls": calls}),
                     }
                 ),
             ),
@@ -2022,14 +2016,23 @@ def _chat_round_one_ending(finish_reason: str, arguments: str) -> Mapping[str, o
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "arguments",
+    ((_ECHO_ARGUMENTS[:-4],), (_ECHO_ARGUMENTS, _ECHO_ARGUMENTS[:-4])),
+    ids=("cut call", "finished call then cut call"),
+)
 @pytest.mark.parametrize("finish_reason", ("length", "content_filter"))
 @pytest.mark.parametrize("stream", (True, False), ids=("stream", "unary"))
 async def test_auto_execute_returns_a_tool_call_cut_off_mid_arguments_without_running_it(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream: bool, finish_reason: str
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    stream: bool,
+    finish_reason: str,
+    arguments: tuple[str, ...],
 ):
     call_tool: Final = AsyncMock()
     _served_by_a_recording_mcp_server(monkeypatch, call_tool)
-    cut_round: Final = _chat_round_one_ending(finish_reason, _ECHO_ARGUMENTS[:-4])
+    cut_round: Final = _chat_round_one_ending(finish_reason, *arguments)
     _serve_chat_rounds(respx_mock, monkeypatch, (_streamed(cut_round) if stream else _ok(cut_round),))
 
     response: Final = await litellm.acompletion(
@@ -2057,7 +2060,7 @@ async def test_auto_execute_returns_a_tool_call_cut_off_mid_arguments_without_ru
     choice: Final = answer.choices[0]
     assert isinstance(choice, Choices)
     assert choice.finish_reason == finish_reason
-    assert [call.function.arguments for call in choice.message.tool_calls or ()] == [_ECHO_ARGUMENTS[:-4]]
+    assert [call.function.arguments for call in choice.message.tool_calls or ()] == list(arguments)
     assert len(respx_mock.calls) == 1
     call_tool.assert_not_awaited()
 
