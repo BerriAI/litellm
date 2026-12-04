@@ -2796,26 +2796,6 @@ LOOKUP_FUNCTION_TOOL: Final = {
 
 
 @pytest.mark.asyncio
-async def test_base_model_param_that_sends_the_deployment_to_responses_turns_web_search_options_into_the_search_tool():
-    converted: Final = await WebSearchInterceptionLogger(enabled_providers=["azure_ai"]).async_pre_call_deployment_hook(
-        {
-            "model": "azure_ai/my-deploy",
-            "custom_llm_provider": "azure_ai",
-            "base_model": "azure_ai/gpt-5.6",
-            "messages": [{"role": "user", "content": "Who won the last World Cup?"}],
-            "tools": [LOOKUP_FUNCTION_TOOL],
-            "reasoning_effort": "high",
-            "web_search_options": {},
-            "allowed_openai_params": ["web_search_options"],
-        },
-        CallTypes.acompletion,
-    )
-
-    assert converted is not None
-    assert _tool_names(converted["tools"]) == ["lookup", INTERNAL_TOOL_NAME]
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("reasoning", "ends_in_responses"),
     [
@@ -2872,9 +2852,13 @@ async def test_web_search_options_follow_the_reasoning_effort_the_deployment_is_
         ("xai", "xai/grok-4.20-multi-agent"),
         ("opencode_go", "opencode_go/gpt-5.6-luna"),
         ("hosted_vllm", "hosted_vllm/responses/gpt-oss-120b"),
+        ("gemini", "gemini/responses/gemini-3.8-flash"),
+        ("vertex_ai", "vertex_ai/responses/gemini-3.8-flash"),
+        ("anthropic", "anthropic/responses/claude-sonnet-5-5"),
+        ("azure_ai", "azure_ai/responses/gpt-5.6"),
     ],
 )
-async def test_chat_completion_on_a_provider_not_verified_to_answer_at_the_cap_keeps_its_web_search_options(
+async def test_chat_completion_on_a_provider_not_verified_to_search_through_web_search_options_keeps_them(
     provider: str, model: str
 ):
     converted: Final = await WebSearchInterceptionLogger(enabled_providers=[provider]).async_pre_call_deployment_hook(

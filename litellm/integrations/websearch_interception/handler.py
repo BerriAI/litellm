@@ -271,6 +271,10 @@ _PROVIDERS_VERIFIED_TO_ANSWER_CHAT_WITHOUT_SEARCH: Final = _PROVIDERS_VERIFIED_T
     {LlmProviders.AZURE.value, LlmProviders.CHATGPT.value}
 )
 
+_PROVIDERS_VERIFIED_TO_SEARCH_THROUGH_WEB_SEARCH_OPTIONS: Final = frozenset(
+    {LlmProviders.OPENAI.value, LlmProviders.AZURE.value, LlmProviders.CHATGPT.value}
+)
+
 
 def _providers_verified_to_answer_without_search(api_surface: str) -> frozenset[str]:
     if api_surface == CHAT_COMPLETION_AGENTIC_SURFACE:
@@ -442,7 +446,7 @@ def _searches_through_web_search_options_on_the_responses_api(
     if (
         kwargs.get("web_search_options") is None
         or model is None
-        or custom_llm_provider not in _PROVIDERS_VERIFIED_TO_ANSWER_CHAT_WITHOUT_SEARCH
+        or custom_llm_provider not in _PROVIDERS_VERIFIED_TO_SEARCH_THROUGH_WEB_SEARCH_OPTIONS
     ):
         return False
     model_info: Final = str_keyed_mapping(kwargs.get("model_info"))
