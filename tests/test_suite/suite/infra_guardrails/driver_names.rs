@@ -50,6 +50,7 @@ fn capability_names(driver: &dyn GuardrailDriver) -> BTreeSet<&'static str> {
         (c.flag, "flag"),
         (c.reversible_mask, "reversible_mask"),
         (c.stream_incremental, "stream_incremental"),
+        (c.adds_tools, "adds_tools"),
     ]
     .into_iter()
     .filter_map(|(on, name)| on.then_some(name))

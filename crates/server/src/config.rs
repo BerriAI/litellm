@@ -2954,6 +2954,14 @@ pub(crate) struct GuardrailsSection {
     /// The bound on one vendor call of an instance that sets no `timeout_ms` of its own.
     #[serde(deserialize_with = "de_duration")]
     pub(crate) default_timeout: Duration,
+    /// How long the sealed originals behind a retrieve tool a guardrail adds are kept at most.
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) retrieval_originals_ttl: Duration,
+    /// How many times the model may ask for compressed content within one request.
+    pub(crate) retrieval_max_reruns: u32,
+    /// How long the guardrail plugin may hold a call to answer those requests, reruns included.
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) retrieval_timeout: Duration,
 }
 
 impl Default for GuardrailsSection {
@@ -2963,6 +2971,9 @@ impl Default for GuardrailsSection {
             output_chars_per_token: GUARDRAIL_OUTPUT_CHARS_PER_TOKEN,
             results_retention_days: 90,
             default_timeout: Duration::from_secs(10),
+            retrieval_originals_ttl: litellm_app::platform::compression::DEFAULT_ORIGINALS_TTL,
+            retrieval_max_reruns: litellm_app::guardrails::retrieval::DEFAULT_MAX_RERUNS,
+            retrieval_timeout: Duration::from_secs(10 * 60),
         }
     }
 }
@@ -3167,7 +3178,30 @@ impl GuardrailsSection {
                 "must be at most 5 minutes",
             ));
         }
+        if self.retrieval_originals_ttl.is_zero() {
+            return Err(invalid(
+                "guardrails.retrieval_originals_ttl",
+                "must not be zero",
+            ));
+        }
+        if self.retrieval_max_reruns == 0 {
+            return Err(invalid(
+                "guardrails.retrieval_max_reruns",
+                "must be at least 1",
+            ));
+        }
+        if self.retrieval_timeout.is_zero() {
+            return Err(invalid("guardrails.retrieval_timeout", "must not be zero"));
+        }
         Ok(())
+    }
+
+    pub(crate) fn retrieval_settings(&self) -> litellm_app::guardrails::retrieval::RetrievalSettings {
+        litellm_app::guardrails::retrieval::RetrievalSettings {
+            ttl: self.retrieval_originals_ttl,
+            max_reruns: self.retrieval_max_reruns,
+            timeout: self.retrieval_timeout,
+        }
     }
 }
 

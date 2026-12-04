@@ -8,18 +8,26 @@
 //!
 //! The call and the answer are from the public documentation
 //! (https://docs.headroomlabs.ai/docs/proxy, read 2026-11-21). The token goes in `Authorization:
-//! Bearer` when the instance has one (a loopback deployment needs none). Not implemented: the
-//! `ccr` mode and the `/v1/retrieve/{hash}` retrieve tool the reference implementation injects
-//! (deferred: needs response-side agentic loop, and the retrieve endpoint is not documented),
-//! session mode and gateway mode. Unverified: how a text sent
-//! as a user message is treated by the default mode, the error body, the rate limits and
-//! billing (none at the service).
+//! Bearer` when the instance has one (a loopback deployment needs none). The `ccr` mode and the
+//! vendor `/v1/retrieve/{hash}` the reference implementation reads are not used. Instead,
+//! with `enable_retrieval` on, the gateway keeps the original of every text this driver shortens
+//! and offers the model the `headroom_retrieve` tool, which the gateway answers itself from those
+//! originals (the vendor is not asked, so nothing crosses tenants); the tool takes the hash of a
+//! marker only, with no BM25 `query`. Off by default: the tool list the client sees changes only
+//! when the operator asks for it. Streams, protocols other than chat and messages and callers
+//! without a team are left as they came, because a marker that names a tool the model does not
+//! have would mislead it. The marker counts toward "strictly shorter".
+//!
+//! Not implemented: session mode and gateway mode. Unverified: how a text sent as a user message
+//! is treated by the default mode, the error body, the rate limits and billing (none at the
+//! service).
 
 use futures_util::future::BoxFuture;
 use http::header::{AUTHORIZATION, HeaderName, HeaderValue};
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::DriverFailure;
 use litellm_domain::guardrails::input::TextRef;
+use litellm_domain::guardrails::retrieve::RetrieveTool;
 use litellm_domain::guardrails::verdict::Verdict;
 use litellm_infra_guardrails_core::config::{invalid, parse};
 use litellm_infra_guardrails_core::native::{
@@ -34,7 +42,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::shrink::shortened;
+use crate::shrink::shortened_retrievable;
 
 const BEARER_TOKEN: &str = "bearer_token";
 
@@ -45,11 +53,14 @@ struct Config {
     model: String,
     #[serde(default)]
     allow_insecure_http: bool,
+    #[serde(default)]
+    enable_retrieval: bool,
 }
 
 struct Settings {
     base: Url,
     model: String,
+    retrieval: Option<RetrieveTool>,
 }
 
 fn settings(cfg: &ResolvedGuardrail) -> Result<Settings, ConfigError> {
@@ -66,6 +77,7 @@ fn settings(cfg: &ResolvedGuardrail) -> Result<Settings, ConfigError> {
     Ok(Settings {
         base: checked_base(&wire.api_base, wire.allow_insecure_http)?,
         model: wire.model,
+        retrieval: wire.enable_retrieval.then_some(RetrieveTool::Headroom),
     })
 }
 
@@ -107,8 +119,13 @@ impl GuardrailDriver for HeadroomDriver {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             modify: true,
+            adds_tools: true,
             ..Capabilities::default()
         }
+    }
+
+    fn retrieve_tool(&self, cfg: &ResolvedGuardrail) -> Option<RetrieveTool> {
+        settings(cfg).ok().and_then(|s| s.retrieval)
     }
 
     fn check<'a>(
@@ -143,7 +160,11 @@ impl GuardrailDriver for HeadroomDriver {
             let response = send_json(cx.egress, &url, headers, &body).await?;
             match compressed(&json_answer(&response)?, texts.len()).ok_or(DriverFailure::Error)? {
                 None => Ok(Verdict::Allow),
-                Some(out) => Ok(shortened(&texts, out.into_iter().map(Some).collect())),
+                Some(out) => Ok(shortened_retrievable(
+                    &texts,
+                    out.into_iter().map(Some).collect(),
+                    s.retrieval,
+                )),
             }
         })
     }

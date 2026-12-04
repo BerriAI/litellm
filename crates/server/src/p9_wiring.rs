@@ -1651,6 +1651,9 @@ pub(crate) struct PluginParts<'a> {
     pub(crate) billing: &'a PgBillingRepo,
     /// The runner connection of `[sandbox_client]`, when one is configured.
     pub(crate) runner: Option<Arc<SandboxClient>>,
+    /// The model the plugins ask through, bound once the pipeline services exist; the guardrail
+    /// retrieve tool shares it.
+    pub(crate) rerun: Late<dyn RerunModel>,
 }
 
 /// The built-in plugins that are on, and the collaborators that exist only once the pipeline
@@ -1715,8 +1718,8 @@ pub(crate) fn gateway_plugins(parts: PluginParts<'_>) -> Result<GatewayPlugins, 
         estimate_tokenizer,
         billing,
         runner,
+        rerun,
     } = parts;
-    let rerun: Late<dyn RerunModel> = Late::default();
     let embedder: Late<dyn Embedder> = Late::default();
     let skills: Late<dyn SkillSource> = Late::default();
     let compression = if cfg.compression.enabled {

@@ -649,6 +649,12 @@ notify_recovery = false
 [guardrails]
 # The bound on one vendor call of a guardrail that sets no timeout of its own.
 default_timeout = "10s"
+# The retrieve tool of a compressing guardrail (headroom or compresr with `enable_retrieval`):
+# how long the sealed originals are kept at most, how many times the model may ask for compressed
+# content within one request, and how long the guardrail may hold a call to answer those requests.
+retrieval_originals_ttl = "15m"
+retrieval_max_reruns = 8
+retrieval_timeout = "10m"
 [providers]
 # Refresh, every 300 seconds on each serving instance, the model lists of the deployments whose
 # provider spec declares `[model_listing] remote_model_info = true`. The lists stay in memory.

@@ -26,7 +26,7 @@ pub const GUARDRAIL_MANIFEST: &str = "crates/infra-guardrails-core/manifest.toml
 pub const DRIVER_KIND_PATH: &str = "crates/domain/src/guardrails/driver_kind.rs";
 pub const SERVER_REGISTRY_PATH: &str = "crates/server/src/guardrail_registry_gen.rs";
 
-const CAPABILITIES: [&str; 7] = [
+const CAPABILITIES: [&str; 8] = [
     "block",
     "mask",
     "modify",
@@ -34,6 +34,7 @@ const CAPABILITIES: [&str; 7] = [
     "flag",
     "reversible_mask",
     "stream_incremental",
+    "adds_tools",
 ];
 const INSPECTS: [&str; 7] = [
     "texts",
