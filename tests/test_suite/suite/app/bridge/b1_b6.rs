@@ -1274,6 +1274,14 @@ fn b5_instructions_become_first_system_message() {
     assert!(has(&report, "instructions", Fidelity::Mapped));
 }
 
+/// User ruling 2026-12-04 (Python parity): Responses `metadata` annotates the stored response
+/// and is never part of the bridged chat body.
+#[test]
+fn b5_metadata_stays_out_of_the_chat_body() {
+    let (out, _) = b5_ok(json!({"metadata": {"n": "a"}}), ModelCaps::default());
+    assert!(out.get("metadata").is_none(), "{out}");
+}
+
 #[test]
 fn b5_builtin_tools_are_unsupported() {
     for kind in [
