@@ -929,8 +929,10 @@ fn health_gate(placed: Placed, input: &PlaceInput<'_>) -> Placed {
 }
 
 /// The output ceiling a tier's group sets on a request (`max_tokens_from_tier_model`): `Off` sets
-/// none; `On` fills it only when the caller sent none; `Clamp` also lowers a caller's larger
-/// value. `None` leaves the request as it is.
+/// none; `On` replaces the caller's value with the ceiling (reference README "Output token
+/// limits"); `Clamp` lowers a caller's larger value and fills one the caller left out. `None`
+/// leaves the request as it is. The cap is still bounded by admission's `max_output`, so a
+/// replacement never exceeds the hard budget.
 pub fn tier_output_cap(
     policy: MaxTokensFromTier,
     caller: Option<u64>,
@@ -939,8 +941,7 @@ pub fn tier_output_cap(
     let ceiling = tier_ceiling.filter(|ceiling| *ceiling > 0)?;
     match (policy, caller) {
         (MaxTokensFromTier::Off, _) => None,
-        (MaxTokensFromTier::On, None) => Some(ceiling),
-        (MaxTokensFromTier::On, Some(_)) => None,
+        (MaxTokensFromTier::On, _) => Some(ceiling),
         (MaxTokensFromTier::Clamp, Some(asked)) if asked > ceiling => Some(ceiling),
         (MaxTokensFromTier::Clamp, Some(_)) => None,
         (MaxTokensFromTier::Clamp, None) => Some(ceiling),

@@ -392,7 +392,11 @@ fn max_tokens_from_tier_model_true_clamp_false() {
     );
     assert_eq!(
         tier_output_cap(MaxTokensFromTier::On, Some(100_000), Some(8192)),
-        None
+        Some(8192)
+    );
+    assert_eq!(
+        tier_output_cap(MaxTokensFromTier::On, Some(100), Some(8192)),
+        Some(8192)
     );
     assert_eq!(
         tier_output_cap(MaxTokensFromTier::Clamp, Some(100_000), Some(8192)),
