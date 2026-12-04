@@ -186,7 +186,7 @@ def test_bedrock_converse_1h_cache_write_billed_at_1h_rate(monkeypatch):
     )
     openai_usage = AmazonConverseConfig().transform_usage(usage)
     model = "bedrock/converse/global.anthropic.claude-opus-4-8"
-    prompt_cost, completion_cost = litellm.cost.calculator.cost_per_token(model=model, usage_object=openai_usage)
+    prompt_cost, completion_cost = litellm.cost_per_token(model=model, usage_object=openai_usage)
     model_info = litellm.get_model_info(model=model)
     expected_prompt_cost = (
         16 * model_info["input_cost_per_token"] + 11632 * model_info["cache_creation_input_token_cost_above_1hr"]
@@ -269,7 +269,7 @@ def test_bedrock_invoke_nova_cache_read_billed_at_discounted_rate(monkeypatch):
     )
     openai_usage = AmazonConverseConfig().transform_usage(usage)
     model = "bedrock/invoke/us.amazon.nova-pro-v1:0"
-    prompt_cost, completion_cost = litellm.cost.calculator.cost_per_token(model=model, usage_object=openai_usage)
+    prompt_cost, completion_cost = litellm.cost_per_token(model=model, usage_object=openai_usage)
     model_info = litellm.get_model_info(model=model)
     assert 0 < model_info["cache_read_input_token_cost"] < model_info["input_cost_per_token"]
     assert prompt_cost == pytest.approx(
