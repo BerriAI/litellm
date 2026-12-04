@@ -7280,7 +7280,7 @@ infra-postgres RequestLogWriter（每实例 1 个任务）
 
 | 表 | 说明 |
 |---|---|
-| `event_log`、`event_log_watermark` | 排序后的事件日志（`event_day` 日分区、`seq`、主键 `(event_day, seq)`、索引 `(seq)` 与 `(org_id, seq)`）与单写者水位 |
+| `event_log`、`event_log_watermark` | 排序后的事件日志（`event_day` 日分区、`seq`、主键 `(event_day, seq)`、索引 `(seq)` 与 `(org_id, seq)`）与单写者水位；**[实现期回写 2026-12-04，P12 bench lane d351898520]** `event_log` 另有 `enqueued_at`（outbox 行的 created_at，由排序器复制），outbox 行删除后 G6c 延迟仍可读 |
 | `event_payloads` | 事件正文（team DEK 加密、redaction 版本、expires_at），日分区 |
 | `integrations`、`integration_cursors`、`integration_dlq`、`integration_gaps` | 集成实例（scope、kind、config 只存 credential 引用）、每目的地游标与租约、死信、因保留期跳过的区间 |
 | `export_runs` | FinOps 周期导出运行记录，`(integration_id, window_start)` 唯一 |
