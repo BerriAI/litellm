@@ -309,3 +309,80 @@ async fn a_smart_routed_request_total_equals_the_sum_of_its_events_and_counts_on
     })
     .await;
 }
+
+fn output_cap(raw: &[u8]) -> Option<u64> {
+    let body: Value = serde_json::from_slice(raw).unwrap();
+    ["max_tokens", "max_completion_tokens"]
+        .iter()
+        .find_map(|key| body.get(*key).and_then(Value::as_u64))
+}
+
+async fn capped_call(case: &str, profile: Value, asked: u64) -> (u64, Option<u64>, Vec<u8>, u64) {
+    let rig = open(case, profile, &[("cheap", true)]).await;
+    let ceiling = rig
+        .stack
+        .running
+        .handle
+        .load()
+        .catalog
+        .as_deref()
+        .and_then(|catalog| catalog.entry(PRICED_MODEL))
+        .and_then(|entry| entry.capabilities.max_output_tokens)
+        .unwrap();
+    rig.call(
+        json!({ "model": "auto", "max_tokens": asked,
+                "messages": [{ "role": "user", "content": "hello" }] }),
+        &[],
+    )
+    .await
+    .unwrap();
+    let sent = rig.stub.seen.lock().unwrap()[0].max_tokens;
+    let reserved = rig.stub.raws.lock().unwrap()[0].to_vec();
+    rig.close().await;
+    (ceiling, sent, reserved, asked)
+}
+
+#[tokio::test]
+async fn a_tier_cap_above_the_callers_is_reserved_before_the_call_is_routed() {
+    bounded(async {
+        let (ceiling, sent, reserved, asked) = capped_call(
+            "inf_complexity_cap_raised",
+            json!({"tiers": {
+                "SIMPLE": "cheap", "MEDIUM": "cheap", "COMPLEX": "cheap", "REASONING": "cheap"
+            }, "max_tokens_from_tier_model": true}),
+            100,
+        )
+        .await;
+
+        assert!(ceiling > asked);
+        assert_eq!(
+            sent,
+            Some(ceiling),
+            "the tier's ceiling replaces the caller's cap"
+        );
+        assert_eq!(
+            output_cap(&reserved),
+            Some(ceiling),
+            "the bound the reservation is taken from already carries the largest cap a tier may set"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn without_tier_caps_the_reservation_stays_at_the_callers_cap() {
+    bounded(async {
+        let (_, sent, reserved, asked) = capped_call(
+            "inf_complexity_cap_kept",
+            json!({"tiers": {
+                "SIMPLE": "cheap", "MEDIUM": "cheap", "COMPLEX": "cheap", "REASONING": "cheap"
+            }, "max_tokens_from_tier_model": false}),
+            100,
+        )
+        .await;
+
+        assert_eq!(sent, Some(asked));
+        assert_eq!(output_cap(&reserved), Some(asked));
+    })
+    .await;
+}
