@@ -10,7 +10,7 @@ from litellm.repositories import rust_database
 from litellm.repositories.base_repository import BaseRepository
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import PrismaTableRepository
-from litellm.rust_bridge._native import RustOrganizationRepository
+from litellm.rust_bridge._rust import RustOrganizationRepository
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models

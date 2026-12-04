@@ -882,6 +882,6 @@ def test_responses_bridge_replays_commentary_reasoning_and_tool_call_in_order(re
         {
             "type": "function_call_output",
             "call_id": "call_weather_paris",
-            "output": [{"type": "input_text", "text": '{"temp": "72F"}'}],
+            "output": '{"temp": "72F"}',
         },
     ]

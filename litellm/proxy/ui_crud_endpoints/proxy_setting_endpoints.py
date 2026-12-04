@@ -223,6 +223,11 @@ class _SettingsWithSchema(LiteLLMBaseModel):
     field_schema: dict[str, object]
 
 
+class _SettingsWithSchemaPayload(TypedDict):
+    values: ReadOnly[dict[str, object]]
+    field_schema: ReadOnly[dict[str, object]]
+
+
 class BackgroundChatSettings(LiteLLMBaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -377,6 +382,11 @@ class UISettings(LiteLLMBaseModel):
         description="If true, shows the Chat page in the UI sidebar, letting users chat with an LLM and connect their own MCP server credentials via OAuth.",
     )
 
+    enable_moyai_ui: bool = Field(
+        default=True,
+        description="Enables the Moyai page and its connection link in Admin Settings.",
+    )
+
     disable_aria: bool = Field(
         default=False,
         description="Hides Aria for everyone on this deployment.",
@@ -422,6 +432,9 @@ class UISettingsResponse(SettingsResponse):
     """Response model for UI settings"""
 
     source: dict[str, FieldSource]
+    supports_similarity_threshold: bool = Field(
+        default=False, description="Whether the active response cache supports similarity thresholds"
+    )
 
 
 # Allowlist of UI settings that can be stored
@@ -442,6 +455,7 @@ ALLOWED_UI_SETTINGS_FIELDS: Final = {
     "disable_custom_api_keys",
     "disable_key_generate_for_org_admin",
     "enable_chat_ui",
+    "enable_moyai_ui",
     "disable_aria",
     "aria_internal_user_access",
     "moyai_url",
@@ -484,6 +498,8 @@ def _derived_ui_setting_value(key: str) -> object:
 
 # Flags that must be synced from the persisted UISettings into
 # general_settings at runtime (on both read and write).
+# The Rust gateway keeps a copy in litellm/rust/crates/config/src/db/settings/keys.rs, which
+# test_rust_gateway_copy_of_db_settings_keys_matches_python in tests/unit/proxy/test_proxy_server.py enforces.
 _RUNTIME_GENERAL_SETTINGS_FLAGS: Final = [
     "disable_model_add_for_internal_users",
     "allow_public_health_readiness_details",
@@ -594,7 +610,7 @@ class WebSearchInterceptionSettings(LiteLLMBaseModel):
 
     enabled_providers: list[str] = Field(
         default_factory=list,
-        description="LLM providers to intercept for (e.g. 'bedrock', 'vertex_ai'). Empty intercepts Bedrock only.",
+        description="LLM providers to intercept for (e.g. 'bedrock', 'vertex_ai'), or '*' for every provider. Empty intercepts Bedrock only.",
     )
 
     search_tool_name: str | None = Field(
@@ -880,7 +896,7 @@ async def _get_settings_with_schema(
     settings_key: str,
     settings_class: type[BaseModel],
     config: dict,
-) -> dict:
+) -> _SettingsWithSchemaPayload:
     """
     Common utility function to get settings with schema information.
 
@@ -1058,6 +1074,8 @@ async def update_default_team_member_budget(teams: list[NewUserRequestTeam], use
     for team in teams:
         team_id = team.team_id
         max_budget_in_team = team.max_budget_in_team
+        if max_budget_in_team is None:
+            continue
         try:
             await update_team(
                 data=UpdateTeamRequest(
@@ -2014,7 +2032,6 @@ async def update_background_chat_settings(
 async def get_ui_settings():
     """
     Get UI-specific configuration flags.
-    All authenticated users can fetch these settings for client-side behavior.
     """
     from litellm.proxy.proxy_server import prisma_client, proxy_config
 
@@ -2077,10 +2094,12 @@ async def get_ui_settings():
             for key in values
         }
     )
+    response_cache: Final = litellm.cache
     return UISettingsResponse(
         values=values,
         field_schema=resolved_settings.field_schema,
         source=source,
+        supports_similarity_threshold=response_cache is not None and response_cache.is_semantic_cache(),
     )
 
 
@@ -2101,6 +2120,7 @@ async def update_ui_settings(
     from litellm.proxy.proxy_server import (
         create_config_audit_log,
         prisma_client,
+        proxy_config,
         store_model_in_db,
     )
 
@@ -2169,6 +2189,10 @@ async def update_ui_settings(
 
     # Enforce allowlist and drop anything unexpected
     incoming: Final = {k: v for k, v in settings_dict.items() if k in ALLOWED_UI_SETTINGS_FIELDS}
+    proxy_config.reject_config_owned_writes(
+        section_name="general_settings",
+        changed_keys={k: v for k, v in incoming.items() if k == "enable_moyai_ui"},
+    )
 
     # Merge with existing persisted settings so a partial PATCH doesn't
     # overwrite fields the caller didn't send.

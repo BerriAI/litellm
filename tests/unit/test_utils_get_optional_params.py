@@ -15,6 +15,7 @@ from litellm.utils import (
     get_requester_metadata,
     validate_openai_optional_params,
 )
+from litellm.exceptions import UnsupportedParamsError
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.prompt_templates.factory import map_system_message_pt
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
@@ -327,6 +328,63 @@ def test_bedrock_optional_params_embeddings_dimension(model, expected_dimensions
 
     if dimensions_kwarg is not None:
         assert dimensions_kwarg in optional_params
+
+
+NOVA_EMBEDDING_MODELS: Final = (
+    "amazon.nova-2-multimodal-embeddings-v1:0",
+    "async_invoke/amazon.nova-2-multimodal-embeddings-v1:0",
+)
+
+
+@pytest.mark.parametrize("model", NOVA_EMBEDDING_MODELS)
+@pytest.mark.parametrize("drop_params", [False, True])
+@pytest.mark.parametrize(
+    ("encoding_format", "expected_params"),
+    [
+        ("float", {"embedding_dimension": 256}),
+        ("base64", {"embedding_dimension": 256, "encoding_format": "base64"}),
+    ],
+)
+def test_bedrock_nova_embeddings_accept_the_encoding_formats_openai_serves(
+    model: str, drop_params: bool, encoding_format: str, expected_params: dict[str, object]
+) -> None:
+    optional_params: Final = get_optional_params_embeddings(
+        model=model,
+        encoding_format=encoding_format,
+        dimensions=256,
+        custom_llm_provider="bedrock",
+        drop_params=drop_params,
+    )
+
+    assert optional_params == expected_params
+
+
+NOVA_UNSERVABLE_ENCODING_FORMATS: Final = ("int8", ["float"])
+
+
+@pytest.mark.parametrize("model", NOVA_EMBEDDING_MODELS)
+@pytest.mark.parametrize("encoding_format", NOVA_UNSERVABLE_ENCODING_FORMATS)
+def test_bedrock_nova_embeddings_reject_an_encoding_format_nova_cannot_produce(
+    model: str, encoding_format: str
+) -> None:
+    with pytest.raises(UnsupportedParamsError, match="encoding_format"):
+        get_optional_params_embeddings(model=model, encoding_format=encoding_format, custom_llm_provider="bedrock")
+
+
+@pytest.mark.parametrize("model", NOVA_EMBEDDING_MODELS)
+@pytest.mark.parametrize("encoding_format", NOVA_UNSERVABLE_ENCODING_FORMATS)
+def test_bedrock_nova_embeddings_drop_an_encoding_format_nova_cannot_produce_under_drop_params(
+    model: str, encoding_format: str
+) -> None:
+    optional_params: Final = get_optional_params_embeddings(
+        model=model,
+        encoding_format=encoding_format,
+        dimensions=256,
+        custom_llm_provider="bedrock",
+        drop_params=True,
+    )
+
+    assert optional_params == {"embedding_dimension": 256}
 
 
 def test_google_ai_studio_optional_params_embeddings():
@@ -1782,6 +1840,52 @@ def test_optional_params_image_gen_with_aspect_ratio():
     assert optional_params["aspect_ratio"] == "16:9"
 
 
+@pytest.mark.parametrize(
+    ("custom_llm_provider", "model"),
+    [
+        ("gemini", "gemini-3.1-flash-image"),
+        ("vertex_ai", "gemini-3.1-flash-image"),
+    ],
+)
+def test_image_gen_accepts_b64_json_from_providers_that_only_return_base64(
+    custom_llm_provider: str, model: str
+) -> None:
+    provider_config = litellm.ProviderConfigManager.get_provider_image_generation_config(
+        model=model, provider=litellm.LlmProviders(custom_llm_provider)
+    )
+    with_b64_json = get_optional_params_image_gen(
+        model=model,
+        n=2,
+        response_format="b64_json",
+        custom_llm_provider=custom_llm_provider,
+        provider_config=provider_config,
+    )
+    without_response_format = get_optional_params_image_gen(
+        model=model, n=2, custom_llm_provider=custom_llm_provider, provider_config=provider_config
+    )
+    assert with_b64_json == without_response_format
+
+    with pytest.raises(UnsupportedParamsError, match="response_format"):
+        get_optional_params_image_gen(
+            model=model,
+            response_format="url",
+            custom_llm_provider=custom_llm_provider,
+            provider_config=provider_config,
+        )
+
+    assert (
+        get_optional_params_image_gen(
+            model=model,
+            n=2,
+            response_format="url",
+            custom_llm_provider=custom_llm_provider,
+            provider_config=provider_config,
+            drop_params=True,
+        )
+        == without_response_format
+    )
+
+
 def test_validate_openai_optional_params_stop_truncation():
     """
     Test that validate_openai_optional_params truncates stop sequences to 4 elements
@@ -2358,3 +2462,70 @@ def test_image_params_keep_the_builtin_mapping_when_a_custom_provider_reuses_its
     assert get_optional_params_image_gen(
         model="imagegeneration", custom_llm_provider=custom_provider_named, n=2, size="1024x1024"
     ) == {"sampleCount": 2, "aspectRatio": "1:1"}
+
+
+def _dropped_param_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [record.getMessage() for record in caplog.records if "Dropping unsupported params" in record.getMessage()]
+
+
+def test_dropping_an_unsupported_param_warns_once_per_model_and_param_set(
+    local_model_cost_map: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    litellm.utils._warned_dropped_params.clear()
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        dropped: Final = tuple(
+            get_optional_params(
+                model="claude-sonnet-4-5",
+                custom_llm_provider="anthropic",
+                logit_bias={"1": 1},
+                temperature=0.5,
+                drop_params=True,
+            )
+            for _ in range(2)
+        )
+        get_optional_params(
+            model="claude-sonnet-4-5", custom_llm_provider="anthropic", logit_bias={"1": 1}, n=3, drop_params=True
+        )
+
+    assert all("logit_bias" not in params and params["temperature"] == 0.5 for params in dropped)
+    warnings: Final = _dropped_param_warnings(caplog)
+    assert len(warnings) == 2
+    assert all(fragment in warnings[0] for fragment in ("['logit_bias']", "claude-sonnet-4-5", "anthropic"))
+    assert "temperature" not in warnings[0]
+    assert "['logit_bias', 'n']" in warnings[1]
+
+
+def test_no_dropped_param_warning_when_every_param_is_supported(
+    local_model_cost_map: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    litellm.utils._warned_dropped_params.clear()
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        get_optional_params(
+            model="claude-sonnet-4-5", custom_llm_provider="anthropic", temperature=0.5, drop_params=True
+        )
+
+    assert _dropped_param_warnings(caplog) == []
+
+
+def test_dropping_an_unsupported_embedding_param_warns(caplog: pytest.LogCaptureFixture) -> None:
+    litellm.utils._warned_dropped_params.clear()
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        optional_params: Final = get_optional_params_embeddings(
+            model="text-embedding-ada-002", custom_llm_provider="openai", dimensions=8, drop_params=True
+        )
+
+    assert "dimensions" not in optional_params
+    assert any("['dimensions']" in warning for warning in _dropped_param_warnings(caplog))
+
+
+def test_dropped_param_warnings_never_repeat_once_the_dedup_set_is_full(caplog: pytest.LogCaptureFixture) -> None:
+    litellm.utils._warned_dropped_params.clear()
+    models: Final = tuple(f"model-{i}" for i in range(litellm.utils._MAX_DROPPED_PARAM_WARNINGS + 5))
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        for _ in range(2):
+            for model in models:
+                litellm.utils._warn_dropped_params(("logit_bias",), model, "anthropic")
+
+    assert len(_dropped_param_warnings(caplog)) == litellm.utils._MAX_DROPPED_PARAM_WARNINGS
+    assert sum("further ones are suppressed" in record.getMessage() for record in caplog.records) == 1
+    litellm.utils._warned_dropped_params.clear()

@@ -46,7 +46,8 @@ if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
 
 _COORDINATOR_NAMESPACE: Final = "chatgpt_subscription"
-_IN_PROCESS_COORDINATOR: Final = InProcessRefreshCoordinator()
+_LoginCoordinator: TypeAlias = RefreshCoordinator[OAuthToken | None]
+_IN_PROCESS_COORDINATOR: Final = InProcessRefreshCoordinator[OAuthToken | None]()
 
 
 _REFRESH_TOKEN_KEY: Final = "chatgpt_refresh_token"
@@ -84,7 +85,7 @@ class SharedRefresh(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class CoordinatedRefresh:
-    coordinator: RefreshCoordinator
+    coordinator: _LoginCoordinator
     locked: SharedRefresh
 
     async def run(
@@ -208,7 +209,7 @@ _REFUSED_REFRESH_TOKENS: Final = RefusedRefreshTokens()
 class ChatGPTLoginRefresher:
     rows: CredentialRows
     oauth_client: ChatGPTOAuthClient
-    coordinator: RefreshCoordinator
+    coordinator: _LoginCoordinator
     shared_refresh: SharedRefresh | None = None
     clock: Callable[[], float] = time.time
     encrypt: Callable[[str], str] = encrypt_value_helper
@@ -395,7 +396,7 @@ def runtime_chatgpt_login_refresher() -> ChatGPTLoginRefresher | None:
 
     if prisma_client is None:
         return None
-    redis_coordinator: Final = runtime_refresh_coordinator()
+    redis_coordinator: Final[_LoginCoordinator | None] = runtime_refresh_coordinator()
     locked: Final = LockedRefresh(
         PrismaAdvisoryLock(writer_wrapper(prisma_client.db), timeout=_REFRESH_LOCK_TIMEOUT),
         rows_in=lambda transaction: CredentialsRepository(_TransactionClient(transaction)),

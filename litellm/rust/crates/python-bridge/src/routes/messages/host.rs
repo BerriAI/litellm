@@ -1,10 +1,5 @@
-use crate::cache::{CacheCall, PythonCache, Selection};
+use crate::cache::PythonCache;
 use litellm_host_python::{PythonHostCalls, PythonOwned};
-
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
 
 use parking_lot::Mutex;
 
@@ -14,8 +9,8 @@ use litellm_host_python::{
     InvokeError, PythonBinding, effective_py_args, from_py, json_from_py, to_py,
 };
 use litellm_inference_messages::{
-    DecodingError, Error, MessagesCall, MessagesSettings, MessagesShaping, UnencodableHeader,
-    UnsendableUrl, VertexShaping, litellm_params, messages_body,
+    DecodingError, Error, MessagesCall, MessagesHostCall, MessagesSettings, MessagesShaping,
+    UnencodableHeader, UnsendableUrl, VertexShaping, litellm_params, messages_body,
     route::{Messages, MessagesStreamHead},
 };
 use litellm_llms::{
@@ -43,8 +38,9 @@ use pyo3::{
 use serde_json::{Map, Value};
 
 use super::agentic::HookedRequest;
-use super::safeguards::{SafeguardsCall, SafeguardsHost};
-use super::transport::{HostedTransport, Selected, TransportCall, python_failure};
+use super::plan::MessagesPlan;
+use super::safeguards::SafeguardsHost;
+use super::transport::{HostedTransport, python_failure};
 use crate::{
     errors::{RequestMarker, raises_bad_request, route_failure},
     marshal::{
@@ -375,12 +371,12 @@ fn global_drop_params(py: Python<'_>) -> PyResult<bool> {
     Ok(module_global(py, "drop_params")?.is_some_and(|value| value.is(PyBool::new(py, true))))
 }
 
-fn workload_identity_fields(py: Python<'_>) -> PyResult<&'static [String]> {
+fn anthropic_auth_fields(py: Python<'_>) -> PyResult<&'static [String]> {
     static FIELDS: PyOnceLock<Vec<String>> = PyOnceLock::new();
     FIELDS
         .get_or_try_init(py, || {
             py.import(ROUTE_HOST_MODULE)?
-                .getattr("WORKLOAD_IDENTITY_FIELDS")?
+                .getattr("ANTHROPIC_AUTH_FIELDS")?
                 .extract()
         })
         .map(Vec::as_slice)
@@ -507,49 +503,7 @@ fn azure_module_settings<'py>(
     })
 }
 
-pub(super) struct MessagesHosted;
-
-impl litellm_host::protocol::Protocol for MessagesHosted {
-    type Request = (MessagesCall, Selection, Selected);
-    type Response = <Messages as litellm_host::protocol::Protocol>::Response;
-    type Error = Error;
-    type HostCall = MessagesHostCall;
-    type Chunk = Bytes;
-    type StreamHead = MessagesStreamHead;
-
-    fn detached_drain(head: &MessagesStreamHead) -> Option<litellm_host::protocol::DetachedDrain> {
-        <Messages as litellm_host::protocol::Protocol>::detached_drain(head)
-    }
-
-    fn unobserved_tail(
-        head: &MessagesStreamHead,
-    ) -> Option<litellm_host::protocol::UnobservedTail> {
-        <Messages as litellm_host::protocol::Protocol>::unobserved_tail(head)
-    }
-}
-
-pub(super) enum MessagesHostCall {
-    Answer { stream: bool, reply: Reply<()> },
-    Intercept { stream: bool, reply: Reply<bool> },
-    Cache(CacheCall),
-    PreRequest(Reply<Result<MessagesCall, Error>>),
-    Safeguards(SafeguardsCall),
-    Transport(TransportCall),
-}
-
-impl From<CacheCall> for MessagesHostCall {
-    fn from(call: CacheCall) -> Self {
-        Self::Cache(call)
-    }
-}
-
-impl From<TransportCall> for MessagesHostCall {
-    fn from(call: TransportCall) -> Self {
-        Self::Transport(call)
-    }
-}
-
-enum Answered {
+enum ResponseKind {
     Stream,
     Whole { verbatim: bool },
 }
@@ -570,7 +524,6 @@ pub(super) struct MessagesPythonHost {
     cache: PythonCache,
     transport: HostedTransport,
     safeguards: SafeguardsHost,
-    classifies: Arc<AtomicBool>,
     awaiting_safeguards: bool,
     stream_cost_model: Option<String>,
     asynchronous: bool,
@@ -580,11 +533,11 @@ pub(super) struct MessagesPythonHost {
     requested_stream: bool,
     arguments: Option<Py<PyDict>>,
     interceptor: Option<Py<PyAny>>,
-    pending_answer: Option<Reply<()>>,
+    pending_response: Option<Reply<()>>,
     pending_intercept: Option<Reply<bool>>,
     pending_short_circuit: Option<(bool, Reply<bool>)>,
-    answer: Option<Py<PyAny>>,
-    answered: Option<Answered>,
+    host_response: Option<Py<PyAny>>,
+    response_kind: Option<ResponseKind>,
     stream_opened: bool,
 }
 
@@ -593,14 +546,12 @@ impl MessagesPythonHost {
         view: RequestView,
         asynchronous: bool,
         hooked_request: HookedRequest,
-        classifies: Arc<AtomicBool>,
     ) -> Self {
         Self {
             view,
             cache: PythonCache::new(asynchronous),
             transport: HostedTransport::default(),
             safeguards: SafeguardsHost::default(),
-            classifies,
             awaiting_safeguards: false,
             stream_cost_model: None,
             asynchronous,
@@ -610,11 +561,11 @@ impl MessagesPythonHost {
             requested_stream: false,
             arguments: None,
             interceptor: None,
-            pending_answer: None,
+            pending_response: None,
             pending_intercept: None,
             pending_short_circuit: None,
-            answer: None,
-            answered: None,
+            host_response: None,
+            response_kind: None,
             stream_opened: false,
         }
     }
@@ -667,15 +618,15 @@ impl MessagesPythonHost {
         py: Python<'_>,
         stream: bool,
         reply: Reply<bool>,
-        answer: Py<PyAny>,
+        host_response: Py<PyAny>,
     ) -> PyResult<Option<Py<PyAny>>> {
-        if answer.is_none(py) {
+        if host_response.is_none(py) {
             return self.begin_interceptor(py, stream, reply);
         }
-        self.answer = Some(answer);
-        self.answered = Some(match stream {
-            true => Answered::Stream,
-            false => Answered::Whole { verbatim: false },
+        self.host_response = Some(host_response);
+        self.response_kind = Some(match stream {
+            true => ResponseKind::Stream,
+            false => ResponseKind::Whole { verbatim: false },
         });
         reply.send(true);
         Ok(None)
@@ -692,29 +643,29 @@ impl MessagesPythonHost {
             reply.send(false);
             return Ok(None);
         }
-        let pending = self.start_answer(py, stream)?;
+        let pending = self.start_response(py, stream)?;
         self.pending_intercept = Some(reply);
         Ok(Some(pending))
     }
 
-    fn begin_answer(
+    fn begin_response(
         &mut self,
         py: Python<'_>,
         stream: bool,
         reply: Reply<()>,
     ) -> PyResult<Option<Py<PyAny>>> {
-        let pending = self.start_answer(py, stream)?;
-        self.pending_answer = Some(reply);
+        let pending = self.start_response(py, stream)?;
+        self.pending_response = Some(reply);
         Ok(Some(pending))
     }
 
-    fn start_answer(&mut self, py: Python<'_>, stream: bool) -> PyResult<Py<PyAny>> {
+    fn start_response(&mut self, py: Python<'_>, stream: bool) -> PyResult<Py<PyAny>> {
         let module = py.import(ROUTE_HOST_MODULE)?;
         let request = self.view.request(py)?;
         let pending = match &self.interceptor {
             Some(interceptor) => {
                 module
-                    .getattr("answer")?
+                    .getattr("respond")?
                     .call1((interceptor, request, stream, self.hooked))?
             }
             None => module
@@ -724,10 +675,10 @@ impl MessagesPythonHost {
         if pending.is_none() {
             return Err(litellm_host_python::Error::MissingState.into());
         }
-        self.answered = Some(match (stream, &self.interceptor) {
-            (true, _) => Answered::Stream,
-            (false, Some(_)) => Answered::Whole { verbatim: false },
-            (false, None) => Answered::Whole { verbatim: true },
+        self.response_kind = Some(match (stream, &self.interceptor) {
+            (true, _) => ResponseKind::Stream,
+            (false, Some(_)) => ResponseKind::Whole { verbatim: false },
+            (false, None) => ResponseKind::Whole { verbatim: true },
         });
         Ok(pending.unbind())
     }
@@ -786,7 +737,7 @@ impl MessagesPythonHost {
         let api_key = string("api_key")?;
         let api_base = string("api_base")?;
         // Python's handler resolves a bare model name (`claude-sonnet-4-5`) through
-        // `get_llm_provider`'s model lists, which the native prefix lookup does not carry.
+        // `get_llm_provider`'s model lists, which the Rust prefix lookup does not carry.
         let custom_llm_provider = match string("custom_llm_provider")? {
             Some(provider) => Some(provider),
             None => py
@@ -850,6 +801,8 @@ impl MessagesPythonHost {
             _ => None,
         };
         let bedrock = custom_llm_provider.as_deref() == Some(BEDROCK_PROVIDER) || mantle.is_some();
+        let base_model: Option<String> =
+            argument("base_model")?.and_then(|value| value.extract().ok());
         let capabilities = match &mantle {
             Some(_) => super::model_catalog::route_capabilities(
                 py,
@@ -864,6 +817,7 @@ impl MessagesPythonHost {
                         super::model_catalog::bedrock_capabilities(
                             py,
                             &model,
+                            base_model.as_deref(),
                             argument("model_info")?,
                         )?,
                         &requested,
@@ -872,6 +826,13 @@ impl MessagesPythonHost {
                 }
             }
             None => self.capabilities(py, &model, custom_llm_provider.as_deref())?,
+        };
+        let capabilities = MessagesModelCapabilities {
+            supports_per_turn_effort: super::model_catalog::declared_per_turn_effort(argument(
+                "model_info",
+            )?)
+            .unwrap_or(capabilities.supports_per_turn_effort),
+            ..capabilities
         };
         let vertex = match custom_llm_provider.as_deref() {
             Some(VERTEX_AI_PROVIDER) => VertexShaping {
@@ -884,17 +845,19 @@ impl MessagesPythonHost {
             vertex,
             settings: MessagesSettings {
                 whole_sse_frames: settings.stream_cost_model.is_some(),
+                inject_stream_cost: settings.stream_cost_model.is_some()
+                    && settings.settings.pricing.is_some(),
                 presanitized,
                 intercepted: self.may_intercept(py)?,
                 unencodable_request_header,
                 module_api_key: azure.as_ref().and_then(|azure| azure.api_key.clone()),
                 global_drop_params: global_drop_params(py)?,
-                base_model: argument("base_model")?.and_then(|value| value.extract().ok()),
+                base_model,
                 ..settings.settings
             },
         };
         let provider_fields: Vec<&str> = match custom_llm_provider.as_deref() {
-            Some(FEDERATING_PROVIDER) => workload_identity_fields(py)?
+            Some(FEDERATING_PROVIDER) => anthropic_auth_fields(py)?
                 .iter()
                 .map(String::as_str)
                 .collect(),
@@ -1008,7 +971,7 @@ impl MessagesPythonHost {
             return Ok(None);
         };
         Ok(
-            (self.provider(py) == BEDROCK_PROVIDER && is_claude_platform_route(&model))
+            (self.failure_provider(py) == BEDROCK_PROVIDER && is_claude_platform_route(&model))
                 .then(|| claude_platform_logged_model(&model).to_string()),
         )
     }
@@ -1020,7 +983,7 @@ impl MessagesPythonHost {
         let Ok(model) = model.extract::<String>() else {
             return Ok(None);
         };
-        let provider = self.provider(py);
+        let provider = self.failure_provider(py);
         Ok(mantle_capability_lookup(&provider, &model)
             .zip(mantle_logged_model(&provider, &model))
             .map(|(lookup, logged)| MantleModels {
@@ -1029,7 +992,7 @@ impl MessagesPythonHost {
             }))
     }
 
-    fn provider(&self, py: Python<'_>) -> String {
+    fn failure_provider(&self, py: Python<'_>) -> String {
         self.view
             .request(py)
             .and_then(|request| {
@@ -1045,7 +1008,11 @@ impl MessagesPythonHost {
         let mapped = py
             .import(ROUTE_HOST_MODULE)?
             .getattr("map_transport_failure")?
-            .call1((error.value(py), self.view.request(py)?, self.provider(py)))?;
+            .call1((
+                error.value(py),
+                self.view.request(py)?,
+                self.failure_provider(py),
+            ))?;
         Ok(PyErr::from_value(mapped))
     }
 
@@ -1060,7 +1027,7 @@ impl MessagesPythonHost {
                 map.call1((
                     error.value(py),
                     self.view.request(py)?,
-                    self.provider(py),
+                    self.failure_provider(py),
                     self.asynchronous,
                     self.transport.read().to_vec(),
                 ))
@@ -1124,7 +1091,7 @@ impl MessagesPythonHost {
                 .call1((
                     raised.value(py),
                     self.view.request(py)?,
-                    self.provider(py),
+                    self.failure_provider(py),
                     self.asynchronous,
                 ))?;
             return Ok(PyErr::from_value(mapped));
@@ -1154,7 +1121,7 @@ impl MessagesPythonHost {
                 .call1((
                     undecodable.to_string(),
                     self.view.request(py)?,
-                    self.provider(py),
+                    self.failure_provider(py),
                 ))?;
             return Ok(PyErr::from_value(raised));
         }
@@ -1164,19 +1131,19 @@ impl MessagesPythonHost {
             &error,
             Error::Auth(auth) | Error::Llm(litellm_llms::Error::Auth(auth)) if is_missing_region(auth)
         );
-        route_failure(py, error, RequestMarker::Messages, |native| {
+        route_failure(py, error, RequestMarker::Messages, |rust| {
             if self.stream_opened {
-                native.value(py).setattr(MESSAGES_STREAM_FAILURE, true)?;
+                rust.value(py).setattr(MESSAGES_STREAM_FAILURE, true)?;
             }
             if unresolved_provider {
                 // Python never resolved the provider, so its error names the model as requested.
-                let value = native.value(py);
+                let value = rust.value(py);
                 value.setattr(MESSAGES_PROVIDER, "")?;
                 if let Some(model) = self.view.request(py)?.get_item("model")? {
                     value.setattr(MESSAGES_PROVIDER_MODEL, model)?;
                 }
             } else if let Some(model) = self.claude_platform_model(py)? {
-                let value = native.value(py);
+                let value = rust.value(py);
                 value.setattr(MESSAGES_PROVIDER_MODEL, model)?;
                 if missing_platform_region {
                     value.setattr(crate::errors::MESSAGES_LATE_REJECTION, true)?;
@@ -1189,7 +1156,7 @@ impl MessagesPythonHost {
                     value.setattr(MESSAGES_CREDENTIAL_FAILURE, UNAVAILABLE_CREDENTIALS)?;
                 }
             } else if let Some(models) = self.mantle_models(py)? {
-                let value = native.value(py);
+                let value = rust.value(py);
                 value.setattr(MESSAGES_PROVIDER_MODEL, models.sent)?;
                 value.setattr(MESSAGES_LOGGED_MODEL, models.logged)?;
                 if bad_request {
@@ -1206,9 +1173,16 @@ impl MessagesPythonHost {
                     value.setattr(MESSAGES_CREDENTIAL_FAILURE, UNAVAILABLE_CREDENTIALS)?;
                 }
             }
-            Ok(self.map_failure(py, native))
+            Ok(self.map_failure(py, rust))
         })
     }
+}
+
+fn runs_pre_request_hooks(py: Python<'_>) -> PyResult<bool> {
+    py.import(ROUTE_HOST_MODULE)?
+        .getattr("runs_pre_request_hooks")?
+        .call0()?
+        .extract()
 }
 
 /// The models a Mantle route's errors name: the one Python's handler logs the call under before
@@ -1241,10 +1215,13 @@ impl MessagesPythonHost {
         let settings = self
             .host_settings(py, arguments)
             .map_err(InvokeError::Python)?;
-        self.stream_cost_model = settings.stream_cost_model.clone();
+        self.stream_cost_model = settings
+            .stream_cost_model
+            .clone()
+            .filter(|_| settings.settings.pricing.is_none());
         self.projection(py, arguments, settings)
             .map_err(|error| InvokeError::Python(self.map_failure(py, error)))?
-            .map_err(InvokeError::Native)
+            .map_err(InvokeError::Rust)
     }
 
     fn begin_pre_request(
@@ -1289,7 +1266,7 @@ impl MessagesPythonHost {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(arguments.clone().unbind());
         match self.decode_call(py, arguments) {
             Ok(call) => reply.send(Ok(call)),
-            Err(InvokeError::Native(error)) => reply.send(Err(error)),
+            Err(InvokeError::Rust(error)) => reply.send(Err(error)),
             Err(error) => return Err(error),
         }
         Ok(())
@@ -1297,14 +1274,15 @@ impl MessagesPythonHost {
 }
 
 impl PythonBinding for MessagesPythonHost {
-    type Protocol = MessagesHosted;
+    type Protocol = Messages;
     type Failure = PyErr;
+    type Decoded = MessagesPlan;
 
     fn decode_request(
         &mut self,
         py: Python<'_>,
         arguments: &Bound<'_, PyDict>,
-    ) -> Result<(MessagesCall, Selection, Selected), InvokeError<Error>> {
+    ) -> Result<MessagesPlan, InvokeError<Error>> {
         self.view
             .resolve(py, arguments)
             .map_err(InvokeError::Python)?;
@@ -1312,29 +1290,35 @@ impl PythonBinding for MessagesPythonHost {
             .import(ROUTE_HOST_MODULE)
             .and_then(|module| module.call_method0("cached_function"))
             .map_err(InvokeError::Python)?;
-        let selection = crate::cache::configure(&mut self.cache, py, arguments, &function)
+        let cache = crate::cache::configure(&mut self.cache, py, arguments, &function)
             .map_err(InvokeError::Python)?;
         let effective = self
             .view
             .request(py)
             .and_then(|request| effective_py_args(request, arguments))
             .map_err(InvokeError::Python)?;
-        let classifies = self
+        let safeguards = self
             .safeguards
             .configure(py, &effective)
             .map_err(InvokeError::Python)?;
-        self.classifies.store(classifies, Ordering::Release);
         self.requested_stream = arguments
             .get_item("stream")
             .map_err(InvokeError::Python)?
             .is_some_and(|stream| stream.is(pyo3::types::PyBool::new(py, true)));
         self.arguments = Some(arguments.clone().unbind());
-        let request = self.decode_call(py, arguments)?;
+        let call = self.decode_call(py, arguments)?;
         let transport = self
             .transport
             .select(py, self.view.request(py).map_err(InvokeError::Python)?)
             .map_err(InvokeError::Python)?;
-        Ok((request, selection, transport))
+        let pre_request_hooks = runs_pre_request_hooks(py).map_err(InvokeError::Python)?;
+        Ok(MessagesPlan {
+            call,
+            cache,
+            transport,
+            safeguards,
+            pre_request_hooks,
+        })
     }
 
     fn encode_response(
@@ -1342,20 +1326,20 @@ impl PythonBinding for MessagesPythonHost {
         py: Python<'_>,
         response: litellm_inference_messages::MessagesBody,
     ) -> PyResult<Py<PyAny>> {
-        if let Some(answer) = self.answer.take() {
-            return Ok(answer);
+        if let Some(host_response) = self.host_response.take() {
+            return Ok(host_response);
         }
         let public = public_json_response(py, ROUTE_HOST_MODULE, &response)?;
         py.import(ROUTE_HOST_MODULE)?
             .getattr("record_guardrail")?
             .call1((&public, self.view.request(py)?))?;
-        self.safeguards.published(py, public)
+        self.safeguards.stamp_safeguard_results(py, public)
     }
 
     fn deliver_response(&mut self, py: Python<'_>, response: Py<PyAny>) -> PyResult<Py<PyAny>> {
-        match self.answered.take() {
-            Some(Answered::Stream) => return self.cache.wrap_stream(py, response),
-            Some(Answered::Whole { verbatim }) => {
+        match self.response_kind.take() {
+            Some(ResponseKind::Stream) => return self.cache.wrap_stream(py, response),
+            Some(ResponseKind::Whole { verbatim }) => {
                 self.cache.store_response(py, response.bind(py), verbatim)?;
             }
             None if self.requested_stream => {}
@@ -1410,7 +1394,11 @@ impl PythonBinding for MessagesPythonHost {
         let described = py
             .import(ROUTE_HOST_MODULE)?
             .getattr("stream_failure")?
-            .call1((mapped.value(py), self.view.request(py)?, self.provider(py)))?;
+            .call1((
+                mapped.value(py),
+                self.view.request(py)?,
+                self.failure_provider(py),
+            ))?;
         Ok(PyErr::from_value(described))
     }
 
@@ -1419,7 +1407,7 @@ impl PythonBinding for MessagesPythonHost {
     }
 }
 
-impl PythonHostCalls<MessagesHosted> for MessagesPythonHost {
+impl PythonHostCalls<Messages> for MessagesPythonHost {
     fn handle_host_call(
         &mut self,
         py: Python<'_>,
@@ -1442,7 +1430,7 @@ impl PythonHostCalls<MessagesHosted> for MessagesPythonHost {
             }
             MessagesHostCall::PreRequest(reply) => self.begin_pre_request(py, reply).map(Some),
             MessagesHostCall::Safeguards(op) => self.safeguards.begin(py, op).map(Some),
-            MessagesHostCall::Answer { stream, reply } => self.begin_answer(py, stream, reply),
+            MessagesHostCall::Respond { stream, reply } => self.begin_response(py, stream, reply),
             MessagesHostCall::Intercept { stream, reply } => {
                 self.begin_intercept(py, stream, reply)
             }
@@ -1463,13 +1451,13 @@ impl PythonHostCalls<MessagesHosted> for MessagesPythonHost {
                 .resume_short_circuit(py, stream, reply, result?)
                 .map_err(InvokeError::Python);
         }
-        if let Some(reply) = self.pending_answer.take() {
-            self.answer = Some(result?);
+        if let Some(reply) = self.pending_response.take() {
+            self.host_response = Some(result?);
             reply.send(());
             return Ok(None);
         }
         if let Some(reply) = self.pending_intercept.take() {
-            self.answer = Some(result?);
+            self.host_response = Some(result?);
             reply.send(true);
             return Ok(None);
         }
@@ -1498,11 +1486,11 @@ impl PythonOwned for MessagesPythonHost {
         self.pre_request = None;
         self.safeguards.close();
         self.interceptor = None;
-        self.pending_answer = None;
+        self.pending_response = None;
         self.pending_intercept = None;
         self.pending_short_circuit = None;
-        self.answer = None;
-        self.answered = None;
+        self.host_response = None;
+        self.response_kind = None;
         self.arguments = None;
     }
     fn traverse(&self, visit: &PyVisit<'_>) -> Result<(), PyTraverseError> {
@@ -1512,7 +1500,7 @@ impl PythonOwned for MessagesPythonHost {
         self.safeguards.traverse(visit)?;
         visit.call(&self.interceptor)?;
         visit.call(&self.arguments)?;
-        visit.call(&self.answer)
+        visit.call(&self.host_response)
     }
 }
 

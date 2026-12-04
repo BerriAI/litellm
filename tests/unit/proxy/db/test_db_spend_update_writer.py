@@ -297,6 +297,16 @@ def test_enqueue_tool_registry_upsert_reads_every_choice():
     assert enqueued == ["tool_alpha", "tool_beta"]
 
 
+def test_tool_discovery_enqueues_only_names_that_fit_the_index() -> None:
+    db_writer = DBSpendUpdateWriter()
+    db_writer._enqueue_tool_registry_upsert(
+        kwargs={"tools": [{"function": {"name": "é" * 257}}, {"function": {"name": "healthy_tool"}}]},
+        completion_response=None,
+    )
+
+    assert tuple(item["tool_name"] for item in db_writer.tool_discovery_queue.flush()) == ("healthy_tool",)
+
+
 class _LoggedSuccesses(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
@@ -3926,6 +3936,7 @@ _REQUEUE_SAFETY_CASES: Final = [
             id="statement never reached the database",
         ),
         pytest.param(_postgres_rejection("22021"), False, id="postgres refused the data itself"),
+        pytest.param(_postgres_rejection("54000"), False, id="postgres refused a program limit violation"),
         pytest.param(
             _postgres_rejection("23502"),
             False,
@@ -5600,11 +5611,12 @@ async def test_update_database_charges_each_deployments_video_though_their_provi
 
 
 @pytest.mark.asyncio
-async def test_update_database_writes_no_row_of_its_own_for_a_video_poll_that_reports_no_cost():
+async def test_update_database_keeps_a_video_poll_that_reports_no_cost_off_the_create_row():
     """
     Built-in video providers charge at create and report nothing on the status poll, so those
-    polls keep the ordinary queued write under the create row's id and still count as requests
-    in the daily rollups, leaving the video with its one create row.
+    polls keep the ordinary queued write and still count as requests in the daily rollups. They
+    share one row of their own, since a poll written under the create's id drops the create row
+    whenever the poll is flushed first (#55740).
     """
     db_writer = DBSpendUpdateWriter()
     db_writer._batch_database_updates = AsyncMock()
@@ -5621,7 +5633,8 @@ async def test_update_database_writes_no_row_of_its_own_for_a_video_poll_that_re
     assert db_writer._batch_database_updates.await_count == 2
     rows = prisma.db.litellm_spendlogs.rows
     assert {request_id: (row["call_type"], row["spend"]) for request_id, row in rows.items()} == {
-        "video_abc": ("avideo_generation", 0.3)
+        "video_abc": ("avideo_generation", 0.3),
+        "video_abc_video_status": ("avideo_status", 0.0),
     }
 
 

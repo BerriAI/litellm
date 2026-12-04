@@ -27,6 +27,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.routing_common_utils import is_proxy_admin_request
 from litellm.litellm_core_utils.total_deadline import enforce_total_timeout_scope
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
+from litellm.proxy.auth.auth_utils import model_name_holds_a_newline
 from litellm.proxy.openai_files_endpoints.common_utils import (
     TeamProviderDeployment,
     carries_explicit_credentials,
@@ -495,6 +496,17 @@ def _validated_deployment_litellm_params(deployment: Mapping[str, object]) -> di
         return None
 
 
+def raise_if_a_model_name_holds_a_newline(route_type: str, data: Mapping[str, object]) -> None:
+    model: Final = data.get("model")
+    if not model_name_holds_a_newline(model):
+        return
+    raise ProxyModelNotFoundError(
+        route=ROUTE_ENDPOINT_MAPPING.get(route_type, route_type),
+        model_name=str(model),
+        retryable_with_model_read_through=False,
+    )
+
+
 def raise_if_required_body_param_missing(
     route_type: str,
     data: Mapping[str, object],
@@ -524,7 +536,7 @@ def endpoint_unsupported_by_model(
     if not isinstance(model, str) or llm_router is None:
         return False
     metadata: Final = data.get("metadata")
-    request_kwargs: Final = {
+    request_kwargs: Final[dict[str, object]] = {
         **data,
         "metadata": {
             **(metadata if isinstance(metadata, Mapping) else {}),
@@ -603,7 +615,7 @@ def _get_shared_session_lock() -> asyncio.Lock:
     return _shared_session_lock
 
 
-async def add_shared_session_to_data(data: dict) -> None:
+async def add_shared_session_to_data(data: dict[str, object]) -> None:
     """
     Add shared aiohttp session for connection reuse (prevents cold starts).
     If the session was closed (e.g. due to network interruption or idle timeout),
@@ -889,7 +901,7 @@ def _merge_router_settings_override(
 
 
 async def route_request(
-    data: dict,
+    data: dict[str, object],
     llm_router: LitellmRouter | None,
     user_model: str | None,
     route_type: RouteType,
@@ -942,6 +954,7 @@ async def _route_request_single_attempt(
     router_only_settings_from_override: frozenset[str],
     user_api_key_dict: UserAPIKeyAuth | None = None,
 ) -> Awaitable[object]:
+    raise_if_a_model_name_holds_a_newline(route_type=route_type, data=data)  # pyright: ignore[reportUnknownArgumentType]  # route_request takes an untyped dict body
     raise_if_required_body_param_missing(route_type=route_type, data=data, llm_router=llm_router)
 
     await add_shared_session_to_data(data)

@@ -31,6 +31,10 @@ class SoftBudgetAlert(BaseBudgetAlertType):
     def get_id(self, user_info: CallInfo) -> str:
         if user_info.event_group == Litellm_EntityType.TEAM:
             return user_info.team_id or "default_id"
+        if user_info.event_group == Litellm_EntityType.TAG:
+            return f"tag:{user_info.tag}"
+        if user_info.event_group == Litellm_EntityType.MODEL_ACCESS_GROUP:
+            return f"model_access_group:{user_info.model_access_group}"
         return user_info.token or "default_id"
 
 

@@ -47,6 +47,11 @@ def contains_bedrock_arn(value: str) -> bool:
     return _BEDROCK_ARN_PATTERN.search(value) is not None
 
 
+def strip_to_bedrock_arn(value: str) -> str:
+    match: Final = _BEDROCK_ARN_PATTERN.search(value)
+    return value if match is None else value[match.start() :]
+
+
 def is_bedrock_arn(value: str) -> bool:
     return _BEDROCK_ARN_PREFIX_PATTERN.match(value) is not None
 

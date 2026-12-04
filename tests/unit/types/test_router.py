@@ -27,6 +27,7 @@ from litellm.types.utils import (
     github_copilot_oauth_litellm_params,
     oauth_token_exchange_litellm_params,
     openai_wif_litellm_params,
+    provider_oauth_litellm_params,
     server_owned_wif_litellm_params,
 )
 
@@ -375,6 +376,7 @@ def test_server_owned_registry_includes_anthropic_openai_and_oauth_token_exchang
         + openai_wif_litellm_params
         + oauth_token_exchange_litellm_params
         + github_copilot_oauth_litellm_params
+        + provider_oauth_litellm_params
         + ("chatgpt_auth_file",)
         + chatgpt_subscription_login_litellm_params
     )

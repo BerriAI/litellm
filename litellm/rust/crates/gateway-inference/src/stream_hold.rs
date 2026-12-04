@@ -2,11 +2,14 @@
 //! generated content its client has nothing to lose, so its blocks are kept instead of sent on,
 //! and the stream settles one of two ways: it commits and every block goes out as the provider
 //! sent it, or it fails first and `routing::call` decides what answers the request, as Python's
-//! `wrap_anthropic_stream` does.
+//! `wrap_anthropic_stream` does, except that Python also sends `message_start` on at once while only
+//! a retry can take over and the request has no message `thread`.
 //!
 //! [`hold`] waits for the stream's next block for as long as the stream takes to send it. The
 //! attempt's own timeout, which bounds the whole upstream response, is what ends a stream that
 //! sends nothing.
+
+use std::time::SystemTime;
 
 use futures_util::{
     StreamExt,
@@ -37,11 +40,11 @@ pub type Chunks<E> = BoxStream<'static, Result<SseBlock, E>>;
 /// How a stream failed before any content.
 pub(crate) enum Cause<E> {
     /// The provider sent its error as an event of a stream that otherwise went well. `status`
-    /// and `answer` are what the provider answers a request with when it fails the same way
+    /// and `data` are what the provider answers a request with when it fails the same way
     /// before any stream, and `sent` is the event as it came.
     ErrorEvent {
         status: u16,
-        answer: String,
+        data: String,
         sent: SseBlock,
     },
     /// The stream broke under the reader, with the error it broke on.
@@ -58,7 +61,7 @@ pub(crate) struct Failed<E> {
 
 impl<E: Send + 'static> Failed<E> {
     /// The stream from its first byte, its failure where it came.
-    pub(crate) fn replayed(self) -> Chunks<E> {
+    pub(crate) fn into_replay(self) -> Chunks<E> {
         let failure = match self.cause {
             Cause::ErrorEvent { sent, .. } => Ok(sent),
             Cause::Broke(error) => Err(error),
@@ -68,7 +71,7 @@ impl<E: Send + 'static> Failed<E> {
     }
 
     /// How the stream failed, with the stream itself closed.
-    pub(crate) fn closed(self) -> Cause<E> {
+    pub(crate) fn into_cause(self) -> Cause<E> {
         self.cause
     }
 }
@@ -76,22 +79,25 @@ impl<E: Send + 'static> Failed<E> {
 /// How a held stream settled.
 pub(crate) enum Held<E> {
     /// Content began, the stream ended, or it sent more than is held: the stream from its first
-    /// byte, which nothing may answer in place of any more.
-    Committed(Chunks<E>),
+    /// byte, which nothing may answer in place of any more, and when its first event arrived.
+    Committed(Chunks<E>, Option<SystemTime>),
     Failed(Failed<E>),
 }
 
 /// Hold `chunks` until the stream settles: until it sends content, fails, ends, or has sent all
-/// that `budget` holds. `read` reads the events of the stream's format.
+/// that `budget` holds. `read` reads the events of the stream's format, and `seen` hears each
+/// block that arrives while it is held.
 pub(crate) async fn hold<E: Send + 'static>(
     chunks: Chunks<E>,
     read: Read,
     budget: Budget,
+    seen: &mut (impl FnMut(&SseBlock) + Send),
 ) -> Held<E> {
     // A stream read to its end is handed back too, and may not be polled past it.
     let mut rest = chunks.fuse();
     let mut before = Vec::new();
     let mut bytes = 0;
+    let mut first_event = None;
     while before.len() < budget.blocks && bytes < budget.bytes {
         let block = match rest.next().await {
             None => break,
@@ -105,11 +111,15 @@ pub(crate) async fn hold<E: Send + 'static>(
                 });
             }
         };
+        seen(&block);
+        if block.event.is_some() {
+            first_event.get_or_insert_with(SystemTime::now);
+        }
         match block.event.as_ref().map(|event| read(&event.data).kind) {
-            Some(Kind::Failed { status, answer }) => {
+            Some(Kind::Failed { status, data }) => {
                 let cause = Cause::ErrorEvent {
                     status,
-                    answer,
+                    data,
                     sent: block,
                 };
                 return Held::Failed(Failed {
@@ -128,7 +138,8 @@ pub(crate) async fn hold<E: Send + 'static>(
             }
         }
     }
-    Held::Committed(stream::iter(before.into_iter().map(Ok)).chain(rest).boxed())
+    let sent = stream::iter(before.into_iter().map(Ok)).chain(rest).boxed();
+    Held::Committed(sent, first_event)
 }
 
 #[cfg(test)]
@@ -179,14 +190,14 @@ mod tests {
             left.next().map(|chunk| (chunk, left))
         });
         let chunks = sse::blocks(chunks).boxed();
-        let (failure, sent) = match hold(chunks, read_event, budget).await {
-            Held::Committed(sent) => (None, sent),
+        let (failure, sent) = match hold(chunks, read_event, budget, &mut |_| {}).await {
+            Held::Committed(sent, _) => (None, sent),
             Held::Failed(failed) => {
                 let failure = match &failed.cause {
                     Cause::ErrorEvent { status, .. } => Failure::ErrorEvent(*status),
                     Cause::Broke(Dropped) => Failure::Broke,
                 };
-                (Some(failure), failed.replayed())
+                (Some(failure), failed.into_replay())
             }
         };
         let sent = sent.map(|block| block.map(|block| block.bytes));
@@ -248,5 +259,27 @@ mod tests {
         let chunks = [Ok(PING), Ok(PING), Ok(OVERLOADED)];
 
         assert_eq!(settled(&chunks, budget).await, (None, bytes(&chunks)));
+    }
+
+    /// A held stream reports when its first event arrived, not when it is replayed, and a
+    /// comment that carries no event is no first event.
+    #[rstest]
+    #[case::an_event(vec![Ok(START), Ok(PING)], true)]
+    #[case::only_a_comment(vec![Ok(": keepalive\n\n")], false)]
+    #[tokio::test]
+    async fn a_held_stream_tells_when_its_first_event_arrived(
+        #[case] chunks: Vec<Result<&'static str, Dropped>>,
+        #[case] timed: bool,
+    ) {
+        let before = SystemTime::now();
+        let blocks = sse::blocks(stream::iter(bytes(&chunks))).boxed();
+        let Held::Committed(_, first_event) = hold(blocks, read_event, HELD, &mut |_| {}).await
+        else {
+            panic!("the stream failed");
+        };
+        assert_eq!(
+            first_event.map(|at| at >= before && at <= SystemTime::now()),
+            timed.then_some(true)
+        );
     }
 }

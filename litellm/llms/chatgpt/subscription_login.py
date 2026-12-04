@@ -294,6 +294,7 @@ def _bind_login(
     updates: Final = _request_updates(kwargs, access_token)
     kwargs.pop("chatgpt_auth_file", None)
     kwargs.pop("base_url", None)
+    kwargs.pop("litellm_credential_name", None)
     kwargs.update(updates)
 
 

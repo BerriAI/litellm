@@ -56,7 +56,7 @@ impl BudgetRepository {
     ) -> Result<Option<Budget>, litellm_db::Error> {
         self.database
             .run(call, || async {
-                let mut session = self.database.session(side).await?;
+                let mut session = self.database.open_session(side).await?;
                 queries::find_budget(session.executor(), budget_id).await
             })
             .await
