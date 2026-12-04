@@ -24492,6 +24492,15 @@
         "mode": "chat",
         "output_cost_per_token": 6.00001e-06,
         "output_dbu_cost_per_token": 0.000107143,
+        "scheduled_pricing": [
+            {
+                "cache_creation_input_token_cost": 2.49998e-06,
+                "cache_read_input_token_cost": 6.2503e-07,
+                "effective_at": "2027-02-01",
+                "input_cost_per_token": 2.49998e-06,
+                "output_cost_per_token": 7.50001e-06
+            }
+        ],
         "source": "https://www.databricks.com/product/pricing/proprietary-foundation-model-serving",
         "supported_modalities": [
             "text"
@@ -91790,6 +91799,7 @@
     },
     "databricks/databricks-grok-4-7": {
         "cache_creation_input_token_cost": 1.99998e-06,
+        "cache_creation_input_token_cost_above_200k_tokens": 4.00002e-06,
         "cache_read_input_token_cost": 5.0002e-07,
         "cache_read_input_token_cost_above_200k_tokens": 9.9999e-07,
         "input_cost_per_token": 1.99998e-06,
@@ -91804,7 +91814,20 @@
         "mode": "chat",
         "output_cost_per_token": 6.00001e-06,
         "output_cost_per_token_above_200k_tokens": 1.200002e-05,
-        "output_dbu_cost_per_token": 0.00010714,
+        "output_dbu_cost_per_token": 0.000107143,
+        "scheduled_pricing": [
+            {
+                "cache_creation_input_token_cost": 2.49998e-06,
+                "cache_creation_input_token_cost_above_200k_tokens": 5.00003e-06,
+                "cache_read_input_token_cost": 6.2503e-07,
+                "cache_read_input_token_cost_above_200k_tokens": 1.24999e-06,
+                "effective_at": "2027-02-01",
+                "input_cost_per_token": 2.49998e-06,
+                "input_cost_per_token_above_200k_tokens": 5.00003e-06,
+                "output_cost_per_token": 7.50001e-06,
+                "output_cost_per_token_above_200k_tokens": 1.500002e-05
+            }
+        ],
         "source": "https://www.databricks.com/product/pricing/proprietary-foundation-model-serving",
         "supported_modalities": [
             "text",
