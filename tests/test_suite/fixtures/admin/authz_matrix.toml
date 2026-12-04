@@ -179,7 +179,7 @@ rows = [
   ["member", "own_object", "UiPlugins", "write", "deny"],
   ["viewer", "own_team", "UiPlugins", "write", "deny"],
 
-  # managed vector stores (design 8.11.7: vector_stores:write is P, O, T; metadata and delete only)
+  # managed vector stores (design 8.11.7: vector_stores:write is P, O, T; metadata, delete, and ingest and search run as the owner)
   ["platform_admin", "other_org", "VectorStores", "read", "allow"],
   ["platform_admin", "other_org", "VectorStores", "write", "allow"],
   ["platform_viewer", "other_org", "VectorStores", "read", "allow"],

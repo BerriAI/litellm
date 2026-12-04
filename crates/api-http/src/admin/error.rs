@@ -7,6 +7,7 @@ use axum::response::{IntoResponse, Response};
 use http::header::{CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
 use http::{HeaderValue, StatusCode};
 use litellm_app::auth::AuthError;
+use litellm_app::error::AppError;
 use litellm_app::identity::domains::DomainsError;
 use litellm_app::identity::local::LoginError;
 use litellm_app::identity::onboarding::OnboardingError;
@@ -83,6 +84,18 @@ impl AdminError {
             "internal_error",
             "internal error",
         )
+    }
+
+    /// A refusal of a data-plane use case run by a management call: the status and code the
+    /// protocol surface gives it, with the text a client may read.
+    pub(crate) fn from_call(error: &AppError) -> AdminError {
+        crate::error::log_internal(error);
+        let (status, code) = crate::error::status_and_code(error);
+        let refusal = AdminError::new(status, code, &error.client_message());
+        match crate::error::retry_wait(error, status) {
+            Some(wait) => refusal.with_retry_after(wait.as_secs().max(1)),
+            None => refusal,
+        }
     }
 
     pub(crate) fn license_required(feature: FeatureId) -> AdminError {
@@ -431,6 +444,16 @@ impl From<LoginError> for AdminError {
                 "the password appears in a known breach",
             ),
             LoginError::Unavailable => AdminError::unavailable(),
+        }
+    }
+}
+
+impl From<litellm_app::resources::vector_store_admin::OwnerCallFailure> for AdminError {
+    fn from(failure: litellm_app::resources::vector_store_admin::OwnerCallFailure) -> AdminError {
+        use litellm_app::resources::vector_store_admin::OwnerCallFailure as F;
+        match failure {
+            F::Admin(failure) => failure.into(),
+            F::Call(error) => AdminError::from_call(&error),
         }
     }
 }
