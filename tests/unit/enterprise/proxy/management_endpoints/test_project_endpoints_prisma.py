@@ -103,7 +103,7 @@ def test_check_team_project_limits_budget_exceeds_team():
         max_budget=150.0,  # exceeds team's 100.0
     )
 
-    with pytest.raises(Exception, match='Project max_budget') as exc_info:
+    with pytest.raises(Exception, match="Project max_budget") as exc_info:
         _check_team_project_limits(team_object=team, data=data)
 
     assert "exceeds team's max_budget" in str(exc_info.value.detail)
@@ -178,7 +178,7 @@ def test_check_team_project_limits_tpm_exceeds_team():
         tpm_limit=20000,  # exceeds team's 10000
     )
 
-    with pytest.raises(Exception, match='Project tpm_limit') as exc_info:
+    with pytest.raises(Exception, match="Project tpm_limit") as exc_info:
         _check_team_project_limits(team_object=team, data=data)
 
     assert "exceeds team's tpm_limit" in str(exc_info.value.detail)
@@ -204,7 +204,7 @@ def test_check_team_project_limits_negative_budget():
         max_budget=-10.0,
     )
 
-    with pytest.raises(Exception, match='max_budget cannot be negative\\. Received') as exc_info:
+    with pytest.raises(Exception, match="max_budget cannot be negative\\. Received") as exc_info:
         _check_team_project_limits(team_object=team, data=data)
 
     assert "cannot be negative" in str(exc_info.value.detail)
@@ -231,7 +231,7 @@ def test_check_team_project_limits_soft_budget_gte_max():
         soft_budget=100.0,  # equal to max, should fail
     )
 
-    with pytest.raises(Exception, match='must be strictly lower than max_budget') as exc_info:
+    with pytest.raises(Exception, match="must be strictly lower than max_budget") as exc_info:
         _check_team_project_limits(team_object=team, data=data)
 
     assert "must be strictly lower" in str(exc_info.value.detail)
@@ -263,10 +263,7 @@ def test_project_model_access_denied_error_type():
     from litellm.proxy._types import ProxyErrorTypes
 
     assert hasattr(ProxyErrorTypes, "project_model_access_denied")
-    assert (
-        ProxyErrorTypes.project_model_access_denied.value
-        == "project_model_access_denied"
-    )
+    assert ProxyErrorTypes.project_model_access_denied.value == "project_model_access_denied"
 
     # Test the classmethod resolves correctly
     result = ProxyErrorTypes.get_model_access_error_type_for_object("project")
@@ -463,9 +460,7 @@ async def test_list_projects_returns_timestamps():
     fake_project.updated_at = now
 
     mock_prisma = MagicMock()
-    mock_prisma.db.litellm_projecttable.find_many = AsyncMock(
-        return_value=[fake_project]
-    )
+    mock_prisma.db.litellm_projecttable.find_many = AsyncMock(return_value=[fake_project])
 
     with patch("litellm.proxy.proxy_server.prisma_client", mock_prisma):
         response = await list_projects(
@@ -515,9 +510,7 @@ async def test_update_project_invalidates_cached_project_object(monkeypatch):
     mock_prisma = MagicMock()
     mock_prisma.jsonify_object = lambda data: data
 
-    seeded = await get_project_object(
-        project_id=project_id, prisma_client=mock_prisma, user_api_key_cache=cache
-    )
+    seeded = await get_project_object(project_id=project_id, prisma_client=mock_prisma, user_api_key_cache=cache)
     assert seeded is not None and seeded.models == []
 
     updated_models = ["gemini-2.5-flash-image", "gemini-3.1-flash-lite-preview"]
@@ -547,9 +540,7 @@ async def test_update_project_invalidates_cached_project_object(monkeypatch):
     )
 
     stores.project.seed(project_id, LiteLLM_ProjectTable(project_id=project_id, team_id=None, models=updated_models))
-    refreshed = await get_project_object(
-        project_id=project_id, prisma_client=mock_prisma, user_api_key_cache=cache
-    )
+    refreshed = await get_project_object(project_id=project_id, prisma_client=mock_prisma, user_api_key_cache=cache)
     assert refreshed is not None
     assert refreshed.models == updated_models
 
@@ -576,9 +567,7 @@ async def test_delete_project_invalidates_cached_project_object(monkeypatch):
     mock_prisma = MagicMock()
     mock_prisma.db.litellm_projecttable.find_unique = AsyncMock(return_value=row)
 
-    seeded = await get_project_object(
-        project_id=project_id, prisma_client=mock_prisma, user_api_key_cache=cache
-    )
+    seeded = await get_project_object(project_id=project_id, prisma_client=mock_prisma, user_api_key_cache=cache)
     assert seeded is not None
 
     mock_prisma.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
@@ -600,12 +589,7 @@ async def test_delete_project_invalidates_cached_project_object(monkeypatch):
 
     stores.project.reader.pop(project_id)
     stores.project.writer.pop(project_id)
-    assert (
-        await get_project_object(
-            project_id=project_id, prisma_client=mock_prisma, user_api_key_cache=cache
-        )
-        is None
-    )
+    assert await get_project_object(project_id=project_id, prisma_client=mock_prisma, user_api_key_cache=cache) is None
 
 
 @pytest.mark.asyncio
@@ -667,9 +651,7 @@ async def test_project_eviction_publishes_cross_worker_invalidation(monkeypatch)
         "litellm.proxy.common_utils.cache_invalidation_pubsub.publish_cache_invalidation",
         new=AsyncMock(),
     ) as mock_publish:
-        await delete_cached_project_object(
-            project_id=project_id, user_api_key_cache=UserApiKeyCache()
-        )
+        await delete_cached_project_object(project_id=project_id, user_api_key_cache=UserApiKeyCache())
 
     assert mock_publish.await_args_list == [
         mock.call(cache_key=AuthObject.project(project_id).key),
@@ -864,9 +846,7 @@ async def test_new_project_flag_on_missing_rpm_tpm_returns_400(monkeypatch):
 
 
 def _project_update_mocks(monkeypatch, stored_metadata: dict, team_id: str | None = None) -> mock.MagicMock:
-    existing_row = mock.MagicMock(
-        team_id=team_id, budget_id=None, object_permission_id=None, metadata=stored_metadata
-    )
+    existing_row = mock.MagicMock(team_id=team_id, budget_id=None, object_permission_id=None, metadata=stored_metadata)
     mock_prisma = mock.MagicMock()
     mock_prisma.jsonify_object = lambda data: data
     mock_prisma.db.litellm_projecttable.find_unique = mock.AsyncMock(return_value=existing_row)
@@ -1386,7 +1366,9 @@ def test_quota_policy_team_model_beside_a_shared_one_needs_both_routes_limits():
     assert error is not None and "media-latest (model_tpm_limit)" in error
 
 
-@pytest.mark.parametrize("setting", [True, "true", "false", 1, ["rpm"], {"enabled": True}, {"provider": {"runwayml": []}}])
+@pytest.mark.parametrize(
+    "setting", [True, "true", "false", 1, ["rpm"], {"enabled": True}, {"provider": {"runwayml": []}}]
+)
 def test_quota_setting_truthy_non_policy_value_still_requires_both_limits(setting: object):
     error: Final = _quota_error(["runway-gen4-turbo"], setting=setting)
     assert error is not None
@@ -1463,10 +1445,9 @@ def test_quota_providers_come_from_the_one_wildcard_route_requests_use():
         ]
     )
 
-    assert router_model_routes(router, "media-team")("gen3_turbo") == ModelRoute(
-        team_deployments=frozenset({TeamDeployment(provider="vertex_ai", called_model="3_turbo")})
+    assert router_model_routes(router, "media-team")("gen4_turbo") == ModelRoute(
+        team_deployments=frozenset({TeamDeployment(provider="vertex_ai", called_model="4_turbo")})
     )
-    assert router_model_routes(router, "media-team")("gen4_turbo") == ModelRoute(providers=frozenset({"runwayml"}))
     assert router_model_routes(router, None)("gen4_turbo") == ModelRoute(providers=frozenset({"runwayml"}))
 
 
@@ -1648,21 +1629,26 @@ def _team_pattern_router() -> "litellm.Router":
             _team_deployment("video-veo-*", "t2", {"model": "vertex_ai/veo-*", "vertex_project": "qa-project"}),
             _team_deployment("clip-*x", "t3", {"model": "runwayml/*"}),
             _team_deployment("clip-x*", "t4", {"model": "vertex_ai/*", "vertex_project": "qa-project"}),
-            {"model_name": "audio-hd-*", "litellm_params": {"model": "runwayml/*"}},
-            {"model_name": "sound-*", "litellm_params": {"model": "runwayml/*"}},
+            {
+                "model_name": "audio-hd-*",
+                "litellm_params": {"model": "runwayml/*"},
+                "model_info": {"wildcard_order": 1},
+            },
+            {"model_name": "sound-hd-*", "litellm_params": {"model": "runwayml/*"}},
             {
                 "model_name": "audio-4k-*",
                 "litellm_params": {"model": "runwayml/*"},
-                "model_info": {"team_id": "another-team"},
+                "model_info": {"team_id": "another-team", "wildcard_order": 1},
             },
             {
                 "model_name": "voice-hd-*",
                 "litellm_params": {"model": "runwayml/*"},
                 "model_info": {
+                    "wildcard_order": 1,
                     "access_windows": [
                         {"start": "00:00", "end": "12:00", "timezone": "UTC", "team_ids": ["another-team"]},
                         {"start": "12:00", "end": "00:00", "timezone": "UTC", "team_ids": ["another-team"]},
-                    ]
+                    ],
                 },
             },
         ],
@@ -1685,10 +1671,10 @@ def _team_pattern_router() -> "litellm.Router":
         pytest.param("clip-*x", "clip-xx", True, id="the-first-registered-of-two-tied-team-patterns"),
         pytest.param("clip-x*", "clip-xx", False, id="a-tied-team-pattern-registered-first-takes-it"),
         pytest.param("cli*-xx", "clip-xx", False, id="a-new-pattern-tied-with-a-registered-one"),
-        pytest.param("audio-*", "audio-hd-1", False, id="a-more-specific-proxy-wide-pattern-takes-it"),
-        pytest.param("sound-*", "sound-1", True, id="a-tied-proxy-wide-pattern-leaves-it"),
-        pytest.param("audio-*", "audio-4k-1", True, id="a-more-specific-pattern-of-another-team-leaves-it"),
-        pytest.param("voice-*", "voice-hd-1", True, id="a-more-specific-pattern-reserved-for-another-team-leaves-it"),
+        pytest.param("audio-*", "audio-hd-1", False, id="a-proxy-wide-pattern-with-a-wildcard-order-takes-it"),
+        pytest.param("sound-*", "sound-hd-1", True, id="a-proxy-wide-pattern-without-a-wildcard-order-leaves-it"),
+        pytest.param("audio-*", "audio-4k-1", True, id="a-wildcard-order-of-another-team-leaves-it"),
+        pytest.param("voice-*", "voice-hd-1", True, id="a-wildcard-order-reserved-for-another-team-leaves-it"),
     ],
 )
 def test_team_write_serves_the_project_names_a_team_request_routes_through_it(
@@ -2073,7 +2059,9 @@ def _team_admins_manage_projects(monkeypatch: pytest.MonkeyPatch, prisma: mock.M
         team_id="test-team", members_with_roles=[Member(user_id=_TEAM_ADMIN.user_id, role="admin")]
     )
     prisma.db.litellm_teamtable.find_unique = mock.AsyncMock(return_value=team)
-    monkeypatch.setattr(litellm.proxy.proxy_server, "general_settings", {"team_admin_editable_team_fields": ["projects"]})
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server, "general_settings", {"team_admin_editable_team_fields": ["projects"]}
+    )
 
 
 @pytest.mark.asyncio

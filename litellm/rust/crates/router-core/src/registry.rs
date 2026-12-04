@@ -44,6 +44,7 @@ pub struct DeploymentSpec {
 pub struct ModelInfo {
     pub team_id: Option<String>,
     pub team_public_model_name: Option<String>,
+    pub wildcard_order: Option<i64>,
     pub access_groups: Vec<String>,
     pub blocked: bool,
     pub cooldown_time: Option<f64>,
@@ -60,6 +61,7 @@ impl ModelInfo {
         Self {
             team_id: text("team_id"),
             team_public_model_name: text("team_public_model_name"),
+            wildcard_order: raw.get("wildcard_order").and_then(Value::as_i64),
             access_groups: raw
                 .get("access_groups")
                 .and_then(Value::as_array)
@@ -1195,9 +1197,18 @@ impl Registry {
     }
 }
 
-/// The more specific pattern serves a name both scopes match, and the team keeps a tie.
-pub(crate) fn team_wildcard_wins(team_pattern: &str, proxy_wide_pattern: &str) -> bool {
-    pattern_specificity(team_pattern) >= pattern_specificity(proxy_wide_pattern)
+/// The team's wildcard route serves a name both scopes match unless the proxy-wide route holds a
+/// lower `model_info.wildcard_order`: each route ranks by its lowest order, one with none after
+/// every number, and the team keeps a tie.
+pub(crate) fn team_wildcard_wins(team: &[Arc<Deployment>], proxy_wide: &[Arc<Deployment>]) -> bool {
+    let rank = |route: &[Arc<Deployment>]| {
+        let order = route
+            .iter()
+            .filter_map(|d| d.model_info.wildcard_order)
+            .min();
+        (order.is_none(), order)
+    };
+    rank(team) <= rank(proxy_wide)
 }
 
 /// `PatternUtils.calculate_pattern_specificity` over the pattern's regex

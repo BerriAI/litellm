@@ -12,7 +12,11 @@ from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.access_windows import filter_reserved_deployments
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider, is_openai_compatible_endpoint
 from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter, PatternUtils
-from litellm.litellm_core_utils.routing_common_utils import provider_for_generic_call, team_may_use_deployment
+from litellm.litellm_core_utils.routing_common_utils import (
+    provider_for_generic_call,
+    team_may_use_deployment,
+    wildcard_rank,
+)
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 from litellm.secret_managers.main import get_secret_str
@@ -249,21 +253,26 @@ def _patterns_tried_before(patterns: Sequence[str], regex: str) -> Sequence[str]
     return tuple(rival for rival in patterns if PatternUtils.calculate_pattern_specificity(rival) >= specificity)
 
 
-def _proxy_wide_pattern_serves_instead(llm_router: "Router", team_id: str, pattern: str, model: str) -> bool:
-    usable: Final = tuple(
-        deployment
-        for deployment, _ in llm_router.registry().patterns().get_routed_deployments(model)
-        if team_may_use_deployment(_deployment_owner(deployment), team_id)
+def _proxy_wide_pattern_serves_instead(llm_router: "Router", team_id: str, model: str) -> bool:
+    team_router: Final = llm_router.registry().patterns(team=True).get(team_id)
+    routes: Final = (
+        () if team_router is None else tuple(deployment for deployment, _ in team_router.get_routed_deployments(model)),
+        tuple(
+            deployment
+            for deployment, _ in llm_router.registry().patterns().get_routed_deployments(model)
+            if team_may_use_deployment(_deployment_owner(deployment), team_id)
+        ),
     )
-    shared: Final = filter_reserved_deployments(usable, team_id, datetime.now(timezone.utc)).deployments
-    return bool(shared) and _router_specificity(str(shared[0]["model_name"])) > _router_specificity(pattern)
+    now: Final = datetime.now(timezone.utc)
+    team, shared = (wildcard_rank(filter_reserved_deployments(route, team_id, now).deployments) for route in routes)
+    return shared < team
 
 
 def _team_pattern_serves(llm_router: "Router", team_id: str, pattern: str, model: str) -> bool:
     regex: Final = _ROUTER_PATTERNS.pattern_to_regex(pattern)
     if re.match(regex, model) is None or _named_deployments(llm_router, model, team_id):
         return False
-    if _proxy_wide_pattern_serves_instead(llm_router, team_id, pattern, model):
+    if _proxy_wide_pattern_serves_instead(llm_router, team_id, model):
         return False
     team_router: Final = llm_router.registry().patterns(team=True).get(team_id)
     patterns: Final = () if team_router is None else tuple(team_router.patterns)

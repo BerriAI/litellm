@@ -86,7 +86,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import (
     resolve_model_and_provider_for_metadata,
 )
 from litellm.litellm_core_utils.llm_cost_calc.utils import SERVICE_TIER_COST_KEY_SUFFIXES
-from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter, PatternUtils
+from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter
 from litellm.litellm_core_utils.ptu_pricing import (
     PTU_COST_ATTRIBUTION_ENV_VAR,
     declares_ptu,
@@ -104,6 +104,7 @@ from litellm.litellm_core_utils.routing_common_utils import (
     team_may_use_deployment,
     warn_on_ignored_model_capability_flags,
     warn_on_provider_credential_mismatch,
+    wildcard_rank,
     with_admin_api_key_secret_reference,
     without_model_capability_flags,
 )
@@ -2206,20 +2207,18 @@ class HostRegistry(HostModelInfo):
             return [cast(Mapping[str, object], row["pattern"]) for row in routed]  # cast-ok: its routed copy
 
     def _team_wildcard_wins(
-        self, team_owned: Sequence[Mapping[str, object]], proxy_wide: Sequence[Mapping[str, object]]
+        self,
+        team_owned: Sequence[Mapping[str, object]],
+        proxy_wide: Iterable[Mapping[str, object]],
+        team_id: str | None,
     ) -> bool:
-        if not team_owned or not proxy_wide:
-            return bool(team_owned)
-        team, shared = (
-            PatternUtils.calculate_pattern_specificity(self._core_pattern_router.pattern_to_regex(str(pattern)))
-            for pattern in (_model_info_of(team_owned[0]).get("team_public_model_name"), proxy_wide[0]["model_name"])
-        )
-        return team >= shared
+        team, shared = (wildcard_rank(self._open_to_team(route, team_id)) for route in (team_owned, proxy_wide))
+        return bool(team_owned) and team <= shared
 
-    def _proxy_wide_open_to_team(
-        self, proxy_wide: Iterable[Mapping[str, object]], team_id: str | None
+    def _open_to_team(
+        self, route: Iterable[Mapping[str, object]], team_id: str | None
     ) -> tuple[Mapping[str, object], ...]:
-        usable: Final = tuple(d for d in proxy_wide if self._core_deployment_usable_by_team(d, team_id))
+        usable: Final = tuple(d for d in route if self._core_deployment_usable_by_team(d, team_id))
         return filter_reserved_deployments(usable, team_id, datetime.now(timezone.utc)).deployments
 
     def _core_wildcard_routed_models(self, model: str, team_id: str | None) -> frozenset[str]:
@@ -2227,8 +2226,7 @@ class HostRegistry(HostModelInfo):
         team_owned: Final = team_router.get_routed_deployments(model) if team_router is not None else ()
         proxy_wide: Final = self._core_pattern_router.get_routed_deployments(model)
         team_wins: Final = self._team_wildcard_wins(
-            tuple(deployment for deployment, _ in team_owned),
-            self._proxy_wide_open_to_team((deployment for deployment, _ in proxy_wide), team_id),
+            tuple(deployment for deployment, _ in team_owned), (deployment for deployment, _ in proxy_wide), team_id
         )
         return frozenset(routed_model for _, routed_model in (team_owned if team_wins else proxy_wide))
 
@@ -2355,7 +2353,7 @@ class HostRegistry(HostModelInfo):
             if self._core_deployment_usable_by_team(model, team_id)
         )
         open_models: Final = filter_reserved_deployments(global_models, team_id, datetime.now(timezone.utc)).deployments
-        team_wins: Final = self._team_wildcard_wins(team_models or (), open_models)
+        team_wins: Final = self._team_wildcard_wins(team_models or (), open_models, team_id)
         candidates: Final = team_models if team_wins else open_models if team_models else global_models
         if not candidates:
             return None
