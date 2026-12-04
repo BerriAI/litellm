@@ -2543,9 +2543,7 @@ async def test_chat_completion_bridged_for_a_reasoning_summary_bills_every_web_s
     assert sum(recorder.prompt_tokens) == _every_round_input_tokens(1)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True], ids=["non-streamed", "streamed"])
-@pytest.mark.parametrize(
+AZURE_AND_CHATGPT_RESPONSES_DEPLOYMENTS: Final = pytest.mark.parametrize(
     ("model", "responses_url", "credentials"),
     [
         (
@@ -2557,16 +2555,11 @@ async def test_chat_completion_bridged_for_a_reasoning_summary_bills_every_web_s
     ],
     ids=["azure", "chatgpt"],
 )
-async def test_web_search_options_turn_on_azure_and_chatgpt_answers_at_the_agentic_loop_cap(
-    model: str,
-    responses_url: str,
-    credentials: dict[str, str],
-    stream: bool,
-    monkeypatch: pytest.MonkeyPatch,
-    respx_mock: respx.MockRouter,
-    perplexity_search: respx.Route,
-    tmp_path: Path,
-):
+
+
+def _responses_route_for_a_signed_in_deployment(
+    model: str, responses_url: str, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, tmp_path: Path
+) -> respx.Route:
     for chatgpt_env in ("CHATGPT_AUTH_FILE", "CHATGPT_API_BASE", "OPENAI_CHATGPT_API_BASE"):
         monkeypatch.delenv(chatgpt_env, raising=False)
     monkeypatch.setenv("CHATGPT_TOKEN_DIR", str(tmp_path))
@@ -2577,8 +2570,26 @@ async def test_web_search_options_turn_on_azure_and_chatgpt_answers_at_the_agent
         litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=[model.split("/", 1)[0]])]
     )
     litellm.in_memory_llm_clients_cache.flush_cache()
-    responses_route: Final = respx_mock.post(url__startswith=responses_url).mock(
+    return respx_mock.post(url__startswith=responses_url).mock(
         side_effect=_responses_reply_asking_for_another_search_until_enough_results
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["non-streamed", "streamed"])
+@AZURE_AND_CHATGPT_RESPONSES_DEPLOYMENTS
+async def test_web_search_options_turn_on_azure_and_chatgpt_answers_at_the_agentic_loop_cap(
+    model: str,
+    responses_url: str,
+    credentials: dict[str, str],
+    stream: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    perplexity_search: respx.Route,
+    tmp_path: Path,
+):
+    responses_route: Final = _responses_route_for_a_signed_in_deployment(
+        model, responses_url, monkeypatch, respx_mock, tmp_path
     )
 
     response: Final = await litellm.acompletion(
@@ -2594,6 +2605,33 @@ async def test_web_search_options_turn_on_azure_and_chatgpt_answers_at_the_agent
     assert await _answer_text(response) == WORLD_CUP_ANSWER
     assert perplexity_search.call_count == 1
     assert len(responses_route.calls) == _model_calls_in_a_turn_that_reaches_the_cap(1)
+
+
+@pytest.mark.asyncio
+@AZURE_AND_CHATGPT_RESPONSES_DEPLOYMENTS
+async def test_azure_and_chatgpt_responses_api_web_search_makes_no_unbilled_last_call_at_the_cap(
+    model: str,
+    responses_url: str,
+    credentials: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    perplexity_search: respx.Route,
+    tmp_path: Path,
+):
+    responses_route: Final = _responses_route_for_a_signed_in_deployment(
+        model, responses_url, monkeypatch, respx_mock, tmp_path
+    )
+
+    await litellm.aresponses(
+        model=model,
+        input=[{"role": "user", "content": "Who won the last World Cup?"}],
+        tools=[{"type": "web_search"}],
+        max_agentic_loops=1,
+        **credentials,
+    )
+
+    assert perplexity_search.call_count == 1
+    assert len(responses_route.calls) == _model_calls_in_a_turn_that_reaches_the_cap(1) - 1
 
 
 def _tool_names(tools: Sequence[Mapping[str, object]]) -> list[object]:
@@ -2723,13 +2761,25 @@ async def test_web_search_options_follow_the_reasoning_effort_the_deployment_is_
 
 
 @pytest.mark.asyncio
-async def test_bedrock_mantle_chat_completion_keeps_its_web_search_options():
-    converted: Final = await WebSearchInterceptionLogger(
-        enabled_providers=["bedrock_mantle"]
-    ).async_pre_call_deployment_hook(
+@pytest.mark.parametrize(
+    ("provider", "model"),
+    [
+        ("bedrock_mantle", "bedrock_mantle/openai.gpt-5.4"),
+        ("bedrock", "bedrock/in.openai.gpt-5.6-luna"),
+        ("databricks", "databricks/databricks-gpt-5-5"),
+        ("github_copilot", "github_copilot/gpt-5.3-codex"),
+        ("xai", "xai/grok-4.20-multi-agent"),
+        ("opencode_go", "opencode_go/gpt-5.6-luna"),
+        ("hosted_vllm", "hosted_vllm/responses/gpt-oss-120b"),
+    ],
+)
+async def test_chat_completion_on_a_provider_not_verified_to_answer_at_the_cap_keeps_its_web_search_options(
+    provider: str, model: str
+):
+    converted: Final = await WebSearchInterceptionLogger(enabled_providers=[provider]).async_pre_call_deployment_hook(
         {
-            "model": "bedrock_mantle/openai.gpt-5.4",
-            "custom_llm_provider": "bedrock_mantle",
+            "model": model,
+            "custom_llm_provider": provider,
             "messages": [{"role": "user", "content": "Who won the last World Cup?"}],
             "web_search_options": {},
             "allowed_openai_params": ["web_search_options"],
