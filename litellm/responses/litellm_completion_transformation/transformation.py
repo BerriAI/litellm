@@ -664,25 +664,31 @@ def _end_of_tool_run(messages: Sequence[object], start: int) -> int:
     )
 
 
-def _with_call_ids_of(seen: frozenset[str], message: object) -> frozenset[str]:
-    return seen | frozenset(filter(None, (_str_field(call, "id") for call in _assistant_tool_calls(message))))
+def _call_ids_at_turn(indexed_message: tuple[int, object]) -> tuple[tuple[str | None, int], ...]:
+    index, message = indexed_message
+    return tuple((_str_field(call, "id"), index) for call in _assistant_tool_calls(message))
 
 
-def _only_repeats_calls_made_before(message: object, made_before: frozenset[str]) -> bool:
-    calls: Final = _assistant_tool_calls(message)
+def _only_repeats_calls_made_before(
+    message: object, turn: int, first_turn_by_call_id: Mapping[str | None, int]
+) -> bool:
+    call_ids: Final = tuple(_str_field(call, "id") for call in _assistant_tool_calls(message))
     return (
-        bool(calls)
+        bool(call_ids)
         and not message_field(message, "content")
-        and all(_str_field(call, "id") in made_before for call in calls)
+        and None not in call_ids
+        and all(first_turn_by_call_id[call_id] < turn for call_id in call_ids)
     )
 
 
 def without_repeated_tool_call_turns(messages: Sequence[_MessageT]) -> tuple[_MessageT, ...]:
-    made_before: Final = tuple(accumulate(messages, _with_call_ids_of, initial=frozenset[str]()))
+    first_turn_by_call_id: Final = MappingProxyType(
+        dict(reversed(tuple(chain.from_iterable(map(_call_ids_at_turn, enumerate(messages))))))
+    )
     return tuple(
         message
-        for message, earlier_calls in zip(messages, made_before[:-1], strict=True)
-        if not _only_repeats_calls_made_before(message, earlier_calls)
+        for turn, message in enumerate(messages)
+        if not _only_repeats_calls_made_before(message, turn, first_turn_by_call_id)
     )
 
 
