@@ -29,6 +29,7 @@ from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.model_cost_table import published
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.llm_response_utils.response_metadata import update_response_metadata
+from litellm.litellm_core_utils.reasoning_effort_capability import declared_reasoning_efforts_for_model
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
     convert_to_model_response_object,
 )
@@ -2653,6 +2654,20 @@ def test_a_deployment_declaring_another_provider_leaves_the_catalog_row_of_its_m
     litellm.Router(model_list=[plain, foreign] if plain_sibling_first else [foreign, plain])
 
     assert litellm.get_model_info("gpt-6.1-sol", custom_llm_provider="openai") == catalog_info
+
+
+def test_a_deployment_declaring_another_provider_still_describes_a_model_the_cost_map_lacks() -> None:
+    litellm.Router(
+        model_list=[
+            {
+                "model_name": "gateway-custom",
+                "litellm_params": {"model": "clf_ai_gateway/gateway-custom-model"},
+                "model_info": {"litellm_provider": "openai", "reasoning_effort_levels": ["high"]},
+            }
+        ]
+    )
+
+    assert declared_reasoning_efforts_for_model("gateway-custom-model", "clf_ai_gateway") == ("high",)
 
 
 @pytest.mark.parametrize(
