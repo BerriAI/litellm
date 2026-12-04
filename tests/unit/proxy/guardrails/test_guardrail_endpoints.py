@@ -2601,7 +2601,13 @@ class _BusyGuardrail(_NativeFindingGuardrail):
         raise HTTPException(
             status_code=429,
             detail="busy, retry later",
-            headers={"Retry-After": "3", "Content-Length": "1", "Access-Control-Allow-Origin": "*"},
+            headers={
+                "Retry-After": "3",
+                "Content-Length": "1",
+                "Access-Control-Allow-Origin": "*",
+                "Authorization": "Bearer guardrail-secret",
+                "X-Busy-Reason": "queue full \u2192 retry",
+            },
         )
 
 
@@ -2656,6 +2662,7 @@ async def test_apply_guardrail_answers_with_the_retry_after_a_busy_guardrail_rai
     assert result.headers.get("retry-after") == "3", result.headers
     assert result.headers.get("content-length") == str(len(result.content)), result.headers
     assert "access-control-allow-origin" not in result.headers, result.headers
+    assert "authorization" not in result.headers, result.headers
 
 
 @pytest.mark.asyncio

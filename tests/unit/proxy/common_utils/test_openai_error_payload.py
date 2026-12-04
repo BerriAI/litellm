@@ -298,7 +298,15 @@ def test_an_http_exceptions_detail_survives_the_wrapping() -> None:
 def test_an_http_exceptions_safe_headers_survive_the_wrapping_without_touching_the_raised_ones(
     wrap: Callable[[HTTPException], ProxyException],
 ) -> None:
-    raised_headers: Final = {"Retry-After": "3", "Content-Length": "1", "Access-Control-Allow-Origin": "*"}
+    raised_headers: Final = {
+        "Retry-After": "3",
+        "Content-Length": "1",
+        "Access-Control-Allow-Origin": "*",
+        "Authorization": "Bearer guardrail-secret",
+        "X-Busy-Reason": "queue full \u2192 retry",
+        "X-Split": "1\r\nSet-Cookie: session=stolen",
+        "X Spaced": "1",
+    }
     raised: Final = HTTPException(status_code=429, detail="busy, retry later", headers=dict(raised_headers))
 
     answered: Final = with_litellm_call_id(wrap(raised), "call-1")

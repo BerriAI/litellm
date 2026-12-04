@@ -65,7 +65,6 @@ from litellm.constants import (
     SEMANTIC_CACHE_SCOPE_HEADER,
     STREAM_SSE_DATA_PREFIX,
     STREAM_SSE_KEEPALIVE_PING_BYTES,
-    UNSAFE_PROXY_RESPONSE_HEADERS,
 )
 from litellm.integrations.custom_guardrail import CustomGuardrail, ModifyResponseException
 from litellm.integrations.custom_logger import subclass_overrides_hook
@@ -161,6 +160,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
     openai_error_param,
     openai_error_type,
     redacted_provider_specific_fields,
+    relayable_headers,
     relayed_provider_specific_fields,
 )
 from litellm.proxy.common_utils.proxy_rate_limit_error import (
@@ -5428,15 +5428,12 @@ class ProxyBaseLLMRequestProcessing:
         except Exception:
             pass
 
-        safe_headers: Final = {k: v for k, v in headers.items() if k.lower() not in UNSAFE_PROXY_RESPONSE_HEADERS}
+        safe_headers: Final = relayable_headers(headers)
 
         self._apply_router_cooldown_retry_after(safe_headers, failure)
 
         if isinstance(failure, ProxyException):
-            failure.headers = {
-                **{k: v for k, v in failure.headers.items() if k.lower() not in UNSAFE_PROXY_RESPONSE_HEADERS},
-                **{k: v if isinstance(v, str) else str(v) for k, v in safe_headers.items()},
-            }
+            failure.headers = {**relayable_headers(failure.headers), **safe_headers}
             raise failure
 
         if isinstance(failure, HTTPException):
@@ -5448,11 +5445,10 @@ class ProxyBaseLLMRequestProcessing:
             error_body: Final = await http_status_error.response.aread()
             error_text: Final = error_body.decode("utf-8")
 
-            error_headers: Final = {k: v if isinstance(v, str) else str(v) for k, v in safe_headers.items()}
             raise HTTPException(
                 status_code=http_status_error.response.status_code,
                 detail={"error": error_text},
-                headers=error_headers,
+                headers=safe_headers,
             )
         error_msg: Final = f"{failure}"
         # Check for AttributeError in the exception chain.
@@ -5503,7 +5499,7 @@ class ProxyBaseLLMRequestProcessing:
         if self.route_type in _OPENAI_OVERLOAD_ROUTE_TYPES and is_provider_overload(failure):
             raise OverloadedProxyException(
                 message=redacted_client_message,
-                headers=cast(dict[str, str], safe_headers),  # cast-ok: ProxyException coerces header values to strings
+                headers=safe_headers,
                 provider_specific_fields=provider_specific_fields,
             )
         raise ProxyException(

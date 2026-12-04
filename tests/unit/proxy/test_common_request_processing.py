@@ -6211,6 +6211,28 @@ class TestHandleLLMApiExceptionFramingHeaders:
         assert proxy_exc.headers["x-custom-safe"] == "1"
         assert proxy_exc.headers["x-request-id"] == "abc-123"
 
+    @pytest.mark.parametrize("raised_as_proxy_exception", [False, True])
+    async def test_drops_credential_headers_and_headers_http_cannot_carry(self, raised_as_proxy_exception: bool):
+        from litellm.proxy._types import ProxyException
+
+        raised_headers: Final = {
+            "retry-after": "3",
+            "authorization": "Bearer guardrail-secret",
+            "x-busy-reason": "queue full \u2192 retry",
+            "x-split": "1\r\nSet-Cookie: session=stolen",
+        }
+        exc: Final = (
+            ProxyException(message="busy", type="rate_limit_error", param=None, code=429, headers=dict(raised_headers))
+            if raised_as_proxy_exception
+            else HTTPException(status_code=429, detail="busy", headers=dict(raised_headers))
+        )
+
+        proxy_exc: Final = await self._invoke(exc)
+
+        assert proxy_exc.code == "429"
+        assert proxy_exc.headers["retry-after"] == "3"
+        assert not {"authorization", "x-busy-reason", "x-split"} & proxy_exc.headers.keys(), proxy_exc.headers
+
 
 class _FakeClock:
     """Hand-advanced stand-in for time.perf_counter, so the hook's cost is exact and no real time passes."""

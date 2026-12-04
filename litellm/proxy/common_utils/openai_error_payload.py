@@ -16,7 +16,12 @@ from litellm._logging import (
     redact_internal_details_from_client_fields,
     redact_internal_details_from_client_message,
 )
-from litellm.constants import PROVIDER_ERROR_BODY_ATTRIBUTE, STRINGIFIED_NONE, UNSAFE_PROXY_RESPONSE_HEADERS
+from litellm.constants import (
+    CREDENTIAL_HEADER_NAMES,
+    PROVIDER_ERROR_BODY_ATTRIBUTE,
+    STRINGIFIED_NONE,
+    UNSAFE_PROXY_RESPONSE_HEADERS,
+)
 from litellm.litellm_core_utils.core_helpers import error_status_code, http_error_status
 from litellm.llms.openai.common_utils import create_may_already_exist
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, proxy_exception_status_code
@@ -42,6 +47,12 @@ _ERROR_BODY: Final = TypeAdapter(dict[str, object])
 _NO_PROVIDER_SPECIFIC_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
 
 _OPENAI_ERROR_TYPE_SHAPE: Final = re.compile(r"[a-z][a-z0-9_]*")
+
+_HTTP_FIELD_NAME: Final = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+
+_HTTP_FIELD_VALUE: Final = re.compile(r"[\t\x20-\x7e\x80-\xff]*")
+
+_UNRELAYABLE_HEADER_NAMES: Final = UNSAFE_PROXY_RESPONSE_HEADERS | CREDENTIAL_HEADER_NAMES
 
 _OPENAI_ERROR_OBJECT_FIELDS: Final = frozenset(
     {"object", "message", "type", "param", "code", "provider_specific_fields"}
@@ -282,9 +293,20 @@ def _proxy_exception(exc: Exception, message: str, answered_status: int, error_t
 def _relayable_headers(exc: Exception) -> dict[str, str] | None:  # mutable-ok: ProxyException.headers
     if not isinstance(exc, HTTPException) or not exc.headers:
         return None
-    return {
-        name: str(value) for name, value in exc.headers.items() if name.lower() not in UNSAFE_PROXY_RESPONSE_HEADERS
-    }
+    return relayable_headers(exc.headers)
+
+
+def relayable_headers(headers: Mapping[str, object]) -> dict[str, str]:  # mutable-ok: ProxyException.headers
+    stringified: Final = ((name, str(value)) for name, value in headers.items())
+    return {name: value for name, value in stringified if _is_relayable_header(name, value)}
+
+
+def _is_relayable_header(name: str, value: str) -> bool:
+    return (
+        name.lower() not in _UNRELAYABLE_HEADER_NAMES
+        and _HTTP_FIELD_NAME.fullmatch(name) is not None
+        and _HTTP_FIELD_VALUE.fullmatch(value) is not None
+    )
 
 
 def _catch_all_error_type(exc: Exception, status_code: int) -> str:
