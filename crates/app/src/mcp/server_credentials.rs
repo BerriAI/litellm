@@ -8,7 +8,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use litellm_domain::credential::CredentialPayload;
-use litellm_domain::ids::{McpServerId, ServiceAccountId, UserId};
+use litellm_domain::ids::{AgentId, McpServerId, ServiceAccountId, UserId};
 use litellm_domain::mcp::auth::{ClientAuthMethod, UpstreamAuth};
 use litellm_domain::mcp::server::{ApprovalStatus, McpServerDef, UpstreamTransport};
 use litellm_domain::mcp::variable::{Resolved, VarScope, merge};
@@ -216,6 +216,9 @@ fn owner_source(def: &McpServerDef) -> CredentialSource {
 pub(crate) struct Caller<'a> {
     user: Option<UserId>,
     service_account: Option<ServiceAccountId>,
+    /// The agent the gateway resolved for the caller's session; `None` outside an agent session
+    /// and for an administrator or the gateway itself.
+    agent: Option<AgentId>,
     idp: Option<IdentityProviderId>,
     downstream: Option<&'a SecretValue>,
     headers: &'a HeaderMap,
@@ -228,6 +231,7 @@ impl<'a> Caller<'a> {
         Caller {
             user: principal.principal.user,
             service_account: principal.principal.service_account,
+            agent: principal.agent,
             idp: idp_of(&principal.principal.via),
             downstream: principal.upstream_credential.as_ref(),
             headers: &principal.headers,
@@ -249,6 +253,7 @@ impl<'a> Caller<'a> {
         Caller {
             user: None,
             service_account: None,
+            agent: None,
             idp: None,
             downstream: None,
             headers,
@@ -270,6 +275,7 @@ impl<'a> Caller<'a> {
         Caller {
             user: Some(user),
             service_account: None,
+            agent: None,
             idp: None,
             downstream: None,
             headers,
@@ -518,7 +524,10 @@ where
     }
 
     /// The JWT the gateway signs for the caller. The subject is the authenticated principal, the
-    /// user or else the service account; a caller with neither has no identity to sign for.
+    /// user or else the service account; a caller with neither has no identity to sign for. The
+    /// key is the server's own credential, its current key: a next or retired key of the rotation
+    /// (design §8.10.9 E-JWT-4) is never read here. Inside an agent session the agent the gateway
+    /// resolved is the outermost actor of `act`; no client value reaches the signer.
     async fn jwt_signer(
         &self,
         principal: &Caller<'_>,
@@ -537,7 +546,7 @@ where
             .ok_or_else(|| internal(row, "the caller has no identity to sign for"))?;
         let token = self
             .tokens
-            .jwt_signer(&row.def, &key, &sub)
+            .jwt_signer(&row.def, &key, &sub, principal.agent)
             .map_err(|error| token_issue(row, error))?;
         Ok(UpstreamSecret::Value(token))
     }
@@ -793,7 +802,12 @@ fn scope_of(principal: &Caller<'_>, row: &McpServerRow, user: Option<UserId>) ->
     let caller_dependent = def.auth.forwards_caller_credential()
         || !def.forward_headers.is_empty()
         || row.allow_caller_credential_override;
+    // A signed token that names an agent in `act` is the agent's, not its user's: a catalog read
+    // under it is never shared with the user's own calls.
+    let agent_token =
+        matches!(def.auth, UpstreamAuth::JwtSigner { .. }) && principal.agent.is_some();
     match (per_user, user.or(principal.user)) {
+        (true, _) if agent_token => CredentialScope::Principal(principal.digest),
         (true, Some(user)) => CredentialScope::User(user),
         (true, None) => CredentialScope::Principal(principal.digest),
         (false, _) if caller_dependent => CredentialScope::Principal(principal.digest),

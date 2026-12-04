@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use litellm_domain::ids::{McpServerId, UserId};
+use litellm_domain::ids::{AgentId, McpServerId, UserId};
 use litellm_domain::mcp::auth::UpstreamAuth;
 use litellm_domain::mcp::server::McpServerDef;
 use litellm_infra_cloud_auth::aws::{AwsAuth, AwsAuthConfig};
@@ -294,7 +294,8 @@ where
         server: &McpServerDef,
         key: &ClientKey,
         sub: &str,
+        agent: Option<AgentId>,
     ) -> Result<SecretValue, UpstreamTokenError> {
-        self.jwt_signer.sign(server, key, sub)
+        self.jwt_signer.sign(server, key, sub, agent)
     }
 }

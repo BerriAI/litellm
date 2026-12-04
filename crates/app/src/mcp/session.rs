@@ -546,11 +546,14 @@ where
                 None => self.auth.authenticate_mcp(&creds, ctx).await?,
             };
             let client_id = authenticated.client_id.clone();
+            // The agent of the session is the one the gateway resolved for the authenticated key,
+            // never a value of the request.
+            let agent = authenticated.principal.agent;
             let request = McpRequest {
                 ctx,
                 scope,
                 headers,
-                agent: None,
+                agent,
                 end_user: None,
                 jwt_client_id: client_id.as_deref(),
             };

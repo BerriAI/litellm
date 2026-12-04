@@ -21,7 +21,7 @@ use litellm_app::secrets::{CredentialService, PlaintextCache};
 use litellm_domain::authz::AuthMethod;
 use litellm_domain::credential::{CredentialKind, credential_aad};
 use litellm_domain::ids::{
-    CredentialId, IdentityProviderId, McpServerId, OrgId, ServiceAccountId, UserId,
+    AgentId, CredentialId, IdentityProviderId, McpServerId, OrgId, ServiceAccountId, UserId,
 };
 use litellm_domain::mcp::auth::{
     ClientAuthMethod, DcrMode, DiscoveryMode, ExchangeProfile, IdentityBinding, ResourceClient,
@@ -126,6 +126,7 @@ enum TokenCall {
     JwtSigner {
         sub: String,
         kid: Option<String>,
+        agent: Option<AgentId>,
     },
 }
 
@@ -203,10 +204,12 @@ impl UpstreamTokens for Tokens {
         _: &McpServerDef,
         key: &ClientKey,
         sub: &str,
+        agent: Option<AgentId>,
     ) -> Result<SecretValue, UpstreamTokenError> {
         self.answer(TokenCall::JwtSigner {
             sub: sub.to_owned(),
             kid: key.kid.clone(),
+            agent,
         })
     }
 }
@@ -410,6 +413,7 @@ fn caller(
             .collect::<HashSet<_>>(),
         headers: map,
         client_ip: None,
+        agent: None,
     }
 }
 
@@ -1568,6 +1572,7 @@ async fn a_jwt_signer_server_signs_for_the_authenticated_user_and_sends_it_as_be
         [TokenCall::JwtSigner {
             sub: user_of(&caller).to_string(),
             kid: Some("key-1".to_owned()),
+            agent: None,
         }]
     );
 }
@@ -1599,7 +1604,70 @@ async fn a_service_account_is_the_subject_and_its_catalog_is_not_shared() {
         [TokenCall::JwtSigner {
             sub: account.to_string(),
             kid: Some("key-1".to_owned()),
+            agent: None,
         }]
+    );
+}
+
+#[tokio::test]
+async fn in_an_agent_session_the_signer_names_the_agent_and_the_catalog_is_not_the_users() {
+    let rig = rig();
+    let row = server(None, jwt_signer_auth());
+    rig.secrets.give(&row, Ok(signing_key(Some("key-1"))));
+    let agent = AgentId::new(Ulid::new());
+    let mut in_session = member();
+    in_session.agent = Some(agent);
+    let access = rig.resolver.resolve(&in_session, &row).await.unwrap();
+    assert_eq!(
+        header(&access, "authorization").as_deref(),
+        Some("Bearer upstream-token")
+    );
+    assert_eq!(
+        access.scope,
+        CredentialScope::Principal(in_session.digest())
+    );
+    assert_ne!(
+        access.scope,
+        CredentialScope::User(user_of(&in_session)),
+        "a token that names the agent is not the user's own"
+    );
+    assert_eq!(
+        rig.tokens.calls(),
+        [TokenCall::JwtSigner {
+            sub: user_of(&in_session).to_string(),
+            kid: Some("key-1".to_owned()),
+            agent: Some(agent),
+        }]
+    );
+}
+
+#[tokio::test]
+async fn a_client_supplied_agent_never_reaches_the_signer() {
+    let rig = rig();
+    let mut row = server(None, jwt_signer_auth());
+    row.def.forward_headers = vec!["x-litellm-agent-id".to_owned()];
+    rig.secrets.give(&row, Ok(signing_key(Some("key-1"))));
+    let forged = AgentId::new(Ulid::new()).to_string();
+    let hostile = caller(
+        Some(UserId::new(Ulid::new())),
+        AuthMethod::VirtualKey,
+        &[
+            ("x-litellm-agent-id", forged.as_str()),
+            ("x-agent-id", forged.as_str()),
+            ("x-jwt-act", forged.as_str()),
+        ],
+        &[],
+    );
+    let access = rig.resolver.resolve(&hostile, &row).await.unwrap();
+    assert_eq!(access.scope, CredentialScope::User(user_of(&hostile)));
+    assert_eq!(
+        rig.tokens.calls(),
+        [TokenCall::JwtSigner {
+            sub: user_of(&hostile).to_string(),
+            kid: Some("key-1".to_owned()),
+            agent: None,
+        }],
+        "only the agent the gateway resolved for the session is signed for"
     );
 }
 
@@ -1649,6 +1717,7 @@ async fn client_headers_cannot_set_the_subject_or_replace_the_signed_token() {
         [TokenCall::JwtSigner {
             sub: user_of(&hostile).to_string(),
             kid: Some("key-1".to_owned()),
+            agent: None,
         }]
     );
 }
