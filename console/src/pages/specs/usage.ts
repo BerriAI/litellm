@@ -1,5 +1,5 @@
 import type { ListPanel, PageSpec, WindowSpec } from '../kit/types';
-import { form, id, list, names, note, num, remove, report, row, text, unavailable, widget } from './helpers';
+import { form, id, list, names, note, num, remove, report, row, text, widget } from './helpers';
 
 /** Contracts below mirror feature/p10-reqlogs (request-logs, sessions, analytics), feature/p10-spend
  * (spend, spend exports) and feature/p10-tenancy (audit-logs, deleted keys and teams); the generated
@@ -234,7 +234,8 @@ export const usageSpecs: Readonly<Record<string, PageSpec>> = {
     overview: report('/admin/v1/analytics/guardrails', { window: DAYS }),
     detail_and_distribution: report('/admin/v1/analytics/guardrails/{id}', { window: DAYS }),
     log_drilldown: logs(`${REQUEST_LOGS}?guardrail_id={guardrail_id}`),
-    evaluation_settings: unavailable('guardrail evaluation settings (no management route is defined)'),
+    // Frontend only, kept in this browser (user ruling 2026-12-04).
+    evaluation_settings: widget('evaluation_settings'),
     compliance_checks: report('/admin/v1/compliance/{regulation}?request_id={request_id}'),
   },
   'tool-policies': {
