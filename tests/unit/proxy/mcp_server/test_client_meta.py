@@ -1,14 +1,12 @@
-from collections.abc import Awaitable, Callable
+import json
 from types import SimpleNamespace
-from typing import Final, TypeVar, cast
-from unittest.mock import AsyncMock, patch
+from typing import Final
+from unittest.mock import AsyncMock
 
+import httpx2
 import pytest
-from mcp import ClientSession
 from mcp.server.context import ServerRequestContext
-from mcp.types import CallToolResult, RequestParamsMeta
 
-from litellm.mcp_client.client import MCPClient
 from litellm.proxy._types import LiteLLM_MCPServerTable
 from litellm.proxy.mcp_server.client_meta import (
     MAX_FORWARDED_META_BYTES,
@@ -18,8 +16,6 @@ from litellm.proxy.mcp_server.mcp_context import active_mcp_request_ctx_var
 from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
 from litellm.types.mcp import MCPAuth, MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
-
-_SessionResult = TypeVar("_SessionResult")
 
 
 def _server(forward: bool) -> SimpleNamespace:
@@ -71,29 +67,29 @@ def test_result_is_a_copy():
     assert meta["openai/session"] == "v1/abc"
 
 
-class _UpstreamSession:
-    def __init__(self) -> None:
-        self.received_meta: Final[list[RequestParamsMeta | None]] = []
+async def _upstream_meta_for_tool_call(server: MCPServer) -> dict[str, object]:
+    received_meta: Final[list[dict[str, object]]] = []
 
-    async def call_tool(self, *, meta: RequestParamsMeta | None, **_: object) -> CallToolResult:
-        self.received_meta.append(meta)
-        return CallToolResult(content=[], isError=False)
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "DELETE":
+            return httpx2.Response(200)
+        payload: Final = json.loads(request.content)
+        if "id" not in payload:
+            return httpx2.Response(202)
+        if payload["method"] == "tools/call":
+            received_meta.append(payload["params"].get("_meta", {}))
+            result = {"content": [], "isError": False}
+        elif payload["method"] == "tools/list":
+            result = {"tools": []}
+        else:
+            result = {
+                "protocolVersion": "2025-03-26",
+                "serverInfo": {"name": "upstream", "version": "1"},
+                "capabilities": {"tools": {}},
+            }
+        return httpx2.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": result})
 
-
-class _ClientOverFakeSession(MCPClient):
-    def __init__(self, session: _UpstreamSession) -> None:
-        super().__init__(server_url="http://upstream/mcp", transport_type=MCPTransport.http)
-        self._session: Final = session
-
-    async def run_with_session(
-        self, operation: Callable[[ClientSession], Awaitable[_SessionResult]], **_: object
-    ) -> _SessionResult:
-        return await operation(cast(ClientSession, self._session))
-
-
-async def _upstream_meta_for_tool_call(server: MCPServer) -> RequestParamsMeta | None:
-    manager: Final = MCPServerManager()
-    session: Final = _UpstreamSession()
+    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(respond))
     context_token: Final = active_mcp_request_ctx_var.set(
         ServerRequestContext(
             session=AsyncMock(),
@@ -105,22 +101,21 @@ async def _upstream_meta_for_tool_call(server: MCPServer) -> RequestParamsMeta |
         )
     )
     try:
-        with patch.object(manager, "create_mcp_client", AsyncMock(return_value=_ClientOverFakeSession(session))):
-            await manager._call_regular_mcp_tool(
-                mcp_server=server,
-                original_tool_name="tool",
-                arguments={},
-                tasks=[],
-                mcp_auth_header=None,
-                mcp_server_auth_headers=None,
-                oauth2_headers=None,
-                raw_headers=None,
-                proxy_logging_obj=None,
-            )
+        await manager._call_regular_mcp_tool(
+            mcp_server=server,
+            original_tool_name="tool",
+            arguments={},
+            tasks=[],
+            mcp_auth_header=None,
+            mcp_server_auth_headers=None,
+            oauth2_headers=None,
+            raw_headers=None,
+            proxy_logging_obj=None,
+        )
     finally:
         active_mcp_request_ctx_var.reset(context_token)
-    (meta,) = session.received_meta
-    return meta
+    (meta,) = received_meta
+    return {key: value for key, value in meta.items() if key != "progressToken"}
 
 
 def _table_row(**overrides: object) -> LiteLLM_MCPServerTable:
@@ -146,7 +141,7 @@ async def test_tool_call_sends_client_meta_upstream_for_database_server_with_fla
 @pytest.mark.asyncio
 async def test_tool_call_sends_no_client_meta_upstream_for_database_server_by_default():
     server: Final = await MCPServerManager().build_mcp_server_from_table(_table_row())
-    assert await _upstream_meta_for_tool_call(server) is None
+    assert await _upstream_meta_for_tool_call(server) == {}
 
 
 @pytest.mark.asyncio
