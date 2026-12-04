@@ -26513,6 +26513,16 @@
         "litellm_provider": "webiq",
         "mode": "search"
     },
+    "staan/search": {
+        "input_cost_per_query": 0.0022,
+        "litellm_provider": "staan",
+        "mode": "search"
+    },
+    "staan/search-enriched": {
+        "input_cost_per_query": 0.0043,
+        "litellm_provider": "staan",
+        "mode": "search"
+    },
     "perplexity/search": {
         "input_cost_per_query": 0.005,
         "litellm_provider": "perplexity",

@@ -411,6 +411,7 @@ jobs:
               tests/unit/llms/serper
               tests/unit/llms/snowflake
               tests/unit/llms/soniox
+              tests/unit/llms/staan
               tests/unit/llms/stability
               tests/unit/llms/strands_decider
               tests/unit/llms/tavily

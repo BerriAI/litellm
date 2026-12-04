@@ -21,6 +21,8 @@ EMPTY_OPTIONAL_PARAMS: Final[Mapping[str, object]] = MappingProxyType({})
 SEARCH_MODE_PARAM_BY_PROVIDER: Final[Mapping[str, str]] = MappingProxyType(
     {"tavily": "search_depth", "linkup": "depth"}
 )
+# Staan's tier depends on several enrichment options rather than one mode parameter.
+MODE_PRICED_SEARCH_PROVIDERS: Final = frozenset((*SEARCH_MODE_PARAM_BY_PROVIDER, "staan"))
 
 
 def _provider_usage(
@@ -48,6 +50,14 @@ def _tavily_auto_depth(response: SearchResponse | None) -> str | None:
     return depth if isinstance(depth, str) else None
 
 
+def _requested_mode(custom_llm_provider: str, optional_params: Mapping[str, object]) -> object:
+    if custom_llm_provider == "staan":
+        from litellm.llms.staan.search.transformation import staan_pricing_mode
+
+        return staan_pricing_mode(optional_params)
+    return optional_params.get(SEARCH_MODE_PARAM_BY_PROVIDER[custom_llm_provider])
+
+
 def _pricing_model(
     model: str,
     custom_llm_provider: str | None,
@@ -57,11 +67,15 @@ def _pricing_model(
     """Use the priced mode entry for a generic search model. For Tavily, fall back to the reported depth when
     no depth was requested. A price registered at runtime on the generic entry keeps applying until the mode
     entry is registered too."""
-    mode_param: Final = SEARCH_MODE_PARAM_BY_PROVIDER.get(custom_llm_provider or "")
     generic_model: Final = f"{custom_llm_provider}/search"
-    if mode_param is None or model not in (generic_model, f"{custom_llm_provider}/{generic_model}"):
+    if custom_llm_provider not in MODE_PRICED_SEARCH_PROVIDERS or model not in (
+        generic_model,
+        f"{custom_llm_provider}/{generic_model}",
+    ):
         return model
-    requested_mode: Final = (optional_params if optional_params is not None else EMPTY_OPTIONAL_PARAMS).get(mode_param)
+    requested_mode: Final = _requested_mode(
+        custom_llm_provider, optional_params if optional_params is not None else EMPTY_OPTIONAL_PARAMS
+    )
     mode: Final = (
         _tavily_auto_depth(search_response)
         if requested_mode is None and custom_llm_provider == "tavily"
@@ -87,7 +101,7 @@ def search_provider_cost_per_query(
 
     Returns (input_cost, output_cost) where input_cost = queries * cost_per_query
     Supports tiered pricing based on max_results parameter, and per-mode price entries selected by the
-    provider's mode parameter (Tavily `search_depth`, Linkup `depth`).
+    provider's mode parameter (Tavily `search_depth`, Linkup `depth`; Staan's enrichment options).
 
     Args:
         model: Model name (e.g., "exa_ai/search", "tavily/search")

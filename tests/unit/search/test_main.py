@@ -70,6 +70,42 @@ def test_webiq_search_reports_the_catalog_query_cost(respx_mock: respx.MockRoute
 
 
 @pytest.mark.usefixtures("_local_model_cost_map")
+def test_staan_search_reports_the_catalog_query_cost(respx_mock: respx.MockRouter) -> None:
+    respx_mock.post("https://api.staan.ai/v2/search/web").respond(
+        json={"web": {"results": [{"title": "A source", "url": "https://example.com", "snippet": "A passage"}]}}
+    )
+    response: Final = litellm.search(query="litellm release notes", search_provider="staan", api_key="test-staan-key")
+
+    assert response._hidden_params["response_cost"] > 0
+    assert response._hidden_params["response_cost"] == pytest.approx(
+        litellm.model_cost["staan/search"]["input_cost_per_query"]
+    )
+
+
+@pytest.mark.usefixtures("_local_model_cost_map")
+@pytest.mark.parametrize(
+    ("optional_params", "priced_model"),
+    [
+        (None, "staan/search"),
+        ({}, "staan/search"),
+        ({"extra_snippets": True}, "staan/search-enriched"),
+        ({"max_snippets": 3}, "staan/search-enriched"),
+        ({"max_snippets": 3, "extra_snippets": False}, "staan/search"),
+        ({"full_content": "markdown"}, "staan/search-enriched"),
+    ],
+    ids=["no-params", "base", "extra-snippets", "max-snippets", "snippets-disabled", "full-content"],
+)
+def test_staan_search_bills_the_enriched_tier_for_snippets_or_full_content(
+    optional_params: Mapping[str, object] | None, priced_model: str
+) -> None:
+    cost: Final = search_provider_cost_per_query(
+        model="staan/search", custom_llm_provider="staan", optional_params=optional_params
+    )
+
+    assert cost == pytest.approx((litellm.model_cost[priced_model]["input_cost_per_query"], 0.0))
+
+
+@pytest.mark.usefixtures("_local_model_cost_map")
 def test_search_bills_search_tool_input_cost_per_query(respx_mock: respx.MockRouter) -> None:
     respx_mock.post(EXA_SEARCH_URL).respond(json={"results": [{"title": "t", "url": "https://example.com"}]})
     map_price, _ = search_provider_cost_per_query(model="exa_ai/search", custom_llm_provider="exa_ai")
