@@ -3,7 +3,8 @@ import hashlib
 import json
 import os
 import time
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from typing import (
     TYPE_CHECKING,
@@ -87,8 +88,23 @@ _REQUEST_API_BASE_LOOKUP: Final[ContextVar[tuple[str, str | None] | None]] = Con
 )
 
 
+_UNFINISHED_API_BASE_LOOKUPS: Final[dict[tuple[int, str], "asyncio.Future[str | None]"]] = {}
+
+
 def _api_base_cache_key(access_token: str, endpoints: "GithubHostEndpoints") -> str:
     return hashlib.sha256(f"{endpoints.host}\n{access_token}".encode()).hexdigest()
+
+
+async def _alookup_api_base(access_token: str, endpoints: "GithubHostEndpoints") -> str | None:
+    """Run the lookup in a worker thread, sharing one unfinished lookup between the calls waiting on the same login."""
+    lookup_key: Final = (id(asyncio.get_running_loop()), _api_base_cache_key(access_token, endpoints))
+    unfinished: Final = _UNFINISHED_API_BASE_LOOKUPS.get(lookup_key)
+    if unfinished is not None:
+        return await asyncio.shield(unfinished)
+    lookup: Final = asyncio.ensure_future(asyncio.to_thread(_copilot_api_base_for_token, access_token, endpoints))
+    _UNFINISHED_API_BASE_LOOKUPS[lookup_key] = lookup
+    lookup.add_done_callback(lambda _finished: _UNFINISHED_API_BASE_LOOKUPS.pop(lookup_key, None))
+    return await asyncio.shield(lookup)
 
 
 def _copilot_api_base_for_token(access_token: str, endpoints: "GithubHostEndpoints") -> str | None:
@@ -222,17 +238,23 @@ class Authenticator:
             return looked_up
         return os.getenv("GITHUB_COPILOT_API_BASE") or endpoints.default_copilot_api_base
 
-    async def aresolve_api_base(self) -> None:
-        """Look up the Copilot endpoint in a worker thread and pin the outcome to this request, so the sync provider resolution that follows never does the lookup on the event loop."""
+    @asynccontextmanager
+    async def apinned_api_base(self) -> AsyncIterator[None]:
+        """Look up the Copilot endpoint in a worker thread and pin the outcome to the enclosed call, so the sync provider resolution inside it never does the lookup on the event loop."""
         from .github_host import github_host_endpoints, shared_login_github_host
 
         endpoints: Final = github_host_endpoints(shared_login_github_host())
         access_token: Final = self._stored_access_token()
         if access_token is None:
+            yield
             return
-        _ = _REQUEST_API_BASE_LOOKUP.set(None)
-        looked_up: Final = await asyncio.to_thread(_copilot_api_base_for_token, access_token, endpoints)
-        _ = _REQUEST_API_BASE_LOOKUP.set((_api_base_cache_key(access_token, endpoints), looked_up))
+        outer_lookup: Final = _REQUEST_API_BASE_LOOKUP.set(None)
+        try:
+            looked_up: Final = await _alookup_api_base(access_token, endpoints)
+            _ = _REQUEST_API_BASE_LOOKUP.set((_api_base_cache_key(access_token, endpoints), looked_up))
+            yield
+        finally:
+            _REQUEST_API_BASE_LOOKUP.reset(outer_lookup)
 
     def _stored_access_token(self) -> str | None:
         try:

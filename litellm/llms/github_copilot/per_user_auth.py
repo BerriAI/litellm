@@ -7,7 +7,8 @@ import asyncio
 import hmac
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import (
     Final,
@@ -878,15 +879,37 @@ def attach_github_copilot_user_session(
     _strip_caller_authorization(kwargs)
 
 
-def _is_github_copilot_call(kwargs: Mapping[str, object], model: object) -> bool:
-    return kwargs.get("custom_llm_provider") == _LLM_PROVIDER or (
+def _uses_shared_login_endpoint_lookup(kwargs: Mapping[str, object], model: object) -> bool:
+    from .app_auth import app_config
+
+    is_github_copilot: Final = kwargs.get("custom_llm_provider") == _LLM_PROVIDER or (
         isinstance(model, str) and model.startswith(f"{_LLM_PROVIDER}/")
     )
+    return (
+        is_github_copilot
+        and not kwargs.get("api_base")
+        and not kwargs.get("base_url")
+        and app_config(kwargs) is None
+        and not github_copilot_auth_mode(
+            kwargs.get("litellm_credential_name"), kwargs.get(GITHUB_COPILOT_AUTH_TYPE_KEY)
+        )
+    )
+
+
+@asynccontextmanager
+async def github_copilot_shared_login_api_base(kwargs: Mapping[str, object], model: object) -> AsyncIterator[None]:
+    """Resolve the shared login's Copilot endpoint off the event loop for the enclosed call."""
+    if not _uses_shared_login_endpoint_lookup(kwargs, model if model is not None else kwargs.get("model")):
+        yield
+        return
+    from .authenticator import Authenticator
+
+    async with Authenticator().apinned_api_base():
+        yield
 
 
 async def aattach_github_copilot_user_session(
     kwargs: dict[str, object],  # mutable-ok: kwargs is the request mutation channel
-    model: object = None,
 ) -> None:
     from .app_auth import APP_TOKEN_MANAGER, app_config
 
@@ -899,10 +922,6 @@ async def aattach_github_copilot_user_session(
     credential_name_obj: Final[object] = kwargs.get("litellm_credential_name")
     auth_type_obj: Final[object] = kwargs.get(GITHUB_COPILOT_AUTH_TYPE_KEY)
     if not github_copilot_auth_mode(credential_name_obj, auth_type_obj):
-        if _is_github_copilot_call(kwargs, model if model is not None else kwargs.get("model")):
-            from .authenticator import Authenticator
-
-            await Authenticator().aresolve_api_base()
         return
     if isinstance(kwargs.get(GITHUB_COPILOT_USER_SESSION_KWARG_KEY), GithubCopilotUserSession):
         return
