@@ -184,7 +184,7 @@ class BedrockMantleResponsesAPIConfig(BedrockMantleAuthMixin, OpenAIResponsesAPI
             aws_region_name,
             url,
             body,
-            {name: str(value) for name, value in self._aws_signer._filter_headers_for_aws_signature(unsigned).items()},
+            {name: str(value) for name, value in unsigned.items() if name.lower() == "content-type"},
         )
         return {**unsigned, **signed.headers}
 
