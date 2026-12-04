@@ -1,4 +1,5 @@
 import base64
+from typing import Final
 from unittest.mock import MagicMock
 
 import httpx
@@ -10,13 +11,13 @@ from litellm.llms.cloudflare.image_generation import CloudflareImageGenerationCo
 from litellm.types.utils import ImageResponse
 from litellm.utils import ProviderConfigManager, get_optional_params_image_gen
 
-MODEL = "@cf/black-forest-labs/flux-1-schnell"
-JPEG_BYTES = b"\xff\xd8\xff\xe0 not a real jpeg \xff\xd9"
-JPEG_B64 = base64.b64encode(JPEG_BYTES).decode("ascii")
+MODEL: Final = "@cf/black-forest-labs/flux-1-schnell"
+JPEG_BYTES: Final = b"\xff\xd8\xff\xe0 not a real jpeg \xff\xd9"
+JPEG_B64: Final = base64.b64encode(JPEG_BYTES).decode("ascii")
 
 
 def _config() -> CloudflareImageGenerationConfig:
-    config = ProviderConfigManager.get_provider_image_generation_config(
+    config: Final = ProviderConfigManager.get_provider_image_generation_config(
         model=MODEL, provider=litellm.LlmProviders.CLOUDFLARE
     )
     assert isinstance(config, CloudflareImageGenerationConfig)
@@ -24,8 +25,8 @@ def _config() -> CloudflareImageGenerationConfig:
 
 
 def _request_body(**call_params: object) -> dict[str, object]:
-    config = _config()
-    optional_params = get_optional_params_image_gen(
+    config: Final = _config()
+    optional_params: Final = get_optional_params_image_gen(
         model=MODEL, custom_llm_provider="cloudflare", provider_config=config, **call_params
     )
     return config.transform_image_generation_request(
@@ -68,8 +69,8 @@ def test_request_body_carries_only_workers_ai_fields(call_params, expected_body)
 
 
 def test_n_is_served_by_one_upstream_request_per_image():
-    config = _config()
-    optional_params = get_optional_params_image_gen(
+    config: Final = _config()
+    optional_params: Final = get_optional_params_image_gen(
         model=MODEL, custom_llm_provider="cloudflare", provider_config=config, n=3
     )
     assert config.get_request_count(MODEL, optional_params) == 3
@@ -98,7 +99,7 @@ def test_url_response_format_is_rejected_because_workers_ai_only_returns_base64(
 )
 def test_url_targets_the_workers_ai_run_endpoint_of_the_model(api_base, monkeypatch):
     monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "acct-123")
-    url = _config().get_complete_url(
+    url: Final = _config().get_complete_url(
         api_base=api_base, api_key=None, model=MODEL, optional_params={}, litellm_params={}
     )
     assert url == f"https://api.cloudflare.com/client/v4/accounts/acct-123/ai/run/{MODEL}"
@@ -112,8 +113,8 @@ def test_missing_account_id_and_api_base_is_reported(monkeypatch):
 
 def test_api_key_param_wins_over_environment_and_keeps_caller_headers(monkeypatch):
     monkeypatch.setenv("CLOUDFLARE_API_KEY", "from-env")
-    config = _config()
-    kwargs = {"model": MODEL, "messages": [], "optional_params": {}, "litellm_params": {}}
+    config: Final = _config()
+    kwargs: Final = {"model": MODEL, "messages": [], "optional_params": {}, "litellm_params": {}}
     assert config.validate_environment(headers={"x-trace": "1"}, api_key="from-param", **kwargs) == {
         "x-trace": "1",
         "Authorization": "Bearer from-param",
@@ -128,7 +129,7 @@ def test_missing_api_key_is_reported(monkeypatch):
 
 
 def test_json_envelope_image_is_returned_as_b64_json():
-    response = httpx.Response(
+    response: Final = httpx.Response(
         200,
         json={
             "result": {"image": JPEG_B64, "usage": {"neurons": 172.8}},
@@ -141,7 +142,7 @@ def test_json_envelope_image_is_returned_as_b64_json():
 
 
 def test_binary_image_body_is_base64_encoded():
-    response = httpx.Response(200, content=JPEG_BYTES, headers={"content-type": "image/jpeg"})
+    response: Final = httpx.Response(200, content=JPEG_BYTES, headers={"content-type": "image/jpeg"})
     assert [image.b64_json for image in _transform(response).data] == [JPEG_B64]
 
 
@@ -160,7 +161,7 @@ def test_response_without_an_image_raises_instead_of_returning_an_empty_result(r
 
 
 def test_response_without_an_image_reports_the_cloudflare_error_text():
-    response = httpx.Response(
+    response: Final = httpx.Response(
         200, json={"result": {}, "success": False, "errors": [{"code": 3030, "message": "prompt was flagged"}]}
     )
     with pytest.raises(BaseLLMException, match="prompt was flagged"):
