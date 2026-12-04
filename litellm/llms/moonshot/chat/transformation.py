@@ -3,7 +3,7 @@ Translates from OpenAI's `/v1/chat/completions` to Moonshot AI's `/v1/chat/compl
 """
 
 import re
-from collections.abc import Coroutine, Mapping
+from collections.abc import Coroutine, Mapping, Sequence
 from typing import Final, Literal, cast, overload
 
 import litellm
@@ -35,7 +35,10 @@ def _is_kimi_k3(model: str) -> bool:
 
 
 def _get(value: object, key: str) -> object:
-    return cast("Mapping[str, object]", value).get(key) if isinstance(value, Mapping) else None
+    if not isinstance(value, Mapping):
+        return None
+    mapping: Final[Mapping[object, object]] = value
+    return mapping.get(key)
 
 
 def _thinking_is_off(optional_params: Mapping[str, object]) -> bool:
@@ -45,17 +48,16 @@ def _thinking_is_off(optional_params: Mapping[str, object]) -> bool:
     )
 
 
-def _only_named_tool_required(optional_params: dict[str, object]) -> dict[str, object]:
+def _named_tool_as_required(optional_params: Mapping[str, object]) -> Mapping[str, object]:
     """Kimi K3 answers a named tool_choice with 400 "tool_choice 'specified' is incompatible with
     thinking enabled", so the same call is forced by offering only that tool with "required"."""
     name: Final = _get(_get(optional_params.get("tool_choice"), "function"), "name")
     tools: Final = optional_params.get("tools")
-    if not isinstance(name, str) or not isinstance(tools, list):
-        return optional_params
-    named_tools: Final = [tool for tool in cast("list[object]", tools) if _get(_get(tool, "function"), "name") == name]
-    if not named_tools:
-        return optional_params
-    return {**optional_params, "tools": named_tools, "tool_choice": "required"}
+    if not isinstance(name, str) or not isinstance(tools, Sequence):
+        return {}
+    offered: Final[Sequence[object]] = tools
+    named_tools: Final = list(filter(lambda tool: _get(_get(tool, "function"), "name") == name, offered))
+    return {"tools": named_tools, "tool_choice": "required"} if named_tools else {}
 
 
 class MoonshotChatConfig(OpenAIGPTConfig):
@@ -252,10 +254,16 @@ class MoonshotChatConfig(OpenAIGPTConfig):
         Returns:
             dict: The transformed request. Sent as the body of the API call.
         """
-        if _is_kimi_k3(model):
-            if self._named_tool_choice_conflicts_with_thinking and not _thinking_is_off(optional_params):
-                optional_params = _only_named_tool_required(optional_params)
-        elif optional_params.get("tool_choice", None) == "required":
+        is_k3: Final = _is_kimi_k3(model)
+        rewrites_named_tool_choice: Final = (
+            is_k3 and self._named_tool_choice_conflicts_with_thinking and not _thinking_is_off(optional_params)
+        )
+        request_params: Final = (
+            {**optional_params, **_named_tool_as_required(optional_params)}
+            if rewrites_named_tool_choice
+            else optional_params
+        )
+        if not is_k3 and optional_params.get("tool_choice", None) == "required":
             messages = self._add_tool_choice_required_message(
                 messages=messages,
                 optional_params=optional_params,
@@ -269,7 +277,7 @@ class MoonshotChatConfig(OpenAIGPTConfig):
         return super().transform_request(
             model=model,
             messages=messages,
-            optional_params=optional_params,
+            optional_params=request_params,
             litellm_params=litellm_params,
             headers=headers,
         )
