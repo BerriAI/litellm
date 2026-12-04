@@ -16,6 +16,10 @@ SETUPS_WITHOUT_PROMPT_CACHING: Final = with_expected_failures(
             "Codex sends no cache breakpoints, and LiteLLM adds no Bedrock cachePoint for Claude unless the"
             " deployment sets cache_control_injection_points."
         ),
+        "claude_azure_ai": (
+            "Codex sends no cache breakpoints, and LiteLLM adds no cache_control for Claude on Azure AI Foundry unless"
+            " prompt caching is turned on for the key or deployment."
+        ),
     }
 )
 

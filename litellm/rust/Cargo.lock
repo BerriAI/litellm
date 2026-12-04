@@ -9,6 +9,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "aead"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d122413f284cf2d62fb1b7db97e02edb8cda96d769b16e443a4f6195e35662b0"
+dependencies = [
+ "crypto-common 0.1.7",
+ "generic-array",
+]
+
+[[package]]
 name = "aes"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -17,6 +27,20 @@ dependencies = [
  "cfg-if",
  "cipher",
  "cpufeatures 0.2.17",
+]
+
+[[package]]
+name = "aes-gcm"
+version = "0.10.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "831010a0f742e1209b3bcea8fab6a8e149051ba6099432c8cb2cc117dec3ead1"
+dependencies = [
+ "aead",
+ "aes",
+ "cipher",
+ "ctr",
+ "ghash",
+ "subtle",
 ]
 
 [[package]]
@@ -86,9 +110,9 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "arc-swap"
-version = "1.9.2"
+version = "1.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c049c0be4daef0b145cb3555416b3b8ef5b7888a38aea1a3a155801fe7b0810b"
+checksum = "84a22b5d51209f6de83d37a0b33d320acb8da88823e42a94c075140708f032a5"
 dependencies = [
  "rustversion",
 ]
@@ -1321,6 +1345,7 @@ checksum = "773f3b9af64447d2ce9850330c473515014aa235e6a783b02db81ff39e4a3dad"
 dependencies = [
  "crypto-common 0.1.7",
  "inout",
+ "zeroize",
 ]
 
 [[package]]
@@ -1639,6 +1664,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
 dependencies = [
  "hybrid-array",
+]
+
+[[package]]
+name = "crypto_secretbox"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b9d6cf87adf719ddf43a805e92c6870a531aedda35ff640442cbaf8674e141e1"
+dependencies = [
+ "aead",
+ "cipher",
+ "generic-array",
+ "poly1305",
+ "salsa20",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "ctr"
+version = "0.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0369ee1ad671834580515889b80f2ea915f23b8be8d0daa4bbaf2ac5c7590835"
+dependencies = [
+ "cipher",
 ]
 
 [[package]]
@@ -2442,6 +2491,16 @@ dependencies = [
  "r-efi 6.0.0",
  "rand_core 0.10.1",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "ghash"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0d8a4362ccb29cb0b265253fb0a2728f592895ee6854fd9bc13f2ffda266ff1"
+dependencies = [
+ "opaque-debug",
+ "polyval",
 ]
 
 [[package]]
@@ -3374,6 +3433,7 @@ version = "11.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e75fe14a82d81e5f5af639997db37d8b96045938a7ac6ab18cdbe1c7467e05e1"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.22.1",
  "ed25519-dalek",
  "getrandom 0.2.17",
@@ -3445,6 +3505,25 @@ name = "litellm"
 version = "0.0.1"
 
 [[package]]
+name = "litellm-at-rest"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "base64 0.22.1",
+ "crypto_secretbox",
+ "getrandom 0.3.4",
+ "hmac 0.12.1",
+ "litellm-secret-value",
+ "rstest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "veil",
+ "zeroize",
+]
+
+[[package]]
 name = "litellm-auth"
 version = "0.1.0"
 dependencies = [
@@ -3461,6 +3540,7 @@ version = "0.1.0"
 dependencies = [
  "aws-config",
  "aws-credential-types",
+ "aws-lc-rs",
  "aws-runtime",
  "aws-sdk-sts",
  "aws-sigv4",
@@ -3473,6 +3553,7 @@ dependencies = [
  "litellm-auth-types",
  "litellm-error",
  "litellm-http",
+ "litellm-llms-types",
  "litellm-secret-value",
  "litellm-secrets",
  "moka",
@@ -3480,7 +3561,6 @@ dependencies = [
  "rstest",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -3493,9 +3573,11 @@ name = "litellm-auth-azure"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "aws-lc-rs",
  "azure_core",
  "azure_identity",
  "futures-util",
+ "hex",
  "litellm-auth-types",
  "litellm-env",
  "litellm-error",
@@ -3509,7 +3591,6 @@ dependencies = [
  "rstest",
  "rustls",
  "serde_json",
- "sha2 0.10.9",
  "strum",
  "tempfile",
  "thiserror 2.0.21",
@@ -3523,6 +3604,7 @@ dependencies = [
 name = "litellm-auth-gcp"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "axum",
  "base64 0.22.1",
  "gcp_auth",
@@ -3546,7 +3628,6 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "shlex 2.0.1",
  "strum",
  "tempfile",
@@ -3691,6 +3772,7 @@ dependencies = [
  "litellm-cache-testing",
  "litellm-error",
  "litellm-http",
+ "litellm-python-compat",
  "qdrant-client",
  "reqwest",
  "rstest",
@@ -3702,6 +3784,20 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "uuid",
+]
+
+[[package]]
+name = "litellm-cache-redis"
+version = "0.1.0"
+dependencies = [
+ "litellm-cache",
+ "litellm-cache-response",
+ "litellm-redis-client",
+ "litellm-redis-testing",
+ "litellm-redis-types",
+ "rstest",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -3748,6 +3844,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "litellm-call-scope"
+version = "0.1.0"
+dependencies = [
+ "rstest",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "litellm-callbacks"
 version = "0.1.0"
 dependencies = [
@@ -3765,7 +3870,9 @@ dependencies = [
 name = "litellm-callbacks-budgets"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "futures-util",
+ "hex",
  "litellm-callbacks",
  "litellm-circuit-breaker",
  "litellm-coroutine",
@@ -3778,7 +3885,6 @@ dependencies = [
  "rstest",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "strum",
  "thiserror 2.0.21",
  "tokio",
@@ -3814,12 +3920,14 @@ dependencies = [
  "litellm-python-compat",
  "litellm-redis-client",
  "litellm-redis-store",
+ "litellm-tracing",
  "parking_lot",
  "rstest",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -3834,6 +3942,8 @@ dependencies = [
  "litellm-python-compat",
  "litellm-redis-client",
  "litellm-redis-store",
+ "litellm-redis-testing",
+ "litellm-secret-value",
  "rstest",
  "serde",
  "serde_json",
@@ -3842,6 +3952,24 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "litellm-callbacks-prometheus"
+version = "0.1.0"
+dependencies = [
+ "indexmap 2.14.0",
+ "litellm-callbacks",
+ "litellm-callbacks-prometheus",
+ "litellm-python-compat",
+ "memmap2",
+ "rstest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "strum",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3865,6 +3993,7 @@ dependencies = [
 name = "litellm-callbacks-s3-log"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.22.1",
  "bytes",
  "futures-util",
@@ -3893,31 +4022,13 @@ dependencies = [
 name = "litellm-callbacks-spend-log"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
- "fancy-regex 0.19.2",
- "litellm-python-compat",
- "litellm-redaction",
- "num-traits",
- "regex",
- "rstest",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 2.0.21",
- "veil",
-]
-
-[[package]]
-name = "litellm-callbacks-spend-logger"
-version = "0.1.0"
-dependencies = [
  "chrono",
  "futures-util",
  "litellm-callbacks",
  "litellm-callbacks-budgets",
- "litellm-callbacks-spend-log",
  "litellm-coroutine",
  "litellm-db",
+ "litellm-host",
  "litellm-python-compat",
  "litellm-redaction",
  "litellm-redis-client",
@@ -3925,6 +4036,7 @@ dependencies = [
  "litellm-redis-testing",
  "litellm-repositories",
  "litellm-secret-value",
+ "litellm-spend-log-row",
  "litellm-spend-log-writer",
  "rstest",
  "serde",
@@ -3940,6 +4052,14 @@ name = "litellm-circuit-breaker"
 version = "0.1.0"
 dependencies = [
  "proptest",
+ "rstest",
+]
+
+[[package]]
+name = "litellm-claude"
+version = "0.1.0"
+dependencies = [
+ "hex",
  "rstest",
 ]
 
@@ -3962,6 +4082,7 @@ dependencies = [
  "struct-field-names-as-array",
  "strum",
  "thiserror 2.0.21",
+ "url",
  "veil",
 ]
 
@@ -3995,6 +4116,7 @@ dependencies = [
  "litellm-error",
  "litellm-llms-types",
  "litellm-redaction",
+ "parking_lot",
  "rstest",
  "serde",
  "serde_json",
@@ -4122,21 +4244,37 @@ dependencies = [
 name = "litellm-gateway"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "axum",
+ "chrono",
  "envy",
  "flate2",
  "futures-util",
  "http-body-util",
  "hyper-util",
  "jiff",
+ "jsonwebtoken",
+ "litellm-at-rest",
+ "litellm-auth",
+ "litellm-auth-aws",
  "litellm-auth-store",
+ "litellm-cache-redis",
+ "litellm-cache-response",
+ "litellm-call-scope",
  "litellm-callbacks",
+ "litellm-callbacks-budgets",
  "litellm-callbacks-model-capacity",
  "litellm-callbacks-parallel-request-limiter",
+ "litellm-callbacks-prometheus",
+ "litellm-callbacks-s3-log",
+ "litellm-callbacks-spend-log",
  "litellm-circuit-breaker",
+ "litellm-claude",
  "litellm-config",
  "litellm-config-load",
  "litellm-core-utils",
+ "litellm-coroutine",
+ "litellm-cost",
  "litellm-db",
  "litellm-db-resolve",
  "litellm-db-testing",
@@ -4147,14 +4285,16 @@ dependencies = [
  "litellm-gateway-auth-core",
  "litellm-gateway-forward",
  "litellm-gateway-inference",
+ "litellm-host",
  "litellm-http",
  "litellm-inference",
  "litellm-inference-messages",
  "litellm-license",
- "litellm-llms",
  "litellm-llms-types",
  "litellm-model-catalog",
+ "litellm-model-catalog-refresh",
  "litellm-python-compat",
+ "litellm-redaction",
  "litellm-redis-client",
  "litellm-redis-connect",
  "litellm-redis-resolve",
@@ -4165,11 +4305,16 @@ dependencies = [
  "litellm-router-core",
  "litellm-secret-value",
  "litellm-secrets",
+ "litellm-spend-log-row",
+ "litellm-spend-log-writer",
+ "litellm-standard-logging",
  "litellm-token-counter",
  "litellm-tracing",
  "litellm-yaml",
+ "moka",
  "parking_lot",
  "rand 0.8.7",
+ "rcgen",
  "rstest",
  "rustls",
  "serde",
@@ -4180,9 +4325,11 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tower",
  "tower-http",
  "tracing",
+ "url",
  "uuid",
  "wiremock",
  "zstd",
@@ -4194,11 +4341,14 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "jiff",
+ "jsonwebtoken",
+ "litellm-config",
  "litellm-error",
  "litellm-gateway-auth-core",
  "litellm-secret-value",
  "rstest",
  "serde",
+ "serde_json",
  "strum",
  "thiserror 2.0.21",
  "tokio",
@@ -4210,22 +4360,26 @@ dependencies = [
 name = "litellm-gateway-auth-core"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.22.1",
+ "fancy-regex 0.19.2",
+ "hex",
  "http 1.4.2",
  "jiff",
  "jsonwebtoken",
  "litellm-config",
  "litellm-fnmatch",
  "litellm-python-compat",
+ "litellm-router-types",
  "litellm-secret-value",
  "litellm-starlette",
  "rstest",
  "serde_json",
- "sha2 0.10.9",
  "strum",
  "subtle",
  "thiserror 2.0.21",
  "tokio",
+ "veil",
 ]
 
 [[package]]
@@ -4257,17 +4411,21 @@ dependencies = [
 name = "litellm-gateway-inference"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "axum",
  "bytes",
  "futures-util",
  "http-body 1.1.0",
+ "jiff",
  "litellm-auth",
  "litellm-cache",
  "litellm-cache-memory",
  "litellm-cache-response",
+ "litellm-call-scope",
  "litellm-callbacks",
  "litellm-config",
  "litellm-core-utils",
+ "litellm-cost",
  "litellm-error",
  "litellm-framer",
  "litellm-gateway",
@@ -4281,6 +4439,7 @@ dependencies = [
  "litellm-inference-ocr",
  "litellm-llms",
  "litellm-llms-types",
+ "litellm-model-catalog",
  "litellm-python-compat",
  "litellm-redis-client",
  "litellm-redis-store",
@@ -4289,7 +4448,10 @@ dependencies = [
  "litellm-router-types",
  "litellm-secret-value",
  "litellm-secrets",
+ "litellm-standard-logging",
+ "litellm-token-counter",
  "parking_lot",
+ "regex",
  "rstest",
  "serde",
  "serde_json",
@@ -4300,6 +4462,8 @@ dependencies = [
  "tower",
  "tower-http",
  "tracing",
+ "uuid",
+ "veil",
  "wiremock",
 ]
 
@@ -4328,21 +4492,10 @@ dependencies = [
  "futures-util",
  "http 1.4.2",
  "litellm-host",
- "litellm-host-native",
+ "litellm-host-rust",
  "rstest",
  "serde_json",
  "thiserror 2.0.21",
- "tokio",
-]
-
-[[package]]
-name = "litellm-host-native"
-version = "0.1.0"
-dependencies = [
- "futures-util",
- "litellm-host",
- "rstest",
- "serde_json",
  "tokio",
 ]
 
@@ -4363,6 +4516,17 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "litellm-host-rust"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "litellm-host",
+ "rstest",
+ "serde_json",
  "tokio",
 ]
 
@@ -4438,7 +4602,7 @@ dependencies = [
  "litellm-core-utils",
  "litellm-error",
  "litellm-host",
- "litellm-host-native",
+ "litellm-host-rust",
  "litellm-http",
  "litellm-inference",
  "litellm-inference-testing",
@@ -4470,18 +4634,20 @@ dependencies = [
  "litellm-cache",
  "litellm-cache-memory",
  "litellm-cache-response",
+ "litellm-call-scope",
  "litellm-core-utils",
  "litellm-cost",
  "litellm-env",
  "litellm-error",
  "litellm-framer",
  "litellm-host",
- "litellm-host-native",
+ "litellm-host-rust",
  "litellm-http",
  "litellm-inference",
  "litellm-inference-testing",
  "litellm-llms",
  "litellm-llms-types",
+ "litellm-model-catalog",
  "litellm-python-compat",
  "litellm-redaction",
  "litellm-router-types",
@@ -4493,6 +4659,7 @@ dependencies = [
  "rstest",
  "serde",
  "serde_json",
+ "strum",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -4513,7 +4680,7 @@ dependencies = [
  "litellm-core-utils",
  "litellm-error",
  "litellm-host",
- "litellm-host-native",
+ "litellm-host-rust",
  "litellm-http",
  "litellm-inference",
  "litellm-inference-testing",
@@ -4548,7 +4715,7 @@ dependencies = [
  "litellm-core-utils",
  "litellm-error",
  "litellm-host",
- "litellm-host-native",
+ "litellm-host-rust",
  "litellm-http",
  "litellm-inference",
  "litellm-inference-testing",
@@ -4693,9 +4860,9 @@ dependencies = [
  "indexmap 2.14.0",
  "jiff",
  "jsonschema",
- "litellm-auth-aws",
  "litellm-cost",
  "litellm-error",
+ "litellm-llms-types",
  "litellm-python-compat",
  "macro_rules_attribute",
  "rstest",
@@ -4721,6 +4888,7 @@ dependencies = [
  "litellm-auth-types",
  "litellm-error",
  "litellm-http",
+ "litellm-model-catalog",
  "litellm-s3",
  "litellm-secret-value",
  "percent-encoding",
@@ -4750,10 +4918,10 @@ dependencies = [
  "litellm-auth",
  "litellm-auth-aws",
  "litellm-auth-azure",
- "litellm-auth-gcp",
  "litellm-auth-store",
  "litellm-cache",
  "litellm-cache-response",
+ "litellm-call-scope",
  "litellm-callbacks",
  "litellm-callbacks-budgets",
  "litellm-callbacks-legacy-python",
@@ -4762,8 +4930,8 @@ dependencies = [
  "litellm-callbacks-python",
  "litellm-callbacks-s3-log",
  "litellm-callbacks-spend-log",
- "litellm-callbacks-spend-logger",
  "litellm-circuit-breaker",
+ "litellm-claude",
  "litellm-config",
  "litellm-core-utils",
  "litellm-coroutine",
@@ -4801,6 +4969,7 @@ dependencies = [
  "litellm-secrets-aws",
  "litellm-secrets-types",
  "litellm-spend-clickhouse",
+ "litellm-spend-log-row",
  "litellm-spend-log-writer",
  "litellm-storage-clickhouse",
  "litellm-token-counter",
@@ -4851,8 +5020,11 @@ version = "0.1.0"
 dependencies = [
  "aho-corasick",
  "fancy-regex 0.19.2",
+ "proptest",
  "regex",
+ "regex-automata",
  "rstest",
+ "serde_json",
 ]
 
 [[package]]
@@ -4886,6 +5058,7 @@ dependencies = [
  "litellm-auth-azure",
  "litellm-auth-gcp",
  "litellm-auth-types",
+ "litellm-call-scope",
  "litellm-circuit-breaker",
  "litellm-env",
  "litellm-error",
@@ -4939,7 +5112,9 @@ dependencies = [
  "jiff",
  "litellm-cache",
  "litellm-cache-memory",
+ "litellm-call-scope",
  "litellm-circuit-breaker",
+ "litellm-config",
  "litellm-python-compat",
  "litellm-redis-client",
  "litellm-redis-testing",
@@ -4948,6 +5123,7 @@ dependencies = [
  "parking_lot",
  "rstest",
  "serde",
+ "serde_json",
  "sha2 0.10.9",
  "strum",
  "thiserror 2.0.21",
@@ -4961,6 +5137,7 @@ dependencies = [
 name = "litellm-redis-testing"
 version = "0.1.0"
 dependencies = [
+ "litellm-call-scope",
  "pkcs8",
  "rcgen",
  "tempfile",
@@ -4984,6 +5161,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "jiff",
+ "litellm-call-scope",
  "litellm-core-utils",
  "litellm-db",
  "litellm-error",
@@ -4992,7 +5170,9 @@ dependencies = [
  "rstest",
  "serde",
  "serde_json",
+ "serde_with",
  "sqlx",
+ "strum",
  "tokio",
  "tracing",
  "uuid",
@@ -5006,6 +5186,8 @@ dependencies = [
  "arc-swap",
  "jiff",
  "litellm-cache",
+ "litellm-core-utils",
+ "litellm-llms-types",
  "litellm-python-compat",
  "litellm-router-types",
  "parking_lot",
@@ -5260,16 +5442,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "litellm-spend-log-row"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.22.1",
+ "fancy-regex 0.19.2",
+ "hex",
+ "litellm-python-compat",
+ "litellm-redaction",
+ "litellm-standard-logging",
+ "num-traits",
+ "regex",
+ "rstest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "veil",
+]
+
+[[package]]
 name = "litellm-spend-log-writer"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "litellm-callbacks-spend-log",
  "litellm-db",
  "litellm-error",
  "litellm-python-compat",
  "litellm-repositories",
  "litellm-secret-value",
+ "litellm-spend-log-row",
  "rstest",
  "serde",
  "serde_json",
@@ -5284,9 +5486,13 @@ dependencies = [
 name = "litellm-standard-logging"
 version = "0.1.0"
 dependencies = [
+ "litellm-python-compat",
+ "regex",
  "rstest",
  "serde",
  "serde_json",
+ "strum",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -5500,6 +5706,15 @@ name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+
+[[package]]
+name = "memmap2"
+version = "0.9.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6b0ca1155a9ecc25aa12e8313a119f32edf0255fea2f44839c4ac0a12b2ac157"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "micromap"
@@ -5794,6 +6009,12 @@ name = "oorandom"
 version = "11.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
+
+[[package]]
+name = "opaque-debug"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 
 [[package]]
 name = "openssl-probe"
@@ -6133,6 +6354,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "51bae2ac328883f7acdfea3d66a7c35751187f870bc81f94563733a154d7a670"
 dependencies = [
  "plotters-backend",
+]
+
+[[package]]
+name = "poly1305"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8159bd90725d2df49889a078b54f4f79e87f1f8a8444194cdca81d38f5393abf"
+dependencies = [
+ "cpufeatures 0.2.17",
+ "opaque-debug",
+ "universal-hash",
+]
+
+[[package]]
+name = "polyval"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d1fe60d06143b2430aa532c94cfe9e29783047f06c0d7fd359a9a51b729fa25"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "opaque-debug",
+ "universal-hash",
 ]
 
 [[package]]
@@ -8588,6 +8832,16 @@ name = "unicode_categories"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39ec24b3121d976906ece63c9daad25b85969647682eee313cb5779fdd69e14e"
+
+[[package]]
+name = "universal-hash"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc1de2c688dc15305988b563c3854064043356019f97a4b46276fe734c4f07ea"
+dependencies = [
+ "crypto-common 0.1.7",
+ "subtle",
+]
 
 [[package]]
 name = "unsafe-libyaml"

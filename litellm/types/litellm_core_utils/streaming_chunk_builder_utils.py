@@ -1,3 +1,5 @@
+from collections.abc import Sequence
+
 from typing_extensions import ReadOnly, TypedDict
 
 from ..utils import CompletionTokensDetails, PromptTokensDetailsWrapper, ServerToolUse
@@ -16,3 +18,4 @@ class UsagePerChunk(TypedDict):
     cost: float | None
     inference_geo: str | None
     speed: str | None
+    iterations: ReadOnly[Sequence[object] | None]

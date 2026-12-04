@@ -7,6 +7,7 @@ durations. During-call (moderation) guardrails run concurrently with the LLM
 call and are excluded so they don't inflate the overhead.
 """
 
+from datetime import datetime, timezone
 from unittest.mock import MagicMock
 
 import pytest
@@ -14,6 +15,7 @@ from prometheus_client import REGISTRY
 
 from litellm.integrations.prometheus import PrometheusLogger
 from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.integrations.prometheus import UserAPIKeyLabelValues
 from litellm.types.utils import StandardLoggingPayload
 
 
@@ -210,6 +212,79 @@ def test_overhead_with_guardrails_recorded_when_sdk_overhead_is_zero(monkeypatch
     assert abs(observed - 0.1) < 1e-6
 
 
+@pytest.mark.parametrize(
+    ("hidden_params", "overhead_starts_at_proxy_receive", "expected_seconds"),
+    [
+        pytest.param({"litellm_overhead_time_ms": 300.0}, True, 0.4, id="receive_anchored_overhead_spans_pre_call"),
+        pytest.param({"litellm_overhead_time_ms": 100.0}, False, 0.4, id="sdk_anchored_overhead_adds_pre_call"),
+        pytest.param({}, True, 0.3, id="no_overhead_keeps_pre_call"),
+    ],
+)
+def test_overhead_with_guardrails_counts_pre_call_guardrail_time_once(
+    monkeypatch, hidden_params, overhead_starts_at_proxy_receive, expected_seconds
+):
+    """A 200 ms pre_call guardrail inside a receive-anchored overhead is not added a second time."""
+    _patch_label_factory(monkeypatch)
+    logger = PrometheusLogger()
+    mock_metric = MagicMock()
+    logger.litellm_overhead_with_guardrails_latency_metric = mock_metric
+
+    payload = StandardLoggingPayload(
+        hidden_params=hidden_params,
+        guardrail_information=[
+            {"guardrail_mode": GuardrailEventHooks.pre_call, "duration": 0.2},
+            {"guardrail_mode": GuardrailEventHooks.post_call, "duration": 0.1},
+        ],
+    )
+    logger._set_overhead_with_guardrails_metric(
+        payload,
+        enum_values=MagicMock(),
+        label_context=MagicMock(),
+        overhead_starts_at_proxy_receive=overhead_starts_at_proxy_receive,
+    )
+
+    observed = mock_metric.labels.return_value.observe.call_args[0][0]
+    assert observed == pytest.approx(expected_seconds)
+
+
+def test_success_metrics_count_pre_call_guardrail_once_for_a_proxy_request():
+    """A request stamped with litellm_received_at reports overhead plus post_call time only."""
+    logger = PrometheusLogger()
+    request_kwargs = {
+        "litellm_params": {
+            "metadata": {"litellm_received_at": datetime(2026, 1, 1, tzinfo=timezone.utc)},
+            "custom_llm_provider": "openai",
+        },
+        "model": "gpt-4o",
+        "standard_logging_object": {
+            "api_base": "https://api.openai.com",
+            "hidden_params": {"additional_headers": None, "litellm_overhead_time_ms": 300.0},
+            "metadata": {"user_api_key_hash": "test-key"},
+            "model": "gpt-4o",
+            "response_cost": 0.001,
+            "guardrail_information": [
+                {"guardrail_mode": GuardrailEventHooks.pre_call, "duration": 0.2},
+                {"guardrail_mode": GuardrailEventHooks.post_call, "duration": 0.1},
+            ],
+        },
+    }
+
+    logger.set_llm_deployment_success_metrics(
+        request_kwargs=request_kwargs,
+        start_time=datetime(2026, 1, 1, 0, 0, 0),
+        end_time=datetime(2026, 1, 1, 0, 0, 1),
+        enum_values=UserAPIKeyLabelValues(hashed_api_key="test-key", requested_model="gpt-4o"),
+    )
+
+    sums = [
+        sample.value
+        for metric in REGISTRY.collect()
+        for sample in metric.samples
+        if sample.name == "litellm_overhead_with_guardrails_latency_metric_sum"
+    ]
+    assert sums == [pytest.approx(0.4)]
+
+
 def test_overhead_with_guardrails_skipped_when_no_overhead_and_no_guardrails(monkeypatch):
     """Nothing to record -> the metric is not touched."""
     _patch_label_factory(monkeypatch)
@@ -236,3 +311,39 @@ def test_overhead_with_guardrails_metric_is_registered():
         if name.startswith("litellm_overhead_with_guardrails_latency_metric")
     ]
     assert registered, "litellm_overhead_with_guardrails_latency_metric not registered"
+
+
+@pytest.mark.parametrize(
+    ("llm_call_started_at", "expected_seconds"),
+    [
+        pytest.param(1000.5, 0.4, id="start_time_splits_pre_and_post_runs"),
+        pytest.param(None, 0.6, id="unknown_llm_call_start_keeps_both_runs"),
+    ],
+)
+def test_guardrail_configured_for_both_modes_keeps_its_post_call_time(
+    monkeypatch, llm_call_started_at, expected_seconds
+):
+    """A guardrail with mode [pre_call, post_call] logs both modes on each run, so its start time tells them apart."""
+    _patch_label_factory(monkeypatch)
+    logger = PrometheusLogger()
+    mock_metric = MagicMock()
+    logger.litellm_overhead_with_guardrails_latency_metric = mock_metric
+    both_modes = [GuardrailEventHooks.pre_call, GuardrailEventHooks.post_call]
+
+    payload = StandardLoggingPayload(
+        hidden_params={"litellm_overhead_time_ms": 300.0},
+        guardrail_information=[
+            {"guardrail_mode": both_modes, "duration": 0.2, "start_time": 1000.0},
+            {"guardrail_mode": both_modes, "duration": 0.1, "start_time": 1001.0},
+        ],
+    )
+    logger._set_overhead_with_guardrails_metric(
+        payload,
+        enum_values=MagicMock(),
+        label_context=MagicMock(),
+        overhead_starts_at_proxy_receive=True,
+        llm_call_started_at=llm_call_started_at,
+    )
+
+    observed = mock_metric.labels.return_value.observe.call_args[0][0]
+    assert observed == pytest.approx(expected_seconds)

@@ -269,7 +269,7 @@ pub struct JwtAuthSettings {
     pub additional_fields: AdditionalFields,
 }
 
-fn owned(values: &[&str]) -> Box<[String]> {
+fn to_owned_strings(values: &[&str]) -> Box<[String]> {
     values.iter().map(|value| (*value).to_owned()).collect()
 }
 
@@ -277,7 +277,7 @@ impl Default for JwtAuthSettings {
     fn default() -> Self {
         Self {
             admin_jwt_scope: "litellm_proxy_admin".to_owned(),
-            admin_allowed_routes: owned(&[
+            admin_allowed_routes: to_owned_strings(&[
                 "management_routes",
                 "spend_tracking_routes",
                 "global_spend_tracking_routes",
@@ -287,7 +287,7 @@ impl Default for JwtAuthSettings {
             team_id_upsert: false,
             team_ids_jwt_field: None,
             upsert_sso_user_to_team: false,
-            team_allowed_routes: owned(&[
+            team_allowed_routes: to_owned_strings(&[
                 "openai_routes",
                 "info_routes",
                 "mcp_routes",
@@ -318,7 +318,7 @@ impl Default for JwtAuthSettings {
             audience: None,
             public_key_ttl: 600.0,
             public_key_stale_ttl: 3600.0,
-            public_allowed_routes: owned(&["public_routes"]),
+            public_allowed_routes: to_owned_strings(&["public_routes"]),
             enforce_rbac: false,
             roles_jwt_field: None,
             role_mappings: None,
