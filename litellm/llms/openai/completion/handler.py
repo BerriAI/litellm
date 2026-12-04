@@ -377,7 +377,7 @@ class OpenAITextCompletionStream:
     async def __anext__(self) -> ModelResponseStream:
         return await anext(self._chunks)
 
-    def record_partial_usage_for_failure(self) -> None:
+    def record_streamed_usage_for_failure(self) -> None:
         if self._serving is None:
             return
-        self._serving.record_partial_usage_for_failure()
+        self._serving.record_streamed_usage_for_failure()

@@ -6123,7 +6123,7 @@ class ProxyLogging:
         recorder: Final = ProxyLogging._partial_usage_recorder(stream)
         if recorder is None:
             return
-        await offload_token_count(recorder.record_partial_usage_for_failure)()
+        await offload_token_count(recorder.record_streamed_usage_for_failure)()
 
     @staticmethod
     def _partial_usage_recorder(stream: object) -> RecordsPartialStreamUsage | None:

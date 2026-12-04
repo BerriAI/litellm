@@ -49,10 +49,10 @@ class TextCompletionStreamWrapper:
             and stream_options.get("include_usage", False) is True
         )
 
-    def record_partial_usage_for_failure(self) -> None:
+    def record_streamed_usage_for_failure(self) -> None:
         if self.source_stream is None:
             return
-        self.source_stream.record_partial_usage_for_failure()
+        self.source_stream.record_streamed_usage_for_failure()
 
     def __iter__(self):
         return self

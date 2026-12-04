@@ -2816,7 +2816,7 @@ class CustomStreamWrapper:
             if self._should_fail_on_clean_eof():
                 error: Final = self._stream_eof_error()
                 eof_traceback: Final = traceback.format_exc()
-                self.record_partial_usage_for_failure()
+                self._record_partial_usage_for_failure()
                 threading.Thread(
                     target=_with_agent_context(self.logging_obj.failure_handler),
                     args=(error, eof_traceback),
@@ -2910,7 +2910,7 @@ class CustomStreamWrapper:
         except Exception as e:
             surfaced_error: Final = self._surfaced_error(e)
             traceback_exception: Final = traceback.format_exc()
-            self.record_partial_usage_for_failure()
+            self._record_partial_usage_for_failure()
             # LOG FAILURE - handle streaming failure logging in the _next_ object, remove `handle_failure` once it's deprecated
             threading.Thread(
                 target=_with_agent_context(self.logging_obj.failure_handler),
@@ -3154,7 +3154,7 @@ class CustomStreamWrapper:
         self._handle_stream_fallback_error(surfaced_error)
 
     def _dispatch_stream_failure(self, e: Exception, traceback_exception: str) -> None:
-        self.record_partial_usage_for_failure()
+        self._record_partial_usage_for_failure()
         self._failure_logging = asyncio.create_task(
             self.logging_obj.dispatch_attempt_failure_handlers(e, traceback_exception)
         )
@@ -3191,7 +3191,12 @@ class CustomStreamWrapper:
         backfill_missing_cache_usage_fields(usage)
         return partial
 
-    def record_partial_usage_for_failure(self) -> None:
+    def record_streamed_usage_for_failure(self) -> None:
+        if self.has_dispatched_failure_logging:
+            return
+        self._record_partial_usage_for_failure()
+
+    def _record_partial_usage_for_failure(self) -> None:
         """
         A stream that breaks mid-flight still billed the provider for the chunks
         already delivered. Recover that partial usage from the chunks seen so
