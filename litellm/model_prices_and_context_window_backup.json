@@ -80579,7 +80579,6 @@
         "source": "https://butlercompute.com/models/",
         "supported_endpoints": [
             "/v1/decisions",
-            "/v1/rerank",
             "/v1/systemone"
         ],
         "supports_vision": true
