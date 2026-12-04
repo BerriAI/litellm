@@ -3256,6 +3256,31 @@ def tool_reference_parts_as_text_in_tool_messages(
     return [_tool_reference_parts_as_text(message) for message in messages]
 
 
+def _is_text_or_tool_reference_part(part: object) -> bool:
+    return is_tool_reference_part(part) or _part_text_value(part) is not None
+
+
+def _tool_result_holds_only_text_and_references(message: Mapping[str, object]) -> bool:
+    content: Final = as_object_list(message.get("content")) or ()
+    return all(map(_is_text_or_tool_reference_part, content))
+
+
+def _tool_reference_result_as_str(message: AllMessageValues) -> AllMessageValues:
+    text: Final = tool_reference_result_text(message)
+    if text is None or not _tool_result_holds_only_text_and_references(message):
+        return _tool_reference_parts_as_text(message)
+    rewritten: Final = {**message, "content": text}
+    return cast(AllMessageValues, rewritten)  # cast-ok: dict spread keeps the tool message keys
+
+
+def tool_reference_results_as_str_in_tool_messages(
+    messages: list[AllMessageValues],  # mutable-ok: message pipelines type messages as mutable lists
+) -> list[AllMessageValues]:  # mutable-ok: message pipelines type messages as mutable lists
+    if not any(_tool_message_carries_tool_reference(message) for message in messages):
+        return messages
+    return [_tool_reference_result_as_str(message) for message in messages]
+
+
 INSTRUCTION_MESSAGE_ROLES: Final = frozenset({"system", "developer"})
 
 

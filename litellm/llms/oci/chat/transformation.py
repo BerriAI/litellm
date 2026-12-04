@@ -21,7 +21,7 @@ from litellm._logging import verbose_logger
 from litellm.constants import DEFAULT_OCI_CHAT_MAX_TOKENS
 from litellm.litellm_core_utils.allowed_tools_tool_choice import HostedMcpToolHandling
 from litellm.litellm_core_utils.logging_utils import track_llm_api_timing
-from litellm.litellm_core_utils.prompt_templates.common_utils import tool_reference_parts_as_text_in_tool_messages
+from litellm.litellm_core_utils.prompt_templates.common_utils import tool_reference_results_as_str_in_tool_messages
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mcp
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
@@ -704,7 +704,7 @@ class OCIChatConfig(BaseConfig):
                 chatRequest=OCIChatRequestPayload(
                     apiFormat=vendor.value,
                     messages=adapt_messages_to_generic_oci_standard(
-                        tool_reference_parts_as_text_in_tool_messages(messages)
+                        tool_reference_results_as_str_in_tool_messages(messages)
                     ),
                     **self._get_optional_params(vendor, optional_params, model),
                 ),
