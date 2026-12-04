@@ -84,6 +84,9 @@ pub struct ProviderRow {
     pub jit_enabled: bool,
     pub created_by_role: Option<Role>,
     pub version: u64,
+    /// When an administrator last forced a refresh of the provider's JWK Set: a copy fetched
+    /// before it is not used, on any instance.
+    pub jwks_refreshed_at: Option<Timestamp>,
 }
 
 impl ProviderRow {
@@ -235,6 +238,16 @@ pub trait IdentityRepo: Send + Sync {
         &self,
         audit: &AuditEntry,
         id: IdentityProviderId,
+    ) -> impl Future<Output = Result<(), IdentityRepoError>> + Send;
+
+    /// Records that an administrator refreshed the JWK Set of the provider at `at` and bumps the
+    /// configuration revision of its scope, so every instance reloads the provider and drops the
+    /// copies of its JWK Set fetched before `at`.
+    fn mark_jwks_refreshed(
+        &self,
+        audit: &AuditEntry,
+        id: IdentityProviderId,
+        at: Timestamp,
     ) -> impl Future<Output = Result<(), IdentityRepoError>> + Send;
 
     /// The providers of `owner`, or of every scope for `None`.

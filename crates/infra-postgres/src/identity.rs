@@ -42,7 +42,7 @@ use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-use crate::ids::{from_uuid, to_uuid, ts_from_micros};
+use crate::ids::{from_uuid, to_uuid, ts_from_micros, ts_to_micros};
 use crate::jobs::fence;
 use crate::license::{UsageChange, adjust_usage};
 use crate::pools::PgPools;
@@ -270,7 +270,8 @@ async fn fetch_providers(
 ) -> Result<Vec<ProviderRow>, IdentityRepoError> {
     let rows = sqlx::query!(
         "SELECT id, owner_org, name, kind, enabled, mode, config, credential_id, aux_credential_id,
-                max_role, role_sync, jit_enabled, created_by_role, version
+                max_role, role_sync, jit_enabled, created_by_role, version,
+                (extract(epoch FROM jwks_refreshed_at) * 1000000)::bigint AS \"jwks_refreshed_us?\"
            FROM identity_providers
           WHERE deleted_at IS NULL
             AND ($1::uuid IS NULL OR id = $1)
@@ -305,6 +306,11 @@ async fn fetch_providers(
                     .map(|role| parse("created_by_role", role))
                     .transpose()?,
                 version: version(r.version)?,
+                jwks_refreshed_at: r
+                    .jwks_refreshed_us
+                    .map(ts_from_micros)
+                    .transpose()
+                    .map_err(persistence)?,
             })
         })
         .collect()
@@ -609,6 +615,41 @@ impl IdentityRepo for PgIdentityRepo {
         .await?;
         commit(tx).await?;
         version(updated.version)
+    }
+
+    async fn mark_jwks_refreshed(
+        &self,
+        audit: &AuditEntry,
+        id: IdentityProviderId,
+        at: Timestamp,
+    ) -> Result<(), IdentityRepoError> {
+        let mut tx = begin(&self.pool).await?;
+        let owner = sqlx::query!(
+            "UPDATE identity_providers
+                SET jwks_refreshed_at = GREATEST(
+                        jwks_refreshed_at, 'epoch'::timestamptz + $2::bigint * interval '1 microsecond')
+              WHERE id = $1 AND deleted_at IS NULL RETURNING owner_org",
+            to_uuid(id.ulid()),
+            ts_to_micros(at)
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(persistence)?
+        .ok_or(IdentityRepoError::NotFound)?
+        .owner_org
+        .map(org_id);
+        bump_scope(&mut tx, owner).await?;
+        record(
+            &mut tx,
+            audit,
+            "identity_provider.jwks_refresh",
+            "identity_provider",
+            id.to_string(),
+            owner,
+            &json!({}),
+        )
+        .await?;
+        commit(tx).await
     }
 
     async fn delete_provider(

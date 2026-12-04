@@ -1106,3 +1106,155 @@ mod gateway_tokens {
         );
     }
 }
+
+async fn verify_with(
+    env: &Env,
+    row: &ProviderRow,
+    token: &SecretValue,
+    now: Timestamp,
+) -> Result<VerifiedJwt, JwtRejection> {
+    env.verifier.verify_jwt(row, &env.cfg, token, now).await
+}
+
+fn marked(env: &Env, offset_s: i64) -> ProviderRow {
+    ProviderRow {
+        jwks_refreshed_at: Some(at(offset_s)),
+        ..env.row.clone()
+    }
+}
+
+/// A second gateway instance: its own verifier, so its own JWK Set cache, over the same provider.
+fn second_instance() -> JwtVerifier {
+    JwtVerifier::with_settings(
+        HttpClients::new(HttpConfig::default()).unwrap(),
+        JwtSettings {
+            platform_policy: loopback_policy(),
+            request_timeout: Duration::from_secs(5),
+            ..JwtSettings::default()
+        },
+    )
+}
+
+#[tokio::test]
+async fn an_administrator_refresh_drops_the_older_copy_and_fetches_once_per_refresh() {
+    bounded(async {
+        let capture = SpanCapture::install();
+        let env = Env::new().await;
+        let old_key = env.token(env.claims(), &Mint::default());
+        let fetches = || capture.closed("jwks.fetch").len();
+        assert!(env.verify(&old_key, at(0)).await.is_ok());
+        env.idp.publish(&[KeyChoice::Rsa2]);
+        assert!(
+            env.verify(&old_key, at(10)).await.is_ok(),
+            "without a refresh the fresh copy still serves the withdrawn key"
+        );
+        assert_eq!(fetches(), 1);
+
+        let refreshed = marked(&env, 5);
+        |row: &ProviderRow, now: Timestamp| env.verifier.verify_jwt(row, &env.cfg, &old_key, now);
+        assert_eq!(
+            verify_with(&env, &refreshed, &old_key, at(11)).await,
+            Err(JwtRejection::UnknownKid),
+            "the copy fetched before the refresh serves nothing"
+        );
+        assert_eq!(fetches(), 2);
+        assert_eq!(
+            verify_with(&env, &refreshed, &old_key, at(12)).await,
+            Err(JwtRejection::UnknownKid)
+        );
+        assert_eq!(
+            fetches(),
+            2,
+            "one fetch answers the refresh, not one per token"
+        );
+
+        let again = marked(&env, 30);
+        assert_eq!(
+            verify_with(&env, &again, &old_key, at(40)).await,
+            Err(JwtRejection::UnknownKid)
+        );
+        assert_eq!(fetches(), 3, "a later refresh asks for another fetch");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_administrator_refresh_reaches_a_second_instance_through_the_provider_row() {
+    bounded(async {
+        let env = Env::new().await;
+        let other = second_instance();
+        let old_key = env.token(env.claims(), &Mint::default());
+        assert!(env.verify(&old_key, at(0)).await.is_ok());
+        assert!(
+            other
+                .verify_jwt(&env.row, &env.cfg, &old_key, at(0))
+                .await
+                .is_ok()
+        );
+        env.idp.publish(&[KeyChoice::Rsa2]);
+        assert!(
+            other
+                .verify_jwt(&env.row, &env.cfg, &old_key, at(10))
+                .await
+                .is_ok(),
+            "the other instance keeps serving its copy until the refresh arrives"
+        );
+
+        // The instance that served the refresh wrote the row; the other reloads it.
+        let row = marked(&env, 5);
+        assert_eq!(
+            other.verify_jwt(&row, &env.cfg, &old_key, at(11)).await,
+            Err(JwtRejection::UnknownKid),
+            "the second instance dropped the copy it fetched before the refresh"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_copy_fetched_after_the_refresh_is_kept() {
+    bounded(async {
+        let capture = SpanCapture::install();
+        let env = Env::new().await;
+        let row = marked(&env, -5);
+        let token = env.token(env.claims(), &Mint::default());
+        for offset in [0, 10, 20] {
+            assert!(
+                env.verifier
+                    .verify_jwt(&row, &env.cfg, &token, at(offset))
+                    .await
+                    .is_ok()
+            );
+        }
+        assert_eq!(
+            capture.closed("jwks.fetch").len(),
+            1,
+            "a copy newer than the refresh is not asked for again"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_refresh_that_cannot_be_answered_leaves_no_stale_key_serving() {
+    bounded(async {
+        let env = Env::new().await;
+        let long_lived = json!({"iss": env.cfg.issuer, "aud": AUDIENCE, "sub": "alice", "iat": now_s(), "exp": now_s() + 7200});
+        let token = env.token(long_lived, &Mint::default());
+        assert!(env.verify(&token, at(0)).await.is_ok());
+        env.idp.set_jwks_fault(Some(Fault::Status(500)));
+        assert!(
+            env.verify(&token, at(10)).await.is_ok(),
+            "without a refresh the copy serves while the provider is gone"
+        );
+        let row = marked(&env, 5);
+        assert_eq!(
+            env.verifier
+                .verify_jwt(&row, &env.cfg, &token, at(70))
+                .await,
+            Err(JwtRejection::JwksUnavailable),
+            "the refresh asked for the old keys to go, so the old copy is not used"
+        );
+    })
+    .await;
+}

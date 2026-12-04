@@ -1231,6 +1231,7 @@ CREATE TABLE identity_providers (
   jwt_issuer text, jwt_audience text, created_by_user_id uuid REFERENCES users (id), created_by_role text,
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz,
+  jwks_refreshed_at timestamptz,   -- 管理员强制刷新 JWKS 的时刻（跨实例）：早于它取回的副本不再使用
   CHECK (owner_org IS NULL OR kind IN ('oidc','saml','scim','jwt')),
   CHECK (owner_org IS NULL OR max_role IN ('org_admin','team_admin','project_admin','member','viewer')),
   CHECK ((kind = 'jwt') = (jwt_issuer IS NOT NULL AND jwt_audience IS NOT NULL))
