@@ -63,8 +63,9 @@ class TestMigrationStartup:
                     )
                 waiting(replicas, 20)
                 until(
-                    "a replica logged a migration lock-timeout retry",
-                    lambda: any("timed out waiting for a table lock" in replica.logs() for replica in replicas),
+                    "more migration lock-timeout retries than replicas",
+                    lambda: sum(replica.logs().count("timed out waiting for a table lock") for replica in replicas)
+                    > len(replicas),
                 )
             ready(replicas, database)
             assert_completed_after_lock_timeouts(database, GATED)

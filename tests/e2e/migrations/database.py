@@ -24,19 +24,10 @@ def connect_url(url: str, name: str) -> str:
     return urlunsplit(urlsplit(url)._replace(path=f"/{name}", query=""))
 
 
-def prisma_url(url: str, schema: str, application_name: str | None = None) -> str:
+def prisma_url(url: str, schema: str) -> str:
     parsed: Final = urlsplit(url)
-    query: Final = tuple(
-        (key, value)
-        for key, value in parse_qsl(parsed.query)
-        if key != "schema" and (application_name is None or key != "application_name")
-    )
-    parameters: Final = query + (
-        (("schema", schema),)
-        if application_name is None
-        else (("schema", schema), ("application_name", application_name))
-    )
-    return urlunsplit(parsed._replace(query=urlencode(parameters)))
+    query: Final = tuple((key, value) for key, value in parse_qsl(parsed.query) if key != "schema")
+    return urlunsplit(parsed._replace(query=urlencode((*query, ("schema", schema)))))
 
 
 @dataclass(frozen=True, slots=True)

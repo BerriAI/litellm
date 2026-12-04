@@ -171,7 +171,7 @@ class Containers:
             "model_list: []\ngeneral_settings:\n  master_key: os.environ/LITELLM_MASTER_KEY\n"
         )
         env: Final = {
-            "DATABASE_URL": prisma_url(database.container_url, database.schema, application_name=name),
+            "DATABASE_URL": prisma_url(database.container_url, database.schema),
             "LITELLM_MASTER_KEY": MASTER_KEY,
             "LITELLM_SALT_KEY": MASTER_KEY,
             "LITELLM_LOCAL_MODEL_COST_MAP": "True",
