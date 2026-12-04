@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Final, Literal, Protocol
+from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeVar
 from urllib.parse import urlparse
 from uuid import uuid4
 
@@ -197,6 +197,17 @@ def _is_blocked(response: httpx.Response) -> bool:
     return _header_value(response.headers, "hl-runtime-action", "").lower() == "block"
 
 
+_Outcome = TypeVar("_Outcome")
+
+
+def _successes(outcomes: Sequence[_Outcome | BaseException]) -> tuple[_Outcome, ...]:
+    return tuple(outcome for outcome in outcomes if not isinstance(outcome, BaseException))
+
+
+def _first_failure(outcomes: Sequence[object]) -> BaseException | None:
+    return next((outcome for outcome in outcomes if isinstance(outcome, BaseException)), None)
+
+
 class _V2EvaluationSource(Protocol):
     """Response view that decodes the HiddenLayer v2 evaluation body with the shape this guardrail reads."""
 
@@ -364,7 +375,7 @@ class HiddenlayerGuardrail(CustomGuardrail):
                 input_type,
             )
         elif (response_texts := inputs.get("texts")) and input_type == "response":
-            return await self._scan_each_response_text(project_id, hl_request_metadata, inputs, response_texts)
+            return await self._scan_response_texts(project_id, hl_request_metadata, inputs, response_texts)
         elif text := inputs.get("texts"):
             result = await self._call_hiddenlayer(
                 project_id,
@@ -403,6 +414,25 @@ class HiddenlayerGuardrail(CustomGuardrail):
 
         return inputs
 
+    async def _scan_response_texts(
+        self,
+        project_id: str | None,
+        metadata: Mapping[str, str],
+        inputs: GenericGuardrailAPIInputs,
+        texts: Sequence[str],
+    ) -> GenericGuardrailAPIInputs:
+        whole: Final = await self._call_hiddenlayer(
+            project_id, metadata, {"messages": [{"role": "user", "content": "\n".join(texts)}]}, "response"
+        )
+        action: Final = whole.get("evaluation", {}).get("action")
+        if action == HiddenlayerAction.BLOCK:
+            raise _v1_block_exception(whole)
+        if action != HiddenlayerAction.REDACT:
+            return inputs
+        if len(texts) == 1:
+            return {**inputs, "texts": [_redacted_output(whole, texts[0])]}
+        return await self._scan_each_response_text(project_id, metadata, inputs, texts)
+
     async def _scan_each_response_text(
         self,
         project_id: str | None,
@@ -410,20 +440,25 @@ class HiddenlayerGuardrail(CustomGuardrail):
         inputs: GenericGuardrailAPIInputs,
         texts: Sequence[str],
     ) -> GenericGuardrailAPIInputs:
-        results: Final = await asyncio.gather(
+        outcomes: Final = await asyncio.gather(
             *(
                 self._call_hiddenlayer(
                     project_id, metadata, {"messages": [{"role": "user", "content": text}]}, "response"
                 )
                 for text in texts
-            )
+            ),
+            return_exceptions=True,
         )
+        results: Final = _successes(outcomes)
         blocked: Final = next(
             (result for result in results if result.get("evaluation", {}).get("action") == HiddenlayerAction.BLOCK),
             None,
         )
         if blocked is not None:
             raise _v1_block_exception(blocked)
+        failure: Final = _first_failure(outcomes)
+        if failure is not None:
+            raise failure
         return {
             **inputs,
             "texts": [_redacted_output(result, text) for text, result in zip(texts, results, strict=True)],
@@ -587,7 +622,7 @@ class HiddenlayerGuardrailV2(CustomGuardrail):
                 "tools": inputs.get("tools"),
             }
         elif response_texts := inputs.get("texts"):
-            return await self._evaluate_each_response_text(inputs, response_texts, hl_headers)
+            return await self._evaluate_response_texts(inputs, response_texts, hl_headers)
         elif tool_calls := inputs.get("tool_calls"):
             payload = tool_calls
         else:
@@ -624,17 +659,38 @@ class HiddenlayerGuardrailV2(CustomGuardrail):
 
         return inputs
 
+    async def _evaluate_response_texts(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        texts: Sequence[str],
+        hl_headers: Mapping[str, str],
+    ) -> GenericGuardrailAPIInputs:
+        whole_text: Final = "\n".join(texts)
+        whole: Final = await self._call_hiddenlayer(_assistant_reply(whole_text), "response", hl_headers)
+        if _is_blocked(whole):
+            raise _v2_block_exception()
+        if len(texts) == 1:
+            return {**inputs, "texts": [_last_choice_content(whole)]}
+        if _last_choice_content(whole) == whole_text:
+            return inputs
+        return await self._evaluate_each_response_text(inputs, texts, hl_headers)
+
     async def _evaluate_each_response_text(
         self,
         inputs: GenericGuardrailAPIInputs,
         texts: Sequence[str],
         hl_headers: Mapping[str, str],
     ) -> GenericGuardrailAPIInputs:
-        responses: Final = await asyncio.gather(
-            *(self._call_hiddenlayer(_assistant_reply(text), "response", hl_headers) for text in texts)
+        outcomes: Final = await asyncio.gather(
+            *(self._call_hiddenlayer(_assistant_reply(text), "response", hl_headers) for text in texts),
+            return_exceptions=True,
         )
+        responses: Final = _successes(outcomes)
         if any(_is_blocked(response) for response in responses):
             raise _v2_block_exception()
+        failure: Final = _first_failure(outcomes)
+        if failure is not None:
+            raise failure
         return {**inputs, "texts": [_last_choice_content(response) for response in responses]}
 
     async def _call_hiddenlayer(

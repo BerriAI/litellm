@@ -2,14 +2,19 @@
 Unit tests for Qualifire guardrail integration.
 """
 
+from collections.abc import Mapping
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+import respx
 from fastapi import HTTPException
+from pydantic import JsonValue, TypeAdapter
 
 from litellm.types.guardrails import GuardrailEventHooks
+
+_EVALUATE_PAYLOAD: Final = TypeAdapter(dict[str, JsonValue])
 
 
 class TestQualifireGuardrailInit:
@@ -807,30 +812,17 @@ async def test_a_flagged_responses_reasoning_text_before_the_last_one_blocks_the
         await OpenAIResponsesHandler().process_output_response(response, guardrail, request_data={})
 
 
-@pytest.mark.asyncio
-async def test_a_card_number_in_a_converse_tool_call_before_the_last_one_blocks_the_response() -> None:
-    from litellm.llms.bedrock.passthrough.guardrail_translation.handler import BedrockPassthroughGuardrailHandler
-    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
-    from litellm.proxy.guardrails.guardrail_hooks.qualifire.qualifire import QualifireGuardrail
+_CARD: Final = "4111 1111 1111 1111"
+_EVALUATE_URL: Final = "https://qualifire.test/api/evaluation/evaluate"
 
-    def evaluate(request: httpx.Request) -> httpx.Response:
-        flagged: Final = b"4111 1111 1111 1111" in request.content
-        return httpx.Response(200, json={"evaluationResults": [{"results": [{"flagged": flagged}]}]})
 
-    guardrail: Final = QualifireGuardrail(api_key="test_key", guardrail_name="test_guardrail")
-    guardrail.async_handler = AsyncHTTPHandler(transport=httpx.MockTransport(evaluate))
-    response: Final = {
+def _converse_reply_with_tool_calls() -> Mapping[str, object]:
+    return {
         "output": {
             "message": {
                 "role": "assistant",
                 "content": [
-                    {
-                        "toolUse": {
-                            "toolUseId": "t1",
-                            "name": "charge_card",
-                            "input": {"card_number": "4111 1111 1111 1111"},
-                        }
-                    },
+                    {"toolUse": {"toolUseId": "t1", "name": "charge_card", "input": {"card_number": _CARD}}},
                     {"toolUse": {"toolUseId": "t2", "name": "log_note", "input": {"note": "checkout done"}}},
                 ],
             }
@@ -838,7 +830,79 @@ async def test_a_card_number_in_a_converse_tool_call_before_the_last_one_blocks_
         "stopReason": "tool_use",
     }
 
+
+def _evaluation(flagged: bool) -> httpx.Response:
+    return httpx.Response(200, json={"evaluationResults": [{"results": [{"flagged": flagged}]}]})
+
+
+async def test_a_card_number_in_a_converse_tool_call_before_the_last_one_blocks_the_response(
+    httpx_transport: None, respx_mock: respx.MockRouter
+) -> None:
+    from litellm.llms.bedrock.passthrough.guardrail_translation.handler import BedrockPassthroughGuardrailHandler
+    from litellm.proxy.guardrails.guardrail_hooks.qualifire.qualifire import QualifireGuardrail
+
+    respx_mock.post(_EVALUATE_URL).mock(side_effect=lambda request: _evaluation(_CARD.encode() in request.content))
+    guardrail: Final = QualifireGuardrail(
+        api_key="test_key", api_base="https://qualifire.test", guardrail_name="test_guardrail"
+    )
+
     with pytest.raises(HTTPException):
         await BedrockPassthroughGuardrailHandler().process_output_response(
-            response=response, guardrail_to_apply=guardrail
+            response=_converse_reply_with_tool_calls(), guardrail_to_apply=guardrail
         )
+
+
+async def test_quality_checks_grade_the_last_piece_while_safety_checks_scan_every_piece(
+    httpx_transport: None, respx_mock: respx.MockRouter
+) -> None:
+    from litellm.llms.bedrock.passthrough.guardrail_translation.handler import BedrockPassthroughGuardrailHandler
+    from litellm.proxy.guardrails.guardrail_hooks.qualifire.qualifire import QualifireGuardrail
+
+    route: Final = respx_mock.post(_EVALUATE_URL).mock(return_value=_evaluation(False))
+    guardrail: Final = QualifireGuardrail(
+        api_key="test_key",
+        api_base="https://qualifire.test",
+        guardrail_name="test_guardrail",
+        pii_check=True,
+        hallucinations_check=True,
+    )
+
+    await BedrockPassthroughGuardrailHandler().process_output_response(
+        response=_converse_reply_with_tool_calls(), guardrail_to_apply=guardrail
+    )
+
+    payloads: Final = tuple(_EVALUATE_PAYLOAD.validate_json(call.request.content) for call in route.calls)
+    graded: Final = frozenset(
+        (payload["output"], tuple(sorted(key for key in payload if key.endswith("_check")))) for payload in payloads
+    )
+    assert graded == frozenset(
+        {(f"{_CARD}\ncheckout done", ("pii_check",)), ("checkout done", ("hallucinations_check",))}
+    )
+
+
+async def test_a_flagged_piece_blocks_the_response_even_when_the_quality_check_fails(
+    httpx_transport: None, respx_mock: respx.MockRouter
+) -> None:
+    from litellm.llms.bedrock.passthrough.guardrail_translation.handler import BedrockPassthroughGuardrailHandler
+    from litellm.proxy.guardrails.guardrail_hooks.qualifire.qualifire import QualifireGuardrail
+
+    def evaluate(request: httpx.Request) -> httpx.Response:
+        if b"hallucinations_check" in request.content:
+            return httpx.Response(503)
+        return _evaluation(_CARD.encode() in request.content)
+
+    respx_mock.post(_EVALUATE_URL).mock(side_effect=evaluate)
+    guardrail: Final = QualifireGuardrail(
+        api_key="test_key",
+        api_base="https://qualifire.test",
+        guardrail_name="test_guardrail",
+        pii_check=True,
+        hallucinations_check=True,
+    )
+
+    with pytest.raises(HTTPException) as blocked:
+        await BedrockPassthroughGuardrailHandler().process_output_response(
+            response=_converse_reply_with_tool_calls(), guardrail_to_apply=guardrail
+        )
+
+    assert blocked.value.status_code == 400
