@@ -1,4 +1,4 @@
-CREATE TABLE "LiteLLM_LensUserPrivacy" (
+CREATE TABLE IF NOT EXISTS "LiteLLM_LensUserPrivacy" (
     "user_id" TEXT NOT NULL,
     "opted_out" BOOLEAN NOT NULL DEFAULT false,
     "excluded" BOOLEAN NOT NULL DEFAULT false,
@@ -7,4 +7,4 @@ CREATE TABLE "LiteLLM_LensUserPrivacy" (
         REFERENCES "LiteLLM_UserTable" ("user_id") ON DELETE CASCADE ON UPDATE CASCADE
 );
 
-CREATE INDEX "LiteLLM_LensUserPrivacy_excluded_user_id_idx" ON "LiteLLM_LensUserPrivacy"("excluded", "user_id");
+CREATE INDEX IF NOT EXISTS "LiteLLM_LensUserPrivacy_excluded_user_id_idx" ON "LiteLLM_LensUserPrivacy"("excluded", "user_id");
