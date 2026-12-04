@@ -1467,6 +1467,12 @@ def test_gemini_conversion_sends_speech_metadata_to_a_tts_model_missing_from_the
     )
 
 
+def test_gemini_conversion_drops_speech_metadata_for_a_tts_model_missing_from_the_cost_map_with_drop_params() -> None:
+    assert _convert_speech_text(
+        {"style": "Whisper"}, model="gemini-speech-style-unlisted-tts", drop_params=True
+    ) == _text_part()
+
+
 def test_gemini_conversion_reads_the_speech_metadata_flag_of_the_calling_provider(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

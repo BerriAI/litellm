@@ -1131,7 +1131,7 @@ def _gemini_user_text_part(
     metadata: Final = _speech_metadata(element.get("speech_metadata"))
     if metadata is not None and not metadata:
         return text_part
-    if metadata is not None and gemini_takes_speech_metadata(model, custom_llm_provider):
+    if metadata is not None and gemini_takes_speech_metadata(model, custom_llm_provider, drop_params):
         return PartType(text=element["text"], speechMetadata=metadata)
     if drop_params:
         return text_part

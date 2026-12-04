@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from itertools import chain
+from types import MappingProxyType
 from typing import (
     Final,
     Literal,
@@ -184,8 +185,41 @@ def message_speech_styles(message: object) -> tuple[tuple[int, str], ...]:
     return tuple((content_idx, style) for content_idx, style in styles if style is not None)
 
 
+def _restyled_metadata(content_item: object, style: str) -> Mapping[object, object]:
+    return {**(_speech_metadata(content_item) or {}), "style": style}
+
+
 def with_speech_style(message: object, content_idx: int, style: str) -> Mapping[object, object]:
-    return {**(_speech_metadata(_content_items(message)[content_idx]) or {}), "style": style}
+    return _restyled_metadata(_content_items(message)[content_idx], style)
+
+
+def part_with_speech_style(part: Mapping[str, object], style: str) -> Mapping[str, object]:
+    return {**part, "speech_metadata": _restyled_metadata(part, style)}
+
+
+def _part_without_speech_metadata(part: object) -> object:
+    fields: Final = _dict_or_none(part)
+    return part if fields is None else {key: value for key, value in fields.items() if key != "speech_metadata"}
+
+
+def message_without_speech_metadata(message: AllMessageValues) -> AllMessageValues:
+    parts: Final = _list_or_none(_row_field(message, "content"))
+    if parts is None:
+        return message
+    unstyled: Final = {**message, "content": [_part_without_speech_metadata(part) for part in parts]}
+    return cast("AllMessageValues", unstyled)  # cast-ok: the same row without speech_metadata on its parts
+
+
+def message_with_speech_styles_as_texts(message: AllMessageValues) -> AllMessageValues:
+    """Put each speech style in a text part ahead of the message's other parts, the order the chat
+    translation handler lists them in ``texts``, for guardrails that read only text parts."""
+    styles: Final = message_speech_styles(message)
+    if not styles:
+        return message
+    style_parts: Final = [{"type": "text", "text": style} for _, style in styles]
+    unstyled: Final = message_without_speech_metadata(message)
+    styled: Final = {**unstyled, "content": [*style_parts, *_content_items(unstyled)]}
+    return cast("AllMessageValues", styled)  # cast-ok: the same row with its speech styles as text parts
 
 
 def web_search_call(item: object) -> ResponseFunctionWebSearch | None:
@@ -531,9 +565,10 @@ def message_slot_texts(message: Mapping[str, object]) -> tuple[str, ...]:
     if isinstance(content, str):
         return (content,)
     parts: Final = _list_or_none(content)
-    if parts is not None:
-        return tuple(text for part in parts if (text := _content_part_text(part)) is not None)
-    return ()
+    if parts is None:
+        return ()
+    styles: Final = tuple(style for _, style in message_speech_styles(message))
+    return (*styles, *(text for part in parts if (text := _content_part_text(part)) is not None))
 
 
 def message_text_slot_count(message: AllMessageValues) -> int:
@@ -547,19 +582,29 @@ def _part_with_text(part: object, text: str) -> object:
     return {**fields, "text": text}
 
 
-def _content_with_slot_texts(content: Sequence[object], texts: Sequence[str]) -> Sequence[object]:
-    remaining_texts: Final = iter(texts)
+def _part_with_slot_texts(part: object, style: str | None, remaining_texts: Iterator[str]) -> object:
+    fields: Final = _mapping_or_none(part)
+    styled: Final = (
+        part if style is None or fields is None else {**fields, "speech_metadata": _restyled_metadata(part, style)}
+    )
+    return _part_with_text(styled, next(remaining_texts)) if _content_part_text(part) is not None else styled
+
+
+def _content_with_slot_texts(message: object, content: Sequence[object], texts: Sequence[str]) -> Sequence[object]:
+    styled_indices: Final = tuple(content_idx for content_idx, _ in message_speech_styles(message))
+    styles: Final = MappingProxyType(dict(zip(styled_indices, texts)))
+    remaining_texts: Final = iter(texts[len(styled_indices) :])
     return [
-        _part_with_text(part, next(remaining_texts)) if _content_part_text(part) is not None else part
-        for part in content
+        _part_with_slot_texts(part, styles.get(content_idx), remaining_texts)
+        for content_idx, part in enumerate(content)
     ]
 
 
 def message_with_slot_texts(message: AllMessageValues, texts: Sequence[str]) -> AllMessageValues | None:
     """Swap one rewritten text into each text slot of a chat row, in order.
 
-    A slot is a string ``content`` or one list part carrying a string ``text``;
-    images and other parts ride along untouched. Returns None unless the counts
+    A slot is a string ``content``, a list part's speech style, or one list part carrying a
+    string ``text``, styles first; images and other parts ride along untouched. Returns None unless the counts
     line up exactly, so a rewrite never lands on the wrong slot.
     """
     if message_text_slot_count(message) != len(texts):
@@ -568,7 +613,7 @@ def message_with_slot_texts(message: AllMessageValues, texts: Sequence[str]) -> 
     parts: Final = _list_or_none(content)
     if not isinstance(content, str) and parts is None:
         return message
-    rewritten_content: Final = texts[0] if parts is None else _content_with_slot_texts(parts, texts)
+    rewritten_content: Final = texts[0] if parts is None else _content_with_slot_texts(message, parts, texts)
     rewritten: Final = {**message, "content": rewritten_content}
     return cast("AllMessageValues", rewritten)  # cast-ok: the same row with only its text slots swapped
 

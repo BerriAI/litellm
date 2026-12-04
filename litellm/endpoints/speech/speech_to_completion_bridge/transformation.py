@@ -167,7 +167,7 @@ class SpeechToCompletionBridgeTransformationHandler:
                 )
             )
         catalog_provider: Final = "gemini" if custom_llm_provider == "gemini" else "vertex_ai"
-        if gemini_takes_speech_metadata(tts_model, catalog_provider):
+        if gemini_takes_speech_metadata(tts_model, catalog_provider, drop_params):
             return instructions
         return (
             None
