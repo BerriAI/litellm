@@ -8,7 +8,7 @@ import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Hashable, Mapping
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from functools import lru_cache
 from itertools import chain
 from typing import Final, Generic, ParamSpec, TypeVar
@@ -89,12 +89,22 @@ def when_scheduled_prices_move(drop_cached_prices: Callable[[], None]) -> None:
         _SCHEDULE_CHECK.listeners = (*_SCHEDULE_CHECK.listeners, weakref.WeakMethod(drop_cached_prices))
 
 
+def _is_a_bare_date(written: str) -> bool:
+    try:
+        date.fromisoformat(written)
+    except ValueError:
+        return False
+    return True
+
+
 def _effective_at(written: object) -> datetime | None:
     if not isinstance(written, str):
         return None
     try:
         moment: Final = datetime.fromisoformat(written.replace("Z", "+00:00"))
     except ValueError:
+        return None
+    if _is_a_bare_date(written):
         return None
     return moment if moment.tzinfo is not None else moment.replace(tzinfo=timezone.utc)
 

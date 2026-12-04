@@ -5867,7 +5867,7 @@ def test_a_routers_cached_deployment_price_follows_a_scheduled_switch_of_its_bac
                 "mode": "chat",
                 "input_cost_per_token": 1.0,
                 "output_cost_per_token": 1.0,
-                "scheduled_pricing": [{"effective_at": "2026-12-01", "input_cost_per_token": 2.0}],
+                "scheduled_pricing": [{"effective_at": "2026-12-01T00:00:00Z", "input_cost_per_token": 2.0}],
             }
         }
     )
