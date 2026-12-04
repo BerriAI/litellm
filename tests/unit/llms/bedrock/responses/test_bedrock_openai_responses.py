@@ -705,7 +705,7 @@ class TestStoredResponseLifecycle:
     async def test_sigv4_request_reaches_bedrock_runtime_with_a_valid_signature(
         self, operation: str, method: str, url: str, body: bytes, is_async: bool
     ):
-        request = await self._dispatched_request(operation, is_async, api_key=None)
+        request: Final = await self._dispatched_request(operation, is_async, api_key=None)
 
         assert (request.method, str(request.url), request.content) == (method, url, body)
         assert request.headers["authorization"].endswith(f"Signature={_sigv4_signature_of(request)}")
@@ -716,9 +716,9 @@ class TestStoredResponseLifecycle:
     async def test_bearer_request_reaches_bedrock_runtime_unsigned(
         self, operation: str, method: str, url: str, body: bytes, is_async: bool
     ):
-        api_key = "bedrock-api-key-for-stored-responses"
+        api_key: Final = "bedrock-api-key-for-stored-responses"
 
-        request = await self._dispatched_request(operation, is_async, api_key=api_key)
+        request: Final = await self._dispatched_request(operation, is_async, api_key=api_key)
 
         assert (request.method, str(request.url), request.content) == (method, url, body)
         assert request.headers["authorization"] == " ".join(("Bearer", api_key))
@@ -727,7 +727,7 @@ class TestStoredResponseLifecycle:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("is_async", [False, True])
     async def test_sigv4_signature_covers_the_retrieval_query_string(self, is_async: bool):
-        request = await self._dispatched_request(
+        request: Final = await self._dispatched_request(
             "get_responses", is_async, api_key=None, extra_query={"include": "reasoning.encrypted_content"}
         )
 
