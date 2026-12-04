@@ -1825,6 +1825,17 @@ async def common_checks(
         budget_error: Final = next((r for r in budget_results if isinstance(r, BaseException)), None)
         if budget_error is not None:
             raise budget_error
+    await _organization_project_tag_model_budget_check(
+        model=_model,
+        request_body=request_body,
+        valid_token=valid_token,
+        team_object=team_object,
+        project_object=project_object,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        proxy_logging_obj=proxy_logging_obj,
+        enforce=not skip_all_budget_checks,
+    )
 
     _enforce_user_param_check(general_settings, request, request_body, route)
     _global_proxy_budget_check(global_proxy_spend, skip_all_budget_checks, route)
@@ -8227,6 +8238,126 @@ async def tag_max_budget_check_for_tags(
             )
             if native.refused:
                 raise native.error()
+
+
+def _model_max_budget_of(budget_table: LiteLLM_BudgetTable | None) -> Mapping[str, object] | None:
+    return (
+        as_str_mapping(
+            budget_table.model_max_budget  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # LiteLLM_BudgetTable.model_max_budget is an untyped dict
+        )
+        or None
+        if budget_table is not None
+        else None
+    )
+
+
+async def _organization_model_max_budgets(
+    valid_token: UserAPIKeyAuth,
+    team_object: LiteLLM_TeamTable | None,
+    prisma_client: PrismaClient,
+    user_api_key_cache: UserApiKeyCache,
+    proxy_logging_obj: ProxyLogging,
+) -> Mapping[str, Mapping[str, object]]:
+    org_id: Final = valid_token.org_id or (team_object.organization_id if team_object is not None else None)
+    if org_id is None:
+        return {}
+    try:
+        org_table: Final = await get_org_object(
+            org_id=org_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            proxy_logging_obj=proxy_logging_obj,
+            include_budget_table=True,
+        )
+    except Exception:  # noqa: BLE001  # matches organization_max_budget_check, which skips an org it cannot load
+        return {}
+    model_max_budget: Final = _model_max_budget_of(org_table.litellm_budget_table) if org_table is not None else None
+    return {org_id: model_max_budget} if model_max_budget else {}
+
+
+async def _organization_project_tag_model_budget_check(
+    model: str | Sequence[str] | None,
+    request_body: Mapping[str, object],
+    valid_token: UserAPIKeyAuth | None,
+    team_object: LiteLLM_TeamTable | None,
+    project_object: LiteLLM_ProjectTableCachedObj | None,
+    prisma_client: PrismaClient | None,
+    user_api_key_cache: UserApiKeyCache,
+    proxy_logging_obj: ProxyLogging,
+    enforce: bool,
+) -> None:
+    if valid_token is None or prisma_client is None or not (enforce or model):
+        return
+    from litellm.proxy.common_utils.http_parsing_utils import get_tags_from_request_body
+    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+    from litellm.proxy.proxy_server import model_max_budget_limiter
+
+    organization_budgets: Final = await _organization_model_max_budgets(
+        valid_token=valid_token,
+        team_object=team_object,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        proxy_logging_obj=proxy_logging_obj,
+    )
+    project_model_max_budget: Final = (
+        _model_max_budget_of(project_object.litellm_budget_table) if project_object is not None else None
+    )
+    project_budgets: Final = (
+        {project_object.project_id: project_model_max_budget}
+        if project_object is not None and project_model_max_budget
+        else {}
+    )
+    tags: Final = list(
+        dict.fromkeys(
+            (
+                *get_tags_from_request_body(request_body=request_body),
+                *LiteLLMProxyRequestSetup.get_inherited_tags(valid_token),
+            )
+        )
+    )
+    tag_objects: Final = (
+        await get_tag_objects_batch(
+            tag_names=tags,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            proxy_logging_obj=proxy_logging_obj,
+        )
+        if tags
+        else {}
+    )
+    tag_budgets: Final = {
+        tag_name: tag_model_max_budget
+        for tag_name, tag_object in tag_objects.items()
+        if (tag_model_max_budget := _model_max_budget_of(tag_object.litellm_budget_table))
+    }
+    valid_token.organization_model_max_budgets = organization_budgets or None  # rebind-ok: request-scoped credential
+    valid_token.project_model_max_budgets = project_budgets or None  # rebind-ok: request-scoped credential
+    valid_token.tag_model_max_budgets = tag_budgets or None  # rebind-ok: request-scoped credential
+
+    if not enforce:
+        return
+    for model_name in (model,) if isinstance(model, str) else model or ():
+        for organization_id, organization_model_max_budget in organization_budgets.items():
+            await model_max_budget_limiter.is_organization_within_model_budget(
+                organization_id=organization_id,
+                organization_model_max_budget=organization_model_max_budget,
+                model=model_name,
+                team_id=valid_token.team_id,
+            )
+        for project_id, project_budget in project_budgets.items():
+            await model_max_budget_limiter.is_project_within_model_budget(
+                project_id=project_id,
+                project_model_max_budget=project_budget,
+                model=model_name,
+                team_id=valid_token.team_id,
+            )
+        for tag_name, tag_budget in tag_budgets.items():
+            await model_max_budget_limiter.is_tag_within_model_budget(
+                tag=tag_name,
+                tag_model_max_budget=tag_budget,
+                model=model_name,
+                team_id=valid_token.team_id,
+            )
 
 
 def _alert_if_soft_budget_crossed(
