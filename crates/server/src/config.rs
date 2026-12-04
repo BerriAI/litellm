@@ -2091,14 +2091,19 @@ fn de_cyberark_health_reference<'de, D: Deserializer<'de>>(
 
 /// A non-zero humantime duration (`"30s"`, `"6h"`).
 fn de_duration<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
-    let raw = String::deserialize(d)?;
-    // humantime's error quotes the unit it did not recognize, a piece of the value.
-    let duration = humantime::parse_duration(&raw)
-        .map_err(|_| de::Error::custom("invalid duration (humantime form such as \"30s\")"))?;
+    let duration = de_duration_or_zero(d)?;
     if duration.is_zero() {
         return Err(de::Error::custom("duration must not be zero"));
     }
     Ok(duration)
+}
+
+/// A humantime duration that may be zero (`"0s"`), for a key whose range starts at zero.
+fn de_duration_or_zero<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
+    let raw = String::deserialize(d)?;
+    // humantime's error quotes the unit it did not recognize, a piece of the value.
+    humantime::parse_duration(&raw)
+        .map_err(|_| de::Error::custom("invalid duration (humantime form such as \"30s\")"))
 }
 
 fn de_opt_duration<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {
@@ -5366,8 +5371,8 @@ pub(crate) struct McpSection {
     pub(crate) semantic_filter_tools_header_max: usize,
     /// The longest time an upstream keeps the gateway's JWK Set before it reads it again. A retired
     /// `jwt_signer` key stays published for the longest token lifetime plus this time (design
-    /// §8.10.9 E-JWT-4).
-    #[serde(deserialize_with = "de_duration")]
+    /// §8.10.9 E-JWT-4). Zero is allowed: an upstream that does not cache the set.
+    #[serde(deserialize_with = "de_duration_or_zero")]
     pub(crate) jwt_signer_jwks_cache: Duration,
 }
 

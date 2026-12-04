@@ -713,7 +713,6 @@ async fn c5_specs_refuse_what_the_vendor_pages_do_not_document_and_forward_what_
             json!({"response_format": {"type": "json_object"}}),
         ),
         ("nebius", json!({"seed": 1})),
-        ("wandb", json!({"reasoning_effort": "low"})),
     ] {
         let (result, server) = send(id, extra.clone()).await;
         let error = result.unwrap_err();
@@ -730,6 +729,12 @@ async fn c5_specs_refuse_what_the_vendor_pages_do_not_document_and_forward_what_
         ("nebius", json!({"n": 2}), "n"),
         (
             "nebius",
+            json!({"reasoning_effort": "low"}),
+            "reasoning_effort",
+        ),
+        // A model the catalog does not describe may reason (ruling 27): the parameter is sent.
+        (
+            "wandb",
             json!({"reasoning_effort": "low"}),
             "reasoning_effort",
         ),

@@ -212,8 +212,14 @@ pub fn sqlx_prepare(root: &Path, check: bool) -> Result<(), XtaskError> {
     if check {
         cmd.arg("--check");
     }
-    cmd.args(["--", "--all-targets", "--profile", "release-fast"])
-        .env("DATABASE_URL", dev.url().as_str())
-        .env("SQLX_OFFLINE", "false");
+    cmd.args([
+        "--",
+        "--all-targets",
+        "--profile",
+        "release-fast",
+        "--keep-going",
+    ])
+    .env("DATABASE_URL", dev.url().as_str())
+    .env("SQLX_OFFLINE", "false");
     run(cmd, "cargo sqlx prepare")
 }

@@ -800,9 +800,9 @@ impl litellm_app::providers::CredentialStore for ApiKeyStore {
         Box::pin(async move {
             match field {
                 SecretField::Inline(value) => Ok(value),
-                SecretField::Reference(_) => Err(litellm_app::error::AppError::Internal(
-                    "no references here",
-                )),
+                SecretField::Reference(_) => {
+                    Err(litellm_app::error::AppError::Internal("no references here"))
+                }
             }
         })
     }

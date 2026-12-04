@@ -11,8 +11,8 @@ use litellm_ports::config::{ConfigScope, McpServerRow, ServerSettings};
 use litellm_ports::credentials::CredentialRepoError;
 use litellm_ports::idempotency::IdempotencyKey;
 use litellm_ports::mcp::{
-    McpServerRepo, ReferencedCredential, ServerCredentialRefs, ServerRepoError, SigningKeyRepo,
-    SigningKeyRow, SigningKeyState,
+    LinkedClientChange, McpServerRepo, ReferencedCredential, ServerCredentialRefs, ServerRepoError,
+    SigningKeyRepo, SigningKeyRow, SigningKeyState,
 };
 use litellm_ports::mcp_server_ops::{
     HealthErrorClass, HealthStatus, ImportEntry, ImportFailure, PromotedCredential,

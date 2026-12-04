@@ -651,21 +651,26 @@ fn credential_binding_rules_follow_the_variant() {
         resource: None,
         token_endpoint_auth: method,
     };
+    // The key of `private_key_jwt` is the linked client's credential (design §8.10.9, ruling 32):
+    // the server itself takes none, of any kind.
+    for kind in [
+        CredentialKind::OauthPrivateKey,
+        CredentialKind::OauthClientCredentials,
+    ] {
+        assert_eq!(
+            validate_auth(
+                &private_key_jwt(ClientAuthMethod::PrivateKeyJwt),
+                &auth_ctx(None, facts(kind, None))
+            ),
+            Err(AuthInvalid::CredentialNotAllowed)
+        );
+    }
     assert_eq!(
         validate_auth(
             &private_key_jwt(ClientAuthMethod::PrivateKeyJwt),
-            &auth_ctx(None, facts(CredentialKind::OauthPrivateKey, None))
+            &auth_ctx(None, None)
         ),
         Ok(())
-    );
-    assert_eq!(
-        validate_auth(
-            &private_key_jwt(ClientAuthMethod::PrivateKeyJwt),
-            &auth_ctx(None, facts(CredentialKind::OauthClientCredentials, None))
-        ),
-        Err(AuthInvalid::CredentialKindMismatch(
-            "oauth_client_credentials"
-        ))
     );
     assert_eq!(
         validate_auth(

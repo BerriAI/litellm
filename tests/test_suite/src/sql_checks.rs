@@ -300,9 +300,11 @@ pub async fn minute_buckets(
     )
     .fetch_all(pool)
     .await?;
-    let min_per_minute = rows.iter().map(|r| r.jobs).min().ok_or_else(|| {
-        SupportError::Fixture("the window holds no whole minute".to_owned())
-    })?;
+    let min_per_minute = rows
+        .iter()
+        .map(|r| r.jobs)
+        .min()
+        .ok_or_else(|| SupportError::Fixture("the window holds no whole minute".to_owned()))?;
     Ok(MinuteBuckets {
         minutes: i64::try_from(rows.len())
             .map_err(|_| SupportError::Fixture("too many minutes".to_owned()))?,

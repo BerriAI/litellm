@@ -3379,8 +3379,8 @@ impl World {
         .await
     }
 
-    /// A `jwt_signer` server of `owner` signing with `current`. Written through the repository:
-    /// the create route attaches no credential, which a `jwt_signer` server requires.
+    /// A `jwt_signer` server of `owner` signing with `current`, written through the repository so
+    /// that a case can also make one with no signing key.
     async fn jwt_signer_server(
         &self,
         owner: Option<OrgId>,
@@ -3400,22 +3400,16 @@ impl World {
             &suite_audit(),
             id,
             &def,
+            &litellm_ports::mcp::ServerCredentialRefs {
+                credential: current,
+                ..Default::default()
+            },
             self.admin,
             None,
             None,
         )
         .await
         .unwrap();
-        if let Some(current) = current {
-            sqlx::query!(
-                "UPDATE mcp_servers SET credential_id = $1 WHERE id = $2",
-                litellm_infra_postgres::ids::to_uuid(current.ulid()),
-                litellm_infra_postgres::ids::to_uuid(id.ulid())
-            )
-            .execute(&self.pool)
-            .await
-            .unwrap();
-        }
         id
     }
 
