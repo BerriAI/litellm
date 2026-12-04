@@ -4,7 +4,7 @@ from collections.abc import AsyncIterator, Awaitable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import datetime, timedelta
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Dict, Final, List, Optional, TypeAlias, Union
+from typing import TYPE_CHECKING, Any, Dict, Final, List, Literal, Optional, TypeAlias, Union
 from unittest.mock import Mock
 
 import httpx
@@ -4358,17 +4358,18 @@ async def test_a_client_without_a_finite_http_timeout_keeps_the_default_statemen
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("table_name", "table_attr", "id_field"),
-    [("user", "litellm_usertable", "user_id"), ("team", "litellm_teamtable", "team_id")],
+    ("table_name", "table_attr"),
+    [("user", "litellm_usertable"), ("team", "litellm_teamtable")],
 )
 async def test_an_update_that_creates_the_row_cannot_store_a_caller_supplied_reset_record(
-    table_name, table_attr, id_field
+    table_name: Literal["user", "team"], table_attr: str
 ):
     db: Final = _RowLockedDb(table_attr, lock_held_for=timedelta(0))
     forged: Final = {"closed": "2030-01-01T00:00:00.000", "sig": "record-the-caller-sent"}
 
     await _client_on(db).update_data(
-        **{id_field: "missing-row"},
+        user_id="missing-row" if table_name == "user" else None,
+        team_id="missing-row" if table_name == "team" else None,
         data={"metadata": {"owner": "platform", "litellm_budget_reset": forged}, "max_budget": 25.0},
         table_name=table_name,
     )
