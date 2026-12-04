@@ -209,7 +209,10 @@ def _first_failure(outcomes: Sequence[object]) -> BaseException | None:
 
 
 def _mask_left_unplaced(texts: Sequence[str], masked_texts: Sequence[str], masked_reply: str) -> bool:
-    return any(masked == text and text not in masked_reply for text, masked in zip(texts, masked_texts, strict=True))
+    return any(
+        text not in masked_reply and masked not in masked_reply
+        for text, masked in zip(texts, masked_texts, strict=True)
+    )
 
 
 def _unmaskable_reply(block: HTTPException) -> HTTPException:
@@ -472,8 +475,9 @@ class HiddenlayerGuardrail(CustomGuardrail):
         )
         if blocked is not None:
             raise _v1_block_exception(blocked)
-        if _first_failure(outcomes) is not None:
-            raise _unmaskable_reply(_v1_block_exception(whole))
+        failure: Final = _first_failure(outcomes)
+        if failure is not None:
+            raise failure
         masked_texts: Final = tuple(_redacted_output(result, text) for text, result in zip(texts, results, strict=True))
         if _mask_left_unplaced(texts, masked_texts, masked_reply):
             raise _unmaskable_reply(_v1_block_exception(whole))
@@ -705,8 +709,9 @@ class HiddenlayerGuardrailV2(CustomGuardrail):
         responses: Final = _successes(outcomes)
         if any(_is_blocked(response) for response in responses):
             raise _v2_block_exception()
-        if _first_failure(outcomes) is not None:
-            raise _unmaskable_reply(_v2_block_exception())
+        failure: Final = _first_failure(outcomes)
+        if failure is not None:
+            raise failure
         masked_texts: Final = tuple(_last_choice_content(response) for response in responses)
         if _mask_left_unplaced(texts, masked_texts, masked_reply):
             raise _unmaskable_reply(_v2_block_exception())

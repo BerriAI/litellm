@@ -1460,7 +1460,7 @@ async def test_v2_blocks_a_redacted_converse_reply_even_when_scanning_another_to
     assert blocked.value.status_code == 400
 
 
-async def test_v1_blocks_a_masked_converse_reply_when_masking_one_tool_call_fails(
+async def test_v1_raises_the_vendor_error_when_masking_one_converse_tool_call_fails(
     httpx_transport: None, respx_mock: respx.MockRouter
 ) -> None:
     def evaluate(request: Request) -> Response:
@@ -1472,15 +1472,15 @@ async def test_v1_blocks_a_masked_converse_reply_when_masking_one_tool_call_fail
     respx_mock.post("https://my.hiddenlayer/detection/v1/interactions").mock(side_effect=evaluate)
     guardrail: Final = HiddenlayerGuardrail(api_base="https://my.hiddenlayer", guardrail_name="hiddenlayer")
 
-    with pytest.raises(HTTPException) as blocked:
+    with pytest.raises(HTTPStatusError) as failed:
         await BedrockPassthroughGuardrailHandler().process_output_response(
             response=_converse_reply_with_tool_calls(), guardrail_to_apply=guardrail
         )
 
-    assert blocked.value.status_code == 400
+    assert failed.value.response.status_code == 429
 
 
-async def test_v2_blocks_a_masked_converse_reply_when_masking_one_tool_call_fails(
+async def test_v2_raises_the_vendor_error_when_masking_one_converse_tool_call_fails(
     httpx_transport: None, respx_mock: respx.MockRouter
 ) -> None:
     def evaluate(request: Request) -> Response:
@@ -1496,12 +1496,12 @@ async def test_v2_blocks_a_masked_converse_reply_when_masking_one_tool_call_fail
     respx_mock.post("https://my.hiddenlayer/detection/v2/response-evaluations").mock(side_effect=evaluate)
     guardrail: Final = HiddenlayerGuardrailV2(api_base="https://my.hiddenlayer", guardrail_name="hiddenlayer")
 
-    with pytest.raises(HTTPException) as blocked:
+    with pytest.raises(HTTPStatusError) as failed:
         await BedrockPassthroughGuardrailHandler().process_output_response(
             response=_converse_reply_with_tool_calls(), guardrail_to_apply=guardrail
         )
 
-    assert blocked.value.status_code == 400
+    assert failed.value.response.status_code == 429
 
 
 async def test_v1_scans_a_clean_converse_reply_in_one_call(
@@ -1587,14 +1587,14 @@ async def test_v2_redacts_only_the_converse_tool_call_that_carried_the_card_numb
 _SSN: Final = "123-45-6789"
 
 
-def _converse_reply_with_an_ssn_split_across_tool_calls() -> Mapping[str, object]:
+def _converse_reply_with_an_ssn_split_across_tool_calls(second_note: str) -> Mapping[str, object]:
     return {
         "output": {
             "message": {
                 "role": "assistant",
                 "content": [
                     {"toolUse": {"toolUseId": "t1", "name": "log_note", "input": {"note": "Patient SSN:"}}},
-                    {"toolUse": {"toolUseId": "t2", "name": "log_note", "input": {"note": _SSN}}},
+                    {"toolUse": {"toolUseId": "t2", "name": "log_note", "input": {"note": second_note}}},
                 ],
             }
         },
@@ -1603,11 +1603,18 @@ def _converse_reply_with_an_ssn_split_across_tool_calls() -> Mapping[str, object
 
 
 def _masks_an_ssn_only_beside_its_label(content: str) -> str:
-    return content.replace(_SSN, "[SSN]") if "SSN" in content else content
+    masked_email: Final = content.replace("jane@example.com", "[EMAIL]")
+    return masked_email.replace(_SSN, "[SSN]") if "SSN" in content else masked_email
 
 
+_SECOND_NOTES: Final = pytest.mark.parametrize(
+    "second_note", [_SSN, f"{_SSN}, reach me at jane@example.com"], ids=["ssn_alone", "ssn_beside_an_email"]
+)
+
+
+@_SECOND_NOTES
 async def test_v1_blocks_a_reply_whose_masked_value_no_single_tool_call_shows(
-    httpx_transport: None, respx_mock: respx.MockRouter
+    second_note: str, httpx_transport: None, respx_mock: respx.MockRouter
 ) -> None:
     def evaluate(request: Request) -> Response:
         content: Final = json.loads(request.content)["output"]["messages"][-1]["content"]
@@ -1627,14 +1634,15 @@ async def test_v1_blocks_a_reply_whose_masked_value_no_single_tool_call_shows(
 
     with pytest.raises(HTTPException) as blocked:
         await BedrockPassthroughGuardrailHandler().process_output_response(
-            response=_converse_reply_with_an_ssn_split_across_tool_calls(), guardrail_to_apply=guardrail
+            response=_converse_reply_with_an_ssn_split_across_tool_calls(second_note), guardrail_to_apply=guardrail
         )
 
     assert blocked.value.status_code == 400
 
 
+@_SECOND_NOTES
 async def test_v2_blocks_a_reply_whose_masked_value_no_single_tool_call_shows(
-    httpx_transport: None, respx_mock: respx.MockRouter
+    second_note: str, httpx_transport: None, respx_mock: respx.MockRouter
 ) -> None:
     def evaluate(request: Request) -> Response:
         content: Final = json.loads(request.content)["choices"][-1]["message"]["content"]
@@ -1650,7 +1658,7 @@ async def test_v2_blocks_a_reply_whose_masked_value_no_single_tool_call_shows(
 
     with pytest.raises(HTTPException) as blocked:
         await BedrockPassthroughGuardrailHandler().process_output_response(
-            response=_converse_reply_with_an_ssn_split_across_tool_calls(), guardrail_to_apply=guardrail
+            response=_converse_reply_with_an_ssn_split_across_tool_calls(second_note), guardrail_to_apply=guardrail
         )
 
     assert blocked.value.status_code == 400
