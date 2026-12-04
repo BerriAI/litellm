@@ -1053,7 +1053,7 @@ P8 的 live 欠账汇总。代码与用例已写全的行缺环境变量时 skip
 | 用例 | 变量 | 说明 |
 |---|---|---|
 | snowflake chat | Snowflake 账号主机与令牌 | 输出上限参数名与是否强制（未核实，按 `max_tokens`），流式帧与错误 JSON 体（未核实），`response_format` 除 `json_schema` 外是否可用（未核实），会话令牌过期的 200 加 390112 响应，PAT、JWT、OAuth 三种令牌类型头可省略是否对三者都成立（页面说按令牌推断） |
-| 未实现：snowflake 的 messages 与 embeddings | 同上 | `/messages` 的用量字段名未核实，embeddings 没有 REST 端点 |
+| 未实现：snowflake 的 embeddings | 同上 | embeddings 在 `cortex/v1` 基址之外且答复要拆平嵌套列表（`/messages` 见 §76） |
 | 未实现：gigachat | Sber 授权密钥 | `RqUID` 令牌请求头、俄罗斯可信根证书、新旧主机、`functions` 与 `tools`，需要用户裁定引擎项 |
 | 未实现：sap | SAP AI Core 服务密钥 | 响应体、编排路径与用量字段没有官方证据 |
 | 未实现：aiohttp_openai、anthropic_text、cohere_chat、ollama_chat、text-completion-openai | 无 | 别名表没有生产装配，待裁定 |
@@ -1069,7 +1069,7 @@ P8 的 live 欠账汇总。代码与用例已写全的行缺环境变量时 skip
 | 未实现：azure_ai/doc-intelligence | Azure 文档智能密钥 | 异步作业加 `Operation-Location`，"页"计费单位未确认 |
 | 未实现：azure_text、sagemaker、sagemaker_chat、sagemaker_nova、azure_ai/agents | 各自凭证 | 变体行无别名装配，SageMaker 调用体与响应形、embedding 载荷未确认，agent 归 P9 |
 | 推迟：oci、watsonx | OCI 与 IBM 凭证 | oci 需要 HTTP 签名适配器，SSE 与错误体未确认，watsonx 的 IAM 交换、`version` 必需性、生成响应字段、stt 端点未确认 |
-| 未实现：gdc、vertex_ai/agent_engine、vertex_ai_beta | GDC 与 GCP 凭证 | 预测路径未读，agent 响应与流未确认，beta 是 `/v1beta1` 路径段的变体行 |
+| 未实现：vertex_ai/agent_engine、vertex_ai_beta | GCP 凭证 | agent 协议归 P9 桥接而 P9 尚无该桥，beta 是 `/v1beta1` 路径段的变体行（gdc 见 §76） |
 | 未实现：Task 38 至 43 各行 | 各自密钥 | 见设计"Task 36 至 43"回写段与各 research 文件的 UNCONFIRMED 清单，a2a 方法名冲突搁置 |
 
 ## 69. P5 Task 38、41、42 的已实现部分登记（jina_ai 与七个搜索适配器，E-P5T38-1、E-P5T41-1）
@@ -1080,8 +1080,8 @@ P8 的 live 欠账汇总。代码与用例已写全的行缺环境变量时 skip
 |---|---|---|
 | jina_ai embeddings 与 rerank | Jina 密钥 | 各模型接受哪些 embeddings 参数按模型而定，不合法的组合由上游拒绝，失败请求是否免费文档没写，rerank 用量按 token 读取、读不出时按准入上界结算 |
 | tavily、exa_ai、firecrawl、linkup、parallel_ai、you_com、fastcrw 搜索 | 各自密钥 | 一次查询计一个单位，不读厂商的 credits 与 costDollars，linkup 的 `depth` 固定 standard，exa_ai 的流式与 `outputSchema`、firecrawl 的 `scrapeOptions` 未声明，除 tavily 与 exa_ai 外的错误码表只有部分文档，fastcrw 的错误与用量未文档 |
-| 未实现：nimble、serper、brave、tinyfish、apiserpent、searchapi、searxng、dataforseo、google_pse、duckduckgo、bing_grounding | 各自密钥 | 字段只有示例或落地页、GET 型引擎不支持、响应体内状态码、2027-01-01 终止、无官方 API、agent 工具 |
-| 未实现：s3_vectors、milvus | 各自密钥 | 向量端口形状未核实（用户裁定） |
+| 未实现：bing_grounding | Azure 凭证 | 一次调用计搜索与部署 token 两个单位，后者无目录价格（google_pse 与 duckduckgo 见 §76） |
+| 未实现：s3_vectors、milvus | 各自密钥 | 向量端口形状未核实（用户裁定）；mongodb、opensearch、valkey 缺查询嵌入接缝，见 §76 |
 
 ## 70. P5 搜索适配器的计费订正（安全评审发现，按推荐项处理）
 
@@ -1427,3 +1427,12 @@ Open decisions for the design owner (each needs a design line before code):
 Live debt (blocked until 1 and 2 are decided and a real AWS account exists): `StartTranscriptionJob` through `/transcribe` with real SigV4 credentials, the billed seconds against the AWS invoice, and the provider error mapping (`BadRequestException`, `NotFoundException`, throttling).
 
 Fake-server tests, the unpriced-model admission refusal and the error mapping tests named in the assignment were not written because no code path exists to exercise them (the route fails closed at credential injection before any upstream call).
+
+## 76. P5 缺口批（2026-12-04，Python 参考，未录制）
+
+google_pse、duckduckgo、gdc、pg_vector 与 snowflake 的 `/messages` 来自参考基线 `a713ed6bab` 的 Python 实现，没有对厂商页或实机的核对。需要实机核对的点：google_pse 的 `cx` 由调用字段给出（搜索工具参数可固定它），密钥在查询串里，网关不记录 URL；每日免费额度不抵扣，按 0.005 每查询计上界；该 API 2027-01-01 终止。duckduckgo 的 Instant Answer 不是网页搜索，答复常为空，空答复仍计一次免费查询；`format=json` 的内容类型可能是 `application/x-javascript`，网关只按字节解析。gdc 没有发参考实现的 `x-goog-user-project`（随部署变化，spec 只带静态头），需实机确认缺它是否被拒；GDC 主机多为私网地址，内置私网许可名单未授予 gdc，待裁定；基址由部署写成 `https://<host>/v1/projects/<project>/locations/<location>`。pg_vector 的 sidecar 是 `BerriAI/litellm-pgvector`，向量库单价目录没有，需按部署覆盖价表提供，否则计量单位无价准入拒绝；sidecar 是否在认证失败时返回 401 未核实，没有声明 `ProvenZero` 状态。snowflake `/messages` 的用量字段名按 Anthropic 形（input_tokens、output_tokens、缓存计数）读取，流式用量未核实、按估算，非 Claude 模型走此路由会被上游拒绝（参考实现按模型名分流，spec 不能）。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| 未实现：mongodb、opensearch、valkey | 各自凭证 | DESIGN-GAP：参考实现是对既有集合或索引的检索，网关先做查询嵌入；`VectorStoresProvider` 无查询嵌入接缝，也无登记既有索引的办法 |
+| 未实现：anthropic_text | Anthropic 密钥 | 参考基线价格表无 claude-2 与 claude-instant-1 文本模型价格，无价则准入拒绝 |
