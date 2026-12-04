@@ -1288,6 +1288,36 @@ def test_per_chunk_hooks_of_a_sync_bridged_stream_see_the_full_name_of_a_namespa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_a_stale_tool_output_on_a_follow_up_carrying_its_history_reaches_the_provider_after_the_real_result(
+    asynchronous: bool,
+):
+    provider: Final = _RecordingAnthropicHandler(_ANTHROPIC_MESSAGE_PAYLOAD)
+
+    with patch("litellm.proxy.proxy_server.prisma_client", None):
+        response = await _bridged_follow_up(
+            asynchronous,
+            provider,
+            follow_up_input=[
+                {"role": "user", "content": "What is the weather in Paris?"},
+                {"type": "function_call", "call_id": "call_paris", "name": "get_weather", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_london", "output": "London is rainy"},
+                {"type": "function_call_output", "call_id": "call_paris", "output": "Paris is sunny"},
+            ],
+        )
+
+    assert isinstance(response, ResponsesAPIResponse)
+    assert provider.request_body is not None, "the follow-up never reached the provider"
+    sent: Final = TypeAdapter(list[dict[str, object]]).validate_python(provider.request_body["messages"])
+    blocks: Final = TypeAdapter(list[dict[str, object]]).validate_python(
+        list(chain.from_iterable(message["content"] for message in sent if isinstance(message["content"], list)))
+    )
+    sent_text: Final = json.dumps(sent)
+    assert [block.get("tool_use_id") for block in blocks if block.get("type") == "tool_result"] == ["call_paris"]
+    assert sent_text.index("Paris is sunny") < sent_text.index("London is rainy")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 async def test_a_heartbeat_on_a_follow_up_carrying_its_history_reaches_the_provider_as_user_text(asynchronous: bool):
     provider: Final = _RecordingAnthropicHandler(_ANTHROPIC_MESSAGE_PAYLOAD)
     heartbeat: Final = "<heartbeat>Check my open PRs.</heartbeat>"
