@@ -21,6 +21,7 @@ mod mistral;
 mod moonshot;
 mod ovhcloud;
 mod perplexity;
+mod snowflake;
 mod tencent;
 mod together_ai;
 mod xai;
@@ -49,6 +50,7 @@ pub static BUILTIN_QUIRKS: QuirkRegistry = phf::phf_map! {
     "bigmodel" => &zai::BIGMODEL,
     "tencent" => &tencent::TENCENT,
     "perplexity" => &perplexity::PERPLEXITY,
+    "snowflake" => &snowflake::SNOWFLAKE,
     "text-completion-codestral" => &codestral_fim::CODESTRAL_FIM,
 };
 

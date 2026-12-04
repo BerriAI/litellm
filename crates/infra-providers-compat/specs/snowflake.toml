@@ -1,9 +1,10 @@
 # Snowflake Cortex (plan P5 Task 35). Evidence: https://docs.snowflake.com/en/user-guide/snowflake-cortex/cortex-rest-api (read 2026-11-21, doc, not recorded, through a summary, so no raw JSON body or SSE frame was seen) for the host https://<account_identifier>.snowflakecomputing.com, POST /api/v2/cortex/v1/chat/completions (OpenAI shaped, every model family), Authorization: Bearer with a programmatic access token, a key-pair JWT or an OAuth token (the page's X-Snowflake-Authorization-Token-Type is optional and inferred from the token, so none is sent), tools and tool results in the OpenAI form, stream_options.include_usage for streamed usage, and usage.prompt_tokens, completion_tokens, total_tokens with prompt_tokens_details.cached_tokens and completion_tokens_details.reasoning_tokens.
-# The base is the deployment's, the account host followed by /api/v2/cortex/v1. The page names no output cap parameter, max_tokens is used and unverified, and the cap is not treated as enforced. The Anthropic-shaped POST /api/v2/cortex/v1/messages (Claude models only) is declared from the reference gateway litellm/llms/snowflake/chat/transformation.py (read 2026-12-04, not recorded): the same Bearer key, the anthropic-version header 2023-06-01 and the Anthropic Messages answer with input_tokens, output_tokens and the cache counts, read with the Anthropic usage mapping; the reference routes Claude models of a chat call there, here a Messages call goes there and a chat call goes to chat/completions as the page documents, a streamed answer carries no verified usage and is estimated. NOT implemented: the Responses preview, embeddings (the reference posts {text, model} to /api/v2/cortex/inference:embed and unwraps a nested embedding list: that path is outside the cortex/v1 base and the answer needs a mapping no declared service has; the page documents only the SQL function AI_EMBED). A session token that has expired answers HTTP 200 with code 390112, that body is not a chat response and fails as a server error that was sent. Nothing settles at zero on a status alone.
+# The base is the deployment's, the account host followed by /api/v2/cortex/v1. The page names no output cap parameter, max_tokens is used and unverified, and the cap is not treated as enforced. The Anthropic-shaped POST /api/v2/cortex/v1/messages (Claude models only) is declared from the reference gateway litellm/llms/snowflake/chat/transformation.py (read 2026-12-04, not recorded): the same Bearer key, the anthropic-version header 2023-06-01 and the Anthropic Messages answer with input_tokens, output_tokens and the cache counts, read with the Anthropic usage mapping; the reference routes Claude models of a chat call there, here a Messages call goes there and a chat call goes to chat/completions as the page documents, a streamed answer carries no verified usage and is estimated. Embeddings [实现期回写 2026-12-04，按 Python 参考] follow the reference gateway litellm/llms/snowflake/embedding/transformation.py (read 2026-12-04, not recorded; the vendor page documents only the SQL function AI_EMBED, so nothing here is vendor-verified): POST /api/v2/cortex/inference:embed, outside the cortex/v1 base, so the snowflake hook resolves the URL by replacing the base's trailing /v1, renames input to text on the wire ({text, model}), refuses token arrays and unwraps the one-element list each vector arrives in; usage.total_tokens is the input count (embeddings_input), an answer without it fails as malformed, no embedding parameter is sent. NOT implemented: the Responses preview. A session token that has expired answers HTTP 200 with code 390112, that body is not a chat response and fails as a server error that was sent. Nothing settles at zero on a status alone.
 schema_version = 1
 id = "snowflake"
 display_name = "Snowflake Cortex"
-family = "compat_config"
+family = "compat_quirks"
+quirks = "snowflake"
 trust = "builtin"
 
 [endpoint]
@@ -32,6 +33,8 @@ stream_usage = "stream_options"
 stream = true
 stream_usage = "none"
 
+[protocols.embeddings]
+
 [params.chat]
 output_cap = "max_tokens"
 supported = [
@@ -49,6 +52,7 @@ supported = ["stream", "temperature", "top_p", "thinking", "tools", "tool_choice
 [usage]
 source = "upstream"
 mapping = "openai_chat"
+embeddings_input = "total_tokens"
 
 [errors]
 retry_after_headers = ["retry-after"]
