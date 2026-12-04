@@ -24499,7 +24499,7 @@
             {
                 "cache_creation_input_token_cost": 2.49998e-06,
                 "cache_read_input_token_cost": 6.2503e-07,
-                "effective_at": "2027-02-01",
+                "effective_at": "2027-02-01T08:00:00Z",
                 "input_cost_per_token": 2.49998e-06,
                 "output_cost_per_token": 7.50001e-06
             }
@@ -91899,7 +91899,7 @@
                 "cache_creation_input_token_cost_above_200k_tokens": 5.00003e-06,
                 "cache_read_input_token_cost": 6.2503e-07,
                 "cache_read_input_token_cost_above_200k_tokens": 1.24999e-06,
-                "effective_at": "2027-02-01",
+                "effective_at": "2027-02-01T08:00:00Z",
                 "input_cost_per_token": 2.49998e-06,
                 "input_cost_per_token_above_200k_tokens": 5.00003e-06,
                 "output_cost_per_token": 7.50001e-06,
