@@ -92,7 +92,7 @@ describe("LiteLLM Wrapped", () => {
     expect(within(dialog).queryByText("Top clients by requests")).not.toBeInTheDocument();
     expect(within(dialog).queryByText("Total spend")).not.toBeInTheDocument();
 
-    await user.click(within(dialog).getByRole("switch", { name: "Hide spend $" }));
+    await user.click(within(dialog).getByRole("button", { name: "Spend", exact: true }));
     expect(within(dialog).getByText("$120")).toBeInTheDocument();
     expect(within(dialog).getByText("$32")).toBeInTheDocument();
     await user.click(within(dialog).getByRole("button", { name: "Close" }));
@@ -200,18 +200,20 @@ describe("LiteLLM Wrapped", () => {
     expect(within(dialog).queryByRole("button", { name: "Download PNG" })).not.toBeInTheDocument();
   });
 
-  it("opens LinkedIn and X drafts with usage totals and a public link, without sharing spend", async () => {
+  it("shares tokens by default and includes spend only when selected", async () => {
     proxy();
     const user = userEvent.setup();
     renderWithProviders(dashboard());
 
     await user.click(await homeCardButton());
     const dialog = within(await screen.findByRole("dialog", { name: dialogName }));
-    await user.click(dialog.getByRole("switch", { name: "Hide spend $" }));
-
     const linkedIn = dialog.getByRole("link", { name: "Share on LinkedIn" });
     const x = dialog.getByRole("link", { name: "Share on X" });
     const caption = "My 2026 LiteLLM Wrapped: 825 requests and 8.2K tokens. https://www.litellm.ai/";
+    expect(dialog.getByRole("button", { name: "Tokens", pressed: true })).toBeVisible();
+    expect(dialog.getByText("8.2K")).toBeVisible();
+    expect(dialog.queryByText("$120")).not.toBeInTheDocument();
+    expect(dialog.queryByRole("switch", { name: "Hide spend $" })).not.toBeInTheDocument();
     expect(linkedIn).toHaveAttribute("target", "_blank");
     expect(x).toHaveAttribute("target", "_blank");
     expect(new URL(linkedIn.getAttribute("href") ?? "").href).toBe(
@@ -220,6 +222,42 @@ describe("LiteLLM Wrapped", () => {
     expect(new URL(x.getAttribute("href") ?? "").href).toBe(
       `https://x.com/intent/post?text=${encodeURIComponent(caption)}`,
     );
+
+    await user.click(dialog.getByRole("button", { name: "Spend", exact: true }));
+    const spendCaption = "My 2026 LiteLLM Wrapped: 825 requests and $120 in spend. https://www.litellm.ai/";
+    expect(dialog.getByRole("button", { name: "Spend", pressed: true })).toBeVisible();
+    expect(dialog.getByText("$120")).toBeVisible();
+    expect(dialog.queryByText("8.2K")).not.toBeInTheDocument();
+    expect(new URL(linkedIn.getAttribute("href") ?? "").searchParams.get("text")).toBe(spendCaption);
+    expect(new URL(x.getAttribute("href") ?? "").searchParams.get("text")).toBe(spendCaption);
+
+    await user.click(dialog.getByRole("button", { name: "Tokens", exact: true }));
+    expect(dialog.getByText("8.2K")).toBeVisible();
+    expect(new URL(x.getAttribute("href") ?? "").searchParams.get("text")).toBe(caption);
+  });
+
+  it("shows mapped provider logos and keeps unknown providers in the legend", async () => {
+    proxy({
+      usage: {
+        ...summary,
+        providers: [
+          { name: "openai", percent: 45 },
+          { name: "anthropic", percent: 25 },
+          { name: "bedrock", percent: 20 },
+          { name: "custom-provider", percent: 10 },
+        ],
+      },
+    });
+    const user = userEvent.setup();
+    renderWithProviders(dashboard());
+
+    await user.click(await homeCardButton());
+    const dialog = within(await screen.findByRole("dialog", { name: dialogName }));
+    expect(dialog.getByRole("img", { name: "openai logo" })).toBeVisible();
+    expect(dialog.getByRole("img", { name: "anthropic logo" })).toBeVisible();
+    expect(dialog.getByRole("img", { name: "bedrock logo" })).toBeVisible();
+    expect(dialog.getByText("custom-provider 10%")).toBeVisible();
+    expect(dialog.queryByRole("img", { name: "custom-provider logo" })).not.toBeInTheDocument();
   });
 
   it("tells the admin when the recap could not be built", async () => {

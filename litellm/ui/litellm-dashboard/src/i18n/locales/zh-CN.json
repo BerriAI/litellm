@@ -15908,13 +15908,17 @@
       "share": {
         "linkedIn": "分享到 LinkedIn",
         "x": "分享到 X",
-        "text": "我的 {{year}} LiteLLM 年度回顾：{{requests}} 次请求，{{tokens}} 个令牌。"
+        "tokensText": "我的 {{year}} LiteLLM 年度回顾：{{requests}} 次请求，{{value}} 个令牌。",
+        "spendText": "我的 {{year}} LiteLLM 年度回顾：{{requests}} 次请求，总费用 {{value}}。"
       },
       "releaseNotes": "阅读发行说明",
       "download": "下载 PNG",
       "downloading": "正在下载 PNG",
       "downloadFailed": "无法下载图片，请重试。",
-      "hideSpend": "隐藏费用",
+      "metric": {
+        "label": "回顾指标",
+        "spend": "费用"
+      },
       "close": "关闭",
       "requests": "请求",
       "tokens": "令牌",

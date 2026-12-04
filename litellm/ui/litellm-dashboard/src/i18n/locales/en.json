@@ -15908,13 +15908,17 @@
       "share": {
         "linkedIn": "Share on LinkedIn",
         "x": "Share on X",
-        "text": "My {{year}} LiteLLM Wrapped: {{requests}} requests and {{tokens}} tokens."
+        "tokensText": "My {{year}} LiteLLM Wrapped: {{requests}} requests and {{value}} tokens.",
+        "spendText": "My {{year}} LiteLLM Wrapped: {{requests}} requests and {{value}} in spend."
       },
       "releaseNotes": "Read the release notes",
       "download": "Download PNG",
       "downloading": "Downloading PNG",
       "downloadFailed": "Couldn’t download the image. Try again.",
-      "hideSpend": "Hide spend $",
+      "metric": {
+        "label": "Recap metric",
+        "spend": "Spend"
+      },
       "close": "Close",
       "requests": "Requests",
       "tokens": "Tokens",

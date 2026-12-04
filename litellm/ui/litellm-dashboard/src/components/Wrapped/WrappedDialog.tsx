@@ -3,14 +3,17 @@
 import Image from "next/image";
 import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { ProviderLogo } from "@/components/molecules/models/ProviderLogo";
+import { getProviderLogoAndName } from "@/components/provider_info_helpers";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
-import { Switch } from "@/components/ui/switch";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { cn } from "@/lib/cva.config";
 import type { components } from "@/lib/http/schema";
 import monogram from "../../../public/assets/logos/litellm_monogram_dark.svg";
 
 export type WrappedSummary = components["schemas"]["WrappedSummary"];
+type WrappedMetric = "tokens" | "spend";
 
 const palette = ["#d4ff3f", "#ff52b4", "#cbb8ff", "#ff6b1f", "#8190ff", "#77e5ff", "#f3f1ea"] as const;
 const heatColors = ["#232323", "#1e4d22", "#25a038", "#2fd14a", "#86ff8f"] as const;
@@ -56,13 +59,15 @@ function WrappedCard({
   version,
   handle,
   gateway,
-  hideSpend,
+  metric,
+  metricValue,
 }: {
   summary: WrappedSummary;
   version: string;
   handle: string;
   gateway?: string;
-  hideSpend: boolean;
+  metric: WrappedMetric;
+  metricValue: string;
 }) {
   const { t, i18n } = useTranslation();
   const compact = new Intl.NumberFormat(i18n.language, { notation: "compact", maximumFractionDigits: 1 });
@@ -79,7 +84,8 @@ function WrappedCard({
   const offset = (start.getUTCDay() + 6) % 7;
   const daysInYear = (end.getTime() - start.getTime()) / dayMs + 1;
   const peak = new Date(`${summary.peak_day.date}T00:00:00Z`);
-  const showCache = !hideSpend && summary.cache_savings > 0;
+  const showCache = metric === "spend" && summary.cache_savings > 0;
+  const topProvider = summary.providers[0]?.name;
   const tile = "min-w-0 rounded-2xl p-3.5 text-[#0b0b0b]";
   const label = "font-mono text-[11px] font-bold tracking-wider uppercase";
 
@@ -126,10 +132,8 @@ function WrappedCard({
           </div>
         </div>
         <div className={cn(tile, "bg-[#ff52b4]")}>
-          <p className={label}>{t("usage.wrapped.tokens")}</p>
-          <p className="mt-1 text-3xl leading-none font-black tracking-tight sm:text-4xl">
-            {compact.format(summary.total_tokens)}
-          </p>
+          <p className={label}>{t(metric === "tokens" ? "usage.wrapped.tokens" : "usage.wrapped.totalSpend")}</p>
+          <p className="mt-1 text-3xl leading-none font-black tracking-tight sm:text-4xl">{metricValue}</p>
           <p className="mt-2 text-xs font-bold">{t("usage.wrapped.routed")}</p>
         </div>
       </div>
@@ -160,7 +164,7 @@ function WrappedCard({
       <div className="mt-3.5 flex items-baseline justify-between gap-2">
         <p className={label}>{t("usage.wrapped.providers")}</p>
         <p className="min-w-0 text-right text-base font-black [overflow-wrap:anywhere]">
-          {summary.providers[0]?.name ?? t("usage.wrapped.unattributed")}
+          {topProvider ? getProviderLogoAndName(topProvider).displayName : t("usage.wrapped.unattributed")}
         </p>
       </div>
       <div className="mt-1.5 flex h-3 gap-px overflow-hidden rounded-full" aria-hidden>
@@ -169,14 +173,28 @@ function WrappedCard({
         ))}
       </div>
       <ul className="mt-2 flex flex-wrap gap-x-3 gap-y-1 font-mono text-[10px]">
-        {summary.providers.map(({ name, percent: share }, index) => (
-          <li key={name ?? ""} className="flex min-w-0 items-center gap-1 [overflow-wrap:anywhere]">
-            <span className="size-2 shrink-0 rounded-xs" style={{ backgroundColor: palette[index % palette.length] }} />
-            {name ?? t("usage.wrapped.unattributed")} {percent.format(share / 100)}
-          </li>
-        ))}
+        {summary.providers.map(({ name, percent: share }, index) => {
+          const displayName = name ? getProviderLogoAndName(name).displayName : t("usage.wrapped.unattributed");
+          return (
+            <li key={name ?? ""} className="flex min-w-0 items-center gap-1.5 [overflow-wrap:anywhere]">
+              <span
+                className="size-2 shrink-0 rounded-xs"
+                style={{ backgroundColor: palette[index % palette.length] }}
+              />
+              {name && (
+                <ProviderLogo
+                  provider={name}
+                  className="size-5 shrink-0 rounded-sm bg-white p-0.5 text-black object-contain dark:bg-white! dark:[filter:none]!"
+                />
+              )}
+              <span>
+                {displayName} {percent.format(share / 100)}
+              </span>
+            </li>
+          );
+        })}
       </ul>
-      <dl className={cn("mt-3 grid gap-2", hideSpend ? "grid-cols-2" : "grid-cols-3")}>
+      <dl className="mt-3 grid grid-cols-2 gap-2">
         <div className="rounded-xl bg-[#161616] p-2.5">
           <dt className={label}>{t("usage.wrapped.modelsUsed")}</dt>
           <dd className="mt-1 text-lg font-black">{compact.format(summary.models_used)}</dd>
@@ -187,12 +205,6 @@ function WrappedCard({
             {weekdays[summary.busiest_weekday as keyof typeof weekdays] ?? summary.busiest_weekday}
           </dd>
         </div>
-        {!hideSpend && (
-          <div className="rounded-xl bg-[#161616] p-2.5">
-            <dt className={label}>{t("usage.wrapped.totalSpend")}</dt>
-            <dd className="mt-1 text-lg font-black">{money.format(summary.total_spend)}</dd>
-          </div>
-        )}
       </dl>
       {Boolean(summary.top_agents.length || summary.top_clients.length) && (
         <div className="mt-2.5 grid auto-cols-fr grid-flow-col gap-2">
@@ -256,17 +268,21 @@ export function WrappedDialog({
 }) {
   const { t, i18n } = useTranslation();
   const card = useRef<HTMLDivElement>(null);
-  const [hideSpend, setHideSpend] = useState(true);
+  const [metric, setMetric] = useState<WrappedMetric>("tokens");
   const [saving, setSaving] = useState(false);
   const [exportFailed, setExportFailed] = useState(false);
   const compact = new Intl.NumberFormat(i18n.language, { notation: "compact", maximumFractionDigits: 1 });
-  const shareText = t("usage.wrapped.share.text", {
+  const money = new Intl.NumberFormat(i18n.language, { style: "currency", currency: "USD", notation: "compact" });
+  const metricValue = metric === "tokens" ? compact.format(summary.total_tokens) : money.format(summary.total_spend);
+  const shareText = t(metric === "tokens" ? "usage.wrapped.share.tokensText" : "usage.wrapped.share.spendText", {
     year: String(summary.year),
     requests: compact.format(summary.total_requests),
-    tokens: compact.format(summary.total_tokens),
+    value: metricValue,
   });
   const shareCaption = encodeURIComponent(`${shareText} https://www.litellm.ai/`);
-  const shareButton = cn(buttonVariants(), "bg-[#f3f1ea] text-[#0b0b0b] hover:bg-white");
+  const shareButton = cn(buttonVariants(), "h-9 gap-2 text-white");
+  const metricButton =
+    "flex-1 text-[#c5c2b9] hover:bg-[#262626] hover:text-white aria-pressed:bg-[#f3f1ea] aria-pressed:text-[#0b0b0b] aria-pressed:hover:bg-white aria-pressed:hover:text-[#0b0b0b]";
 
   async function download() {
     if (!card.current) return;
@@ -293,7 +309,14 @@ export function WrappedDialog({
         className="max-h-[calc(100dvh-2rem)] max-w-[min(100%-2rem,52rem)] gap-5 overflow-y-auto rounded-[28px] bg-[#121212] p-4 text-[#f3f1ea] ring-[#353535] sm:max-w-[min(100%-2rem,52rem)] sm:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)] sm:p-6"
       >
         <div ref={card} className="self-start">
-          <WrappedCard summary={summary} version={version} handle={handle} gateway={gateway} hideSpend={hideSpend} />
+          <WrappedCard
+            summary={summary}
+            version={version}
+            handle={handle}
+            gateway={gateway}
+            metric={metric}
+            metricValue={metricValue}
+          />
         </div>
         <div className="flex flex-col items-start gap-3 sm:py-2">
           <span className="rounded-full bg-[#d4ff3f] px-3 py-1 font-mono text-xs font-bold text-[#0b0b0b] uppercase">
@@ -303,21 +326,42 @@ export function WrappedDialog({
             {t("usage.wrapped.title", { year: String(summary.year) })}
           </DialogTitle>
           <DialogDescription className="text-[#c5c2b9]">{t("usage.wrapped.description")}</DialogDescription>
-          <div className="mt-3 grid w-full gap-2 md:grid-cols-2">
+          <ToggleGroup
+            aria-label={t("usage.wrapped.metric.label")}
+            className="mt-1 w-full rounded-lg border border-[#383838] bg-[#0b0b0b] p-1"
+            value={[metric]}
+            onValueChange={([value]) => {
+              if (value === "tokens" || value === "spend") setMetric(value);
+            }}
+          >
+            <ToggleGroupItem value="tokens" className={metricButton}>
+              {t("usage.wrapped.tokens")}
+            </ToggleGroupItem>
+            <ToggleGroupItem value="spend" className={metricButton}>
+              {t("usage.wrapped.metric.spend")}
+            </ToggleGroupItem>
+          </ToggleGroup>
+          <div className="grid w-full gap-2 md:grid-cols-2">
             <a
-              className={shareButton}
+              className={cn(shareButton, "bg-[#0a66c2] hover:bg-[#0855a2]")}
               href={`https://www.linkedin.com/feed/?shareActive=true&text=${shareCaption}`}
               target="_blank"
               rel="noreferrer"
             >
+              <svg aria-hidden="true" viewBox="0 0 16 16" fill="currentColor">
+                <path d="M0 1.15C0 .515.526 0 1.175 0h13.65C15.474 0 16 .515 16 1.15v13.7c0 .635-.526 1.15-1.175 1.15H1.175C.526 16 0 15.485 0 14.85zM4.943 13.394V6.169H2.542v7.225zM3.743 5.182c.837 0 1.358-.554 1.358-1.248-.015-.709-.52-1.248-1.342-1.248S2.4 3.226 2.4 3.934c0 .694.521 1.248 1.327 1.248zm4.908 8.212V9.359c0-.216.016-.432.08-.586.173-.432.568-.879 1.232-.879.869 0 1.216.662 1.216 1.634v3.866h2.401V9.25c0-2.22-1.184-3.252-2.764-3.252-1.274 0-1.845.7-2.165 1.193v.025h-.016l.016-.025V6.169h-2.4c.03.678 0 7.225 0 7.225z" />
+              </svg>
               {t("usage.wrapped.share.linkedIn")}
             </a>
             <a
-              className={shareButton}
+              className={cn(shareButton, "border-[#555] bg-black hover:bg-[#262626]")}
               href={`https://x.com/intent/post?text=${shareCaption}`}
               target="_blank"
               rel="noreferrer"
             >
+              <svg aria-hidden="true" viewBox="0 0 24 24" fill="currentColor">
+                <path d="M18.901 1.153h3.68l-8.04 9.19L24 22.846h-7.406l-5.8-7.584-6.64 7.584H.47l8.6-9.835L0 1.154h7.594l5.243 6.932zM17.61 20.644h2.039L6.488 3.24H4.3z" />
+              </svg>
               {t("usage.wrapped.share.x")}
             </a>
           </div>
@@ -330,10 +374,6 @@ export function WrappedDialog({
             {t(saving ? "usage.wrapped.downloading" : "usage.wrapped.download")}
           </Button>
           {exportFailed && <p role="alert">{t("usage.wrapped.downloadFailed")}</p>}
-          <label className="flex items-center gap-2 text-sm text-[#e0ddd3]">
-            <Switch checked={hideSpend} onCheckedChange={setHideSpend} className="data-checked:bg-[#678000]" />
-            {t("usage.wrapped.hideSpend")}
-          </label>
           {releaseUrl && (
             <a href={releaseUrl} target="_blank" rel="noreferrer" className="mt-1 underline underline-offset-4">
               {t("usage.wrapped.releaseNotes")}
