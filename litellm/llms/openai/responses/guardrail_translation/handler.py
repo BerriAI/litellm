@@ -419,6 +419,7 @@ _SCANNED_TOOL_SEARCH_NAME: Final = "tool_search"
 _TOOL_SEARCH_ARGUMENTS_ADAPTER: Final = TypeAdapter(dict[str, object])
 _RAW_ITEMS_ADAPTER: Final = TypeAdapter(tuple[object, ...])
 _STREAM_EVENT_TYPE_ADAPTER: Final = TypeAdapter(str)
+_STREAM_EVENT_ADAPTER: Final = TypeAdapter(object)
 _TOOL_CALL_PAYLOAD_FIELDS: Final[Mapping[str, str]] = MappingProxyType(
     {"function_call": "arguments", "custom_tool_call": "input"}
 )
@@ -555,6 +556,36 @@ def _scanned_tool_call_item(item: Mapping[str, object]) -> Mapping[str, object]:
     if item.get("type") != _TOOL_SEARCH_CALL_TYPE:
         return item
     return {**item, "name": _SCANNED_TOOL_SEARCH_NAME, "arguments": json.dumps(item.get("arguments") or {})}
+
+
+def _is_tool_call_input_item(item: object) -> bool:
+    return isinstance(item, Mapping) and item.get("type") in _TOOL_CALL_ITEM_TYPES
+
+
+def _write_back_history_tool_calls(
+    history_tool_call_items: Sequence[tuple[int, Mapping[str, object]]],
+    sent_tool_calls: Sequence[ChatCompletionToolCallChunk],
+    returned_tool_calls: Sequence[object] | None,
+    guardrail_name: str | None,
+) -> None:
+    if returned_tool_calls is None:
+        return
+    if len(returned_tool_calls) != len(sent_tool_calls):
+        raise unappliable_request_rewrite(guardrail_name)
+    rewrites: Final = (
+        (
+            item,
+            stream_item_field(stream_item_field(returned, "function"), "arguments"),
+            sent["function"].get("arguments"),
+        )
+        for (_, item), sent, returned in zip(history_tool_call_items, sent_tool_calls, returned_tool_calls, strict=True)
+    )
+    for item, returned_arguments, sent_arguments in rewrites:
+        if returned_arguments == sent_arguments:
+            continue
+        if not isinstance(item, dict) or not isinstance(returned_arguments, str):
+            raise unappliable_request_rewrite(guardrail_name)
+        item[_TOOL_CALL_PAYLOAD_FIELDS[str(item.get("type"))]] = returned_arguments
 
 
 def _scanned_tool_call(item: Mapping[str, object], index: int) -> ChatCompletionToolCallChunk:
@@ -815,10 +846,6 @@ def _has_answer_stream_text(responses_so_far: Sequence[object]) -> bool:
     return any(_carries_stream_text(event) and not _is_reasoning_event(event) for event in responses_so_far)
 
 
-def _reads_like_a_dict(chunk: object) -> bool:
-    return hasattr(chunk, "get")
-
-
 def _envelope_has_reasoning_text(chunk: object) -> bool:
     outputs: Final = stream_item_items(stream_item_field(chunk, "response"), "output")
     return any(_reasoning_output_texts(item, output_index) for output_index, item in enumerate(outputs))
@@ -1058,7 +1085,7 @@ def _tool_output_part_text(part: object) -> str | None:
 
 
 def tool_output_texts(item: object) -> tuple[tuple[int | None, str], ...]:
-    if not stream_item_field(item, "call_id") or stream_item_field(item, "type") == "computer_call_output":
+    if stream_item_field(item, "type") == "computer_call_output":
         return ()
     parts: Final = stream_item_items(item, "output")
     part_texts: Final = tuple(
@@ -1090,12 +1117,12 @@ def _texts_by_tool_row(
     if isinstance(input_data, str):
         return MappingProxyType({})
     output_texts_by_call_id: Final = _grouped_by_call_id(
-        (str(stream_item_field(item, "call_id")), tuple(text for _, text in tool_output_texts(item)))
+        (str(stream_item_field(item, "call_id") or ""), tuple(text for _, text in tool_output_texts(item)))
         for item in input_data
         if stream_item_field(item, "type") in TOOL_CALL_OUTPUT_ITEM_TYPES
     )
     row_indices_by_call_id: Final = _grouped_by_call_id(
-        (str(message.get("tool_call_id")), index)
+        (str(message.get("tool_call_id") or ""), index)
         for index, message in enumerate(messages)
         if message.get("role") == "tool"
     )
@@ -1386,18 +1413,14 @@ class OpenAIResponsesHandler(BaseTranslation):
             skip_tool=skip_tool,
             scan_only=scan_only,
         )
-        if (
-            effective_scan_tool_calls_as_text_for_guardrail(guardrail_to_apply)
-            and not scan_only
-            and not isinstance(input_data, str)
-        ):
-            history_tool_calls: Final = [
-                _scanned_tool_call(item, item_idx)
-                for item_idx, item in enumerate(input_data)
-                if item.get("type") in _TOOL_CALL_ITEM_TYPES
-            ]
-            if history_tool_calls:
-                extracted.inputs["tool_calls"] = history_tool_calls
+        history_tool_call_items: Final = (
+            tuple((item_idx, item) for item_idx, item in enumerate(input_data) if _is_tool_call_input_item(item))
+            if effective_scan_tool_calls_as_text_for_guardrail(guardrail_to_apply) and not isinstance(input_data, str)
+            else ()
+        )
+        history_tool_calls: Final = [_scanned_tool_call(item, item_idx) for item_idx, item in history_tool_call_items]
+        if history_tool_calls:
+            extracted.inputs["tool_calls"] = history_tool_calls
         if not extracted.inputs.get("texts") and not extracted.inputs.get("tool_calls"):
             return data
         if scoped_structured_messages:
@@ -1433,6 +1456,12 @@ class OpenAIResponsesHandler(BaseTranslation):
                 data["instructions"] = written_back.instructions  # rebind-ok: data is an out-param
         else:
             await self._apply_guardrailed_texts(data, input_data, extracted, guardrail_to_apply, guardrailed_inputs)
+            _write_back_history_tool_calls(
+                history_tool_call_items,
+                history_tool_calls,
+                guardrailed_inputs.get("tool_calls") if history_tool_calls else None,
+                guardrail_to_apply.guardrail_name,
+            )
         verbose_proxy_logger.debug("OpenAI Responses API: Processed input messages: %s", data.get("input"))
         return data
 
@@ -1822,10 +1851,11 @@ class OpenAIResponsesHandler(BaseTranslation):
         if not responses_so_far:
             return responses_so_far
 
-        final_chunk: Final = responses_so_far[-1]
+        unchecked_final_chunk: Final = responses_so_far[-1]
+        final_chunk: Final = _STREAM_EVENT_ADAPTER.validate_python(unchecked_final_chunk)
         # Accept both plain dicts and Pydantic models (BaseLiteLLMOpenAIResponseObject
         # exposes a .get() shim, so all the .get() calls below work for both).
-        if not _reads_like_a_dict(final_chunk):
+        if not has_attributes(final_chunk, _StreamEventFields, "get"):
             return responses_so_far
 
         # ------------------------------------------------------------------ #
@@ -1835,7 +1865,7 @@ class OpenAIResponsesHandler(BaseTranslation):
         # string fallback when the envelope yields nothing to check.          #
         # ------------------------------------------------------------------ #
         if final_chunk.get("type") in _TERMINAL_ENVELOPE_EVENT_TYPES:
-            response_obj: Final[ResponseOutputEnvelope] = final_chunk.get("response") or {}
+            response_obj: Final[ResponseOutputEnvelope] = unchecked_final_chunk.get("response") or {}
             outputs: Final[Sequence[object]] = (
                 (response_obj.get("output") or []) if hasattr(response_obj, "get") else []
             )
@@ -2000,9 +2030,10 @@ class OpenAIResponsesHandler(BaseTranslation):
         string_so_far: Final = self.get_streaming_string_so_far(responses_so_far)
         if string_so_far:
             fallback_inputs: Final = GenericGuardrailAPIInputs(texts=[string_so_far])
-            response_model = (
-                final_chunk.get("response", {}).get("model") if isinstance(final_chunk.get("response"), dict) else None
+            fallback_envelope: Final[ResponseOutputEnvelope | None] = (
+                unchecked_final_chunk.get("response") if isinstance(final_chunk.get("response"), dict) else None
             )
+            response_model = fallback_envelope.get("model") if fallback_envelope is not None else None
             if response_model:
                 fallback_inputs["model"] = response_model
             fallback_outputs: Final = await guardrail_to_apply.apply_guardrail(

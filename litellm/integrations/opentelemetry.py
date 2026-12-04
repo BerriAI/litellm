@@ -21,6 +21,7 @@ from litellm.integrations._types.open_inference import (
 from litellm.integrations._types.open_inference import (
     SpanAttributes as OpenInferenceSpanAttributes,
 )
+from litellm.integrations.agent_tracing import is_agent_tracing_active
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.langtrace import LANGTRACE_TRACE_PATH
 from litellm.integrations.opentelemetry_utils.gen_ai_semconv import (
@@ -65,7 +66,10 @@ from litellm.types.utils import (
 if TYPE_CHECKING:
     from opentelemetry._logs import Logger as _OTelLogger
     from opentelemetry.metrics import Meter as _Meter
+    from opentelemetry.sdk.metrics.export import MetricExporter as _MetricExporter
+    from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader as _PeriodicExportingMetricReader
     from opentelemetry.sdk.resources import Resource as _Resource
+    from opentelemetry.sdk.trace import SpanProcessor as _SpanProcessor
     from opentelemetry.sdk.trace import TracerProvider as _SDKTracerProvider
     from opentelemetry.sdk.trace.export import SpanExporter as _SpanExporter
     from opentelemetry.trace import Context as _Context
@@ -402,7 +406,7 @@ def _provider_owns_exporter(exporter: "str | _SpanExporter") -> bool:
 class OpenTelemetryConfig:
     exporter: str | SpanExporter = "console"
     endpoint: str | None = None
-    headers: str | None = None
+    headers: str | None = field(default=None, repr=False)
     enable_metrics: bool = False
     enable_events: bool = False
     service_name: str | None = None
@@ -423,6 +427,7 @@ class OpenTelemetryConfig:
     # Prometheus-style include/exclude control over which attributes are stamped
     # on emitted metrics, to cap metric cardinality.
     attributes: OTELMetricAttributeFilter | None = None
+    always_create_request_span: bool = False
 
     def __post_init__(self) -> None:
         # If endpoint is specified but exporter is still the default "console",
@@ -1527,7 +1532,12 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         # Decide whether to create a primary span
         # Always create if no parent span exists (backward compatibility)
         # OR if USE_OTEL_LITELLM_REQUEST_SPAN is explicitly enabled
-        should_create_primary_span: Final = parent_span is None or get_secret_bool("USE_OTEL_LITELLM_REQUEST_SPAN")
+        should_create_primary_span: Final = (
+            parent_span is None
+            or self.config.always_create_request_span
+            or is_agent_tracing_active()
+            or get_secret_bool("USE_OTEL_LITELLM_REQUEST_SPAN")
+        )
 
         if should_create_primary_span:
             # Create a new litellm_request span
@@ -2327,7 +2337,12 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         # Decide whether to create a primary span
         # Always create if no parent span exists (backward compatibility)
         # OR if USE_OTEL_LITELLM_REQUEST_SPAN is explicitly enabled
-        should_create_primary_span: Final = parent_otel_span is None or get_secret_bool("USE_OTEL_LITELLM_REQUEST_SPAN")
+        should_create_primary_span: Final = (
+            parent_otel_span is None
+            or self.config.always_create_request_span
+            or is_agent_tracing_active()
+            or get_secret_bool("USE_OTEL_LITELLM_REQUEST_SPAN")
+        )
         failure_kwargs: Final = _JSON_OBJECT.validate_python(kwargs)
 
         span = None
@@ -3256,7 +3271,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         self,
         dynamic_headers: Mapping[str, str] | None = None,
         config_override: OpenTelemetryConfig | None = None,
-    ):
+    ) -> "_SpanProcessor":
         from opentelemetry.sdk.trace.export import (
             BatchSpanProcessor,
             ConsoleSpanExporter,
@@ -3439,7 +3454,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
 
             return ConsoleLogExporter()
 
-    def _get_metric_reader(self):
+    def _get_metric_reader(self) -> "_PeriodicExportingMetricReader":
         """
         Get the appropriate metric reader based on the configuration.
 
@@ -3447,10 +3462,12 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         OTLP receivers reject delta histograms and drop the whole batch, while
         backends that prefer delta still accept cumulative.
         """
-        from opentelemetry.sdk.metrics.export import (
-            ConsoleMetricExporter,
-            PeriodicExportingMetricReader,
-        )
+        from litellm.integrations.otel.plumbing.metric_reader import periodic_metric_reader
+
+        return periodic_metric_reader(self._get_metric_exporter())
+
+    def _get_metric_exporter(self) -> "_MetricExporter":
+        from opentelemetry.sdk.metrics.export import ConsoleMetricExporter
 
         verbose_logger.debug(
             "OpenTelemetry Logger, initializing metric reader\nself.OTEL_EXPORTER: %s\nself.OTEL_ENDPOINT: %s\nself.OTEL_HEADERS: %s",
@@ -3463,8 +3480,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         normalized_endpoint: Final = self._normalize_otel_endpoint(self.OTEL_ENDPOINT, "metrics")
 
         if self.OTEL_EXPORTER == "console":
-            exporter = ConsoleMetricExporter()
-            return PeriodicExportingMetricReader(exporter, export_interval_millis=5000)
+            return ConsoleMetricExporter()
 
         elif (
             self.OTEL_EXPORTER == "otlp_http"
@@ -3476,13 +3492,12 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             )
 
             tls: Final = resolve_otlp_http_tls("METRICS")
-            exporter = OTLPMetricExporter(
+            return OTLPMetricExporter(
                 endpoint=normalized_endpoint,
                 headers=_split_otel_headers,
                 certificate_file=tls.certificate_file,
                 session=tls.session,
             )
-            return PeriodicExportingMetricReader(exporter, export_interval_millis=5000)
 
         elif self.OTEL_EXPORTER == "otlp_grpc" or self.OTEL_EXPORTER == "grpc":
             try:
@@ -3495,19 +3510,17 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                     "`opentelemetry-exporter-otlp` and `grpcio` (or `litellm[grpc]`)."
                 ) from exc
 
-            exporter = OTLPMetricExporter(
+            return OTLPMetricExporter(
                 endpoint=normalized_endpoint,
                 headers=_split_otel_headers,
             )
-            return PeriodicExportingMetricReader(exporter, export_interval_millis=5000)
 
         else:
             verbose_logger.warning(
                 "OpenTelemetry: Unknown metric exporter '%s', defaulting to console. Supported: console, otlp_http, otlp_grpc",
                 self.OTEL_EXPORTER,
             )
-            exporter = ConsoleMetricExporter()
-            return PeriodicExportingMetricReader(exporter, export_interval_millis=5000)
+            return ConsoleMetricExporter()
 
     def _normalize_otel_endpoint(self, endpoint: str | None, signal_type: str) -> str | None:
         """

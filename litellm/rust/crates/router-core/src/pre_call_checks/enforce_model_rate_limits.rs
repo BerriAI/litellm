@@ -15,6 +15,87 @@ use crate::{
     registry::Deployment,
 };
 
+use super::Settled;
+
+#[derive(Debug, Default)]
+pub(super) struct EnforceModelRateLimits;
+
+impl EnforceModelRateLimits {
+    /// `ModelRateLimitingCheck.async_pre_call_check`: the deployment's token windows must have room,
+    /// then its request windows count this request in one round trip, refunded when that goes past a
+    /// limit. A cache that fails lets the request through.
+    pub(super) async fn admit(
+        &self,
+        cache: &impl RouterCache,
+        deployment: &Deployment,
+        now: SystemTime,
+    ) -> Result<(), Error> {
+        let Windows { tokens, requests } = Limits::of(deployment).windows(now);
+        for window in &tokens {
+            let Some(limit) = window.limit else {
+                continue;
+            };
+            let used = cache.limit_usage(&window.counter(deployment), limit).await;
+            if let Ok(Some(usage)) = used
+                && usage >= limit
+            {
+                return Err(window.rate_limit_error(deployment, limit, usage));
+            }
+        }
+        let limited: Vec<(&Window, f64)> = requests
+            .iter()
+            .filter_map(|window| Some((window, window.limit?)))
+            .collect();
+        if limited.is_empty() {
+            return Ok(());
+        }
+        let charge = |amount: i64| -> Vec<(LimitCounter, i64, Duration)> {
+            limited
+                .iter()
+                .map(|(window, _)| (window.counter(deployment), amount, window.ttl))
+                .collect()
+        };
+        let Some(counts) = cache
+            .add_limit_usages(&charge(1))
+            .await
+            .ok()
+            .flatten()
+            .filter(|counts| counts.len() == limited.len())
+        else {
+            return Ok(());
+        };
+        let Some(over) = limited
+            .iter()
+            .zip(&counts)
+            .find_map(|((window, limit), count)| {
+                let usage = count.trunc();
+                (usage > *limit).then(|| window.rate_limit_error(deployment, *limit, usage))
+            })
+        else {
+            return Ok(());
+        };
+        if let Err(error) = cache.add_limit_usages(&charge(-1)).await {
+            tracing::debug!(%error, "the model rate limit refund was not recorded");
+        }
+        Err(over)
+    }
+
+    /// The `settle` stage: logged tokens count against the deployment's token windows.
+    pub(super) async fn settle(
+        &self,
+        cache: &impl RouterCache,
+        settled: &Settled<'_>,
+        now: SystemTime,
+    ) {
+        match settled {
+            Settled::LoggedUsage {
+                deployment,
+                total_tokens,
+            } => count_tokens(cache, deployment, *total_tokens, now).await,
+        }
+    }
+}
+
 /// `RoutingArgs.ttl` and `RoutingArgs.daily_ttl`.
 const MINUTE: Duration = Duration::from_secs(60);
 const DAY: Duration = Duration::from_secs(86_400);
@@ -54,7 +135,7 @@ fn past_midnight(reset: Option<Time>) -> Duration {
 }
 
 /// A limit the deployment's own entry or its `model_info` declares under `key`.
-fn written(section: &Map<String, Value>, key: &str) -> Option<Spelled<f64>> {
+fn declared_limit(section: &Map<String, Value>, key: &str) -> Option<Spelled<f64>> {
     section
         .get(key)
         .filter(|value| !value.is_null())
@@ -65,9 +146,9 @@ impl Limits {
     fn of(deployment: &Deployment) -> Self {
         let params = &deployment.params;
         let declared = |key: &str, param: &Option<Spelled<f64>>| {
-            written(&deployment.extra, key)
+            declared_limit(&deployment.extra, key)
                 .or_else(|| param.clone())
-                .or_else(|| written(&deployment.model_info.raw, key))
+                .or_else(|| declared_limit(&deployment.model_info.raw, key))
                 .as_ref()
                 .and_then(Spelled::lax)
         };
@@ -108,7 +189,7 @@ impl Limits {
     }
 
     /// The seconds since the epoch the daily window is measured from.
-    fn shifted(&self, now: SystemTime) -> f64 {
+    fn seconds_since_shifted_epoch(&self, now: SystemTime) -> f64 {
         now.duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs_f64()
@@ -117,7 +198,7 @@ impl Limits {
 
     /// `daily_window_day`: the UTC day the window started on.
     fn day(&self, now: SystemTime) -> String {
-        let days = (self.shifted(now) / 86_400.0).floor() as i64;
+        let days = (self.seconds_since_shifted_epoch(now) / 86_400.0).floor() as i64;
         jiff::civil::date(1970, 1, 1)
             .checked_add(jiff::Span::new().days(days))
             .map_or_else(
@@ -128,7 +209,7 @@ impl Limits {
 
     /// `seconds_until_daily_reset`.
     fn until_reset(&self, now: SystemTime) -> Duration {
-        let into_day = self.shifted(now).rem_euclid(86_400.0);
+        let into_day = self.seconds_since_shifted_epoch(now).rem_euclid(86_400.0);
         Duration::from_secs(((86_400.0 - into_day) as u64).max(1))
     }
 }
@@ -155,7 +236,7 @@ impl Window {
     /// the window starts over. It carries the deployment's own `num_retries`, as
     /// `_set_deployment_num_retries_on_exception` stamps it; the call loop decides whether it is
     /// retried.
-    fn refused(&self, deployment: &Deployment, limit: f64, usage: f64) -> Error {
+    fn rate_limit_error(&self, deployment: &Deployment, limit: f64, usage: f64) -> Error {
         let name: &'static str = self.kind.into();
         Error::Attempt {
             failure: AttemptError {
@@ -179,67 +260,9 @@ impl Window {
     }
 }
 
-/// `ModelRateLimitingCheck.async_pre_call_check`: the deployment's token windows must have room,
-/// then its request windows count this request in one round trip, refunded when that goes past a
-/// limit. A cache that fails lets the request through.
-pub(crate) async fn admit(
-    cache: &impl RouterCache,
-    deployment: &Deployment,
-    now: SystemTime,
-) -> Result<(), Error> {
-    let Windows { tokens, requests } = Limits::of(deployment).windows(now);
-    for window in &tokens {
-        let Some(limit) = window.limit else {
-            continue;
-        };
-        let used = cache.limit_usage(&window.counter(deployment), limit).await;
-        if let Ok(Some(usage)) = used
-            && usage >= limit
-        {
-            return Err(window.refused(deployment, limit, usage));
-        }
-    }
-    let limited: Vec<(&Window, f64)> = requests
-        .iter()
-        .filter_map(|window| Some((window, window.limit?)))
-        .collect();
-    if limited.is_empty() {
-        return Ok(());
-    }
-    let charge = |amount: i64| -> Vec<(LimitCounter, i64, Duration)> {
-        limited
-            .iter()
-            .map(|(window, _)| (window.counter(deployment), amount, window.ttl))
-            .collect()
-    };
-    let Some(counts) = cache
-        .add_limit_usages(&charge(1))
-        .await
-        .ok()
-        .flatten()
-        .filter(|counts| counts.len() == limited.len())
-    else {
-        return Ok(());
-    };
-    let Some(over) = limited
-        .iter()
-        .zip(&counts)
-        .find_map(|((window, limit), count)| {
-            let usage = count.trunc();
-            (usage > *limit).then(|| window.refused(deployment, *limit, usage))
-        })
-    else {
-        return Ok(());
-    };
-    if let Err(error) = cache.add_limit_usages(&charge(-1)).await {
-        tracing::debug!(%error, "the model rate limit refund was not recorded");
-    }
-    Err(over)
-}
-
 /// `ModelRateLimitingCheck.async_log_success_event`: a success's tokens count against the
 /// deployment's minute and day, whether or not it declares a limit.
-pub(crate) async fn count_tokens(
+async fn count_tokens(
     cache: &impl RouterCache,
     deployment: &Deployment,
     total_tokens: u64,
