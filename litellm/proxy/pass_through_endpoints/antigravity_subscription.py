@@ -93,7 +93,9 @@ def _seconds(value: object) -> int:
 
 async def _google_email(authorization: str, client_ids: tuple[str, ...]) -> str:
     scheme, _, token = authorization.partition(" ")
-    if scheme.lower() != "bearer" or not token or len(token) > 8192 or any(char.isspace() for char in token):
+    if scheme.lower() != "bearer" or not token:
+        raise HTTPException(401, "A Google access token is required.")
+    if len(token) > 8192 or any(char.isspace() for char in token):
         raise HTTPException(401, "A Google access token is required.")
     cache_key: Final = hashlib.sha256(token.encode()).hexdigest()
     cached: Final = _object(_CACHE.get_cache(cache_key))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # legacy cache interface
@@ -125,13 +127,10 @@ async def _google_email(authorization: str, client_ids: tuple[str, ...]) -> str:
 
 def _verified_email(fields: Mapping[str, object], client_ids: tuple[str, ...]) -> str:
     email: Final = fields.get("email")
-    if (
-        fields.get("aud") not in client_ids
-        or fields.get("azp", fields.get("aud")) not in client_ids
-        or fields.get("email_verified") not in (True, "true")
-        or not isinstance(email, str)
-        or "@" not in email
-    ):
+    audience: Final = fields.get("aud")
+    if audience not in client_ids or fields.get("azp", audience) not in client_ids:
+        raise HTTPException(403, "Google account or OAuth client is not allowed.")
+    if fields.get("email_verified") not in (True, "true") or not isinstance(email, str) or "@" not in email:
         raise HTTPException(403, "Google account or OAuth client is not allowed.")
     return email.lower()
 

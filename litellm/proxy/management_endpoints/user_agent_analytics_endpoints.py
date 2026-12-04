@@ -11,9 +11,9 @@ These endpoints use optimized single SQL queries with joins to efficiently calcu
 user metrics from tag activity data and return time series for dashboard visualization.
 """
 
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from datetime import date, datetime, timedelta
-from typing import TYPE_CHECKING, Final, Protocol, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Annotated, Final, Protocol, TypeVar, overload
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import TypeAdapter
@@ -151,6 +151,8 @@ _DISTINCT_TAG_ROWS: Final = TypeAdapter(list[_DistinctTagRow])
 _ACTIVE_USERS_ROWS: Final = TypeAdapter(list[_ActiveUsersRow])
 _TAG_SUMMARY_ROWS: Final = TypeAdapter(list[_TagSummaryRow])
 _CLIENT_USAGE_ROWS: Final = TypeAdapter(list[ClientUsageMetrics])
+assert callable(user_api_key_auth)
+_CLIENT_USAGE_AUTH: Final = Depends(user_api_key_auth)
 
 _RowT_co = TypeVar("_RowT_co", covariant=True)
 
@@ -569,7 +571,7 @@ async def get_monthly_active_users(
 async def get_client_usage(
     start_date: date,
     end_date: date,
-    user_api_key_dict: UserAPIKeyAuth = Depends(cast(Callable[..., Awaitable[UserAPIKeyAuth]], user_api_key_auth)),
+    user_api_key_dict: Annotated[UserAPIKeyAuth, _CLIENT_USAGE_AUTH],
 ) -> ClientUsageResponse:
     """Summarize each logged request once, including requests without a user agent."""
     from litellm.proxy.pass_through_endpoints.antigravity_subscription import ANTIGRAVITY_SUBSCRIPTION_CALL_TYPE
