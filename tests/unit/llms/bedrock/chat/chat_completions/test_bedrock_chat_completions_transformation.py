@@ -1154,8 +1154,8 @@ def test_supported_params_include_reasoning_effort_for_gpt56(local_cost_map):
         ),
         (
             "bedrock/chat_completions/global.amazon.ergo-1.0",
-            ("temperature", "top_p", "stop", "n"),
-            ("max_tokens", "reasoning_effort", "tools"),
+            ("top_p", "stop", "n"),
+            ("max_tokens", "reasoning_effort", "tools", "temperature"),
         ),
     ],
 )
@@ -1163,6 +1163,25 @@ def test_supported_params_leave_out_what_each_family_refuses(local_cost_map, mod
     supported = set(AmazonBedrockRuntimeChatCompletionsConfig().get_supported_openai_params(model))
     assert supported.isdisjoint(refused)
     assert set(kept) <= supported
+
+
+@pytest.mark.parametrize(
+    "model, row_supports_sampling, top_p_kept",
+    [
+        ("us.amazon.ergo-1.0", True, True),
+        ("us.amazon.ergo-1.0", False, False),
+        ("us.example.reasoner-1", False, False),
+        ("us.anthropic.claude-opus-5-5", False, True),
+        ("us.openai.gpt-6.2-sol", False, True),
+    ],
+)
+def test_supported_top_p_follows_the_cost_map_row(local_cost_map, model, row_supports_sampling, top_p_kept):
+    row = {"litellm_provider": "bedrock_converse", "mode": "chat", "supports_sampling_params": row_supports_sampling}
+    litellm.register_model({model: row})
+    config = AmazonBedrockRuntimeChatCompletionsConfig()
+    supported = set(config.get_supported_openai_params(f"chat_completions/{model}"))
+    assert "temperature" in supported
+    assert ("top_p" in supported) is top_p_kept
 
 
 @pytest.mark.parametrize(
@@ -1187,6 +1206,19 @@ def test_refused_params_are_dropped_or_refused_before_reaching_aws(local_cost_ma
 
     assert str(requests[0].url).endswith("/openai/v1/chat/completions")
     assert param.keys().isdisjoint(json.loads(requests[0].content))
+
+
+def test_amazon_ergo_sends_temperature_1_on_chat_completions(local_cost_map, fake_aws_env):
+    """AWS's native endpoint takes Ergo's ``temperature`` only at 1, so that value goes through while any other is
+    refused before sending."""
+    requests, client = _recording_client(json=_chat_completion_json("ok", "us.amazon.ergo-1.0"))
+    litellm.completion(
+        model="bedrock/chat_completions/us.amazon.ergo-1.0",
+        messages=[{"role": "user", "content": "hello"}],
+        temperature=1,
+        client=client,
+    )
+    assert json.loads(requests[0].content)["temperature"] == 1
 
 
 @pytest.mark.parametrize("reasoning_effort", [3, ["high"]], ids=["int", "list"])

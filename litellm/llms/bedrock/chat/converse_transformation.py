@@ -66,7 +66,11 @@ from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     native_redacted_thinking_data,
     parse_content_for_reasoning,
 )
-from litellm.litellm_core_utils.reasoning_effort_utils import OPAQUE_VALUE, warn_dropped_reasoning
+from litellm.litellm_core_utils.reasoning_effort_utils import (
+    OPAQUE_VALUE,
+    reasoning_effort_from_thinking_silently,
+    warn_dropped_reasoning,
+)
 from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mcp
 from litellm.llms.anthropic.chat.transformation import (
     DROP_UNSUPPORTED_ADAPTIVE_THINKING_WARNING,
@@ -1195,6 +1199,8 @@ class AmazonConverseConfig(BaseConfig):
             supported_params.append("reasoning_effort")
             supported_params.append("output_config")
 
+        if bedrock_converse_takes_reasoning_effort_block(model):
+            supported_params.extend(("thinking", "output_config"))
         if base_model.startswith("anthropic"):
             supported_params.append("context_management")
         return supported_params
@@ -1543,6 +1549,7 @@ class AmazonConverseConfig(BaseConfig):
         drop_reasoning_effort_param: Final = self._model_rejects_reasoning_effort_param(
             model=model, base_model=base_model
         )
+        takes_effort_block_row: Final = bedrock_converse_takes_reasoning_effort_block(model)
 
         for param, value in request_params.items():
             if param == "response_format" and isinstance(value, dict):
@@ -1628,6 +1635,18 @@ class AmazonConverseConfig(BaseConfig):
                 self._warn_native_reasoning_drop(
                     param, OPAQUE_VALUE.validate_python(value), model, _DEEPSEEK_THINKING_REASON
                 )
+            elif (
+                param == "thinking"
+                and takes_effort_block_row
+                and "reasoning_effort" not in request_params
+                and (
+                    thinking_effort := reasoning_effort_from_thinking_silently(
+                        OPAQUE_VALUE.validate_python(value), drop_params=drop_params
+                    )
+                )
+                is not None
+            ):
+                self._map_reasoning_effort_block(model, thinking_effort, optional_params, drop_params)
             elif param == "thinking" and not self._takes_reasoning_effort_block(model):
                 if (
                     isinstance(value, dict)
@@ -1661,18 +1680,8 @@ class AmazonConverseConfig(BaseConfig):
                     )
             elif param == "reasoning_effort" and isinstance(value, str) and drop_reasoning_effort_param:
                 self._warn_native_reasoning_drop(param, value, model, _DEEPSEEK_R1_EFFORT_REASON)
-            elif (
-                param == "reasoning_effort"
-                and isinstance(value, str)
-                and self._takes_reasoning_effort_block(model)
-                and bedrock_reasoning_effort_disabled(model=model, effort=value)
-            ):
-                if not (litellm.drop_params or drop_params):
-                    raise litellm.utils.UnsupportedParamsError(
-                        message=f"{model} does not support reasoning_effort={value}. {DROP_UNSUPPORTED_PARAMS_HINT}",
-                        status_code=400,
-                    )
-                verbose_logger.warning(DROP_DISABLED_REASONING_EFFORT_WARNING, "reasoning_effort", value, model)
+            elif param == "reasoning_effort" and isinstance(value, str) and self._takes_reasoning_effort_block(model):
+                self._map_reasoning_effort_block(model, value, optional_params, drop_params)
             elif param == "reasoning_effort" and isinstance(value, str):
                 self._handle_reasoning_effort_parameter(
                     model=model, reasoning_effort=value, optional_params=optional_params, drop_params=drop_params
@@ -1721,6 +1730,41 @@ class AmazonConverseConfig(BaseConfig):
                     optional_params["tool_choice"] = ToolChoiceValuesBlock(auto={})
 
         return optional_params
+
+    def _map_reasoning_effort_block(
+        self,
+        model: str,
+        effort: str,
+        optional_params: dict[str, object],  # mutable-ok: out-param like _handle_reasoning_effort_parameter
+        drop_params: bool,
+    ) -> None:
+        if not bedrock_reasoning_effort_disabled(model=model, effort=effort):
+            self._handle_reasoning_effort_parameter(
+                model=model, reasoning_effort=effort, optional_params=optional_params, drop_params=drop_params
+            )
+            return
+        if not (litellm.drop_params or drop_params):
+            raise litellm.utils.UnsupportedParamsError(
+                message=f"{model} does not support reasoning_effort={effort}. {DROP_UNSUPPORTED_PARAMS_HINT}",
+                status_code=400,
+            )
+        verbose_logger.warning(DROP_DISABLED_REASONING_EFFORT_WARNING, "reasoning_effort", effort, model)
+
+    def _map_output_config_effort(
+        self,
+        model: str,
+        optional_params: Mapping[str, object],
+        request_fields: dict[str, object],  # mutable-ok: out-param like _handle_reasoning_effort_parameter
+        drop_params: bool,
+    ) -> None:
+        output_config: Final = as_str_mapping(optional_params.get("output_config"))
+        effort: Final = None if output_config is None else output_config.get("effort")
+        if (
+            isinstance(effort, str)
+            and "reasoning" not in request_fields
+            and bedrock_converse_takes_reasoning_effort_block(model)
+        ):
+            self._map_reasoning_effort_block(model, effort, request_fields, drop_params)
 
     def _map_request_metadata_param(self, value: object, optional_params: dict[str, object], drop_params: bool) -> None:
         if value is not None and isinstance(value, dict):
@@ -2445,6 +2489,7 @@ class AmazonConverseConfig(BaseConfig):
             as_str_mapping(_JSON_VALUE.validate_python(filter_exceptions_from_params(additional_request_params))) or {}
         )
 
+        self._map_output_config_effort(model, optional_params, serializable_request_params, drop_params)
         if anthropic_output_config is not None and isinstance(anthropic_output_config, dict):
             # Application inference profile ARNs hide the underlying model, so the
             # effort ceiling and capability gates below cannot run; forward
