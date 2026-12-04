@@ -5,11 +5,12 @@
 //! `TestDb` it uses, so that on drop (also during a panic) the child is killed and reaped before
 //! the database is dropped.
 
+use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -24,9 +25,12 @@ const POLL: Duration = Duration::from_millis(50);
 /// Upper bound of one probe request, so a hung server fails the poll instead of the test.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The package `litellm-server` is built from.
+const SERVER_PACKAGE: &str = "litellm-server";
+
 /// The server binary next to this test executable (`<target>/release-fast/`), provided it is
-/// not older than any source it is built from (`crates/**`, `Cargo.toml`, `Cargo.lock`,
-/// `scripts/schema.sql`).
+/// not older than any source it is built from: the packages in [`server_source_dirs`],
+/// `Cargo.toml`, `Cargo.lock` and `scripts/schema.sql`.
 pub fn binary_path() -> Result<PathBuf, SupportError> {
     let exe = std::env::current_exe()?;
     // `<target>/<profile>/deps/test_suite-<hash>`
@@ -45,7 +49,9 @@ pub fn binary_path() -> Result<PathBuf, SupportError> {
         })?;
     let root = workspace_root();
     let mut newest: Option<(SystemTime, PathBuf)> = None;
-    newest_file(&root.join("crates"), &mut newest)?;
+    for dir in server_source_dirs()? {
+        newest_file(dir, &mut newest)?;
+    }
     for file in ["Cargo.toml", "Cargo.lock", "scripts/schema.sql"] {
         consider(&root.join(file), &mut newest)?;
     }
@@ -55,6 +61,20 @@ pub fn binary_path() -> Result<PathBuf, SupportError> {
         }
         _ => Ok(binary),
     }
+}
+
+/// The manifest directories of `litellm-server` and of every workspace package compiled into it
+/// (normal and build dependencies, from `cargo metadata`), read once per test process. A crate
+/// the server does not link, such as `litellm-client`, never makes the binary stale.
+pub fn server_source_dirs() -> Result<&'static BTreeSet<PathBuf>, SupportError> {
+    static DIRS: OnceLock<Result<BTreeSet<PathBuf>, String>> = OnceLock::new();
+    DIRS.get_or_init(|| {
+        let metadata =
+            ::xtask::deps::cargo_metadata(&workspace_root()).map_err(|e| e.to_string())?;
+        ::xtask::deps::linked_source_dirs(&metadata, SERVER_PACKAGE).map_err(|e| e.to_string())
+    })
+    .as_ref()
+    .map_err(|e| SupportError::Command(format!("{SERVER_PACKAGE} sources: {e}")))
 }
 
 fn newest_file(dir: &Path, newest: &mut Option<(SystemTime, PathBuf)>) -> Result<(), SupportError> {
