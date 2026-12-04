@@ -38,7 +38,8 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::adapter::{
-    ANY_CONTENT, CompatAdapter, JSON, ResourcePath, ResourceRequest, ServiceBody, is_plain_segment,
+    ANY_CONTENT, CompatAdapter, JSON, Outbound, ResourcePath, ResourceRequest, ServiceBody,
+    is_plain_segment,
 };
 use crate::deadline::{attempt_deadline, complete_by, stream_by};
 use crate::decisions::{Wire, answer, extraction_answer, request_body};
@@ -1184,7 +1185,8 @@ impl CompatAdapter {
     /// A transcription whose audio the upstream stores first: the request is validated, the audio
     /// is streamed to the upstream's store (within `MAX_UPLOAD_BYTES`, never buffered), the job is
     /// created from the stored audio's id and polled, and the stored audio and the job are deleted
-    /// afterwards whatever the outcome. Once the upload went, every failure is a sent one.
+    /// afterwards whatever the outcome, a cancelled call included. Once the upload went, every
+    /// failure is a sent one.
     async fn staged_transcription(
         &self,
         env: &Env<'_>,
@@ -1211,16 +1213,23 @@ impl CompatAdapter {
             )
             .await?;
         let file = native.uploaded(stored)?;
-        let mut submitted = None;
+        let mut staged = StagedCleanup {
+            adapter: self,
+            env,
+            service,
+            native,
+            file: &file,
+            submitted: None,
+            armed: true,
+        };
         let answer = async {
             let body = json_body(&native.staged_request(wire_fields, &file)?)?;
             let created = self.submit_job(env, service, native, body).await?;
-            submitted = Some(created.clone());
+            staged.submitted = Some(created.clone());
             self.poll_job(env, service, native, created).await
         }
         .await;
-        self.staged_cleanup(env, service, native, &file, submitted.as_ref())
-            .await;
+        staged.finish().await;
         let shaped = native
             .staged_response(answer.map_err(sent)?, &canonical)
             .map_err(sent)?;
@@ -1234,50 +1243,140 @@ impl CompatAdapter {
         }
         Ok(Outcome::Complete(response, usage))
     }
+}
 
-    /// Deletes what a staged transcription left at the upstream, in the order the native names,
-    /// within a window of its own (the request's may be spent by then). A delete that fails is
-    /// logged, never an error of the call.
-    async fn staged_cleanup(
-        &self,
-        env: &Env<'_>,
-        service: SpecService,
-        native: &dyn ServiceImpl,
-        file: &str,
-        submitted: Option<&Bytes>,
-    ) {
-        let cleanup = Env {
-            d: env.d,
-            credentials: env.credentials,
-            timeouts: env.timeouts,
-            budget: Instant::now()
-                .checked_add(CLEANUP_WINDOW)
-                .unwrap_or_else(Instant::now),
-            route: env.route,
-            cancel: env.cancel.clone(),
-        };
-        for location in native.staged_cleanup(file, submitted) {
-            let deleted = match job_url(env.d.base_url, &location) {
-                Ok(url) => {
-                    self.resource_bytes(
-                        &cleanup,
-                        service,
-                        Method::DELETE,
-                        ResourcePath::Vendor(&url),
+/// One delete of a staged transcription, built and ready to send.
+struct StagedDelete {
+    path: String,
+    out: Outbound,
+}
+
+/// What a staged transcription left at the upstream. `finish` deletes it inline when the call
+/// ended; a guard dropped while armed (the call was cancelled) hands the same deletes to a
+/// detached task, so the upstream's job and stored audio never outlive a client that went away.
+struct StagedCleanup<'a, 'e> {
+    adapter: &'a CompatAdapter,
+    env: &'a Env<'e>,
+    service: SpecService,
+    native: &'a dyn ServiceImpl,
+    file: &'a str,
+    submitted: Option<Bytes>,
+    armed: bool,
+}
+
+impl StagedCleanup<'_, '_> {
+    /// The deletes the native names, in its order. A delete that cannot be built is logged and
+    /// skipped.
+    fn deletes(&self) -> Vec<StagedDelete> {
+        let mut deletes = Vec::new();
+        for location in self
+            .native
+            .staged_cleanup(self.file, self.submitted.as_ref())
+        {
+            let built = job_url(self.env.d.base_url, &location).and_then(|url| {
+                let target = ResourceRequest {
+                    method: Method::DELETE,
+                    path: ResourcePath::Vendor(&url),
+                    query: &[],
+                    accept: JSON,
+                    streaming: false,
+                };
+                self.adapter
+                    .resource_outbound(
+                        self.env.d,
+                        self.env.credentials,
+                        self.env.route,
+                        self.service,
+                        &target,
                         ServiceBody::Empty,
                     )
-                    .await
-                }
-                Err(error) => Err(error),
-            };
-            if let Err(error) = deleted {
-                tracing::warn!(
-                    spec = %self.spec().spec().id,
+                    .map(|out| StagedDelete {
+                        path: url.path().to_owned(),
+                        out,
+                    })
+            });
+            match built {
+                Ok(delete) => deletes.push(delete),
+                Err(error) => tracing::warn!(
+                    spec = %self.adapter.spec().spec().id,
+                    file = %self.file,
                     class = ?error.class,
-                    status = ?error.status,
                     "compat_staged_cleanup_failed"
-                );
+                ),
             }
+        }
+        deletes
+    }
+
+    fn sender(&self, deletes: Vec<StagedDelete>) -> impl Future<Output = ()> + Send + use<> {
+        send_staged_deletes(
+            self.adapter.spec().spec().id.clone(),
+            self.file.to_owned(),
+            deletes,
+            self.env.timeouts,
+        )
+    }
+
+    /// Deletes inline, within a window of its own (the request's may be spent by then).
+    async fn finish(mut self) {
+        self.armed = false;
+        let deletes = self.deletes();
+        self.sender(deletes).await;
+    }
+}
+
+impl Drop for StagedCleanup<'_, '_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let deletes = self.deletes();
+        let sending = self.sender(deletes);
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(sending);
+            }
+            Err(_) => tracing::error!(
+                spec = %self.adapter.spec().spec().id,
+                file = %self.file,
+                "compat_staged_cleanup_not_spawned"
+            ),
+        }
+    }
+}
+
+/// Sends the deletes one after another within `CLEANUP_WINDOW` in all. A 404 means the object is
+/// gone already; any other failure is logged with the paths (which carry the job and file ids),
+/// never an error of the call.
+async fn send_staged_deletes(
+    spec: String,
+    file: String,
+    deletes: Vec<StagedDelete>,
+    timeouts: Timeouts,
+) {
+    let deadline = Instant::now()
+        .checked_add(CLEANUP_WINDOW)
+        .unwrap_or_else(Instant::now);
+    for StagedDelete { path, out } in deletes {
+        let attempt = async {
+            let sent = out.transport.send(out.request, &timeouts).await?;
+            match sent.response.status.as_u16() {
+                status if sent.response.status.is_success() || status == NOT_FOUND => Ok(()),
+                status => Err(UpstreamError {
+                    status: Some(status),
+                    ..sent_failure(UpstreamErrorClass::Server)
+                }),
+            }
+        };
+        if let Err(error) = complete_by(attempt, deadline).await {
+            tracing::warn!(
+                spec = %spec,
+                file = %file,
+                path = %path,
+                class = ?error.class,
+                status = ?error.status,
+                "compat_staged_cleanup_failed"
+            );
         }
     }
 }

@@ -2139,7 +2139,7 @@ task = "Task 39（G2）"
 tier = "T1"
 status = "implemented"
 deferred_to = ""
-note = "stt: asynchronous transcription (upload, create, poll, transcript, cleanup). rt: the stt-rt websocket session is not implemented, it needs a transcription session adapter on the realtime port (reference litellm/llms/soniox/realtime/transformation.py and base_llm/realtime/transcription_protocol.py) that the gateway does not have"
+note = "stt: asynchronous transcription (upload, create, poll, transcript, cleanup, which also runs when the call is cancelled, user ruling 2026-12-04). rt: the stt-rt websocket session is not implemented, it needs a transcription session adapter on the realtime port (reference litellm/llms/soniox/realtime/transformation.py and base_llm/realtime/transcription_protocol.py) that the gateway does not have"
 live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
