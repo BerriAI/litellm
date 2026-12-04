@@ -46,6 +46,9 @@ async def test_fetch_mcp_servers_by_team(team_record, expected):
 def _prisma_client_with_missing_mcp_server_row() -> MagicMock:
     prisma_client = MagicMock()
     prisma_client.db.litellm_mcpservertable.update = AsyncMock(return_value=None)
+    prisma_client.db.tx.return_value.__aenter__.return_value = SimpleNamespace(
+        query_raw=AsyncMock(return_value=[]), litellm_mcpservertable=prisma_client.db.litellm_mcpservertable
+    )
     return prisma_client
 
 

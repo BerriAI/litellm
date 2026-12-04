@@ -3394,7 +3394,11 @@
       "tools_one": "tool",
       "tools_other": "tools",
       "toolset": "Toolset",
-      "empty": "No MCP servers, access groups, or toolsets configured"
+      "empty": "No MCP servers, access groups, or toolsets configured",
+      "authProfiles": "Auth profiles:",
+      "authProfileUnavailable": "(no longer available)",
+      "authProfileAwaitingReview": "(awaiting review)",
+      "authProfilesUnreadable": "Auth profile choices could not be read."
     },
     "agentPermissions": {
       "fullId": "Full ID: {{id}}",
@@ -13106,6 +13110,44 @@
     }
   },
   "mcpServers": {
+    "additionalAuth": {
+      "title": "Credentials",
+      "defaultHint": "Used when a key, team or agent hasn't picked one",
+      "add": "Add credential",
+      "removeNamed": "Remove auth profile {{position}} ({{id}})",
+      "removeNew": "Remove auth profile {{position}}",
+      "id": "Profile ID",
+      "kind": "Profile type",
+      "clientId": "Client ID",
+      "clientSecret": "Client secret",
+      "tokenUrl": "Token URL",
+      "scopes": "Scopes",
+      "scopesPlaceholder": "Space-separated, e.g. read write",
+      "tokenEndpointAuthMethod": "Token endpoint auth method",
+      "tokenEndpointAuthMethodUnset": "Not set",
+      "token": "Token",
+      "secretPlaceholder": "Enter secret",
+      "secretPlaceholderEditing": "Leave blank to keep existing",
+      "kinds": {
+        "clientCredentials": "OAuth client credentials"
+      },
+      "problems": {
+        "idFormat": "Use 1 to 64 letters, digits, hyphens or underscores.",
+        "idReserved": "\"default\" is reserved for the server's default credential.",
+        "idDuplicate": "Profile IDs must be unique, ignoring case.",
+        "missingField": "Fill in every required field for this profile.",
+        "secretRequired": "Enter the credentials again: changing the profile type or token URL replaces the stored ones."
+      },
+      "errors": {
+        "invalidProfile": "Fix auth profile \"{{id}}\" before saving.",
+        "missingProfileId": "Give every auth profile an ID before saving.",
+        "heldBy": "Held by {{holders}}."
+      },
+      "unreadable": {
+        "title": "Auth profiles cannot be read",
+        "description": "This server has stored auth profiles that cannot be decrypted or parsed. They are hidden here and kept as they are when you save other changes."
+      }
+    },
     "duplicateServerCheck": {
       "duplicateIdentifier": "An MCP server with this name/alias already exists."
     },
@@ -13819,7 +13861,8 @@
         }
       },
       "toasts": {
-        "deleted": "Deleted MCP Server successfully"
+        "deleted": "Deleted MCP Server successfully",
+        "deleteFailed": "Failed to delete MCP Server: {{reason}}"
       },
       "missingAuth": "Missing required authentication parameters.",
       "header": {
@@ -13904,7 +13947,7 @@
         "approved": "MCP server \"{{serverName}}\" approved",
         "approveFailed": "Failed to approve MCP server",
         "rejected": "MCP server \"{{serverName}}\" rejected",
-        "rejectFailed": "Failed to reject MCP server"
+        "rejectFailed": "Failed to reject MCP server: {{reason}}"
       },
       "stats": {
         "total": "Total Submitted"
@@ -14880,6 +14923,15 @@
     "loading": "Loading..."
   },
   "mcpServerManagement": {
+    "authProfilePicker": {
+      "title": "Auth profile per server",
+      "description": "Pick the credential this caller uses on each server. A profile never grants access to a server.",
+      "defaultProfile": "Default profile",
+      "teamOrDefaultProfile": "None (team or default)",
+      "unavailable": "{{id}} (no longer available)",
+      "unresolved": "This server's saved profile no longer exists. Choose another one before saving.",
+      "unreadable": "The saved auth profile choices could not be read. Saving leaves them as they are."
+    },
     "toolPermissions": {
       "inherited": {
         "accessGroup": "Via access group: {{name}}",

@@ -13904,7 +13904,7 @@
         "approved": "MCP 服务器“{{serverName}}”已批准",
         "approveFailed": "批准 MCP 服务器失败",
         "rejected": "MCP 服务器“{{serverName}}”已拒绝",
-        "rejectFailed": "拒绝 MCP 服务器失败"
+        "rejectFailed": "拒绝 MCP 服务器失败：{{reason}}"
       },
       "stats": {
         "total": "提交总数"

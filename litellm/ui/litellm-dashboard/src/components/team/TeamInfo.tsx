@@ -102,6 +102,14 @@ import DeleteResourceModal from "../common_components/DeleteResourceModal";
 import PassThroughRoutesSelector from "../common_components/PassThroughRoutesSelector";
 import GuardrailSettingsView from "../GuardrailSettingsView";
 import LoggingSettingsView from "../logging_settings_view";
+import { AuthProfileGrantPicker } from "../mcp_server_management/AuthProfileGrantPicker";
+import {
+  authProfileGrantEntry,
+  parseAuthProfileGrants,
+  unresolvedGrantServers,
+  type AuthProfileGrants,
+} from "../mcp_server_management/mcpAuthProfileGrants";
+import { useAuthProfileServers } from "../mcp_server_management/useAuthProfileServers";
 import MCPServerSelector from "../mcp_server_management/MCPServerSelector";
 import MCPToolPermissions from "../mcp_server_management/MCPToolPermissions";
 import {
@@ -490,6 +498,7 @@ const buildTeamUpdateFieldsSchema = (t: TFunction) => {
       })
       .optional(),
     mcp_tool_permissions: z.record(z.string(), z.array(z.string())).optional(),
+    mcp_auth_profiles: z.custom<AuthProfileGrants | "unreadable" | undefined>().optional(),
     agents_and_groups: z.object({ agents: z.array(z.string()), accessGroups: z.array(z.string()) }).optional(),
     object_permission_search_tools: z.array(z.string()).optional(),
     object_permission_skills: z.array(z.string()).optional(),
@@ -516,6 +525,7 @@ type MemberDefaultsValues = z.infer<ReturnType<typeof buildMemberDefaultsSchema>
 type TeamInfoRecord = TeamData["team_info"] & { team_member_key_duration?: string };
 
 const SEARCH_TOOL_SETTINGS_FIELDS = ["object_permission_search_tools"] as const;
+const MCP_REACH_FIELDS = ["mcp_servers_and_groups", "mcp_tool_permissions", "access_group_ids"] as const;
 
 const EMPTY_TEAM_UPDATE_VALUES: TeamUpdateFormValues = {
   team_alias: "",
@@ -616,6 +626,7 @@ const toTeamFormValues = (
     toolsets: info.object_permission?.mcp_toolsets || [],
   },
   mcp_tool_permissions: info.object_permission?.mcp_tool_permissions || {},
+  mcp_auth_profiles: info.object_permission?.mcp_auth_profiles ?? undefined,
   agents_and_groups: {
     agents: info.object_permission?.agents || [],
     accessGroups: info.object_permission?.agent_access_groups || [],
@@ -733,6 +744,13 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
     legacySoftBudgetRecipientsText(watchedSoftBudgetEmails).length > 0;
   const watchedMcpSelection = form.watch("mcp_servers_and_groups");
   const watchedToolPermissions = form.watch("mcp_tool_permissions");
+  const watchedAccessGroupIds = form.watch("access_group_ids");
+  const authProfileServers = useAuthProfileServers(
+    watchedMcpSelection,
+    watchedToolPermissions,
+    undefined,
+    watchedAccessGroupIds,
+  );
   const mcpLookupFailure =
     (
       [
@@ -1144,6 +1162,14 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
   const handleTeamUpdate = async (values: any) => {
     try {
       if (!accessToken) return;
+      const unresolvedGrants = unresolvedGrantServers(
+        parseAuthProfileGrants(values.mcp_auth_profiles),
+        authProfileServers,
+      );
+      if (isProxyAdminRole(userRole) && unresolvedGrants.length > 0) {
+        toast.fromError(t("mcpServerManagement.authProfilePicker.unresolved"));
+        return;
+      }
       setIsTeamSaving(true);
 
       const parsedMetadata = metadataPairsToObject(values.metadata);
@@ -1327,8 +1353,18 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
       if (toolsets) {
         updateData.object_permission.mcp_toolsets = toolsets;
       }
+      const authProfileRequest = {
+        canGrant: isProxyAdminRole(userRole),
+        grants: parseAuthProfileGrants(values.mcp_auth_profiles),
+        reachedServers: authProfileServers,
+        loadedGrants: parseAuthProfileGrants(loadedObjectPermission.mcp_auth_profiles),
+        registry: allMcpServers,
+        reachChanged: MCP_REACH_FIELDS.some((field) => form.getFieldState(field).isDirty),
+      };
+      Object.assign(updateData.object_permission, authProfileGrantEntry(authProfileRequest));
       delete values.mcp_servers_and_groups;
       delete values.mcp_tool_permissions;
+      delete values.mcp_auth_profiles;
 
       // Handle agent permissions
       const { agents, accessGroups: agentAccessGroups } = values.agents_and_groups || {
@@ -2564,6 +2600,17 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
                       onChange={(toolPerms) => form.setValue("mcp_tool_permissions", toolPerms)}
                     />
                   </div>
+
+                  <FormField control={form.control} name="mcp_auth_profiles">
+                    {({ value, onChange }) => (
+                      <AuthProfileGrantPicker
+                        userRole={userRole}
+                        value={value}
+                        onChange={onChange}
+                        reachedServers={authProfileServers}
+                      />
+                    )}
+                  </FormField>
 
                   <FormField
                     control={form.control}

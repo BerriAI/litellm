@@ -24,6 +24,9 @@ export const codeSamples = {
     upstreamTokenHeader: "Authorization",
     envJson: '{\n  "KEY": "value"\n}',
     toolSearchToolNames: "my_server-get_rates\nmy_server-list_accounts",
+    profileIdExample: "tickets-bots",
+    tokenUrlExample: "https://auth.example.com/oauth/token",
+    defaultProfileId: "default",
   },
   memory: {
     metadataJson: '{"tags": ["example"]}',

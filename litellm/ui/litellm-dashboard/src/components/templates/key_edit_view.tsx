@@ -68,7 +68,12 @@ import {
 } from "../key_team_helpers/TagRateLimitEditor";
 import { excludeProxyWideSentinel, hasAllModelsSentinel } from "../key_team_helpers/fetch_available_models_team_key";
 import { KeyResponse } from "../key_team_helpers/key_list";
+import type { MCPServer } from "../mcp_tools/types";
 import MCPServerSelector from "../mcp_server_management/MCPServerSelector";
+import { AuthProfileGrantPicker } from "../mcp_server_management/AuthProfileGrantPicker";
+import { parseAuthProfileGrants, unresolvedGrantServers } from "../mcp_server_management/mcpAuthProfileGrants";
+import { useTeam } from "@/app/(dashboard)/hooks/teams/useTeams";
+import { useAuthProfileServers } from "../mcp_server_management/useAuthProfileServers";
 import MCPToolPermissions from "../mcp_server_management/MCPToolPermissions";
 import { toast } from "@/lib/toast";
 import { getPromptsList, modelAvailableCall, tagListCall } from "../networking";
@@ -86,7 +91,11 @@ import { codeSamples } from "@/i18n/untranslated/codeSamples";
 interface KeyEditViewProps {
   keyData: KeyResponse;
   onCancel: () => void;
-  onSubmit: (values: any, dirtyFields: readonly string[]) => Promise<void>;
+  onSubmit: (
+    values: any,
+    dirtyFields: readonly string[],
+    authProfileServers: readonly MCPServer[] | undefined,
+  ) => Promise<void>;
   teams?: any[] | null;
   accessToken: string | null;
   userID: string | null;
@@ -115,6 +124,7 @@ function KeyEditSession({
   const canViewPolicies = hasCapability(userRole, "viewPolicies");
   const canViewPrompts = hasCapability(userRole, "viewPrompts");
   const canEditEstimates = userRole != null && isProxyAdminRole(userRole);
+  const canGrantAuthProfiles = userRole != null && isProxyAdminRole(userRole);
   const estimateTooltip = estimateTooltips(canEditEstimates);
   const form = useZodForm<KeyEditFormValues, KeyEditFormValues>(keyEditFormSchema, {
     // Refresh untouched fields without erasing the user's in-progress edits.
@@ -164,6 +174,14 @@ function KeyEditSession({
   const mcpSelection = form.watch("mcp_servers_and_groups") as McpServersAndGroups | undefined;
   const mcpScope = { teamId: form.watch("team_id") ?? null, userId: keyData.user_id };
   const mcpToolPermissions = form.watch("mcp_tool_permissions");
+  const { data: keyTeam } = useTeam(mcpScope.teamId ?? undefined);
+  const keyTeamScope = { teamId: mcpScope.teamId, team: keyTeam };
+  const authProfileServers = useAuthProfileServers(
+    mcpSelection,
+    mcpToolPermissions,
+    keyTeamScope,
+    form.watch("access_group_ids"),
+  );
 
   useEffect(() => {
     const fetchModels = async () => {
@@ -228,6 +246,14 @@ function KeyEditSession({
   }, [accessToken, t]);
 
   const handleSubmit = async (values: any) => {
+    const unresolvedGrants = unresolvedGrantServers(
+      parseAuthProfileGrants(values.mcp_auth_profiles),
+      authProfileServers,
+    );
+    if (canGrantAuthProfiles && unresolvedGrants.length > 0) {
+      toast.fromError(t("mcpServerManagement.authProfilePicker.unresolved"));
+      return;
+    }
     try {
       setIsKeySaving(true);
 
@@ -326,6 +352,7 @@ function KeyEditSession({
           ...(detachProject && canDetachProject ? { project_id: null } : {}),
         }),
         [...Object.keys(form.formState.dirtyFields), ...(budgetLimitsUnchanged ? [] : ["budget_limits"])],
+        authProfileServers,
       );
     } finally {
       setIsKeySaving(false);
@@ -836,6 +863,18 @@ function KeyEditSession({
               onChange={writeMcpToolPermissions(form)}
             />
           </div>
+
+          <FormField control={form.control} name="mcp_auth_profiles">
+            {({ value, onChange }) => (
+              <AuthProfileGrantPicker
+                userRole={userRole}
+                value={value}
+                onChange={onChange}
+                reachedServers={authProfileServers}
+                followsTeam={mcpScope.teamId !== null}
+              />
+            )}
+          </FormField>
 
           <KeyAgentAndSkillFields control={form.control} accessToken={accessToken || ""} />
 

@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import json
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import replace
 from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, NamedTuple, Protocol, TypedDict
@@ -16,11 +17,26 @@ from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
 from litellm.proxy.agent_endpoints.kill_switch import restore_kill_switch
 from litellm.proxy.agent_endpoints.managed_identity import managed_write_fields, raise_identity_failure
+from litellm.proxy.management_helpers.mcp_auth_profile_grant_readback import (
+    rows_with_stored_grants,
+    with_stored_grants,
+)
+from litellm.proxy.management_helpers.mcp_auth_profile_grant_writes import (
+    changes_mcp_reach,
+    effective_permission,
+    grant_transaction,
+    grant_write_intent,
+    write_grants_or_refuse,
+)
 from litellm.proxy.management_helpers.object_permission_utils import (
+    evict_and_broadcast,
+    invalidate_cached_object_permissions,
     prepare_object_permission_upsert,
 )
 from litellm.proxy.utils import PrismaClient
+from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.base_repository import is_unique_violation
+from litellm.repositories.mcp_auth_profile_grant_repository import GrantOwner, PermissionGrantWrite
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import (
     AgentsRepository,
@@ -163,6 +179,73 @@ async def _permission_write(
         created: Final[AgentPermissionWrite] = {"create": prepared.record}
         return created
     updated: Final[AgentPermissionWrite] = {"update": prepared.record}
+    return updated
+
+
+_AGENT_INCLUDE: Final = MappingProxyType({"object_permission": True, "identity": True})
+
+
+async def _agent_grant_intent(
+    prisma_client: PrismaClient,
+    grants: Mapping[str, str],
+    agent: Mapping[str, object],
+    existing_object_permission_id: str | None,
+    *,
+    access_group_ids: Sequence[str] = (),
+    keep_stored: bool = False,
+) -> PermissionGrantWrite:
+    """The grant write for an agent. It carries the permission's merged fields too, so it replaces the permission
+    write the agent's own create or update would have made."""
+    sent: Final = _AGENT_PARAMS_ADAPTER.validate_python(agent.get("object_permission") or {})
+    upsert: Final = await prepare_object_permission_upsert(sent, existing_object_permission_id, prisma_client)
+    intent: Final = await grant_write_intent(
+        grants,
+        {field: value for field, value in upsert.updates.items() if field != "object_permission_id"},
+        await effective_permission(prisma_client, existing_object_permission_id, sent),
+        agent_access_group_ids=access_group_ids,
+    )
+    return replace(intent, keep_stored=keep_stored)
+
+
+async def _agent_with_grants(prisma_client: PrismaClient, row: AgentRecord) -> AgentResponse:
+    """The written agent with its stored grants, so the response and the registry copy built from it show them."""
+    return AgentResponse.model_validate(await with_stored_grants(prisma_client, row.model_dump(), use_writer=True))
+
+
+async def _create_agent_row(
+    prisma_client: PrismaClient, data: Mapping[str, object], grants: PermissionGrantWrite | None
+) -> AgentRecord:
+    if grants is None:
+        return await agents_table(prisma_client).create(data=data, include=_AGENT_INCLUDE)
+    async with grant_transaction(prisma_client) as tx:
+        created: Final[AgentRecord] = await tx.litellm_agentstable.create(  # pyright: ignore[reportAssignmentType]  # prisma rows type model_dump() as dict[str, Any]
+            data=data, include=_AGENT_INCLUDE
+        )
+        await write_grants_or_refuse(tx, grants, GrantOwner("agent", created.agent_id))
+        reloaded: Final[AgentRecord | None] = await tx.litellm_agentstable.find_unique(  # pyright: ignore[reportAssignmentType]  # prisma rows type model_dump() as dict[str, Any]
+            where={"agent_id": created.agent_id}, include=_AGENT_INCLUDE
+        )
+        return created if reloaded is None else reloaded
+
+
+async def _update_agent_row(
+    prisma_client: PrismaClient, agent_id: str, data: Mapping[str, object], grants: PermissionGrantWrite | None
+) -> AgentRecord | None:
+    where: Final = {"agent_id": agent_id}
+    if grants is None:
+        return await agents_table(prisma_client).update(where=where, data=data, include=_AGENT_INCLUDE)
+    async with grant_transaction(prisma_client) as tx:
+        written: Final = await write_grants_or_refuse(tx, grants, GrantOwner("agent", agent_id))
+        updated: Final[AgentRecord | None] = await tx.litellm_agentstable.update(  # pyright: ignore[reportAssignmentType]  # prisma rows type model_dump() as dict[str, Any]
+            where=where, data=data, include=_AGENT_INCLUDE
+        )
+    from litellm.proxy.proxy_server import user_api_key_cache
+
+    await invalidate_cached_object_permissions(
+        object_permission_ids=(written.object_permission_id,) if written.object_permission_id else (),
+        user_api_key_cache=user_api_key_cache,
+    )
+    await evict_and_broadcast((AuthObject.agent_object_permission(agent_id).key,), user_api_key_cache)
     return updated
 
 
@@ -584,6 +667,7 @@ class AgentRegistry:
         prisma_client: PrismaClient,
         created_by: str,
         agent_id: str | None = None,
+        grants: Mapping[str, str] | None = None,
     ) -> AgentResponse:
         """
         Add an agent to the database.
@@ -611,7 +695,15 @@ class AgentRegistry:
             agent_card_params_dict: Final[dict[str, object]] = _dump_agent_params(agent_card_params_obj)
             agent_card_params: Final[str] = safe_dumps(agent_card_params_dict)
 
-            permission_write: Final = await _permission_write(agent, None, prisma_client)
+            create_access_group_ids: Final = tuple(dict.fromkeys(agent.get("access_group_ids") or ()))
+            grant_write: Final = (
+                await _agent_grant_intent(prisma_client, grants, agent, None, access_group_ids=create_access_group_ids)
+                if grants is not None
+                else None
+            )
+            permission_write: Final = (
+                await _permission_write(agent, None, prisma_client) if grant_write is None else None
+            )
 
             # Serialize static_headers
             static_headers_obj: Final = agent.get("static_headers")
@@ -652,12 +744,13 @@ class AgentRegistry:
                     create_data[rate_field] = _val
 
             # Create agent in DB
-            created_agent: Final = await agents_table(prisma_client).create(
-                data={**create_data, **await _managed_fields(agent, None, created_by, prisma_client)},
-                include={"object_permission": True, "identity": True},
+            created_agent: Final = await _create_agent_row(
+                prisma_client,
+                {**create_data, **await _managed_fields(agent, None, created_by, prisma_client)},
+                grant_write,
             )
 
-            return AgentResponse.model_validate(created_agent.model_dump())
+            return await _agent_with_grants(prisma_client, created_agent)
         except HTTPException:
             raise
         except Exception as e:
@@ -700,6 +793,7 @@ class AgentRegistry:
         agent: PatchAgentRequest,
         prisma_client: PrismaClient,
         updated_by: str,
+        grants: Mapping[str, str] | None = None,
     ) -> AgentResponse:
         """
         Patch an agent in the database.
@@ -711,6 +805,7 @@ class AgentRegistry:
             agent: The new agent values to patch
             prisma_client: The Prisma client to use
             updated_by: The user ID of the user who is patching the agent
+            grants: The MCP auth profile grants the request sends, ``None`` to leave the stored ones
 
         Returns:
             The patched agent
@@ -755,15 +850,43 @@ class AgentRegistry:
             if "extra_headers" in agent:
                 extra_headers_value: Final = agent.get("extra_headers")
                 update_data["extra_headers"] = extra_headers_value if extra_headers_value is not None else []
-            permission_write: Final = await _permission_write(
-                agent, existing_record.object_permission_id, prisma_client
+            existing_agent_groups: Final = tuple(existing_record.access_group_ids or ())
+            effective_agent_groups: Final = (
+                tuple(dict.fromkeys(agent.get("access_group_ids") or ()))
+                if "access_group_ids" in agent
+                else existing_agent_groups
+            )
+            rechecks_agent_grants: Final = grants is None and (
+                changes_mcp_reach(agent.get("object_permission"))
+                or (
+                    isinstance(existing_record.object_permission_id, str)
+                    and effective_agent_groups != existing_agent_groups
+                )
+            )
+            grant_write: Final = (
+                await _agent_grant_intent(
+                    prisma_client,
+                    grants if grants is not None else {},
+                    agent,
+                    existing_record.object_permission_id,
+                    access_group_ids=effective_agent_groups,
+                    keep_stored=grants is None,
+                )
+                if grants is not None or rechecks_agent_grants
+                else None
+            )
+            permission_write: Final = (
+                await _permission_write(agent, existing_record.object_permission_id, prisma_client)
+                if grant_write is None
+                else None
             )
             if permission_write is not None:
                 update_data["object_permission"] = permission_write
             # Patch agent in DB
-            patched_agent: Final = await agents_table(prisma_client).update(
-                where={"agent_id": agent_id},
-                data={
+            patched_agent: Final = await _update_agent_row(
+                prisma_client,
+                agent_id,
+                {
                     **update_data,
                     **await _managed_fields(
                         agent, AgentResponse.model_validate(existing_record.model_dump()), updated_by, prisma_client
@@ -771,11 +894,11 @@ class AgentRegistry:
                     "updated_by": updated_by,
                     "updated_at": datetime.now(timezone.utc),
                 },
-                include={"object_permission": True, "identity": True},
+                grant_write,
             )
             if patched_agent is None:
                 raise ValueError(f"Agent not found, passed agent_id={agent_id}")
-            return AgentResponse.model_validate(patched_agent.model_dump())
+            return await _agent_with_grants(prisma_client, patched_agent)
         except HTTPException:
             raise
         except Exception as e:
@@ -789,6 +912,7 @@ class AgentRegistry:
         agent: AgentConfig,
         prisma_client: PrismaClient,
         updated_by: str,
+        grants: Mapping[str, str] | None = None,
     ) -> AgentResponse:
         """
         Update an agent in the database
@@ -799,6 +923,7 @@ class AgentRegistry:
                 agent=PatchAgentRequest(**agent),
                 prisma_client=prisma_client,
                 updated_by=updated_by,
+                grants=grants,
             )
         try:
             agent_name: Final = agent.get("agent_name")
@@ -859,16 +984,35 @@ class AgentRegistry:
                 if _val is not None:
                     update_data[rate_field] = _val
 
-            permission_write: Final = await _permission_write(
-                agent, existing_row.object_permission_id if existing_row is not None else None, prisma_client
+            existing_permission_id: Final = existing_row.object_permission_id if existing_row is not None else None
+            existing_put_groups: Final = tuple(existing_row.access_group_ids or ()) if existing_row is not None else ()
+            rechecks_put_grants: Final = grants is None and (
+                changes_mcp_reach(agent.get("object_permission"))
+                or (isinstance(existing_permission_id, str) and access_group_ids_val_u != existing_put_groups)
+            )
+            grant_write: Final = (
+                await _agent_grant_intent(
+                    prisma_client,
+                    grants if grants is not None else {},
+                    agent,
+                    existing_permission_id,
+                    access_group_ids=access_group_ids_val_u,
+                    keep_stored=grants is None,
+                )
+                if grants is not None or rechecks_put_grants
+                else None
+            )
+            permission_write: Final = (
+                await _permission_write(agent, existing_permission_id, prisma_client) if grant_write is None else None
             )
             if permission_write is not None:
                 update_data["object_permission"] = permission_write
 
             # Update agent in DB
-            updated_agent: Final = await agents_table(prisma_client).update(
-                where={"agent_id": agent_id},
-                data={
+            updated_agent: Final = await _update_agent_row(
+                prisma_client,
+                agent_id,
+                {
                     **update_data,
                     **await _managed_fields(
                         agent,
@@ -877,12 +1021,12 @@ class AgentRegistry:
                         prisma_client,
                     ),
                 },
-                include={"object_permission": True, "identity": True},
+                grant_write,
             )
 
             if updated_agent is None:
                 raise ValueError(f"Agent not found, passed agent_id={agent_id}")
-            return AgentResponse.model_validate(updated_agent.model_dump())
+            return await _agent_with_grants(prisma_client, updated_agent)
         except HTTPException:
             raise
         except Exception as e:
@@ -914,7 +1058,7 @@ class AgentRegistry:
                         agent_dict["object_permission"] = agent.object_permission.dict()
                 agents.append(agent_dict)
 
-            return agents
+            return [dict(row) for row in await rows_with_stored_grants(prisma_client, agents)]
         except Exception as e:
             raise Exception(f"Error getting agents from DB: {e}")
 

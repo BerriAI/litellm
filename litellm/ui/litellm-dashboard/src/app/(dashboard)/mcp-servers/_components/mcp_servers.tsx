@@ -26,6 +26,7 @@ import { useMCPServers } from "@/app/(dashboard)/hooks/mcpServers/useMCPServers"
 import { useMCPServerHealth } from "@/app/(dashboard)/hooks/mcpServers/useMCPServerHealth";
 import { toast } from "@/lib/toast";
 import { deleteMCPServer } from "@/components/networking";
+import { submitFailureReason } from "./additionalAuthProfiles";
 import { MCPSubmissionsTab } from "./MCPSubmissionsTab";
 import { MCPGatewaySessionsTab } from "./MCPGatewaySessionsTab";
 import { MCPToolsetsTab } from "./MCPToolsetsTab";
@@ -347,6 +348,7 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
       refetch();
     } catch (error) {
       console.error("Error deleting the mcp server:", error);
+      toast.fromError(t("mcpServers.servers.toasts.deleteFailed", { reason: submitFailureReason(error, t) }));
     } finally {
       setIsDeletingServer(false);
       setIsDeleteModalOpen(false);

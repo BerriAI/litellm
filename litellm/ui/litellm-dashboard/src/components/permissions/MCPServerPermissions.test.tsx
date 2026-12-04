@@ -18,6 +18,93 @@ describe("MCPServerPermissions", () => {
     vi.clearAllMocks();
   });
 
+  it.each([
+    ["each granted server with its profile", { srv1: "bots", srv2: "ci" }, "srv1: bots, srv2: ci"],
+    ["the same profile id on two servers, per server", { srv1: "bots", srv2: "bots" }, "srv1: bots, srv2: bots"],
+    ["the default as a value", { srv1: "default" }, "srv1: default"],
+  ])("lists %s", async (_name, grants, shown) => {
+    vi.mocked(networking.fetchMCPServers).mockResolvedValue([]);
+
+    render(<MCPServerPermissions mcpServers={["srv-1"]} mcpAuthProfiles={grants} />);
+
+    expect(screen.getByText(shown)).toBeInTheDocument();
+  });
+
+  it("marks a granted profile its server no longer lists, rather than reading it as the default", async () => {
+    const server = {
+      server_id: "srv-1",
+      server_name: "tickets",
+      additional_auth: [{ id: "bots", auth_type: "api_key" }],
+    };
+    vi.mocked(networking.fetchMCPServers).mockResolvedValue([server]);
+
+    render(
+      <MCPServerPermissions
+        mcpServers={["srv-1"]}
+        mcpAuthProfiles={{ "srv-1": "retired", other: "x" }}
+        accessToken={mockAccessToken}
+      />,
+    );
+
+    expect(await screen.findByText(/tickets \(srv-1\): retired \(no longer available\)/)).toBeInTheDocument();
+  });
+
+  it.each(["pending_review", "rejected"] as const)(
+    "says a granted profile awaits review, not that it is gone, while its server is %s",
+    async (status) => {
+      const server = {
+        server_id: "srv-1",
+        server_name: "tickets",
+        approval_status: status,
+        additional_auth: [{ id: "bots", auth_type: "api_key" }],
+      };
+      vi.mocked(networking.fetchMCPServers).mockResolvedValue([server]);
+
+      render(
+        <MCPServerPermissions
+          mcpServers={["srv-1"]}
+          mcpAuthProfiles={{ "srv-1": "bots" }}
+          accessToken={mockAccessToken}
+        />,
+      );
+
+      expect(await screen.findByText(/tickets \(srv-1\): bots \(awaiting review\)/)).toBeInTheDocument();
+      expect(screen.queryByText(/no longer available/)).not.toBeInTheDocument();
+    },
+  );
+
+  it("does not mark a granted profile the server still lists", async () => {
+    const server = {
+      server_id: "srv-1",
+      server_name: "tickets",
+      additional_auth: [{ id: "bots", auth_type: "api_key" }],
+    };
+    vi.mocked(networking.fetchMCPServers).mockResolvedValue([server]);
+
+    render(
+      <MCPServerPermissions
+        mcpServers={["srv-1"]}
+        mcpAuthProfiles={{ "srv-1": "bots" }}
+        accessToken={mockAccessToken}
+      />,
+    );
+
+    expect(await screen.findByText(/tickets \(srv-1\): bots/)).toBeInTheDocument();
+    expect(screen.queryByText(/no longer available/)).not.toBeInTheDocument();
+  });
+
+  it("says the grants could not be read when the proxy reports them unreadable", () => {
+    render(<MCPServerPermissions mcpServers={["srv-1"]} mcpAuthProfilesUnreadable />);
+
+    expect(screen.getByText("Auth profile choices could not be read.")).toBeInTheDocument();
+  });
+
+  it("shows no auth profile line when none is granted", () => {
+    render(<MCPServerPermissions mcpServers={["srv-1"]} />);
+
+    expect(screen.queryByText("Auth profiles:")).not.toBeInTheDocument();
+  });
+
   it("should display MCP servers with their aliases and IDs", async () => {
     /**
      * Tests that MCP servers are displayed with their correct aliases and truncated IDs.

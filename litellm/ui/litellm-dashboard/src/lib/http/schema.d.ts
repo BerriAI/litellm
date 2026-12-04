@@ -28165,6 +28165,10 @@ export interface components {
             agents?: string[] | null;
             /** Mcp Access Groups */
             mcp_access_groups?: string[] | null;
+            /** Mcp Auth Profiles */
+            mcp_auth_profiles?: {
+                [key: string]: string;
+            } | null;
             /** Mcp Servers */
             mcp_servers?: string[] | null;
             /** Mcp Tool Permissions */
@@ -31121,7 +31125,7 @@ export interface components {
              * @default []
              */
             models: unknown[] | null;
-            object_permission?: components["schemas"]["LiteLLM_ObjectPermissionBase"] | null;
+            object_permission?: components["schemas"]["LiteLLM_ObjectPermissionBase-Input"] | null;
             /** Organizations */
             organizations?: string[] | null;
             /** Password */
@@ -31282,7 +31286,7 @@ export interface components {
             key: string;
             /** Max Budget */
             max_budget?: number | null;
-            object_permission?: components["schemas"]["LiteLLM_ObjectPermissionBase"] | null;
+            object_permission?: components["schemas"]["LiteLLM_ObjectPermissionBase-Input"] | null;
             /** Tags */
             tags?: string[] | null;
             /** Team Id */
@@ -36509,7 +36513,7 @@ export interface components {
              * @default []
              */
             models: unknown[] | null;
-            object_permission?: components["schemas"]["LiteLLM_ObjectPermissionBase"] | null;
+            object_permission?: components["schemas"]["LiteLLM_ObjectPermissionBase-Input"] | null;
             /** Organization Id */
             organization_id?: string | null;
             /**
@@ -36680,7 +36684,7 @@ export interface components {
              * @default []
              */
             models: unknown[] | null;
-            object_permission?: components["schemas"]["LiteLLM_ObjectPermissionBase"] | null;
+            object_permission?: components["schemas"]["LiteLLM_ObjectPermissionBase-Output"] | null;
             /** Organization Id */
             organization_id?: string | null;
             /**
@@ -38481,6 +38485,13 @@ export interface components {
          * @description Represents a LiteLLM_MCPServerTable record
          */
         LiteLLM_MCPServerTable: {
+            /**
+             * Additional Auth
+             * @description Named upstream credentials of this server, without their secrets.
+             */
+            additional_auth?: {
+                [key: string]: components["schemas"]["JsonValue"];
+            }[] | null;
             /** Alias */
             alias?: string | null;
             /**
@@ -38500,6 +38511,12 @@ export interface components {
             args?: string[];
             /** Audience */
             audience?: string | null;
+            /**
+             * Auth Profiles Unreadable
+             * @description True when the stored auth profiles of this server cannot be read, so none of them is usable.
+             * @default false
+             */
+            auth_profiles_unreadable: boolean;
             /** Auth Type */
             auth_type?: ("none" | "api_key" | "bearer_token" | "basic" | "authorization" | "oauth2" | "aws_sigv4" | "token" | "oauth2_token_exchange" | "oauth2_id_jag" | "true_passthrough" | "oauth_delegate") | null;
             /** Authorization Url */
@@ -38797,7 +38814,45 @@ export interface components {
             updated_by: string;
         };
         /** LiteLLM_ObjectPermissionBase */
-        LiteLLM_ObjectPermissionBase: {
+        "LiteLLM_ObjectPermissionBase-Input": {
+            /** Agent Access Groups */
+            agent_access_groups?: string[] | null;
+            /** Agents */
+            agents?: string[] | null;
+            /** Apps */
+            apps?: string[] | null;
+            /** Blocked Tools */
+            blocked_tools?: string[] | null;
+            /** Mcp Access Groups */
+            mcp_access_groups?: string[] | null;
+            /**
+             * Mcp Auth Profiles
+             * @description MCP server id to auth profile id. Proxy admins only, on keys, teams and agents. Omit to keep the stored grants, send {} to remove them.
+             */
+            mcp_auth_profiles?: {
+                [key: string]: string;
+            } | null;
+            /** Mcp Servers */
+            mcp_servers?: string[] | null;
+            /** Mcp Tool Permissions */
+            mcp_tool_permissions?: {
+                [key: string]: string[];
+            } | null;
+            /** Mcp Tool Search Enabled */
+            mcp_tool_search_enabled?: boolean | null;
+            /** Mcp Toolsets */
+            mcp_toolsets?: string[] | null;
+            /** Models */
+            models?: string[] | null;
+            /** Search Tools */
+            search_tools?: string[] | null;
+            /** Skills */
+            skills?: string[] | null;
+            /** Vector Stores */
+            vector_stores?: string[] | null;
+        };
+        /** LiteLLM_ObjectPermissionBase */
+        "LiteLLM_ObjectPermissionBase-Output": {
             /** Agent Access Groups */
             agent_access_groups?: string[] | null;
             /** Agents */
@@ -43024,7 +43079,7 @@ export interface components {
             } | null;
             /** Models */
             models?: string[] | null;
-            object_permission?: components["schemas"]["LiteLLM_ObjectPermissionBase"] | null;
+            object_permission?: components["schemas"]["LiteLLM_ObjectPermissionBase-Input"] | null;
             /**
              * Rpm Limit
              * @description Max requests per minute, allowed for this budget id.
@@ -43052,6 +43107,13 @@ export interface components {
         };
         /** NewMCPServerRequest */
         NewMCPServerRequest: {
+            /**
+             * Additional Auth
+             * @description Named upstream credentials for this server, each with an id and its own secrets.
+             */
+            additional_auth?: {
+                [key: string]: components["schemas"]["JsonValue"];
+            }[] | null;
             /** Alias */
             alias?: string | null;
             /**
@@ -43251,7 +43313,7 @@ export interface components {
              * @default []
              */
             models: unknown[];
-            object_permission?: components["schemas"]["LiteLLM_ObjectPermissionBase"] | null;
+            object_permission?: components["schemas"]["LiteLLM_ObjectPermissionBase-Input"] | null;
             /** Organization Alias */
             organization_alias: string;
             /** Organization Id */
@@ -43374,7 +43436,7 @@ export interface components {
              * @default []
              */
             models: string[];
-            object_permission?: components["schemas"]["LiteLLM_ObjectPermissionBase"] | null;
+            object_permission?: components["schemas"]["LiteLLM_ObjectPermissionBase-Input"] | null;
             /** Policies */
             policies?: string[] | null;
             /** Project Alias */
@@ -43557,7 +43619,7 @@ export interface components {
              * @default []
              */
             models: string[];
-            object_permission?: components["schemas"]["LiteLLM_ObjectPermissionBase"] | null;
+            object_permission?: components["schemas"]["LiteLLM_ObjectPermissionBase-Input"] | null;
             /** Organization Id */
             organization_id?: string | null;
             /** Policies */
@@ -43688,7 +43750,7 @@ export interface components {
              * @default []
              */
             models: unknown[] | null;
-            object_permission?: components["schemas"]["LiteLLM_ObjectPermissionBase"] | null;
+            object_permission?: components["schemas"]["LiteLLM_ObjectPermissionBase-Input"] | null;
             /** Organizations */
             organizations?: string[] | null;
             /** Password */
@@ -43863,7 +43925,7 @@ export interface components {
              * @default []
              */
             models: unknown[] | null;
-            object_permission?: components["schemas"]["LiteLLM_ObjectPermissionBase"] | null;
+            object_permission?: components["schemas"]["LiteLLM_ObjectPermissionBase-Output"] | null;
             /** Organization Id */
             organization_id?: string | null;
             /**
@@ -44484,7 +44546,7 @@ export interface components {
             } | null;
             /** Models */
             models?: string[] | null;
-            object_permission?: components["schemas"]["LiteLLM_ObjectPermissionBase"] | null;
+            object_permission?: components["schemas"]["LiteLLM_ObjectPermissionBase-Input"] | null;
             /** Organization Alias */
             organization_alias?: string | null;
             /** Rpm Limit */
@@ -45150,7 +45212,7 @@ export interface components {
             } | null;
             /** Models */
             models?: unknown[] | null;
-            object_permission?: components["schemas"]["LiteLLM_ObjectPermissionBase"] | null;
+            object_permission?: components["schemas"]["LiteLLM_ObjectPermissionBase-Input"] | null;
             /** Organization Id */
             organization_id?: string | null;
             /** Policies */
@@ -46891,7 +46953,7 @@ export interface components {
             new_key?: string | null;
             /** New Master Key */
             new_master_key?: string | null;
-            object_permission?: components["schemas"]["LiteLLM_ObjectPermissionBase"] | null;
+            object_permission?: components["schemas"]["LiteLLM_ObjectPermissionBase-Input"] | null;
             /** Organization Id */
             organization_id?: string | null;
             /**
@@ -54077,7 +54139,7 @@ export interface components {
             max_budget?: number | null;
             /** Models */
             models?: string[] | null;
-            object_permission?: components["schemas"]["LiteLLM_ObjectPermissionBase"] | null;
+            object_permission?: components["schemas"]["LiteLLM_ObjectPermissionBase-Input"] | null;
             /** User Id */
             user_id: string;
         };
@@ -54209,7 +54271,7 @@ export interface components {
              * @default []
              */
             models: unknown[] | null;
-            object_permission?: components["schemas"]["LiteLLM_ObjectPermissionBase"] | null;
+            object_permission?: components["schemas"]["LiteLLM_ObjectPermissionBase-Input"] | null;
             /** Organization Id */
             organization_id?: string | null;
             /**
@@ -54264,6 +54326,13 @@ export interface components {
         };
         /** UpdateMCPServerRequest */
         UpdateMCPServerRequest: {
+            /**
+             * Additional Auth
+             * @description Named upstream credentials for this server. Leave out to keep the stored set, send [] to remove them all. A profile that already exists may omit the secrets it keeps.
+             */
+            additional_auth?: {
+                [key: string]: components["schemas"]["JsonValue"];
+            }[] | null;
             /** Alias */
             alias?: string | null;
             /**
@@ -54523,7 +54592,7 @@ export interface components {
             } | null;
             /** Models */
             models?: string[] | null;
-            object_permission?: components["schemas"]["LiteLLM_ObjectPermissionBase"] | null;
+            object_permission?: components["schemas"]["LiteLLM_ObjectPermissionBase-Input"] | null;
             /** Policies */
             policies?: string[] | null;
             /** Project Alias */
@@ -54748,7 +54817,7 @@ export interface components {
             } | null;
             /** Models */
             models?: unknown[] | null;
-            object_permission?: components["schemas"]["LiteLLM_ObjectPermissionBase"] | null;
+            object_permission?: components["schemas"]["LiteLLM_ObjectPermissionBase-Input"] | null;
             /** Organization Id */
             organization_id?: string | null;
             /** Policies */
@@ -54880,7 +54949,7 @@ export interface components {
              * @default []
              */
             models: unknown[] | null;
-            object_permission?: components["schemas"]["LiteLLM_ObjectPermissionBase"] | null;
+            object_permission?: components["schemas"]["LiteLLM_ObjectPermissionBase-Input"] | null;
             /** Password */
             password?: string | null;
             /**
@@ -54988,7 +55057,7 @@ export interface components {
              * @default []
              */
             models: unknown[] | null;
-            object_permission?: components["schemas"]["LiteLLM_ObjectPermissionBase"] | null;
+            object_permission?: components["schemas"]["LiteLLM_ObjectPermissionBase-Input"] | null;
             /** Password */
             password?: string | null;
             /**

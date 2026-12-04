@@ -9255,6 +9255,7 @@ async def test_update_team_guardrails_with_org_id(
         mock_existing_team.team_id = "team-guardrails-123"
         mock_existing_team.organization_id = None
         mock_existing_team.metadata = {}
+        mock_existing_team.object_permission_id = None
         mock_existing_team.model_id = None
         mock_existing_team.models = ["gpt-4"]  # Subset of org models to pass validation
         mock_existing_team.max_budget = None

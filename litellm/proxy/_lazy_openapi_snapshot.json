@@ -3357,6 +3357,20 @@
               ],
               "title": "Mcp Access Groups"
             },
+            "mcp_auth_profiles": {
+              "anyOf": [
+                {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Mcp Auth Profiles"
+            },
             "mcp_servers": {
               "anyOf": [
                 {
@@ -38266,6 +38280,7 @@
           "title": "HTTPValidationError",
           "type": "object"
         },
+        "JsonValue": {},
         "MCPCredentials": {
           "properties": {
             "audience": {
@@ -38685,6 +38700,24 @@
         },
         "NewMCPServerRequest": {
           "properties": {
+            "additional_auth": {
+              "anyOf": [
+                {
+                  "items": {
+                    "additionalProperties": {
+                      "$ref": "#/components/schemas/JsonValue"
+                    },
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Named upstream credentials for this server, each with an id and its own secrets.",
+              "title": "Additional Auth"
+            },
             "alias": {
               "anyOf": [
                 {
@@ -40500,9 +40533,28 @@
           "title": "HTTPValidationError",
           "type": "object"
         },
+        "JsonValue": {},
         "LiteLLM_MCPServerTable": {
           "description": "Represents a LiteLLM_MCPServerTable record",
           "properties": {
+            "additional_auth": {
+              "anyOf": [
+                {
+                  "items": {
+                    "additionalProperties": {
+                      "$ref": "#/components/schemas/JsonValue"
+                    },
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Named upstream credentials of this server, without their secrets.",
+              "title": "Additional Auth"
+            },
             "alias": {
               "anyOf": [
                 {
@@ -40556,6 +40608,12 @@
                 }
               ],
               "title": "Audience"
+            },
+            "auth_profiles_unreadable": {
+              "default": false,
+              "description": "True when the stored auth profiles of this server cannot be read, so none of them is usable.",
+              "title": "Auth Profiles Unreadable",
+              "type": "boolean"
             },
             "auth_type": {
               "anyOf": [
@@ -41580,6 +41638,24 @@
         },
         "NewMCPServerRequest": {
           "properties": {
+            "additional_auth": {
+              "anyOf": [
+                {
+                  "items": {
+                    "additionalProperties": {
+                      "$ref": "#/components/schemas/JsonValue"
+                    },
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Named upstream credentials for this server, each with an id and its own secrets.",
+              "title": "Additional Auth"
+            },
             "alias": {
               "anyOf": [
                 {
@@ -43758,9 +43834,28 @@
           "title": "HTTPValidationError",
           "type": "object"
         },
+        "JsonValue": {},
         "LiteLLM_MCPServerTable": {
           "description": "Represents a LiteLLM_MCPServerTable record",
           "properties": {
+            "additional_auth": {
+              "anyOf": [
+                {
+                  "items": {
+                    "additionalProperties": {
+                      "$ref": "#/components/schemas/JsonValue"
+                    },
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Named upstream credentials of this server, without their secrets.",
+              "title": "Additional Auth"
+            },
             "alias": {
               "anyOf": [
                 {
@@ -43814,6 +43909,12 @@
                 }
               ],
               "title": "Audience"
+            },
+            "auth_profiles_unreadable": {
+              "default": false,
+              "description": "True when the stored auth profiles of this server cannot be read, so none of them is usable.",
+              "title": "Auth Profiles Unreadable",
+              "type": "boolean"
             },
             "auth_type": {
               "anyOf": [
@@ -45682,6 +45783,24 @@
         },
         "NewMCPServerRequest": {
           "properties": {
+            "additional_auth": {
+              "anyOf": [
+                {
+                  "items": {
+                    "additionalProperties": {
+                      "$ref": "#/components/schemas/JsonValue"
+                    },
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Named upstream credentials for this server, each with an id and its own secrets.",
+              "title": "Additional Auth"
+            },
             "alias": {
               "anyOf": [
                 {
@@ -46259,6 +46378,24 @@
         },
         "UpdateMCPServerRequest": {
           "properties": {
+            "additional_auth": {
+              "anyOf": [
+                {
+                  "items": {
+                    "additionalProperties": {
+                      "$ref": "#/components/schemas/JsonValue"
+                    },
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Named upstream credentials for this server. Leave out to keep the stored set, send [] to remove them all. A profile that already exists may omit the secrets it keeps.",
+              "title": "Additional Auth"
+            },
             "alias": {
               "anyOf": [
                 {
@@ -48792,6 +48929,7 @@
           "title": "HTTPValidationError",
           "type": "object"
         },
+        "JsonValue": {},
         "MCPCredentials": {
           "properties": {
             "audience": {
@@ -49211,6 +49349,24 @@
         },
         "NewMCPServerRequest": {
           "properties": {
+            "additional_auth": {
+              "anyOf": [
+                {
+                  "items": {
+                    "additionalProperties": {
+                      "$ref": "#/components/schemas/JsonValue"
+                    },
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Named upstream credentials for this server, each with an id and its own secrets.",
+              "title": "Additional Auth"
+            },
             "alias": {
               "anyOf": [
                 {

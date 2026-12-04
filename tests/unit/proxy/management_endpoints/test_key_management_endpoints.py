@@ -2878,7 +2878,8 @@ async def test_key_window_writers_keep_committed_resets_without_merging_admin_ed
             "window_start": (datetime.fromisoformat(expected_reset) - timedelta(days=1)).isoformat(),
         }, proposed[1],
     ]
-    assert tx.query_raw.await_count == 1
+    key_lock_before_permission_write: Final = 1 if writer == "project" else 0
+    assert tx.query_raw.await_count == 1 + key_lock_before_permission_write
     assert database.tx.return_value.__aexit__.await_count == 1
 
 
@@ -24249,7 +24250,22 @@ async def test_key_update_invalidates_cached_object_permission(monkeypatch):
             object_permission_id=permission_id, mcp_tool_permissions={"server-1": grants["old"]}
         ),
     )
+    from contextlib import asynccontextmanager
+
     mock_prisma_client = AsyncMock()
+
+    @asynccontextmanager
+    async def _tx(**_kwargs):
+        yield mock_prisma_client.db
+
+    mock_prisma_client.tx = _tx
+    mock_prisma_client.db.query_raw = AsyncMock(
+        side_effect=lambda sql, *_args: (
+            [{"object_permission_id": permission_id}] if "LiteLLM_VerificationToken" in sql else []
+        )
+    )
+    mock_prisma_client.writer_db = mock_prisma_client.db
+    mock_prisma_client.jsonify_object = MagicMock(side_effect=lambda data: dict(data))
     mock_prisma_client.db.litellm_objectpermissiontable.find_unique = AsyncMock(
         side_effect=lambda **kwargs: _row(grants["old"])
     )
@@ -24267,6 +24283,7 @@ async def test_key_update_invalidates_cached_object_permission(monkeypatch):
     updated_key = MagicMock()
     updated_key.model_dump.return_value = {"user_id": "user-123"}
     mock_prisma_client.update_data = AsyncMock(return_value={"data": updated_key})
+    mock_prisma_client.db.litellm_verificationtoken.update = AsyncMock(return_value=updated_key)
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
 
     user_api_key_cache = UserApiKeyCache()
@@ -24464,8 +24481,23 @@ async def test_key_update_evicts_object_permission_before_key_object(monkeypatch
             deleted.append(key)
             await super().async_delete_cache(key)
 
+    from contextlib import asynccontextmanager
+
     permission_id = "objperm-order"
     mock_prisma_client = AsyncMock()
+
+    @asynccontextmanager
+    async def _tx(**_kwargs):
+        yield mock_prisma_client.db
+
+    mock_prisma_client.tx = _tx
+    mock_prisma_client.db.query_raw = AsyncMock(
+        side_effect=lambda sql, *_args: (
+            [{"object_permission_id": permission_id}] if "LiteLLM_VerificationToken" in sql else []
+        )
+    )
+    mock_prisma_client.writer_db = mock_prisma_client.db
+    mock_prisma_client.jsonify_object = MagicMock(side_effect=lambda data: dict(data))
     existing_permission_row = MagicMock()
     existing_permission_row.model_dump.return_value = {
         "object_permission_id": permission_id,
@@ -24486,6 +24518,7 @@ async def test_key_update_evicts_object_permission_before_key_object(monkeypatch
     updated_key = MagicMock()
     updated_key.model_dump.return_value = {"user_id": "user-123"}
     mock_prisma_client.update_data = AsyncMock(return_value={"data": updated_key})
+    mock_prisma_client.db.litellm_verificationtoken.update = AsyncMock(return_value=updated_key)
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
 
     with patch(

@@ -28,7 +28,22 @@ const state = vi.hoisted(() => ({
   accessGroups: [] as { access_group_id: string; access_group_name: string }[],
   projects: [] as { project_id: string; project_alias: string; team_id?: string | null; models?: string[] }[],
   lensServiceError: false,
+  mcpToolsets: [] as Record<string, unknown>[],
+  teamInfo: undefined as Record<string, unknown> | undefined,
+  allowAllKeys: false,
 }));
+
+const DEPLOY_SERVER = {
+  server_id: "srv-1",
+  server_name: "deploy",
+  additional_auth: [{ id: "deploy-bots", auth_type: "api_key" }],
+};
+
+const WIKI_SERVER = {
+  server_id: "srv-2",
+  server_name: "wiki",
+  additional_auth: [{ id: "wiki-bots", auth_type: "api_key" }],
+};
 
 vi.mock("@/lib/toast", () => ({
   toast: {
@@ -69,18 +84,22 @@ vi.mock("@/app/(dashboard)/hooks/teams/useTeams", () => ({
     isFetchingNextPage: false,
     isLoading: false,
   }),
+  useTeam: () => ({ data: state.teamInfo }),
 }));
 vi.mock("@/app/(dashboard)/hooks/accessGroups/useAccessGroups", () => ({
   useAccessGroups: () => ({ data: state.accessGroups, isLoading: false, isError: false }),
 }));
 vi.mock("@/app/(dashboard)/hooks/mcpServers/useMCPServers", () => ({
-  useMCPServers: () => ({ data: [], isLoading: false }),
+  useMCPServers: () => ({
+    data: [{ ...DEPLOY_SERVER, allow_all_keys: state.allowAllKeys }, WIKI_SERVER],
+    isLoading: false,
+  }),
 }));
 vi.mock("@/app/(dashboard)/hooks/mcpServers/useMCPAccessGroups", () => ({
   useMCPAccessGroups: () => ({ data: [], isLoading: false }),
 }));
 vi.mock("@/app/(dashboard)/hooks/mcpServers/useMCPToolsets", () => ({
-  useMCPToolsets: () => ({ data: [], isLoading: false }),
+  useMCPToolsets: () => ({ data: state.mcpToolsets, isLoading: false }),
 }));
 
 vi.mock("../networking", async (importOriginal) => {
@@ -247,6 +266,9 @@ describe("CreateKey", () => {
     state.organizations = [];
     state.projects = [];
     state.accessGroups = [];
+    state.mcpToolsets = [];
+    state.teamInfo = undefined;
+    state.allowAllKeys = false;
     state.lensServiceError = false;
     vi.mocked(keyCreateCall).mockClear().mockResolvedValue({ key: "sk-created", soft_budget: null });
     vi.mocked(keyCreateServiceAccountCall)
@@ -1612,6 +1634,185 @@ describe("CreateKey", () => {
       const payload = await createdPayload();
       expect(payload).not.toHaveProperty("mcp_tool_permissions");
       expect(payload).toHaveProperty("allowed_mcp_servers_and_groups");
+    });
+
+    it("U2-sends-the-profile-chosen-for-a-selected-server-as-a-map-in-object_permission", async () => {
+      await openModal();
+      await nameTheKey();
+      await openSection(/Optional Settings/i);
+      await openSection(SECTIONS.mcp);
+      await userEvent.click(await screen.findByRole("combobox", { name: /MCP Servers/i }));
+      await userEvent.click(await screen.findByRole("option", { name: /deploy \(srv-1\)/ }));
+      await userEvent.click(await screen.findByLabelText("deploy"));
+      await userEvent.click(await screen.findByRole("option", { name: "deploy-bots" }));
+      await submit();
+
+      const payload = await createdPayload();
+      expect(payload.object_permission).toStrictEqual({
+        mcp_servers: ["srv-1"],
+        mcp_auth_profiles: { "srv-1": "deploy-bots" },
+      });
+      expect(payload).not.toHaveProperty("mcp_auth_profiles");
+    });
+
+    it("C1-sends-no-grant-field-when-the-picker-is-left-alone", async () => {
+      await openModal();
+      await nameTheKey();
+      await openSection(/Optional Settings/i);
+      await openSection(SECTIONS.mcp);
+      await userEvent.click(await screen.findByRole("combobox", { name: /MCP Servers/i }));
+      await userEvent.click(await screen.findByRole("option", { name: /deploy \(srv-1\)/ }));
+      await userEvent.keyboard("{Escape}");
+      await submit();
+
+      const payload = await createdPayload();
+      expect(payload.object_permission).toStrictEqual({ mcp_servers: ["srv-1"] });
+    });
+
+    it("U2-drops-a-profile-chosen-before-the-team-changed", async () => {
+      state.teams = [{ team_id: "team-1", team_alias: "Team One", models: [] }];
+      await openModal({ teams: state.teams as unknown as Team[] });
+      await nameTheKey();
+      await openSection(/Optional Settings/i);
+      await openSection(SECTIONS.mcp);
+      await userEvent.click(await screen.findByRole("combobox", { name: /MCP Servers/i }));
+      await userEvent.click(await screen.findByRole("option", { name: /deploy \(srv-1\)/ }));
+      await userEvent.click(await screen.findByLabelText("deploy"));
+      await userEvent.click(await screen.findByRole("option", { name: "deploy-bots" }));
+      await userEvent.click(await screen.findByLabelText("Team"));
+      await userEvent.click(await screen.findByRole("option", { name: /Team One/ }));
+      await submit();
+
+      const payload = await createdPayload();
+      expect(payload.object_permission ?? {}).not.toHaveProperty("mcp_auth_profiles");
+    });
+
+    it("U2-picker-per-toolset-server", async () => {
+      state.mcpToolsets = [
+        { toolset_id: "deploy-ops", toolset_name: "deploy-ops", tools: [{ server_id: "srv-1", tool_name: "ship" }] },
+      ];
+      await openModal();
+      await nameTheKey();
+      await openSection(/Optional Settings/i);
+      await openSection(SECTIONS.mcp);
+      expect(screen.queryByLabelText("deploy")).not.toBeInTheDocument();
+      await userEvent.click(await screen.findByRole("combobox", { name: /MCP Servers/i }));
+      await userEvent.click(await screen.findByRole("option", { name: /deploy-ops/ }));
+      await userEvent.click(await screen.findByLabelText("deploy"));
+      await userEvent.click(await screen.findByRole("option", { name: "deploy-bots" }));
+      await submit();
+
+      const payload = await createdPayload();
+      expect(payload.object_permission).toStrictEqual({
+        mcp_toolsets: ["deploy-ops"],
+        mcp_auth_profiles: { "srv-1": "deploy-bots" },
+      });
+    });
+
+    it.each([
+      {
+        row: "U2-key-picker-shows-team-inherited-server",
+        teamInfo: { team_id: "team-1", object_permission: { mcp_servers: ["srv-1"] } },
+        toolsets: [],
+        allowAllKeys: false,
+        offered: true,
+      },
+      {
+        row: "U2-key-picker-shows-team-inherited-toolset-server",
+        teamInfo: { team_id: "team-1", object_permission: { mcp_toolsets: ["deploy-ops"] } },
+        toolsets: [
+          { toolset_id: "deploy-ops", toolset_name: "deploy-ops", tools: [{ server_id: "srv-1", tool_name: "ship" }] },
+        ],
+        allowAllKeys: false,
+        offered: true,
+      },
+      {
+        row: "U2-key-picker-shows-allow-all-keys-server",
+        teamInfo: { team_id: "team-1", object_permission: {} },
+        toolsets: [],
+        allowAllKeys: true,
+        offered: true,
+      },
+      {
+        row: "U2-key-picker-hides-a-server-neither-the-key-nor-its-team-reaches",
+        teamInfo: { team_id: "team-1", object_permission: {} },
+        toolsets: [],
+        allowAllKeys: false,
+        offered: false,
+      },
+    ])("$row", async ({ teamInfo, toolsets, allowAllKeys, offered }) => {
+      state.teams = [{ team_id: "team-1", team_alias: "Team One", models: [] }];
+      state.teamInfo = teamInfo;
+      state.mcpToolsets = toolsets;
+      state.allowAllKeys = allowAllKeys;
+      await openModal({ teams: state.teams as unknown as Team[] });
+      await nameTheKey();
+      await userEvent.click(await screen.findByLabelText("Team"));
+      await userEvent.click(await screen.findByRole("option", { name: /Team One/ }));
+      await openSection(/Optional Settings/i);
+      await openSection(SECTIONS.mcp);
+      if (!offered) {
+        expect(screen.queryByLabelText("deploy")).not.toBeInTheDocument();
+        return;
+      }
+      await userEvent.click(await screen.findByLabelText("deploy"));
+      await userEvent.click(await screen.findByRole("option", { name: "deploy-bots" }));
+      await submit();
+
+      const payload = await createdPayload();
+      expect(payload.object_permission).toStrictEqual({ mcp_auth_profiles: { "srv-1": "deploy-bots" } });
+    });
+
+    it("G2-key-with-no-list-and-no-team-offers-no-server-that-is-not-allow-all-keys", async () => {
+      await openModal();
+      await nameTheKey();
+      await openSection(/Optional Settings/i);
+      await openSection(SECTIONS.mcp);
+      await screen.findByRole("combobox", { name: /MCP Servers/i });
+
+      expect(screen.queryByLabelText("deploy")).not.toBeInTheDocument();
+      expect(screen.queryByLabelText("wiki")).not.toBeInTheDocument();
+    });
+
+    it.each([
+      {
+        row: "G2-key-and-team-intersect-so-the-team-only-server-is-not-offered",
+        teamServers: ["srv-1", "srv-2"],
+        offered: ["deploy"],
+        hidden: ["wiki"],
+      },
+      {
+        row: "G2-key-server-outside-the-team-is-not-offered",
+        teamServers: ["srv-2"],
+        offered: [],
+        hidden: ["deploy", "wiki"],
+      },
+    ])("$row", async ({ teamServers, offered, hidden }) => {
+      state.teams = [{ team_id: "team-1", team_alias: "Team One", models: [] }];
+      state.teamInfo = { team_id: "team-1", object_permission: { mcp_servers: teamServers } };
+      await openModal({ teams: state.teams as unknown as Team[] });
+      await nameTheKey();
+      await userEvent.click(await screen.findByLabelText("Team"));
+      await userEvent.click(await screen.findByRole("option", { name: /Team One/ }));
+      await openSection(/Optional Settings/i);
+      await openSection(SECTIONS.mcp);
+      await userEvent.click(await screen.findByRole("combobox", { name: /MCP Servers/i }));
+      await userEvent.click(await screen.findByRole("option", { name: /deploy \(srv-1\)/ }));
+      await userEvent.keyboard("{Escape}");
+
+      offered.forEach((label) => expect(screen.getByLabelText(label)).toBeInTheDocument());
+      hidden.forEach((label) => expect(screen.queryByLabelText(label)).not.toBeInTheDocument());
+    });
+
+    it("U2-offers-no-profile-choice-to-a-user-who-is-not-a-proxy-admin", async () => {
+      state.authorized = { ...state.authorized, userRole: "Internal User" };
+      await openModal();
+      await nameTheKey();
+      await openSection(/Optional Settings/i);
+      await openSection(SECTIONS.mcp);
+
+      expect(await screen.findByRole("combobox", { name: /MCP Servers/i })).toBeInTheDocument();
+      expect(screen.queryByLabelText("deploy")).not.toBeInTheDocument();
     });
 
     it("registers no Optional Settings field while a team choice is still required", async () => {

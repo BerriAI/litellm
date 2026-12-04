@@ -70,6 +70,8 @@ from litellm.proxy.agent_endpoints.managed_identity import raise_identity_failur
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.rbac_utils import check_feature_access_for_user
 from litellm.proxy.management_endpoints.common_daily_activity import get_daily_activity, unless_database_fails
+from litellm.proxy.management_helpers.mcp_auth_profile_grant_readback import with_stored_grants
+from litellm.proxy.management_helpers.mcp_auth_profile_grant_requests import requested_grants
 from litellm.proxy.utils import PrismaClient, get_custom_url
 from litellm.repositories.chunked_in import find_many_in
 from litellm.types.agents import (
@@ -260,6 +262,14 @@ def _check_agent_management_permission(user_api_key_dict: UserAPIKeyAuth) -> Non
                 "error": f"Only proxy admins can create, update, or delete agents. Your role={user_api_key_dict.user_role}"
             },
         )
+
+
+def _requested_agent_grants(
+    request: AgentConfig | PatchAgentRequest, user_api_key_dict: UserAPIKeyAuth
+) -> Mapping[str, str] | None:
+    return requested_grants(
+        request.get("object_permission"), is_proxy_admin=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN
+    )
 
 
 class _AgentHealthResult(TypedDict, total=False):
@@ -676,6 +686,7 @@ async def create_agent(
     try:
         # Get the user ID from the API key auth
         created_by: Final = user_api_key_dict.user_id or "unknown"
+        grants: Final = _requested_agent_grants(request, user_api_key_dict)
 
         _validate_managed_identity_request(request)
         reject_legacy_identity(request.get("litellm_params"))
@@ -713,6 +724,7 @@ async def create_agent(
             prisma_client=prisma_client,
             created_by=created_by,
             agent_id=new_agent_id,
+            grants=grants,
         )
 
         agent_name: Final = result.agent_name
@@ -795,7 +807,7 @@ async def get_agent_by_id(
                         agent_dict["object_permission"] = agent_row.object_permission.model_dump()
                     except Exception:
                         agent_dict["object_permission"] = agent_row.object_permission.dict()
-                agent = AgentResponse(**agent_dict)
+                agent = AgentResponse.model_validate(await with_stored_grants(prisma_client, agent_dict))
         else:
             # Agent found in memory — refresh spend from DB
             db_row: Final = await agents_table(prisma_client).find_unique(where={"agent_id": agent_id})
@@ -915,6 +927,7 @@ async def update_agent(
             agent=agent_to_update,
             prisma_client=prisma_client,
             updated_by=updated_by,
+            grants=_requested_agent_grants(request, user_api_key_dict),
         )
 
         # deregister in memory
@@ -1027,6 +1040,7 @@ async def patch_agent(
             agent=patch_payload,
             prisma_client=prisma_client,
             updated_by=updated_by,
+            grants=_requested_agent_grants(request, user_api_key_dict),
         )
 
         # deregister in memory

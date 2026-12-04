@@ -47,7 +47,7 @@ from fastapi import (
 )
 from fastapi.responses import JSONResponse
 from pydantic import TypeAdapter
-from typing_extensions import ReadOnly, TypedDict
+from typing_extensions import ReadOnly, TypedDict, assert_never
 
 from litellm.proxy.mcp_server.catalog import catalog_operation, public_catalog_operation
 
@@ -209,6 +209,11 @@ if MCP_AVAILABLE:
         convert_connector_entries,
     )
     from litellm.proxy.management_helpers.utils import management_endpoint_wrapper
+    from litellm.proxy.mcp_server.auth_profile_writes import (
+        ProfileEdit,
+        ProfileWriteRefusal,
+    )
+    from litellm.proxy.mcp_server.auth_profiles import InvalidAuthProfiles, profile_views
     from litellm.proxy.mcp_server.contracts import TargetCatalog
     from litellm.proxy.mcp_server.db import (
         McpIdentifierConflict,
@@ -239,6 +244,7 @@ if MCP_AVAILABLE:
         store_user_credential,
         store_user_oauth_credential,
         update_mcp_server,
+        with_stored_profile_views,
     )
     from litellm.proxy.mcp_server.discoverable_endpoints import (  # noqa: F401  # legacy module exports
         _raise_if_not_oauth2,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -260,12 +266,14 @@ if MCP_AVAILABLE:
         authorize_mcp_server,
         resolve_mcp_server,
     )
+    from litellm.proxy.mcp_server.stored_auth_profiles import MissingSigningKey, ProfileEncryptionFailed
     from litellm.proxy.mcp_server.ui_session_utils import (
         admitted_user_context,
         build_effective_auth_contexts,
         granted_toolset_ids,
         is_ui_session_credential,
     )
+    from litellm.repositories.mcp_auth_profile_grant_repository import LockBusy, StillGranted
     from litellm.types.mcp import (
         MCP_ADMIN_CONFIG_CREDENTIAL_KEYS,
         MCPAuth,
@@ -680,6 +688,43 @@ if MCP_AVAILABLE:
         # extending effective lifetime beyond the remaining Redis TTL.
         return redis_server
 
+    def _removal_refused_error(refusal: StillGranted | LockBusy) -> HTTPException:
+        match refusal:
+            case StillGranted(holders=holders):
+                return HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={
+                        "error": "Keys, teams or agents still use auth profiles of this MCP server. Remove those grants first.",
+                        "grants": [{"kind": holder.kind, "name": holder.name} for holder in holders],
+                    },
+                )
+            case LockBusy():
+                return HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={"error": "Another request is changing this MCP server. Retry in a few seconds."},
+                )
+
+    def _profile_refusal_error(refusal: ProfileWriteRefusal) -> HTTPException:
+        match refusal:
+            case InvalidAuthProfiles(message=message):
+                return HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail={"error": message})
+            case MissingSigningKey():
+                return HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={
+                        "error": "additional_auth needs LITELLM_SALT_KEY or a master key to encrypt its credentials."
+                    },
+                )
+            case ProfileEncryptionFailed():
+                return HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail={"error": "The credentials of additional_auth could not be encrypted."},
+                )
+            case StillGranted() | LockBusy():
+                return _removal_refused_error(refusal)
+            case _:
+                assert_never(refusal)
+
     def _redact_mcp_credentials(
         mcp_server: LiteLLM_MCPServerTable,
     ) -> LiteLLM_MCPServerTable:
@@ -695,13 +740,22 @@ if MCP_AVAILABLE:
             setattr(redacted_server, "credentials", _preserved_admin_config_credentials(redacted_server.credentials))
 
         is_public: Final = global_mcp_server_manager.is_mcp_server_public(redacted_server.server_id)
+        registered: Final = global_mcp_server_manager.get_registry().get(redacted_server.server_id)
         return redacted_server.model_copy(
             update={
                 "mcp_info": {
                     **(redacted_server.mcp_info or {}),
                     "is_public": is_public,
                     "is_public_explicit": is_public and redacted_server.server_id in (litellm.public_mcp_servers or ()),
-                }
+                },
+                **(
+                    {}
+                    if registered is None
+                    else {
+                        "additional_auth": profile_views(registered.additional_auth),
+                        "auth_profiles_unreadable": registered.auth_profiles_unreadable,
+                    }
+                ),
             }
         )
 
@@ -809,6 +863,8 @@ if MCP_AVAILABLE:
         ``[]``/``{}`` for required list/dict fields).
         """
         sanitized: Final = _redact_mcp_credentials(mcp_server)
+        sanitized.additional_auth = None
+        sanitized.auth_profiles_unreadable = False
         sanitized.credentials = None
         sanitized.pinned_tools = None
         # URL is the highest-impact vector: many MCP integrations embed
@@ -854,6 +910,8 @@ if MCP_AVAILABLE:
         """
 
         sanitized: Final = _redact_mcp_credentials(mcp_server)
+        sanitized.additional_auth = None
+        sanitized.auth_profiles_unreadable = False
         sanitized.credentials = None
         sanitized.pinned_tools = None
 
@@ -1661,8 +1719,11 @@ if MCP_AVAILABLE:
             )
         if isinstance(new_mcp_server, McpIdentifierConflict):
             raise_mcp_identifier_conflict(new_mcp_server)
+        if isinstance(new_mcp_server, ProfileWriteRefusal):
+            raise _profile_refusal_error(new_mcp_server)
         # Do NOT add to runtime registry — pending servers are not active
-        return _redact_mcp_credentials(new_mcp_server)
+        (submitted,) = await with_stored_profile_views(prisma_client, (new_mcp_server,))
+        return _redact_mcp_credentials(submitted)
 
     @router.get(
         "/sessions",
@@ -1923,6 +1984,8 @@ if MCP_AVAILABLE:
             touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
             review_notes=payload.review_notes,
         )
+        if isinstance(rejected, StillGranted | LockBusy):
+            raise _removal_refused_error(rejected)
         # Only evict from the runtime registry if the server was previously active
         if was_active:
             await global_mcp_server_manager.reload_servers_from_database()
@@ -2099,6 +2162,8 @@ if MCP_AVAILABLE:
             )
         if isinstance(new_mcp_server, McpIdentifierConflict):
             raise_mcp_identifier_conflict(new_mcp_server)
+        if isinstance(new_mcp_server, ProfileWriteRefusal):
+            raise _profile_refusal_error(new_mcp_server)
 
         warn_if_id_jag_server_outruns_sso(new_mcp_server.server_id, new_mcp_server.auth_type)
 
@@ -2192,6 +2257,8 @@ if MCP_AVAILABLE:
                 return MCPConnectorImportFailure(name=conversion.name, error=str(e))
             if isinstance(created, McpIdentifierConflict):
                 return MCPConnectorImportSkipped(name=conversion.name, reason=mcp_identifier_conflict_message(created))
+            if isinstance(created, ProfileWriteRefusal):
+                return MCPConnectorImportFailure(name=conversion.name, error="The server could not be imported.")
             try:
                 await global_mcp_server_manager.add_server(created)
             except Exception as e:  # noqa: BLE001  # the row is committed; the reload after the loop retries registration
@@ -2633,7 +2700,8 @@ if MCP_AVAILABLE:
 
         # try to delete the mcp server
         mcp_server_record_deleted: Final = await delete_mcp_server(prisma_client, server_id)
-
+        if isinstance(mcp_server_record_deleted, StillGranted | LockBusy):
+            raise _removal_refused_error(mcp_server_record_deleted)
         if mcp_server_record_deleted is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -3316,10 +3384,13 @@ if MCP_AVAILABLE:
             payload,
             touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
             fields_set=payload_fields_set,
+            profile_edit=None if payload.additional_auth is None else ProfileEdit(payload.additional_auth),
         )
 
         if isinstance(mcp_server_record_updated, McpIdentifierConflict):
             raise_mcp_identifier_conflict(mcp_server_record_updated)
+        if isinstance(mcp_server_record_updated, ProfileWriteRefusal):
+            raise _profile_refusal_error(mcp_server_record_updated)
 
         if mcp_server_record_updated is None:
             raise HTTPException(

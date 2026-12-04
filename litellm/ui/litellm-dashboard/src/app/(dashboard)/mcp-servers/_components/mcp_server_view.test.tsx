@@ -113,6 +113,39 @@ describe("MCPServerView", () => {
     expect(screen.getAllByText("demo_alias").length).toBeGreaterThan(0);
   });
 
+  it("lists each additional auth profile by id and kind without any secret", () => {
+    renderView({
+      additional_auth: [
+        { id: "tickets-bots", auth_type: "oauth2", oauth2_flow: "client_credentials" },
+        { id: "wiki-bots", auth_type: "bearer_token" },
+      ],
+    });
+
+    const rows = within(screen.getByRole("list", { name: "Credentials" })).getAllByRole("listitem");
+    expect(rows.map((row) => row.textContent)).toEqual([
+      expect.stringMatching(/^default/),
+      "tickets-botsOAuth client credentials",
+      "wiki-botsBearer Token",
+    ]);
+  });
+
+  it("lists only the default credential for a server without additional profiles", () => {
+    renderView({ auth_type: "bearer_token" });
+
+    const rows = within(screen.getByRole("list", { name: "Credentials" })).getAllByRole("listitem");
+    expect(rows.map((row) => row.textContent)).toEqual(["defaultbearer_token"]);
+  });
+
+  it.each([
+    ["flagged unreadable", { auth_profiles_unreadable: true }, true],
+    ["flagged readable", { auth_profiles_unreadable: false }, false],
+    ["without the flag", {}, false],
+  ])("warns about stored auth profiles only when the server is %s", (_name, overrides, warned) => {
+    renderView(overrides);
+
+    expect(screen.queryByText("Auth profiles cannot be read") !== null).toBe(warned);
+  });
+
   it("falls back to a placeholder name when the server has neither name nor alias", () => {
     renderView({ server_name: undefined, alias: undefined });
 

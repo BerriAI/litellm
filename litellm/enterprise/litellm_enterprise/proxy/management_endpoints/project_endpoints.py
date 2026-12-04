@@ -36,6 +36,7 @@ from litellm.proxy.management.teams.dependencies import get_team_access
 from litellm.proxy.management.users.service import org_admin_org_ids
 from litellm.proxy.management_endpoints.common_utils import _set_object_metadata_field
 from litellm.proxy.management_endpoints.team_admin_field_permissions import team_admin_may_manage_projects
+from litellm.proxy.management_helpers.mcp_auth_profile_grant_requests import refuse_auth_profile_grants
 from litellm.proxy.management_helpers.model_quota_policy import (
     ENFORCE_PROJECT_MODEL_QUOTA_SETTING,
     REQUIRE_BOTH_LIMITS,
@@ -578,6 +579,7 @@ async def new_project(
     )
 
     try:
+        refuse_auth_profile_grants("project", data.object_permission)
         if getattr(data, "tags", None) is not None and not premium_user:
             raise HTTPException(
                 status_code=403,
@@ -789,6 +791,7 @@ async def update_project(
     )
 
     try:
+        refuse_auth_profile_grants("project", data.object_permission)
         if getattr(data, "tags", None) is not None and not premium_user:
             raise HTTPException(
                 status_code=403,

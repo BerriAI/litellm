@@ -7087,7 +7087,7 @@ class PrismaClient:
         max_tries=3,  # maximum number of retries
         max_time=10,  # maximum total time to retry for
         on_backoff=on_backoff,  # specifying the function to call on backoff
-        giveup=lambda exc: isinstance(exc, HTTPException) and exc.status_code == 409,
+        giveup=lambda exc: isinstance(exc, HTTPException) and 400 <= exc.status_code < 500,
     )
     @log_db_metrics
     async def insert_data(

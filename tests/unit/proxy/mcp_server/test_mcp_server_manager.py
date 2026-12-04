@@ -11,6 +11,7 @@ import os
 import sys
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from types import EllipsisType, SimpleNamespace
@@ -68,7 +69,11 @@ from litellm.proxy._types import (
 from litellm.proxy.auth import auth_checks
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.mcp_server import discoverable_endpoints
-from litellm.proxy.mcp_server.auth_profile_selection import resolve_usable_server
+from litellm.proxy.mcp_server.auth_profile_selection import (
+    MissingProfile,
+    resolve_effective_server,
+    resolve_usable_server,
+)
 from litellm.proxy.mcp_server.auth_profiles import parse_auth_profiles
 from litellm.proxy.mcp_server.exceptions import (
     MCPServerListError,
@@ -1560,7 +1565,7 @@ class TestMCPServerManager:
             ),
             patch(
                 "litellm.proxy.management_endpoints.mcp_management_endpoints.get_prisma_client_or_throw",
-                return_value=MagicMock(),
+                return_value=MagicMock(**{"writer_db.query_raw": AsyncMock(return_value=[])}),
             ),
         ):
             await manager.reload_servers_from_database()
@@ -1623,7 +1628,7 @@ class TestMCPServerManager:
             ),
             patch(
                 "litellm.proxy.management_endpoints.mcp_management_endpoints.get_prisma_client_or_throw",
-                return_value=MagicMock(),
+                return_value=MagicMock(**{"writer_db.query_raw": AsyncMock(return_value=[])}),
             ),
             patch.object(
                 manager,
@@ -1693,6 +1698,7 @@ class TestMCPServerManager:
             )
         )
         prisma.writer_db = prisma.db
+        prisma.db.query_raw = AsyncMock(return_value=[])
         monkeypatch.setattr(proxy_server, "prisma_client", prisma)
 
         with caplog.at_level(logging.DEBUG, logger="LiteLLM"):
@@ -8232,6 +8238,35 @@ class TestMCPServerManager:
         assert manager.get_listed_tool(new, "search", caller) is None
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("unreadable", [False, True], ids=["profiles", "unreadable"])
+    async def test_update_server_keeps_the_stored_auth_profiles_of_the_registered_server(self, unreadable: bool):
+        """Rows handed to update_server carry no auth profiles, so a save of an unrelated field must not
+        drop the ones the catalog loaded."""
+        profiles = parse_auth_profiles(
+            "srv", [{"id": "bots", "auth_type": "bearer_token", "authentication_token": "bots-token"}]
+        )
+        assert isinstance(profiles, tuple)
+        manager = MCPServerManager()
+        manager.registry["srv"] = MCPServer(
+            server_id="srv",
+            name="srv",
+            transport=MCPTransport.http,
+            url="http://srv",
+            additional_auth=None if unreadable else profiles,
+            auth_profiles_unreadable=unreadable,
+        )
+        manager.prime_oauth_metadata_discovery = MagicMock()
+
+        await manager.update_server(
+            LiteLLM_MCPServerTable(
+                server_id="srv", server_name="srv", url="http://srv", transport=MCPTransport.http, description="edited"
+            )
+        )
+
+        assert manager.registry["srv"].additional_auth == (None if unreadable else profiles)
+        assert manager.registry["srv"].auth_profiles_unreadable is unreadable
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("already_registered", [False, True], ids=["add_server", "update_server"])
     async def test_openapi_spec_re_read_keeps_discovery_and_oauth_metadata_filled_during_the_fetch(
         self, already_registered: bool
@@ -9808,7 +9843,7 @@ class TestMCPServerTimestamps:
                 ),
                 patch(
                     "litellm.proxy.management_endpoints.mcp_management_endpoints.get_prisma_client_or_throw",
-                    return_value=MagicMock(),
+                    return_value=MagicMock(**{"writer_db.query_raw": AsyncMock(return_value=[])}),
                 ),
                 patch.object(manager, "build_mcp_server_from_table", new=build_mock),
             ):
@@ -15220,7 +15255,7 @@ class TestConfigServerIdPinning:
             ),
             patch(  # test-quality-ok: same, the prisma client is fetched inside the reload
                 "litellm.proxy.management_endpoints.mcp_management_endpoints.get_prisma_client_or_throw",
-                return_value=MagicMock(),
+                return_value=MagicMock(**{"writer_db.query_raw": AsyncMock(return_value=[])}),
             ),
             patch.object(manager, "build_mcp_server_from_table", new=AsyncMock(return_value=built)),
         ):
@@ -15611,6 +15646,151 @@ class TestConfigServerIdPinning:
 
         assert any("shadow_x" in m and "database entry takes precedence" in m for m in caplog.messages)
         assert any("capture_y" in m and "name or alias of a database-backed" in m for m in caplog.messages)
+
+
+class TestConfigAuthProfiles:
+    """config.yaml servers may declare ``additional_auth``; every server is checked before any is published."""
+
+    _SECRET = "yaml-bots-secret"
+
+    @classmethod
+    def _profile(cls, **overrides: object) -> dict[str, object]:
+        return {"id": "bots", "auth_type": "bearer_token", "authentication_token": cls._SECRET, **overrides}
+
+    @classmethod
+    def _config(cls, **overrides: object) -> dict[str, dict[str, object]]:
+        return {
+            "tickets": {
+                "server_id": "tickets-prod",
+                "url": "https://tickets.example.com/mcp",
+                "transport": MCPTransport.http,
+                "additional_auth": [cls._profile()],
+                **overrides,
+            }
+        }
+
+    @pytest.mark.asyncio
+    async def test_declared_profiles_are_loaded_with_their_secrets_for_selection(self, config_only_mcp_manager_factory):
+        manager = config_only_mcp_manager_factory()
+
+        await manager.load_servers_from_config(self._config())
+
+        server = manager.config_mcp_servers["tickets-prod"]
+        (bots,) = server.additional_auth or ()
+        assert bots.id == "bots" and bots.authentication_token.get_secret_value() == self._SECRET
+        selected = await resolve_usable_server(server, None, lambda _caller: _grants({"tickets-prod": "BOTS"}))
+        assert selected.authentication_token == self._SECRET
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("overrides", "complaint"),
+        [
+            ({"additional_auth": {"id": "bots"}}, "must be a list"),
+            ({"additional_auth": [{"id": "bots", "auth_type": "bearer_token"}]}, "requires authentication_token"),
+            ({"additional_auth": [{"id": "default", "auth_type": "bearer_token", "auth_value": "x"}]}, "default"),
+            (
+                {
+                    "additional_auth": [
+                        {"id": "bots", "auth_type": "bearer_token", "authentication_token": "x"},
+                        {"id": "BOTS", "auth_type": "bearer_token", "authentication_token": "x"},
+                    ]
+                },
+                "repeats",
+            ),
+            ({"server_id": None}, "pinned server_id"),
+            ({"transport": MCPTransport.stdio, "command": "run"}, "stdio, BYOK or OpenAPI"),
+            ({"spec_path": "/spec.json"}, "stdio, BYOK or OpenAPI"),
+        ],
+        ids=["not-a-list", "no-credential", "reserved-id", "repeated-id", "unpinned", "stdio", "openapi"],
+    )
+    async def test_an_invalid_declaration_is_refused_without_the_secret(
+        self, config_only_mcp_manager_factory, overrides, complaint
+    ):
+        manager = config_only_mcp_manager_factory()
+        config = self._config(**overrides)
+        if overrides.get("server_id", 1) is None:
+            del config["tickets"]["server_id"]
+
+        with pytest.raises(ValueError, match="tickets") as refused:
+            await manager.load_servers_from_config(config)
+
+        assert complaint in str(refused.value)
+        assert self._SECRET not in str(refused.value)
+
+    @pytest.mark.asyncio
+    async def test_a_bad_server_after_a_good_one_publishes_nothing(self, config_only_mcp_manager_factory):
+        manager = config_only_mcp_manager_factory()
+        config = {
+            "plain": {"url": "https://plain.example.com/mcp", "transport": MCPTransport.http},
+            "broken": {**self._config()["tickets"], "additional_auth": [{"id": "bots"}]},
+        }
+
+        with pytest.raises(ValueError, match="broken"):
+            await manager.load_servers_from_config(config)
+
+        assert manager.config_mcp_servers == {}
+        assert manager.tool_name_to_mcp_server_name_mapping == {}
+
+    @pytest.mark.asyncio
+    async def test_a_rejected_reload_keeps_the_previous_servers_and_an_accepted_one_replaces_them(
+        self, config_only_mcp_manager_factory
+    ):
+        manager = config_only_mcp_manager_factory()
+        await manager.load_servers_from_config(self._config())
+        before = manager.config_mcp_servers["tickets-prod"]
+        manager._upstream_initialize_instructions_by_server_id["tickets-prod"] = "kept"
+
+        with pytest.raises(ValueError, match="tickets"):
+            await manager.load_servers_from_config(self._config(additional_auth=[{"id": "bots"}]))
+
+        assert manager.config_mcp_servers["tickets-prod"] is before
+        assert manager._upstream_initialize_instructions_by_server_id == {"tickets-prod": "kept"}
+
+        await manager.load_servers_from_config(
+            self._config(additional_auth=[self._profile(authentication_token="new")])
+        )
+
+        (bots,) = manager.config_mcp_servers["tickets-prod"].additional_auth or ()
+        assert bots.authentication_token.get_secret_value() == "new"
+
+    @pytest.mark.asyncio
+    async def test_profiles_are_never_logged(self, config_only_mcp_manager_factory, caplog):
+        manager = config_only_mcp_manager_factory()
+
+        with caplog.at_level(logging.DEBUG, logger="LiteLLM"):
+            await manager.load_servers_from_config(self._config())
+
+        dump = next(m for m in caplog.messages if "Loaded MCP Servers" in m)
+        assert "tickets-prod" in dump
+        assert self._SECRET not in caplog.text and "bots" not in dump
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("granted", "refused"),
+        [
+            ({"tickets-prod": "bots"}, True),
+            ({}, False),
+        ],
+        ids=["grantee-refused", "caller-without-grant-keeps-default"],
+    )
+    async def test_a_grant_left_after_the_yaml_drops_every_profile_refuses_only_its_holder(
+        self, config_only_mcp_manager_factory, granted, refused
+    ):
+        manager = config_only_mcp_manager_factory()
+        await manager.load_servers_from_config(
+            self._config(additional_auth=None, auth_type="bearer_token", authentication_token="person")
+        )
+        server = manager.config_mcp_servers["tickets-prod"]
+        resolved = await resolve_effective_server(server, None, lambda _caller: _grants(granted))
+        assert "additional_auth" not in server.model_dump()
+        if refused:
+            assert resolved == MissingProfile("tickets-prod", "bots")
+        else:
+            assert resolved is server and server.authentication_token == "person"
+
+
+async def _grants(grants: Mapping[str, str]) -> tuple[Mapping[str, str], ...]:
+    return (grants,)
 
 
 class TestLitellmAdmissionKeyIsNeverTheSubjectToken:
@@ -19318,6 +19498,7 @@ def _catalog_database(monkeypatch, read_rows, read_revision=None):
         db=SimpleNamespace(
             litellm_mcpservertable=SimpleNamespace(find_many=read_rows),
             litellm_config=SimpleNamespace(find_unique=read_revision),
+            query_raw=AsyncMock(return_value=[]),
         )
     )
     client.writer_db = client.db
@@ -19606,6 +19787,7 @@ async def test_catalog_reload_preserves_concurrent_config_discovery_and_routes(a
 
     prisma: Final = MagicMock()
     prisma.writer_db = prisma.db
+    prisma.db.query_raw = AsyncMock(return_value=[])
     prisma.db.litellm_mcpservertable.find_many = AsyncMock(side_effect=read_rows)
     prisma.db.litellm_config.find_unique = AsyncMock(return_value=None)
     with (
@@ -19644,6 +19826,7 @@ async def test_catalog_reload_does_not_restore_replaced_config_credentials_or_ro
 
     prisma: Final = MagicMock()
     prisma.writer_db = prisma.db
+    prisma.db.query_raw = AsyncMock(return_value=[])
     prisma.db.litellm_mcpservertable.find_many = AsyncMock(side_effect=read_rows)
     prisma.db.litellm_config.find_unique = AsyncMock(return_value=None)
     with patch("litellm.proxy.proxy_server.prisma_client", prisma):
@@ -19742,6 +19925,7 @@ async def test_catalog_reload_keeps_new_route_owner_over_earlier_route(change, m
 
     prisma: Final = MagicMock()
     prisma.writer_db = prisma.db
+    prisma.db.query_raw = AsyncMock(return_value=[])
     prisma.db.litellm_mcpservertable.find_many = AsyncMock(side_effect=read_rows)
     prisma.db.litellm_config.find_unique = AsyncMock(return_value=None)
     with patch("litellm.proxy.proxy_server.prisma_client", prisma):
@@ -19774,6 +19958,7 @@ async def test_catalog_observes_committed_update_and_delete_without_background_r
     )
     prisma: Final = MagicMock()
     prisma.writer_db = prisma.db
+    prisma.db.query_raw = AsyncMock(return_value=[])
     prisma.db.litellm_mcpservertable.find_many = AsyncMock(side_effect=([row], [updated], []))
     prisma.db.litellm_config.find_unique = AsyncMock(return_value=None)
     manager: Final = MCPServerManager()
@@ -19806,6 +19991,7 @@ async def test_catalog_rebuilt_unchanged_server_keeps_discovered_tool_routes():
     manager: Final = MCPServerManager()
     prisma: Final = MagicMock()
     prisma.writer_db = prisma.db
+    prisma.db.query_raw = AsyncMock(return_value=[])
     prisma.db.litellm_mcpservertable.find_many = AsyncMock(return_value=[row])
     prisma.db.litellm_config.find_unique = AsyncMock(return_value=None)
     with patch("litellm.proxy.proxy_server.prisma_client", prisma):
@@ -19871,6 +20057,7 @@ async def test_catalog_reload_retains_routes_discovered_for_a_late_server(change
 
     prisma: Final = MagicMock()
     prisma.writer_db = prisma.db
+    prisma.db.query_raw = AsyncMock(return_value=[])
     prisma.db.litellm_mcpservertable.find_many = AsyncMock(side_effect=read_rows)
     prisma.db.litellm_config.find_unique = AsyncMock(return_value=None)
     task: Final = asyncio.create_task(publish())
@@ -19919,6 +20106,7 @@ async def test_catalog_openapi_refresh_does_not_restore_removed_operations(
     )
     prisma: Final = MagicMock()
     prisma.writer_db = prisma.db
+    prisma.db.query_raw = AsyncMock(return_value=[])
     prisma.db.litellm_mcpservertable.find_many = AsyncMock(return_value=[row])
     prisma.db.litellm_config.find_unique = AsyncMock(return_value=None)
     upstream: Final = respx_mock.get("https://upstream.example/retained").respond(200, json={"value": "retained"})
@@ -19967,6 +20155,7 @@ async def test_catalog_lookup_uses_one_snapshot_until_operation_finishes():
     )
     prisma: Final = MagicMock()
     prisma.writer_db = prisma.db
+    prisma.db.query_raw = AsyncMock(return_value=[])
     prisma.db.litellm_mcpservertable.find_many = AsyncMock(side_effect=([row], [updated], [updated]))
     prisma.db.litellm_config.find_unique = AsyncMock(return_value=None)
     manager: Final = MCPServerManager()
@@ -20019,6 +20208,7 @@ async def test_catalog_cancellation_retains_state_and_releases_refresh_lock():
     manager._upstream_initialize_instructions_by_server_id[server.server_id] = "healthy instructions"
     prisma: Final = MagicMock()
     prisma.writer_db = prisma.db
+    prisma.db.query_raw = AsyncMock(return_value=[])
     prisma.db.litellm_mcpservertable.find_many = AsyncMock(side_effect=blocked_read)
     prisma.db.litellm_config.find_unique = AsyncMock(return_value=None)
     with patch("litellm.proxy.proxy_server.prisma_client", prisma):
@@ -20089,6 +20279,7 @@ async def test_catalog_cancelled_openapi_refresh_retains_tools_and_discovery(mon
     )
     prisma: Final = MagicMock()
     prisma.writer_db = prisma.db
+    prisma.db.query_raw = AsyncMock(return_value=[])
     prisma.db.litellm_mcpservertable.find_many = AsyncMock(return_value=[row])
     prisma.db.litellm_config.find_unique = AsyncMock(return_value=None)
 
@@ -20124,6 +20315,7 @@ async def test_catalog_snapshot_identity_is_independent_of_worker_oauth_discover
     )
     prisma: Final = MagicMock()
     prisma.writer_db = prisma.db
+    prisma.db.query_raw = AsyncMock(return_value=[])
     prisma.db.litellm_mcpservertable.find_many = AsyncMock(return_value=[row])
     prisma.db.litellm_config.find_unique = AsyncMock(return_value=None)
     manager: Final = MCPServerManager()
@@ -20159,6 +20351,7 @@ async def test_catalog_failed_openapi_row_does_not_publish_partial_handlers(monk
     )
     prisma: Final = MagicMock()
     prisma.writer_db = prisma.db
+    prisma.db.query_raw = AsyncMock(return_value=[])
     prisma.db.litellm_mcpservertable.find_many = AsyncMock(return_value=[row])
     prisma.db.litellm_config.find_unique = AsyncMock(return_value=None)
 
@@ -21311,6 +21504,7 @@ class TestSharedIdentifierPrefixWarning:
         repository = MagicMock()
         prisma = MagicMock()
         prisma.writer_db = prisma.db
+        prisma.db.query_raw = AsyncMock(return_value=[])
         prisma.db.litellm_config.find_unique = AsyncMock(return_value=None)
         repository.table.find_many = AsyncMock(return_value=raw_rows)
 
@@ -21369,6 +21563,7 @@ async def test_reload_warns_once_about_a_blocked_stdio_row_that_is_rebuilt_every
     repository = MagicMock()
     prisma = MagicMock()
     prisma.writer_db = prisma.db
+    prisma.db.query_raw = AsyncMock(return_value=[])
     prisma.db.litellm_config.find_unique = AsyncMock(return_value=None)
 
     async def build_from_table(table, **_kwargs):
@@ -22334,6 +22529,7 @@ async def test_catalog_observes_writer_changes_while_read_replica_lags(monkeypat
     writer: Final = SimpleNamespace(
         litellm_mcpservertable=SimpleNamespace(find_many=AsyncMock(return_value=[original])),
         litellm_config=SimpleNamespace(find_unique=AsyncMock(return_value=_revision_row(7))),
+        query_raw=AsyncMock(return_value=[]),
     )
     routed: Final = SimpleNamespace(
         **{

@@ -1,7 +1,14 @@
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { MCPServer, MCPSubmissionsSummary } from "@/components/mcp_tools/types";
-import { fetchMCPSubmissions, getGeneralSettingsCall, updateConfigFieldSetting } from "@/components/networking";
+import {
+  fetchMCPSubmissions,
+  getGeneralSettingsCall,
+  rejectMCPServer,
+  updateConfigFieldSetting,
+} from "@/components/networking";
+import { ApiError } from "@/lib/http/client";
+import { toast } from "@/lib/toast";
 import { MCPSubmissionsTab } from "./MCPSubmissionsTab";
 import type { OnUrlUpdateFunction } from "nuqs/adapters/testing";
 import { act, fireEvent, renderWithProviders, screen, waitFor } from "@/../tests/test-utils";
@@ -138,6 +145,38 @@ describe("MCPSubmissionsTab", () => {
     renderWithProviders(<MCPSubmissionsTab accessToken={token} />);
 
     expect(await screen.findByText("no rules set")).toBeInTheDocument();
+  });
+
+  describe("rejecting a submission", () => {
+    const reject = async (error: Error) => {
+      vi.mocked(rejectMCPServer).mockRejectedValue(error);
+      const user = userEvent.setup();
+      renderWithProviders(<MCPSubmissionsTab accessToken={token} />);
+      await user.click((await screen.findAllByRole("button", { name: "Reject" }))[0]);
+      await screen.findByRole("heading", { name: "Reject MCP Server" });
+      await user.click(screen.getAllByRole("button", { name: "Reject" }).at(-1) as HTMLElement);
+    };
+
+    it("names the keys and teams that still hold one of its profiles", async () => {
+      const body = {
+        detail: { error: "MCP auth profiles are still granted.", grants: [{ kind: "key", name: "nightly-bot" }] },
+      };
+      await reject(new ApiError("conflict", 409, body));
+
+      await waitFor(() =>
+        expect(toast.fromError).toHaveBeenCalledWith(
+          "Failed to reject MCP server: MCP auth profiles are still granted. Held by key nightly-bot.",
+        ),
+      );
+    });
+
+    it("gives the plain reason when the failure holds no profiles", async () => {
+      await reject(new Error("Database not connected"));
+
+      await waitFor(() =>
+        expect(toast.fromError).toHaveBeenCalledWith("Failed to reject MCP server: Database not connected"),
+      );
+    });
   });
 });
 

@@ -1,5 +1,6 @@
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Final
 
 from nacl.exceptions import CryptoError
@@ -13,6 +14,7 @@ from litellm.proxy.mcp_server.auth_profiles import (
     parse_auth_profiles,
     profile_credentials_error,
     profile_secrets,
+    profile_views,
 )
 from litellm.types.mcp_server.auth_profile import ClientCredentialsAuthProfile, MCPAuthProfile, profile_id_key
 
@@ -144,3 +146,30 @@ def decrypt_auth_profiles(
             for profile in profiles
         ),
     )
+
+
+UNREADABLE_PROFILE_FIELDS: Final[Mapping[str, object]] = MappingProxyType(
+    {"additional_auth": None, "auth_profiles_unreadable": True}
+)
+
+
+def hydrated_profile_fields(server: str, stored: object, *, signing_key: str) -> Mapping[str, object]:
+    """The server fields a stored profile set fills. A set that cannot be read marks only this server."""
+    restored: Final = decrypt_auth_profiles(server, stored, signing_key=signing_key)
+    refused: Final = (
+        restored if isinstance(restored, InvalidAuthProfiles) else profile_credentials_error(server, restored)
+    )
+    if refused is not None:
+        verbose_proxy_logger.warning(
+            "MCP server %s has unreadable auth profiles: %s", single_log_line(server), single_log_line(refused.message)
+        )
+        return UNREADABLE_PROFILE_FIELDS
+    return {"additional_auth": restored or None, "auth_profiles_unreadable": False}
+
+
+def stored_profile_views(server: str, stored: object) -> Mapping[str, object]:
+    """What an admin may read of a stored set that is not loaded, such as a submission's."""
+    profiles: Final = parse_auth_profiles(server, stored)
+    if isinstance(profiles, InvalidAuthProfiles):
+        return UNREADABLE_PROFILE_FIELDS
+    return {"additional_auth": profile_views(profiles)}

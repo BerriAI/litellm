@@ -1,8 +1,11 @@
+import type { TFunction } from "i18next";
 import { describe, expect, it } from "vitest";
+import { PROFILE_KIND, newProfileDraft } from "./additionalAuthProfiles";
 import {
   BuildCreatePayloadResult,
   CreateServerUiState,
   buildCreateServerPayload,
+  createPayloadErrorMessage,
   parseStdioConfig,
   reduceStaticHeaders,
 } from "./createServerPayload";
@@ -308,5 +311,61 @@ describe("buildCreateServerPayload mcp_info", () => {
     const payload = payloadOf(build({ auth_type: "none", stdio_config: "{}" }, { logoUrl: "https://cdn/logo.png" }));
     expect((payload.mcp_info as Record<string, unknown>).logo_url).toBe("https://cdn/logo.png");
     expect(payload.stdio_config).toBeUndefined();
+  });
+});
+
+describe("buildCreateServerPayload additional_auth", () => {
+  const profile = {
+    ...newProfileDraft(),
+    id: "wiki-bots",
+    kind: PROFILE_KIND.BEARER_TOKEN,
+    authentication_token: "tok",
+  };
+  const values = { server_name: "srv", transport: "http", url: "https://example.com/mcp", auth_type: "none" };
+
+  it.each([
+    ["none", undefined],
+    ["an empty list", []],
+  ])("adds no key for %s", (_name, additionalAuth) => {
+    expect(Object.keys(payloadOf(build(values, { additionalAuth })))).not.toContain("additional_auth");
+  });
+
+  it("sends the profiles the admin added", () => {
+    expect(payloadOf(build(values, { additionalAuth: [profile] })).additional_auth).toEqual([
+      { id: "wiki-bots", auth_type: "bearer_token", authentication_token: "tok" },
+    ]);
+  });
+
+  it("refuses an incomplete profile and names it", () => {
+    expect(build(values, { additionalAuth: [{ ...profile, authentication_token: "" }] })).toEqual({
+      kind: "invalid_additional_auth",
+      profileId: "wiki-bots",
+    });
+  });
+});
+
+describe("createPayloadErrorMessage", () => {
+  const t = ((key: string, options?: Record<string, string>) =>
+    `${key}${options ? `:${JSON.stringify(options)}` : ""}`) as unknown as TFunction;
+
+  it.each([
+    [
+      "an incomplete profile, naming it",
+      { kind: "invalid_additional_auth", profileId: "wiki-bots" },
+      'mcpServers.additionalAuth.errors.invalidProfile:{"id":"wiki-bots"}',
+    ],
+    [
+      "a profile with no id",
+      { kind: "invalid_additional_auth", profileId: "" },
+      "mcpServers.additionalAuth.errors.missingProfileId",
+    ],
+    [
+      "a bad tool display name, naming it",
+      { kind: "invalid_tool_display_name", displayName: "a b" },
+      'mcpServers.createMcpServer.payloadErrors.invalidToolDisplayName:{"displayName":"a b"}',
+    ],
+    ["bad stdio JSON", { kind: "invalid_stdio_json" }, "mcpServers.createMcpServer.payloadErrors.invalidStdioJson"],
+  ] as const)("explains %s", (_name, result, expected) => {
+    expect(createPayloadErrorMessage(result, t)).toBe(expected);
   });
 });

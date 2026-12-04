@@ -22,6 +22,7 @@ const responseFor = (url: string): object | object[] => {
   if (url.includes("/models")) return { data: [{ id: "gpt-4" }] };
   if (url.includes("/v1/access_group")) return [];
   if (url.includes("/v1/mcp/access_groups")) return { access_groups: [] };
+  if (url.includes("/v1/mcp/server") || url.includes("/v1/mcp/toolset")) return [];
   if (url.includes("/guardrails/list")) return { guardrails: [] };
   if (url.includes("/policies/list")) return { policies: [] };
   if (url.includes("/organization/list")) return { organizations: [] };

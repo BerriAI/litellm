@@ -1648,3 +1648,19 @@ async def test_a_non_admin_cannot_unlink_an_object_permission_that_grants_apps()
     await reject_clearing_app_grants("perm-id", True, _stored_apps_prisma(("chat",)))
     await reject_clearing_app_grants("perm-id", False, _stored_apps_prisma(()))
     await reject_clearing_app_grants(None, False, _stored_apps_prisma(("chat",)))
+
+
+@pytest.mark.asyncio
+async def test_prepare_object_permission_upsert_updates_carries_only_requested_fields() -> None:
+    prisma: Final = _stored_apps_prisma(("chat",))
+    grant_only: Final = await prepare_object_permission_upsert(
+        {"mcp_auth_profiles": {"tickets": "bots"}}, "perm-id", prisma, can_grant_apps=True
+    )
+    partial: Final = await prepare_object_permission_upsert(
+        {"vector_stores": ["docs"], "mcp_auth_profiles": {"tickets": "bots"}},
+        "perm-id",
+        prisma,
+        can_grant_apps=True,
+    )
+    assert dict(grant_only.updates) == {}
+    assert dict(partial.updates) == {"vector_stores": ["docs"]}

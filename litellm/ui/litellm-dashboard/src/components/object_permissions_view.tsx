@@ -4,6 +4,7 @@ import VectorStorePermissions from "./permissions/VectorStorePermissions";
 import MCPServerPermissions from "./permissions/MCPServerPermissions";
 import AgentPermissions from "./permissions/AgentPermissions";
 import type { ObjectPermission } from "./object_permission_types";
+import { authProfileGrantsUnreadable, parseAuthProfileGrants } from "./mcp_server_management/mcpAuthProfileGrants";
 import { inheritedGrantTooltip, type InheritedGrant } from "./permissions/inheritedGrants";
 
 interface ObjectPermissionsViewProps {
@@ -90,6 +91,8 @@ export function ObjectPermissionsView({
         mcpAccessGroups={mcpAccessGroups}
         mcpToolPermissions={mcpToolPermissions}
         mcpToolsets={mcpToolsets}
+        mcpAuthProfiles={parseAuthProfileGrants(objectPermission?.mcp_auth_profiles) ?? {}}
+        mcpAuthProfilesUnreadable={authProfileGrantsUnreadable(objectPermission?.mcp_auth_profiles)}
         inheritedMcpServers={inheritedMcpServers}
         accessToken={accessToken}
       />

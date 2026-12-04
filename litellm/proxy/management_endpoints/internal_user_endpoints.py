@@ -92,6 +92,7 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (  # noq
 from litellm.proxy.management_helpers.audit_logs import with_audit_actor
 from litellm.proxy.management_helpers.budget_limits_usage import build_budget_limits_usage
 from litellm.proxy.management_helpers.bulk_user_deletion import delete_users_from_current_teams
+from litellm.proxy.management_helpers.mcp_auth_profile_grant_requests import refuse_auth_profile_grants
 from litellm.proxy.management_helpers.object_permission_utils import (  # noqa: F401  # legacy module exports
     _set_object_permission,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     handle_update_object_permission_common,
@@ -278,6 +279,7 @@ def _without_rollover_fields(row: Mapping[str, object]) -> Mapping[str, object]:
 
 
 def _update_internal_new_user_params(data_json: dict, data: NewUserRequest) -> dict[str, object]:
+    refuse_auth_profile_grants("user", data.object_permission)
     if "user_id" in data_json and data_json["user_id"] is None:
         data_json["user_id"] = str(uuid.uuid4())
 
@@ -1760,6 +1762,7 @@ async def _update_single_user_helper(
 
     if not user_request.user_id and not user_request.user_email:
         raise ValueError("Either user_id or user_email must be provided")
+    refuse_auth_profile_grants("user", user_request.object_permission)
 
     check_permissions_caller_permission(
         data=user_request,
@@ -2248,6 +2251,7 @@ async def bulk_user_update(
                 status_code=403,
                 detail="Only proxy admins can update all users at once.",
             )
+        refuse_auth_profile_grants("user", data.user_updates.object_permission)
         if data.user_updates.password is not None:
             bulk_password_error: Final[HTTPExceptionErrorDetail] = {
                 "error": (

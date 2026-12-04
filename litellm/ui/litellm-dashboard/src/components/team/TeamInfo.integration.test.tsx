@@ -1106,3 +1106,232 @@ describe("TeamInfoView - vector stores from access groups", () => {
     );
   });
 });
+
+describe("TeamInfoView - MCP auth profile grants", () => {
+  const props = {
+    teamId: "123",
+    onUpdate: vi.fn(),
+    onClose: vi.fn(),
+    accessToken: "test-token",
+    is_team_admin: true,
+    is_proxy_admin: true,
+    userModels: ["gpt-4"],
+    editTeam: false,
+    premiumUser: false,
+  };
+  const catalog = [
+    {
+      server_id: "srv-1",
+      server_name: "deploy",
+      additional_auth: [
+        { id: "deploy-bots", auth_type: "api_key" },
+        { id: "deploy-ci", auth_type: "api_key" },
+      ],
+    },
+  ];
+
+  const openEditor = async (
+    user: ReturnType<typeof userEvent.setup>,
+    objectPermission: Record<string, unknown>,
+    servers: readonly unknown[] = catalog,
+  ) => {
+    mockUseMCPServers.mockReturnValue({ data: servers, isLoading: false, isError: false } as unknown as ReturnType<
+      typeof useMCPServers
+    >);
+    vi.mocked(networking.teamInfoCall).mockResolvedValue(
+      createMockTeamData({ object_permission: objectPermission }) as unknown as TeamData,
+    );
+    vi.mocked(networking.teamUpdateCall).mockResolvedValue({ data: {}, team_id: "123" });
+    renderWithProviders(<TeamInfoView {...props} />);
+    await waitFor(() => expect(screen.queryAllByText("Test Team").length).toBeGreaterThan(0));
+    await user.click(screen.getByRole("tab", { name: "Settings" }));
+    await user.click(await screen.findByRole("button", { name: /edit settings/i }));
+  };
+
+  const savedObjectPermission = async (user: ReturnType<typeof userEvent.setup>) => {
+    await user.click(screen.getByRole("button", { name: /save changes/i }));
+    await waitFor(() => expect(networking.teamUpdateCall).toHaveBeenCalled());
+    return vi.mocked(networking.teamUpdateCall).mock.calls[0][1].object_permission;
+  };
+
+  beforeEach(() => {
+    seedDefaultMocks();
+    authState.userRole = "Admin";
+  });
+
+  afterEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it.each([
+    ["G7-stored-grant-left-alone-sends-no-key", { "srv-1": "deploy-bots" }, null, undefined],
+    ["G8-grant-returned-to-default-sends-an-empty-map", { "srv-1": "deploy-bots" }, "Default profile", {}],
+    ["U2-grant-changed-sends-the-whole-map", { "srv-1": "deploy-bots" }, "deploy-ci", { "srv-1": "deploy-ci" }],
+  ])("%s", async (_row, stored, choose, expected) => {
+    const user = userEvent.setup({ delay: null });
+    await openEditor(user, { mcp_servers: ["srv-1"], mcp_auth_profiles: stored });
+
+    expect(await screen.findByLabelText("deploy")).toHaveTextContent("deploy-bots");
+    if (choose !== null) {
+      await user.click(screen.getByLabelText("deploy"));
+      await user.click(await screen.findByRole("option", { name: choose }));
+    }
+
+    const saved = await savedObjectPermission(user);
+    if (expected === undefined) expect(saved).not.toHaveProperty("mcp_auth_profiles");
+    else expect(saved.mcp_auth_profiles).toEqual(expected);
+  });
+
+  it("U2-picker-per-toolset-server", async () => {
+    mockUseMCPToolsets.mockReturnValue({
+      data: [{ toolset_id: "ts-1", toolset_name: "ts-1", tools: [{ server_id: "srv-1", tool_name: "ship" }] }],
+      isLoading: false,
+      isError: false,
+    } as unknown as ReturnType<typeof useMCPToolsets>);
+    const user = userEvent.setup({ delay: null });
+    await openEditor(user, { mcp_toolsets: ["ts-1"], mcp_auth_profiles: { "srv-1": "deploy-bots" } });
+
+    expect(await screen.findByLabelText("deploy")).toHaveTextContent("deploy-bots");
+    expect(await savedObjectPermission(user)).not.toHaveProperty("mcp_auth_profiles");
+  });
+
+  it("U2-no-picker-for-a-server-the-team-does-not-reach", async () => {
+    const user = userEvent.setup({ delay: null });
+    await openEditor(user, { mcp_servers: [] });
+
+    expect(screen.queryByLabelText("deploy")).not.toBeInTheDocument();
+    expect(await savedObjectPermission(user)).not.toHaveProperty("mcp_auth_profiles");
+  });
+
+  it.each([
+    { row: "U2-deselected-server-drops-its-grant-from-the-payload", role: "Admin", sent: {} },
+    { row: "G7-team-admin-deselecting-a-server-sends-no-grant-key", role: "Internal User", sent: undefined },
+  ])("$row", async ({ role, sent }) => {
+    authState.userRole = role;
+    const user = userEvent.setup({ delay: null });
+    await openEditor(user, { mcp_servers: ["srv-1"], mcp_auth_profiles: { "srv-1": "deploy-bots" } });
+
+    await user.click(screen.getByRole("button", { name: "deselect all mcp servers" }));
+
+    const saved = await savedObjectPermission(user);
+    if (sent === undefined) expect(saved).not.toHaveProperty("mcp_auth_profiles");
+    else expect(saved.mcp_auth_profiles).toEqual(sent);
+  });
+
+  it("U2-team-picker-includes-allow-all-keys-servers", async () => {
+    const user = userEvent.setup({ delay: null });
+    await openEditor(
+      user,
+      { mcp_servers: [] },
+      catalog.map((server) => ({ ...server, allow_all_keys: true })),
+    );
+
+    expect(await screen.findByLabelText("deploy")).toBeInTheDocument();
+  });
+
+  it("never sends back grants the proxy could not read, and says so", async () => {
+    const user = userEvent.setup({ delay: null });
+    await openEditor(user, { mcp_servers: ["srv-1"], mcp_auth_profiles: "unreadable" });
+
+    expect(await screen.findAllByText(/could not be read/)).not.toHaveLength(0);
+    expect(await savedObjectPermission(user)).not.toHaveProperty("mcp_auth_profiles");
+  });
+
+  it("keeps a stored grant for a server missing from the loaded list when another grant is cleared", async () => {
+    const user = userEvent.setup({ delay: null });
+    const stored = { "srv-1": "deploy-bots", "srv-elsewhere": "ops" };
+    await openEditor(user, { mcp_servers: ["srv-1"], mcp_auth_profiles: stored });
+
+    await user.click(screen.getByRole("button", { name: "deselect all mcp servers" }));
+
+    expect((await savedObjectPermission(user)).mcp_auth_profiles).toEqual({ "srv-elsewhere": "ops" });
+  });
+
+  describe("a server the team reaches only through a unified access group", () => {
+    const openThroughGroup = async (user: ReturnType<typeof userEvent.setup>) => {
+      mockUseAccessGroups.mockReturnValue({
+        data: [{ access_group_id: "ag-1", access_group_name: "Group 1", access_mcp_server_ids: ["srv-1"] }],
+        isLoading: false,
+      } as unknown as ReturnType<typeof useAccessGroups>);
+      mockUseMCPServers.mockReturnValue({ data: catalog, isLoading: false, isError: false } as unknown as ReturnType<
+        typeof useMCPServers
+      >);
+      vi.mocked(networking.teamInfoCall).mockResolvedValue(
+        createMockTeamData({
+          access_group_ids: ["ag-1"],
+          object_permission: { mcp_auth_profiles: { "srv-1": "deploy-bots" } },
+        }) as unknown as TeamData,
+      );
+      vi.mocked(networking.teamUpdateCall).mockResolvedValue({ data: {}, team_id: "123" });
+      renderWithProviders(<TeamInfoView {...props} />);
+      await waitFor(() => expect(screen.queryAllByText("Test Team").length).toBeGreaterThan(0));
+      await user.click(screen.getByRole("tab", { name: "Settings" }));
+      await user.click(await screen.findByRole("button", { name: /edit settings/i }));
+    };
+
+    it("gets a picker row, and an unrelated save leaves its stored grant alone", async () => {
+      const user = userEvent.setup({ delay: null });
+      await openThroughGroup(user);
+
+      expect(await screen.findByLabelText("deploy")).toHaveTextContent("deploy-bots");
+      expect(await savedObjectPermission(user)).not.toHaveProperty("mcp_auth_profiles");
+    });
+
+    it("loses its stored grant, which the proxy would refuse, once the group is removed", async () => {
+      const user = userEvent.setup({ delay: null });
+      await openThroughGroup(user);
+
+      await user.click(screen.getByRole("button", { name: "remove first unified access group" }));
+
+      expect((await savedObjectPermission(user)).mcp_auth_profiles).toEqual({});
+    });
+  });
+
+  describe("a stored grant whose profile the server no longer lists", () => {
+    const stored = { mcp_servers: ["srv-1"], mcp_auth_profiles: { "srv-1": "retired" } };
+    const message = "This server's saved profile no longer exists. Choose another one before saving.";
+
+    it("blocks the save and says so on its row", async () => {
+      const user = userEvent.setup({ delay: null });
+      await openEditor(user, stored);
+
+      expect(await screen.findByText(message)).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: /save changes/i }));
+
+      expect(networking.teamUpdateCall).not.toHaveBeenCalled();
+    });
+
+    it("saves once the admin picks one of the server's profiles", async () => {
+      const user = userEvent.setup({ delay: null });
+      await openEditor(user, stored);
+      await user.click(await screen.findByLabelText("deploy"));
+      await user.click(await screen.findByRole("option", { name: "deploy-ci" }));
+
+      expect((await savedObjectPermission(user)).mcp_auth_profiles).toEqual({ "srv-1": "deploy-ci" });
+    });
+
+    it("does not stop a team admin who is not a proxy admin, who sees no picker", async () => {
+      authState.userRole = "Internal User";
+      const user = userEvent.setup({ delay: null });
+      await openEditor(user, stored);
+
+      expect(await savedObjectPermission(user)).not.toHaveProperty("mcp_auth_profiles");
+    });
+  });
+
+  it("G8-a-team-that-holds-no-grant-sends-no-key", async () => {
+    const user = userEvent.setup({ delay: null });
+    await openEditor(user, { mcp_servers: ["srv-1"] });
+
+    expect(await savedObjectPermission(user)).not.toHaveProperty("mcp_auth_profiles");
+  });
+
+  it("U2-hidden-from-a-team-admin-who-is-not-a-proxy-admin-and-sends-no-grant", async () => {
+    authState.userRole = "Internal User";
+    const user = userEvent.setup({ delay: null });
+    await openEditor(user, { mcp_servers: ["srv-1"], mcp_auth_profiles: { "srv-1": "deploy-bots" } });
+
+    expect(screen.queryByLabelText("deploy")).not.toBeInTheDocument();
+    expect(await savedObjectPermission(user)).not.toHaveProperty("mcp_auth_profiles");
+  });
+});

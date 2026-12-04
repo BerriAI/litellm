@@ -1,3 +1,4 @@
+import type { TFunction } from "i18next";
 import {
   AUTH_TYPE,
   MCPServerCostInfo,
@@ -8,6 +9,13 @@ import {
   isClientForwardedTokenMode,
   preservedAdminCredentials,
 } from "@/components/mcp_tools/types";
+import {
+  type AdditionalAuthDraft,
+  type InvalidAdditionalAuth,
+  additionalAuthEntry,
+  invalidAdditionalAuth,
+  invalidProfileMessage,
+} from "./additionalAuthProfiles";
 import { TOOL_DISPLAY_NAME_PATTERN, normalizeEnvVars } from "./utils";
 
 export const AUTH_TYPES_REQUIRING_AUTH_VALUE = [
@@ -42,13 +50,31 @@ export interface CreateServerUiState {
   readonly toolNameToDescription: Readonly<Record<string, string>>;
   readonly logoUrl: string | undefined;
   readonly dcrClient: DcrClient | null;
+  readonly additionalAuth?: readonly AdditionalAuthDraft[];
 }
 
 export type BuildCreatePayloadResult =
   | { readonly kind: "ok"; readonly payload: Record<string, unknown> }
   | { readonly kind: "invalid_tool_display_name"; readonly displayName: string }
   | { readonly kind: "invalid_stdio_json" }
-  | { readonly kind: "invalid_token_validation_json" };
+  | { readonly kind: "invalid_token_validation_json" }
+  | InvalidAdditionalAuth;
+
+export const createPayloadErrorMessage = (
+  result: Exclude<BuildCreatePayloadResult, { kind: "ok" }>,
+  t: TFunction,
+): string => {
+  switch (result.kind) {
+    case "invalid_tool_display_name":
+      return t("mcpServers.createMcpServer.payloadErrors.invalidToolDisplayName", { displayName: result.displayName });
+    case "invalid_stdio_json":
+      return t("mcpServers.createMcpServer.payloadErrors.invalidStdioJson");
+    case "invalid_token_validation_json":
+      return t("mcpServers.createMcpServer.payloadErrors.invalidTokenValidationJson");
+    case "invalid_additional_auth":
+      return invalidProfileMessage(result.profileId, t);
+  }
+};
 
 export type StdioParseResult =
   | { readonly kind: "ok"; readonly fields: Record<string, unknown>; readonly derivedServerName?: string }
@@ -134,6 +160,9 @@ export const buildCreateServerPayload = (
   if (badDisplayName !== undefined) {
     return { kind: "invalid_tool_display_name", displayName: badDisplayName };
   }
+
+  const invalidProfiles = invalidAdditionalAuth(ui.additionalAuth);
+  if (invalidProfiles !== null) return invalidProfiles;
 
   const {
     static_headers: staticHeadersList,
@@ -229,6 +258,7 @@ export const buildCreateServerPayload = (
       env_vars: normalizeEnvVars(envVarsList),
       ...(tokenValidation !== null && { token_validation: tokenValidation }),
       ...(credentials === undefined ? {} : { credentials }),
+      ...additionalAuthEntry(ui.additionalAuth?.length ? ui.additionalAuth : undefined),
     },
   };
 };

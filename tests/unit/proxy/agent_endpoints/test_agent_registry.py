@@ -1236,7 +1236,8 @@ def _stored_agent_row(values: Mapping[str, object] | SimpleNamespace) -> LiteLLM
             "execution_mode": "autonomous",
             **{
                 key: json.dumps(value)
-                if key in ("litellm_params", "agent_card_params", "kill_switch", "static_headers") and not isinstance(value, str)
+                if key in ("litellm_params", "agent_card_params", "kill_switch", "static_headers")
+                and not isinstance(value, str)
                 else value
                 for key, value in fields.items()
             },
@@ -1466,6 +1467,8 @@ async def test_agent_permissions_are_written_atomically_with_the_registration(op
     client.db.litellm_agentstable.find_unique = AsyncMock(return_value=existing)
     client.db.litellm_agentstable.create = AsyncMock(return_value=existing)
     client.db.litellm_agentstable.update = AsyncMock(return_value=existing)
+    client.db.query_raw = AsyncMock(return_value=[])
+    client.writer_db = client.db
     client.db.litellm_objectpermissiontable.find_unique = AsyncMock(
         return_value=(
             LiteLLM_ObjectPermissionTable(object_permission_id="permissions", models=["prior"], mcp_servers=["slack"])

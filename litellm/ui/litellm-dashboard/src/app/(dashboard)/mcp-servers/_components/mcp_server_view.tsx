@@ -7,7 +7,10 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { codeSamples } from "@/i18n/untranslated/codeSamples";
 
+import { KIND_SPECS, profileKindOf } from "./additionalAuthProfiles";
+import UnreadableAuthProfilesAlert from "./UnreadableAuthProfilesAlert";
 import { MCPServer, TRANSPORT, handleTransport, handleAuth } from "@/components/mcp_tools/types";
 // TODO: Move Tools viewer from index file
 import { MCPToolsViewer } from ".";
@@ -184,7 +187,23 @@ export const MCPServerView: React.FC<MCPServerViewProps> = ({
               <p className="text-xs font-medium tracking-wide text-muted-foreground uppercase">
                 {t("mcpServers.serverView.overview.authentication")}
               </p>
-              <div className="mt-3">{getAuthBadge(handleAuth(mcpServer.auth_type ?? undefined))}</div>
+              <ul className="mt-3 space-y-1" aria-label={t("mcpServers.additionalAuth.title")}>
+                <li className="flex items-center gap-2">
+                  <span className="font-mono text-sm">{codeSamples.mcpServers.defaultProfileId}</span>
+                  {getAuthBadge(handleAuth(mcpServer.auth_type ?? undefined))}
+                </li>
+                {(mcpServer.additional_auth ?? []).map((profile) => (
+                  <li key={profile.id} className="flex items-center gap-2">
+                    <span className="font-mono text-sm">{profile.id}</span>
+                    <Badge variant="outline">{t(KIND_SPECS[profileKindOf(profile)].labelKey)}</Badge>
+                  </li>
+                ))}
+              </ul>
+              {mcpServer.auth_profiles_unreadable && (
+                <div className="mt-3">
+                  <UnreadableAuthProfilesAlert />
+                </div>
+              )}
             </Card>
 
             <Card className="p-4">

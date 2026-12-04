@@ -6,7 +6,7 @@ organizations, teams, and keys.
 import json
 from collections.abc import Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Optional
 
@@ -24,6 +24,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.management_helpers.mcp_auth_profile_grant_requests import without_auth_profile_grants
 from litellm.proxy.utils import PrismaClient
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
@@ -82,8 +83,11 @@ async def attach_object_permission_to_dict(
 
 @dataclass(frozen=True, slots=True)
 class ObjectPermissionUpsert:
+    """record is the full merged row; updates holds only fields sent in this request so locked grant writes do not overwrite concurrent edits."""
+
     object_permission_id: str
     record: dict[str, object]
+    updates: Mapping[str, object] = field(default_factory=lambda: MappingProxyType({}))
 
 
 async def prepare_object_permission_upsert(
@@ -108,17 +112,18 @@ async def prepare_object_permission_upsert(
     update cannot leave permission changes live.
     """
     object_permission_id: Final = existing_object_permission_id or str(uuid.uuid4())
+    sent: Final = without_auth_profile_grants(new_object_permission)
     existing_object_permission: Final = await ObjectPermissionRepository(prisma_client).table.find_unique(
         where={"object_permission_id": object_permission_id},
     )
     existing_fields: Final[dict[str, object]] = (
-        existing_object_permission.model_dump(exclude_unset=True, exclude_none=True)
+        dict(without_auth_profile_grants(existing_object_permission.model_dump(exclude_unset=True, exclude_none=True)))
         if existing_object_permission is not None
         else {}
     )
-    reject_app_grant_change(new_object_permission.get("apps"), existing_fields.get("apps"), can_grant_apps)
+    reject_app_grant_change(sent.get("apps"), existing_fields.get("apps"), can_grant_apps)
     await reject_ambiguous_mcp_tool_permission_keys(
-        new_mcp_tool_permissions=new_object_permission.get("mcp_tool_permissions"),
+        new_mcp_tool_permissions=sent.get("mcp_tool_permissions"),
         existing_mcp_tool_permissions=existing_fields.get("mcp_tool_permissions"),
         prisma_client=prisma_client,
     )
@@ -126,7 +131,7 @@ async def prepare_object_permission_upsert(
         key: value
         for key, value in (
             *existing_fields.items(),
-            *new_object_permission.items(),
+            *sent.items(),
             ("object_permission_id", object_permission_id),
         )
         if can_grant_apps or key != "apps"
@@ -139,7 +144,14 @@ async def prepare_object_permission_upsert(
             else {}
         ),
     }
-    return ObjectPermissionUpsert(object_permission_id=object_permission_id, record=record)
+    updates: Final[Mapping[str, object]] = MappingProxyType(
+        {
+            key: safe_dumps(value) if key == "mcp_tool_permissions" else value
+            for key, value in sent.items()
+            if can_grant_apps or key != "apps"
+        }
+    )
+    return ObjectPermissionUpsert(object_permission_id=object_permission_id, record=record, updates=updates)
 
 
 _DECODED_JSON: Final = TypeAdapter(object)
@@ -229,6 +241,31 @@ async def invalidate_cached_object_permissions(
     await evict_and_broadcast(cache_keys, user_api_key_cache)
 
 
+async def validated_permission_fields(
+    permission_data: Mapping[str, object], prisma_client: DatabaseClient | None, can_grant_apps: bool
+) -> Mapping[str, object]:
+    """The fields of a new permission row: unset ones dropped and the sent grants checked, nothing written."""
+    clean_data: Final = {
+        k: v
+        for k, v in without_auth_profile_grants(permission_data).items()
+        if v is not None and k != "object_permission_id"
+    }
+    reject_app_grant_change(clean_data.get("apps"), None, can_grant_apps)
+    await reject_ambiguous_mcp_tool_permission_keys(
+        new_mcp_tool_permissions=clean_data.get("mcp_tool_permissions"),
+        existing_mcp_tool_permissions=None,
+        prisma_client=prisma_client,
+    )
+    return clean_data
+
+
+def serialized_permission_fields(fields: Mapping[str, object]) -> Mapping[str, object]:
+    """``mcp_tool_permissions`` goes in as a JSON string to avoid GraphQL parsing issues."""
+    if "mcp_tool_permissions" not in fields:
+        return fields
+    return {**fields, "mcp_tool_permissions": safe_dumps(fields["mcp_tool_permissions"])}
+
+
 async def set_object_permission(
     data_json: dict[str, object],
     prisma_client: DatabaseClient | None,
@@ -241,28 +278,16 @@ async def set_object_permission(
     if prisma_client is None or "object_permission" not in data_json:
         return data_json
 
-    permission_data: Final = data_json["object_permission"]
-    if not isinstance(permission_data, dict):
+    permission_data: Final = as_str_mapping(data_json["object_permission"])
+    if permission_data is None:
         data_json.pop("object_permission")
         return data_json
 
-    # Clean data: exclude None values and object_permission_id
-    clean_data: Final[dict[str, object]] = {
-        k: v for k, v in permission_data.items() if v is not None and k != "object_permission_id"
-    }
+    clean_data: Final = await validated_permission_fields(permission_data, prisma_client, can_grant_apps)
 
-    reject_app_grant_change(clean_data.get("apps"), None, can_grant_apps)
-    await reject_ambiguous_mcp_tool_permission_keys(
-        new_mcp_tool_permissions=clean_data.get("mcp_tool_permissions"),
-        existing_mcp_tool_permissions=None,
-        prisma_client=prisma_client,
+    created_permission: Final = await ObjectPermissionRepository(prisma_client).table.create(
+        data=serialized_permission_fields(clean_data)
     )
-
-    # Serialize mcp_tool_permissions to JSON string for GraphQL compatibility
-    if "mcp_tool_permissions" in clean_data:
-        clean_data["mcp_tool_permissions"] = safe_dumps(clean_data["mcp_tool_permissions"])
-
-    created_permission: Final = await ObjectPermissionRepository(prisma_client).table.create(data=clean_data)
 
     data_json["object_permission_id"] = created_permission.object_permission_id
     data_json.pop("object_permission")

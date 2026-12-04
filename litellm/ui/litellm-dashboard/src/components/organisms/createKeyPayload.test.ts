@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { MCPServer } from "@/components/mcp_tools/types";
 import { buildKeyCreatePayload, type KeyCreateInput, type KeyPayloadResult } from "./createKeyPayload";
 
 const baseInput: KeyCreateInput = {
@@ -696,5 +697,47 @@ describe("model_max_budget", () => {
 
   it("omits model_max_budget entirely when no model budget is set", () => {
     expect(payloadOf(build({}))).not.toHaveProperty("model_max_budget");
+  });
+});
+
+describe("MCP auth profile grants", () => {
+  const servers = [
+    { server_id: "tickets", additional_auth: [{ id: "bots", auth_type: "api_key" }] },
+    { server_id: "wiki", additional_auth: [{ id: "bots", auth_type: "api_key" }] },
+  ] as MCPServer[];
+  const selection = { servers: ["tickets"], accessGroups: [] };
+  const permissionOf = (result: KeyPayloadResult) => {
+    if (result.kind !== "ok") throw new Error(result.kind);
+    return result.payload.object_permission as Record<string, unknown> | undefined;
+  };
+
+  it.each([
+    ["C1-no-grants-sends-today-s-payload", undefined],
+    ["C1-empty-map-sends-today-s-payload", {}],
+  ])("%s", (_row, grants) => {
+    const withGrants = build(
+      { allowed_mcp_servers_and_groups: selection, mcp_auth_profiles: grants },
+      { authProfileServers: servers, canGrantAuthProfiles: true },
+    );
+    const today = build({ allowed_mcp_servers_and_groups: selection });
+
+    expect(JSON.stringify(withGrants)).toBe(JSON.stringify(today));
+    expect(permissionOf(withGrants)).not.toHaveProperty("mcp_auth_profiles");
+  });
+
+  it.each([
+    ["U2-map-goes-in-object_permission", { tickets: "bots" }, { tickets: "bots" }],
+    ["U2-same-profile-id-on-two-servers", { tickets: "bots", wiki: "bots" }, { tickets: "bots", wiki: "bots" }],
+    ["U2-server-reached-through-a-toolset", { wiki: "bots" }, { wiki: "bots" }],
+    ["U2-server-no-longer-reached-is-dropped", { tickets: "bots", gone: "bots" }, { tickets: "bots" }],
+    ["G6-default-is-sent-as-a-value", { tickets: "default" }, { tickets: "default" }],
+  ])("%s", (_row, grants, sent) => {
+    const result = build(
+      { allowed_mcp_servers_and_groups: selection, mcp_auth_profiles: grants },
+      { authProfileServers: servers, canGrantAuthProfiles: true },
+    );
+
+    expect(permissionOf(result)).toEqual({ mcp_servers: ["tickets"], mcp_auth_profiles: sent });
+    if (result.kind === "ok") expect(result.payload).not.toHaveProperty("mcp_auth_profiles");
   });
 });
