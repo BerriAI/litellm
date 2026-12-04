@@ -34,7 +34,12 @@ from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     get_httpx_client,
 )
-from litellm.llms.custom_httpx.stream_close import aclose_if_supported, aiter_bytes_then_close
+from litellm.llms.custom_httpx.stream_close import (
+    aclose_if_supported,
+    aiter_bytes_then_close,
+    close_if_supported,
+    iter_bytes_then_close,
+)
 from litellm.types.llms.bedrock import *
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -257,7 +262,9 @@ async def make_call(
                 llm_provider=litellm.LlmProviders.BEDROCK,
                 params=(
                     {"ssl_verify": logging_obj.litellm_params.get("ssl_verify")}
-                    if logging_obj and logging_obj.litellm_params and logging_obj.litellm_params.get("ssl_verify")
+                    if logging_obj
+                    and logging_obj.litellm_params
+                    and logging_obj.litellm_params.get("ssl_verify") is not None
                     else None
                 ),
             )  # Create a new client if none provided
@@ -356,7 +363,9 @@ def make_sync_call(
             client = get_httpx_client(
                 params=(
                     {"ssl_verify": logging_obj.litellm_params.get("ssl_verify")}
-                    if logging_obj and logging_obj.litellm_params and logging_obj.litellm_params.get("ssl_verify")
+                    if logging_obj
+                    and logging_obj.litellm_params
+                    and logging_obj.litellm_params.get("ssl_verify") is not None
                     else None
                 )
             )
@@ -404,7 +413,7 @@ def make_sync_call(
                 response_format_schema=response_format_schema_from_request(data, json_mode),
             )
             completion_stream = decoder.iter_bytes(
-                response.iter_bytes(chunk_size=stream_chunk_size), response_headers=response.headers
+                iter_bytes_then_close(response, chunk_size=stream_chunk_size), response_headers=response.headers
             )
 
         # LOGGING
@@ -849,12 +858,15 @@ class AWSEventStreamDecoder:
         tally: Final = EventStreamTally("Bedrock", get_bedrock_stream_event_statuses())
         request_id_headers: Final = provider_request_id_headers(response_headers)
         served_tier: Final = served_service_tier(response_headers)
-        for event in tally.decode(iterator):
-            message = self._decode_event(event, tally, request_id_headers)
-            if message:
-                # sse_event = ServerSentEvent(data=message, event="completion")
-                _data = json.loads(message)
-                yield _with_served_service_tier(self.chunk_parser(chunk_data=_data), served_tier)
+        try:
+            for event in tally.decode(iterator):
+                message = self._decode_event(event, tally, request_id_headers)
+                if message:
+                    # sse_event = ServerSentEvent(data=message, event="completion")
+                    _data = json.loads(message)
+                    yield _with_served_service_tier(self.chunk_parser(chunk_data=_data), served_tier)
+        finally:
+            close_if_supported(iterator)
         undecoded: Final = tally.undecoded_stream(response_headers)
         if undecoded is not None:
             raise BedrockError(status_code=undecoded.status_code, message=undecoded.message, headers=undecoded.headers)

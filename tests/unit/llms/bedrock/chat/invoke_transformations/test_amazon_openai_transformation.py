@@ -13,7 +13,12 @@ import litellm
 from litellm.llms.bedrock.chat.invoke_transformations.amazon_openai_transformation import (
     AmazonBedrockOpenAIConfig,
 )
-from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+from litellm.llms.custom_httpx.http_handler import (
+    AsyncHTTPHandler,
+    HTTPHandler,
+    get_async_httpx_client,
+    get_httpx_client,
+)
 
 
 def test_openai_imported_model_preserves_message_types_and_request_parameters() -> None:
@@ -128,7 +133,7 @@ def _streamed_bedrock_response() -> httpx.Response:
     return httpx.Response(
         200,
         headers={"content-type": "application/vnd.amazon.eventstream"},
-        content=b"".join(_event_stream_frame(chunk) for chunk in chunks),
+        stream=httpx.ByteStream(b"".join(_event_stream_frame(chunk) for chunk in chunks)),
         request=httpx.Request("POST", "https://bedrock-runtime.us-east-1.amazonaws.com"),
     )
 
@@ -172,3 +177,48 @@ async def test_openai_route_async_stream_decodes_content_and_usage_from_the_aws_
 
     assert _content_and_usage(chunks) == ("12345", (100, 5, 50))
     assert "stream" not in json.loads(post.call_args.kwargs["data"])
+
+
+def test_openai_route_stream_closed_before_the_end_releases_the_upstream_response() -> None:
+    client: Final = HTTPHandler()
+    response: Final = _streamed_bedrock_response()
+    with patch.object(client, "post", new=Mock(return_value=response)):
+        stream: Final = litellm.completion(**_STREAM_REQUEST, client=client)
+        next(stream)
+        still_open_while_reading: Final = not response.is_closed
+        stream.close()
+
+    assert (still_open_while_reading, response.is_closed) == (True, True)
+
+
+@pytest.mark.asyncio
+async def test_openai_route_async_stream_closed_before_the_end_releases_the_upstream_response() -> None:
+    client: Final = AsyncHTTPHandler()
+    response: Final = _streamed_bedrock_response()
+    with patch.object(client, "post", new=AsyncMock(return_value=response)):
+        stream: Final = await litellm.acompletion(**_STREAM_REQUEST, client=client)
+        await stream.__anext__()
+        still_open_while_reading: Final = not response.is_closed
+        await stream.aclose()
+
+    assert (still_open_while_reading, response.is_closed) == (True, True)
+
+
+def test_openai_route_stream_with_ssl_verify_disabled_uses_the_unverified_client() -> None:
+    with patch.object(HTTPHandler, "post", autospec=True, return_value=_streamed_bedrock_response()) as post:
+        chunks: Final = list(litellm.completion(**_STREAM_REQUEST, ssl_verify=False))
+
+    assert _content_and_usage(chunks) == ("12345", (100, 5, 50))
+    assert post.call_args.args[0] is get_httpx_client(params={"ssl_verify": False})
+    assert post.call_args.args[0] is not get_httpx_client()
+
+
+@pytest.mark.asyncio
+async def test_openai_route_async_stream_with_ssl_verify_disabled_uses_the_unverified_client() -> None:
+    with patch.object(AsyncHTTPHandler, "post", autospec=True, return_value=_streamed_bedrock_response()) as post:
+        chunks: Final = [chunk async for chunk in await litellm.acompletion(**_STREAM_REQUEST, ssl_verify=False)]
+
+    assert _content_and_usage(chunks) == ("12345", (100, 5, 50))
+    assert post.call_args.args[0] is get_async_httpx_client(
+        llm_provider=litellm.LlmProviders.BEDROCK, params={"ssl_verify": False}
+    )
