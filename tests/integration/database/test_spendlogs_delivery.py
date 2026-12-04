@@ -377,6 +377,53 @@ async def test_a_lock_held_on_one_team_leaves_only_that_teams_retries_waiting_se
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("names", "batches", "rows"),
+    [
+        (
+            ("free-1", "held-1"),
+            [("free-1", "held-1"), ("free-1",)],
+            [("free-1", "applied", None, False), ("held-1", "pending", None, True)],
+        ),
+        (("held-1",), [("held-1",)], [("held-1", "pending", None, True)]),
+    ],
+    ids=["split-by-team", "one-team"],
+)
+async def test_a_delivery_another_worker_deferred_after_a_lock_timeout_keeps_that_workers_delay(
+    delivery_database: psycopg.Connection[tuple[object, ...]],
+    delivery_client: Prisma,
+    names: tuple[str, ...],
+    batches: list[tuple[str, ...]],
+    rows: list[tuple[object, ...]],
+) -> None:
+    _team_totals(delivery_database, ("free", "held"))
+    _insert(delivery_database, tuple(_row(name) for name in names))
+    applied: Final[asyncio.Queue[tuple[str, ...]]] = asyncio.Queue()
+
+    async def charge(transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]) -> None:
+        await applied.put(tuple(str(item.row["request_id"]) for item in deliveries))
+        await _charge_teams(transaction, deliveries)
+
+    repository: Final = AccountingDeliveryRepository(
+        _ChangedElsewhereBeforeSecondTransaction(
+            delivery_client,
+            delivery_database,
+            """UPDATE "LiteLLM_SpendLogDelivery" SET next_attempt_at = '2999-01-01' WHERE delivery_id = 'held-1'""",
+        ),
+        clock=lambda: 0.0,
+    )
+
+    with _teams_locked_elsewhere(delivery_database, ("held",)):
+        await repository.apply_pending(charge, lock_group=_team)
+
+    assert [applied.get_nowait() for _ in range(applied.qsize())] == batches
+    assert delivery_database.execute(
+        """SELECT delivery_id, state::text, last_error, next_attempt_at = '2999-01-01'
+        FROM "LiteLLM_SpendLogDelivery" ORDER BY delivery_id"""
+    ).fetchall() == rows, "a delivery another worker deferred keeps that worker's delay and is not retried again"
+
+
+@pytest.mark.asyncio
 async def test_a_retry_that_fails_on_its_own_sql_error_still_parks_alone_while_a_held_teams_retries_wait(
     delivery_database: psycopg.Connection[tuple[object, ...]], delivery_client: Prisma
 ) -> None:
@@ -492,18 +539,23 @@ async def test_an_unreachable_database_reported_as_a_data_error_never_parks_a_de
     ]
 
 
-class _RetriedElsewhereBeforeFailureIsRecorded:
-    def __init__(self, client: Prisma, database: psycopg.Connection[tuple[object, ...]], timeout: timedelta) -> None:
+class _ChangedElsewhereBeforeSecondTransaction:
+    def __init__(
+        self,
+        client: Prisma,
+        database: psycopg.Connection[tuple[object, ...]],
+        statement: str,
+        timeout: timedelta = timedelta(minutes=1),
+    ) -> None:
         self._client: Final = client
         self._database: Final = database
+        self._statement: Final = statement
         self._timeout: Final = timeout
         self._transactions: Final = count(1)
 
     def tx(self, *, timeout: timedelta) -> AbstractAsyncContextManager[Prisma]:
         if next(self._transactions) == 2:
-            self._database.execute(
-                """UPDATE "LiteLLM_SpendLogDelivery" SET attempts = 7 WHERE delivery_id = 'request-1'"""
-            )
+            self._database.execute(self._statement)
         return self._client.tx(timeout=min(timeout, self._timeout))
 
 
@@ -519,7 +571,12 @@ async def test_a_failed_full_batch_is_scheduled_for_retry_within_one_short_trans
         raise ConnectionError("database went away")
 
     repository: Final = AccountingDeliveryRepository(
-        _RetriedElsewhereBeforeFailureIsRecorded(delivery_client, delivery_database, timedelta(seconds=2))
+        _ChangedElsewhereBeforeSecondTransaction(
+            delivery_client,
+            delivery_database,
+            """UPDATE "LiteLLM_SpendLogDelivery" SET attempts = 7 WHERE delivery_id = 'request-1'""",
+            timedelta(seconds=2),
+        )
     )
     before_failure: Final = delivery_database.execute("SELECT NOW() AT TIME ZONE 'UTC'").fetchall()[0][0]
     result: Final = await repository.apply_pending(apply, batch_size=batch, retry_only=False)
