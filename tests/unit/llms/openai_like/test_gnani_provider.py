@@ -1,3 +1,4 @@
+import gzip
 import json
 import re
 from typing import Final
@@ -249,12 +250,18 @@ _CITED: Final = [
 ]
 
 
+@pytest.mark.parametrize("gzipped", [True, False])
+@pytest.mark.parametrize("base_llm_http_handler", [True, False])
 def test_evon_chat_returns_each_cited_web_search_source_as_a_url_citation(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, base_llm_http_handler: bool, gzipped: bool
 ) -> None:
     monkeypatch.setenv("GNANI_API_KEY", "gnani-test-value")
+    monkeypatch.setenv("EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER", str(base_llm_http_handler).lower())
     monkeypatch.delenv("GNANI_API_BASE", raising=False)
-    respx_mock.post("https://api.vachana.ai/v1/chat/completions").respond(json=_SEARCH_REPLY)
+    respx_mock.post("https://api.vachana.ai/v1/chat/completions").respond(
+        content=gzip.compress(json.dumps(_SEARCH_REPLY).encode()) if gzipped else json.dumps(_SEARCH_REPLY).encode(),
+        headers={"content-type": "application/json", **({"content-encoding": "gzip"} if gzipped else {})},
+    )
     message: Final = litellm.completion(
         model="gnani/evon-v3.5", messages=[{"role": "user", "content": "Weather in Mumbai?"}], web_search_options={}
     ).choices[0].message
@@ -265,10 +272,12 @@ def test_evon_chat_returns_each_cited_web_search_source_as_a_url_citation(
     ] == _CITED
 
 
+@pytest.mark.parametrize("base_llm_http_handler", [True, False])
 def test_evon_responses_returns_each_cited_web_search_source_as_a_url_citation(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, base_llm_http_handler: bool
 ) -> None:
     monkeypatch.setenv("GNANI_API_KEY", "gnani-test-value")
+    monkeypatch.setenv("EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER", str(base_llm_http_handler).lower())
     monkeypatch.delenv("GNANI_API_BASE", raising=False)
     respx_mock.post("https://api.vachana.ai/v1/chat/completions").respond(json=_SEARCH_REPLY)
     response: Final = litellm.responses(

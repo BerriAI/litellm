@@ -162,7 +162,11 @@ SEARCHED_CHAT_RESPONSE: Final = {
 }
 
 
-def test_empiriolabs_web_search_calls_in_tool_usage_are_billed_per_call(local_model_cost_map: None) -> None:
+@pytest.mark.parametrize("base_llm_http_handler", [True, False])
+def test_empiriolabs_web_search_calls_in_tool_usage_are_billed_per_call(
+    local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch, base_llm_http_handler: bool
+) -> None:
+    monkeypatch.setenv("EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER", str(base_llm_http_handler).lower())
     with respx.mock() as upstream:
         upstream.post(f"{EMPIRIOLABS_BASE_URL}/chat/completions").respond(200, json=SEARCHED_CHAT_RESPONSE)
         response: Final = litellm.completion(

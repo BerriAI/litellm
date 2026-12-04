@@ -10,6 +10,7 @@ from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, overload
 
+import httpx
 from pydantic import TypeAdapter, ValidationError
 
 import litellm
@@ -26,10 +27,13 @@ from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.llms.openai_like.chat.transformation import OpenAILikeChatConfig
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues, ResponsesAPIOptionalRequestParams
+from litellm.types.utils import ModelResponse
 
 from .json_loader import AcceptedValue, SimpleProviderConfig
 
 if TYPE_CHECKING:
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+    from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
     from litellm.llms.openai_like.responses.transformation import OpenAILikeResponsesConfig
     from litellm.types.llms.openai import ChatCompletionToolParam
 
@@ -41,6 +45,8 @@ _PAYLOAD_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping
 _ITEMS_ADAPTER: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
 _TOOL_USAGE_ADAPTER: Final[TypeAdapter[Mapping[str, int]]] = TypeAdapter(Mapping[str, int])
 _PARAM_NAMES_ADAPTER: Final[TypeAdapter[tuple[str, ...]]] = TypeAdapter(tuple[str, ...])
+_RESPONSE_REWRITING_FLAGS: Final = ("web_search_sources_as_annotations", "web_search_requests_from_tool_usage")
+_DECODED_BODY_STALE_HEADERS: Final = frozenset({"content-encoding", "content-length"})
 
 
 def web_search_requests_from_tool_usage(payload: object) -> int | None:
@@ -290,6 +296,19 @@ class MapsAllowedResponsesParams(ABC):
 
     def adjust_mapped_params(self, params: Mapping[str, object], model: str, drop_params: bool) -> Mapping[str, object]:
         return params
+
+
+def _with_json_body(response: httpx.Response, body: Mapping[str, object]) -> httpx.Response:
+    return httpx.Response(
+        status_code=response.status_code,
+        headers=[
+            (name, value)
+            for name, value in response.headers.multi_items()
+            if name.lower() not in _DECODED_BODY_STALE_HEADERS
+        ],
+        json=body,
+        request=response.request,
+    )
 
 
 def _with_model_api_path(api_base: str, api_path: str | None) -> str:
@@ -558,6 +577,43 @@ def create_config_class(provider: SimpleProviderConfig):
                 return {**annotated}
             usage: Final = _PAYLOAD_ADAPTER.validate_python(annotated["usage"])
             return {**annotated, "usage": {**usage, "server_tool_use": {"web_search_requests": web_search_requests}}}
+
+        def _with_parsed_response_rewrites(self, raw_response: httpx.Response) -> httpx.Response:
+            if not any(provider.special_handling.get(flag) for flag in _RESPONSE_REWRITING_FLAGS):
+                return raw_response
+            try:
+                parsed: Final = _PAYLOAD_ADAPTER.validate_python(raw_response.json())
+            except ValueError:
+                return raw_response
+            return _with_json_body(raw_response, self.transform_parsed_response_dict(dict(parsed)))
+
+        def transform_response(
+            self,
+            model: str,
+            raw_response: httpx.Response,
+            model_response: ModelResponse,
+            logging_obj: "LiteLLMLoggingObj",
+            request_data: dict[str, object],  # mutable-ok: BaseConfig signature
+            messages: list[AllMessageValues],  # mutable-ok: BaseConfig signature
+            optional_params: dict[str, object],  # mutable-ok: BaseConfig signature
+            litellm_params: dict[str, object],  # mutable-ok: BaseConfig signature
+            encoding: "Tokenizer | None",
+            api_key: str | None = None,
+            json_mode: bool | None = None,
+        ) -> ModelResponse:
+            return super().transform_response(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # base_class is picked at runtime
+                model=model,
+                raw_response=self._with_parsed_response_rewrites(raw_response),
+                model_response=model_response,
+                logging_obj=logging_obj,
+                request_data=request_data,
+                messages=messages,
+                optional_params=optional_params,
+                litellm_params=litellm_params,
+                encoding=encoding,
+                api_key=api_key,
+                json_mode=json_mode,
+            )
 
         @property
         def custom_llm_provider(self) -> str | None:
