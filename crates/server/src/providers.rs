@@ -38,6 +38,7 @@ use litellm_infra_providers_compat::appended::AppendedSpecs;
 use litellm_infra_providers_compat::validate::SpecSet;
 use litellm_infra_providers_google::vertex::{self, VertexAdapter};
 use litellm_infra_providers_google::{GoogleDeps, GoogleNativeDeps};
+use litellm_infra_providers_media::riva::RivaDeps;
 use litellm_infra_providers_native::cohere::CohereDeps;
 use litellm_infra_providers_native::ollama::OllamaDeps;
 use litellm_infra_providers_native::rest::RestDeps;
@@ -112,6 +113,7 @@ pub(crate) struct NativeDeps {
     pub(crate) openai: OpenAiDeps,
     pub(crate) google: GoogleNativeDeps,
     pub(crate) anthropic: SkillsDeps,
+    pub(crate) media: RivaDeps,
 }
 
 /// The registry of the providers calls are routed to, and the Vertex adapter that exchanges a
@@ -199,6 +201,7 @@ pub(crate) fn build(
         openai,
         google: google_native,
         anthropic: skills,
+        media,
     } = native;
     let rest_deps = rest_deps(deps, &ollama);
     let agents = agents_deps(deps, &ollama);
@@ -206,6 +209,7 @@ pub(crate) fn build(
     let bedrock = bedrock_deps(deps, &ollama);
     let ports = [
         litellm_infra_providers_native::all(ollama, cohere_deps(deps), rest_deps),
+        litellm_infra_providers_media::all(media),
         litellm_infra_providers_agents::all(agents),
         litellm_infra_providers_anthropic::all(anthropic_deps(deps, anthropic_betas), skills),
         litellm_infra_providers_openai::all(deps, openai)?,

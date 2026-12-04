@@ -159,6 +159,7 @@ use litellm_infra_providers_compat::adapter::CompatDeps;
 use litellm_infra_providers_compat::quirks::builtin_registry;
 use litellm_infra_providers_compat::validate::SpecSet;
 use litellm_infra_providers_google::GoogleNativeDeps;
+use litellm_infra_providers_media::riva::RivaDeps;
 use litellm_infra_providers_native::ollama::OllamaDeps;
 use litellm_infra_providers_openai::OpenAiDeps;
 use litellm_infra_redis::{
@@ -1660,6 +1661,13 @@ fn provider_services(
             prices: Arc::clone(&prices),
             clock: Arc::clone(&clock),
             ids: Arc::new(UlidGen),
+        },
+        media: RivaDeps {
+            resolver: Arc::new(SystemResolver),
+            global_policy: cfg.http.global_url_policy(),
+            proxy_required: cfg.http.proxy_required(),
+            prices: Arc::clone(&prices),
+            clock: Arc::clone(&clock),
         },
         google: GoogleNativeDeps {
             http: http.clone(),
