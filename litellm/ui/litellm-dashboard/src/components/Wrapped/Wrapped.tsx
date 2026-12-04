@@ -110,8 +110,8 @@ function useWrappedAdmin(accessToken: string | null) {
   };
 }
 
-function wrappedStatusLabel(data: WrappedStatus | null | undefined, failed: boolean) {
-  if (failed || data?.status === "partial") return "usage.wrapped.unavailable";
+function wrappedStatusLabel(data: WrappedSummary | WrappedStatus | null | undefined, failed: boolean) {
+  if (failed || (data && "status" in data && data.status === "partial")) return "usage.wrapped.unavailable";
   return data === null ? "usage.wrapped.empty" : "usage.wrapped.preparing";
 }
 
