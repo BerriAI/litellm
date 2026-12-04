@@ -67,7 +67,6 @@ from litellm.constants import (
     REDACTED_BY_LITELLM,
 )
 from litellm.cost.entry import get_response_cost_from_hidden_params
-from litellm.cost.entry_costs import billed_flat_cost
 from litellm.cost.realtime.calculator import (
     BaseTokenUsageProcessor,
     RealtimeAPITokenUsageProcessor,
@@ -90,6 +89,7 @@ from litellm.cost.shared.model_resolution import (
     pricing_entry_for_cost_calc,
     select_model_name_for_cost_calc,
 )
+from litellm.cost.shared.response_costs import billed_flat_cost
 from litellm.cost.shared.response_usage import get_usage_object
 from litellm.cost.shared.tool_call_cost_tracking import (
     StandardBuiltInToolCostTracking,
