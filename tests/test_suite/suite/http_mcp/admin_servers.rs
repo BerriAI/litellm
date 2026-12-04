@@ -232,10 +232,15 @@ fn kek() -> KekId {
 }
 
 fn key_ring() -> KeyRing {
+    key_ring_of(kek())
+}
+
+/// A key ring of fresh key material under `kek`.
+fn key_ring_of(kek: KekId) -> KeyRing {
     let mut material = Zeroizing::new([0u8; 32]);
     OsRng.fill_bytes(&mut *material);
     let encoded = base64::engine::general_purpose::STANDARD.encode(*material);
-    KeyRing::from_material(kek(), SecretValue::new(encoded)).unwrap()
+    KeyRing::from_material(kek, SecretValue::new(encoded)).unwrap()
 }
 
 /// A document fetcher that records the scope it was asked under and refuses internal addresses
@@ -484,6 +489,7 @@ pub(crate) fn routes<Au: litellm_api_http::admin::extract::AdminAuthority>(
     base: &crate::http_identity::Base,
     auth: Au,
     edge: PublicEdge,
+    signing: &SampleSigning,
 ) -> Router {
     let probe = Arc::new(ProbeLog {
         calls: Mutex::new(Vec::new()),
@@ -528,6 +534,16 @@ pub(crate) fn routes<Au: litellm_api_http::admin::extract::AdminAuthority>(
         UlidGen,
         1024 * 1024,
     ));
+    let signing_keys = Arc::new(SigningKeyService::new(
+        PgMcpServerRepo::new(&base.pools),
+        CredentialServerSecrets::new(
+            Arc::clone(&signing.sealing),
+            NoReferences,
+            signing.rows.clone(),
+        ),
+        UlidGen,
+        JWKS_CACHE,
+    ));
     litellm_api_http::admin::mcp_servers::router(
         auth.clone(),
         Arc::new(ServerService::new(
@@ -536,6 +552,11 @@ pub(crate) fn routes<Au: litellm_api_http::admin::extract::AdminAuthority>(
         )),
         edge.clone(),
     )
+    .merge(litellm_api_http::admin::mcp_servers::signing_keys_router(
+        auth.clone(),
+        signing_keys,
+        edge.clone(),
+    ))
     .merge(litellm_api_http::admin::mcp_server_ops::router(
         auth.clone(),
         ops.clone(),
@@ -3334,40 +3355,16 @@ impl World {
         kind: CredentialKind,
         payload: Value,
     ) -> CredentialId {
-        let scope = owner.map_or(litellm_ports::config::ConfigScope::Global, |org| {
-            litellm_ports::config::ConfigScope::Org(org)
-        });
-        let new = self
-            .sealing
-            .prepare_new(
-                scope,
-                None,
-                &format!("signing-{}", Ulid::new()),
-                kind,
-                payload.to_string().as_bytes(),
-                None,
-                Vec::new(),
-                &kek(),
-            )
-            .unwrap();
-        let version = litellm_ports::credentials::CredentialRepo::insert(
-            &PgCredentialRepo::new(&self.pools),
-            &new,
+        store_credential(
+            &self.sealing,
+            &self.rows,
+            &self.pools,
+            &kek(),
+            owner,
+            kind,
+            payload,
         )
         .await
-        .unwrap();
-        lock(&self.rows.0).push(CredentialRow {
-            id: new.id,
-            owner_org: owner,
-            owner_user_id: None,
-            name: new.name.clone(),
-            kind,
-            allowed_provider: None,
-            allowed_origins: Vec::new(),
-            sealed: new.sealed.clone(),
-            version,
-        });
-        new.id
     }
 
     async fn rsa_key(&self, owner: Option<OrgId>, kid: Option<&str>) -> CredentialId {
@@ -3886,4 +3883,92 @@ async fn a_signing_credential_changes_through_the_rotation_routes_and_never_thro
     assert_eq!(status, StatusCode::OK, "{read}");
     assert_eq!(read["credential_id"], new.to_string());
     w.close().await;
+}
+
+/// Seals `payload` under `kek`, stores it as a credential of `owner` and makes its row readable to
+/// the signing key routes over `rows`.
+async fn store_credential(
+    sealing: &Sealing,
+    rows: &SharedRows,
+    pools: &PgPools,
+    kek: &KekId,
+    owner: Option<OrgId>,
+    kind: CredentialKind,
+    payload: Value,
+) -> CredentialId {
+    let scope = owner.map_or(litellm_ports::config::ConfigScope::Global, |org| {
+        litellm_ports::config::ConfigScope::Org(org)
+    });
+    let new = sealing
+        .prepare_new(
+            scope,
+            None,
+            &format!("signing-{}", Ulid::new()),
+            kind,
+            payload.to_string().as_bytes(),
+            None,
+            Vec::new(),
+            kek,
+        )
+        .unwrap();
+    let version =
+        litellm_ports::credentials::CredentialRepo::insert(&PgCredentialRepo::new(pools), &new)
+            .await
+            .unwrap();
+    lock(&rows.0).push(CredentialRow {
+        id: new.id,
+        owner_org: owner,
+        owner_user_id: None,
+        name: new.name.clone(),
+        kind,
+        allowed_provider: None,
+        allowed_origins: Vec::new(),
+        sealed: new.sealed.clone(),
+        version,
+    });
+    new.id
+}
+
+/// The signing keys behind the sample rig's JWT signer servers: one sealer and the credential rows
+/// it opens, shared by the signing key routes and by the rig that stores the keys, as the
+/// snapshot a production instance reloads would hold them.
+#[derive(Clone)]
+pub(crate) struct SampleSigning {
+    sealing: Arc<Sealing>,
+    rows: SharedRows,
+    kek: KekId,
+}
+
+impl SampleSigning {
+    /// Seals under `kek`, the KEK the rig makes active.
+    pub(crate) fn new(base: &crate::http_identity::Base, kek: KekId) -> SampleSigning {
+        SampleSigning {
+            sealing: Arc::new(CredentialService::new(
+                PgCredentialRepo::new(&base.pools),
+                key_ring_of(kek.clone()),
+                Arc::new(PlaintextCache::new(Duration::from_secs(60), 16)),
+            )),
+            rows: SharedRows::default(),
+            kek,
+        }
+    }
+
+    /// A gateway-wide RSA signing key named `kid`, sealed under the rig's active KEK: the
+    /// management API makes no `oauth_private_key` credential, so the rig stores it.
+    pub(crate) async fn platform_key(
+        &self,
+        base: &crate::http_identity::Base,
+        kid: &str,
+    ) -> CredentialId {
+        store_credential(
+            &self.sealing,
+            &self.rows,
+            &base.pools,
+            &self.kek,
+            None,
+            CredentialKind::OauthPrivateKey,
+            json!({"private_key_pem": signer_pem(), "key_id": kid}),
+        )
+        .await
+    }
 }
