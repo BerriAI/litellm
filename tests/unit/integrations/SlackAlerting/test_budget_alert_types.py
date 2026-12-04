@@ -12,9 +12,10 @@ from litellm.proxy._types import CallInfo, Litellm_EntityType
 @pytest.mark.parametrize("project", ("project-a", "project-b"))
 @pytest.mark.parametrize("token", ("key-a", "key-b", None))
 def test_project_alert_id(alert: ProjectBudgetAlert | SoftBudgetAlert, project: str, token: str | None) -> None:
-    assert alert.get_id(
-        CallInfo(spend=10, token=token, project_id=project, event_group=Litellm_EntityType.PROJECT)
-    ) == f"project:{project}"
+    assert (
+        alert.get_id(CallInfo(spend=10, token=token, project_id=project, event_group=Litellm_EntityType.PROJECT))
+        == f"project:{project}"
+    )
 
 
 class TestSoftBudgetAlert:
