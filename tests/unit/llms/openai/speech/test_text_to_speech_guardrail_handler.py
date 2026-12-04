@@ -11,7 +11,6 @@ import pytest
 
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.llms import get_guardrail_translation_mapping
-from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
 from litellm.llms.openai.speech.guardrail_translation.handler import (
     OpenAITextToSpeechHandler,
 )
@@ -355,7 +354,11 @@ class _EmailMaskingGuardrail(CustomGuardrail):
         return {**inputs, "texts": [text.replace("alice@example.com", "<EMAIL>") for text in inputs.get("texts", [])]}
 
 
-class _FirstTextOnlyGuardrail(CustomGuardrail):
+class _Blocked(Exception):
+    pass
+
+
+class _LastTextOnlyGuardrail(CustomGuardrail):
     async def apply_guardrail(
         self,
         inputs: GenericGuardrailAPIInputs,
@@ -363,7 +366,10 @@ class _FirstTextOnlyGuardrail(CustomGuardrail):
         input_type: Literal["request", "response"],
         logging_obj: object = None,
     ) -> GenericGuardrailAPIInputs:
-        return {**inputs, "texts": inputs.get("texts", [])[:1]}
+        last_text: Final = inputs.get("texts", [""])[-1]
+        if "pineapple" in last_text:
+            raise _Blocked(last_text)
+        return {**inputs, "texts": [last_text.replace("alice@example.com", "<EMAIL>")]}
 
 
 _GEMINI_TTS_REQUEST: Final[Mapping[str, object]] = MappingProxyType(
@@ -387,15 +393,18 @@ class TestInstructions:
         assert result["instructions"] == "Speak warmly, as <EMAIL>'s assistant"
 
     @pytest.mark.asyncio
-    async def test_a_guardrail_that_answers_fewer_texts_than_input_and_instructions_is_rejected(self) -> None:
-        data: Final = dict(_GEMINI_TTS_REQUEST)
-
-        with pytest.raises(UnappliableRequestRewrite):
+    async def test_a_guardrail_that_reads_only_the_last_text_still_blocks_the_spoken_input(self) -> None:
+        with pytest.raises(_Blocked, match="pineapple"):
             await OpenAITextToSpeechHandler().process_input_messages(
-                data, _FirstTextOnlyGuardrail(guardrail_name="first-only")
+                {**_GEMINI_TTS_REQUEST, "input": "I love pineapple pizza.", "instructions": "Speak cheerfully."},
+                _LastTextOnlyGuardrail(guardrail_name="last-only"),
             )
 
-        assert (data["input"], data["instructions"]) == (
-            _GEMINI_TTS_REQUEST["input"],
-            _GEMINI_TTS_REQUEST["instructions"],
+    @pytest.mark.asyncio
+    async def test_a_guardrail_that_answers_only_the_last_text_rewrites_input_and_instructions(self) -> None:
+        result: Final = await OpenAITextToSpeechHandler().process_input_messages(
+            dict(_GEMINI_TTS_REQUEST), _LastTextOnlyGuardrail(guardrail_name="last-only")
         )
+
+        assert result["input"] == "Read the receipt to <EMAIL>"
+        assert result["instructions"] == "Speak warmly, as <EMAIL>'s assistant"

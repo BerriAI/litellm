@@ -5,13 +5,13 @@ This module provides guardrail translation support for OpenAI's text-to-speech e
 The handler processes the 'input' and 'instructions' text parameters (output is audio, so no text to guardrail).
 """
 
+import asyncio
 from collections.abc import Mapping
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
 from litellm._logging import verbose_proxy_logger
 from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
-from litellm.llms.base_llm.guardrail_translation.utils import unappliable_request_rewrite
 from litellm.types.utils import GenericGuardrailAPIInputs
 
 if TYPE_CHECKING:
@@ -66,19 +66,22 @@ class OpenAITextToSpeechHandler(BaseTranslation):
             if isinstance(instructions, str)
             else {"input": input_text}
         )
-        inputs: Final = GenericGuardrailAPIInputs(texts=list(texts_by_key.values()))
         model: Final = data.get("model")
-        if model and isinstance(model, str):
-            inputs["model"] = model
-        guardrailed_inputs: Final = await guardrail_to_apply.apply_guardrail(
-            inputs=inputs,
-            request_data=data,
-            input_type="request",
-            logging_obj=litellm_logging_obj,
-        )
-        guardrailed_texts: Final = guardrailed_inputs.get("texts") or list(texts_by_key.values())
-        if len(guardrailed_texts) != len(texts_by_key):
-            raise unappliable_request_rewrite(guardrail_to_apply.guardrail_name)
+
+        async def guardrailed(text: str) -> str:
+            inputs: Final = GenericGuardrailAPIInputs(texts=[text])
+            if model and isinstance(model, str):
+                inputs["model"] = model
+            guardrailed_inputs: Final = await guardrail_to_apply.apply_guardrail(
+                inputs=inputs,
+                request_data=data,
+                input_type="request",
+                logging_obj=litellm_logging_obj,
+            )
+            returned_texts: Final = guardrailed_inputs.get("texts")
+            return returned_texts[0] if returned_texts else text
+
+        guardrailed_texts: Final = await asyncio.gather(*map(guardrailed, texts_by_key.values()))
         data.update(zip(texts_by_key, guardrailed_texts, strict=True))
 
         verbose_proxy_logger.debug(

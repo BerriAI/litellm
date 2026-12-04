@@ -25,6 +25,7 @@ from litellm.llms.anthropic.common_utils import (
     changed_server_tool_call_arguments,
     write_request_hosted_web_call_arguments,
 )
+from litellm.llms.base_llm.guardrail_translation.utils import speech_style
 from litellm.responses.litellm_completion_transformation.compaction_items import (
     compaction_summary,
     input_items,
@@ -319,6 +320,9 @@ def _iter_text_parts_in_content(content: object) -> Iterator[str]:
             text = _part_text(fields)
             if text is not None:
                 yield text
+            style = speech_style(fields)
+            if style is not None:
+                yield style
 
 
 def _coerce_input_to_messages(input_value: object) -> list[dict[str, object]]:

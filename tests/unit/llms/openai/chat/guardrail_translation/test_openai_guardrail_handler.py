@@ -3003,9 +3003,27 @@ class _FirstTextOnlyGuardrail(CustomGuardrail):
         return {**inputs, "texts": inputs.get("texts", [])[:1]}
 
 
+class _Blocked(Exception):
+    pass
+
+
+class _LastTextOnlyBlockingGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: Mapping[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: object = None,
+    ) -> GenericGuardrailAPIInputs:
+        last_text: Final = inputs.get("texts", [""])[-1]
+        if "pineapple" in last_text:
+            raise _Blocked(last_text)
+        return inputs
+
+
 class TestSpeechMetadataInput:
     @pytest.mark.asyncio
-    async def test_style_and_speaker_are_guardrailed_into_a_new_speech_metadata(self) -> None:
+    async def test_style_is_guardrailed_into_a_new_speech_metadata_and_the_speaker_is_kept(self) -> None:
         caller_speech_metadata: Final = {"style": "Cheerful, like alice@example.com", "speaker": "alice@example.com"}
         data: Final = {
             "model": "gemini/gemini-3.8-flash-tts",
@@ -3033,7 +3051,7 @@ class TestSpeechMetadataInput:
                     {
                         "type": "text",
                         "text": "Hi <EMAIL>",
-                        "speech_metadata": {"style": "Cheerful, like <EMAIL>", "speaker": "<EMAIL>"},
+                        "speech_metadata": {"style": "Cheerful, like <EMAIL>", "speaker": "alice@example.com"},
                     },
                     {"type": "text", "text": "Bye <EMAIL>"},
                 ],
@@ -3063,3 +3081,17 @@ class TestSpeechMetadataInput:
                 "content": [{"type": "text", "text": "Hi", "speech_metadata": {"style": "like alice@example.com"}}],
             }
         ]
+
+    @pytest.mark.asyncio
+    async def test_a_guardrail_that_reads_only_the_last_text_still_blocks_the_spoken_text(self) -> None:
+        spoken_text_with_style: Final = {
+            "type": "text",
+            "text": "I love pineapple pizza.",
+            "speech_metadata": {"style": "Cheerful"},
+        }
+
+        with pytest.raises(_Blocked, match="pineapple"):
+            await OpenAIChatCompletionsHandler().process_input_messages(
+                data={"messages": [{"role": "user", "content": [spoken_text_with_style]}]},
+                guardrail_to_apply=_LastTextOnlyBlockingGuardrail(guardrail_name="last-only"),
+            )

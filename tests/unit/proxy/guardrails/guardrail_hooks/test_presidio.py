@@ -7300,7 +7300,7 @@ async def test_apply_to_output_ends_a_responses_stream_cut_short_mid_tool_call_b
 
 
 @pytest.mark.asyncio
-async def test_pre_call_masks_pii_in_speech_metadata_style_and_speaker(
+async def test_pre_call_masks_pii_in_speech_metadata_style_but_keeps_the_speaker(
     mock_user_api_key: UserAPIKeyAuth, mock_cache: DualCache
 ) -> None:
     data: Final = {
@@ -7331,7 +7331,7 @@ async def test_pre_call_masks_pii_in_speech_metadata_style_and_speaker(
                 {
                     "type": "text",
                     "text": "Call <PHONE_NUMBER> about the order",
-                    "speech_metadata": {"style": "Read <PHONE_NUMBER> slowly", "speaker": "Agent <PHONE_NUMBER>"},
+                    "speech_metadata": {"style": "Read <PHONE_NUMBER> slowly", "speaker": f"Agent {_PHONE}"},
                 }
             ],
         }
