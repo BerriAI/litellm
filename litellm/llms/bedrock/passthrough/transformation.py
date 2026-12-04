@@ -4,6 +4,7 @@ from functools import partial
 from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Optional, cast
+from urllib.parse import unquote
 
 import httpx
 from httpx import Response
@@ -17,11 +18,19 @@ from litellm.llms.bedrock.chat.invoke_transformations.base_invoke_transformation
     bedrock_invoke_guardrail_headers,
 )
 from litellm.llms.bedrock.request_metadata import merge_bedrock_invoke_headers
+from litellm.passthrough.utils import CommonUtils
 from litellm.types.llms.openai import ChatCompletionSystemMessage, ChatCompletionUserMessage
 from litellm.types.utils import ModelResponseStream
 
 from ..base_aws_llm import BaseAWSLLM
-from ..common_utils import BedrockError, BedrockEventStreamDecoderBase, BedrockModelInfo
+from ..common_utils import (
+    BedrockError,
+    BedrockEventStreamDecoderBase,
+    BedrockModelInfo,
+    bedrock_capability_model,
+    split_bedrock_region_path,
+    strip_bedrock_routing_prefix,
+)
 
 if TYPE_CHECKING:
     from botocore.eventstream import EventStreamMessage
@@ -37,6 +46,15 @@ BEDROCK_STREAMING_ACTIONS: Final = frozenset({"invoke-with-response-stream", "co
 
 def is_bedrock_streaming_endpoint(endpoint: str) -> bool:
     return endpoint.partition("?")[0].rstrip("/").rsplit("/", 1)[-1] in BEDROCK_STREAMING_ACTIONS
+
+
+def bedrock_passthrough_model_id(model: str) -> str:
+    _, model_id = split_bedrock_region_path(model)
+    aws_model_id: Final = BaseAWSLLM.get_bedrock_model_id(  # pyright: ignore[reportUnknownMemberType]  # optional_params is a bare dict on this line, typing it moves the cost to three callers
+        {}, BaseAWSLLM.get_bedrock_invoke_provider(model_id), model_id
+    )
+    arn: Final = unquote(aws_model_id)
+    return CommonUtils.encode_bedrock_runtime_modelid_arn(arn) if arn.startswith("arn:") else aws_model_id
 
 
 _CONVERSE_ACTIONS: Final = frozenset({"converse", "converse-stream"})
@@ -424,12 +442,17 @@ class BedrockPassthroughConfig(BaseAWSLLM, BedrockModelInfo, BedrockEventStreamD
     ) -> Optional["CostResponseTypes"]:
         from litellm import encoding
         from litellm.types.utils import LlmProviders, ModelResponse
-        from litellm.utils import ProviderConfigManager
+        from litellm.utils import ProviderConfigManager, get_base_model_from_metadata
 
+        parser_model: Final = (
+            bedrock_capability_model(model, get_base_model_from_metadata(logging_obj.model_call_details))
+            if "invoke" in endpoint
+            else model
+        )
         if "invoke" in endpoint:
-            chat_config_model = "invoke/" + model
+            chat_config_model = "invoke/" + strip_bedrock_routing_prefix(parser_model)
         elif "converse" in endpoint:
-            chat_config_model = "converse/" + model
+            chat_config_model = "converse/" + strip_bedrock_routing_prefix(model)
         else:
             return None
 
@@ -442,7 +465,7 @@ class BedrockPassthroughConfig(BaseAWSLLM, BedrockModelInfo, BedrockEventStreamD
             raise ValueError(f"No provider config found for model: {model}")
 
         litellm_model_response: Final[ModelResponse] = provider_chat_config.transform_response(
-            model=model,
+            model=parser_model,
             messages=[{"role": "user", "content": "no-message-pass-through-endpoint"}],
             raw_response=httpx_response,
             model_response=ModelResponse(),
@@ -457,28 +480,31 @@ class BedrockPassthroughConfig(BaseAWSLLM, BedrockModelInfo, BedrockEventStreamD
         return litellm_model_response
 
     def create_stream_collector(
-        self, model: str, custom_llm_provider: str, endpoint: str
+        self, model: str, custom_llm_provider: str, endpoint: str, *, base_model: str | None = None
     ) -> PassthroughStreamCollector:
         return BedrockEventStreamCollector(
             parse_event=self._parse_message_from_event,
-            decoder=self._get_event_stream_decoder(model=model, endpoint=endpoint),
+            decoder=self._get_event_stream_decoder(model=model, endpoint=endpoint, base_model=base_model),
         )
 
-    def _get_event_stream_decoder(self, model: str, endpoint: str) -> Optional["AWSEventStreamDecoder"]:
+    def _get_event_stream_decoder(
+        self, model: str, endpoint: str, base_model: str | None
+    ) -> Optional["AWSEventStreamDecoder"]:
         from litellm.llms.bedrock.chat import get_bedrock_event_stream_decoder
         from litellm.llms.bedrock.chat.invoke_transformations.base_invoke_transformation import (
             AmazonInvokeConfig,
         )
 
         if "invoke" in endpoint:
-            invoke_provider: Final = AmazonInvokeConfig.get_bedrock_invoke_provider(model)
+            invoke_model: Final = bedrock_capability_model(model, base_model)
+            invoke_provider: Final = AmazonInvokeConfig.get_bedrock_invoke_provider(invoke_model)
             if invoke_provider is None:
                 verbose_logger.warning(
                     "Bedrock passthrough spend tracking skipped: no invoke provider for model %s", model
                 )
                 return None
             return get_bedrock_event_stream_decoder(
-                invoke_provider=invoke_provider, model=model, sync_stream=True, json_mode=False
+                invoke_provider=invoke_provider, model=invoke_model, sync_stream=True, json_mode=False
             )
         if "converse" in endpoint:
             return get_bedrock_event_stream_decoder(
