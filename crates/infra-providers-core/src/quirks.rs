@@ -77,6 +77,15 @@ pub struct QuirkError {
     pub reason: String,
 }
 
+/// A 2xx answer that is a business error envelope: the failure it stands for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BusinessFailure {
+    /// The HTTP status the failure is classified by when `class` names none.
+    pub status: u16,
+    pub class: Option<UpstreamErrorClass>,
+    pub provider_code: Option<String>,
+}
+
 /// Provider-specific usage fields named by the spec's `usage.extras` (ADR-001).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UsageExtras {
@@ -130,6 +139,22 @@ pub trait CompatQuirks: Send + Sync {
         _body: &mut serde_json::Value,
     ) -> Result<(), QuirkError> {
         Ok(())
+    }
+
+    /// The failure a 2xx body stands for when it is an error envelope and not an answer; it is
+    /// never settled as a success. Runs only where `rewrites_raw` does.
+    fn business_failure(
+        &self,
+        _cx: &QuirkCx<'_>,
+        _body: &serde_json::Value,
+    ) -> Option<BusinessFailure> {
+        None
+    }
+
+    /// Whether the upstream may answer a streamed request with one JSON body. Such an answer is
+    /// read as a business error envelope or refused, never parsed as events.
+    fn answers_stream_with_json(&self, _cx: &QuirkCx<'_>) -> bool {
+        false
     }
 
     /// Runs before the spec's `errors.rules`; `None` falls back to them.

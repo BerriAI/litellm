@@ -12,7 +12,7 @@
 //! raw rewrite that gives its output items the shape the typed protocol holds (a message or
 //! reasoning `content` object becomes a one-element list, a reasoning item gets an empty
 //! `summary`, usage gets a total); an HTTP 200 body that is a business error envelope
-//! (`success = false`) is refused as unreadable.
+//! (`success = false`) is the failure its code names (`business_failure`), never a success.
 
 use http::HeaderMap;
 use litellm_domain::router::UpstreamErrorClass;
@@ -22,7 +22,9 @@ use litellm_protocol::messages::ThinkingConfig;
 use litellm_protocol::{Extra, chat};
 use serde_json::{Map, Value, json};
 
-use super::{CompatQuirks, QuirkCx, QuirkError, QuirkReport, UpstreamRequest, chat_mut};
+use super::{
+    BusinessFailure, CompatQuirks, QuirkCx, QuirkError, QuirkReport, UpstreamRequest, chat_mut,
+};
 
 const CONTEXT_WINDOW_CODE: &str = "1261";
 const CONTENT_POLICY_CODE: &str = "1301";
@@ -139,6 +141,35 @@ impl CompatQuirks for Zai {
         Ok(())
     }
 
+    fn business_failure(&self, cx: &QuirkCx<'_>, body: &Value) -> Option<BusinessFailure> {
+        if self.schema_as_prompt
+            || cx.protocol != Protocol::Responses
+            || body.get(SUCCESS) != Some(&Value::Bool(false))
+        {
+            return None;
+        }
+        let code = body.get("code");
+        let text = match code {
+            Some(Value::String(code)) => Some(code.clone()),
+            Some(Value::Number(code)) => Some(code.to_string()),
+            _ => None,
+        };
+        let class = match text.as_deref() {
+            Some(CONTEXT_WINDOW_CODE) => Some(UpstreamErrorClass::ContextWindow),
+            Some(CONTENT_POLICY_CODE) => Some(UpstreamErrorClass::ContentPolicy),
+            _ => None,
+        };
+        Some(BusinessFailure {
+            status: envelope_status(code),
+            class,
+            provider_code: text,
+        })
+    }
+
+    fn answers_stream_with_json(&self, cx: &QuirkCx<'_>) -> bool {
+        !self.schema_as_prompt && cx.protocol == Protocol::Responses
+    }
+
     fn classify_error(
         &self,
         _cx: &QuirkCx<'_>,
@@ -160,6 +191,24 @@ impl CompatQuirks for Zai {
             CONTENT_POLICY_CODE => Some(UpstreamErrorClass::ContentPolicy),
             _ => None,
         }
+    }
+}
+
+/// The HTTP status of a business error envelope as the reference derives it: an integer code in
+/// 400..=599 is itself, a listed business code its status, anything else 500.
+fn envelope_status(code: Option<&Value>) -> u16 {
+    let Some(code) = code.and_then(Value::as_i64) else {
+        return 500;
+    };
+    if (400..=599).contains(&code) {
+        return u16::try_from(code).unwrap_or(500);
+    }
+    match code {
+        1000 | 1001 | 1003 | 1005 => 401,
+        1210..=1215 | 1221 | 1222 | 1261 | 1301 => 400,
+        1220 => 403,
+        1113 | 1302 | 1305 | 1308..=1311 | 1313..=1321 => 429,
+        _ => 500,
     }
 }
 
