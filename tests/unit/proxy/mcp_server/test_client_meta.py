@@ -68,7 +68,7 @@ def test_result_is_a_copy():
 
 
 async def _upstream_meta_for_tool_call(server: MCPServer) -> dict[str, object]:
-    received_meta: Final[list[dict[str, object]]] = []
+    received_meta: Final[list[dict[str, object]]] = []  # mutable-ok: the mock upstream records each tools/call
 
     async def respond(request: httpx2.Request) -> httpx2.Response:
         if request.method == "DELETE":
