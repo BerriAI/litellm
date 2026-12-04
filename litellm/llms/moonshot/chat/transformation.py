@@ -2,6 +2,7 @@
 Translates from OpenAI's `/v1/chat/completions` to Moonshot AI's `/v1/chat/completions`
 """
 
+import re
 from collections.abc import Coroutine, Mapping
 from typing import Final, Literal, cast, overload
 
@@ -26,7 +27,40 @@ def _reasoning_effort_string(value: object) -> str | None:
     return effort if isinstance(effort, str) else None
 
 
+_KIMI_K3: Final = re.compile(r"(?:^|[/.])kimi-k3")
+
+
+def _is_kimi_k3(model: str) -> bool:
+    return _KIMI_K3.search(model.lower()) is not None
+
+
+def _get(value: object, key: str) -> object:
+    return cast("Mapping[str, object]", value).get(key) if isinstance(value, Mapping) else None
+
+
+def _thinking_is_off(optional_params: Mapping[str, object]) -> bool:
+    return optional_params.get("reasoning_effort") == "none" or any(
+        _get(thinking, "type") == "disabled"
+        for thinking in (optional_params.get("thinking"), _get(optional_params.get("extra_body"), "thinking"))
+    )
+
+
+def _only_named_tool_required(optional_params: dict[str, object]) -> dict[str, object]:
+    """Kimi K3 answers a named tool_choice with 400 "tool_choice 'specified' is incompatible with
+    thinking enabled", so the same call is forced by offering only that tool with "required"."""
+    name: Final = _get(_get(optional_params.get("tool_choice"), "function"), "name")
+    tools: Final = optional_params.get("tools")
+    if not isinstance(name, str) or not isinstance(tools, list):
+        return optional_params
+    named_tools: Final = [tool for tool in cast("list[object]", tools) if _get(_get(tool, "function"), "name") == name]
+    if not named_tools:
+        return optional_params
+    return {**optional_params, "tools": named_tools, "tool_choice": "required"}
+
+
 class MoonshotChatConfig(OpenAIGPTConfig):
+    _named_tool_choice_conflicts_with_thinking: bool = True
+
     @overload
     def _transform_messages(
         self, messages: list[AllMessageValues], model: str, is_async: Literal[True]
@@ -102,7 +136,7 @@ class MoonshotChatConfig(OpenAIGPTConfig):
 
         Moonshot AI limitations:
         - functions parameter is not supported (use tools instead)
-        - tool_choice doesn't support "required" value
+        - tool_choice doesn't support "required" value before Kimi K3
         - kimi-thinking-preview doesn't support tool calls at all
 
         A reasoning model additionally takes `reasoning_effort`, which the OpenAI base list this
@@ -218,8 +252,10 @@ class MoonshotChatConfig(OpenAIGPTConfig):
         Returns:
             dict: The transformed request. Sent as the body of the API call.
         """
-        # Add tool_choice="required" message if needed
-        if optional_params.get("tool_choice", None) == "required":
+        if _is_kimi_k3(model):
+            if self._named_tool_choice_conflicts_with_thinking and not _thinking_is_off(optional_params):
+                optional_params = _only_named_tool_required(optional_params)
+        elif optional_params.get("tool_choice", None) == "required":
             messages = self._add_tool_choice_required_message(
                 messages=messages,
                 optional_params=optional_params,

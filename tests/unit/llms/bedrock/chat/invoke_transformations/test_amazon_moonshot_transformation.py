@@ -549,3 +549,38 @@ class TestBedrockMoonshotTransformations:
 
         # System messages should be supported
         assert "messages" in transformed
+
+
+_BEDROCK_K3_TOOLS = [
+    {"type": "function", "function": {"name": "get_time"}},
+    {"type": "function", "function": {"name": "get_weather"}},
+]
+
+
+def _bedrock_k3_request(model: str, tool_choice: object) -> dict:
+    return AmazonMoonshotConfig().transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "What's the weather?"}],
+        optional_params={"tools": _BEDROCK_K3_TOOLS, "tool_choice": tool_choice},
+        litellm_params={},
+        headers={},
+    )
+
+
+@pytest.mark.parametrize(
+    "model", ["invoke/us.moonshotai.kimi-k3", "bedrock/invoke/global.moonshotai.kimi-k3", "moonshotai.kimi-k3.1"]
+)
+def test_bedrock_kimi_k3_gets_tool_choice_required_without_an_added_user_message(model: str):
+    request = _bedrock_k3_request(model, "required")
+
+    assert request["tool_choice"] == "required"
+    assert request["messages"] == [{"role": "user", "content": "What's the weather?"}]
+
+
+def test_bedrock_kimi_k3_named_tool_choice_is_sent_as_is():
+    """Bedrock accepts a named tool_choice on K3 (observed live 2026-12-04), unlike Moonshot's own API."""
+    named = {"type": "function", "function": {"name": "get_weather"}}
+    request = _bedrock_k3_request("invoke/us.moonshotai.kimi-k3", named)
+
+    assert request["tool_choice"] == named
+    assert request["tools"] == _BEDROCK_K3_TOOLS
