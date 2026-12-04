@@ -115,7 +115,7 @@ from litellm.proxy.common_utils.cache_invalidation_pubsub import (
     evict_shared,
     publish_cache_invalidation,
 )
-from litellm.proxy.common_utils.cache_pydantic_utils import CacheCodec
+from litellm.proxy.common_utils.cache_pydantic_utils import CacheCodec, CacheData
 from litellm.proxy.common_utils.customer_usage import customer_usage_key_fields, customer_usage_requested
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
     _safe_get_request_headers,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -4476,7 +4476,13 @@ async def _with_object_permission(
         proxy_logging_obj=proxy_logging_obj,
         check_db_only=check_db_only,
     )
-    return key if permission is None else {**key, "object_permission": permission.model_dump(mode="json")}
+    return key if permission is None else {**key, "object_permission": _dump_keeping_grant_read(permission)}
+
+
+def _dump_keeping_grant_read(permission: LiteLLM_ObjectPermissionTable) -> Mapping[str, CacheData]:
+    dumped: Final = permission.model_dump(mode="json")
+    omitted: Final = "mcp_auth_profiles" in permission.model_fields_set and "mcp_auth_profiles" not in dumped
+    return {**dumped, "mcp_auth_profiles": permission.mcp_auth_profiles} if omitted else dumped
 
 
 async def _fetch_key(
@@ -4615,11 +4621,14 @@ async def get_object_permission(
     parent_otel_span: Span | None = None,
     proxy_logging_obj: ProxyLogging | None = None,
     check_db_only: bool = False,
+    *,
+    require_profile_grants: bool = False,
 ) -> LiteLLM_ObjectPermissionTable | None:
     """
     - Check if object permission id in proxy ObjectPermissionTable
     - if valid, return LiteLLM_ObjectPermissionTable object
     - if not, then raise an error
+    - ``require_profile_grants`` reads the writer, under a cache lease, when the cached row lacks the grant column
     """
     if prisma_client is None:
         raise Exception("No DB Connected. See - https://docs.litellm.ai/docs/proxy/virtual_keys")
@@ -4634,32 +4643,36 @@ async def get_object_permission(
             model_type=LiteLLM_ObjectPermissionTable,
         )
     )
-    if deserialized_perm is not None:
+    if deserialized_perm is not None and (
+        not require_profile_grants or "mcp_auth_profiles" in deserialized_perm.model_fields_set
+    ):
         return deserialized_perm
 
     # else, check db
+    use_writer: Final = check_db_only or require_profile_grants
     try:
+        lease: Final = await user_api_key_cache.lease(key) if require_profile_grants else None
         _perm_obj: Final = await bounded_db_lookup(
             ObjectPermissionRepository(prisma_client).find_by_object_permission_id(
-                object_permission_id, use_writer=check_db_only
+                object_permission_id, use_writer=use_writer
             ),
             name="object_permission",
         )
 
         if _perm_obj is None:
-            if check_db_only:
+            if use_writer:
                 raise HTTPException(status_code=403, detail="Referenced object permission does not exist")
             return None
-        await user_api_key_cache.async_set_cache(
-            key=key,
-            value=_perm_obj,
-            model_type=LiteLLM_ObjectPermissionTable,
-            ttl=get_management_object_ttl(user_api_key_cache),
-        )
+        payload: Final = _dump_keeping_grant_read(_perm_obj)
+        ttl: Final = get_management_object_ttl(user_api_key_cache)
+        if lease is None:
+            await user_api_key_cache.async_set_cache(key=key, value=payload, ttl=ttl)
+        elif not await user_api_key_cache.async_set_leased(lease, payload, ttl):
+            verbose_proxy_logger.debug("Object permission %s was evicted during its read", object_permission_id)
 
         return _perm_obj
     except Exception:
-        if check_db_only:
+        if use_writer:
             raise
         return None
 
@@ -7099,37 +7112,25 @@ async def virtual_key_max_budget_check(
             max_budget=valid_token.max_budget,
         )
 
-        ####################################
-        # collect information for alerting #
-        ####################################
-
-        user_email = None
-        # Check if the token has any user id information
-        if user_obj is not None:
-            user_email = user_obj.user_email
-
-        call_info: Final = CallInfo(
-            token=valid_token.token,
-            spend=spend,
-            max_budget=valid_token.max_budget,
-            soft_budget=valid_token.soft_budget,
-            user_id=valid_token.user_id,
-            team_id=valid_token.team_id,
-            organization_id=valid_token.org_id,
-            user_email=user_email,
-            key_alias=valid_token.key_alias,
-            event_group=Litellm_EntityType.KEY,
+        percentage_alert: Final = await virtual_key_max_budget_alert_check(
+            valid_token=valid_token.model_copy(update={"spend": spend}),
+            proxy_logging_obj=proxy_logging_obj,
+            user_obj=user_obj,
         )
-        asyncio.create_task(
-            proxy_logging_obj.budget_alerts(
-                type="token_budget",
-                user_info=call_info,
+        if percentage_alert is None:
+            call_info: Final = CallInfo(
+                token=valid_token.token,
+                spend=spend,
+                max_budget=valid_token.max_budget,
+                soft_budget=valid_token.soft_budget,
+                user_id=valid_token.user_id,
+                team_id=valid_token.team_id,
+                organization_id=valid_token.org_id,
+                user_email=user_obj.user_email if user_obj is not None else None,
+                key_alias=valid_token.key_alias,
+                event_group=Litellm_EntityType.KEY,
             )
-        )
-
-        ####################################
-        # collect information for alerting #
-        ####################################
+            asyncio.create_task(proxy_logging_obj.budget_alerts(type="token_budget", user_info=call_info))
 
         # Defense-in-depth (GHSA-2rv4-xv66-fpjg): spend >= NaN is always False,
         # so a NaN max_budget would silently disable enforcement.  Treat a
@@ -7279,7 +7280,9 @@ async def virtual_key_max_budget_alert_check(
     valid_token: UserAPIKeyAuth,
     proxy_logging_obj: ProxyLogging,
     user_obj: LiteLLM_UserTable | None = None,
-) -> None:
+    *,
+    user_email: str | None = None,
+) -> asyncio.Task[None] | None:
     """
     Triggers a budget alert if the token has reached EMAIL_BUDGET_ALERT_MAX_SPEND_ALERT_PERCENTAGE
     (default 80%) of its max budget.
@@ -7288,10 +7291,10 @@ async def virtual_key_max_budget_alert_check(
     """
 
     if valid_token.max_budget is not None and valid_token.spend is not None and valid_token.spend > 0:
-        owner_email: Final = user_obj.user_email if user_obj else None
+        owner_email: Final = user_obj.user_email if user_obj else user_email
         alert_email_config: Final[dict[str, list[str]] | None] = _merge_budget_alert_email_configs(
             global_cfg=litellm.default_key_max_budget_alert_emails,
-            per_key_cfg=(valid_token.metadata or {}).get("max_budget_alert_emails"),
+            per_key_cfg=_valid_alert_threshold_config((valid_token.metadata or {}).get("max_budget_alert_emails")),
         )
 
         if isinstance(alert_email_config, dict) and alert_email_config:
@@ -7317,7 +7320,7 @@ async def virtual_key_max_budget_alert_check(
                 event_group=Litellm_EntityType.KEY,
                 max_budget_alert_emails=alert_email_config,
             )
-            asyncio.create_task(
+            return asyncio.create_task(
                 proxy_logging_obj.budget_alerts(
                     type="max_budget_alert",
                     user_info=call_info,
@@ -7349,7 +7352,7 @@ async def virtual_key_max_budget_alert_check(
                     event_group=Litellm_EntityType.KEY,
                 )
 
-                asyncio.create_task(
+                return asyncio.create_task(
                     proxy_logging_obj.budget_alerts(
                         type="max_budget_alert",
                         user_info=call_info,
@@ -7393,7 +7396,7 @@ def team_member_max_budget_alert_check(
     proxy_logging_obj: ProxyLogging,
     spend: float,
     max_budget: float,
-) -> None:
+) -> asyncio.Task[None] | None:
     raw_config: Final = team_metadata.get(TEAM_MEMBER_MAX_BUDGET_ALERT_EMAILS_KEY) if team_metadata else None
     alert_email_config: Final = _merge_budget_alert_email_configs(
         global_cfg=None, per_key_cfg=_valid_alert_threshold_config(raw_config)
@@ -7414,7 +7417,7 @@ def team_member_max_budget_alert_check(
         event_group=Litellm_EntityType.TEAM_MEMBER,
         max_budget_alert_emails=alert_email_config,
     )
-    asyncio.create_task(proxy_logging_obj.budget_alerts(type="max_budget_alert", user_info=call_info))
+    return asyncio.create_task(proxy_logging_obj.budget_alerts(type="max_budget_alert", user_info=call_info))
 
 
 TEAM_MAX_BUDGET_ALERT_EMAILS_KEY: Final = "max_budget_alert_emails"
@@ -7459,7 +7462,7 @@ def team_max_budget_alert_check(
     max_budget: float | None,
     proxy_logging_obj: ProxyLogging,
     spend: float,
-) -> None:
+) -> asyncio.Task[None] | None:
     if max_budget is None or not math.isfinite(max_budget) or max_budget <= 0:
         return
     if spend <= 0:
@@ -7482,7 +7485,7 @@ def team_max_budget_alert_check(
         event_group=Litellm_EntityType.TEAM,
         max_budget_alert_emails=alert_email_config,
     )
-    asyncio.create_task(proxy_logging_obj.budget_alerts(type="max_budget_alert", user_info=call_info))
+    return asyncio.create_task(proxy_logging_obj.budget_alerts(type="max_budget_alert", user_info=call_info))
 
 
 _team_member_max_budget_alert_check: Final = team_member_max_budget_alert_check
@@ -7916,6 +7919,7 @@ async def _project_max_budget_check(
                 token=valid_token.token,
                 spend=project_spend,
                 max_budget=max_budget,
+                project_id=project_object.project_id,
                 user_id=valid_token.user_id,
                 team_id=valid_token.team_id,
                 team_alias=valid_token.team_alias,
@@ -7965,6 +7969,7 @@ async def _project_soft_budget_check(
                 spend=project_object.spend,
                 max_budget=None,
                 soft_budget=soft_budget,
+                project_id=project_object.project_id,
                 user_id=valid_token.user_id,
                 team_id=valid_token.team_id,
                 team_alias=valid_token.team_alias,

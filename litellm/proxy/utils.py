@@ -4615,12 +4615,15 @@ class ProxyLogging:
         if (
             not is_team_percentage_email
             and self.alerting is not None
-            and ("slack" in self.alerting or "ms_teams" in self.alerting or "webhook" in self.alerting)
+            and any(channel in self.alerting for channel in ("slack", "ms_teams", "webhook", "email"))
         ):
             if self.slack_alerting_instance is not None:
                 await self.slack_alerting_instance.budget_alerts(
                     type=type,
                     user_info=user_info,
+                    owner_email_is_dedicated=type == "max_budget_alert"
+                    and self.email_logging_instance is not None
+                    and "100" in (user_info.max_budget_alert_emails or {}),
                 )
 
         # Call email_logging_instance if:
@@ -4633,6 +4636,11 @@ class ProxyLogging:
                 type=type,
                 user_info=user_info,
             )
+            if type != "soft_budget" and user_info.soft_budget is not None:
+                await self.email_logging_instance.budget_alerts(
+                    type="soft_budget",
+                    user_info=user_info,
+                )
 
     async def alerting_handler(
         self,
@@ -4688,6 +4696,7 @@ class ProxyLogging:
                 alert_type=alert_type,
                 user_info=None,
                 alerting_metadata=alerting_metadata,
+                include_budget_email=True,
                 **extra_kwargs,
             )
         if "sentry" in self.alerting:

@@ -894,6 +894,21 @@ def _resolve_responses_api_provider_config(
     return OpenAILikeResponsesConfig()
 
 
+def _stored_response_provider_config(
+    provider: str, model: str | None, api_base: str | None
+) -> BaseResponsesAPIConfig | None:
+    provider_config: Final = ProviderConfigManager.get_provider_responses_api_config(
+        model=None, provider=provider, api_base=api_base
+    )
+    if provider_config is None or model is None:
+        return provider_config
+    model_has_native_responses: Final = (
+        ProviderConfigManager.get_provider_responses_api_config(model=model, provider=provider, api_base=api_base)
+        is not None
+    )
+    return provider_config if model_has_native_responses else None
+
+
 def _api_base_kwarg(kwargs: Mapping[str, object]) -> str | None:
     api_base: Final = kwargs.get("api_base")
     return api_base if isinstance(api_base, str) else None
@@ -2218,12 +2233,10 @@ def delete_responses(
             raise ValueError("custom_llm_provider is required but passed as None")
 
         # get provider config
-        responses_api_provider_config: Final[BaseResponsesAPIConfig | None] = (
-            ProviderConfigManager.get_provider_responses_api_config(
-                model=None,
-                provider=custom_llm_provider,
-                api_base=litellm_params.api_base,
-            )
+        responses_api_provider_config: Final[BaseResponsesAPIConfig | None] = _stored_response_provider_config(
+            provider=custom_llm_provider,
+            model=str_param(kwargs, "model"),
+            api_base=litellm_params.api_base,
         )
 
         if responses_api_provider_config is None:
@@ -2450,12 +2463,10 @@ def get_responses(
             raise ValueError("custom_llm_provider is required but passed as None")
 
         # get provider config
-        responses_api_provider_config: Final[BaseResponsesAPIConfig | None] = (
-            ProviderConfigManager.get_provider_responses_api_config(
-                model=None,
-                provider=custom_llm_provider,
-                api_base=litellm_params.api_base,
-            )
+        responses_api_provider_config: Final[BaseResponsesAPIConfig | None] = _stored_response_provider_config(
+            provider=custom_llm_provider,
+            model=str_param(kwargs, "model"),
+            api_base=litellm_params.api_base,
         )
 
         if responses_api_provider_config is None:
@@ -2643,12 +2654,10 @@ def list_input_items(
         if custom_llm_provider is None:
             raise ValueError("custom_llm_provider is required but passed as None")
 
-        responses_api_provider_config: Final[BaseResponsesAPIConfig | None] = (
-            ProviderConfigManager.get_provider_responses_api_config(
-                model=None,
-                provider=custom_llm_provider,
-                api_base=litellm_params.api_base,
-            )
+        responses_api_provider_config: Final[BaseResponsesAPIConfig | None] = _stored_response_provider_config(
+            provider=custom_llm_provider,
+            model=str_param(kwargs, "model"),
+            api_base=litellm_params.api_base,
         )
 
         if responses_api_provider_config is None:
@@ -2808,12 +2817,10 @@ def cancel_responses(
             raise ValueError("custom_llm_provider is required but passed as None")
 
         # get provider config
-        responses_api_provider_config: Final[BaseResponsesAPIConfig | None] = (
-            ProviderConfigManager.get_provider_responses_api_config(
-                model=None,
-                provider=custom_llm_provider,
-                api_base=litellm_params.api_base,
-            )
+        responses_api_provider_config: Final[BaseResponsesAPIConfig | None] = _stored_response_provider_config(
+            provider=custom_llm_provider,
+            model=str_param(kwargs, "model"),
+            api_base=litellm_params.api_base,
         )
 
         if responses_api_provider_config is None:

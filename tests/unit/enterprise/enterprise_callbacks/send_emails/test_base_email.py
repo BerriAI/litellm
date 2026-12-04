@@ -1420,6 +1420,10 @@ _BUDGET_ALERT_BRANCHES = [
         "send_soft_budget_alert_email",
         dict(soft_budget=50.0, spend=60.0),
     ),
+    (
+        "project_soft_budget", "soft_budget", "send_soft_budget_alert_email",
+        dict(soft_budget=50.0, spend=60.0, project_id="project-a"),
+    ),
 ]
 
 
@@ -1428,7 +1432,7 @@ def _budget_alert_user_info(extra: dict) -> CallInfo:
         token="hashed_key_1",
         user_id="test_user",
         user_email="owner@co.com",
-        event_group=Litellm_EntityType.KEY,
+        event_group=Litellm_EntityType.PROJECT if "project_id" in extra else Litellm_EntityType.KEY,
         **extra,
     )
 
@@ -1461,11 +1465,34 @@ async def test_budget_alert_no_duplicate_on_concurrent_crossing(
                     type=alert_type, user_info=_budget_alert_user_info(ci_kwargs)
                 ),
                 base_email_logger.budget_alerts(
-                    type=alert_type, user_info=_budget_alert_user_info(ci_kwargs)
+                    type=alert_type, user_info=_budget_alert_user_info(ci_kwargs).model_copy(
+                        update={"token": "other-key"} if "project_id" in ci_kwargs else {}
+                    )
                 ),
             )
 
     assert len(sends) == 1
+
+
+@pytest.mark.asyncio
+async def test_project_soft_budget_emails_each_user_once(base_email_logger):
+    base_email_logger.internal_usage_cache = DualCache()
+    project = dict(soft_budget=50.0, spend=60.0, project_id="project-a")
+    emailed = []
+
+    async def record(event):
+        emailed.append(event.user_id)
+
+    with mock.patch.object(base_email_logger, "send_soft_budget_alert_email", side_effect=record):
+        for user in ("alice", "bob", "alice"):
+            await base_email_logger.budget_alerts(
+                type="soft_budget",
+                user_info=_budget_alert_user_info(project).model_copy(
+                    update={"user_id": user, "user_email": None, "token": f"key-{user}"}
+                ),
+            )
+
+    assert emailed == ["alice", "bob"]
 
 
 @pytest.mark.parametrize(
