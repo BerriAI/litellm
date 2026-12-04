@@ -62,10 +62,13 @@ struct Seen {
     audio_slices: usize,
 }
 
+/// One result: its transcript, whether it is final, and its words (word, start ms, end ms).
+type RivaResult = (String, bool, Vec<(String, i32, i32)>);
+
 #[derive(Clone)]
 enum Answer {
     /// The results of the stream or of the offline response: transcript and `is_final`.
-    Results(Vec<(String, bool, Vec<(String, i32, i32)>)>),
+    Results(Vec<RivaResult>),
     Fail(Code, String),
 }
 
