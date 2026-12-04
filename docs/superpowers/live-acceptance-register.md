@@ -1058,9 +1058,9 @@ P8 的 live 欠账汇总。代码与用例已写全的行缺环境变量时 skip
 | volcengine chat | 火山方舟密钥 | `thinking.type` 的 auto 页面已读部分没有（参考实现允许），部分模型不支持 `stream_options.include_usage`，`max_tokens` 与 `max_completion_tokens` 不能同时设，输出上限是否强制（未核实） |
 | ovhcloud 转写 | OVHcloud 密钥 | 默认 `response_format` 是 `verbose_json`，用量以秒计，匿名可用但有限流（spec 的鉴权未设可选） |
 | hosted_vllm 转写与 rerank | 自建 vLLM 服务 | `/v1/audio/transcriptions` 只在 `diarized_json` 报用量，`/v1/rerank` 的 usage 结构未定义，二者按准入上界结算直到录制，非 vLLM 的服务可能两者都没有 |
-| 未实现：manus | Manus 密钥 | 鉴权头、端点、用量页面没读到（未核实），v1 文件接口已进入下线期，预签名上传的 PUT 不得带 Manus 凭据 |
+| manus（[用户裁定 2026-12-04：ruling 28] 已实现，live 待验收） | Manus 密钥 | `API_KEY` 头、`/v1/responses`、`task_mode`/`agent_profile`、`createdAt` 字段与任务状态取值（completed、failed 等）的真实字节；单元用例只验证本仓库构造的请求与假服务的应答。files 未做 |
 | 未实现：meta | Meta 密钥 | 参考实现的 `api.meta.ai` 与旧 Llama API 是两套接口，厂商页没读，待用户裁定 |
-| 未实现：chatgpt、github_copilot | 订阅账号 | 没有官方文档的后端，用户裁定不实现，保持搁置 |
+| chatgpt、github_copilot（[用户裁定 2026-12-04：ruling 28] 已实现，live 待验收） | 订阅账号 | Codex 后端与 Copilot 后端无官方文档：流式事件、`ChatGPT-Account-Id` 头是否必需、Copilot 头与 usage 形态的真实字节；microsoft_365_copilot 需要有 Copilot 许可的租户与委托 token |
 | 未实现：databricks | Databricks 工作区 | 鉴权头页面没写，流式每块都带 usage，spec 没有凭据类型字段 |
 | 未实现：dashscope 系的 rerank、img、imgedit、tts、video，minimax 的 tts 与 video | 各自密钥 | 线格式不是 OpenAI 形，引擎的视频作业只支持"同一前缀下创建与按 id 轮询"，dashscope 的轮询在 `/api/v1/tasks/{id}`，minimax 用查询参数且业务错误在 200 里，`X-DashScope-Async` 头只能整份 spec 声明，扩引擎需单独裁定 |
 | 未实现：tencent img、imgedit | 腾讯云密钥 | 签名接口（TC3-HMAC-SHA256 未核实），不是 Bearer |

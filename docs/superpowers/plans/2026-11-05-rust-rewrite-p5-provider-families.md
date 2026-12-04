@@ -885,6 +885,8 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 
 #### Task 33a: D4 chat 钩子与 OAuth 凭证（dashscope、qwen_ai_platform、qwencloud、minimax、tencent、volcengine、manus、meta、chatgpt、github_copilot、databricks）
 
+**状态回写 [用户裁定 2026-12-04：ruling 28，违背建议实现]**：chatgpt、github_copilot 已实现，每用户 device flow 连接（`/me/provider-connections`，token 与 provider、token 端点 host 绑定加密），端点固定到官方 origin（ChatGPT `auth.openai.com`；GitHub `github.com` 或 `oauth.github_enterprise_hosts` 中的 `<name>.ghe.com`，Copilot token 只从 api.github.com 换取），flow 按 provider 选择，绑定不符即要求重连、不发送 token。manus 已实现（原生 responses 适配器 `infra-providers-native::manus`，按次计价 `input_cost_per_task`，目录无价准入在所有 scope 下拒绝，usage 不默认为 0）；manus files 未做（保留 Task 33b）。用例过滤：`personal_connection_specs`、`personal_origins`、`provider_connections`、`manus`、`p5_service_units`。
+
 依赖 Task 14、16。
 
 - [ ] **Step 1: 核对并写失败测试**：BT-D 通用用例（`d4`），钩子用例 `dashscope_quirk_intl_and_cn_base_urls_and_async_task_header`、`dashscope_variants_share_the_hook_with_distinct_base_urls`、`minimax_quirk_intl_and_cn_base_urls_and_cache_control_stripped`、`tencent_quirk_thinking_payload_converted_per_model`、`volcengine_quirk_thinking_parameter_mapping`、`manus_quirk_agent_responses`、`meta_quirk_realtime_session`、`chatgpt_quirk_responses_only_provider_bridges_chat`、`github_copilot_quirk_initiator_and_vision_headers`、`github_copilot_quirk_anthropic_native_usage_normalisation`、`databricks_quirk_anthropic_thinking_json_mode_to_tool_and_cache_control_moved`，凭证用例 `chatgpt_and_github_copilot_use_the_oauth_device_token_source`、`github_copilot_uses_the_copilot_token_exchange`、`databricks_uses_the_databricks_oauth_kind`、`oauth_providers_refuse_api_key_payloads_of_the_wrong_kind`。live：`e2e::p5_d4_live::*`（chatgpt、github_copilot、databricks 为 T3，其余 T1）。
@@ -1049,6 +1051,8 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 
 **状态（2026-11-21，已回写设计"Task 36 至 43"段）**：未实现。langgraph 与 langflow 响应与 SSE 事件未确认，microsoft_365_copilot 仅委托权限（沿用推迟），databricks_agent 无用量字段文档，agentcore 是 SigV4 与 MCP 工具调用，a2a 已于 2026-11-30 裁定并实现 chat（线上方法名 `message/send` 与 `message/stream`，`SendMessage` 只作网关 A2A 路由的入站别名）；桥接 `custom_llm_provider` 与 `model=a2a/<agent>` 入口仍待接（P9 Task 30 顺延项）。
 
+**状态回写 [用户裁定 2026-12-04：ruling 28]**：microsoft_365_copilot 已实现（`infra-providers-agents::microsoft_365_copilot`），不用 client credentials，改用每用户委托 token（复用 MCP 每用户凭据机制，`CallerCredential::DelegatedOauth`），部署 URL 必须是 Graph beta 基址；用例过滤 `microsoft_365_copilot`。
+
 **Files:**
 - Create: `crates/infra-providers-agents/{Cargo.toml, src/{lib.rs, langgraph.rs, langflow.rs, microsoft_365_copilot.rs, databricks_agent.rs, a2a.rs}}`、`crates/infra-providers-aws/src/agentcore.rs`
 - Modify: 根 `Cargo.toml`、`crates/infra-providers-aws/src/lib.rs`
@@ -1205,7 +1209,7 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 | 台账行 | 裁定 | 理由 | 来源与日期 |
 |---|---|---|---|
 | perplexity | 不再实现 Sonar chat completions，改为 Agent API（`POST /v1/agent`，Responses 形，`/v1/responses` 为别名），作为独立任务，厂商给出的 `cost` 只记录，不参与结算（OD-15） | Sonar Chat Completions 支持已在 2026-09-27 结束，同步与流式请求被厂商改写为 Agent API 请求，异步 Sonar 请求不再支持。Agent API 的输出是类型化的 `output` 数组而不是 `choices`，用量字段为 `input_tokens`、`output_tokens`、`total_tokens` 加 `tool_calls_details`，输出上限不在请求字段中，不能声明被强制，工具调用计费需要单独的单位声明，流式事件名未核实 | `docs.perplexity.ai/docs/agent-api/migrate-from-sonar`、`docs.perplexity.ai/docs/agent-api/quickstart`，2026-11-15 |
-| microsoft_365_copilot | 推迟 | Copilot Chat API 只支持委托权限（工作或学校账号），"Application: Not supported"，而计划的 Graph 令牌来自 `ClientCredentialsAuth`（应用流），应用令牌调不通。需要委托用户令牌，是另一种凭证类型和按终端用户身份的问题。接口在 `/beta`，页面标注预览，不支持生产 | `learn.microsoft.com/en-us/microsoft-365/copilot/extensibility/api/ai-services/chat/copilotconversation-chat` 与同目录 `overview`，页面日期 2025-09-26 与 2026-06-18，核对 2026-11-15 |
+| microsoft_365_copilot | 已实现（[用户裁定 2026-12-04：ruling 28] 每用户委托 token，复用 MCP 每用户凭据） | Copilot Chat API 只支持委托权限（工作或学校账号），"Application: Not supported"，而计划的 Graph 令牌来自 `ClientCredentialsAuth`（应用流），应用令牌调不通。需要委托用户令牌，是另一种凭证类型和按终端用户身份的问题。接口在 `/beta`，页面标注预览，不支持生产 | `learn.microsoft.com/en-us/microsoft-365/copilot/extensibility/api/ai-services/chat/copilotconversation-chat` 与同目录 `overview`，页面日期 2025-09-26 与 2026-06-18，核对 2026-11-15 |
 | google_pse | 推迟 | Custom Search JSON API 对新客户关闭，计划于 2027-01-01 下线，Google 指向 Vertex AI Search。新客户关闭日期与下线日期来自多篇厂商博客（商业利益相关），未在 Google 自己的概览页核实 | 搜索结果（非厂商一手来源），`developers.google.com/custom-search/v1/reference/rest/v1/cse/list` 只给出接口参数，核对 2026-11-15 |
 | duckduckgo | 推迟 | 没有官方的结果列表式网页搜索 API，官方免费接口只有 Instant Answer API（`api.duckduckgo.com`，返回即时答案框，文档描述为不再维护），改写前网关的 duckduckgo 用哪个后端未核实 | 搜索结果（`apis.io/apis/duckduckgo/duckduckgo-instant-answers-api/`，非厂商一手来源），核对 2026-11-15 |
 | hosted_vllm 的 video、files、images（含 imgedit） | 推迟，不声明这些端点 | vLLM 文档的 OpenAI 兼容服务列表只有 Completions、Chat、Chat batch、Responses、Embeddings、Transcriptions、Translations，没有 `/v1/videos`、`/v1/files`、图像端点，上游不存在可对照的线格式 | `docs.vllm.ai/en/latest/serving/online_serving/openai_compatible_server/`，2026-11-15 |
@@ -1467,7 +1471,7 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 | `amazon_nova` | chat | Bearer | spec + quirks | Task 30（D1） | T1 | 无 |
 | `baseten` | chat, model_info | Bearer（`Api-Key`） | spec + quirks | Task 31（D2） | T1 | 无 |
 | `bigmodel` | chat, msg, resp | Bearer / x-api-key | spec + quirks（zai 子类） | Task 30（D1） | T1 | 无 |
-| `chatgpt` | resp, chat（经 resp） | OAuth device flow（ChatGPT 订阅） | spec + quirks | Task 33（D4） | T3 | 无 |
+| `chatgpt` | resp（仅流式） | 每用户 OAuth device flow（ChatGPT 订阅，[用户裁定 2026-12-04：ruling 28]） | spec + quirks | Task 33（D4） | T3 | 无 |
 | `clarifai` | chat, model_info | Bearer（PAT） | spec + quirks | Task 31（D2） | T1 | 无 |
 | `cloudflare` | chat, dec, extr | Bearer（account 级 URL） | spec + quirks | Task 32（D3） | T1 | dec 归 P9、extr 归 P9（§8.23.3） |
 | `codestral` | chat（mistral 形）, tc（FIM） | Bearer | spec + quirks | Task 32（D3） | T1 | 无 |
@@ -1481,14 +1485,14 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 | `edenai` | chat, msg, resp, emb, img, stt, tts, video, model_info | Bearer | spec + quirks | Task 32（D3） | T1 | 无 |
 | `fireworks_ai` | chat, tc, resp, emb, rerank, dec, model_info | Bearer | P3 样板已实现 | P3、Task 18（S1） | T1 | dec 归 P9 |
 | `friendliai` | chat | Bearer | spec + quirks | Task 30（D1） | T1 | 无 |
-| `github_copilot` | chat, msg（Claude）, resp, emb | OAuth device flow（GitHub）→ Copilot token | spec + quirks | Task 33（D4） | T3 | 无 |
+| `github_copilot` | chat, resp | 每用户 OAuth device flow（GitHub）→ Copilot token（[用户裁定 2026-12-04：ruling 28]） | spec + quirks | Task 33（D4） | T3 | 无 |
 | `groq` | chat, stt, tts | Bearer | P3 样板已实现 | P3、Task 18（S1） | T1 | 无 |
 | `heroku` | chat | Bearer | spec + quirks | Task 30（D1） | T1 | 无 |
 | `hosted_vllm` | chat, resp, emb, rerank, stt, imgedit, video, files, dec, pt, model_info | Bearer（可选） | spec + quirks | Task 31（D2） | T0 | dec 归 P9、pt 归 P4 Task 24-26 |
 | `huggingface` | chat, emb, rerank | Bearer | spec + quirks | Task 31（D2） | T1 | 无 |
 | `lemonade` | chat, model_info | Bearer（可选） | spec + quirks | Task 31（D2） | T0 | 无 |
 | `litellm_proxy` | chat, resp, img, imgedit, skills, model_info | Bearer | spec + quirks | Task 31（D2） | T0 | skills 归 P9 |
-| `manus` | resp, files | Bearer | spec + quirks | Task 33（D4） | T1 | 无 |
+| `manus` | resp（files 未做） | `API_KEY` 头 | 原生（infra-providers-native，按次 `input_cost_per_task`，[用户裁定 2026-12-04：ruling 28]） | Task 33（D4） | T1 | 无 |
 | `meta` | chat, resp, msg, rt | Bearer | spec + quirks | Task 33（D4） | T1 | 无 |
 | `minimax` | chat, msg, tts, video | Bearer | spec + quirks | Task 33（D4） | T1 | 无 |
 | `mistral` | chat, emb, stt, tts, ocr, batch, files, mod | Bearer | P3 样板已实现 | P3、Task 18（S1）、Task 19（S2） | T1 | 无 |
@@ -1597,7 +1601,7 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 | `langgraph` | chat（runs/stream SSE） | Bearer | 适配器 agents | Task 40（G3） | T0 | 无 |
 | `laya` | dec | Bearer | 不实现（承接 P9） | P9（decisions，P4 OD-3），P5 不实现 | - | dec 归 P9 |
 | `linkup` | search | Bearer | 适配器 search | Task 41（G4） | T1 | 无 |
-| `microsoft_365_copilot` | chat（Graph conversation，fake stream） | Azure AD（Graph） | 适配器 agents | Task 40（G3） | T3 | 无 |
+| `microsoft_365_copilot` | chat（Graph conversation，fake stream） | 每用户委托 OAuth（MCP 每用户凭据，[用户裁定 2026-12-04：ruling 28]） | 适配器 agents | Task 40（G3） | T3 | 无 |
 | `milvus` | vs | Bearer | 适配器 vector | Task 43（G6） | T0 | 无 |
 | `mongodb` | vs | Bearer（sidecar） | 适配器 vector | Task 43（G6） | T0 | 无 |
 | `nace` | dec | Bearer | 不实现（承接 P9） | P9（decisions，P4 OD-3），P5 不实现 | - | dec 归 P9 |
