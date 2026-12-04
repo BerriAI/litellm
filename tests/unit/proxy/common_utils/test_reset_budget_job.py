@@ -766,12 +766,7 @@ def test_a_key_default_tier_expiring_resets_only_the_unlinked_customers_that_spe
             _unlinked_enduser("customer-spruce"),
         ]
     )
-    invalidated: Final[list[str]] = []
-    monkeypatch.setattr(
-        ResetBudgetJob,
-        "_invalidate_caches",
-        staticmethod(lambda counter_keys, cache_keys: _async_value(invalidated.extend(counter_keys))),
-    )
+    counter_cache: Final = _make_counter_invalidation_job(monkeypatch)
 
     asyncio.run(reset_budget_job.reset_budget_for_litellm_budget_table())
 
@@ -788,8 +783,7 @@ def test_a_key_default_tier_expiring_resets_only_the_unlinked_customers_that_spe
             "data": {"spend": 0},
         }
     ]
-    assert invalidated
-    assert all("customer-spruce" in counter_key for counter_key in invalidated)
+    assert counter_cache.deleted() == {"spend:end_user:customer-spruce", "spend:committed:end_user:customer-spruce"}
 
 
 def test_a_key_default_tier_expiring_writes_nothing_when_no_unlinked_customer_spent_through_its_keys(
