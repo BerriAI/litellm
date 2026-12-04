@@ -20,7 +20,7 @@
     "request_tags": "[]",
     "end_user": "",
     "api_base": "",
-    "model_group": "",
+    "model_group": "gpt-4o",
     "model_id": "",
     "requester_ip_address": null,
     "custom_llm_provider": "openai",

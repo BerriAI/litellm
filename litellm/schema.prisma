@@ -303,11 +303,13 @@ model LiteLLM_AgentIdentity {
   tenant_id String
   client_id String
   service_principal_id String?
+  workload_principal_id String?
   required_roles String[] @default([])
   required_scopes String[] @default(["user_impersonation"])
   revision String @default(uuid())
   last_authenticated_at DateTime?
   @@unique([provider, tenant_id, client_id])
+  @@unique([provider, tenant_id, workload_principal_id], map: "LiteLLM_AgentIdentity_provider_tenant_workload_principal_key")
   @@unique([issuer, service_principal_id])
 }
 
