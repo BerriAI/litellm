@@ -11,7 +11,8 @@ use std::sync::Arc;
 
 use litellm_domain::cache::BreakpointDialect;
 use litellm_domain::cache::prefix::{
-    CacheObservation, ObservedUsage, live_observation, observation_to_record, prompt_prefix,
+    CacheObservation, ObservedUsage, cache_plan, live_observation, observation_to_record,
+    prompt_prefix,
 };
 use litellm_domain::ids::ModelGroupId;
 use litellm_domain::usage::Usage;
@@ -80,6 +81,18 @@ impl PromptCacheObservations {
         match observation_to_record(&prefix, usage, times, previous.as_ref()) {
             Some(observation) => self.store.record(scope, &observation).await,
             None => Ok(()),
+        }
+    }
+
+    /// The lifetime of the single breakpoint of `body` and the request that ends there (the blocks
+    /// up to the breakpoint), for a token count of the prefix; `None` when `body` has not exactly
+    /// one breakpoint or cannot be planned.
+    pub fn prefix_request(&self, body: &Value) -> Option<(u32, Value)> {
+        let key = self.keys.first()?;
+        let plan = cache_plan(body, key).ok()?;
+        match plan.breakpoints.as_slice() {
+            [only] => Some((only.ttl_seconds, only.prefix_body.clone())),
+            _ => None,
         }
     }
 

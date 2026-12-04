@@ -3,6 +3,7 @@
 //! classifier calls that may follow live in the application layer.
 
 pub mod breaker;
+pub mod cache_cost;
 pub mod calibration;
 pub mod capability;
 pub mod classify;

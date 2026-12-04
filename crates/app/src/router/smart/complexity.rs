@@ -42,6 +42,7 @@ use ulid::Ulid;
 
 use crate::auth::Principal;
 use crate::config::Snapshot;
+use crate::inference::PromptCacheObservations;
 
 use self::classification::{Classified, Conversation, classify};
 use self::classifier::Classifiers;
@@ -52,6 +53,7 @@ use super::adaptive::{AdaptiveCellSource, MODEL_HEADER, prefs_of};
 use super::affinity::is_stand_in;
 use super::hook::{SmartCtx, SmartError, SmartStrategy, StrategyDecision, resolve_target};
 
+pub mod cache_aware;
 pub mod classification;
 pub mod classifier;
 pub mod compaction;
@@ -79,6 +81,7 @@ pub struct ComplexityStrategy {
     sessions: Option<SessionStates>,
     adaptive: Option<Arc<dyn AdaptiveCellSource>>,
     semantic: Option<SemanticKeywords>,
+    prompt_cache: Option<Arc<PromptCacheObservations>>,
     compiled: Mutex<HashMap<(RouterProfileId, u64), Arc<Compiled>>>,
     keyword_vectors: Mutex<KeywordVectors>,
     draws: Mutex<SplitMix64>,
@@ -92,6 +95,7 @@ impl Default for ComplexityStrategy {
             sessions: None,
             adaptive: None,
             semantic: None,
+            prompt_cache: None,
             compiled: Mutex::new(HashMap::new()),
             keyword_vectors: Mutex::new(HashMap::new()),
             draws: Mutex::new(SplitMix64(Ulid::new().random() as u64)),
@@ -138,6 +142,16 @@ impl ComplexityStrategy {
         timeout: Duration,
     ) -> ComplexityStrategy {
         self.semantic = Some(SemanticKeywords { embedder, timeout });
+        self
+    }
+
+    /// The observations of what each deployment's prompt cache holds for a caller, read by
+    /// `cache_aware_routing`. Without them no profile routes on cache cost.
+    pub fn with_prompt_cache(
+        mut self,
+        observations: Arc<PromptCacheObservations>,
+    ) -> ComplexityStrategy {
+        self.prompt_cache = Some(observations);
         self
     }
 
@@ -640,6 +654,23 @@ impl SmartStrategy for ComplexityStrategy {
                     headers.push((MODEL_HEADER.to_owned(), model.clone()));
                     placed.group = model;
                     placed.tier = Some(model_tier);
+                }
+            }
+            if let Some(observations) = self.prompt_cache.as_deref() {
+                let selection = cache_aware::Selection {
+                    cx,
+                    env: self.env.as_ref(),
+                    observations,
+                    cfg,
+                    ladder: &ladder,
+                    pools: &pools,
+                    facts: &group_facts_of,
+                    has_images: input.has_images,
+                };
+                if let Some(switch) = cache_aware::cheaper_model(&selection, &placed).await {
+                    placed.group = switch.group;
+                    placed.tier = Some(switch.tier);
+                    placed.cause = Cause::PromptCacheCost;
                 }
             }
             let mut params = placed
