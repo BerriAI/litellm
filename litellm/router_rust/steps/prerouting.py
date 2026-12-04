@@ -1178,9 +1178,14 @@ class PreRouter:
     def _effort_none_pin_breaks_clear_thinking_edits(
         self, model: str, request_kwargs: Mapping[str, object], max_tokens: object
     ) -> bool:
-        from litellm.llms.anthropic.common_utils import effort_none_pin_drops_clear_thinking_edits
+        from litellm.llms.anthropic.common_utils import (
+            effort_none_pin_drops_clear_thinking_edits,
+            has_clear_thinking_edit,
+        )
         from litellm.router_rust.invoke.shaping import deployment_upstream
 
+        if not has_clear_thinking_edit(request_kwargs):
+            return False
         deployments: Final = self._hosted._core_get_model_list(model_name=model) or ()  # pyright: ignore[reportPrivateUsage]  # the host registry's lookup
         upstreams: Final = (deployment_upstream(deployment, model, self._host) for deployment in deployments)
         return any(

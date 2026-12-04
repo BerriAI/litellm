@@ -9,6 +9,7 @@ Claude Code session binding's guards.
 """
 
 import asyncio
+import logging
 import time
 from collections.abc import Mapping
 from typing import Final
@@ -410,14 +411,15 @@ ADAPTIVE: Final = {"thinking": {"type": "adaptive"}}
         pytest.param((SONNET_4_6,), "low", ADAPTIVE, True, id="low-keeps-thinking-on"),
         pytest.param(("anthropic/claude-fable-5",), "none", ADAPTIVE, True, id="always-on-model-still-thinks"),
         pytest.param(("anthropic/claude-sonnet-5-5",), "none", ADAPTIVE, False, id="none-maps-to-between-tools"),
-        pytest.param((BEDROCK_INVOKE_SONNET_4_6,), "none", ADAPTIVE, True, id="bedrock-invoke-turns-thinking-back-on"),
+        pytest.param((BEDROCK_INVOKE_SONNET_4_6,), "none", ADAPTIVE, False, id="bedrock-invoke-follows-the-pin"),
+        pytest.param(("bedrock_mantle/claude-sonnet-4-6",), "none", ADAPTIVE, False, id="bedrock-mantle-follows-the-pin"),
         pytest.param(("openai/gpt-5.6",), "none", ADAPTIVE, True, id="provider-without-the-edit"),
         pytest.param(
-            (BEDROCK_INVOKE_SONNET_4_6, SONNET_4_6), "none", ADAPTIVE, False, id="one-deployment-would-reject-the-edit"
+            (BEDROCK_INVOKE_SONNET_4_6, "anthropic/claude-fable-5"), "none", ADAPTIVE, False, id="one-deployment-stops-thinking"
         ),
     ],
 )
-async def test_a_tier_pinning_effort_none_removes_the_clear_thinking_edit_only_where_a_deployment_would_reject_it(
+async def test_a_tier_pinning_effort_none_removes_the_clear_thinking_edit_where_a_deployment_stops_thinking(
     make_core: MakeCore,
     small_models: tuple[str, ...],
     reasoning_effort: str,
@@ -440,6 +442,31 @@ async def test_a_tier_pinning_effort_none_removes_the_clear_thinking_edit_only_w
     assert request["context_management"] == {
         "edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT] if keeps_edit else [CLEAR_TOOL_USES_EDIT]
     }
+
+
+@pytest.mark.asyncio
+async def test_a_tier_pinning_effort_none_logs_the_clear_thinking_removal_once(
+    make_core: MakeCore, caplog: pytest.LogCaptureFixture
+) -> None:
+    core: Final = make_core(
+        model_list=[
+            deployment("small", "s0", model=SONNET_4_6),
+            deployment("big", "b"),
+            _complexity_router(tiers=_pinned(reasoning_effort="none")),
+        ]
+    )
+    request: Final[dict[str, object]] = {
+        **ADAPTIVE,
+        "context_management": {"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]},
+    }
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"), caplog.at_level(logging.WARNING, logger="LiteLLM Router"):
+        await core.select("smart", request, messages=MESSAGES)  # pyright: ignore[reportCallIssue]
+
+    removals: Final = tuple(
+        record.getMessage() for record in caplog.records if "removed the clear_thinking" in record.getMessage()
+    )
+    assert request["context_management"] == {"edits": [CLEAR_TOOL_USES_EDIT]}
+    assert len(removals) == 1, removals
 
 
 @pytest.mark.asyncio

@@ -1,3 +1,4 @@
+import logging
 from typing import Final
 
 import pytest
@@ -484,6 +485,49 @@ def test_client_disabled_thinking_drops_clear_thinking_edit_with_drop_params(mod
 
     assert result["thinking"] == {"type": "disabled"}
     assert result["context_management"] == {"edits": [CLEAR_TOOL_USES_EDIT]}
+
+
+@pytest.mark.parametrize(
+    ("model", "thinking_params", "suggests_the_flag"),
+    [
+        pytest.param(
+            "claude-sonnet-4-6",
+            {"thinking": {"type": "adaptive"}, "reasoning_effort": "none"},
+            False,
+            id="effort-none-turns-thinking-off",
+        ),
+        pytest.param(
+            "claude-3-5-haiku-latest",
+            {"thinking": {"type": "adaptive"}},
+            True,
+            id="litellm-drops-unsupported-thinking",
+        ),
+    ],
+)
+def test_clear_thinking_removal_warning_suggests_thinking_on_by_default_only_without_an_effort(
+    model: str,
+    thinking_params: dict[str, object],
+    suggests_the_flag: bool,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        result: Final = _transform(
+            model,
+            {
+                "max_tokens": 8192,
+                **thinking_params,
+                "context_management": {"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]},
+            },
+        )
+
+    removals: Final = tuple(
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("litellm removed the clear_thinking")
+    )
+    assert result["context_management"] == {"edits": [CLEAR_TOOL_USES_EDIT]}
+    assert len(removals) == 1, removals
+    assert ("thinking_on_by_default" in removals[0]) is suggests_the_flag
 
 
 def test_effort_turning_disabled_thinking_back_on_keeps_clear_thinking_edit_with_drop_params() -> None:

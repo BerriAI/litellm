@@ -161,6 +161,8 @@ class BigModelMessagesConfig(OpenAILikeAnthropicMessagesConfig):
         max_tokens: int | None,
         custom_llm_provider: str,
         drop_params: bool = False,
+        *,
+        warn_on_edit_removal: bool = True,
     ) -> None:
         return None
 

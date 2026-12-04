@@ -2489,20 +2489,26 @@ def drop_clear_thinking_edits_for_model(
     params: MutableMapping[str, object],  # mutable-ok: edits in place
     model: str,
     custom_llm_provider: str,
+    *,
+    warn: bool = True,
+    effort_decided: bool = False,
 ) -> None:
     if (
-        not _has_clear_thinking_edit(params)
+        not has_clear_thinking_edit(params)
         or _thinking_keeps_clear_thinking_edits(params, model, custom_llm_provider)
         or not drop_clear_thinking_edits(params)
     ):
         return
+    if not warn:
+        return
+    model_default_decided: Final = not effort_decided and "thinking" not in params and "reasoning_effort" not in params
     litellm.verbose_logger.warning(
         "litellm removed the clear_thinking context-management edit for model %s because the request goes out with "
         "thinking off.%s",
         model,
-        ""
-        if "thinking" in params
-        else " If this model thinks by default, set model_info.thinking_on_by_default to true to keep the edit.",
+        " If this model thinks by default, set model_info.thinking_on_by_default to true to keep the edit."
+        if model_default_decided
+        else "",
     )
 
 
@@ -2519,7 +2525,7 @@ def drop_clear_thinking_edits_for_dropped_thinking(
     model: str,
     custom_llm_provider: str,
 ) -> None:
-    if not _has_clear_thinking_edit(params) or _effort_decides_thinking(params, model, custom_llm_provider):
+    if not has_clear_thinking_edit(params) or _effort_decides_thinking(params, model, custom_llm_provider):
         return
     drop_clear_thinking_edits_for_model(params, model, custom_llm_provider)
 
@@ -2527,7 +2533,7 @@ def drop_clear_thinking_edits_for_dropped_thinking(
 def effort_none_pin_drops_clear_thinking_edits(
     model: str, custom_llm_provider: str, request_params: Mapping[str, object], max_tokens: object
 ) -> bool:
-    if not _has_clear_thinking_edit(request_params) or not AnthropicModelInfo.will_think(
+    if not has_clear_thinking_edit(request_params) or not AnthropicModelInfo.will_think(
         model, custom_llm_provider, request_params
     ):
         return False
@@ -2538,7 +2544,9 @@ def effort_none_pin_drops_clear_thinking_edits(
     from litellm.utils import ProviderConfigManager
 
     config: Final = ProviderConfigManager.get_provider_anthropic_messages_config(model=model, provider=provider)
-    return isinstance(config, AnthropicMessagesConfig) and not config.keeps_clear_thinking_edits_under_effort_none(
+    return isinstance(
+        config, AnthropicMessagesConfig
+    ) and not AnthropicMessagesConfig().keeps_clear_thinking_edits_under_effort_none(
         request_params["context_management"],
         model,
         custom_llm_provider,
@@ -2557,7 +2565,7 @@ def _effort_decides_thinking(params: Mapping[str, object], model: str, custom_ll
     ) and not AnthropicConfig.model_supports_effort_param(model, custom_llm_provider)
 
 
-def _has_clear_thinking_edit(params: Mapping[str, object] | Mapping[object, object]) -> bool:
+def has_clear_thinking_edit(params: Mapping[str, object] | Mapping[object, object]) -> bool:
     raw_context_management: Final = params.get("context_management")
     if not isinstance(raw_context_management, dict):
         return False
@@ -2647,13 +2655,13 @@ def strip_thinking_blocks_from_anthropic_messages_request_dict(
     msgs: Final = data.get("messages")
     if isinstance(msgs, list):
         data["messages"] = strip_thinking_blocks_from_anthropic_messages(msgs)
-    if not _has_clear_thinking_edit(data):
+    if not has_clear_thinking_edit(data):
         data.pop("thinking", None)
 
 
 def strips_thinking_from_anthropic_messages_request(request_body: Mapping[object, object]) -> bool:
     messages: Final = as_object_list(request_body.get("messages"))
-    drops_thinking: Final = "thinking" in request_body and not _has_clear_thinking_edit(request_body)
+    drops_thinking: Final = "thinking" in request_body and not has_clear_thinking_edit(request_body)
     return drops_thinking or (
         messages is not None and strip_thinking_blocks_from_anthropic_messages(messages) != messages
     )
