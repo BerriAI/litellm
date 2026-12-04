@@ -647,6 +647,26 @@ impl<S: AgentSealer> AgentRepo for PgAgentRepo<S> {
         tx.commit().await.map_err(db)
     }
 
+    async fn record_discovery(
+        &self,
+        entry: &AuditEntry,
+        org: Option<OrgId>,
+        origin: &str,
+        details: &Value,
+    ) -> Result<(), AgentRepoError> {
+        let mut conn = self.pool.acquire().await.map_err(db)?;
+        let what = Audited {
+            action: "agent.discover",
+            target_kind: "agent_card",
+            target_id: origin.to_owned(),
+            org,
+            team: None,
+        };
+        write_audit_details(&mut conn, entry, what, details)
+            .await
+            .map_err(db)
+    }
+
     async fn grant(
         &self,
         entry: &AuditEntry,

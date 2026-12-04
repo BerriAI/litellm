@@ -704,6 +704,21 @@ where
         };
         for path in CARD_PATHS {
             if let Some(card) = self.fetch_card(&base, path, query, network).await {
+                // One audit row per successful discovery (user ruling 2026-12-04); a refused or
+                // failed discovery writes none. The card is not returned when the row cannot be
+                // written.
+                let details = json!({
+                    "path": path,
+                    "allow_private_network": request.allow_private_network,
+                });
+                self.repo
+                    .record_discovery(
+                        &self.audit(actor),
+                        request.org,
+                        &base.origin().ascii_serialization(),
+                        &details,
+                    )
+                    .await?;
                 return Ok(card);
             }
         }

@@ -1323,6 +1323,7 @@ fn draft_oauth<S: ServerOpsFlows>(
             lock_ttl: LOCK_TTL,
             lock_poll: LOCK_POLL,
         },
+        Arc::new(PgAuditSink::new(pools)),
     ));
     let router = mcp_server_ops::draft_oauth_router(
         identity.admin_auth(),

@@ -22,6 +22,7 @@ use litellm_domain::ids::DeploymentId;
 use litellm_domain::router::policy::K8sEndpoint;
 use litellm_infra_http::{HttpAgentOutbound, HttpClients, HttpConfig};
 use litellm_infra_postgres::admin_models::PgModelAdminRepo;
+use litellm_infra_postgres::audit::PgAuditSink;
 use litellm_infra_postgres::billing::{BillingConfig, PgBillingRepo};
 use litellm_infra_postgres::health_checks::PgHealthChecks;
 use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
@@ -155,6 +156,7 @@ pub(in crate::http_identity) fn health_routes<Au: AdminAuthority>(
         pods: FixedPods,
         limiter: RedisManualCheckGate::new(base.client.clone(), KeySpace::new(base.redis.prefix())),
         redactor: SecretRedactor::new(DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH).unwrap(),
+        audit: Arc::new(PgAuditSink::new(&base.pools)),
     });
     litellm_api_http::admin::health::router(auth, Arc::new(service), edge)
 }
