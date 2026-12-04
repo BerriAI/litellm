@@ -1,0 +1,114 @@
+# The agent registry (design §8.23.7) over the rig of `admin_collab_agents`: the administrator of
+# the fixture organization registers an agent with a kill switch, changes it under the version last
+# read, fires the kill switch (the rig's outbound client acknowledges it), grants it to the fixture
+# team and takes the grant back, discovers a card (a read: no audit row), issues a key that acts as
+# the agent, binds it to an identity issuer the organization trusts and unbinds it, and deletes it.
+# The first platform administrator registers a gateway-wide agent and makes it public. Every write
+# is one audit row that names the agent (or, for the key, the key) and the user who acted.
+
+[[step]]
+method = "GET"
+path = "/admin/v1/me"
+status = 200
+audit_rows = 0
+capture = { agents_user = "user_id" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/agents"
+body = { owner_org_id = "${org}", name = "samples-agent", card = { name = "samples-agent", description = "an agent of the samples", skills = [] }, backend_kind = "a2a", backend_url = "https://agent.example.com/", kill_switch = { url = "https://hooks.example.com/stop", method = "POST" } }
+status = 201
+audit_rows = 1
+audit = { action = "agent.create", target_kind = "agent", actor_kind = "user", actor_id = "${agents_user}" }
+capture = { agent = "id", agent_version = "version" }
+
+[[step]]
+method = "PUT"
+path = "/admin/v1/agents/${agent}"
+if_match = "${agent_version}"
+body = { name = "samples-agent-renamed", card = { name = "samples-agent-renamed", description = "an agent of the samples", skills = [] }, backend_kind = "a2a", backend_url = "https://agent.example.com/", kill_switch = { url = "https://hooks.example.com/stop", method = "POST" } }
+status = 200
+audit_rows = 1
+audit = { action = "agent.update", target_kind = "agent", target_id = "${agent}", actor_kind = "user", actor_id = "${agents_user}" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/agents/${agent}/kill-switch"
+body = {}
+status = 200
+audit_rows = 1
+audit = { action = "agent.kill_switch_fired", target_kind = "agent", target_id = "${agent}", actor_kind = "user", actor_id = "${agents_user}" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/agents/discover"
+body = { org_id = "${org}", url = "https://remote.example.com/" }
+status = 200
+audit_rows = 0
+
+[[step]]
+method = "POST"
+path = "/admin/v1/agents/${agent}/grants"
+body = { kind = "team", id = "${team}" }
+status = 201
+audit_rows = 1
+audit = { action = "agent.grant", target_kind = "agent", target_id = "${agent}", actor_kind = "user", actor_id = "${agents_user}" }
+capture = { agent_grant = "id" }
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/agents/${agent}/grants/${agent_grant}"
+status = 204
+audit_rows = 1
+audit = { action = "agent.grant_revoke", target_kind = "agent", target_id = "${agent}", actor_kind = "user", actor_id = "${agents_user}" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/agents/${agent}/keys"
+headers = { idempotency-key = "agents-key" }
+body = { team_id = "${team}", name = "samples-agent-key", scopes = ["inference"] }
+status = 201
+audit_rows = 1
+audit = { action = "key.create", target_kind = "key", actor_kind = "user", actor_id = "${agents_user}" }
+
+[[step]]
+method = "PUT"
+path = "/admin/v1/agents/${agent}/identity"
+body = { provider = "entra", issuer = "https://login.example.test/org-tenant/v2.0", tenant_id = "samples-tenant", client_id = "samples-client", service_principal_id = "samples-service-principal", required_roles = ["Agent.Invoke"], required_scopes = [] }
+status = 200
+audit_rows = 1
+audit = { action = "agent.identity.bind", target_kind = "agent", target_id = "${agent}", actor_kind = "user", actor_id = "${agents_user}" }
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/agents/${agent}/identity"
+status = 204
+audit_rows = 1
+audit = { action = "agent.identity.unbind", target_kind = "agent", target_id = "${agent}", actor_kind = "user", actor_id = "${agents_user}" }
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/agents/${agent}"
+status = 204
+audit_rows = 1
+audit = { action = "agent.delete", target_kind = "agent", target_id = "${agent}", actor_kind = "user", actor_id = "${agents_user}" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/agents"
+caller = "platform"
+body = { name = "samples-global-agent", card = { name = "samples-global-agent", description = "a gateway-wide agent of the samples", skills = [] }, backend_kind = "a2a", backend_url = "https://global-agent.example.com/" }
+status = 201
+audit_rows = 1
+audit = { action = "agent.create", target_kind = "agent", actor_kind = "user", actor_id = "${platform_user}" }
+capture = { global_agent = "id", global_agent_version = "version" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/agents/${global_agent}/make-public"
+caller = "platform"
+if_match = "${global_agent_version}"
+body = {}
+status = 200
+audit_rows = 1
+audit = { action = "agent.make_public", target_kind = "agent", target_id = "${global_agent}", actor_kind = "user", actor_id = "${platform_user}" }
