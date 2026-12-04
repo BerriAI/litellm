@@ -54,6 +54,7 @@ use super::hook::{SmartCtx, SmartError, SmartStrategy, StrategyDecision, resolve
 
 pub mod classification;
 pub mod classifier;
+pub mod compaction;
 pub mod facts;
 pub mod session;
 
@@ -442,15 +443,6 @@ fn explicit_output_caps(target: &TierTarget) -> Vec<u64> {
     }
 }
 
-/// The smallest positive output limit the caller sent under any of its three names.
-fn callers_output_cap(body: &Value) -> Option<u64> {
-    ["max_tokens", "max_completion_tokens", "max_output_tokens"]
-        .iter()
-        .filter_map(|key| body.get(*key).and_then(Value::as_u64))
-        .filter(|cap| *cap > 0)
-        .min()
-}
-
 fn decision_of(placed: &Placed, classified: &Classified, params: TierParams) -> StrategyDecision {
     let mut decision = StrategyDecision::to(placed.group.clone(), placed.cause);
     decision.tier = placed.tier.clone();
@@ -661,11 +653,36 @@ impl SmartStrategy for ComplexityStrategy {
                     .and_then(|found| found.output_ceiling);
                 params.max_tokens = tier_output_cap(
                     cfg.max_tokens_from_tier_model,
-                    callers_output_cap(cx.body),
+                    cx.caller_max_tokens,
                     ceiling,
                 )
                 .and_then(|cap| u32::try_from(cap).ok());
             }
+            let rewritten_body = match (cfg.context_compaction.as_ref(), self.classifiers.as_ref())
+            {
+                (Some(compaction_cfg), Some(classifiers)) => {
+                    let placed_facts = group_facts_of.get(&placed.group);
+                    let candidates = self.candidate_groups(cx.profile);
+                    let placement = compaction::Placement {
+                        window: placed_facts.and_then(|found| found.group.window),
+                        output: params
+                            .max_tokens
+                            .map(u64::from)
+                            .or(cx.caller_max_tokens)
+                            .or(placed_facts.and_then(|found| found.output_ceiling)),
+                        candidates: &candidates,
+                    };
+                    compaction::compacted_body(
+                        cx,
+                        self.env.as_ref(),
+                        classifiers,
+                        compaction_cfg,
+                        &placement,
+                    )
+                    .await
+                }
+                _ => None,
+            };
             if cfg.classification_mode == ClassificationMode::UserTurn
                 && !cx.dry_run
                 && !is_stand_in(placed.cause)
@@ -683,6 +700,7 @@ impl SmartStrategy for ComplexityStrategy {
             }
             let mut decision = decision_of(&placed, &classified, params);
             decision.response_headers = headers;
+            decision.rewritten_body = rewritten_body;
             Ok(decision)
         })
     }

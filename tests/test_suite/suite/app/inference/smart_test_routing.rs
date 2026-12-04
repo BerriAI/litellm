@@ -21,6 +21,7 @@ use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::ids::{ModelGroupId, OrgId, RequestId, TeamId, UserId};
 use litellm_domain::smart_routing::profile::RouterKind;
 use litellm_infra_postgres::tenancy::PgTenancyRepo;
+use litellm_ports::provider::Protocol;
 use litellm_ports::smart_state::{AffinityEntry, SmartAffinity, SmartStateError};
 use litellm_ports::tenancy::Actor;
 use litellm_test_suite::tenant::{GroupPolicy, ModelFixture, TenantFixture};
@@ -214,6 +215,8 @@ async fn a_dry_run_routing_writes_no_session_pin_and_a_routed_call_does() {
                 snapshot: &snapshot,
                 principal: &principal,
                 router,
+                protocol: Protocol::Chat,
+                caller_max_tokens: None,
                 body: &body,
                 tags: &[],
                 session_id: Some("session-1"),

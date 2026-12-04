@@ -714,6 +714,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                     group: &row,
                     controls: &controls,
                     protocol: E::PROTOCOL,
+                    caller_max_tokens: state.max_tokens,
                     stream: E::stream(&req),
                 })
                 .await?
@@ -1761,6 +1762,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 snapshot: &f.snapshot,
                 principal: &f.principal,
                 router,
+                protocol: E::PROTOCOL,
                 body: &f.body,
                 tags: &f.controls.tags,
                 session_id: session.as_deref(),
@@ -1792,11 +1794,31 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 litellm_domain::smart_routing::baseline::capture_parameters(body, true)
             });
         }
-        let mut value =
-            serde_json::to_value(&f.req).map_err(|_| AppError::Internal("request encoding"))?;
+        let mut value = match &outcome.rewritten_body {
+            Some(rewritten) => rewritten.clone(),
+            None => {
+                serde_json::to_value(&f.req).map_err(|_| AppError::Internal("request encoding"))?
+            }
+        };
         crate::router::smart::params::overlay(&mut value, &outcome.params, E::PROTOCOL);
         let mut req: E::Req = serde_json::from_value(value)
             .map_err(|_| invalid("the router's tier parameters do not fit the request"))?;
+        if outcome.rewritten_body.is_some() {
+            // The reservation was taken for the request as it came in; a rewrite may only make it
+            // smaller, so the bound stays an upper bound and the settlement is the actual usage.
+            let rewritten_input = self.estimate_input(&req).await;
+            if rewritten_input > f.input.uncached {
+                tracing::error!(
+                    event = "smart_rewrite_over_reservation",
+                    rewritten_input,
+                    reserved = f.input.uncached,
+                );
+                return Err(AppError::Internal(
+                    "the router's rewritten request is larger than the reserved bound",
+                ));
+            }
+            f.input.uncached = rewritten_input;
+        }
         let max_output = if E::GENERATES {
             let rows = group_deployments(&f.snapshot, &f.principal, requested.group);
             let cap = svc.admission.max_output(
@@ -1917,6 +1939,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             params: litellm_domain::smart_routing::tiers::TierParams::default(),
             affinity_ttl: None,
             response_headers: Vec::new(),
+            rewritten_body: None,
         })
     }
 }
