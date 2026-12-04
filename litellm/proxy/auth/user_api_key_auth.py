@@ -2001,7 +2001,7 @@ def _ensure_parent_otel_span_on_request_state(request: Request) -> None:
     set_request_parent_otel_span(parent_otel_span)
 
 
-async def _read_request_body_deferring_parse_failure(
+async def read_request_body_deferring_parse_failure(
     request: Request,
 ) -> tuple[dict, ProxyException | None]:
     """Parse the body, returning a parse failure instead of raising it.
@@ -4047,7 +4047,7 @@ async def user_api_key_auth(
     )
 
     route: Final[str] = get_request_route(request=request)
-    request_data, body_parse_exception = await _read_request_body_deferring_parse_failure(request=request)
+    request_data, body_parse_exception = await read_request_body_deferring_parse_failure(request=request)
     phase_event("litellm.request.body_parsed")
     ## CHECK IF ROUTE IS ALLOWED
 

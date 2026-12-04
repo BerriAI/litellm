@@ -329,10 +329,10 @@ async def admit_connected_request(
     mount: Final = str(request.scope.get("app_root_path", request.scope.get("root_path", ""))).rstrip("/")
     if mount != urlsplit(issuer).path:
         raise InvalidGrant("Request mount does not match the connected Gateway issuer")
-    from litellm.proxy.auth.user_api_key_auth import _read_request_body_deferring_parse_failure
+    from litellm.proxy.auth.user_api_key_auth import read_request_body_deferring_parse_failure
 
     request_data, _ = (
-        await _read_request_body_deferring_parse_failure(request) if request.method == "POST" else ({}, None)
+        await read_request_body_deferring_parse_failure(request) if request.method == "POST" else ({}, None)
     )
     try:
         await pre_db_read_auth_checks(request=request, request_data=request_data, route=get_request_route(request))
