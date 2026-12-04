@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import itertools
 import json
+import re
 import threading
 import time
 import uuid
