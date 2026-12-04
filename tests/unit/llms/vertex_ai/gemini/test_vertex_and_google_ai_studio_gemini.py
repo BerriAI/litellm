@@ -40,7 +40,11 @@ from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
 from litellm.types.llms.base import CachedTokensDetails
 from litellm.types.llms.vertex_ai import GeminiFinishReason, RequestBody, UsageMetadata
 from litellm.types.utils import ChoiceLogprobs, ModelInfo, ModelResponseStream, Usage
-from litellm.utils import _invalidate_model_cost_lowercase_map, CustomStreamWrapper
+from litellm.utils import (
+    CustomStreamWrapper,
+    _invalidate_model_cost_lowercase_map,
+    catalog_row_with_runtime_registrations,
+)
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.vertex_ai.gemini.transformation import (
@@ -253,7 +257,10 @@ def test_drop_params_drops_logprobs_on_a_gemini_model_the_map_does_not_list_yet(
 ) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
     unlisted: Final = "gemini-zeta-99-unreleased"
-    assert all(key not in litellm.model_cost for key in (unlisted, f"vertex_ai/{unlisted}", f"gemini/{unlisted}"))
+    assert all(
+        catalog_row_with_runtime_registrations(key) is None
+        for key in (unlisted, f"vertex_ai/{unlisted}", f"gemini/{unlisted}")
+    )
 
     assert _mapped_logprobs(config_cls, unlisted, drop_params=True) == {}
     assert _mapped_logprobs(config_cls, unlisted, drop_params=False) == _GEMINI_LOGPROBS_FIELDS
