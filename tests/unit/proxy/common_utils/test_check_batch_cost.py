@@ -4750,12 +4750,20 @@ async def test_a_tracked_vertex_batch_outside_the_upload_prefix_is_billed_once_i
         "allow_legacy_cloud_file_ids": True,
     }
 
-    with TestMultiPodBatchCostClaim._billing_patches(journal):
+    async def _vertex_rejects_the_read_until_legacy_ids_are_allowed() -> None:
+        if not router.get_deployment_credentials_with_provider.return_value.get("allow_legacy_cloud_file_ids"):
+            raise ValueError("Vertex AI file id is outside litellm-vertex-files/")
+
+    with TestMultiPodBatchCostClaim._billing_patches(
+        journal, during_fetch=_vertex_rejects_the_read_until_legacy_ids_are_allowed
+    ):
         await _unmanaged_tracking_poller(prisma, router, track_unmanaged_batch_cost=True).check_batch_cost()
+        assert journal == ["fetch"]
+        assert row.batch_processed is False
         router.get_deployment_credentials_with_provider.return_value = readable_credentials
         await _unmanaged_tracking_poller(prisma, router, track_unmanaged_batch_cost=True).check_batch_cost()
 
-    assert journal == ["fetch", "claim", "bill"]
+    assert journal == ["fetch", "fetch", "claim", "bill"]
     assert row.batch_processed is True
 
 
