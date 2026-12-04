@@ -1,5 +1,7 @@
 import io
 import re
+from collections.abc import Mapping
+from typing import Final
 from unittest.mock import MagicMock
 from urllib.parse import parse_qs
 
@@ -133,40 +135,41 @@ class TestAzureMAIImageEdit:
         ("count_params", "drop_params"),
         [({}, False), ({"n": 1}, False), ({"n": "1"}, False), ({"n": 2}, True)],
     )
-    def test_image_edit_never_sends_a_count_field(self, count_params, drop_params, monkeypatch):
+    def test_image_edit_never_sends_a_count_field(
+        self, count_params: Mapping[str, int | str], drop_params: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """regression (#55896): the MAI edit route rejects any `n` form field, and already returns one image without it."""
         monkeypatch.setattr(litellm, "drop_params", False)
-        captured: list[httpx.Request] = []
+        upstream: Final = MagicMock(
+            return_value=httpx.Response(200, json={"created": 1712697600, "data": [{"b64_json": "aW1n"}]})
+        )
 
-        def handler(request: httpx.Request) -> httpx.Response:
-            captured.append(request)
-            return httpx.Response(200, json={"created": 1712697600, "data": [{"b64_json": "aW1n"}]})
-
-        response = litellm.image_edit(
+        response: Final = litellm.image_edit(
             model="azure_ai/MAI-Image-2.5",
             image=io.BytesIO(b"fake-image-bytes"),
             prompt="Turn this into a studio product shot",
             api_key="test-key",
             api_base="https://my-resource.services.ai.azure.com",
-            client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(handler))),
+            client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(upstream))),
             drop_params=drop_params,
             **count_params,
         )
 
         assert len(response.data) == 1
-        assert len(captured) == 1
-        assert captured[0].headers["content-type"].startswith("multipart/form-data")
-        form_field_names = re.findall(rb'Content-Disposition: form-data; name="([^"]+)"', captured[0].content)
+        upstream.assert_called_once()
+        request: Final[httpx.Request] = upstream.call_args.args[0]
+        assert request.headers["content-type"].startswith("multipart/form-data")
+        form_field_names: Final = re.findall(rb'Content-Disposition: form-data; name="([^"]+)"', request.content)
         assert sorted(form_field_names) == [b"image", b"model", b"prompt"]
 
     @pytest.mark.parametrize("n", [0, 2, "2"])
-    def test_image_edit_count_other_than_one_surfaces_as_400(self, n, monkeypatch):
+    def test_image_edit_count_other_than_one_surfaces_as_400(
+        self, n: int | str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         monkeypatch.setattr(litellm, "drop_params", False)
-        captured: list[httpx.Request] = []
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            captured.append(request)
-            return httpx.Response(200, json={"created": 1712697600, "data": [{"b64_json": "aW1n"}]})
+        upstream: Final = MagicMock(
+            return_value=httpx.Response(200, json={"created": 1712697600, "data": [{"b64_json": "aW1n"}]})
+        )
 
         with pytest.raises(litellm.BadRequestError, match="n=") as exc_info:
             litellm.image_edit(
@@ -176,11 +179,11 @@ class TestAzureMAIImageEdit:
                 n=n,
                 api_key="test-key",
                 api_base="https://my-resource.services.ai.azure.com",
-                client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(handler))),
+                client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(upstream))),
             )
 
         assert exc_info.value.status_code == 400
-        assert captured == []
+        upstream.assert_not_called()
 
     def test_normalize_mai_image_usage_maps_edit_response_fields(self):
         usage = AzureFoundryMAIImageGenerationConfig.normalize_mai_image_usage(
