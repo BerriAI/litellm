@@ -1222,8 +1222,12 @@ def build_otel_v2_logger(
 
 
 def _logger_class(config: OpenTelemetryV2Config) -> type[OpenTelemetryV2]:
-    if "langfuse" not in config.mapper_names:
-        return OpenTelemetryV2
-    from litellm.integrations.otel.langfuse_logger import LangfuseContentOpenTelemetryV2
+    if "langfuse" in config.mapper_names:
+        from litellm.integrations.otel.langfuse_logger import LangfuseContentOpenTelemetryV2
 
-    return LangfuseContentOpenTelemetryV2
+        return LangfuseContentOpenTelemetryV2
+    if config.capture_root_messages:
+        from litellm.integrations.otel.root_content import RootContentOpenTelemetryV2
+
+        return RootContentOpenTelemetryV2
+    return OpenTelemetryV2
