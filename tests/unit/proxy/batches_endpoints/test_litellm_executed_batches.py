@@ -247,13 +247,13 @@ class FakeRouter:
         deployment_drop_params: bool | str | None = None,
         deployment_params: Mapping[str, object] = MappingProxyType({}),
         other_deployments: Sequence[tuple[str | None, Mapping[str, object]]] = (),
-        routes_by_name: bool = True,
+        route: Literal["name", "wildcard", "id"] = "name",
     ) -> None:
         self.default_litellm_params = default_litellm_params
         self.deployment_drop_params = deployment_drop_params
         self.deployment_params = deployment_params
         self.other_deployments = other_deployments
-        self.routes_by_name = routes_by_name
+        self.route = route
         self.acompletion = AsyncMock(return_value=chat_response("default"))
         self.atext_completion = AsyncMock(return_value=chat_response("default"))
         self.aembedding = AsyncMock(
@@ -317,11 +317,14 @@ class FakeRegistry:
         team_id: str | None = None,
         request: Mapping[str, Mapping[str, object]] | None = None,
     ) -> list[object]:
-        if source != "for_request" or model_name != BATCH_MODEL or not self.router.routes_by_name:
+        serves: Final = {"for_request": "name", "wildcard": "wildcard"}.get(source)
+        if serves != self.router.route or model_name != BATCH_MODEL:
             return []
-        request_team: Final = (request or {}).get("metadata", {}).get("user_api_key_team_id")
+        caller_team: Final = team_id if source == "wildcard" else (request or {}).get("metadata", {}).get(
+            "user_api_key_team_id"
+        )
         usable: Final = (
-            params for owner, params in self.router.other_deployments if owner is None or owner == request_team
+            params for owner, params in self.router.other_deployments if owner is None or owner == caller_team
         )
         return [
             {"model_name": BATCH_MODEL, "litellm_params": {"model": "fireworks_ai/batch-model", **params}}
@@ -970,7 +973,7 @@ async def test_fireworks_batch_runs_every_line_in_the_requested_region(extra: Ma
     assert dispatched_geos(harness.router) == {"hi 1": "us", "hi 2": "us"}
 
 
-@pytest.mark.parametrize("routes_by_name", [True, False], ids=["model name", "wildcard route"])
+@pytest.mark.parametrize("route", ["name", "wildcard", "id"], ids=["model name", "wildcard route", "deployment id"])
 @pytest.mark.parametrize(
     ("configured", "request_fields"),
     [
@@ -981,9 +984,9 @@ async def test_fireworks_batch_runs_every_line_in_the_requested_region(extra: Ma
     ids=["US placement", "inference_geo", "null region fields in the create body"],
 )
 async def test_fireworks_batch_runs_every_line_in_the_region_from_the_model_config(
-    configured: Mapping[str, object], request_fields: Mapping[str, object], routes_by_name: bool
+    configured: Mapping[str, object], request_fields: Mapping[str, object], route: Literal["name", "wildcard", "id"]
 ) -> None:
-    harness = make_runner(router=FakeRouter(deployment_params=configured, routes_by_name=routes_by_name))
+    harness = make_runner(router=FakeRouter(deployment_params=configured, route=route))
 
     finished = await run_fireworks_batch(harness, request_fields)
 
@@ -1018,10 +1021,15 @@ async def test_fireworks_batch_never_sends_the_model_config_placement_to_firewor
     ],
     ids=["second deployment has no region", "first deployment has no region", "team deployment in another region"],
 )
+@pytest.mark.parametrize("route", ["name", "wildcard"], ids=["model name", "wildcard route"])
 async def test_fireworks_batch_rejects_a_model_whose_deployments_run_in_different_regions(
-    configured: Mapping[str, object], other_deployments: Sequence[tuple[str | None, Mapping[str, object]]]
+    configured: Mapping[str, object],
+    other_deployments: Sequence[tuple[str | None, Mapping[str, object]]],
+    route: Literal["name", "wildcard"],
 ) -> None:
-    harness = make_runner(router=FakeRouter(deployment_params=configured, other_deployments=other_deployments))
+    harness = make_runner(
+        router=FakeRouter(deployment_params=configured, other_deployments=other_deployments, route=route)
+    )
     with pytest.raises(ProxyException) as raised:
         await harness.create(provider="fireworks_ai")
     assert raised.value.code == "400"
@@ -1038,10 +1046,16 @@ async def test_fireworks_batch_rejects_a_model_whose_deployments_run_in_differen
     ],
     ids=["same region set two ways", "another team's deployment in another region"],
 )
+@pytest.mark.parametrize("route", ["name", "wildcard"], ids=["model name", "wildcard route"])
 async def test_fireworks_batch_runs_a_model_whose_usable_deployments_share_a_region(
-    configured: Mapping[str, object], other_deployments: Sequence[tuple[str | None, Mapping[str, object]]], geo: object
+    configured: Mapping[str, object],
+    other_deployments: Sequence[tuple[str | None, Mapping[str, object]]],
+    geo: object,
+    route: Literal["name", "wildcard"],
 ) -> None:
-    harness = make_runner(router=FakeRouter(deployment_params=configured, other_deployments=other_deployments))
+    harness = make_runner(
+        router=FakeRouter(deployment_params=configured, other_deployments=other_deployments, route=route)
+    )
 
     finished = await run_fireworks_batch(harness, {})
 

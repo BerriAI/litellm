@@ -377,6 +377,9 @@ def _candidate_litellm_params(llm_router: "Router", model: str, team_id: str | N
     )
     if named:
         return tuple(deployment["litellm_params"] for deployment in named)
+    wildcard: Final = registry.deployments(model, source="wildcard", team_id=team_id)
+    if wildcard:
+        return tuple(_BODY_ADAPTER.validate_python(deployment.get("litellm_params") or {}) for deployment in wildcard)
     fallback: Final = registry.credentials(model, form="deployment", team_id=team_id)
     return () if fallback is None else (fallback.litellm_params.model_extra or _NO_FIELDS,)
 
