@@ -5,7 +5,7 @@ use serde_json::{Map, Value};
 
 use super::{
     Claims, JwtSettings,
-    verify::{self, is_internal_claim, ttl},
+    verify::{self, is_internal_claim, ttl, with_issuer_claim_mappings},
 };
 use crate::{AuthHost, Error, Token, VerifyDenial, identity::jwt::claims::InternalClaim};
 
@@ -62,14 +62,19 @@ pub(crate) async fn decode(
     let userinfo =
         Error::absent_unless_declined(oidc_userinfo(host, token, settings).await.map(Some))?;
     Ok(Claims(match userinfo {
-        Some(Value::Object(userinfo)) => with_userinfo(verified, userinfo),
+        Some(Value::Object(userinfo)) => with_userinfo(token, settings, verified, userinfo),
         _ => verified,
     }))
 }
 
-/// The signed claims win, and UserInfo that names another subject adds nothing. The names of the
-/// added claims are kept, since the token does not carry them.
-fn with_userinfo(verified: Map<String, Value>, userinfo: Map<String, Value>) -> Map<String, Value> {
+/// The signed claims win, and UserInfo that names another subject adds nothing. The issuer's claim
+/// mappings read the added claims too, and their names are kept, since the token does not carry them.
+fn with_userinfo(
+    token: &Token,
+    settings: &JwtSettings,
+    verified: Map<String, Value>,
+    userinfo: Map<String, Value>,
+) -> Map<String, Value> {
     let other_subject = matches!(
         (verified.get("sub"), userinfo.get("sub")),
         (Some(signed), Some(reported)) if signed != reported
@@ -87,9 +92,8 @@ fn with_userinfo(verified: Map<String, Value>, userinfo: Map<String, Value>) -> 
         .iter()
         .map(|(claim, _)| Value::String(claim.clone()))
         .collect();
-    verified
+    with_issuer_claim_mappings(token, settings, verified.into_iter().chain(added).collect())
         .into_iter()
-        .chain(added)
         .chain(iter::once((
             <&str>::from(InternalClaim::UserinfoClaims).to_owned(),
             Value::Array(names),
@@ -101,12 +105,14 @@ fn with_userinfo(verified: Map<String, Value>, userinfo: Map<String, Value>) -> 
 mod tests {
     use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-    use litellm_config::JwtAuthSettings;
+    use std::sync::Once;
+
+    use litellm_config::{JwtAuthSettings, JwtIssuerConfig};
     use rstest::{fixture, rstest};
     use serde_json::json;
 
     use super::*;
-    use crate::testing::ScriptedHost;
+    use crate::{authn::jwt::install_crypto_provider, testing::ScriptedHost};
 
     const JWKS: &str = "https://idp.example/jwks";
     const AT: Timestamp = Timestamp::constant(1_700_000_000, 0);
@@ -206,6 +212,8 @@ mod tests {
     }
 
     fn jwt_settings(enabled: bool, endpoint: Option<&str>) -> JwtSettings {
+        static PROVIDER: Once = Once::new();
+        PROVIDER.call_once(|| install_crypto_provider().unwrap());
         JwtSettings {
             config: JwtAuthSettings {
                 oidc_userinfo_enabled: enabled,
@@ -266,6 +274,42 @@ mod tests {
     }
 
     #[rstest]
+    #[tokio::test]
+    async fn an_issuer_maps_the_claims_userinfo_adds() {
+        const ISSUER: &str = "https://idp.example";
+        let (token, jwks) = signed_jwt(&json!({"iss": ISSUER, "sub": "u1"}));
+        let host = idp(jwks, Some(json!({"sub": "u1", "groups": ["t1"]})));
+        let settings = jwt_settings(true, Some(USERINFO));
+        let settings = JwtSettings {
+            config: JwtAuthSettings {
+                issuers: Some(Box::new([JwtIssuerConfig {
+                    issuer: ISSUER.to_owned(),
+                    jwks_url: Some(JWKS.to_owned()),
+                    disable_audience_validation: true,
+                    team_ids_jwt_field: Some("groups".into()),
+                    ..JwtIssuerConfig::default()
+                }])),
+                ..settings.config
+            },
+            ..settings
+        };
+
+        let claims = decode(&host, &token, &settings, AT).await;
+
+        assert_eq!(
+            claims.map(|claims| Value::Object(claims.0)),
+            Ok(json!({
+                "iss": ISSUER,
+                "sub": "u1",
+                "groups": ["t1"],
+                "_litellm_jwt_issuer": ISSUER,
+                "_litellm_team_ids": ["t1"],
+                "_litellm_userinfo_claims": ["groups"],
+            }))
+        );
+    }
+
+    #[rstest]
     #[case::disabled(false, Some(USERINFO))]
     #[case::no_endpoint(true, None)]
     #[tokio::test]
@@ -285,6 +329,7 @@ mod tests {
         assert_eq!(userinfo_fetches(&host), 0);
     }
 
+    #[rstest]
     #[tokio::test]
     async fn a_jwt_that_fails_verification_never_reaches_userinfo() {
         let (token, _) = signed_jwt(&json!({"sub": "u1"}));

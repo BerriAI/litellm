@@ -284,6 +284,18 @@ fn without_internal_claims(payload: &Map<String, Value>) -> Map<String, Value> {
         .collect()
 }
 
+/// Claims that gained names after they were verified, mapped again by the issuer that signed the token.
+pub(super) fn with_issuer_claim_mappings(
+    token: &Token,
+    settings: &JwtSettings,
+    claims: Map<String, Value>,
+) -> Map<String, Value> {
+    match configured_issuer(token.expose(), settings) {
+        Some(issuer) => apply_issuer_claim_mappings(&claims, issuer),
+        None => claims,
+    }
+}
+
 /// `_apply_issuer_claim_mappings`: the issuer's own claim names normalized into `_litellm_*`.
 fn apply_issuer_claim_mappings(
     payload: &Map<String, Value>,

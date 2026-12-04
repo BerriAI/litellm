@@ -374,10 +374,13 @@ impl AuthHost for RustAuthHost {
             .or_else(|jwt_io::Unusable| decline("fetch_json"))
     }
 
-    /// The core reads UserInfo only for a token that is no JWT, and `plan` sends such a token down
-    /// the key path, so no request this host authenticates asks.
-    async fn fetch_userinfo(&self, _: &str, _: &Token) -> Result<Option<Value>, Error> {
-        decline("fetch_userinfo")
+    /// An answer the provider refused is a failure of this host, which the core reads as no
+    /// UserInfo, so the verified JWT carries on with the claims it signed.
+    async fn fetch_userinfo(&self, endpoint: &str, token: &Token) -> Result<Option<Value>, Error> {
+        self.jwt_io("fetch_userinfo")?
+            .fetch_userinfo(endpoint, token.expose())
+            .await
+            .map_err(|jwt_io::Unusable| Error::HostFailed)
     }
 
     async fn cached_document(&self, key: &str) -> Result<Option<Value>, Error> {
