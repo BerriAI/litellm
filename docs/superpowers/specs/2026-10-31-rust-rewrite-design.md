@@ -8836,7 +8836,7 @@ P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr
 | POST | `/key/bulk_update` | `P/management_endpoints/key_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_keys::bulk_update_applies_each_item_alone_and_a_retry_cannot_apply_twice`） |
 | POST | `/key/delete` | `P/management_endpoints/key_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_keys::rotate_claim_revoke_block_unblock_flow`；新路径 `POST`） |
 | POST | `/key/generate` | `P/management_endpoints/key_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_keys::create_requires_idempotency_key_and_returns_the_secret_exactly_once`、`http_identity::admin_routing_subscriptions::an_agent_key_needs_the_agent_and_its_owner_to_match_the_keys_organization`，用例在未合入分支 feature/routing-subscriptions，合入后生效；新路径 `POST`） |
-| POST | `/key/health` | `P/management_endpoints/key_management_endpoints.py` |  | 其他阶段（P8：key 的 guardrail 与 logging callback 健康检查）；g26 fixture 把该行的方法写作 GET，与本表 POST 不一致，待 P12 `xtask parity` 对账时统一 |
+| POST | `/key/health` | `P/management_endpoints/key_management_endpoints.py` |  | 未开始 |
 | GET | `/key/info` | `P/management_endpoints/key_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_keys::opting_a_key_out_of_global_guardrails_needs_an_organization_admin`，用例在未合入分支 feature/p6-p8-residuals，合入后生效；新路径 `GET`） |
 | GET | `/key/list` | `P/management_endpoints/key_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_legacy_management_routes::key_list_alias_search_and_info_show_each_caller_only_its_visible_keys`） |
 | POST | `/key/regenerate` | `P/management_endpoints/key_management_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_legacy_management_routes::key_rotation_and_update_answer_alike_for_community_lapsed_and_licensed_gateways`） |
