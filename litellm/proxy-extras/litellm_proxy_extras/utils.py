@@ -1111,6 +1111,7 @@ class ProxyExtrasDBManager:
             ProxyExtrasDBManager.raise_if_customer_member_budget_rename_pending()
             if ProxyExtrasDBManager.spend_logs_is_partitioned():
                 raise RuntimeError(PARTITIONED_SPEND_LOGS_PUSH_ERROR)
+            ProxyExtrasDBManager.build_request_log_indexes()
             original_dir = os.getcwd()
             os.chdir(migrations_dir)
             try:
@@ -1494,10 +1495,12 @@ class ProxyExtrasDBManager:
         Set up the database using either prisma migrate or prisma db push
         Uses migrations from litellm-proxy-extras package
 
-        The request-log indexes in `REQUEST_LOG_INDEXES` are not built here: the
-        migration job builds them through `run_migration_job`, and a serving proxy that
+        Under migrate, the request-log indexes in `REQUEST_LOG_INDEXES` are not built here:
+        the migration job builds them through `run_migration_job`, and a serving proxy that
         ran the migrations itself starts them through `start_request_log_index_build`
-        once it is ready to serve.
+        once it is ready to serve. Under db push they are built concurrently first, since
+        db push would otherwise create a missing one with a plain CREATE INDEX that blocks
+        writes to its table for the whole build.
 
         Args:
             use_migrate: Whether to use prisma migrate instead of db push
@@ -1809,6 +1812,7 @@ class ProxyExtrasDBManager:
                     # Use prisma db push with increased timeout
                     ProxyExtrasDBManager.raise_if_lens_rename_pending()
                     ProxyExtrasDBManager.raise_if_customer_member_budget_rename_pending()
+                    ProxyExtrasDBManager.build_request_log_indexes()
                     prisma_toolchain.run_prisma(
                         [_get_prisma_command(), "db", "push", "--accept-data-loss"],
                         timeout=prisma_command_timeout(),

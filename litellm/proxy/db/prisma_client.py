@@ -1298,6 +1298,7 @@ class PrismaManager:
                     ProxyExtrasDBManager.raise_if_lens_rename_pending()
                     ProxyExtrasDBManager.raise_if_customer_member_budget_rename_pending()  # pyright: ignore[reportUnknownMemberType]  # litellm-proxy-extras is an optional install
                     PrismaManager._raise_if_partitioned_spend_logs()
+                    PrismaManager.build_request_log_indexes()
                     run_prisma(
                         [
                             "prisma",
@@ -1329,8 +1330,10 @@ class PrismaManager:
     @staticmethod
     def build_request_log_indexes() -> bool:
         """Build the request-log indexes the migrations leave out and wait for them, for the
-        migration job (`--skip_server_startup`) after `setup_database` succeeds. False when
-        an index could not be built, so the job exits non-zero and is rerun."""
+        migration job (`--skip_server_startup`) after `setup_database` succeeds, and before
+        `db push` so prisma finds them in place instead of building them with a blocking
+        CREATE INDEX. False when an index could not be built, so the job exits non-zero and
+        is rerun."""
         try:
             from litellm_proxy_extras.utils import ProxyExtrasDBManager
         except ImportError as e:
