@@ -5,13 +5,36 @@ A sandbox tool maps a name to a sandbox provider plus its credentials, so the
 code interpreter interceptor can resolve a tool by name to provider/key/base.
 """
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from types import MappingProxyType
 from typing import Final
+
+from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_logger
 
-_SANDBOX_TOOL_REGISTRY: dict[str, dict[str, object]] = {}
-_DB_SANDBOX_TOOL_REGISTRY: dict[str, dict[str, object]] = {}
+
+class ResolvedSandboxTool(TypedDict):
+    sandbox_provider: ReadOnly[str]
+    api_key: ReadOnly[str | None]
+    api_base: ReadOnly[str | None]
+    fallbacks: ReadOnly[tuple[str, ...]]
+
+
+_SANDBOX_TOOL_REGISTRY: dict[str, ResolvedSandboxTool] = {}
+
+
+class _DbSandboxTools:
+    """Tools connected through the proxy DB. They take precedence over a config.yaml tool of the same name."""
+
+    def __init__(self) -> None:
+        self.tools: Mapping[str, ResolvedSandboxTool] = MappingProxyType({})
+
+    def replace(self, tools: Iterable[object]) -> None:
+        self.tools = MappingProxyType(dict(_iter_valid_tools(tools)))
+
+
+_DB_SANDBOX_TOOLS: Final = _DbSandboxTools()
 
 
 def _resolve_secret_value(value: str | None) -> str | None:
@@ -24,7 +47,14 @@ def _resolve_secret_value(value: str | None) -> str | None:
     return value
 
 
-def _iter_valid_tools(tools: Iterable[object]) -> Iterator[tuple[str, dict[str, object]]]:
+def _fallback_names(value: object) -> tuple[str, ...]:
+    if isinstance(value, str) or not isinstance(value, Sequence):
+        return ()
+    names: Final[Sequence[object]] = value
+    return tuple(name for name in names if isinstance(name, str))
+
+
+def _iter_valid_tools(tools: Iterable[object]) -> Iterator[tuple[str, ResolvedSandboxTool]]:
     for tool in tools:
         if not isinstance(tool, dict):
             verbose_logger.warning("sandbox_tools: skipping non-dict entry %r", tool)
@@ -44,7 +74,7 @@ def _iter_valid_tools(tools: Iterable[object]) -> Iterator[tuple[str, dict[str, 
                 "sandbox_provider": provider,
                 "api_key": _resolve_secret_value(params.get("api_key")),
                 "api_base": _resolve_secret_value(params.get("api_base")),
-                "fallbacks": tuple(f for f in (params.get("fallbacks") or ()) if isinstance(f, str)),
+                "fallbacks": _fallback_names(params.get("fallbacks")),
             },
         )
 
@@ -55,27 +85,25 @@ def register_sandbox_tools(tools: Iterable[object]) -> None:
 
 
 def register_db_sandbox_tools(tools: Iterable[object]) -> None:
-    global _DB_SANDBOX_TOOL_REGISTRY
-    _DB_SANDBOX_TOOL_REGISTRY = dict(_iter_valid_tools(tools))
+    _DB_SANDBOX_TOOLS.replace(tools)
 
 
-def resolve_sandbox_tool(name: str) -> dict[str, object] | None:
-    return _DB_SANDBOX_TOOL_REGISTRY.get(name) or _SANDBOX_TOOL_REGISTRY.get(name)
+def resolve_sandbox_tool(name: str) -> ResolvedSandboxTool | None:
+    return _DB_SANDBOX_TOOLS.tools.get(name) or _SANDBOX_TOOL_REGISTRY.get(name)
 
 
-def sandbox_tool_with_fallbacks(name: str) -> tuple[tuple[str, dict[str, object]], ...]:
+def sandbox_tool_with_fallbacks(name: str) -> tuple[tuple[str, ResolvedSandboxTool], ...]:
     """The named tool followed by each of its fallbacks that is registered, in order, without repeats."""
     primary: Final = resolve_sandbox_tool(name)
     if primary is None:
         return ()
-    fallbacks: Final = primary.get("fallbacks")
-    names: Final = dict.fromkeys((name, *(fallbacks if isinstance(fallbacks, tuple) else ())))
+    names: Final = dict.fromkeys((name, *primary["fallbacks"]))
     resolved: Final = ((n, resolve_sandbox_tool(n)) for n in names)
     return tuple((n, tool) for n, tool in resolved if tool is not None)
 
 
-def list_sandbox_tools() -> dict[str, dict[str, object]]:
-    return {**_SANDBOX_TOOL_REGISTRY, **_DB_SANDBOX_TOOL_REGISTRY}
+def list_sandbox_tools() -> Mapping[str, ResolvedSandboxTool]:
+    return {**_SANDBOX_TOOL_REGISTRY, **_DB_SANDBOX_TOOLS.tools}
 
 
 def clear_sandbox_tools() -> None:

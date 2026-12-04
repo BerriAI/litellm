@@ -9850,7 +9850,7 @@ class ProxyConfig:
 
         try:
             await reload_sandbox_tools_from_db(prisma_client)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001  # a failed reload keeps the tools already loaded instead of stopping the proxy
             verbose_proxy_logger.exception("Failed to load sandbox tools from the DB: %s", e)
 
     async def reload_search_tools_from_db(self) -> None:

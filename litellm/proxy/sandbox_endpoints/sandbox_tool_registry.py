@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from typing import Final, Protocol
 
 from pydantic import TypeAdapter, ValidationError
-from typing_extensions import NotRequired, TypedDict
+from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.proxy.db.exception_handler import call_with_db_reconnect_retry
@@ -20,23 +20,23 @@ from litellm.repositories.table_repositories import SandboxToolsRepository
 
 
 class SandboxToolLiteLLMParams(TypedDict):
-    sandbox_provider: str
-    api_key: NotRequired[str | None]
-    api_base: NotRequired[str | None]
-    fallbacks: NotRequired[list[str]]
+    sandbox_provider: ReadOnly[str]
+    api_key: ReadOnly[NotRequired[str | None]]
+    api_base: ReadOnly[NotRequired[str | None]]
+    fallbacks: ReadOnly[NotRequired[Sequence[str]]]
 
 
 class SandboxToolInfo(TypedDict, total=False):
-    description: str
+    description: ReadOnly[str]
 
 
 class SandboxTool(TypedDict):
-    sandbox_tool_name: str
-    litellm_params: SandboxToolLiteLLMParams
-    sandbox_tool_info: NotRequired[SandboxToolInfo | None]
-    sandbox_tool_id: NotRequired[str]
-    created_at: NotRequired[str]
-    updated_at: NotRequired[str]
+    sandbox_tool_name: ReadOnly[str]
+    litellm_params: ReadOnly[SandboxToolLiteLLMParams]
+    sandbox_tool_info: ReadOnly[NotRequired[SandboxToolInfo | None]]
+    sandbox_tool_id: ReadOnly[NotRequired[str]]
+    created_at: ReadOnly[NotRequired[str]]
+    updated_at: ReadOnly[NotRequired[str]]
 
 
 class _SandboxToolRecord(Protocol):
@@ -51,11 +51,13 @@ class _SandboxToolRecord(Protocol):
 class _SandboxToolTableClient(Protocol):
     async def create(self, data: Mapping[str, object]) -> _SandboxToolRecord: ...
 
+    async def find_unique(self, where: Mapping[str, object]) -> _SandboxToolRecord | None: ...
+
     async def find_many(self, order: Mapping[str, str] | None = None) -> Sequence[_SandboxToolRecord]: ...
 
-    async def update(self, where: Mapping[str, object], data: Mapping[str, object]) -> _SandboxToolRecord | None: ...
+    async def update(self, where: Mapping[str, object], data: Mapping[str, object]) -> _SandboxToolRecord: ...
 
-    async def delete(self, where: Mapping[str, object]) -> _SandboxToolRecord | None: ...
+    async def delete(self, where: Mapping[str, object]) -> _SandboxToolRecord: ...
 
 
 class _SandboxToolsRepositoryView(Protocol):
@@ -94,7 +96,7 @@ def _stored_tool(row: _SandboxToolRecord) -> SandboxTool | None:
         return None
 
 
-def _row_data(sandbox_tool: SandboxTool) -> dict[str, object]:
+def _row_data(sandbox_tool: SandboxTool) -> Mapping[str, object]:
     return {
         "sandbox_tool_name": sandbox_tool["sandbox_tool_name"],
         "litellm_params": safe_dumps(encrypt_search_tool_litellm_params(sandbox_tool["litellm_params"])),
@@ -110,20 +112,26 @@ async def add_sandbox_tool_to_db(sandbox_tool: SandboxTool, prisma_client: Prism
 async def update_sandbox_tool_in_db(
     sandbox_tool_id: str, sandbox_tool: SandboxTool, prisma_client: PrismaClient
 ) -> SandboxTool | None:
-    row: Final = await _table(prisma_client).update(
-        where={"sandbox_tool_id": sandbox_tool_id}, data=_row_data(sandbox_tool)
-    )
-    return None if row is None else _stored_tool(row)
+    table: Final = _table(prisma_client)
+    where: Final = {"sandbox_tool_id": sandbox_tool_id}
+    if await table.find_unique(where=where) is None:
+        return None
+    return _stored_tool(await table.update(where=where, data=_row_data(sandbox_tool)))
 
 
 async def delete_sandbox_tool_from_db(sandbox_tool_id: str, prisma_client: PrismaClient) -> bool:
-    return await _table(prisma_client).delete(where={"sandbox_tool_id": sandbox_tool_id}) is not None
+    table: Final = _table(prisma_client)
+    where: Final = {"sandbox_tool_id": sandbox_tool_id}
+    if await table.find_unique(where=where) is None:
+        return False
+    await table.delete(where=where)
+    return True
 
 
-async def get_all_sandbox_tools_from_db(prisma_client: PrismaClient) -> list[SandboxTool]:
+async def get_all_sandbox_tools_from_db(prisma_client: PrismaClient) -> tuple[SandboxTool, ...]:
     rows: Final = await call_with_db_reconnect_retry(
         prisma_client,
         lambda: _table(prisma_client).find_many(order={"created_at": "desc"}),
         reason="get_all_sandbox_tools_from_db_lookup_failure",
     )
-    return [tool for tool in (_stored_tool(row) for row in rows) if tool is not None]
+    return tuple(tool for tool in (_stored_tool(row) for row in rows) if tool is not None)

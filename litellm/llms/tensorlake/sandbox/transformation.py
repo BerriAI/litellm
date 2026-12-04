@@ -147,7 +147,7 @@ class TensorlakeSandboxConfig(BaseSandboxConfig):
             process = _Process.model_validate(polled)
         ttl: Final = container.hidden_params.get("timeout_secs") if isinstance(container, ContainerHandle) else None
         if isinstance(container, ContainerHandle) and isinstance(ttl, int):
-            container.expires_at = time.time() + ttl
+            container.expires_at = time.time() + ttl  # rebind-ok: each command extends the idle deadline
 
         stdout: Final = _Output.model_validate(
             (await http.get(url=f"{processes}/{process.pid}/stdout", headers=headers)).json()

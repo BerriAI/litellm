@@ -6,24 +6,27 @@ created it, so the proxy keeps no sandbox state and one key cannot reach another
 """
 
 import base64
-from typing import Final
+from collections.abc import Mapping
+from typing import Annotated, Final
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_proxy_logger
-from litellm.llms.base_llm.sandbox.transformation import ContainerHandle
+from litellm.llms.base_llm.sandbox.transformation import CodeExecutionResult, ContainerHandle, SandboxCost
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper, encrypt_value_helper
 from litellm.sandbox.main import adelete_sandbox_with_cost
-from litellm.sandbox.sandbox_tools import resolve_sandbox_tool, sandbox_tool_with_fallbacks
+from litellm.sandbox.sandbox_tools import ResolvedSandboxTool, resolve_sandbox_tool, sandbox_tool_with_fallbacks
 
 router: Final = APIRouter()
 
 
 class CreateSandboxRequest(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     sandbox_tool_name: str
     template: str | None = None
     timeout: int | None = None
@@ -31,18 +34,43 @@ class CreateSandboxRequest(BaseModel):
 
 
 class RunCodeRequest(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     code: str
     language: str | None = None
 
 
+class SandboxResponse(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    id: str
+    object: str = "sandbox"
+    sandbox_tool_name: str
+    provider: str
+    created_at: float | None = None
+    expires_at: float | None = None
+
+
+class SandboxDeletedResponse(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    id: str
+    object: str = "sandbox.deleted"
+    deleted: bool = True
+    cost: SandboxCost | None = None
+
+
 class _SandboxToken(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     handle: ContainerHandle
     sandbox_tool_name: str
     owner: str
-    provider_state: dict[str, JsonValue] = {}
+    provider_state: Mapping[str, JsonValue]
 
 
-_JSON_VALUE: Final = TypeAdapter(JsonValue)
+_JSON_VALUE: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
+_PROVIDER_STATE: Final[TypeAdapter[Mapping[str, JsonValue]]] = TypeAdapter(Mapping[str, JsonValue])
 _NOT_PROVIDER_STATE: Final = frozenset(
     {"api_key", "response_cost", "additional_headers", "litellm_call_id", "_response_ms"}
 )
@@ -87,44 +115,52 @@ def _decode_sandbox_id(sandbox_id: str, user_api_key_dict: UserAPIKeyAuth) -> _S
     return token
 
 
-def _credentials(sandbox_tool_name: str) -> dict[str, object]:
+def _credentials(sandbox_tool_name: str) -> ResolvedSandboxTool:
     tool: Final = resolve_sandbox_tool(sandbox_tool_name)
     if tool is None:
         raise HTTPException(status_code=404, detail=f"Sandbox tool '{sandbox_tool_name}' is no longer connected")
     return tool
 
 
-async def _logging_kwargs(request: Request, user_api_key_dict: UserAPIKeyAuth) -> dict[str, object]:
-    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
-    from litellm.proxy.proxy_server import general_settings, proxy_config, version
+async def _logging_metadata(request: Request, user_api_key_dict: UserAPIKeyAuth) -> object:
+    """The key, user and team of the caller, so the sandbox call is logged and its cost lands on that key's spend."""
+    from litellm.proxy.litellm_pre_call_utils import (
+        add_litellm_data_to_request,  # pyright: ignore[reportUnknownVariableType]  # untyped proxy helper
+    )
+    from litellm.proxy.proxy_server import (
+        general_settings,  # pyright: ignore[reportUnknownVariableType]  # untyped proxy global
+        proxy_config,
+        version,
+    )
 
-    data: Final = await add_litellm_data_to_request(
+    data: Final[Mapping[str, object]] = await add_litellm_data_to_request(
         data={},
         request=request,
         user_api_key_dict=user_api_key_dict,
         proxy_config=proxy_config,
-        general_settings=general_settings,
+        general_settings=general_settings,  # pyright: ignore[reportUnknownArgumentType]  # untyped proxy global
         version=version,
     )
-    return {"metadata": data.get("metadata") or data.get("litellm_metadata") or {}}
+    return data.get("metadata") or data.get("litellm_metadata") or {}
 
 
-def _sandbox_response(token: _SandboxToken) -> dict[str, object]:
-    return {
-        "id": _encode_sandbox_id(token),
-        "object": "sandbox",
-        "sandbox_tool_name": token.sandbox_tool_name,
-        "provider": token.handle.provider,
-        "created_at": token.handle.created_at,
-        "expires_at": token.handle.expires_at,
-    }
+def _sandbox_response(token: _SandboxToken) -> SandboxResponse:
+    return SandboxResponse(
+        id=_encode_sandbox_id(token),
+        sandbox_tool_name=token.sandbox_tool_name,
+        provider=token.handle.provider,
+        created_at=token.handle.created_at,
+        expires_at=token.handle.expires_at,
+    )
 
 
 @router.post("/v1/sandboxes", tags=["sandboxes"])
 @router.post("/sandboxes", tags=["sandboxes"], include_in_schema=False)
 async def create_sandbox(
-    body: CreateSandboxRequest, request: Request, user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth)
-) -> dict[str, object]:
+    body: CreateSandboxRequest,
+    request: Request,
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+) -> SandboxResponse:
     """
     Create a sandbox on the provider behind `sandbox_tool_name`. If that provider fails, each of the
     tool's `fallbacks` is tried in order. The returned `id` is what the other sandbox routes take.
@@ -132,25 +168,27 @@ async def create_sandbox(
     candidates: Final = sandbox_tool_with_fallbacks(body.sandbox_tool_name)
     if not candidates:
         raise HTTPException(status_code=404, detail=f"Sandbox tool '{body.sandbox_tool_name}' not found")
-    logging_kwargs: Final = await _logging_kwargs(request, user_api_key_dict)
+    metadata: Final = await _logging_metadata(request, user_api_key_dict)
     owner: Final = _owner(user_api_key_dict)
     errors: Final[list[str]] = []  # mutable-ok: collects one failure per provider tried, for the final error
     for name, tool in candidates:
         try:
             handle = await litellm.acreate_sandbox(
-                provider=str(tool["sandbox_provider"]),
+                provider=tool["sandbox_provider"],
                 template=body.template,
                 timeout=body.timeout,
                 allow_internet_access=body.allow_internet_access,
-                api_key=tool.get("api_key"),
-                api_base=tool.get("api_base"),
-                **logging_kwargs,
+                api_key=tool["api_key"],
+                api_base=tool["api_base"],
+                metadata=metadata,
             )
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001  # any provider failure must move on to the next fallback
             verbose_proxy_logger.warning("sandbox tool %s failed to create a sandbox: %s", name, type(e).__name__)
             errors.append(f"{name}: {e}")
             continue
-        provider_state = {k: v for k, v in handle.hidden_params.items() if _is_provider_state(k, v)}
+        provider_state = _PROVIDER_STATE.validate_python(
+            {k: v for k, v in handle.hidden_params.items() if _is_provider_state(k, v)}
+        )
         return _sandbox_response(
             _SandboxToken(handle=handle, sandbox_tool_name=name, owner=owner, provider_state=provider_state)
         )
@@ -163,55 +201,52 @@ async def run_code_in_sandbox(
     sandbox_id: str,
     body: RunCodeRequest,
     request: Request,
-    user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
-) -> dict[str, object]:
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+) -> CodeExecutionResult:
+    """Run `code` in the sandbox and return its stdout, stderr, results and error."""
     token: Final = _decode_sandbox_id(sandbox_id, user_api_key_dict)
     tool: Final = _credentials(token.sandbox_tool_name)
     result: Final = await litellm.arun_code(
         provider=token.handle.provider,
         container=token.handle,
         code=body.code,
-        api_key=tool.get("api_key"),
+        api_key=tool["api_key"],
         **({} if body.language is None else {"language": body.language}),
-        **await _logging_kwargs(request, user_api_key_dict),
+        metadata=await _logging_metadata(request, user_api_key_dict),
     )
-    return result.model_dump()
+    return result
 
 
 @router.get("/v1/sandboxes/{sandbox_id}/cost", tags=["sandboxes"])
 @router.get("/sandboxes/{sandbox_id}/cost", tags=["sandboxes"], include_in_schema=False)
 async def get_sandbox_cost(
-    sandbox_id: str, user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth)
-) -> dict[str, object]:
+    sandbox_id: str, user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]
+) -> SandboxCost:
+    """What the sandbox has cost so far."""
     token: Final = _decode_sandbox_id(sandbox_id, user_api_key_dict)
     tool: Final = _credentials(token.sandbox_tool_name)
     cost: Final = await litellm.asandbox_cost(
         provider=token.handle.provider,
         container=token.handle,
-        api_key=tool.get("api_key"),
-        api_base=tool.get("api_base"),
+        api_key=tool["api_key"],
+        api_base=tool["api_base"],
     )
-    return cost.model_dump()
+    return cost
 
 
 @router.delete("/v1/sandboxes/{sandbox_id}", tags=["sandboxes"])
 @router.delete("/sandboxes/{sandbox_id}", tags=["sandboxes"], include_in_schema=False)
 async def delete_sandbox(
-    sandbox_id: str, request: Request, user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth)
-) -> dict[str, object]:
+    sandbox_id: str, request: Request, user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]
+) -> SandboxDeletedResponse:
     """Delete the sandbox. Its final cost is returned and written to the calling key's spend."""
     token: Final = _decode_sandbox_id(sandbox_id, user_api_key_dict)
     tool: Final = _credentials(token.sandbox_tool_name)
     deleted: Final = await adelete_sandbox_with_cost(
         provider=token.handle.provider,
         container=token.handle,
-        api_key=tool.get("api_key"),
-        api_base=tool.get("api_base"),
-        **await _logging_kwargs(request, user_api_key_dict),
+        api_key=tool["api_key"],
+        api_base=tool["api_base"],
+        metadata=await _logging_metadata(request, user_api_key_dict),
     )
-    return {
-        "id": sandbox_id,
-        "object": "sandbox.deleted",
-        "deleted": True,
-        "cost": None if deleted.final_cost is None else deleted.final_cost.model_dump(),
-    }
+    return SandboxDeletedResponse(id=sandbox_id, cost=deleted.final_cost)

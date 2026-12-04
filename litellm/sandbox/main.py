@@ -188,13 +188,14 @@ async def adelete_sandbox_with_cost(
     api_key: str | None = None,
     api_base: str | None = None,
     client: AsyncHTTPHandler | None = None,
-    **kwargs: object,
+    **kwargs: object,  # kwargs-ok: logging metadata for the @client decorator, as on every other sandbox entrypoint
 ) -> ContainerHandle:
     """Delete the sandbox and return its handle carrying the final cost, so the delete is logged with that cost."""
     _update_logging(kwargs, provider, "delete_sandbox")
     await _delete_with_final_cost(_get_config(provider), container, api_key, api_base, client, kwargs)
     if container.final_cost is not None and container.final_cost.cost_usd is not None:
-        container.hidden_params["response_cost"] = container.final_cost.cost_usd
+        cost_usd: Final = container.final_cost.cost_usd
+        container.hidden_params["response_cost"] = cost_usd  # rebind-ok: @client logs the cost off the handle
     return container
 
 
