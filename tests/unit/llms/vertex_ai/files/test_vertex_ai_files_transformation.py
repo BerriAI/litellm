@@ -11,7 +11,7 @@ import re
 import sys
 import urllib.parse
 import wave
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
 from typing import Final
 from urllib.parse import parse_qs, urlparse
@@ -3531,28 +3531,42 @@ def test_a_line_that_cannot_be_converted_ends_the_check_after_the_lines_refused_
     assert "`body` on batch requests must be a JSON object" in problems[1]
 
 
+def _user_image_messages(url: str) -> list[dict[str, object]]:
+    return [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}]}]
+
+
+def _assistant_image_messages(url: str) -> list[dict[str, object]]:
+    return [
+        {"role": "user", "content": "Draw a cat"},
+        {"role": "assistant", "content": "Here it is", "images": [{"image_url": {"url": url}}]},
+        {"role": "user", "content": "Make it bigger"},
+    ]
+
+
+@pytest.mark.parametrize("image_messages", [_user_image_messages, _assistant_image_messages])
 @pytest.mark.respx(assert_all_called=False)
 def test_lines_after_a_refused_line_are_checked_until_one_would_fetch_its_media(
-    config: VertexAIFilesConfig, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+    config: VertexAIFilesConfig,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    image_messages: Callable[[str], list[dict[str, object]]],
 ) -> None:
     from litellm.llms.vertex_ai.common_utils import VertexAIError
 
     monkeypatch.setattr(litellm, "user_url_validation", False)
     gif: Final = httpx.Response(200, content=b"GIF89a", headers={"content-type": "image/gif"})
-    respx_mock.get("http://images.example/before-the-refused-line").mock(return_value=gif)
-    after_the_refused_line: Final = respx_mock.get("http://images.example/after-the-refused-line").mock(
-        return_value=gif
-    )
+    host: Final = f"http://images.example/{image_messages.__name__}"
+    respx_mock.get(f"{host}/before-the-refused-line").mock(return_value=gif)
+    after_the_refused_line: Final = respx_mock.get(f"{host}/after-the-refused-line").mock(return_value=gif)
 
     def image_entry(url: str) -> dict[str, object]:
-        content: Final = [{"type": "image_url", "image_url": {"url": url}}]
-        return dict(_chat_entry("gemini-2.5-flash", {"messages": [{"role": "user", "content": content}]}))
+        return dict(_chat_entry("gemini-2.5-flash", {"messages": image_messages(url)}))
 
     entries: Final = [
-        image_entry("http://images.example/before-the-refused-line"),
+        image_entry(f"{host}/before-the-refused-line"),
         _schema_entry(_string_properties_schema("@type")),
         _schema_entry(_string_properties_schema("a.b")),
-        image_entry("http://images.example/after-the-refused-line"),
+        image_entry(f"{host}/after-the-refused-line"),
         _schema_entry(_string_properties_schema("c.d")),
     ]
 
