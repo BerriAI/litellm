@@ -3,12 +3,12 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from operator import itemgetter
 from typing import TYPE_CHECKING, Final, TypeAlias
+from urllib.parse import unquote
 
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter
-from litellm.litellm_core_utils.routing_common_utils import team_may_use_deployment
 from litellm.llms.base_llm.passthrough.transformation import BasePassthroughConfig
 from litellm.llms.watsonx.common_utils import IBMWatsonXMixin
 from litellm.types.router import DeploymentTypedDict
@@ -44,6 +44,11 @@ class MatchedWatsonxPassThroughDeployment:
 
 
 @dataclass(frozen=True, slots=True)
+class UnsafeWatsonxPassThroughPath:
+    endpoint: str
+
+
+@dataclass(frozen=True, slots=True)
 class WatsonxPassThroughAuth:
     api_key: str | None
     api_base: str | None
@@ -52,7 +57,10 @@ class WatsonxPassThroughAuth:
 
 
 WatsonxPassThroughSelection: TypeAlias = (
-    NoWatsonxPassThroughDeployment | NoMatchingWatsonxPassThroughDeployment | MatchedWatsonxPassThroughDeployment
+    NoWatsonxPassThroughDeployment
+    | NoMatchingWatsonxPassThroughDeployment
+    | MatchedWatsonxPassThroughDeployment
+    | UnsafeWatsonxPassThroughPath
 )
 _EXACT_SCOPE: Final = 0
 _UNSCOPED: Final = 1
@@ -60,6 +68,7 @@ _EXACT_MODEL: Final = 0
 _WILDCARD_MODEL: Final = 1
 _WILDCARDS: Final = PatternMatchRouter()
 _DEPLOYMENT_CALL: Final = re.compile(r"^ml/v1/deployments/([^/]+)/.")
+_DOT_SEGMENTS: Final = frozenset({".", ".."})
 
 
 def _str_field(values: Mapping[str, object], key: str) -> str | None:
@@ -102,14 +111,14 @@ def _model_rank(upstream_model: str, model_id: object) -> int | None:
     if (
         "*" in upstream_model
         and isinstance(model_id, str)
-        and re.match(_WILDCARDS.pattern_to_regex(upstream_model), model_id)
+        and re.fullmatch(_WILDCARDS.pattern_to_regex(upstream_model), model_id)
     ):
         return _WILDCARD_MODEL
     return None
 
 
-def _owner_team_id(deployment: Mapping[str, object]) -> object:
-    return (as_str_mapping(deployment.get("model_info")) or {}).get("team_id")
+def _is_team_deployment(deployment: Mapping[str, object]) -> bool:
+    return bool((as_str_mapping(deployment.get("model_info")) or {}).get("team_id"))
 
 
 def _match_rank(
@@ -126,6 +135,10 @@ def _has_malformed_value(selector: WatsonxSelector) -> bool:
     return any(
         not isinstance(value, str | None) for value in (selector.model_id, selector.project_id, selector.space_id)
     )
+
+
+def _has_unsafe_segment(endpoint: str) -> bool:
+    return "//" in endpoint.strip("/") or any(unquote(segment) in _DOT_SEGMENTS for segment in endpoint.split("/"))
 
 
 def _requested_model(request_fields: Mapping[str, object], endpoint: str) -> object:
@@ -150,15 +163,16 @@ def select_watsonx_pass_through_deployment(
     request_body: Mapping[str, object],
     query_params: Mapping[str, object],
     endpoint: str,
-    team_id: str | None,
     effective_params: EffectiveParams,
 ) -> WatsonxPassThroughSelection:
+    if _has_unsafe_segment(endpoint):
+        return UnsafeWatsonxPassThroughPath(endpoint=endpoint)
     selector: Final = _selector(request_body, query_params, endpoint)
     usable: Final = tuple(
         (deployment, upstream_model)
         for deployment in deployments or ()
         if (upstream_model := _pass_through_upstream_model(deployment["litellm_params"])) is not None
-        and team_may_use_deployment(_owner_team_id(deployment), team_id)
+        and not _is_team_deployment(deployment)
     )
     if not usable:
         return NoWatsonxPassThroughDeployment(selector=selector)
@@ -180,7 +194,9 @@ def watsonx_pass_through_model_group(selection: WatsonxPassThroughSelection) -> 
             return matched["model_name"]
         case NoWatsonxPassThroughDeployment(selector=WatsonxSelector(model_id=str() as requested)) if requested:
             return f"{LlmProviders.WATSONX.value}/{requested}"
-        case NoWatsonxPassThroughDeployment() | NoMatchingWatsonxPassThroughDeployment():
+        case (
+            NoWatsonxPassThroughDeployment() | NoMatchingWatsonxPassThroughDeployment() | UnsafeWatsonxPassThroughPath()
+        ):
             return None
 
 

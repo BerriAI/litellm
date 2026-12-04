@@ -115,6 +115,7 @@ from litellm.llms.watsonx.passthrough.transformation import (
     MatchedWatsonxPassThroughDeployment,
     NoMatchingWatsonxPassThroughDeployment,
     NoWatsonxPassThroughDeployment,
+    UnsafeWatsonxPassThroughPath,
     WatsonxPassThroughAuth,
 )
 from litellm.passthrough.main import AsyncPassthroughStreamingResponse, is_provider_error
@@ -5465,9 +5466,16 @@ async def _watsonx_pass_through_auth(
 ) -> WatsonxPassThroughAuth:
     from litellm.proxy.proxy_server import caller_tags_allow_deployment
 
-    match passthrough_endpoint_router.select_watsonx_deployment(request_body, query_params, endpoint, caller.team_id):
+    match passthrough_endpoint_router.select_watsonx_deployment(request_body, query_params, endpoint):
         case NoWatsonxPassThroughDeployment():
             return WatsonxPassThroughAuth(api_key=None, api_base=None, token=None, zen_api_key=None)
+        case UnsafeWatsonxPassThroughPath(endpoint=unsafe):
+            raise ProxyException(
+                message=f"The watsonx pass-through path must not contain '.', '..' or empty segments: {unsafe}",
+                type=ProxyErrorTypes.bad_request_error,
+                param=None,
+                code=status.HTTP_400_BAD_REQUEST,
+            )
         case NoMatchingWatsonxPassThroughDeployment(selector=selector):
             raise ProxyException(
                 message=(

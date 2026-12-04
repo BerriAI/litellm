@@ -2951,7 +2951,6 @@ def get_model_from_request(
                 request_data,
                 request_query_params or {},
                 route.removeprefix("/watsonx/"),
-                team_id,
                 with_named_credential,
             )
         )

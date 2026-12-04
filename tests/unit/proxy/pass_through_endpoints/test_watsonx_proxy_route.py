@@ -677,21 +677,8 @@ async def test_watsonx_route_prefers_the_project_deployment_over_an_unscoped_one
 
 
 @pytest.mark.asyncio
-async def test_watsonx_route_serves_a_team_deployment_to_its_own_team(monkeypatch):
-    llm_router = litellm.Router(
-        model_list=[_flagged("wx-team", _JP_TOK, "key-team", project_id="project-a", team_id="team-t")]
-    )
-
-    target, _, iam_apikey = await _route_target_and_iam_apikey(
-        monkeypatch, llm_router, env={}, body=_generation(project_id="project-a"), caller=UserAPIKeyAuth(team_id="team-t")
-    )
-
-    assert (target, iam_apikey) == (f"{_JP_TOK}/ml/v1/text/generation", "key-team")
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("team_id", ["team-other", None])
-async def test_watsonx_route_falls_back_to_env_when_only_another_teams_deployment_is_flagged(monkeypatch, team_id):
+@pytest.mark.parametrize("team_id", ["team-t", "team-other", None])
+async def test_watsonx_route_falls_back_to_env_when_only_a_team_deployment_is_flagged(monkeypatch, team_id):
     llm_router = litellm.Router(
         model_list=[_flagged("wx-team", _JP_TOK, "key-team", project_id="project-a", team_id="team-t")]
     )
@@ -944,6 +931,58 @@ async def test_watsonx_route_selects_the_deployment_the_endpoint_path_names(monk
     )
 
     assert (target, iam_apikey) == (f"{_US_SOUTH}/ml/v1/deployments/dep-b/text/generation", "key-dep-b")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "ml/v1/deployments/dep-a/../dep-b/text/generation",
+        "ml/v1/text/generation/../../deployments/dep-b/text/generation",
+        "ml/v1/deployments/./dep-b/text/generation",
+        "ml/v1/deployments/dep-a/%2e%2e/dep-b/text/generation",
+        "ml/v1//deployments/dep-b/text/generation",
+    ],
+)
+@pytest.mark.parametrize(
+    ("model_list", "env"),
+    [
+        pytest.param(
+            [
+                _flagged("wx-dep-a", _EU_DE, "key-dep-a", model="watsonx/deployment/dep-a"),
+                _flagged("wx-any", _US_SOUTH, "key-any", model="watsonx/*"),
+            ],
+            {},
+            id="flagged",
+        ),
+        pytest.param([], {"WATSONX_API_KEY": "env-key", "WATSONX_API_BASE": _US_SOUTH}, id="env"),
+    ],
+)
+async def test_watsonx_route_refuses_a_path_whose_dot_or_empty_segments_could_reach_another_deployment(
+    monkeypatch, endpoint, model_list, env
+):
+    with pytest.raises(ProxyException) as refused:
+        await _route_target_and_iam_apikey(
+            monkeypatch, litellm.Router(model_list=model_list), env=env, body={"input": "hi"}, endpoint=endpoint
+        )
+
+    assert (refused.value.code, refused.value.type) == ("400", "bad_request_error")
+    assert endpoint in refused.value.message
+
+
+@pytest.mark.asyncio
+async def test_watsonx_route_refuses_a_model_a_wildcard_deployment_matches_only_as_a_prefix(monkeypatch):
+    llm_router = litellm.Router(
+        model_list=[_flagged("wx-granite-8b", _EU_DE, "key-8b", model="watsonx/ibm/granite-*-8b")]
+    )
+
+    with pytest.raises(ProxyException) as refused:
+        await _route_target_and_iam_apikey(
+            monkeypatch, llm_router, env={}, body={"model_id": "ibm/granite-3-8b-instruct", "input": "hi"}
+        )
+
+    assert refused.value.code == "400"
+    assert "model=ibm/granite-3-8b-instruct" in refused.value.message
 
 
 @pytest.mark.asyncio
