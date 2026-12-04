@@ -67,10 +67,12 @@ from .common_utils import (
     DEFS_MAX_INLINED_BYTES,
     DefsInliningBudgetExceededError,
     converse_redacted_content,
+    converse_redacted_reasoning_signers,
     convert_content_list_to_str,
     infer_content_type_from_url_and_content,
     inline_refs_and_drop_defs,
     inline_refs_outside_root_defs,
+    is_converse_signed_redacted_reasoning,
     is_encrypted_reasoning_block,
     is_non_content_values_set,
     is_unsignable_thinking_block,
@@ -3881,7 +3883,9 @@ import httpx
 
 from litellm.types.llms.bedrock import (
     BedrockConverseReasoningContentBlock,
+    BedrockConverseReasoningTarget,
     BedrockConverseReasoningTextBlock,
+    BedrockConverseRedactedReasoningSigner,
     BedrockToolSpec,
     SearchResultBlock,
 )
@@ -5057,13 +5061,13 @@ class BedrockConverseMessagesProcessor:
         drop_params: bool = False,
     ) -> list[BedrockMessageBlock]:
         from litellm.llms.bedrock.common_utils import (
-            bedrock_converse_accepts_redacted_thinking,
+            bedrock_converse_reasoning_target,
             bedrock_converse_rejects_signed_thinking,
         )
 
         contents: list[BedrockMessageBlock] = []
         msg_i = 0
-        to_claude: Final = bedrock_converse_accepts_redacted_thinking(model, base_model)
+        reasoning_target: Final = bedrock_converse_reasoning_target(model, base_model)
         drop_signed_thinking: Final = bedrock_converse_rejects_signed_thinking(model, base_model)
 
         messages = BedrockConverseMessagesProcessor._initial_message_setup(
@@ -5216,7 +5220,7 @@ class BedrockConverseMessagesProcessor:
                 if thinking_blocks is not None:
                     converted_thinking_blocks = (
                         BedrockConverseMessagesProcessor.translate_thinking_blocks_to_reasoning_content_blocks(
-                            thinking_blocks, to_claude=to_claude, drop_signed=drop_signed_thinking
+                            thinking_blocks, reasoning_target=reasoning_target, drop_signed=drop_signed_thinking
                         )
                     )
                     assistant_content = BedrockConverseMessagesProcessor.add_thinking_blocks_to_assistant_content(
@@ -5230,7 +5234,9 @@ class BedrockConverseMessagesProcessor:
                         if isinstance(element, dict):
                             if element["type"] == "thinking" or element["type"] == "redacted_thinking":
                                 thinking_block = BedrockConverseMessagesProcessor.translate_thinking_blocks_to_reasoning_content_blocks(
-                                    thinking_blocks=[element], to_claude=to_claude, drop_signed=drop_signed_thinking
+                                    thinking_blocks=[element],
+                                    reasoning_target=reasoning_target,
+                                    drop_signed=drop_signed_thinking,
                                 )
                                 assistants_parts = (
                                     BedrockConverseMessagesProcessor.add_thinking_blocks_to_assistant_content(
@@ -5313,7 +5319,7 @@ class BedrockConverseMessagesProcessor:
         converse_messages: Final = _ensure_document_messages_have_text(
             _rename_duplicate_bedrock_document_names(contents)
         )
-        if not (to_claude and converse_messages):
+        if not (reasoning_target == "claude" and converse_messages):
             return converse_messages
         return [
             *converse_messages[:-1],
@@ -5324,17 +5330,17 @@ class BedrockConverseMessagesProcessor:
     def translate_thinking_blocks_to_reasoning_content_blocks(
         thinking_blocks: Sequence[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock],
         *,
-        to_claude: bool = False,
+        reasoning_target: BedrockConverseReasoningTarget = "other",
         drop_signed: bool = False,
     ) -> list[BedrockContentBlock]:
         return [
             BedrockContentBlock(
                 reasoningContent=BedrockConverseMessagesProcessor._to_reasoning_content_block(
-                    thinking_block, to_claude=to_claude
+                    thinking_block, reasoning_target=reasoning_target
                 )
             )
             for thinking_block in thinking_blocks
-            if not (to_claude and is_encrypted_reasoning_block(thinking_block))
+            if not (reasoning_target == "claude" and is_encrypted_reasoning_block(thinking_block))
             and not (drop_signed and BedrockConverseMessagesProcessor._is_signed(thinking_block))
         ]
 
@@ -5358,12 +5364,18 @@ class BedrockConverseMessagesProcessor:
     def _to_reasoning_content_block(
         thinking_block: ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock,
         *,
-        to_claude: bool,
+        reasoning_target: BedrockConverseReasoningTarget,
     ) -> BedrockConverseReasoningContentBlock:
-        match thinking_block:
-            case {"type": "redacted_thinking", "data": str() as data} if to_claude and data.strip():
+        match thinking_block, reasoning_target:
+            case {"type": "redacted_thinking", "data": str() as data}, "claude" if data.strip() and not (
+                is_converse_signed_redacted_reasoning(data)
+            ):
                 return BedrockConverseReasoningContentBlock(redactedContent=converse_redacted_content(data))
-            case {"signature": signature} if signature is not None:
+            case {"type": "redacted_thinking", "data": str() as data}, BedrockConverseRedactedReasoningSigner(
+                name=signer
+            ) if signer in converse_redacted_reasoning_signers(data):
+                return BedrockConverseReasoningContentBlock(redactedContent=data)
+            case {"signature": signature}, _ if signature is not None:
                 return BedrockConverseReasoningContentBlock(
                     reasoningText=BedrockConverseReasoningTextBlock(
                         text=BedrockConverseMessagesProcessor._thinking_text(thinking_block), signature=signature
@@ -5519,13 +5531,13 @@ def _bedrock_converse_messages_pt(
     - Conversation blocks and tool result blocks cannot be provided in the same turn. Issue: https://github.com/BerriAI/litellm/issues/6053
     """
     from litellm.llms.bedrock.common_utils import (
-        bedrock_converse_accepts_redacted_thinking,
+        bedrock_converse_reasoning_target,
         bedrock_converse_rejects_signed_thinking,
     )
 
     contents: list[BedrockMessageBlock] = []
     msg_i = 0
-    to_claude: Final = bedrock_converse_accepts_redacted_thinking(model, base_model)
+    reasoning_target: Final = bedrock_converse_reasoning_target(model, base_model)
     drop_signed_thinking: Final = bedrock_converse_rejects_signed_thinking(model, base_model)
 
     messages = BedrockConverseMessagesProcessor._initial_message_setup(
@@ -5678,7 +5690,7 @@ def _bedrock_converse_messages_pt(
             if thinking_blocks is not None:
                 converted_thinking_blocks = (
                     BedrockConverseMessagesProcessor.translate_thinking_blocks_to_reasoning_content_blocks(
-                        thinking_blocks, to_claude=to_claude, drop_signed=drop_signed_thinking
+                        thinking_blocks, reasoning_target=reasoning_target, drop_signed=drop_signed_thinking
                     )
                 )
                 assistant_content = BedrockConverseMessagesProcessor.add_thinking_blocks_to_assistant_content(
@@ -5693,7 +5705,9 @@ def _bedrock_converse_messages_pt(
                         if element["type"] == "thinking" or element["type"] == "redacted_thinking":
                             thinking_block = (
                                 BedrockConverseMessagesProcessor.translate_thinking_blocks_to_reasoning_content_blocks(
-                                    thinking_blocks=[element], to_claude=to_claude, drop_signed=drop_signed_thinking
+                                    thinking_blocks=[element],
+                                    reasoning_target=reasoning_target,
+                                    drop_signed=drop_signed_thinking,
                                 )
                             )
                             assistants_parts = (
@@ -5769,7 +5783,7 @@ def _bedrock_converse_messages_pt(
             )
 
     converse_messages: Final = _ensure_document_messages_have_text(_rename_duplicate_bedrock_document_names(contents))
-    if not (to_claude and converse_messages):
+    if not (reasoning_target == "claude" and converse_messages):
         return converse_messages
     return [*converse_messages[:-1], _assistant_turn_with_its_final_guard_content_rstripped(converse_messages[-1])]
 
