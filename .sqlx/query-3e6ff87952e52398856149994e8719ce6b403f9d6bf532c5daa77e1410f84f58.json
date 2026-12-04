@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO credentials\n               (id, name, credential_kind, allowed_origins, ciphertext, wrapped_dek, kek_id)\n             VALUES ($1, 'server variables', 'integration_secret', '{https://mcp.example.com}',\n                     '\\x00', '\\x00', 'kek-1')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3e6ff87952e52398856149994e8719ce6b403f9d6bf532c5daa77e1410f84f58"
+}

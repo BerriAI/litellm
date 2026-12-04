@@ -4024,6 +4024,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "landlock"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "affe8b77dce5b172f8e290bd801b12832a77cd1942d1ea98259916e89d5829d6"
+dependencies = [
+ "enumflags2",
+ "libc",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4404,8 +4415,10 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "futures-util",
+ "landlock",
  "litellm-domain",
  "litellm-ports",
+ "nix 0.32.0",
  "pdf-extract",
  "serde",
  "serde_json",

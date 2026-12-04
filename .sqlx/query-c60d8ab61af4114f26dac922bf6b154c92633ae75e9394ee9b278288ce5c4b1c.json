@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO mcp_signing_keys\n                    (id, server_id, credential_id, state, created_by_user_id, retired_at, publish_until)\n                 VALUES ($1, $2, $3, 'retired', $4, now(), now() + $5::bigint * interval '1 microsecond')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c60d8ab61af4114f26dac922bf6b154c92633ae75e9394ee9b278288ce5c4b1c"
+}

@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT parent_resource_kind, parent_resource_id FROM billing_operations\n              WHERE id = ANY($1) ORDER BY slot",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "parent_resource_kind",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "parent_resource_id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      true,
+      true
+    ]
+  },
+  "hash": "b4e1571d8ab5641dbbc4fddfda072acd57cffe9e5ee7784ac580983551c3b620"
+}
