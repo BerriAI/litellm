@@ -250,6 +250,12 @@ def test_a_tiered_fireworks_row_reads_an_unpriced_cache_at_the_tiers_input_rate(
             id="a-malformed-window-leaves-the-valid-one-open",
         ),
         pytest.param(
+            {"hours_utc": "16:30-24:00"},
+            datetime(2026, 12, 1, 20, tzinfo=timezone.utc),
+            5e-7,
+            id="an-end-of-day-window-includes-the-evening",
+        ),
+        pytest.param(
             {"hours_utc": ["25:00-26:00", "13:00-16:00"]},
             datetime(2026, 1, 1, 9, tzinfo=timezone.utc),
             1e-6,
