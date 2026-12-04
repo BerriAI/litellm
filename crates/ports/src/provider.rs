@@ -1025,7 +1025,9 @@ pub trait BatchesProvider: Provider {
         job: &'a ProviderJobRef,
     ) -> ProviderFuture<'a, CancelAck>;
 
-    /// Reads the output and error files and sums the rows' usage.
+    /// Reads the output and error files and sums the rows' usage. A total whose `usage_source` is
+    /// `Estimated` says the usage of at least one answered row could not be read: the job then
+    /// settles at the bound it was admitted with, never at the partial sum.
     fn finalize<'a>(
         &'a self,
         d: &'a DeploymentView<'a>,
