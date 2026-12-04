@@ -493,13 +493,14 @@ async def test_ensure_initialize_azure_sdk_client_always_used(call_type):
 
     # Create a router with an Azure model
     azure_model_name = "azure/chatgpt-v-2"
+    api_key: Final = None if call_type in (CallTypes.acompletion, CallTypes.atext_completion) else "test-api-key"
     router = Router(
         model_list=[
             {
                 "model_name": "gpt-3.5-turbo",
                 "litellm_params": {
                     "model": azure_model_name,
-                    "api_key": "test-api-key",
+                    "api_key": api_key,
                     "api_version": os.getenv("AZURE_API_VERSION", "2023-05-15"),
                     "api_base": os.getenv(
                         "AZURE_AI_API_BASE", "https://test.openai.azure.com"

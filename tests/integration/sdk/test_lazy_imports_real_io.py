@@ -67,6 +67,16 @@ def test_import_litellm_does_not_load_fastapi_or_bpe_table():
             "[] True litellm.files.main",
             id="files_entry_points",
         ),
+        pytest.param(
+            "import sys, litellm\n"
+            "loaded_at_import = sorted(name for name in sys.modules if name.startswith('litellm.router'))\n"
+            "from litellm import Router\n"
+            "import litellm.router\n"
+            "router = Router(model_list=[{'model_name': 'm', 'litellm_params': {'model': 'openai/m', 'api_key': 'k'}}])\n"
+            "print(loaded_at_import, Router is litellm.router.Router, router.get_model_names())\n",
+            "[] True ['m']",
+            id="router",
+        ),
     ],
 )
 def test_lazy_names_load_their_modules_on_first_access(script: str, expected: str):

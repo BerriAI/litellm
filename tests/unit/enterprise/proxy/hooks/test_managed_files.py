@@ -7082,6 +7082,37 @@ async def test_enforce_provider_file_access_ignores_an_upload_named_to_collide_w
 
 
 @pytest.mark.asyncio
+async def test_batch_create_from_another_keys_provider_file_id_is_denied():
+    managed_files, _ = _managed_files_with_fake_prisma(_managed_file_row("file-victim", "file-victim", "victim"))
+    attacker: Final = UserAPIKeyAuth(user_id="attacker", team_id="team-attacker", parent_otel_span=MagicMock())
+
+    with pytest.raises(HTTPException) as denied:
+        await managed_files.async_pre_call_hook(
+            attacker, DualCache(), {"input_file_id": "file-victim", "endpoint": "/v1/chat/completions"}, "acreate_batch"
+        )
+
+    assert denied.value.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("caller", "input_file_id"),
+    [
+        pytest.param("victim", "file-victim", id="owner"),
+        pytest.param("attacker", "file-nobody-registered", id="file-with-no-ownership-row"),
+    ],
+)
+async def test_batch_create_from_a_provider_file_id_the_caller_may_use_is_allowed(caller: str, input_file_id: str):
+    managed_files, _ = _managed_files_with_fake_prisma(_managed_file_row("file-victim", "file-victim", "victim"))
+    user: Final = UserAPIKeyAuth(user_id=caller, team_id=f"team-{caller}", parent_otel_span=MagicMock())
+    request: Final = {"input_file_id": input_file_id, "endpoint": "/v1/chat/completions"}
+
+    result: Final = await managed_files.async_pre_call_hook(user, DualCache(), request, "acreate_batch")
+
+    assert isinstance(result, dict) and result["input_file_id"] == input_file_id
+
+
+@pytest.mark.asyncio
 async def test_store_unified_file_id_indexes_the_canonical_provider_file_id():
     prisma_client: Final = AsyncMock()
     prisma_client.db.litellm_managedfiletable.upsert = AsyncMock(return_value=MagicMock())

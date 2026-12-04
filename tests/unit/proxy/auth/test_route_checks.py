@@ -821,6 +821,7 @@ def test_route_restricted_virtual_key_is_denied_other_spend_and_management_route
         RouteChecks.is_virtual_key_allowed_to_call_route(route=route, valid_token=valid_token)
 
     assert exc_info.value.status_code == 403
+    assert exc_info.value.headers == {"x-litellm-error-code": "key_route_not_allowed"}
     assert "Virtual key is not allowed to call this route" in str(exc_info.value.detail)
 
 

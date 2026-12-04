@@ -478,6 +478,7 @@ max_end_user_budget_id: Optional[str] = None
 # pass through unchanged.
 validate_end_user_id_in_db: bool = False
 block_requests_for_models_without_pricing: bool = False
+price_subscriptions_at_api_rates: bool = False
 personal_key_model_access_from_teams: bool = False
 disable_end_user_cost_tracking: Optional[bool] = None
 disable_end_user_cost_tracking_prometheus_only: Optional[bool] = None
@@ -706,6 +707,7 @@ nvidia_nim_models: Set[str] = set()
 nvidia_riva_models: Set[str] = set()
 gnani_models: Final[set[str]] = set()  # mutable-ok: price reloads add keys to this registry in place
 soniox_models: Set[str] = set()
+zoom_ai_models: Final[set[str]] = set()  # mutable-ok: price reloads add keys to this registry in place
 sambanova_models: Set[str] = set()
 scaledown_models: Final[Set[str]] = set()  # Price reloads update this registry through existing references.
 sambanova_embedding_models: Set[str] = set()
@@ -733,6 +735,7 @@ streamlake_models: Final[Set[str]] = set()
 resetdata_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 wally_models: Final[Set[str]] = set()
 huawei_maas_models: Final[Set[str]] = set()
+lyceum_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 zerogpu_models: Final[Set[str]] = set()
 v0_models: Set[str] = set()
 vispark_models: Final[Set[str]] = set()
@@ -887,6 +890,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "nvidia_riva": nvidia_riva_models,
             "gnani": gnani_models,
             "soniox": soniox_models,
+            "zoom_ai": zoom_ai_models,
             "sambanova": sambanova_models,
             "scaledown": scaledown_models,
             "sambanova-embedding-models": sambanova_embedding_models,
@@ -916,6 +920,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "resetdata": resetdata_models,
             "wally": wally_models,
             "huawei_maas": huawei_maas_models,
+            "lyceum": lyceum_models,
             "zerogpu": zerogpu_models,
             "v0": v0_models,
             "vispark": vispark_models,
@@ -1199,6 +1204,7 @@ def _known_models() -> frozenset[str]:
         | nvidia_riva_models
         | gnani_models
         | soniox_models
+        | zoom_ai_models
         | sambanova_models
         | scaledown_models
         | azure_text_models
@@ -1225,6 +1231,7 @@ def _known_models() -> frozenset[str]:
         | resetdata_models
         | wally_models
         | huawei_maas_models
+        | lyceum_models
         | zerogpu_models
         | v0_models
         | vispark_models
@@ -1337,6 +1344,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "nvidia_riva": nvidia_riva_models,
         "gnani": gnani_models,
         "soniox": soniox_models,
+        "zoom_ai": zoom_ai_models,
         "sambanova": sambanova_models | sambanova_embedding_models,
         "scaledown": scaledown_models,
         "novita": novita_models,
@@ -1366,6 +1374,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "resetdata": resetdata_models,
         "wally": wally_models,
         "huawei_maas": huawei_maas_models,
+        "lyceum": lyceum_models,
         "zerogpu": zerogpu_models,
         "v0": v0_models,
         "vispark": vispark_models,
@@ -1566,7 +1575,6 @@ from .exceptions import (
     ModelNotMappedError as ModelNotMappedError,
 )
 from .budget_manager import BudgetManager
-from .router import Router
 from .assistants.main import *
 from .batches.main import *
 from .images.main import *
@@ -1706,6 +1714,7 @@ def set_global_gitlab_config(config: Mapping[str, object]) -> None:
 
 if TYPE_CHECKING:
     from . import fine_tuning as fine_tuning
+    from .router import Router as Router
     from . import anthropic_interface as anthropic
     from . import anthropic_interface as anthropic_interface
     from . import guardrails as guardrails

@@ -150,20 +150,20 @@ async def _master_key(host: PythonAuthHost, master_hash: str, end_user: EndUserR
         user_role=LitellmUserRoles.PROXY_ADMIN,
         api_key=LITELLM_PROXY_MASTER_KEY_ALIAS,
         parent_otel_span=host.parent_otel_span,
-        valid_token_dict={**end_user.params, "user_id": host.litellm_proxy_admin_name},
+        valid_token_dict={"user_id": host.litellm_proxy_admin_name},
         route=host.route,
         start_time=host.call().start_time,
     )
-    authenticated: Final = with_end_user(token, end_user.params).model_copy(update={"via_virtual_key": True})
+    admin: Final = token.model_copy(update={"via_virtual_key": True})
     _ = asyncio.create_task(
         cache_key_object(
             hashed_token=master_hash,
-            user_api_key_obj=authenticated,
+            user_api_key_obj=admin,
             user_api_key_cache=host.user_api_key_cache,
             proxy_logging_obj=host.proxy_logging_obj,
         )
     )
-    return authenticated
+    return _cached_admin(host, admin, end_user)
 
 
 async def _virtual_key(host: PythonAuthHost, token: UserAPIKeyAuth, context: RustKeyContext) -> UserAPIKeyAuth:
