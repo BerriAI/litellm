@@ -4,6 +4,8 @@
 //! answers are written from the reference's handler and transformation, not recorded. Prices come
 //! from the real catalog.
 
+use std::time::Duration;
+
 use bytes::Bytes;
 use futures_util::StreamExt;
 use litellm_domain::cost::meter::{Meter, OutputUnit};
@@ -569,4 +571,79 @@ async fn the_catalog_prices_the_seconds_on_the_output_side_and_the_bound_carries
 async fn an_unpriced_model_is_refused_at_admission() {
     let rig = Rig::new("stt-unpriced-v9").await;
     assert!(rig.bound(Decimal::from(90)).is_err());
+}
+
+const HELD: Duration = Duration::from_secs(300);
+const WAIT: Duration = Duration::from_secs(10);
+
+impl Rig {
+    /// Starts a transcription and drops it (the client went away) once the vendor has recorded
+    /// `received` requests, then waits for the detached cleanup until `total` were recorded.
+    async fn cancel_after(&self, received: usize, total: usize) {
+        let recorded = |count: usize| async move {
+            while self.server.requests().len() < count {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            _ = self.transcribe(json!({})) => panic!("the call must still be waiting on the vendor"),
+            waited = tokio::time::timeout(WAIT, recorded(received)) => waited.unwrap(),
+        }
+        tokio::time::timeout(WAIT, recorded(total)).await.unwrap();
+    }
+}
+
+fn calls_of(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    pairs
+        .iter()
+        .map(|(method, path)| ((*method).to_owned(), (*path).to_owned()))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_call_cancelled_while_the_job_is_being_created_still_deletes_the_stored_file() {
+    let rig = Rig::new(MODEL).await;
+    rig.server.queue(Reply::json(200, &json!({"id": "file-1"})));
+    rig.server
+        .queue(Reply::json(200, &json!({"id": "job-1", "status": "queued"})).with_delay(HELD));
+    rig.server.queue(Reply::json(200, &json!({})));
+    rig.cancel_after(2, 3).await;
+    assert_eq!(
+        rig.calls(),
+        calls_of(&[
+            ("POST", "/v1/files"),
+            ("POST", "/v1/transcriptions"),
+            ("DELETE", "/v1/files/file-1"),
+        ])
+    );
+}
+
+#[tokio::test]
+async fn a_call_cancelled_while_the_job_runs_deletes_the_job_and_the_stored_file() {
+    let rig = Rig::new(MODEL).await;
+    rig.server.queue(Reply::json(200, &json!({"id": "file-1"})));
+    rig.server
+        .queue(Reply::json(200, &json!({"id": "job-1", "status": "queued"})));
+    rig.server.queue(
+        Reply::json(200, &json!({"id": "job-1", "status": "processing"})).with_delay(HELD),
+    );
+    rig.server.queue(Reply::json(200, &json!({})));
+    rig.server.queue(Reply::json(200, &json!({})));
+    rig.cancel_after(3, 5).await;
+    assert_eq!(
+        rig.calls(),
+        calls_of(&[
+            ("POST", "/v1/files"),
+            ("POST", "/v1/transcriptions"),
+            ("GET", "/v1/transcriptions/job-1"),
+            ("DELETE", "/v1/transcriptions/job-1"),
+            ("DELETE", "/v1/files/file-1"),
+        ])
+    );
+    for request in &rig.server.requests()[3..] {
+        assert_eq!(
+            request.header("authorization"),
+            Some(format!("Bearer {SECRET}").as_str())
+        );
+    }
 }
