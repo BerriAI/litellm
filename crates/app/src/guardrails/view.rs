@@ -14,7 +14,7 @@ use litellm_domain::guardrails::input::{
 use litellm_domain::guardrails::verdict::{AppliedEdits, EditError, MAX_EDITED_TEXT_BYTES};
 use litellm_domain::ids::ModelGroupId;
 use litellm_ports::provider::Protocol;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 /// The text carried by one stream chunk.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +34,14 @@ impl GuardrailProtocolUnsupported {
     pub const STATUS: u16 = 400;
 }
 
+/// A tool the gateway adds to a request, as a neutral definition each protocol writes in its own
+/// shape.
+pub struct AddedTool<'a> {
+    pub name: &'a str,
+    pub description: &'a str,
+    pub parameters: Value,
+}
+
 pub trait GuardrailView: Send + Sync {
     /// Lists what a driver may inspect. `scope` history and role flags apply to requests only,
     /// because every part of a response is new output.
@@ -47,6 +55,13 @@ pub trait GuardrailView: Send + Sync {
 
     /// Writes `edits` back. Either every position is written or `body` is left untouched.
     fn apply(&self, body: &mut Value, edits: &AppliedEdits) -> Result<(), EditError>;
+
+    /// Appends `tool` to the tools of the request in this protocol's own shape. A protocol
+    /// the gateway cannot answer the tool on, a `tools` that is not a list and a tool of that name
+    /// already in the request are refused, and `body` is left untouched.
+    fn append_tool(&self, _body: &mut Value, _tool: &AddedTool<'_>) -> Result<(), EditError> {
+        Err(EditError::ToolNotDeclared)
+    }
 
     /// `None` when the chunk carries neither text nor the end of the stream.
     fn chunk_text(&self, chunk: &Bytes) -> Option<ChunkText>;
@@ -152,6 +167,42 @@ impl GuardrailView for ProtocolView {
         Ok(())
     }
 
+    fn append_tool(&self, body: &mut Value, tool: &AddedTool<'_>) -> Result<(), EditError> {
+        let entry = match self.0 {
+            Surface::Chat => json!({
+                "type": "function",
+                "function": {
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.parameters,
+                },
+            }),
+            Surface::Messages => json!({
+                "name": tool.name,
+                "description": tool.description,
+                "input_schema": tool.parameters,
+            }),
+            Surface::Responses
+            | Surface::TextCompletion
+            | Surface::GenerateContent
+            | Surface::Embeddings => return Err(EditError::ToolNotDeclared),
+        };
+        let map = body.as_object_mut().ok_or(EditError::ToolNotDeclared)?;
+        match map.get_mut("tools") {
+            None | Some(Value::Null) => {
+                map.insert("tools".to_owned(), Value::Array(vec![entry]));
+            }
+            Some(Value::Array(tools)) => {
+                if tools.iter().any(|existing| tool_name_of(existing) == Some(tool.name)) {
+                    return Err(EditError::ToolNotDeclared);
+                }
+                tools.push(entry);
+            }
+            Some(_) => return Err(EditError::ToolNotDeclared),
+        }
+        Ok(())
+    }
+
     fn chunk_text(&self, chunk: &Bytes) -> Option<ChunkText> {
         let frame = Frame::parse(chunk)?;
         text_of(&scan_chunk(self.0, &frame.json))
@@ -173,6 +224,14 @@ impl GuardrailView for ProtocolView {
         }
         frame.render()
     }
+}
+
+/// The name a tool entry of a request declares: a chat tool names itself under `function`, every
+/// other protocol at the top.
+pub(crate) fn tool_name_of(tool: &Value) -> Option<&str> {
+    tool.pointer("/function/name")
+        .or_else(|| tool.get("name"))
+        .and_then(Value::as_str)
 }
 
 pub(super) fn chunk_error() -> EditError {

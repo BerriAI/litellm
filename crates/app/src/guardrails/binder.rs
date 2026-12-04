@@ -39,6 +39,7 @@ use serde_json::{Map, Value};
 use url::Url;
 
 use super::plugin::{GuardrailPlugin, GuardrailPluginSpec};
+use super::retrieval::{Retrieval, RetrievalBackend};
 use super::resolver::{
     AppliedPolicy, Disclosure, GuardrailBindError, GuardrailResolver, ResolveRequest, ResolveStage,
     ResolvedGuardrails,
@@ -51,7 +52,7 @@ use super::stream::{
 use super::verdicts::{VerdictRecorder, VerdictSink};
 use crate::auth::Principal;
 use crate::error::AppError;
-use crate::plugins::{PluginBinding, PluginMode};
+use crate::plugins::{PluginBinding, PluginMode, principal_summary};
 use crate::policy::pipeline::{PipelineExecutor, PipelinePlugin};
 use crate::session::{TranscriptionCheck, TranscriptionCx};
 use tokio_util::sync::CancellationToken;
@@ -368,6 +369,7 @@ pub struct SnapshotGuardrailBinder {
     stream_limits: StreamLimits,
     pub(super) default_timeout: Duration,
     verdicts: Option<VerdictSink>,
+    retrieval: Option<Arc<RetrievalBackend>>,
 }
 
 impl SnapshotGuardrailBinder {
@@ -388,7 +390,14 @@ impl SnapshotGuardrailBinder {
             stream_limits,
             default_timeout: FailurePolicy::default().timeout(),
             verdicts: None,
+            retrieval: None,
         }
+    }
+
+    /// Lets the instances whose driver adds a retrieve tool serve it on `backend`.
+    pub fn with_retrieval(mut self, backend: Arc<RetrievalBackend>) -> SnapshotGuardrailBinder {
+        self.retrieval = Some(backend);
+        self
     }
 
     /// Records what the guardrail checks of each request ended with, after the request is done.
@@ -696,7 +705,8 @@ impl SnapshotGuardrailBinder {
             ..metering
         });
         let pre_attached = metering.is_some() && modes.contains(&Mode::PreCall);
-        let plugin = GuardrailPlugin::new(
+        let retrieve = self.runner.retrieve_tool(&instance);
+        let mut plugin = GuardrailPlugin::new(
             Arc::clone(&self.runner),
             GuardrailPluginSpec {
                 name: row.name.clone(),
@@ -710,6 +720,19 @@ impl SnapshotGuardrailBinder {
                 metered: metering.is_some(),
             },
         )?;
+        let serves = retrieve
+            .filter(|_| !ctx.stream)
+            .zip(self.retrieval.as_ref())
+            .and_then(|(tool, backend)| {
+                Retrieval::new(
+                    Arc::clone(backend),
+                    principal_summary(ctx.principal),
+                    (tool, ctx.protocol),
+                )
+            });
+        if let Some(retrieval) = serves {
+            plugin = plugin.with_retrieval(retrieval);
+        }
         Ok(Some(Bound {
             stream: stream.filter(|_| plugin.checks_stream()),
             restores,

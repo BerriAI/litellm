@@ -7,6 +7,7 @@ pub mod driver_kind;
 pub mod failure;
 pub mod input;
 pub mod mounts;
+pub mod retrieve;
 pub mod stream;
 pub mod verdict;
 

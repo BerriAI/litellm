@@ -1016,6 +1016,8 @@ async fn start(
         },
         life.tasks(),
     );
+    let rerun: litellm_app::plugins::runtime::Late<dyn litellm_app::plugins::rerun::RerunModel> =
+        litellm_app::plugins::runtime::Late::default();
     let p8 = p8_wiring::build(
         P8Parts {
             logged_content,
@@ -1030,6 +1032,8 @@ async fn start(
             metrics: Arc::clone(&metrics),
             instance,
             openai_bill_key: secrets.openai_bill_key.clone(),
+            sealer: Arc::clone(&team_sealer) as Arc<dyn litellm_ports::blob::ChunkSealer>,
+            rerun: rerun.clone(),
         },
         p8_core,
     )
@@ -2006,6 +2010,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         estimate_tokenizer: ESTIMATE_TOKENIZER,
         billing: &billing,
         runner: code_runner,
+        rerun: rerun.clone(),
     })?;
     let classifier_caller: litellm_app::plugins::runtime::Late<
         dyn litellm_app::router::smart::complexity::classifier::ClassifierCaller,
