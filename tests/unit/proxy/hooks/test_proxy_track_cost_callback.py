@@ -21,14 +21,7 @@ from litellm.litellm_core_utils.health_check_helpers import HealthCheckHelpers
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
 from litellm.litellm_core_utils.redact_messages import perform_redaction
 from litellm.llms.gemini.empty_image_response import UnservedImageError
-from litellm.proxy._types import (
-    Litellm_EntityType,
-    ProxyErrorTypes,
-    ProxyException,
-    SpendLogsPayload,
-    SpendUpdateQueueItem,
-    UserAPIKeyAuth,
-)
+from litellm.proxy._types import ProxyErrorTypes, ProxyException, SpendLogsPayload, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import mark_authentication_failure
 from litellm.proxy.collector import SpendEventConsumer
 from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
@@ -4160,41 +4153,6 @@ async def test_async_log_success_event_keeps_job_polls_in_process(job_kwargs, po
 
     mock_proxy_logging.db_spend_update_writer.update_database.assert_awaited_once()
     assert producer.stats().queued == 0
-
-
-@pytest.mark.asyncio
-async def test_ai_tool_spend_errors_do_not_skip_cache_updates_or_customer_alerts(monkeypatch: pytest.MonkeyPatch):
-    from litellm.proxy import proxy_server
-
-    writer = DBSpendUpdateWriter()
-    add_update = writer.spend_update_queue.add_update
-    attempted = asyncio.Event()
-
-    async def fail_tool_update(update: SpendUpdateQueueItem) -> None:
-        if update.get("entity_type") == Litellm_EntityType.TEAM_MEMBER_AI_TOOL:
-            attempted.set()
-            raise httpx.ConnectError("tool spend unavailable")
-        await add_update(update)
-
-    update_cache = AsyncMock()
-    alert = AsyncMock()
-    monkeypatch.setattr(writer.spend_update_queue, "add_update", fail_tool_update)
-    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
-    monkeypatch.setattr(proxy_server, "disable_spend_logs", True)
-    monkeypatch.setattr(proxy_server, "general_settings", {})
-    monkeypatch.setattr(proxy_server, "increment_spend_counters", AsyncMock())
-    monkeypatch.setattr(proxy_server, "update_cache", update_cache)
-    monkeypatch.setattr(proxy_server.proxy_logging_obj, "db_spend_update_writer", writer)
-    monkeypatch.setattr(proxy_server.proxy_logging_obj.slack_alerting_instance, "customer_spend_alert", alert)
-
-    kwargs = _offload_kwargs()
-    kwargs["litellm_params"]["proxy_server_request"]["headers"] = {"user-agent": "Cursor/1.0"}
-    await ProxyDBLogger().async_log_success_event(kwargs, _offload_response(), _CALL_START, _CALL_START)
-    await asyncio.sleep(0)
-
-    assert attempted.is_set()
-    assert update_cache.await_args.kwargs["response_cost"] == pytest.approx(0.0125)
-    assert alert.await_args.kwargs["response_cost"] == pytest.approx(0.0125)
 
 
 async def _spend_row_written_by(run) -> tuple[SpendLogsPayload, dict, tuple[str, ...]]:

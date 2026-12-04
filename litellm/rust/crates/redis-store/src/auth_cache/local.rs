@@ -100,7 +100,7 @@ impl LocalValue {
         })
     }
 
-    pub(super) fn add_team_spend(&self, delta: f64) -> bool {
+    pub(super) fn add_spend(&self, delta: f64) -> bool {
         let mut value = self.0.value.lock();
         let Value::Dict(fields) = &mut *value else {
             return false;
