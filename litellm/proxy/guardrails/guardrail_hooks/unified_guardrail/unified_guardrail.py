@@ -20,7 +20,7 @@ from pydantic import TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import DualCache
-from litellm.cost_calculator import infer_call_type
+from litellm.cost.shared.response_usage import infer_call_type
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     clear_masked_entity_counts,
