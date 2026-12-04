@@ -31,13 +31,11 @@ class ProjectRepository(BaseRepository[LiteLLM_ProjectTable]):
     def model_class(self) -> type[LiteLLM_ProjectTable]:
         return LiteLLM_ProjectTable
 
-    async def find_with_budget(self, project_id: str, *, use_writer: bool = False) -> LiteLLM_ProjectTable | None:
+    async def find_with_budget(self, project_id: str) -> LiteLLM_ProjectTable | None:
         """The project with its budget row."""
         return rust_database.decode(
             LiteLLM_ProjectTable,
-            await rust_database.required_repository(RustProjectRepository).find_with_budget(
-                project_id, use_writer=use_writer
-            ),
+            await rust_database.required_repository(RustProjectRepository).find_with_budget(project_id),
         )
 
     async def find_by_id(self, project_id: str, id_field: str = "project_id") -> LiteLLM_ProjectTable | None:

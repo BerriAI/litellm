@@ -90,7 +90,7 @@ class ConnectedAdmissionError(ProxyException):
 
 
 def connected_admission_error(exc: Exception) -> ConnectedAdmissionError | None:
-    from litellm.proxy.auth.auth_checks import OrganizationNotFoundError, RequiredPolicyRowMissing
+    from litellm.proxy.auth.auth_checks import OrganizationNotFoundError
 
     if isinstance(exc, ConnectedAdmissionError):
         return None
@@ -103,7 +103,7 @@ def connected_admission_error(exc: Exception) -> ConnectedAdmissionError | None:
     if isinstance(exc, InvalidProof):
         return ConnectedAdmissionError("invalid_dpop_proof", 401, 'DPoP error="invalid_dpop_proof", algs="ES256"')
     if isinstance(
-        exc, (ConnectedAppPolicyUnavailable, OrganizationNotFoundError, RequiredPolicyRowMissing)
+        exc, (ConnectedAppPolicyUnavailable, OrganizationNotFoundError)
     ) or PrismaDBExceptionHandler.is_database_outage_in_chain(exc):
         return ConnectedAdmissionError("gateway_policy_unavailable", 503)
     status_code: Final = (

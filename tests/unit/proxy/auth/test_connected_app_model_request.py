@@ -20,7 +20,10 @@ async def test_connected_processing_preserves_consumed_body_without_exposing_cac
         return next(messages)
 
     request = Request(
-        {"type": "http", "headers": [(b"content-type", b"application/json"), (b"x-litellm-customer-member-id", b"other")]},
+        {
+            "type": "http",
+            "headers": [(b"content-type", b"application/json"), (b"x-litellm-customer-member-id", b"other")],
+        },
         receive,
     )
     assert "x-litellm-customer-member-id" in safe_get_request_headers(request)

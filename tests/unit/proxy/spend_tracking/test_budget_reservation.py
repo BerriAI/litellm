@@ -261,7 +261,13 @@ async def test_subscription_hold_uses_consumed_credential_and_prepared_model(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "team, apply, delegated, expected",
-    [(False, False, False, 3), (True, False, False, 0), (True, True, False, 3), (True, False, True, 0), (True, True, True, 3)],
+    [
+        (False, False, False, 3),
+        (True, False, False, 0),
+        (True, True, False, 3),
+        (True, False, True, 0),
+        (True, True, True, 3),
+    ],
 )
 async def test_user_reservation_includes_each_window_only_when_user_budget_applies(
     team: bool, apply: bool, delegated: bool, expected: int
@@ -292,7 +298,6 @@ async def test_user_reservation_includes_each_window_only_when_user_budget_appli
     assert {counter.counter_key for counter in counters} == (
         {user_counter("u"), user_window_counter("u", "1h"), user_window_counter("u", "30d")} if expected else set()
     )
-
 
 
 async def _reserve(route: str) -> dict | None:
@@ -807,7 +812,10 @@ async def test_a_gemini_pdf_body_for_an_openai_deployment_reserves_what_the_chat
     gemini: Final = await count_request_input_tokens(
         request_body={
             "contents": [
-                {"role": "user", "parts": [{"inlineData": {"mimeType": "application/pdf", "data": pdf}}, {"text": question}]}
+                {
+                    "role": "user",
+                    "parts": [{"inlineData": {"mimeType": "application/pdf", "data": pdf}}, {"text": question}],
+                }
             ]
         },
         route="/v1beta/models/pdf-reports:generateContent",
@@ -1288,7 +1296,9 @@ async def test_an_extra_body_that_shrinks_a_gemini_body_keeps_the_hold_of_the_bo
     await reconcile_budget_reservation(reservation, actual_cost=0.0)
 
 
-@pytest.mark.parametrize(("small", "large"), [("generationConfig", "generation_config"), ("config", "generationConfig")])
+@pytest.mark.parametrize(
+    ("small", "large"), [("generationConfig", "generation_config"), ("config", "generationConfig")]
+)
 def test_a_gemini_body_sending_its_config_under_two_names_is_held_at_the_larger_output_cap(
     small: str, large: str
 ) -> None:
@@ -1303,7 +1313,9 @@ def test_a_gemini_body_sending_its_config_under_two_names_is_held_at_the_larger_
     )
 
 
-@pytest.mark.parametrize(("uncapped", "capped"), [("config", "generationConfig"), ("generationConfig", "generation_config")])
+@pytest.mark.parametrize(
+    ("uncapped", "capped"), [("config", "generationConfig"), ("generationConfig", "generation_config")]
+)
 def test_a_gemini_config_name_without_an_output_cap_keeps_the_uncapped_hold(uncapped: str, capped: str) -> None:
     uncapped_body: Final = GEMINI_QUESTION | {uncapped: {"temperature": 0.5}}
 
@@ -1319,7 +1331,9 @@ def test_a_gemini_config_name_without_an_output_cap_keeps_the_uncapped_hold(unca
     )
 
 
-@pytest.mark.parametrize(("uncapped", "capped"), [("generationConfig", "config"), ("generation_config", "generationConfig")])
+@pytest.mark.parametrize(
+    ("uncapped", "capped"), [("generationConfig", "config"), ("generation_config", "generationConfig")]
+)
 def test_a_gemini_config_name_without_an_output_cap_keeps_a_larger_cap_from_another_name(
     uncapped: str, capped: str
 ) -> None:
@@ -1571,12 +1585,17 @@ def _wav_base64(seconds: int) -> str:
 @pytest.mark.asyncio
 async def test_inline_audio_sent_to_an_alias_counts_at_the_rate_of_the_gemini_model_it_serves() -> None:
     served: Final = "gemini/gemini-2.5-flash"
-    router: Final = Router(model_list=[{"model_name": "voice-notes", "litellm_params": {"model": served, "api_key": "k"}}])
+    router: Final = Router(
+        model_list=[{"model_name": "voice-notes", "litellm_params": {"model": served, "api_key": "k"}}]
+    )
     body: Final = {
         "contents": [
             {
                 "role": "user",
-                "parts": [{"text": "Transcribe this."}, {"inlineData": {"mimeType": "audio/wav", "data": _wav_base64(4)}}],
+                "parts": [
+                    {"text": "Transcribe this."},
+                    {"inlineData": {"mimeType": "audio/wav", "data": _wav_base64(4)}},
+                ],
             }
         ]
     }
@@ -1595,7 +1614,10 @@ async def test_inline_audio_sent_to_an_alias_counts_at_the_rate_of_the_gemini_mo
 @pytest.mark.parametrize(
     ("route", "body"),
     [
-        ("/v1/chat/completions", {"model": GEMINI_MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 64}),
+        (
+            "/v1/chat/completions",
+            {"model": GEMINI_MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 64},
+        ),
         ("/v1/responses", {"model": GEMINI_MODEL, "input": "hi", "max_output_tokens": 64}),
     ],
     ids=["chat", "responses"],

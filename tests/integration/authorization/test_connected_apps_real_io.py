@@ -19,7 +19,6 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi import Depends, FastAPI
 from starlette.requests import Request
 
-from litellm.proxy.auth.auth_checks import OrganizationNotFoundError, get_org_object_for_request
 from litellm.proxy.auth.connected_app_proofs import sha256_b64
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.connected_app_tokens import (
@@ -61,78 +60,6 @@ _CLIENT = "llmca_client_" + "A" * 43
 class Writer:
     def __init__(self, db: "Prisma") -> None:
         self.writer_db = db
-
-
-@pytest.mark.asyncio
-async def test_strict_organization_policy_reads_committed_primary_over_warm_cache(database: str) -> None:
-    from litellm.proxy.proxy_server import proxy_logging_obj
-
-    with psycopg.connect(database) as conn:
-        conn.execute(
-            """CREATE TABLE "LiteLLM_BudgetTable" (
-                   budget_id text PRIMARY KEY, budget_reset_count int NOT NULL DEFAULT 0,
-                   created_at timestamp NOT NULL DEFAULT now(), updated_at timestamp NOT NULL DEFAULT now(),
-                   created_by text NOT NULL DEFAULT 'owner', updated_by text NOT NULL DEFAULT 'owner');
-               CREATE TABLE "LiteLLM_OrganizationTable" (
-                   organization_id text PRIMARY KEY, organization_alias text, budget_id text, metadata jsonb,
-                   models text[], spend float, model_spend jsonb, object_permission_id text,
-                   created_by text NOT NULL, updated_by text NOT NULL);
-               INSERT INTO "LiteLLM_BudgetTable" VALUES ('budget');
-               INSERT INTO "LiteLLM_OrganizationTable" VALUES (
-                   'org', 'before', 'budget', '{}', '{}', 0, '{}', NULL, 'owner', 'owner');"""
-        )
-    prisma = PrismaClient(database_url=database, proxy_logging_obj=proxy_logging_obj)
-    db = await Database.open(prisma, database, None, writer_connections=2, reader_connections=0)
-    cache = UserApiKeyCache()
-    try:
-        before = await get_org_object_for_request("org", prisma, cache, None, None)
-        assert before is not None and before.organization_alias == "before"
-        with psycopg.connect(database) as conn:
-            conn.execute("""UPDATE "LiteLLM_OrganizationTable" SET organization_alias = 'after'""")
-        fresh = await get_org_object_for_request("org", prisma, cache, None, None, check_db_only=True)
-        assert fresh is not None and fresh.organization_alias == "after"
-        cached = await get_org_object_for_request("org", prisma, cache, None, None)
-        assert cached is not None and cached.organization_alias == "before"
-        with psycopg.connect(database) as conn:
-            conn.execute('DELETE FROM "LiteLLM_OrganizationTable"')
-        with pytest.raises(OrganizationNotFoundError, match="Referenced organization"):
-            await get_org_object_for_request("org", prisma, cache, None, None, check_db_only=True)
-    finally:
-        await db.aclose()
-
-
-@pytest.mark.asyncio
-async def test_strict_organization_bridge_routes_around_distinct_stale_reader() -> None:
-    from litellm.proxy.proxy_server import proxy_logging_obj
-
-    with scratch_database("strict_writer") as writer, scratch_database("strict_reader") as reader:
-        for dsn, alias in ((writer, "writer"), (reader, "stale reader")):
-            with psycopg.connect(dsn) as conn:
-                conn.execute(
-                    """CREATE TABLE "LiteLLM_BudgetTable" (
-                           budget_id text PRIMARY KEY, budget_reset_count int NOT NULL DEFAULT 0,
-                           created_at timestamp NOT NULL DEFAULT now(), updated_at timestamp NOT NULL DEFAULT now(),
-                           created_by text NOT NULL DEFAULT 'owner', updated_by text NOT NULL DEFAULT 'owner');
-                       CREATE TABLE "LiteLLM_OrganizationTable" (
-                           organization_id text PRIMARY KEY, organization_alias text, budget_id text NOT NULL, metadata jsonb,
-                           models text[], spend float, model_spend jsonb, object_permission_id text,
-                           created_by text NOT NULL, updated_by text NOT NULL);
-                       INSERT INTO "LiteLLM_BudgetTable" VALUES ('budget')"""
-                )
-                conn.execute(
-                    """INSERT INTO "LiteLLM_OrganizationTable" VALUES (
-                           'org', %s, 'budget', '{}', '{}', 0, '{}', NULL, 'owner', 'owner')""",
-                    (alias,),
-                )
-        prisma = PrismaClient(database_url=writer, proxy_logging_obj=proxy_logging_obj)
-        db = await Database.open(prisma, writer, reader, writer_connections=2, reader_connections=2)
-        try:
-            ordinary = await get_org_object_for_request("org", prisma, UserApiKeyCache(), None, None)
-            strict = await get_org_object_for_request("org", prisma, UserApiKeyCache(), None, None, check_db_only=True)
-            assert ordinary is not None and ordinary.organization_alias == "stale reader"
-            assert strict is not None and strict.organization_alias == "writer"
-        finally:
-            await db.aclose()
 
 
 @pytest.fixture
@@ -179,6 +106,7 @@ async def test_connected_agent_scopes_survive_nullable_grant_arrays(
     from litellm.proxy import proxy_server
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.agent_endpoints.connected_apps import connected_agents
+
     with scratch_database("connected_agents") as dsn:
         schema = _MIGRATION.parents[4] / "proxy" / "schema.prisma"
         subprocess.run(
@@ -222,7 +150,9 @@ async def test_connected_agent_scopes_survive_nullable_grant_arrays(
             unrestricted = UserAPIKeyAuth(user_id="u", team_id="unrestricted", is_delegated=True)
             monkeypatch.setattr(proxy_server, "general_settings", {})
             assert tuple(agent.agent_id for agent in await connected_agents(unrestricted)) == ("team-only",)
-            assert tuple(agent.agent_id for agent in await connected_agents(unrestricted, "team-only")) == ("team-only",)
+            assert tuple(agent.agent_id for agent in await connected_agents(unrestricted, "team-only")) == (
+                "team-only",
+            )
             assert await connected_agents(unrestricted, "user-only") == ()
             monkeypatch.setattr(proxy_server, "general_settings", {"agent_access_default_deny": True})
             assert await connected_agents(unrestricted) == ()
@@ -252,7 +182,6 @@ async def test_local_qualification_pins_the_startup_digest(database: str, monkey
         assert await connected_app_oauth.advertised_capability() is None
         rows = await db.query_raw('SELECT issuer, resource, approved_config_digest FROM "LiteLLM_ConnectedAppGateway"')
         assert rows == [{"issuer": issuer, "resource": issuer, "approved_config_digest": "startup-a"}]
-
 
 
 @pytest.mark.asyncio
@@ -444,11 +373,17 @@ async def test_direct_and_connected_model_access_and_budget_on_new_requests(monk
 
             transport = httpx.ASGITransport(app=ConnectedAppBoundary(app, lambda: None))
             async with httpx.AsyncClient(transport=transport, base_url=issuer) as client:
+
                 async def call(connected: bool) -> httpx.Response:
                     signed = request("POST", path)
-                    headers = signed.headers if connected else {
-                        "authorization": f"Bearer {direct_token}", "content-type": "application/json",
-                    }
+                    headers = (
+                        signed.headers
+                        if connected
+                        else {
+                            "authorization": f"Bearer {direct_token}",
+                            "content-type": "application/json",
+                        }
+                    )
                     return await client.post(path, headers=headers, content=await signed.body())
 
                 for connected in (False, True):

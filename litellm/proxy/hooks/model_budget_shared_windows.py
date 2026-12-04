@@ -88,14 +88,6 @@ class DatabaseSharedWindows:
         self._readings.set_cache(key=spend_key, value=_Reading(window=window), ttl=self._read_ttl_seconds)
         return window
 
-    async def read_primary(self, spend_key: str, budget_duration: str) -> SharedWindow | None:
-        prisma_client: Final = self._prisma_client_source()
-        if prisma_client is None:
-            raise RuntimeError("Primary model budget storage is unavailable")
-        return await _fetch_row(
-            prisma_client=prisma_client, spend_key=spend_key, budget_duration=budget_duration, use_writer=True
-        )
-
     async def open(self, spend_key: str, budget_duration: str, now: float) -> float | None:
         """When the window every replica shares started, opening one at `now` if none is open.
 

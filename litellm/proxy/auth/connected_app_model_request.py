@@ -90,11 +90,10 @@ def validate_connected_model_request(route: ConnectedRoute, body: Mapping[str, o
             raise InvalidConnectedModelRequest("Connected chat requires explicit messages")
     else:
         response_input: Final = body.get("input")
-        if not isinstance(response_input, (str, list)) or (
-            any(
-                is_str_keyed_dict(item) and item.get("type") == "item_reference"
-                for item in as_object_list(response_input) or ()
-            )
+        input_items: Final = as_object_list(response_input)
+        if not isinstance(response_input, str) and (
+            input_items is None
+            or any(is_str_keyed_dict(item) and item.get("type") == "item_reference" for item in input_items)
         ):
             raise InvalidConnectedModelRequest("Connected Responses requests require explicit input")
     return {**body, **({"store": False} if route is ConnectedRoute.RESPONSES else {})}

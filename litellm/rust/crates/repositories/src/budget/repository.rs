@@ -32,9 +32,8 @@ impl BudgetRepository {
     pub async fn find_end_user_default(
         &self,
         budget_id: &str,
-        side: Side,
     ) -> Result<Option<Budget>, litellm_db::Error> {
-        self.find_as(GET_DEFAULT_END_USER_BUDGET, budget_id, side)
+        self.find_as(GET_DEFAULT_END_USER_BUDGET, budget_id, Side::Read)
             .await
     }
 

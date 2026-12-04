@@ -42,14 +42,13 @@ impl TagRepository {
     pub async fn find_many_with_budgets(
         &self,
         names: &[String],
-        side: Side,
     ) -> Result<Vec<Tag>, litellm_db::Error> {
         if names.is_empty() {
             return Ok(Vec::new());
         }
         self.database
             .run(FIND_TAGS, || async {
-                let mut session = self.database.open_session(side).await?;
+                let mut session = self.database.open_session(Side::Read).await?;
                 queries::find_tags(session.executor(), names).await
             })
             .await

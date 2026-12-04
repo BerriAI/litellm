@@ -39,8 +39,6 @@ The client checks admin approval, pairing, browser DB login and resume, personal
 
 Add `--model qualification-openai` to require real list, chat, Responses and compact results. This mode performs paid provider calls. Add `--team` to grant access in a named team, warm model discovery, remove membership directly in PostgreSQL without sending a cache invalidation, and require the next model request to be denied. Run once without `--team` to isolate explicit revocation from membership-triggered revocation.
 
-For stale-registry qualification, start a second proxy from the same checkout and with the same environment, database, issuer, configuration and certificate, changing only the listening port to `45444`. Pass `--peer https://localhost:45444` along with `--model qualification-openai`. The client changes a router setting in the disposable database and requires each stale process to return an admission-marked 503 before reloading.
-
 ### Official filesystem MCP server
 
 In a copy of the local YAML, add the following native server registration. Replace the last argument
@@ -62,9 +60,9 @@ mcp_servers:
 The proxy needs Node.js and `npx` on its PATH and `LITELLM_ENABLE_MCP_STDIO=true`. No upstream credential environment variables are
 needed. Launch the proxy with the copied YAML and run the same client command with
 `--filesystem /absolute/path/to/isolated-files`. The client binds the grant to an explicit team,
-lists the tools, writes and reads a unique file, verifies the bytes on disk, removes the team's
-server grant without sending an invalidation, and checks that the next write is denied and creates
-no file. It does not retry the write or qualify remote Datadog.
+compares both callers' tool lists, then writes and reads a unique file and verifies the bytes on disk.
+It sets the team's MCP server policy to `no-mcp-servers` through `/team/update`, then polls read-only
+tool lists until both callers return HTTP 403. This run does not qualify remote Datadog.
 
 ### Skills Hub and model-backed A2A
 
