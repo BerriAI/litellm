@@ -1488,3 +1488,107 @@ async fn contract_overage_pauses_hard_budget_admission_and_flags_the_attestation
     })
     .await;
 }
+
+/// The cost, `price_missing` flag and `settled_by` evidence of the spend event of `op`.
+async fn spend_event_of(l: &Ledger, op: OperationId) -> (Decimal, bool, Option<String>) {
+    let row = sqlx::query!(
+        r#"SELECT cost, price_missing, evidence ->> 'settled_by' AS settled_by
+             FROM spend_events WHERE operation_id = $1"#,
+        to_uuid(op.ulid())
+    )
+    .fetch_one(&l.pool)
+    .await
+    .unwrap();
+    (row.cost, row.price_missing, row.settled_by)
+}
+
+/// Admits `bound` on a team budget of 1.00, dispatches it and settles a reported cost of `total`,
+/// with `TEXT_INPUT` unpriced when `unpriced`; the outcome of the settlement.
+async fn settle_reported(
+    l: &Ledger,
+    bound: &str,
+    total: &str,
+    unpriced: bool,
+) -> (OperationId, SettleOutcome) {
+    let op = admit_one(l, team_budget(l, "1.00"), bound).await;
+    let lease = dispatch(l, op.id).await;
+    let mut item = settlement(l, op.id, money(total), SettlementBasis::Authoritative);
+    if unpriced {
+        item.cost.price_missing.insert(Meter::TEXT_INPUT);
+    }
+    (op.id, settle_one(l, Some(lease), item).await)
+}
+
+/// User ruling 2026-12-05: a reported meter the admission bound did not price settles at the
+/// operation's reservation, never at the zero its missing price adds.
+#[tokio::test]
+async fn reported_unpriced_meter_settles_at_the_reservation_never_zero() {
+    bounded(async {
+        let l = Ledger::open("billing_unpriced_meter_reserved", 2).await;
+        let (op, outcome) = settle_reported(&l, "0.40", "0", true).await;
+        assert_eq!(
+            outcome,
+            SettleOutcome::Applied {
+                state: BillingOpState::Settled,
+                amount: money("0.40")
+            }
+        );
+        assert_eq!(
+            spend_event_of(&l, op).await,
+            (dec("0.40"), true, Some("price_missing_reserved".to_owned())),
+            "the bill line keeps the unpriced flag and says why it is the reservation"
+        );
+        let accounts = l
+            .accounts(ScopeKind::Team, &l.scope(ScopeKind::Team).id)
+            .await;
+        assert_eq!((accounts[0].1, accounts[0].2), (dec("0"), dec("0.40")));
+        l.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn fully_priced_report_settles_at_its_exact_cost() {
+    bounded(async {
+        let l = Ledger::open("billing_priced_report_exact", 2).await;
+        let (op, outcome) = settle_reported(&l, "0.40", "0.15", false).await;
+        assert_eq!(
+            outcome,
+            SettleOutcome::Applied {
+                state: BillingOpState::Settled,
+                amount: money("0.15")
+            }
+        );
+        assert_eq!(spend_event_of(&l, op).await, (dec("0.15"), false, None));
+        let accounts = l
+            .accounts(ScopeKind::Team, &l.scope(ScopeKind::Team).id)
+            .await;
+        assert_eq!((accounts[0].1, accounts[0].2), (dec("0"), dec("0.15")));
+        l.close().await;
+    })
+    .await;
+}
+
+/// The priced lines of a report with an unpriced meter can sum above the reservation; the
+/// settlement is still the reservation.
+#[tokio::test]
+async fn settled_amount_with_an_unpriced_meter_never_exceeds_the_reservation() {
+    bounded(async {
+        let l = Ledger::open("billing_unpriced_meter_capped", 2).await;
+        let (op, outcome) = settle_reported(&l, "0.40", "0.90", true).await;
+        assert_eq!(
+            outcome,
+            SettleOutcome::Applied {
+                state: BillingOpState::Settled,
+                amount: money("0.40")
+            }
+        );
+        assert_eq!(spend_event_of(&l, op).await.0, dec("0.40"));
+        let accounts = l
+            .accounts(ScopeKind::Team, &l.scope(ScopeKind::Team).id)
+            .await;
+        assert_eq!(accounts[0].2, dec("0.40"));
+        l.close().await;
+    })
+    .await;
+}
