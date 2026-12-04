@@ -4767,8 +4767,8 @@ def _complexity_router_entry(name: str, classifier: _SimpleOnceClassifier) -> di
 async def test_complexity_routers_sharing_one_classifier_plugin_keep_sharing_its_state(load: str) -> None:
     classifier: Final = _SimpleOnceClassifier()
     model_list: Final = [
-        {"model_name": "small-model", "litellm_params": {"model": "openai/small-model", "api_key": "sk-fake"}},
-        {"model_name": "large-model", "litellm_params": {"model": "openai/large-model", "api_key": "sk-fake"}},
+        {"model_name": "small-model", "litellm_params": {"model": "openai/small-model", "api_key": "<API_KEY>"}},
+        {"model_name": "large-model", "litellm_params": {"model": "openai/large-model", "api_key": "<API_KEY>"}},
         _complexity_router_entry("router-a", classifier),
         _complexity_router_entry("router-b", classifier),
     ]
@@ -4789,7 +4789,7 @@ def test_router_serves_a_model_whose_yaml_model_info_anchor_refers_to_itself(loa
 - model_name: self-referencing
   litellm_params:
     model: openai/gpt-x
-    api_key: sk-fake
+    api_key: <API_KEY>
   model_info: &mi {mode: chat, me: *mi}
 """
     )
@@ -4827,7 +4827,7 @@ model_list:
   - model_name: claude-sonnet-5
     litellm_params:
       model: anthropic/claude-sonnet-5
-      api_key: sk-fake
+      api_key: <API_KEY>
       input_cost_per_token: 0.000002
       output_cost_per_token: 0.000010
     model_info: &anth_info
@@ -4836,14 +4836,14 @@ model_list:
   - model_name: claude-opus-5-5
     litellm_params:
       model: anthropic/claude-opus-5.5
-      api_key: sk-fake
+      api_key: <API_KEY>
       input_cost_per_token: 0.000004
       output_cost_per_token: 0.000020
     model_info: *anth_info
   - model_name: claude-haiku-5-5
     litellm_params:
       model: anthropic/claude-haiku-5.5
-      api_key: sk-fake
+      api_key: <API_KEY>
       input_cost_per_token: 0.0000001
       output_cost_per_token: 0.0000005
     model_info: *anth_info
@@ -4867,7 +4867,7 @@ model_list:
 def test_a_deployment_id_is_the_hash_of_the_litellm_params_as_passed(load: str) -> None:
     litellm_params: Final = {
         "model": "openai/gpt-x",
-        "api_key": "sk-fake",
+        "api_key": "<API_KEY>",
         "tools": [OrderedDict([("type", "function"), ("function", {"name": "f"})])],
     }
     model_list: Final = [{"model_name": "gpt-x", "litellm_params": litellm_params}]
@@ -4891,7 +4891,11 @@ def test_models_sharing_one_model_info_dict_subclass_each_get_their_own_id(
 ) -> None:
     shared_info: Final = new_info()
     model_list: Final = [
-        {"model_name": name, "litellm_params": {"model": f"openai/{name}", "api_key": "sk-fake"}, "model_info": shared_info}
+        {
+            "model_name": name,
+            "litellm_params": {"model": f"openai/{name}", "api_key": "<API_KEY>"},
+            "model_info": shared_info,
+        }
         for name in ("gpt-a", "gpt-b", "gpt-c")
     ]
     router: Final = Router(model_list=model_list if load == "constructor" else [])
@@ -4913,13 +4917,15 @@ def test_deployments_built_on_one_model_info_object_each_keep_their_own_prices(
 ) -> None:
     opus: Final = Deployment(
         model_name="claude-opus-5-5",
-        litellm_params=LiteLLM_Params(model="anthropic/claude-opus-5-5", api_key="sk-fake", input_cost_per_token=0.000004),
+        litellm_params=LiteLLM_Params(
+            model="anthropic/claude-opus-5-5", api_key="<API_KEY>", input_cost_per_token=0.000004
+        ),
         model_info=shared_info,
     )
     haiku: Final = Deployment(
         model_name="claude-haiku-5-5",
         litellm_params=LiteLLM_Params(
-            model="anthropic/claude-haiku-5-5", api_key="sk-fake", input_cost_per_token=0.0000001
+            model="anthropic/claude-haiku-5-5", api_key="<API_KEY>", input_cost_per_token=0.0000001
         ),
         model_info=shared_info,
     )
