@@ -492,6 +492,14 @@ impl<A: ApiAuthentication + 'static> RagAttached<A> {
         let pricing = stores
             .search_pricing(call.principal, &parsed.store, &parsed.search())
             .await?;
+        // A store the gateway embeds the query for needs an embeddings child of its own, which
+        // the attached plan of a RAG query has no operation for: such a store is searched only
+        // standalone (DESIGN-GAP, user ruling 2026-12-04 #24).
+        if pricing.embedding_model.is_some() {
+            return Err(AppError::InvalidRequest {
+                reason: "this vector store is searched only through its search endpoint".to_owned(),
+            });
+        }
         if let Some(reason) = pricing.unboundable {
             return Err(AppError::Admission(AdmissionFailure::Unboundable(reason)));
         }
