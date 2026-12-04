@@ -1328,3 +1328,15 @@ async def test_a_stream_that_ends_with_message_stop_is_not_counted_against_its_d
     await collect_bytes(await open_stream(core))
     await settle_recordings()
     assert core.health().failures_this_minute("a") == 0
+
+
+async def test_an_error_frame_forwarded_after_content_is_counted_against_its_deployment(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("openai/a", anthropic_stream(MESSAGE_START, text_delta("partial"), error_frame()))
+    core = make_core(model_list=GROUPS_AB, num_retries=2, allowed_fails=5, cooldown_time=60)
+    frames = await collect_bytes(await open_stream(core))
+    await settle_recordings()
+    assert frames == [MESSAGE_START, text_delta("partial"), error_frame()]
+    assert host.deployments_called() == ["a"]
+    assert core.health().failures_this_minute("a") == 1
