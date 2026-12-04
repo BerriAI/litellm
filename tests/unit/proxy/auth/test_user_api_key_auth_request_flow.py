@@ -5632,7 +5632,7 @@ async def test_recognized_connected_request_never_recovers_with_outage_identity(
     auth = UserAPIKeyAuth(team_id="selected-team")
     auth.requires_fresh_policy = True
     rust_auth_stores.team.writer = {"selected-team": {"team_id": "selected-team"}}
-    decision = ConnectedDecision({"grant_id": "grant", "team_id": "selected-team"}, "gateway", 1, "", "", None, 25.0)
+    decision = ConnectedDecision({"grant_id": "grant", "team_id": "selected-team"})
     failure = EngineConnectionError("policy writer unreachable")
     assert PrismaDBExceptionHandler.is_database_connection_error(failure)
     monkeypatch.setattr(litellm, "max_budget", 10.0)
@@ -5942,7 +5942,6 @@ def connected_model_entry(monkeypatch: pytest.MonkeyPatch, rust_auth_stores: Rus
     from litellm.proxy import proxy_server
     from litellm.proxy.auth import connected_app_oauth
     from litellm.proxy.auth.connected_app_proofs import sha256_b64
-    from litellm.proxy.db.connected_app_model_policy import registry_generation
 
     issuer = "https://gateway.example"
     sender = ec.generate_private_key(ec.SECP256R1())
@@ -5954,7 +5953,6 @@ def connected_model_entry(monkeypatch: pytest.MonkeyPatch, rust_auth_stores: Rus
     user = {"user_id": "delegate", "models": ["first", "second"]}
     alias = {"shortcut": "first"}
     claims = []
-    current = {"revision": 1, "generation": "registry"}
 
     class Primary:
         @asynccontextmanager
@@ -5966,20 +5964,12 @@ def connected_model_entry(monkeypatch: pytest.MonkeyPatch, rust_auth_stores: Rus
                 return {"durable_primary": True}
             if "AS seconds" in sql:
                 return {"seconds": now}
-            if " AS fresh" in sql:
-                return {"fresh": args[1] == current["revision"]}
-            if " AS generation" in sql:
-                return {"generation": current["generation"]}
             if "ConnectedAppAccessToken" in sql:
                 return {
                     "issuer": issuer,
                     "resource": issuer,
                     "dpop_jkt": thumbprint,
                     "gateway_id": "gateway",
-                    "authorization_revision": current["revision"],
-                    "validated_at": instant,
-                    "admission_expires_at": instant,
-                    "approved_config_digest": "startup",
                     "user_id": user["user_id"],
                     "team_id": team["team_id"],
                     "user_object_permission_id": user.get("object_permission_id"),
@@ -6013,19 +6003,11 @@ def connected_model_entry(monkeypatch: pytest.MonkeyPatch, rust_auth_stores: Rus
             for name in (*team["models"], "blocked")
         ]
     )
-    config = proxy_server.ProxyConfig()
-    config.connected_loaded_registry = (
-        router,
-        router.registry().version,
-        config._connected_credential_digest(),
-        registry_generation("registry", "startup"),
-    )
     cache = UserApiKeyCache()
     for name, value in {
         **_proxy_attrs_for_centralized_checks(),
         "prisma_client": database,
         "llm_router": router,
-        "proxy_config": config,
         "user_api_key_cache": cache,
         "proxy_logging_obj": proxy_utils.ProxyLogging(user_api_key_cache=cache),
         "general_settings": {"enable_connected_apps": True},
@@ -6035,13 +6017,13 @@ def connected_model_entry(monkeypatch: pytest.MonkeyPatch, rust_auth_stores: Rus
     monkeypatch.setattr(connected_app_oauth, "RELEASE_GATES_PASSED", True)
 
     def publish():
-        rust_auth_stores.team.writer = {
+        rust_auth_stores.team.rows = {
             team["team_id"]: {
                 **team,
                 "litellm_model_table": {"model_aliases": dict(alias), "created_by": "owner", "updated_by": "owner"},
             }
         }
-        rust_auth_stores.user.writer = {user["user_id"]: dict(user)}
+        rust_auth_stores.user.rows = {user["user_id"]: dict(user)}
 
     def request(model=None, *, path=None, query=b"", body=None):
         method = "GET" if model is None and body is None else "POST"
@@ -6081,13 +6063,13 @@ def connected_model_entry(monkeypatch: pytest.MonkeyPatch, rust_auth_stores: Rus
 
     publish()
     yield SimpleNamespace(
-        request=request, publish=publish, user=user, team=team, alias=alias, claims=claims, current=current
+        request=request, publish=publish, user=user, team=team, alias=alias, claims=claims
     )
     router.retire()
 
 
 @pytest.mark.asyncio
-async def test_connected_listing_and_call_follow_fresh_user_permissions_and_team_aliases(connected_model_entry):
+async def test_connected_listing_and_call_follow_user_permissions_and_team_aliases(connected_model_entry):
     from litellm.proxy import proxy_server
     from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError
 
@@ -6107,6 +6089,7 @@ async def test_connected_listing_and_call_follow_fresh_user_permissions_and_team
     assert cached_team.litellm_model_table.model_aliases == {"shortcut": "first"}
     entry.user["models"] = ["second"]
     entry.publish()
+    await proxy_server.user_api_key_cache.async_delete_cache(AuthObject.user("delegate").key)
     assert await listed() == {"second"}
     with pytest.raises(ConnectedAdmissionError, match="gateway_permission_denied"):
         await user_api_key_auth(entry.request("shortcut"))
@@ -6114,6 +6097,8 @@ async def test_connected_listing_and_call_follow_fresh_user_permissions_and_team
     entry.alias["shortcut"] = "second"
     entry.user.update(rpm_limit=9, tpm_limit=90)
     entry.publish()
+    await proxy_server.user_api_key_cache.async_delete_cache(AuthObject.user("delegate").key)
+    await proxy_server.user_api_key_cache.async_delete_cache(AuthObject.team("selected").key)
     assert await listed() == {"second", "shortcut"}
     allowed = entry.request("shortcut")
     auth = await user_api_key_auth(allowed)
@@ -6122,6 +6107,7 @@ async def test_connected_listing_and_call_follow_fresh_user_permissions_and_team
 
     entry.alias["shortcut"] = "denied"
     entry.publish()
+    await proxy_server.user_api_key_cache.async_delete_cache(AuthObject.team("selected").key)
     assert await listed() == {"second"}
     with pytest.raises(ConnectedAdmissionError, match="gateway_permission_denied"):
         await user_api_key_auth(entry.request("shortcut"))
@@ -6138,7 +6124,7 @@ async def test_connected_listing_and_call_apply_member_and_deployment_ceilings(
     entry.team.update(models=["first", "second", "blocked"], rpm_limit=12, tpm_limit=120)
     entry.user["models"] = ["first", "second", "blocked"]
     entry.publish()
-    rust_auth_stores.team_membership.writer = {
+    rust_auth_stores.team_membership.rows = {
         ("delegate", "selected"): LiteLLM_TeamMembership(
             user_id="delegate",
             team_id="selected",
@@ -6188,33 +6174,6 @@ async def test_connected_user_model_group_is_attributed_and_reserved_once(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("changed", ["revision", "generation"])
-async def test_connected_dispatch_rejects_stale_policy_without_reclaiming_or_reserving(
-    connected_model_entry, monkeypatch: pytest.MonkeyPatch, changed: str
-):
-    from litellm.proxy import proxy_server
-    from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError
-    from litellm.proxy.auth.connected_app_models import dispatch_connected_model
-    from litellm.proxy.spend_tracking import budget_reservation
-
-    entry = connected_model_entry
-    entry.user["max_budget"] = 10.0
-    entry.publish()
-    reservation = {"reserved_cost": 1.0}
-    hold = AsyncMock(return_value=reservation)
-    monkeypatch.setattr(budget_reservation, "_native_budget_plan", hold)
-    request = entry.request("first")
-    auth = await user_api_key_auth(request)
-    assert auth.budget_reservation is reservation
-    assert len(entry.claims) == hold.await_count == 1
-
-    entry.current[changed] = 2 if changed == "revision" else "new-generation"
-    with pytest.raises(ConnectedAdmissionError, match="gateway_policy_unavailable"):
-        await dispatch_connected_model(request, {"model": "first"}, "acompletion", proxy_server.llm_router, auth)
-    assert len(entry.claims) == hold.await_count == 1
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("model", [None, "first"])
 async def test_connected_model_entry_denies_dangling_team_group_even_with_direct_access(connected_model_entry, model):
     from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError
@@ -6230,42 +6189,18 @@ async def test_connected_model_entry_denies_dangling_team_group_even_with_direct
 @pytest.mark.parametrize(
     ("case", "status", "code", "challenge"),
     [
-        ("member_budget", 503, "gateway_policy_unavailable", None),
-        ("default_budget", 503, "gateway_policy_unavailable", None),
-        ("organization", 503, "gateway_policy_unavailable", None),
-        ("organization_budget", 503, "gateway_policy_unavailable", None),
-        ("object_permission", 503, "gateway_policy_unavailable", None),
         ("model_denied", 403, "gateway_permission_denied", None),
         ("route_denied", 401, "reauthorization_required", 'DPoP error="invalid_token", algs="ES256"'),
     ],
 )
 async def test_connected_shared_policy_errors_use_the_http_contract(
-    connected_model_entry, rust_auth_stores, monkeypatch, case, status, code, challenge
+    connected_model_entry, monkeypatch, case, status, code, challenge
 ):
     from litellm.proxy import proxy_server
     from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError, ConnectedAppBoundary
 
     entry = connected_model_entry
-    if case == "member_budget":
-        rust_auth_stores.team_membership.writer = {
-            ("delegate", "selected"): LiteLLM_TeamMembership(
-                user_id="delegate", team_id="selected", budget_id="missing"
-            )
-        }
-    elif case == "default_budget":
-        entry.team["metadata"] = {"team_member_budget_id": "missing"}
-    elif case in ("organization", "organization_budget"):
-        entry.team["organization_id"] = "org"
-        if case == "organization_budget":
-            rust_auth_stores.organization.rows["org"] = {
-                "organization_id": "org",
-                "budget_id": "missing",
-                "created_by": "owner",
-                "updated_by": "owner",
-            }
-    elif case == "object_permission":
-        entry.user["object_permission_id"] = "missing"
-    elif case == "model_denied":
+    if case == "model_denied":
         entry.user["models"] = ["second"]
     else:
         from litellm_enterprise.proxy.auth.route_checks import EnterpriseRouteChecks

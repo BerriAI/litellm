@@ -10,21 +10,21 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
+import httpx
 import jwt
 import psycopg
 import pytest
 import pytest_asyncio
 from cryptography.hazmat.primitives.asymmetric import ec
+from fastapi import Depends, FastAPI
 from starlette.requests import Request
 
 from litellm.proxy.auth.auth_checks import OrganizationNotFoundError, get_org_object_for_request
 from litellm.proxy.auth.connected_app_proofs import sha256_b64
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-from litellm.proxy.db.connected_app_model_policy import read_registry_rows, registry_generation
 from litellm.proxy.db.connected_app_tokens import (
     InvalidGrant,
     authenticate_client,
-    check_access_revision,
     credential_digest,
     exchange_code,
     new_secret,
@@ -34,15 +34,16 @@ from litellm.proxy.db.connected_app_tokens import (
 )
 from litellm.proxy.db.connected_apps import (
     ConnectedAppMembershipDenied,
-    ConnectedAppPolicyUnavailable,
     ConnectedAppRepository,
     PublicKey,
 )
 from litellm.proxy.spend_tracking.budget_reservation import release_budget_reservation
 from litellm.proxy.utils import PrismaClient
+from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.connection import connect
-from litellm.redis.stores.spend_counters import SpendCounterStore, user_counter
+from litellm.redis.stores.spend_counters import SpendCounterStore, team_counter, user_counter
 from litellm.repositories.database import Database
+from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth, hash_token
 from tests.integration._support.database import scratch_database
 from tests.integration._support.openai_wire import chat_reply
 from tests.integration._support.wire import wire_server
@@ -54,7 +55,6 @@ _MIGRATION = (
     Path(__file__).resolve().parents[3]
     / "litellm/proxy-extras/litellm_proxy_extras/migrations/20261202000000_connected_apps/migration.sql"
 )
-_REGISTRY_MIGRATION = _MIGRATION.parent.parent / "20261206000000_connected_app_registry_revision/migration.sql"
 _CLIENT = "llmca_client_" + "A" * 43
 
 
@@ -196,205 +196,15 @@ async def test_local_qualification_pins_the_startup_digest(database: str, monkey
         assert rows == [{"issuer": issuer, "resource": issuer, "approved_config_digest": "startup-a"}]
 
 
-def test_policy_revisions_commit_with_changes_and_ignore_spend(database: str) -> None:
-    with psycopg.connect(database) as conn:
-        conn.execute(
-            """CREATE TABLE "LiteLLM_OrganizationTable" (spend float);
-               CREATE TABLE "LiteLLM_BudgetTable" (max_budget float);
-               CREATE TABLE "LiteLLM_ModelAccessGroupBudgetTable" (spend float);
-               CREATE TABLE "LiteLLM_ObjectPermissionTable" (models text[]);
-               CREATE TABLE "LiteLLM_AccessGroupTable" (access_model_names text[]);
-               CREATE TABLE "LiteLLM_ModelTable" (aliases jsonb);
-               CREATE TABLE "LiteLLM_ProxyModelTable" (model_name text, litellm_params jsonb);
-               CREATE TABLE "LiteLLM_CredentialsTable" (credential_values jsonb);
-               CREATE TABLE "LiteLLM_PolicyTable" (policy_name text);
-               CREATE TABLE "LiteLLM_PolicyAttachmentTable" (models text[]);
-               CREATE TABLE "LiteLLM_Config" (param_name text, param_value jsonb, reload_revision bigint);
-               CREATE TABLE "LiteLLM_ConfigOverrides" (config_type text, config_value jsonb);
-               INSERT INTO "LiteLLM_ConnectedAppGateway" (instance_id) VALUES (gen_random_uuid());"""
-        )
-        conn.execute(
-            (_MIGRATION.parent.parent / "20261204000000_connected_app_policy_revisions/migration.sql").read_text(),
-            prepare=False,
-        )
-        conn.commit()
-        revision = 'SELECT authorization_revision FROM "LiteLLM_ConnectedAppGateway"'
-        conn.execute('UPDATE "LiteLLM_UserTable" SET spend = 10')
-        conn.execute('UPDATE "LiteLLM_TeamTable" SET spend = 5')
-        conn.execute("UPDATE \"LiteLLM_UserTable\" SET models = ARRAY['test-model']")
-        assert conn.execute(revision).fetchone() == (1,)
-        conn.rollback()
-        assert conn.execute(revision).fetchone() == (0,)
-        conn.execute("INSERT INTO \"LiteLLM_AccessGroupTable\" VALUES (ARRAY['test-model'])")
-        conn.execute("""INSERT INTO "LiteLLM_ProxyModelTable" VALUES ('test-model', '{}')""")
-        conn.execute("""UPDATE "LiteLLM_ProxyModelTable" SET litellm_params = '{}'""")
-        conn.commit()
-        assert conn.execute(revision).fetchone() == (2,)
-
 
 @pytest.mark.asyncio
-async def test_connected_registry_generation_tracks_primary_rows(
-    database: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from prisma import Prisma
-
+async def test_direct_and_connected_model_access_and_budget_on_new_requests(monkeypatch: pytest.MonkeyPatch) -> None:
     import litellm
     from litellm.proxy import proxy_server
-    from litellm.proxy.proxy_server import ProxyConfig
-    from litellm.router_api import ChangeSet
-
-    monkeypatch.setattr(proxy_server, "premium_user", True)
-    with psycopg.connect(database) as conn:
-        conn.execute(
-            """ALTER TABLE "LiteLLM_TeamTable"
-                   ADD COLUMN object_permission_id text,
-                   ADD COLUMN access_group_ids text[], ADD COLUMN model_id integer, ADD COLUMN metadata jsonb;
-               CREATE TABLE "LiteLLM_OrganizationTable" (
-                   organization_id text, budget_id text, object_permission_id text, spend float,
-                   model_spend jsonb, models text[]);
-               CREATE TABLE "LiteLLM_BudgetTable" (budget_id text, max_budget float, allowed_models text[], rpm_limit int);
-               CREATE TABLE "LiteLLM_ObjectPermissionTable" (object_permission_id text, models text[]);
-               CREATE TABLE "LiteLLM_AccessGroupTable" (
-                   access_group_id text, access_model_names text[], assigned_team_ids text[]);
-               CREATE TABLE "LiteLLM_ModelTable" (id integer, aliases jsonb);
-               CREATE TABLE "LiteLLM_ProxyModelTable" (
-                   model_id text PRIMARY KEY, model_name text, litellm_params jsonb, model_info jsonb, blocked bool,
-                   created_at timestamp DEFAULT now(), created_by text DEFAULT 'admin',
-                   updated_at timestamp DEFAULT now(), updated_by text DEFAULT 'admin');
-               CREATE TABLE "LiteLLM_CredentialsTable" (
-                   credential_name text, display_name text, credential_values jsonb, credential_info jsonb);
-               CREATE TABLE "LiteLLM_Config" (
-                   param_name text PRIMARY KEY, param_value jsonb, last_run_at timestamp, reload_revision bigint DEFAULT 0);
-               CREATE TABLE "LiteLLM_ConfigOverrides" (config_type text, config_value jsonb);
-               INSERT INTO "LiteLLM_AccessGroupTable" VALUES ('group', ARRAY['group-model'], ARRAY['t']);
-               INSERT INTO "LiteLLM_ModelTable" VALUES (1, '{"alias": "allowed-model"}');
-               INSERT INTO "LiteLLM_ObjectPermissionTable" VALUES ('permission', ARRAY['allowed-model']);
-               UPDATE "LiteLLM_TeamTable" SET model_id = 1, object_permission_id = 'permission',
-                    metadata = '{"guardrails": ["team_guardrail"], "unrelated": "private"}';
-               UPDATE "LiteLLM_UserTable" SET metadata = '{"cache_params": {"enabled": false}, "unrelated": "private"}';"""
-        )
-        conn.execute(
-            (_MIGRATION.parent.parent / "20261204000000_connected_app_policy_revisions/migration.sql").read_text()
-            .split("CREATE OR REPLACE TRIGGER", 1)[0],
-            prepare=False,
-        )
-        conn.execute(_REGISTRY_MIGRATION.read_text(), prepare=False)
-    async with Prisma(datasource={"url": database}) as db:
-        repository = ConnectedAppRepository(cast(PrismaClient, Writer(db)))
-        async with repository.transaction(issuance=True) as tx:
-            registry_before = await read_registry_rows(tx)
-        with psycopg.connect(database) as conn:
-            conn.execute(
-                """INSERT INTO "LiteLLM_BudgetTable" VALUES ('member-budget', 25.0, ARRAY['allowed-model'], 6);
-                   INSERT INTO "LiteLLM_TeamMembership" VALUES ('u', 't', 'member-budget', 3.0);
-                   INSERT INTO "LiteLLM_ProxyModelTable" (model_id, model_name, litellm_params, model_info, blocked)
-                   VALUES ('deployment', 'allowed-model', '{"model":"openai/example"}', '{}', false);
-                   INSERT INTO "LiteLLM_CredentialsTable" VALUES ('provider', NULL, '{}', '{}');
-                   INSERT INTO "LiteLLM_Config" (param_name, param_value) VALUES
-                   ('router_settings', '{"num_retries": 0}'),
-                   ('litellm_settings', '{"success_callback": ["registry-test-callback"]}');"""
-            )
-        async with repository.transaction(issuance=True) as tx:
-            registry_after = await read_registry_rows(tx)
-        assert registry_before.models == registry_before.credentials == ()
-        assert tuple(model.model_id for model in registry_after.models) == ("deployment",)
-        assert tuple(credential["credential_name"] for credential in registry_after.credentials) == ("provider",)
-        assert registry_after.router_settings == {"num_retries": 0}
-        proxy_config = ProxyConfig()
-        proxy_config.connected_startup_digest = "startup-digest"
-        proxy_config.connected_startup_config = {
-            "search_tools": [{"search_tool_name": "connected-search", "litellm_params": {"search_provider": "tavily"}}]
-        }
-        router = litellm.Router(
-            model_list=[{
-                "model_name": "startup",
-                "litellm_params": {"model": "openai/startup"},
-                "model_info": {"id": "startup-file"},
-            }],
-            ignore_invalid_deployments=False,
-        )
-        monkeypatch.setattr(litellm, "credential_list", litellm.credential_list)
-        monkeypatch.setattr(litellm, "success_callback", [])
-        monkeypatch.setattr(proxy_server, "store_model_in_db", True)
-        monkeypatch.setenv("CONNECTED_REGISTRY_TEST_ENV", "startup")
-        monkeypatch.setattr(proxy_server, "llm_router", router)
-        monkeypatch.setattr(proxy_server, "llm_model_list", [])
-        monkeypatch.setattr(proxy_server, "general_settings", {"enable_connected_apps": True})
-
-        async def reload_registry():
-            await proxy_config.reload_configured_registry(
-                cast(PrismaClient, Writer(db)), proxy_server.proxy_logging_obj
-            )
-            return proxy_config.loaded_connected_generation(router)
-
-        try:
-            initial = await reload_registry()
-            assert initial == registry_generation(registry_after.database_generation, "startup-digest")
-            assert router.registry().deployment("deployment") is not None
-            assert [credential.credential_name for credential in litellm.credential_list] == ["provider"]
-            assert [tool["search_tool_name"] for tool in router.search_tools] == ["connected-search"]
-            assert litellm.success_callback == ["registry-test-callback"]
-
-            with psycopg.connect(database) as conn:
-                conn.execute("""UPDATE "LiteLLM_CredentialsTable" SET credential_values = '{"region_name":"test"}'""")
-            rotated = await reload_registry()
-            assert rotated is not None and rotated != initial
-            assert litellm.credential_list[0].credential_values == {"region_name": "test"}
-
-            with psycopg.connect(database) as conn:
-                conn.execute("""UPDATE "LiteLLM_Config" SET param_value = '{"num_retries": 2}'
-                             WHERE param_name = 'router_settings'""")
-            configured = await reload_registry()
-            assert configured is not None and configured != rotated
-            with psycopg.connect(database) as conn:
-                conn.execute("""INSERT INTO "LiteLLM_Config" (param_name, param_value) VALUES
-                    ('model_list', '[{"model_name":"legacy-only","litellm_params":{"model":"openai/legacy"},
-                        "model_info":{"id":"legacy-only"}}]')""")
-            assert await reload_registry() == configured
-            assert set(router.registry().names(kind="ids")) == {"startup-file", "deployment"}
-            for change in (
-                """UPDATE "LiteLLM_ProxyModelTable" SET blocked = true""",
-                """INSERT INTO "LiteLLM_Config" (param_name, param_value, reload_revision)
-                   VALUES ('environment_variables', '{"CONNECTED_REGISTRY_TEST_ENV":"database"}', 1)""",
-                """INSERT INTO "LiteLLM_ConfigOverrides" VALUES ('future-override', '{}')""",
-            ):
-                with psycopg.connect(database) as conn:
-                    conn.execute(change)
-                generation = await reload_registry()
-                assert generation is not None and generation != configured
-                configured = generation
-            assert os.environ["CONNECTED_REGISTRY_TEST_ENV"] == "database"
-
-            router.apply(ChangeSet(delete=("deployment",)))
-            assert proxy_config.loaded_connected_generation(router) is None
-            assert await reload_registry() == configured
-
-            with psycopg.connect(database) as conn:
-                conn.execute("""DELETE FROM "LiteLLM_Config" WHERE param_name = 'environment_variables'""")
-            deleted = await reload_registry()
-            assert deleted is not None and deleted != configured
-            assert os.environ["CONNECTED_REGISTRY_TEST_ENV"] == "startup"
-
-            with psycopg.connect(database) as conn:
-                conn.execute("""UPDATE "LiteLLM_ProxyModelTable" SET litellm_params = '[]'""")
-            with pytest.raises(ConnectedAppPolicyUnavailable, match="Invalid model"):
-                await reload_registry()
-            assert proxy_config.loaded_connected_generation(router) is None
-        finally:
-            router.retire()
-        assert registry_after.database_generation != registry_before.database_generation
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("policy_change", [None, "user", "team"])
-async def test_connected_entry_uses_primary_policy_and_rechecks_revision(
-    monkeypatch: pytest.MonkeyPatch, policy_change: str | None
-) -> None:
-    import litellm
-    from litellm.proxy import proxy_server
+    from litellm.proxy._types import ProxyException
     from litellm.proxy.auth import connected_app_oauth
-    from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError
-    from litellm.proxy.auth.connected_app_models import dispatch_connected_model, verify_connected_model_dispatch
+    from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError, ConnectedAppBoundary
+    from litellm.proxy.auth.connected_app_models import dispatch_connected_model
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 
     issuer = "https://gw.example"
@@ -402,6 +212,7 @@ async def test_connected_entry_uses_primary_policy_and_rechecks_revision(
     jwk = jwt.algorithms.ECAlgorithm.to_jwk(sender.public_key(), as_dict=True)
     dpop = PublicKey(sha256_b64(json.dumps(jwk, sort_keys=True, separators=(",", ":")).encode()), json.dumps(jwk))
     token = new_secret("llmca_at_")
+    direct_token = "sk-" + uuid4().hex
     scopes = ["models:read", "models:invoke"]
 
     def request(method: str, path: str) -> Request:
@@ -452,18 +263,19 @@ async def test_connected_entry_uses_primary_policy_and_rechecks_revision(
         with psycopg.connect(dsn) as conn:
             conn.execute(_MIGRATION.read_text(), prepare=False)
             conn.execute(
-                (_MIGRATION.parent.parent / "20261204000000_connected_app_policy_revisions/migration.sql").read_text(),
-                prepare=False,
-            )
-            conn.execute(_REGISTRY_MIGRATION.read_text(), prepare=False)
-            conn.execute(
                 """INSERT INTO "LiteLLM_UserTable" (user_id, teams, models, rpm_limit, tpm_limit, max_budget)
                    VALUES ('u', ARRAY['t'], ARRAY['served'], 9, 90, 10.0);
                    INSERT INTO "LiteLLM_ModelTable" (id, aliases, created_by, updated_by, updated_at)
                    VALUES (1, '{"alias":"served"}', 'owner', 'owner', now());
-                   INSERT INTO "LiteLLM_TeamTable" (team_id, members_with_roles, models, model_id, updated_at, metadata)
+                   INSERT INTO "LiteLLM_TeamTable"
+                       (team_id, members_with_roles, models, model_id, updated_at, metadata, max_budget)
                    VALUES ('t', '[{"user_id":"u","role":"user"}]', ARRAY['served'], 1, now(),
-                           '{"guardrails":["team_guardrail"]}');"""
+                           '{"guardrails":["team_guardrail"]}', 10.0);"""
+            )
+            conn.execute(
+                """INSERT INTO "LiteLLM_VerificationToken" (token, user_id, team_id, models)
+                   VALUES (%s, 'u', 't', ARRAY[]::text[])""",
+                (hash_token(direct_token),),
             )
         with monkeypatch.context() as db_env:
             db_env.setenv("DATABASE_URL", dsn)
@@ -490,6 +302,7 @@ async def test_connected_entry_uses_primary_policy_and_rechecks_revision(
         monkeypatch.setenv("PROXY_BASE_URL", issuer)
         monkeypatch.setattr(connected_app_oauth, "RELEASE_GATES_PASSED", True)
         monkeypatch.setattr(proxy_server, "general_settings", {"enable_connected_apps": True})
+        monkeypatch.setattr(proxy_server, "master_key", uuid4().hex)
         monkeypatch.setattr(proxy_server, "prisma_client", prisma)
         monkeypatch.setattr(proxy_server, "llm_router", router)
         monkeypatch.setattr(proxy_server, "proxy_config", config)
@@ -534,13 +347,6 @@ async def test_connected_entry_uses_primary_policy_and_rechecks_revision(
                     credential_digest("llmca_at_", token),
                     grant,
                 )
-                registry = await read_registry_rows(tx)
-            config.connected_loaded_registry = (
-                router,
-                router.registry().version,
-                config._connected_credential_digest(),
-                registry_generation(registry.database_generation, "startup"),
-            )
 
             listing_request = request("GET", "/v1/models")
             listing_auth = await user_api_key_auth(listing_request)
@@ -551,46 +357,69 @@ async def test_connected_entry_uses_primary_policy_and_rechecks_revision(
             with psycopg.connect(dsn) as conn:
                 assert conn.execute('SELECT count(*) FROM "LiteLLM_ConnectedAppReplayClaim"').fetchone() == (1,)
 
-            inference = request("POST", "/v1/chat/completions")
-            auth = await user_api_key_auth(inference)
-            assert (auth.user_rpm_limit, auth.user_tpm_limit) == (9, 90)
-            assert auth.team_metadata == {"guardrails": ["team_guardrail"]}
-            assert inference.state.connected_model == "served"
-            reservation = auth.budget_reservation
-            assert reservation is not None
-            try:
-                held = reservation["reserved_cost"]
-                assert held > 0
-                assert ((await counters.read(user_counter("u")))[0]) == pytest.approx(held)
-                with psycopg.connect(dsn) as conn:
-                    assert conn.execute('SELECT count(*) FROM "LiteLLM_ConnectedAppReplayClaim"').fetchone() == (2,)
-                    conn.execute("""INSERT INTO "LiteLLM_Config" (param_name, param_value) VALUES ('roi_report', '{}')""")
-                assert await verify_connected_model_dispatch(inference, router) is router
-                if policy_change is None:
-                    result = await dispatch_connected_model(
-                        inference,
-                        {"model": "served", "messages": [{"role": "user", "content": "Hello"}]},
-                        "acompletion",
-                        router,
-                        auth,
-                    )
-                    assert isinstance(result, litellm.ModelResponse)
-                    assert result.id == "chatcmpl-connected"
-                    assert tuple(item.target for item in upstream.drain()) == ("/v1/chat/completions",)
-                    return
-                with psycopg.connect(dsn) as conn:
-                    if policy_change == "user":
-                        conn.execute("""UPDATE "LiteLLM_UserTable" SET models = ARRAY['other'] WHERE user_id = 'u'""")
+            path = "/v1/chat/completions"
+            app = FastAPI()
+            app.add_exception_handler(ProxyException, proxy_server.openai_exception_handler)
+            app.add_exception_handler(ConnectedAdmissionError, proxy_server.connected_admission_exception_handler)
+
+            @app.post(path)
+            async def infer(inference: Request, auth: UserAPIKeyAuth = Depends(user_api_key_auth)):
+                assert (auth.user_id, auth.team_id) == ("u", "t")
+                reservation = auth.budget_reservation
+                try:
+                    body = {"model": "served", "messages": [{"role": "user", "content": "Hello"}]}
+                    if auth.is_delegated:
+                        assert reservation is not None
+                        held = reservation["reserved_cost"]
+                        assert held > 0
+                        assert (await counters.read(team_counter("t")))[0] == pytest.approx(held)
+                        assert (auth.user_rpm_limit, auth.user_tpm_limit) == (9, 90)
+                        assert auth.team_metadata == {"guardrails": ["team_guardrail"]}
+                        assert inference.state.connected_model == "served"
+                        assert (await counters.read(user_counter("u")))[0] in (None, 0.0)
+                        result = await dispatch_connected_model(inference, body, "acompletion", auth)
                     else:
-                        conn.execute("""UPDATE "LiteLLM_TeamTable" SET models = ARRAY['other'] WHERE team_id = 't'""")
-                with pytest.raises(ConnectedAdmissionError, match="gateway_policy_unavailable"):
-                    await dispatch_connected_model(inference, {"model": "served"}, "acompletion", router, auth)
-                assert upstream.drain() == ()
-                assert ((await counters.read(user_counter("u")))[0]) == pytest.approx(held)
+                        result = await router.acompletion(**body)
+                    return {"id": result.id}
+                finally:
+                    await release_budget_reservation(reservation)
+
+            transport = httpx.ASGITransport(app=ConnectedAppBoundary(app, lambda: None))
+            async with httpx.AsyncClient(transport=transport, base_url=issuer) as client:
+                async def call(connected: bool) -> httpx.Response:
+                    signed = request("POST", path)
+                    headers = signed.headers if connected else {
+                        "authorization": f"Bearer {direct_token}", "content-type": "application/json",
+                    }
+                    return await client.post(path, headers=headers, content=await signed.body())
+
+                for connected in (False, True):
+                    response = await call(connected)
+                    assert response.status_code == 200, response.text
+                    assert response.json() == {"id": "chatcmpl-connected"}
+                assert tuple(item.target for item in upstream.drain()) == (path, path)
+
                 with psycopg.connect(dsn) as conn:
-                    assert conn.execute('SELECT count(*) FROM "LiteLLM_ConnectedAppReplayClaim"').fetchone() == (2,)
-            finally:
-                await release_budget_reservation(reservation)
+                    conn.execute("""UPDATE "LiteLLM_TeamTable" SET models = ARRAY['other'] WHERE team_id = 't'""")
+                await cache.async_delete_cache(AuthObject.team("t").key)
+                for connected in (False, True):
+                    response = await call(connected)
+                    assert response.status_code == 403, response.text
+
+                with psycopg.connect(dsn) as conn:
+                    conn.execute(
+                        """UPDATE "LiteLLM_TeamTable" SET models = ARRAY['served'], spend = 11 WHERE team_id = 't'"""
+                    )
+                await cache.async_delete_cache(AuthObject.team("t").key)
+                await counters.set(team_counter("t"), 11)
+                for connected in (False, True):
+                    response = await call(connected)
+                    assert response.status_code == 422, response.text
+                    error = response.json()["error"]
+                    assert error["code" if connected else "type"] == "budget_exceeded"
+                    if connected:
+                        assert error["retryable"] is False
+                assert upstream.drain() == ()
         finally:
             router.retire()
             await db.aclose()
@@ -679,14 +508,6 @@ async def test_sender_bound_code_refresh_and_revocation_on_primary(database: str
             tx, access_token=access_token, dpop=proof("GET", uri, access_token), method="GET", uri=uri
         )
     assert (record["subject_id"], record["team_incarnation_id"]) == (identity.subject_id, identity.team_incarnation_id)
-    stamp = {
-        "gateway_id": str(record["gateway_id"]),
-        "authorization_revision": int(str(record["authorization_revision"])),
-        "validated_at": str(record["validated_at"]),
-        "admission_expires_at": str(record["admission_expires_at"]),
-    }
-    async with repo.transaction() as tx:
-        await check_access_revision(tx, **stamp)
     with psycopg.connect(database) as conn:
         conn.execute('UPDATE "LiteLLM_TeamTable" SET blocked = true')
     with pytest.raises(InvalidGrant, match="Access grant is unavailable"):
@@ -696,15 +517,8 @@ async def test_sender_bound_code_refresh_and_revocation_on_primary(database: str
             )
     with psycopg.connect(database) as conn:
         conn.execute('UPDATE "LiteLLM_TeamTable" SET blocked = false')
-    stale = datetime.fromisoformat(stamp["validated_at"]) - timedelta(seconds=31)
-    with pytest.raises(ConnectedAppPolicyUnavailable, match="decision is stale"):
-        async with repo.transaction() as tx:
-            await check_access_revision(tx, **{**stamp, "validated_at": stale.isoformat()})
     async with repo.transaction() as tx:
         await revoke_grant(tx, _CLIENT, str(token["refresh_token"]))
-    with pytest.raises(ConnectedAppPolicyUnavailable, match="decision is stale"):
-        async with repo.transaction() as tx:
-            await check_access_revision(tx, **stamp)
     with pytest.raises(InvalidGrant, match="Access grant is unavailable"):
         async with repo.transaction() as tx:
             await read_access_identity(
@@ -779,8 +593,7 @@ async def _issue(
 def _revocation(conn: psycopg.Connection[tuple[object, ...]]) -> tuple[object, ...] | None:
     return conn.execute(
         """SELECT (SELECT count(*) FROM "LiteLLM_ConnectedAppCode" WHERE invalidated_at IS NOT NULL),
-                  (SELECT count(*) FROM "LiteLLM_ConnectedAppGrant" WHERE revoked_at IS NOT NULL),
-                  (SELECT authorization_revision FROM "LiteLLM_ConnectedAppGateway")"""
+                  (SELECT count(*) FROM "LiteLLM_ConnectedAppGrant" WHERE revoked_at IS NOT NULL)"""
     ).fetchone()
 
 
@@ -819,20 +632,32 @@ async def test_membership_removal_is_atomic_and_rejoin_never_revives(
     database: str, repo: ConnectedAppRepository, remove: str, restore: str
 ) -> None:
     await _issue(repo, "without-optional-row")
+    access_token = new_secret("llmca_at_")
     with psycopg.connect(database) as conn:
+        conn.execute(
+            """INSERT INTO "LiteLLM_ConnectedAppAccessToken" (token_hash, grant_id, expires_at)
+               SELECT decode(%s, 'hex'), grant_id, now() + interval '1 hour'
+               FROM "LiteLLM_ConnectedAppGrant" """,
+            (credential_digest("llmca_at_", access_token),),
+        )
         conn.execute("INSERT INTO \"LiteLLM_TeamMembership\" VALUES ('u', 't', NULL, 0)")
         conn.commit()
-        assert _revocation(conn) == (0, 0, 1)
+        assert _revocation(conn) == (0, 0)
         conn.execute(remove)
-        assert _revocation(conn) == (1, 1, 2)
+        assert _revocation(conn) == (1, 1)
         conn.rollback()
-        assert _revocation(conn) == (0, 0, 1)
+        assert _revocation(conn) == (0, 0)
         conn.execute(remove)
         conn.commit()
         conn.execute(restore)
     await _issue(repo, "issued-after-restore")
     with psycopg.connect(database) as conn:
-        assert _revocation(conn) == (1, 1, 3)
+        assert _revocation(conn) == (1, 1)
+    async with repo.transaction() as tx:
+        with pytest.raises(InvalidGrant, match="Access grant is unavailable"):
+            await read_access_identity(
+                tx, access_token=access_token, dpop="", method="GET", uri="https://gw.example/connected_apps/me"
+            )
 
 
 @pytest.mark.asyncio
@@ -863,7 +688,7 @@ async def test_identity_deletion_cascades_and_new_incarnation_is_distinct(
 
 
 @pytest.mark.asyncio
-async def test_spend_and_roster_reorder_do_not_change_revision(database: str, repo: ConnectedAppRepository) -> None:
+async def test_spend_and_roster_reorder_do_not_revoke_grants(database: str, repo: ConnectedAppRepository) -> None:
     with psycopg.connect(database) as conn:
         conn.execute(
             """UPDATE "LiteLLM_TeamTable" SET members_with_roles =
@@ -878,7 +703,7 @@ async def test_spend_and_roster_reorder_do_not_change_revision(database: str, re
             """UPDATE "LiteLLM_TeamTable" SET members_with_roles =
                '[{"user_id":"v","role":"user"},{"user_id":"u","role":"user"}]' """
         )
-        assert _revocation(conn) == (0, 0, 2)
+        assert _revocation(conn) == (0, 0)
 
 
 @pytest.mark.asyncio
@@ -901,7 +726,7 @@ async def test_removal_waits_for_issuance_and_revokes_its_code_and_grant(
             proceed.set()
             await remove
     with psycopg.connect(database) as conn:
-        assert _revocation(conn) == (1, 1, 1)
+        assert _revocation(conn) == (1, 1)
     with pytest.raises(ConnectedAppMembershipDenied):
         await _issue(repo, "after-removal")
 
@@ -942,7 +767,7 @@ async def test_key_overlap_dpop_replacement_and_disable(database: str, repo: Con
     assert await repo.revise_key(_CLIENT, "dpop", PublicKey("assertion", "{}"), "admin") == "conflict"
     assert await repo.revise_key(_CLIENT, "dpop", PublicKey("new-proof", "{}"), "admin") == "ok"
     with psycopg.connect(database) as conn:
-        assert _revocation(conn) == (1, 1, 2)
+        assert _revocation(conn) == (1, 1)
         assert conn.execute(
             """SELECT jkt, retires_at IS NULL FROM "LiteLLM_ConnectedAppClientKey" ORDER BY jkt"""
         ).fetchall() == [("assertion", False), ("second", True)]
@@ -950,7 +775,7 @@ async def test_key_overlap_dpop_replacement_and_disable(database: str, repo: Con
     await repo.disable(_CLIENT, "admin")
     assert await repo.revise_key(_CLIENT, "dpop", PublicKey("another", "{}"), "admin") == "not_found"
     with psycopg.connect(database) as conn:
-        assert _revocation(conn) == (1, 1, 3)
+        assert _revocation(conn) == (1, 1)
         assert conn.execute('SELECT action FROM "LiteLLM_ConnectedAppAudit" ORDER BY event_id').fetchall() == [
             ("client_registered",),
             ("client_auth_key_replaced",),

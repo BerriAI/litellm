@@ -81,10 +81,6 @@ def _engine_payload(root_field: str, sql: str | None = None) -> str:
             '{"query": "mutation { result: queryRaw(query: \\"SELECT 1\\", parameters: \\"[]\\") }"}',
             ("query_raw", "ping", None),
         ),
-        (
-            '{"query": "mutation { result: executeRaw(query: \\"SELECT connected_app_bump_revision()\\", parameters: \\"[]\\") }"}',
-            ("execute_raw", "update", "LiteLLM_ConnectedAppGateway"),
-        ),
     ],
 )
 def test_the_engine_names_a_round_trip_from_its_payload_without_copying_sql_text(

@@ -376,7 +376,6 @@ async def connected_me(request: Request) -> Response:
         }
         if record["display_name"]:
             identity["display_name"] = record["display_name"]
-        await decision.verify_current()
         return JSONResponse(identity, headers=NO_STORE)
     except Exception as exc:
         error: Final = connected_admission_error(exc)

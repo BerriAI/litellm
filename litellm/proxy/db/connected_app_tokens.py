@@ -138,12 +138,10 @@ async def read_access_identity(
     identity: Final = await tx.query_first(
         """SELECT c.gateway_id::text, c.installation_id::text, g.grant_id::text, g.subject_id::text, s.user_id, t.team_id,
                   g.team_incarnation_id::text, g.issuer, g.resource, g.expires_at::text, g.dpop_jkt,
-                  to_json(g.scopes) AS scopes, gw.authorization_revision, gw.approved_config_digest,
+                  to_json(g.scopes) AS scopes,
                   u.user_alias AS display_name,
                   COALESCE(team.organization_id, u.organization_id) AS organization_id,
-                  u.object_permission_id AS user_object_permission_id,
-                  transaction_timestamp()::text AS validated_at,
-                  LEAST(a.expires_at, g.expires_at, g.idle_expires_at)::text AS admission_expires_at
+                  u.object_permission_id AS user_object_permission_id
            FROM "LiteLLM_ConnectedAppAccessToken" a
            JOIN "LiteLLM_ConnectedAppGrant" g USING (grant_id)
            JOIN "LiteLLM_ConnectedAppSubject" s USING (subject_id)
@@ -184,39 +182,13 @@ async def read_access_identity(
     return identity
 
 
-async def check_access_revision(
-    tx: "PrismaTransaction",
-    *,
-    gateway_id: str,
-    authorization_revision: int,
-    validated_at: str,
-    admission_expires_at: str,
-) -> None:
-    row: Final = await tx.query_first(
-        """SELECT authorization_revision = $2
-                  AND now_at >= $3::text::timestamptz
-                  AND now_at < LEAST($4::text::timestamptz, $3::text::timestamptz + interval '30 seconds') AS fresh
-           FROM "LiteLLM_ConnectedAppGateway"
-           CROSS JOIN (SELECT clock_timestamp() AS now_at) clock
-           WHERE instance_id = $1::text::uuid""",
-        gateway_id,
-        authorization_revision,
-        validated_at,
-        admission_expires_at,
-    )
-    if row is None or row["fresh"] is not True:
-        raise ConnectedAppPolicyUnavailable("Connected application authorization decision is stale")
-
-
 async def revoke_grant(tx: "PrismaTransaction", client_id: str, token: str) -> None:
-    updated: Final = await tx.execute_raw(
+    await tx.execute_raw(
         """UPDATE "LiteLLM_ConnectedAppGrant" SET revoked_at = clock_timestamp()
            WHERE client_id = $1 AND refresh_hash = decode($2, 'hex') AND revoked_at IS NULL""",
         client_id,
         credential_digest("llmca_rt_", token),
     )
-    if updated:
-        await tx.query_first("SELECT connected_app_bump_revision()")
 
 
 def approved_scopes(value: object) -> Sequence[str]:

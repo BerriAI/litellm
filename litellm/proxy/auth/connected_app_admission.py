@@ -1,7 +1,6 @@
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import Enum
-from time import monotonic
 from types import MappingProxyType
 from typing import Final
 from urllib.parse import urlsplit
@@ -19,12 +18,9 @@ from litellm.proxy.auth.connected_app_oauth import (
     resource_error,
 )
 from litellm.proxy.auth.connected_app_proofs import InvalidProof
-from litellm.proxy.db.connected_app_model_policy import read_registry_generation
-from litellm.proxy.db.connected_app_model_policy import registry_generation as combine_registry_generation
 from litellm.proxy.db.connected_app_tokens import (
     InvalidGrant,
     approved_scopes,
-    check_access_revision,
     read_access_identity,
 )
 from litellm.proxy.db.connected_apps import ConnectedAppPolicyUnavailable
@@ -51,7 +47,6 @@ CONNECTED_MODEL_ROUTES: Final = frozenset(
 _ALTERNATE_HEADERS: Final = SpecialHeaders.litellm_credential_header_names() - {"authorization"}
 _PROTOCOL_PATHS: Final = frozenset({"/connected_apps/pairing/verify", "/token", "/revoke"})
 _RESERVED_RESPONSE_HEADERS: Final = frozenset({b"x-litellm-connected-app-admission", b"dpop-nonce"})
-_MAX_DECISION_SECONDS: Final = 25
 
 
 class ConnectedScopeDenied(ValueError):
@@ -90,7 +85,9 @@ def connected_admission_error(exc: Exception) -> ConnectedAdmissionError | None:
     )
     if str(status_code) == "403":
         return ConnectedAdmissionError("gateway_permission_denied", 403)
-    if str(status_code) == "429" or isinstance(exc, BudgetExceededError):
+    if isinstance(exc, BudgetExceededError):
+        return ConnectedAdmissionError("budget_exceeded", exc.status_code)
+    if str(status_code) == "429":
         return ConnectedAdmissionError("rate_limit_exceeded", 429)
     if str(status_code) == "503":
         return ConnectedAdmissionError("gateway_policy_unavailable", 503)
@@ -100,38 +97,6 @@ def connected_admission_error(exc: Exception) -> ConnectedAdmissionError | None:
 @dataclass(frozen=True, slots=True)
 class ConnectedDecision:
     record: Mapping[str, object]
-    gateway_id: str
-    authorization_revision: int
-    validated_at: str
-    admission_expires_at: str
-    local_deadline: float
-    database_generation: str | None = None
-
-    @property
-    def registry_generation(self) -> str:
-        digest: Final = self.record.get("approved_config_digest")
-        generation: Final = self.database_generation
-        if generation is None or not isinstance(digest, str) or not digest:
-            raise ConnectedAppPolicyUnavailable("No approved connected registry generation")
-        return combine_registry_generation(generation, digest)
-
-    def require_unexpired(self, now: float) -> None:
-        if now >= self.local_deadline:
-            raise ConnectedAppPolicyUnavailable("Connected application authorization decision is stale")
-
-    async def verify_current(self) -> None:
-        self.require_unexpired(monotonic())
-        async with repository().transaction() as tx:
-            await check_access_revision(
-                tx,
-                gateway_id=self.gateway_id,
-                authorization_revision=self.authorization_revision,
-                validated_at=self.validated_at,
-                admission_expires_at=self.admission_expires_at,
-            )
-            if self.database_generation is not None and await read_registry_generation(tx) != self.database_generation:
-                raise ConnectedAppPolicyUnavailable("Connected model registry is stale")
-        self.require_unexpired(monotonic())
 
 
 def connected_route(request: Request) -> ConnectedRoute | None:
@@ -215,7 +180,6 @@ class ConnectedAppBoundary:
 async def admit_connected_request(
     request: Request, route: ConnectedRoute, custom_header: str | None
 ) -> ConnectedDecision:
-    local_deadline: Final = monotonic() + _MAX_DECISION_SECONDS
     if connected_route(request) is not route:
         raise InvalidGrant("Connected credential is not accepted on this route")
     authorization: Final = request.headers.getlist("authorization")
@@ -251,31 +215,9 @@ async def admit_connected_request(
         if record["issuer"] != issuer or record["resource"] != issuer:
             raise InvalidGrant("Issuer or resource does not match")
         scopes: Final = approved_scopes(record["scopes"])
-        database_generation: Final = (
-            await read_registry_generation(tx)
-            if route in CONNECTED_MODEL_ROUTES and route.required_scope in scopes
-            else None
-        )
     if route.required_scope not in scopes:
         raise ConnectedScopeDenied(route.required_scope)
-    gateway_id: Final = record["gateway_id"]
-    revision: Final = record["authorization_revision"]
-    validated_at: Final = record["validated_at"]
-    deadline: Final = record["admission_expires_at"]
-    if not isinstance(gateway_id, str) or not isinstance(revision, int):
-        raise ConnectedAppPolicyUnavailable("No authoritative authorization decision timestamp or revision")
-    if not isinstance(validated_at, str) or not isinstance(deadline, str):
-        raise ConnectedAppPolicyUnavailable("No authoritative authorization decision timestamp or revision")
-    decision: Final = ConnectedDecision(
-        MappingProxyType({**record, "scopes": tuple(scopes)}),
-        gateway_id,
-        revision,
-        validated_at,
-        deadline,
-        local_deadline,
-        database_generation,
-    )
-    decision.require_unexpired(monotonic())
+    decision: Final = ConnectedDecision(MappingProxyType({**record, "scopes": tuple(scopes)}))
     state: Final = request.state
     state.connected_app_decision = decision
     return decision
