@@ -9,7 +9,7 @@ import asyncio
 import json
 from collections.abc import Coroutine, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Final
 
 import httpx
 from pydantic import TypeAdapter
@@ -301,7 +301,7 @@ class GenericContainerHandler:
         _is_async: bool = False,
         client: HTTPHandler | AsyncHTTPHandler | None = None,
         **kwargs: Unpack[_ContainerRequestKwargs],
-    ) -> Any | Coroutine[object, object, Any]:
+    ) -> ContainerEndpointResponse | Coroutine[object, object, ContainerEndpointResponse]:
         """
         Generic handler for any container file endpoint.
 

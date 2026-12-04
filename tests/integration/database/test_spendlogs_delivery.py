@@ -775,7 +775,7 @@ async def test_invalid_cleanup_settings_preserve_receipts(delivery_database, del
     ]
 
 
-@pytest.mark.parametrize("setting", ["max_attempts", "batch_size"])
+@pytest.mark.parametrize("setting", ["max_attempts", "batch_size", "retry_batch_size"])
 @pytest.mark.asyncio
 async def test_invalid_worker_settings_preserve_pending_work(delivery_database, delivery_client, setting):
     from unittest.mock import AsyncMock
@@ -788,3 +788,195 @@ async def test_invalid_worker_settings_preserve_pending_work(delivery_database, 
     assert delivery_database.execute(
         'SELECT request_id, state::text, attempts FROM "LiteLLM_SpendLogDelivery"'
     ).fetchall() == [("protected", "pending", 0)]
+
+
+def _schedule_all(connection: psycopg.Connection[tuple[object, ...]], at: str) -> None:
+    connection.execute(
+        """UPDATE "LiteLLM_SpendLogDelivery" SET next_attempt_at = %s::timestamp WHERE state = 'pending'""", (at,)
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_failed_batch_of_retries_applies_the_others_and_backs_off_only_the_delivery_that_raised(
+    delivery_database: psycopg.Connection[tuple[object, ...]], delivery_client: Prisma
+) -> None:
+    _retried(delivery_database, ("r1", "r2", "r3"))
+
+    async def apply(transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]) -> None:
+        await transaction.execute_raw(
+            "UPDATE totals SET spend = spend + $1::float8", sum(float(str(item.row["spend"])) for item in deliveries)
+        )
+        if any(item.row["request_id"] == "r2" for item in deliveries):
+            raise RuntimeError("the apply callback failed for one delivery")
+
+    result: Final = await AccountingDeliveryRepository(delivery_client, clock=lambda: 0.0).apply_pending(
+        apply, retry_only=True, max_attempts=2, retry_batch_size=3
+    )
+
+    assert (result.applied, result.failed, result.parked) == (2, 1, ())
+    assert delivery_database.execute(
+        """SELECT delivery_id, state::text, attempts, last_error FROM "LiteLLM_SpendLogDelivery"
+        ORDER BY delivery_id"""
+    ).fetchall() == [
+        ("r1", "applied", 1, None),
+        ("r2", "pending", 2, "RuntimeError"),
+        ("r3", "applied", 1, None),
+    ], "a transient failure backs off only its own delivery and never parks it"
+    assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (1.0,)
+
+
+def _retried(connection: psycopg.Connection[tuple[object, ...]], names: Sequence[str]) -> None:
+    _insert(connection, tuple(_row(name) for name in names))
+    connection.execute("""UPDATE "LiteLLM_SpendLogDelivery" SET attempts = 1""")
+    _schedule_all(connection, "2000-01-01")
+
+
+@pytest.mark.asyncio
+async def test_healthy_retries_apply_together_in_one_batch(
+    delivery_database: psycopg.Connection[tuple[object, ...]], delivery_client: Prisma
+) -> None:
+    _retried(delivery_database, ("r1", "r2", "r3"))
+    batches: Final[asyncio.Queue[tuple[str, ...]]] = asyncio.Queue()
+
+    async def apply(transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]) -> None:
+        await batches.put(tuple(str(item.row["request_id"]) for item in deliveries))
+        await transaction.execute_raw(
+            "UPDATE totals SET spend = spend + $1::float8", sum(float(str(item.row["spend"])) for item in deliveries)
+        )
+
+    result: Final = await AccountingDeliveryRepository(delivery_client, clock=lambda: 0.0).apply_pending(
+        apply, retry_only=True, retry_batch_size=3
+    )
+
+    assert (result.applied, result.failed, result.deferred) == (3, 0, 0)
+    assert batches.get_nowait() == ("r1", "r2", "r3")
+    assert batches.empty(), "the whole retry batch applies in a single transaction"
+    assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (1.5,)
+    assert delivery_database.execute(
+        """SELECT state::text, attempts, COUNT(*) FROM "LiteLLM_SpendLogDelivery" GROUP BY 1, 2"""
+    ).fetchall() == [("applied", 1, 3)]
+
+
+@pytest.mark.asyncio
+async def test_a_retry_another_worker_deferred_after_the_batch_failed_keeps_that_delay(
+    delivery_database: psycopg.Connection[tuple[object, ...]], delivery_client: Prisma
+) -> None:
+    _retried(delivery_database, ("r1", "r2", "r3"))
+
+    async def apply(transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]) -> None:
+        if len(deliveries) > 1:
+            raise RuntimeError("the batch failed")
+        if deliveries[0].row["request_id"] == "r1":
+            delivery_database.execute(
+                """UPDATE "LiteLLM_SpendLogDelivery" SET next_attempt_at = TIMESTAMP '2999-01-01'
+                WHERE delivery_id = 'r3'"""
+            )
+        await transaction.execute_raw(
+            "UPDATE totals SET spend = spend + $1::float8", float(str(deliveries[0].row["spend"]))
+        )
+
+    result: Final = await AccountingDeliveryRepository(delivery_client, clock=lambda: 0.0).apply_pending(
+        apply, retry_only=True, retry_batch_size=3
+    )
+
+    assert (result.applied, result.failed) == (2, 0)
+    assert delivery_database.execute(
+        """SELECT delivery_id, state::text, attempts, next_attempt_at = TIMESTAMP '2999-01-01'
+        FROM "LiteLLM_SpendLogDelivery" ORDER BY delivery_id"""
+    ).fetchall() == [
+        ("r1", "applied", 1, False),
+        ("r2", "applied", 1, False),
+        ("r3", "pending", 1, True),
+    ], "the one-at-a-time pass leaves a delivery another worker deferred without an attempt until its delay ends"
+    assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (1.0,)
+
+
+@pytest.mark.asyncio
+async def test_a_retry_pass_cancelled_partway_keeps_finished_retries_and_leaves_the_rest_untouched(
+    delivery_database: psycopg.Connection[tuple[object, ...]], delivery_client: Prisma
+) -> None:
+    _retried(delivery_database, ("r1", "r2", "r3"))
+    wrote: Final = asyncio.Event()
+    hold: Final = asyncio.Event()
+
+    async def apply(transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]) -> None:
+        if len(deliveries) > 1:
+            raise RuntimeError("the batch failed")
+        await transaction.execute_raw(
+            "UPDATE totals SET spend = spend + $1::float8", float(str(deliveries[0].row["spend"]))
+        )
+        if deliveries[0].row["request_id"] == "r2":
+            wrote.set()
+            await hold.wait()
+
+    repository: Final = AccountingDeliveryRepository(delivery_client, clock=lambda: 0.0)
+    task: Final = asyncio.create_task(repository.apply_pending(apply, retry_only=True, retry_batch_size=3))
+    try:
+        await asyncio.wait_for(wrote.wait(), timeout=30)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        task.cancel()
+        hold.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert delivery_database.execute(
+        """SELECT delivery_id, state::text, attempts, last_error FROM "LiteLLM_SpendLogDelivery"
+        ORDER BY delivery_id"""
+    ).fetchall() == [
+        ("r1", "applied", 1, None),
+        ("r2", "pending", 1, None),
+        ("r3", "pending", 1, None),
+    ], "the retry already applied stays applied once and the cancelled and untried ones keep their attempts"
+    assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (0.5,)
+
+
+@pytest.mark.asyncio
+async def test_a_retry_pass_stops_at_a_delivery_another_transaction_holds_and_a_later_flush_batches_the_rest(
+    delivery_database: psycopg.Connection[tuple[object, ...]], delivery_client: Prisma
+) -> None:
+    _retried(delivery_database, ("r1", "r2", "r3"))
+    batches: Final[asyncio.Queue[tuple[str, ...]]] = asyncio.Queue()
+    batch_failed: Final = asyncio.Event()
+    url: Final = urlunsplit(urlsplit(os.environ["DATABASE_URL"])._replace(path=f"/{delivery_database.info.dbname}"))
+    repository: Final = AccountingDeliveryRepository(delivery_client, clock=lambda: 0.0)
+
+    with psycopg.connect(url) as competitor:
+        competitor.execute("SET LOCAL lock_timeout = '5s'")
+
+        async def apply(transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]) -> None:
+            delivery_ids: Final = tuple(str(item.row["request_id"]) for item in deliveries)
+            await batches.put(delivery_ids)
+            if not batch_failed.is_set():
+                batch_failed.set()
+                raise RuntimeError("the batch failed")
+            if delivery_ids == ("r1",):
+                competitor.execute(
+                    """SELECT delivery_id FROM "LiteLLM_SpendLogDelivery" WHERE delivery_id = 'r2' FOR UPDATE"""
+                )
+            spend: Final = sum(float(str(item.row["spend"])) for item in deliveries)
+            await transaction.execute_raw("UPDATE totals SET spend = spend + $1::float8", spend)
+
+        try:
+            first: Final = await repository.apply_pending(apply, retry_only=True, retry_batch_size=3)
+        finally:
+            competitor.rollback()
+
+    assert (first.applied, first.failed, first.error) == (1, 0, "ClaimLost")
+    assert [batches.get_nowait() for _ in range(2)] == [("r1", "r2", "r3"), ("r1",)]
+    assert batches.empty(), "nothing is retaken after another transaction held r2"
+    assert delivery_database.execute(
+        """SELECT delivery_id, state::text, attempts, last_error FROM "LiteLLM_SpendLogDelivery"
+        ORDER BY delivery_id"""
+    ).fetchall() == [("r1", "applied", 1, None), ("r2", "pending", 1, None), ("r3", "pending", 1, None)]
+
+    second: Final = await repository.apply_pending(apply, retry_only=True, retry_batch_size=3)
+
+    assert (second.applied, second.failed) == (2, 0)
+    assert batches.get_nowait() == ("r2", "r3")
+    assert batches.empty(), "the untouched retries apply together on the next flush"
+    assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (1.5,)
+    assert delivery_database.execute(
+        """SELECT state::text, attempts, COUNT(*) FROM "LiteLLM_SpendLogDelivery" GROUP BY 1, 2"""
+    ).fetchall() == [("applied", 1, 3)]

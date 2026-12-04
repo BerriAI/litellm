@@ -269,6 +269,7 @@ async fn holding_keys(python: SocketAddr, config: &str, keys: Option<AuthStore>)
         &config,
         &state,
         litellm_gateway::StoredConfig::Unused,
+        litellm_gateway::Companion::Python,
     ));
     let rust = middleware::global(
         litellm_gateway::router(state, &config),

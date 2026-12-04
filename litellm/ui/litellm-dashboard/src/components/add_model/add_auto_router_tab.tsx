@@ -29,6 +29,7 @@ import TeamDropdown from "../common_components/team_dropdown";
 import { type AddAutoRouterValues, handleAddAutoRouterSubmit } from "./handle_add_auto_router_submit";
 import { fetchAutoRouterModels, fetchAvailableModels, type ModelGroup } from "@/components/llm_calls/fetch_models";
 import { autoRouterListKey, fetchAllModelDeployments } from "@/app/(dashboard)/hooks/models/useModels";
+import type { AutoRouterDeployment } from "@/app/(dashboard)/hooks/models/useModels";
 import ComplexityRouterConfig, {
   ComplexityRouterConfigValue,
   effectiveClassifierType,
@@ -97,7 +98,7 @@ import {
 } from "./auto_setup";
 
 interface AddAutoRouterTabProps {
-  handleOk: () => void;
+  handleOk: (created: AutoRouterDeployment | null) => void;
   accessToken: string;
   userRole: string;
   userId?: string | null;

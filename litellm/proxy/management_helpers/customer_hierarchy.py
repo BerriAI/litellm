@@ -466,7 +466,7 @@ class _TeamDeletionRow(BaseModel):
 
 
 _DELETE_BATCH_SIZE: Final = 100
-_BUDGET_REFERENCE_FIELDS: Final = (
+BUDGET_REFERENCE_FIELDS: Final = (
     "app_groups",
     "app_group_org_budgets",
     "customer_organization_defaults",
@@ -1143,7 +1143,7 @@ class CustomerHierarchyStore:
                 self.budgets,
                 "budget_id",
                 removed,
-                where={field: {"none": {}} for field in _BUDGET_REFERENCE_FIELDS},
+                where={field: {"none": {}} for field in BUDGET_REFERENCE_FIELDS},
             )
             if unreferenced != len(removed):
                 return Failure(ErrorCode.TEMPLATE_IN_USE)
@@ -1633,7 +1633,7 @@ class CustomerHierarchyStore:
         )
         catalogs: Final = tuple([await budget_group_ids(self.config, scope) for scope in BudgetGroupScope])
         groups: Final = frozenset((*chain.from_iterable(catalogs), *member_templates))
-        where: Final[Mapping[str, object]] = {field: {"none": {}} for field in _BUDGET_REFERENCE_FIELDS}
+        where: Final[Mapping[str, object]] = {field: {"none": {}} for field in BUDGET_REFERENCE_FIELDS}
         await delete_many_in(
             self.budgets,
             "budget_id",
@@ -1758,7 +1758,7 @@ async def delete_unattached_customer_budget(budgets: TableActions[T], budget_id:
     deleted: Final = await budgets.delete_many(
         where={
             "budget_id": budget_id,
-            **{field: {"none": {}} for field in _BUDGET_REFERENCE_FIELDS if field.startswith(("customer_", "app"))},
+            **{field: {"none": {}} for field in BUDGET_REFERENCE_FIELDS if field.startswith(("customer_", "app"))},
         }
     )
     return row if deleted else Failure(ErrorCode.HAS_CHILDREN)

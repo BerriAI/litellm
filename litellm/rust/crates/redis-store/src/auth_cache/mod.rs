@@ -152,16 +152,20 @@ impl AuthCache {
             .map(|row| row.team_fields(fields, user_id)))
     }
 
-    /// A local-only scalar update which neither inserts an entry nor resets its deadline.
-    pub fn add_local_team_spend(&self, object: &AuthObject, delta: f64) -> Result<bool, Error> {
-        if !matches!(object, AuthObject::Team(_)) {
+    /// A local-only spend add in one step under the entry lock, which neither inserts an entry nor
+    /// resets its deadline, so an eviction from another thread is never written over.
+    pub fn add_local_spend(&self, object: &AuthObject, delta: f64) -> Result<bool, Error> {
+        if !matches!(
+            object,
+            AuthObject::Team(_) | AuthObject::User(_) | AuthObject::EndUser(_) | AuthObject::Tag(_)
+        ) {
             return Ok(false);
         }
         Ok(self
             .objects
             .memory()
             .get(&object.key())?
-            .is_some_and(|row| row.add_team_spend(delta)))
+            .is_some_and(|row| row.add_spend(delta)))
     }
 
     /// This pod's copy under a wire key, whichever partition holds it. For a caller that knows only
