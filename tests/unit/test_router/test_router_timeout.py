@@ -1334,6 +1334,43 @@ async def test_stream_ttft_counts_signed_thinking_but_not_redacted_thinking_as_f
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("thinking, served", (("", "fallback"), ("Let me check", "primary")))
+async def test_stream_ttft_counts_a_chat_thinking_block_as_first_output_only_when_it_has_text(
+    thinking: str,
+    served: str,
+    stream_clock: _ManualClock,
+    respx_mock: respx.MockRouter,
+    ttft_httpx_transport: None,
+) -> None:
+    async def thinks_then_answers_late(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            stream=_TTFTByteStream(
+                stream_clock,
+                (
+                    (
+                        0.0,
+                        _ttft_chat_chunk(
+                            {"role": "assistant", "thinking_blocks": [{"type": "thinking", "thinking": thinking}]}
+                        ),
+                    ),
+                    (0.3, _ttft_chat_chunk({"content": "primary"}, "stop")),
+                    (0.0, b"data: [DONE]\n\n"),
+                ),
+            ),
+        )
+
+    route: Final = respx_mock.post("https://ttft.invalid/v1/chat/completions").mock(
+        side_effect=[
+            thinks_then_answers_late,
+            httpx.Response(200, content=_ttft_chat_chunk({"content": "fallback"}, "stop") + b"data: [DONE]\n\n"),
+        ]
+    )
+    assert await _ttft_answer_text(_ttft_router(), "chat/completions") == served
+    assert route.call_count == (2 if served == "fallback" else 1)
+
+
+@pytest.mark.asyncio
 async def test_stream_ttft_counts_a_streamed_refusal_as_first_output(
     stream_clock: _ManualClock,
     respx_mock: respx.MockRouter,

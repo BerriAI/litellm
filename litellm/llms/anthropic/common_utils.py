@@ -2747,9 +2747,13 @@ def anthropic_server_call_fields(holder: object) -> Mapping[str, object]:
     return MappingProxyType({key: fields[key] for key in _SERVER_CALL_FIELD_KEYS if fields.get(key)})
 
 
-def is_redacted_thinking_block(block: object) -> bool:
+def is_signed_or_visible_thinking_block(block: object) -> bool:
     fields: Final = as_str_mapping(block)
-    return fields is not None and fields.get("type") == "redacted_thinking"
+    return (
+        fields is not None
+        and fields.get("type") == "thinking"
+        and bool(fields.get("thinking") or fields.get("signature"))
+    )
 
 
 def message_dict_with_server_tool_calls(message: object) -> object:

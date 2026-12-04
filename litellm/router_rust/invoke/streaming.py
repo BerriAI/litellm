@@ -80,7 +80,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hidden_params, set_hidden_params
 from litellm.litellm_core_utils.on_end_byte_stream import StreamClosedEarly, StreamCompleted, StreamEnd, StreamFailed
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
-from litellm.llms.anthropic.common_utils import anthropic_server_call_fields, is_redacted_thinking_block
+from litellm.llms.anthropic.common_utils import anthropic_server_call_fields, is_signed_or_visible_thinking_block
 from litellm.llms.anthropic.messages.native.utils import openai_chat_refusal_text
 from litellm.llms.custom_httpx.stream_close import aclose_if_supported, first_output_read
 from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
@@ -513,7 +513,7 @@ def _chat_chunk_is_output(chunk: object) -> bool:
     delta: Final = _first_choice_delta(chunk)
     return (
         _delta_has_any(delta, _FIRST_OUTPUT_DELTA_KEYS)
-        or any(not is_redacted_thinking_block(block) for block in attribute_items(delta, "thinking_blocks"))
+        or any(is_signed_or_visible_thinking_block(block) for block in attribute_items(delta, "thinking_blocks"))
         or bool(anthropic_server_call_fields(delta))
         or openai_chat_refusal_text(delta) is not None
     )
