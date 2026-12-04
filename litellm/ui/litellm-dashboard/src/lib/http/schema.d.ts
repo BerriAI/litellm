@@ -39283,8 +39283,12 @@ export interface components {
             mcp_tool_permissions?: {
                 [key: string]: string[];
             } | null;
+            /** Mcp Tool Search Embedding Model */
+            mcp_tool_search_embedding_model?: string | null;
             /** Mcp Tool Search Enabled */
             mcp_tool_search_enabled?: boolean | null;
+            /** Mcp Tool Search Ranking */
+            mcp_tool_search_ranking?: string | null;
             /** Mcp Toolsets */
             mcp_toolsets?: string[] | null;
             /**
