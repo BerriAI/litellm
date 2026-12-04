@@ -11,7 +11,7 @@ import importlib
 import json
 import os
 import threading
-from collections.abc import AsyncIterator, Iterable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from datetime import datetime
 from types import MappingProxyType, SimpleNamespace
 from typing import Final, Optional, Union
@@ -2715,6 +2715,7 @@ def _decisions_response() -> DecisionsResponse:
         model="decision-model",
         answers={"intent": ChoiceAnswer(type="choice", choice=SECRET, probabilities={SECRET: 1.0})},
         usage=DecisionsUsage(input_tokens=11, output_tokens=2),
+        citations=[{"excerpt": SECRET}],
     )
 
 
@@ -2723,6 +2724,7 @@ def _openai_decision_response() -> OpenAIDecisionResponse:
         model="decision-model",
         answers=(OpenAIChoiceAnswer(name="intent", choice=SECRET, probabilities=()),),
         usage=OpenAIDecisionUsage(input_tokens=11, output_tokens=2, total_tokens=13),
+        citations=[{"excerpt": SECRET}],
     )
 
 
@@ -2733,6 +2735,7 @@ def _extraction_response() -> ExtractionResponse:
         truncated=False,
         state_text=SECRET,
         usage=ExtractionUsage(input_tokens=11, output_tokens=2),
+        citations=[{"excerpt": SECRET}],
     )
 
 
@@ -2747,7 +2750,10 @@ ANSWER_RESPONSES: Final = MappingProxyType(
 
 @pytest.mark.parametrize("make_response", ANSWER_RESPONSES.values(), ids=tuple(ANSWER_RESPONSES))
 @pytest.mark.parametrize("via_custom_logger", [False, True], ids=["perform_redaction", "custom_logger"])
-def test_answer_responses_keep_their_type_and_usage_but_drop_answer_content(make_response, via_custom_logger):
+def test_answer_responses_keep_their_type_and_usage_but_drop_answer_content(
+    make_response: Callable[[], DecisionsResponse | OpenAIDecisionResponse | ExtractionResponse],
+    via_custom_logger: bool,
+) -> None:
     response: Final = make_response()
     response.set_hidden_params({"response_cost": 0.25})
     redacted: Final = (
