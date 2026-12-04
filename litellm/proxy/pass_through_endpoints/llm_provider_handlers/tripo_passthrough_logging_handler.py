@@ -5,7 +5,7 @@ from typing import Final
 from urllib.parse import quote
 
 import httpx
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_proxy_logger
@@ -28,7 +28,17 @@ from litellm.types.passthrough_endpoints.tripo import (
     TripoTaskData,
     tripo_region_from_url,
 )
-from litellm.types.utils import StandardPassThroughResponseObject
+from litellm.types.utils import StandardLoggingPayloadErrorInformation, StandardPassThroughResponseObject
+
+_MAPPING_ADAPTER: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(Mapping[str, object] | None)
+
+
+def _failed_task_litellm_params(litellm_params: object, error: str) -> Mapping[str, object]:
+    params: Final = _MAPPING_ADAPTER.validate_python(litellm_params) or {}
+    metadata_key: Final = "litellm_metadata" if params.get("litellm_metadata") else "metadata"
+    metadata: Final = _MAPPING_ADAPTER.validate_python(params.get(metadata_key)) or {}
+    error_information: Final[StandardLoggingPayloadErrorInformation] = {"error_message": error, "llm_provider": "tripo"}
+    return {**params, metadata_key: {**metadata, "status": "failure", "error_information": error_information}}
 
 
 def tripo_task_creation(response: httpx.Response) -> bool:
@@ -226,6 +236,10 @@ class TripoPassthroughLoggingHandler:
     ) -> None:
         end_time: Final = datetime.now()  # noqa: DTZ005  # naive to match the start_time stamped by pass_through_request
         logging_obj.model_call_details.update(model=TRIPO_COST_MAP_KEY, custom_llm_provider="tripo", response_cost=cost)
+        if error is not None:
+            logging_obj.model_call_details.update(
+                litellm_params=_failed_task_litellm_params(logging_obj.model_call_details.get("litellm_params"), error)
+            )
         payload: Final[dict[str, object]] = {  # mutable-ok: the shared logging dispatch takes a plain dict
             **kwargs,
             "model": TRIPO_COST_MAP_KEY,

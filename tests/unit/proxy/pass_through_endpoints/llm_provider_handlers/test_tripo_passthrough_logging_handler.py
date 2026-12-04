@@ -20,6 +20,7 @@ from litellm.proxy.pass_through_endpoints.llm_provider_handlers.tripo_passthroug
 )
 from litellm.proxy.pass_through_endpoints.passthrough_endpoint_router import PassthroughEndpointRouter
 from litellm.proxy.pass_through_endpoints.success_handler import PassThroughEndpointLogging
+from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 from litellm.types.passthrough_endpoints.pass_through_endpoints import PassthroughStandardLoggingPayload
 from litellm.types.passthrough_endpoints.tripo import TRIPO_COST_MAP_KEY, TripoTaskData, tripo_region_from_url
 from litellm.types.utils import StandardLoggingPayload
@@ -375,7 +376,14 @@ def _logged_rows(rows: list[StandardLoggingPayload]) -> Callable[..., Awaitable[
 @pytest.mark.asyncio
 @pytest.mark.parametrize("final_status", ["failed", "banned", "expired", "cancelled"])
 async def test_task_that_does_not_succeed_is_logged_as_a_failure_with_its_consumed_credits(final_status: str) -> None:
-    rows: Final[list[StandardLoggingPayload]] = []  # mutable-ok: records logged rows
+    observed: Final[asyncio.Future[dict[str, object]]] = asyncio.get_running_loop().create_future()
+
+    class Observer(CustomLogger):
+        async def async_log_success_event(
+            self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+        ) -> None:
+            observed.set_result(kwargs)
+
     handler: Final = TripoPassthroughLoggingHandler(
         client_getter=_client(lambda request: _task_response(request, final_status, 4)),
         sleep=_no_wait,
@@ -387,15 +395,20 @@ async def test_task_that_does_not_succeed_is_logged_as_a_failure_with_its_consum
     assert handler.schedule(
         _submission(GLOBAL_SUBMISSION_URL),
         {"code": 0, "data": {"task_id": "unfinished-task"}},
-        _call_log("unfinished-task"),
+        _call_log("unfinished-task", [Observer()]),
         datetime(2026, 1, 1),
-        _logged_rows(rows),
+        PassThroughEndpointLogging().handle_logging,
         {},
     )
     await asyncio.gather(*tuple(handler.pending))
 
-    assert [(row["status"], row["response_cost"]) for row in rows] == [("failure", pytest.approx(0.2))]
-    assert final_status in str(rows[0]["error_str"])
+    callback_kwargs: Final = observed.result()
+    payload: Final = TypeAdapter(StandardLoggingPayload).validate_python(callback_kwargs["standard_logging_object"])
+    spend_row: Final = get_logging_payload(callback_kwargs, None, datetime(2026, 1, 1), datetime(2026, 1, 1))
+    assert (payload["status"], payload["response_cost"]) == ("failure", pytest.approx(0.2))
+    assert final_status in str(payload["error_str"])
+    assert (spend_row["status"], spend_row["spend"]) == ("failure", pytest.approx(0.2))
+    assert final_status in str(spend_row["metadata"])
 
 
 @pytest.mark.asyncio
