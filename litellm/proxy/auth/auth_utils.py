@@ -599,7 +599,9 @@ def _check_banned_params(
     _reject_params_without_clientside_opt_in(
         body, proxy_wide_opt_in, llm_router, model, banned_params, route_owned_params
     )
-    if not checks_claude_on_google_cloud_project:
+    if not checks_claude_on_google_cloud_project or not any(
+        param in body for param in _CLAUDE_ON_GOOGLE_CLOUD_PROJECT_PARAMS
+    ):
         return
     for group in _claude_on_google_cloud_groups(body, model, llm_router):
         _reject_params_without_clientside_opt_in(
