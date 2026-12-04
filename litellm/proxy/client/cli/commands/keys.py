@@ -1,14 +1,55 @@
 import builtins
 import json
+from collections.abc import Sequence
 from datetime import datetime
-from typing import Any, Final, Literal
+from typing import Final, Literal, Protocol
 
 import click
 import requests
 import rich
 from rich.table import Table
+from typing_extensions import ReadOnly, TypedDict
+
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, iter_items, require_get, subscript
 
 from ...keys import KeysManagementClient
+from .auth import sized_len
+
+
+class _CliContext(TypedDict):
+    """Values the top-level CLI group stores on the click context."""
+
+    base_url: ReadOnly[str]
+    api_key: ReadOnly[str | None]
+
+
+class _CliContextView(Protocol):
+    @property
+    def obj(self) -> _CliContext: ...
+
+
+class _JsonBodyView(TypedDict):
+    body: ReadOnly[object]
+
+
+class _KeyImportFields(TypedDict, total=False, extra_items=object):
+    pass
+
+
+_KEY_IMPORT_FIELD_NAMES: Final = (
+    "models",
+    "aliases",
+    "spend",
+    "key_alias",
+    "team_id",
+    "user_id",
+    "budget_id",
+    "config",
+)
+
+
+def _cli_context(view: _CliContextView) -> _CliContext:
+    return view.obj
 
 
 @click.group()
@@ -53,37 +94,41 @@ def list(
     return_full_object: bool,
 ):
     """List all API keys"""
-    client: Final = KeysManagementClient(ctx.obj["base_url"], ctx.obj["api_key"])
-    response: Final = client.list(
-        page=page,
-        size=size,
-        user_id=user_id,
-        team_id=team_id,
-        organization_id=organization_id,
-        key_hash=key_hash,
-        key_alias=key_alias,
-        return_full_object=return_full_object,
-        include_team_keys=include_team_keys,
+    context: Final = _cli_context(ctx)
+    client: Final = KeysManagementClient(context["base_url"], context["api_key"])
+    response: Final = as_str_mapping(
+        client.list(
+            page=page,
+            size=size,
+            user_id=user_id,
+            team_id=team_id,
+            organization_id=organization_id,
+            key_hash=key_hash,
+            key_alias=key_alias,
+            return_full_object=return_full_object,
+            include_team_keys=include_team_keys,
+        )
     )
     assert isinstance(response, dict)
 
     if output_format == "json":
         rich.print_json(data=response)
     else:
-        rich.print(f"Showing {len(response.get('keys', []))} keys out of {response.get('total_count', 0)}")
+        rich.print(f"Showing {sized_len(response.get('keys', []))} keys out of {response.get('total_count', 0)}")
         table: Final = Table(title="API Keys")
         table.add_column("Key Hash", style="cyan")
         table.add_column("Alias", style="green")
         table.add_column("User ID", style="magenta")
         table.add_column("Team ID", style="yellow")
         table.add_column("Spend", style="red")
-        for key in response.get("keys", []):
+        for key in iter_items(response.get("keys", [])):
+            row = require_get(key)
             table.add_row(
-                str(key.get("token", "")),
-                str(key.get("key_alias", "")),
-                str(key.get("user_id", "")),
-                str(key.get("team_id", "")),
-                str(key.get("spend", "")),
+                str(row.get("token", "")),
+                str(row.get("key_alias", "")),
+                str(row.get("user_id", "")),
+                str(row.get("team_id", "")),
+                str(row.get("spend", "")),
             )
         rich.print(table)
 
@@ -116,7 +161,8 @@ def generate(
     config: str | None,
 ):
     """Generate a new API key"""
-    client: Final = KeysManagementClient(ctx.obj["base_url"], ctx.obj["api_key"])
+    context: Final = _cli_context(ctx)
+    client: Final = KeysManagementClient(context["base_url"], context["api_key"])
     try:
         models_list: Final = [m.strip() for m in models.split(",")] if models else None
         aliases_dict: Final = json.loads(aliases) if aliases else None
@@ -139,8 +185,8 @@ def generate(
     except requests.exceptions.HTTPError as e:
         click.echo(f"Error: HTTP {e.response.status_code}", err=True)
         try:
-            error_body: Final = e.response.json()
-            rich.print_json(data=error_body)
+            error_body: Final[_JsonBodyView] = {"body": e.response.json()}
+            rich.print_json(data=error_body["body"])
         except json.JSONDecodeError:
             click.echo(e.response.text, err=True)
         raise click.Abort()
@@ -152,7 +198,8 @@ def generate(
 @click.pass_context
 def delete(ctx: click.Context, keys: str | None, key_aliases: str | None):
     """Delete API keys by key or alias"""
-    client: Final = KeysManagementClient(ctx.obj["base_url"], ctx.obj["api_key"])
+    context: Final = _cli_context(ctx)
+    client: Final = KeysManagementClient(context["base_url"], context["api_key"])
     keys_list: Final = [k.strip() for k in keys.split(",")] if keys else None
     aliases_list: Final = [a.strip() for a in key_aliases.split(",")] if key_aliases else None
     try:
@@ -161,8 +208,8 @@ def delete(ctx: click.Context, keys: str | None, key_aliases: str | None):
     except requests.exceptions.HTTPError as e:
         click.echo(f"Error: HTTP {e.response.status_code}", err=True)
         try:
-            error_body: Final = e.response.json()
-            rich.print_json(data=error_body)
+            error_body: Final[_JsonBodyView] = {"body": e.response.json()}
+            rich.print_json(data=error_body["body"])
         except json.JSONDecodeError:
             click.echo(e.response.text, err=True)
         raise click.Abort()
@@ -187,17 +234,15 @@ def _parse_created_since_filter(created_since: str | None) -> datetime | None:
         raise click.Abort()
 
 
-def _fetch_all_keys_with_pagination(
-    source_client: KeysManagementClient, source_base_url: str
-) -> builtins.list[dict[str, Any]]:
+def _fetch_all_keys_with_pagination(source_client: KeysManagementClient, source_base_url: str) -> Sequence[object]:
     """Fetch all keys from source instance using pagination."""
     click.echo(f"Fetching keys from source server: {source_base_url}")
-    source_keys: Final = []
+    source_keys: Final[builtins.list[object]] = []
     page = 1
     page_size: Final = 100  # Use a larger page size to minimize API calls
 
     while True:
-        source_response = source_client.list(return_full_object=True, page=page, size=page_size)
+        source_response = as_str_mapping(source_client.list(return_full_object=True, page=page, size=page_size))
         # source_client.list() returns Dict[str, Any] when return_request is False (default)
         assert isinstance(source_response, dict), "Expected dict response from list API"
         page_keys = source_response.get("keys", [])
@@ -205,11 +250,11 @@ def _fetch_all_keys_with_pagination(
         if not page_keys:
             break
 
-        source_keys.extend(page_keys)
-        click.echo(f"Fetched page {page}: {len(page_keys)} keys")
+        source_keys.extend(iter_items(page_keys))
+        click.echo(f"Fetched page {page}: {sized_len(page_keys)} keys")
 
         # Check if we got fewer keys than the page size, indicating last page
-        if len(page_keys) < page_size:
+        if sized_len(page_keys) < page_size:
             break
 
         page += 1
@@ -218,17 +263,17 @@ def _fetch_all_keys_with_pagination(
 
 
 def _filter_keys_by_created_since(
-    source_keys: builtins.list[dict[str, Any]],
+    source_keys: Sequence[object],
     created_since_dt: datetime | None,
     created_since: str,
-) -> builtins.list[dict[str, Any]]:
+) -> Sequence[object]:
     """Filter keys by created_since date if specified."""
     if not created_since_dt:
         return source_keys
 
-    filtered_keys: Final = []
+    filtered_keys: Final[builtins.list[object]] = []
     for key in source_keys:
-        key_created_at = key.get("created_at")
+        key_created_at = require_get(key).get("created_at")
         if key_created_at:
             # Parse the key's created_at timestamp
             if isinstance(key_created_at, str):
@@ -248,7 +293,7 @@ def _filter_keys_by_created_since(
     return filtered_keys
 
 
-def _display_dry_run_table(source_keys: builtins.list[dict[str, Any]]) -> None:
+def _display_dry_run_table(source_keys: Sequence[object]) -> None:
     """Display a table of keys that would be imported in dry-run mode."""
     click.echo("\n--- DRY RUN MODE ---")
     table: Final = Table(title="Keys that would be imported")
@@ -257,7 +302,8 @@ def _display_dry_run_table(source_keys: builtins.list[dict[str, Any]]) -> None:
     table.add_column("Created", style="cyan")
 
     for key in source_keys:
-        created_at = key.get("created_at", "")
+        row = require_get(key)
+        created_at = row.get("created_at", "")
         # Format the timestamp if it exists
         if created_at:
             # Try to parse and format the timestamp for better readability
@@ -267,34 +313,19 @@ def _display_dry_run_table(source_keys: builtins.list[dict[str, Any]]) -> None:
                     dt = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
                     created_at = dt.strftime("%Y-%m-%d %H:%M")
 
-        table.add_row(str(key.get("key_alias", "")), str(key.get("user_id", "")), str(created_at))
+        table.add_row(str(row.get("key_alias", "")), str(row.get("user_id", "")), str(created_at))
     rich.print(table)
 
 
-def _prepare_key_import_data(key: dict[str, Any]) -> dict[str, Any]:
+def _prepare_key_import_data(key: object) -> _KeyImportFields:
     """Prepare key data for import by extracting relevant fields."""
-    import_data: Final = {}
-
-    # Copy relevant fields if they exist
-    for field in [
-        "models",
-        "aliases",
-        "spend",
-        "key_alias",
-        "team_id",
-        "user_id",
-        "budget_id",
-        "config",
-    ]:
-        if key.get(field):
-            import_data[field] = key[field]
-
-    return import_data
+    fields: Final = require_get(key)
+    return _KeyImportFields(
+        **{field: subscript(fields, field) for field in _KEY_IMPORT_FIELD_NAMES if fields.get(field)}
+    )
 
 
-def _import_keys_to_destination(
-    source_keys: builtins.list[dict[str, Any]], dest_client: KeysManagementClient
-) -> tuple[int, int]:
+def _import_keys_to_destination(source_keys: Sequence[object], dest_client: KeysManagementClient) -> tuple[int, int]:
     """Import each key to the destination instance and return counts."""
     imported_count = 0
     failed_count = 0
@@ -310,12 +341,12 @@ def _import_keys_to_destination(
             # The generate method returns JSON data directly, not a Response object
             imported_count += 1
 
-            key_alias = key.get("key_alias", "N/A")
+            key_alias = require_get(key).get("key_alias", "N/A")
             click.echo(f"Imported key: {key_alias}")
 
         except Exception as e:
             failed_count += 1
-            key_alias = key.get("key_alias", "N/A")
+            key_alias = require_get(key).get("key_alias", "N/A")
             click.echo(f"Failed to import key {key_alias}: {e}", err=True)
 
     return imported_count, failed_count
@@ -351,7 +382,8 @@ def import_keys(
 
     # Create clients for both source and destination
     source_client: Final = KeysManagementClient(source_base_url, source_api_key)
-    dest_client: Final = KeysManagementClient(ctx.obj["base_url"], ctx.obj["api_key"])
+    context: Final = _cli_context(ctx)
+    dest_client: Final = KeysManagementClient(context["base_url"], context["api_key"])
 
     try:
         # Get all keys from source instance with pagination
@@ -383,8 +415,8 @@ def import_keys(
     except requests.exceptions.HTTPError as e:
         click.echo(f"Error: HTTP {e.response.status_code}", err=True)
         try:
-            error_body: Final = e.response.json()
-            rich.print_json(data=error_body)
+            error_body: Final[_JsonBodyView] = {"body": e.response.json()}
+            rich.print_json(data=error_body["body"])
         except json.JSONDecodeError:
             click.echo(e.response.text, err=True)
         raise click.Abort()
