@@ -474,7 +474,7 @@ def without_message_content(span: ReadableSpan) -> ReadableSpan:
     if not any(_is_message_content(key) for key in attributes):
         return span
     kept: Final = MappingProxyType({key: value for key, value in attributes.items() if not _is_message_content(key)})
-    return _SpanView(span, span.resource, kept, span.events, span.status, parent=span.parent)
+    return _CountedSpanView(span, kept)
 
 
 class _CountedSpanView(_SpanView):

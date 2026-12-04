@@ -316,6 +316,19 @@ def test_langfuse_gets_a_span_something_else_types_or_litellm_did_not_write_as_i
     assert [dict(span.attributes) for span in exported.langfuse.get_finished_spans()] == [attributes]
 
 
+def test_langfuse_types_no_span_whose_count_limit_dropped_the_operation_name_before_its_content_was_withheld(
+    monkeypatch,
+):
+    monkeypatch.setenv("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", "2")
+    logger, exported = _logger()
+
+    logger._tracer_provider.get_tracer(LITELLM_TRACER_NAME).start_span(
+        "chat m", attributes={GenAI.OPERATION_NAME: "chat", GenAI.REQUEST_MODEL: "m", GenAI.INPUT_MESSAGES: "[]"}
+    ).end()
+
+    assert [dict(span.attributes) for span in exported.langfuse.get_finished_spans()] == [{GenAI.REQUEST_MODEL: "m"}]
+
+
 def test_langfuse_gets_a_litellm_guardrail_span_as_a_guardrail():
     logger, exported = _logger()
 
