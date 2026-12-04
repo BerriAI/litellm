@@ -4,6 +4,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
 from litellm import verbose_logger
+from litellm.cost.calculator import cost_per_token
 from litellm.cost.shared.pricing_bridge import adjusted_cost
 from litellm.cost.shared.receipt import store_cost_breakdown_in_logging_obj as _store_cost_breakdown_in_logging_obj
 from litellm.cost.shared.utils import get_token_type_cost_breakdown
@@ -62,7 +63,6 @@ def _cost_map_priced_input_output(
     service_tier: str | None,
     data_residency: str | None,
 ) -> tuple[float, float]:
-    from litellm.cost.calculator import cost_per_token
 
     if not model or usage is None:
         return 0.0, 0.0

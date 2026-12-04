@@ -10,6 +10,7 @@ from pydantic import BaseModel, TypeAdapter
 
 import litellm
 from litellm import verbose_logger
+from litellm.cost.calculator import cost_per_token
 from litellm.cost.chat.providers.anthropic_refusal import (
     is_unbilled_anthropic_refusal as _is_unbilled_anthropic_refusal,
 )
@@ -165,7 +166,6 @@ def completion_cost(
     Raises if no candidate model name resolves to pricing. Register the model via `litellm.register_model`
     or add it to model_prices_and_context_window.json.
     """
-    from litellm.cost.calculator import cost_per_token
     from litellm.cost.chat.providers.azure_ai import is_azure_model_router as azure_ai_is_model_router_name
     from litellm.cost.chat.providers.together_ai import get_model_params_and_category, has_together_registry_pricing
 
