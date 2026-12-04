@@ -10,8 +10,8 @@ from pydantic import TypeAdapter
 from litellm._logging import verbose_proxy_logger
 from litellm.google_genai.streaming_iterator import (
     UPSTREAM_CONNECTION_LOST,
+    closing_bytes_for_cut_stream,
     every_candidate_finished,
-    unclosed_json_array_end,
 )
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.core_helpers import (
@@ -198,7 +198,7 @@ class PassThroughStreamingHandler:
                 yield chunk
         except UPSTREAM_CONNECTION_LOST as e:
             relayed_stream: Final = b"".join(relayed)
-            closing: Final = unclosed_json_array_end(relayed_stream)
+            closing: Final = closing_bytes_for_cut_stream(relayed_stream)
             if closing is None or not every_candidate_finished(relayed_stream):
                 raise
             verbose_proxy_logger.warning(
