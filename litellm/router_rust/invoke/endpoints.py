@@ -1038,9 +1038,7 @@ def _attempt_call(
             start_silent_experiments(core, plan, silent_model, named.get("messages"), kwargs)
             if "messages" in named:
                 kwargs.setdefault("messages", named["messages"])
-            update_kwargs_with_deployment(
-                shaping, deployment, kwargs, usage=core.router_usage, splits_stream_timeout=True
-            )
+            update_kwargs_with_deployment(shaping, deployment, kwargs, splits_stream_timeout=True)
             kwargs.pop("silent_model", None)
             final = without_router_only_kwargs(  # rebind-ok: rebound as the Python router rebinds it
                 {
@@ -1053,9 +1051,7 @@ def _attempt_call(
             )
             return AttemptCall(plan.host_op, final, kwargs, str(params.get("model")), group)
         case "text" | "embedding" | "image" | "transcription" | "rerank" | "adapter":
-            update_kwargs_with_deployment(
-                shaping, deployment, kwargs, usage=core.router_usage, splits_stream_timeout=plan.splits_stream_timeout
-            )
+            update_kwargs_with_deployment(shaping, deployment, kwargs, splits_stream_timeout=plan.splits_stream_timeout)
             refused: Final = embedding_batch_refusal(plan, deployment, named.get("input"), kwargs, requested)
             if refused is not None:
                 return AttemptCall(plan.host_op, kwargs, kwargs, model_name, group, refused)
@@ -1068,7 +1064,7 @@ def _attempt_call(
             }
             return AttemptCall(plan.host_op, without_router_only_kwargs(final), kwargs, model_name, group)
         case "speech":
-            update_kwargs_with_deployment(shaping, deployment, kwargs, usage=core.router_usage)
+            update_kwargs_with_deployment(shaping, deployment, kwargs)
             voice = kwargs.pop("voice", None)  # rebind-ok: rebound as the Python router rebinds it
             final = {  # rebind-ok: rebound as the Python router rebinds it
                 **data,
@@ -1082,9 +1078,7 @@ def _attempt_call(
             if plan.kind == "cancel_batch":
                 data.update(_resolved_credentials(core, deployment, requested))
                 data.pop("litellm_credential_name", None)
-            update_kwargs_with_deployment(
-                shaping, deployment, kwargs, usage=core.router_usage, function_name=plan.function_name
-            )
+            update_kwargs_with_deployment(shaping, deployment, kwargs, function_name=plan.function_name)
             final = {  # rebind-ok: rebound as the Python router rebinds it
                 **data,
                 "custom_llm_provider": _provider(core, data),
@@ -1100,7 +1094,6 @@ def _attempt_call(
                 shaping,
                 deployment,
                 kwargs,
-                usage=core.router_usage,
                 function_name="generic_api_call",
                 splits_stream_timeout=invoked_handler_name(core, plan) in STREAM_TIMEOUT_AWARE_GENERIC_HANDLERS,
             )
@@ -1116,7 +1109,7 @@ def _attempt_call(
             }
             return AttemptCall(plan.host_op, final, kwargs, model_name, group)
         case "moderation":
-            update_kwargs_with_deployment(shaping, deployment, kwargs, usage=core.router_usage)
+            update_kwargs_with_deployment(shaping, deployment, kwargs)
             kwargs["model"] = model_name
             kwargs.update(data)
             return AttemptCall(plan.host_op, kwargs, kwargs, model_name, group)
@@ -1198,10 +1191,8 @@ def _generic_attempt(
         core.shaping,
         deployment,
         kwargs,
-        usage=core.router_usage,
         function_name="_ageneric_api_call_with_fallbacks",
         splits_stream_timeout=handler in STREAM_TIMEOUT_AWARE_GENERIC_HANDLERS,
-        opens_responses_socket=socket,
         caller_only_keys=_caller_only_keys(plan.endpoint),
     )
     model_name: Final = str(data.get("model"))
@@ -2473,7 +2464,6 @@ class RustEndpoints:
                     shaping,
                     deployment,
                     new_kwargs,  # pyright: ignore[reportUnknownArgumentType]  # litellm's untyped helpers and request values
-                    usage=self._core.router_usage,
                     function_name="aretrieve_batch",
                 )
                 bucket: Final = metadata_bucket(new_kwargs, metadata_variable_name)  # pyright: ignore[reportUnknownArgumentType]  # litellm's untyped helpers and request values
@@ -2570,7 +2560,6 @@ class RustEndpoints:
                 self._core.shaping,
                 deployment,
                 kwargs_copy,  # pyright: ignore[reportUnknownArgumentType]  # litellm's untyped helpers and request values
-                usage=self._core.router_usage,
                 function_name="acreate_file",
             )
             data: Final = as_dict(deployment.get("litellm_params"))

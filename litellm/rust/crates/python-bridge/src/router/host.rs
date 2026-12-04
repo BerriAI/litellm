@@ -107,6 +107,9 @@ pub(crate) enum Stage {
         deployment: Value,
         params: Option<Value>,
     },
+    /// The input tokens of a new Responses websocket's first turn on each candidate, in order, or
+    /// `None` when the request opens no new socket.
+    IoTurnRoom,
     /// The host's `CustomLogger` deployment filters: return the ids that remain, or a failure.
     /// They read the ids this request already failed on, as Python's request kwargs carry them.
     CallbackFilters {
@@ -159,6 +162,8 @@ pub(crate) enum CacheCall {
     CountFailure { id: String },
     /// Answered with the counter's count, or `None` when it has none.
     LimitUsage { counter: LimitCounter, limit: f64 },
+    /// Answered with every worker's count, else this worker's, or `None` when neither has one.
+    SharedLimitUsage { counter: LimitCounter },
     /// Answered with the count after the increment, or `None` when it was not recorded.
     AddLimitUsage {
         counter: LimitCounter,
@@ -203,6 +208,8 @@ pub(crate) enum CacheOp {
     CountFailure,
     #[strum(serialize = "limit_usage")]
     LimitUsage,
+    #[strum(serialize = "shared_limit_usage")]
+    SharedLimitUsage,
     #[strum(serialize = "add_limit_usage")]
     AddLimitUsage,
     #[strum(serialize = "add_limit_usages")]
@@ -223,6 +230,7 @@ impl CacheCall {
             Self::CountSuccess { .. } => CacheOp::CountSuccess,
             Self::CountFailure { .. } => CacheOp::CountFailure,
             Self::LimitUsage { .. } => CacheOp::LimitUsage,
+            Self::SharedLimitUsage { .. } => CacheOp::SharedLimitUsage,
             Self::AddLimitUsage { .. } => CacheOp::AddLimitUsage,
             Self::AddLimitUsages { .. } => CacheOp::AddLimitUsages,
         }
@@ -255,6 +263,7 @@ impl CacheOutcome {
                 Self::Value(_),
                 CacheOp::HealthStates
                     | CacheOp::LimitUsage
+                    | CacheOp::SharedLimitUsage
                     | CacheOp::AddLimitUsage
                     | CacheOp::AddLimitUsages
             ) | (
@@ -431,6 +440,8 @@ pub(crate) enum HostCallResponse {
     PreCall(PreCallFacts),
     /// The facts an `io_tokens` select step asked for.
     IoTokens(Option<IoTokenFacts>),
+    /// The first-turn input tokens an `io_turn_room` select step asked for, one per candidate.
+    IoTurnTokens(Option<Vec<u64>>),
     /// The candidate models a `routing_plugins` select step reported.
     Models(Option<Vec<String>>),
     /// The ids a `callback_filters` select step left with the one a filter prefers, or the error
@@ -464,6 +475,7 @@ impl HostCallResponse {
             | Self::Positions(_)
             | Self::PreCall(_)
             | Self::IoTokens(_)
+            | Self::IoTurnTokens(_)
             | Self::Models(_)
             | Self::Filtered(_) => StepKind::Select,
             Self::PreRoute(_) => StepKind::PreRoute,
@@ -502,6 +514,14 @@ impl HostCallResponse {
             }
         {
             return Err(DriveError::UnknownCandidate { id: id.clone() });
+        }
+        if let (Self::IoTurnTokens(Some(tokens)), HostCall::Select { candidates, .. }) =
+            (self, call)
+            && tokens.len() != candidates.len()
+        {
+            return Err(DriveError::UnknownCandidate {
+                id: format!("#{}", tokens.len()),
+            });
         }
         if let (Self::Positions(positions), HostCall::Select { candidates, .. }) = (self, call)
             && let Some(position) = positions.iter().find(|p| **p >= candidates.len())
@@ -562,6 +582,8 @@ pub(crate) enum Finish {
     Counted { key: Option<String> },
     /// `count_success`: whether a success was counted.
     SuccessCounted { counted: bool },
+    /// `admit_io_turn`: the reservation (of nothing) the turn is charged against, if any.
+    IoTurn { reservation: Option<Value> },
     /// `build`: the deployments it installed, in order.
     Built(Vec<BuiltDeployment>),
     /// `router_model_info`: the merged model info (`None` when the lookup answered `None`).
@@ -859,6 +881,17 @@ impl RouterCache for PythonRouterCache {
         Ok(count.and_then(|count| count.as_f64()))
     }
 
+    async fn shared_limit_usage(
+        &self,
+        counter: &LimitCounter,
+    ) -> Result<Option<f64>, litellm_cache::Error> {
+        let count = read_value(CacheCall::SharedLimitUsage {
+            counter: counter.clone(),
+        })
+        .await?;
+        Ok(count.and_then(|count| count.as_f64()))
+    }
+
     async fn add_limit_usage(
         &self,
         counter: &LimitCounter,
@@ -1149,6 +1182,27 @@ impl RouterHost for PythonRouterHost {
             unreachable!("{CHECKED}");
         };
         Ok(facts)
+    }
+
+    async fn io_turn_tokens(
+        &self,
+        ctx: &RoutingContext<'_>,
+        candidates: &[Arc<Deployment>],
+    ) -> Result<Option<Vec<u64>>, Error> {
+        let (scope, group) = ctx.scope.wire();
+        let call = HostCall::Select {
+            stage: Stage::IoTurnRoom,
+            pool: Vec::new(),
+            model_group: ctx.model_group.to_owned(),
+            name: ctx.name.to_owned(),
+            scope,
+            group: group.map(str::to_owned),
+            candidates: candidates.iter().map(|d| d.id.clone()).collect(),
+        };
+        let HostCallResponse::IoTurnTokens(tokens) = raised_as_error(call_host(call).await)? else {
+            unreachable!("{CHECKED}");
+        };
+        Ok(tokens)
     }
 
     async fn find_pre_call_facts(
@@ -1548,6 +1602,9 @@ mod tests {
                     }
                     CacheCall::LimitUsage { counter, limit } => CacheOutcome::Value(
                         cache.limit_usage(counter, *limit).await?.map(Value::from),
+                    ),
+                    CacheCall::SharedLimitUsage { counter } => CacheOutcome::Value(
+                        cache.shared_limit_usage(counter).await?.map(Value::from),
                     ),
                     CacheCall::AddLimitUsage {
                         counter,

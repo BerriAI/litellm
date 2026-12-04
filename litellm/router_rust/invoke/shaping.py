@@ -49,11 +49,7 @@ from litellm.router_strategy.tag_based_routing import (
     get_tags_from_request_kwargs,
     tags_with_serving_deployment_tags,
 )
-from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
-    deployment_has_io_token_limits,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
-    refund_stale_reservation_before_retry,
-    set_io_token_rate_limit_request_kwargs,
-)
+from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import strip_reservation_keys
 from litellm.router_utils.stream_usage_injection import router_config_requests_stream_usage
 from litellm.types.litellm_params import STREAM_USAGE_INJECTED_FIELD
 from litellm.types.router import (
@@ -67,7 +63,6 @@ from litellm.types.utils import AUTOROUTER_CLASSIFIER_CALL_ORIGIN, LlmProviders
 from litellm.utils import ProviderConfigManager
 
 if TYPE_CHECKING:
-    from litellm.redis.stores.router_usage import RouterUsage
     from litellm.router_api import RegistryReader
     from litellm.router_python_host import PythonHost
 
@@ -696,10 +691,8 @@ def update_kwargs_with_deployment(
     deployment: Mapping[str, object],
     kwargs: MutableMapping[str, object],  # mutable-ok: the request kwargs the Python router mutates in place
     *,
-    usage: "RouterUsage | None",
     function_name: str | None = None,
     splits_stream_timeout: bool = False,
-    opens_responses_socket: bool = False,
     caller_only_keys: frozenset[str] = frozenset(),
 ) -> None:
     """``_update_kwargs_with_deployment``, in place on the attempt's kwargs."""
@@ -747,14 +740,7 @@ def update_kwargs_with_deployment(
     if isinstance(other_bucket_metadata, Mapping) and KUBERNETES_POD_ROUTING_KEY in other_bucket_metadata:
         kwargs[other_bucket] = {**as_dict(other_bucket_metadata), KUBERNETES_POD_ROUTING_KEY: routing}  # pyright: ignore[reportUnknownArgumentType]  # litellm's untyped helpers and request values  # rebind-ok: the request kwargs are shaped in place, as the Python router shapes them
 
-    if usage is not None:
-        refund_stale_reservation_before_retry(usage, kwargs)  # pyright: ignore[reportArgumentType]  # the request's kwargs dict
-    set_io_token_rate_limit_request_kwargs(
-        kwargs,  # pyright: ignore[reportArgumentType]  # the request's kwargs dict
-        store_in_context=deployment_has_io_token_limits(deployment),  # pyright: ignore[reportArgumentType]  # a deployment record
-        opens_responses_socket=opens_responses_socket,
-        metadata_channel=metadata_variable_name,
-    )
+    strip_reservation_keys(kwargs)
     metadata.setdefault(
         ROUTING_REQUEST_TAGS_METADATA_KEY,
         tuple(get_tags_from_request_kwargs(kwargs, metadata_variable_name=metadata_variable_name)),  # pyright: ignore[reportArgumentType]  # the request's kwargs dict

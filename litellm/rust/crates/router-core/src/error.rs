@@ -422,6 +422,9 @@ pub struct Refused {
     pub deployment_id: String,
     /// How long until the limit's window starts over, the `retry-after` the caller is told.
     pub resets_in: Duration,
+    /// The deployment still has room for a smaller request (a Responses websocket turn passed its
+    /// input window, which was not yet full), so the refusal does not cool it down.
+    pub has_room: bool,
 }
 
 /// One failed attempt, as typed facts the retry, fallback and cooldown rules decide by.

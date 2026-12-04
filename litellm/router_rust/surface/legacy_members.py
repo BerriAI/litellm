@@ -12,7 +12,6 @@ attempts one host op, named by the endpoint's plan.
 """
 
 import asyncio
-import contextlib
 import inspect
 import traceback
 import uuid
@@ -23,7 +22,7 @@ from typing import TYPE_CHECKING, Final
 
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
-from litellm._internal_context import request_parent_otel_span, with_service_target
+from litellm._internal_context import with_service_target
 from litellm._logging import verbose_router_logger
 from litellm.constants import ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY
 from litellm.integrations.custom_logger import CustomLogger
@@ -47,7 +46,6 @@ from litellm.router_strategy.auto_router.auto_router_model_naming import (
 )
 from litellm.router_utils.cooldown_handlers import set_cooldown_deployments
 from litellm.router_utils.endpoint_eligibility import endpoint_selection
-from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import async_io_token_refund_failure
 from litellm.router_utils.router_callbacks.track_deployment_metrics import (
     count_before_callbacks,
     find_deployment_metadata,
@@ -413,28 +411,19 @@ class RustLegacyMembers(RustRegistryMembers, RustOptionalChecks):
         *args: object,
         **kwargs: object,  # kwargs-ok: the endpoint's request
     ) -> object:
-        """``make_call``: call the endpoint, count its usage and stamp the response's headers. A
-        failed call hands back the io tokens it reserved."""
+        """``make_call``: call the endpoint, count its usage and stamp the response's headers."""
         model_group: Final = kwargs.get("model")
         generic_function: Final = kwargs.get("original_generic_function")
         endpoint_function: Final = generic_function if callable(generic_function) else original_function
-        try:
-            with endpoint_selection(
-                getattr(endpoint_function, "__name__", None),
-                getattr(endpoint_function, "__module__", None),
-                model=model_group,
-            ):
-                response: object = original_function(*args, **kwargs)  # rebind-ok: awaited below
-                if coroutine_checker.is_async_callable(response) or inspect.isawaitable(response):
-                    awaitable: Final[Awaitable[object]] = response  # pyright: ignore[reportAssignmentType]  # the endpoint's awaitable
-                    response = await awaitable  # rebind-ok: awaited here
-        except Exception:
-            with (
-                contextlib.suppress(Exception),
-                request_parent_otel_span(get_parent_otel_span_from_kwargs(kwargs)),
-            ):
-                await async_io_token_refund_failure(self._usage, kwargs)
-            raise
+        with endpoint_selection(
+            getattr(endpoint_function, "__name__", None),
+            getattr(endpoint_function, "__module__", None),
+            model=model_group,
+        ):
+            response: object = original_function(*args, **kwargs)  # rebind-ok: awaited below
+            if coroutine_checker.is_async_callable(response) or inspect.isawaitable(response):
+                awaitable: Final[Awaitable[object]] = response  # pyright: ignore[reportAssignmentType]  # the endpoint's awaitable
+                response = await awaitable  # rebind-ok: awaited here
         await self.increment_deployment_usage_for_response(response=response, request_kwargs=kwargs)
         return await self.set_response_headers(
             response=response, model_group=model_group if isinstance(model_group, str) else None, request_kwargs=kwargs

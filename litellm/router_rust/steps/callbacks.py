@@ -59,7 +59,6 @@ from litellm.router_utils.pre_call_checks.deployment_affinity_check import (
     warn_on_unknown_model_group_affinity_flags,
 )
 from litellm.router_utils.pre_call_checks.encrypted_content_affinity_check import EncryptedContentAffinityCheck
-from litellm.router_utils.pre_call_checks.model_rate_limit_check import ModelRateLimitingCheck
 from litellm.router_utils.pre_call_checks.prompt_caching_deployment_check import (
     PromptCachingDeploymentCheck,
     new_responses_pins_in_flight,
@@ -95,7 +94,7 @@ _AFFINITY_CHECKS: Final = (
 # `_RUNTIME_TOGGLEABLE_PRE_CALL_CHECKS`: the checks a runtime list drops when it leaves them out.
 _RUNTIME_TOGGLEABLE: Final[Mapping[str, tuple[type[CustomLogger], ...]]] = {
     "prompt_caching": (PromptCachingDeploymentCheck,),
-    "enforce_model_rate_limits": (ModelRateLimitingCheck,),
+    "enforce_model_rate_limits": (),
     "encrypted_content_affinity": (EncryptedContentAffinityCheck,),
 }
 
@@ -357,7 +356,6 @@ class OptionalChecks:
             if name in _AFFINITY_CHECKS:
                 continue
             if name == "enforce_model_rate_limits":
-                self._own_once(ModelRateLimitingCheck(usage=self._usage))
                 self._enforce_model_rate_limits(True)
                 continue
             callback: CustomLogger | None = None

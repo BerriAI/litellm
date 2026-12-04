@@ -1,6 +1,6 @@
-//! The `itpm`/`otpm` half of `enforce_model_rate_limits` (`ModelRateLimitingCheck`): an attempt
-//! reserves its estimated input against the deployment's input tokens per minute and its output cap
-//! against its output tokens per minute, then settles the reservation on the tokens it used.
+//! The `itpm`/`otpm` half of `enforce_model_rate_limits`: an attempt reserves its estimated input
+//! against the deployment's input tokens per minute and its output cap against its output tokens
+//! per minute, then settles the reservation on the tokens it used.
 
 use std::time::{Duration, SystemTime};
 
@@ -80,8 +80,8 @@ impl IoLimits {
     }
 }
 
-/// `_reservation_value`: an input the host could not count reserves one token rather than the
-/// whole window, which would hold every other request back until this one settles.
+/// An input the host could not count reserves one token rather than the whole window, which would
+/// hold every other request back until this one settles.
 fn input_reservation(estimated: u64) -> u64 {
     estimated.max(1)
 }
@@ -117,6 +117,16 @@ fn counter(deployment: &Deployment, kind: LimitKind, now: SystemTime) -> LimitCo
 }
 
 fn refused(deployment: &Deployment, kind: LimitKind, limit: u64, usage: f64) -> Error {
+    refused_with_room(deployment, kind, limit, usage, false)
+}
+
+fn refused_with_room(
+    deployment: &Deployment,
+    kind: LimitKind,
+    limit: u64,
+    usage: f64,
+    has_room: bool,
+) -> Error {
     let name: &'static str = kind.into();
     Error::Attempt {
         failure: AttemptError {
@@ -134,6 +144,7 @@ fn refused(deployment: &Deployment, kind: LimitKind, limit: u64, usage: f64) -> 
         raised_by: RaisedBy::PreCallCheck(Box::new(Refused {
             deployment_id: deployment.id.clone(),
             resets_in: MINUTE,
+            has_room,
         })),
     }
 }
@@ -270,6 +281,82 @@ fn signed(tokens: u64) -> i64 {
     i64::try_from(tokens).unwrap_or(i64::MAX)
 }
 
+/// What one Responses websocket turn of `input_tokens` would bring `deployment`'s input window to,
+/// when that passes its limit: `Some((count before the turn, limit))`.
+async fn passes_input_window(
+    cache: &impl RouterCache,
+    deployment: &Deployment,
+    input_tokens: u64,
+    now: SystemTime,
+) -> Option<(f64, u64)> {
+    let limit = IoLimits::of(deployment).itpm?;
+    let counter = counter(deployment, LimitKind::Itpm, now);
+    let count = cache
+        .shared_limit_usage(&counter)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(0.0);
+    (count + input_reservation(input_tokens) as f64 > limit as f64).then_some((count, limit))
+}
+
+/// A Responses websocket turn reserves nothing, since it is charged what it used when it finishes,
+/// but it is refused when its input would pass the input window or the output window is already
+/// full. Refused on the input of a window that still had room, the deployment does not cool down: a
+/// smaller turn fits.
+pub(crate) async fn admit_turn(
+    cache: &impl RouterCache,
+    deployment: &Deployment,
+    input_tokens: u64,
+    now: SystemTime,
+) -> Result<Option<IoReservation>, Error> {
+    let limits = IoLimits::of(deployment);
+    if (limits.itpm.is_none() && limits.otpm.is_none()) || deployment.params.model.is_empty() {
+        return Ok(None);
+    }
+    if let Some((count, limit)) = passes_input_window(cache, deployment, input_tokens, now).await {
+        let with_turn = count + input_reservation(input_tokens) as f64;
+        return Err(refused_with_room(
+            deployment,
+            LimitKind::Itpm,
+            limit,
+            with_turn,
+            count < limit as f64,
+        ));
+    }
+    if let Some(limit) = limits.otpm {
+        let counter = counter(deployment, LimitKind::Otpm, now);
+        if let Ok(Some(count)) = cache.shared_limit_usage(&counter).await
+            && count >= limit as f64
+        {
+            return Err(refused(deployment, LimitKind::Otpm, limit, count));
+        }
+    }
+    let nothing = |kind, limit: Option<u64>| {
+        limit.map(|_| Taken {
+            counter: counter(deployment, kind, now),
+            tokens: 0,
+        })
+    };
+    Ok(Some(IoReservation {
+        input: nothing(LimitKind::Itpm, limits.itpm),
+        output: nothing(LimitKind::Otpm, limits.otpm),
+    }))
+}
+
+/// A new socket's first turn of `input_tokens` would pass `deployment`'s input window, which still
+/// has room for a smaller one.
+pub(crate) async fn misses_turn_room(
+    cache: &impl RouterCache,
+    deployment: &Deployment,
+    input_tokens: u64,
+    now: SystemTime,
+) -> bool {
+    passes_input_window(cache, deployment, input_tokens, now)
+        .await
+        .is_some_and(|(count, limit)| count < limit as f64)
+}
+
 /// `io_token_reconcile_success`: each window is charged what the answer used instead of what its
 /// attempt reserved. A refund goes back to the minute that held the reservation, and usage above
 /// it to the minute the attempt finished in. A usage with no `split` keeps the reservation, since
@@ -354,6 +441,7 @@ mod tests {
             responses,
             catalog_max_output,
             output_share: 0.25,
+            opens_socket: false,
         }
     }
 
@@ -456,6 +544,12 @@ mod tests {
             limit: f64,
         ) -> Result<Option<f64>, litellm_cache::Error> {
             self.0.limit_usage(counter, limit).await
+        }
+        async fn shared_limit_usage(
+            &self,
+            counter: &LimitCounter,
+        ) -> Result<Option<f64>, litellm_cache::Error> {
+            self.0.shared_limit_usage(counter).await
         }
         async fn add_limit_usage(
             &self,

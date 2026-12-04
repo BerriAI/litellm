@@ -231,6 +231,17 @@ impl RouterCache for RoutingCache {
             .map_err(cache_error)
     }
 
+    async fn shared_limit_usage(
+        &self,
+        counter: &LimitCounter,
+    ) -> Result<Option<f64>, litellm_cache::Error> {
+        self.usage
+            .shared_or_local(&limit_counter(counter))
+            .await
+            .map(|count| count.map(Number::as_f64))
+            .map_err(cache_error)
+    }
+
     async fn add_limit_usage(
         &self,
         counter: &LimitCounter,

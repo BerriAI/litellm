@@ -4,7 +4,6 @@ import threading
 from collections.abc import Awaitable, Iterator, Mapping
 from contextlib import nullcontext
 from contextvars import copy_context
-from dataclasses import asdict
 from typing import Final
 
 import pytest
@@ -43,15 +42,7 @@ from litellm.proxy import proxy_server
 from litellm.proxy.hooks.rust_spend_logger import _SpendLogRustLogger
 from litellm.redis.stores.auth_cache import AUTH_CACHE_TARGET, AuthCacheSettings, AuthCacheStore, AuthObject
 from litellm.redis.stores.connection import connect
-from litellm.redis.stores.router_usage import RouterUsageStore, UsageCounter
 from litellm.redis.stores.spend_counters import SpendCounterStore
-from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
-    ITPM_COUNTER_KEY,
-    ITPM_RESERVED_KEY,
-    OTPM_COUNTER_KEY,
-    OTPM_RESERVED_KEY,
-)
-from litellm.router_utils.pre_call_checks.model_rate_limit_check import ModelRateLimitingCheck
 from litellm.rust_bridge.host import redis_events
 
 
@@ -404,33 +395,6 @@ async def test_a_deadline_flush_reports_under_the_request_span_auth_set_after_th
         return await _redis_calls_under(exporter, request)
 
     assert await asyncio.create_task(proxy_request()) == {"post_call_redis_batch"}
-
-
-async def test_a_failed_sdk_calls_io_token_refund_reports_its_redis_span_under_the_span_its_caller_passed(
-    fake_redis_port: int, legacy_otel: tuple[TracerProvider, InMemorySpanExporter], monkeypatch: pytest.MonkeyPatch
-):
-    provider, exporter = legacy_otel
-    usage: Final = RouterUsageStore(connect(RedisCache(host="127.0.0.1", port=fake_redis_port)).router_usage())
-    monkeypatch.setattr(litellm, "callbacks", [ModelRateLimitingCheck(usage)])
-    caller: Final = provider.get_tracer(__name__).start_span("sdk caller")
-    itpm: Final = UsageCounter("global_router", "d1", "openai/gpt-x", "12-00", "itpm")
-    otpm: Final = UsageCounter("global_router", "d1", "openai/gpt-x", "12-00", "otpm")
-
-    with pytest.raises(Exception, match="provider down"):
-        await litellm.acompletion(
-            model="gpt-4o-mini",
-            messages=[{"role": "user", "content": "hi"}],
-            mock_response=Exception("provider down"),
-            metadata={
-                "litellm_parent_otel_span": caller,
-                ITPM_RESERVED_KEY: 5,
-                OTPM_RESERVED_KEY: 7,
-                ITPM_COUNTER_KEY: asdict(itpm),
-                OTPM_COUNTER_KEY: asdict(otpm),
-            },
-        )
-
-    assert await _redis_calls_under(exporter, caller) == {"async_increment"}
 
 
 async def test_an_sdk_router_call_reports_its_usage_read_under_the_span_its_caller_passed(

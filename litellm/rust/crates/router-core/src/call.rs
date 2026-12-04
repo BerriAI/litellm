@@ -25,7 +25,7 @@ use crate::{
     mock::MockFailure,
     model_info::provider_model_id,
     outcome::{OutcomeCallbacks, OutcomeWrite},
-    pre_call_checks::{Admitted, Settled},
+    pre_call_checks::{Admission, Admitted, Settled},
     precall::{PreCallFacts, named_model},
     prerouting::{PreRoute, PreRouted},
     registry::{Deployment, ResolveKind, ResolveScope},
@@ -1492,7 +1492,7 @@ impl<H: RouterHost> Call<'_, H> {
                     .admit(
                         self.host.cache(),
                         &deployment,
-                        io_facts.as_ref(),
+                        Admission::Attempt(io_facts.as_ref()),
                         self.core.clock.now(),
                     )
                     .await;
@@ -1622,10 +1622,11 @@ impl<H: RouterHost> Call<'_, H> {
                             // retries it, on a healthy sibling at once. One that stayed healthy (a
                             // lone deployment) would be retried after its `retry-after`, a minute,
                             // so its refusal is answered now.
-                            RaisedBy::PreCallCheck(_) => {
-                                let cooled = self
-                                    .cool_down_refused(snapshot, request, &deployment, failure)
-                                    .await;
+                            RaisedBy::PreCallCheck(refused) => {
+                                let cooled = !refused.has_room
+                                    && self
+                                        .cool_down_refused(snapshot, request, &deployment, failure)
+                                        .await;
                                 if !cooled {
                                     failure.num_retries = Some(0);
                                 }

@@ -296,9 +296,14 @@ from litellm.router_utils.kubernetes_pod_discovery import (
 from litellm.router_utils.pre_call_checks.encrypted_content_affinity_check import EncryptedContentAffinityCheck
 from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
     async_io_token_facts,
+    async_socket_opening_facts,
+    async_turn_input_tokens,
+    get_deployment_io_token_limits,
     io_token_facts,
-    release_io_token_reservation,
+    opens_new_socket,
     release_router_reservation,
+    router_turn_stash,
+    stash_router_reservation,
 )
 from litellm.router_utils.router_callbacks.track_deployment_metrics import (
     find_deployment_metadata,
@@ -2038,8 +2043,9 @@ class RustCore(
         self._rebuild()
 
     async def settle_io(self, reservation: object, used: TokensUsed | None, *, failed: bool = False) -> None:
-        """Router-core settles the io token reservation a stream carried once it ended: on the split of
-        what it ``used``, kept when that has none, all handed back when it ``failed`` having used none."""
+        """Router-core settles the io token reservation a stream or a Responses websocket turn carried
+        once it ended: on the split of what it ``used``, kept when that has none, all handed back when
+        it ``failed`` having used none."""
         _ = await self._drive_cache_steps(self._handle.settle_io(as_str_mapping(reservation) or {}, used, failed))
 
     def settle_io_sync(self, reservation: object, used: TokensUsed | None, *, failed: bool = False) -> None:
@@ -3490,26 +3496,6 @@ class RustCore(
                 case other:  # pyright: ignore[reportUnnecessaryComparison]  # a kind the bridge returns but the stub does not list
                     raise RuntimeError(f"router-core asked for {other!r} while recording an outcome")
 
-    async def admit_turn(self, deployment: Mapping[str, object]) -> None:
-        """A later turn of a Responses websocket open on ``deployment``, through the checks router-core
-        runs. Raises the ``RateLimitError`` it refused the turn with."""
-        deployment_id: Final = (as_str_mapping(deployment.get("model_info")) or {}).get("id")
-        if not isinstance(deployment_id, str):
-            return
-        call: Final = self._handle.admit_turn(deployment_id)
-        outcome: object = None  # rebind-ok: the answer to the last step
-        while True:
-            step = call.next(outcome)
-            match step["kind"]:
-                case "cache":
-                    outcome = await self._answer_cache(step)
-                case "done":
-                    return
-                case "failed":
-                    raise self._failure_error(step, str(deployment.get("model_name")), None)
-                case other:  # pyright: ignore[reportUnnecessaryComparison]  # a kind the bridge returns but the stub does not list
-                    raise RuntimeError(f"router-core asked for {other!r} while admitting a turn")
-
     @contextmanager
     def managed_turn_accounting(
         self, deployment: Mapping[str, object]
@@ -3702,6 +3688,46 @@ class RustCore(
         )
         return [found for record in kept if (found := picked_id(record)) is not None]
 
+    async def _io_turn_tokens(
+        self, step: Mapping[str, object], request: Mapping[str, object]
+    ) -> list[int] | None:  # mutable-ok: the step's answer
+        """A new Responses websocket's first turn, in input tokens on each candidate's tokenizer."""
+        if not opens_new_socket(request):
+            return None
+        deployments: Final = tuple(
+            as_str_mapping(self._handle.deployment(str(id))) or {} for id in _as_list(step.get("candidates"))
+        )
+
+        async def estimate(deployment: Mapping[str, object]) -> int:
+            if get_deployment_io_token_limits(dict(deployment))[0] is None:
+                return 0
+            return await async_turn_input_tokens(deployment, request)
+
+        return list(await asyncio.gather(*(estimate(deployment) for deployment in deployments)))
+
+    async def admit_io_turn(
+        self, deployment: Mapping[str, object], turn_params: Mapping[str, object]
+    ) -> Mapping[str, object]:
+        """A later turn of a Responses websocket open on ``deployment``: the metadata it carries until
+        its usage is logged, or the ``RateLimitError`` router-core refused it with."""
+        deployment_id: Final = (as_str_mapping(deployment.get("model_info")) or {}).get("id")
+        if not isinstance(deployment_id, str):
+            return MappingProxyType({})
+        tokens: Final = await async_turn_input_tokens(deployment, turn_params)
+        call: Final = self._handle.admit_io_turn(deployment_id, tokens)
+        outcome: object = None  # rebind-ok: the answer to the last step
+        while True:
+            step = call.next(outcome)
+            match step["kind"]:
+                case "cache":
+                    outcome = await self._answer_cache(step)
+                case "done":
+                    return router_turn_stash(step.get("reservation"))
+                case "failed":
+                    raise self._failure_error(step, str(deployment.get("model_name")), None)
+                case other:  # pyright: ignore[reportUnnecessaryComparison]  # a kind the bridge returns but the stub does not list
+                    raise RuntimeError(f"router-core asked for {other!r} while admitting a turn")
+
     def _pre_call_facts(
         self, step: Mapping[str, object], request: Mapping[str, object], messages: object, input: object
     ) -> PreCallFacts:
@@ -3821,6 +3847,8 @@ class RustCore(
     ) -> object:
         if step.get("stage") == "pre_call":
             return await self._pre_call_facts(step, request, messages, input).answer_async()
+        if step.get("stage") == "io_turn_room":
+            return await self._io_turn_tokens(step, request)
         if step.get("stage") == "routing_plugins":
             # The plugins already ran in this pick's pre_route step (see `_pre_route`), on the
             # session-resolved name and before a strategy was selected, as Python's hook runs them.
@@ -3895,6 +3923,8 @@ class RustCore(
     ) -> object:
         if step.get("stage") == "pre_call":
             return self._pre_call_facts(step, request, messages, input).answer()
+        if step.get("stage") == "io_turn_room":
+            return None
         if step.get("stage") == "routing_plugins":
             return candidate_models(request)
         if step.get("stage") == "callback_filters":
@@ -3909,11 +3939,7 @@ class RustCore(
         if step.get("stage") == "embedding_batch":
             return self._embedding_batch(step, request, input, tags=False)
         if step.get("stage") == "override_check":
-            selector = self._override_selector(step, request)
-            if selector is not None:
-                for record in self._records_of(step.get("candidates")):
-                    selector.pre_call_check(dict(record))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # every selector is a CustomLogger
-            return step["candidates"]
+            return self._override_check_sync(step, request)
         if step.get("stage") == "provider_request":
             return _provider_request(step)
         inputs: Final = self._strategy_inputs(step, request)
@@ -3943,6 +3969,13 @@ class RustCore(
         if picked is not None and self._selectors.is_override(strategy, selector):
             selector.pre_call_check(dict(as_str_mapping(picked) or {}))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # see above
         return _pick_answer(step, candidates, picked)
+
+    def _override_check_sync(self, step: Mapping[str, object], request: Mapping[str, object]) -> object:
+        selector: Final = self._override_selector(step, request)
+        if selector is not None:
+            for record in self._records_of(step.get("candidates")):
+                selector.pre_call_check(dict(record))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # every selector is a CustomLogger
+        return step["candidates"]
 
     # -- cache steps -----------------------------------------------------------------------------
 
@@ -5687,9 +5720,7 @@ class _Driver:
         import litellm.exceptions as litellm_exceptions
 
         core: Final = self._core
-        if isinstance(error, litellm_exceptions.RateLimitError) and not getattr(
-            error, "deployment_has_itpm_room", False
-        ):
+        if isinstance(error, litellm_exceptions.RateLimitError):
             deployment_id: Final = (as_str_mapping(deployment.get("model_info")) or {}).get("id")
             if isinstance(deployment_id, str):
                 failure: Final = {**attempt_failure(error), "caller_scoped": core.per_user_deployment(deployment_id)}
@@ -5805,12 +5836,6 @@ class _Driver:
         core: Final = self._core
         releases: Final = (
             release_started_attempt(core._selectors.reservations, core._cache, attempt.attempt_id),  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
-            release_io_token_reservation(
-                core._usage,  # pyright: ignore[reportPrivateUsage]  # see above
-                call.kwargs,  # pyright: ignore[reportArgumentType]  # the call's kwargs dict
-            )
-            if refund_io_tokens
-            else None,
             release_router_reservation(core._usage, router_reservation) if refund_io_tokens else None,  # pyright: ignore[reportPrivateUsage]  # see above
         )
         return tuple(release for release in releases if release is not None)
@@ -6006,6 +6031,13 @@ class _Driver:
                     logs_failure = first_to_log  # rebind-ok: whether a failure here is this attempt's to log
                     in_call = True  # rebind-ok: see above
                     sent = True  # rebind-ok: see above
+                    if self._opens_socket():
+                        # The socket's first turn is logged while the attempt still runs.
+                        stash_router_reservation(
+                            call.kwargs,
+                            self._plan.metadata_field,
+                            None if sending is None else sending.get("io_reservation"),
+                        )
                     pending: Final[object] = (
                         self._core._endpoints.create_file_everywhere(  # pyright: ignore[reportPrivateUsage]  # see above
                             _with_target_order(call.kwargs, step.get("target_order")),
@@ -6144,11 +6176,11 @@ class _Driver:
             }
         return self._succeeded(call, response, "", stream)
 
+    def _opens_socket(self) -> bool:
+        return invoked_handler_name(self._core._port, self._plan) == "_aresponses_websocket"  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
+
     def _io_token_deployment(self, step: Mapping[str, object]) -> Mapping[str, object] | None:
-        """The deployment an `io_tokens` step asks about, or `None` for an attempt that opens a
-        Responses websocket, whose turns the io token check admits itself."""
-        if invoked_handler_name(self._core._port, self._plan) == "_aresponses_websocket":  # pyright: ignore[reportPrivateUsage]  # see above
-            return None
+        """The deployment an `io_tokens` step asks about."""
         deployment: Final = as_str_mapping(step.get("deployment"))
         if deployment is not None:
             return deployment
@@ -6182,8 +6214,12 @@ class _Driver:
 
         deployment: Final = self._io_token_deployment(step)
         try:
+            if deployment is None:
+                return None
             attempt_request: Final = self._request_for_io_token_facts(step, request)
-            return None if deployment is None else await async_io_token_facts(deployment, attempt_request)
+            if self._opens_socket():
+                return await async_socket_opening_facts(deployment, attempt_request)
+            return await async_io_token_facts(deployment, attempt_request)
         except Exception as e:  # noqa: BLE001  # see the docstring
             verbose_router_logger.debug("io token facts unavailable: %s", e)
             return None

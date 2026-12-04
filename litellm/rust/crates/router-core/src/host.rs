@@ -415,6 +415,10 @@ pub struct IoTokenFacts {
     /// The share of the output window an uncapped request reserves at most
     /// (`NO_MAX_TOKENS_TPM_RESERVATION_FRACTION`).
     pub output_share: f64,
+    /// The attempt opens a Responses websocket: its first turn is admitted rather than reserved,
+    /// and `input_tokens` is that turn's input.
+    #[serde(default)]
+    pub opens_socket: bool,
 }
 
 /// A failed attempt, carrying the host's own error, which the core hands back unread when the call
@@ -830,6 +834,18 @@ pub trait RouterHost: Send + Sync {
         attempt: &Attempt,
     ) -> impl Future<Output = Result<Option<IoTokenFacts>, Error>> + Send {
         let _ = attempt;
+        async { Ok(None) }
+    }
+
+    /// The input tokens the first turn of a new Responses websocket would take on each of
+    /// `candidates`, in order: a candidate whose input window it would pass while that window has
+    /// room is dropped. `None` from a host whose request opens no new socket.
+    fn io_turn_tokens(
+        &self,
+        ctx: &RoutingContext<'_>,
+        candidates: &[Arc<Deployment>],
+    ) -> impl Future<Output = Result<Option<Vec<u64>>, Error>> + Send {
+        let _ = (ctx, candidates);
         async { Ok(None) }
     }
 

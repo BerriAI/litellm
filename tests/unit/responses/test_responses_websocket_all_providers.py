@@ -11,8 +11,11 @@ import asyncio
 import itertools
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from datetime import datetime, timezone
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from functools import partial
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 from unittest.mock import AsyncMock, MagicMock
 
@@ -56,8 +59,7 @@ from litellm.types.utils import GenericStreamingChunk
 if TYPE_CHECKING:
     from litellm import Router
     from litellm.litellm_core_utils.litellm_logging import Logging
-    from litellm.responses.streaming_iterator import ResponsesWsTurnAdmission
-    from litellm.router_utils.pre_call_checks.model_rate_limit_check import ModelRateLimitingCheck
+    from litellm.responses.streaming_iterator import ResponsesWsTurnAdmission, ResponsesWsTurnUsageRecorder
 
 
 class TestResponsesAPIWebSocketSupport:
@@ -634,13 +636,11 @@ class TestManagedWebSocketHandlerIntegration:
         await _relay_turns_to(
             monkeypatch,
             "openai/gpt-5-mini",
-            _rate_limit_check(_memory_usage()),
             (
                 json.dumps({"type": "response.create", "input": "run it"}),
                 json.dumps({"type": "response.create", "previous_response_id": "resp_turn", "input": [answer]}),
             ),
             None,
-            {},
             api_key="sk-fake",
         )
 
@@ -678,13 +678,11 @@ class TestManagedWebSocketHandlerIntegration:
         await _relay_turns_to(
             monkeypatch,
             "openai/gpt-5-mini",
-            _rate_limit_check(_memory_usage()),
             (
                 json.dumps({"type": "response.create", "input": "run it"}),
                 json.dumps({"type": "response.create", "previous_response_id": "resp_turn", "input": "thanks"}),
             ),
             None,
-            {},
             api_key="sk-fake",
         )
 
@@ -717,13 +715,11 @@ class TestManagedWebSocketHandlerIntegration:
         await _relay_turns_to(
             monkeypatch,
             "openai/gpt-5-mini",
-            _rate_limit_check(_memory_usage()),
             (
                 json.dumps({"type": "response.create", "input": "run it"}),
                 json.dumps({"type": "response.create", "previous_response_id": "resp_turn", "input": "thanks"}),
             ),
             None,
-            {},
             api_key="sk-fake",
         )
 
@@ -771,13 +767,11 @@ class TestManagedWebSocketHandlerIntegration:
         await _relay_turns_to(
             monkeypatch,
             "openai/gpt-5-mini",
-            _rate_limit_check(_memory_usage()),
             (
                 json.dumps({"type": "response.create", "input": "run it"}),
                 json.dumps({"type": "response.create", "previous_response_id": "resp_turn", "input": next_input}),
             ),
             None,
-            {},
             api_key="sk-fake",
         )
 
@@ -830,13 +824,11 @@ class TestManagedWebSocketHandlerIntegration:
         await _relay_turns_to(
             monkeypatch,
             "openai/gpt-5-mini",
-            _rate_limit_check(_memory_usage()),
             (
                 json.dumps({"type": "response.create", "input": "run it"}),
                 json.dumps({"type": "response.create", "previous_response_id": "resp_turn", "input": "never mind"}),
             ),
             None,
-            {},
             api_key="sk-fake",
         )
 
@@ -886,14 +878,12 @@ class TestManagedWebSocketHandlerIntegration:
         await _relay_turns_to(
             monkeypatch,
             "openai/gpt-5-mini",
-            _rate_limit_check(_memory_usage()),
             (
                 json.dumps({"type": "response.create", "input": "read the wiki"}),
                 json.dumps({"type": "response.create", "previous_response_id": "resp_turn", "input": [approval]}),
                 json.dumps({"type": "response.create", "previous_response_id": "resp_turn", "input": "thanks"}),
             ),
             None,
-            {},
             api_key="sk-fake",
         )
 
@@ -937,13 +927,11 @@ class TestManagedWebSocketHandlerIntegration:
         await _relay_turns_to(
             monkeypatch,
             "openai/gpt-5-mini",
-            _rate_limit_check(_memory_usage()),
             (
                 json.dumps({"type": "response.create", "input": "weather in Paris?"}),
                 json.dumps({"type": "response.create", "previous_response_id": "resp_turn", "input": [answer]}),
             ),
             None,
-            {},
             api_key="sk-fake",
         )
 
@@ -2224,15 +2212,6 @@ def _guard_recording(bill_refusal: AsyncMock):
     return guard
 
 
-_OPENED_ON: Final = UsageCounter("global_router", "ws-dep", "openai/gpt-5-mini", "12-34", "otpm")
-_TURNED_ON: Final = UsageCounter("global_router", "ws-dep", "openai/gpt-5-mini", "12-35", "otpm")
-_OPENED_AT: Final = datetime(2026, 1, 1, 12, 34, 56, tzinfo=timezone.utc)
-_TURNED_AT: Final = datetime(2026, 1, 1, 12, 35, 5, tzinfo=timezone.utc)
-_WS_DEPLOYMENT: Final = {
-    "litellm_params": {"model": "openai/gpt-5-mini", "otpm": 4096},
-    "model_info": {"id": "ws-dep"},
-}
-_OTHER_USAGE: Final = 10
 _OUTPUT_TOKENS_PER_TURN: Final = 2
 _UPSTREAM_ERROR: Final = json.dumps({"type": "error", "error": {"type": "server_error", "message": "upstream failed"}})
 
@@ -2251,32 +2230,70 @@ def _turn_completed() -> str:
     )
 
 
-async def _socket_opened_on(usage: RouterUsageStore) -> Mapping[str, object]:
-    from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import async_admit_io_token_turn
-
-    usage.increment_local(CounterIncrement(_OPENED_ON, _OTHER_USAGE, 60))
-    usage.increment_local(CounterIncrement(_TURNED_ON, _OTHER_USAGE, 60))
-    return await async_admit_io_token_turn(usage, _WS_DEPLOYMENT, _OPENED_AT, {"input": "one"})
-
-
-def _turns_finish_at(monkeypatch: pytest.MonkeyPatch, finished_at: datetime) -> None:
-    monkeypatch.setattr(
-        "litellm.router_utils.pre_call_checks.io_token_rate_limit_check.get_utc_datetime", lambda: finished_at
-    )
-
-
-def _later_turns_admitted_through(usage: RouterUsageStore) -> "ResponsesWsTurnAdmission":
-    from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import async_admit_io_token_turn
-
-    return partial(async_admit_io_token_turn, usage, _WS_DEPLOYMENT, _TURNED_AT)
-
-
-_ITPM_OPENED_ON: Final = UsageCounter("global_router", "ws-dep", "openai/gpt-5-mini", "12-34", "itpm")
-_ITPM_DEPLOYMENT: Final = {
-    "litellm_params": {"model": "openai/gpt-5-mini", "itpm": 40_000},
-    "model_info": {"id": "ws-dep"},
-}
+_ITPM_PARAMS: Final = MappingProxyType({"model": "openai/gpt-5-mini", "api_key": "sk-fake", "itpm": 40_000})
+_OTPM_PARAMS: Final = MappingProxyType({"model": "openai/gpt-5-mini", "api_key": "sk-fake", "otpm": 4096})
 _TURN_INPUT_TOKENS: Final = 1_000
+
+
+@dataclass(frozen=True, slots=True)
+class _RoutedSocket:
+    """What the router hands a Responses websocket it opened on ``ws-dep``."""
+
+    opened_with: Mapping[str, object]
+    turn_admission: "ResponsesWsTurnAdmission"
+    turn_usage_recorder: "ResponsesWsTurnUsageRecorder"
+
+
+@asynccontextmanager
+async def _socket_routed(
+    monkeypatch: pytest.MonkeyPatch, usage: RouterUsageStore, params: Mapping[str, object]
+) -> AsyncIterator[_RoutedSocket]:
+    """A socket the ``ws-io`` router opened on its one deployment, ``params``, counting in ``usage``."""
+    import litellm
+    from litellm import Router
+    from litellm.router import router_arguments
+    from litellm.router_config import build_router_config
+
+    routed: Final[dict[str, object]] = {}
+
+    async def _aresponses_websocket(**kwargs: object) -> None:
+        routed.update(kwargs)
+
+    router: Final = Router.from_config(
+        build_router_config(
+            router_arguments(
+                model_list=[{"model_name": "ws-io", "litellm_params": dict(params), "model_info": {"id": "ws-dep"}}],
+                optional_pre_call_checks=["enforce_model_rate_limits"],
+            )
+        ),
+        _HostCountingIn(usage),
+    )
+    try:
+        with monkeypatch.context() as patched:
+            patched.setattr(litellm, "_aresponses_websocket", _aresponses_websocket)
+            await router._aresponses_websocket(
+                model="ws-io", input="one", first_message=json.dumps({"type": "response.create", "input": "one"})
+            )
+        opened_with: Final = routed["litellm_metadata"]
+        assert isinstance(opened_with, dict)
+        yield _RoutedSocket(opened_with, routed["turn_admission"], routed["turn_usage_recorder"])  # pyright: ignore[reportArgumentType]  # the hooks the router passed
+    finally:
+        router.discard()
+
+
+def _this_minute_and_next() -> tuple[str, str]:
+    now: Final = datetime.now(timezone.utc)
+    return now.strftime("%H-%M"), (now + timedelta(minutes=1)).strftime("%H-%M")
+
+
+def _counted(usage: RouterUsageStore, kind: str, minutes: tuple[str, ...]) -> int:
+    """What ``ws-dep`` counted of ``kind`` over ``minutes``."""
+    return int(
+        sum(
+            usage.get_local(UsageCounter("global_router", "ws-dep", "openai/gpt-5-mini", minute, kind)) or 0  # pyright: ignore[reportArgumentType]  # itpm or otpm
+            for minute in minutes
+        )
+    )
 
 
 def _turn_completed_reading_cache(cached_tokens: int) -> str:
@@ -2302,13 +2319,7 @@ def _memory_usage() -> RouterUsageStore:
     return RouterUsageStore(connect(None).router_usage())
 
 
-def _rate_limit_check(usage: RouterUsageStore) -> "ModelRateLimitingCheck":
-    from litellm.router_utils.pre_call_checks.model_rate_limit_check import ModelRateLimitingCheck
-
-    return ModelRateLimitingCheck(usage=usage)
-
-
-def _connection_logged_through(rate_limits: "ModelRateLimitingCheck", opened_with: Mapping[str, object]) -> "Logging":
+def _connection_logged_with(opened_with: Mapping[str, object]) -> "Logging":
     import time
 
     from litellm.litellm_core_utils.litellm_logging import Logging
@@ -2322,8 +2333,6 @@ def _connection_logged_through(rate_limits: "ModelRateLimitingCheck", opened_wit
         start_time=time.time(),
         litellm_call_id="connection-call",
         function_id="connection-call",
-        dynamic_async_success_callbacks=[rate_limits],
-        dynamic_async_failure_callbacks=[rate_limits],
     )
     connection.update_environment_variables(
         litellm_params={"metadata": dict(opened_with), CallTypes.aresponses_websocket.value: True},
@@ -2401,6 +2410,9 @@ class _ProviderResponsesSocketBetweenTurns(_ProviderResponsesSocket):
             _ = await self._between_turns()
 
 
+_FIRST_TURN_INPUT: Final = 5
+
+
 class _TwoOutputTokenTurns(CustomLLM):
     def __init__(self, failing_turns: frozenset[int] = frozenset()) -> None:
         super().__init__()
@@ -2416,31 +2428,31 @@ class _TwoOutputTokenTurns(CustomLLM):
             finish_reason="stop",
             index=0,
             tool_use=None,
-            usage={"prompt_tokens": 5, "completion_tokens": _OUTPUT_TOKENS_PER_TURN, "total_tokens": 7},
+            usage={
+                "prompt_tokens": _FIRST_TURN_INPUT,
+                "completion_tokens": _OUTPUT_TOKENS_PER_TURN,
+                "total_tokens": _FIRST_TURN_INPUT + _OUTPUT_TOKENS_PER_TURN,
+            },
         )
 
 
 async def _run_managed_relay(
     monkeypatch: pytest.MonkeyPatch,
     provider: CustomLLM,
-    rate_limits: "ModelRateLimitingCheck",
     frames: tuple[str, ...],
-    turn_admission: "ResponsesWsTurnAdmission | None",
-    opened_with: Mapping[str, object],
+    socket: _RoutedSocket | None,
 ) -> _ClientSocket:
     import litellm
 
     monkeypatch.setattr(litellm, "custom_provider_map", [{"provider": "ws-turn-llm", "custom_handler": provider}])
-    return await _relay_turns_to(monkeypatch, "ws-turn-llm/turns", rate_limits, frames, turn_admission, opened_with)
+    return await _relay_turns_to(monkeypatch, "ws-turn-llm/turns", frames, socket)
 
 
 async def _relay_turns_to(
     monkeypatch: pytest.MonkeyPatch,
     model: str,
-    rate_limits: "ModelRateLimitingCheck",
     frames: tuple[str, ...],
-    turn_admission: "ResponsesWsTurnAdmission | None",
-    opened_with: Mapping[str, object],
+    socket: _RoutedSocket | None,
     **connection: object,
 ) -> _ClientSocket:
     import litellm
@@ -2448,7 +2460,7 @@ async def _relay_turns_to(
     from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
     from litellm.responses.streaming_iterator import ManagedResponsesWebSocketHandler, drain_logging_tasks
 
-    monkeypatch.setattr(litellm, "callbacks", [rate_limits])
+    monkeypatch.setattr(litellm, "callbacks", [])
     first, *later = frames
     websocket: Final = _ClientSocket(*later)
     handler: Final = ManagedResponsesWebSocketHandler(
@@ -2463,9 +2475,10 @@ async def _relay_turns_to(
             litellm_call_id="test-id",
             function_id="test-func",
         ),
-        litellm_metadata={"user_api_key_hash": "k1", **opened_with},
+        litellm_metadata={"user_api_key_hash": "k1", **({} if socket is None else socket.opened_with)},
         first_message=first,
-        turn_admission=turn_admission,
+        turn_admission=None if socket is None else socket.turn_admission,
+        turn_usage_recorder=None if socket is None else socket.turn_usage_recorder,
         **connection,
     )
 
@@ -2493,10 +2506,7 @@ def _errors(websocket: _ClientSocket) -> list[tuple[object, object]]:
     return [(frame.get("status"), frame["error"]) for frame in websocket.sent if frame.get("type") == "error"]
 
 
-_ITPM_350_DEPLOYMENT: Final = {
-    "litellm_params": {"model": "openai/gpt-5-mini", "itpm": 350},
-    "model_info": {"id": "ws-dep"},
-}
+_ITPM_350_PARAMS: Final = MappingProxyType({"model": "openai/gpt-5-mini", "api_key": "sk-fake", "itpm": 350})
 _ITPM_350_USED: Final = 310
 _INPUT_PAST_THE_ITPM_HEADROOM: Final = "Write one plain sentence about how the ocean tides follow the moon. " * 4
 _LATER_TURN_SHAPES: Final = pytest.mark.parametrize(
@@ -2541,14 +2551,23 @@ def _io_router(usage: RouterUsageStore) -> "Router":
     )
 
 
-async def _http_itpm_refusal(usage: RouterUsageStore, request_input: str) -> None:
+async def _http_itpm_refusal(
+    usage: RouterUsageStore, request_input: str, earlier_turns_input: int = 0
+) -> None:
     """Verify HTTP Responses refuses an input that exceeds ITPM headroom in ``usage``."""
     from datetime import datetime, timedelta, timezone
 
     from litellm.exceptions import RateLimitError
 
     now: Final = datetime.now(timezone.utc)
-    _itpm_used_on(usage, (now.strftime("%H-%M"), (now + timedelta(minutes=1)).strftime("%H-%M")))
+    minutes: Final = (now.strftime("%H-%M"), (now + timedelta(minutes=1)).strftime("%H-%M"))
+    _itpm_used_on(usage, minutes)
+    for minute in minutes:
+        usage.increment_local(
+            CounterIncrement(
+                UsageCounter("global_router", "ws-dep", "openai/gpt-5-mini", minute, "itpm"), earlier_turns_input, 60
+            )
+        )
     router: Final = _io_router(usage)
     try:
         with pytest.raises(RateLimitError):
@@ -2618,11 +2637,11 @@ class TestWebSocketTurnAdmission:
     ):
         counted: Final[list[tuple[object, int]]] = []
 
-        async def record_turn_usage(turn_litellm_params: Mapping[str, object], total_tokens: int) -> None:
+        async def record_turn_usage(turn_litellm_params: Mapping[str, object], usage: object) -> None:
             await asyncio.sleep(0)
             metadata: Final = turn_litellm_params["litellm_metadata"]
             assert isinstance(metadata, dict)
-            counted.append((metadata["model_info"]["id"], total_tokens))
+            counted.append((metadata["model_info"]["id"], getattr(usage, "total_tokens")))
 
         class Client:
             def __init__(self) -> None:
@@ -2650,8 +2669,8 @@ class TestWebSocketTurnAdmission:
     async def test_native_relay_forwards_and_logs_a_finished_turn_whose_usage_it_cannot_read(self):
         recorded: Final[list[int]] = []
 
-        async def record_turn_usage(turn_litellm_params: Mapping[str, object], total_tokens: int) -> None:
-            recorded.append(total_tokens)
+        async def record_turn_usage(turn_litellm_params: Mapping[str, object], usage: object) -> None:
+            recorded.append(getattr(usage, "total_tokens"))
 
         unreadable_usage: Final = {"input_tokens": None, "output_tokens": 3, "total_tokens": 3}
         client: Final = _ClientSocket()
@@ -2678,10 +2697,10 @@ class TestWebSocketTurnAdmission:
         count_written: Final = asyncio.Event()
         counted: Final[list[int]] = []
 
-        async def record_turn_usage_slowly(turn_litellm_params: Mapping[str, object], total_tokens: int) -> None:
+        async def record_turn_usage_slowly(turn_litellm_params: Mapping[str, object], usage: object) -> None:
             counting.set()
             await count_written.wait()
-            counted.append(total_tokens)
+            counted.append(getattr(usage, "total_tokens"))
 
         logging_obj: Final = _turn_logged_on_deployment("ws-dep")
         handler: Final = _make_streaming(
@@ -2782,9 +2801,7 @@ class TestWebSocketTurnAdmission:
     ) -> None:
         import websockets.exceptions  # noqa: F401  (lazy submodule must be importable)
 
-        from litellm.caching.dual_cache import DualCache
         from litellm.responses.streaming_iterator import drain_logging_tasks
-        from litellm.router_utils.pre_call_checks.model_rate_limit_check import ModelRateLimitingCheck
 
         first, _, _ = _turn_frames()
         backend_ws: Final = MagicMock()
@@ -2795,7 +2812,7 @@ class TestWebSocketTurnAdmission:
             websocket=_ClientSocket(),
             backend_ws=backend_ws,
             request_data={},
-            logging_obj=_connection_logged_through(ModelRateLimitingCheck(DualCache()), {}),
+            logging_obj=_connection_logged_with({}),
             first_message=first,
             on_unfinished_turn=lambda: unfinished_reports.append("unfinished"),
         )
@@ -2927,40 +2944,37 @@ class TestWebSocketTurnAdmission:
             pytest.param(_UPSTREAM_ERROR, 0, id="first_turn_failed"),
         ],
     )
-    async def test_native_relay_counts_every_turn_on_the_minute_it_finishes(
+    async def test_native_relay_counts_every_turn_s_output_on_its_deployment(
         self, first_turn_end: str, first_turn_tokens: int, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         import websockets.exceptions  # noqa: F401  (lazy submodule must be importable)
 
         from litellm.responses.streaming_iterator import drain_logging_tasks
 
-        _turns_finish_at(monkeypatch, _TURNED_AT)
         usage: Final = _memory_usage()
-        opened_with: Final = await _socket_opened_on(usage)
+        minutes: Final = _this_minute_and_next()
         first, second, third = _turn_frames()
         backend_ws: Final = MagicMock()
         backend_ws.send = AsyncMock()
         backend_ws.recv = AsyncMock(
             side_effect=[first_turn_end, _turn_completed(), _turn_completed(), Exception("stop")]
         )
-        handler: Final = _make_streaming(
-            websocket=_ClientSocket(second, third),
-            backend_ws=backend_ws,
-            request_data={},
-            logging_obj=_connection_logged_through(_rate_limit_check(usage), opened_with),
-            first_message=first,
-            turn_admission=_later_turns_admitted_through(usage),
-        )
+        async with _socket_routed(monkeypatch, usage, _OTPM_PARAMS) as socket:
+            handler: Final = _make_streaming(
+                websocket=_ClientSocket(second, third),
+                backend_ws=backend_ws,
+                request_data={},
+                logging_obj=_connection_logged_with(socket.opened_with),
+                first_message=first,
+                turn_admission=socket.turn_admission,
+                turn_usage_recorder=socket.turn_usage_recorder,
+            )
 
-        await handler.client_to_backend()
-        await handler.backend_to_client()
-        await drain_logging_tasks()
+            await handler.client_to_backend()
+            await handler.backend_to_client()
+            await drain_logging_tasks()
 
-        assert usage.get_local(_OPENED_ON) == _OTHER_USAGE
-        assert (
-            usage.get_local(_TURNED_ON)
-            == _OTHER_USAGE + first_turn_tokens + 2 * _OUTPUT_TOKENS_PER_TURN
-        )
+        assert _counted(usage, "otpm", minutes) == first_turn_tokens + 2 * _OUTPUT_TOKENS_PER_TURN
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -2976,28 +2990,28 @@ class TestWebSocketTurnAdmission:
         import websockets.exceptions  # noqa: F401  (lazy submodule must be importable)
 
         from litellm.responses.streaming_iterator import drain_logging_tasks
-        from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import async_admit_io_token_turn
 
-        _turns_finish_at(monkeypatch, _OPENED_AT)
         usage: Final = _memory_usage()
-        opened_with: Final = await async_admit_io_token_turn(usage, _ITPM_DEPLOYMENT, _OPENED_AT, {"input": "one"})
+        minutes: Final = _this_minute_and_next()
         first, _, _ = _turn_frames()
         backend_ws: Final = MagicMock()
         backend_ws.send = AsyncMock()
         backend_ws.recv = AsyncMock(side_effect=[_turn_completed_reading_cache(cached_tokens), Exception("stop")])
-        handler: Final = _make_streaming(
-            websocket=_ClientSocket(),
-            backend_ws=backend_ws,
-            request_data={},
-            logging_obj=_connection_logged_through(_rate_limit_check(usage), opened_with),
-            first_message=first,
-        )
+        async with _socket_routed(monkeypatch, usage, _ITPM_PARAMS) as socket:
+            handler: Final = _make_streaming(
+                websocket=_ClientSocket(),
+                backend_ws=backend_ws,
+                request_data={},
+                logging_obj=_connection_logged_with(socket.opened_with),
+                first_message=first,
+                turn_usage_recorder=socket.turn_usage_recorder,
+            )
 
-        await handler.client_to_backend()
-        await handler.backend_to_client()
-        await drain_logging_tasks()
+            await handler.client_to_backend()
+            await handler.backend_to_client()
+            await drain_logging_tasks()
 
-        assert usage.get_local(_ITPM_OPENED_ON) == counted_input_tokens
+        assert _counted(usage, "itpm", minutes) == counted_input_tokens
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -3007,28 +3021,16 @@ class TestWebSocketTurnAdmission:
             pytest.param(frozenset({1}), 0, id="first_turn_failed"),
         ],
     )
-    async def test_managed_relay_counts_every_turn_on_the_minute_it_finishes(
+    async def test_managed_relay_counts_every_turn_s_output_on_its_deployment(
         self, monkeypatch: pytest.MonkeyPatch, failing_turns: frozenset[int], first_turn_tokens: int
     ) -> None:
-
-        _turns_finish_at(monkeypatch, _TURNED_AT)
         usage: Final = _memory_usage()
-        opened_with: Final = await _socket_opened_on(usage)
+        minutes: Final = _this_minute_and_next()
 
-        await _run_managed_relay(
-            monkeypatch,
-            _TwoOutputTokenTurns(failing_turns),
-            _rate_limit_check(usage),
-            _turn_frames(),
-            _later_turns_admitted_through(usage),
-            opened_with,
-        )
+        async with _socket_routed(monkeypatch, usage, _OTPM_PARAMS) as socket:
+            await _run_managed_relay(monkeypatch, _TwoOutputTokenTurns(failing_turns), _turn_frames(), socket)
 
-        assert usage.get_local(_OPENED_ON) == _OTHER_USAGE
-        assert (
-            usage.get_local(_TURNED_ON)
-            == _OTHER_USAGE + first_turn_tokens + 2 * _OUTPUT_TOKENS_PER_TURN
-        )
+        assert _counted(usage, "otpm", minutes) == first_turn_tokens + 2 * _OUTPUT_TOKENS_PER_TURN
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("strategy", ["simple-shuffle", "usage-based-routing-v2"])
@@ -3087,29 +3089,25 @@ class TestWebSocketTurnAdmission:
 
         monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
         litellm.in_memory_llm_clients_cache.flush_cache()
-        _turns_finish_at(monkeypatch, _TURNED_AT)
         provider: Final = respx_mock.post("https://api.openai.com/v1/responses").mock(side_effect=_provider_turn_stream)
         client_metadata: Final = {"session": "abc", "team": "search"}
-        usage: Final = _memory_usage()
 
-        await _relay_turns_to(
-            monkeypatch,
-            "openai/gpt-5-mini",
-            _rate_limit_check(usage),
-            tuple(
-                json.dumps({"type": "response.create", "input": word, "metadata": client_metadata})
-                for word in ("one", "two")
-            ),
-            _later_turns_admitted_through(usage),
-            await _socket_opened_on(usage),
-            api_key="sk-fake",
-        )
+        async with _socket_routed(monkeypatch, _memory_usage(), _OTPM_PARAMS) as socket:
+            await _relay_turns_to(
+                monkeypatch,
+                "openai/gpt-5-mini",
+                tuple(
+                    json.dumps({"type": "response.create", "input": word, "metadata": client_metadata})
+                    for word in ("one", "two")
+                ),
+                socket,
+                api_key="sk-fake",
+            )
 
         assert [json.loads(call.request.read()).get("metadata") for call in provider.calls] == [
             client_metadata,
             client_metadata,
         ]
-        assert usage.get_local(_TURNED_ON) == _OTHER_USAGE + 2 * _OUTPUT_TOKENS_PER_TURN
 
     @pytest.mark.asyncio
     async def test_native_relay_sends_the_provider_only_the_metadata_the_socket_opened_with(
@@ -3229,22 +3227,19 @@ class TestWebSocketTurnAdmission:
     async def test_managed_relay_refuses_a_later_turn_whose_input_would_pass_the_itpm_limit_like_http(
         self, monkeypatch: pytest.MonkeyPatch, later_turn: str
     ) -> None:
-        from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import async_admit_io_token_turn
-
-        _turns_finish_at(monkeypatch, _OPENED_AT)
         usage: Final = _memory_usage()
-        _itpm_used_on(usage, ("12-34", "12-35"))
-        await asyncio.create_task(_http_itpm_refusal(_memory_usage(), _INPUT_PAST_THE_ITPM_HEADROOM))
+        _itpm_used_on(usage, _this_minute_and_next())
+        await asyncio.create_task(
+            _http_itpm_refusal(
+                _memory_usage(), _INPUT_PAST_THE_ITPM_HEADROOM, earlier_turns_input=_FIRST_TURN_INPUT
+            )
+        )
         first, _, _ = _turn_frames()
 
-        websocket: Final = await _run_managed_relay(
-            monkeypatch,
-            _TwoOutputTokenTurns(),
-            _rate_limit_check(usage),
-            (first, later_turn),
-            partial(async_admit_io_token_turn, usage, _ITPM_350_DEPLOYMENT, _TURNED_AT),
-            await async_admit_io_token_turn(usage, _ITPM_350_DEPLOYMENT, _OPENED_AT, {"input": "one"}),
-        )
+        async with _socket_routed(monkeypatch, usage, _ITPM_350_PARAMS) as socket:
+            websocket: Final = await _run_managed_relay(
+                monkeypatch, _TwoOutputTokenTurns(), (first, later_turn), socket
+            )
 
         assert [(status, error["type"]) for status, error in _errors(websocket)] == [(429, "rate_limit_exceeded")]
         assert [frame["type"] for frame in websocket.sent].count("response.completed") == 1
@@ -3681,6 +3676,8 @@ class TestWebSocketTurnAdmission:
     async def test_native_relay_forwards_no_later_turn_until_the_refused_turn_is_billed(self):
         from unittest.mock import AsyncMock
 
+        import websockets.exceptions  # noqa: F401  (lazy submodule must be importable)
+
         from litellm.exceptions import RateLimitError
 
         first, second, third = _turn_frames()
@@ -3712,6 +3709,8 @@ class TestWebSocketTurnAdmission:
     @pytest.mark.asyncio
     async def test_a_refused_turn_is_recorded_even_when_the_relay_is_cancelled_while_answering_it(self):
         from unittest.mock import AsyncMock
+
+        import websockets.exceptions  # noqa: F401  (lazy submodule must be importable)
 
         from litellm.exceptions import RateLimitError
 

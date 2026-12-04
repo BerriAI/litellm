@@ -33,6 +33,11 @@ def reply_tokens(reply: object) -> TokensUsed | None:
     return tokens_used(reply_usage(reply))
 
 
+def usage_tokens(usage: object) -> TokensUsed | None:
+    """The tokens ``usage``, as any API surface reports it, used; ``None`` when it reports none."""
+    return tokens_used(as_chat_usage(usage))
+
+
 def logged_usage(standard_logging_object: object) -> Usage | None:
     """The usage a ``StandardLoggingPayload`` logged: its ``usage_object``, else its own token counts."""
     logged: Final = as_str_mapping(standard_logging_object)

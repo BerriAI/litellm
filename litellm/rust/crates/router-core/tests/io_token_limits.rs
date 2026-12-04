@@ -43,6 +43,8 @@ enum Outcome {
 
 struct IoHost {
     facts: Option<IoTokenFacts>,
+    /// A new Responses websocket's first turn, in input tokens on every candidate.
+    turn_tokens: Option<u64>,
     outcomes: Mutex<VecDeque<Outcome>>,
     /// How long each attempt takes on the router's clock.
     takes: Duration,
@@ -55,6 +57,7 @@ impl IoHost {
     fn new(facts: Option<IoTokenFacts>, outcomes: Vec<Outcome>) -> Self {
         Self {
             facts,
+            turn_tokens: None,
             outcomes: Mutex::new(outcomes.into()),
             takes: Duration::ZERO,
             clock: Arc::new(AtomicU64::new(TEN_O_CLOCK)),
@@ -64,13 +67,30 @@ impl IoHost {
     }
 
     async fn count(&self, kind: LimitKind, window: &str) -> Option<f64> {
+        self.count_on("p1", kind, window).await
+    }
+
+    async fn count_on(&self, id: &str, kind: LimitKind, window: &str) -> Option<f64> {
         let counter = LimitCounter {
-            deployment_id: "p1".to_owned(),
-            model: "openai/p1".to_owned(),
+            deployment_id: id.to_owned(),
+            model: format!("openai/{id}"),
             kind,
             window: window.to_owned(),
         };
         self.cache.limit_usage(&counter, f64::MAX).await.unwrap()
+    }
+
+    async fn fill(&self, id: &str, kind: LimitKind, tokens: i64) {
+        let counter = LimitCounter {
+            deployment_id: id.to_owned(),
+            model: format!("openai/{id}"),
+            kind,
+            window: "10-00".to_owned(),
+        };
+        self.cache
+            .add_limit_usage(&counter, tokens, Duration::from_secs(60))
+            .await
+            .unwrap();
     }
 }
 
@@ -92,6 +112,16 @@ impl RouterHost for IoHost {
 
     async fn io_token_facts(&self, _attempt: &Attempt) -> Result<Option<IoTokenFacts>, Error> {
         Ok(self.facts.clone())
+    }
+
+    async fn io_turn_tokens(
+        &self,
+        _ctx: &RoutingContext<'_>,
+        candidates: &[Arc<Deployment>],
+    ) -> Result<Option<Vec<u64>>, Error> {
+        Ok(self
+            .turn_tokens
+            .map(|tokens| vec![tokens; candidates.len()]))
     }
 
     async fn select(
@@ -123,6 +153,7 @@ fn facts(input_tokens: u64, requested_output: Option<u64>) -> IoTokenFacts {
         responses: false,
         catalog_max_output: None,
         output_share: 0.25,
+        opens_socket: false,
     }
 }
 
@@ -135,8 +166,16 @@ fn router(limits: Value, host: &IoHost) -> Router {
         .flatten()
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect::<serde_json::Map<_, _>>();
+    router_of(
+        json!([{"model_name": "primary", "litellm_params": params, "model_info": {"id": "p1"}}]),
+        host,
+    )
+}
+
+/// A router over `model_list`, under `enforce_model_rate_limits`, on `host`'s clock.
+fn router_of(model_list: Value, host: &IoHost) -> Router {
     let config: RouterConfig = serde_json::from_value(json!({
-        "model_list": [{"model_name": "primary", "litellm_params": params, "model_info": {"id": "p1"}}],
+        "model_list": model_list,
         "pre_call_checks": ["enforce_model_rate_limits"],
     }))
     .unwrap();
@@ -376,4 +415,160 @@ async fn nothing_is_reserved_without_facts_or_limits(
         (carried, host.count(LimitKind::Itpm, "10-00").await),
         (vec![None], None)
     );
+}
+
+fn opening(input_tokens: u64) -> IoTokenFacts {
+    IoTokenFacts {
+        opens_socket: true,
+        ..facts(input_tokens, None)
+    }
+}
+
+/// A socket opening admits its first turn rather than reserving it: the turn is charged what it
+/// used when it finishes, so nothing is taken now, but the windows it is charged to ride along.
+#[rstest]
+#[tokio::test]
+async fn a_socket_opening_takes_nothing_and_carries_the_windows_its_turns_are_charged_to() {
+    let host = IoHost::new(Some(opening(40)), vec![Outcome::Served(None)]);
+    let router = router(json!({"itpm": 100, "otpm": 100}), &host);
+
+    call(&router, &host).await.unwrap();
+
+    let carried = host.carried.lock().clone();
+    let taken: Vec<(Option<u64>, Option<u64>)> = carried
+        .iter()
+        .flatten()
+        .map(|reservation| {
+            (
+                reservation.input.as_ref().map(|taken| taken.tokens),
+                reservation.output.as_ref().map(|taken| taken.tokens),
+            )
+        })
+        .collect();
+    assert_eq!(
+        (taken, host.count(LimitKind::Itpm, "10-00").await),
+        (vec![(Some(0), Some(0))], None)
+    );
+}
+
+/// A first turn past an input window that still has room is refused without cooling the
+/// deployment down, since a smaller turn fits; past a full output window it cools down.
+#[rstest]
+#[case::input_past_a_window_with_room(
+    LimitKind::Itpm,
+    70,
+    40,
+    "Model rate limit exceeded. ITPM limit=100, current usage=110",
+    0
+)]
+#[case::a_full_output_window(
+    LimitKind::Otpm,
+    100,
+    10,
+    "Model rate limit exceeded. OTPM limit=100, current usage=100",
+    1
+)]
+#[tokio::test]
+async fn a_socket_opening_is_refused_past_its_windows(
+    #[case] filled: LimitKind,
+    #[case] used: i64,
+    #[case] turn: u64,
+    #[case] refusal: &str,
+    #[case] cooldowns: usize,
+) {
+    let host = IoHost::new(Some(opening(turn)), vec![]);
+    let router = router_of(
+        json!([
+            {"model_name": "primary", "litellm_params": {"model": "openai/p1", "itpm": 100, "otpm": 100}, "model_info": {"id": "p1"}},
+            {"model_name": "primary", "litellm_params": {"model": "openai/p2", "itpm": 100, "otpm": 100, "order": 2}, "model_info": {"id": "p2"}},
+        ]),
+        &host,
+    );
+    host.fill("p1", filled, used).await;
+    host.fill("p2", filled, used).await;
+
+    let refused = call(&router, &host).await;
+    let cooled = router
+        .health(&host.cache)
+        .active_cooldowns(&["p1".to_owned(), "p2".to_owned()])
+        .await
+        .unwrap();
+
+    assert_eq!(
+        (refused, cooled.len().min(1)),
+        (Err(refusal.to_owned()), cooldowns)
+    );
+}
+
+/// `admit_io_turn`: a later turn of an open socket is admitted on its own input.
+#[rstest]
+#[case::room_for_the_turn(30, Ok(Some(0)))]
+#[case::the_turn_passes_the_input_window(80, Err(()))]
+#[tokio::test]
+async fn a_later_turn_is_admitted_on_its_own_input(
+    #[case] turn: u64,
+    #[case] admitted: Result<Option<u64>, ()>,
+) {
+    let host = IoHost::new(None, vec![]);
+    let router = router(json!({"itpm": 100}), &host);
+    host.fill("p1", LimitKind::Itpm, 50).await;
+
+    let turn = router.admit_io_turn(&host.cache, "p1", turn).await;
+
+    assert_eq!(
+        turn.map(|reservation| reservation.and_then(|r| r.input.map(|taken| taken.tokens)))
+            .map_err(|_| ()),
+        admitted
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_deleted_socket_deployment_is_not_admitted() {
+    let host = IoHost::new(None, vec![]);
+    let router = router(json!({"itpm": 100}), &host);
+
+    let error = router
+        .admit_io_turn(&host.cache, "deleted", 1)
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, Error::UnknownModel { model } if model == "deleted"));
+}
+
+/// A new socket goes to a deployment with room for its first turn, and to any when none has.
+#[rstest]
+#[case::one_with_room(vec![("p1", 90), ("p2", 0)], vec!["p2"])]
+#[case::none_with_room(vec![("p1", 90), ("p2", 90)], vec!["p1", "p2"])]
+#[tokio::test]
+async fn a_new_socket_goes_to_a_deployment_with_room_for_its_first_turn(
+    #[case] used: Vec<(&str, i64)>,
+    #[case] kept: Vec<&str>,
+) {
+    let host = IoHost {
+        turn_tokens: Some(40),
+        ..IoHost::new(None, vec![])
+    };
+    let router = router_of(
+        json!([
+            {"model_name": "primary", "litellm_params": {"model": "openai/p1", "itpm": 100}, "model_info": {"id": "p1"}},
+            {"model_name": "primary", "litellm_params": {"model": "openai/p2", "itpm": 100}, "model_info": {"id": "p2"}},
+        ]),
+        &host,
+    );
+    for (id, tokens) in used {
+        host.fill(id, LimitKind::Itpm, tokens).await;
+    }
+
+    let request = RouterRequest {
+        model: "primary".to_owned(),
+        ..RouterRequest::default()
+    };
+    let healthy = router
+        .healthy(&host, &Op::from("aresponses"), &request)
+        .await
+        .unwrap();
+
+    let ids: Vec<&str> = healthy.healthy.iter().map(|d| d.id.as_str()).collect();
+    assert_eq!(ids, kept);
 }
