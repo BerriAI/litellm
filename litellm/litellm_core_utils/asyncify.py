@@ -117,12 +117,10 @@ def run_async_function(async_function: Callable[..., Awaitable[T_Retval]], *args
     try:
         # First, try to get the current event loop
         _ = asyncio.get_running_loop()
-        # If we're already in an event loop, run in a separate thread
-        # to avoid nested event loop issues
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            future: Final = executor.submit(run_in_new_loop)
-            return future.result()
-
     except RuntimeError:
         # No running event loop, we can safely run in this thread
         return run_in_new_loop()
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future: Final = executor.submit(run_in_new_loop)
+        return future.result()
