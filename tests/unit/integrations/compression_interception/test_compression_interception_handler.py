@@ -201,11 +201,11 @@ async def test_pre_call_hook_applies_a_compression_that_only_truncated():
 @pytest.mark.asyncio
 async def test_pre_call_hook_leaves_request_untouched_when_only_tool_exchanges_would_be_dropped():
     """
-    Tool exchanges that do not fit the target are dropped with no placeholder, so
-    when nothing else gets stubbed or truncated the hook must send the original
-    request rather than one missing its tool calls.
+    Tool exchanges with no room left even for a cut are dropped with no
+    placeholder, so when nothing else gets stubbed or truncated the hook must
+    send the original request rather than one missing its tool calls.
     """
-    logger = CompressionInterceptionLogger(compression_trigger=5_000, compression_target=2_000)
+    logger = CompressionInterceptionLogger(compression_trigger=5_000, compression_target=60)
 
     def tool_exchange(tool_use_id: str, page: int) -> list[dict]:
         orders = "".join(f"order {i} shipped; " for i in range(page * 1_000, (page + 1) * 1_000))

@@ -21,5 +21,5 @@ class CompressedResult(TypedDict):
     compression_ratio: float  # fraction reduced, e.g. 0.6 means 60% reduction
     cache: dict[str, str]  # key -> original content (for retrieval tool responses)
     tools: list[dict]  # [litellm_content_retrieve tool definition]
-    truncated: ReadOnly[bool]  # whether one message was cut down to fit the target
+    truncated: ReadOnly[bool]  # whether any message was cut down to fit the target
     compression_skipped_reason: NotRequired[str]

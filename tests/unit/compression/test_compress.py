@@ -14,6 +14,7 @@ import pytest
 import respx
 
 from litellm.compression.compress import compress, get_protected_indices
+from litellm.litellm_core_utils.token_counter import token_counter
 from litellm.types.utils import CallTypes
 
 
@@ -548,8 +549,9 @@ def _tool_exchange(tool_use_id: str, result: str) -> tuple[dict[str, object], di
     )
 
 
-def test_tool_exchange_too_big_for_the_room_left_does_not_block_a_smaller_one() -> None:
-    too_big: Final = _tool_exchange("toolu_hourly", "".join(f"hour {h} humidity {h % 90} percent; " for h in range(600)))
+def test_tool_exchange_too_big_for_the_room_left_is_cut_while_a_smaller_one_stays_whole() -> None:
+    hourly: Final = "".join(f"hour {h} humidity {h % 90} percent; " for h in range(600))
+    too_big: Final = _tool_exchange("toolu_hourly", hourly)
     small: Final = _tool_exchange("toolu_now", "Lisbon weather report: 31C and sunny. " * 30)
 
     result: Final = _compress_anthropic(
@@ -564,9 +566,13 @@ def test_tool_exchange_too_big_for_the_room_left_does_not_block_a_smaller_one() 
 
     messages: Final = cast(list[dict[str, object]], result["messages"])
     assert _TRUNCATION_MARKER in cast(str, messages[0]["content"])
-    assert tuple(messages[1:3]) == small
-    assert len(messages) == 5
-    assert cast(int, result["compressed_tokens"]) <= _TRUNCATION_TARGET
+    assert messages[1] == too_big[0]
+    (cut_result,) = cast(list[dict[str, object]], messages[2]["content"])
+    assert cut_result["tool_use_id"] == "toolu_hourly"
+    head, tail = cast(str, cut_result["content"]).split(_TRUNCATION_MARKER)
+    assert hourly.startswith(head) and hourly.endswith(tail)
+    assert tuple(messages[3:5]) == small
+    assert result["cache"] == {}
 
 
 def test_short_message_ranked_below_a_kept_tool_exchange_still_fits() -> None:
@@ -587,3 +593,158 @@ def test_short_message_ranked_below_a_kept_tool_exchange_still_fits() -> None:
     assert messages[1] == {"role": "user", "content": short_aside}
     assert tuple(messages[2:4]) == exchange
     assert result["cache"] == {}
+
+
+def test_second_relevant_message_is_cut_too_instead_of_stubbed() -> None:
+    late_records: Final = "".join(f"record {i} shipped late from the north depot; " for i in range(3_000))
+
+    result: Final = compress(
+        [
+            {"role": "user", "content": _ONE_LINE_RECORDS},
+            {"role": "user", "content": late_records},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "which record shipped"},
+        ],
+        model="gpt-4o",
+        call_type=CallTypes.completion,
+        compression_trigger=_TRUNCATION_TRIGGER,
+        compression_target=_TRUNCATION_TARGET,
+    )
+
+    first, second = (cast(str, message["content"]) for message in result["messages"][:2])
+    first_head, first_tail = first.split(_TRUNCATION_MARKER)
+    second_head, second_tail = second.split(_TRUNCATION_MARKER)
+    assert _ONE_LINE_RECORDS.startswith(first_head) and _ONE_LINE_RECORDS.endswith(first_tail)
+    assert late_records.startswith(second_head) and late_records.endswith(second_tail)
+    assert len(first) > len(second), "the higher-ranked message keeps the larger share"
+    assert result["cache"] == {}
+
+
+def test_many_tool_exchanges_leave_the_cut_message_most_of_the_room() -> None:
+    exchanges: Final = tuple(
+        message
+        for i in range(10)
+        for message in _tool_exchange(f"toolu_{i}", f"def helper_{i}(x):\n    return x + {i}\n" * 25)
+    )
+
+    result: Final = _compress_anthropic(
+        [
+            {"role": "user", "content": _ONE_LINE_RECORDS},
+            *exchanges,
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "which record shipped"},
+        ]
+    )
+
+    messages: Final = cast(list[dict[str, object]], result["messages"])
+    cut: Final = cast(str, messages[0]["content"])
+    assert _TRUNCATION_MARKER in cut
+    assert token_counter(model="gpt-4o", text=cut) > _TRUNCATION_TARGET * 3 // 5
+    assert tuple(messages[1:3]) == exchanges[:2], "the tool exchanges still get the rest of the room"
+
+
+def test_oversized_tool_result_is_cut_and_keeps_its_tool_call() -> None:
+    tool_call, tool_result = _tool_exchange("toolu_records", _ONE_LINE_RECORDS)
+
+    result: Final = _compress_anthropic(
+        [
+            {"role": "user", "content": "fetch the shipping records"},
+            tool_call,
+            tool_result,
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "which record shipped"},
+        ]
+    )
+
+    messages: Final = cast(list[dict[str, object]], result["messages"])
+    assert messages[1] == tool_call
+    (cut_result,) = cast(list[dict[str, object]], messages[2]["content"])
+    assert cut_result["tool_use_id"] == "toolu_records"
+    head, tail = cast(str, cut_result["content"]).split(_TRUNCATION_MARKER)
+    assert _ONE_LINE_RECORDS.startswith(head) and _ONE_LINE_RECORDS.endswith(tail)
+    assert result["truncated"] is True
+    assert result["cache"] == {}
+    assert result["compressed_tokens"] <= _TRUNCATION_TARGET
+
+
+def test_every_parallel_tool_result_stays_when_the_cut_falls_between_them() -> None:
+    def tool_use(tool_use_id: str) -> dict[str, object]:
+        return {"type": "tool_use", "id": tool_use_id, "name": "get_records", "input": {}}
+
+    def tool_result(tool_use_id: str, content: object) -> dict[str, object]:
+        return {"type": "tool_result", "tool_use_id": tool_use_id, "content": content}
+
+    result: Final = _compress_anthropic(
+        [
+            {
+                "role": "assistant",
+                "content": [tool_use(f"toolu_{letter}") for letter in "abced"],
+            },
+            {
+                "role": "user",
+                "content": [
+                    tool_result("toolu_a", _ONE_LINE_RECORDS),
+                    tool_result("toolu_b", "no records on page two"),
+                    tool_result("toolu_c", [{"type": "text", "text": "page three is empty"}]),
+                    tool_result("toolu_e", []),
+                    tool_result("toolu_d", [{"type": "text", "text": _ONE_LINE_RECORDS}]),
+                ],
+            },
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "which record shipped"},
+        ]
+    )
+
+    first, second, third, empty, fourth = cast(list[dict[str, object]], result["messages"][1]["content"])
+    head, nothing = cast(str, first["content"]).split(_TRUNCATION_MARKER)
+    assert _ONE_LINE_RECORDS.startswith(head) and nothing == ""
+    assert second == tool_result("toolu_b", _TRUNCATION_MARKER.strip())
+    assert third == tool_result("toolu_c", [{"type": "text", "text": _TRUNCATION_MARKER.strip()}])
+    assert empty == tool_result("toolu_e", [])
+    (kept_tail,) = cast(list[dict[str, object]], fourth["content"])
+    assert fourth["tool_use_id"] == "toolu_d"
+    assert _ONE_LINE_RECORDS.endswith(cast(str, kept_tail["text"]))
+
+
+def test_tool_exchange_too_big_to_cut_because_its_result_has_no_text_is_dropped() -> None:
+    explanation: Final = {"type": "text", "text": "Taking a screenshot of the dashboard. " * 400}
+    screenshot: Final = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}
+
+    result: Final = _compress_anthropic(
+        [
+            {"role": "user", "content": _ONE_LINE_RECORDS},
+            {
+                "role": "assistant",
+                "content": [explanation, {"type": "tool_use", "id": "toolu_shot", "name": "screenshot", "input": {}}],
+            },
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_shot", "content": [screenshot]}]},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "which record shipped"},
+        ]
+    )
+
+    messages: Final = cast(list[dict[str, object]], result["messages"])
+    assert _TRUNCATION_MARKER in cast(str, messages[0]["content"])
+    assert [message["content"] for message in messages[1:]] == ["ok", "which record shipped"]
+
+
+def test_second_cut_gets_all_the_room_a_kept_tool_exchange_does_not_need() -> None:
+    late_records: Final = "".join(f"record {i} shipped late from the north depot; " for i in range(3_000))
+
+    result: Final = _compress_anthropic(
+        [
+            {"role": "user", "content": _ONE_LINE_RECORDS},
+            {"role": "user", "content": late_records},
+            *_WEATHER_TOOL_EXCHANGE,
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "which record shipped"},
+        ]
+    )
+
+    messages: Final = cast(list[dict[str, object]], result["messages"])
+    assert tuple(messages[2:4]) == _WEATHER_TOOL_EXCHANGE
+    (weather_result,) = cast(list[dict[str, str]], _WEATHER_TOOL_EXCHANGE[1]["content"])
+    kept_texts: Final = (cast(str, messages[0]["content"]), cast(str, messages[1]["content"]), weather_result["content"])
+    assert all(_TRUNCATION_MARKER in text for text in kept_texts[:2])
+    assert sum(token_counter(model="gpt-4o", text=text) for text in kept_texts) > _TRUNCATION_TARGET * 39 // 40
+

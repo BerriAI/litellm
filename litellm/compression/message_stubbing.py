@@ -86,7 +86,9 @@ def truncate_message(message: Mapping[str, object], max_chars: int) -> dict[str,
     It cuts by characters so the result fills the budget whatever the line
     layout, moving each cut to a nearby line break when there is one. Content
     blocks keep their order: text blocks that fall in the cut middle are
-    dropped, and non-text blocks such as images are kept as they are.
+    dropped, non-text blocks such as images are kept as they are, and the text
+    inside tool results is cut like any other text while every tool result
+    block stays so it still answers its tool call.
 
     Used when a message is too large to fit entirely in the budget but
     too relevant to fully stub out.
@@ -98,27 +100,56 @@ def truncate_message(message: Mapping[str, object], max_chars: int) -> dict[str,
     if blocks is None:
         return dict(message)
 
-    texts: Final = tuple(_block_text(block) for block in blocks)
+    texts_by_block: Final = tuple(_block_texts(block) for block in blocks)
+    texts: Final = tuple(itertools.chain.from_iterable(texts_by_block))
     joined: Final = "".join(text for text in texts if text is not None)
     if len(joined) <= max_chars:
         return dict(message)
     head_end, tail_start = _kept_text_range(joined, max_chars)
     ends: Final = tuple(itertools.accumulate(len(text or "") for text in texts))
-    marker_block: Final = next(i for i, text in enumerate(texts) if text is not None and ends[i] >= head_end)
+    marker_text: Final = next(i for i, text in enumerate(texts) if text is not None and ends[i] >= head_end)
     kept_texts: Final = tuple(
         None
         if text is None
-        else _kept_block_text(joined, ends[i] - len(text), ends[i], (head_end, tail_start), i == marker_block)
+        else _kept_block_text(joined, ends[i] - len(text), ends[i], (head_end, tail_start), i == marker_text)
         for i, text in enumerate(texts)
     )
-    return {
-        **message,
-        "content": [
-            block if text is None else {**(as_str_mapping(block) or {}), "text": text}
-            for block, text in zip(blocks, kept_texts)
-            if text != ""
-        ],
-    }
+    starts: Final = tuple(itertools.accumulate((len(block_texts) for block_texts in texts_by_block), initial=0))
+    rebuilt: Final = (_rebuild_block(block, kept_texts[starts[i] : starts[i + 1]]) for i, block in enumerate(blocks))
+    return {**message, "content": [block for block in rebuilt if block is not None]}
+
+
+def _block_texts(block: object) -> tuple[str | None, ...]:
+    fields: Final = as_str_mapping(block)
+    if fields is None or fields.get("type") != "tool_result":
+        return (_block_text(block),)
+    result: Final = fields.get("content")
+    if isinstance(result, str):
+        return (result,)
+    return tuple(_block_text(nested) for nested in as_object_list(result) or ())
+
+
+def _rebuild_block(block: object, kept_texts: tuple[str | None, ...]) -> object | None:
+    fields: Final = as_str_mapping(block)
+    if fields is None or not kept_texts:
+        return block
+    if fields.get("type") != "tool_result":
+        return _rebuild_text_block(block, kept_texts[0])
+    result: Final = fields.get("content")
+    if isinstance(result, str):
+        return {**fields, "content": kept_texts[0] or _TRUNCATION_MARKER.strip()}
+    nested: Final = tuple(
+        _rebuild_text_block(nested_block, text) for nested_block, text in zip(as_object_list(result) or (), kept_texts)
+    )
+    kept_nested: Final = [nested_block for nested_block in nested if nested_block is not None]
+    return {**fields, "content": kept_nested or [{"type": "text", "text": _TRUNCATION_MARKER.strip()}]}
+
+
+def _rebuild_text_block(block: object, text: str | None) -> object | None:
+    fields: Final = as_str_mapping(block)
+    if fields is None or text is None:
+        return block
+    return None if text == "" else {**fields, "text": text}
 
 
 def _block_text(block: object) -> str | None:
