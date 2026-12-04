@@ -13,6 +13,7 @@ use aws_sigv4::http_request::{
     SigningParams, SigningSettings, UriPathNormalizationMode, sign,
 };
 use aws_sigv4::sign::v4;
+use litellm_ports::provider::AwsSessionKeys;
 use litellm_util::secret::SecretValue;
 use tokio::sync::OnceCell;
 
@@ -206,6 +207,18 @@ impl AwsAuth {
         };
         instructions.apply_to_request_http1x(req);
         Ok(())
+    }
+
+    /// The keys `sign` signs with now (static keys, or the role assumed on top of the base
+    /// identity), for a transport that signs its own event-stream messages.
+    pub async fn session_keys(&self) -> Result<AwsSessionKeys, CloudAuthError> {
+        let credentials = self.credentials().await?;
+        Ok(AwsSessionKeys {
+            access_key_id: credentials.access_key_id().to_owned(),
+            secret_access_key: SecretValue::new(credentials.secret_access_key()),
+            session_token: credentials.session_token().map(SecretValue::new),
+            expires_at: credentials.expiry(),
+        })
     }
 
     async fn credentials(&self) -> Result<Credentials, CloudAuthError> {
