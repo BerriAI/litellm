@@ -35,7 +35,7 @@ CLAUDE_HAIKU_4_5_TEST_CASE: Final = TranslationTestCase(
     },
     mock_provider_response={
         "model": "claude-haiku-4-5-20251001",
-        "id": "msg_011CfgDzBnuPYc7TdysZFRpo",
+        "id": "msg_011Cg7v1CTrRytLeZfaZojBR",
         "type": "message",
         "role": "assistant",
         "content": [{"type": "text", "text": "Hello."}],
@@ -51,6 +51,7 @@ CLAUDE_HAIKU_4_5_TEST_CASE: Final = TranslationTestCase(
             "output_tokens": 5,
             "service_tier": "standard",
             "inference_geo": "not_available",
+            "speed": "standard",
         },
         "diagnostics": None,
     },
@@ -98,7 +99,8 @@ CLAUDE_HAIKU_4_5_TEST_CASE: Final = TranslationTestCase(
             "output_tokens": 5,
             "output_tokens_details": {"audio_tokens": None, "reasoning_tokens": 0, "text_tokens": 5},
             "total_tokens": 22,
-            "cost": None,
+            "cost": 4.2000000000000004e-05,
+            "speed": "standard",
         },
         "user": None,
         "store": None,
@@ -130,10 +132,10 @@ CLAUDE_SONNET_4_6_TEST_CASE: Final = TranslationTestCase(
     },
     mock_provider_response={
         "model": "claude-sonnet-4-6",
-        "id": "msg_011CfgDzH3AcaSNXtvurLgAG",
+        "id": "msg_011Cg7v1kr1sYXyQA143nsda",
         "type": "message",
         "role": "assistant",
-        "content": [{"type": "text", "text": "Hello!"}],
+        "content": [{"type": "text", "text": "Hello! How can I help you?"}],
         "container": None,
         "stop_reason": "end_turn",
         "stop_sequence": None,
@@ -143,9 +145,10 @@ CLAUDE_SONNET_4_6_TEST_CASE: Final = TranslationTestCase(
             "cache_creation_input_tokens": 0,
             "cache_read_input_tokens": 0,
             "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
-            "output_tokens": 5,
+            "output_tokens": 11,
             "service_tier": "standard",
             "inference_geo": "global",
+            "speed": "standard",
         },
         "diagnostics": None,
     },
@@ -164,7 +167,7 @@ CLAUDE_SONNET_4_6_TEST_CASE: Final = TranslationTestCase(
                 "id": ANY,
                 "status": "completed",
                 "role": "assistant",
-                "content": [{"type": "output_text", "text": "Hello!", "annotations": []}],
+                "content": [{"type": "output_text", "text": "Hello! How can I help you?", "annotations": []}],
                 "phase": None,
             }
         ],
@@ -190,10 +193,11 @@ CLAUDE_SONNET_4_6_TEST_CASE: Final = TranslationTestCase(
                 "video_tokens": None,
                 "cache_write_tokens": 0,
             },
-            "output_tokens": 5,
-            "output_tokens_details": {"audio_tokens": None, "reasoning_tokens": 0, "text_tokens": 5},
-            "total_tokens": 23,
-            "cost": None,
+            "output_tokens": 11,
+            "output_tokens_details": {"audio_tokens": None, "reasoning_tokens": 0, "text_tokens": 11},
+            "total_tokens": 29,
+            "cost": 0.000219,
+            "speed": "standard",
         },
         "user": None,
         "store": None,
@@ -225,7 +229,7 @@ CLAUDE_SONNET_5_TEST_CASE: Final = TranslationTestCase(
     },
     mock_provider_response={
         "model": "claude-sonnet-5",
-        "id": "msg_011CfgDzPkj2HxBq8qGJsGSi",
+        "id": "msg_011Cg7v215mkRTDBRoPcerLf",
         "type": "message",
         "role": "assistant",
         "content": [{"type": "text", "text": "Hello."}],
@@ -242,6 +246,7 @@ CLAUDE_SONNET_5_TEST_CASE: Final = TranslationTestCase(
             "output_tokens_details": {"thinking_tokens": 0},
             "service_tier": "standard",
             "inference_geo": "global",
+            "speed": "standard",
         },
         "diagnostics": None,
     },
@@ -289,7 +294,8 @@ CLAUDE_SONNET_5_TEST_CASE: Final = TranslationTestCase(
             "output_tokens": 6,
             "output_tokens_details": {"audio_tokens": None, "reasoning_tokens": 0, "text_tokens": 6},
             "total_tokens": 27,
-            "cost": None,
+            "cost": 0.00010200000000000001,
+            "speed": "standard",
         },
         "user": None,
         "store": None,
@@ -321,7 +327,7 @@ CLAUDE_OPUS_4_8_TEST_CASE: Final = TranslationTestCase(
     },
     mock_provider_response={
         "model": "claude-opus-4-8",
-        "id": "msg_011CfgDzV9vZCkuQJt15n3Z1",
+        "id": "msg_011Cg7v1PgnYbGrw8eGpka6f",
         "type": "message",
         "role": "assistant",
         "content": [{"type": "text", "text": "Hello."}],
@@ -338,6 +344,7 @@ CLAUDE_OPUS_4_8_TEST_CASE: Final = TranslationTestCase(
             "output_tokens_details": {"thinking_tokens": 0},
             "service_tier": "standard",
             "inference_geo": "global",
+            "speed": "standard",
         },
         "diagnostics": None,
     },
@@ -385,7 +392,8 @@ CLAUDE_OPUS_4_8_TEST_CASE: Final = TranslationTestCase(
             "output_tokens": 6,
             "output_tokens_details": {"audio_tokens": None, "reasoning_tokens": 0, "text_tokens": 6},
             "total_tokens": 27,
-            "cost": None,
+            "cost": 0.000255,
+            "speed": "standard",
         },
         "user": None,
         "store": None,
@@ -462,6 +470,7 @@ CLAUDE_SONNET_5_5_TEST_CASE: Final = TranslationTestCase(
             "output_tokens_details": {"thinking_tokens": 313},
             "service_tier": "standard",
             "inference_geo": "global",
+            "speed": "standard",
         },
     },
     expected_litellm_response={**RESPONSES_RESPONSE, "model": "anthropic/claude-sonnet-5-5"},
@@ -534,6 +543,7 @@ CLAUDE_HAIKU_5_5_TEST_CASE: Final = TranslationTestCase(
             "output_tokens_details": {"thinking_tokens": 67},
             "service_tier": "standard",
             "inference_geo": "global",
+            "speed": "standard",
         },
     },
     expected_litellm_response={
@@ -553,7 +563,7 @@ CLAUDE_HAIKU_5_5_TEST_CASE: Final = TranslationTestCase(
                         "requested.\n"
                         "\n",
                         "annotations": [],
-                    },
+                    }
                 ],
                 "phase": None,
                 "encrypted_content": json.dumps(
@@ -565,7 +575,7 @@ CLAUDE_HAIKU_5_5_TEST_CASE: Final = TranslationTestCase(
                             "requested.\n"
                             "\n",
                             "signature": CLAUDE_HAIKU_5_5_THINKING_SIGNATURE_0,
-                        },
+                        }
                     ],
                     separators=(",", ":"),
                 ),
@@ -594,7 +604,8 @@ CLAUDE_HAIKU_5_5_TEST_CASE: Final = TranslationTestCase(
             "output_tokens": 167,
             "output_tokens_details": {"audio_tokens": None, "reasoning_tokens": 67, "text_tokens": 100},
             "total_tokens": 1044,
-            "cost": None,
+            "cost": 0.000193025,
+            "speed": "standard",
         },
         "provider_specific_fields": {
             "citations": None,
@@ -605,7 +616,7 @@ CLAUDE_HAIKU_5_5_TEST_CASE: Final = TranslationTestCase(
                     "range near the top of the file since no specific lines were requested.\n"
                     "\n",
                     "signature": CLAUDE_HAIKU_5_5_THINKING_SIGNATURE_0,
-                },
+                }
             ],
         },
     },
@@ -698,6 +709,7 @@ CLAUDE_OPUS_5_5_TEST_CASE: Final = TranslationTestCase(
             "output_tokens_details": {"thinking_tokens": 130},
             "service_tier": "standard",
             "inference_geo": "global",
+            "speed": "standard",
         },
     },
     expected_litellm_response={
@@ -719,7 +731,7 @@ CLAUDE_OPUS_5_5_TEST_CASE: Final = TranslationTestCase(
                         "zero, negative, and non-integer inputs before moving to the test file.\n"
                         "\n",
                         "annotations": [],
-                    },
+                    }
                 ],
                 "phase": None,
                 "encrypted_content": json.dumps(
@@ -766,7 +778,8 @@ CLAUDE_OPUS_5_5_TEST_CASE: Final = TranslationTestCase(
             "output_tokens": 228,
             "output_tokens_details": {"audio_tokens": None, "reasoning_tokens": 130, "text_tokens": 98},
             "total_tokens": 1105,
-            "cost": None,
+            "cost": 0.008941000000000001,
+            "speed": "standard",
         },
         "provider_specific_fields": {
             "citations": None,
@@ -842,6 +855,7 @@ CLAUDE_FABLE_5_1_TEST_CASE: Final = TranslationTestCase(
             "output_tokens_details": {"thinking_tokens": 0},
             "service_tier": "standard",
             "inference_geo": "global",
+            "speed": "standard",
         },
     },
     expected_litellm_response={
@@ -860,7 +874,7 @@ CLAUDE_FABLE_5_1_TEST_CASE: Final = TranslationTestCase(
                         "rejection, then I'll read the test file in a separate step since there's "
                         "nothing to derive from it for the read.",
                         "annotations": [],
-                    },
+                    }
                 ],
                 "phase": None,
             },
@@ -888,7 +902,8 @@ CLAUDE_FABLE_5_1_TEST_CASE: Final = TranslationTestCase(
             "output_tokens": 155,
             "output_tokens_details": {"audio_tokens": None, "reasoning_tokens": 0, "text_tokens": 155},
             "total_tokens": 1032,
-            "cost": None,
+            "cost": 0.0187025,
+            "speed": "standard",
         },
         "provider_specific_fields": {"citations": None, "thinking_blocks": None},
     },

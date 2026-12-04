@@ -1,12 +1,12 @@
 import time
 import types
 from collections.abc import Callable, Mapping
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 import litellm
 from litellm.litellm_core_utils.prompt_templates.factory import (
-    custom_prompt,
     prompt_factory,
+    render_custom_prompt_template,
 )
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
@@ -17,21 +17,24 @@ from litellm.utils import ModelResponse, Usage
 
 from ..common_utils import PetalsError
 
+if TYPE_CHECKING:
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+
 
 def completion(
     model: str,
     messages: list,
     api_base: str | None,
     model_response: ModelResponse,
-    print_verbose: Callable,
+    print_verbose: Callable[..., object],
     encoding,
-    logging_obj,
-    optional_params: dict,
-    stream=False,
-    litellm_params=None,
-    logger_fn=None,
+    logging_obj: "LiteLLMLoggingObj",
+    optional_params: dict[str, object],
+    stream: object = False,
+    litellm_params: object = None,
+    logger_fn: object = None,
     client: HTTPHandler | AsyncHTTPHandler | None = None,
-):
+) -> ModelResponse:
     ## Load Config
     config: Final[Mapping[str, object]] = types.MappingProxyType(litellm.PetalsConfig.get_config())
     for k, v in config.items():
@@ -43,11 +46,8 @@ def completion(
     if model in litellm.custom_prompt_dict:
         # check if the model has a registered custom prompt
         model_prompt_details: Final = litellm.custom_prompt_dict[model]
-        prompt = custom_prompt(
-            role_dict=model_prompt_details["roles"],
-            initial_prompt_value=model_prompt_details["initial_prompt_value"],
-            final_prompt_value=model_prompt_details["final_prompt_value"],
-            messages=messages,
+        prompt = render_custom_prompt_template(
+            template=model_prompt_details, messages=messages, model=model, llm_provider="petals"
         )
     else:
         prompt = prompt_factory(model=model, messages=messages)

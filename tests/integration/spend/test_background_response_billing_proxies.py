@@ -238,6 +238,32 @@ def test_with_the_cost_poll_off_the_first_finished_read_bills_the_creator_once_a
 
 
 @pytest.mark.timeout(OWNED_PROXY_SECONDS + 60)
+def test_with_the_cost_poll_off_the_first_finished_read_after_a_failed_read_bills_the_creator_once(
+    gateway: Gateway, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _scripted(background_routes("in_progress")) as (handle,):
+        config: Final = _config(tmp_path, (handle,))
+        with (
+            _scratch_proxy(gateway, tmp_path, monkeypatch, config, POLL_OFF) as proxy,
+            proxy.scenario() as scenario,
+        ):
+            key: Final = scenario.key()
+            response_id: Final = create_background_response(scenario, key, handle.scenario_id)
+            assert read_response(proxy, key, response_id) == Read("in_progress", "", 0.0)
+            outage: Final = json_reply({"error": {"message": "The server had an error.", "type": "server_error"}}, 500)
+            _rescript((handle,), scripted_routes(json_reply(response_body("queued")), outage))
+            failed: Final = proxy.request("GET", f"/v1/responses/{response_id}", key=key)
+            assert failed.status_code == 500, failed.text
+            assert [row["status"] for row in managed_rows(response_id)] == ["queued"]
+            _rescript((handle,), background_routes("completed"))
+            reads: Final = tuple(read_response(proxy, key, response_id) for _ in range(2))
+            assert reads == settling_reads("completed", 2)
+            assert_charged_exactly(lambda: key_spend(key), PRICE)
+            _assert_each_billed_once_as_background_cost(key, 1)
+            assert [row["status"] for row in managed_rows(response_id)] == ["completed"]
+
+
+@pytest.mark.timeout(OWNED_PROXY_SECONDS + 60)
 def test_the_read_that_finishes_a_background_response_does_not_wait_on_a_slow_spend_destination(
     gateway: Gateway, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -549,7 +575,7 @@ def _cache_polled_create(proxy: Gateway, key: str, model: str, create: Mapping[s
 
 @pytest.mark.timeout(OWNED_PROXY_SECONDS + 120)
 @pytest.mark.parametrize("create", CACHE_POLLED_CREATES.keys())
-def test_a_background_response_the_proxy_polls_through_its_cache_bills_its_creator_once(
+def test_a_background_response_polled_through_the_cache_reports_its_alias_and_bills_its_creator_once(
     gateway: Gateway, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, create: str
 ) -> None:
     body, provider_sees_background = CACHE_POLLED_CREATES[create]
@@ -564,6 +590,8 @@ def test_a_background_response_the_proxy_polls_through_its_cache_bills_its_creat
                 seconds=SPEND_RETRY_SECONDS,
             )
             assert finished.text == "pong"
+            polled: Final = object_value(proxy.request("GET", f"/v1/responses/{polling_id}", key=key).json())
+            assert polled["model"] == handle.scenario_id
             assert_charged_exactly(lambda: key_spend(key), PRICE)
             assert [read_response(proxy, key, polling_id).text for _ in range(READS)] == ["pong"] * READS
             assert_charged_exactly(lambda: key_spend(key), PRICE)
