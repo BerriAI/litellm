@@ -1345,6 +1345,19 @@ def test_get_supported_endpoints_lists_webiq_search(reset_endpoints_cache: None)
     assert {"slug": "webiq", "display_name": "Microsoft Web IQ"} in search["providers"]
 
 
+def test_get_supported_endpoints_lists_desearch_only_under_search(reset_endpoints_cache: None) -> None:
+    with _make_client() as client:
+        response: Final = client.get("/public/endpoints")
+    assert response.status_code == 200, response.text
+
+    desearch_endpoints: Final = {
+        endpoint["endpoint"]
+        for endpoint in response.json()["endpoints"]
+        if {"slug": "desearch", "display_name": "Desearch"} in endpoint["providers"]
+    }
+    assert desearch_endpoints == {"/search"}
+
+
 def test_get_supported_endpoints_display_names_have_no_slug_suffix(
     reset_endpoints_cache,
 ):

@@ -26518,6 +26518,10 @@
         "litellm_provider": "perplexity",
         "mode": "search"
     },
+    "desearch/search": {
+        "litellm_provider": "desearch",
+        "mode": "search"
+    },
     "sail/moonshotai/Kimi-K3": {
         "max_input_tokens": 1048576,
         "max_output_tokens": 1048576,

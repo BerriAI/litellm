@@ -99,6 +99,13 @@ def search_provider_cost_per_query(
     Returns:
         Tuple of (input_cost, output_cost) where output_cost is always 0.0
     """
+    if custom_llm_provider == "desearch" and search_response is not None:
+        from litellm.llms.desearch.search.transformation import DESEARCH_COST_USD
+
+        reported_cost: Final = search_response.hidden_params.get(DESEARCH_COST_USD)
+        if isinstance(reported_cost, float):
+            return (reported_cost, 0.0)
+
     if custom_llm_provider == "parallel_ai":
         from litellm.llms.parallel_ai.search.cost_calculator import (
             PARALLEL_AI_USAGE_PARAM,
