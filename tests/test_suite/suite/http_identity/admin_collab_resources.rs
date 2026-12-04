@@ -30,13 +30,18 @@ use litellm_app::error::AppError;
 use litellm_app::inference::CredentialResolver;
 use litellm_app::platform::memory::MemoryAdmin;
 use litellm_app::platform::skills::SkillAdmin;
-use litellm_app::resources::vector_store_admin::VectorStoreAdmin;
+use litellm_app::auth::{OwnerSeats, Principal};
+use litellm_app::inference::rag::{IngestCall, IngestReply};
+use litellm_app::resources::vector_store_admin::{
+    OwnerDataPlane, VectorStoreAdmin, VectorStoreOwnerCalls,
+};
 use litellm_app::resources::vector_stores::{
     VectorStoreFilesEndpoint, VectorStoreUpstream, VectorStores, VectorStoresEndpoint,
 };
 use litellm_app::resources::{BindingSealer, Deleters, ManagedResourceService, ResourcesConfig};
 use litellm_app::{SystemClock, UlidGen};
-use litellm_domain::ids::{MemoryId, OrgId, SkillId, TeamId};
+use litellm_domain::authz::Role;
+use litellm_domain::ids::{MemoryId, OrgId, RequestId, SkillId, TeamId};
 use litellm_domain::router::Timeouts;
 use litellm_infra_postgres::audit::PgAuditSink;
 use litellm_infra_postgres::blobs::PgBlobStore;
@@ -49,9 +54,13 @@ use litellm_infra_secrets::KeyRing;
 use litellm_ports::blob::{BlobError, BlobStore, ChunkSealer, SealFailure};
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::config::DeploymentRow;
+use litellm_ports::tenancy::NewMembership;
 use litellm_ports::provider::{ProviderPorts, ProviderRegistry, ResolvedCredentials};
 use litellm_ports::secrets::{Envelope, TeamDekRepo};
+use litellm_protocol::vector_stores::SearchRequest;
 use litellm_util::secret::SecretValue;
+use serde_json::{Value, json};
+use tokio_util::task::TaskTracker;
 use ulid::Ulid;
 
 use super::admin_collab::{RigTeamSealer, SharedTeamSealer, ring, team_sealer};
@@ -60,6 +69,9 @@ use super::{Base, PASSWORD};
 
 /// The account that owns the seeded vector store (a store always has an owner and a key).
 const STORE_OWNER_EMAIL: &str = "closure-store-owner@example.test";
+/// The owners of the stores that the ingest and the search sample.
+const STORE_INGEST_OWNER_EMAIL: &str = "closure-store-ingest-owner@example.test";
+const STORE_SEARCH_OWNER_EMAIL: &str = "closure-store-search-owner@example.test";
 
 /// What the memory routes seal a value to: the tag of the use case, the organization and the row.
 /// It is the same as `litellm_app::platform::memory::service::aad`, which is private to the crate.
@@ -87,6 +99,7 @@ impl CredentialResolver for NoProviderCredentials {
 pub(super) fn routes<Au: AdminAuthority>(
     base: &Base,
     snapshot: SnapshotHandle,
+    seats: Arc<dyn OwnerSeats>,
     auth: Au,
     edge: PublicEdge,
 ) -> Router {
@@ -111,7 +124,7 @@ pub(super) fn routes<Au: AdminAuthority>(
     );
     memory
         .merge(skill)
-        .merge(vector_store_routes(base, snapshot, sealer, auth, edge))
+        .merge(vector_store_routes(base, snapshot, sealer, seats, auth, edge))
 }
 
 /// The vector store routes, built as `p9_wiring::vector_store_admin_routes` builds them.
@@ -119,6 +132,7 @@ fn vector_store_routes<Au: AdminAuthority>(
     base: &Base,
     snapshot: SnapshotHandle,
     sealer: Arc<RigTeamSealer>,
+    seats: Arc<dyn OwnerSeats>,
     auth: Au,
     edge: PublicEdge,
 ) -> Router {
@@ -153,6 +167,18 @@ fn vector_store_routes<Au: AdminAuthority>(
         upstream,
         None,
     );
+    let audit: Arc<dyn litellm_ports::audit::AuditSink> = Arc::new(PgAuditSink::new(&base.pools));
+    let owner_routes = vector_stores::owner_router(
+        auth.clone(),
+        Arc::new(VectorStoreOwnerCalls::new(
+            Arc::clone(&service),
+            Arc::new(SampleDataPlane),
+            seats,
+            (audit, Arc::clone(&clock), Arc::clone(&ids)),
+            TaskTracker::new(),
+        )),
+        edge.clone(),
+    );
     vector_stores::router(
         auth,
         Arc::new(VectorStoreAdmin::new(
@@ -164,6 +190,48 @@ fn vector_store_routes<Au: AdminAuthority>(
         )),
         edge,
     )
+    .merge(owner_routes)
+}
+
+/// The data plane behind the sample owner routes. The vendor boundary (the embedder and the
+/// provider's store) has no stub in this rig, so the data plane answers a fixed reply; what the
+/// samples prove is the management side: the authorization at the owner's scope, the owner's real
+/// seat from the rig's authenticator, and the audit row. Admission and billing of the forwarded
+/// call are proven by `app::resources::vector_stores::rag_ingest` over the real pipeline.
+struct SampleDataPlane;
+
+impl OwnerDataPlane for SampleDataPlane {
+    async fn ingest(
+        &self,
+        _seat: Arc<Principal>,
+        _call: IngestCall,
+        raw: Vec<u8>,
+    ) -> Result<IngestReply, AppError> {
+        let request: Value = serde_json::from_slice(&raw)
+            .map_err(|_| AppError::Internal("the sample ingest request is not JSON"))?;
+        let store = request["ingest_options"]["vector_store"]["vector_store_id"]
+            .as_str()
+            .ok_or(AppError::Internal("the sample ingest names no store"))?;
+        Ok(IngestReply {
+            id: RequestId::from_ulid(Ulid::new()),
+            vector_store_id: store.to_owned(),
+            file_id: "file-lgw_sample".to_owned(),
+        })
+    }
+
+    async fn search(
+        &self,
+        _seat: Arc<Principal>,
+        _store: String,
+        _request: SearchRequest,
+    ) -> Result<Value, AppError> {
+        Ok(json!({
+            "object": "vector_store.search_results.page",
+            "data": [{"file_id": "file-lgw_sample", "filename": "notes.txt", "score": 0.9,
+                      "content": [{"type": "text", "text": "chunk text"}]}],
+            "has_more": false,
+        }))
+    }
 }
 
 /// Seals and opens under the stored team data keys of the rig with its key ring, without a
@@ -248,7 +316,15 @@ pub(super) async fn seed(
         "platform_skill_visibility" => {
             skill(rig, "closure-skill-visibility", "res_skill_visibility", vars).await
         }
-        "platform_vector_store" => vector_store(rig, vars).await,
+        "platform_vector_store" => {
+            vector_store(rig, STORE_OWNER_EMAIL, "res_vector_store", vars).await
+        }
+        "platform_vector_store_ingest" => {
+            vector_store(rig, STORE_INGEST_OWNER_EMAIL, "res_vector_store_ingest", vars).await
+        }
+        "platform_vector_store_search" => {
+            vector_store(rig, STORE_SEARCH_OWNER_EMAIL, "res_vector_store_search", vars).await
+        }
         _ => return None,
     })
 }
@@ -332,12 +408,33 @@ async fn skill(
 
 /// An `active` managed vector store of the fixture team, owned by a user of its own and created
 /// with a key of that user, without a provider binding.
-async fn vector_store(rig: &AdminRig, vars: &mut BTreeMap<String, String>) -> Result<(), String> {
+async fn vector_store(
+    rig: &AdminRig,
+    email: &str,
+    var: &str,
+    vars: &mut BTreeMap<String, String>,
+) -> Result<(), String> {
     let (org, team) = (rig.base.org, rig.base.team);
     let owner = rig
         .base
-        .user_with_password(STORE_OWNER_EMAIL, PASSWORD)
+        .user_with_password(email, PASSWORD)
         .await;
+    // The owner acts as itself when an administrator ingests or searches: the seat needs a
+    // membership that covers the team.
+    rig.base
+        .tenancy
+        .add_membership(
+            &rig.base.root,
+            NewMembership {
+                user: owner,
+                org,
+                team: Some(team),
+                project: None,
+                role: Role::Member,
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())?;
     let key = Ulid::new();
     let prefix = &key.to_string()[18..];
     sqlx::query!(
@@ -366,6 +463,6 @@ async fn vector_store(rig: &AdminRig, vars: &mut BTreeMap<String, String>) -> Re
     .execute(&rig.base.pool)
     .await
     .map_err(|error| error.to_string())?;
-    vars.insert("res_vector_store".to_owned(), id);
+    vars.insert(var.to_owned(), id);
     Ok(())
 }
