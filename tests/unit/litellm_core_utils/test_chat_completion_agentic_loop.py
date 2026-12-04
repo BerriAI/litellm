@@ -25,6 +25,7 @@ import datetime
 import json
 import math
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from typing import Any, ClassVar, Dict, Final, List, Optional, Tuple
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -840,12 +841,28 @@ async def test_acompletion_records_the_cost_breakdown_of_a_successful_follow_up(
     assert logging_obj.cost_breakdown["total_cost"] == pytest.approx(response_cost)
 
 
+async def _cache_writes_on_this_loop() -> None:
+    loop: Final = asyncio.get_running_loop()
+    await asyncio.gather(*[write for write in tuple(_PENDING_CACHE_WRITES) if write.get_loop() is loop])
+
+
+@asynccontextmanager
+async def _local_cache_answering_42_to(
+    monkeypatch: pytest.MonkeyPatch, messages: Sequence[Mapping[str, object]]
+) -> AsyncIterator[None]:
+    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
+    await litellm.acompletion(model="openai/gpt-4o-mini", messages=list(messages), mock_response="42")
+    await _cache_writes_on_this_loop()
+    try:
+        yield
+    finally:
+        await _cache_writes_on_this_loop()
+
+
 @pytest.mark.asyncio
 async def test_acompletion_keeps_a_cached_follow_up_free(monkeypatch):
-    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
-    await litellm.acompletion(model="openai/gpt-4o-mini", messages=_patched_messages(), mock_response="42")
-
-    response, _ = await _agentic_turn_with_follow_up(_follow_up_logger(), monkeypatch)
+    async with _local_cache_answering_42_to(monkeypatch, _patched_messages()):
+        response, _ = await _agentic_turn_with_follow_up(_follow_up_logger(), monkeypatch)
 
     assert response._hidden_params["cache_hit"] is True
     assert response._hidden_params["response_cost"] == 0
@@ -1018,18 +1035,10 @@ async def test_acompletion_bills_the_round_a_follow_up_answers_only_for_a_plan_t
 _ONE_MORE_RUN: Final = (*_patched_messages(), {"role": "user", "content": "run it once more"})
 
 
-async def _cache_writes_on_this_loop() -> None:
-    loop: Final = asyncio.get_running_loop()
-    await asyncio.gather(*[write for write in tuple(_PENDING_CACHE_WRITES) if write.get_loop() is loop])
-
-
 @pytest_asyncio.fixture(loop_scope="function")
 async def cached_one_more_run(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[None]:
-    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
-    await litellm.acompletion(model="openai/gpt-4o-mini", messages=list(_ONE_MORE_RUN), mock_response="42")
-    await _cache_writes_on_this_loop()
-    yield
-    await _cache_writes_on_this_loop()
+    async with _local_cache_answering_42_to(monkeypatch, _ONE_MORE_RUN):
+        yield
 
 
 @pytest.mark.asyncio
