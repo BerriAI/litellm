@@ -139,6 +139,7 @@ fn no_tenant_labels_by_default() {
     let allowed: BTreeSet<&str> = [
         "org",
         "model_group",
+        "endpoint_family",
         "provider",
         "protocol",
         "status_class",
@@ -196,7 +197,9 @@ fn durations_tokens_and_spend_are_recorded_from_the_outcome() {
     );
     let text = registry.render();
     assert!(
-        text.contains(&format!("litellm_request_duration_seconds_count{REQUEST_SERIES} 1")),
+        text.contains(&format!(
+            "litellm_request_duration_seconds_count{REQUEST_SERIES} 1"
+        )),
         "{text}"
     );
     for histogram in [
@@ -439,8 +442,16 @@ fn every_protocol_has_its_own_label() {
         (Protocol::Chat, "chat", "chat"),
         (Protocol::Messages, "messages", "messages"),
         (Protocol::Responses, "responses", "responses"),
-        (Protocol::TextCompletion, "text_completion", "text_completion"),
-        (Protocol::GenerateContent, "generate_content", "generate_content"),
+        (
+            Protocol::TextCompletion,
+            "text_completion",
+            "text_completion",
+        ),
+        (
+            Protocol::GenerateContent,
+            "generate_content",
+            "generate_content",
+        ),
         (Protocol::Interactions, "interactions", "interactions"),
         (Protocol::A2a, "a2a", "a2a"),
         (Protocol::Embeddings, "embeddings", "embeddings"),
@@ -712,7 +723,10 @@ fn every_protocol_maps_to_an_endpoint_family_and_a_token_count_folds_to_other() 
     for protocol in Protocol::ALL {
         let family = endpoint_family_label(Surface::Call(protocol));
         let parsed: Result<EndpointFamily, _> = serde_json::from_value(serde_json::json!(family));
-        assert!(parsed.is_ok(), "{protocol:?} maps to {family}, not an endpoint family");
+        assert!(
+            parsed.is_ok(),
+            "{protocol:?} maps to {family}, not an endpoint family"
+        );
     }
     assert_eq!(endpoint_family_label(Surface::CountTokens), "other");
 }
