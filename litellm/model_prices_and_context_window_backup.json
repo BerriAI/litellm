@@ -45610,7 +45610,7 @@
         "successor_model": "mistral/voxtral-mini-tts-3-0",
         "deprecation_source": "https://docs.mistral.ai/getting-started/models/models_overview",
         "deprecation_date": "2027-04-30",
-        "input_cost_per_character": 1.3e-05,
+        "input_cost_per_character": 1.6e-05,
         "litellm_provider": "mistral",
         "mode": "audio_speech",
         "source": "https://docs.mistral.ai/models/model-cards/voxtral-tts-26-03",

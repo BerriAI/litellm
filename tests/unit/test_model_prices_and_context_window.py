@@ -1332,11 +1332,14 @@ def test_azure_aliases_and_model_variants_retire_together(prices: CostMap, alias
         ("voxtral-mini-tts-latest", "voxtral-mini-tts-2603"),
     ),
 )
-def test_mistral_aliases_retire_with_the_documented_versions(path: Path, alias: str, version: str) -> None:
+def test_mistral_aliases_retire_and_bill_like_the_versions_they_serve(path: Path, alias: str, version: str) -> None:
     prices: Final[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue]).validate_json(path.read_bytes())
-    assert _ShutdownRow.model_validate(prices[f"mistral/{alias}"]) == _ShutdownRow.model_validate(
-        prices[f"mistral/{version}"]
-    )
+    alias_row: Final = TypeAdapter(dict[str, JsonValue]).validate_python(prices[f"mistral/{alias}"])
+    version_row: Final = TypeAdapter(dict[str, JsonValue]).validate_python(prices[f"mistral/{version}"])
+    assert _ShutdownRow.model_validate(alias_row) == _ShutdownRow.model_validate(version_row)
+    assert {key: value for key, value in alias_row.items() if "cost" in key} == {
+        key: value for key, value in version_row.items() if "cost" in key
+    }
 
 
 def test_gmi_gemini_hydrogen_bills_at_its_hosted_rates(prices: CostMap, local_model_cost_map: None) -> None:
