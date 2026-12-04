@@ -1,15 +1,10 @@
-//! Routes whose code is not on this branch: the Anthropic beta header catalog
-//! (`/admin/v1/catalogs/anthropic-beta-headers/*`, appendix A.2 g30) and the router profile
-//! validation (`/admin/v1/router-profiles/validate`, appendix A.2 g31).
-//!
-//! These tests resolve only after the merge of two lane branches:
-//! - `feature/p9-gateway-misc` (worktree `p9-gateway-misc`): `litellm_api_http::admin::beta_headers`,
-//!   `litellm_app::platform::beta_headers::BetaHeaderAdmin`, `litellm_infra_postgres::beta_headers`,
-//!   `litellm_infra_catalog::remote`, and the fixture `g30-beta-headers.toml` (identical here).
-//! - `feature/routing-subscriptions` (worktree `routing-subscriptions`):
-//!   `litellm_api_http::admin::router_profiles`, whose `routes` that branch already merges into
-//!   `AdminRig` (`admin_routing_subscriptions::routes`). The group insert below uses the same
-//!   `query!` text as that branch.
+//! The Anthropic beta header catalog (`/admin/v1/catalogs/anthropic-beta-headers/*`, appendix
+//! A.2 g30: `litellm_api_http::admin::beta_headers`, `BetaHeaderAdmin`,
+//! `litellm_infra_postgres::beta_headers`, `litellm_infra_catalog::remote` and the fixture
+//! `g30-beta-headers.toml`) and the router profile validation
+//! (`/admin/v1/router-profiles/validate`, appendix A.2 g31: `litellm_api_http::admin::router_profiles`,
+//! whose `routes` are mounted in `AdminRig` by `admin_routing_subscriptions::routes`). The group
+//! insert below uses the same `query!` text as `admin_routing_subscriptions`.
 
 use std::sync::Arc;
 
