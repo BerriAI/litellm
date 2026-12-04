@@ -37,7 +37,7 @@ from litellm.proxy.health_endpoints._health_endpoints import (
 )
 from litellm.router import Router
 from litellm.types.router import RouterModelGroupAliasItem
-from litellm.types.utils import oauth_token_exchange_litellm_params
+from litellm.types.utils import CustomPricingLiteLLMParams, oauth_token_exchange_litellm_params
 from litellm.types.workload_identity import (
     ANTHROPIC_WIF_KWARGS_KEYS,
     OPENAI_WIF_KWARGS_KEYS,
@@ -902,6 +902,39 @@ async def test_test_model_connection_overridden_model_probe_params_follow_the_pr
 
     assert ahealth_check.call_args.kwargs["mode"] == "embedding"
     assert "max_tokens" not in ahealth_check.call_args.kwargs["model_params"]
+
+
+@pytest.mark.asyncio
+async def test_test_model_connection_probe_is_priced_by_the_deployment_not_the_request():
+    deployment: Final = MappingProxyType(
+        {
+            "model_name": "priced-claude",
+            "litellm_params": {
+                "model": "anthropic/claude-haiku-4-5",
+                "api_key": "fake-anthropic-key",
+                "input_cost_per_token": 1e-6,
+            },
+            "model_info": {"id": "priced-claude-id"},
+        }
+    )
+    with _test_connection_probe(deployment) as ahealth_check:
+        result: Final = await health_test_model_connection(
+            request=MagicMock(),
+            mode="chat",
+            litellm_params={
+                "model": "anthropic/claude-haiku-4-5",
+                "input_cost_per_token": 5.0,
+                "output_cost_per_token": 5.0,
+            },
+            model_info={"id": "priced-claude-id"},
+            user_api_key_dict=UserAPIKeyAuth(user_id="test-user", token="test-token"),
+        )
+
+    probe_params: Final = ahealth_check.call_args.kwargs["model_params"]
+    assert result["status"] == "success"
+    assert probe_params["api_key"] == "fake-anthropic-key"
+    assert probe_params["input_cost_per_token"] == 1e-6
+    assert "output_cost_per_token" not in probe_params
 
 
 @pytest.mark.asyncio
@@ -4700,9 +4733,12 @@ async def test_health_endpoint_never_probes_the_default_fallback_for_a_granted_n
 
 def _personal_key_whose_owner_may_call(models: list[str]) -> UserAPIKeyAuth:
     from litellm.proxy.proxy_server import user_api_key_cache
+    from litellm.redis.stores.auth_cache import AuthObject
 
     owner_id: Final = "health-scope-owner-" + "-".join(models)
-    user_api_key_cache.set_cache(key=owner_id, value=LiteLLM_UserTable(user_id=owner_id, models=models))
+    user_api_key_cache.set_cache(
+        key=AuthObject.user(owner_id), value=LiteLLM_UserTable(user_id=owner_id, models=models)
+    )
     return UserAPIKeyAuth(api_key="hashed-test-key", models=[], user_id=owner_id)
 
 
@@ -5327,6 +5363,24 @@ class TestConfigBaseForHealthCheck:
         base = self._base(config, {"api_base": "https://caller.example/v1"}, selected_by_id=False)
         assert "litellm_credential_name" not in base
         assert "api_key" not in base
+
+    def test_custom_pricing_fields_are_not_a_connection_override(self):
+        base = self._base(
+            self.CONFIG,
+            {"model": "openai/gpt-4o", **dict.fromkeys(CustomPricingLiteLLMParams.model_fields, 1e-9)},
+            selected_by_id=False,
+        )
+        assert base["api_key"] == "sk-configured"
+        assert base["api_base"] == "https://configured.example/v1"
+
+    def test_pricing_field_alongside_a_real_override_still_drops_credentials(self):
+        base = self._base(
+            self.CONFIG,
+            {"api_base": "https://caller.example/v1", "input_cost_per_token": 1e-9},
+            selected_by_id=False,
+        )
+        assert "api_key" not in base
+        assert "sk-configured" not in str(base)
 
     def test_stored_credential_reference_kept_when_request_sets_no_connection(self):
         """The Admin UI tests a configured model by naming it plus its stored

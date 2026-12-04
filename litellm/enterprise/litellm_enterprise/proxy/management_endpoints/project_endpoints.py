@@ -12,7 +12,7 @@ Endpoints for /project operations
 
 import json
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Final, cast
+from typing import TYPE_CHECKING, Final, Protocol, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from litellm_enterprise.proxy.management_endpoints.project_model_quota import (
@@ -20,21 +20,23 @@ from litellm_enterprise.proxy.management_endpoints.project_model_quota import (
     missing_project_model_quota,
 )
 from pydantic import TypeAdapter, ValidationError
+from typing_extensions import LiteralString
 
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
-from litellm.constants import MODEL_BATCH_ENQUEUED_TOKEN_LIMIT_METADATA_KEY
+from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.proxy._types import *
 from litellm.proxy.auth.auth_checks import delete_cached_project_object
 from litellm.proxy.auth.auth_utils import BatchLimitRequest, enforce_batch_limits_are_admin_only
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.guardrails.guardrail_helpers import validate_guardrail_names
-from litellm.proxy.hooks.batch_enqueued_tokens import model_batch_enqueued_token_limits_are_valid
 from litellm.proxy.management.teams.authz import TEAM_OR_ORG_ADMIN, TeamAccess, is_team_admin, is_team_member
 from litellm.proxy.management.teams.dependencies import get_team_access
 from litellm.proxy.management.users.service import org_admin_org_ids
 from litellm.proxy.management_endpoints.common_utils import _set_object_metadata_field
 from litellm.proxy.management_endpoints.team_admin_field_permissions import team_admin_may_manage_projects
+from litellm.proxy.management_helpers.batch_allocation_guard import reject_batch_allocations_over_proxy_pools
+from litellm.proxy.management_helpers.customer_hierarchy import BUDGET_REFERENCE_FIELDS
 from litellm.proxy.management_helpers.model_quota_policy import (
     ENFORCE_PROJECT_MODEL_QUOTA_SETTING,
     REQUIRE_BOTH_LIMITS,
@@ -45,6 +47,7 @@ from litellm.proxy.management_helpers.model_quota_policy import (
     router_model_routes,
 )
 from litellm.proxy.management_helpers.utils import (
+    budget_is_named_outside_its_relations,
     management_endpoint_wrapper,
     validate_scalar_budget_attachment,
 )
@@ -60,6 +63,7 @@ from litellm.repositories.user_repository import UserRepository
 from litellm.repositories.verification_token_repository import VerificationTokenRepository
 
 if TYPE_CHECKING:
+    from prisma import Prisma
     from prisma import models as prisma_models
 
     from litellm import Router
@@ -121,10 +125,12 @@ def _jsonified(prisma_client: PrismaClient, payload: dict[str, object]) -> dict[
     return jsonified
 
 
-def _check_project_batch_limits(
+async def _check_project_batch_limits(
     data: BatchLimitRequest,
     existing_metadata: Mapping[str, object] | None,
     user_api_key_dict: UserAPIKeyAuth,
+    project_id: str | None,
+    prisma_client: PrismaClient,
 ) -> None:
     enforce_batch_limits_are_admin_only(
         data=data,
@@ -132,13 +138,13 @@ def _check_project_batch_limits(
         user_api_key_dict=user_api_key_dict,
         entity="project",
     )
-    if not model_batch_enqueued_token_limits_are_valid(data.metadata):
-        raise HTTPException(
-            status_code=400,
-            detail={
-                "error": f"{MODEL_BATCH_ENQUEUED_TOKEN_LIMIT_METADATA_KEY} must map each model name to a positive integer"
-            },
-        )
+    await reject_batch_allocations_over_proxy_pools(
+        requested_metadata=data.metadata if "metadata" in data.model_fields_set else existing_metadata,
+        stored_metadata=existing_metadata,
+        owner="project",
+        owner_id=project_id,
+        db=prisma_client.writer_db,
+    )
 
 
 def _stored_metadata_with(
@@ -423,6 +429,91 @@ def _raise_on_missing_project_model_quota_on_update(
     )
 
 
+_BUDGET_ROW: Final = TypeAdapter(dict[str, object])
+_PROJECT_BUDGET_ROWS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
+_UNCOPIED_BUDGET_COLUMNS: Final = frozenset(
+    {"budget_id", "name", "created_at", "updated_at", "created_by", "updated_by", "budget_reset_count"}
+)
+_LOCK_PROJECT_BUDGET: Final = 'SELECT budget_id FROM "LiteLLM_ProjectTable" WHERE project_id = $1 FOR UPDATE'
+
+
+class _ProjectBudgetTx(Protocol):
+    async def query_raw(self, query: LiteralString, *args: str) -> object: ...
+
+    @property
+    def litellm_budgettable(self) -> TableActions["prisma_models.LiteLLM_BudgetTable"]: ...
+
+    @property
+    def litellm_projecttable(self) -> TableActions["prisma_models.LiteLLM_ProjectTable"]: ...
+
+
+def _project_budget_tx(tx: "Prisma") -> _ProjectBudgetTx:
+    return tx  # pyright: ignore[reportReturnType]  # TableActions widens the generated inputs to Mapping, as the repositories do
+
+
+async def _budget_has_other_references(tx: _ProjectBudgetTx, budget_id: str, project_id: str) -> bool:
+    held_only_by_project: Final = await tx.litellm_budgettable.count(
+        where={
+            "budget_id": budget_id,
+            "projects": {"every": {"project_id": project_id}},
+            **{field: {"none": {}} for field in BUDGET_REFERENCE_FIELDS if field != "projects"},
+        }
+    )
+    return held_only_by_project == 0 or await budget_is_named_outside_its_relations(tx, budget_id)
+
+
+async def _copy_budget_for_project(
+    prisma_client: PrismaClient,
+    tx: _ProjectBudgetTx,
+    shared_budget_id: str,
+    requested: Mapping[str, object],
+    budget_updates: Mapping[str, object],
+    actor: str,
+) -> str | None:
+    """Create the project's own copy of a shared budget row with the edit applied, or None when nothing changes."""
+    shared_row: Final = await tx.litellm_budgettable.find_unique(where={"budget_id": shared_budget_id})
+    shared: Final = _BUDGET_ROW.validate_python(record_to_dict(shared_row)) if shared_row is not None else {}
+    if all(shared.get(field) == requested.get(field) for field in budget_updates):
+        return None
+    carried: Final = {
+        column: value
+        for column, value in shared.items()
+        if value is not None and column not in _UNCOPIED_BUDGET_COLUMNS and column not in BUDGET_REFERENCE_FIELDS
+    }
+    copied: Final = await tx.litellm_budgettable.create(
+        data={**_jsonified(prisma_client, carried), **budget_updates, "created_by": actor, "updated_by": actor}
+    )
+    return copied.budget_id
+
+
+async def _write_project_budget_limits(
+    prisma_client: PrismaClient,
+    project_id: str,
+    reassigned_budget_id: str | None,
+    requested: Mapping[str, object],
+    budget_updates: Mapping[str, object],
+    actor: str,
+) -> str | None:
+    """Apply budget limits to the project's row, or to its own copy when the row is shared. Returns the copy's id."""
+    async with prisma_client.tx() as prisma_tx:
+        tx: Final = _project_budget_tx(prisma_tx)
+        locked: Final = _PROJECT_BUDGET_ROWS.validate_python(await tx.query_raw(_LOCK_PROJECT_BUDGET, project_id))
+        budget_id: Final = reassigned_budget_id or (locked[0].get("budget_id") if locked else None)
+        if not isinstance(budget_id, str):
+            return None
+        if not await _budget_has_other_references(tx, budget_id, project_id):
+            await tx.litellm_budgettable.update(
+                where={"budget_id": budget_id}, data={**budget_updates, "updated_by": actor}
+            )
+            return None
+        own_budget_id: Final = await _copy_budget_for_project(
+            prisma_client, tx, budget_id, requested, budget_updates, actor
+        )
+        if own_budget_id is not None:
+            await tx.litellm_projecttable.update(where={"project_id": project_id}, data={"budget_id": own_budget_id})
+        return own_budget_id
+
+
 async def _create_budget_for_project(
     data: NewProjectRequest,
     user_id: str | None,
@@ -599,7 +690,7 @@ async def new_project(
                 _set_object_metadata_field(
                     object_data=data,
                     field_name=field,
-                    value=getattr(data, field),
+                    value=attribute_or_none(data, field),
                 )
                 delattr(data, field)
 
@@ -635,10 +726,12 @@ async def new_project(
                     "error": f"Only admins or team admins can create projects. Your role is {user_api_key_dict.user_role}"
                 },
             )
-        _check_project_batch_limits(
+        await _check_project_batch_limits(
             data=data,
             existing_metadata=None,
             user_api_key_dict=user_api_key_dict,
+            project_id=data.project_id,
+            prisma_client=prisma_client,
         )
         await validate_guardrail_names(
             None,
@@ -703,7 +796,7 @@ async def new_project(
                 _set_object_metadata_field(
                     object_data=project_row,
                     field_name=field,
-                    value=getattr(data, field),
+                    value=attribute_or_none(data, field),
                 )
 
         new_project_row = _jsonified(prisma_client, project_row.model_dump(exclude_none=True))
@@ -810,7 +903,7 @@ async def update_project(
                 _set_object_metadata_field(
                     object_data=data,
                     field_name=field,
-                    value=getattr(data, field),
+                    value=attribute_or_none(data, field),
                 )
                 delattr(data, field)
 
@@ -886,10 +979,12 @@ async def update_project(
         merged_request: Final = (
             data if merged_metadata is None else data.model_copy(update={"metadata": merged_metadata})
         )
-        _check_project_batch_limits(
+        await _check_project_batch_limits(
             data=merged_request,
             existing_metadata=stored_metadata,
             user_api_key_dict=user_api_key_dict,
+            project_id=data.project_id,
+            prisma_client=prisma_client,
         )
         await validate_guardrail_names(
             None,
@@ -917,14 +1012,28 @@ async def update_project(
             )
 
         # Prepare update data
-        await validate_scalar_budget_attachment(prisma_client, data.budget_id)
+        reassigned_budget_id: Final = data.budget_id if data.budget_id != existing_project.budget_id else None
+        if reassigned_budget_id is not None:
+            if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+                raise HTTPException(
+                    status_code=403,
+                    detail={"error": "Only proxy admins can assign a different budget_id to a project"},
+                )
+            if await validate_scalar_budget_attachment(prisma_client, reassigned_budget_id) is None:
+                raise ProxyException(
+                    message=f"Budget not found, budget_id={reassigned_budget_id}",
+                    type="bad_request",
+                    code=400,
+                    param="budget_id",
+                )
+        target_budget_id: Final = reassigned_budget_id or existing_project.budget_id
         update_data = _jsonified(prisma_client, merged_request.model_dump(exclude_none=True, exclude={"project_id"}))
         update_data["updated_by"] = user_api_key_dict.user_id or litellm_proxy_admin_name
 
         # Handle budget updates
         budget_fields = LiteLLM_BudgetTable.model_fields.keys()
         budget_updates = {
-            **{k: v for k, v in update_data.items() if k in budget_fields},
+            **{k: v for k, v in update_data.items() if k in budget_fields and k != "budget_id"},
             **({"max_budget": None} if "max_budget" in data.model_fields_set and data.max_budget is None else {}),
         }
 
@@ -960,15 +1069,17 @@ async def update_project(
                         param="team_id",
                     )
 
-        if budget_updates and existing_project.budget_id:
-            # Update existing budget
-            await _budget_table(prisma_client).update(
-                where={"budget_id": existing_project.budget_id},
-                data={
-                    **budget_updates,
-                    "updated_by": user_api_key_dict.user_id or litellm_proxy_admin_name,
-                },
+        if budget_updates and target_budget_id:
+            own_budget_id: Final = await _write_project_budget_limits(
+                prisma_client,
+                data.project_id,
+                reassigned_budget_id,
+                data.model_dump(exclude_none=True),
+                budget_updates,
+                user_api_key_dict.user_id or litellm_proxy_admin_name,
             )
+            if own_budget_id is not None:
+                update_data["budget_id"] = own_budget_id
             # Remove budget fields from project update
             for field in budget_updates.keys():
                 update_data.pop(field, None)

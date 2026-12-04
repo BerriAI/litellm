@@ -13,6 +13,12 @@ from tests.unit.proxy.management_endpoints.jwt_key_mapping_doubles import (
     CascadingJWTMappingTable,
     JWTMappingRow,
 )
+from tests.unit.proxy.rust_auth_stores import RustAuthStores, install_rust_auth_stores
+
+
+@pytest.fixture
+def rust_auth_stores(monkeypatch: pytest.MonkeyPatch) -> RustAuthStores:
+    return install_rust_auth_stores(monkeypatch)
 
 
 @pytest.mark.asyncio
@@ -1571,30 +1577,36 @@ def test_organization_routes_reach_their_handler_with_enterprise_license(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_delete_organization_evicts_the_cache_of_the_keys_it_deletes(monkeypatch):
+async def test_delete_organization_evicts_the_cache_of_the_keys_it_deletes(
+    monkeypatch, rust_auth_stores: RustAuthStores
+):
     """/organization/delete bulk-deletes the org's keys without going through /key/delete, so the
     key objects and the jwt_key_mapping entries (issuer-scoped ones included) pointing at them
     must be evicted here, or a deleted key keeps authenticating and a JWT identity keeps resolving
     a token hash that no longer exists until the TTLs expire. The FK cascade drops the mapping
     rows with the key rows, so the cache keys have to be read before the delete (LIT-5387)."""
     from litellm.proxy._types import DeleteOrganizationRequest, LitellmUserRoles, UserAPIKeyAuth
-    from litellm.proxy.auth.auth_checks import jwt_key_mapping_cache_key
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
     from litellm.proxy.management_endpoints.organization_endpoints import delete_organization
+    from litellm.redis.stores.auth_cache import AuthObject
 
     doomed_cache_keys: Final = (
-        "hashed-org-key",
-        jwt_key_mapping_cache_key("sub", "svc-account", None),
-        jwt_key_mapping_cache_key("sub", "svc-account", "https://issuer.example"),
+        AuthObject.virtual_key("hashed-org-key"),
+        AuthObject.jwt_key_mapping("sub", "svc-account", None),
+        AuthObject.jwt_key_mapping("sub", "svc-account", "https://issuer.example"),
     )
-    kept_cache_keys: Final = ("hashed-other-key", jwt_key_mapping_cache_key("sub", "other-account", None))
+    kept_cache_keys: Final = (
+        AuthObject.virtual_key("hashed-other-key"),
+        AuthObject.jwt_key_mapping("sub", "other-account", None),
+    )
     kept_row: Final = JWTMappingRow("hashed-other-key", "sub", "other-account")
     jwt_table: Final = CascadingJWTMappingTable(
+        rust_auth_stores.jwt_key_mapping,
         [
             JWTMappingRow("hashed-org-key", "sub", "svc-account"),
             JWTMappingRow("hashed-org-key", "sub", "svc-account", "https://issuer.example"),
             kept_row,
-        ]
+        ],
     )
     cache: Final = UserApiKeyCache()
     for cache_key in (*doomed_cache_keys, *kept_cache_keys):
@@ -1815,3 +1827,101 @@ def test_organization_info_response_keeps_budget_reset_at():
     )
 
     assert response.model_dump()["litellm_budget_table"]["budget_reset_at"] == reset_at
+
+
+async def _run_legacy_budget_reassignment(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    body: dict[str, object],
+    user_role: str,
+    budget_exists: bool = True,
+    saved_permissions: list[dict[str, object]] | None = None,
+) -> AsyncMock:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.management_endpoints import organization_endpoints
+    from litellm.proxy.management_endpoints.organization_endpoints import update_organization
+    from litellm.proxy.utils import jsonify_object
+
+    mock_prisma_client: Final = AsyncMock()
+    mock_prisma_client.jsonify_object = jsonify_object
+    existing_org: Final = MagicMock()
+    existing_org.budget_id = "budget-old"
+    existing_org.metadata = {}
+    mock_prisma_client.db.litellm_organizationtable.find_unique = AsyncMock(return_value=existing_org)
+    mock_prisma_client.db.litellm_organizationtable.update = AsyncMock(return_value=MagicMock())
+    mock_prisma_client.db.litellm_budgettable.update = AsyncMock()
+    mock_prisma_client.writer_db = MagicMock()
+    mock_prisma_client.writer_db.litellm_budgettable.find_unique = AsyncMock(
+        return_value=MagicMock(model_dump=lambda: {"budget_id": "budget-new"}) if budget_exists else None
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
+    monkeypatch.setattr(organization_endpoints, "verify_org_access", AsyncMock())
+
+    async def save_object_permission(*, data_json: dict[str, object], **_: object) -> dict[str, object]:
+        if saved_permissions is not None:
+            saved_permissions.append(data_json)  # mutable-ok: records the write the endpoint makes for the test to read
+        return data_json
+
+    monkeypatch.setattr(organization_endpoints, "handle_update_object_permission", save_object_permission)
+
+    request: Final = MagicMock()
+    request.json = AsyncMock(return_value=body)
+    await update_organization(request=request, user_api_key_dict=UserAPIKeyAuth(user_role=user_role, user_id="user-1"))
+    return mock_prisma_client
+
+
+@pytest.mark.asyncio
+async def test_legacy_update_points_the_organization_at_a_different_existing_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy._types import LitellmUserRoles
+
+    prisma: Final = await _run_legacy_budget_reassignment(
+        monkeypatch,
+        body={"organization_id": "org-1", "budget_id": "budget-new"},
+        user_role=LitellmUserRoles.PROXY_ADMIN,
+    )
+
+    assert prisma.db.litellm_organizationtable.update.await_args.kwargs["data"]["budget_id"] == "budget-new"
+    prisma.db.litellm_budgettable.update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_legacy_update_keeps_the_organization_budget_when_the_same_budget_id_is_sent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy._types import LitellmUserRoles
+
+    prisma: Final = await _run_legacy_budget_reassignment(
+        monkeypatch,
+        body={"organization_id": "org-1", "budget_id": "budget-old", "organization_alias": "renamed"},
+        user_role=LitellmUserRoles.PROXY_ADMIN,
+    )
+
+    assert "budget_id" not in prisma.db.litellm_organizationtable.update.await_args.kwargs["data"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("user_role", "budget_exists", "status_code"),
+    [("org_admin", True, 403), ("proxy_admin", False, 400)],
+)
+async def test_legacy_update_refuses_a_budget_reassignment_it_cannot_honor_and_saves_nothing(
+    monkeypatch: pytest.MonkeyPatch, user_role: str, budget_exists: bool, status_code: int
+) -> None:
+    saved_permissions: Final[list[dict[str, object]]] = []
+
+    with pytest.raises(HTTPException) as exc:
+        await _run_legacy_budget_reassignment(
+            monkeypatch,
+            body={
+                "organization_id": "org-1",
+                "budget_id": "budget-new",
+                "object_permission": {"vector_stores": ["store-1"]},
+            },
+            user_role=user_role,
+            budget_exists=budget_exists,
+            saved_permissions=saved_permissions,
+        )
+
+    assert (exc.value.status_code, saved_permissions) == (status_code, [])

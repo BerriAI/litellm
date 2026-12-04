@@ -1,8 +1,9 @@
 import asyncio
 import datetime
+import itertools
 import json
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from copy import deepcopy
 from datetime import timezone
 from types import MappingProxyType
@@ -11,7 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import Request
-from pydantic import TypeAdapter
+from pydantic import BaseModel, TypeAdapter
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
@@ -26,6 +27,7 @@ from litellm.constants import (
     MAX_SPEND_LOG_MODEL_NAME_LENGTH,
     REDACTED_BY_LITELM_STRING,
     SESSION_ID_GENERATED_METADATA_KEY,
+    SESSION_ID_INHERITED_METADATA_KEY,
     SESSION_ID_OMITTED_METADATA_KEY,
     UNKNOWN_MODEL_SPEND_LOG_MODEL,
 )
@@ -35,21 +37,18 @@ from litellm.constants import (
     MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
 )
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+from litellm.litellm_core_utils.litellm_logging import get_standard_logging_object_payload
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.base_llm.ocr.transformation import OCRResponse, OCRUsageInfo
-from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
+from litellm.litellm_core_utils.safe_json_dumps import safe_dumps, safe_json_structure
 from litellm.proxy._types import SpendLogsMetadata, SpendLogsMetadataFields, SpendLogsPayload, UserAPIKeyAuth
-from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, add_litellm_data_to_request
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import get_passthrough_router_request_metadata
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import HttpPassThroughEndpointHelpers
 from litellm.types.passthrough_endpoints.pass_through_endpoints import PassthroughStandardLoggingPayload
 from litellm.proxy.route_llm_request import ProxyModelNotFoundError
 from litellm.proxy.spend_tracking.spend_tracking_utils import (
     _extract_usage_for_ocr_call,
-    _get_messages_for_spend_logs_payload,
-    _get_proxy_server_request_for_spend_logs_payload,
-    _get_request_duration_ms,
-    _get_response_for_spend_logs_payload,
     _get_session_id_for_spend_log,
     _get_spend_logs_metadata,
     _get_vector_store_request_for_spend_logs_payload,
@@ -59,15 +58,22 @@ from litellm.proxy.spend_tracking.spend_tracking_utils import (
     sanitize_error_information_for_spend_logs,
     _sanitize_guardrail_information_for_spend_logs,
     _sanitize_request_body_for_spend_logs_payload,
-    _scrub_raw_model_from_error_information,
     configured_spend_logs_metadata_fields,
     get_logging_payload,
     get_logging_payload_async,
     get_spend_logs_id,
-    _stored_request_without_requester_ip_address,
     requester_ip_address_logging_disabled,
     should_store_prompts_and_responses_in_spend_logs,
     spend_log_row_with_retained_metadata,
+)
+from litellm.proxy.spend_tracking.spend_logs_ledger_setting import capture_spend_logs_ledger_setting
+from litellm.proxy.spend_tracking.legacy_spend_log_rows import (
+    _get_messages_for_spend_logs_payload,
+    _get_proxy_server_request_for_spend_logs_payload,
+    _get_request_duration_ms,
+    _get_response_for_spend_logs_payload,
+    _scrub_raw_model_from_error_information,
+    _stored_request_without_requester_ip_address,
 )
 from litellm.proxy.utils import hash_token
 from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyAuth
@@ -89,11 +95,60 @@ from litellm.types.utils import (
 )
 
 
+@pytest.mark.parametrize("call_type", ("completion", "anthropic_messages", "pass_through_endpoint"))
+def test_spend_log_keeps_subscription_usage_from_standard_logging(call_type: str) -> None:
+    now: Final = datetime.datetime(2025, 1, 1, tzinfo=timezone.utc)
+    logger: Final = LiteLLMLoggingObj(
+        model="subscription-log-test",
+        messages=[],
+        stream=False,
+        call_type=call_type,
+        start_time=now,
+        litellm_call_id="subscription",
+        function_id="subscription",
+    )
+    logger.update_environment_variables(
+        optional_params={},
+        custom_llm_provider="anthropic",
+        litellm_params={"metadata": {"used_client_oauth_token": True}},
+    )
+    response: Final = litellm.ModelResponse(model="subscription-log-test")
+    response._hidden_params["additional_headers"] = {
+        "llm_provider-anthropic-ratelimit-unified-status": "rejected",
+        "llm_provider-anthropic-ratelimit-unified-overage-status": "allowed",
+    }
+    standard: Final = get_standard_logging_object_payload(
+        kwargs=logger.model_call_details,
+        init_response_obj=response,
+        start_time=now,
+        end_time=now,
+        logging_obj=logger,
+        status="success",
+    )
+    assert standard is not None
+    payload: Final = get_logging_payload(
+        kwargs={**logger.model_call_details, "standard_logging_object": standard},
+        response_obj=response,
+        start_time=now,
+        end_time=now,
+    )
+    expected: Final = {
+        "is_overage": True,
+        "status": "rejected",
+        "overage_status": "allowed",
+    }
+    assert standard["metadata"]["claude_subscription_usage"] == expected
+    assert json.loads(payload["metadata"])["claude_subscription_usage"] == expected
+
+
 @pytest.mark.parametrize("bucket", ("metadata", "litellm_metadata"))
 @pytest.mark.parametrize("call_type", ("acompletion", "aresponses", "anthropic_messages"))
 @pytest.mark.parametrize("failed", (False, True))
 def test_spend_log_retains_resolved_customer_identity(bucket: str, call_type: str, failed: bool) -> None:
     hierarchy: Final = CustomerHierarchyAuth(
+        app_id="app-1",
+        app_group_id="app-group-1",
+        app_alias="App display",
         customer_org_id="customer-org-1",
         customer_org_alias="Customer org display",
         customer_team_id="customer-team-1",
@@ -117,6 +172,9 @@ def test_spend_log_retains_resolved_customer_identity(bucket: str, call_type: st
     )
     stored: Final = TypeAdapter(Mapping[str, object]).validate_json(payload["metadata"])
     expected: Final = {
+        "user_api_key_app_id": "app-1",
+        "user_api_key_app_group_id": "app-group-1",
+        "user_api_key_app_alias": "App display",
         "user_api_key_customer_org_id": "customer-org-1",
         "user_api_key_customer_org_alias": "Customer org display",
         "user_api_key_customer_team_id": "customer-team-1",
@@ -128,7 +186,10 @@ def test_spend_log_retains_resolved_customer_identity(bucket: str, call_type: st
     assert stored["status"] == ("failure" if failed else "success")
 
 
-@pytest.mark.parametrize("hierarchy", (None, CustomerHierarchyAuth(customer_org_id="customer-org-only", scopes=())))
+@pytest.mark.parametrize(
+    "hierarchy",
+    (None, CustomerHierarchyAuth(customer_org_id="customer-org-only", scopes=())),
+)
 def test_spend_log_customer_identity_without_a_customer_member(hierarchy: CustomerHierarchyAuth | None) -> None:
     metadata: Final = LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(
         UserAPIKeyAuth(customer_hierarchy=hierarchy)
@@ -260,6 +321,121 @@ def test_get_logging_payload_includes_kubernetes_pod_routing(
 
     assert json.loads(payload["metadata"])[KUBERNETES_POD_ROUTING_KEY] == expected
     assert _get_spend_logs_metadata(None)["kubernetes_pod_routing"] is None
+
+
+@pytest.mark.parametrize("no_log", [True, False])
+def test_get_logging_payload_stores_request_and_response_only_without_no_log(
+    monkeypatch: pytest.MonkeyPatch, no_log: bool
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(
+        proxy_server, "general_settings", {"store_prompts_in_spend_logs": True, "use_spend_logs_ledger": False}
+    )
+    now: Final = datetime.datetime(2026, 1, 1, tzinfo=timezone.utc)
+    body: Final = {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "stored prompt"}]}
+    logger: Final = LiteLLMLoggingObj(
+        model="gpt-4o-mini",
+        messages=[],
+        stream=False,
+        call_type="completion",
+        start_time=now,
+        litellm_call_id="no-log",
+        function_id="no-log",
+    )
+    logger.update_environment_variables(optional_params={}, custom_llm_provider="openai", litellm_params={})
+    response: Final = litellm.ModelResponse(id="chatcmpl-stored-answer", model="gpt-4o-mini")
+    standard: Final = get_standard_logging_object_payload(
+        kwargs=logger.model_call_details,
+        init_response_obj=response,
+        start_time=now,
+        end_time=now,
+        logging_obj=logger,
+        status="success",
+    )
+    payload: Final = get_logging_payload(
+        kwargs={
+            **logger.model_call_details,
+            "litellm_params": {"metadata": {}, "proxy_server_request": {"body": body}, "no-log": no_log},
+            "standard_logging_object": {
+                **standard,
+                "guardrail_information": [{"guardrail_name": "pii", "guardrail_response": "stored prompt"}],
+            },
+            "response_cost": 0.5,
+        },
+        response_obj=response,
+        start_time=now,
+        end_time=now,
+    )
+
+    assert payload["spend"] == 0.5
+    stored_request: Final = json.loads(payload["proxy_server_request"])
+    stored_response: Final = json.loads(payload["response"])
+    assert (stored_request, stored_response.get("id")) == (({}, None) if no_log else (body, "chatcmpl-stored-answer"))
+    stored_metadata: Final = json.loads(payload["metadata"])
+    assert ("stored prompt" in json.dumps(stored_metadata["guardrail_information"])) is not no_log, stored_metadata
+    error: Final = sanitize_error_information_for_spend_logs(
+        {"error_message": "bad request, 'messages': [{'content': 'stored prompt'}]"}, no_log=no_log
+    )
+    assert error is not None
+    assert ("stored prompt" in error["error_message"]) is not no_log, error
+
+
+@pytest.mark.parametrize("excluded_field", ["model_map_information", "metadata"])
+def test_spend_is_logged_when_a_payload_field_is_excluded_with_the_ledger_off(
+    monkeypatch: pytest.MonkeyPatch, excluded_field: str
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"use_spend_logs_ledger": False})
+    monkeypatch.setattr(litellm, "standard_logging_payload_excluded_fields", [excluded_field])
+    now: Final = datetime.datetime(2026, 1, 1, tzinfo=timezone.utc)
+    logger: Final = LiteLLMLoggingObj(
+        model="gpt-4o-mini",
+        messages=[],
+        stream=False,
+        call_type="completion",
+        start_time=now,
+        litellm_call_id="excluded-model-map",
+        function_id="excluded-model-map",
+    )
+    logger.update_environment_variables(optional_params={}, custom_llm_provider="openai", litellm_params={})
+    response: Final = litellm.ModelResponse(
+        id="chatcmpl-excluded-model-map",
+        model="gpt-4o-mini",
+        usage=litellm.Usage(
+            prompt_tokens=2000,
+            completion_tokens=5,
+            total_tokens=2005,
+            prompt_tokens_details={"cached_tokens": 1500},
+        ),
+    )
+    standard: Final = get_standard_logging_object_payload(
+        kwargs=logger.model_call_details,
+        init_response_obj=response,
+        start_time=now,
+        end_time=now,
+        logging_obj=logger,
+        status="success",
+    )
+    callback_kwargs: Final = ProxyDBLogger().redact_standard_logging_payload_from_model_call_details(
+        {
+            **logger.model_call_details,
+            "litellm_params": {"metadata": {"user_api_key_team_id": "team-1"}},
+            "standard_logging_object": standard,
+            "response_cost": 0.5,
+        }
+    )
+    assert excluded_field not in cast(dict, callback_kwargs["standard_logging_object"])
+
+    payload: Final = get_logging_payload(kwargs=callback_kwargs, response_obj=response, start_time=now, end_time=now)
+
+    assert (payload["spend"], payload["team_id"]) == (0.5, "team-1"), payload
+    stored_model_map: Final = json.loads(payload["metadata"])["model_map_information"]
+    assert (stored_model_map is None) is (excluded_field == "model_map_information"), stored_model_map
+    stored_usage: Final = json.loads(payload["metadata"])["usage_object"]
+    assert stored_usage["prompt_tokens_details"]["cached_tokens"] == 1500, stored_usage
 
 
 @pytest.mark.parametrize("store_prompts,redact", [(True, False), (False, False), (True, True)])
@@ -404,10 +580,18 @@ def _router_passthrough_logging_params(auth: UserAPIKeyAuth, request: Request) -
     return {"litellm_metadata": dict(get_passthrough_router_request_metadata(auth, request))}
 
 
-@pytest.mark.parametrize("logging_params_for", [_passthrough_logging_params, _router_passthrough_logging_params])
+@pytest.mark.parametrize(
+    "logging_params_for",
+    [_passthrough_logging_params, _router_passthrough_logging_params],
+)
 @pytest.mark.parametrize(
     ("key_setting", "team_setting", "stored"),
-    [(False, None, False), (None, False, False), (True, False, False), (None, None, True)],
+    [
+        (False, None, False),
+        (None, False, False),
+        (True, False, False),
+        (None, None, True),
+    ],
 )
 def test_passthrough_spend_logs_follow_the_authenticated_tenant_storage_policy(
     monkeypatch: pytest.MonkeyPatch,
@@ -593,7 +777,11 @@ _TRACE_ONLY_STANDARD_LOGGING: Final = cast(
 def _trace_only_session_id(omit_when_missing: bool) -> str | None:
     """get_litellm_params copies metadata.trace_id into litellm_session_id, so every field echoes the trace id."""
     return _get_session_id_for_spend_log(
-        kwargs={"litellm_trace_id": "trace-abc", "litellm_session_id": "trace-abc"},
+        kwargs={
+            "litellm_trace_id": "trace-abc",
+            "litellm_session_id": "trace-abc",
+            "litellm_params": {"litellm_session_id": "trace-abc", "metadata": {"trace_id": "trace-abc"}},
+        },
         metadata={"trace_id": "trace-abc"},
         standard_logging_payload=_TRACE_ONLY_STANDARD_LOGGING,
         omit_when_missing=omit_when_missing,
@@ -621,6 +809,26 @@ def test_omit_records_metadata_session_id():
     assert session_id == "chain-1"
 
 
+@pytest.mark.parametrize(
+    ("request_metadata", "expected"),
+    [
+        ({SESSION_ID_INHERITED_METADATA_KEY: True}, "parent-session"),
+        ({}, None),
+    ],
+    ids=["proxy-sub-call", "caller-request"],
+)
+def test_omit_records_a_sent_session_only_for_a_sub_call_inheriting_it(
+    request_metadata: dict[str, object], expected: str | None
+):
+    session_id: Final = _get_session_id_for_spend_log(
+        kwargs={"litellm_params": {"litellm_session_id": "parent-session", "metadata": request_metadata}},
+        metadata={},
+        standard_logging_payload=None,
+        omit_when_missing=True,
+    )
+    assert session_id == expected
+
+
 def test_legacy_policy_keeps_trace_id_fallback():
     assert _trace_only_session_id(omit_when_missing=False) == "trace-abc"
     generated: Final = _get_session_id_for_spend_log(
@@ -632,8 +840,11 @@ def test_legacy_policy_keeps_trace_id_fallback():
 def test_batch_lifecycle_rows_derive_the_same_session_from_the_batch_id():
     """The create call's request id IS the batch id and the poller's cost row appends
     _batch_cost to it, so deriving the session from the request id lands both rows in one
-    trace on the logs UI even though the poller builds a fresh logging context per cycle."""
-    from litellm.proxy.spend_tracking.spend_tracking_utils import _get_batch_trace_session_id
+    trace on the logs UI even though the poller builds a fresh logging context per cycle.
+    """
+    from litellm.proxy.spend_tracking.legacy_spend_log_rows import (
+        _get_batch_trace_session_id,
+    )
 
     create_session: Final = _get_batch_trace_session_id(call_type="acreate_batch", request_id="batch-uid-1")
     cost_session: Final = _get_batch_trace_session_id(call_type="aretrieve_batch", request_id="batch-uid-1_batch_cost")
@@ -641,7 +852,9 @@ def test_batch_lifecycle_rows_derive_the_same_session_from_the_batch_id():
 
 
 def test_non_batch_call_types_derive_no_batch_session():
-    from litellm.proxy.spend_tracking.spend_tracking_utils import _get_batch_trace_session_id
+    from litellm.proxy.spend_tracking.legacy_spend_log_rows import (
+        _get_batch_trace_session_id,
+    )
 
     assert _get_batch_trace_session_id(call_type="acompletion", request_id="chatcmpl-1") is None
 
@@ -691,7 +904,10 @@ def test_caller_session_keeps_the_legacy_trace_id_with_correlation_logging_off(m
     assert _chat_session_id(monkeypatch, _CALLER_SESSION_PARAMS, correlation_in_logs=False) == "trace-abc"
 
 
-@pytest.mark.parametrize(("correlation_in_logs", "expected_session_id"), [(True, "convo-1"), (False, "trace-abc")])
+@pytest.mark.parametrize(
+    ("correlation_in_logs", "expected_session_id"),
+    [(True, "convo-1"), (False, "trace-abc")],
+)
 def test_session_displaced_by_a_trace_header_wins_only_with_correlation_logging(
     monkeypatch: pytest.MonkeyPatch, correlation_in_logs: bool, expected_session_id: str
 ):
@@ -732,11 +948,17 @@ def test_caller_session_postgres_cannot_store_keeps_the_trace_id(
         pytest.param(
             {
                 "litellm_session_id": "minted-1",
-                "metadata": {"session_id": "minted-1", SESSION_ID_GENERATED_METADATA_KEY: True},
+                "metadata": {
+                    "session_id": "minted-1",
+                    SESSION_ID_GENERATED_METADATA_KEY: True,
+                },
             },
             id="minted-by-generate-policy",
         ),
-        pytest.param({"litellm_session_id": "job-7", "metadata": {"trace_id": "job-7"}}, id="copied-from-trace-id"),
+        pytest.param(
+            {"litellm_session_id": "job-7", "metadata": {"trace_id": "job-7"}},
+            id="copied-from-trace-id",
+        ),
     ],
 )
 def test_session_that_is_not_a_caller_conversation_keeps_the_trace_id(
@@ -780,14 +1002,22 @@ def test_get_logging_payload_groups_batch_create_and_cost_rows_in_one_session():
     [
         ({"trace_id": "trace-abc"}, "trace-abc"),
         ({"trace_id": "trace-abc", SESSION_ID_OMITTED_METADATA_KEY: True}, None),
-        ({"trace_id": "trace-abc", "session_id": "chain-1", SESSION_ID_OMITTED_METADATA_KEY: True}, "chain-1"),
+        (
+            {
+                "trace_id": "trace-abc",
+                "session_id": "chain-1",
+                SESSION_ID_OMITTED_METADATA_KEY: True,
+            },
+            "chain-1",
+        ),
     ],
 )
 def test_get_logging_payload_reads_omit_decision_stamped_on_request(
     request_metadata: dict[str, object], expected: str | None
 ):
     """The pre-call stamp, not the live general_settings, decides the policy, so a config reload between
-    pre-call and spend logging cannot fabricate a session for a request accepted under `omit`."""
+    pre-call and spend logging cannot fabricate a session for a request accepted under `omit`.
+    """
     with patch(  # test-quality-ok: proves log time ignores proxy config; general_settings is yaml, not an HTTP boundary
         "litellm.proxy.proxy_server.general_settings", {"missing_session_id": "generate"}
     ):
@@ -1073,7 +1303,12 @@ def test_large_request_no_truncation_threshold():
 
 @pytest.mark.parametrize(
     ("max_string_length_prompt_in_db", "stored_tail"),
-    [(0, "claude-sonnet-5-5"), (1, "claude-sonnet-5-5"), (-1, "laude-sonnet-5-5"), (-2, "aude-sonnet-5-5")],
+    [
+        (0, "claude-sonnet-5-5"),
+        (1, "claude-sonnet-5-5"),
+        (-1, "laude-sonnet-5-5"),
+        (-2, "aude-sonnet-5-5"),
+    ],
 )
 def test_a_limit_under_two_keeps_mains_tail_after_the_marker(max_string_length_prompt_in_db: int, stored_tail: str):
     sanitized: Final = _sanitize_request_body_for_spend_logs_payload(
@@ -1692,7 +1927,8 @@ _GITHUB_TOKEN: Final = "ghp_" + "a1B2c3D4e5" * 3 + "F6g7H8"
 
 
 @pytest.mark.parametrize(
-    "prefix,serialized", (("\u2022", True), ("\u00e9", True), ("\U0001f600", True), ("\u2022", False))
+    "prefix,serialized",
+    (("\u2022", True), ("\u00e9", True), ("\U0001f600", True), ("\u2022", False)),
 )
 def test_payload_masks_tokens_after_json_unicode_escapes(
     monkeypatch: pytest.MonkeyPatch, prefix: str, serialized: bool
@@ -2130,14 +2366,22 @@ _OVERLONG_MODEL: Final = "m" * (MAX_SPEND_LOG_MODEL_NAME_LENGTH + 1)
             ValueError("Upstream passthrough request failed with status 404"),
             UNKNOWN_MODEL_SPEND_LOG_MODEL,
         ),
-        (_OVERLONG_MODEL, ValueError("provider timed out"), UNKNOWN_MODEL_SPEND_LOG_MODEL),
+        (
+            _OVERLONG_MODEL,
+            ValueError("provider timed out"),
+            UNKNOWN_MODEL_SPEND_LOG_MODEL,
+        ),
         (
             "gpt-5.2",
             ProxyModelNotFoundError(route="acompletion", model_name="gpt-5.2"),
             UNKNOWN_MODEL_SPEND_LOG_MODEL,
         ),
         ("gpt-5.2", ValueError("provider timed out"), "gpt-5.2"),
-        (_BEDROCK_INFERENCE_PROFILE_ARN, ValueError("provider timed out"), _BEDROCK_INFERENCE_PROFILE_ARN),
+        (
+            _BEDROCK_INFERENCE_PROFILE_ARN,
+            ValueError("provider timed out"),
+            _BEDROCK_INFERENCE_PROFILE_ARN,
+        ),
         (
             "MCP: deepwiki-ask_question",
             ValueError("Content blocked: keyword 'confidential' detected"),
@@ -2189,7 +2433,10 @@ def test_get_logging_payload_replaces_a_non_string_model_with_the_placeholder(
 @pytest.mark.parametrize(
     ("metadata", "response_obj"),
     [
-        ({"user_api_key": "sk-test"}, litellm.ModelResponse(id="chatcmpl-test", choices=[])),
+        (
+            {"user_api_key": "sk-test"},
+            litellm.ModelResponse(id="chatcmpl-test", choices=[]),
+        ),
         (
             {
                 "user_api_key": "sk-test",
@@ -2225,9 +2472,16 @@ def test_get_logging_payload_keeps_a_whitespace_model_name_on_success_or_a_route
 @pytest.mark.parametrize(
     ("metadata", "expected_stored_model"),
     [
-        ({"user_api_key": "sk-test", "status": "failure"}, UNKNOWN_MODEL_SPEND_LOG_MODEL),
         (
-            {"user_api_key": "sk-test", "status": "failure", "model_info": {"id": "routed-deployment"}},
+            {"user_api_key": "sk-test", "status": "failure"},
+            UNKNOWN_MODEL_SPEND_LOG_MODEL,
+        ),
+        (
+            {
+                "user_api_key": "sk-test",
+                "status": "failure",
+                "model_info": {"id": "routed-deployment"},
+            },
             _RAW_MODEL_WITH_PROMPT,
         ),
     ],
@@ -2350,7 +2604,13 @@ def _router_serving_only_a_wildcard() -> litellm.Router:
 
 
 @pytest.mark.parametrize(
-    ("requested_model", "llm_router", "expected_model", "expected_model_group", "expected_error_message"),
+    (
+        "requested_model",
+        "llm_router",
+        "expected_model",
+        "expected_model_group",
+        "expected_error_message",
+    ),
     [
         (
             _WHITESPACE_MODEL_GROUP,
@@ -2485,7 +2745,10 @@ _TRUNCATION_MARKER_TEXT: Final = (
 @pytest.mark.parametrize(
     ("error_text", "expected"),
     [
-        (f"Invalid model {_RAW_MODEL_WITH_PROMPT}", f"Invalid model {UNKNOWN_MODEL_SPEND_LOG_MODEL}"),
+        (
+            f"Invalid model {_RAW_MODEL_WITH_PROMPT}",
+            f"Invalid model {UNKNOWN_MODEL_SPEND_LOG_MODEL}",
+        ),
         (
             f"OpenAIException - {{'message': {_RAW_MODEL_WITH_PROMPT!r}}}",
             f"OpenAIException - {{'message': '{UNKNOWN_MODEL_SPEND_LOG_MODEL}'}}",
@@ -3264,10 +3527,10 @@ def test_sanitize_guardrail_information_redacts_all_prompt_carrying_fields_when_
 
     assert result is not None
     entry = result[0]
-    assert entry["guardrail_request"] == REDACTED_BY_LITELM_STRING
-    assert entry["guardrail_response"] == REDACTED_BY_LITELM_STRING
-    assert entry["match_details"] == REDACTED_BY_LITELM_STRING
-    assert entry["classification"] == REDACTED_BY_LITELM_STRING
+    assert entry["guardrail_request"] is None
+    assert entry["guardrail_response"] is None
+    assert entry["match_details"] is None
+    assert entry["classification"] is None
     assert entry["guardrail_name"] == "demo-echo-guard"
     assert entry["guardrail_status"] == "success"
     assert entry["guardrail_action"] == "NONE"
@@ -3313,8 +3576,8 @@ def test_sanitize_guardrail_information_redacts_prompt_fields_when_flag_false(
     assert result is not None
     assert len(result) == 1
     entry = result[0]
-    assert entry["guardrail_request"] == REDACTED_BY_LITELM_STRING
-    assert entry["guardrail_response"] == REDACTED_BY_LITELM_STRING
+    assert entry["guardrail_request"] is None
+    assert entry["guardrail_response"] is None
     assert entry["guardrail_name"] == "demo-echo-guard"
     assert entry["guardrail_provider"] == "custom"
     assert entry["guardrail_mode"] == "pre_call"
@@ -3365,7 +3628,7 @@ def test_sanitize_guardrail_information_preserves_guardrail_usage_when_flag_fals
 
     assert result is not None
     entry = result[0]
-    assert entry["guardrail_response"] == REDACTED_BY_LITELM_STRING
+    assert entry["guardrail_response"] is None
     assert entry["guardrail_usage"] == {"topicPolicyUnits": 1, "contentPolicyUnits": 1, "wordPolicyUnits": 0}
 
 
@@ -3424,7 +3687,7 @@ def test_sanitize_guardrail_information_normalizes_bare_dict_input(mock_should_s
     assert isinstance(result, list)
     assert len(result) == 1
     entry = result[0]
-    assert entry["guardrail_response"] == REDACTED_BY_LITELM_STRING
+    assert entry["guardrail_response"] is None
     assert entry["guardrail_name"] == "xecguard"
     assert entry["guardrail_status"] == "success"
     assert entry["start_time"] == 1.0
@@ -3446,7 +3709,7 @@ def test_sanitize_guardrail_information_drops_non_dict_items_in_list(mock_should
 
     result = _sanitize_guardrail_information_for_spend_logs(mixed_input)
 
-    assert result == [{"guardrail_name": "x", "guardrail_response": REDACTED_BY_LITELM_STRING}]
+    assert result == [{"guardrail_name": "x", "guardrail_response": None}]
 
 
 @patch("litellm.proxy.spend_tracking.spend_tracking_utils.should_store_prompts_and_responses_in_spend_logs")
@@ -3471,7 +3734,7 @@ def test_sanitize_guardrail_information_preserves_absent_prompt_fields(mock_shou
     assert result is not None
     entry = result[0]
     assert "guardrail_request" not in entry
-    assert entry["guardrail_response"] == REDACTED_BY_LITELM_STRING
+    assert entry["guardrail_response"] is None
     assert entry["guardrail_name"] == "demo-echo-guard"
     assert entry["guardrail_status"] == "success"
 
@@ -3517,10 +3780,189 @@ def test_get_logging_payload_redacts_guardrail_prompt_fields_when_flag_false():
 
     metadata_result = json.loads(payload["metadata"])
     stored = metadata_result["guardrail_information"][0]
-    assert stored["guardrail_request"] == REDACTED_BY_LITELM_STRING
-    assert stored["guardrail_response"] == REDACTED_BY_LITELM_STRING
+    assert stored["guardrail_request"] is None
+    assert stored["guardrail_response"] is None
     assert stored["guardrail_name"] == "demo-echo-guard"
     assert stored["guardrail_status"] == "success"
+
+
+_PASSED_CONTENT_FILTER_ENTRY: Final[dict[str, object]] = {
+    "guardrail_name": "api-key-regex",
+    "guardrail_provider": "litellm_content_filter",
+    "guardrail_status": "success",
+    "guardrail_response": [],
+    "match_details": None,
+    "masked_entity_count": {},
+    "patterns_checked": 1,
+}
+_MASKED_CONTENT_FILTER_ENTRY: Final[dict[str, object]] = {
+    "guardrail_name": "api-key-mask",
+    "guardrail_provider": "litellm_content_filter",
+    "guardrail_status": "success",
+    "guardrail_response": [{"type": "pattern", "pattern_name": "aws_access_key", "action": "MASK"}],
+    "match_details": [{"type": "pattern", "snippet": "AKIA", "action_taken": "MASK"}],
+    "masked_entity_count": {"aws_access_key": 1},
+}
+_MASKED_CONTENT_FILTER_ENTRY_STORED: Final[dict[str, object]] = {
+    **_MASKED_CONTENT_FILTER_ENTRY,
+    "guardrail_response": None,
+    "match_details": None,
+}
+_PROMPTS_NOT_STORED: Final[dict[str, object]] = {"store_prompts_in_spend_logs": False}
+
+
+@pytest.mark.parametrize(
+    "empty_fields",
+    [
+        {"guardrail_response": [], "match_details": None},
+        {"guardrail_request": "", "guardrail_response": {}, "match_details": [], "classification": None},
+        {"guardrail_request": None, "guardrail_response": "", "classification": {}},
+        {"guardrail_response": (), "match_details": ""},
+    ],
+)
+@patch("litellm.proxy.proxy_server.general_settings", _PROMPTS_NOT_STORED)
+def test_sanitize_guardrail_information_leaves_an_empty_prompt_field_as_it_is(
+    empty_fields: dict[str, object],
+) -> None:
+    entry: Final[dict[str, object]] = {
+        "guardrail_name": "api-key-regex",
+        "guardrail_status": "success",
+        **empty_fields,
+    }
+
+    assert _sanitize_guardrail_information_for_spend_logs([entry]) == [entry]
+
+
+@pytest.mark.parametrize("held", [0, 0.0, False, " ", [None], {"": None}])
+@patch("litellm.proxy.proxy_server.general_settings", _PROMPTS_NOT_STORED)
+def test_sanitize_guardrail_information_stores_none_for_a_prompt_field_that_holds_any_value(held: object) -> None:
+    entry: Final[dict[str, object]] = {
+        "guardrail_name": "classifier",
+        "classification": held,
+        "guardrail_response": held,
+    }
+
+    assert _sanitize_guardrail_information_for_spend_logs([entry]) == [
+        {
+            "guardrail_name": "classifier",
+            "classification": None,
+            "guardrail_response": None,
+        }
+    ]
+
+
+class _FieldlessVerdict(BaseModel, frozen=True):
+    pass
+
+
+class _UndumpableVerdict(BaseModel, frozen=True):
+    verdict: str = "flagged"
+
+    def model_dump(self, **_: object) -> dict[str, object]:
+        raise RuntimeError("dump boom")
+
+
+class _UnprintableVerdict:
+    def __str__(self) -> str:
+        raise RuntimeError("str boom")
+
+
+@pytest.mark.parametrize(
+    ("value", "stored"),
+    [
+        (set(), []),
+        ("\x00", ""),
+        ("\x00\x00", ""),
+        ({1: "x"}, {}),
+        (_FieldlessVerdict(), {}),
+        ({"a"}, None),
+        ("\x00a", None),
+        ({1: "x", "k": "v"}, None),
+        (frozenset(), None),
+        ([set()], None),
+        ((0,), None),
+        (b"", None),
+    ],
+)
+@patch("litellm.proxy.proxy_server.general_settings", _PROMPTS_NOT_STORED)
+def test_sanitize_guardrail_information_stores_what_the_native_row_builder_stores(
+    value: object, stored: object
+) -> None:
+    entry: Final[dict[str, object]] = {"guardrail_name": "vendor", "guardrail_response": value}
+    native_input: Final = safe_json_structure(value)
+
+    result: Final = _sanitize_guardrail_information_for_spend_logs([entry])
+
+    assert result == [{"guardrail_name": "vendor", "guardrail_response": stored}]
+    assert stored == (native_input if native_input in ("", [], {}) else None)
+
+
+@pytest.mark.parametrize("value", [_UndumpableVerdict(), _UnprintableVerdict(), {1, "a"}])
+@patch("litellm.proxy.proxy_server.general_settings", _PROMPTS_NOT_STORED)
+def test_sanitize_guardrail_information_stores_none_for_a_value_with_no_json_form(value: object) -> None:
+    entry: Final[dict[str, object]] = {"guardrail_name": "vendor", "match_details": value}
+
+    assert _sanitize_guardrail_information_for_spend_logs([entry]) == [
+        {"guardrail_name": "vendor", "match_details": None}
+    ]
+
+
+@patch("litellm.proxy.proxy_server.general_settings", _PROMPTS_NOT_STORED)
+def test_sanitize_guardrail_information_does_not_walk_a_large_value() -> None:
+    class _FirstKeyOnlyDict(dict[str, object]):
+        def __iter__(self) -> Iterator[str]:
+            yield from itertools.islice(super().__iter__(), 1)
+            raise AssertionError("the value was walked past its first key")
+
+    large: Final = _FirstKeyOnlyDict({f"k{index}": "v" for index in range(1000)})
+
+    result: Final = _sanitize_guardrail_information_for_spend_logs([{"guardrail_response": large}])
+
+    assert result == [{"guardrail_response": None}]
+
+
+@patch("litellm.proxy.proxy_server.general_settings", _PROMPTS_NOT_STORED)
+def test_sanitize_guardrail_information_blanks_only_the_fields_and_entries_that_hold_a_value() -> None:
+    half_empty: Final[dict[str, object]] = {
+        "guardrail_name": "echo",
+        "guardrail_request": {"text": "secret"},
+        "guardrail_response": [],
+    }
+
+    result: Final = _sanitize_guardrail_information_for_spend_logs(
+        [_PASSED_CONTENT_FILTER_ENTRY, _MASKED_CONTENT_FILTER_ENTRY, half_empty, _PASSED_CONTENT_FILTER_ENTRY]
+    )
+
+    assert result == [
+        _PASSED_CONTENT_FILTER_ENTRY,
+        _MASKED_CONTENT_FILTER_ENTRY_STORED,
+        {"guardrail_name": "echo", "guardrail_request": None, "guardrail_response": []},
+        _PASSED_CONTENT_FILTER_ENTRY,
+    ]
+
+
+@patch("litellm.proxy.proxy_server.master_key", "sk-master")
+@patch("litellm.proxy.proxy_server.general_settings", _PROMPTS_NOT_STORED)
+def test_get_logging_payload_writes_no_marker_for_any_guardrail_run() -> None:
+    kwargs: Final[dict[str, object]] = {
+        "model": "gpt-4o-mini",
+        "litellm_call_id": "test-call-id",
+        "litellm_params": {
+            "metadata": {
+                "user_api_key": "test-key",
+                "standard_logging_guardrail_information": [_PASSED_CONTENT_FILTER_ENTRY, _MASKED_CONTENT_FILTER_ENTRY],
+            },
+            "proxy_server_request": {},
+        },
+    }
+    now: Final = datetime.datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    payload: Final = get_logging_payload(kwargs=kwargs, response_obj={}, start_time=now, end_time=now)
+
+    assert json.loads(payload["metadata"])["guardrail_information"] == [
+        _PASSED_CONTENT_FILTER_ENTRY,
+        _MASKED_CONTENT_FILTER_ENTRY_STORED,
+    ]
 
 
 def test_get_logging_payload_guardrail_info_when_no_standard_logging_payload():
@@ -4739,10 +5181,13 @@ def test_new_spend_logs_always_have_an_explicit_roi_estimator_marker(
     ],
 )
 def test_get_logging_payload_records_used_client_oauth_token_for_the_selected_provider(
-    client_sent_oauth_token: bool | None, custom_llm_provider: str, expected: bool | None
+    client_sent_oauth_token: bool | None,
+    custom_llm_provider: str,
+    expected: bool | None,
 ):
     """The client's OAuth bearer is only forwarded to an Anthropic deployment, so a request that
-    the router sent to Bedrock or Vertex paid with the configured key and must not read true."""
+    the router sent to Bedrock or Vertex paid with the configured key and must not read true.
+    """
     request_metadata = (
         {"user_agent": "claude-cli/2.1.0"}
         if client_sent_oauth_token is None
@@ -4766,11 +5211,17 @@ def test_get_logging_payload_records_used_client_oauth_token_for_the_selected_pr
     "litellm_params, expected",
     [
         (
-            {"metadata": {"used_client_oauth_token": True}, "litellm_metadata": {"user_api_key_hash": "guardrail"}},
+            {
+                "metadata": {"used_client_oauth_token": True},
+                "litellm_metadata": {"user_api_key_hash": "guardrail"},
+            },
             True,
         ),
         (
-            {"metadata": {"used_client_oauth_token": True}, "litellm_metadata": {"used_client_oauth_token": False}},
+            {
+                "metadata": {"used_client_oauth_token": True},
+                "litellm_metadata": {"used_client_oauth_token": False},
+            },
             False,
         ),
     ],
@@ -4926,7 +5377,9 @@ def test_get_logging_payload_uses_recovered_combined_usage_on_failure():
 
 
 def _fallback_after_a_failed_follow_up(
-    cache_hit: bool, request_params: Mapping[str, object] = MappingProxyType({})
+    cache_hit: bool,
+    request_params: Mapping[str, object] = MappingProxyType({}),
+    served_cost: float | None = 0.1,
 ):
     from litellm.litellm_core_utils.hidden_params import set_hidden_param
     from litellm.litellm_core_utils.litellm_logging import Logging
@@ -4949,7 +5402,7 @@ def _fallback_after_a_failed_follow_up(
         optional_params=dict(request_params),
     )
     fallback: Final = ModelResponse(id="fallback", usage=Usage(prompt_tokens=3, completion_tokens=1, total_tokens=4))
-    set_hidden_param(fallback, "response_cost", 0.1)
+    set_hidden_param(fallback, "response_cost", served_cost)
     logger.record_served_rounds_for_failure(((Usage(prompt_tokens=5, completion_tokens=2, total_tokens=7), 0.4),))
     logger.carry_failed_attempt_usage()
     logger.model_call_details["cache_hit"] = cache_hit
@@ -4967,6 +5420,17 @@ def test_success_row_bills_a_failed_follow_ups_cost_and_tokens(cache_hit: bool, 
     )
 
     assert payload["spend"] == pytest.approx(own_cost + 0.4)
+    assert (payload["prompt_tokens"], payload["completion_tokens"], payload["total_tokens"]) == (3 + 5, 1 + 2, 4 + 7)
+
+
+def test_success_row_keeps_a_failed_attempts_charge_when_the_served_answer_has_no_price():
+    logger, fallback, _, now = _fallback_after_a_failed_follow_up(False, served_cost=None)
+
+    payload: Final = get_logging_payload(
+        kwargs=logger.model_call_details, response_obj=fallback, start_time=now, end_time=now
+    )
+
+    assert payload["spend"] == pytest.approx(0.4)
     assert (payload["prompt_tokens"], payload["completion_tokens"], payload["total_tokens"]) == (3 + 5, 1 + 2, 4 + 7)
 
 
@@ -5117,9 +5581,12 @@ def test_get_logging_payload_cache_hit_keeps_raw_litellm_call_id():
 
 
 @pytest.mark.parametrize("cached", [True, False])
-def test_get_logging_payload_gives_a_response_served_from_the_cache_a_unique_request_id(cached: bool):
+def test_get_logging_payload_gives_a_response_served_from_the_cache_a_unique_request_id(
+    cached: bool,
+):
     """A parent call that returns an internal sub-call's cached response reuses the cached response's id,
-    and SpendLogs skips a duplicate request_id, so the row would be dropped unless its id is made unique."""
+    and SpendLogs skips a duplicate request_id, so the row would be dropped unless its id is made unique.
+    """
     from litellm.litellm_core_utils.hidden_params import set_hidden_params
 
     response_obj: Final = litellm.ModelResponse(
@@ -5372,7 +5839,7 @@ def test_sanitize_guardrail_information_preserves_headroom_compression_token_sta
         "tokens_saved": 600,
         "compression_ratio": 0.4,
     }
-    assert result[1]["guardrail_response"] == REDACTED_BY_LITELM_STRING
+    assert result[1]["guardrail_response"] is None
 
 
 @pytest.mark.asyncio
@@ -5637,22 +6104,19 @@ def test_get_spend_logs_id_prefers_the_response_id_for_batch_and_file_calls(call
     assert get_spend_logs_id(call_type, {"id": "batch_abc123"}, {"litellm_call_id": "call-id-1"}) == expected
 
 
-@pytest.mark.parametrize("status_call_type", ["avideo_status", "video_status"])
 @pytest.mark.parametrize(
-    ("response_cost", "status_id"),
+    ("status_call_type", "response_cost", "status_id"),
     [
-        (0.42, "video_abc_video_cost"),
-        (0.0, "video_abc"),
-        (None, "video_abc"),
-        (float("nan"), "video_abc"),
+        ("avideo_status", 0.42, "video_abc_video_cost"),
+        ("video_status", 0.42, "video_abc_video_cost"),
+        ("avideo_status", 0.0, "video_abc_video_status"),
+        ("video_status", None, "video_abc_video_status"),
+        ("avideo_status", float("nan"), "video_abc_video_status"),
     ],
-    ids=["charged", "free", "unpriced", "non_finite"],
 )
-def test_get_logging_payload_gives_only_a_charged_video_poll_a_row_of_its_own(status_call_type, response_cost, status_id):
-    """A custom provider charges the video on the poll that sees it completed, so that poll needs
-    a row apart from the create row, which answers with the same video id and would drop it on the
-    skip_duplicates insert. A poll that charges nothing keeps the bare id, so it still lands on the
-    create row and adds no row of its own."""
+def test_get_logging_payload_keeps_every_video_poll_off_the_create_row(status_call_type, response_cost, status_id):
+    """A poll answers with the create's video id, and the skip_duplicates insert keeps whichever row
+    lands first, so a poll sharing the create's id drops the create row and its spend (#55740)."""
     from litellm.types.videos.main import VideoObject
 
     video = VideoObject(id="video_abc", object="video", status="completed")
@@ -5669,7 +6133,10 @@ def test_get_logging_payload_gives_only_a_charged_video_poll_a_row_of_its_own(st
             start_time=datetime.datetime.now(timezone.utc),
             end_time=datetime.datetime.now(timezone.utc),
         )
-        for call_type, call_id, cost in (("avideo_generation", "call-1", 0.42), (status_call_type, "call-2", response_cost))
+        for call_type, call_id, cost in (
+            ("avideo_generation", "call-1", 0.42),
+            (status_call_type, "call-2", response_cost),
+        )
     )
 
     assert create["request_id"] == "video_abc"
@@ -5679,7 +6146,8 @@ def test_get_logging_payload_gives_only_a_charged_video_poll_a_row_of_its_own(st
 @pytest.mark.parametrize(("response_cost", "pays_the_job"), [(0.01, False), (0.43, True)])
 def test_a_video_poll_that_pays_only_its_guardrail_gets_a_row_of_its_own(response_cost, pays_the_job):
     """A guardrail charges every poll, so a poll paying only that must neither land on the create row
-    nor take the row the video's own charge goes on, either of which the skip_duplicates insert drops."""
+    nor take the row the video's own charge goes on, either of which the skip_duplicates insert drops.
+    """
     kwargs = {
         "litellm_call_id": "poll-call-id",
         "response_cost": response_cost,
@@ -5806,7 +6274,8 @@ def test_get_spend_logs_id_separates_distinct_batches_whose_bodies_were_both_red
 def test_a_background_response_billing_event_writes_a_row_apart_from_the_read_that_fetched_it():
     """The one billing event of a background response logs the body a read just fetched, so both
     carry the same response id. Spend logs keep one row per request id, so the billing event must
-    key its row apart from the read's, or the charge reaches the key and no row ever shows it."""
+    key its row apart from the read's, or the charge reaches the key and no row ever shows it.
+    """
     response: Final = {"id": "resp_shared", "object": "response", "status": "completed", "background": True}
     read_metadata: Final = {"user_api_key": "test-key", MANAGED_BACKGROUND_RESPONSE_METADATA_KEY: True}
     billing_metadata: Final = {
@@ -5849,9 +6318,12 @@ def test_a_read_or_cancel_row_carries_the_id_its_callbacks_logged(call_type: str
 
 
 @pytest.mark.parametrize("forged_marker", [True, BackgroundResponseSettlement.SETTLES.value])
-def test_a_request_body_cannot_move_its_spend_row_onto_a_background_settlement_id(forged_marker):
+def test_a_request_body_cannot_move_its_spend_row_onto_a_background_settlement_id(
+    forged_marker,
+):
     """A failed call logs its raw request body as kwargs, so a body field named like the settlement
-    marker must not give the failure row the id a background response's billing row owns."""
+    marker must not give the failure row the id a background response's billing row owns.
+    """
     request_body: Final = {
         "model": "gpt-5.4-mini",
         "input": "hi",
@@ -6222,6 +6694,143 @@ def test_get_logging_payload_drops_a_client_model_group_that_is_not_a_string(cli
     assert payload["model_group"] == ""
 
 
+_CATALOG_MODEL: Final = "gemini-3-flash-preview"
+_ATTRIBUTION_TIME: Final = datetime.datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+
+@pytest.fixture(params=[True, False], ids=["ledger", "legacy"])
+def spend_log_writer(request: pytest.FixtureRequest) -> Iterator[None]:
+    forget: Final = capture_spend_logs_ledger_setting({"use_spend_logs_ledger": request.param})
+    yield
+    forget()
+
+
+def _attribution_row(
+    request_metadata: Mapping[str, object],
+    payload_fields: Mapping[str, object],
+    requested_model: str = _CATALOG_MODEL,
+    response_obj: object = None,
+) -> SpendLogsPayload:
+    standard_logging_object: Final = {
+        **_make_standard_logging_payload_with_usage_object(usage_object={}),
+        "call_type": "agenerate_content",
+        "model": requested_model,
+        "model_group": "",
+        "model_id": "",
+        "custom_llm_provider": "vertex_ai",
+        "model_map_information": {"model_map_key": _CATALOG_MODEL, "model_map_value": None},
+        "hidden_params": {"model_id": "vertex-deployment"},
+        **payload_fields,
+    }
+    return get_logging_payload(
+        kwargs={
+            "model": requested_model,
+            "call_type": "agenerate_content",
+            "litellm_params": {"metadata": {"user_api_key": "test-key", **request_metadata}},
+            "standard_logging_object": standard_logging_object,
+        },
+        response_obj={"id": "resp-attribution"} if response_obj is None else response_obj,
+        start_time=_ATTRIBUTION_TIME,
+        end_time=_ATTRIBUTION_TIME,
+    )
+
+
+@pytest.mark.usefixtures("spend_log_writer")
+@pytest.mark.parametrize(
+    "request_metadata,payload_fields,expected",
+    [
+        pytest.param({}, {}, (_CATALOG_MODEL, "vertex-deployment"), id="no_router_attribution"),
+        pytest.param(
+            {"model_group": "configured-group", "model_info": {"id": "configured-id"}},
+            {"model_group": "payload-group", "model_id": "payload-id"},
+            ("configured-group", "configured-id"),
+            id="request_metadata_wins",
+        ),
+        pytest.param(
+            {},
+            {"model_group": "payload-group", "model_id": "payload-id"},
+            ("payload-group", "payload-id"),
+            id="payload_attribution_wins",
+        ),
+        pytest.param(
+            {"model_group": "configured-group"}, {}, ("configured-group", "vertex-deployment"), id="only_group_known"
+        ),
+        pytest.param({}, {"model_id": "payload-id"}, (_CATALOG_MODEL, "payload-id"), id="only_id_known"),
+        pytest.param(
+            {"model_group": 7},
+            {"model_group": ["payload-group"]},
+            (_CATALOG_MODEL, "vertex-deployment"),
+            id="non_string_router_group_on_success",
+        ),
+        pytest.param(
+            {},
+            {
+                "model_map_information": {"model_map_key": "", "model_map_value": None},
+                "hidden_params": {"model_id": ""},
+            },
+            ("", ""),
+            id="empty_fallbacks",
+        ),
+        pytest.param(
+            {},
+            {"model_map_information": {"model_map_key": 7, "model_map_value": None}, "hidden_params": {"model_id": 7}},
+            ("", ""),
+            id="non_string_fallbacks",
+        ),
+        pytest.param(
+            {},
+            {"model_map_information": _CATALOG_MODEL, "hidden_params": {}},
+            ("", ""),
+            id="malformed_catalog_and_missing_deployment",
+        ),
+    ],
+)
+def test_get_logging_payload_fills_success_attribution_from_catalog_and_deployment(
+    request_metadata: Mapping[str, object],
+    payload_fields: Mapping[str, object],
+    expected: tuple[str, str],
+):
+    row: Final = _attribution_row(request_metadata, payload_fields)
+
+    assert (row["model_group"], row["model_id"]) == expected
+
+
+@pytest.mark.usefixtures("spend_log_writer")
+def test_get_logging_payload_leaves_failed_request_attribution_empty_without_router_values():
+    row: Final = _attribution_row({"status": "failure"}, {"status": "failure"}, response_obj=ValueError("timed out"))
+
+    assert (row["model"], row["model_group"], row["model_id"]) == (_CATALOG_MODEL, "", "")
+
+
+@pytest.mark.usefixtures("spend_log_writer")
+@pytest.mark.parametrize(
+    "requested_model,failure",
+    [
+        pytest.param(
+            "please summarize my secret notes",
+            ValueError("provider timed out"),
+            id="prompt_shaped_failure",
+        ),
+        pytest.param(
+            _CATALOG_MODEL,
+            ProxyModelNotFoundError(route="agenerate_content", model_name=_CATALOG_MODEL),
+            id="rejected_as_unknown_model",
+        ),
+    ],
+)
+def test_get_logging_payload_keeps_placeholdered_rows_free_of_catalog_attribution(
+    requested_model: str, failure: Exception
+):
+    row: Final = _attribution_row(
+        {"status": "failure"},
+        {"status": "failure", "model": None, "model_map_information": {"model_map_key": requested_model}},
+        requested_model=requested_model,
+        response_obj=failure,
+    )
+
+    assert (row["model"], row["model_group"], row["model_id"]) == (UNKNOWN_MODEL_SPEND_LOG_MODEL, "", "")
+
+
 def test_get_logging_payload_router_rejected_request_without_router_leaves_provider_empty():
     assert _router_rejected_failure_payload("openai-group", None)["custom_llm_provider"] == ""
 
@@ -6473,7 +7082,8 @@ def test_redact_logged_api_key_bearer_sha256_without_flag_is_hashed():
 
 def test_autorouter_savings_flow_from_logging_payload_into_spend_log_metadata():
     """The figure the logging path computed is what the spend writer reads back, so it
-    is threaded from the StandardLoggingPayload like cost_breakdown, never re-derived."""
+    is threaded from the StandardLoggingPayload like cost_breakdown, never re-derived.
+    """
     payload = get_logging_payload(
         kwargs={
             "model": "gpt-4o-mini",
@@ -6789,7 +7399,8 @@ def test_router_metadata_absent_without_internal_router_model_flag():
 def test_caller_forged_router_metadata_is_discarded(bucket):
     """The raw request bucket is client-writable and _get_spend_logs_metadata projects
     every SpendLogsMetadata key from it, so the server-derived value must overwrite
-    unconditionally or a caller could plant router provenance the router never produced."""
+    unconditionally or a caller could plant router provenance the router never produced.
+    """
     payload = get_logging_payload(
         kwargs={
             "model": "gpt-4o-mini",
@@ -7671,12 +8282,16 @@ def test_spend_logs_payload(model_id: str | None):
     expected_metadata_keys: Final = SpendLogsMetadata.__annotations__.keys() - {
         "is_silent_experiment",
         "upstream_provider",
+        "route_call_type",
         "user_api_key_customer_org_id",
         "user_api_key_customer_org_alias",
         "user_api_key_customer_team_id",
         "user_api_key_customer_team_alias",
         "user_api_key_customer_member_id",
         "user_api_key_customer_member_alias",
+        "user_api_key_app_id",
+        "user_api_key_app_alias",
+        "user_api_key_app_group_id",
     }
 
     assert "metadata" in payload
@@ -7909,6 +8524,20 @@ _STATELESS_CASES: Final[tuple[tuple[dict[str, object], dict[str, object]], ...]]
     ),
     (
         {
+            "input": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "Is this a duplicate charge?"},
+                        {"type": "input_json", "data": {"charges": [49, 49]}},
+                    ],
+                }
+            ]
+        },
+        {"input": _user_turn("Is this a duplicate charge?\n[json omitted]")},
+    ),
+    (
+        {
             "messages": [
                 {
                     "role": "user",
@@ -8044,18 +8673,30 @@ def _stored_request_with_payload(body: Mapping[str, object], standard_payload: M
     ("standard_payload", "expected"),
     [
         (
-            {"call_type": "aresponses", "response": {"choices": [{"message": {"content": "bridged answer"}}]}},
+            {
+                "call_type": "aresponses",
+                "response": {"choices": [{"message": {"content": "bridged answer"}}]},
+            },
             _BRIDGED_RESPONSES_BODY,
         ),
         (
-            {"call_type": "aresponses", "response": {"object": "response", "output": []}},
+            {
+                "call_type": "aresponses",
+                "response": {"object": "response", "output": []},
+            },
             {"model": "claude", "input": _user_turn("latest")},
         ),
         (
-            {"call_type": "acompletion", "response": {"choices": [{"message": {"content": "chat answer"}}]}},
+            {
+                "call_type": "acompletion",
+                "response": {"choices": [{"message": {"content": "chat answer"}}]},
+            },
             {"model": "claude", "input": _user_turn("latest")},
         ),
-        ({"call_type": "aresponses", "response": None}, {"model": "claude", "input": _user_turn("latest")}),
+        (
+            {"call_type": "aresponses", "response": None},
+            {"model": "claude", "input": _user_turn("latest")},
+        ),
     ],
 )
 def test_latest_turn_mode_keeps_the_whole_request_of_a_responses_turn_served_by_the_chat_bridge(
@@ -8496,8 +9137,16 @@ _PLANTED_MARKER: Final = (
             _PLANTED_MARKER + "a" * (345 - len(_PLANTED_MARKER)) + " REDACTED_BY_LITELM",
             "REDACTED_BY_LITELM " + "c" * 640,
         ),
-        ("a" * 346 + " cafe:beef " + "b" * 2000 + " deadbeef " + "c" * 646, "a" * 346 + " caf", "eef " + "c" * 646),
-        ("0123456789abcdef" * 200, ("0123456789abcdef" * 22)[:350], ("0123456789abcdef" * 41)[-650:]),
+        (
+            "a" * 346 + " cafe:beef " + "b" * 2000 + " deadbeef " + "c" * 646,
+            "a" * 346 + " caf",
+            "eef " + "c" * 646,
+        ),
+        (
+            "0123456789abcdef" * 200,
+            ("0123456789abcdef" * 22)[:350],
+            ("0123456789abcdef" * 41)[-650:],
+        ),
         (
             "a" * 281 + " " + "ab1." * 17 + "b" * 2000 + " " + "1ba." * 17 + " " + "c" * 581,
             "a" * 281 + " " + "ab1." * 6 + "REDACTED_BY_LITELM",
@@ -8626,7 +9275,15 @@ def test_spend_row_sanitizes_the_session_failure_a_realtime_success_row_carries(
 
 
 @pytest.mark.parametrize(
-    "address", ["203.0.113.9", "2001:db8::9", "1:2:3:4:5:6:7:8", "1:2:3:4:5:6:7::", "::1:2:3:4:5:6:7", "fe80::1"]
+    "address",
+    [
+        "203.0.113.9",
+        "2001:db8::9",
+        "1:2:3:4:5:6:7:8",
+        "1:2:3:4:5:6:7::",
+        "::1:2:3:4:5:6:7",
+        "fe80::1",
+    ],
 )
 def test_failure_error_information_masks_every_ip_address_form_when_ip_logging_is_disabled(
     monkeypatch: pytest.MonkeyPatch, address: str
@@ -8653,10 +9310,16 @@ def test_failure_error_information_masks_every_ip_address_form_when_ip_logging_i
 @pytest.mark.parametrize(
     ("text", "stored"),
     [
-        ("connect to host:2001:db8::2 failed", "connect to host:REDACTED_BY_LITELM failed"),
+        (
+            "connect to host:2001:db8::2 failed",
+            "connect to host:REDACTED_BY_LITELM failed",
+        ),
         ("peer_2001:db8::2_tail", "peer_REDACTED_BY_LITELM_tail"),
         ("upstream 1:2:3:4:5:6:7:8:443 refused", "upstream REDACTED_BY_LITELM refused"),
-        ("upstream fe80::1:2:3:4:5:6:443 refused", "upstream REDACTED_BY_LITELM refused"),
+        (
+            "upstream fe80::1:2:3:4:5:6:443 refused",
+            "upstream REDACTED_BY_LITELM refused",
+        ),
         ("label cafe:1:2:3:4:5:6:7::", "label REDACTED_BY_LITELM"),
         ("label cafe:1:2:3:4:5:6:7:8:443", "label REDACTED_BY_LITELM"),
         ("socket_192.0.2.65 closed", "socket_REDACTED_BY_LITELM closed"),
@@ -8664,7 +9327,10 @@ def test_failure_error_information_masks_every_ip_address_form_when_ip_logging_i
             "at 2026-10-10T18:20:09 Error::Foo aa:bb:cc:dd:ee:ff 1203.0.113.9 qwen2.5.1.5",
             "at 2026-10-10T18:20:09 Error::Foo aa:bb:cc:dd:ee:ff 1203.0.113.9 qwen2.5.1.5",
         ),
-        ("IP 192.0.2.1.443 > 10.0.0.2.80: Flags [S]", "IP REDACTED_BY_LITELM.443 > REDACTED_BY_LITELM.80: Flags [S]"),
+        (
+            "IP 192.0.2.1.443 > 10.0.0.2.80: Flags [S]",
+            "IP REDACTED_BY_LITELM.443 > REDACTED_BY_LITELM.80: Flags [S]",
+        ),
     ],
 )
 def test_failure_error_information_masks_addresses_after_labels_and_before_ports(
@@ -8781,3 +9447,214 @@ def test_spend_log_metadata_retention_drops_accounting_inputs_it_was_not_told_to
     parsed: Final = json.loads(str(stored["metadata"]))
     assert "user_api_key_alias" not in parsed
     assert parsed == {"usage_object": metadata["usage_object"], "status": metadata["status"]}
+
+
+def _stored_spend_metadata(call_type: str, litellm_params: Mapping[str, object]) -> Mapping[str, object]:
+    payload: Final = get_logging_payload(
+        kwargs={
+            "model": "gpt-4o-mini",
+            "custom_llm_provider": "openai",
+            "call_type": call_type,
+            "litellm_call_id": "route-call-type-request",
+            "litellm_params": {**litellm_params},
+        },
+        response_obj=litellm.ModelResponse(
+            id="route-call-type-request",
+            model="gpt-4o-mini",
+            usage=litellm.Usage(prompt_tokens=1, completion_tokens=1, total_tokens=2),
+        ),
+        start_time=datetime.datetime(2026, 11, 2, tzinfo=timezone.utc),
+        end_time=datetime.datetime(2026, 11, 2, tzinfo=timezone.utc),
+    )
+    return json.loads(payload["metadata"])
+
+
+@pytest.mark.parametrize(
+    ("route", "route_call_type"),
+    [
+        ("/v1beta/models/gpt-4o-mini:generateContent", "agenerate_content"),
+        ("/models/gpt-4o-mini:generateContent", "agenerate_content"),
+        ("/v1beta/models/openai/gpt-4o-mini:generateContent", "agenerate_content"),
+        ("/v1beta/models/gpt-4o-mini:streamGenerateContent", "agenerate_content_stream"),
+        ("/models/gpt-4o-mini:streamGenerateContent", "agenerate_content_stream"),
+    ],
+)
+def test_adapter_completion_row_records_the_generate_content_route(route: str, route_call_type: str) -> None:
+    stored: Final = _stored_spend_metadata("acompletion", {"metadata": {"user_api_key_request_route": route}})
+    assert stored["route_call_type"] == route_call_type
+
+
+@pytest.mark.parametrize(
+    ("call_type", "metadata"),
+    [
+        ("acompletion", {"user_api_key_request_route": "/chat/completions"}),
+        ("acompletion", {"user_api_key_request_route": "/v1/chat/completions"}),
+        ("acompletion", {}),
+        ("agenerate_content", {"user_api_key_request_route": "/v1beta/models/gpt-4o-mini:generateContent"}),
+        (
+            "acompletion",
+            {
+                "user_api_key_request_route": "/v1beta/models/gpt-4o-mini:generateContent",
+                INTERNAL_CALL_ORIGIN_METADATA_KEY: "llm_as_a_judge",
+            },
+        ),
+        ("acompletion", {"user_api_key_request_route": "/chat/completions", "route_call_type": "agenerate_content"}),
+        ("acompletion", {"route_call_type": "agenerate_content_stream"}),
+    ],
+)
+def test_row_outside_the_adapter_path_has_no_route_call_type(call_type: str, metadata: Mapping[str, object]) -> None:
+    assert "route_call_type" not in _stored_spend_metadata(call_type, {"metadata": metadata})
+
+
+@pytest.mark.asyncio
+async def test_client_metadata_cannot_attribute_a_chat_request_to_generate_content() -> None:
+    forged: Final = {
+        "user_api_key_request_route": "/v1beta/models/gpt-4o-mini:generateContent",
+        "route_call_type": "agenerate_content",
+    }
+    request: Final = MagicMock(spec=Request)
+    request.url = MagicMock()
+    request.url.__str__.return_value = "http://localhost/chat/completions"
+    request.method = "POST"
+    request.query_params = {}
+    request.headers = {"Content-Type": "application/json"}
+    request.client = MagicMock()
+    request.client.host = "127.0.0.1"
+    updated: Final = await add_litellm_data_to_request(
+        data={"model": "gpt-4o-mini", "metadata": {**forged}, "litellm_metadata": {**forged}},
+        request=request,
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", request_route="/chat/completions"),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+    stored: Final = _stored_spend_metadata(
+        "acompletion", {key: updated[key] for key in ("metadata", "litellm_metadata") if key in updated}
+    )
+    assert updated["metadata"]["user_api_key_request_route"] == "/chat/completions"
+    assert "route_call_type" not in stored
+
+
+def _prefix_hash_ids(count: int) -> list[str]:
+    return [f"hash-{index}" for index in range(count)]
+
+
+def _prefix_spend_row(
+    monkeypatch: pytest.MonkeyPatch,
+    spend_logs_metadata: Mapping[str, object],
+    usage: Mapping[str, int],
+    standard_logging_tokens: Mapping[str, int] | None = None,
+) -> SpendLogsPayload:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"use_spend_logs_ledger": False})
+    now: Final = datetime.datetime(2026, 1, 1, tzinfo=timezone.utc)
+    kwargs: Final[dict[str, object]] = {
+        "model": "gpt-4o-mini",
+        "call_type": "acompletion",
+        "response_cost": 0.125,
+        "litellm_params": {"metadata": {"status": "success", "spend_logs_metadata": dict(spend_logs_metadata)}},
+        **(
+            {
+                "standard_logging_object": {
+                    "metadata": {},
+                    "model_map_information": None,
+                    **dict(standard_logging_tokens),
+                }
+            }
+            if standard_logging_tokens is not None
+            else {}
+        ),
+    }
+    return get_logging_payload(kwargs, {"id": "chatcmpl-prefix", "usage": dict(usage)}, now, now)
+
+
+@pytest.mark.parametrize(
+    ("prompt_tokens", "hashes", "kept"),
+    [
+        (511, {"block_size": 512, "hash_ids": _prefix_hash_ids(1)}, True),
+        (512, {"block_size": 512, "hash_ids": _prefix_hash_ids(1)}, True),
+        (513, {"block_size": 512, "hash_ids": _prefix_hash_ids(2)}, True),
+        (1000, {"block_size": 512, "hash_ids": _prefix_hash_ids(2)}, True),
+        (1000, {"block_size": 512, "hash_ids": _prefix_hash_ids(3)}, False),
+        (1000, {"block_size": 512, "hash_ids": _prefix_hash_ids(1)}, False),
+        (516, {"block_size": 512, "hash_ids": _prefix_hash_ids(2)}, True),
+        (516, {"block_size": 512, "hash_ids": _prefix_hash_ids(1)}, False),
+        (1000, {"block_size": 256, "hash_ids": _prefix_hash_ids(4)}, True),
+        (512, {"block_size": "512", "hash_ids": _prefix_hash_ids(1)}, False),
+        (0, {"block_size": 512, "hash_ids": []}, False),
+    ],
+)
+def test_spend_row_keeps_prefix_hashes_only_when_they_match_stored_prompt_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+    prompt_tokens: int,
+    hashes: Mapping[str, object],
+    kept: bool,
+) -> None:
+    row: Final = _prefix_spend_row(
+        monkeypatch,
+        {"owner": "kept", "prefix_block_hashes": dict(hashes)},
+        {"prompt_tokens": prompt_tokens, "completion_tokens": 17, "total_tokens": prompt_tokens + 17},
+    )
+    stored: Final = json.loads(row["metadata"])
+    expected: Final = {
+        "owner": "kept",
+        **({"prefix_block_hashes": dict(hashes)} if kept else {"prefix_block_hashes_status": "token_count_mismatch"}),
+    }
+    assert stored["spend_logs_metadata"] == expected
+    assert stored["status"] == "success"
+    assert (row["prompt_tokens"], row["completion_tokens"], row["total_tokens"], row["spend"]) == (
+        prompt_tokens,
+        17,
+        prompt_tokens + 17,
+        0.125,
+    )
+
+
+def test_a_prefix_hash_mismatch_records_status_and_preserves_unrelated_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    usage: Final = {"prompt_tokens": 1000, "completion_tokens": 17, "total_tokens": 1017}
+    plain: Final = {"owner": "kept", "nested": {"plan": "original"}}
+    hashes: Final = {"block_size": 512, "hash_ids": _prefix_hash_ids(3)}
+    captured: Final = {**plain, "prefix_block_hashes": hashes, "prefix_block_hashes_status": "captured"}
+    dropped: Final = _prefix_spend_row(monkeypatch, captured, usage)
+    untouched: Final = _prefix_spend_row(monkeypatch, plain, usage)
+    assert json.loads(dropped["metadata"]) == {
+        **json.loads(untouched["metadata"]),
+        "spend_logs_metadata": {**plain, "prefix_block_hashes_status": "token_count_mismatch"},
+    }
+    assert (dropped["prompt_tokens"], dropped["completion_tokens"], dropped["total_tokens"]) == (1000, 17, 1017)
+    assert dropped["spend"] == untouched["spend"] == 0.125
+    assert dropped["status"] == untouched["status"] == "success"
+
+
+def test_prefix_hashes_follow_response_usage_ahead_of_the_logging_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hashes: Final = {"block_size": 512, "hash_ids": _prefix_hash_ids(1)}
+    row: Final = _prefix_spend_row(
+        monkeypatch,
+        {"owner": "kept", "prefix_block_hashes": hashes},
+        {"prompt_tokens": 512, "completion_tokens": 1, "total_tokens": 513},
+        {"prompt_tokens": 1000, "completion_tokens": 1, "total_tokens": 1001},
+    )
+    stored: Final = json.loads(row["metadata"])
+    assert stored["spend_logs_metadata"] == {"owner": "kept", "prefix_block_hashes": hashes}
+    assert (row["prompt_tokens"], row["completion_tokens"], row["total_tokens"], row["spend"]) == (512, 1, 513, 0.125)
+
+
+@pytest.mark.parametrize("prompt_tokens", (None, "512", True))
+def test_invalid_prompt_usage_drops_prefix_hashes_without_losing_the_spend_row(
+    monkeypatch: pytest.MonkeyPatch, prompt_tokens: object
+) -> None:
+    usage: Final = {"prompt_tokens": prompt_tokens, "completion_tokens": 1, "total_tokens": 513}
+    plain: Final = {"owner": "kept"}
+    hashes: Final = {"block_size": 512, "hash_ids": _prefix_hash_ids(1)}
+    original: Final = _prefix_spend_row(monkeypatch, plain, usage)
+    row: Final = _prefix_spend_row(monkeypatch, {**plain, "prefix_block_hashes": hashes}, usage)
+    assert json.loads(row["metadata"]) == {
+        **json.loads(original["metadata"]),
+        "spend_logs_metadata": {**plain, "prefix_block_hashes_status": "token_count_mismatch"},
+    }
+    assert row["spend"] == original["spend"] == 0.125

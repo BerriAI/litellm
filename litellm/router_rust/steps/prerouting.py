@@ -31,6 +31,7 @@ from litellm.constants import (
     CONSUMED_REQUEST_TAGS_METADATA_KEY,
     DEFAULT_AUTO_ROUTER_MAX_INPUT_CHARS,
     OUTPUT_TOKEN_CEILING_PARAMS,
+    SESSION_DEPLOYMENT_AFFINITY_CONVERSATION_METADATA_KEY,
     SESSION_DEPLOYMENT_AFFINITY_TTL_METADATA_KEY,
 )
 from litellm.integrations.otel.routing import routing_decision_attributes
@@ -41,19 +42,25 @@ from litellm.router_api import deployment_id
 from litellm.router_host import router_host
 from litellm.router_strategy.auto_router.auto_router_model_naming import (
     AUTO_ROUTER_MODEL_PREFIX,
+    COMPLEXITY_ROUTER_DEFAULT_MODEL_REQUIRED,
     STRATEGY_ROUTER_PARAM_FIELDS,
     GatedAutoRouterCapability,
     capability_limit_violation,
     claimed_capabilities,
     classify_strategy_router_model,
     count_capability_routers,
+    resolve_complexity_router_default_model,
 )
 from litellm.router_strategy.complexity_router.context_compaction import (
     arm_compaction,
     is_native_compaction_call,
     reject_recursive_compactor,
 )
-from litellm.router_strategy.tag_based_routing import get_routing_tags_from_request_kwargs, is_valid_deployment_tag
+from litellm.router_strategy.tag_based_routing import (
+    get_routing_tags_from_request_kwargs,
+    get_tag_metadata_variable_name_from_kwargs,
+    is_valid_deployment_tag,
+)
 from litellm.router_utils.fallback_event_handlers import record_pre_routing_selection
 from litellm.types.router import ConsumedRequestTagsStamp, Deployment, LiteLLM_Params, TaggedPreRoutingStrategy
 from litellm.types.utils import (
@@ -407,24 +414,16 @@ class PreRoutingStrategies:
 
     def _init_complexity_router(self, deployment: Deployment, *, replace_existing: bool = False) -> None:
         from litellm.router_strategy.complexity_router.complexity_router import ComplexityRouter
-        from litellm.router_strategy.complexity_router.config import ComplexityRouterConfig
 
         config: Final = deployment.litellm_params.complexity_router_config
         for capability in claimed_capabilities(config):
             if (violation := self._capability_violation(capability, deployment)) is not None:
                 raise ValueError(violation)
-        default_model: Final = (
-            ComplexityRouterConfig.model_validate(config).resolve_default_model(
-                deployment.litellm_params.complexity_router_default_model
-            )
-            if config
-            else deployment.litellm_params.complexity_router_default_model
+        default_model: Final = resolve_complexity_router_default_model(
+            config, deployment.litellm_params.complexity_router_default_model
         )
         if default_model is None:
-            raise ValueError(
-                "complexity_router_default_model is required for complexity-router deployments, "
-                "or configure tiers in complexity_router_config. Please set it in the litellm_params"
-            )
+            raise ValueError(COMPLEXITY_ROUTER_DEFAULT_MODEL_REQUIRED)
         router: Final = ComplexityRouter(
             model_name=deployment.model_name,
             default_model=default_model,
@@ -583,6 +582,11 @@ def _stamp_or_clear_metadata_key(
             if isinstance(bucket, dict):
                 bucket.pop(key, None)
         return
+    if key == CONSUMED_REQUEST_TAGS_METADATA_KEY:
+        selected_metadata: Final = request_kwargs.get(get_tag_metadata_variable_name_from_kwargs(request_kwargs))
+        if isinstance(selected_metadata, dict):
+            selected_metadata[key] = value
+            return
     _, metadata_bucket = get_or_create_metadata_bucket(request_kwargs)
     metadata_bucket[key] = value
 
@@ -854,6 +858,7 @@ class PreRouter:
         if selected is None:
             await arm_compaction(request_kwargs, None)
             _stamp_or_clear_metadata_key(request_kwargs, SESSION_DEPLOYMENT_AFFINITY_TTL_METADATA_KEY, None)
+            _stamp_or_clear_metadata_key(request_kwargs, SESSION_DEPLOYMENT_AFFINITY_CONVERSATION_METADATA_KEY, None)
             _stamp_or_clear_metadata_key(request_kwargs, CONSUMED_REQUEST_TAGS_METADATA_KEY, None)
             return None
         from litellm.router_strategy.complexity_router.complexity_router import ComplexityRouter
@@ -936,6 +941,11 @@ class PreRouter:
             request_kwargs,
             SESSION_DEPLOYMENT_AFFINITY_TTL_METADATA_KEY,
             response.session_affinity_ttl_seconds if response else None,
+        )
+        _stamp_or_clear_metadata_key(
+            request_kwargs,
+            SESSION_DEPLOYMENT_AFFINITY_CONVERSATION_METADATA_KEY,
+            response.session_affinity_conversation_id if response else None,
         )
         request_tags: Final = get_routing_tags_from_request_kwargs(request_kwargs)
         consumed: Final = (
@@ -1117,7 +1127,10 @@ class PreRouter:
         unsupported: Final = frozenset(
             param
             for param in candidates
-            if not any(deployment_accepts_param(deployment, model, param, self._host) for deployment in deployments)
+            if not any(
+                deployment_accepts_param(deployment, model, param, tier_params.get(param), self._host)
+                for deployment in deployments
+            )
         )
         if not unsupported:
             return tier_params

@@ -23,7 +23,12 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     parse_allowed_tools_tool_choice,
     tool_calls_the_choice_excludes,
 )
-from litellm.litellm_core_utils.core_helpers import qualify_agentic_followup_model
+from litellm.litellm_core_utils.core_helpers import (
+    UPSTREAM_USAGE_COST,
+    as_object_list,
+    qualify_agentic_followup_model,
+    stamp_litellm_bill_on_usage,
+)
 from litellm.litellm_core_utils.get_litellm_params import AGENTIC_LOOP_TOOL_CHOICE_KEY
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, served_from_cache, set_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObject
@@ -43,6 +48,7 @@ from litellm.types.integrations.custom_logger import (
     is_interception_internal_key,
     stashed_stream_options,
 )
+from litellm.types.llms.openai import ResponsesAPIResponse
 from litellm.types.utils import (
     ChatCompletionMessageCustomToolCall,
     ChatCompletionMessageToolCall,
@@ -50,7 +56,9 @@ from litellm.types.utils import (
 )
 from litellm.utils import CustomStreamWrapper
 
-_DispatchResult: Final = TypeVar("_DispatchResult")
+_DispatchResult = TypeVar("_DispatchResult")
+_Round = TypeVar("_Round", ModelResponse, ResponsesAPIResponse)
+_Replay = TypeVar("_Replay")
 
 _FOLLOWUP_INTERNAL_PARAMS: Final = frozenset(
     (
@@ -146,8 +154,8 @@ def _agentic_loop_settings(kwargs: Mapping[str, object]) -> tuple[int, int, tupl
         kwargs.get("max_agentic_loops"), field="litellm_params.max_agentic_loops"
     )
     max_loops: Final = DEFAULT_MAX_AGENTIC_LOOPS if configured is None else configured
-    raw_fingerprints: Final = kwargs.get("_agentic_loop_fingerprints")
-    fingerprints: Final = tuple(str(fp) for fp in raw_fingerprints) if isinstance(raw_fingerprints, list) else ()
+    raw_fingerprints: Final = as_object_list(kwargs.get("_agentic_loop_fingerprints"))
+    fingerprints: Final = tuple(str(fp) for fp in raw_fingerprints) if raw_fingerprints is not None else ()
     return depth, max_loops, fingerprints
 
 
@@ -164,11 +172,12 @@ def _check_agentic_loop_safety(
     depth: int,
     max_loops: int,
     model: str,
+    answered_at_cap: bool = False,
 ) -> str:
     fingerprint: Final = _fingerprint_tools(tool_calls)
     if fingerprint in fingerprints:
         raise AgenticLoopSafetyError("Agentic loop detected repeated tool-call fingerprint; aborting rerun")
-    if depth >= max_loops:
+    if depth > max_loops or (depth == max_loops and not answered_at_cap):
         raise AgenticLoopLimitError(f"Exceeded max_agentic_loops={max_loops} for model={model}")
     return fingerprint
 
@@ -324,6 +333,7 @@ def _fingerprint_of_a_turn_to_run(
     max_loops: int,
     model: str,
     stream: bool,
+    answered_at_cap: bool,
 ) -> str | None:
     if holds_a_call_the_choice_excludes(_called_tool_names(response), request_kwargs, callbacks):
         return None
@@ -334,6 +344,7 @@ def _fingerprint_of_a_turn_to_run(
             depth=depth,
             max_loops=max_loops,
             model=model,
+            answered_at_cap=answered_at_cap,
         )
     except AgenticLoopSafetyError as e:
         if stream:
@@ -349,7 +360,7 @@ def _with_agentic_loop_metadata(kwargs_for_followup: Mapping[str, object]) -> Ma
             **kwargs_for_followup,
             "litellm_metadata": dict(
                 chain(
-                    metadata.items() if isinstance(metadata, dict) else (),
+                    metadata.items() if is_str_keyed_dict(metadata) else (),
                     (
                         (key, value)
                         for key, value in kwargs_for_followup.items()
@@ -378,16 +389,31 @@ def _followup_billing_scope(logging_obj: object, request_kwargs: Mapping[str, ob
     return internal_sub_call(logging_obj.litellm_call_id if isinstance(logging_obj, LiteLLMLoggingObject) else None)
 
 
-def _billed_with_the_round_it_follows(round_served: object, follow_up: object, logging_obj: object) -> object:
+def _billed_with_the_round_it_follows(
+    round_served: object, follow_up: object, logging_obj: object, plan: AgenticLoopPlan
+) -> object:
     if not (
         isinstance(round_served, ModelResponse)
         and isinstance(follow_up, ModelResponse)
         and isinstance(logging_obj, LiteLLMLoggingObject)
-        and logging_obj.bridged_chat_request is not None
     ):
         return follow_up
+    if logging_obj.bridged_chat_request is None:
+        return _billed_as_one_request(round_served, follow_up, logging_obj) if plan.bills_every_round else follow_up
     if not (is_internal_call.get() or logging_obj.unpark_success_log()):
         return follow_up
+    return _billed_with_every_round(round_served, follow_up, logging_obj)
+
+
+def _billed_as_one_request(round_served: _Round, follow_up: _Round, logging_obj: LiteLLMLoggingObject) -> _Round:
+    billed: Final = _billed_with_every_round(round_served, follow_up, logging_obj)
+    if served_from_cache(round_served) or not served_from_cache(follow_up):
+        return billed
+    set_hidden_params(billed, {**(get_hidden_params(billed) or {}), "cache_hit": False})
+    return billed
+
+
+def _billed_with_every_round(round_served: _Round, follow_up: _Round, logging_obj: LiteLLMLoggingObject) -> _Round:
     first_price: Final = _price_of_round(round_served, logging_obj)
     final_price: Final = _price_of_round(follow_up, logging_obj)
     first: Final = _priced(round_served, first_price)
@@ -409,19 +435,58 @@ def _billed_with_the_round_it_follows(round_served: object, follow_up: object, l
     return billed
 
 
-def _price_of_every_round(response: ModelResponse) -> UncachedPrice | None:
+def billed_responses_follow_up(
+    first_round: object, follow_up: object, logging_obj: object, plan: AgenticLoopPlan
+) -> object:
+    if not (
+        plan.bills_every_round
+        and isinstance(first_round, ResponsesAPIResponse)
+        and isinstance(follow_up, ResponsesAPIResponse)
+        and isinstance(logging_obj, LiteLLMLoggingObject)
+    ):
+        return follow_up
+    return _billed_as_one_request(
+        _without_litellm_bill_on_usage(first_round), _without_litellm_bill_on_usage(follow_up), logging_obj
+    )
+
+
+def replay_billed_for_every_round(replay: _Replay, billed: object, logging_obj: object) -> _Replay:
+    every_round: Final = _price_of_every_round(billed) if isinstance(billed, ResponsesAPIResponse) else None
+    if every_round is None or every_round.cost is None or not isinstance(logging_obj, LiteLLMLoggingObject):
+        return replay
+    terminal: Final[object] = getattr(getattr(replay, "completed_response", None), "response", None)
+    if not isinstance(terminal, ResponsesAPIResponse) or terminal.usage is None:
+        return replay
+    stamp_litellm_bill_on_usage(terminal, terminal.usage, every_round.cost)
+    logging_obj.record_every_round_breakdown(every_round.cost_breakdown)
+    return replay
+
+
+def _without_litellm_bill_on_usage(response: ResponsesAPIResponse) -> ResponsesAPIResponse:
+    hidden_params: Final = get_hidden_params(response) or {}
+    if UPSTREAM_USAGE_COST not in hidden_params or response.usage is None:
+        return response
+    upstream_usage: Final = response.usage.model_copy(
+        update=MappingProxyType({"cost": hidden_params[UPSTREAM_USAGE_COST]})
+    )
+    unstamped: Final = response.model_copy(update=MappingProxyType({"usage": upstream_usage}))
+    set_hidden_params(unstamped, {key: value for key, value in hidden_params.items() if key != UPSTREAM_USAGE_COST})
+    return unstamped
+
+
+def _price_of_every_round(response: ModelResponse | ResponsesAPIResponse) -> UncachedPrice | None:
     every_round: Final = (get_hidden_params(response) or {}).get(_PRICE_OF_EVERY_ROUND)
     return every_round if isinstance(every_round, UncachedPrice) else None
 
 
-def _price_of_round(round_response: ModelResponse, logging_obj: LiteLLMLoggingObject) -> UncachedPrice:
+def _price_of_round(round_response: _Round, logging_obj: LiteLLMLoggingObject) -> UncachedPrice:
     every_round: Final = _price_of_every_round(round_response)
     if every_round is not None:
         return every_round
     return SERVED_FROM_CACHE if served_from_cache(round_response) else logging_obj.uncached_price(round_response)
 
 
-def _priced(round_response: ModelResponse, price: UncachedPrice) -> ModelResponse:
+def _priced(round_response: _Round, price: UncachedPrice) -> _Round:
     priced: Final = round_response.model_copy()
     set_hidden_params(priced, {**(get_hidden_params(round_response) or {}), "response_cost": price.cost})
     return priced
@@ -499,7 +564,7 @@ async def _execute_chat_completion_agentic_plan(
                     str(e),
                 )
         _leave_pricing_to_the_request(response_followup)
-        billed: Final = _billed_with_the_round_it_follows(response, response_followup, logging_obj)
+        billed: Final = _billed_with_the_round_it_follows(response, response_followup, logging_obj, plan)
         replay: Final = _converted_stream_replay(
             billed,
             kwargs=kwargs,
@@ -577,6 +642,7 @@ async def maybe_run_chat_completion_agentic_loop(
             max_loops=max_loops,
             model=model,
             stream=stream,
+            answered_at_cap=callback.answers_tool_calls_at_agentic_loop_cap(custom_llm_provider),
         )
         if fingerprint is None:
             return _end_refused_turn(
@@ -623,8 +689,8 @@ async def maybe_run_chat_completion_agentic_loop(
             kwargs=hook_kwargs,
         )
 
-        if plan.response_override is not None:
-            return plan.response_override
+        if (response_override := plan.response_override) is not None:
+            return response_override
         if plan.terminate:
             return response
         if not plan.run_agentic_loop:
@@ -730,6 +796,7 @@ async def run_chat_completion_agentic_hooks(
             max_loops=max_loops,
             model=model,
             stream=stream,
+            answered_at_cap=callback.answers_tool_calls_at_agentic_loop_cap(custom_llm_provider),
         )
         if fingerprint is None:
             return await _refused_chat_turn(

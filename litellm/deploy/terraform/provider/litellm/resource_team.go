@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"reflect"
 
@@ -23,10 +24,11 @@ const (
 
 func ResourceLiteLLMTeam() *schema.Resource {
 	return &schema.Resource{
-		Create: resourceLiteLLMTeamCreate,
-		Read:   resourceLiteLLMTeamRead,
-		Update: resourceLiteLLMTeamUpdate,
-		Delete: resourceLiteLLMTeamDelete,
+		Create:        resourceLiteLLMTeamCreate,
+		Read:          resourceLiteLLMTeamRead,
+		Update:        resourceLiteLLMTeamUpdate,
+		Delete:        resourceLiteLLMTeamDelete,
+		CustomizeDiff: validateLoggingCallbackDiff,
 		Importer: &schema.ResourceImporter{
 			StateContext: schema.ImportStatePassthroughContext,
 		},
@@ -52,6 +54,7 @@ func ResourceLiteLLMTeam() *schema.Resource {
 				Optional: true,
 				Elem:     &schema.Schema{Type: schema.TypeString},
 			},
+			loggingCallbackAttr: loggingCallbackSchema(),
 			"tpm_limit": {
 				Type:     schema.TypeInt,
 				Optional: true,
@@ -72,6 +75,24 @@ func ResourceLiteLLMTeam() *schema.Resource {
 			"budget_duration": {
 				Type:     schema.TypeString,
 				Optional: true,
+			},
+			"budget_limits": {
+				Type:        schema.TypeList,
+				ConfigMode:  schema.SchemaConfigModeAttr,
+				Optional:    true,
+				Description: "Concurrent team budget windows",
+				Elem: &schema.Resource{
+					Schema: map[string]*schema.Schema{
+						"budget_duration": {
+							Type:     schema.TypeString,
+							Required: true,
+						},
+						"max_budget": {
+							Type:     schema.TypeFloat,
+							Required: true,
+						},
+					},
+				},
 			},
 			"models": {
 				Type:     schema.TypeList,
@@ -187,7 +208,16 @@ func resourceLiteLLMTeamCreate(d *schema.ResourceData, m interface{}) error {
 		}
 	}
 
-	log.Printf("[DEBUG] Create team request payload: %+v", teamData)
+	if len(d.Get(loggingCallbackAttr).([]interface{})) != 0 {
+		metadata := buildTeamMetadata(d)
+		if metadata == nil {
+			metadata = map[string]interface{}{}
+		}
+		if err := writeLoggingCallbackMetadata(d, metadata); err != nil {
+			return err
+		}
+		teamData["metadata"] = metadata
+	}
 
 	resp, err := MakeRequest(client, "POST", endpointTeamNew, teamData)
 	if err != nil {
@@ -210,23 +240,15 @@ func resourceLiteLLMTeamRead(d *schema.ResourceData, m interface{}) error {
 
 	log.Printf("[INFO] Reading team with ID: %s", d.Id())
 
-	resp, err := MakeRequest(client, "GET", fmt.Sprintf("%s?team_id=%s", endpointTeamInfo, d.Id()), nil)
+	teamResp, err := getTeamInfo(client, d.Id())
 	if err != nil {
-		return fmt.Errorf("error reading team: %w", err)
+		return err
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusNotFound {
+	if teamResp == nil {
 		log.Printf("[WARN] Team with ID %s not found, removing from state", d.Id())
 		d.SetId("")
 		return nil
 	}
-
-	var infoResp TeamInfoResponse
-	if err := json.NewDecoder(resp.Body).Decode(&infoResp); err != nil {
-		return fmt.Errorf("error decoding team info response: %w", err)
-	}
-	teamResp := infoResp.TeamInfo
 
 	// Update the state with values from the response or fall back to the data passed in during creation
 	d.Set("team_id", d.Id())
@@ -234,7 +256,13 @@ func resourceLiteLLMTeamRead(d *schema.ResourceData, m interface{}) error {
 	d.Set("organization_id", GetStringValue(teamResp.OrganizationID, d.Get("organization_id").(string)))
 
 	metadata, tags, alertEmails := splitTeamMetadata(teamResp.Metadata)
+	if _, declared := d.Get("metadata").(map[string]interface{})["logging"]; !declared {
+		delete(metadata, "logging")
+	}
 	d.Set("metadata", metadata)
+	if err := readLoggingCallbacks(d, teamResp.Metadata); err != nil {
+		return err
+	}
 	d.Set("tags", tags)
 	d.Set("soft_budget_alerting_emails", alertEmails)
 
@@ -249,6 +277,16 @@ func resourceLiteLLMTeamRead(d *schema.ResourceData, m interface{}) error {
 	}
 	d.Set("soft_budget", teamResp.SoftBudget)
 	d.Set("budget_duration", GetStringValue(teamResp.BudgetDuration, d.Get("budget_duration").(string)))
+	budgetLimits := make([]map[string]interface{}, len(teamResp.BudgetLimits))
+	for i, window := range teamResp.BudgetLimits {
+		budgetLimits[i] = map[string]interface{}{
+			"budget_duration": window.BudgetDuration,
+			"max_budget":      window.MaxBudget,
+		}
+	}
+	if err := d.Set("budget_limits", budgetLimits); err != nil {
+		return err
+	}
 
 	// Handle models separately as it's a list
 	if teamResp.Models != nil {
@@ -318,7 +356,39 @@ func resourceLiteLLMTeamUpdate(d *schema.ResourceData, m interface{}) error {
 	client := m.(*Client)
 
 	teamData := buildTeamData(d, d.Id())
-	log.Printf("[DEBUG] Update team request payload: %+v", teamData)
+	declared, hasMetadata := teamData["metadata"].(map[string]interface{})
+	callbacksChanged := d.HasChange(loggingCallbackAttr)
+	if hasMetadata || callbacksChanged {
+		current, err := getTeamInfo(client, d.Id())
+		if err != nil {
+			return err
+		}
+		if current == nil {
+			return fmt.Errorf("team %s not found", d.Id())
+		}
+		var metadata map[string]interface{}
+		if callbacksChanged && !d.HasChange("metadata") && !d.HasChange("soft_budget_alerting_emails") {
+			metadata = make(map[string]interface{}, len(current.Metadata))
+			maps.Copy(metadata, current.Metadata)
+		} else {
+			oldDeclared, _ := d.GetChange("metadata")
+			metadata = mergeTeamMetadata(current.Metadata, oldDeclared.(map[string]interface{}), declared)
+		}
+		if callbacksChanged {
+			for _, field := range []string{
+				"guardrails", "tags", "prompts", "team_member_key_duration", "allowed_passthrough_routes",
+				"model_rpm_limit", "model_tpm_limit",
+			} {
+				if d.HasChange(field) {
+					delete(metadata, field)
+				}
+			}
+			if err := writeLoggingCallbackMetadata(d, metadata); err != nil {
+				return err
+			}
+		}
+		teamData["metadata"] = metadata
+	}
 
 	resp, err := MakeRequest(client, "POST", endpointTeamUpdate, teamData)
 	if err != nil {
@@ -468,7 +538,7 @@ func buildTeamData(d *schema.ResourceData, teamID string) map[string]interface{}
 		}
 	}
 
-	for _, key := range []string{"model_rpm_limit", "model_tpm_limit"} {
+	for _, key := range []string{"model_rpm_limit", "model_tpm_limit", "budget_limits"} {
 		if v, ok := d.GetOk(key); ok || d.HasChange(key) {
 			teamData[key] = v
 		}
@@ -497,6 +567,44 @@ func buildTeamData(d *schema.ResourceData, teamID string) map[string]interface{}
 	}
 
 	return teamData
+}
+
+func getTeamInfo(client *Client, teamID string) (*TeamResponse, error) {
+	resp, err := MakeRequest(client, "GET", fmt.Sprintf("%s?team_id=%s", endpointTeamInfo, teamID), nil)
+	if err != nil {
+		return nil, fmt.Errorf("error reading team: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("error reading team: unexpected status %s", resp.Status)
+	}
+
+	var infoResp TeamInfoResponse
+	if err := json.NewDecoder(resp.Body).Decode(&infoResp); err != nil {
+		return nil, fmt.Errorf("error decoding team info response: %w", err)
+	}
+	return &infoResp.TeamInfo, nil
+}
+
+func mergeTeamMetadata(server, oldDeclared, newDeclared map[string]interface{}) map[string]interface{} {
+	owned := ResourceLiteLLMTeam().Schema
+	result := make(map[string]interface{}, len(server)+len(newDeclared))
+	for k, v := range server {
+		if _, ok := owned[k]; !ok {
+			result[k] = v
+		}
+	}
+	for k := range oldDeclared {
+		delete(result, k)
+	}
+	for k, v := range newDeclared {
+		result[k] = v
+	}
+	return result
 }
 
 // /team/update replaces metadata wholesale, so the full map must go out whenever either half changed.
@@ -558,7 +666,7 @@ func toStringSlice(v interface{}) []string {
 func handleResponse(resp *http.Response, action string) error {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("error %s: %s - %s", action, resp.Status, string(body))
+		return fmt.Errorf("error %s: %s - %s", action, resp.Status, redactResponseBody(body))
 	}
 	return nil
 }
