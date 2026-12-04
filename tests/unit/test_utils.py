@@ -1069,6 +1069,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "audio_transcription_config": {"type": "string"},
             "deprecation_date": {"type": "string"},
             "successor_model": {"type": "string"},
+            "routes_to_successor": {"type": "boolean"},
             "aliases": {"type": "array", "items": {"type": "string"}},
             "alias_of": {"type": "string"},
             "deprecation_source": {"type": "string"},

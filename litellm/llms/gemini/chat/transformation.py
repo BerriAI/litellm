@@ -1,7 +1,10 @@
 from collections.abc import Mapping, Sequence
-from typing import ClassVar, Final, cast
+from typing import ClassVar, Final, Literal, cast
 
 import litellm
+from litellm.exceptions import UnsupportedParamsError
+from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
+from litellm.litellm_core_utils.model_retirement import is_past_deprecation_date
 from litellm.litellm_core_utils.prompt_templates.factory import (
     convert_generic_image_chunk_to_openai_image_obj,
     convert_to_anthropic_image_obj,
@@ -10,7 +13,7 @@ from litellm.litellm_core_utils.prompt_templates.image_handling import (
     convert_url_to_base64,
 )
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionFileObject, ChatCompletionImageObject
-from litellm.types.llms.vertex_ai import ContentType, PartType
+from litellm.types.llms.vertex_ai import ContentType, GeminiThinkingConfig, PartType
 from litellm.utils import supports_reasoning
 
 from ...vertex_ai.common_utils import gemini_fetches_url_itself
@@ -18,11 +21,33 @@ from ...vertex_ai.gemini.transformation import gemini_convert_messages_with_hist
 from ...vertex_ai.gemini.vertex_and_google_ai_studio_gemini import GEMINI_SERVICE_TIER_ALIASES, VertexGeminiConfig
 
 
+def _cost_map_rows() -> Mapping[str, Mapping[str, object]]:
+    return cast(Mapping[str, Mapping[str, object]], litellm.model_cost)  # cast-ok: JSON rows by model id
+
+
 def _image_url_fields(img_element: ChatCompletionImageObject) -> tuple[str | None, str | None, str | None]:
     image_value: Final = img_element.get("image_url")
     if isinstance(image_value, dict):
         return image_value.get("url"), image_value.get("format"), image_value.get("detail")
     return image_value, None, None
+
+
+def _thinks_only_when_asked(model: str) -> bool:
+    return "flash-lite" in model
+
+
+def _refused_by_successor(
+    param: str, *, model: str, successor: str, drop_params: bool
+) -> Literal[False] | UnsupportedParamsError:
+    if drops_unsupported_params(drop_params):
+        return False
+    return UnsupportedParamsError(
+        status_code=400,
+        message=(
+            f"gemini does not support parameters: ['{param}'], for model={model}, since its successor {successor} "
+            "does not take it. To drop it, set `litellm.drop_params=True`."
+        ),
+    )
 
 
 class GoogleAIStudioGeminiConfig(VertexGeminiConfig):
@@ -85,6 +110,66 @@ class GoogleAIStudioGeminiConfig(VertexGeminiConfig):
 
     def is_model_gemini_audio_model(self, model: str) -> bool:
         return "tts" in model
+
+    @classmethod
+    def gemini_3_successor_serving(cls, model: str) -> str | None:
+        if cls._is_gemini_3_or_newer(model):
+            return None
+        row: Final = _cost_map_rows().get(f"{cls._route}/{model.split('/')[-1]}", {})
+        successor: Final = row.get("successor_model")
+        if not isinstance(successor, str) or row.get("routes_to_successor") is not True:
+            return None
+        if is_past_deprecation_date(row) and cls._is_gemini_3_or_newer(successor):
+            return successor
+        return None
+
+    @classmethod
+    def is_served_by_gemini_3_successor(cls, model: str) -> bool:
+        return cls.gemini_3_successor_serving(model) is not None
+
+    def _drops_logprobs(self, model: str, drop_params: bool, allowed_openai_params: Sequence[str]) -> bool:
+        return super()._drops_logprobs(
+            self.gemini_3_successor_serving(model) or model, drop_params, allowed_openai_params
+        )
+
+    def _forwards_penalty(
+        self, param: str, *, nonzero: bool, model: str, drop_params: bool, allowed_openai_params: Sequence[str]
+    ) -> bool | UnsupportedParamsError:
+        successor: Final = self.gemini_3_successor_serving(model)
+        if successor is None or not nonzero or param in allowed_openai_params:
+            return super()._forwards_penalty(
+                param,
+                nonzero=nonzero,
+                model=model,
+                drop_params=drop_params,
+                allowed_openai_params=allowed_openai_params,
+            )
+        return _refused_by_successor(param, model=model, successor=successor, drop_params=drop_params)
+
+    def _forwards_candidate_count(
+        self, n: object, *, model: str, drop_params: bool, allowed_openai_params: Sequence[str]
+    ) -> bool | UnsupportedParamsError:
+        if not (isinstance(n, int) and n > 1) or "n" in allowed_openai_params:
+            return True
+        successor: Final = self.gemini_3_successor_serving(model)
+        if successor is None:
+            return True
+        return _refused_by_successor("n", model=model, successor=successor, drop_params=drop_params)
+
+    def _served_thinking_config(
+        self,
+        thinking_config: GeminiThinkingConfig,
+        *,
+        param: str,
+        model: str,
+        allowed_openai_params: Sequence[str],
+    ) -> GeminiThinkingConfig:
+        if thinking_config.get("thinkingBudget") != 0 or param in allowed_openai_params:
+            return thinking_config
+        successor: Final = self.gemini_3_successor_serving(model)
+        if successor is None or not _thinks_only_when_asked(successor):
+            return thinking_config
+        return {"includeThoughts": False}
 
     def get_supported_openai_params(self, model: str) -> list[str]:
         sampling_params: Final = ("temperature", "top_p") if self.supports_sampling_params(model) else ()
