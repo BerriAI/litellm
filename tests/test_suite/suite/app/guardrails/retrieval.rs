@@ -289,7 +289,12 @@ fn spec(protocol: Protocol) -> GuardrailPluginSpec {
 }
 
 /// The plugin for `who` that serves the tool, `None` for one that cannot (a stream).
-fn plugin_for(rig: &Rig, protocol: Protocol, who: &PrincipalSummary, serves: bool) -> GuardrailPlugin {
+fn plugin_for(
+    rig: &Rig,
+    protocol: Protocol,
+    who: &PrincipalSummary,
+    serves: bool,
+) -> GuardrailPlugin {
     let plugin = GuardrailPlugin::new(Arc::clone(&rig.runner), spec(protocol)).unwrap();
     if !serves {
         return plugin;
@@ -408,7 +413,11 @@ async fn shortened_chat_request_offers_the_retrieve_tool_with_the_marker_of_its_
     );
     let call = retrieval_id_of(&tool_description(&ctx.request)).map(str::to_owned);
     assert!(call.is_some_and(|id| !id.is_empty()));
-    let text = ctx.request.pointer("/messages/0/content").and_then(Value::as_str).unwrap();
+    let text = ctx
+        .request
+        .pointer("/messages/0/content")
+        .and_then(Value::as_str)
+        .unwrap();
     assert!(text.starts_with("short"));
     assert!(text.contains(&format!("hash={}", content_hash(&bulk()))));
 }
@@ -421,7 +430,10 @@ async fn shortened_messages_request_offers_the_retrieve_tool_in_its_own_shape() 
     let mut ctx = view(&who, messages_request(&bulk()));
     let out = plugin.pre_call(&mut ctx).await.unwrap();
     assert!(modified(&out.action));
-    assert_eq!(ctx.request.pointer("/tools/0/name"), Some(&json!("headroom_retrieve")));
+    assert_eq!(
+        ctx.request.pointer("/tools/0/name"),
+        Some(&json!("headroom_retrieve"))
+    );
     assert_eq!(
         ctx.request.pointer("/tools/0/input_schema/required"),
         Some(&json!(["hash"]))
@@ -453,7 +465,10 @@ async fn the_models_call_of_the_tool_is_answered_with_the_original_and_the_clien
 
 #[tokio::test]
 async fn the_models_call_of_the_tool_on_a_messages_request_is_answered_with_a_tool_result() {
-    let rerun = Rerun::answering(Vec::new(), json!({ "content": [{ "type": "text", "text": "done" }] }));
+    let rerun = Rerun::answering(
+        Vec::new(),
+        json!({ "content": [{ "type": "text", "text": "done" }] }),
+    );
     let rig = rig_with(true, rerun);
     let who = principal(1, 1);
     let plugin = plugin_for(&rig, Protocol::Messages, &who, true);
@@ -592,7 +607,10 @@ async fn a_plugin_that_cannot_serve_the_tool_sends_the_request_as_it_came() {
 #[tokio::test]
 async fn originals_that_cannot_be_kept_send_the_request_as_it_came() {
     let rig = rig();
-    *rig.store.fail.lock().unwrap_or_else(PoisonError::into_inner) = true;
+    *rig.store
+        .fail
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = true;
     let who = principal(1, 1);
     let plugin = plugin_for(&rig, Protocol::Chat, &who, true);
     let mut ctx = view(&who, chat_request(&bulk()));

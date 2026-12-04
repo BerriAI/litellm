@@ -468,11 +468,7 @@ impl<D: OwnerDataPlane> VectorStoreOwnerCalls<D> {
                 .into());
             }
         };
-        let seat = self
-            .seats
-            .owner_seat(owner)
-            .await
-            .map_err(seat_failure)?;
+        let seat = self.seats.owner_seat(owner).await.map_err(seat_failure)?;
         if seat.org != row.owner.org || seat.team != row.owner.team {
             return Err(AdminFailure::StateConflict {
                 reason: "the owner of the vector store no longer acts in its team",

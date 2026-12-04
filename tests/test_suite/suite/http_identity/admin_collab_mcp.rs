@@ -66,10 +66,7 @@ pub(super) fn routes<Au: AdminAuthority>(
         PgUpstreamCredentials::new(&base.pools, org_sealer(base, snapshot.clone())),
         PgUserVariables::new(&base.pools, org_sealer(base, snapshot.clone())),
         NoUserOAuth,
-        RedisCredentialInvalidation::new(
-            base.client.clone(),
-            KeySpace::new(base.redis.prefix()),
-        ),
+        RedisCredentialInvalidation::new(base.client.clone(), KeySpace::new(base.redis.prefix())),
         links,
         CredentialConfig {
             variable_ttl: Duration::from_secs(300),

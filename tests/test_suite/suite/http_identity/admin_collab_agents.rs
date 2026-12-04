@@ -36,7 +36,8 @@ use super::Base;
 use super::admin_collab::team_sealer;
 
 /// The card a discovery finds at the address the sample names.
-const CARD: &str = r#"{"name":"samples-remote","description":"served by the sample rig","skills":[]}"#;
+const CARD: &str =
+    r#"{"name":"samples-remote","description":"served by the sample rig","skills":[]}"#;
 
 /// Answers every call: a card for a read, an acknowledgement for the kill switch.
 struct SampleOutbound;

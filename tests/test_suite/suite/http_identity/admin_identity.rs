@@ -203,7 +203,14 @@ impl AdminRig {
         case: &str,
         limits: litellm_app::admin::throttle::AdminThrottleConfig,
     ) -> AdminRig {
-        AdminRig::build(case, InvitationCreation::Mounted, Some(limits), false, false).await
+        AdminRig::build(
+            case,
+            InvitationCreation::Mounted,
+            Some(limits),
+            false,
+            false,
+        )
+        .await
     }
 
     /// A rig whose gateway runs in maintenance mode: ledger imports are accepted.

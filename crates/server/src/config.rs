@@ -3196,7 +3196,9 @@ impl GuardrailsSection {
         Ok(())
     }
 
-    pub(crate) fn retrieval_settings(&self) -> litellm_app::guardrails::retrieval::RetrievalSettings {
+    pub(crate) fn retrieval_settings(
+        &self,
+    ) -> litellm_app::guardrails::retrieval::RetrievalSettings {
         litellm_app::guardrails::retrieval::RetrievalSettings {
             ttl: self.retrieval_originals_ttl,
             max_reruns: self.retrieval_max_reruns,
