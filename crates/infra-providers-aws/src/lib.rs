@@ -15,6 +15,7 @@
 //! `message_delta` events; a stream that ends without it is an error, never an estimate.
 
 mod batches;
+mod bidi;
 mod bound;
 mod converse;
 mod count_tokens;
@@ -23,6 +24,7 @@ pub mod event_stream;
 mod files;
 mod images;
 mod invoke;
+mod nova_sonic;
 mod polly;
 mod rerank;
 mod responses;
@@ -53,11 +55,13 @@ use litellm_ports::provider::{
     UnaryResult, Upload, UpstreamError, signature_family, upstream_model_of,
 };
 use litellm_ports::provider::Outcome;
+use litellm_ports::session::RealtimeProvider;
 use litellm_protocol::{audio, chat, messages};
 use litellm_util::secret::SecretValue;
 
 use crate::sigv4::SigV4Signer;
 
+pub use crate::bidi::{BidiEvents, BidiTarget, BidiTransport, SdkBidiTransport};
 pub use crate::batches::PARAM_ROLE_ARN;
 pub use crate::batches::control_url as control_url_of;
 pub use crate::decider::{
@@ -108,6 +112,8 @@ pub struct BedrockAdapter {
     /// no beta is sent.
     pub(crate) betas: Arc<dyn BetaPlacements>,
     pub(crate) sender: Arc<litellm_infra_providers_core::send::Sender>,
+    /// Opens the bidirectional streams of Nova Sonic sessions.
+    pub(crate) bidi: Arc<dyn BidiTransport>,
 }
 
 impl BedrockAdapter {
@@ -119,12 +125,19 @@ impl BedrockAdapter {
             responses,
             betas: Arc::new(NoBetaPlacements),
             sender,
+            bidi: Arc::new(SdkBidiTransport),
         })
     }
 
     /// This adapter placing the betas of Claude calls by `betas`.
     pub fn with_betas(mut self, betas: Arc<dyn BetaPlacements>) -> BedrockAdapter {
         self.betas = betas;
+        self
+    }
+
+    /// This adapter opening Nova Sonic streams through `bidi` (a recorded upstream in tests).
+    pub fn with_bidi(mut self, bidi: Arc<dyn BidiTransport>) -> BedrockAdapter {
+        self.bidi = bidi;
         self
     }
 
@@ -146,6 +159,7 @@ impl BedrockAdapter {
                 batches: Some(Arc::clone(&adapter) as Arc<dyn BatchesProvider>),
                 rerank: Some(Arc::clone(&adapter) as Arc<dyn RerankProvider>),
                 audio: Some(Arc::clone(&adapter) as Arc<dyn AudioProvider>),
+                realtime: Some(Arc::clone(&adapter) as Arc<dyn RealtimeProvider>),
                 ..FamilyPorts::default()
             },
             bound: adapter,

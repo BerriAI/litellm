@@ -19,7 +19,7 @@ use litellm_ports::a2a::{
     A2aError, AgentBridge, BridgeBackend, BridgeCredential, BridgeReply, BridgeRequest,
 };
 use litellm_ports::platform::NetworkScope;
-use litellm_ports::provider::{AwsCredentials, SigningError};
+use litellm_ports::provider::{AwsCredentials, AwsSessionKeys, SigningError};
 use litellm_test_suite::recording_server::{RecordingServer, Reply};
 use litellm_util::secret::SecretValue;
 use serde_json::{Map, Value, json};
@@ -470,6 +470,12 @@ impl AwsCredentials for Signer {
             HeaderValue::from_str(&format!("AWS4-HMAC-SHA256 stub/{service}/{region}")).unwrap(),
         );
         Box::pin(std::future::ready(Ok(())))
+    }
+
+    fn session_keys(&self) -> BoxFuture<'_, Result<AwsSessionKeys, SigningError>> {
+        Box::pin(std::future::ready(Err(SigningError(
+            "the stub only signs".to_owned(),
+        ))))
     }
 }
 
