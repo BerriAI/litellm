@@ -25,7 +25,7 @@ use litellm_domain::usage::Usage;
 use litellm_ports::config::DeploymentRow;
 use litellm_ports::provider::{
     Call, Created, DeleteOutcome, DeploymentView, ProviderId, ProviderRegistry,
-    ProviderResourceRef, ResolvedCredentials, UpstreamError, VectorStoresProvider,
+    ProviderResourceRef, ResolvedCredentials, UpstreamError, VectorQuery, VectorStoresProvider,
 };
 use litellm_ports::resources::{MetadataPatch, ResourceRow};
 use litellm_protocol::vector_stores::{
@@ -269,6 +269,28 @@ impl VectorStoreUpstream {
             .search_on(store, session.call(&view, request))
             .await
     }
+
+    async fn search_by_vector(
+        &self,
+        target: &BindingTarget<'_>,
+        store: &ProviderResourceRef,
+        query: VectorQuery,
+    ) -> Result<(SearchResponse, Usage), UpstreamError> {
+        let session = self.session(target).await?;
+        let view = session.view();
+        session
+            .port
+            .search_vector_on(store, session.call(&view, query))
+            .await
+    }
+
+    /// Whether the adapter of `deployment` searches by a query vector the gateway computes.
+    fn searches_by_vector(&self, deployment: &DeploymentRow) -> bool {
+        self.providers
+            .get(&ProviderId(deployment.provider.clone()))
+            .and_then(|ports| ports.families.vector_stores.clone())
+            .is_some_and(|port| port.searches_by_vector())
+    }
 }
 
 /// The vector store kind: one provider copy on one deployment.
@@ -489,6 +511,13 @@ pub trait FileCopier: Send + Sync {
         onto: &'a BindingTarget<'a>,
         copy: &'a ProviderResourceRef,
     ) -> BoxFuture<'a, Result<DeleteOutcome, UpstreamError>>;
+}
+
+/// What a search hands the provider: the client's request, or the request with the query vector
+/// the gateway computed.
+enum StoreQuery {
+    Request(SearchRequest),
+    Vector(VectorQuery),
 }
 
 /// What a search answered and the usage the provider reported for it.
@@ -879,6 +908,12 @@ impl VectorStores {
         Ok((VectorStoreId::new(row.internal_id), served.clone()))
     }
 
+    /// Whether the store served by `deployment` is searched by a query vector the gateway
+    /// computes with the deployment's embedding model.
+    pub fn searches_by_vector(&self, deployment: &DeploymentRow) -> bool {
+        self.upstream.searches_by_vector(deployment)
+    }
+
     /// Searches the store. The query and filters go to the provider in the request body, and the
     /// provider file ids of the hits become gateway ids; one that is not a file of this store is
     /// withheld.
@@ -888,11 +923,42 @@ impl VectorStores {
         raw: &str,
         request: SearchRequest,
     ) -> Result<SearchOutcome, AppError> {
+        self.search_with(principal, raw, StoreQuery::Request(request))
+            .await
+    }
+
+    /// Searches the store by the query vector the gateway computed, under the same rules as
+    /// [`VectorStores::search`].
+    pub async fn search_by_vector(
+        &self,
+        principal: &Principal,
+        raw: &str,
+        query: VectorQuery,
+    ) -> Result<SearchOutcome, AppError> {
+        self.search_with(principal, raw, StoreQuery::Vector(query))
+            .await
+    }
+
+    async fn search_with(
+        &self,
+        principal: &Principal,
+        raw: &str,
+        query: StoreQuery,
+    ) -> Result<SearchOutcome, AppError> {
         let row = self.store_row(principal, raw).await?;
         let (_, deployment, provider) = self.store_ref(principal, &row).await?;
         let snapshot = self.resources.snapshot.load();
         let target = target_of(&snapshot, row.owner.org, deployment)?;
-        let (response, usage) = self.upstream.search(&target, &provider, request).await?;
+        let (response, usage) = match query {
+            StoreQuery::Request(request) => {
+                self.upstream.search(&target, &provider, request).await?
+            }
+            StoreQuery::Vector(query) => {
+                self.upstream
+                    .search_by_vector(&target, &provider, query)
+                    .await?
+            }
+        };
         let rewriter = self.store_files_rewriter(&row, provider).await?;
         let mut value = serde_json::to_value(&response).map_err(internal)?;
         rewriter.rewrite_response(&mut value, &SEARCH_ID_FIELDS);
