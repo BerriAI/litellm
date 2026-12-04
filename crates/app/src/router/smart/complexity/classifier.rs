@@ -305,7 +305,7 @@ impl Classifiers {
         parent: &SubCallParent,
         request: &ClassifierRequest,
     ) -> Result<ClassifierReply, ClassifierFailure> {
-        self.guarded(breaker, self.caller.call(parent, request))
+        self.guarded(breaker, || self.caller.call(parent, request))
             .await
     }
 
@@ -316,7 +316,7 @@ impl Classifiers {
         parent: &SubCallParent,
         request: &DecisionRequest,
     ) -> Result<DecisionReply, ClassifierFailure> {
-        self.guarded(breaker, self.caller.decide(parent, request))
+        self.guarded(breaker, || self.caller.decide(parent, request))
             .await
     }
 
@@ -330,13 +330,14 @@ impl Classifiers {
         self.caller.summarize(parent, request).await
     }
 
-    async fn guarded<T>(
+    /// `call` is started only once the breaker let it through: an open breaker never makes it.
+    async fn guarded<'c, T>(
         &self,
         breaker: Option<&BreakerSetting>,
-        call: BoxFuture<'_, Result<T, SubCallError>>,
+        call: impl FnOnce() -> BoxFuture<'c, Result<T, SubCallError>>,
     ) -> Result<T, ClassifierFailure> {
         let Some(setting) = breaker else {
-            return call.await.map_err(Into::into);
+            return call().await.map_err(Into::into);
         };
         let permit = match self.breakers.acquire(&setting.key, (self.now_ms)()).await {
             Ok(Some(permit)) => Some(permit),
@@ -357,7 +358,7 @@ impl Classifiers {
                 None
             }
         };
-        let result = call.await;
+        let result = call().await;
         if let Some(permit) = permit {
             let recorded = match &result {
                 Ok(_) => self.breakers.record_success(&setting.key, permit).await,

@@ -366,8 +366,9 @@ async fn a_caller_cap_above_the_tier_cap_is_lowered_to_it() {
         assert_eq!(sent, Some(ceiling));
         assert_eq!(
             output_cap(&reserved),
-            asked,
-            "the reservation stays at the caller's cap, which the tier cap only lowers"
+            Some(ceiling),
+            "the reservation is the caller's cap after admission's max_output (the group's \
+             output ceiling); the tier cap never raises it and the sent cap fits it"
         );
     })
     .await;

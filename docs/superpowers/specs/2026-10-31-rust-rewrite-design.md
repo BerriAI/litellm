@@ -8987,8 +8987,8 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 | GET | `/adaptive_router/state` | `P/proxy_server.py` |  | 已验收（用例 `http_identity::admin_routing_subscriptions::adaptive_state_shows_cells_only_of_readable_adaptive_profiles`） |
 | POST | `/auto_router/availability` | `P/management_endpoints/auto_router_endpoints.py` | ENT | 未开始 |
 | GET | `/auto_router/benchmarks` | `P/management_endpoints/auto_router_endpoints.py` |  | 已验收（用例 `http_identity::admin_routing_subscriptions::benchmarks_sum_the_days_of_the_window_per_router_group`） |
-| GET | `/auto_router/classifier/default_prompt` | `P/management_endpoints/model_management_endpoints.py` |  | 已实现，待编译验收（用例 `http_identity::admin_routing_subscriptions::classifier_default_prompt_follows_the_labels_preset_and_window_of_the_router`） |
-| POST | `/auto_router/classifier/default_prompt` | `P/management_endpoints/model_management_endpoints.py` |  | 已实现，待编译验收（用例 `http_identity::admin_routing_subscriptions::classifier_prompt_of_an_edited_tier_set_carries_the_operators_sections`） |
+| GET | `/auto_router/classifier/default_prompt` | `P/management_endpoints/model_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_routing_subscriptions::classifier_default_prompt_follows_the_labels_preset_and_window_of_the_router`） |
+| POST | `/auto_router/classifier/default_prompt` | `P/management_endpoints/model_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_routing_subscriptions::classifier_prompt_of_an_edited_tier_set_carries_the_operators_sections`） |
 | GET | `/auto_router/session` | `P/management_endpoints/auto_router_endpoints.py` |  | 已验收（用例 `http_identity::admin_routing_subscriptions::session_summary_is_not_found_without_a_flushed_turn_and_needs_an_id`） |
 | GET | `/auto_router/shadow_eval` | `P/management_endpoints/auto_router_endpoints.py` |  | 未开始 |
 | POST | `/auto_router/shadow_eval/start` | `P/management_endpoints/auto_router_endpoints.py` |  | 未开始 |

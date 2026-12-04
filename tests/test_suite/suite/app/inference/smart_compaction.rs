@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use futures_util::future::BoxFuture;
-use litellm_app::inference::MessagesEndpoint;
+use litellm_app::inference::{MessagesEndpoint, ResponseBody};
 use litellm_app::router::smart::complexity::ComplexityStrategy;
 use litellm_app::router::smart::complexity::classifier::{
     ClassifierCaller, ClassifierReply, ClassifierRequest, Classifiers, SummaryReply, SummaryRequest,
@@ -28,7 +28,8 @@ use litellm_test_suite::tenant::GroupPolicy;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
-use super::rig::{ANTHROPIC_STUB, Rig, STUB, closed_base};
+use super::rig::{ANTHROPIC_STUB, Rig, STUB, Scripted, closed_base};
+use super::stream::{all_frames, delta_event, start_event};
 use super::success::PRICED_MODEL;
 use crate::app::admission::e2e::Setup;
 use crate::infra_redis::limiter::connect;
@@ -37,6 +38,8 @@ use crate::support::bounded;
 /// A model the catalog declares able to compact natively.
 const COMPACTOR_MODEL: &str = "claude-sonnet-4-6";
 const GIST: &str = "the user greeted and said nothing else";
+/// The summary's output cap: the smallest a profile may set (`context_compaction.max_tokens` >= 512).
+const SUMMARY_MAX_TOKENS: u32 = 512;
 
 /// A native compaction provider that answers by script and keeps what it was asked. It answers
 /// no chat completion.
@@ -112,11 +115,36 @@ impl ClassifierCaller for ScriptedCompactor {
 }
 
 async fn open(case: &str, compaction: Value, caller: &Arc<ScriptedCompactor>) -> (Rig, TestRedis) {
-    let mut rig = Rig::open(case, Setup::default()).await;
+    open_with(case, compaction, caller, Target::Chat).await
+}
+
+/// Where the router's one tier group `big` is served.
+#[derive(Clone, Copy, PartialEq)]
+enum Target {
+    /// The chat stub: a Messages request is bridged to it.
+    Chat,
+    /// The Messages-native Anthropic stub: a Messages request reaches it as it is.
+    NativeMessages,
+}
+
+async fn open_with(
+    case: &str,
+    compaction: Value,
+    caller: &Arc<ScriptedCompactor>,
+    target: Target,
+) -> (Rig, TestRedis) {
+    let mut rig = match target {
+        Target::Chat => Rig::open(case, Setup::default()).await,
+        Target::NativeMessages => Rig::open_messages_native_anthropic(case, Setup::default()).await,
+    };
     let big = rig
         .group_granted("big", ModelGroupKind::Exact, GroupPolicy::default(), true)
         .await;
-    rig.deployment(big, STUB, closed_base(), PRICED_MODEL).await;
+    let (provider, model) = match target {
+        Target::Chat => (STUB, PRICED_MODEL),
+        Target::NativeMessages => (ANTHROPIC_STUB, COMPACTOR_MODEL),
+    };
+    rig.deployment(big, provider, closed_base(), model).await;
     let compactor = rig
         .group_granted(
             "compactor",
@@ -161,7 +189,7 @@ async fn open(case: &str, compaction: Value, caller: &Arc<ScriptedCompactor>) ->
 
 /// Fits a 128000-token window only below `0.001 * 128000 - 64 = 64` input tokens.
 fn tight() -> Value {
-    json!({"model": "compactor", "trigger_ratio": 0.001, "max_tokens": 200})
+    json!({"model": "compactor", "trigger_ratio": 0.001, "max_tokens": SUMMARY_MAX_TOKENS})
 }
 
 fn old() -> String {
@@ -203,7 +231,7 @@ async fn a_history_over_the_budget_is_summarised_once_and_the_target_gets_the_su
         assert_eq!(caller.calls(), 1, "one attempt per request");
         let asked = &caller.asked()[0];
         assert_eq!(asked.group, "compactor");
-        assert_eq!(asked.body["max_tokens"], 200);
+        assert_eq!(asked.body["max_tokens"], SUMMARY_MAX_TOKENS);
         let older = asked.body["messages"].as_array().unwrap();
         assert_eq!(older.len(), 2, "the closed history before the latest ask");
         assert!(older[0]["content"].as_str().unwrap().contains("OLDTEXT"));
@@ -225,7 +253,7 @@ async fn a_history_within_the_budget_is_not_compacted() {
         let caller = ScriptedCompactor::summarizing();
         let (rig, _redis) = open(
             "cx_compaction_fits",
-            json!({"model": "compactor", "max_tokens": 200}),
+            json!({"model": "compactor", "max_tokens": SUMMARY_MAX_TOKENS}),
             &caller,
         )
         .await;
@@ -277,9 +305,35 @@ async fn a_failed_compaction_call_leaves_the_request_as_it_came() {
 async fn a_request_that_manages_its_own_context_is_never_compacted() {
     bounded(async {
         let caller = ScriptedCompactor::summarizing();
-        let (rig, _redis) = open("cx_compaction_client_managed", tight(), &caller).await;
+        // `context_management` cannot be bridged to chat, so the target speaks Messages natively.
+        let (rig, _redis) = open_with(
+            "cx_compaction_client_managed",
+            tight(),
+            &caller,
+            Target::NativeMessages,
+        )
+        .await;
 
-        let sent = send(&rig, history(json!({"context_management": {"edits": []}}))).await;
+        rig.stub_messages_anthropic
+            .scripts
+            .lock()
+            .unwrap()
+            .push_back(vec![
+                start_event("m1"),
+                delta_event("Paris"),
+                Scripted::Chunk(json!({"type": "message_stop"})),
+            ]);
+        let body = history(json!({"context_management": {"edits": []}, "stream": true}));
+        let response = rig
+            .pipeline::<MessagesEndpoint>()
+            .run(rig.inbound(body, &[]))
+            .await
+            .unwrap();
+        if let ResponseBody::Stream(stream) = response.body {
+            all_frames(stream).await;
+        }
+        let sent =
+            serde_json::to_string(&rig.stub_messages_anthropic.seen.lock().unwrap()[0]).unwrap();
 
         assert_eq!(caller.calls(), 0);
         assert!(sent.contains("OLDTEXT"));
@@ -294,7 +348,7 @@ async fn a_compactor_the_deployments_of_which_do_not_compact_natively_is_not_ask
         let caller = ScriptedCompactor::summarizing();
         let (rig, _redis) = open(
             "cx_compaction_not_native",
-            json!({"model": "big", "trigger_ratio": 0.001, "max_tokens": 200}),
+            json!({"model": "big", "trigger_ratio": 0.001, "max_tokens": SUMMARY_MAX_TOKENS}),
             &caller,
         )
         .await;

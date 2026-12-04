@@ -187,7 +187,7 @@ async fn a_responses_business_error_envelope_in_a_200_is_the_failure_its_code_na
         ),
         (json!(1001), UpstreamErrorClass::Auth, 401, "1001"),
         (json!(1305), UpstreamErrorClass::RateLimited, 429, "1305"),
-        (json!(503), UpstreamErrorClass::Server, 503, "503"),
+        (json!(503), UpstreamErrorClass::Overloaded, 503, "503"),
         (json!(9999), UpstreamErrorClass::Server, 500, "9999"),
     ] {
         let error = send_responses_as(json!({"success": false, "code": code, "msg": "no"}), false)

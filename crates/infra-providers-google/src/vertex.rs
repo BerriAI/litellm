@@ -612,7 +612,13 @@ impl VertexAdapter {
         let model = upstream_model_of(d.row, d.captured_model);
         let streaming = call.request.stream == Some(true);
         let params = messages_params(&call.request);
-        let names: Vec<&str> = params.iter().map(String::as_str).collect();
+        // A client's `anthropic_beta` body field is never sent (the catalog's list replaces it in
+        // `claude_body`), so it is not a parameter the matrix judges.
+        let names: Vec<&str> = params
+            .iter()
+            .map(String::as_str)
+            .filter(|name| *name != PARAM_ANTHROPIC_BETA)
+            .collect();
         let dropped = claude_matrix()
             .check(&names, d.row.params.unsupported_params)
             .map_err(|unsupported| {
