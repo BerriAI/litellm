@@ -47,6 +47,10 @@ class TestTheIndexList:
                 continue
             assert index.name in _prisma_indexes_of(schema, index.table), index
 
+    def test_every_migration_job_index_name_fits_within_postgres_identifier_limit(self) -> None:
+        for index in REQUEST_LOG_INDEXES:
+            assert len(index.name.encode()) <= 63, index
+
     @pytest.mark.parametrize("name", INERT_MIGRATIONS)
     def test_the_migrations_that_used_to_build_these_indexes_run_no_sql(self, name: str):
         assert is_inert_migration((PACKAGE / "migrations" / name / "migration.sql").read_text())
@@ -151,6 +155,25 @@ class TestFilterRequestLogIndexDiff:
 
     def test_a_drift_script_that_only_creates_the_migration_job_indexes_becomes_empty(self):
         assert filter_request_log_index_diff(DRIFT_WITH_BOTH_INDEXES) == ""
+
+    def test_audit_log_and_error_log_index_creates_are_filtered_from_drift(self) -> None:
+        audit_and_error_drift: Final = (
+            "-- CreateIndex\n"
+            'CREATE INDEX "LiteLLM_AuditLog_updated_at_idx" ON "LiteLLM_AuditLog"("updated_at");\n'
+            "-- CreateIndex\n"
+            'CREATE INDEX "LiteLLM_AuditLog_object_id_updated_at_idx" '
+            'ON "LiteLLM_AuditLog"("object_id", "updated_at");\n'
+            "-- CreateIndex\n"
+            'CREATE INDEX "LiteLLM_AuditLog_changed_by_updated_at_idx" '
+            'ON "LiteLLM_AuditLog"("changed_by", "updated_at");\n'
+            "-- CreateIndex\n"
+            'CREATE INDEX "LiteLLM_AuditLog_table_name_updated_at_idx" '
+            'ON "LiteLLM_AuditLog"("table_name", "updated_at");\n'
+            "-- CreateIndex\n"
+            'CREATE INDEX "LiteLLM_ErrorLogs_model_group_startTime_status_code_idx" '
+            'ON "LiteLLM_ErrorLogs"("model_group", "startTime", "status_code");\n'
+        )
+        assert filter_request_log_index_diff(audit_and_error_drift) == ""
 
     def test_other_statements_survive_with_the_migration_job_indexes_removed(self):
         other: Final = '-- AlterTable\nALTER TABLE "LiteLLM_BudgetTable" ADD COLUMN     "updated_by" TEXT;\n'
