@@ -4435,8 +4435,8 @@
         "prompt_cache_min_tokens": 1024
     },
     "azure_ai/claude-sonnet-4-5": {
-        "deprecation_date": "2026-11-30",
-        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/concepts/model-lifecycle-retirement",
+        "deprecation_date": "2026-12-01",
+        "deprecation_source": "https://management.azure.com/subscriptions/{subscriptionId}/providers/Microsoft.CognitiveServices/locations/eastus/models?api-version=2024-10-01",
         "successor_model": "azure_ai/claude-sonnet-5-5",
         "cache_creation_input_token_cost": 3.75e-06,
         "cache_creation_input_token_cost_above_1hr": 6e-06,
@@ -4637,7 +4637,7 @@
         "supports_xhigh_reasoning_effort": true
     },
     "azure_ai/gpt-astra-latest": {
-        "alias_of": "azure_ai/gpt-6-astra"
+        "alias_of": "azure_ai/gpt-6.2-astra"
     },
     "azure_ai/gpt-6-luna": {
         "deprecation_date": "2028-03-11",
@@ -4795,7 +4795,7 @@
         "supports_xhigh_reasoning_effort": true
     },
     "azure_ai/gpt-sol-latest": {
-        "alias_of": "azure_ai/gpt-6.1-sol"
+        "alias_of": "azure_ai/gpt-6.2-sol"
     },
     "azure_ai/gpt-6.1-terra": {
         "deprecation_date": "2027-10-26",
@@ -9825,7 +9825,7 @@
         "output_cost_per_token_above_272k_tokens_flex": 3.75e-05
     },
     "azure/gpt-astra-latest": {
-        "alias_of": "azure/gpt-6-astra"
+        "alias_of": "azure/gpt-6.2-astra"
     },
     "azure/gpt-6-astra-2026-09-03": {
         "cache_creation_input_token_cost": 1.25e-05,
@@ -10223,7 +10223,7 @@
         "cache_creation_input_token_cost_above_272k_tokens_flex": 2.5e-06
     },
     "azure/gpt-sol-latest": {
-        "alias_of": "azure/gpt-6.1-sol"
+        "alias_of": "azure/gpt-6.2-sol"
     },
     "azure/gpt-6.1-sol-2026-09-29": {
         "cache_creation_input_token_cost": 2.5e-06,
@@ -12865,10 +12865,13 @@
         "supports_vision": true
     },
     "azure/standard/1024-x-1024/dall-e-2": {
+        "deprecation_date": "2025-01-27",
+        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/retired-models",
         "input_cost_per_pixel": 0.0,
         "litellm_provider": "azure",
         "mode": "image_generation",
-        "output_cost_per_token": 0.0
+        "output_cost_per_token": 0.0,
+        "successor_model": "azure/gpt-image-1"
     },
     "azure/standard/1024-x-1024/dall-e-3": {
         "input_cost_per_pixel": 4.19617e-08,
@@ -14367,8 +14370,8 @@
         "source": "https://azure.microsoft.com/en-us/pricing/details/ai-foundry-models/mistral/"
     },
     "azure_ai/Cohere-parse-v5": {
-        "deprecation_date": "2026-12-15",
-        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/concepts/model-lifecycle-retirement",
+        "deprecation_date": "2027-01-15",
+        "deprecation_source": "https://management.azure.com/subscriptions/{subscriptionId}/providers/Microsoft.CognitiveServices/locations/eastus/models?api-version=2024-10-01",
         "litellm_provider": "azure_ai",
         "mode": "ocr",
         "ocr_cost_per_page": 0.0015,
@@ -14378,9 +14381,9 @@
         ]
     },
     "azure_ai/cohere-command-a": {
-        "deprecation_date": "2027-02-15",
-        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/concepts/model-lifecycle-retirement",
-        "successor_model": "coherelabs-command-a-plus-05-2026-fp81",
+        "deprecation_date": "2027-02-16",
+        "deprecation_source": "https://management.azure.com/subscriptions/{subscriptionId}/providers/Microsoft.CognitiveServices/locations/eastus/models?api-version=2024-10-01",
+        "successor_model": "coherelabs-command-a-plus-05-2026-fp8",
         "input_cost_per_token": 2.5e-06,
         "litellm_provider": "azure_ai",
         "max_input_tokens": 131072,
@@ -14551,8 +14554,8 @@
     "azure_ai/DeepSeek-V4-Flash-0731": {
         "cache_read_input_token_cost": 1.4e-08,
         "successor_model": "azure_ai/deepseek-v4.1-flash-1017",
-        "deprecation_date": "2026-12-03",
-        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/concepts/model-lifecycle-retirement",
+        "deprecation_date": "2027-03-06",
+        "deprecation_source": "https://management.azure.com/subscriptions/{subscriptionId}/providers/Microsoft.CognitiveServices/locations/eastus/models?api-version=2024-10-01",
         "input_cost_per_token": 4.4e-07,
         "litellm_provider": "azure_ai",
         "max_input_tokens": 1000000,
@@ -14718,6 +14721,48 @@
         "supports_tool_choice": true,
         "supports_web_search": true
     },
+    "azure_ai/eu/grok-4-1-fast-non-reasoning": {
+        "successor_model": "azure_ai/grok-4.7",
+        "deprecation_date": "2027-05-19",
+        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/concepts/model-lifecycle-retirement",
+        "input_cost_per_token": 2.2e-07,
+        "output_cost_per_token": 5.5e-07,
+        "litellm_provider": "azure_ai",
+        "token_count_framing": 161,
+        "token_count_tool_framing": 314,
+        "token_count_responses_framing": 167,
+        "token_count_responses_tool_framing": 183,
+        "max_input_tokens": 128000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "source": "https://prices.azure.com/api/retail/prices?$filter=productName%20eq%20'Azure%20Grok%20Models'%20and%20armRegionName%20eq%20'eastus2'",
+        "supports_function_calling": true,
+        "supports_pdf_input": false,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_web_search": true
+    },
+    "azure_ai/us/grok-4-1-fast-non-reasoning": {
+        "successor_model": "azure_ai/grok-4.7",
+        "deprecation_date": "2027-05-19",
+        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/concepts/model-lifecycle-retirement",
+        "input_cost_per_token": 2.2e-07,
+        "output_cost_per_token": 5.5e-07,
+        "litellm_provider": "azure_ai",
+        "token_count_framing": 161,
+        "token_count_tool_framing": 314,
+        "token_count_responses_framing": 167,
+        "token_count_responses_tool_framing": 183,
+        "max_input_tokens": 128000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "source": "https://prices.azure.com/api/retail/prices?$filter=productName%20eq%20'Azure%20Grok%20Models'%20and%20armRegionName%20eq%20'eastus2'",
+        "supports_function_calling": true,
+        "supports_pdf_input": false,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_web_search": true
+    },
     "azure_ai/grok-4-1-fast-reasoning": {
         "successor_model": "azure_ai/grok-4.7",
         "deprecation_date": "2027-05-19",
@@ -14733,6 +14778,50 @@
         "max_output_tokens": 128000,
         "mode": "chat",
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supports_function_calling": true,
+        "supports_pdf_input": false,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_web_search": true
+    },
+    "azure_ai/eu/grok-4-1-fast-reasoning": {
+        "successor_model": "azure_ai/grok-4.7",
+        "deprecation_date": "2027-05-19",
+        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/concepts/model-lifecycle-retirement",
+        "input_cost_per_token": 2.2e-07,
+        "output_cost_per_token": 5.5e-07,
+        "litellm_provider": "azure_ai",
+        "token_count_framing": 149,
+        "token_count_tool_framing": 302,
+        "token_count_responses_framing": 145,
+        "token_count_responses_tool_framing": 100,
+        "max_input_tokens": 128000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "source": "https://prices.azure.com/api/retail/prices?$filter=productName%20eq%20'Azure%20Grok%20Models'%20and%20armRegionName%20eq%20'eastus2'",
+        "supports_function_calling": true,
+        "supports_pdf_input": false,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_web_search": true
+    },
+    "azure_ai/us/grok-4-1-fast-reasoning": {
+        "successor_model": "azure_ai/grok-4.7",
+        "deprecation_date": "2027-05-19",
+        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/concepts/model-lifecycle-retirement",
+        "input_cost_per_token": 2.2e-07,
+        "output_cost_per_token": 5.5e-07,
+        "litellm_provider": "azure_ai",
+        "token_count_framing": 149,
+        "token_count_tool_framing": 302,
+        "token_count_responses_framing": 145,
+        "token_count_responses_tool_framing": 100,
+        "max_input_tokens": 128000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "source": "https://prices.azure.com/api/retail/prices?$filter=productName%20eq%20'Azure%20Grok%20Models'%20and%20armRegionName%20eq%20'eastus2'",
         "supports_function_calling": true,
         "supports_pdf_input": false,
         "supports_reasoning": true,
@@ -22823,8 +22912,11 @@
     },
     "databricks/databricks-bge-large-en": {
         "cache_creation_input_token_cost": 1.0003e-07,
+        "cache_creation_input_token_cost_priority": 1.75e-07,
         "cache_read_input_token_cost": 1.0003e-07,
+        "cache_read_input_token_cost_priority": 1.75e-07,
         "input_cost_per_token": 1.0003e-07,
+        "input_cost_per_token_priority": 1.75e-07,
         "input_dbu_cost_per_token": 1.429e-06,
         "litellm_provider": "databricks",
         "max_input_tokens": 512,
@@ -22833,6 +22925,7 @@
         },
         "mode": "embedding",
         "output_cost_per_token": 0.0,
+        "output_cost_per_token_priority": 0.0,
         "output_dbu_cost_per_token": 0.0,
         "output_vector_size": 1024,
         "source": "https://www.databricks.com/product/pricing/foundation-model-serving"
@@ -23196,6 +23289,8 @@
         "cache_creation_input_token_cost": 3.74997e-06,
         "cache_creation_input_token_cost_above_1hr": 5.99998e-06,
         "cache_read_input_token_cost": 3.0002e-07,
+        "deprecation_date": "2027-03-15",
+        "deprecation_source": "https://docs.databricks.com/aws/en/machine-learning/retired-models-policy",
         "input_cost_per_token": 2.99999e-06,
         "input_dbu_cost_per_token": 4.2857e-05,
         "litellm_provider": "databricks",
@@ -23214,7 +23309,8 @@
         "supports_reasoning": true,
         "supports_anthropic_thinking_payload": true,
         "supports_tool_choice": true,
-        "prompt_cache_min_tokens": 1024
+        "prompt_cache_min_tokens": 1024,
+        "successor_model": "databricks/databricks-claude-sonnet-5-5"
     },
     "databricks/databricks-claude-sonnet-4-6": {
         "cache_creation_input_token_cost": 3.74997e-06,
@@ -23789,8 +23885,11 @@
     },
     "databricks/databricks-gemma-3-12b": {
         "cache_creation_input_token_cost": 1.5001e-07,
+        "cache_creation_input_token_cost_priority": 2.625e-07,
         "cache_read_input_token_cost": 1.5001e-07,
+        "cache_read_input_token_cost_priority": 2.625e-07,
         "input_cost_per_token": 1.5001e-07,
+        "input_cost_per_token_priority": 2.625e-07,
         "input_dbu_cost_per_token": 2.1429999999999996e-06,
         "litellm_provider": "databricks",
         "max_input_tokens": 128000,
@@ -23800,6 +23899,7 @@
         },
         "mode": "chat",
         "output_cost_per_token": 5.0001e-07,
+        "output_cost_per_token_priority": 8.75e-07,
         "output_dbu_cost_per_token": 7.143e-06,
         "source": "https://www.databricks.com/product/pricing/foundation-model-serving"
     },
@@ -24344,8 +24444,11 @@
     },
     "databricks/databricks-gpt-oss-120b": {
         "cache_creation_input_token_cost": 1.5001e-07,
+        "cache_creation_input_token_cost_priority": 2.625e-07,
         "cache_read_input_token_cost": 1.5001e-07,
+        "cache_read_input_token_cost_priority": 2.625e-07,
         "input_cost_per_token": 1.5001e-07,
+        "input_cost_per_token_priority": 2.625e-07,
         "input_dbu_cost_per_token": 2.1429999999999996e-06,
         "litellm_provider": "databricks",
         "max_input_tokens": 131072,
@@ -24355,13 +24458,17 @@
         },
         "mode": "chat",
         "output_cost_per_token": 5.9997e-07,
+        "output_cost_per_token_priority": 1.05e-06,
         "output_dbu_cost_per_token": 8.571e-06,
         "source": "https://www.databricks.com/product/pricing/foundation-model-serving"
     },
     "databricks/databricks-gpt-oss-20b": {
         "cache_creation_input_token_cost": 7e-08,
+        "cache_creation_input_token_cost_priority": 1.225e-07,
         "cache_read_input_token_cost": 7e-08,
+        "cache_read_input_token_cost_priority": 1.225e-07,
         "input_cost_per_token": 7e-08,
+        "input_cost_per_token_priority": 1.225e-07,
         "input_dbu_cost_per_token": 1e-06,
         "litellm_provider": "databricks",
         "max_input_tokens": 131072,
@@ -24371,22 +24478,32 @@
         },
         "mode": "chat",
         "output_cost_per_token": 3.0002e-07,
+        "output_cost_per_token_priority": 5.25e-07,
         "output_dbu_cost_per_token": 4.285999999999999e-06,
         "source": "https://www.databricks.com/product/pricing/foundation-model-serving"
     },
     "databricks/databricks-grok-4-6": {
-        "cache_creation_input_token_cost": 2.49998e-06,
-        "cache_read_input_token_cost": 6.2503e-07,
-        "input_cost_per_token": 2.49998e-06,
+        "cache_creation_input_token_cost": 1.99998e-06,
+        "cache_read_input_token_cost": 5.0002e-07,
+        "input_cost_per_token": 1.99998e-06,
         "input_dbu_cost_per_token": 3.5714e-05,
         "litellm_provider": "databricks",
         "max_input_tokens": 500000,
         "metadata": {
-            "notes": "Costs per token are the published Global DBU rates times $0.070 per DBU. The '*_dbu_cost_per_token' fields are provided for reference; cost calculation reads the dollar '*_cost_per_token' fields."
+            "notes": "Costs per token are the published Global DBU rates times $0.070 per DBU, less the 20% promotional discount Databricks applies to this model until January 31, 2027. From February 1, 2027 the regular rates apply: input 35.714, output 107.143, and cache read 8.929 DBU per 1M tokens. The '*_dbu_cost_per_token' fields are the published DBU rates before the discount and are provided for reference; cost calculation reads the dollar '*_cost_per_token' fields."
         },
         "mode": "chat",
-        "output_cost_per_token": 7.50001e-06,
+        "output_cost_per_token": 6.00001e-06,
         "output_dbu_cost_per_token": 0.000107143,
+        "scheduled_pricing": [
+            {
+                "cache_creation_input_token_cost": 2.49998e-06,
+                "cache_read_input_token_cost": 6.2503e-07,
+                "effective_at": "2027-02-01T08:00:00Z",
+                "input_cost_per_token": 2.49998e-06,
+                "output_cost_per_token": 7.50001e-06
+            }
+        ],
         "source": "https://www.databricks.com/product/pricing/proprietary-foundation-model-serving",
         "supported_modalities": [
             "text"
@@ -24402,8 +24519,11 @@
     },
     "databricks/databricks-gte-large-en": {
         "cache_creation_input_token_cost": 1.2999e-07,
+        "cache_creation_input_token_cost_priority": 2.275e-07,
         "cache_read_input_token_cost": 1.2999e-07,
+        "cache_read_input_token_cost_priority": 2.275e-07,
         "input_cost_per_token": 1.2999e-07,
+        "input_cost_per_token_priority": 2.275e-07,
         "input_dbu_cost_per_token": 1.857e-06,
         "litellm_provider": "databricks",
         "max_input_tokens": 8192,
@@ -24412,6 +24532,7 @@
         },
         "mode": "embedding",
         "output_cost_per_token": 0.0,
+        "output_cost_per_token_priority": 0.0,
         "output_dbu_cost_per_token": 0.0,
         "output_vector_size": 1024,
         "source": "https://www.databricks.com/product/pricing/foundation-model-serving"
@@ -24516,8 +24637,11 @@
     },
     "databricks/databricks-llama-4-maverick": {
         "cache_creation_input_token_cost": 5.0001e-07,
+        "cache_creation_input_token_cost_priority": 8.75e-07,
         "cache_read_input_token_cost": 5.0001e-07,
+        "cache_read_input_token_cost_priority": 8.75e-07,
         "input_cost_per_token": 5.0001e-07,
+        "input_cost_per_token_priority": 8.75e-07,
         "input_dbu_cost_per_token": 7.143e-06,
         "litellm_provider": "databricks",
         "max_input_tokens": 128000,
@@ -24527,14 +24651,18 @@
         },
         "mode": "chat",
         "output_cost_per_token": 1.50003e-06,
+        "output_cost_per_token_priority": 2.625e-06,
         "output_dbu_cost_per_token": 2.1429e-05,
         "source": "https://www.databricks.com/product/pricing/foundation-model-serving",
         "supports_tool_choice": true
     },
     "databricks/databricks-meta-llama-3-1-8b-instruct": {
         "cache_creation_input_token_cost": 1.5001e-07,
+        "cache_creation_input_token_cost_priority": 2.625e-07,
         "cache_read_input_token_cost": 1.5001e-07,
+        "cache_read_input_token_cost_priority": 2.625e-07,
         "input_cost_per_token": 1.5001e-07,
+        "input_cost_per_token_priority": 2.625e-07,
         "input_dbu_cost_per_token": 2.1429999999999996e-06,
         "litellm_provider": "databricks",
         "max_input_tokens": 128000,
@@ -24544,13 +24672,17 @@
         },
         "mode": "chat",
         "output_cost_per_token": 4.5003e-07,
+        "output_cost_per_token_priority": 7.875e-07,
         "output_dbu_cost_per_token": 6.429000000000001e-06,
         "source": "https://www.databricks.com/product/pricing/foundation-model-serving"
     },
     "databricks/databricks-meta-llama-3-3-70b-instruct": {
         "cache_creation_input_token_cost": 5.0001e-07,
+        "cache_creation_input_token_cost_priority": 8.75e-07,
         "cache_read_input_token_cost": 5.0001e-07,
+        "cache_read_input_token_cost_priority": 8.75e-07,
         "input_cost_per_token": 5.0001e-07,
+        "input_cost_per_token_priority": 8.75e-07,
         "input_dbu_cost_per_token": 7.143e-06,
         "litellm_provider": "databricks",
         "max_input_tokens": 128000,
@@ -24560,6 +24692,7 @@
         },
         "mode": "chat",
         "output_cost_per_token": 1.50003e-06,
+        "output_cost_per_token_priority": 2.625e-06,
         "output_dbu_cost_per_token": 2.1429e-05,
         "source": "https://www.databricks.com/product/pricing/foundation-model-serving",
         "supports_tool_choice": true
@@ -24597,8 +24730,11 @@
     },
     "databricks/databricks-qwen3-next-80b-a3b-instruct": {
         "cache_creation_input_token_cost": 1.5001e-07,
+        "cache_creation_input_token_cost_priority": 2.625e-07,
         "cache_read_input_token_cost": 1.5001e-07,
+        "cache_read_input_token_cost_priority": 2.625e-07,
         "input_cost_per_token": 1.5001e-07,
+        "input_cost_per_token_priority": 2.625e-07,
         "input_dbu_cost_per_token": 2.143e-06,
         "litellm_provider": "databricks",
         "metadata": {
@@ -24606,6 +24742,7 @@
         },
         "mode": "chat",
         "output_cost_per_token": 1.20001e-06,
+        "output_cost_per_token_priority": 2.1e-06,
         "output_dbu_cost_per_token": 1.7143e-05,
         "source": "https://www.databricks.com/product/pricing/foundation-model-serving",
         "supported_modalities": [
@@ -24620,8 +24757,11 @@
     },
     "databricks/databricks-qwen3-embedding-0-6b": {
         "cache_creation_input_token_cost": 2.002e-08,
+        "cache_creation_input_token_cost_priority": 3.5e-08,
         "cache_read_input_token_cost": 2.002e-08,
+        "cache_read_input_token_cost_priority": 3.5e-08,
         "input_cost_per_token": 2.002e-08,
+        "input_cost_per_token_priority": 3.5e-08,
         "input_dbu_cost_per_token": 2.86e-07,
         "litellm_provider": "databricks",
         "max_input_tokens": 32768,
@@ -24630,14 +24770,18 @@
         },
         "mode": "embedding",
         "output_cost_per_token": 0.0,
+        "output_cost_per_token_priority": 0.0,
         "output_dbu_cost_per_token": 0.0,
         "output_vector_size": 1024,
         "source": "https://www.databricks.com/product/pricing/foundation-model-serving"
     },
     "databricks/databricks-openjev-qwen35-4b": {
         "cache_creation_input_token_cost": 4.2e-08,
+        "cache_creation_input_token_cost_priority": 7.35e-08,
         "cache_read_input_token_cost": 4.2e-08,
+        "cache_read_input_token_cost_priority": 7.35e-08,
         "input_cost_per_token": 4.2e-08,
+        "input_cost_per_token_priority": 7.35e-08,
         "input_dbu_cost_per_token": 6e-07,
         "litellm_provider": "databricks",
         "metadata": {
@@ -24645,6 +24789,7 @@
         },
         "mode": "evaluation",
         "output_cost_per_token": 0.0,
+        "output_cost_per_token_priority": 0.0,
         "output_dbu_cost_per_token": 0.0,
         "source": "https://docs.databricks.com/aws/en/machine-learning/foundation-model-apis/supported-models"
     },
@@ -26141,11 +26286,15 @@
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-deepseek-deepseek-v3-1.html",
         "input_cost_per_token": 5.8e-07,
+        "input_cost_per_token_flex": 2.9e-07,
+        "input_cost_per_token_priority": 1.015e-06,
         "litellm_provider": "bedrock_converse",
         "max_input_tokens": 128000,
         "max_output_tokens": 8000,
         "mode": "chat",
         "output_cost_per_token": 1.68e-06,
+        "output_cost_per_token_flex": 8.4e-07,
+        "output_cost_per_token_priority": 2.94e-06,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-deepseek-deepseek-v3-1.html",
         "supports_function_calling": true,
         "supports_reasoning": true,
@@ -29618,6 +29767,465 @@
         "metadata": {
             "comment": "image-to-3D, returns a GLB mesh; priced by the request's resolution field (default 1024); served through the /fal_ai pass-through route"
         }
+    },
+    "fal_ai/fal-ai/hunyuan3d-v3/text-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "text-to-3D, returns a mesh; fal bills $0.02 per unit and reports the unit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.02,
+        "source": "https://fal.ai/models/fal-ai/hunyuan3d-v3/text-to-3d"
+    },
+    "fal_ai/fal-ai/hunyuan3d-v3/image-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "image-to-3D, returns a mesh; fal bills $0.02 per unit and reports the unit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.02,
+        "source": "https://fal.ai/models/fal-ai/hunyuan3d-v3/image-to-3d"
+    },
+    "fal_ai/meshy/v7.1/text-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "text-to-3D, returns a mesh; fal bills $0.8 per generation and reports the generation count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.8,
+        "source": "https://fal.ai/models/meshy/v7.1/text-to-3d"
+    },
+    "fal_ai/meshy/v7.1/image-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "image-to-3D, returns a mesh; fal bills $0.8 per generation and reports the generation count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.8,
+        "source": "https://fal.ai/models/meshy/v7.1/image-to-3d"
+    },
+    "fal_ai/meshy/v7.1/multi-image-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "multi-image-to-3D, returns a mesh; fal bills $0.8 per generation and reports the generation count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.8,
+        "source": "https://fal.ai/models/meshy/v7.1/multi-image-to-3d"
+    },
+    "fal_ai/tripo3d/h3.1/text-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "text-to-3D, returns a mesh; fal bills $0.01 per credit and reports the credit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.01,
+        "source": "https://fal.ai/models/tripo3d/h3.1/text-to-3d"
+    },
+    "fal_ai/tripo3d/h3.1/image-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "image-to-3D, returns a mesh; fal bills $0.01 per credit and reports the credit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.01,
+        "source": "https://fal.ai/models/tripo3d/h3.1/image-to-3d"
+    },
+    "fal_ai/tripo3d/h3.1/multiview-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "multiview-to-3D, returns a mesh; fal bills $0.01 per credit and reports the credit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.01,
+        "source": "https://fal.ai/models/tripo3d/h3.1/multiview-to-3d"
+    },
+    "fal_ai/fal-ai/hunyuan-3d/v3.1/pro/image-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "image-to-3D, returns a mesh; fal bills $0.02 per unit and reports the unit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.02,
+        "source": "https://fal.ai/models/fal-ai/hunyuan-3d/v3.1/pro/image-to-3d"
+    },
+    "fal_ai/fal-ai/hunyuan-3d/v3.1/pro/text-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "text-to-3D, returns a mesh; fal bills $0.02 per unit and reports the unit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.02,
+        "source": "https://fal.ai/models/fal-ai/hunyuan-3d/v3.1/pro/text-to-3d"
+    },
+    "fal_ai/fal-ai/hunyuan-3d/v3.1/rapid/image-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "image-to-3D, returns a mesh; fal bills $0.02 per unit and reports the unit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.02,
+        "source": "https://fal.ai/models/fal-ai/hunyuan-3d/v3.1/rapid/image-to-3d"
+    },
+    "fal_ai/fal-ai/hunyuan-3d/v3.1/rapid/text-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "text-to-3D, returns a mesh; fal bills $0.02 per unit and reports the unit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.02,
+        "source": "https://fal.ai/models/fal-ai/hunyuan-3d/v3.1/rapid/text-to-3d"
+    },
+    "fal_ai/fal-ai/meshy/rigging": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "3D-to-3D rigging, returns a rigged mesh; fal bills $0.8 per generation and reports the generation count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.8,
+        "source": "https://fal.ai/models/fal-ai/meshy/rigging"
+    },
+    "fal_ai/fal-ai/meshy/rigging/multi-animation": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "3D-to-3D rigging with animations, returns a rigged mesh; fal bills $0.8 per generation and reports the generation count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.8,
+        "source": "https://fal.ai/models/fal-ai/meshy/rigging/multi-animation"
+    },
+    "fal_ai/fal-ai/meshy/v6-preview/image-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "image-to-3D, returns a mesh; fal bills $0.8 per generation and reports the generation count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.8,
+        "source": "https://fal.ai/models/fal-ai/meshy/v6-preview/image-to-3d"
+    },
+    "fal_ai/fal-ai/meshy/v6-preview/text-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "text-to-3D, returns a mesh; fal bills $0.8 per generation and reports the generation count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.8,
+        "source": "https://fal.ai/models/fal-ai/meshy/v6-preview/text-to-3d"
+    },
+    "fal_ai/fal-ai/meshy/v6/image-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "image-to-3D, returns a mesh; fal bills $0.8 per generation and reports the generation count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.8,
+        "source": "https://fal.ai/models/fal-ai/meshy/v6/image-to-3d"
+    },
+    "fal_ai/fal-ai/meshy/v6/text-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "text-to-3D, returns a mesh; fal bills $0.8 per generation and reports the generation count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.8,
+        "source": "https://fal.ai/models/fal-ai/meshy/v6/text-to-3d"
+    },
+    "fal_ai/hitem3d/hi3d/image-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "image-to-3D, returns a mesh; fal bills $0.02 per credit and reports the credit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.02,
+        "source": "https://fal.ai/models/hitem3d/hi3d/image-to-3d"
+    },
+    "fal_ai/hitem3d/hi3d/multi-view-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "multi-view-to-3D, returns a mesh; fal bills $0.02 per credit and reports the credit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.02,
+        "source": "https://fal.ai/models/hitem3d/hi3d/multi-view-to-3d"
+    },
+    "fal_ai/hitem3d/hi3d/multicolor": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "3D-to-3D multicolor conversion, returns a mesh; fal bills $0.02 per credit and reports the credit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.02,
+        "source": "https://fal.ai/models/hitem3d/hi3d/multicolor"
+    },
+    "fal_ai/hitem3d/hi3d/split": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "3D-to-3D part splitting, returns meshes; fal bills $0.02 per credit and reports the credit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.02,
+        "source": "https://fal.ai/models/hitem3d/hi3d/split"
+    },
+    "fal_ai/hitem3d/hi3d/texture": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "3D-to-3D texturing, returns a mesh; fal bills $0.02 per credit and reports the credit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.02,
+        "source": "https://fal.ai/models/hitem3d/hi3d/texture"
+    },
+    "fal_ai/hitem3d/hi3d/v3.0/image-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "image-to-3D, returns a mesh; fal bills $0.02 per credit and reports the credit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.02,
+        "source": "https://fal.ai/models/hitem3d/hi3d/v3.0/image-to-3d"
+    },
+    "fal_ai/hitem3d/hi3d/v3.0/multi-view-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "multi-view-to-3D, returns a mesh; fal bills $0.02 per credit and reports the credit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.02,
+        "source": "https://fal.ai/models/hitem3d/hi3d/v3.0/multi-view-to-3d"
+    },
+    "fal_ai/hunyuan-3d/v3.6/image-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "image-to-3D, returns a mesh; fal bills $0.02 per unit and reports the unit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.02,
+        "source": "https://fal.ai/models/hunyuan-3d/v3.6/image-to-3d"
+    },
+    "fal_ai/hunyuan-3d/v3.6/text-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "text-to-3D, returns a mesh; fal bills $0.02 per unit and reports the unit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.02,
+        "source": "https://fal.ai/models/hunyuan-3d/v3.6/text-to-3d"
+    },
+    "fal_ai/hyper3d/lowpoly/image-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "image-to-3D, returns a mesh; fal bills $0.4 per unit and reports the unit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.4,
+        "source": "https://fal.ai/models/hyper3d/lowpoly/image-to-3d"
+    },
+    "fal_ai/hyper3d/lowpoly/mesh-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "mesh-to-3D, returns a mesh; fal bills $0.4 per unit and reports the unit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.4,
+        "source": "https://fal.ai/models/hyper3d/lowpoly/mesh-to-3d"
+    },
+    "fal_ai/hyper3d/lowpoly/text-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "text-to-3D, returns a mesh; fal bills $0.4 per unit and reports the unit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.4,
+        "source": "https://fal.ai/models/hyper3d/lowpoly/text-to-3d"
+    },
+    "fal_ai/hyper3d/rigging": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "3D-to-3D rigging, returns a rigged mesh; fal bills $0.4 per unit and reports the unit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.4,
+        "source": "https://fal.ai/models/hyper3d/rigging"
+    },
+    "fal_ai/meshy/n1/retexture": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "3D-to-3D retexturing, returns a mesh; fal bills $0.3 per unit and reports the unit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.3,
+        "source": "https://fal.ai/models/meshy/n1/retexture"
+    },
+    "fal_ai/meshy/relief": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "image-to-3D relief, returns a mesh; fal bills $0.8 per unit and reports the unit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.8,
+        "source": "https://fal.ai/models/meshy/relief"
+    },
+    "fal_ai/meshy/rigging": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "3D-to-3D rigging, returns a rigged mesh; fal bills $0.8 per generation and reports the generation count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.8,
+        "source": "https://fal.ai/models/meshy/rigging"
+    },
+    "fal_ai/meshy/rigging/multi-animation": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "3D-to-3D rigging with animations, returns a rigged mesh; fal bills $0.8 per generation and reports the generation count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.8,
+        "source": "https://fal.ai/models/meshy/rigging/multi-animation"
+    },
+    "fal_ai/meshy/t2.5/image-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "image-to-3D, returns a mesh; fal bills $0.8 per generation and reports the generation count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.8,
+        "source": "https://fal.ai/models/meshy/t2.5/image-to-3d"
+    },
+    "fal_ai/meshy/t2.5/text-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "text-to-3D, returns a mesh; fal bills $0.8 per generation and reports the generation count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.8,
+        "source": "https://fal.ai/models/meshy/t2.5/text-to-3d"
+    },
+    "fal_ai/meshy/t2/image-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "image-to-3D, returns a mesh; fal bills $0.8 per generation and reports the generation count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.8,
+        "source": "https://fal.ai/models/meshy/t2/image-to-3d"
+    },
+    "fal_ai/meshy/t2/text-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "text-to-3D, returns a mesh; fal bills $0.8 per generation and reports the generation count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.8,
+        "source": "https://fal.ai/models/meshy/t2/text-to-3d"
+    },
+    "fal_ai/meshy/v6-lite/retexture": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "3D-to-3D retexturing, returns a mesh; fal bills $0.3 per generation and reports the generation count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.3,
+        "source": "https://fal.ai/models/meshy/v6-lite/retexture"
+    },
+    "fal_ai/meshy/v6/retexture": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "3D-to-3D retexturing, returns a mesh; fal bills $0.3 per generation and reports the generation count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.3,
+        "source": "https://fal.ai/models/meshy/v6/retexture"
+    },
+    "fal_ai/microsoft/moge-2": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "image-to-3D geometry estimation; fal bills $0.01 per megapixel and reports the megapixel count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.01,
+        "source": "https://fal.ai/models/microsoft/moge-2"
+    },
+    "fal_ai/microsoft/moge-3": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "image-to-3D geometry estimation; fal bills $0.015 per megapixel and reports the megapixel count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.015,
+        "source": "https://fal.ai/models/microsoft/moge-3"
+    },
+    "fal_ai/tripo3d/p1/image-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "image-to-3D, returns a mesh; fal bills $0.01 per credit and reports the credit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.01,
+        "source": "https://fal.ai/models/tripo3d/p1/image-to-3d"
+    },
+    "fal_ai/tripo3d/p1/text-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "text-to-3D, returns a mesh; fal bills $0.01 per credit and reports the credit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.01,
+        "source": "https://fal.ai/models/tripo3d/p1/text-to-3d"
+    },
+    "fal_ai/tripo3d/p2/image-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "image-to-3D, returns a mesh; fal bills $0.01 per credit and reports the credit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.01,
+        "source": "https://fal.ai/models/tripo3d/p2/image-to-3d"
+    },
+    "fal_ai/tripo3d/p2/text-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "text-to-3D, returns a mesh; fal bills $0.01 per credit and reports the credit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.01,
+        "source": "https://fal.ai/models/tripo3d/p2/text-to-3d"
+    },
+    "fal_ai/tripo3d/tripo/remesh": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "3D-to-3D remeshing, returns a mesh; fal bills $0.01 per unit and reports the unit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.01,
+        "source": "https://fal.ai/models/tripo3d/tripo/remesh"
+    },
+    "fal_ai/tripo3d/tripo/segment": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "3D-to-3D segmentation, returns a mesh; fal bills $0.01 per unit and reports the unit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.01,
+        "source": "https://fal.ai/models/tripo3d/tripo/segment"
+    },
+    "fal_ai/tripo3d/tripo/v2.5/image-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "image-to-3D, returns a mesh; fal bills $0.01 per credit and reports the credit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.01,
+        "source": "https://fal.ai/models/tripo3d/tripo/v2.5/image-to-3d"
+    },
+    "fal_ai/tripo3d/tripo/v2.5/multiview-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "multiview-to-3D, returns a mesh; fal bills $0.01 per credit and reports the credit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.01,
+        "source": "https://fal.ai/models/tripo3d/tripo/v2.5/multiview-to-3d"
     },
     "fal_ai/fal-ai/flux-lora-depth": {
         "litellm_provider": "fal_ai",
@@ -34273,7 +34881,7 @@
         "mode": "chat",
         "output_cost_per_reasoning_token": 9e-06,
         "output_cost_per_token": 9e-06,
-        "output_cost_per_video_token": 1.75e-05,
+        "output_cost_per_video_token": 1.2e-05,
         "rpm": 2000,
         "source": "https://ai.google.dev/gemini-api/docs/deprecations",
         "supported_endpoints": [
@@ -35006,18 +35614,6 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "source": "https://ai.google.dev/gemini-api/docs/pricing"
-    },
-    "gemini/imagen-3.0-fast-generate-001": {
-        "litellm_provider": "gemini",
-        "mode": "image_generation",
-        "output_cost_per_image": 0.02,
-        "source": "https://cloud.google.com/vertex-ai/generative-ai/pricing"
-    },
-    "gemini/imagen-3.0-generate-001": {
-        "litellm_provider": "gemini",
-        "mode": "image_generation",
-        "output_cost_per_image": 0.04,
-        "source": "https://cloud.google.com/vertex-ai/generative-ai/pricing"
     },
     "gemini/learnlm-1.5-pro-experimental": {
         "input_cost_per_audio_per_second": 0,
@@ -35782,7 +36378,7 @@
         "supports_vision": true
     },
     "github_copilot/gpt-astra-latest": {
-        "alias_of": "github_copilot/gpt-6-astra"
+        "alias_of": "github_copilot/gpt-6.2-astra"
     },
     "github_copilot/gpt-6-luna": {
         "cache_creation_input_token_cost": 1.25e-07,
@@ -35857,7 +36453,7 @@
         "supports_vision": true
     },
     "github_copilot/gpt-sol-latest": {
-        "alias_of": "github_copilot/gpt-6.1-sol"
+        "alias_of": "github_copilot/gpt-6.2-sol"
     },
     "github_copilot/kimi-k3": {
         "cache_read_input_token_cost": 3e-07,
@@ -35883,6 +36479,8 @@
     },
     "github_copilot/mai-code-1.1-flash": {
         "cache_read_input_token_cost": 2e-08,
+        "deprecation_date": "2026-12-18",
+        "deprecation_source": "https://github.blog/changelog/2026-11-17-upcoming-deprecation-of-mai-code-1-1-flash-in-december",
         "input_cost_per_token": 2e-07,
         "litellm_provider": "github_copilot",
         "max_input_tokens": 128000,
@@ -35890,6 +36488,7 @@
         "mode": "responses",
         "output_cost_per_token": 1.2e-06,
         "source": "https://raw.githubusercontent.com/github/docs/main/data/tables/copilot/models-and-pricing.yml",
+        "successor_model": "github_copilot/mai-code-2-flash",
         "supported_endpoints": [
             "/v1/responses"
         ],
@@ -36036,11 +36635,14 @@
         "supports_xhigh_reasoning_effort": true
     },
     "chatgpt/gpt-5.6-sol": {
+        "deprecation_date": "2026-12-23",
+        "deprecation_source": "https://learn.chatgpt.com/docs/models",
         "litellm_provider": "chatgpt",
         "source": "https://platform.openai.com/docs/models/gpt-5.6-sol",
         "max_input_tokens": 922000,
         "max_output_tokens": 128000,
         "mode": "responses",
+        "successor_model": "chatgpt/gpt-6.2-sol",
         "supported_endpoints": [
             "/v1/chat/completions",
             "/v1/responses"
@@ -36056,11 +36658,14 @@
         "supports_xhigh_reasoning_effort": true
     },
     "chatgpt/gpt-5.6-terra": {
+        "deprecation_date": "2026-12-23",
+        "deprecation_source": "https://learn.chatgpt.com/docs/models",
         "litellm_provider": "chatgpt",
         "source": "https://platform.openai.com/docs/models/gpt-5.6-terra",
         "max_input_tokens": 922000,
         "max_output_tokens": 128000,
         "mode": "responses",
+        "successor_model": "chatgpt/gpt-6.1-terra",
         "supported_endpoints": [
             "/v1/chat/completions",
             "/v1/responses"
@@ -39236,7 +39841,7 @@
         "supports_xhigh_reasoning_effort": true
     },
     "gpt-astra-latest": {
-        "alias_of": "gpt-6-astra"
+        "alias_of": "gpt-6.2-astra"
     },
     "gpt-6-sol": {
         "cache_creation_input_token_cost": 2.5e-06,
@@ -42064,18 +42669,19 @@
         "supports_web_search": true
     },
     "groq/openai/gpt-oss-20b": {
-        "cache_read_input_token_cost": 3.75e-08,
-        "input_cost_per_token": 7.5e-08,
+        "cache_read_input_token_cost": 9e-08,
+        "input_cost_per_token": 1.7e-07,
         "litellm_provider": "groq",
         "max_input_tokens": 131072,
         "max_output_tokens": 65536,
         "mode": "chat",
-        "output_cost_per_token": 3e-07,
+        "output_cost_per_token": 3.6e-07,
         "search_context_cost_per_query": {
             "search_context_size_high": 0.005,
             "search_context_size_low": 0.005,
             "search_context_size_medium": 0.005
         },
+        "source": "https://console.groq.com/docs/model/openai/gpt-oss-20b",
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
         "supports_prompt_caching": true,
@@ -42085,18 +42691,19 @@
         "supports_web_search": true
     },
     "groq/openai/gpt-oss-safeguard-20b": {
-        "cache_read_input_token_cost": 3.75e-08,
-        "input_cost_per_token": 7.5e-08,
+        "cache_read_input_token_cost": 9e-08,
+        "input_cost_per_token": 1.7e-07,
         "litellm_provider": "groq",
         "max_input_tokens": 131072,
         "max_output_tokens": 65536,
         "mode": "chat",
-        "output_cost_per_token": 3e-07,
+        "output_cost_per_token": 3.6e-07,
         "search_context_cost_per_query": {
             "search_context_size_high": 0.005,
             "search_context_size_low": 0.005,
             "search_context_size_medium": 0.005
         },
+        "source": "https://console.groq.com/docs/model/openai/gpt-oss-safeguard-20b",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -45440,6 +46047,9 @@
         "source": "https://docs.mistral.ai/models/mistral-embed-23-12"
     },
     "mistral/mistral-medium-3": {
+        "successor_model": "mistral/mistral-large-4",
+        "deprecation_source": "https://docs.mistral.ai/getting-started/models/models_overview",
+        "deprecation_date": "2027-04-30",
         "cache_read_input_token_cost": 1.5e-07,
         "input_cost_per_token": 1.5e-06,
         "litellm_provider": "mistral",
@@ -46097,6 +46707,9 @@
         "supports_vision": true
     },
     "mistral/mistral-medium": {
+        "successor_model": "mistral/mistral-large-4",
+        "deprecation_source": "https://docs.mistral.ai/getting-started/models/models_overview",
+        "deprecation_date": "2027-04-30",
         "cache_read_input_token_cost": 1.5e-07,
         "input_cost_per_token": 1.5e-06,
         "litellm_provider": "mistral",
@@ -46117,6 +46730,9 @@
         "supports_vision": true
     },
     "mistral/mistral-medium-2604": {
+        "successor_model": "mistral/mistral-large-4",
+        "deprecation_source": "https://docs.mistral.ai/getting-started/models/models_overview",
+        "deprecation_date": "2027-04-30",
         "cache_read_input_token_cost": 1.5e-07,
         "input_cost_per_token": 1.5e-06,
         "litellm_provider": "mistral",
@@ -50122,11 +50738,15 @@
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-qwen-qwen3-coder-480b-a35b-instruct.html",
         "input_cost_per_token": 4.5e-07,
+        "input_cost_per_token_flex": 2.25e-07,
+        "input_cost_per_token_priority": 7.875e-07,
         "litellm_provider": "bedrock_converse",
         "max_input_tokens": 262144,
         "max_output_tokens": 16384,
         "mode": "chat",
         "output_cost_per_token": 1.8e-06,
+        "output_cost_per_token_flex": 9e-07,
+        "output_cost_per_token_priority": 3.15e-06,
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
@@ -50136,12 +50756,14 @@
     "qwen.qwen3-235b-a22b-2507-v1:0": {
         "input_cost_per_token": 2.2e-07,
         "input_cost_per_token_flex": 1.1e-07,
+        "input_cost_per_token_priority": 3.85e-07,
         "litellm_provider": "bedrock_converse",
         "max_input_tokens": 262144,
         "max_output_tokens": 8192,
         "mode": "chat",
         "output_cost_per_token": 8.8e-07,
         "output_cost_per_token_flex": 4.4e-07,
+        "output_cost_per_token_priority": 1.54e-06,
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
@@ -51524,7 +52146,18 @@
     },
     "nvidia_nim/thinkingmachines/inkling-2-small": {
         "litellm_provider": "nvidia_nim",
-        "source": "https://integrate.api.nvidia.com/v1/models"
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "source": "https://build.nvidia.com/thinkingmachines/inkling-2-small.md",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "supports_function_calling": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
     },
     "nvidia_nim/writer/palmyra-creative-122b": {
         "litellm_provider": "nvidia_nim",
@@ -51762,6 +52395,21 @@
         "supports_response_schema": true,
         "supports_vision": false
     },
+    "scx-ai/GLM-5.4": {
+        "cache_read_input_token_cost": 2.6e-07,
+        "input_cost_per_token": 1.4e-06,
+        "litellm_provider": "scx-ai",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 4.4e-06,
+        "source": "https://scx.ai/models/glm-5-4",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
     "scx-ai/Kimi-K3": {
         "cache_read_input_token_cost": 2.8e-07,
         "input_cost_per_token": 2.83e-06,
@@ -51774,7 +52422,6 @@
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
-        "supports_response_schema": true,
         "supports_vision": false
     },
     "scx-ai/GLM-5.2": {
@@ -51805,7 +52452,6 @@
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
-        "supports_response_schema": true,
         "supports_tool_choice": true,
         "supports_vision": true
     },
@@ -53808,6 +54454,7 @@
         "supports_max_reasoning_effort": true,
         "supports_mid_conversation_system": true,
         "supports_native_structured_output": false,
+        "supports_bedrock_native_structured_output_by_default": true,
         "supports_bedrock_native_structured_output": true,
         "supports_output_config": true,
         "supports_parallel_tool_use_config": true,
@@ -53848,6 +54495,7 @@
         "supports_max_reasoning_effort": true,
         "supports_mid_conversation_system": true,
         "supports_native_structured_output": false,
+        "supports_bedrock_native_structured_output_by_default": true,
         "supports_output_config": true,
         "supports_parallel_tool_use_config": true,
         "supports_pdf_input": true,
@@ -64823,14 +65471,14 @@
         "supports_tool_choice": true
     },
     "bedrock_mantle/openai.gpt-5.6-sol": {
-        "input_cost_per_token": 4.4e-06,
-        "input_cost_per_token_above_272k_tokens": 8.8e-06,
-        "cache_creation_input_token_cost": 5.5e-06,
-        "cache_creation_input_token_cost_above_272k_tokens": 1.1e-05,
-        "cache_read_input_token_cost": 4.4e-07,
-        "cache_read_input_token_cost_above_272k_tokens": 8.8e-07,
-        "output_cost_per_token": 2.2e-05,
-        "output_cost_per_token_above_272k_tokens": 3.3e-05,
+        "input_cost_per_token": 5.5e-06,
+        "input_cost_per_token_above_272k_tokens": 1.1e-05,
+        "cache_creation_input_token_cost": 6.875e-06,
+        "cache_creation_input_token_cost_above_272k_tokens": 1.375e-05,
+        "cache_read_input_token_cost": 5.5e-07,
+        "cache_read_input_token_cost_above_272k_tokens": 1.1e-06,
+        "output_cost_per_token": 3.3e-05,
+        "output_cost_per_token_above_272k_tokens": 4.95e-05,
         "search_context_cost_per_query": {
             "search_context_size_high": 0.012,
             "search_context_size_low": 0.012,
@@ -64863,7 +65511,7 @@
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
         "supports_web_search": true,
-        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-56-sol.html"
+        "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/current/index.json"
     },
     "bedrock_mantle/openai.gpt-5.6-terra": {
         "input_cost_per_token": 2.2e-06,
@@ -65023,21 +65671,21 @@
     },
     "us.openai.gpt-5.6-sol": {
         "supports_bedrock_runtime_chat_completions_response_format": true,
-        "input_cost_per_token": 4.4e-06,
-        "input_cost_per_token_above_272k_tokens": 8.8e-06,
-        "cache_creation_input_token_cost": 5.5e-06,
-        "cache_creation_input_token_cost_above_272k_tokens": 1.1e-05,
-        "cache_read_input_token_cost": 4.4e-07,
-        "cache_read_input_token_cost_above_272k_tokens": 8.8e-07,
-        "output_cost_per_token": 2.2e-05,
-        "output_cost_per_token_above_272k_tokens": 3.3e-05,
+        "input_cost_per_token": 5.5e-06,
+        "input_cost_per_token_above_272k_tokens": 1.1e-05,
+        "cache_creation_input_token_cost": 6.875e-06,
+        "cache_creation_input_token_cost_above_272k_tokens": 1.375e-05,
+        "cache_read_input_token_cost": 5.5e-07,
+        "cache_read_input_token_cost_above_272k_tokens": 1.1e-06,
+        "output_cost_per_token": 3.3e-05,
+        "output_cost_per_token_above_272k_tokens": 4.95e-05,
         "supports_openai_prompt_cache_breakpoint": true,
         "litellm_provider": "bedrock_converse",
         "supports_bedrock_converse_tool_result_images": false,
         "max_input_tokens": 922000,
         "max_output_tokens": 128000,
         "mode": "chat",
-        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-56-sol.html",
+        "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/current/index.json",
         "supported_modalities": [
             "text",
             "image"
@@ -65060,21 +65708,21 @@
     },
     "global.openai.gpt-5.6-sol": {
         "supports_bedrock_runtime_chat_completions_response_format": true,
-        "input_cost_per_token": 4e-06,
-        "input_cost_per_token_above_272k_tokens": 8e-06,
-        "cache_creation_input_token_cost": 5e-06,
-        "cache_creation_input_token_cost_above_272k_tokens": 1e-05,
-        "cache_read_input_token_cost": 4e-07,
-        "cache_read_input_token_cost_above_272k_tokens": 8e-07,
-        "output_cost_per_token": 2e-05,
-        "output_cost_per_token_above_272k_tokens": 3e-05,
+        "input_cost_per_token": 5e-06,
+        "input_cost_per_token_above_272k_tokens": 1e-05,
+        "cache_creation_input_token_cost": 6.25e-06,
+        "cache_creation_input_token_cost_above_272k_tokens": 1.25e-05,
+        "cache_read_input_token_cost": 5e-07,
+        "cache_read_input_token_cost_above_272k_tokens": 1e-06,
+        "output_cost_per_token": 3e-05,
+        "output_cost_per_token_above_272k_tokens": 4.5e-05,
         "supports_openai_prompt_cache_breakpoint": true,
         "litellm_provider": "bedrock_converse",
         "supports_bedrock_converse_tool_result_images": false,
         "max_input_tokens": 922000,
         "max_output_tokens": 128000,
         "mode": "chat",
-        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-56-sol.html",
+        "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/current/index.json",
         "supported_modalities": [
             "text",
             "image"
@@ -65862,7 +66510,7 @@
         "supports_web_search": true
     },
     "bedrock_mantle/gpt-astra-latest": {
-        "alias_of": "bedrock_mantle/openai.gpt-6-astra"
+        "alias_of": "bedrock_mantle/openai.gpt-6.2-astra"
     },
     "bedrock_mantle/openai.gpt-6-sol": {
         "input_cost_per_token": 2.2e-06,
@@ -66120,7 +66768,7 @@
         ]
     },
     "bedrock/gpt-astra-latest": {
-        "alias_of": "global.openai.gpt-6-astra"
+        "alias_of": "global.openai.gpt-6.2-astra"
     },
     "openai.gpt-6-sol": {
         "input_cost_per_token": 2e-06,
@@ -67521,6 +68169,264 @@
         "deprecation_date": "2026-06-30",
         "deprecation_source": "https://docs.soniox.com/stt/models",
         "successor_model": "soniox/stt-rt-v5"
+    },
+    "zoom_ai/add-on/diarization": {
+        "input_cost_per_second": 1.333e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0008/60 seconds = $0.00001333 per second",
+            "note": "Diarization add-on, billed on top of the Scribe model's own rate",
+            "original_pricing_per_minute": 0.0008
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/add-on/language_detection": {
+        "input_cost_per_second": 1.333e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0008/60 seconds = $0.00001333 per second",
+            "note": "Language Detection add-on, billed on top of the Scribe model's own rate",
+            "original_pricing_per_minute": 0.0008
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/add-on/text_polishing": {
+        "input_cost_per_second": 2.833e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0017/60 seconds = $0.00002833 per second",
+            "note": "Text Polishing add-on, billed on top of the Scribe model's own rate",
+            "original_pricing_per_minute": 0.0017
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/auto": {
+        "input_cost_per_second": 5.5e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "note": "zoom.ai/pricing has no auto rate. Used only when the model Scribe picked has no row of its own, at the Fast rate since Scribe's automatic selection picks a standard model and the multilingual and whisper models have rows",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/whisper": {
+        "input_cost_per_second": 9.667e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0058/60 seconds = $0.00009667 per second",
+            "note": "zoom.ai/pricing has no Whisper line, so this assumes the Multilingual tier Whisper's languages fall under. Scribe does not auto-detect for Whisper, so pass language",
+            "original_pricing_per_minute": 0.0058,
+            "pricing_tier": "Scribe API Pro High-Accuracy / Multilingual Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/zoom-scribe-ar": {
+        "input_cost_per_second": 5.5e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/zoom-scribe-de": {
+        "input_cost_per_second": 5.5e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/zoom-scribe-en": {
+        "input_cost_per_second": 5.5e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/zoom-scribe-en-pro": {
+        "input_cost_per_second": 9.667e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0058/60 seconds = $0.00009667 per second",
+            "original_pricing_per_minute": 0.0058,
+            "pricing_tier": "Scribe API Pro High-Accuracy / Multilingual Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/zoom-scribe-es": {
+        "input_cost_per_second": 5.5e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/zoom-scribe-fr": {
+        "input_cost_per_second": 5.5e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/zoom-scribe-it": {
+        "input_cost_per_second": 5.5e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/zoom-scribe-ja": {
+        "input_cost_per_second": 5.5e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/zoom-scribe-ko": {
+        "input_cost_per_second": 5.5e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/zoom-scribe-multilingual": {
+        "input_cost_per_second": 9.667e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0058/60 seconds = $0.00009667 per second",
+            "original_pricing_per_minute": 0.0058,
+            "pricing_tier": "Scribe API Pro High-Accuracy / Multilingual Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ],
+        "supports_continuous_language_detection": true
+    },
+    "zoom_ai/zoom-scribe-pt": {
+        "input_cost_per_second": 5.5e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/zoom-scribe-zh": {
+        "input_cost_per_second": 5.5e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
     },
     "tensormesh/Qwen/Qwen3.5-397B-A17B-FP8": {
         "litellm_provider": "tensormesh",
@@ -69611,6 +70517,15 @@
                 }
             },
             {
+                "name": "claude-xhigh-effort",
+                "pattern": "claude-[a-z]+-[5-9](?!\\d)",
+                "description": "Claude at major 5 or higher, in any id shape that contains claude-<family>-<major>, with the same version boundary as claude-thinking-on-by-default. Every mapped Claude 5+ row that declares supports_xhigh_reasoning_effort sets it true on every host that lists it, so an unmapped 5+ id accepts reasoning_effort xhigh and forwards output_config.effort=xhigh instead of being rejected before the request is sent. Claude 4.x is deliberately not matched, since 4.6 rows carry no xhigh and only some 4.7 and 4.8 rows do. Two-digit majors are deliberately not matched so ids like claude-opus-41 (4.1) are not read as major 41. It has no fill_missing_for_providers, so a mapped row keeps its own answer. supports_max_reasoning_effort and supports_speed stay off this rule because mapped 5+ rows disagree on them. supports_none_reasoning_effort is false because an unmapped id cannot show whether its thinking can be turned off, and Opus and Sonnet 5.5 refuse thinking.type.disabled, so a client that picks its default from these levels, like the Codex model catalog, starts at medium instead of none.",
+                "model_info": {
+                    "supports_xhigh_reasoning_effort": true,
+                    "supports_none_reasoning_effort": false
+                }
+            },
+            {
                 "name": "claude-mid-conversation-system",
                 "pattern": "claude-[a-z]+-(?:4[-._](?:[89]|[1-9]\\d)(?!\\d)|[5-9](?!\\d)(?:[-._]\\d{1,2}(?!\\d))?)",
                 "fill_missing_for_providers": ["anthropic", "azure_ai", "bedrock", "bedrock_converse", "vertex_ai-anthropic_models"],
@@ -69714,6 +70629,51 @@
                     "supports_pdf_input": true,
                     "supports_prompt_caching": true,
                     "supports_web_search": true
+                }
+            },
+            {
+                "name": "openrouter-zai-glm-reasoning",
+                "pattern": "(?:^|/)z-ai/glm-[5-9]",
+                "fill_missing_for_providers": ["openrouter"],
+                "description": "Any Z.ai GLM id at version 5 or later in the z-ai/ namespace, under any provider prefix: OpenRouter's model list declares `reasoning` in supported_parameters for glm-5.3, glm-5.3-flash and glm-5.4. GLM-5 is hybrid-thinking, so an id the map has not described yet is treated as reasoning-capable and keeps the caller's reasoning_effort instead of dropping it or raising UnsupportedParamsError. Rules lose to exact entries. Carries no mode, limits or pricing, so cost stays on the standard unpriced behavior and the deployment does not read as catalog-mapped to the router's reasoning-effort resolver.",
+                "model_info": {
+                    "supports_reasoning": true
+                }
+            },
+            {
+                "name": "openrouter-deepseek-v4-reasoning",
+                "pattern": "(?:^|/)deepseek/deepseek-v[4-9]",
+                "fill_missing_for_providers": ["openrouter"],
+                "description": "Any DeepSeek V4 or later id in the deepseek/ namespace, under any provider prefix: OpenRouter lists `reasoning` in supported_parameters for deepseek-v4.1-flash, its dated snapshot and the v4-pro line. Anchored at major 4+ on the v-prefixed line so deepseek/deepseek-chat and older non-reasoning ids are unaffected. Rules lose to exact entries. Carries no mode, limits or pricing, so cost stays on the standard unpriced behavior.",
+                "model_info": {
+                    "supports_reasoning": true
+                }
+            },
+            {
+                "name": "openrouter-moonshot-kimi-k-reasoning",
+                "pattern": "(?:^|/)moonshotai/kimi-k[3-9]",
+                "fill_missing_for_providers": ["openrouter"],
+                "description": "Any Moonshot Kimi K-series id in the moonshotai/ namespace, under any provider prefix: OpenRouter lists `reasoning` in supported_parameters for kimi-k3 and kimi-k3.1-pro. Anchored to the kimi-k line so other Moonshot ids are unaffected. Rules lose to exact entries. Carries no mode, limits or pricing, so cost stays on the standard unpriced behavior.",
+                "model_info": {
+                    "supports_reasoning": true
+                }
+            },
+            {
+                "name": "openrouter-xiaomi-mimo-reasoning",
+                "pattern": "(?:^|/)xiaomi/mimo-v[2-9]",
+                "fill_missing_for_providers": ["openrouter"],
+                "description": "Any Xiaomi MiMo V-series id in the xiaomi/ namespace, under any provider prefix: OpenRouter lists `reasoning` in supported_parameters for mimo-v2.6-pro, but not `reasoning_effort`, so the capability is declared without an effort ladder. Rules lose to exact entries. Carries no mode, limits or pricing, so cost stays on the standard unpriced behavior.",
+                "model_info": {
+                    "supports_reasoning": true
+                }
+            },
+            {
+                "name": "openrouter-meta-muse-spark-reasoning",
+                "pattern": "(?:^|/)meta/muse-spark",
+                "fill_missing_for_providers": ["openrouter"],
+                "description": "Any Meta Muse Spark id in the meta/ namespace, under any provider prefix: OpenRouter lists `reasoning` in supported_parameters for meta/muse-spark-open. Rules lose to exact entries. Carries no mode, limits or pricing, so cost stays on the standard unpriced behavior.",
+                "model_info": {
+                    "supports_reasoning": true
                 }
             }
         ]
@@ -72709,7 +73669,7 @@
         "mode": "chat",
         "output_cost_per_reasoning_token": 9e-06,
         "output_cost_per_token": 9e-06,
-        "output_cost_per_video_token": 1.75e-05,
+        "output_cost_per_video_token": 1.2e-05,
         "rpm": 2000,
         "source": "https://ai.google.dev/gemini-api/docs/models/gemini-omni-flash",
         "successor_model": "gemini/gemini-omni-1.2-flash",
@@ -73244,6 +74204,9 @@
         "supports_reasoning": true
     },
     "mistral/mistral-medium-3.5": {
+        "successor_model": "mistral/mistral-large-4",
+        "deprecation_source": "https://docs.mistral.ai/getting-started/models/models_overview",
+        "deprecation_date": "2027-04-30",
         "cache_read_input_token_cost": 1.5e-07,
         "input_cost_per_token": 1.5e-06,
         "litellm_provider": "mistral",
@@ -73264,6 +74227,9 @@
         "supports_vision": true
     },
     "mistral/mistral-vibe-cli-latest": {
+        "successor_model": "mistral/mistral-large-4",
+        "deprecation_source": "https://docs.mistral.ai/getting-started/models/models_overview",
+        "deprecation_date": "2027-04-30",
         "cache_read_input_token_cost": 1.5e-07,
         "input_cost_per_token": 1.5e-06,
         "litellm_provider": "mistral",
@@ -73284,6 +74250,9 @@
         "supports_vision": true
     },
     "mistral/mistral-vibe-cli-with-tools": {
+        "successor_model": "mistral/mistral-large-4",
+        "deprecation_source": "https://docs.mistral.ai/getting-started/models/models_overview",
+        "deprecation_date": "2027-04-30",
         "cache_read_input_token_cost": 1.5e-07,
         "input_cost_per_token": 1.5e-06,
         "litellm_provider": "mistral",
@@ -73324,6 +74293,8 @@
         "supports_vision": true
     },
     "mistral/mistral-code-latest": {
+        "deprecation_date": "2026-12-31",
+        "deprecation_source": "https://docs.mistral.ai/getting-started/models/",
         "cache_read_input_token_cost": 3e-08,
         "input_cost_per_token": 3e-07,
         "litellm_provider": "mistral",
@@ -73338,6 +74309,8 @@
         "supports_tool_choice": true
     },
     "mistral/mistral-code-fim-latest": {
+        "deprecation_date": "2026-12-31",
+        "deprecation_source": "https://docs.mistral.ai/getting-started/models/",
         "cache_read_input_token_cost": 3e-08,
         "input_cost_per_token": 3e-07,
         "litellm_provider": "mistral",
@@ -73432,6 +74405,9 @@
         "supports_audio_input": true
     },
     "mistral/voxtral-mini-realtime-2602": {
+        "successor_model": "mistral/voxtral-mini-transcribe-realtime-3-0",
+        "deprecation_source": "https://docs.mistral.ai/getting-started/models/models_overview",
+        "deprecation_date": "2027-04-30",
         "input_cost_per_second": 0.0001,
         "litellm_provider": "mistral",
         "mode": "audio_transcription",
@@ -74104,6 +75080,39 @@
         "output_cost_per_second": 0.0,
         "source": "https://elevenlabs.io/pricing/api"
     },
+    "elevenlabs/scribe_v3_live": {
+        "input_cost_per_second": 6.1111e-05,
+        "litellm_provider": "elevenlabs",
+        "metadata": {
+            "calculation": "$0.22/hour = $0.003667/minute = $0.000061111 per second",
+            "original_pricing_per_hour": 0.22
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://elevenlabs.io/pricing/api",
+        "supported_endpoints": [
+            "/v1/realtime"
+        ],
+        "supported_modalities": [
+            "audio"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_audio_input": true
+    },
+    "elevenlabs/scribe_v3_live/keyterms": {
+        "input_cost_per_second": 1.3889e-05,
+        "litellm_provider": "elevenlabs",
+        "metadata": {
+            "calculation": "$0.05/hour = $0.000013889 per second",
+            "note": "Keyterm prompting add-on for Scribe v3 Live, billed on top of the base rate",
+            "original_pricing_per_hour": 0.05
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://elevenlabs.io/pricing/api"
+    },
     "scaleway/glm-5.2": {
         "deprecation_source": "https://www.scaleway.com/en/docs/generative-apis/reference-content/supported-models/",
         "successor_model": "zai/glm-5.3",
@@ -74309,7 +75318,7 @@
     "azure_ai/Cohere-command-a-plus-05-2026": {
         "deprecation_date": "2026-10-16",
         "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/concepts/model-lifecycle-retirement",
-        "successor_model": "coherelabs-command-a-plus-05-2026-fp81",
+        "successor_model": "coherelabs-command-a-plus-05-2026-fp8",
         "input_cost_per_token": 8e-07,
         "litellm_provider": "azure_ai",
         "max_input_tokens": 128000,
@@ -76799,14 +77808,14 @@
     "azure/us-gov/text-embedding-3-large": {
         "input_cost_per_token": 1.63e-07,
         "litellm_provider": "azure",
-        "max_input_tokens": 8191,
+        "max_input_tokens": 8192,
         "mode": "embedding",
         "output_cost_per_token": 0.0
     },
     "azure/us-gov/text-embedding-3-small": {
         "input_cost_per_token": 2.5e-08,
         "litellm_provider": "azure",
-        "max_input_tokens": 8191,
+        "max_input_tokens": 8192,
         "mode": "embedding",
         "output_cost_per_token": 0.0
     },
@@ -77153,9 +78162,9 @@
         "litellm_provider": "perplexity",
         "mode": "responses",
         "supports_function_calling": true,
-        "input_cost_per_token": 2e-06,
-        "output_cost_per_token": 1e-05,
-        "cache_read_input_token_cost": 1e-07,
+        "input_cost_per_token": 4e-06,
+        "output_cost_per_token": 2e-05,
+        "cache_read_input_token_cost": 2e-07,
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/google/gemini-4-hydrogen": {
@@ -77173,9 +78182,9 @@
         "litellm_provider": "perplexity",
         "mode": "responses",
         "supports_function_calling": true,
-        "input_cost_per_token": 2e-06,
-        "output_cost_per_token": 1e-05,
-        "cache_read_input_token_cost": 1e-07,
+        "input_cost_per_token": 4e-06,
+        "output_cost_per_token": 2e-05,
+        "cache_read_input_token_cost": 2e-07,
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/google/gemini-3.6-flash": {
@@ -77422,6 +78431,7 @@
     "vertex_ai/gemini-3.5-transcribe": {
         "input_cost_per_audio_token": 2e-06,
         "input_cost_per_second": 5e-05,
+        "input_cost_per_token": 2e-06,
         "litellm_provider": "vertex_ai",
         "mode": "audio_transcription",
         "output_cost_per_token": 1.2e-05,
@@ -80306,6 +81316,8 @@
         "supports_vision": true
     },
     "aiand/motif-technologies/motif-3": {
+        "deprecation_date": "2026-12-17",
+        "deprecation_source": "https://api.aiand.com/v1/models",
         "cache_read_input_token_cost": 2e-07,
         "input_cost_per_token": 5e-07,
         "litellm_provider": "aiand",
@@ -80589,7 +81601,8 @@
         "max_input_tokens": 65536,
         "mode": "evaluation",
         "output_cost_per_token": 0.0,
-        "source": "https://docs.typesafe.ai/models"
+        "source": "https://docs.typesafe.ai/models",
+        "supports_vision": true
     },
     "typesafe/jev-1.14.0": {
         "input_cost_per_token": 4.2e-08,
@@ -80598,7 +81611,8 @@
         "mode": "evaluation",
         "output_cost_per_token": 0.0,
         "source": "https://docs.typesafe.ai/models",
-        "supports_box_questions": true
+        "supports_box_questions": true,
+        "supports_vision": true
     },
     "typesafe/jev-latest": {
         "input_cost_per_token": 4.2e-08,
@@ -80607,7 +81621,8 @@
         "mode": "evaluation",
         "output_cost_per_token": 0.0,
         "source": "https://docs.typesafe.ai/models",
-        "supports_box_questions": true
+        "supports_box_questions": true,
+        "supports_vision": true
     },
     "typesafe/jev-preview": {
         "input_cost_per_token": 4.2e-08,
@@ -80616,7 +81631,8 @@
         "mode": "evaluation",
         "output_cost_per_token": 0.0,
         "source": "https://docs.typesafe.ai/models",
-        "supports_box_questions": true
+        "supports_box_questions": true,
+        "supports_vision": true
     },
     "eu_jev/eu-jeff-1.0.0": {
         "input_cost_per_token": 4.15e-08,
@@ -80647,7 +81663,7 @@
         "max_input_tokens": 1049000,
         "max_output_tokens": 1048576,
         "mode": "chat",
-        "output_cost_per_token": 6.5e-07,
+        "output_cost_per_token": 5.9e-07,
         "source": "https://www.coreweave.com/products/coreweave-forge/serverless-inference",
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -84699,7 +85715,7 @@
         "supports_xhigh_reasoning_effort": true
     },
     "gpt-sol-latest": {
-        "alias_of": "gpt-6.1-sol"
+        "alias_of": "gpt-6.2-sol"
     },
     "global.openai.gpt-6.1-sol": {
         "cache_creation_input_token_cost": 2.5e-06,
@@ -84749,7 +85765,7 @@
         "supports_xhigh_reasoning_effort": true
     },
     "bedrock/gpt-sol-latest": {
-        "alias_of": "global.openai.gpt-6.1-sol"
+        "alias_of": "global.openai.gpt-6.2-sol"
     },
     "bedrock_mantle/openai.gpt-6.1-sol": {
         "cache_creation_input_token_cost": 2.75e-06,
@@ -84800,7 +85816,7 @@
         "use_openai_responses_path": true
     },
     "bedrock_mantle/gpt-sol-latest": {
-        "alias_of": "bedrock_mantle/openai.gpt-6.1-sol"
+        "alias_of": "bedrock_mantle/openai.gpt-6.2-sol"
     },
     "us.openai.gpt-6.1-sol": {
         "cache_creation_input_token_cost": 2.75e-06,
@@ -86120,7 +87136,8 @@
     },
     "azure_ai/Cohere-Embed-V5-Fast": {
         "successor_model": "azure_ai/embed-v-4-0",
-        "deprecation_date": "2027-01-23",
+        "deprecation_date": "2027-08-10",
+        "deprecation_source": "https://management.azure.com/subscriptions/{subscriptionId}/providers/Microsoft.CognitiveServices/locations/eastus/models?api-version=2024-10-01",
         "input_cost_per_image_token": 4e-07,
         "input_cost_per_token": 8e-08,
         "litellm_provider": "azure_ai",
@@ -86140,7 +87157,8 @@
     },
     "azure_ai/Cohere-Embed-V5-Pro": {
         "successor_model": "azure_ai/embed-v-4-0",
-        "deprecation_date": "2027-01-23",
+        "deprecation_date": "2027-08-10",
+        "deprecation_source": "https://management.azure.com/subscriptions/{subscriptionId}/providers/Microsoft.CognitiveServices/locations/eastus/models?api-version=2024-10-01",
         "input_cost_per_image_token": 4e-07,
         "input_cost_per_token": 1.2e-07,
         "litellm_provider": "azure_ai",
@@ -86642,7 +87660,7 @@
         "input_cost_per_token": 3e-07,
         "litellm_provider": "vertex_ai-deepseek_models",
         "max_input_tokens": 1048576,
-        "max_output_tokens": 1048576,
+        "max_output_tokens": 393216,
         "mode": "chat",
         "output_cost_per_token": 1.2e-06,
         "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
@@ -90452,8 +91470,11 @@
     },
     "databricks/databricks-deepseek-v4-1-flash-1017": {
         "cache_creation_input_token_cost": 3.0002e-07,
+        "cache_creation_input_token_cost_priority": 5.25e-07,
         "cache_read_input_token_cost": 7e-09,
+        "cache_read_input_token_cost_priority": 1.225e-08,
         "input_cost_per_token": 3.0002e-07,
+        "input_cost_per_token_priority": 5.25e-07,
         "input_dbu_cost_per_token": 4.286e-06,
         "litellm_provider": "databricks",
         "max_input_tokens": 1000000,
@@ -90463,6 +91484,7 @@
         },
         "mode": "chat",
         "output_cost_per_token": 1.20001e-06,
+        "output_cost_per_token_priority": 2.1e-06,
         "output_dbu_cost_per_token": 1.7143e-05,
         "source": "https://www.databricks.com/product/pricing/foundation-model-serving",
         "supported_modalities": [
@@ -90882,19 +91904,36 @@
         "supports_vision": true
     },
     "databricks/databricks-grok-4-7": {
-        "cache_creation_input_token_cost": 2.49998e-06,
-        "cache_read_input_token_cost": 6.2503e-07,
-        "input_cost_per_token": 2.49998e-06,
+        "cache_creation_input_token_cost": 1.99998e-06,
+        "cache_creation_input_token_cost_above_200k_tokens": 4.00002e-06,
+        "cache_read_input_token_cost": 5.0002e-07,
+        "cache_read_input_token_cost_above_200k_tokens": 9.9999e-07,
+        "input_cost_per_token": 1.99998e-06,
+        "input_cost_per_token_above_200k_tokens": 4.00002e-06,
         "input_dbu_cost_per_token": 3.5714e-05,
         "litellm_provider": "databricks",
         "max_input_tokens": 500000,
         "max_output_tokens": 500000,
         "metadata": {
-            "notes": "Costs per token are the published Global DBU rates times $0.070 per DBU. The '*_dbu_cost_per_token' fields are provided for reference; cost calculation reads the dollar '*_cost_per_token' fields."
+            "notes": "Costs per token are the published Global DBU rates times $0.070 per DBU, less the 20% promotional discount Databricks applies to this model until January 31, 2027. From February 1, 2027 the regular rates apply: input 35.714, output 107.143, and cache read 8.929 DBU per 1M tokens, and above 200K input tokens input 71.429, output 214.286, and cache read 17.857 DBU per 1M tokens. The '*_dbu_cost_per_token' fields are the published DBU rates before the discount and are provided for reference; cost calculation reads the dollar '*_cost_per_token' fields."
         },
         "mode": "chat",
-        "output_cost_per_token": 7.50001e-06,
-        "output_dbu_cost_per_token": 0.00010714,
+        "output_cost_per_token": 6.00001e-06,
+        "output_cost_per_token_above_200k_tokens": 1.200002e-05,
+        "output_dbu_cost_per_token": 0.000107143,
+        "scheduled_pricing": [
+            {
+                "cache_creation_input_token_cost": 2.49998e-06,
+                "cache_creation_input_token_cost_above_200k_tokens": 5.00003e-06,
+                "cache_read_input_token_cost": 6.2503e-07,
+                "cache_read_input_token_cost_above_200k_tokens": 1.24999e-06,
+                "effective_at": "2027-02-01T08:00:00Z",
+                "input_cost_per_token": 2.49998e-06,
+                "input_cost_per_token_above_200k_tokens": 5.00003e-06,
+                "output_cost_per_token": 7.50001e-06,
+                "output_cost_per_token_above_200k_tokens": 1.500002e-05
+            }
+        ],
         "source": "https://www.databricks.com/product/pricing/proprietary-foundation-model-serving",
         "supported_modalities": [
             "text",
@@ -95047,8 +96086,11 @@
     },
     "databricks/databricks-kimi-k3-1-pro": {
         "cache_creation_input_token_cost": 1.99997e-06,
+        "cache_creation_input_token_cost_priority": 3.5e-06,
         "cache_read_input_token_cost": 1.9999e-07,
+        "cache_read_input_token_cost_priority": 3.5e-07,
         "input_cost_per_token": 1.99997e-06,
+        "input_cost_per_token_priority": 3.5e-06,
         "input_dbu_cost_per_token": 2.8571e-05,
         "litellm_provider": "databricks",
         "max_input_tokens": 1048576,
@@ -95056,6 +96098,7 @@
         "metadata": {"notes":"Input/output cost per token is dbu cost * $0.070. Billing reads the per-token dollar fields; the '*_dbu_cost_per_token' fields are the published Databricks rates, kept for reference."},
         "mode": "chat",
         "output_cost_per_token": 9.99999e-06,
+        "output_cost_per_token_priority": 1.75e-05,
         "output_dbu_cost_per_token": 0.000142857,
         "source": "https://www.databricks.com/product/pricing/foundation-model-serving",
         "supported_modalities": [
@@ -108796,10 +109839,11 @@
     },
     "runwayml/kling_4": {
         "litellm_provider": "runwayml",
-        "metadata": {"comment":"15.7 credits per second (720p) and 23.5 (1080p) without input video @ $0.01 per credit = $0.157 and $0.235 per second. The with-input-video rate (9.4/14.1 credits per output second plus the same per second of the greater of input and output duration) and rounding up to the next credit are not modeled"},
+        "metadata": {"comment":"15.7 credits per second (720p), 23.5 (1080p) and 54.9 (4K) without input video @ $0.01 per credit = $0.157, $0.235 and $0.549 per second. The with-input-video rate (9.4/14.1/32.9 credits per output second, plus the same per second of the greater of input and output duration at 720p and 1080p), the HDR surcharge (4.7 credits per output second at 1080p, 7.8 at 4K) and rounding up to the next credit are not modeled"},
         "mode": "video_generation",
         "output_cost_per_second": 0.157,
         "output_cost_per_second_1080p": 0.235,
+        "output_cost_per_second_4k": 0.549,
         "source": "https://docs.dev.runwayml.com/guides/pricing/",
         "supported_modalities": [
             "text",
@@ -127813,13 +128857,13 @@
     },
     "together_ai/tencent/Hy4": {
         "cache_read_input_token_cost": 4.2e-08,
-        "input_cost_per_token": 8.3e-07,
+        "input_cost_per_token": 8.34e-07,
         "litellm_provider": "together_ai",
         "max_input_tokens": 1048576,
         "max_output_tokens": 1048576,
         "mode": "chat",
-        "output_cost_per_token": 2.5e-06,
-        "source": "https://www.together.ai/pricing",
+        "output_cost_per_token": 2.501e-06,
+        "source": "https://api.together.ai/v1/models",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -128338,6 +129382,215 @@
         "supports_reasoning": true,
         "supports_vision": true
     },
+    "lyceum/z-ai/glm-5.3": {
+        "cache_read_input_token_cost": 2.6e-07,
+        "input_cost_per_token": 1.4e-06,
+        "litellm_provider": "lyceum",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 65536,
+        "mode": "chat",
+        "output_cost_per_token": 4.4e-06,
+        "source": "https://lyceum.technology/models/",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": false
+    },
+    "lyceum/z-ai/glm-5.3-instant": {
+        "cache_read_input_token_cost": 2.6e-07,
+        "input_cost_per_token": 1.4e-06,
+        "litellm_provider": "lyceum",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 65536,
+        "mode": "chat",
+        "output_cost_per_token": 4.4e-06,
+        "source": "https://lyceum.technology/models/",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": false
+    },
+    "lyceum/z-ai/glm-5.3-flash": {
+        "cache_read_input_token_cost": 5e-08,
+        "input_cost_per_token": 2e-07,
+        "litellm_provider": "lyceum",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 65536,
+        "mode": "chat",
+        "output_cost_per_token": 5e-07,
+        "source": "https://lyceum.technology/models/",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_video_input": true,
+        "supports_vision": true
+    },
+    "lyceum/z-ai/glm-5.3-flash-instant": {
+        "cache_read_input_token_cost": 5e-08,
+        "input_cost_per_token": 2e-07,
+        "litellm_provider": "lyceum",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 65536,
+        "mode": "chat",
+        "output_cost_per_token": 5e-07,
+        "source": "https://lyceum.technology/models/",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_video_input": true,
+        "supports_vision": true
+    },
+    "lyceum/moonshotai/kimi-k3.1-pro": {
+        "cache_read_input_token_cost": 2e-07,
+        "input_cost_per_token": 2e-06,
+        "litellm_provider": "lyceum",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 65536,
+        "mode": "chat",
+        "output_cost_per_token": 1e-05,
+        "source": "https://lyceum.technology/models/",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "lyceum/moonshotai/kimi-k2.7-code": {
+        "cache_read_input_token_cost": 3.1e-07,
+        "input_cost_per_token": 1.25e-06,
+        "litellm_provider": "lyceum",
+        "max_input_tokens": 262144,
+        "max_output_tokens": 65536,
+        "mode": "chat",
+        "output_cost_per_token": 4.5e-06,
+        "source": "https://lyceum.technology/models/",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "lyceum/deepseek/deepseek-v4.1-flash-1017": {
+        "cache_read_input_token_cost": 3.3e-08,
+        "input_cost_per_token": 3.3e-07,
+        "litellm_provider": "lyceum",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 1.3e-06,
+        "source": "https://lyceum.technology/models/",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "lyceum/deepseek/deepseek-v4.1-flash": {
+        "cache_read_input_token_cost": 3.3e-08,
+        "input_cost_per_token": 3.3e-07,
+        "litellm_provider": "lyceum",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 1.3e-06,
+        "source": "https://lyceum.technology/models/",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "lyceum/deepseek/deepseek-v4-flash-0731": {
+        "cache_read_input_token_cost": 6e-08,
+        "input_cost_per_token": 2.5e-07,
+        "litellm_provider": "lyceum",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 65536,
+        "mode": "chat",
+        "output_cost_per_token": 3e-07,
+        "source": "https://lyceum.technology/models/",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": false
+    },
+    "lyceum/minimax/minimax-m3.1-flash": {
+        "cache_read_input_token_cost": 7.5e-08,
+        "input_cost_per_token": 3e-07,
+        "litellm_provider": "lyceum",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 65536,
+        "mode": "chat",
+        "output_cost_per_token": 1.2e-06,
+        "source": "https://lyceum.technology/models/",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_video_input": true,
+        "supports_vision": true
+    },
+    "lyceum/qwen/qwen3.8-27b": {
+        "cache_read_input_token_cost": 1e-07,
+        "input_cost_per_token": 4e-07,
+        "litellm_provider": "lyceum",
+        "max_input_tokens": 262144,
+        "max_output_tokens": 65536,
+        "mode": "chat",
+        "output_cost_per_token": 2.4e-06,
+        "source": "https://lyceum.technology/models/",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_video_input": true,
+        "supports_vision": true
+    },
+    "lyceum/qwen/qwen3.8-27b-instant": {
+        "cache_read_input_token_cost": 1e-07,
+        "input_cost_per_token": 4e-07,
+        "litellm_provider": "lyceum",
+        "max_input_tokens": 262144,
+        "max_output_tokens": 65536,
+        "mode": "chat",
+        "output_cost_per_token": 2.4e-06,
+        "source": "https://lyceum.technology/models/",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_video_input": true,
+        "supports_vision": true
+    },
+    "lyceum/qwen/qwen3.8-2.4t-a95b": {
+        "cache_read_input_token_cost": 6.3e-07,
+        "input_cost_per_token": 2.5e-06,
+        "litellm_provider": "lyceum",
+        "max_input_tokens": 262144,
+        "max_output_tokens": 65536,
+        "mode": "chat",
+        "output_cost_per_token": 6e-06,
+        "source": "https://lyceum.technology/models/",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": false
+    },
+    "lyceum/qwen/qwen3-embedding-8b": {
+        "input_cost_per_token": 2e-08,
+        "litellm_provider": "lyceum",
+        "max_input_tokens": 32768,
+        "mode": "embedding",
+        "output_cost_per_token": 0.0,
+        "output_vector_size": 4096,
+        "source": "https://lyceum.technology/models/"
+    },
     "us-gov.openai.gpt-5.6-cyber": {
         "cache_creation_input_token_cost": 2.109375e-05,
         "cache_read_input_token_cost": 1.6875e-06,
@@ -128847,7 +130100,7 @@
         "use_openai_responses_path": true
     },
     "baseten/zai-org/GLM-5.4": {
-        "cache_read_input_token_cost": 1.4e-07,
+        "cache_read_input_token_cost": 1.8e-07,
         "input_cost_per_token": 1.4e-06,
         "litellm_provider": "baseten",
         "max_input_tokens": 1048576,
@@ -128876,7 +130129,7 @@
         "input_cost_per_token": 3e-07,
         "litellm_provider": "vertex_ai-deepseek_models",
         "max_input_tokens": 1048576,
-        "max_output_tokens": 1048576,
+        "max_output_tokens": 393216,
         "mode": "chat",
         "output_cost_per_token": 1.2e-06,
         "source": "https://cloud.google.com/model-garden/partner-models/pricing",
@@ -128954,5 +130207,77 @@
         "metadata": {"comment":"3 credits per 1,000 characters @ $0.01 per credit = $0.00003 per character; 1 credit minimum not modeled"},
         "mode": "audio_speech",
         "source": "https://docs.dev.runwayml.com/guides/pricing/"
+    },
+    "together_ai/stepfun-ai/Step-5": {
+        "cache_read_input_token_cost": 1e-07,
+        "input_cost_per_token": 1e-06,
+        "litellm_provider": "together_ai",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_token": 2.7e-06,
+        "source": "https://api.together.ai/v1/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "fal_ai/blackforestlabs/flux-3.1/text-to-image": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"notes":"per output image by the request's resolution field; output_cost_per_image is the default 1k rate; aspect ratio does not change the price"},
+        "mode": "image_generation",
+        "output_cost_per_image": 0.03,
+        "output_cost_per_image_1K": 0.03,
+        "output_cost_per_image_2K": 0.06,
+        "output_cost_per_image_4K": 0.28,
+        "source": "https://fal.ai/models/blackforestlabs/flux-3.1/text-to-image",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "fal_ai/blackforestlabs/flux-3.1/edit-image": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"notes":"per output image by the request's resolution field; output_cost_per_image is the default 1k rate; aspect ratio and the number of reference images (up to 10) do not change the price"},
+        "mode": "image_generation",
+        "output_cost_per_image": 0.03,
+        "output_cost_per_image_1K": 0.03,
+        "output_cost_per_image_2K": 0.06,
+        "output_cost_per_image_4K": 0.28,
+        "source": "https://fal.ai/models/blackforestlabs/flux-3.1/edit-image",
+        "supported_endpoints": [
+            "/v1/images/edits",
+            "/v1/images/generations"
+        ],
+        "supports_vision": true
+    },
+    "fal_ai/blackforestlabs/flux-3.1/fast/text-to-image": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"notes":"per output image by the request's resolution field; output_cost_per_image is the default 1k rate; aspect ratio does not change the price"},
+        "mode": "image_generation",
+        "output_cost_per_image": 0.015,
+        "output_cost_per_image_1K": 0.015,
+        "output_cost_per_image_2K": 0.04,
+        "output_cost_per_image_4K": 0.11,
+        "source": "https://fal.ai/models/blackforestlabs/flux-3.1/fast/text-to-image",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "fal_ai/blackforestlabs/flux-3.1/fast/edit-image": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"notes":"per output image by the request's resolution field; output_cost_per_image is the default 1k rate; aspect ratio and the number of reference images (up to 10) do not change the price"},
+        "mode": "image_generation",
+        "output_cost_per_image": 0.015,
+        "output_cost_per_image_1K": 0.015,
+        "output_cost_per_image_2K": 0.04,
+        "output_cost_per_image_4K": 0.11,
+        "source": "https://fal.ai/models/blackforestlabs/flux-3.1/fast/edit-image",
+        "supported_endpoints": [
+            "/v1/images/edits",
+            "/v1/images/generations"
+        ],
+        "supports_vision": true
     }
 }

@@ -2352,6 +2352,26 @@ class TestOpenAIResponsesHandlerStreamingOutputProcessing:
         assert result == responses_so_far
 
     @pytest.mark.asyncio
+    async def test_streamed_text_fallback_sends_the_response_model_to_the_guardrail(self):
+        handler: Final = OpenAIResponsesHandler()
+        guardrail: Final = MockRecordingGuardrail(guardrail_name="test")
+
+        await handler.process_output_streaming_response(
+            responses_so_far=[
+                {"type": "response.output_text.delta", "item_id": "msg_1", "content_index": 0, "delta": "Hello"},
+                {"type": "response.output_text.delta", "item_id": "msg_1", "content_index": 0, "delta": " world"},
+                {
+                    "type": "response.completed",
+                    "response": {"id": "resp_1", "model": "gpt-5.4-mini", "output": [], "status": "completed"},
+                },
+            ],
+            guardrail_to_apply=guardrail,
+            litellm_logging_obj=None,
+        )
+
+        assert guardrail.seen_inputs == [{"texts": ["Hello world"], "model": "gpt-5.4-mini"}]
+
+    @pytest.mark.asyncio
     async def test_process_output_streaming_response_with_valid_output(self):
         """Test that streaming response with valid output still works correctly"""
         handler = OpenAIResponsesHandler()

@@ -90,6 +90,7 @@ pub(crate) async fn claim_identity<H: AuthHost>(
     {
         Ok(resolved) => Ok((
             ClaimIdentity {
+                is_proxy_admin: is_admin,
                 user_id: if is_admin { user_id } else { resolved.user_id },
                 agent_id,
                 user: resolved.user.as_ref().map(|user| user.row.clone()),
@@ -98,6 +99,7 @@ pub(crate) async fn claim_identity<H: AuthHost>(
         )),
         Err(Error::Jwt(JwtDenial::UserNotFound { .. })) if is_admin => Ok((
             ClaimIdentity {
+                is_proxy_admin: is_admin,
                 user_id,
                 agent_id,
                 user: None,

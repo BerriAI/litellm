@@ -116,6 +116,12 @@ class BaseSearchConfig:
         """
         return False
 
+    def forwarded_litellm_params(self) -> frozenset[str]:
+        return frozenset()
+
+    def dashboard_configurable(self) -> bool:
+        return True
+
     def get_http_method(self) -> Literal["GET", "POST"]:
         """
         Get HTTP method for search requests.
@@ -157,7 +163,7 @@ class BaseSearchConfig:
         if _is_trusted_search_api_base(caller_api_base, default_api_base, base_env_var):
             return
         raise ValueError(
-            f"Refusing to send the server-configured {credential_name} to the "
+            f"Refusing to send {credential_name} from the environment to the "
             f"caller-supplied api_base '{caller_api_base}'. Pass an explicit api_key "
             f"when overriding api_base for this search provider."
         )

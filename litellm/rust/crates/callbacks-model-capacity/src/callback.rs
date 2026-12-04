@@ -12,7 +12,9 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use crate::{
-    capacity::{Engine, Frame, PreCall, Request, SaturationFallback, Settlement, TurnCharge},
+    capacity::{
+        Engine, Frame, PreCall, Request, SaturationFallback, Settled, Settlement, TurnCharge,
+    },
     error::CapacityError,
     host::{CapacityHost, CounterStore, Facts},
     model::{Charge, KeyFacts, KeyGaps, LoggedGroup, UsageTokens},
@@ -419,7 +421,7 @@ impl ModelCapacity {
             return Ok(None);
         };
         let used = UsageTokens::tokens_for_limit_type(used.as_ref(), settings.rate_limit_type);
-        let Ok(holds) = self
+        let Ok((holds, queued)) = self
             .engine
             .settle_failure(&settings, &stash, group.as_ref(), used, host.redis)
             .await
@@ -436,7 +438,10 @@ impl ModelCapacity {
                 Some(&stash),
                 group.as_ref().map(|group| group.text.as_str()),
                 &settlement,
-                &holds,
+                Settled {
+                    holds: &holds,
+                    queued: &queued,
+                },
             )
             .await;
         Ok(None)

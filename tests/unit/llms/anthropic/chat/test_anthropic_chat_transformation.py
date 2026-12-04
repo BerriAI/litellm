@@ -18,7 +18,6 @@ from httpx import Headers
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 import litellm
-from litellm.llms.anthropic.messages.native import handler as python_messages
 from litellm.constants import (
     ANTHROPIC_MIN_THINKING_BUDGET_TOKENS,
     DEFAULT_ANTHROPIC_CHAT_MAX_TOKENS,
@@ -36,13 +35,14 @@ from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     encrypted_reasoning_signature,
 )
 from litellm.llms.anthropic.chat import ModelResponseIterator
+from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.llms.anthropic.common_utils import (
     AnthropicError,
     anthropic_server_tool_call_params,
     process_anthropic_headers,
     validated_object_mapping,
 )
-from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+from litellm.llms.anthropic.messages.native import handler as python_messages
 from litellm.llms.anthropic.messages.native.transformation import (
     AnthropicMessagesConfig,
 )
@@ -209,7 +209,7 @@ def test_calculate_usage_aggregates_cache_creation_split_across_iterations():
 
     Regression for LIT-4868.
     """
-    from litellm.llms.anthropic.cost_calculation import cost_per_token
+    from litellm.cost.chat.providers.anthropic import cost_per_token
 
     config = AnthropicConfig()
     usage_object = {
@@ -261,7 +261,7 @@ def test_calculate_usage_bills_undetailed_iteration_cache_writes_at_5m_rate():
 
     Regression for the Cursor Bugbot finding on the LIT-4868 fix.
     """
-    from litellm.llms.anthropic.cost_calculation import cost_per_token
+    from litellm.cost.chat.providers.anthropic import cost_per_token
 
     config = AnthropicConfig()
     usage_object = {
@@ -2865,6 +2865,73 @@ def test_validate_effort_for_model_centralises_per_model_gating(model, effort, e
         assert err is None
 
 
+def _request_for_reasoning_effort(config: AnthropicConfig, model: str, effort: str) -> Mapping[str, object]:
+    optional_params: Final = config.map_openai_params(
+        non_default_params={"reasoning_effort": effort}, optional_params={}, model=model, drop_params=False
+    )
+    return config.transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params=optional_params,
+        litellm_params={},
+        headers={},
+    )
+
+
+@pytest.mark.parametrize(
+    ("config_class", "model"),
+    [
+        (AnthropicConfig, "claude-newfamily-7"),
+        (AnthropicConfig, "claude-newfamily-7.1"),
+        (AzureAnthropicConfig, "claude-newfamily-7"),
+        (AmazonAnthropicClaudeConfig, "us.anthropic.claude-newfamily-7-v1:0"),
+        (VertexAIAnthropicConfig, "claude-newfamily-7@20270101"),
+    ],
+)
+def test_unmapped_claude_5_and_later_forwards_reasoning_effort_xhigh(
+    local_model_cost_map: None, config_class: type[AnthropicConfig], model: str
+) -> None:
+    assert model not in litellm.model_cost
+    request: Final = _request_for_reasoning_effort(config_class(), model, "xhigh")
+    assert request["output_config"] == {"effort": "xhigh"}
+
+
+def test_unmapped_claude_5_and_later_keeps_its_effort_when_drop_params_is_on(
+    local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", True)
+    request: Final = _request_for_reasoning_effort(AnthropicConfig(), "claude-newfamily-7", "high")
+    assert request["output_config"] == {"effort": "high"}
+
+
+@pytest.mark.parametrize(
+    ("model", "rows"),
+    [
+        ("claude-newfamily-4-6", {}),
+        (
+            "claude-newfamily-8",
+            {
+                "claude-newfamily-8": {
+                    "litellm_provider": "anthropic",
+                    "mode": "chat",
+                    "supports_xhigh_reasoning_effort": False,
+                }
+            },
+        ),
+    ],
+)
+def test_xhigh_stays_rejected_where_the_map_does_not_grant_it(
+    local_model_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    rows: Mapping[str, Mapping[str, object]],
+) -> None:
+    monkeypatch.setattr(litellm, "model_cost", {**litellm.model_cost, **rows})
+    litellm.get_model_info.cache_clear()
+    with pytest.raises(litellm.exceptions.BadRequestError, match="effort='xhigh' is not supported"):
+        _request_for_reasoning_effort(AnthropicConfig(), model, "xhigh")
+
+
 def test_transform_request_injects_dummy_tool_without_tools_param():
     """
     Anthropic rejects messages that contain tool turns when ``tools`` is omitted.
@@ -5194,7 +5261,7 @@ _FAST_MODE_ROW: Final = {
 def test_fast_mode_and_inference_geo_multiply_the_row_rates(served: Mapping[str, str], multiplier: float):
     """``speed: fast`` and ``inference_geo`` multiply both directions by the factors the row's
     ``provider_specific_entry`` lists for them."""
-    from litellm.llms.anthropic.cost_calculation import cost_per_token
+    from litellm.cost.chat.providers.anthropic import cost_per_token
     from litellm.types.utils import ModelInfo, Usage
 
     row: Final = cast(ModelInfo, _FAST_MODE_ROW)
@@ -5214,7 +5281,7 @@ def test_fast_mode_and_inference_geo_multiply_the_row_rates(served: Mapping[str,
 def test_an_unreadable_provider_specific_entry_drops_both_uplifts():
     """Main's ``except Exception: pass`` around the uplifts: a geo factor ``float()`` rejects drops the speed
     uplift too, so the call bills at the plain row rates."""
-    from litellm.llms.anthropic.cost_calculation import cost_per_token
+    from litellm.cost.chat.providers.anthropic import cost_per_token
     from litellm.types.utils import ModelInfo, Usage
 
     row: Final = cast(ModelInfo, {**_FAST_MODE_ROW, "provider_specific_entry": {"fast": 1.1, "us": "high"}})
@@ -5229,7 +5296,7 @@ def test_an_unreadable_provider_specific_entry_drops_both_uplifts():
 def test_a_reported_web_search_keeps_the_speed_uplift_of_an_overriding_row(monkeypatch: pytest.MonkeyPatch):
     """``cost_per_token`` never bills the search fee, so a web search the usage reports must not change the price,
     even when the catalog row the model names lists no search price."""
-    from litellm.llms.anthropic.cost_calculation import cost_per_token
+    from litellm.cost.chat.providers.anthropic import cost_per_token
     from litellm.types.utils import ModelInfo, Usage
 
     monkeypatch.setattr(litellm, "model_cost", {**litellm.model_cost, "claude-probe-unsearched": _FAST_MODE_ROW})
@@ -5251,11 +5318,11 @@ def test_a_reported_web_search_keeps_the_speed_uplift_of_an_overriding_row(monke
 
 def test_a_model_rust_leaves_to_python_still_bills_its_speed_uplift():
     """A model only a ``fallback_generalizations`` rule prices is left to Python, which applies the rule's uplift."""
+    from litellm.cost.chat.providers.anthropic import cost_per_token
     from litellm.litellm_core_utils.fallback_generalizations import (
         get_fallback_generalization_rules,
         set_fallback_generalizations,
     )
-    from litellm.llms.anthropic.cost_calculation import cost_per_token
     from litellm.types.utils import Usage
 
     previous: Final = list(get_fallback_generalization_rules())

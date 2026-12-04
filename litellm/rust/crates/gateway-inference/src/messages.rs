@@ -98,6 +98,7 @@ struct MessagesAttempt<'a, H> {
     route: MessagesRoute,
     body: Map<String, Value>,
     headers: &'a HeaderMap,
+    forwarded_headers: Option<&'a Map<String, Value>>,
     policy: CachePolicy,
 }
 
@@ -118,6 +119,7 @@ impl<'a, H: Host> MessagesAttempt<'a, H> {
             route,
             body,
             headers: &call.headers,
+            forwarded_headers: call.forwarded_headers.as_ref(),
             policy: cache_options.policy,
         })
     }
@@ -200,6 +202,7 @@ impl<H: Host> RouteAttempt for MessagesAttempt<'_, H> {
                 <Self as Endpoint>::is_streaming(&self.body),
                 shaping.settings.request_timeout(),
             ),
+            extra_headers: self.forwarded_headers.cloned(),
             ..project(
                 deployment,
                 shaping,

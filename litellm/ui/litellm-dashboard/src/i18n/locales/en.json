@@ -2565,8 +2565,8 @@
         "enablePromptCaching": "Enable Prompt Caching",
         "enablePromptCachingHint": "Automatically add prompt caching breakpoints (cache_control markers) to requests made with this key, cutting input cost on repeated prompts. Applies to Anthropic and Bedrock Claude models; requests that already set their own cache_control markers are left untouched.",
         "maxParallelRequests": "Max Parallel Requests",
-        "modelTpmLimit": "Model TPM Limit",
-        "modelRpmLimit": "Model RPM Limit",
+        "perModelRateLimits": "Per-Model Rate Limits",
+        "perModelRateLimitsHint": "Set TPM and RPM limits for individual models on this key. A model without a row here only has the key-level limits.",
         "estimatedOutputTokens": "Estimated Output Tokens",
         "estimatedOutputTokensPerModel": "Estimated Output Tokens Per Model",
         "perTagRateLimits": "Per-Tag Rate Limits",
@@ -3190,6 +3190,10 @@
       "help": "TPD cannot exceed team TPD limit: {{limit}}",
       "ceiling": "TPD limit cannot exceed team TPD limit: {{limit}}"
     },
+    "modelRateLimits": {
+      "label": "Per-Model Rate Limits",
+      "tooltip": "Set TPM and RPM limits for individual models on this key. A model without a row here only has the key-level limits."
+    },
     "tagRateLimits": {
       "label": "Per-Tag Rate Limits",
       "tooltip": "Scope rate limits to a request tag so each tag (e.g. a cell or group) gets its own RPM counter. Requests without a matching tag fall back to the key-level limit."
@@ -3359,7 +3363,7 @@
         },
         "weekly": {
           "label": "Weekly",
-          "resetHint": "Resets every Sunday at midnight UTC"
+          "resetHint": "Resets every Monday at midnight UTC"
         },
         "monthly": {
           "label": "Monthly",
@@ -3383,6 +3387,16 @@
       "rpmPlaceholder": "RPM",
       "removeTagLimit": "Remove tag limit",
       "addTagLimit": "+ Add Tag Limit"
+    },
+    "modelRateLimitEditor": {
+      "model": "Model",
+      "modelPlaceholder": "Select model",
+      "tpmLimit": "Model TPM limit",
+      "tpmPlaceholder": "TPM",
+      "rpmLimit": "Model RPM limit",
+      "rpmPlaceholder": "RPM",
+      "removeModelLimit": "Remove model limit",
+      "addModelLimit": "Add Model Limit"
     }
   },
   "permissions": {
@@ -15878,6 +15892,63 @@
     "placeholder": "Select policies (production or published versions)"
   },
   "usage": {
+    "wrapped": {
+      "open": "LiteLLM Wrapped",
+      "announcement": "See your {{year}} Wrapped",
+      "banner": {
+        "description": "Revisit your gateway’s year in requests, models, and more.",
+        "open": "Open Wrapped",
+        "dismiss": "Dismiss"
+      },
+      "release": "Installed v{{version}}",
+      "version": "v{{version}}",
+      "cardTitle": "My {{year}}",
+      "title": "Your gateway’s {{year}}, wrapped.",
+      "description": "See what your team routed through this LiteLLM gateway this year. Download your recap to share it.",
+      "releaseNotes": "Read the release notes",
+      "download": "Download PNG",
+      "downloading": "Downloading PNG",
+      "downloadFailed": "Couldn’t download the image. Try again.",
+      "hideSpend": "Hide spend $",
+      "close": "Close",
+      "requests": "Requests",
+      "tokens": "Tokens",
+      "routed": "Routed through LiteLLM",
+      "topModel": "Top model",
+      "topAgents": "Top agents by requests",
+      "topClients": "Top clients by requests",
+      "empty": "No usage recorded for this year yet.",
+      "preparing": "Preparing your recap",
+      "unavailable": "Recap unavailable",
+      "partial": "Partial recap. Some usage could not be included.",
+      "peakDay": "Peak day",
+      "requestCount_one": "{{formatted}} request",
+      "requestCount_other": "{{formatted}} requests",
+      "cacheSaved": "Cache saved",
+      "providers": "Providers",
+      "unattributed": "Unattributed",
+      "modelsUsed": "Models used",
+      "busiestWeekday": "Busiest weekday",
+      "totalSpend": "Total spend",
+      "gatewayLevel": "Gateway level",
+      "monthlyRequests": "Requests by month",
+      "dailyRequests": "Requests by day",
+      "weekdays": {
+        "Monday": "Monday",
+        "Tuesday": "Tuesday",
+        "Wednesday": "Wednesday",
+        "Thursday": "Thursday",
+        "Friday": "Friday",
+        "Saturday": "Saturday",
+        "Sunday": "Sunday"
+      },
+      "levels": {
+        "active": "Active Gateway",
+        "single_model": "Model Specialist",
+        "multi_model": "Multi-Model Maestro",
+        "multi_provider": "Multi-Provider Maestro"
+      }
+    },
     "pageView": {
       "accessDenied": "You don't have access to that usage view",
       "linkCopied": "Link copied",
@@ -16017,10 +16088,6 @@
       "view": "View user record"
     },
     "clientPanel": {
-      "allAITools": "All AI tools",
-      "toolMemberFilter": "Showing {{tool}} usage for {{member}} in {{team}}",
-      "toolTeamFilter": "Showing {{tool}} usage in {{team}}",
-      "clearFilters": "Clear filters",
       "tokenBreakdown": {
         "unavailable": "Unavailable",
         "cacheReads": "Cache reads",
@@ -16221,8 +16288,6 @@
         "claudeUnspecified": "Client not identified",
         "codex": "OpenAI's coding agent",
         "opencode": "Open-source terminal coding agent",
-        "antigravity": "Google's agentic development platform",
-        "geminiCli": "Google's terminal coding agent",
         "cursor": "AI code editor",
         "copilot": "GitHub's coding assistant",
         "hermes": "Open-source agent",
@@ -17099,8 +17164,17 @@
         "memberAddFailed": "Failed to add organization member",
         "memberUpdated": "Organization member updated successfully",
         "memberUpdateFailed": "Failed to update organization member",
-        "memberDeleted": "Organization member deleted successfully",
+        "memberDeleted": "Organization member removed. Their memberships and keys on this organization's teams were deleted",
         "memberDeleteFailed": "Failed to delete organization member"
+      },
+      "deleteMember": {
+        "title": "Remove Organization Member",
+        "alert": "Removing this member also removes them from every team in this organization and deletes the keys they own on those teams.",
+        "message": "Are you sure you want to remove this member from the organization? This action cannot be undone.",
+        "informationTitle": "Organization Member Information",
+        "userId": "User ID",
+        "email": "Email",
+        "role": "Role"
       },
       "overview": {
         "detailsTitle": "Organization Details",
@@ -17754,48 +17828,6 @@
         "allowAccess": "Allow Access"
       },
       "empty": "No permissions available"
-    },
-    "aiToolBudgets": {
-      "title": "Per AI tool limits",
-      "column": "AI tools",
-      "viewDetails": "View AI tool spend and limits",
-      "setLimits": "Set limits",
-      "addLimit": "Add limit",
-      "emptyDescription": "Limit spend per AI tool, like {{tool1}}, {{tool2}} or {{tool3}}.",
-      "description": "Set a spend limit and optional reset period for each tool.",
-      "teamDescription": "Set shared tool limits and default limits for team members.",
-      "resetPeriod": "Reset period",
-      "lifetime": "Never",
-      "period1d": "Daily",
-      "period7d": "Weekly",
-      "period30d": "Monthly",
-      "resetsAt": "Resets {{date}}",
-      "teamDefault": "Team default",
-      "override": "Member override",
-      "memberDefaultLimit": "Default per member (USD)",
-      "memberDefaultSummary": "{{limit}} default per member",
-      "balance": "{{spend}} of {{limit}}",
-      "withoutLimit": "{{spend}} spent · No limit",
-      "atLimit": "At limit",
-      "nearLimit": "Near limit",
-      "limit": "Limit (USD)",
-      "limitFor": "{{tool}} limit (USD)",
-      "unlimited": "No limit",
-      "set": "Set limit",
-      "setFor": "Set {{tool}} limit",
-      "edit": "Edit limit",
-      "editFor": "Edit {{tool}} limit",
-      "cancel": "Cancel",
-      "save": "Save",
-      "saveFor": "Save {{tool}} limit",
-      "saved": "AI tool budget saved",
-      "saveError": "Could not save the AI tool budget. Please try again.",
-      "moreTools": "Tools with no spend or limit",
-      "allToolsUsage": "View usage for all AI tools",
-      "viewUsage": "View usage",
-      "clientUsage": "View usage for {{tool}}",
-      "loadError": "Could not load AI tool budgets.",
-      "loading": "Loading AI tool budgets…"
     },
     "memberTab": {
       "rolledOver": "${{amount}} carried over",
