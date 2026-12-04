@@ -15,7 +15,7 @@ import { useBlogPosts } from "@/app/(dashboard)/hooks/blogPosts/useBlogPosts";
 import { cardProvider, cardSummary, cardTitle, formatPublishedOn, latestLaunches } from "./homeContent";
 import { Logo } from "@/components/molecules/logo/Logo";
 import UpdatesFeed from "./UpdatesFeed";
-import { HOME_USAGE_DAYS, useHomeUsage } from "./useHomeUsage";
+import { useHomeUsage } from "./useHomeUsage";
 
 const LEADERBOARD = { metric: "tokens", dimension: "model_groups" } as const;
 
@@ -23,6 +23,7 @@ export default function HomePage() {
   const { t, i18n } = useTranslation();
   const { isViewOnly } = useAuthorized();
   const usage = useHomeUsage();
+  const rangeLabel = usage.rangeLabel && t(usage.rangeLabel);
   const blog = useBlogPosts();
   const launches = latestLaunches(blog.data?.posts ?? []);
   const { series, ranking } = useBreakdown(usage.results, LEADERBOARD, 8);
@@ -44,7 +45,10 @@ export default function HomePage() {
         )}
       </PageHeader>
 
-      <section aria-label={t("home.page.usageAria", { days: HOME_USAGE_DAYS })}>
+      <section aria-labelledby="home-usage-title">
+        <h2 id="home-usage-title" className="mb-3 text-lg font-semibold">
+          {rangeLabel ? t("home.page.usageRange", { range: rangeLabel }) : t("usage.page.loadingSettings")}
+        </h2>
         {usage.failed ? (
           <div className="flex items-center justify-between gap-2 rounded-xl border bg-card px-4 py-3 text-sm">
             <span className="text-destructive">{t("home.page.usageFailed")}</span>
@@ -102,7 +106,7 @@ export default function HomePage() {
 
           <Panel
             title={t("home.page.leaderboard.title")}
-            subtitle={t("home.page.leaderboard.subtitle", { days: HOME_USAGE_DAYS })}
+            subtitle={rangeLabel ? t("home.page.leaderboard.subtitle", { range: rangeLabel }) : undefined}
             testId="home-leaderboard"
           >
             <Leaderboard
