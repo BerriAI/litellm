@@ -6,6 +6,8 @@ import { request } from '../api/request';
 import { clearBrowserCookies } from '../test/gateway';
 import { signIn, strictI18n } from '../test/harness';
 import { definePageCases, openAs, say, sectionOf, settled, watchReplies, wire } from '../test/pages';
+import { panelsOf } from './kit/types';
+import { specs } from './registry';
 
 beforeEach(async () => {
   await strictI18n();
@@ -125,6 +127,19 @@ describe('models', () => {
       idempotencyKey: crypto.randomUUID(),
     }).catch((error: unknown) => error);
     expect((refused as { status?: number }).status).toBe(403);
+  });
+
+  it('pages_models::router_test_routing_posts_to_the_live_route_and_is_not_marked_unavailable', () => {
+    const panels = panelsOf(specs['models-and-endpoints']?.['smart_router_config_test_validate']);
+    expect(panels.some((panel) => panel.kind === 'unavailable')).toBe(false);
+    const test = panels.find((panel) => panel.kind === 'form' && panel.action === 'test_routing');
+    expect(test?.kind).toBe('form');
+    if (test?.kind !== 'form') return;
+    expect(test.submit.method).toBe('POST');
+    expect(test.submit.path).toBe('/admin/v1/router-profiles/test-routing');
+    expect(test.submit.fields?.filter((field) => field.required === true).map((field) => field.name)).toEqual(['model', 'team_id']);
+    // A team administrator may test in their own team, so the control waits on no permission of the console.
+    expect(test.submit.needs).toBeUndefined();
   });
 
   it('pages_models::api_reference_renders_documents_as_text_with_no_remote_assets', async () => {

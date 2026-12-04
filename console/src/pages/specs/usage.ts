@@ -1,5 +1,5 @@
 import type { ListPanel, PageSpec, WindowSpec } from '../kit/types';
-import { form, id, list, note, remove, report, row, text, unavailable, widget } from './helpers';
+import { form, id, list, names, note, num, remove, report, row, text, unavailable, widget } from './helpers';
 
 /** Contracts below mirror feature/p10-reqlogs (request-logs, sessions, analytics), feature/p10-spend
  * (spend, spend exports) and feature/p10-tenancy (audit-logs, deleted keys and teams); the generated
@@ -7,6 +7,7 @@ import { form, id, list, note, remove, report, row, text, unavailable, widget } 
 
 const REQUEST_LOGS = '/admin/v1/request-logs';
 const SUBSCRIPTION_ACCOUNTS = '/admin/v1/subscription-accounts';
+const SHADOW_EVALS = '/admin/v1/shadow-evals';
 
 /** Analytics days, `to` included; the leak reports reach back at most 31 days. */
 export const DAYS: WindowSpec = { days: 7, maxDays: 366, inclusive: true };
@@ -205,7 +206,29 @@ export const usageSpecs: Readonly<Record<string, PageSpec>> = {
     router_benchmarks: report('/admin/v1/router-profiles/{id}/benchmarks', {
       filters: ['start_date', 'end_date', 'api_key_id', 'user_id'],
     }),
-    shadow_eval: unavailable('/admin/v1/router-profiles/{id}/shadow-evals'),
+    // No `needs`: the gateway decides who may start or stop a job and refuses everyone else.
+    shadow_eval: list(SHADOW_EVALS, {
+      columns: ['id', 'direction', 'router_group_ids', 'models', 'judge_model', 'shadow_percentage', 'active', 'created_at', 'org_id'],
+      create: {
+        method: 'POST',
+        path: SHADOW_EVALS,
+        fields: [
+          names('router_names'),
+          text('shadow_percentage', true),
+          text('direction'),
+          text('org_id'),
+          names('key_ids'),
+          names('team_ids'),
+          names('user_ids'),
+          text('baseline_model'),
+          text('judge_model'),
+          num('duration_days'),
+          text('max_budget'),
+          names('models'),
+        ],
+      },
+      rowActions: [row('stop', 'POST', `${SHADOW_EVALS}/{id}/stop`, { confirm: true })],
+    }),
   },
   'guardrails-monitor': {
     overview: report('/admin/v1/analytics/guardrails', { window: DAYS }),
