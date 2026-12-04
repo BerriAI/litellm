@@ -40,6 +40,7 @@ from litellm.llms.bedrock.common_utils import (
     BedrockError,
     bedrock_model_is_openai_gpt,
     bedrock_rejects_stop_sequences,
+    bedrock_row_rejects_stop_sequences,
     bedrock_runtime_chat_completions_serves_reasoning_inline,
     split_bedrock_region_path,
     strip_bedrock_runtime_route_suffix,
@@ -556,7 +557,13 @@ class AmazonBedrockRuntimeChatCompletionsConfig(OpenAILikeChatConfig):
         return response
 
     def get_supported_openai_params(self, model: str) -> list:  # mutable-ok: BaseConfig signature
-        refused: Final = frozenset(("n", *chat_completions_params_refused_for(model)))
+        refused: Final = frozenset(
+            (
+                "n",
+                *chat_completions_params_refused_for(model),
+                *(("stop",) if bedrock_row_rejects_stop_sequences(model) else ()),
+            )
+        )
         base_params: Final = tuple(
             param
             for param in _PARAMS_LIST_ADAPTER.validate_python(super().get_supported_openai_params(model))

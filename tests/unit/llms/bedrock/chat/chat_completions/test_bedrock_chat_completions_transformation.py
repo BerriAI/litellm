@@ -924,7 +924,7 @@ def test_supported_params_include_reasoning_effort_for_gpt56(local_cost_map):
         ),
         (
             "bedrock/chat_completions/global.amazon.ergo-1.0",
-            ("temperature", "top_p", "n"),
+            ("temperature", "top_p", "stop", "n"),
             ("max_tokens", "reasoning_effort", "tools"),
         ),
     ],
@@ -941,6 +941,7 @@ def test_supported_params_leave_out_what_each_family_refuses(local_cost_map, mod
         ("bedrock/chat_completions/us.xai.grok-4.6", {"presence_penalty": 0.5}),
         ("bedrock/chat_completions/openai.gpt-oss-20b-1:0", {"logit_bias": {"1": 1}}),
         ("bedrock/chat_completions/us.amazon.ergo-1.0", {"temperature": 0.2}),
+        ("bedrock/chat_completions/us.amazon.ergo-1.0", {"stop": ["7"]}),
     ],
     ids=lambda value: value if isinstance(value, str) else next(iter(value)),
 )

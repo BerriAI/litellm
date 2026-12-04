@@ -1447,6 +1447,18 @@ class AmazonConverseConfig(BaseConfig):
                 )
             if param == "stream":
                 optional_params["stream"] = value
+            if (
+                param == "stop"
+                and bedrock_row_rejects_stop_sequences(model)
+                and not (litellm.drop_params or drop_params)
+            ):
+                raise litellm.utils.UnsupportedParamsError(
+                    message=(
+                        f"{model} does not support stop={value}. "
+                        "To drop unsupported params, set `litellm.drop_params = True`."
+                    ),
+                    status_code=400,
+                )
             if param == "stop" and not bedrock_rejects_stop_sequences(model):
                 if isinstance(value, str):
                     if len(value) == 0:  # converse raises error for empty strings

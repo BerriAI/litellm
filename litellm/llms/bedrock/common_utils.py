@@ -1089,7 +1089,9 @@ def bedrock_row_rejects_stop_sequences(model: str) -> bool:
 
     Amazon Ergo answers Converse's ``stopSequences`` with ``This model doesn't support the stopSequences field``
     (checked live on 2026-12-02), so Converse leaves ``stop`` out of its supported params and litellm refuses it,
-    or drops it under ``drop_params``, like any other unsupported param.
+    or drops it under ``drop_params``, like any other unsupported param. The native Chat Completions config leaves
+    it out too, since AWS's native endpoint applies ``stop`` to Ergo's hidden reasoning and answers with no content
+    (checked live on 2026-12-04).
     """
     return any(
         entry is not None and entry.get("supports_stop_sequences") is False
