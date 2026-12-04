@@ -79,6 +79,7 @@ from litellm.litellm_core_utils.llm_cost_calc.utils import (
 from litellm.litellm_core_utils.llm_response_utils.response_metadata import response_ms_since_logging_start
 from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
 from litellm.litellm_core_utils.service_tier_utils import GEMINI_TRAFFIC_TYPE_SERVICE_TIERS
+from litellm.litellm_core_utils.token_counter import input_audio_tokens
 from litellm.llms.base_llm.search.transformation import SearchResponse
 from litellm.responses.utils import ResponseAPILoggingUtils
 from litellm.rust_bridge._rust import RustReceipt, billable_service_tier
@@ -2772,7 +2773,9 @@ def completion_cost(
                     completion_characters=completion_characters,
                     cache_creation_input_tokens=cache_creation_input_tokens,
                     cache_read_input_tokens=cache_read_input_tokens,
-                    usage_object=cost_per_token_usage_object,
+                    usage_object=cost_per_token_usage_object
+                    if completion_response is not None
+                    else _estimated_prompt_usage(model, messages, prompt_tokens or 0, completion_tokens or 0),
                     call_type=call_type,
                     audio_transcription_file_duration=audio_transcription_file_duration,
                     rerank_billed_units=rerank_billed_units,
@@ -3090,6 +3093,22 @@ def _logged_api_base(litellm_logging_obj: LitellmLoggingObject | None) -> str | 
 
 def _request_api_base(litellm_logging_obj: LitellmLoggingObject | None, response_api_base: str | None) -> str | None:
     return _logged_api_base(litellm_logging_obj) or response_api_base
+
+
+def _estimated_prompt_usage(
+    model: str, messages: Sequence[object], prompt_tokens: int, completion_tokens: int
+) -> Usage | None:
+    audio_tokens: Final = input_audio_tokens(model, messages)
+    if audio_tokens == 0:
+        return None
+    return Usage(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=prompt_tokens + completion_tokens,
+        prompt_tokens_details=PromptTokensDetailsWrapper(
+            audio_tokens=audio_tokens, text_tokens=max(prompt_tokens - audio_tokens, 0)
+        ),
+    )
 
 
 def _request_api_key(litellm_logging_obj: LitellmLoggingObject | None) -> str | None:

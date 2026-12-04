@@ -2001,6 +2001,12 @@ def input_audio_durations(messages: object) -> tuple[float, ...]:
     return tuple(seconds for seconds in durations if seconds is not None)
 
 
+def input_audio_tokens(model: str, messages: object) -> int:
+    """The part of ``token_counter(model=model, messages=messages)`` that counts the messages' ``input_audio`` clips."""
+    models: Final = (model,) if model else ()
+    return sum(estimate_media_block_tokens(block, models, None) for block in _input_audio_blocks(messages))
+
+
 def input_audio_rate_delta(durations: Sequence[float], models: Sequence[str]) -> int:
     """The tokens clips this long add at the models' audio rate over the rate ``token_counter`` counts them at with
     no model."""
@@ -2463,8 +2469,8 @@ def _format_single_function_definition(function: Mapping[str, object]) -> tuple[
     if not function_name:
         return ()
     function_description: Final = function.get("description")
-    parameters_value: Final = function.get("parameters") or function.get("parametersJsonSchema") or {}
-    parameters: Final = parameters_value if isinstance(parameters_value, Mapping) else {}
+    parameters_value: Final = function.get("parameters") or function.get("parametersJsonSchema")
+    parameters: Final = as_str_mapping(parameters_value) or {}
     properties: Final = parameters.get("properties")
     if isinstance(properties, Mapping) and properties:
         return (
@@ -2486,7 +2492,7 @@ def _format_object_parameters(parameters: Mapping[str, object], indent: int) -> 
     if not isinstance(properties, Mapping) or not properties:
         return ""
     required: Final = parameters.get("required")
-    required_params: Final = tuple(required) if isinstance(required, list) else ()
+    required_params: Final = tuple(as_object_list(required) or ())
     lines: Final[list[str]] = []
     for key, props in properties.items():
         description = props.get("description") if isinstance(props, Mapping) else None

@@ -698,3 +698,46 @@ def test_a_native_service_tier_sends_no_tier_header_to_invoke_models_whose_repli
     )
 
     assert "X-Amzn-Bedrock-Service-Tier" not in send.call_args.args[0].headers
+
+
+_SPOKEN_QUESTION: Final = [
+    {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "What does the audio say?"},
+            {
+                "type": "input_audio",
+                "input_audio": {"data": "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=", "format": "wav"},
+            },
+        ],
+    }
+]
+_TEXT_ONLY: Final = [{"role": "user", "content": [_SPOKEN_QUESTION[0]["content"][0]]}]
+
+
+def test_transform_response_without_token_count_headers_leaves_out_the_audio_it_never_sends() -> None:
+    from litellm.types.utils import ModelResponse
+
+    def prompt_tokens(messages: list) -> int:
+        return (
+            AmazonInvokeConfig()
+            .transform_response(
+                model="invoke/cohere.command-text-v14",
+                raw_response=httpx.Response(
+                    200,
+                    json={"generations": [{"text": "Silence", "finish_reason": "COMPLETE"}]},
+                    request=httpx.Request("POST", "https://bedrock"),
+                ),
+                model_response=ModelResponse(),
+                logging_obj=MagicMock(),
+                request_data={},
+                messages=messages,
+                optional_params={},
+                litellm_params={},
+                encoding=None,
+                api_key=None,
+            )
+            .usage.prompt_tokens
+        )
+
+    assert prompt_tokens(_SPOKEN_QUESTION) == prompt_tokens(_TEXT_ONLY)
