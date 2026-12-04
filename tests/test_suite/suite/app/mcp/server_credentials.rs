@@ -1526,9 +1526,18 @@ async fn a_virtual_key_caller_gets_auth_required_for_a_stored_assertion_and_the_
     );
     let text = logs.text();
     assert!(
-        text.contains("mcp_auth_required") && text.contains("virtual key"),
+        text.contains("mcp_auth_required")
+            && text.contains("virtual key")
+            && text.contains("an IdP login is needed"),
         "the reason is stated: {text}"
     );
+    assert!(
+        SubjectError::NoLoginProvider
+            .to_string()
+            .starts_with("an IdP login is needed"),
+        "the error itself says what the caller must do"
+    );
+    assert!(rig.tokens.calls().is_empty(), "nothing is asked of the IdP");
 }
 
 #[tokio::test]

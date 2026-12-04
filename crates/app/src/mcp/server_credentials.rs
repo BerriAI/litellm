@@ -318,7 +318,7 @@ fn subject_issue(row: &McpServerRow, error: SubjectError) -> AccessIssue {
         SubjectError::NoLoginProvider => {
             tracing::warn!(
                 server = %row.id,
-                reason = "the caller has no login identity provider, as a virtual key has none, so no stored assertion can be used",
+                reason = "an IdP login is needed: the caller has no login identity provider, as a virtual key has none, so no stored assertion can be used",
                 "mcp_auth_required"
             );
             AccessIssue::AuthRequired
