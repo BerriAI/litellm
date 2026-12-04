@@ -117,6 +117,53 @@ async fn startup_logs_the_effective_pdf_extraction_settings() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[serial(pg_heavy)]
+async fn the_pdf_worker_sandbox_is_required_unless_the_operator_turns_it_off() {
+    let fx = Fixture::new("server_p9_rag_sandbox");
+    let worker = litellm_test_suite::workspace_root().join("Cargo.toml");
+    for (require, flag) in [(None, "required"), (Some(false), "best_effort")] {
+        let mut config = fx.config();
+        set(
+            &mut config,
+            "rag.pdf_worker_path",
+            worker.to_str().unwrap().into(),
+        );
+        if let Some(require) = require {
+            set(
+                &mut config,
+                "rag.pdf_worker_require_sandbox",
+                require.into(),
+            );
+        }
+        let server = fx.spawn(&format!("server_p9_rag_sandbox_{flag}"), &config, &[]);
+        let line = server
+            .wait_for_log(
+                |line| line["message"] == "pdf_extraction_configured",
+                STARTUP,
+            )
+            .await
+            .unwrap();
+        assert_eq!(line["fields"]["pdf_worker_sandbox"], flag, "{line}");
+        if cfg!(not(target_os = "linux")) {
+            let warn = server
+                .wait_for_log(|line| line["message"] == "pdf_worker_unsandboxed", STARTUP)
+                .await
+                .unwrap();
+            assert_eq!(warn["level"], "WARN", "{warn}");
+        }
+    }
+    let (code, stderr) = check_config(
+        "server_p9_rag_sandbox_type",
+        &rag_config(&fx, "rag.pdf_worker_require_sandbox", "no".into()),
+    );
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(
+        stderr.contains("rag.pdf_worker_require_sandbox"),
+        "{stderr}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
 async fn prompts_keys_outside_their_range_or_unknown_exit_2_with_the_key_path_only() {
     let fx = Fixture::new("server_p9_prompts_check");
     let cases: [(&str, toml::Value); 6] = [
