@@ -154,6 +154,17 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
     ) -> None:
         drop_clear_thinking_edits_for_model(optional_params, model, custom_llm_provider)
 
+    def keeps_clear_thinking_edits_under_effort_none(
+        self, context_management: object, model: str, custom_llm_provider: str, max_tokens: int | None
+    ) -> bool:
+        pinned: Final[dict[str, object]] = {  # mutable-ok: the effort translation rewrites the trial params in place
+            "context_management": context_management,
+            "thinking": {"type": "adaptive"},
+            "reasoning_effort": "none",
+        }
+        self._translate_reasoning_effort_to_anthropic(model, pinned, max_tokens, custom_llm_provider, drop_params=True)
+        return pinned.get("context_management") == context_management
+
     def get_supported_anthropic_messages_params(self, model: str) -> list[str]:
         return [
             "messages",
@@ -797,14 +808,6 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             optional_params=anthropic_messages_optional_request_params,
             custom_llm_provider=self._resolved_provider,
         )
-        if thinking_drop_params and disables_thinking(requested_thinking):
-            self._drop_clear_thinking_edits(
-                optional_params=anthropic_messages_optional_request_params,  # pyright: ignore[reportUnknownArgumentType]  # the request params arrive as a bare dict
-                model=model,
-                custom_llm_provider=self._resolved_provider,
-                max_tokens=max_tokens,  # pyright: ignore[reportUnknownArgumentType]  # max_tokens is popped from the bare request dict
-            )
-
         dropped_budget: Final = AnthropicModelInfo.translate_legacy_thinking_for_adaptive_model_silently(
             model=model,
             optional_params=anthropic_messages_optional_request_params,
@@ -820,6 +823,13 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             max_tokens=max_tokens,
             custom_llm_provider=self._resolved_provider,
         )
+        if thinking_drop_params and disables_thinking(requested_thinking):
+            self._drop_clear_thinking_edits(
+                optional_params=anthropic_messages_optional_request_params,  # pyright: ignore[reportUnknownArgumentType]  # the request params arrive as a bare dict
+                model=model,
+                custom_llm_provider=self._resolved_provider,
+                max_tokens=max_tokens,  # pyright: ignore[reportUnknownArgumentType]  # max_tokens is popped from the bare request dict
+            )
 
         self._drop_incompatible_temperature_for_thinking(
             model=model,

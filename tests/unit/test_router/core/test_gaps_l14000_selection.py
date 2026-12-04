@@ -394,20 +394,43 @@ CLEAR_THINKING_EDIT: Final = {"type": "clear_thinking_20251015", "keep": "all"}
 CLEAR_TOOL_USES_EDIT: Final = {"type": "clear_tool_uses_20250919"}
 
 
+SONNET_4_6: Final = "anthropic/claude-sonnet-4-6"
+BEDROCK_INVOKE_SONNET_4_6: Final = "bedrock/us.anthropic.claude-sonnet-4-6"
+ADAPTIVE: Final = {"thinking": {"type": "adaptive"}}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("reasoning_effort", "client_thinking", "keeps_edit"),
+    ("small_models", "reasoning_effort", "client_thinking", "keeps_edit"),
     [
-        pytest.param("none", {"thinking": {"type": "adaptive"}}, False, id="none-over-requested-thinking"),
-        pytest.param("none", {}, True, id="none-without-client-thinking"),
-        pytest.param("none", {"thinking": {"type": "disabled"}}, True, id="none-over-disabled-thinking"),
-        pytest.param("low", {"thinking": {"type": "adaptive"}}, True, id="low-keeps-thinking-on"),
+        pytest.param((SONNET_4_6,), "none", ADAPTIVE, False, id="none-over-requested-thinking"),
+        pytest.param(("anthropic/claude-sonnet-5",), "none", {}, False, id="none-over-default-thinking"),
+        pytest.param((SONNET_4_6,), "none", {}, True, id="none-without-client-thinking"),
+        pytest.param((SONNET_4_6,), "none", {"thinking": {"type": "disabled"}}, True, id="none-over-disabled-thinking"),
+        pytest.param((SONNET_4_6,), "low", ADAPTIVE, True, id="low-keeps-thinking-on"),
+        pytest.param(("anthropic/claude-fable-5",), "none", ADAPTIVE, True, id="always-on-model-still-thinks"),
+        pytest.param(("anthropic/claude-sonnet-5-5",), "none", ADAPTIVE, False, id="none-maps-to-between-tools"),
+        pytest.param((BEDROCK_INVOKE_SONNET_4_6,), "none", ADAPTIVE, True, id="bedrock-invoke-turns-thinking-back-on"),
+        pytest.param(("openai/gpt-5.6",), "none", ADAPTIVE, True, id="provider-without-the-edit"),
+        pytest.param(
+            (BEDROCK_INVOKE_SONNET_4_6, SONNET_4_6), "none", ADAPTIVE, False, id="one-deployment-would-reject-the-edit"
+        ),
     ],
 )
-async def test_a_tier_pinning_effort_none_over_client_thinking_removes_the_clear_thinking_edit(
-    make_core: MakeCore, reasoning_effort: str, client_thinking: Mapping[str, object], keeps_edit: bool
+async def test_a_tier_pinning_effort_none_removes_the_clear_thinking_edit_only_where_a_deployment_would_reject_it(
+    make_core: MakeCore,
+    small_models: tuple[str, ...],
+    reasoning_effort: str,
+    client_thinking: Mapping[str, object],
+    keeps_edit: bool,
 ) -> None:
-    core: Final = make_core(model_list=_tiered(tiers=_pinned(reasoning_effort=reasoning_effort)))
+    core: Final = make_core(
+        model_list=[
+            *(deployment("small", f"s{index}", model=model) for index, model in enumerate(small_models)),
+            deployment("big", "b"),
+            _complexity_router(tiers=_pinned(reasoning_effort=reasoning_effort)),
+        ]
+    )
     request: Final[dict[str, object]] = {
         **client_thinking,
         "context_management": {"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]},

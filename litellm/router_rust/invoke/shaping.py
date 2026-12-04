@@ -289,6 +289,16 @@ def _resolved_upstream(params: Mapping[str, object], group: str, host: "PythonHo
     return model, custom_llm_provider
 
 
+def deployment_upstream(deployment: Mapping[str, object], group: str, host: "PythonHost") -> tuple[str, str] | None:
+    params: Final = as_dict(deployment.get("litellm_params"))
+    if not params:
+        return None
+    try:
+        return _resolved_upstream(params, group, host)
+    except Exception:  # noqa: BLE001  # best-effort lookup: an unresolvable provider has no upstream to ask
+        return None
+
+
 def _deployment_base_model(deployment: Mapping[str, object], params: Mapping[str, object]) -> str | None:
     base_model: Final = params.get("base_model") or as_dict(deployment.get("model_info")).get("base_model")
     return base_model if isinstance(base_model, str) else None

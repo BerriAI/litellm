@@ -390,10 +390,12 @@ fn effort_decides_thinking(
     request: &MessagesRequest,
     capabilities: &MessagesModelCapabilities,
 ) -> bool {
-    matches!(request.params.reasoning_effort, Some(Recognized::Known(_)))
-        || (known_effort(request).is_some()
-            && !capabilities.supports_adaptive_thinking
-            && !supports_effort_param(capabilities))
+    matches!(
+        request.params.reasoning_effort,
+        Some(Recognized::Known(effort)) if effort != ReasoningEffort::None
+    ) || (known_effort(request).is_some()
+        && !capabilities.supports_adaptive_thinking
+        && !supports_effort_param(capabilities))
 }
 
 fn translate_reasoning_effort(
@@ -523,22 +525,41 @@ fn translate_reasoning_effort(
     })
 }
 
-fn map_disabled_thinking(request: MessagesRequest, context: &ThinkingContext) -> MessagesRequest {
-    if !matches!(known_thinking(&request), Some(ThinkingConfig::Disabled(_))) {
+fn disables_thinking(request: &MessagesRequest) -> bool {
+    matches!(known_thinking(request), Some(ThinkingConfig::Disabled(_)))
+}
+
+fn goes_out_thinking(request: &MessagesRequest, capabilities: &MessagesModelCapabilities) -> bool {
+    match known_thinking(request) {
+        Some(ThinkingConfig::Enabled(_) | ThinkingConfig::Adaptive(_)) => true,
+        Some(ThinkingConfig::Disabled(_) | ThinkingConfig::BetweenTools(_)) => false,
+        None => capabilities.thinking_always_on || capabilities.thinking_on_by_default,
+    }
+}
+
+fn edits_after_client_disabled_thinking(
+    request: MessagesRequest,
+    context: &ThinkingContext,
+) -> MessagesRequest {
+    if goes_out_thinking(&request, &context.capabilities) {
         return request;
     }
-    if !context.capabilities.thinking_always_on {
-        return MessagesRequest {
-            params: MessagesOptionalParams {
-                context_management: edits_after_thinking_off(
-                    request.params.context_management,
-                    ThinkingOff::RequestedByClient,
-                    context,
-                ),
-                ..request.params
-            },
-            ..request
-        };
+    MessagesRequest {
+        params: MessagesOptionalParams {
+            context_management: edits_after_thinking_off(
+                request.params.context_management,
+                ThinkingOff::RequestedByClient,
+                context,
+            ),
+            ..request.params
+        },
+        ..request
+    }
+}
+
+fn map_disabled_thinking(request: MessagesRequest, context: &ThinkingContext) -> MessagesRequest {
+    if !disables_thinking(&request) || !context.capabilities.thinking_always_on {
+        return request;
     }
     if context.capabilities.supports_between_tools_thinking {
         return MessagesRequest {
@@ -546,11 +567,6 @@ fn map_disabled_thinking(request: MessagesRequest, context: &ThinkingContext) ->
                 thinking: Some(Recognized::Known(ThinkingConfig::BetweenTools(
                     DisabledThinking::default(),
                 ))),
-                context_management: edits_after_thinking_off(
-                    request.params.context_management,
-                    ThinkingOff::RequestedByClient,
-                    context,
-                ),
                 ..request.params
             },
             ..request
@@ -803,10 +819,16 @@ pub fn translate_thinking(
 ) -> Result<MessagesRequest, Error> {
     let had_edit = has_clear_thinking_edit(&request);
     let request = translate_reasoning_effort(request, context)?;
+    let client_disabled_thinking = disables_thinking(&request);
     let request = map_disabled_thinking(request, context);
     let request = translate_legacy_thinking_for_adaptive_model(request, context)?;
     let request = translate_adaptive_effort_for_non_adaptive_model(request, context)?;
     let request = drop_incompatible_temperature_for_thinking(request, context);
+    let request = if client_disabled_thinking {
+        edits_after_client_disabled_thinking(request, context)
+    } else {
+        request
+    };
     warn_removed_clear_thinking_edit(had_edit, &request);
     Ok(request)
 }
@@ -1192,6 +1214,11 @@ mod tests {
         sonnet_5(),
         serde_json::json!({"max_tokens": 8192, "thinking": {"type": "disabled"}}),
         false
+    )]
+    #[case::optional_thinking_model_keeps_edit_when_effort_turns_disabled_thinking_back_on(
+        haiku_4_5(),
+        serde_json::json!({"max_tokens": 8192, "thinking": {"type": "disabled"}, "output_config": {"effort": "high"}}),
+        true
     )]
     fn clear_thinking_edit_is_kept_exactly_when_the_request_still_thinks(
         #[case] capabilities: MessagesModelCapabilities,

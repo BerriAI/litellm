@@ -2524,6 +2524,28 @@ def drop_clear_thinking_edits_for_dropped_thinking(
     drop_clear_thinking_edits_for_model(params, model, custom_llm_provider)
 
 
+def effort_none_pin_drops_clear_thinking_edits(
+    model: str, custom_llm_provider: str, request_params: Mapping[str, object], max_tokens: object
+) -> bool:
+    if not _has_clear_thinking_edit(request_params) or not AnthropicModelInfo.will_think(
+        model, custom_llm_provider, request_params
+    ):
+        return False
+    provider: Final = next((member for member in LlmProviders if member.value == custom_llm_provider), None)
+    if provider is None:
+        return False
+    from litellm.llms.anthropic.messages.native.transformation import AnthropicMessagesConfig
+    from litellm.utils import ProviderConfigManager
+
+    config: Final = ProviderConfigManager.get_provider_anthropic_messages_config(model=model, provider=provider)
+    return isinstance(config, AnthropicMessagesConfig) and not config.keeps_clear_thinking_edits_under_effort_none(
+        request_params["context_management"],
+        model,
+        custom_llm_provider,
+        max_tokens if isinstance(max_tokens, int) else None,
+    )
+
+
 def _effort_decides_thinking(params: Mapping[str, object], model: str, custom_llm_provider: str) -> bool:
     output_config: Final = as_str_mapping(params.get("output_config"))
     if output_config is None or output_config.get("effort") is None:

@@ -700,11 +700,10 @@ def _pop_effort_from_nested_carrier(request_kwargs: dict[str, object], carrier: 
 def _drop_clear_thinking_edits_for_superseded_thinking(
     model: str,
     request_kwargs: dict[str, object],  # mutable-ok: the request kwargs
-    client_thinking: object,
 ) -> None:
-    from litellm.llms.anthropic.common_utils import drop_clear_thinking_edits, requests_thinking
+    from litellm.llms.anthropic.common_utils import drop_clear_thinking_edits
 
-    if requests_thinking(client_thinking) and drop_clear_thinking_edits(request_kwargs):
+    if drop_clear_thinking_edits(request_kwargs):
         verbose_router_logger.warning(
             "litellm.router.py: removed the clear_thinking context-management edit for model=%s because the tier "
             "pins reasoning_effort=none over the client's thinking",
@@ -732,7 +731,6 @@ def _tier_ceiling_under_the_surface_name(
 
 
 def _drop_client_carriers_a_tier_pin_supersedes(
-    model: str,
     request_kwargs: dict[str, object],  # mutable-ok: the request kwargs
     tier_litellm_params: Mapping[str, object],
 ) -> None:
@@ -742,9 +740,7 @@ def _drop_client_carriers_a_tier_pin_supersedes(
             request_kwargs.pop(carrier, None)
     if "reasoning_effort" not in tier_litellm_params:
         return
-    client_thinking: Final = request_kwargs.pop("thinking", None)
-    if tier_litellm_params["reasoning_effort"] == "none":
-        _drop_clear_thinking_edits_for_superseded_thinking(model, request_kwargs, client_thinking)
+    request_kwargs.pop("thinking", None)
     _pop_effort_from_nested_carrier(request_kwargs, "output_config")
     _pop_effort_from_nested_carrier(request_kwargs, "reasoning")
 
@@ -1172,8 +1168,26 @@ class PreRouter:
         reject_api_key_secret_reference(tier_litellm_params)
         accepted: Final = self._tier_params_the_target_accepts(model, tier_litellm_params, request_kwargs)
         surface: Final = _tier_ceiling_under_the_surface_name(accepted, responses_call=responses_call)
-        _drop_client_carriers_a_tier_pin_supersedes(model, request_kwargs, surface)
+        if surface.get("reasoning_effort") == "none" and self._effort_none_pin_breaks_clear_thinking_edits(
+            model, request_kwargs, surface.get("max_tokens", request_kwargs.get("max_tokens"))
+        ):
+            _drop_clear_thinking_edits_for_superseded_thinking(model, request_kwargs)
+        _drop_client_carriers_a_tier_pin_supersedes(request_kwargs, surface)
         request_kwargs.update(surface)
+
+    def _effort_none_pin_breaks_clear_thinking_edits(
+        self, model: str, request_kwargs: Mapping[str, object], max_tokens: object
+    ) -> bool:
+        from litellm.llms.anthropic.common_utils import effort_none_pin_drops_clear_thinking_edits
+        from litellm.router_rust.invoke.shaping import deployment_upstream
+
+        deployments: Final = self._hosted._core_get_model_list(model_name=model) or ()  # pyright: ignore[reportPrivateUsage]  # the host registry's lookup
+        upstreams: Final = (deployment_upstream(deployment, model, self._host) for deployment in deployments)
+        return any(
+            effort_none_pin_drops_clear_thinking_edits(*upstream, request_kwargs, max_tokens)
+            for upstream in upstreams
+            if upstream is not None
+        )
 
 
 def as_dict(value: object) -> Mapping[str, object]:
