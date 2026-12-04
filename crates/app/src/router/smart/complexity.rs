@@ -673,6 +673,29 @@ impl SmartStrategy for ComplexityStrategy {
         })
     }
 
+    fn displaces_pin<'a>(
+        &'a self,
+        cx: &'a SmartCtx<'a>,
+        pinned: &'a StrategyDecision,
+    ) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            let RouterProfileConfig::Complexity(cfg) = cx.config else {
+                return false;
+            };
+            if !(cfg.modality_pin_override
+                && cfg.modality_routing
+                && contains_image(&conversation_of(cx.body)))
+            {
+                return false;
+            }
+            // A group whose facts are unknown, or that does not declare vision on every
+            // deployment, takes no image (fail closed).
+            !group_facts(self.env.as_ref(), cx, &pinned.target)
+                .await
+                .is_some_and(|found| found.group.accepts_images)
+        })
+    }
+
     fn tier_params(&self, config: &RouterProfileConfig, tier: &str) -> TierParams {
         match config {
             RouterProfileConfig::Complexity(cfg) => match cfg.tiers.get(tier) {

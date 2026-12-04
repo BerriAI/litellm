@@ -283,6 +283,16 @@ pub trait SmartStrategy: Send + Sync {
         cx: &'a SmartCtx<'a>,
     ) -> BoxFuture<'a, Result<StrategyDecision, SmartError>>;
 
+    /// Whether a live session pin must not serve this request and the request is placed afresh
+    /// (`modality_pin_override`: an image turn whose pinned group cannot take images).
+    fn displaces_pin<'a>(
+        &'a self,
+        _cx: &'a SmartCtx<'a>,
+        _pinned: &'a StrategyDecision,
+    ) -> BoxFuture<'a, bool> {
+        Box::pin(async { false })
+    }
+
     /// The overrides of `tier` in the profile, for a call routed by a session pin that carries no
     /// decision of its own.
     fn tier_params(&self, _config: &RouterProfileConfig, _tier: &str) -> TierParams {
@@ -453,8 +463,16 @@ impl SmartRouting for SmartRuntime {
                 }
                 None => None,
             };
+            let mut displaced_pin = false;
+            let reused = match reused {
+                Some(kept) if strategy.displaces_pin(&cx, &kept).await => {
+                    displaced_pin = true;
+                    None
+                }
+                other => other,
+            };
             let reused_pin = reused.is_some();
-            let decided = match reused {
+            let mut decided = match reused {
                 Some(decided) => decided,
                 None => strategy.route(&cx).await.map_err(|error| match error {
                     SmartError::Forbidden | SmartError::NoDefaultTarget => {
@@ -463,12 +481,15 @@ impl SmartRouting for SmartRuntime {
                     SmartError::Config => SmartFailure::Unavailable,
                 })?,
             };
+            if displaced_pin {
+                decided.cause = Cause::ModalityPinOverride;
+            }
             let target = cx
                 .resolve(&decided.target)
                 .ok_or(SmartFailure::TargetForbidden)?;
             if let (Some((store, session, ttl)), false, false, false) = (
                 pin,
-                reused_pin,
+                reused_pin || displaced_pin,
                 request.dry_run,
                 super::affinity::is_stand_in(decided.cause),
             ) {
