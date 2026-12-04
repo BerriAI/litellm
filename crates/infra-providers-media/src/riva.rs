@@ -456,11 +456,12 @@ fn transcription(
         }
         body.insert("duration".to_owned(), json!(seconds));
     }
-    serde_json::from_value(Value::Object(body))
-        .map_err(|_| UpstreamError {
-            sent: true,
-            ..refused(UpstreamErrorClass::Server)
-        })
+    // `words` is a `RawValue`, which only parses from JSON text.
+    let text = Value::Object(body).to_string();
+    serde_json::from_str(&text).map_err(|_| UpstreamError {
+        sent: true,
+        ..refused(UpstreamErrorClass::Server)
+    })
 }
 
 fn usage_of(seconds: rust_decimal::Decimal) -> Result<Usage, UpstreamError> {
