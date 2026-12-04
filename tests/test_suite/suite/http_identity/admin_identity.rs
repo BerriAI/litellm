@@ -82,6 +82,8 @@ pub(super) struct AdminRig {
     pub(super) oauth: crate::app::oauth::support::Rig,
     /// The receiver the sample integrations deliver to; it lives as long as the rig.
     pub(super) webhook: litellm_test_suite::fake_destination::FakeDestination,
+    /// The sandbox runner behind the sample instance routes; an instance listed here is live.
+    pub(super) sandbox_runner: super::admin_mcp_stdio::FakeRunner,
 }
 
 struct NoWebhookSecrets;
@@ -689,6 +691,7 @@ impl AdminRig {
             admin_auth.clone(),
         )
         .await;
+        let sandbox_runner = super::admin_mcp_stdio::FakeRunner::default();
         let app = admin_router(state)
             .merge(workflow_routes)
             .merge(compliance_routes)
@@ -760,6 +763,7 @@ impl AdminRig {
                 &base,
                 admin_auth.clone(),
                 public_edge.clone(),
+                sandbox_runner.clone(),
             ))
             .merge(crate::api_http::alerting::routes(
                 &base.pools,
@@ -795,6 +799,7 @@ impl AdminRig {
             plugins,
             oauth,
             webhook,
+            sandbox_runner,
         }
     }
 

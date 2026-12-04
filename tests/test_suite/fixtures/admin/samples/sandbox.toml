@@ -67,3 +67,14 @@ path = "/admin/v1/sandbox-profiles/${sbx_profile}"
 caller = "platform"
 status = 204
 audit_rows = 1
+
+# A forced recycle of a live instance of the fixture organization (the runner the rig names lists
+# it, the runner sample setup seeds the row): the platform administrator asks the runner to delete
+# it and one audit row names the instance.
+[[step]]
+method = "DELETE"
+path = "/admin/v1/sandbox-instances/${sandbox_instance}"
+caller = "platform"
+status = 204
+audit_rows = 1
+audit = { action = "sandbox_instance.recycle", target_kind = "sandbox_instance", target_id = "${sandbox_instance}", actor_kind = "user", actor_id = "${platform_user}" }

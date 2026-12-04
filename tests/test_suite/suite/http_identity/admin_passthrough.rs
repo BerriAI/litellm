@@ -689,7 +689,7 @@ image_input = "unbounded"
 tool_schema_overhead = "context_window"
 "#;
 
-fn stored_spec(id: &str, trust: &str) -> StoredSpec {
+pub(super) fn stored_spec(id: &str, trust: &str) -> StoredSpec {
     let content = SPEC_TEMPLATE.replace("{ID}", id).replace("{TRUST}", trust);
     let canonical = ProviderSpec::from_toml(&content)
         .unwrap()
@@ -703,7 +703,7 @@ fn stored_spec(id: &str, trust: &str) -> StoredSpec {
 }
 
 /// Activates a price catalog version that pins `specs`.
-async fn pin_specs(rig: &AdminRig, specs: &[StoredSpec]) {
+pub(super) async fn pin_specs(rig: &AdminRig, specs: &[StoredSpec]) {
     let pool = &rig.base.pool;
     sqlx::query!("UPDATE catalog_versions SET is_active = false WHERE doc_kind = 'price_catalog'")
         .execute(pool)

@@ -1,0 +1,15 @@
+# Provider spec attestation (design §7.4.6, §8.11.4). The platform administrator vouches for the
+# exact hash of an appended provider spec in force. The runner pins that spec in a catalog version
+# that replaces the active one, so this file sorts after every file that reads the catalog; the
+# step names its seed `provider_spec`, which defines `${spec_hash}`. The attestation and its audit
+# row share one transaction.
+
+[[step]]
+method = "POST"
+path = "/admin/v1/provider-specs/acme_ai/attestations"
+caller = "platform"
+seed = "provider_spec"
+body = { spec_hash = "${spec_hash}", contract_evidence = [{ url = "https://docs.acme.test/billing", checked_on = "2026-11-10", quote = "output is capped at max_tokens" }] }
+status = 201
+audit_rows = 1
+audit = { action = "provider_spec.attested", target_kind = "provider_spec", target_id = "acme_ai", actor_kind = "user", actor_id = "${platform_user}" }

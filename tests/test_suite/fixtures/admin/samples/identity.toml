@@ -55,6 +55,27 @@ body = { name = "idn-oidc-renamed" }
 status = 200
 audit_rows = 1
 
+# A link of a completed platform login (the runner inserts it, as a login would: a link has no
+# management route that creates it) to a user that the platform creates here: the platform
+# administrator removes the link, which ends the user's sessions. One audit row names the link.
+[[step]]
+method = "POST"
+path = "/admin/v1/users"
+caller = "platform"
+body = { email = "idn-linked@example.test" }
+status = 201
+audit_rows = 1
+capture = { idn_link_user = "id" }
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/user-identities/${idn_link}"
+caller = "platform"
+seed = "user_identity"
+status = 204
+audit_rows = 1
+audit = { action = "identity.unlink", target_kind = "user_identity", target_id = "${idn_link}", actor_kind = "user", actor_id = "${platform_user}" }
+
 [[step]]
 method = "POST"
 path = "/admin/v1/identity-providers/${idn_oidc}/role-mappings"
@@ -307,3 +328,26 @@ caller = "platform"
 body = { from_user = "${idn_from}", into_user = "${idn_into}" }
 status = 200
 audit_rows = 2
+
+# The login policy of the fixture organization: replaced by the platform administrator with the
+# open policy, one audit row naming the organization.
+[[step]]
+method = "PUT"
+path = "/admin/v1/organizations/${org}/auth-policy"
+caller = "platform"
+body = { sso_enforced = false, allowed_providers = [] }
+status = 204
+audit_rows = 1
+audit = { action = "organization.auth_policy_update", target_kind = "organization", target_id = "${org}", actor_kind = "user", actor_id = "${platform_user}" }
+
+# A user changes the password of its own account (the runner makes the `spare` user, which has no
+# membership, and signs it in). The change replaces the user's sessions, so no later step sends as
+# this user; one audit row names the user as actor and target.
+[[step]]
+method = "POST"
+path = "/admin/v1/me/password"
+caller = "spare"
+body = { current_password = "${spare_password}", new_password = "a brand new closure passphrase" }
+status = 200
+audit_rows = 1
+audit = { action = "user.password_change", target_kind = "user", target_id = "${spare_user}", actor_kind = "user", actor_id = "${spare_user}" }

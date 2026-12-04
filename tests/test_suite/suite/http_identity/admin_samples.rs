@@ -7,8 +7,15 @@
 use std::collections::BTreeMap;
 
 use http::Method;
-use jiff::SignedDuration;
-use litellm_domain::ids::LicenseId;
+use jiff::{SignedDuration, Timestamp};
+use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
+use litellm_domain::ids::{
+    ApiKeyId, EventId, IdentityProviderId, IntegrationId, LicenseId, UserId, UserIdentityId,
+};
+use litellm_domain::integrations::{EventBody, EventKind, IntegrationEvent};
+use litellm_infra_postgres::ids::to_uuid;
+use litellm_infra_postgres::integrations::PgIntegrations;
+use litellm_ports::integration::{DlqEntry, DlqRepo};
 use litellm_test_suite::http_fixture::HttpFixture;
 use litellm_test_suite::workspace_root;
 use serde_json::{Value, json};
@@ -16,17 +23,25 @@ use ulid::Ulid;
 
 use super::admin_identity::{AdminRig, Browser, MASTER};
 use super::admin_models::ensure_kek;
-use super::{Req, body_bytes, body_json_or_null};
+use super::admin_passthrough::{pin_specs, stored_spec};
+use super::admin_settings::PNG;
+use super::{PASSWORD, Req, body_bytes, body_json_or_null};
+use crate::app::admin::billing_import::{contract_record, ensure_current_partition};
 
 const CANARY: &str = "sk-closure-canary-5d7c13a9e2";
+/// The account of the `spare` caller.
+const SPARE_EMAIL: &str = "closure-spare@example.test";
 
 /// Who sends a step: the administrator of the fixture organization (the default), the master key
-/// (the bootstrap), or the first administrator the bootstrap step created (the platform scope).
+/// (the bootstrap), the first administrator the bootstrap step created (the platform scope), or a
+/// user without a membership that the runner makes on first use (`spare`: the caller of a route
+/// that changes what the browser holds, such as the password of the account).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Caller {
     OrgAdmin,
     Master,
     Platform,
+    Spare,
 }
 
 struct Step {
@@ -34,11 +49,30 @@ struct Step {
     path: String,
     caller: Caller,
     body: Value,
+    /// A variable that holds the JSON body a seed made (a body a TOML table cannot spell).
+    body_from: Option<String>,
+    /// A named payload that is sent as the raw body instead of JSON (`png`).
+    raw: Option<String>,
     headers: BTreeMap<String, String>,
+    /// The state the runner puts in place before the step, by name (`seed`), if any.
+    seed: Option<String>,
     status: u16,
     audit_rows: i64,
+    /// What a row the step wrote must show: any of `action`, `target_kind`, `target_id`,
+    /// `actor_kind` and `actor_id` (values may name variables). Empty states the count only.
+    audit: BTreeMap<String, String>,
     capture: BTreeMap<String, String>,
 }
+
+/// The members of `audit` a step may state, one per column of `audit_log` that identifies the
+/// actor, the action and the target.
+const AUDIT_COLUMNS: [&str; 5] = [
+    "action",
+    "target_kind",
+    "target_id",
+    "actor_kind",
+    "actor_id",
+];
 
 fn steps() -> Vec<Step> {
     let dir = workspace_root().join("tests/test_suite/fixtures/admin/samples");
@@ -84,14 +118,30 @@ fn steps_of(text: &str) -> Vec<Step> {
                     None | Some("org_admin") => Caller::OrgAdmin,
                     Some("master") => Caller::Master,
                     Some("platform") => Caller::Platform,
+                    Some("spare") => Caller::Spare,
                     Some(other) => panic!("a step names the unknown caller `{other}`"),
                 },
                 body: step
                     .get("body")
                     .map_or_else(|| json!({}), |body| serde_json::to_value(body).unwrap()),
+                body_from: step
+                    .get("body_from")
+                    .map(|name| name.as_str().unwrap().to_owned()),
+                raw: step.get("raw").map(|raw| raw.as_str().unwrap().to_owned()),
                 headers,
+                seed: step.get("seed").map(|seed| seed.as_str().unwrap().to_owned()),
                 status: u16::try_from(step["status"].as_integer().unwrap()).unwrap(),
                 audit_rows: step["audit_rows"].as_integer().unwrap(),
+                audit: {
+                    let audit = string_table(step, "audit");
+                    if let Some(unknown) = audit
+                        .keys()
+                        .find(|name| !AUDIT_COLUMNS.contains(&name.as_str()))
+                    {
+                        panic!("a step states the unknown audit column `{unknown}`");
+                    }
+                    audit
+                },
                 capture: string_table(step, "capture"),
             }
         })
@@ -157,6 +207,129 @@ fn captured(body: &Value, headers: &http::HeaderMap, member: &str) -> Option<Str
     }
 }
 
+/// The id a step captured, as the type the seed needs it as.
+fn captured_id<T: std::str::FromStr>(
+    vars: &BTreeMap<String, String>,
+    name: &str,
+) -> Result<T, String> {
+    vars.get(name)
+        .ok_or_else(|| format!("`${{{name}}}` was never captured"))?
+        .parse()
+        .map_err(|_| format!("`${{{name}}}` is not an id of the kind the seed needs"))
+}
+
+/// The state a step names with `seed`, put in place before it runs: rows that no management route
+/// creates (a link of a completed login, a pending claim, a parked event, a tool a server
+/// listed, a spec pinned by a catalog, a ledger record of a restore). A seed reads the variables
+/// earlier steps captured and defines the ones its step names.
+async fn seed(
+    rig: &AdminRig,
+    name: &str,
+    vars: &mut BTreeMap<String, String>,
+) -> Result<(), String> {
+    let pool = &rig.base.pool;
+    let failed = |error: sqlx::Error| error.to_string();
+    match name {
+        "user_identity" => {
+            let user: UserId = captured_id(vars, "idn_link_user")?;
+            let provider: IdentityProviderId = captured_id(vars, "idn_oidc")?;
+            let link = UserIdentityId::new(Ulid::new());
+            sqlx::query!(
+                "INSERT INTO user_identities (id, user_id, provider_id, subject, channel, linked_by)
+                 VALUES ($1, $2, $3, 'closure-subject', 'platform_oidc', 'closure-samples')",
+                to_uuid(link.ulid()),
+                to_uuid(user.ulid()),
+                to_uuid(provider.ulid())
+            )
+            .execute(pool)
+            .await
+            .map_err(failed)?;
+            vars.insert("idn_link".to_owned(), link.to_string());
+        }
+        "pending_claim" => {
+            let predecessor: ApiKeyId = captured_id(vars, "keys_claim_pred")?;
+            let pending = ApiKeyId::new(Ulid::new());
+            let inserted = sqlx::query!(
+                "INSERT INTO api_keys (id, org_id, team_id, state, owner_user_id,
+                                       owner_service_account_id, bound_role, name, lineage_root_id,
+                                       predecessor_key_id, claim_expires_at)
+                 SELECT $1, org_id, team_id, 'pending_claim', owner_user_id,
+                        owner_service_account_id, bound_role, name, lineage_root_id, id,
+                        now() + interval '1 hour'
+                   FROM api_keys WHERE id = $2",
+                to_uuid(pending.ulid()),
+                to_uuid(predecessor.ulid())
+            )
+            .execute(pool)
+            .await
+            .map_err(failed)?;
+            if inserted.rows_affected() != 1 {
+                return Err(format!("the key {predecessor} does not exist"));
+            }
+            vars.insert("keys_pending".to_owned(), pending.to_string());
+        }
+        "dead_letter" => {
+            let integration: IntegrationId = captured_id(vars, "integrations_hook")?;
+            let entry = DlqEntry {
+                event: IntegrationEvent {
+                    schema_version: 1,
+                    seq: 7,
+                    event_id: EventId::new(Ulid::new()),
+                    kind: EventKind::Ops,
+                    org: Some(rig.base.org),
+                    team: None,
+                    key: None,
+                    body: EventBody::Other(json!({})),
+                    content: None,
+                },
+                reason: "destination_rejected".to_owned(),
+                attempts: 3,
+                parked_at: Timestamp::now(),
+                had_content: false,
+            };
+            DlqRepo::push(&PgIntegrations::new(&rig.base.pools), integration, &entry)
+                .await
+                .map_err(|error| format!("{error:?}"))?;
+        }
+        "provider_spec" => {
+            let spec = stored_spec("acme_ai", "attested");
+            pin_specs(rig, std::slice::from_ref(&spec)).await;
+            vars.insert("spec_hash".to_owned(), hex::encode(spec.spec_hash));
+        }
+        "mcp_tool" => {
+            let server: Ulid = captured_id(vars, "mcpcat_server")?;
+            sqlx::query!(
+                "INSERT INTO mcp_tools (id, server_id, tool_name) VALUES ($1, $2, $3)",
+                to_uuid(Ulid::new()),
+                to_uuid(server),
+                "echo"
+            )
+            .execute(pool)
+            .await
+            .map_err(failed)?;
+        }
+        "billing_import" => {
+            let price = PriceVersion {
+                catalog: captured_id(vars, "catalog_first")?,
+                overrides: OverridesRevision(0),
+            };
+            ensure_current_partition(pool).await;
+            let record = serde_json::to_value(contract_record(
+                rig.base.org,
+                rig.base.team,
+                price,
+            ))
+            .map_err(|error| error.to_string())?;
+            vars.insert(
+                "billing_import_body".to_owned(),
+                json!({ "items": [record] }).to_string(),
+            );
+        }
+        other => return Err(format!("no seed is named `{other}`")),
+    }
+    Ok(())
+}
+
 async fn audit_rows(rig: &AdminRig) -> i64 {
     sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM audit_log"#)
         .fetch_one(&rig.base.pool)
@@ -164,17 +337,52 @@ async fn audit_rows(rig: &AdminRig) -> i64 {
         .unwrap()
 }
 
+/// Every audit row by id, as the JSON of the row.
+async fn audit_snapshot(rig: &AdminRig) -> BTreeMap<String, Value> {
+    sqlx::query_scalar!(r#"SELECT to_jsonb(a)::text AS "row!" FROM audit_log a"#)
+        .fetch_all(&rig.base.pool)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| {
+            let row: Value = serde_json::from_str(row).unwrap();
+            (row["id"].as_str().unwrap().to_owned(), row)
+        })
+        .collect()
+}
+
+/// The failure of a step whose new audit rows (those of `after` that `before` lacks) include no
+/// row that shows every member of `wanted`.
+fn audit_mismatch(
+    before: &BTreeMap<String, Value>,
+    after: &BTreeMap<String, Value>,
+    wanted: &BTreeMap<String, String>,
+) -> Option<String> {
+    let written: Vec<&Value> = after
+        .iter()
+        .filter(|(id, _)| !before.contains_key(*id))
+        .map(|(_, row)| row)
+        .collect();
+    let shown = written.iter().any(|row| {
+        wanted
+            .iter()
+            .all(|(column, value)| row[column.as_str()].as_str() == Some(value.as_str()))
+    });
+    (!shown).then(|| format!("no new audit row shows {wanted:?}, the new rows are {written:?}"))
+}
+
 /// Runs the scenario and returns every response body, in order. A step that fails (a status or an
 /// audit count other than the stated one, a capture that is missing, a variable no earlier step
 /// captured) is recorded and the run goes on, so that one run lists every broken sample; the run
 /// fails at the end when any step did.
 async fn run(case: &str) -> (AdminRig, Vec<String>) {
-    let rig = AdminRig::new(case).await;
+    let rig = AdminRig::in_maintenance(case).await;
     ensure_kek(&rig).await;
     let boss = rig
         .browser_with("closure-oa@example.test", None, true)
         .await;
     let mut platform: Option<Browser> = None;
+    let mut spare: Option<Browser> = None;
     let mut vars = BTreeMap::from([
         ("org".to_owned(), rig.base.org.to_string()),
         ("team".to_owned(), rig.base.team.to_string()),
@@ -208,7 +416,12 @@ async fn run(case: &str) -> (AdminRig, Vec<String>) {
     super::admin_budgets::account(&rig).await;
     super::admin_routing_subscriptions::smart_router(&rig, None, "closure-shadow-auto").await;
     vars.insert("webhook".to_owned(), rig.webhook.endpoint());
-    rig.base.grant(&["scoped_policies"]).await;
+    let instance =
+        super::admin_mcp_stdio::insert_instance(&rig.base.pool, rig.base.org.ulid(), Ulid::new())
+            .await;
+    rig.sandbox_runner.push_live(instance, rig.base.org);
+    vars.insert("sandbox_instance".to_owned(), instance.to_string());
+    rig.base.grant(&["scoped_policies", "ui_customization"]).await;
     // One license is effective at a time and features are never merged (design §8.17.6), the
     // newest `issued_at` winning: the license of the identity samples is made after the one
     // above and holds its feature too, so the policy samples that follow it still run licensed
@@ -232,16 +445,43 @@ async fn run(case: &str) -> (AdminRig, Vec<String>) {
     let mut failures: Vec<String> = Vec::new();
     for (index, step) in steps().into_iter().enumerate() {
         let label = format!("#{index} {} {}", step.method, step.path);
+        if step.caller == Caller::Spare && spare.is_none() {
+            let user = rig
+                .base
+                .user_with_password(SPARE_EMAIL, PASSWORD)
+                .await;
+            spare = Some(rig.login(SPARE_EMAIL, PASSWORD).await);
+            vars.insert("spare_user".to_owned(), user.to_string());
+            vars.insert("spare_password".to_owned(), PASSWORD.to_owned());
+        }
+        if let Some(name) = &step.seed
+            && let Err(reason) = seed(&rig, name, &mut vars).await
+        {
+            failures.push(format!("{label}: skipped, the seed `{name}` failed: {reason}"));
+            responses.push(String::new());
+            continue;
+        }
         let filled = fill(&step.path, &vars).and_then(|path| {
-            let body = fill_json(&step.body, &vars)?;
+            let body = match &step.body_from {
+                Some(name) => {
+                    let text = vars.get(name).ok_or_else(|| name.clone())?;
+                    serde_json::from_str(text).expect("a seed stores its body as JSON")
+                }
+                None => fill_json(&step.body, &vars)?,
+            };
             let headers = step
                 .headers
                 .iter()
                 .map(|(name, value)| Ok((name.clone(), fill(value, &vars)?)))
                 .collect::<Result<Vec<_>, String>>()?;
-            Ok((path, body, headers))
+            let wanted = step
+                .audit
+                .iter()
+                .map(|(column, value)| Ok((column.clone(), fill(value, &vars)?)))
+                .collect::<Result<BTreeMap<_, _>, String>>()?;
+            Ok((path, body, headers, wanted))
         });
-        let (path, body, headers) = match filled {
+        let (path, body, headers, wanted) = match filled {
             Ok(filled) => filled,
             Err(name) => {
                 failures.push(format!(
@@ -254,11 +494,20 @@ async fn run(case: &str) -> (AdminRig, Vec<String>) {
         if step.caller == Caller::Platform && platform.is_none() {
             platform = Some(rig.admin_browser().await);
         }
-        let mut request = match (step.caller, &platform) {
+        let acting = match step.caller {
+            Caller::Platform => platform.as_ref(),
+            Caller::Spare => spare.as_ref(),
+            Caller::OrgAdmin | Caller::Master => None,
+        };
+        let mut request = match (step.caller, acting) {
             (Caller::Master, _) => Req::new(step.method.clone(), &path)
                 .header("authorization", &format!("Bearer {MASTER}")),
-            (Caller::Platform, Some(browser)) if step.method == Method::GET => browser.get(&path),
-            (Caller::Platform, Some(browser)) => browser.write(step.method.clone(), &path),
+            (Caller::Platform | Caller::Spare, Some(browser)) if step.method == Method::GET => {
+                browser.get(&path)
+            }
+            (Caller::Platform | Caller::Spare, Some(browser)) => {
+                browser.write(step.method.clone(), &path)
+            }
             _ if step.method == Method::GET => boss.get(&path),
             _ => boss.write(step.method.clone(), &path),
         };
@@ -266,9 +515,18 @@ async fn run(case: &str) -> (AdminRig, Vec<String>) {
             request = request.header(name, value);
         }
         if step.method != Method::GET {
-            request = request.json(&body);
+            request = match step.raw.as_deref() {
+                Some("png") => request.raw("image/png", PNG.to_vec()),
+                Some(other) => panic!("a step names the unknown raw body `{other}`"),
+                None => request.json(&body),
+            };
         }
         let before = audit_rows(&rig).await;
+        let rows_before = if wanted.is_empty() {
+            BTreeMap::new()
+        } else {
+            audit_snapshot(&rig).await
+        };
         let response = request.send(&rig.app).await;
         let status = response.status().as_u16();
         let response_headers = response.headers().clone();
@@ -310,6 +568,12 @@ async fn run(case: &str) -> (AdminRig, Vec<String>) {
                 after - before,
                 step.audit_rows
             ));
+        }
+        if !wanted.is_empty() {
+            let rows_after = audit_snapshot(&rig).await;
+            if let Some(mismatch) = audit_mismatch(&rows_before, &rows_after, &wanted) {
+                failures.push(format!("{label}: {mismatch}"));
+            }
         }
         for (name, member) in &step.capture {
             match captured(&reply, &response_headers, member) {
