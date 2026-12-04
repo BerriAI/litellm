@@ -406,5 +406,15 @@
       "/v1/chat/completions",
       "/v1/completions"
     ]
+  },
+  "fluence": {
+    "base_url": "https://api.fluence.cloud/v1",
+    "api_key_env": "FLUENCE_API_KEY",
+    "api_base_env": "FLUENCE_API_BASE",
+    "supported_endpoints": ["/v1/chat/completions"],
+    "provider_info": {
+      "supports_function_calling": true,
+      "supports_reasoning": true
+    }
   }
 }
