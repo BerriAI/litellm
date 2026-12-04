@@ -89,11 +89,10 @@ LITELLM_SECURITY_REQUIREMENTS: Final[list[dict[str, list[str]]]] = [{"LiteLLMKey
 #   ``POST /a2a/{agent_id}/message/stream`` is exercised end-to-end with
 #   cost tracking + guardrails. It's wired in ``a2a_endpoints.py`` but not
 #   yet covered by tests, so we keep it gated on the upstream advertising it.
-# TODO: ``pushNotifications`` — proxy has no webhook plumbing yet.
 # TODO: ``extendedAgentCard`` — no separate authenticated-extended-card
 #   endpoint exposed by the proxy.
 # TODO: ``extensions`` — protocol extensions aren't validated/forwarded yet.
-_ALLOWED_CAPABILITY_KEYS: Final = {"streaming"}
+_ALLOWED_CAPABILITY_KEYS: Final = {"streaming", "pushNotifications"}
 
 # v1.0 AgentCard top-level fields. Anything else is stripped from the merged
 # card as a defense against upstream drift. ``supportedInterfaces`` is kept

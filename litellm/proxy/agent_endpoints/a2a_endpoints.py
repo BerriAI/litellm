@@ -12,10 +12,10 @@ The A2A SDK can point to LiteLLM's URL and invoke agents registered with LiteLLM
 
 import hashlib
 import json
-from collections.abc import AsyncGenerator, Callable, Coroutine, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping
+from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
-from urllib.parse import urlparse
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -27,7 +27,6 @@ import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, keyword_arguments, require_get
 from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import is_str_keyed_dict
-from litellm.litellm_core_utils.url_utils import SSRFError, validate_url
 from litellm.llms.a2a.common_utils import resolve_a2a_hop_auth_header
 from litellm.llms.azure.common_utils import caused_by_entra_rejection
 from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines
@@ -39,6 +38,13 @@ from litellm.proxy.a2a.version_convert import (
     normalize_jsonrpc_response,
     normalize_request_params,
     normalize_stream_event,
+)
+from litellm.proxy.agent_endpoints.a2a_push import (
+    PushContext,
+    push_router,
+    restore_client_push_configs,
+    seal_push_config,
+    seal_task_push_config,
 )
 from litellm.proxy.agent_endpoints.databricks_oauth import (
     AgentBackendAuth,
@@ -54,11 +60,11 @@ from litellm.proxy.common_utils.sse_keepalive import (
     coerce_keepalive_interval,
     wrap_sse_stream_with_keepalive_pings,
 )
-from litellm.proxy.utils import ProxyLogging, get_custom_url
+from litellm.proxy.utils import ProxyLogging, get_custom_url, get_proxy_base_url
 from litellm.types.utils import all_litellm_params
 
 if TYPE_CHECKING:
-    from a2a.compat.v0_3.types import MessageSendParams
+    from a2a.compat.v0_3.types import MessageSendParams, PushNotificationConfig
 
     from litellm.types.agents import AgentResponse
 
@@ -193,17 +199,17 @@ def _served_version(agent: "AgentResponse", request: Request, original_method: s
     return "1.0" if request.headers.get("a2a-version", "").startswith("1.") else "0.3"
 
 
-def _validate_push_notification_url(url: str) -> None:
-    parsed: Final = urlparse(url)
-    if parsed.scheme != "https":
-        raise HTTPException(
-            status_code=400,
-            detail="Push notification URL must use HTTPS",
-        )
-    try:
-        validate_url(url)
-    except (SSRFError, ValueError) as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+async def _with_sealed_push_config(
+    params: "MessageSendParams",
+    seal: Callable[["PushNotificationConfig"], Awaitable["PushNotificationConfig"]] | None,
+) -> "MessageSendParams":
+    configuration: Final = params.configuration
+    if seal is None or configuration is None or configuration.push_notification_config is None:
+        return params
+    sealed: Final = configuration.model_copy(
+        update={"push_notification_config": await seal(configuration.push_notification_config)}
+    )
+    return params.model_copy(update={"configuration": sealed})
 
 
 def _caller_identity_headers(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, str]:
@@ -590,6 +596,7 @@ async def _handle_stream_message(
     request_data: dict[str, object] | None = None,
     proxy_logging_obj: ProxyLogging | None = None,
     served_version: A2AVersion = "0.3",
+    seal_push_config: Callable[["PushNotificationConfig"], Awaitable["PushNotificationConfig"]] | None = None,
 ) -> StreamingResponse:
     """Handle message/stream method via SDK functions.
 
@@ -624,7 +631,9 @@ async def _handle_stream_message(
     use_proxy_hooks = user_api_key_dict is not None and request_data is not None and proxy_logging_obj is not None
 
     try:
-        message_send_params: Final = _build_message_send_params(params)
+        message_send_params: Final = await _with_sealed_push_config(
+            _build_message_send_params(params), seal_push_config
+        )
     except (ValidationError, ValueError) as e:
         invalid_params_message: Final = f"Invalid params: {e}"
 
@@ -1052,6 +1061,26 @@ async def invoke_agent_a2a(
                 _existing_guardrails = [_existing_guardrails]
             data["guardrails"] = _existing_guardrails + [g for g in _agent_guardrails if g not in _existing_guardrails]
 
+        call_data: Final = as_str_mapping(data) or {}
+        call_metadata: Final = as_str_mapping(call_data.get("metadata")) or {}
+        seal: Final = partial(
+            seal_push_config,
+            context=PushContext.model_validate(
+                {
+                    "agent_id": agent.agent_id,
+                    "model": f"a2a_agent/{agent_name}",
+                    "served_version": served_version,
+                    "guardrails": call_data.get("guardrails"),
+                    "metadata_guardrails": call_metadata.get("guardrails"),
+                    "tags": call_metadata.get("tags") or (),
+                }
+            ),
+            key_hash=user_api_key_dict.api_key,
+            push_url=get_custom_url(str(request.base_url), route=f"a2a/{agent.agent_id}/push")
+            if get_proxy_base_url()
+            else None,
+        )
+
         # Route through SDK functions
         if method == "message/send":
             from litellm.a2a_protocol import asend_message
@@ -1067,7 +1096,9 @@ async def invoke_agent_a2a(
             from a2a.compat.v0_3.types import SendMessageRequest
 
             try:
-                message_send_params: Final = _build_message_send_params(_DECODED_JSON.validate_python(params))
+                message_send_params: Final = await _with_sealed_push_config(
+                    _build_message_send_params(_DECODED_JSON.validate_python(params)), seal
+                )
             except (ValidationError, ValueError) as e:
                 return _jsonrpc_error(request_id, -32602, f"Invalid params: {e}")
 
@@ -1132,6 +1163,7 @@ async def invoke_agent_a2a(
                 request_data=data,
                 proxy_logging_obj=proxy_logging_obj,
                 served_version=served_version,
+                seal_push_config=seal,
             )
         elif method in {
             "tasks/get",
@@ -1148,32 +1180,13 @@ async def invoke_agent_a2a(
                 return _jsonrpc_error(request_id, -32000, f"Agent '{agent_id}' has no URL configured", 500)
             if is_str_keyed_dict(params):
                 params = normalize_request_params(params, served_version, method=method)
-            if method == "tasks/pushNotificationConfig/set":
-                if not is_str_keyed_dict(params):
-                    raise HTTPException(
-                        status_code=400,
-                        detail="params must be an object",
-                    )
-                push_config: Final = params.get("pushNotificationConfig", {})
-                if not is_str_keyed_dict(push_config):
-                    raise HTTPException(
-                        status_code=400,
-                        detail="pushNotificationConfig must be an object",
-                    )
-                for callback_url in (params.get("url"), push_config.get("url")):
-                    if not callback_url:
-                        continue
-                    if not isinstance(callback_url, str):
-                        raise HTTPException(
-                            status_code=400,
-                            detail="Push notification URL must be a string",
-                        )
-                    _validate_push_notification_url(callback_url)
             forward_body: dict[str, object] = {
                 "jsonrpc": "2.0",
                 "id": request_id,
                 "method": method,
-                "params": params,
+                "params": await seal_task_push_config(params, seal)
+                if method == "tasks/pushNotificationConfig/set"
+                else params,
             }
             result = await _forward_jsonrpc(task_url, forward_body, extra_headers=agent_extra_headers)
             if method == "agent/getAuthenticatedExtendedCard":
@@ -1189,11 +1202,16 @@ async def invoke_agent_a2a(
                     if isinstance(interfaces, list) and interfaces:
                         interfaces[0]["url"] = proxy_url
                     result["result"] = normalize_agent_card(card, served_version)
-            else:
-                result = normalize_jsonrpc_response(result, served_version, method=method)
+            served_result: Final = (
+                result
+                if method == "agent/getAuthenticatedExtendedCard"
+                else restore_client_push_configs(
+                    normalize_jsonrpc_response(result, served_version, method=method), user_api_key_dict.api_key
+                )
+            )
             from litellm.types.agents import LiteLLMSendMessageResponse
 
-            response = LiteLLMSendMessageResponse.from_dict(result, request_id=request_id)
+            response = LiteLLMSendMessageResponse.from_dict(served_result, request_id=request_id)
             response = await proxy_logging_obj.post_call_success_hook(
                 user_api_key_dict=user_api_key_auth_for_call,
                 data=data,
@@ -1251,3 +1269,4 @@ async def invoke_agent_a2a(
 
 
 router.include_router(jsonrpc_router)
+router.include_router(push_router)
