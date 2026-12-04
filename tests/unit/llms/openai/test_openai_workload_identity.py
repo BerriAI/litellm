@@ -922,7 +922,7 @@ class TestDiscoverModels:
         assert models_route.calls.last.request.headers["Authorization"] == "Bearer discovery-bearer"
 
     @respx.mock
-    def test_discovery_sends_the_credentials_chat_sends_over_static_auth_headers(
+    def test_discovery_sends_the_exchanged_token_over_a_static_authorization_and_the_key_headers_chat_sends(
         self, deployment_wif: dict[str, str]
     ) -> None:
         mock_token_exchange("discovery-bearer")
@@ -941,8 +941,8 @@ class TestDiscoverModels:
             route.calls.last.request.headers for route in (models_route, completion_route)
         )
         assert sent_by_discovery.get_list("authorization") == ["Bearer discovery-bearer"]
-        assert {name: sent_by_discovery.get(name) for name in ("authorization", "api-key", "x-tenant")} == {
-            name: sent_by_chat.get(name) for name in ("authorization", "api-key", "x-tenant")
+        assert {name: sent_by_discovery.get(name) for name in ("api-key", "x-tenant")} == {
+            name: sent_by_chat.get(name) for name in ("api-key", "x-tenant")
         }
 
     @respx.mock
