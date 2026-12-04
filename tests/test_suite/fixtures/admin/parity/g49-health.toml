@@ -1,4 +1,4 @@
-# Legacy health routes (appendix A.2 g49, g31) and where they went (plan P10 Task 21).
+# Legacy health routes (appendix A.2 g49, g31) and where they went (plan P10 Task 21; `/test` and `/routes` per the user ruling of 2026-12-04).
 rows = [
   ["GET", "/health", "route", "GET /admin/v1/health/latest"],
   ["GET", "/health/latest", "route", "GET /admin/v1/health/latest"],
@@ -12,4 +12,6 @@ rows = [
   ["GET", "/health/readiness", "not_applicable", "served as GET /health/ready; no alias of the legacy name is kept (design appendix A.2)"],
   ["OPTIONS", "/health/readiness", "not_applicable", "served as OPTIONS /health/ready; no alias of the legacy name is kept (design appendix A.2)"],
   ["GET", "/health/services", "not_applicable", "replaced by POST /admin/v1/integrations/{id}/test; the legacy path answers 404 (design appendix A.2)"],
+  ["GET", "/routes", "not_applicable", "not ported (user ruling 2026-12-04): the OpenAPI documents are the route list"],
+  ["GET", "/test", "not_applicable", "not ported (user ruling 2026-12-04): deprecated in the legacy gateway; the health probes GET /health/live and GET /health/ready replace it"],
 ]
