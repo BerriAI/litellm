@@ -1,14 +1,16 @@
 //! The upper bound of one realtime turn window (design §8.18.5.3): the context the model can
 //! read, the audio that can arrive in the longest window and the output the session is capped
 //! to. A transcription-only window is bounded by the seconds of the longest window at the price
-//! per second. A window with a meter the price table does not price is refused at admission under
-//! every scope ([`PRICE_REQUIRED`]), so it is never admitted and then settled at nothing (user
-//! ruling 2026-12-04).
+//! per second. A window with a meter the price table does not price, or that the gateway cannot
+//! bound, is refused at admission under every scope ([`PRICE_REQUIRED`], [`BOUND_REQUIRED`]), so it
+//! is never admitted and then settled at nothing (user ruling 2026-12-04).
 
 use std::time::Duration;
 
 use crate::cost::apply::PricingContext;
-use crate::cost::bound::{PRICE_REQUIRED, Unboundable, UpperBound, price_upper_bound};
+use crate::cost::bound::{
+    BOUND_REQUIRED, PRICE_REQUIRED, Unboundable, UpperBound, price_upper_bound,
+};
 use crate::cost::meter::{InputUnit, Meter};
 use crate::cost::price::{Adjustments, Price, Prices, When};
 use crate::cost::version::PriceVersion;
@@ -54,19 +56,25 @@ pub fn window_seconds(max_turn_window: Duration) -> u64 {
     max_turn_window.as_secs() + u64::from(max_turn_window.subsec_nanos() > 0)
 }
 
-/// The price table bills text messages and no text tokens (xai voice): the gateway's own counts
-/// of seconds and messages are the authority, and no token meter of the window is billed.
+/// The price table bills text messages and seconds of input audio and no text tokens (xai voice):
+/// the gateway's own counts of seconds and messages are the authority, and no token meter of the
+/// window is billed. Both of its units must be priced; a table missing either is not gateway
+/// metered and is bounded, and refused, as any other.
 pub fn gateway_metered(prices: &Prices) -> bool {
     let priced = |meter: Meter| prices.get(&Price::online(meter, When::default())).is_some();
-    priced(Meter::Input(InputUnit::TextMessage)) && !priced(Meter::TEXT_INPUT)
+    priced(Meter::Input(InputUnit::TextMessage))
+        && priced(Meter::Input(InputUnit::AudioSecond))
+        && !priced(Meter::TEXT_INPUT)
 }
 
 /// The bound of one window. A transcription-only window bills the seconds of its audio, so its
 /// bound is the seconds of the longest window at the price per second (`AudioInSeconds`, the
 /// catalog's `input_cost_per_second`); context and output cap play no part. Any other window is
 /// bounded by [`conversation_bound`]. A meter the window bills without a price refuses the bound
-/// with [`PRICE_REQUIRED`], which admission refuses under every scope; a context or output cap
-/// the gateway does not know refuses it only under a hard budget.
+/// with [`PRICE_REQUIRED`], a context or output cap the gateway does not know with
+/// [`BOUND_REQUIRED`]; admission refuses both under every scope (user ruling 2026-12-04). A
+/// gateway-metered table ([`gateway_metered`]: seconds and messages, both priced) keeps its
+/// refusals, refused under a hard budget only: its messages have no cap the gateway can bound.
 pub fn bound(ctx: &TurnCtx<'_>, price: &PriceVersion) -> Result<UpperBound, Unboundable> {
     let pricing = PricingContext {
         at: ctx.at,
@@ -82,13 +90,10 @@ pub fn bound(ctx: &TurnCtx<'_>, price: &PriceVersion) -> Result<UpperBound, Unbo
         return price_upper_bound(ctx.prices, ctx.adjustments, &units, &pricing)
             .map_err(price_required);
     }
-    conversation_bound(ctx, &pricing).map_err(|refusal| {
-        if gateway_metered(ctx.prices) {
-            refusal
-        } else {
-            price_required(refusal)
-        }
-    })
+    if gateway_metered(ctx.prices) {
+        return conversation_bound(ctx, &pricing);
+    }
+    conversation_bound(ctx, &pricing).map_err(required)
 }
 
 /// A missing price is a [`PRICE_REQUIRED`] refusal of the same unit; any other refusal stays.
@@ -103,9 +108,23 @@ fn price_required(refusal: Unboundable) -> Unboundable {
     }
 }
 
+/// Any refusal of a conversation window refuses it under every scope: a missing price as
+/// [`PRICE_REQUIRED`], a context, output cap or size the gateway cannot bound as [`BOUND_REQUIRED`].
+fn required(refusal: Unboundable) -> Unboundable {
+    if refusal.reason == PRICE_MISSING {
+        return price_required(refusal);
+    }
+    Unboundable {
+        unit: refusal.unit,
+        reason: BOUND_REQUIRED,
+    }
+}
+
 /// The dearest way a conversation window can bill: the context priced as text or as audio,
 /// whichever costs more, plus the audio of the longest window and the capped output priced as
-/// text or as audio, whichever costs more.
+/// text or as audio, whichever costs more. Every one of the four ways must be priced: a window
+/// can bill any of them, so one meter without a price refuses the bound even when another way
+/// prices.
 fn conversation_bound(
     ctx: &TurnCtx<'_>,
     pricing: &PricingContext,
@@ -116,7 +135,6 @@ fn conversation_bound(
         .checked_mul(ctx.audio_tokens_per_second)
         .ok_or(OVERFLOW)?;
     let mut dearest: Option<UpperBound> = None;
-    let mut refused: Option<Unboundable> = None;
     for input_audio in [false, true] {
         for output_audio in [false, true] {
             let units = window_usage(
@@ -128,20 +146,16 @@ fn conversation_bound(
                 input_audio,
                 output_audio,
             )?;
-            match price_upper_bound(ctx.prices, ctx.adjustments, &units, pricing) {
-                Ok(priced) => {
-                    if dearest
-                        .as_ref()
-                        .is_none_or(|best| priced.amount > best.amount)
-                    {
-                        dearest = Some(priced);
-                    }
-                }
-                Err(error) => refused = refused.or(Some(error)),
+            let priced = price_upper_bound(ctx.prices, ctx.adjustments, &units, pricing)?;
+            if dearest
+                .as_ref()
+                .is_none_or(|best| priced.amount > best.amount)
+            {
+                dearest = Some(priced);
             }
         }
     }
-    dearest.ok_or_else(|| refused.unwrap_or(OVERFLOW))
+    dearest.ok_or(OVERFLOW)
 }
 
 struct Shape {
