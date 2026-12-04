@@ -9,7 +9,10 @@ mod worker;
 mod zip;
 
 pub use pdf::PdfTextExtractor;
-pub use worker::{PdfWorker, run_worker};
+pub use worker::{
+    Enforcement, PdfWorker, SANDBOX_REFUSED_EXIT, SandboxMode, SandboxReport, check_sandbox,
+    run_worker,
+};
 pub use zip::ZipInspector;
 
 use bytes::{Bytes, BytesMut};

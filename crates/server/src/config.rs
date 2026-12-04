@@ -4234,6 +4234,9 @@ pub(crate) struct RagSection {
     pub(crate) pdf_worker_path: Option<PathBuf>,
     pub(crate) pdf_worker_memory_mib: u64,
     pub(crate) pdf_worker_cpu_seconds: u64,
+    /// The worker refuses to parse when the kernel cannot apply its landlock sandbox; `false`
+    /// lets it run without one (design §8.23.8).
+    pub(crate) pdf_worker_require_sandbox: bool,
     pub(crate) query_default_top_k: u32,
     pub(crate) query_max_top_k: u32,
     pub(crate) query_default_top_n: u32,
@@ -4256,6 +4259,7 @@ impl Default for RagSection {
             pdf_worker_path: None,
             pdf_worker_memory_mib: 1024,
             pdf_worker_cpu_seconds: 30,
+            pdf_worker_require_sandbox: true,
             query_default_top_k: 10,
             query_max_top_k: 100,
             query_default_top_n: 5,
@@ -4407,6 +4411,15 @@ impl RagSection {
         match self.pdf_worker_path {
             Some(_) => "worker_process",
             None => "in_process",
+        }
+    }
+
+    /// What the worker does when the kernel cannot apply its sandbox.
+    pub(crate) fn pdf_worker_sandbox(&self) -> litellm_infra_documents::SandboxMode {
+        if self.pdf_worker_require_sandbox {
+            litellm_infra_documents::SandboxMode::Required
+        } else {
+            litellm_infra_documents::SandboxMode::BestEffort
         }
     }
 }

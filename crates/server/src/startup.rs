@@ -744,8 +744,12 @@ async fn start(
         pdf_max_concurrent_per_org = cfg.rag.pdf_max_concurrent_per_org,
         pdf_worker_memory_mib = cfg.rag.pdf_worker_memory_mib,
         pdf_worker_cpu_seconds = cfg.rag.pdf_worker_cpu_seconds,
+        pdf_worker_sandbox = cfg.rag.pdf_worker_sandbox().flag(),
         "pdf_extraction_configured"
     );
+    if cfg.rag.pdf_worker_path.is_some() && !cfg!(target_os = "linux") {
+        tracing::warn!(platform = std::env::consts::OS, "pdf_worker_unsandboxed");
+    }
     tracing::info!(
         allowed_hosts = cfg.mcp.allowed_hosts.len(),
         allowed_origins = cfg.mcp.allowed_origins.len(),
