@@ -2,7 +2,13 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from typing import Final, TypeVar, cast  # noqa: TID251  # a rebuilt chat row has no typed constructor across roles
+from typing import (
+    Final,
+    Literal,
+    TypeAlias,
+    TypeVar,
+    cast,  # noqa: TID251  # a rebuilt chat row has no typed constructor across roles
+)
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
@@ -130,6 +136,33 @@ def stream_item_field(item: object, field: str) -> object | None:
     if isinstance(item, dict):
         return item.get(field)
     return getattr(item, field, None)
+
+
+MessageTextSlot: TypeAlias = tuple[int, int | None] | tuple[int, int, Literal["style"]]
+
+
+def _content_items(message: object) -> Sequence[object]:
+    content: Final = stream_item_field(message, "content")
+    return content if isinstance(content, list) else ()
+
+
+def _speech_metadata(content_item: object) -> Mapping[object, object] | None:
+    speech_metadata: Final = content_item.get("speech_metadata") if isinstance(content_item, dict) else None
+    return speech_metadata if isinstance(speech_metadata, dict) else None
+
+
+def speech_style(content_item: object) -> str | None:
+    style: Final = (_speech_metadata(content_item) or {}).get("style")
+    return style if isinstance(style, str) and style else None
+
+
+def message_speech_styles(message: object) -> tuple[tuple[int, str], ...]:
+    styles: Final = ((content_idx, speech_style(item)) for content_idx, item in enumerate(_content_items(message)))
+    return tuple((content_idx, style) for content_idx, style in styles if style is not None)
+
+
+def with_speech_style(message: object, content_idx: int, style: str) -> Mapping[object, object]:
+    return {**(_speech_metadata(_content_items(message)[content_idx]) or {}), "style": style}
 
 
 def stream_item_fingerprint(item: object) -> str:

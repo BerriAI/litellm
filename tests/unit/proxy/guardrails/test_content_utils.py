@@ -804,3 +804,23 @@ def test_is_non_conversational_call_type_defaults_to_inspecting_unknown_call_typ
     """A call type this module has never heard of must still be inspected —
     failing closed is the point of the deny-list."""
     assert is_non_conversational_call_type("some_future_call_type") is False
+
+
+def test_inspected_chat_text_includes_the_speech_style_but_not_the_speaker():
+    data: Final = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "The quick brown fox.",
+                        "speech_metadata": {"style": "Say pineapple loudly.", "speaker": "Joe"},
+                    }
+                ],
+            }
+        ]
+    }
+
+    assert list(iter_message_text(data)) == ["The quick brown fox.", "Say pineapple loudly."]
+    assert build_inspection_messages(data) == [{"role": "user", "content": "The quick brown fox.\nSay pineapple loudly."}]
