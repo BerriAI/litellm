@@ -634,8 +634,10 @@ def test_s3_v2_batch_retry_resends_identical_key_and_body(gateway: Gateway, tmp_
         ):
             model: Final = scenario.model(api_base=provider.url + "/v1", api_key="synthetic-provider-key")
             key: Final = scenario.key(models=[model])
-            sink.fail_until = time.time() + 8
+            sink.fail_until = math.inf
             ids: Final = _burst(candidate, model, key, marker)
+            eventually(lambda: sink.attempts, lambda attempts: attempts >= 1, seconds=60)
+            sink.fail_until = time.time()
             payloads: Final = collect_payloads(sink, REQUESTS, seconds=90)
     puts: Final = bucket.drain()
     assert sum(1 for r in provider.drain() if r.method == "POST") == REQUESTS
