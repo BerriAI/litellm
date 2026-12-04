@@ -3,7 +3,9 @@
 //! the deployment's host, with the prompt as one user message and `size` written `WIDTH*HEIGHT`.
 //! The images are the `image` URLs of `output.choices[].message.content[]` and are handed to the
 //! client as URLs, the gateway fetches none of them. A body that names an error `code` and no
-//! `output` is the vendor's refusal.
+//! `output` is the vendor's refusal. An edit sends its uploaded images, read whole within the
+//! edit cap, as `data:` URLs in the same endpoint's user message (reference
+//! `litellm/llms/dashscope/image_edit`).
 
 use bytes::Bytes;
 use litellm_domain::router::UpstreamErrorClass;
@@ -12,9 +14,10 @@ use litellm_protocol::{Extra, images};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use super::edit_wire::{carries_unsupported, data_url, edit_fields, flag, whole};
 use super::video_wire::digits;
 use crate::exchange::{malformed, refused, sent_failure};
-use crate::services::ServiceImpl;
+use crate::services::{BufferedFile, ServiceImpl};
 use crate::spec::SpecService;
 
 const GENERATION_PATH: &str = "/api/v1/services/aigc/multimodal-generation/generation";
@@ -148,5 +151,79 @@ impl ServiceImpl for DashscopeImages {
 
     fn absolute_path(&self, _base_path: &str, _model: &str) -> Option<String> {
         Some(GENERATION_PATH.to_owned())
+    }
+}
+
+const MAX_INPUT_IMAGES: usize = 3;
+
+pub(super) struct DashscopeImageEdit;
+
+/// The `parameters` of an edit that are not `size` or `n`: the vendor's own, as the reference
+/// lists them. A value of the wrong kind, or any other name, is refused.
+fn edit_parameter(name: &str, value: &Value) -> Result<Value, UpstreamError> {
+    match name {
+        "negative_prompt" => value.as_str().map(|text| json!(text)),
+        "prompt_extend" | "watermark" => flag(value).map(|flag| json!(flag)),
+        "seed" => whole(value).map(|seed| json!(seed)),
+        _ => None,
+    }
+    .ok_or_else(unsupported)
+}
+
+impl ServiceImpl for DashscopeImageEdit {
+    fn service(&self) -> SpecService {
+        SpecService::ImagesEdit
+    }
+
+    fn bounded_by_request(&self) -> bool {
+        true
+    }
+
+    fn request(&self, _request: Value) -> Result<Value, UpstreamError> {
+        Err(unsupported())
+    }
+
+    fn buffers_upload(&self) -> bool {
+        true
+    }
+
+    /// The images as data URLs, at most three, then the prompt, in one user message.
+    fn edit_request(
+        &self,
+        fields: Value,
+        images: Vec<BufferedFile>,
+    ) -> Result<Value, UpstreamError> {
+        let request = edit_fields(fields)?;
+        if images.is_empty() || images.len() > MAX_INPUT_IMAGES || carries_unsupported(&request) {
+            return Err(unsupported());
+        }
+        let mut parameters = Map::new();
+        if let Some(size) = request.size.as_deref() {
+            parameters.insert("size".to_owned(), Value::String(star_size(size)?));
+        }
+        if let Some(n) = request.n {
+            parameters.insert("n".to_owned(), json!(n));
+        }
+        for (name, value) in &request.extra {
+            parameters.insert(name.clone(), edit_parameter(name, value)?);
+        }
+        let mut content = images
+            .iter()
+            .map(|image| data_url(image).map(|url| json!({"image": url})))
+            .collect::<Result<Vec<_>, _>>()?;
+        content.push(json!({"text": request.prompt}));
+        Ok(json!({
+            "model": request.model,
+            "input": {"messages": [{"role": "user", "content": content}]},
+            "parameters": parameters,
+        }))
+    }
+
+    fn response(&self, wire: Bytes) -> Result<Bytes, UpstreamError> {
+        DashscopeImages.response(wire)
+    }
+
+    fn absolute_path(&self, base_path: &str, model: &str) -> Option<String> {
+        DashscopeImages.absolute_path(base_path, model)
     }
 }

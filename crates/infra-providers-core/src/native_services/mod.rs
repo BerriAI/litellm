@@ -12,6 +12,7 @@ mod dataforseo_search;
 mod deepgram_transcription;
 mod deepinfra_rerank;
 mod deepseek_search;
+mod edit_wire;
 mod elevenlabs_speech;
 mod elevenlabs_transcription;
 mod fal_ai_images;
@@ -81,10 +82,15 @@ static INFINITY_RERANK: list_rerank::ListRerank = list_rerank::ListRerank {
 };
 static XAI_VIDEO: xai_video::XaiVideo = xai_video::XaiVideo;
 static DASHSCOPE_IMAGES: dashscope_images::DashscopeImages = dashscope_images::DashscopeImages;
+static DASHSCOPE_IMAGE_EDIT: dashscope_images::DashscopeImageEdit =
+    dashscope_images::DashscopeImageEdit;
 static DASHSCOPE_RERANK: dashscope_rerank::DashscopeRerank = dashscope_rerank::DashscopeRerank;
 static MINIMAX_TTS: minimax_tts::MinimaxTts = minimax_tts::MinimaxTts;
 static OPENROUTER_IMAGES: openrouter_images::OpenrouterImages = openrouter_images::OpenrouterImages;
+static OPENROUTER_IMAGE_EDIT: openrouter_images::OpenrouterImageEdit =
+    openrouter_images::OpenrouterImageEdit;
 static TENCENT_IMAGES: tencent_images::TencentImages = tencent_images::TencentImages;
+static TENCENT_IMAGE_EDIT: tencent_images::TencentImageEdit = tencent_images::TencentImageEdit;
 static MINIMAX_VIDEO: minimax_video::MinimaxVideo = minimax_video::MinimaxVideo;
 static DASHSCOPE_VIDEO: dashscope_video::DashscopeVideo = dashscope_video::DashscopeVideo;
 
@@ -316,10 +322,13 @@ pub static SERVICE_IMPLS: ServiceRegistry = phf::phf_map! {
     "xai_video" => &XAI_VIDEO,
     "dashscope_video" => &DASHSCOPE_VIDEO,
     "dashscope_images" => &DASHSCOPE_IMAGES,
+    "dashscope_image_edit" => &DASHSCOPE_IMAGE_EDIT,
     "dashscope_rerank" => &DASHSCOPE_RERANK,
     "minimax_tts" => &MINIMAX_TTS,
     "openrouter_images" => &OPENROUTER_IMAGES,
+    "openrouter_image_edit" => &OPENROUTER_IMAGE_EDIT,
     "tencent_images" => &TENCENT_IMAGES,
+    "tencent_image_edit" => &TENCENT_IMAGE_EDIT,
     "minimax_video" => &MINIMAX_VIDEO,
     "tavily_search" => &TAVILY_SEARCH,
     "exa_ai_search" => &EXA_AI_SEARCH,

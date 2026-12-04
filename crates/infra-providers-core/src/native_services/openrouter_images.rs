@@ -3,7 +3,9 @@
 //! `choices[].message.images[].image_url.url`, a `data:` URL for inline bytes. `size` becomes
 //! `image_config.aspect_ratio` and `quality` `image_config.image_size` by the reference's tables
 //! (an unknown size is `1:1`, an unknown quality sends no `image_size`). The usage is the text
-//! prompt tokens in and the image tokens out, the vendor's own `cost` quote is never read.
+//! prompt tokens in and the image tokens out, the vendor's own `cost` quote is never read. An edit
+//! is the same chat call with the uploaded images, read whole within the edit cap, as `image_url`
+//! data URLs (reference `litellm/llms/openrouter/image_edit`).
 
 use bytes::Bytes;
 use litellm_domain::router::UpstreamErrorClass;
@@ -12,8 +14,9 @@ use litellm_protocol::{Extra, images};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use super::edit_wire::{data_url, edit_fields};
 use crate::exchange::{malformed, refused};
-use crate::services::ServiceImpl;
+use crate::services::{BufferedFile, ServiceImpl};
 use crate::spec::SpecService;
 
 const DEFAULT_ASPECT_RATIO: &str = "1:1";
@@ -205,5 +208,88 @@ impl ServiceImpl for OpenrouterImages {
         serde_json::to_vec(&canonical)
             .map(Bytes::from)
             .map_err(|_| malformed())
+    }
+}
+
+pub(super) struct OpenrouterImageEdit;
+
+impl ServiceImpl for OpenrouterImageEdit {
+    fn service(&self) -> SpecService {
+        SpecService::ImagesEdit
+    }
+
+    fn bounded_by_request(&self) -> bool {
+        true
+    }
+
+    fn request(&self, _request: Value) -> Result<Value, UpstreamError> {
+        Err(unsupported())
+    }
+
+    fn buffers_upload(&self) -> bool {
+        true
+    }
+
+    /// The chat call of the reference: the uploaded images as `image_url` data URLs, then the
+    /// prompt, with `modalities` asking for an image back. `size` and `quality` map as for a
+    /// generation; the reference supports no other field.
+    fn edit_request(
+        &self,
+        fields: Value,
+        images: Vec<BufferedFile>,
+    ) -> Result<Value, UpstreamError> {
+        let request = edit_fields(fields)?;
+        let unsupported_field = images.is_empty()
+            || request.response_format.is_some()
+            || request.output_format.is_some()
+            || request.output_compression.is_some()
+            || request.background.is_some()
+            || request.input_fidelity.is_some()
+            || request.stream.is_some()
+            || request.partial_images.is_some()
+            || request.user.is_some()
+            || request.safety_identifier.is_some()
+            || !request.extra.is_empty();
+        if unsupported_field {
+            return Err(unsupported());
+        }
+        let mut content = images
+            .iter()
+            .map(|image| {
+                data_url(image).map(|url| json!({"type": "image_url", "image_url": {"url": url}}))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        content.push(json!({"type": "text", "text": request.prompt}));
+        let mut wire = Map::from_iter([
+            ("model".to_owned(), Value::String(request.model)),
+            (
+                "messages".to_owned(),
+                json!([{"role": "user", "content": content}]),
+            ),
+            ("modalities".to_owned(), json!(["image", "text"])),
+        ]);
+        let mut config = Map::new();
+        if let Some(size) = &request.size {
+            let ratio = lookup(&ASPECT_RATIOS, size).unwrap_or(DEFAULT_ASPECT_RATIO);
+            config.insert("aspect_ratio".to_owned(), json!(ratio));
+        }
+        if let Some(image_size) = request
+            .quality
+            .as_deref()
+            .and_then(|quality| lookup(&IMAGE_SIZES, quality))
+        {
+            config.insert("image_size".to_owned(), json!(image_size));
+        }
+        if !config.is_empty() {
+            wire.insert("image_config".to_owned(), Value::Object(config));
+        }
+        if let Some(n) = request.n {
+            wire.insert("n".to_owned(), json!(n));
+        }
+        Ok(Value::Object(wire))
+    }
+
+    fn response(&self, wire: Bytes) -> Result<Bytes, UpstreamError> {
+        OpenrouterImages.response(wire)
     }
 }
