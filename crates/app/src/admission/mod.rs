@@ -1415,9 +1415,10 @@ where
         ]
         .concat();
         if let Some(reason) = &plan.unboundable
-            && scopes
-                .iter()
-                .any(|s| s.budget.is_some_and(|b| b.hard_limit.is_some()))
+            && (reason.refused_under_every_scope()
+                || scopes
+                    .iter()
+                    .any(|s| s.budget.is_some_and(|b| b.hard_limit.is_some())))
         {
             return Err(AdmissionFailure::Unboundable(*reason));
         }

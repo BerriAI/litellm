@@ -14,6 +14,7 @@
 //! Usage comes from the Converse `metadata` event and from Anthropic's `message_start` and
 //! `message_delta` events; a stream that ends without it is an error, never an estimate.
 
+mod agentcore;
 mod batches;
 mod bidi;
 mod bound;
@@ -65,6 +66,7 @@ use litellm_util::secret::SecretValue;
 
 use crate::sigv4::SigV4Signer;
 
+pub use crate::agentcore::{AgentCoreAdapter, PROVIDER_ID as AGENTCORE_ID};
 pub use crate::bidi::{BidiEvents, BidiTarget, BidiTransport, SdkBidiTransport};
 pub use crate::batches::PARAM_ROLE_ARN;
 pub use crate::batches::control_url as control_url_of;
@@ -91,6 +93,18 @@ pub const PARAM_DEFAULT_MAX_TOKENS: &str = "default_max_tokens";
 pub const PARAM_ANTHROPIC_VERSION: &str = "anthropic_version";
 /// The `anthropic_version` an InvokeModel body carries unless the deployment names another.
 pub const DEFAULT_ANTHROPIC_VERSION: &str = "bedrock-2023-05-31";
+/// Every provider this crate registers: each one signs its calls with an AWS identity, so a
+/// stored `aws` credential serves each of them.
+pub const SIGNED_PROVIDERS: [&str; 8] = [
+    PROVIDER_ID,
+    POLLY_ID,
+    DECIDER_ID,
+    AGENTCORE_ID,
+    TEXTRACT_ID,
+    SAGEMAKER_CHAT_ID,
+    SAGEMAKER_NOVA_ID,
+    S3_VECTORS_ID,
+];
 /// Statuses Bedrock documents as not billed (design §7.3.8): validation, access, not found and
 /// throttling. 408 and 424 are excluded because the model may have run.
 const PROVEN_ZERO: [u16; 4] = [400, 403, 404, 429];
@@ -468,6 +482,7 @@ pub fn all(
         BedrockAdapter::new(deps.clone())?.with_betas(betas).ports(),
         PollyAdapter::new(deps.clone())?.ports(),
         DeciderAdapter::new(deps.clone())?.ports(),
+        AgentCoreAdapter::new(deps.clone())?.ports(),
         TextractAdapter::new(deps.clone())?.ports(),
         SagemakerChatAdapter::chat(deps.clone())?.ports(),
         ports_of(S3VectorsAdapter::new(&deps)),

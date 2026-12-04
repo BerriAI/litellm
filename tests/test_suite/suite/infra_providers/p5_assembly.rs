@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
 use litellm_domain::cost::version::PriceVersion;
-use litellm_infra_providers_agents::a2a::A2aDeps;
+use litellm_infra_providers_agents::AgentDeps;
 use litellm_infra_providers_anthropic::{AnthropicDeps, BetaPolicy, SkillsDeps};
 use litellm_infra_providers_aws::BedrockDeps;
 use litellm_infra_providers_compat::adapter::CompatDeps;
@@ -77,12 +77,13 @@ fn rest_deps() -> RestDeps {
     }
 }
 
-fn agents_deps() -> A2aDeps {
-    A2aDeps {
+fn agents_deps() -> AgentDeps {
+    AgentDeps {
         http: http(),
         global_policy: loopback(),
         clock: Arc::new(FixedClock),
         ids: Arc::new(Ulids),
+        prices: Arc::new(RealCatalog),
     }
 }
 
@@ -169,6 +170,9 @@ fn the_family_crates_register_every_native_provider_and_every_compat_spec() {
     let registry = ProviderRegistry::new(every_family(&specs)).unwrap();
     let native = [
         litellm_infra_providers_agents::a2a::PROVIDER_ID,
+        litellm_infra_providers_agents::platforms::LANGGRAPH_ID,
+        litellm_infra_providers_agents::platforms::LANGFLOW_ID,
+        litellm_infra_providers_agents::platforms::DATABRICKS_AGENT_ID,
         litellm_infra_providers_native::ollama::PROVIDER_ID,
         litellm_infra_providers_native::cohere::PROVIDER_ID,
         litellm_infra_providers_native::petals::PROVIDER_ID,
@@ -190,13 +194,16 @@ fn the_family_crates_register_every_native_provider_and_every_compat_spec() {
         litellm_infra_providers_openai::PG_VECTOR_ID,
         litellm_infra_providers_google::gemini::PROVIDER_ID,
         litellm_infra_providers_google::vertex::PROVIDER_ID,
+        litellm_infra_providers_google::agent_engine::PROVIDER_ID,
         litellm_infra_providers_aws::PROVIDER_ID,
         litellm_infra_providers_aws::POLLY_ID,
         litellm_infra_providers_aws::DECIDER_ID,
+        litellm_infra_providers_aws::AGENTCORE_ID,
         litellm_infra_providers_aws::TEXTRACT_ID,
         litellm_infra_providers_aws::SAGEMAKER_CHAT_ID,
         litellm_infra_providers_aws::SAGEMAKER_NOVA_ID,
         litellm_infra_providers_azure_ai::PROVIDER_ID,
+        litellm_infra_providers_azure_ai::agents::PROVIDER_ID,
     ];
     let compat = specs.iter().map(|spec| spec.spec().id.as_str());
     let expected: BTreeSet<String> = native
@@ -206,6 +213,33 @@ fn the_family_crates_register_every_native_provider_and_every_compat_spec() {
         .collect();
     assert!(expected.len() > native.len());
     assert_eq!(ids(&registry), expected);
+}
+
+/// The server's AWS token source serves a stored `aws` credential to the providers of
+/// `SIGNED_PROVIDERS` (and sagemaker); an AWS adapter missing from it, as `strands_decider` once
+/// was, refuses every stored AWS credential of its deployments.
+#[test]
+fn every_adapter_of_the_aws_crate_takes_a_stored_aws_credential() {
+    let bedrock = BedrockDeps {
+        http: http(),
+        global_policy: loopback(),
+        prices: Arc::new(RealCatalog),
+        clock: Arc::new(FixedClock),
+        ids: Arc::new(Ulids),
+        estimate_margin_permille: 0,
+    };
+    let registered: BTreeSet<String> =
+        litellm_infra_providers_aws::all(bedrock, Arc::new(NoBetaPlacements))
+            .unwrap()
+            .iter()
+            .map(|ports| ports.provider().id().0)
+            .collect();
+    let signed: BTreeSet<String> = litellm_infra_providers_aws::SIGNED_PROVIDERS
+        .iter()
+        .map(|id| (*id).to_owned())
+        .collect();
+    assert_eq!(registered, signed);
+    assert!(signed.contains(litellm_infra_providers_aws::DECIDER_ID));
 }
 
 fn assembled() -> ProviderRegistry {
@@ -340,6 +374,14 @@ fn every_declared_alias_resolves_to_the_adapter_it_stands_for() {
         ("vllm", "hosted_vllm"),
         ("ai21_chat", "ai21"),
         ("custom_openai", "openai_like"),
+        (
+            litellm_infra_providers_azure_ai::agents::ALIAS,
+            litellm_infra_providers_azure_ai::agents::PROVIDER_ID,
+        ),
+        (
+            litellm_infra_providers_google::agent_engine::ALIAS,
+            litellm_infra_providers_google::agent_engine::PROVIDER_ID,
+        ),
     ];
     for (alias, id) in expected {
         let ports = registry.resolve(alias).unwrap();

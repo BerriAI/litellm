@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 use litellm_ports::a2a::{A2aError, AgentBridge, BridgeConfigError, BridgeReply, BridgeRequest};
+use litellm_protocol::agent_platforms::langflow_answer_text;
 use serde_json::{Map, Value, json};
 use url::Url;
 
@@ -55,38 +56,9 @@ impl LangflowBridge {
                 },
             )
             .await?;
-        let text = answer_text(&json_object(&answer)?).ok_or(A2aError::Malformed)?;
+        let text = langflow_answer_text(&json_object(&answer)?).ok_or(A2aError::Malformed)?;
         Ok(BridgeReply { text, usage: None })
     }
-}
-
-/// `outputs[0].outputs[0].results.message.text`, else the first `message.text` among
-/// `outputs[0].outputs[0].outputs`. A flow that does not end in a chat output has none, and the
-/// gateway does not hand the client a raw JSON blob as the answer.
-fn answer_text(answer: &Map<String, Value>) -> Option<String> {
-    let first_inner = answer
-        .get("outputs")?
-        .as_array()?
-        .first()?
-        .get("outputs")?
-        .as_array()?
-        .first()?;
-    let message_text = |holder: &Value| -> Option<String> {
-        holder
-            .get("message")?
-            .get("text")?
-            .as_str()
-            .filter(|text| !text.is_empty())
-            .map(str::to_owned)
-    };
-    if let Some(text) = first_inner.get("results").and_then(message_text) {
-        return Some(text);
-    }
-    first_inner
-        .get("outputs")?
-        .as_object()?
-        .values()
-        .find_map(message_text)
 }
 
 impl AgentBridge for LangflowBridge {

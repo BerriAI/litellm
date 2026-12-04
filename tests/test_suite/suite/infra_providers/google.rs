@@ -64,6 +64,7 @@ use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 use url::Url;
 
+mod agent_engine;
 mod p5_s5a;
 mod p5_s5b;
 mod p5_s5c;

@@ -26,16 +26,16 @@ use litellm_infra_cloud_auth::token_http::TokenEgress;
 use litellm_infra_http::{Egress, TrustRoots};
 use litellm_infra_postgres::credentials::PgCredentialRepo;
 use litellm_infra_postgres::spec_attestations::PgSpecAttestationRepo;
-use litellm_infra_providers_agents::a2a::A2aDeps;
+use litellm_infra_providers_agents::AgentDeps;
+use litellm_infra_providers_agents::platforms::DATABRICKS_AGENT_ID;
 use litellm_infra_providers_anthropic::{AnthropicDeps, BetaPolicy, SkillsDeps};
-use litellm_infra_providers_aws::{
-    BedrockAdapter, BedrockDeps, POLLY_ID, PROVIDER_ID as BEDROCK_ID, S3_VECTORS_ID,
-    SAGEMAKER_CHAT_ID, SAGEMAKER_NOVA_ID, TEXTRACT_ID,
-};
-use litellm_infra_providers_azure_ai::PROVIDER_ID as AZURE_AI_ID;
+use litellm_infra_providers_aws::{BedrockAdapter, BedrockDeps, SIGNED_PROVIDERS as AWS_SIGNED};
+use litellm_infra_providers_azure_ai::agents::PROVIDER_ID as AZURE_AI_AGENTS_ID;
+use litellm_infra_providers_azure_ai::{PROVIDER_ID as AZURE_AI_ID, ad_scope};
 use litellm_infra_providers_compat::adapter::{CompatDeps, UnregisteredQuirk};
 use litellm_infra_providers_compat::appended::AppendedSpecs;
 use litellm_infra_providers_compat::validate::SpecSet;
+use litellm_infra_providers_google::agent_engine;
 use litellm_infra_providers_google::vertex::{self, VertexAdapter};
 use litellm_infra_providers_google::{GoogleDeps, GoogleNativeDeps};
 use litellm_infra_providers_media::riva::RivaDeps;
@@ -145,12 +145,13 @@ fn rest_deps(deps: &CompatDeps, ollama: &OllamaDeps) -> RestDeps {
     }
 }
 
-fn agents_deps(deps: &CompatDeps, ollama: &OllamaDeps) -> A2aDeps {
-    A2aDeps {
+fn agents_deps(deps: &CompatDeps, ollama: &OllamaDeps) -> AgentDeps {
+    AgentDeps {
         http: deps.http.clone(),
         global_policy: deps.global_policy.clone(),
         clock: Arc::clone(&deps.clock),
         ids: Arc::clone(&ollama.ids),
+        prices: Arc::clone(&deps.prices),
     }
 }
 
@@ -402,7 +403,9 @@ impl CredentialStore for StoredCredentials {
     }
 }
 
-/// Bedrock: every request is signed with the credential's own AWS identity. An organization's
+/// Bedrock and every other AWS provider (`SIGNED_PROVIDERS` of the AWS crate, sagemaker and the
+/// OpenSearch vector store): every
+/// request is signed with the credential's own AWS identity. An organization's
 /// credential must carry its own access keys; the host chain is for gateway-wide credentials only.
 struct AwsSource {
     store: Arc<StoredCredentials>,
@@ -416,17 +419,9 @@ impl TokenSource for AwsSource {
         d: &'a DeploymentRow,
     ) -> BoxFuture<'a, Result<ResolvedCredentials, TokenSourceError>> {
         Box::pin(async move {
-            let aws_providers = [
-                BEDROCK_ID,
-                SAGEMAKER_ID,
-                SAGEMAKER_CHAT_ID,
-                SAGEMAKER_NOVA_ID,
-                POLLY_ID,
-                TEXTRACT_ID,
-                S3_VECTORS_ID,
-                OPENSEARCH_ID,
-            ];
-            if !aws_providers.contains(&d.provider.as_str()) {
+            let provider = d.provider.as_str();
+            if !AWS_SIGNED.contains(&provider) && ![SAGEMAKER_ID, OPENSEARCH_ID].contains(&provider)
+            {
                 return Err(refused(row));
             }
             let CredentialPayload::Aws(payload) = self.store.open(row).await.map_err(failed)?
@@ -468,7 +463,8 @@ impl TokenSource for AwsSource {
     }
 }
 
-/// Azure OpenAI and Azure AI: an Azure AD token of the credential's service principal.
+/// Azure OpenAI, Azure AI and its Agent Service: an Azure AD token of the credential's service
+/// principal, for the scope `ad_scope` names for the deployment's provider.
 struct AzureAdSource {
     store: Arc<StoredCredentials>,
     identities: CloudIdentities,
@@ -481,7 +477,7 @@ impl TokenSource for AzureAdSource {
         d: &'a DeploymentRow,
     ) -> BoxFuture<'a, Result<ResolvedCredentials, TokenSourceError>> {
         Box::pin(async move {
-            if d.provider != AZURE_ID && d.provider != AZURE_AI_ID {
+            if ![AZURE_ID, AZURE_AI_ID, AZURE_AI_AGENTS_ID].contains(&d.provider.as_str()) {
                 return Err(refused(row));
             }
             let CredentialPayload::AzureClientSecret(principal) =
@@ -502,7 +498,9 @@ impl TokenSource for AzureAdSource {
                 .identities
                 .azure_client_secret(&principal.tenant_id, &principal.client_id, &secret)
                 .map_err(token_failed)?;
-            azure::ad_credentials(&auth).await.map_err(token_failed)
+            azure::ad_credentials(&auth, ad_scope(&d.provider))
+                .await
+                .map_err(token_failed)
         })
     }
 }
@@ -733,7 +731,7 @@ impl TokenSource for IbmIamSource {
     }
 }
 
-/// Databricks: the access token of the credential's service principal. The token is minted for the
+/// Databricks and Databricks agents: the access token of the credential's service principal. The token is minted for the
 /// credential's workspace, so it is only sent to a deployment whose base URL is that workspace.
 struct DatabricksSource {
     store: Arc<StoredCredentials>,
@@ -785,7 +783,7 @@ impl TokenSource for DatabricksSource {
         d: &'a DeploymentRow,
     ) -> BoxFuture<'a, Result<ResolvedCredentials, TokenSourceError>> {
         Box::pin(async move {
-            if d.provider != DATABRICKS_ID {
+            if d.provider != DATABRICKS_ID && d.provider != DATABRICKS_AGENT_ID {
                 return Err(refused(row));
             }
             let CredentialPayload::DatabricksOauth(principal) =
@@ -801,8 +799,9 @@ impl TokenSource for DatabricksSource {
     }
 }
 
-/// Vertex AI: a stored service account is exchanged for an access token. An account without a
-/// key file means the host's application default credentials, for a gateway-wide deployment only.
+/// Vertex AI and its Agent Engine: a stored service account is exchanged for an access token. An
+/// account without a key file means the host's application default credentials, for a gateway-wide
+/// deployment only.
 struct GcpSource {
     store: Arc<StoredCredentials>,
     registry: Arc<ProviderRegistry>,
@@ -816,7 +815,7 @@ impl TokenSource for GcpSource {
         d: &'a DeploymentRow,
     ) -> BoxFuture<'a, Result<ResolvedCredentials, TokenSourceError>> {
         Box::pin(async move {
-            if d.provider != vertex::PROVIDER_ID {
+            if ![vertex::PROVIDER_ID, agent_engine::PROVIDER_ID].contains(&d.provider.as_str()) {
                 return Err(refused(row));
             }
             let CredentialPayload::GcpServiceAccount(account) =
@@ -845,7 +844,7 @@ impl GcpSource {
         let host = (d.owner_org.is_none())
             .then(|| {
                 self.registry
-                    .get(&ProviderId(vertex::PROVIDER_ID.to_owned()))
+                    .get(&ProviderId(d.provider.clone()))
                     .and_then(|ports| ports.provider().host_credentials(d))
             })
             .flatten();

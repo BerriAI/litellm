@@ -12,7 +12,8 @@ use litellm_domain::router::policy::{DeploymentParams, UnsupportedPolicy};
 use litellm_domain::router::{Timeouts, UpstreamErrorClass};
 use litellm_domain::usage::{Usage, UsageSource};
 use litellm_infra_http::{HttpClients, HttpConfig, UrlPolicy};
-use litellm_infra_providers_agents::a2a::{A2aAdapter, A2aDeps, PROVIDER_ID};
+use litellm_infra_providers_agents::AgentDeps;
+use litellm_infra_providers_agents::a2a::{A2aAdapter, PROVIDER_ID};
 use litellm_ports::provider::{
     ChatProvider, CostBoundProvider, FrozenBody, Outcome, Protocol, Provider, ResolvedCredentials,
     StreamItem, UpstreamError,
@@ -30,12 +31,13 @@ use super::wire::price;
 
 const PIXEL: &str = "iVBORw0KGgo=";
 
-fn deps(policy: UrlPolicy) -> A2aDeps {
-    A2aDeps {
+fn deps(policy: UrlPolicy) -> AgentDeps {
+    AgentDeps {
         http: HttpClients::new(HttpConfig::default()).unwrap(),
         global_policy: policy,
         clock: Arc::new(FixedClock),
         ids: Arc::new(litellm_app::UlidGen),
+        prices: Arc::new(super::wire::RealCatalog),
     }
 }
 

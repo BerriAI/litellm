@@ -1,8 +1,10 @@
 mod a2a;
+mod agent_platforms;
 mod anthropic;
 mod appended_specs;
 mod assemblyai;
 mod azure_ai;
+mod azure_ai_agents;
 mod azure_ai_doc_intelligence;
 mod bedrock;
 mod bigmodel;

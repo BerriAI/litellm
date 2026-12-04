@@ -22,6 +22,18 @@ pub struct Unboundable {
     pub reason: &'static str,
 }
 
+/// The reason of a call whose deployment is billed only under a catalog price the catalog does
+/// not have (an agent platform without its per-request price, user ruling 2026-12-04): such a
+/// call is refused at admission under every scope, not only under a hard budget.
+pub const PRICE_REQUIRED: &str = "price_required";
+
+impl Unboundable {
+    /// Whether admission refuses the call whatever the budgets of its scopes are.
+    pub fn refused_under_every_scope(&self) -> bool {
+        self.reason == PRICE_REQUIRED
+    }
+}
+
 const MISSING_INPUT: &str = "missing_input";
 const OVERFLOW: &str = "overflow";
 const BYTES_PER_SECOND_DIVISOR: Decimal = Decimal::ONE_THOUSAND;

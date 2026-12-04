@@ -3,6 +3,7 @@
 //! Shared provider adapter infrastructure: transport, error mapping, streaming (design §7.2).
 
 pub mod adapter;
+pub mod agent_chat;
 pub mod azure_hosts;
 pub mod betas;
 pub mod bound;
