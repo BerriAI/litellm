@@ -747,12 +747,14 @@ where
             Arc::new(
                 litellm_app::resources::vector_store_admin::VectorStoreOwnerCalls::new(
                     Arc::clone(&svc.resources),
-                    (
-                        Arc::new(vector_store_api::VectorStoreResources::over(
-                            Arc::clone(&svc),
-                            Some(Arc::clone(&copier)),
-                        )),
-                        Arc::clone(&ingest),
+                    Arc::new(
+                        litellm_app::resources::vector_store_admin::PipelineOwnerCalls::new(
+                            Arc::new(vector_store_api::VectorStoreResources::over(
+                                Arc::clone(&svc),
+                                Some(Arc::clone(&copier)),
+                            )),
+                            Arc::clone(&ingest),
+                        ),
                     ),
                     seats,
                     (audit, Arc::clone(&clock), Arc::clone(&ids)),

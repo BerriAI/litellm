@@ -625,11 +625,14 @@ fn owner_calls(
     w: &Ingesting,
     audit: &Arc<super::RecordedAudit>,
 ) -> litellm_app::resources::vector_store_admin::VectorStoreOwnerCalls<
-    crate::app::inference::rig::Api,
+    litellm_app::resources::vector_store_admin::PipelineOwnerCalls<crate::app::inference::rig::Api>,
 > {
     litellm_app::resources::vector_store_admin::VectorStoreOwnerCalls::new(
         Arc::clone(&w.service),
-        (Arc::clone(&w.stores), Arc::clone(&w.ingest)),
+        Arc::new(litellm_app::resources::vector_store_admin::PipelineOwnerCalls::new(
+            Arc::clone(&w.stores),
+            Arc::clone(&w.ingest),
+        )),
         Arc::new(OwnerSeat(Arc::clone(&w.owner))),
         (
             Arc::clone(audit) as Arc<dyn litellm_ports::audit::AuditSink>,
