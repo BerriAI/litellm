@@ -1028,9 +1028,9 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 
 **[实现期回写 2026-12-04，按 Python 参考，待用户复核]**：soniox 的 stt 已按参考实现交付（`soniox.toml` 与原生服务 `soniox_transcription`，五步调用、有界上传、轮询、取结果与清理，见设计"P5 T33b 补齐"段）；soniox 的 realtime 与 nvidia_riva 仍未实现，原因与补实现所需依赖见设计同段。
 
-**Files:**
 **[用户裁定 2026-12-04：nvidia_riva 引入 tonic 实现]**：nvidia_riva 已交付（`crates/infra-providers-media` 的 `riva.rs`、`audio.rs`、`connector.rs` 与 `build.rs`，Riva 的 ASR proto 放在 `proto/riva/proto`，假 gRPC 服务端用例在 `tests/test_suite/suite/infra_providers/nvidia_riva.rs`）：新依赖、连接器与出站 URL 策略、音频格式与计费口径见设计"P5 T33b 补齐"段的第 ⑤ 项；台账行为 `implemented`，live 登记待凭证。
 
+**Files:**
 - Create: `crates/infra-providers-media/src/{soniox.rs, deepgram.rs, nvidia_riva.rs, elevenlabs.rs, runwayml.rs, fal_ai.rs, assemblyai.rs}`、`crates/infra-providers-aws/src/polly.rs`、`crates/infra-providers-compat/specs/assemblyai.toml`
 - Modify: 各 crate `lib.rs`
 - Test: `tests/test_suite/suite/infra_providers/p5_g2.rs`
