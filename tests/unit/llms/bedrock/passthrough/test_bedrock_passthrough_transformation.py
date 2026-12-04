@@ -84,6 +84,54 @@ async def test_bedrock_passthrough_router_replaces_alias_in_endpoint(
     assert request_body == {"prompt": "Hey"}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "aws_region_name", "expected_region"),
+    [
+        ("bedrock/eu-central-1/", None, "eu-central-1"),
+        ("bedrock/converse/eu-central-1/", None, "eu-central-1"),
+        ("bedrock/invoke/eu-central-1/", None, "eu-central-1"),
+        ("bedrock/eu-central-1/", "us-west-2", "us-west-2"),
+    ],
+)
+async def test_bedrock_passthrough_router_sends_region_path_models_to_their_region(
+    route: str, aws_region_name: str | None, expected_region: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
+    deployment_model: Final = "anthropic.claude-3-5-sonnet-20240620-v1:0"
+    requests: Final[list[httpx.Request]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"output": {}}, request=request)
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "residency-pinned-model",
+                "litellm_params": {
+                    "model": f"{route}{deployment_model}",
+                    "aws_access_key_id": "AKIAROUTERKEY",
+                    "aws_secret_access_key": "router-secret",
+                    **({"aws_region_name": aws_region_name} if aws_region_name else {}),
+                },
+            }
+        ]
+    )
+    await router.allm_passthrough_route(
+        model="residency-pinned-model",
+        method="POST",
+        endpoint="/model/residency-pinned-model/converse",
+        json={"messages": [{"role": "user", "content": [{"text": "Hey"}]}]},
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(respond)),
+    )
+    request: Final = requests[0]
+
+    assert request.url.host == f"bedrock-runtime.{expected_region}.amazonaws.com"
+    assert request.url.raw_path == f"/model/{deployment_model}/converse".encode()
+    assert f"/{expected_region}/bedrock/aws4_request" in request.headers["Authorization"]
+
+
 @pytest.mark.parametrize(
     ("endpoint", "expected"),
     [
