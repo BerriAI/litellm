@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import litellm
 from litellm.proxy._experimental.mcp_server.faults.list_outcomes import AggregateToolListing
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
-from litellm.types.utils import ModelResponse, ModelResponseStream
+from litellm.types.utils import Choices, ModelResponse, ModelResponseStream
 from litellm.utils import CustomStreamWrapper
 
 from litellm.responses.mcp import chat_completions_handler
@@ -1985,4 +1985,79 @@ async def test_an_mcp_choice_forcing_a_gateway_server_answers_400_instead_of_rea
     assert exc.value.status_code == 400
     assert "cannot force `demo`, which runs on the LiteLLM MCP gateway" in exc.value.message
     assert not respx_mock.calls
+    call_tool.assert_not_awaited()
+
+
+def _chat_round_one_cut_off(finish_reason: str) -> Mapping[str, object]:
+    return MappingProxyType(
+        {
+            **_CHAT_ROUND_ONE,
+            "choices": (
+                MappingProxyType(
+                    {
+                        "index": 0,
+                        "finish_reason": finish_reason,
+                        "message": MappingProxyType(
+                            {
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": (
+                                    MappingProxyType(
+                                        {
+                                            "id": "call_echo",
+                                            "type": "function",
+                                            "function": MappingProxyType(
+                                                {"name": "echo", "arguments": _ECHO_ARGUMENTS[:-4]}
+                                            ),
+                                        }
+                                    ),
+                                ),
+                            }
+                        ),
+                    }
+                ),
+            ),
+        }
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish_reason", ("length", "content_filter"))
+@pytest.mark.parametrize("stream", (True, False), ids=("stream", "unary"))
+async def test_auto_execute_returns_a_tool_call_cut_off_mid_arguments_without_running_it(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream: bool, finish_reason: str
+):
+    call_tool: Final = AsyncMock()
+    _served_by_a_recording_mcp_server(monkeypatch, call_tool)
+    cut_round: Final = _chat_round_one_cut_off(finish_reason)
+    _serve_chat_rounds(respx_mock, monkeypatch, (_streamed(cut_round) if stream else _ok(cut_round),))
+
+
+    response: Final = await litellm.acompletion(
+        model="openai/gpt-5.6",
+        messages=[{"role": "user", "content": "Call echo with PING"}],
+        tools=[
+            {
+                "type": "mcp",
+                "server_label": "demo",
+                "server_url": "litellm_proxy/mcp/demo",
+                "require_approval": "never",
+            }
+        ],
+        api_key="sk-mcp-chat-rounds",
+        api_base="https://mcp-chat-rounds.example.com/v1",
+        stream=stream,
+    )
+    answer: Final = (
+        litellm.stream_chunk_builder(list(await _read_all(response)))
+        if isinstance(response, CustomStreamWrapper)
+        else response
+    )
+
+    assert isinstance(answer, ModelResponse)
+    choice: Final = answer.choices[0]
+    assert isinstance(choice, Choices)
+    assert choice.finish_reason == finish_reason
+    assert [call.function.arguments for call in choice.message.tool_calls or ()] == [_ECHO_ARGUMENTS[:-4]]
+    assert len(respx_mock.calls) == 1
     call_tool.assert_not_awaited()

@@ -764,13 +764,14 @@ class LiteLLM_Proxy_MCP_Handler:
 
     @staticmethod
     def extract_tool_calls_from_chat_response(response: ModelResponse) -> list[object]:
-        """Extract tool calls from a chat completion response."""
+        """Extract tool calls from a chat completion response, none from a choice max_tokens or a content filter
+        cut off, since its last call's arguments stop partway."""
         tool_calls: Final[list[object]] = []
 
         try:
             for choice in response.choices:
                 message: Message | None = getattr(choice, "message", None)
-                if message is None:
+                if message is None or getattr(choice, "finish_reason", None) in ("length", "content_filter"):
                     continue
                 tool_call_entries: (
                     Sequence[ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall] | None
