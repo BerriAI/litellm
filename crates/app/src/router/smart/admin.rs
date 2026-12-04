@@ -770,8 +770,10 @@ where
         if router.owner_org.is_some() && router.owner_org != at.org {
             return Err(AdminFailure::NotFound);
         }
+        // A gateway-wide router has no owner organization; it is tested in the team's
+        // organization, the one the check above bound an owned router to.
         let router_at = Target {
-            org: router.owner_org,
+            org: router.owner_org.or(at.org),
             team: Some(query.team),
             ..Target::default()
         };

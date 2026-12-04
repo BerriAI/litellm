@@ -1807,6 +1807,12 @@ fn asked_for_diagnostics() -> ToolCallRequest {
 async fn debug_diagnostics_redact_the_credential_and_url_userinfo_of_a_connect_failure() {
     bounded(async {
         let rig = Rig::open("mcp_call_debug_connect", e2e::Setup::default(), priced()).await;
+        // The tool list is read first, so the failing connect is the call's own and not the
+        // catalog's discovery (which would refuse before the call is dispatched).
+        rig.catalog
+            .list_tools(&rig.principal, &RouteScope::Aggregate, None)
+            .await
+            .unwrap();
         *rig.up.connect_error.lock().unwrap() = Some(ConnectError::Protocol(format!(
             "handshake {SECRET_NEEDLE} https://user:hunter2@host.test/x"
         )));

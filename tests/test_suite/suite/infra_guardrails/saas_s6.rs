@@ -557,14 +557,15 @@ async fn compresr_and_headroom_ask_for_a_retrieve_tool_only_when_the_instance_en
     let vendor = FakeGuardrailVendor::start().await.unwrap();
     let compresr_cfg = |extra: Value| keyed(compresr_config(&vendor, &extra));
     let headroom_cfg = |extra: Value| instance(headroom_config(&vendor, &extra), None);
-    let long = "a long tool output with many words in it";
+    // Longer than the compressed text plus the retrieval marker, which counts toward "shorter".
+    let long = "a long tool output with many words in it ".repeat(20);
 
     vendor.always(Behavior::Json(compressed("short")));
     for (enabled, expected) in [(true, Some(RetrieveTool::Compresr)), (false, None)] {
         let cfg = compresr_cfg(json!({ "enable_retrieval": enabled }));
         assert_eq!(CompresrDriver::new().retrieve_tool(&cfg), expected);
         let Ok(Verdict::Modify(edits)) =
-            rewrite(&CompresrDriver::new(), &vendor, &cfg, &[long]).await
+            rewrite(&CompresrDriver::new(), &vendor, &cfg, &[long.as_str()]).await
         else {
             panic!("a shorter text is a rewrite");
         };
@@ -576,7 +577,7 @@ async fn compresr_and_headroom_ask_for_a_retrieve_tool_only_when_the_instance_en
         let cfg = headroom_cfg(json!({ "enable_retrieval": enabled }));
         assert_eq!(HeadroomDriver::new().retrieve_tool(&cfg), expected);
         let Ok(Verdict::Modify(edits)) =
-            rewrite(&HeadroomDriver::new(), &vendor, &cfg, &[long]).await
+            rewrite(&HeadroomDriver::new(), &vendor, &cfg, &[long.as_str()]).await
         else {
             panic!("a shorter text is a rewrite");
         };
