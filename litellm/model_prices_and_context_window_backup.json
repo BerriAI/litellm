@@ -25225,7 +25225,8 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_system_messages": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "supports_web_search": true
     },
     "gnani/prisma-v2.5": {
         "litellm_provider": "gnani",

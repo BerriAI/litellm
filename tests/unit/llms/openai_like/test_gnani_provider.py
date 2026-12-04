@@ -72,24 +72,32 @@ def test_evon_chat_uses_gnani_credentials_and_returns_tool_calls(
 
 
 @pytest.mark.parametrize(
-    "configured_base",
+    ("configured_base", "expected_url"),
     [
-        "https://gnani.example.test",
-        "https://gnani.example.test/v1/",
-        "https://gnani.example.test/v1/chat/completions",
-        "https://gnani.example.test/v1/chat/completions/",
+        ("https://gnani.example.test", "https://gnani.example.test/v1/chat/completions"),
+        ("https://gnani.example.test/v1/", "https://gnani.example.test/v1/chat/completions"),
+        ("https://gnani.example.test/v1/chat/completions", "https://gnani.example.test/v1/chat/completions"),
+        ("https://gnani.example.test/v1/chat/completions/", "https://gnani.example.test/v1/chat/completions"),
+        ("https://gateway.example.test/gnani/chat/completions", "https://gateway.example.test/gnani/chat/completions"),
     ],
 )
 @pytest.mark.parametrize("from_env", [True, False])
-def test_evon_chat_adds_the_v1_path_to_a_configured_gnani_host(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, configured_base: str, from_env: bool
+@pytest.mark.parametrize("base_llm_http_handler", [True, False])
+def test_evon_chat_calls_the_configured_gnani_url(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    configured_base: str,
+    expected_url: str,
+    from_env: bool,
+    base_llm_http_handler: bool,
 ) -> None:
     monkeypatch.setenv("GNANI_API_KEY", "gnani-test-value")
+    monkeypatch.setenv("EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER", str(base_llm_http_handler).lower())
     if from_env:
         monkeypatch.setenv("GNANI_API_BASE", configured_base)
     else:
         monkeypatch.delenv("GNANI_API_BASE", raising=False)
-    route: Final = respx_mock.post("https://gnani.example.test/v1/chat/completions").respond(json=_MANGO_REPLY)
+    route: Final = respx_mock.post(expected_url).respond(json=_MANGO_REPLY)
     result: Final = litellm.completion(
         model="gnani/evon-v3.5",
         messages=[{"role": "user", "content": "Reply only with mango."}],
@@ -104,7 +112,6 @@ def test_evon_chat_adds_the_v1_path_to_a_configured_gnani_host(
     ("api_base", "expected_url"),
     [
         (None, "https://api.vachana.ai/v1/chat/completions"),
-        ("https://gnani.example.test", "https://gnani.example.test/v1/chat/completions"),
         ("https://gnani.example.test/v1/", "https://gnani.example.test/v1/chat/completions"),
         ("https://gnani.example.test/v1/chat/completions", "https://gnani.example.test/v1/chat/completions"),
         ("https://gateway.example.test/gnani/chat/completions", "https://gateway.example.test/gnani/chat/completions"),
@@ -122,7 +129,6 @@ def test_evon_chat_url_from_the_provider_config_carries_the_v1_path(api_base: st
 @pytest.mark.parametrize(
     ("param", "value"),
     [
-        ("web_search_options", {"search_context_size": "low"}),
         ("audio", {"voice": "alloy", "format": "wav"}),
         ("modalities", ["text", "audio"]),
     ],
@@ -155,3 +161,46 @@ def test_evon_chat_forwards_the_text_only_modality_gnani_accepts(
         model="gnani/evon-v3.5", messages=[{"role": "user", "content": "Reply only with mango."}], modalities=["text"]
     )
     assert json.loads(route.calls.last.request.content)["modalities"] == ["text"]
+
+
+@pytest.mark.parametrize("function_tools", [[], [{"type": "function", "function": {"name": "get_time"}}]])
+def test_evon_chat_sends_web_search_options_as_gnani_web_search_tool(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, function_tools: list[dict[str, object]]
+) -> None:
+    monkeypatch.setenv("GNANI_API_KEY", "gnani-test-value")
+    monkeypatch.delenv("GNANI_API_BASE", raising=False)
+    route: Final = respx_mock.post("https://api.vachana.ai/v1/chat/completions").respond(json=_MANGO_REPLY)
+    litellm.completion(
+        model="gnani/evon-v3.5",
+        messages=[{"role": "user", "content": "Weather in Mumbai?"}],
+        web_search_options={"search_context_size": "low"},
+        **({"tools": function_tools} if function_tools else {}),
+    )
+    body: Final = json.loads(route.calls.last.request.content)
+    assert "web_search_options" not in body
+    assert body["tools"] == [*function_tools, {"type": "web_search"}]
+
+
+def test_evon_responses_web_search_tool_reaches_gnani_web_search(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GNANI_API_KEY", "gnani-test-value")
+    monkeypatch.delenv("GNANI_API_BASE", raising=False)
+    route: Final = respx_mock.post("https://api.vachana.ai/v1/chat/completions").respond(json=_MANGO_REPLY)
+    litellm.responses(model="gnani/evon-v3.5", input="Weather in Mumbai?", tools=[{"type": "web_search"}])
+    assert json.loads(route.calls.last.request.content)["tools"] == [{"type": "web_search"}]
+
+
+def test_evon_anthropic_web_search_tool_reaches_gnani_web_search(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GNANI_API_KEY", "gnani-test-value")
+    monkeypatch.delenv("GNANI_API_BASE", raising=False)
+    route: Final = respx_mock.post("https://api.vachana.ai/v1/chat/completions").respond(json=_MANGO_REPLY)
+    litellm.anthropic.messages.create(
+        model="gnani/evon-v3.5",
+        messages=[{"role": "user", "content": "Weather in Mumbai?"}],
+        max_tokens=64,
+        tools=[{"type": "web_search_20250305", "name": "web_search"}],
+    )
+    assert json.loads(route.calls.last.request.content)["tools"] == [{"type": "web_search"}]
