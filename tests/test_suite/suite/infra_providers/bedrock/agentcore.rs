@@ -1,11 +1,15 @@
-//! The `agentcore` chat adapter (Bedrock AgentCore runtime; user ruling 28 of 2026-12-04). The
-//! reference is `litellm/llms/bedrock/chat/agentcore/transformation.py`; the upstream is the
-//! `Fake` of the parent module, whose bodies follow the reference's documented shapes.
+//! The `agentcore` adapter (user ruling 28 of 2026-12-04): chat through a Bedrock AgentCore
+//! runtime (reference `litellm/llms/bedrock/chat/agentcore/transformation.py`) and search through
+//! an AgentCore Gateway web-search target (reference `litellm/llms/bedrock/search/transformation.py`).
+//! The upstream is the `Fake` of the parent module, whose bodies follow the references' documented
+//! shapes.
 
 use litellm_domain::cost::bound::PRICE_REQUIRED;
 use litellm_infra_providers_aws::{AGENTCORE_ID, AgentCoreAdapter, PARAM_SESSION_ID};
+use litellm_ports::search::SearchProvider;
+use litellm_protocol::search;
 
-use super::p5_aws_services::{organization, unsent};
+use super::p5_aws_services::{Rejecting, organization, unsent};
 use super::*;
 
 const ARN: &str = "arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/agent_1-x";
@@ -270,4 +274,303 @@ fn a_runtime_without_a_per_request_price_is_refused_under_every_scope() {
         .unwrap_err();
     assert_eq!(refusal.reason, PRICE_REQUIRED);
     assert!(refusal.refused_under_every_scope());
+}
+
+// Search through an AgentCore Gateway web-search target (reference
+// `litellm/llms/bedrock/search/transformation.py`).
+
+const GATEWAY_PATH: &str = "/mcp";
+const OFFICIAL_GATEWAY: &str = "https://gw-1a.gateway.bedrock-agentcore.us-east-1.amazonaws.com";
+
+fn gateway(base: &str, params: &[(&str, &str)]) -> Target {
+    runtime(&format!("{base}{GATEWAY_PATH}"), "", params)
+}
+
+fn search_request(body: Value) -> search::Request {
+    serde_json::from_value(body).unwrap()
+}
+
+async fn search_with(
+    target: &Target,
+    credentials: &ResolvedCredentials,
+    request: search::Request,
+) -> Result<(Value, Usage), UpstreamError> {
+    let view = target.view();
+    let span = tracing::Span::none();
+    let (response, usage) = agentcore()
+        .search(call(request, &view, credentials, &span))
+        .await?;
+    Ok((serde_json::from_str(response.results.get()).unwrap(), usage))
+}
+
+fn tool_result(text: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": text}]}})
+}
+
+fn found() -> Value {
+    json!([{"title": "Title", "url": "https://example.com/a", "snippet": "Snippet",
+        "date": "2026-01-02", "last_updated": null}])
+}
+
+const FOUND_TEXT: &str = r#"{"results": [{"title": "Title", "url": "https://example.com/a", "text": "Snippet", "publishedDate": "2026-01-02"}]}"#;
+
+#[tokio::test]
+async fn a_search_is_one_signed_mcp_tools_call_of_the_web_search_tool() {
+    let fake = Fake::start(vec![json_reply(&tool_result(FOUND_TEXT))]).await;
+    let target = gateway(&fake.base, &[("region", "us-west-2")]);
+    let (results, usage) = search_with(
+        &target,
+        &sigv4(),
+        search_request(json!({"query": "rust", "max_results": 3})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(results, found());
+    assert_eq!(
+        usage,
+        Usage::default(),
+        "the search caller bills the query at the catalog price"
+    );
+    let sent = fake.only();
+    assert_eq!(
+        (sent.method.as_str(), sent.path.as_str()),
+        ("POST", GATEWAY_PATH)
+    );
+    assert_eq!(
+        sent.json(),
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "web-search-tool___WebSearch",
+            "arguments": {"query": "rust", "maxResults": 3}}})
+    );
+    assert_eq!(sent.headers["mcp-protocol-version"], "2025-03-26");
+    assert_eq!(
+        sent.headers["accept"],
+        "application/json, text/event-stream"
+    );
+    let authorization = parse_authorization(&sent.headers["authorization"]);
+    assert_eq!(
+        authorization.scope,
+        "AKIDEXAMPLE/20261105/us-west-2/bedrock-agentcore/aws4_request"
+    );
+    assert!(
+        authorization
+            .signed
+            .iter()
+            .any(|header| header == "mcp-protocol-version"),
+        "the protocol header is signed"
+    );
+    assert_eq!(expected_for(&sent, &authorization), authorization.signature);
+}
+
+#[tokio::test]
+async fn a_search_without_a_count_asks_for_ten_results() {
+    let fake = Fake::start(vec![json_reply(&tool_result(FOUND_TEXT))]).await;
+    let target = gateway(&fake.base, &[("region", "us-west-2")]);
+    search_with(&target, &sigv4(), search_request(json!({"query": "rust"})))
+        .await
+        .unwrap();
+    assert_eq!(
+        fake.only().json()["params"]["arguments"]["maxResults"],
+        json!(10)
+    );
+}
+
+#[tokio::test]
+async fn an_sse_answer_and_a_structured_content_answer_are_read() {
+    let sse = format!(
+        "event: message\ndata: {}\n\n",
+        serde_json::to_string(&tool_result(FOUND_TEXT)).unwrap()
+    );
+    let structured = json!({"jsonrpc": "2.0", "id": 1, "result": {
+        "content": [{"type": "text", "text": "not json"}],
+        "structuredContent": {"results": [{"title": "Title", "url": "https://example.com/a",
+            "snippet": "Snippet", "date": "2026-01-02"}]}}});
+    let fake = Fake::start(vec![
+        Behavior::Reply {
+            status: 200,
+            headers: vec![("content-type", "text/event-stream".to_owned())],
+            body: sse.into_bytes(),
+        },
+        json_reply(&structured),
+    ])
+    .await;
+    let target = gateway(&fake.base, &[("region", "us-west-2")]);
+    for _ in 0..2 {
+        let (results, _) = search_with(&target, &sigv4(), search_request(json!({"query": "q"})))
+            .await
+            .unwrap();
+        assert_eq!(results, found());
+    }
+}
+
+#[tokio::test]
+async fn a_gateway_error_a_tool_error_or_no_result_is_a_sent_server_failure() {
+    let fake = Fake::start(vec![
+        json_reply(&json!({"jsonrpc": "2.0", "id": 1,
+            "error": {"code": -32602, "message": "unknown tool"}})),
+        json_reply(&json!({"jsonrpc": "2.0", "id": 1, "result": {"isError": true,
+            "content": [{"type": "text", "text": "[]"}]}})),
+        json_reply(&json!({"jsonrpc": "2.0", "id": 1})),
+    ])
+    .await;
+    let target = gateway(&fake.base, &[("region", "us-west-2")]);
+    for _ in 0..3 {
+        let error = search_with(&target, &sigv4(), search_request(json!({"query": "q"})))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::Server, true)
+        );
+    }
+    assert_eq!(fake.requests().len(), 3);
+}
+
+#[tokio::test]
+async fn a_search_the_connector_cannot_take_is_refused_before_anything_is_sent() {
+    let fake = Fake::start(vec![json_reply(&tool_result(FOUND_TEXT))]).await;
+    let target = gateway(&fake.base, &[("region", "us-west-2")]);
+    let too_long = "q".repeat(201);
+    for body in [
+        json!({"query": ["one", "two"]}),
+        json!({"query": ["one"]}),
+        json!({"query": too_long}),
+        json!({"query": "  "}),
+        json!({"query": "q", "max_results": 0}),
+        json!({"query": "q", "max_results": 26}),
+        json!({"query": "q", "country": "US"}),
+        json!({"query": "q", "search_domain_filter": ["example.com"]}),
+        json!({"query": "q", "search_recency_filter": "week"}),
+        json!({"query": "q", "max_tokens": 10}),
+        json!({"query": "q", "max_tokens_per_page": 10}),
+        json!({"query": "q", "tool_name": "other-target___Other"}),
+    ] {
+        let error = search_with(&target, &sigv4(), search_request(body.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            unsent(&error),
+            (UpstreamErrorClass::BadRequest, false),
+            "{body}"
+        );
+    }
+    assert!(fake.requests().is_empty());
+}
+
+#[tokio::test]
+async fn the_longest_query_and_the_largest_count_are_sent_whole() {
+    let fake = Fake::start(vec![json_reply(&tool_result(FOUND_TEXT))]).await;
+    let target = gateway(&fake.base, &[("region", "us-west-2")]);
+    let longest = "é".repeat(200);
+    search_with(
+        &target,
+        &sigv4(),
+        search_request(json!({"query": longest, "max_results": 25})),
+    )
+    .await
+    .unwrap();
+    let arguments = fake.only().json()["params"]["arguments"].clone();
+    assert_eq!(arguments, json!({"query": longest, "maxResults": 25}));
+}
+
+#[tokio::test]
+async fn an_organization_search_tool_is_signed_only_for_an_official_gateway_host() {
+    for (base, region) in [
+        (OFFICIAL_GATEWAY, "us-east-1"),
+        (
+            "https://gw-1a.gateway.bedrock-agentcore.eu-west-1.amazonaws.com",
+            "eu-west-1",
+        ),
+    ] {
+        let mut target = gateway(base, &[]);
+        organization(&mut target);
+        let (signer, credentials) = Rejecting::new();
+        let error = search_with(&target, &credentials, search_request(json!({"query": "q"})))
+            .await
+            .unwrap_err();
+        assert_eq!(unsent(&error), (UpstreamErrorClass::Auth, false), "{base}");
+        let seen = signer.seen();
+        assert_eq!(seen.len(), 1, "{base}");
+        assert_eq!(
+            (seen[0].0.as_str(), seen[0].1.as_str()),
+            ("bedrock-agentcore", region),
+            "{base}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_organization_search_tool_on_any_other_host_is_refused_before_signing() {
+    let fake = Fake::start(vec![json_reply(&tool_result(FOUND_TEXT))]).await;
+    for base in [
+        fake.base.as_str(),
+        "http://gw-1a.gateway.bedrock-agentcore.us-east-1.amazonaws.com",
+        "https://bedrock-agentcore.us-east-1.amazonaws.com",
+        "https://gateway.bedrock-agentcore.us-east-1.amazonaws.com",
+        "https://gw-1a.runtime.bedrock-agentcore.us-east-1.amazonaws.com",
+        "https://gw-1a.gateway.bedrock-runtime.us-east-1.amazonaws.com",
+        "https://gw-1a.gateway.bedrock-agentcore.cn-north-1.amazonaws.com.cn",
+        "https://gw-1a.gateway.bedrock-agentcore.us-east-1.example.com",
+        "https://gw-1a.gateway.bedrock-agentcore.us-east-1.amazonaws.com:8443",
+    ] {
+        let mut target = gateway(base, &[]);
+        organization(&mut target);
+        let (signer, credentials) = Rejecting::new();
+        let error = search_with(&target, &credentials, search_request(json!({"query": "q"})))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            unsent(&error),
+            (UpstreamErrorClass::Server, false),
+            "{base}"
+        );
+        assert!(signer.seen().is_empty(), "{base}");
+    }
+    let mut target = gateway(OFFICIAL_GATEWAY, &[("region", "us-west-2")]);
+    organization(&mut target);
+    let (signer, credentials) = Rejecting::new();
+    let error = search_with(&target, &credentials, search_request(json!({"query": "q"})))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        unsent(&error),
+        (UpstreamErrorClass::Server, false),
+        "a region the host does not name is refused"
+    );
+    assert!(signer.seen().is_empty());
+    assert!(fake.requests().is_empty());
+}
+
+#[tokio::test]
+async fn an_organization_search_tool_without_a_credential_never_falls_back_to_a_platform_one() {
+    let mut target = gateway(OFFICIAL_GATEWAY, &[]);
+    organization(&mut target);
+    let error = search_with(
+        &target,
+        &ResolvedCredentials::None,
+        search_request(json!({"query": "q"})),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(unsent(&error), (UpstreamErrorClass::Auth, false));
+}
+
+#[tokio::test]
+async fn a_search_tool_key_is_sent_as_the_bearer_of_a_jwt_gateway() {
+    let fake = Fake::start(vec![json_reply(&tool_result(FOUND_TEXT))]).await;
+    let target = gateway(&fake.base, &[]);
+    let credentials = agentcore()
+        .credentials_for(&SecretValue::new("gateway-token"))
+        .unwrap();
+    search_with(&target, &credentials, search_request(json!({"query": "q"})))
+        .await
+        .unwrap();
+    let sent = fake.only();
+    assert_eq!(sent.headers["authorization"], "Bearer gateway-token");
+    assert!(!sent.headers.contains_key("x-amz-date"));
+}
+
+#[test]
+fn the_agentcore_provider_offers_the_search_family() {
+    assert!(agentcore().ports().families.search.is_some());
 }
