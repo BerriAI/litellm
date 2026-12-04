@@ -210,7 +210,7 @@ def _forwarded_audio_seconds(forwarded_audio: object) -> float | str:
             return "audio_not_metered"
 
 
-def _with_spend_logs_metadata(litellm_params: object, fields: Mapping[str, object]) -> dict[str, object]:
+def _with_spend_logs_metadata(litellm_params: object, fields: Mapping[str, object]) -> Mapping[str, object]:
     params: Final = as_str_mapping(litellm_params) or {}
     buckets: Final = tuple(
         bucket for bucket in ("litellm_metadata", "metadata") if isinstance(params.get(bucket), dict)
@@ -221,7 +221,7 @@ def _with_spend_logs_metadata(litellm_params: object, fields: Mapping[str, objec
     }
 
 
-def _bucket_with_spend_logs_metadata(bucket: object, fields: Mapping[str, object]) -> dict[str, object]:
+def _bucket_with_spend_logs_metadata(bucket: object, fields: Mapping[str, object]) -> Mapping[str, object]:
     metadata: Final = as_str_mapping(bucket) or {}
     spend_logs_metadata: Final = as_str_mapping(metadata.get("spend_logs_metadata")) or {}
     return {**metadata, "spend_logs_metadata": {**spend_logs_metadata, **fields}}

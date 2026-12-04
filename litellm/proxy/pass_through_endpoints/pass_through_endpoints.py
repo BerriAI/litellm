@@ -3591,6 +3591,12 @@ async def websocket_passthrough_request(
     metered_total = 0  # rebind-ok: forward_client_to_upstream adds the measure of each client text frame it delivers
     is_vertex_live: Final = bool(endpoint and "/vertex_ai/live" in endpoint)
     forwarded_live_audio: ForwardedLiveAudio = NO_FORWARDED_LIVE_AUDIO  # rebind-ok: grows per delivered frame
+
+    def observe_delivered_frame(frame: str | bytes) -> None:
+        nonlocal forwarded_live_audio
+        if is_vertex_live:
+            forwarded_live_audio = combined_live_audio(forwarded_live_audio, live_audio_of_client_frame(frame))
+
     litellm_call_id: Final = str(uuid.uuid4())
 
     verbose_proxy_logger.info("WebSocket passthrough (%s): Starting WebSocket connection to %s", endpoint, target)
@@ -3822,7 +3828,7 @@ async def websocket_passthrough_request(
 
             async def forward_client_to_upstream() -> None:
                 """Forward messages from client to upstream WebSocket"""
-                nonlocal metered_total, forwarded_live_audio
+                nonlocal metered_total
                 try:
                     while True:
                         message = await websocket.receive()
@@ -3902,11 +3908,8 @@ async def websocket_passthrough_request(
                                 _RefuseClientFrame,
                             ):
                                 break
+                            observe_delivered_frame(text_data)
                             metered_total += _metered_client_text(meter, text_data)
-                            if is_vertex_live:
-                                forwarded_live_audio = combined_live_audio(
-                                    forwarded_live_audio, live_audio_of_client_frame(text_data)
-                                )
                         elif bytes_data is not None:
                             if isinstance(
                                 await _relay_client_binary_frame(
@@ -3920,10 +3923,7 @@ async def websocket_passthrough_request(
                                 _RefuseClientFrame,
                             ):
                                 break
-                            if is_vertex_live:
-                                forwarded_live_audio = combined_live_audio(
-                                    forwarded_live_audio, live_audio_of_client_frame(bytes_data)
-                                )
+                            observe_delivered_frame(bytes_data)
                     if not _turn_owed(upstream_frame_kind, websocket_messages, ledger):
                         await upstream_ws.close()
                 except asyncio.CancelledError:

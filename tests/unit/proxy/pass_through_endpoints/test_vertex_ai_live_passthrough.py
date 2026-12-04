@@ -1086,6 +1086,11 @@ def _audio_frame(*blobs: Mapping[str, str]) -> str:
         ),
         pytest.param("not json", NO_FORWARDED_LIVE_AUDIO, id="not-json"),
         pytest.param(
+            json.dumps({"realtimeInput": {"mediaChunks": [None]}}),
+            UnmeasurableLiveAudio(),
+            id="malformed-media-chunk",
+        ),
+        pytest.param(
             _audio_frame(_pcm_blob("audio/pcm;rate=16000", 32001)),
             MeasuredLiveAudio(seconds=1.0),
             id="partial-sample-is-not-counted",
@@ -1132,6 +1137,12 @@ def test_live_audio_of_client_frame_reads_the_declared_pcm_duration(
     frame: str | bytes, expected: ForwardedLiveAudio
 ) -> None:
     assert live_audio_of_client_frame(frame) == expected
+
+
+def test_audio_meter_marks_usage_unavailable_when_the_decoder_fails() -> None:
+    frame: Final = _audio_frame(_pcm_blob("audio/pcm;rate=16000", 32000))
+    with patch(f"{live_audio_of_client_frame.__module__}.loads_json_object", side_effect=RuntimeError):
+        assert live_audio_of_client_frame(frame) == UnmeasurableLiveAudio()
 
 
 _TRANSCRIPT_FRAME: Final[dict[str, object]] = {"serverContent": {"inputTranscription": {"text": "hello"}}}
