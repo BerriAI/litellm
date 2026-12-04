@@ -131,6 +131,7 @@ def test_antigravity_gateway_prompts_for_key_without_echo_and_launches_with_nati
     gateway = "https://gateway.example.com/llm"
     key = uuid4().hex
     monkeypatch.delenv("LITELLM_PROXY_API_KEY", raising=False)
+    monkeypatch.setenv("CLOUD_CODE_URL", "http://127.0.0.1:12345/subscription")
     with patch("subprocess.run", return_value=SimpleNamespace(returncode=0)) as run:
         result = runner.invoke(
             cli,
@@ -141,6 +142,7 @@ def test_antigravity_gateway_prompts_for_key_without_echo_and_launches_with_nati
     assert key not in result.output
     assert "subscription quota is not used" in result.output
     assert run.call_args.args == (("agy", "-p", "hi"),)
+    assert "CLOUD_CODE_URL" not in run.call_args.kwargs["env"]
     assert {
         name: value
         for name, value in run.call_args.kwargs["env"].items()

@@ -52,6 +52,7 @@ _METHODS: Final = _INFERENCE | frozenset(
 )
 _SPEND_LOGGER: Final = ProxyDBLogger()
 _MAX_BODY: Final = 16 * 1024 * 1024
+_RESPONSE_CHUNK_SIZE: Final = 65536
 _KEY_HEADER: Final = SpecialHeaders.custom_litellm_api_key.value
 
 
@@ -334,6 +335,17 @@ def _upstream_error(reply: httpx.Response, content: bytes, authorization: str) -
     return JSONResponse({"error": {"code": reply.status_code, "message": safe_message}}, reply.status_code, headers)
 
 
+async def _bounded_response_chunks(reply: httpx.Response) -> AsyncIterator[bytes]:
+    chunks: Final = reply.aiter_bytes(chunk_size=_RESPONSE_CHUNK_SIZE)
+    for offset in range(0, _MAX_BODY + 1, _RESPONSE_CHUNK_SIZE):
+        chunk: Final = await anext(chunks, None)
+        if chunk is None:
+            return
+        if offset + len(chunk) > _MAX_BODY:
+            raise HTTPException(502, "Code Assist response is too large.")
+        yield chunk
+
+
 async def _relay(request: Request, path: str, auth: UserAPIKeyAuth, *, inference: bool = False) -> Response:
     client_ids: Final = _settings()
     if not client_ids:
@@ -373,12 +385,7 @@ async def _relay(request: Request, path: str, auth: UserAPIKeyAuth, *, inference
             _stream(reply, auth, google_email, model, started, upstream_url), media_type=content_type
         )
     try:
-        buffered: Final = bytearray()
-        async for chunk in reply.aiter_bytes(chunk_size=65536):
-            if len(buffered) + len(chunk) > _MAX_BODY:
-                raise HTTPException(502, "Code Assist response is too large.")
-            buffered.extend(chunk)
-        content: Final = bytes(buffered)
+        content: Final = b"".join([chunk async for chunk in _bounded_response_chunks(reply)])
     except httpx.HTTPError:
         raise HTTPException(502, "Code Assist is unavailable.") from None
     finally:

@@ -216,6 +216,23 @@ def test_code_assist_returns_redacted_quota_error_with_retry_guidance(monkeypatc
     assert response.json() == {"error": {"code": 429, "message": "Quota exhausted for [REDACTED]"}}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra_bytes", [0, 1])
+async def test_code_assist_bounds_decoded_nonstreaming_response(monkeypatch, extra_bytes):
+    chunk_size = relay._RESPONSE_CHUNK_SIZE
+    monkeypatch.setattr(relay, "_MAX_BODY", chunk_size + 1)
+    content = b"x" * (chunk_size + 1 + extra_bytes)
+    reply = httpx.Response(200, content=content)
+    chunks = relay._bounded_response_chunks(reply)
+
+    assert await anext(chunks) == content[:chunk_size]
+    if extra_bytes:
+        with pytest.raises(relay.HTTPException, match=r"Code Assist response is too large\."):
+            await anext(chunks)
+    else:
+        assert tuple([chunk async for chunk in chunks]) == (b"x",)
+
+
 @pytest.mark.parametrize(
     "method",
     ["fetchAdminControls", "fetchAvailableModels", "fetchUserInfo", "retrieveUserQuotaSummary"],

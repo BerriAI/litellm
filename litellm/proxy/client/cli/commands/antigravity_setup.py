@@ -75,13 +75,12 @@ def launch_antigravity(url: str, key: str, model: str, args: tuple[str, ...], *,
     if not _valid_model(model):
         raise click.UsageError("Enter one Gemini model name from the LiteLLM gateway.")
     env: Final = {
-        **os.environ,
+        **{name: value for name, value in os.environ.items() if name != "CLOUD_CODE_URL"},
         "AGY_LLM_GATEWAY_URL": gateway,
         "AGY_LLM_GATEWAY_API_KEY": key,
         "AGY_LLM_GATEWAY_WIRE_PROTOCOL": "genai",
         "AGY_LLM_GATEWAY_MODELS": model,
     }
-    env.pop("CLOUD_CODE_URL", None)
     saved: Final = save_setup and _try_save_setup(url, gateway, model)
     if saved:
         click.echo("Setup saved. Run agy in a new terminal.")
