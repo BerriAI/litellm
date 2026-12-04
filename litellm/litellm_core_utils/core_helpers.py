@@ -718,6 +718,10 @@ def get_or_create_metadata_bucket(
     return metadata_key, metadata_bucket
 
 
+def claude_subscription_covers_cost(usage: "ClaudeSubscriptionUsage | None") -> bool:
+    return usage is not None and not usage["is_overage"] and not litellm.price_subscriptions_at_api_rates
+
+
 def proxy_stamped_used_client_oauth_token(metadata: object, litellm_params: Mapping[str, object] | None) -> object:
     litellm_metadata: Final = litellm_params.get("litellm_metadata") if litellm_params is not None else None
     if isinstance(litellm_metadata, Mapping) and "used_client_oauth_token" in litellm_metadata:
