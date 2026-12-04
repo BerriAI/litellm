@@ -1,3 +1,4 @@
+import copy
 import json
 from collections.abc import Callable, Mapping
 from types import SimpleNamespace
@@ -17,6 +18,7 @@ from litellm.llms.bedrock.responses.transformation import BedrockOpenAIResponses
 from litellm.llms.bedrock_mantle.responses.transformation import BedrockMantleResponsesAPIConfig
 from litellm.llms.litellm_proxy.responses.transformation import LiteLLMProxyResponsesAPIConfig
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+from litellm.llms.perplexity.responses.transformation import PerplexityResponsesConfig
 from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
 from litellm.types.llms.openai import (
     ImageGenerationPartialImageEvent,
@@ -24,6 +26,7 @@ from litellm.types.llms.openai import (
     OutputTextDeltaEvent,
     ResponseAPIUsage,
     ResponseCompletedEvent,
+    ResponsesAPIOptionalRequestParams,
     ResponsesAPIResponse,
     ResponsesAPIStreamEvents,
 )
@@ -4325,3 +4328,131 @@ def test_dict_responses_input_filters_unset_reasoning_fields() -> None:
     function_call_item: Final = validated_input[2]
     assert function_call_item["type"] == "function_call"
     assert function_call_item["status"] == "completed"
+
+
+_SAMPLED_REQUEST: Final[ResponsesAPIOptionalRequestParams] = {
+    "temperature": 0.0,
+    "top_p": 0.9,
+    "reasoning": {"effort": "medium"},
+    "stream": True,
+}
+_NO_SAMPLING: Final = {"supports_sampling_params": False}
+
+
+def _openai_responses_row(monkeypatch: pytest.MonkeyPatch, flags: Mapping[str, bool]) -> str:
+    model: Final = "sampling-test-model"
+    row: Final = {"litellm_provider": "openai", "mode": "responses", "supports_reasoning": True, **flags}
+    monkeypatch.setitem(litellm.model_cost, model, row)
+    return model
+
+
+def test_a_row_without_sampling_support_drops_temperature_and_top_p_and_keeps_the_rest(
+    local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model: Final = _openai_responses_row(monkeypatch, _NO_SAMPLING)
+
+    mapped: Final = OpenAIResponsesAPIConfig().map_openai_params(
+        response_api_optional_params=copy.deepcopy(_SAMPLED_REQUEST), model=model, drop_params=True
+    )
+
+    assert mapped == {"reasoning": {"effort": "medium"}, "stream": True}, mapped
+
+
+@pytest.mark.parametrize(
+    "request_params, sent",
+    [
+        pytest.param({"temperature": 0.5}, "temperature", id="temperature"),
+        pytest.param({"top_p": 0.5}, "top_p", id="top_p"),
+        pytest.param({"temperature": 0.5, "reasoning": {"effort": "none"}}, "temperature", id="effort-none"),
+    ],
+)
+def test_a_row_without_sampling_support_refuses_each_sampling_param_without_drop_params(
+    local_model_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+    request_params: ResponsesAPIOptionalRequestParams,
+    sent: str,
+) -> None:
+    model: Final = _openai_responses_row(monkeypatch, _NO_SAMPLING)
+
+    with pytest.raises(litellm.UnsupportedParamsError, match=f"support {sent}: .*supports_sampling_params: false"):
+        OpenAIResponsesAPIConfig().map_openai_params(
+            response_api_optional_params=request_params, model=model, drop_params=False
+        )
+
+
+def test_a_row_without_sampling_support_drops_default_sampling_values_without_drop_params(
+    local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model: Final = _openai_responses_row(monkeypatch, _NO_SAMPLING)
+
+    mapped: Final = OpenAIResponsesAPIConfig().map_openai_params(
+        response_api_optional_params={"temperature": 1, "top_p": 1, "stream": True}, model=model, drop_params=False
+    )
+
+    assert mapped == {"stream": True}, mapped
+
+
+def test_global_drop_params_drops_sampling_for_a_row_without_sampling_support(
+    local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model: Final = _openai_responses_row(monkeypatch, _NO_SAMPLING)
+    monkeypatch.setattr(litellm, "drop_params", True)
+
+    mapped: Final = OpenAIResponsesAPIConfig().map_openai_params(
+        response_api_optional_params={"temperature": 0.0, "top_p": 0.9, "stream": True},
+        model=model,
+        drop_params=False,
+    )
+
+    assert mapped == {"stream": True}, mapped
+
+
+def test_a_row_without_the_sampling_flag_forwards_temperature_and_top_p(
+    local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model: Final = _openai_responses_row(monkeypatch, {})
+
+    mapped: Final = OpenAIResponsesAPIConfig().map_openai_params(
+        response_api_optional_params=copy.deepcopy(_SAMPLED_REQUEST), model=model, drop_params=True
+    )
+
+    assert mapped == _SAMPLED_REQUEST, mapped
+
+
+@pytest.mark.parametrize(
+    "config, row_key, row",
+    [
+        pytest.param(
+            OpenAIResponsesAPIConfig,
+            "sampling-test-model",
+            {"litellm_provider": "anthropic", "mode": "responses", **_NO_SAMPLING},
+            id="same-name-row-of-another-provider",
+        ),
+        pytest.param(
+            OpenAIResponsesAPIConfig,
+            "sampling-test-model",
+            {"litellm_provider": "openai", "mode": "chat", **_NO_SAMPLING},
+            id="chat-mode-row",
+        ),
+        pytest.param(
+            PerplexityResponsesConfig,
+            "sampling-test-model",
+            {"litellm_provider": "perplexity", "mode": "responses", **_NO_SAMPLING},
+            id="provider-that-does-not-read-the-flag",
+        ),
+    ],
+)
+def test_a_sampling_flag_on_a_row_this_route_does_not_own_is_ignored(
+    local_model_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+    config: type[OpenAIResponsesAPIConfig],
+    row_key: str,
+    row: dict[str, object],
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, row_key, row)
+
+    mapped: Final = config().map_openai_params(
+        response_api_optional_params={"temperature": 0.0, "top_p": 0.9}, model="sampling-test-model", drop_params=False
+    )
+
+    assert mapped == {"temperature": 0.0, "top_p": 0.9}, mapped

@@ -11,7 +11,7 @@ from typing_extensions import ReadOnly, TypedDict
 import litellm
 from litellm._logging import verbose_logger
 from litellm.integrations.anthropic_cache_control_hook import AnthropicCacheControlHook, targets_openai_api
-from litellm.litellm_core_utils.core_helpers import normalize_drop_params, process_response_headers
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, normalize_drop_params, process_response_headers
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
     safe_convert_created_field,
@@ -266,6 +266,17 @@ def _json_object_body(response: _JsonObjectResponse) -> dict[str, object]:
     return response.json()
 
 
+def _declared_sampling_support(row: object, provider: str) -> bool | None:
+    """The flag only on a Responses-only row of this provider, since other rows' paths give it their own meaning."""
+    match as_str_mapping(row):
+        case {"supports_sampling_params": bool(declared), "litellm_provider": str(owner), "mode": "responses"} if (
+            owner == provider
+        ):
+            return declared
+        case _:
+            return None
+
+
 class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
     error_exception_class: ClassVar[type[BaseLLMException]] = RelayOnlyBodyLLMException
 
@@ -294,6 +305,54 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
     @staticmethod
     def _model_map_lookup_name(model: str) -> str:
         return model
+
+    def _model_map_row_keys(self, model: str) -> tuple[str, ...]:
+        return (model,) if self.custom_llm_provider == LlmProviders.OPENAI else ()
+
+    def _declares_no_sampling(self, model: str) -> bool:
+        rows: Final = as_str_mapping(
+            litellm.model_cost  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # untyped dict
+        )
+        declared: Final = next(
+            (
+                flag
+                for key in self._model_map_row_keys(model)
+                if (flag := _declared_sampling_support(rows and rows.get(key), self.custom_llm_provider)) is not None
+            ),
+            None,
+        )
+        return declared is False
+
+    def _keeps_sampling_at_effort_none(self, params: Mapping[str, object], model: str) -> bool:
+        lookup_name: Final = self._model_map_lookup_name(model)
+        requested_effort: Final = self._requested_effort(params.get("reasoning"))
+        return self._supports_reasoning_effort_none(model=lookup_name) and self._effort_resolves_to_none(
+            lookup_name, requested_effort if isinstance(requested_effort, str) else None
+        )
+
+    def _refused_sampling_params(self, params: Mapping[str, object], model: str, drop_params: bool) -> frozenset[str]:
+        if not self._declares_no_sampling(model) or self._keeps_sampling_at_effort_none(params, model):
+            return frozenset()
+        defaults: Final = frozenset(name for name in ("temperature", "top_p") if params.get(name) == 1)
+        sent: Final = tuple(name for name in ("temperature", "top_p") if params.get(name) not in (None, 1))
+        if not sent:
+            return self._dropped_defaults(defaults, model)
+        if not drop_params:
+            raise litellm.UnsupportedParamsError(
+                status_code=400,
+                message=(
+                    f"{model} doesn't support {', '.join(sent)}: its model map entry sets "
+                    "`supports_sampling_params: false`. To drop unsupported params set `litellm.drop_params = True`"
+                ),
+            )
+        verbose_logger.warning("Responses API: dropping %s, which %s doesn't support.", list(sent), model)
+        return self._dropped_defaults(defaults, model) | frozenset(sent)
+
+    @staticmethod
+    def _dropped_defaults(defaults: frozenset[str], model: str) -> frozenset[str]:
+        if defaults:
+            verbose_logger.debug("Responses API: dropping %s at their default value 1 for %s.", sorted(defaults), model)
+        return defaults
 
     @staticmethod
     def _supports_reasoning_effort_none(model: str) -> bool:
@@ -348,10 +407,12 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
 
     @staticmethod
     def _requests_reasoning_effort(reasoning: object) -> bool:
-        effort: Final = (
-            reasoning.get("effort") if isinstance(reasoning, Mapping) else getattr(reasoning, "effort", None)
-        )
-        return effort is not None
+        return OpenAIResponsesAPIConfig._requested_effort(reasoning) is not None
+
+    @staticmethod
+    def _requested_effort(reasoning: object) -> object:
+        mapping: Final = as_str_mapping(reasoning)
+        return mapping.get("effort") if mapping is not None else getattr(reasoning, "effort", None)
 
     @staticmethod
     def _enforce_min_max_output_tokens(max_output_tokens: "int | None") -> "int | None":
@@ -398,7 +459,12 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
         'none' on models that support it).
         Apply the same validation used by the chat completions path.
         """
-        params: Final = dict(response_api_optional_params)
+        refused_sampling: Final = self._refused_sampling_params(
+            response_api_optional_params, model, drop_params or litellm.drop_params
+        )
+        params: Final = {
+            key: value for key, value in response_api_optional_params.items() if key not in refused_sampling
+        }
 
         if "max_output_tokens" in params:
             params["max_output_tokens"] = self._enforce_min_max_output_tokens(params.get("max_output_tokens"))
