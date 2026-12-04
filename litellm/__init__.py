@@ -772,6 +772,7 @@ aiand_models: Set[str] = set()
 reducto_models: Set[str] = set()
 nace_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 bedrock_mantle_models: Set[str] = set()
+anthropic_google_cloud_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 
 
 def is_bedrock_pricing_only_model(key: str) -> bool:
@@ -955,6 +956,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "reducto": reducto_models,
             "nace": nace_models,
             "bedrock_mantle": bedrock_mantle_models,
+            "anthropic_google_cloud": anthropic_google_cloud_models,
         }
     )
 
@@ -1254,6 +1256,7 @@ def _known_models() -> frozenset[str]:
         | reducto_models
         | nace_models
         | bedrock_mantle_models
+        | anthropic_google_cloud_models
         | coralbricks_models
         | perplexity_orchestrator_models
         | aiand_models
@@ -1408,6 +1411,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "reducto": reducto_models,
         "nace": nace_models,
         "bedrock_mantle": bedrock_mantle_models,
+        "anthropic_google_cloud": anthropic_google_cloud_models,
     }
 
 
@@ -1822,6 +1826,12 @@ if TYPE_CHECKING:
     from .llms.anthropic.chat.transformation import AnthropicConfig as AnthropicConfig
     from .llms.bedrock.claude_platform.transformation import (
         BedrockClaudePlatformConfig as BedrockClaudePlatformConfig,
+    )
+    from .llms.anthropic_google_cloud.chat.transformation import (
+        AnthropicGoogleCloudConfig as AnthropicGoogleCloudConfig,
+    )
+    from .llms.anthropic_google_cloud.messages.transformation import (
+        AnthropicGoogleCloudMessagesConfig as AnthropicGoogleCloudMessagesConfig,
     )
     from .llms.bedrock.claude_platform.messages_transformation import (
         BedrockClaudePlatformMessagesConfig as BedrockClaudePlatformMessagesConfig,

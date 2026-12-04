@@ -480,6 +480,54 @@
     "default_model_placeholder": "bedrock_mantle/openai.gpt-oss-120b"
   },
   {
+    "provider": "ANTHROPIC_GOOGLE_CLOUD",
+    "provider_display_name": "Anthropic on Google Cloud",
+    "litellm_provider": "anthropic_google_cloud",
+    "credential_fields": [
+      {
+        "key": "vertex_credentials",
+        "label": "Google Cloud Credentials",
+        "placeholder": null,
+        "tooltip": "Optional. Upload your Google Cloud service account JSON file. If not provided, uses Application Default Credentials (ADC).",
+        "required": false,
+        "field_type": "upload",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "vertex_project",
+        "label": "Google Cloud Project",
+        "placeholder": "my-project-id",
+        "tooltip": "Optional. Defaults to the ANTHROPIC_GOOGLE_CLOUD_PROJECT environment variable, then the project of the uploaded credentials. Without uploaded credentials, GOOGLE_CLOUD_PROJECT comes before the project of the default credentials.",
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "workspace_id",
+        "label": "Workspace ID",
+        "placeholder": "wrkspc_...",
+        "tooltip": "Claude workspace on Google Cloud. Defaults to the ANTHROPIC_GOOGLE_CLOUD_WORKSPACE_ID environment variable.",
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_base",
+        "label": "API Base (Optional)",
+        "placeholder": null,
+        "tooltip": "Overrides the whole invoke base, e.g. https://claude.googleapis.com/v1/projects/<project>/locations/global/workspaces/<workspace>/invoke",
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "anthropic_google_cloud/claude-opus-5-5"
+  },
+  {
     "provider": "Anthropic",
     "provider_display_name": "Anthropic",
     "litellm_provider": "anthropic",

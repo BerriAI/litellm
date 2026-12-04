@@ -288,7 +288,13 @@ def _model_group_deployments(
 
 
 _VERTEX_TARGET_READING_PROVIDERS: Final[frozenset[str]] = frozenset(
-    (LlmProviders.VERTEX_AI.value, LlmProviders.VERTEX_AI_BETA.value, LlmProviders.GEMINI.value, LlmProviders.GDC.value)
+    (
+        LlmProviders.VERTEX_AI.value,
+        LlmProviders.VERTEX_AI_BETA.value,
+        LlmProviders.GEMINI.value,
+        LlmProviders.GDC.value,
+        LlmProviders.ANTHROPIC_GOOGLE_CLOUD.value,
+    )
 )
 
 
