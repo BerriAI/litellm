@@ -3,7 +3,8 @@ import binascii
 import json
 import struct
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from itertools import chain
+from itertools import chain, groupby
+from operator import itemgetter
 from typing import Final, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -27,6 +28,7 @@ from litellm.responses.litellm_completion_transformation.tool_search import anth
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
 )
+from litellm.types.caching import DEFAULT_CACHING_SUPPORTED_CALL_TYPES, CachingSupportedCallTypes
 from litellm.types.llms.openai import ResponsesAPIStreamEvents
 from litellm.types.utils import LlmProviders, Message, ModelResponse
 from litellm.utils import ProviderConfigManager
@@ -1488,6 +1490,24 @@ def _hosted_search_as_call_id(block: Mapping[str, object]) -> object:
             return block
 
 
+def _text_ahead_of_client_calls(
+    runs: tuple[tuple[object, tuple[Mapping[str, object], ...]], ...],
+) -> tuple[Mapping[str, object], ...]:
+    match runs:
+        case (("tool_use", calls), ("text", texts), *rest):
+            return texts + calls + _text_ahead_of_client_calls(tuple(rest))
+        case ((_, blocks), *rest):
+            return blocks + _text_ahead_of_client_calls(tuple(rest))
+        case _:
+            return ()
+
+
+def _resent_as_claude_accepts(content: Sequence[Mapping[str, object]]) -> list[object]:
+    blocks: Final = (block for block in content if block["type"] != "web_search_tool_result")
+    runs: Final = tuple((block_type, tuple(run)) for block_type, run in groupby(blocks, key=itemgetter("type")))
+    return list(map(_resent_from_output, _text_ahead_of_client_calls(runs)))
+
+
 @pytest.mark.parametrize(
     ("model", "custom_llm_provider"),
     [
@@ -1551,9 +1571,26 @@ def test_responses_over_anthropic_send_interleaved_thinking_back_in_its_original
     litellm.responses(model=_MODEL, input=_replayed_story(output), tools=[_STORY_WEATHER_TOOL], api_key="mock_api_key")
 
     assert [item.type for item in output] == _runs_as_output_types(content)
-    assert [_hosted_search_as_call_id(block) for block in _sent_assistant_content(route)] == [
-        _resent_from_output(block) for block in content if block["type"] != "web_search_tool_result"
-    ]
+    assert [_hosted_search_as_call_id(block) for block in _sent_assistant_content(route)] == _resent_as_claude_accepts(
+        content
+    )
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+def test_responses_over_anthropic_send_a_tool_call_resent_ahead_of_its_message_back_after_claude_text(
+    respx_mock: respx.MockRouter, stream: bool
+) -> None:
+    content: Final = (_FIRST_THINKING, _FIRST_TEXT, _TWIST_THINKING, _TWIST_TEXT, _STORY_WEATHER_CALL)
+    route: Final = _story_output(respx_mock, content, stream)
+    output: Final = _first_story_turn(stream)
+    in_done_order: Final = [*output[:-2], output[-1], output[-2]]
+
+    litellm.responses(
+        model=_MODEL, input=_replayed_story(in_done_order), tools=[_STORY_WEATHER_TOOL], api_key="mock_api_key"
+    )
+
+    assert [item.type for item in in_done_order[-2:]] == ["function_call", "message"]
+    assert _sent_assistant_content(route) == list(content)
 
 
 async def _story_output_asked_again(stream: bool, asynchronous: bool) -> Sequence[BaseModel]:
@@ -1573,26 +1610,64 @@ async def _story_output_asked_again(stream: bool, asynchronous: bool) -> Sequenc
     return events[-1].response.output
 
 
+@pytest.mark.parametrize(
+    "cached_call_types",
+    [DEFAULT_CACHING_SUPPORTED_CALL_TYPES, ("completion", "acompletion")],
+    ids=["every_call_type", "chat_completions_only"],
+)
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
 @pytest.mark.asyncio
 async def test_an_interleaved_turn_asked_again_with_caching_on_keeps_its_runs_split(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream: bool, asynchronous: bool
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    stream: bool,
+    asynchronous: bool,
+    cached_call_types: tuple[CachingSupportedCallTypes, ...],
 ) -> None:
     content: Final = (_FIRST_THINKING, _FIRST_TEXT, _TWIST_THINKING, _TWIST_TEXT)
-    respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
         side_effect=[
             _streamed_story_turn(content, refused=False) if stream else httpx.Response(200, json=_story_turn(content))
             for _ in range(2)
         ]
     )
-    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
+    monkeypatch.setattr(litellm, "cache", Cache(type="local", supported_call_types=list(cached_call_types)))
 
     first: Final = await _story_output_asked_again(stream, asynchronous)
     await asyncio.sleep(0.1)
     second: Final = await _story_output_asked_again(stream, asynchronous)
 
     assert [[item.type for item in output] for output in (first, second)] == [_runs_as_output_types(content)] * 2
+    assert route.call_count == (2 if stream else 1)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        (_FIRST_TEXT, _STORY_SEARCH, _STORY_SEARCH_RESULT, _SEARCH_CITED_TWIST_TEXT),
+        (_FIRST_TEXT, _STORY_WEATHER_CALL, _TWIST_TEXT),
+    ],
+    ids=["web_search", "text_after_tool_call"],
+)
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.asyncio
+async def test_a_streamed_turn_without_thinking_asked_again_with_caching_on_is_served_from_the_cache(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    asynchronous: bool,
+    content: Sequence[Mapping[str, object]],
+) -> None:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        side_effect=[_streamed_story_turn(content, refused=False) for _ in range(2)]
+    )
+    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
+
+    await _story_output_asked_again(stream=True, asynchronous=asynchronous)
+    await asyncio.sleep(0.1)
+    await _story_output_asked_again(stream=True, asynchronous=asynchronous)
+
+    assert route.call_count == 1
 
 
 def _item_events(
@@ -1937,9 +2012,9 @@ async def test_previous_response_id_sends_claude_items_a_stored_turn_resent_back
             client=AsyncHTTPHandler(transport=httpx.AsyncHTTPTransport()),
         )
 
-    assert [_hosted_search_as_call_id(block) for block in _sent_assistant_content(route)] == [
-        _resent_from_output(block) for block in content if block["type"] != "web_search_tool_result"
-    ]
+    assert [_hosted_search_as_call_id(block) for block in _sent_assistant_content(route)] == _resent_as_claude_accepts(
+        content
+    )
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
@@ -2265,6 +2340,38 @@ def test_code_run_result_of_a_shape_claude_never_documented_comes_back_as_a_fini
     output: Final = tuple(result)[-1].response.output if stream else result.output
     assert [item.type for item in output] == ["code_interpreter_call", "message"]
     assert (output[0].status, output[0].outputs) == ("completed", None)
+
+
+def _code_interpreter_results(response: object, stream: bool) -> list[Mapping[str, object]]:
+    deltas: Final = (chunk.choices[0].delta for chunk in response) if stream else (response.choices[0].message,)
+    results: Final = chain.from_iterable(
+        (delta.provider_specific_fields or {}).get("code_interpreter_results") or () for delta in deltas
+    )
+    return [result if isinstance(result, dict) else result.model_dump() for result in results]
+
+
+@pytest.mark.parametrize(
+    ("code_run_result", "outputs"),
+    [(_FAILED_CODE_RUN_RESULT, [{"type": "logs", "logs": "o1STDERR: e1"}]), (_CODE_RUN_ERROR, None)],
+    ids=["failed_command", "code_execution_error"],
+)
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+def test_chat_completions_over_anthropic_keep_reporting_a_code_run_as_one_completed_log(
+    respx_mock: respx.MockRouter, code_run_result: Mapping[str, object], outputs: object, stream: bool
+) -> None:
+    _story_output(respx_mock, (_short_text(1), _CODE_RUN, code_run_result, _short_text(2)), stream)
+
+    response: Final = litellm.completion(
+        model=_MODEL,
+        messages=[{"role": "user", "content": "Run c1"}],
+        tools=list(_CODE_EXECUTION_TOOLS),
+        stream=stream,
+        api_key="mock_api_key",
+    )
+
+    assert [(result["status"], result["outputs"]) for result in _code_interpreter_results(response, stream)] == [
+        ("completed", outputs)
+    ]
 
 
 _CONVERSE_MODEL: Final = "bedrock/us.anthropic.claude-opus-5-5"

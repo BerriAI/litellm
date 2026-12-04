@@ -64,7 +64,7 @@ from litellm.litellm_core_utils.hidden_params import (
     set_hidden_params,
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field
+from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
 from litellm.litellm_core_utils.thinking_text_layout import (
     LayoutRun,
     SearchRun,
@@ -89,7 +89,7 @@ from litellm.responses.litellm_completion_transformation.session_handler import 
     ResponsesSessionHandler,
 )
 from litellm.responses.utils import held_by_a_provider
-from litellm.types.llms.anthropic import AnthropicToolSearchToolRegex
+from litellm.types.llms.anthropic import ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX, AnthropicToolSearchToolRegex
 from litellm.types.llms.base import CachedTokensDetails
 from litellm.types.llms.bedrock import S3MediaImageUrlObject
 from litellm.types.llms.openai import (
@@ -147,7 +147,11 @@ from litellm.types.utils import (
     Usage,
 )
 
-from .code_execution_results import converted_with_code_runs_replayed, holds_claude_code_runs
+from .code_execution_results import (
+    converted_with_code_runs_replayed,
+    holds_claude_code_runs,
+    with_claude_code_run_detail,
+)
 from .custom_tools import (
     convert_custom_tool_to_function_tool,
     extract_custom_tool_names,
@@ -466,6 +470,13 @@ def _without_stored_tool_search_uses(message: SessionMessage, search_call_ids: f
     if isinstance(message, Mapping) and holds_tool_search_use(message):
         return _replayed_assistant_without_tool_search_uses(message)
     return message
+
+
+def _only_claude_hosted_runs(tool_calls: object) -> bool:
+    call_ids: Final = tuple(message_field(call, "id") for call in parts_of(tool_calls))
+    return bool(call_ids) and all(
+        isinstance(call_id, str) and call_id.startswith(ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX) for call_id in call_ids
+    )
 
 
 def _input_item_cache_control(input_item: Mapping[str, object]) -> ChatCompletionCachedContent | None:
@@ -1718,7 +1729,10 @@ class LiteLLMCompletionResponsesConfig:
         new_message: Final = _STR_KEY_DICT_ADAPTER.validate_python(chat_completion_messages[0])
         if last_message.get("role") != "assistant" or new_message.get("role") != "assistant":
             return None
-        follows_tool_calls: Final = bool(last_message.get("tool_calls")) and not keeps_assistant_block_order
+        tool_calls: Final = last_message.get("tool_calls")
+        follows_tool_calls: Final = bool(tool_calls) and not (
+            keeps_assistant_block_order and _only_claude_hosted_runs(tool_calls)
+        )
         if not (follows_tool_calls or hosted_search) or new_message.get("tool_calls"):
             return None
         new_content: Final = new_message.get("content")
@@ -3581,16 +3595,12 @@ class LiteLLMCompletionResponsesConfig:
             psf = getattr(message, "provider_specific_fields", None)
             if not psf or not isinstance(psf, dict):
                 continue
-            results = psf.get("code_interpreter_results")
-            if results and isinstance(results, list):
-                for item in results:
-                    # In the streaming path, items are plain dicts after
-                    # model_dump() in stream_chunk_builder.  Reconstruct
-                    # Pydantic objects so responses_output has a uniform type.
-                    if isinstance(item, dict):
-                        output_items.append(OutputCodeInterpreterCall(**item))
-                    else:
-                        output_items.append(item)
+            output_items.extend(
+                with_claude_code_run_detail(
+                    OutputCodeInterpreterCall.model_validate(item), message_field(psf, "tool_results")
+                )
+                for item in parts_of(message_field(psf, "code_interpreter_results"))
+            )
         return output_items
 
     @staticmethod

@@ -55,7 +55,8 @@ from litellm.types.llms.openai import (
     ChatCompletionToolCallFunctionChunk,
 )
 from litellm.types.responses.main import (
-    build_code_interpreter_call,
+    OutputCodeInterpreterCall,
+    build_code_interpreter_log_outputs,
     build_web_search_call,
 )
 from litellm.types.utils import (
@@ -1011,17 +1012,26 @@ class ModelResponseIterator:
         wins" for list-valued provider_specific_fields keys, so the last
         emission must contain every result.
         """
-        container_id: Final = self._container_id if isinstance(self._container_id, str) else None
-        return [
-            build_code_interpreter_call(call_id, self._server_tool_command(call_id), container_id, tr.get("content"))
-            for tr in self.tool_results
-            if tr.get("type") == "bash_code_execution_tool_result" and isinstance(call_id := tr.get("tool_use_id"), str)
-        ]
-
-    def _server_tool_command(self, call_id: str) -> str:
-        tool_input: Final = self._server_tool_inputs.get(call_id)
-        command: Final = tool_input.get("command") if isinstance(tool_input, dict) else None
-        return command if isinstance(command, str) else ""
+        results: Final = []
+        for tr in self.tool_results:
+            if tr.get("type") != "bash_code_execution_tool_result":
+                continue
+            call_id = tr.get("tool_use_id", "")
+            content = tr.get("content", {})
+            log_outputs = build_code_interpreter_log_outputs(content)
+            tool_input = self._server_tool_inputs.get(call_id, {})
+            code = tool_input.get("command", "") if isinstance(tool_input, dict) else ""
+            results.append(
+                OutputCodeInterpreterCall(
+                    type="code_interpreter_call",
+                    id=call_id,
+                    code=code,
+                    container_id=self._container_id,
+                    status="completed",
+                    outputs=log_outputs,
+                )
+            )
+        return results
 
     def chunk_parser(self, chunk: dict) -> ModelResponseStream:
         try:
