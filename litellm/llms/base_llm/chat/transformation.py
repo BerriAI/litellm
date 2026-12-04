@@ -544,6 +544,9 @@ class BaseConfig(ABC):
     def refuses_reasoning_effort(self, model: str, reasoning_effort: object, *, base_model: str | None) -> bool:
         return False
 
+    def ignores_disabled_parallel_tool_calls(self, model: str) -> bool:
+        return False
+
     def post_stream_processing(self, stream: object) -> object:
         """Hook for providers to post-process streaming responses. Default: pass-through."""
         return stream

@@ -2338,7 +2338,11 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         if streams:
             return True
         rows: Final = cast(Mapping[str, Mapping[str, object]], litellm.model_cost)  # cast-ok: JSON rows by model id
-        return rows.get(f"{self._route}/{model.split('/')[-1]}", {}).get("supports_logprobs") is False
+        bare: Final = model.split("/")[-1]
+        row: Final = next((rows[key] for key in (f"{self._route}/{bare}", bare) if key in rows), None)
+        if row is None:
+            return not bare.isdigit()
+        return row.get("supports_logprobs") is False
 
     def _without_undeclared_thinking_level(
         self,
@@ -2364,6 +2368,9 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
             drop_params_gated=True,
         )
         return {"includeThoughts": VertexGeminiConfig._include_thoughts(thinking_config.get("includeThoughts"))}
+
+    def ignores_disabled_parallel_tool_calls(self, model: str) -> bool:
+        return True
 
     def hosted_mcp_tool_handling(self, model: str) -> HostedMcpToolHandling:
         return "drops"
@@ -2473,6 +2480,8 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
             if param in ("temperature", "top_p", "top_k") and not supports_sampling_params:
                 continue
             if param in ("logprobs", "top_logprobs") and drops_logprobs:
+                continue
+            if param == "top_logprobs" and typed_request_params.get("logprobs") is False:
                 continue
             if param == "temperature":
                 if VertexGeminiConfig._is_gemini_3_or_newer(model):

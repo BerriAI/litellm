@@ -62,10 +62,12 @@ def _response_output_items(response_object: ResponsesAPIResponse) -> Sequence[ob
     return response_object.output
 
 
-def _responses_tool_usage(response_object: ResponsesAPIResponse) -> ResponsesToolUsage | None:
-    top_level: Final = getattr(response_object, "tool_usage", None)
+def _responses_tool_usage(response_object: object) -> ResponsesToolUsage | None:
+    top_level: Final = _output_item_field(response_object, "tool_usage")
     raw: Final = (
-        top_level if top_level is not None else getattr(getattr(response_object, "usage", None), "tool_usage", None)
+        top_level
+        if top_level is not None
+        else _output_item_field(_output_item_field(response_object, "usage"), "tool_usage")
     )
     if raw is None:
         return None
@@ -75,11 +77,24 @@ def _responses_tool_usage(response_object: ResponsesAPIResponse) -> ResponsesToo
         return None
 
 
-def _reported_web_search_requests(response_object: ResponsesAPIResponse) -> int | None:
+def _reported_web_search_requests(response_object: object) -> int | None:
     tool_usage: Final = _responses_tool_usage(response_object)
     if tool_usage is None:
         return None
     return None if tool_usage.web_search is None else tool_usage.web_search.num_requests
+
+
+def _web_search_call_items(response_object: object) -> int:
+    output: Final = _output_item_field(response_object, "output")
+    output_items: Final[Sequence[object]] = (
+        cast(Sequence[object], output) if isinstance(output, list) else ()  # cast-ok: narrowed by isinstance
+    )
+    return sum(1 for output_item in output_items if _output_item_type(output_item) == "web_search_call")
+
+
+def responses_web_search_requests(response_object: object) -> int:
+    reported: Final = _reported_web_search_requests(response_object)
+    return reported if reported is not None else _web_search_call_items(response_object)
 
 
 def _usage_reports_server_side_web_search_calls(usage: Usage) -> bool:
@@ -270,12 +285,7 @@ class StandardBuiltInToolCostTracking:
         reported: Final = _reported_web_search_requests(response_object)
         if reported is not None:
             return reported
-        count: Final = sum(
-            1
-            for output_item in _response_output_items(response_object)
-            if _output_item_type(output_item) == "web_search_call"
-        )
-        return max(count, 1)
+        return max(_web_search_call_items(response_object), 1)
 
     @staticmethod
     def _image_generation_tool_model(response_object: ResponsesAPIResponse) -> str | None:

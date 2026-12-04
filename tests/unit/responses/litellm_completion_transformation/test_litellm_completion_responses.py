@@ -9020,7 +9020,7 @@ def _hello_chat_response(logprobs: ChoiceLogprobs | None) -> ModelResponse:
 def test_bridged_chat_logprobs_become_output_text_logprobs() -> None:
     response: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
         request_input="Say hello.",
-        responses_api_request={"top_logprobs": 2},
+        responses_api_request={"top_logprobs": 2, "include": ["message.output_text.logprobs"]},
         chat_completion_response=_hello_chat_response(_HELLO_LOGPROBS),
     )
 
@@ -9055,15 +9055,70 @@ def test_bridged_chat_response_without_logprobs_emits_no_logprobs_key() -> None:
     ]
 
 
-def test_responses_top_logprobs_bridges_to_chat_logprobs() -> None:
+def test_responses_top_logprobs_with_output_text_logprobs_include_bridges_to_chat_logprobs() -> None:
     request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
         model="gemini-3.5-flash",
         input="Say hello.",
-        responses_api_request={"top_logprobs": 2},
+        responses_api_request={"top_logprobs": 2, "include": ["message.output_text.logprobs"]},
         custom_llm_provider="vertex_ai",
     )
 
     assert (request["top_logprobs"], request["logprobs"]) == (2, True)
+
+
+_CHAT_ROUTES_ANSWERING_HELLO: Final = (
+    pytest.param(
+        "openai/gpt-5.4-mini",
+        "https://api.openai.com/v1/chat/completions",
+        {
+            "id": "chatcmpl-hello",
+            "object": "chat.completion",
+            "created": 1677652288,
+            "model": "gpt-5.4-mini",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hello!"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 9, "completion_tokens": 2, "total_tokens": 11},
+        },
+        id="openai-chat-bridged",
+    ),
+    pytest.param(
+        "anthropic/claude-sonnet-4-6",
+        "https://api.anthropic.com/v1/messages",
+        {
+            "id": "msg_hello",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-4-6",
+            "content": [{"type": "text", "text": "Hello!"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 9, "output_tokens": 2},
+        },
+        id="anthropic-refuses-logprobs",
+    ),
+)
+
+
+@pytest.mark.usefixtures(httpx_transport.__name__)
+@respx.mock
+@pytest.mark.parametrize("include", [None, [], ["reasoning.encrypted_content"]], ids=["absent", "empty", "other"])
+@pytest.mark.parametrize(("model", "url", "reply"), _CHAT_ROUTES_ANSWERING_HELLO)
+def test_responses_top_logprobs_without_output_text_logprobs_include_asks_chat_for_no_logprobs(
+    monkeypatch: pytest.MonkeyPatch, include: list[str] | None, model: str, url: str, reply: dict[str, object]
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    chat: Final = respx.post(url).respond(json=reply)
+
+    response: Final = litellm.responses(
+        model=model,
+        input="Say hello.",
+        top_logprobs=2,
+        use_chat_completions_api=True,
+        api_key="provider-test-key",
+        **({} if include is None else {"include": include}),
+    )
+
+    sent: Final = json.loads(chat.calls.last.request.content)
+    assert "top_logprobs" not in sent and "logprobs" not in sent
+    assert response.output[0].content[0].text == "Hello!"
 
 
 def test_responses_include_output_text_logprobs_bridges_to_chat_logprobs() -> None:

@@ -6651,6 +6651,60 @@ def test_drop_params_keeps_logprobs_on_a_model_the_map_does_not_flag(
     assert _mapped_logprobs("vertex", "gemini-zeta-10", drop_params=True) == _GEMINI_LOGPROBS_FIELDS
 
 
+_OTHER_ROUTE: Final = MappingProxyType({"vertex_ai": "gemini", "gemini": "vertex_ai"})
+
+
+@pytest.mark.parametrize("config_cls", ["vertex", "studio"])
+def test_drop_params_drops_logprobs_on_a_gemini_model_the_map_does_not_list_yet(
+    config_cls: Literal["vertex", "studio"], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    unlisted: Final = "gemini-zeta-99-unreleased"
+    assert all(key not in litellm.model_cost for key in (unlisted, f"vertex_ai/{unlisted}", f"gemini/{unlisted}"))
+
+    assert _mapped_logprobs(config_cls, unlisted, drop_params=True) == {}
+    assert _mapped_logprobs(config_cls, unlisted, drop_params=False) == _GEMINI_LOGPROBS_FIELDS
+
+
+def test_drop_params_keeps_logprobs_on_a_vertex_tuned_model_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    assert _mapped_logprobs("vertex", "gemini/4965075652664360960", drop_params=True) == _GEMINI_LOGPROBS_FIELDS
+
+
+def test_vertex_reads_the_logprobs_flag_from_the_unprefixed_row_when_no_vertex_ai_row_exists(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.setitem(litellm.model_cost, "gemini-zeta-11", {"supports_logprobs": False})
+    monkeypatch.setitem(litellm.model_cost, "gemini-zeta-12", {"supports_logprobs": True})
+
+    assert _mapped_logprobs("vertex", "gemini-zeta-11", drop_params=True) == {}
+    assert _mapped_logprobs("vertex", "gemini-zeta-12", drop_params=True) == _GEMINI_LOGPROBS_FIELDS
+
+
+@pytest.mark.parametrize(
+    "non_default_params",
+    [{"logprobs": False, "top_logprobs": 3}, {"top_logprobs": 3, "logprobs": False}],
+    ids=["logprobs_first", "top_logprobs_first"],
+)
+@pytest.mark.parametrize("config_cls", ["vertex", "studio"])
+def test_explicit_logprobs_false_keeps_top_logprobs_from_turning_logprobs_on(
+    config_cls: Literal["vertex", "studio"],
+    non_default_params: Mapping[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.setitem(litellm.model_cost, "vertex_ai/gemini-zeta-10", {})
+    monkeypatch.setitem(litellm.model_cost, "gemini/gemini-zeta-10", {})
+
+    mapped: Final = _gemini_config(config_cls).map_openai_params(
+        non_default_params=dict(non_default_params), optional_params={}, model="gemini-zeta-10", drop_params=False
+    )
+
+    assert {key: mapped[key] for key in _GEMINI_LOGPROBS_FIELDS if key in mapped} == {"responseLogprobs": False}
+
+
 @pytest.mark.parametrize(
     ("flagged_route", "flagged_config", "other_config"),
     [("vertex_ai", "vertex", "studio"), ("gemini", "studio", "vertex")],
@@ -6664,6 +6718,7 @@ def test_logprobs_flag_applies_only_to_the_route_whose_row_carries_it(
 ) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
     monkeypatch.setitem(litellm.model_cost, f"{flagged_route}/gemini-zeta-9", {"supports_logprobs": False})
+    monkeypatch.setitem(litellm.model_cost, f"{_OTHER_ROUTE[flagged_route]}/gemini-zeta-9", {})
 
     assert _mapped_logprobs(flagged_config, "gemini-zeta-9", drop_params=True) == {}
     assert _mapped_logprobs(other_config, "gemini-zeta-9", drop_params=True) == _GEMINI_LOGPROBS_FIELDS
@@ -6729,8 +6784,19 @@ def test_allowed_openai_params_keep_logprobs_on_a_streamed_request_under_drop_pa
 
 
 # Google answered these with a 400 about logprobs, and the same call without logprobs with a 200, on 2026-11-18,
-# and the gemini/gemini-4 rows the same way on 2026-12-02. The live proof is in the PRs that added them.
+# the gemini/gemini-4 rows the same way on 2026-12-02, and the Gemma 4, Lyria, deep research, computer use and
+# TTS rows on 2026-12-03. The live proof is in the PRs that added them.
 _ROWS_GOOGLE_REFUSES_LOGPROBS_ON: Final = (
+    "gemini/deep-research-max-preview-04-2026",
+    "gemini/deep-research-preview-04-2026",
+    "gemini/gemini-2.5-computer-use-preview-10-2025",
+    "gemini/gemini-2.5-pro-preview-tts",
+    "gemini/gemma-4-26b-a4b-it",
+    "gemini/gemma-4-31b-it",
+    "gemini/lyria-3-clip-preview",
+    "gemini/lyria-3-pro-preview",
+    "gemini/lyria-3.5",
+    "vertex_ai/gemini-2.5-pro-preview-tts",
     "gemini/gemini-2.5-flash-image",
     "gemini/gemini-3-flash-preview",
     "gemini/gemini-3-pro-image",

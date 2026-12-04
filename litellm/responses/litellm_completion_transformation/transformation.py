@@ -1310,9 +1310,7 @@ def _requested_top_logprobs(request_fields: Mapping[str, object]) -> int | None:
 
 def _requests_output_text_logprobs(request_fields: Mapping[str, object]) -> bool:
     include: Final = request_fields.get("include")
-    return _requested_top_logprobs(request_fields) is not None or (
-        isinstance(include, (list, tuple)) and OUTPUT_TEXT_LOGPROBS_INCLUDE in include
-    )
+    return isinstance(include, (list, tuple)) and OUTPUT_TEXT_LOGPROBS_INCLUDE in include
 
 
 def _redacted_history_error(
@@ -1732,7 +1730,7 @@ class LiteLLMCompletionResponsesConfig:
             ),
         ]
 
-        top_logprobs: Final = _requested_top_logprobs(responses_api_request)
+        requests_logprobs: Final = _requests_output_text_logprobs(responses_api_request)
         litellm_completion_request: dict[str, object] = {
             "messages": (
                 list(
@@ -1750,8 +1748,8 @@ class LiteLLMCompletionResponsesConfig:
             ),
             "tools": tools,
             "top_p": responses_api_request.get("top_p"),
-            "top_logprobs": top_logprobs,
-            "logprobs": True if _requests_output_text_logprobs(responses_api_request) else None,
+            "top_logprobs": _requested_top_logprobs(responses_api_request) if requests_logprobs else None,
+            "logprobs": True if requests_logprobs else None,
             "user": responses_api_request.get("user"),
             "temperature": responses_api_request.get("temperature"),
             "parallel_tool_calls": responses_api_request.get("parallel_tool_calls"),
