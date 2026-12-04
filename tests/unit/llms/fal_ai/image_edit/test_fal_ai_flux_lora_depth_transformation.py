@@ -4,7 +4,7 @@ import io
 import pytest
 
 import litellm
-from litellm.cost.shared.utils import CostCalculatorUtils
+from litellm.cost.image.dispatch import CostCalculatorUtils
 from litellm.llms.fal_ai.image_edit import (
     FalAIFluxLoraDepthEditConfig,
     FalAIImageEditConfig,

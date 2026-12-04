@@ -3108,7 +3108,7 @@ def test_anthropic_fallback_attempts_survive_stream_assembly():
     """Anthropic bills each server-side fallback attempt on its own, so a streamed call that ends in an unbilled
     refusal is only free when ``usage.iterations`` shows a single attempt. Dropping the list while reassembling
     the stream would zero the earlier attempts' charges."""
-    from litellm.cost.shared.response import completion_cost
+    from litellm.cost.entry import completion_cost
     from litellm.types.utils import Choices, Message, ModelResponse
 
     attempt: Final = {"type": "message", "input_tokens": 1000, "output_tokens": 0}

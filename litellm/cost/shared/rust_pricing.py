@@ -7,6 +7,7 @@ from litellm.cost.shared.constants import NO_HIDDEN_PARAMS as _NO_HIDDEN_PARAMS
 from litellm.cost.shared.constants import RUST_PRICED_CALL_TYPES as _RUST_PRICED_CALL_TYPES
 from litellm.cost.shared.constants import RUST_PRICED_PROVIDERS as _RUST_PRICED_PROVIDERS
 from litellm.cost.shared.model_resolution import get_hidden_str_for_cost_calc as _get_hidden_str_for_cost_calc
+from litellm.cost.shared.model_resolution import is_azure_model_router
 from litellm.cost.shared.pricing_bridge import (
     AdjustFacts,
     CallFacts,
@@ -18,7 +19,10 @@ from litellm.cost.shared.pricing_bridge import (
 from litellm.cost.shared.receipt import store_cost_breakdown_in_logging_obj as _store_cost_breakdown_in_logging_obj
 from litellm.cost.shared.response_usage import get_response_model as _get_response_model
 from litellm.cost.shared.tool_call_cost_tracking import StandardBuiltInToolCostTracking
-from litellm.cost.shared.utils import get_web_search_requests_from_usage
+from litellm.cost.shared.utils import (
+    get_anthropic_web_search_requests_from_response,
+    get_web_search_requests_from_usage,
+)
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, billed_usage_cost
 from litellm.rust_bridge._rust import RustReceipt
 from litellm.types.utils import StandardBuiltInToolsParams, Usage
@@ -47,8 +51,6 @@ def _reports_web_search_another_way(completion_response: object, usage: Usage) -
 
 def _web_search_requests_for_rust(completion_response: object, usage: Usage) -> int | None:
     """The web search count the Rust core bills: the usage's, else a raw Messages response's."""
-    from litellm.cost.chat.providers.anthropic import get_anthropic_web_search_requests_from_response
-
     reported: Final = get_web_search_requests_from_usage(usage)
     if reported is not None or isinstance(completion_response, ModelResponse):
         return reported
@@ -76,8 +78,6 @@ def rust_priced_cost(
     """``completion_cost`` of a Claude token call on the /v1/messages providers, priced in Rust. ``None`` where
     ``completion_cost`` prices the call the old way: another provider or call kind, built-in tools other than a
     reported web search, a provider-stated cost, or a call the Rust core leaves to Python."""
-    from litellm.cost.chat.providers.azure_ai import is_azure_model_router as azure_ai_is_model_router_name
-
     if call_type not in _RUST_PRICED_CALL_TYPES or model is None or usage is None:
         return None
     if not isinstance(custom_llm_provider, str) or custom_llm_provider not in _RUST_PRICED_PROVIDERS:
@@ -101,7 +101,7 @@ def rust_priced_cost(
         return None
     if _reports_web_search_another_way(response, usage):
         return None
-    if any(isinstance(name, str) and azure_ai_is_model_router_name(name) for name in hidden_models):
+    if any(isinstance(name, str) and is_azure_model_router(name) for name in hidden_models):
         return None
     if any(value for key, value in tools_params.items() if key != "web_search_options"):
         return None

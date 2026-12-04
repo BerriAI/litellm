@@ -7,9 +7,9 @@ import pytest
 
 import litellm
 from litellm._internal_context import pinned_billing_time
+from litellm.cost.image.dispatch import CostCalculatorUtils
 from litellm.cost.shared.utils import (
     BilledTokenRates,
-    CostCalculatorUtils,
     calculate_cache_writing_cost,
     calculate_image_response_cost_from_usage,
     generic_cost_per_token,
@@ -3195,7 +3195,7 @@ def test_token_type_cost_breakdown_prices_custom_pricing_from_its_flat_rates():
 
 
 def test_token_type_cost_breakdown_reconciles_with_custom_pricing_totals():
-    from litellm.cost.calculator import cost_per_token
+    from litellm.cost.dispatch import cost_per_token
     from litellm.types.utils import CostPerToken
 
     usage = _custom_priced_usage()

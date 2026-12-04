@@ -1,7 +1,7 @@
 import pytest
 
 import litellm
-from litellm.cost.shared.response import completion_cost
+from litellm.cost.entry import completion_cost
 from litellm.cost.chat.providers.gemini import (
     cost_per_google_maps_grounding_request,
     cost_per_web_search_request,

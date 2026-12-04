@@ -6,7 +6,7 @@ import pytest
 import litellm
 from litellm.cost.video.calculator import default_video_cost_calculator
 from litellm.litellm_core_utils.core_helpers import set_provider_response_headers_in_hidden_params
-from litellm.cost.shared.utils import CostCalculatorUtils
+from litellm.cost.image.dispatch import CostCalculatorUtils
 from litellm.cost.image.providers.fal_ai import (
     FAL_BILLABLE_UNITS_HEADER,
     cost_calculator,

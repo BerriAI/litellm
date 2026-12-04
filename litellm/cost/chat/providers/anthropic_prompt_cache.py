@@ -6,8 +6,8 @@ from typing import Final
 from pydantic import TypeAdapter
 
 import litellm
+from litellm.cost.entry import completion_cost
 from litellm.cost.shared.model_resolution import select_model_name_for_cost_calc
-from litellm.cost.shared.response import completion_cost
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.types.management_endpoints.prompt_cache_prediction import CacheTokenBuckets
 from litellm.types.utils import CacheCreationTokenDetails, ModelResponse, PromptTokensDetailsWrapper, Usage

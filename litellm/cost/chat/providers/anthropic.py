@@ -17,7 +17,6 @@ from litellm.cost.shared.utils import (
     get_provider_specific_speed_multiplier,
     get_web_search_requests_from_usage,
 )
-from litellm.types.llms.base import LiteLLMBaseModel
 
 if TYPE_CHECKING:
     from litellm.types.utils import ModelInfo, Usage
@@ -90,34 +89,6 @@ def _python_cost_per_token(
     except Exception:  # noqa: BLE001  # copied from main: an unreadable uplift prices the call without either uplift
         return prompt_cost, completion_cost
     return prompt_cost * speed * geo, completion_cost * speed * geo
-
-
-class _AnthropicServerToolUseProbe(LiteLLMBaseModel):
-    web_search_requests: int | None = None
-
-
-class _AnthropicUsageProbe(LiteLLMBaseModel):
-    server_tool_use: _AnthropicServerToolUseProbe | None = None
-
-
-class _AnthropicResponseProbe(LiteLLMBaseModel):
-    usage: _AnthropicUsageProbe | None = None
-
-
-def get_anthropic_web_search_requests_from_response(
-    response_object: object,
-) -> int | None:
-    """Read usage.server_tool_use.web_search_requests from a raw Anthropic
-    /v1/messages response dict, returning None when absent."""
-    if not isinstance(response_object, dict):
-        return None
-    try:
-        probe: Final = _AnthropicResponseProbe.model_validate(response_object)
-    except ValidationError:
-        return None
-    if probe.usage is None or probe.usage.server_tool_use is None:
-        return None
-    return probe.usage.server_tool_use.web_search_requests
 
 
 def get_cost_for_anthropic_web_search(

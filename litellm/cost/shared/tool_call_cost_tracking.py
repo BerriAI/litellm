@@ -11,9 +11,12 @@ from pydantic import ValidationError
 import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import OPENAI_FILE_SEARCH_COST_PER_1K_CALLS
+from litellm.cost.shared.image_pricing import default_image_cost_calculator
 from litellm.cost.shared.utils import (
     generic_cost_per_token,
+    get_anthropic_web_search_requests_from_response,
     get_web_search_requests_from_usage,
+    google_maps_grounding_requests,
 )
 from litellm.types.llms.openai import (
     FileSearchTool,
@@ -183,7 +186,6 @@ class StandardBuiltInToolCostTracking:
         custom_llm_provider: str | None,
         usage: Usage | None,
     ) -> float:
-        from litellm.cost.chat.providers.gemini import google_maps_grounding_requests
         from litellm.llms import get_cost_for_google_maps_grounding_request
 
         if usage is None or google_maps_grounding_requests(usage) is None:
@@ -360,8 +362,6 @@ class StandardBuiltInToolCostTracking:
 
     @staticmethod
     def _image_generation_call_cost(output_item: object, tool_model: str, custom_llm_provider: str | None) -> float:
-        from litellm.cost.image.calculator import default_image_cost_calculator
-
         quality: Final = _output_item_field(output_item, "quality")
         size: Final = _output_item_field(output_item, "size")
         try:
@@ -640,10 +640,6 @@ class StandardBuiltInToolCostTracking:
         raw Anthropic /v1/messages response dict when the reconstructed Usage dropped
         it (or was never supplied). The original Usage is returned unchanged when it
         already exposes the field or the response is not an Anthropic dict."""
-        from litellm.cost.chat.providers.anthropic import (
-            get_anthropic_web_search_requests_from_response,
-        )
-
         if usage is not None and (get_web_search_requests_from_usage(usage) is not None):
             return usage
         web_search_requests: Final = get_anthropic_web_search_requests_from_response(response_object)
@@ -664,9 +660,6 @@ class StandardBuiltInToolCostTracking:
         - ResponsesAPIResponse (streaming + non-streaming)
         - Anthropic /v1/messages raw response dict
         """
-        from litellm.cost.chat.providers.anthropic import (
-            get_anthropic_web_search_requests_from_response,
-        )
         from litellm.types.utils import PromptTokensDetailsWrapper
 
         if get_anthropic_web_search_requests_from_response(response_object) is not None:

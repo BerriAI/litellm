@@ -17,7 +17,7 @@ import respx
 from pydantic import ValidationError
 
 import litellm
-from litellm.cost.shared.response import response_cost_calculator
+from litellm.cost.entry import response_cost_calculator
 from litellm.litellm_core_utils.audio_utils.utils import calculate_request_duration
 from litellm.litellm_core_utils.exception_mapping_utils import exception_type
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import OPENAI_TO_GEMINI_TTS_VOICES

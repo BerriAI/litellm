@@ -10,11 +10,19 @@ from pydantic import BaseModel, TypeAdapter
 
 import litellm
 from litellm import verbose_logger
-from litellm.cost.calculator import cost_per_token
 from litellm.cost.chat.providers.anthropic_refusal import (
     is_unbilled_anthropic_refusal as _is_unbilled_anthropic_refusal,
 )
 from litellm.cost.chat.providers.replicate import get_replicate_completion_pricing
+from litellm.cost.dispatch import cost_per_token
+from litellm.cost.entry_costs import adjusted_provider_billed_cost as _adjusted_provider_billed_cost
+from litellm.cost.entry_costs import adjusted_stored_cost as _adjusted_stored_cost
+from litellm.cost.entry_costs import breakdown_total as _breakdown_total
+from litellm.cost.entry_costs import model_is_none_error as _model_is_none_error
+from litellm.cost.entry_costs import response_time_ms_for_cost as _response_time_ms_for_cost
+from litellm.cost.entry_costs import split_reported_cost_by_cost_map_ratio
+from litellm.cost.entry_costs import without_provider_stated_cost as _without_provider_stated_cost
+from litellm.cost.image.dispatch import CostCalculatorUtils
 from litellm.cost.image.response import image_response_cost as _image_response_cost
 from litellm.cost.ocr.calculator import ocr_model_info as _ocr_model_info
 from litellm.cost.realtime.calculator import handle_realtime_stream_cost_calculation
@@ -38,6 +46,7 @@ from litellm.cost.shared.model_resolution import ai21_catalog_candidates as _ai2
 from litellm.cost.shared.model_resolution import (
     base_model_for_pricing,
     cost_map_entry_prices_anything,
+    is_azure_model_router,
     select_model_name_for_cost_calc,
 )
 from litellm.cost.shared.model_resolution import base_model_pricing_provider as _base_model_pricing_provider
@@ -61,13 +70,6 @@ from litellm.cost.shared.model_resolution import serving_provider as _serving_pr
 from litellm.cost.shared.model_resolution import subscription_api_rate_model as _subscription_api_rate_model
 from litellm.cost.shared.provider_costs import get_additional_costs as _get_additional_costs
 from litellm.cost.shared.receipt import store_cost_breakdown_in_logging_obj as _store_cost_breakdown_in_logging_obj
-from litellm.cost.shared.response_costs import adjusted_provider_billed_cost as _adjusted_provider_billed_cost
-from litellm.cost.shared.response_costs import adjusted_stored_cost as _adjusted_stored_cost
-from litellm.cost.shared.response_costs import breakdown_total as _breakdown_total
-from litellm.cost.shared.response_costs import model_is_none_error as _model_is_none_error
-from litellm.cost.shared.response_costs import response_time_ms_for_cost as _response_time_ms_for_cost
-from litellm.cost.shared.response_costs import split_reported_cost_by_cost_map_ratio
-from litellm.cost.shared.response_costs import without_provider_stated_cost as _without_provider_stated_cost
 from litellm.cost.shared.response_usage import decisions_usage as _decisions_usage
 from litellm.cost.shared.response_usage import extraction_usage as _extraction_usage
 from litellm.cost.shared.response_usage import get_response_model as _get_response_model
@@ -81,7 +83,6 @@ from litellm.cost.shared.response_usage import usage_from_model as _usage_from_m
 from litellm.cost.shared.rust_pricing import rust_priced_cost
 from litellm.cost.shared.tool_call_cost_tracking import StandardBuiltInToolCostTracking
 from litellm.cost.shared.usage import InteractionsUsageObjectTransformation, TranscriptionUsageObjectTransformation
-from litellm.cost.shared.utils import CostCalculatorUtils
 from litellm.cost.speech.calculator import speech_billed_characters as _speech_billed_characters
 from litellm.cost.transcription.calculator import transcription_duration_for_cost as _transcription_duration_for_cost
 from litellm.cost.video.calculator import (
@@ -169,7 +170,6 @@ def completion_cost(
     Raises if no candidate model name resolves to pricing. Register the model via `litellm.register_model`
     or add it to model_prices_and_context_window.json.
     """
-    from litellm.cost.chat.providers.azure_ai import is_azure_model_router as azure_ai_is_model_router_name
     from litellm.cost.chat.providers.together_ai import get_model_params_and_category, has_together_registry_pricing
 
     try:
@@ -453,7 +453,7 @@ def completion_cost(
                         )  # strip the llm provider from the model name -> for image gen cost calculation
                     except Exception as e:
                         verbose_logger.debug(
-                            "litellm.cost.calculator.py::completion_cost() - Error inferring custom_llm_provider - %s",
+                            "litellm.cost.dispatch.py::completion_cost() - Error inferring custom_llm_provider - %s",
                             e,
                         )
                 if CostCalculatorUtils.call_type_has_image_response(call_type) and isinstance(
@@ -689,7 +689,7 @@ def completion_cost(
                 )
 
                 # Get additional costs from provider (e.g., routing fees, infrastructure costs)
-                if custom_llm_provider in ("azure_ai", "azure") and not azure_ai_is_model_router_name(model):
+                if custom_llm_provider in ("azure_ai", "azure") and not is_azure_model_router(model):
                     model_for_additional_costs = request_model_for_cost
                     if completion_response is not None:
                         hidden_params = getattr(completion_response, "_hidden_params", None) or {}
@@ -753,7 +753,7 @@ def completion_cost(
                 )
             except Exception as e:
                 verbose_logger.debug(
-                    "litellm.cost.calculator.py::completion_cost() - Error calculating cost for model=%s - %s", model, e
+                    "litellm.cost.dispatch.py::completion_cost() - Error calculating cost for model=%s - %s", model, e
                 )
                 if idx == len(cost_candidates) - 1 or (
                     idx == len(potential_model_names) - 1 and custom_llm_provider != "ai21_chat"

@@ -4,7 +4,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
 from litellm import verbose_logger
-from litellm.cost.calculator import cost_per_token
+from litellm.cost.dispatch import cost_per_token
 from litellm.cost.shared.pricing_bridge import adjusted_cost
 from litellm.cost.shared.receipt import store_cost_breakdown_in_logging_obj as _store_cost_breakdown_in_logging_obj
 from litellm.cost.shared.utils import get_token_type_cost_breakdown

@@ -11,7 +11,7 @@ import respx
 
 import litellm
 from litellm import completion
-from litellm.cost.calculator import cost_per_token
+from litellm.cost.dispatch import cost_per_token
 from litellm.llms.vercel_ai_gateway.chat.transformation import VercelAIGatewayConfig
 
 

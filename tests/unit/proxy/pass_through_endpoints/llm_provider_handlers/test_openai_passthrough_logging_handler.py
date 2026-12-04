@@ -1637,7 +1637,7 @@ class TestOpenAIPassthroughIntegration:
         # Assert - Should call the base handler, not our OpenAI handler
         self.handler.handle_logging.assert_called_once()
 
-    @patch("litellm.cost.image.calculator.default_image_cost_calculator")
+    @patch("litellm.cost.shared.image_pricing.default_image_cost_calculator")
     def test_calculate_image_generation_cost(self, mock_image_cost_calculator):
         """Test image generation cost calculation"""
         # Arrange
@@ -1678,7 +1678,7 @@ class TestOpenAIPassthroughIntegration:
             model_info=None,
         )
 
-    @patch("litellm.cost.image.calculator.default_image_cost_calculator")
+    @patch("litellm.cost.shared.image_pricing.default_image_cost_calculator")
     def test_calculate_image_editing_cost(self, mock_image_cost_calculator):
         """Test image editing cost calculation"""
         # Arrange
@@ -1751,7 +1751,7 @@ class TestOpenAIPassthroughIntegration:
 
         assert calculated_cost == test_cost, f"Expected {test_cost}, got {calculated_cost}"
 
-    @patch("litellm.cost.image.calculator.default_image_cost_calculator")
+    @patch("litellm.cost.shared.image_pricing.default_image_cost_calculator")
     def test_openai_passthrough_handler_image_generation(self, mock_image_cost_calculator):
         """Test successful cost tracking for OpenAI image generation"""
         # Arrange
@@ -1814,7 +1814,7 @@ class TestOpenAIPassthroughIntegration:
         assert mock_logging_obj.model_call_details["model"] == "dall-e-3"
         assert mock_logging_obj.model_call_details["custom_llm_provider"] == "openai"
 
-    @patch("litellm.cost.image.calculator.default_image_cost_calculator")
+    @patch("litellm.cost.shared.image_pricing.default_image_cost_calculator")
     def test_openai_passthrough_handler_image_editing(self, mock_image_cost_calculator):
         """Test successful cost tracking for OpenAI image editing"""
         # Arrange

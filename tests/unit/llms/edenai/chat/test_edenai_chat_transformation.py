@@ -8,8 +8,8 @@ import httpx
 import pytest
 
 import litellm
-from litellm.cost.shared.response import get_response_cost_from_hidden_params
-from litellm.cost.shared.response import response_cost_calculator
+from litellm.cost.entry import get_response_cost_from_hidden_params
+from litellm.cost.entry import response_cost_calculator
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.edenai.chat.transformation import EdenAIChatCompletionStreamingHandler, EdenAIChatConfig

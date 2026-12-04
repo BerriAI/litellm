@@ -29,6 +29,26 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLoggingObject
 
 
+def is_azure_model_router(model: str) -> bool:
+    """
+    Check if the model is Azure AI Foundry Model Router.
+
+    Detects patterns like:
+    - "azure-model-router"
+    - "model-router"
+    - "model_router/<actual-model>"
+    - "model-router/<actual-model>"
+
+    Args:
+        model: The model name
+
+    Returns:
+        bool: True if this is a model router model
+    """
+    model_lower: Final = model.lower()
+    return "model-router" in model_lower or "model_router" in model_lower or model_lower == "azure-model-router"
+
+
 def has_hidden_params(obj: object) -> bool:
     return hasattr(obj, "_hidden_params")
 
@@ -45,7 +65,7 @@ def get_provider_for_cost_calc(
         _, custom_llm_provider, _, _ = litellm.get_llm_provider(model=model)
     except Exception as e:
         verbose_logger.debug(
-            "litellm.cost.calculator.py::_get_provider_for_cost_calc() - Error inferring custom_llm_provider - %s", e
+            "litellm.cost.dispatch.py::_get_provider_for_cost_calc() - Error inferring custom_llm_provider - %s", e
         )
         return None
 
@@ -205,11 +225,9 @@ def base_model_declares_rates(base_model: str, custom_llm_provider: str | None) 
 def routed_model_pricing_provider(
     request_model: str | None, served_model: str | None, custom_llm_provider: object
 ) -> str | None:
-    from litellm.cost.chat.providers.azure_ai import is_azure_model_router as azure_ai_is_model_router_name
-
     if custom_llm_provider != "azure" or request_model is None or served_model is None:
         return None
-    if not azure_ai_is_model_router_name(request_model) or _resolves_to_rates(served_model, "azure"):
+    if not is_azure_model_router(request_model) or _resolves_to_rates(served_model, "azure"):
         return None
     return "azure_ai" if _resolves_to_rates(served_model, "azure_ai") else None
 

@@ -329,7 +329,7 @@ class TestVertexAILivePassthroughLoggingHandler:
         messages: list[dict[str, object]],
         model: str,
     ) -> float:
-        from litellm.cost.shared.response import completion_cost
+        from litellm.cost.entry import completion_cost
         from litellm.types.utils import ModelResponse
 
         usage = cls._session_usage(handler, mock_logging_obj, messages, model)
@@ -653,7 +653,7 @@ class TestVertexAILivePassthroughLoggingHandler:
         so this stays correct as prices move, and it is asserted exactly, so dropping a
         modality and double-charging one both fail.
         """
-        from litellm.cost.shared.response import completion_cost
+        from litellm.cost.entry import completion_cost
         from litellm.types.utils import ModelResponse
         from litellm.utils import get_model_info
 

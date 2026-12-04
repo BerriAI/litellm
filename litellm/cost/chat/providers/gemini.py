@@ -6,6 +6,8 @@ Handles the context caching for Gemini API.
 
 from typing import TYPE_CHECKING, Final
 
+from litellm.cost.shared.utils import google_maps_grounding_requests
+
 if TYPE_CHECKING:
     from litellm.types.utils import ModelInfo, Usage
 
@@ -72,15 +74,6 @@ def cost_per_web_search_request(usage: "Usage", model_info: "ModelInfo") -> floa
 
 GOOGLE_MAPS_GROUNDING_DEFAULT_COST_PER_QUERY: Final = 14e-3
 GOOGLE_MAPS_GROUNDING_DEFAULT_COST_PER_PROMPT: Final = 25e-3
-
-
-def google_maps_grounding_requests(usage: "Usage | None") -> int | None:
-    from litellm.types.utils import PromptTokensDetailsWrapper
-
-    details: Final = usage.prompt_tokens_details if usage is not None else None
-    if not isinstance(details, PromptTokensDetailsWrapper) or not hasattr(details, "google_maps_grounding_requests"):
-        return None
-    return details.google_maps_grounding_requests
 
 
 def cost_per_google_maps_grounding_request(usage: "Usage", model_info: "ModelInfo") -> float:

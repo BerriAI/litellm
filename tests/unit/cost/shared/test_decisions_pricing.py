@@ -3,7 +3,7 @@ from typing import Final, cast
 import pytest
 
 import litellm
-from litellm.cost import calculator as cost_calculator
+from litellm.cost import dispatch as cost_calculator
 from litellm.cost.shared.decisions_pricing import (
     apply_decisions_pricing,
     decisions_pricing_fields,

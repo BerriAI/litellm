@@ -58,7 +58,7 @@ def cost_calculator(
             return output_cost_per_image * num_images
 
         if _input_cost_per_pixel(_model_info):
-            from litellm.cost.image.calculator import default_image_cost_calculator
+            from litellm.cost.shared.image_pricing import default_image_cost_calculator
 
             width: Final = optional_params.get("width") if optional_params else None
             height: Final = optional_params.get("height") if optional_params else None

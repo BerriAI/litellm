@@ -19,8 +19,8 @@ from fastapi import APIRouter, Depends, HTTPException
 import litellm
 from litellm._internal_context import current_billing_time, pinned_billing_time
 from litellm._logging import verbose_proxy_logger
+from litellm.cost.entry import completion_cost
 from litellm.cost.shared.model_resolution import base_model_for_pricing
-from litellm.cost.shared.response import completion_cost
 from litellm.litellm_core_utils.cost_discount import parse_cost_discount_key
 from litellm.proxy._types import (
     CommonProxyErrors,

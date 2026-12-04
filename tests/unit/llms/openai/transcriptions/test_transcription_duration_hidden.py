@@ -12,7 +12,7 @@ from unittest.mock import patch
 import pytest
 
 import litellm
-from litellm.cost.shared.response import completion_cost
+from litellm.cost.entry import completion_cost
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
     convert_to_model_response_object,
 )

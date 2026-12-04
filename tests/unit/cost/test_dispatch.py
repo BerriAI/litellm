@@ -22,10 +22,10 @@ from litellm.cost.realtime.calculator import BaseTokenUsageProcessor
 from litellm.cost.realtime.calculator import RealtimeAPITokenUsageProcessor
 from litellm.cost.realtime.calculator import ResponsesWebSocketTokenUsageProcessor
 from litellm.cost.batch.calculator import batch_cost_calculator
-from litellm.cost.shared.response import completion_cost
-from litellm.cost.calculator import cost_per_token
+from litellm.cost.entry import completion_cost
+from litellm.cost.dispatch import cost_per_token
 from litellm.cost.realtime.calculator import handle_realtime_stream_cost_calculation
-from litellm.cost.shared.response import response_cost_calculator
+from litellm.cost.entry import response_cost_calculator
 from litellm.cost.shared.utils import parse_prompt_tokens_details
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.fallback_generalizations import (
@@ -3083,7 +3083,7 @@ def test_azure_audio_output_cost_calculation(_local_model_cost_map):
 
 
 def test_default_image_cost_calculator(monkeypatch):
-    from litellm.cost.image.calculator import default_image_cost_calculator
+    from litellm.cost.shared.image_pricing import default_image_cost_calculator
 
     temp_object = {
         "litellm_provider": "azure",
@@ -3119,7 +3119,7 @@ def test_default_image_cost_calculator(monkeypatch):
 def test_default_image_cost_calculator_matches_provider_first_quality_key(
     monkeypatch, model: str, quality: str, size: str, priced_key: str, pixels: int
 ):
-    from litellm.cost.image.calculator import default_image_cost_calculator
+    from litellm.cost.shared.image_pricing import default_image_cost_calculator
 
     monkeypatch.setattr(
         litellm,
@@ -4964,7 +4964,7 @@ def test_custom_pricing_applies_cache_creation_input_cost_via_cache_write_tokens
     """
     from types import SimpleNamespace
 
-    from litellm.cost.calculator import cost_per_token
+    from litellm.cost.dispatch import cost_per_token
 
     pt_details = SimpleNamespace(cached_tokens=1000, cache_write_tokens=500)
     usage_stub = SimpleNamespace(

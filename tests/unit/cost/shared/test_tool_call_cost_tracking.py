@@ -915,7 +915,7 @@ def test_responses_zero_image_gen_tokens_fall_back_to_per_image_pricing(local_mo
         standard_built_in_tools_params=None,
     )
 
-    from litellm.cost.image.calculator import default_image_cost_calculator
+    from litellm.cost.shared.image_pricing import default_image_cost_calculator
 
     assert cost == pytest.approx(
         default_image_cost_calculator(
@@ -931,7 +931,7 @@ def test_responses_zero_image_gen_tokens_fall_back_to_per_image_pricing(local_mo
 
 def test_responses_auto_size_image_generation_call_billed_at_default_size(local_model_cost_map):
     """An image_generation_call with size "auto" bills at the default size instead of erroring to $0."""
-    from litellm.cost.image.calculator import default_image_cost_calculator
+    from litellm.cost.shared.image_pricing import default_image_cost_calculator
 
     response = _openai_responses_response(
         "gpt-5",
@@ -1002,7 +1002,7 @@ def test_responses_image_gen_total_without_token_details_falls_back_to_per_image
         standard_built_in_tools_params=None,
     )
 
-    from litellm.cost.image.calculator import default_image_cost_calculator
+    from litellm.cost.shared.image_pricing import default_image_cost_calculator
 
     assert cost == pytest.approx(
         default_image_cost_calculator(

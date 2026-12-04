@@ -9,7 +9,7 @@ import respx
 from openai import AsyncAzureOpenAI, AzureOpenAI
 
 import litellm
-from litellm.cost.shared.response import completion_cost
+from litellm.cost.entry import completion_cost
 from litellm.litellm_core_utils.audio_utils.utils import calculate_request_duration
 
 AUDIO_FILE: Final = Path(__file__).parents[3] / "gettysburg.wav"

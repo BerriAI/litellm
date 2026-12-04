@@ -5,7 +5,7 @@ import pytest
 import time_machine
 
 import litellm
-from litellm.cost.calculator import cost_per_token
+from litellm.cost.dispatch import cost_per_token
 from litellm.litellm_core_utils.get_model_cost_map import model_cost_inputs
 from litellm.litellm_core_utils.model_cost_table import changed_in_place, publish, write
 

@@ -4,7 +4,7 @@ import httpx
 import pytest
 
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
-from litellm.cost.shared.utils import CostCalculatorUtils
+from litellm.cost.image.dispatch import CostCalculatorUtils
 from litellm.cost.image.providers.volcengine import cost_calculator
 from litellm.llms.volcengine.image_generation.transformation import ark_image_response
 from litellm.types.utils import ImageObject, ImageResponse, ImageUsage, ModelInfo

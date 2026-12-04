@@ -6,7 +6,7 @@ import pytest
 from openai import AsyncOpenAI, OpenAI
 
 import litellm
-from litellm.cost.shared.utils import CostCalculatorUtils
+from litellm.cost.image.dispatch import CostCalculatorUtils
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import convert_to_model_response_object
 from litellm.types.utils import ImageResponse

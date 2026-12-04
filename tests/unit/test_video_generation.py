@@ -439,7 +439,7 @@ class TestVideoGeneration:
 
         Related: https://github.com/BerriAI/litellm/issues/21907
         """
-        from litellm.cost.shared.response import completion_cost
+        from litellm.cost.entry import completion_cost
 
         # Create mock response with usage containing duration_seconds
         mock_response = MagicMock()
@@ -469,7 +469,7 @@ class TestVideoGeneration:
 
     def test_completion_cost_video_generation_1080p_tier(self):
         """create_video cost uses output_cost_per_second_1080p when usage.video_resolution is 1080p."""
-        from litellm.cost.shared.response import completion_cost
+        from litellm.cost.entry import completion_cost
 
         mock_response = MagicMock()
         mock_response.usage = MagicMock()
@@ -499,7 +499,7 @@ class TestVideoGeneration:
 
     def test_completion_cost_video_edit_uses_video_calculator(self):
         """video_edit is charged via the same video cost path as create_video."""
-        from litellm.cost.shared.response import completion_cost
+        from litellm.cost.entry import completion_cost
 
         mock_response = MagicMock()
         mock_response.usage = MagicMock()
@@ -531,7 +531,7 @@ class TestVideoGeneration:
         Regression for https://github.com/BerriAI/litellm/issues/36483: custom video
         pricing was silently ignored because completion_cost only read metadata.
         """
-        from litellm.cost.shared.response import completion_cost
+        from litellm.cost.entry import completion_cost
 
         mock_response = MagicMock()
         mock_response.usage = {"duration_seconds": 10.0}
@@ -558,7 +558,7 @@ class TestVideoGeneration:
 
     def test_completion_cost_video_uses_provider_reported_cost_without_custom_pricing(self):
         """With no custom pricing, the provider's own reported cost wins over a duration estimate."""
-        from litellm.cost.shared.response import completion_cost
+        from litellm.cost.entry import completion_cost
 
         mock_response = MagicMock()
         mock_response.usage = {
@@ -578,7 +578,7 @@ class TestVideoGeneration:
 
     def test_completion_cost_video_custom_pricing_beats_provider_reported_cost(self):
         """Deployment-level custom pricing overrides the provider's reported cost."""
-        from litellm.cost.shared.response import completion_cost
+        from litellm.cost.entry import completion_cost
 
         mock_response = MagicMock()
         mock_response.usage = {

@@ -1435,7 +1435,7 @@ ALIAS_CASES: Final = (
         False,
     ),
     (
-        "litellm.cost.shared.utils",
+        "litellm.cost.image.dispatch",
         "CostCalculatorUtils",
         "_call_type_has_image_response",
         "call_type_has_image_response",

@@ -6,30 +6,10 @@ Handles Azure AI Foundry Model Router flat cost and other Azure AI specific pric
 from typing import Final
 
 from litellm._logging import verbose_logger
+from litellm.cost.shared.model_resolution import is_azure_model_router
 from litellm.cost.shared.utils import generic_cost_per_token
 from litellm.types.utils import Usage
 from litellm.utils import get_model_info
-
-
-def is_azure_model_router(model: str) -> bool:
-    """
-    Check if the model is Azure AI Foundry Model Router.
-
-    Detects patterns like:
-    - "azure-model-router"
-    - "model-router"
-    - "model_router/<actual-model>"
-    - "model-router/<actual-model>"
-
-    Args:
-        model: The model name
-
-    Returns:
-        bool: True if this is a model router model
-    """
-    model_lower: Final = model.lower()
-    return "model-router" in model_lower or "model_router" in model_lower or model_lower == "azure-model-router"
-
 
 ROUTER_FEE_ENTRY_NAMES: Final = frozenset({"model-router", "model_router"})
 

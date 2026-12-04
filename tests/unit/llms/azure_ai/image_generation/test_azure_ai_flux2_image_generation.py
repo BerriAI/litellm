@@ -6,7 +6,7 @@ import httpx
 import pytest
 
 import litellm
-from litellm.cost.shared.utils import CostCalculatorUtils
+from litellm.cost.image.dispatch import CostCalculatorUtils
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.model_cost_table import publish
 from litellm.llms.azure.azure import AzureChatCompletion

@@ -3,7 +3,7 @@ from typing import Final
 import pytest
 
 import litellm
-from litellm.cost.shared.response import completion_cost
+from litellm.cost.entry import completion_cost
 from litellm.llms.base_llm.ocr.transformation import OCRPage, OCRResponse, OCRUsageInfo
 
 

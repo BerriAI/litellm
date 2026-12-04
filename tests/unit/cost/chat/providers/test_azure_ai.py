@@ -11,7 +11,7 @@ import respx
 from httpx import Response
 
 import litellm
-from litellm.cost.shared.response import completion_cost
+from litellm.cost.entry import completion_cost
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.cost.chat.providers.azure_ai import (
     calculate_azure_model_router_flat_cost,
