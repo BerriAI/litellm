@@ -70,7 +70,7 @@ async def connected_agents(
             if agent_id is None
             else await AgentRequestHandler.resolve_agent_access(auth, strict=True)
         )
-        ids: Final = access.agent_ids if isinstance(access, RestrictedAgentAccess) else frozenset()
+        ids: Final[frozenset[str]] = access.agent_ids if isinstance(access, RestrictedAgentAccess) else frozenset()
         selected: Final = sorted(ids if agent_id is None else ids.intersection((agent_id,)))
         rows: Final = (
             await find_many_in(

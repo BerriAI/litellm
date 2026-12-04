@@ -718,7 +718,7 @@ class AgentRequestHandler:
         from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
         from litellm.proxy.proxy_server import prisma_client
 
-        config_agent_ids: Final = (
+        config_agent_ids: Final[set[str]] = (
             AgentRequestHandler._get_config_agent_ids_for_access_groups(global_agent_registry.agent_list, access_groups)
             if include_config
             else set()
