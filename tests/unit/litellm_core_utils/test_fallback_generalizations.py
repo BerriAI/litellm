@@ -17,6 +17,8 @@ from typing import Final
 import pytest
 
 import litellm
+from litellm.exceptions import BadRequestError
+from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.fallback_generalizations import (
     get_fallback_generalization_rules,
@@ -477,13 +479,13 @@ def test_shipped_gemini_chat_baseline_skips_non_chat_and_pre_2_5_ids(shipped_cos
         "gemini/gemini-2.5-computer-use-preview-12-2026",
         "gemini/gemini-2.0-flash-new",
         "gemini/gemini-1.5-pro-new",
-        "gemini/gemini-4-flashy",
         "gemini/gemini-4-flash-transcribe",
         "gemini/gemini-4-flash-live-translate-preview",
         "databricks-gemini-3-1-flash-image",
         "openrouter/google/gemini-2.0-flash-001",
     ):
         assert match_capability_generalizations(model) is None, model
+    assert "mode" not in (match_capability_generalizations("gemini/gemini-4-flashy") or {})
 
 
 def test_shipped_gemini_chat_baseline_keeps_reasoning_effort_on_unmapped_model(shipped_cost_map):
@@ -562,6 +564,29 @@ def test_shipped_rules_flag_unmapped_fable_as_always_on_thinking(shipped_cost_ma
     other = litellm.get_model_info("claude-opus-4-9", custom_llm_provider="anthropic")
     assert other.get("thinking_always_on") is None
 
+@pytest.mark.parametrize(
+    ("model", "provider", "expected"),
+    [
+        ("claude-sonnet-5-7", "anthropic", {"type": "between_tools"}),
+        ("claude-sonnet-6", "anthropic", {"type": "between_tools"}),
+        ("claude-opus-5-7", "anthropic", None),
+        ("in.anthropic.claude-opus-5-5", "bedrock_converse", None),
+        ("claude-haiku-5-7", "anthropic", {"type": "disabled"}),
+        ("claude-opus-5-20261001", "anthropic", {"type": "disabled"}),
+    ],
+)
+def test_shipped_rules_never_disable_thinking_on_unmapped_always_thinking_claudes(
+    shipped_cost_map, model, provider, expected
+):
+    assert model not in litellm.model_cost
+    assert AnthropicConfig.map_reasoning_effort("none", model, provider, drop_params=True) == expected
+
+
+def test_shipped_rules_refuse_none_on_an_unmapped_always_thinking_opus(shipped_cost_map):
+    assert "claude-opus-5-7" not in litellm.model_cost
+    with pytest.raises(BadRequestError, match="cannot disable thinking"):
+        AnthropicConfig.map_reasoning_effort("none", "claude-opus-5-7", "anthropic")
+
 
 @pytest.mark.parametrize(
     ("model", "provider", "on_by_default"),
@@ -581,6 +606,44 @@ def test_shipped_rules_flag_unmapped_claude_5_and_later_as_thinking_by_default(
 
 
 @pytest.mark.parametrize(
+    ("model", "provider", "xhigh"),
+    [
+        ("claude-newfamily-7", "anthropic", True),
+        ("claude-newfamily-7.1", "anthropic", True),
+        ("us.anthropic.claude-newfamily-7-v1:0", "bedrock", True),
+        ("claude-newfamily-7@20270101", "vertex_ai", True),
+        ("claude-newfamily-4-6", "anthropic", None),
+        ("claude-newfamily-41", "anthropic", None),
+    ],
+)
+def test_shipped_rules_let_unmapped_claude_5_and_later_accept_xhigh_effort(
+    shipped_cost_map: None, model: str, provider: str, xhigh: bool | None
+) -> None:
+    assert model not in litellm.model_cost
+    info: Final = litellm.get_model_info(model, custom_llm_provider=provider)
+    assert info.get("supports_xhigh_reasoning_effort") is xhigh
+
+
+@pytest.mark.parametrize(
+    "cost_map_path",
+    ["model_prices_and_context_window.json", "litellm/model_prices_and_context_window_backup.json"],
+)
+def test_shipped_claude_rows_that_declare_xhigh_agree_with_the_xhigh_rule(cost_map_path: str) -> None:
+    document: Final = json.loads((REPO_ROOT / cost_map_path).read_text())
+    rule: Final = next(
+        rule for rule in document["fallback_generalizations"]["rules"] if rule["name"] == "claude-xhigh-effort"
+    )
+    pattern: Final = re.compile(rule["pattern"], re.IGNORECASE)
+    flag: Final = "supports_xhigh_reasoning_effort"
+    granted: Final = rule["model_info"][flag]
+    declared: Final = {
+        key: row[flag] for key, row in document.items() if isinstance(row, dict) and flag in row and pattern.search(key)
+    }
+    assert declared
+    assert {key: value for key, value in declared.items() if value != granted} == {}
+
+
+@pytest.mark.parametrize(
     "model,provider",
     [
         ("claude-opus-4-9@20260101", "vertex_ai"),
@@ -596,6 +659,27 @@ def test_shipped_rules_are_provider_neutral_for_unmapped_ids(shipped_cost_map, m
     assert info["supports_function_calling"] is True
     assert not info.get("input_cost_per_token")
     assert not info.get("output_cost_per_token")
+
+
+def _shipped_databricks_claude_rows_matching_the_mid_conversation_rule() -> tuple[str, ...]:
+    document: Final = json.loads((REPO_ROOT / "model_prices_and_context_window.json").read_text())
+    rule: Final = next(
+        rule
+        for rule in document["fallback_generalizations"]["rules"]
+        if rule["name"] == "claude-mid-conversation-system"
+    )
+    pattern: Final = re.compile(rule["pattern"], re.IGNORECASE)
+    return tuple(
+        key
+        for key, row in document.items()
+        if isinstance(row, dict) and row.get("litellm_provider") == "databricks" and pattern.search(key)
+    )
+
+
+@pytest.mark.parametrize("model", _shipped_databricks_claude_rows_matching_the_mid_conversation_rule())
+def test_shipped_databricks_claude_rows_agree_with_the_mid_conversation_rule(shipped_cost_map, model):
+    """The rule does not fill Databricks rows, so a row that omits the flag turns reminders into user turns."""
+    assert litellm.utils.supports_mid_conversation_system(model=model, custom_llm_provider="databricks") is True, model
 
 
 @pytest.mark.parametrize(

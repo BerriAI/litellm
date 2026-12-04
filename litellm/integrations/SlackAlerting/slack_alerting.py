@@ -6,9 +6,9 @@ import json
 import os
 import random
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 
 from openai import APIError
 from pydantic import TypeAdapter
@@ -25,20 +25,28 @@ from litellm.constants import (
     SLACK_DAILY_REPORT_LOCK_ID,
     SLACK_MODEL_DEPRECATION_LOCK_ID,
 )
+from litellm.cost_calculator import base_model_for_pricing
 from litellm.integrations.custom_batch_logger import CustomBatchLogger
-from litellm.integrations.SlackAlerting.budget_alert_types import get_budget_alert_type
+from litellm.integrations.SlackAlerting.budget_alert_types import (
+    get_budget_alert_type,
+    uses_dedicated_budget_email,
+    uses_generic_budget_email,
+)
 from litellm.integrations.SlackAlerting.hanging_request_check import (
     AlertingHangingRequestCheck,
 )
+from litellm.litellm_core_utils.core_helpers import attribute_or_none, float_of, require_attributes, subscript
 from litellm.litellm_core_utils.duration_parser import duration_in_seconds
 from litellm.litellm_core_utils.exception_mapping_utils import (
     add_key_name_and_team_to_alert,
 )
+from litellm.litellm_core_utils.secret_redaction import redact_string
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     get_async_httpx_client,
     httpxSpecialProvider,
 )
+from litellm.llms.gemini.empty_image_response import is_answer_without_an_image
 from litellm.repositories.config_repository import ConfigRepository
 from litellm.repositories.table_repositories import InvitationLinkRepository
 from litellm.repositories.team_repository import TeamRepository
@@ -78,6 +86,10 @@ if TYPE_CHECKING:
     Router = _Router
 else:
     Router = Any
+
+
+class _SupportsLookup(Protocol):
+    def get(self, key: str, default: object, /) -> object: ...
 
 
 def _proxy_llm_router() -> Router | None:
@@ -184,7 +196,9 @@ class SlackAlerting(CustomBatchLogger):
         if llm_router is not None:
             self.llm_router = llm_router
 
-    def _prepare_outage_value_for_cache(self, outage_value: dict | ProviderRegionOutageModel | OutageModel) -> dict:
+    def _prepare_outage_value_for_cache(
+        self, outage_value: Mapping[str, object] | ProviderRegionOutageModel | OutageModel
+    ) -> dict[str, object]:
         """
         Helper method to prepare outage value for Redis caching.
         Converts set objects to lists for JSON serialization.
@@ -196,13 +210,16 @@ class SlackAlerting(CustomBatchLogger):
             cache_value["deployment_ids"] = list(cache_value["deployment_ids"])
         return cache_value
 
-    def _restore_outage_value_from_cache(self, outage_value: dict | None) -> dict | None:
+    def _restore_outage_value_from_cache(self, outage_value: dict[str, object] | None) -> dict[str, object] | None:
         """
         Helper method to restore outage value after retrieving from cache.
         Converts list objects back to sets for proper handling.
         """
-        if outage_value and isinstance(outage_value.get("deployment_ids"), list):
-            outage_value["deployment_ids"] = set(outage_value["deployment_ids"])
+        if not outage_value:
+            return outage_value
+        deployment_ids: Final = outage_value.get("deployment_ids")
+        if isinstance(deployment_ids, list):
+            outage_value["deployment_ids"] = set(deployment_ids)
         return outage_value
 
     async def deployment_in_cooldown(self):
@@ -220,8 +237,8 @@ class SlackAlerting(CustomBatchLogger):
     def _response_taking_too_long_callback_helper(
         self,
         kwargs,  # kwargs to completion
-        start_time,
-        end_time,  # start/end time
+        start_time: datetime.datetime,
+        end_time: datetime.datetime,  # start/end time
     ):
         try:
             time_difference: Final = end_time - start_time
@@ -277,9 +294,9 @@ class SlackAlerting(CustomBatchLogger):
     async def response_taking_too_long_callback(
         self,
         kwargs,  # kwargs to completion
-        completion_response,  # response from completion
-        start_time,
-        end_time,  # start/end time
+        completion_response: object,  # response from completion
+        start_time: datetime.datetime,
+        end_time: datetime.datetime,  # start/end time
     ):
         if self.alerting is None or self.alert_types is None:
             return
@@ -298,7 +315,7 @@ class SlackAlerting(CustomBatchLogger):
             messages = "Message not logged. litellm.redact_messages_in_exceptions=True"
         request_info = f"\nRequest Model: `{model}`\nAPI Base: `{api_base}`\nMessages: `{messages}`"
         slow_message = f"`Responses are slow - {round(time_difference_float, 2)}s response time > Alerting threshold: {self.alerting_threshold}s`"
-        alerting_metadata: dict = {}
+        alerting_metadata: dict[str, object] = {}
         if time_difference_float > self.alerting_threshold:
             # add deployment latencies to alert
             if kwargs is not None and "litellm_params" in kwargs and "metadata" in kwargs["litellm_params"]:
@@ -442,7 +459,9 @@ class SlackAlerting(CustomBatchLogger):
             key = failed_request_keys[top_5_failed[i]].split(":")[0]
             _deployment = router.registry().deployment_dict(key)
             if isinstance(_deployment, dict):
-                deployment_name = _deployment["litellm_params"].get("model", "")
+                deployment_name = require_attributes(
+                    subscript(_deployment, "litellm_params"), _SupportsLookup, "get"
+                ).get("model", "")
             else:
                 return False
 
@@ -464,7 +483,9 @@ class SlackAlerting(CustomBatchLogger):
             key = latency_keys[top_5_slowest[i]].split(":")[0]
             _deployment = router.registry().deployment_dict(key)
             if _deployment is not None:
-                deployment_name = _deployment["litellm_params"].get("model", "")
+                deployment_name = require_attributes(
+                    subscript(_deployment, "litellm_params"), _SupportsLookup, "get"
+                ).get("model", "")
             else:
                 deployment_name = ""
             api_base = litellm.get_api_base(
@@ -494,7 +515,7 @@ class SlackAlerting(CustomBatchLogger):
 
     async def response_taking_too_long(
         self,
-        request_data: dict | None = None,
+        request_data: dict[str, object] | None = None,
     ):
         if self.alerting is None or self.alert_types is None:
             return
@@ -549,6 +570,7 @@ class SlackAlerting(CustomBatchLogger):
             "project_budget",
         ],
         user_info: CallInfo,
+        owner_email_is_dedicated: bool = False,
     ):
         """
         Send a budget alert on slack or webhook
@@ -556,6 +578,7 @@ class SlackAlerting(CustomBatchLogger):
         Args:
             type: The type of budget alert to send
             user_info: The user info to send the alert for
+            owner_email_is_dedicated: Skip the generic email because the percentage email already goes to the owner
         """
         ## PREVENTITIVE ALERTING ## - https://github.com/BerriAI/litellm/issues/2727
         # - Alert once within 24hr period
@@ -590,7 +613,6 @@ class SlackAlerting(CustomBatchLogger):
         if user_info.max_budget is None and user_info.soft_budget is None:
             return
 
-        # check if crossed budget
         event, event_message = self._get_event_and_event_message(
             event=event,
             user_info=user_info,
@@ -599,6 +621,11 @@ class SlackAlerting(CustomBatchLogger):
 
         # send alert
         if event is not None and user_info.event_group is not None:
+            include_budget_email: Final = not owner_email_is_dedicated and uses_generic_budget_email(type, event)
+            if not any(channel in self.alerting for channel in ("slack", "ms_teams", "webhook")) and not (
+                include_budget_email and "email" in self.alerting
+            ):
+                return
             _cache_key: Final = f"budget_alerts:{event}:{_id}"
             result: Final = await _cache.async_get_cache(key=_cache_key)
             if result is None:
@@ -614,8 +641,11 @@ class SlackAlerting(CustomBatchLogger):
                     team_id=user_info.team_id,
                     team_alias=user_info.team_alias,
                     organization_id=user_info.organization_id,
+                    project_id=user_info.project_id,
                     user_email=user_info.user_email,
                     key_alias=user_info.key_alias,
+                    tag=user_info.tag,
+                    model_access_group=user_info.model_access_group,
                     projected_exceeded_date=user_info.projected_exceeded_date,
                     projected_spend=user_info.projected_spend,
                     event_group=user_info.event_group,
@@ -628,6 +658,7 @@ class SlackAlerting(CustomBatchLogger):
                     alert_type=AlertType.budget_alerts,
                     user_info=webhook_event,
                     alerting_metadata={},
+                    include_budget_email=include_budget_email,
                 )
                 await _cache.async_set_cache(
                     key=_cache_key,
@@ -1052,11 +1083,11 @@ class SlackAlerting(CustomBatchLogger):
             pass
 
     async def model_added_alert(self, model_name: str, litellm_model_name: str, passed_model_info: object):
-        base_model_from_user: Final = getattr(passed_model_info, "base_model", None)
+        base_model_from_user: Final = attribute_or_none(passed_model_info, "base_model")
         model_info = {}
         base_model = ""
         if base_model_from_user is not None:
-            model_info = litellm.model_cost.get(base_model_from_user, {})
+            model_info = litellm.model_cost.get(base_model_for_pricing(base_model_from_user) or litellm_model_name, {})
             base_model = f"Base Model: `{base_model_from_user}`\n"
         else:
             model_info = litellm.model_cost.get(litellm_model_name, {})
@@ -1386,13 +1417,11 @@ Model Info:
                 "html": email_html_content,
             }
 
-            await send_email(
+            return await send_email(
                 receiver_email=email_event["to"],
                 subject=email_event["subject"],
                 html=email_event["html"],
             )
-
-            return True
 
         except Exception as e:
             verbose_proxy_logger.error("Error sending email alert %s", str(e))
@@ -1449,11 +1478,12 @@ Model Info:
             "html": email_html_content,
         }
 
-        await send_email(
-            receiver_email=email_event["to"],
-            subject=email_event["subject"],
-            html=email_event["html"],
-        )
+        if recipient_email is not None:
+            await send_email(
+                receiver_email=recipient_email,
+                subject=email_event["subject"],
+                html=email_event["html"],
+            )
         if webhook_event.event_group == Litellm_EntityType.TEAM:
             from litellm.integrations.email_alerting import send_team_budget_alert
 
@@ -1466,11 +1496,12 @@ Model Info:
         message: str,
         level: Literal["Low", "Medium", "High"],
         alert_type: AlertType,
-        alerting_metadata: dict,
+        alerting_metadata: Mapping[str, object],
         user_info: WebhookEvent | None = None,
         request_model: str | None = None,
         api_base: str | None = None,
-        **kwargs,
+        include_budget_email: bool = True,
+        **kwargs: object,
     ):
         """
         Alerting based on thresholds: - https://github.com/BerriAI/litellm/issues/1298
@@ -1491,6 +1522,9 @@ Model Info:
         if self.alerting is None:
             return
 
+        if alert_type not in self.alert_types:
+            return
+
         # Start periodic flush if not already started
         if self.alerting is not None and len(self.alerting) > 0:
             self._ensure_periodic_flush_task()
@@ -1498,7 +1532,13 @@ Model Info:
         if "webhook" in self.alerting and alert_type == "budget_alerts" and user_info is not None:
             await self.send_webhook_alert(webhook_event=user_info)
 
-        if "email" in self.alerting and alert_type == "budget_alerts" and user_info is not None:
+        if (
+            include_budget_email
+            and "email" in self.alerting
+            and alert_type == "budget_alerts"
+            and user_info is not None
+            and not uses_dedicated_budget_email(user_info.event)
+        ):
             # only send budget alerts over Email
             await self.send_email_alert_using_smtp(webhook_event=user_info, alert_type=alert_type)
 
@@ -1716,7 +1756,9 @@ Model Info:
                 verbose_proxy_logger.debug("Error flushing digest buckets: %s", e)
             await self.flush_queue()
 
-    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+    async def async_log_success_event(
+        self, kwargs, response_obj: object, start_time: datetime.datetime, end_time: datetime.datetime
+    ):
         """Log deployment latency"""
         try:
             if "daily_reports" in self.alert_types:
@@ -1751,13 +1793,13 @@ Model Info:
                 "[Non-Blocking Error] Slack Alerting: Got error in logging LLM deployment latency: %s", e
             )
 
-    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+    async def async_log_failure_event(self, kwargs, response_obj: object, start_time: object, end_time: object):
         """Log failure + deployment latency"""
         _litellm_params: Final = kwargs.get("litellm_params", {})
         _model_info: Final = _litellm_params.get("model_info", {}) or {}
         model_id: Final = _model_info.get("id", "")
         try:
-            if "daily_reports" in self.alert_types:
+            if "daily_reports" in self.alert_types and not is_answer_without_an_image(kwargs.get("exception")):
                 try:
                     await self.async_update_daily_reports(
                         DeploymentMetrics(
@@ -1784,7 +1826,7 @@ Model Info:
 
     async def _run_scheduler_helper(
         self,
-        llm_router,
+        llm_router: Router,
         pod_lock_manager: "PodLockManager | None" = None,
     ) -> bool:
         """
@@ -1837,7 +1879,7 @@ Model Info:
 
     async def _run_scheduled_daily_report(
         self,
-        llm_router: object | None = None,
+        llm_router: Router | None = None,
         pod_lock_manager: "PodLockManager | None" = None,
     ):
         """
@@ -1906,13 +1948,13 @@ Model Info:
             if spend_per_team is not None:
                 _spend_message += "\n*Team Spend Report:*\n"
                 for spend in spend_per_team:
-                    _team_spend = round(float(spend["total_spend"]), 4)
+                    _team_spend = round(float_of(spend["total_spend"]), 4)
                     _spend_message += f"Team: `{spend['team_alias']}` | Spend: `${_team_spend}`\n"
 
             if spend_per_tag is not None:
                 _spend_message += "\n*Tag Spend Report:*\n"
                 for spend in spend_per_tag:
-                    _tag_spend = round(float(spend["total_spend"]), 4)
+                    _tag_spend = round(float_of(spend["total_spend"]), 4)
                     _spend_message += f"Tag: `{spend['individual_request_tag']}` | Spend: `${_tag_spend}`\n"
 
             await self.send_alert(
@@ -1967,7 +2009,7 @@ Model Info:
                 _spend_message += "\n*Team Spend Report:*\n"
                 for spend in monthly_spend_per_team:
                     _team_spend = spend["total_spend"]
-                    _team_spend = float(_team_spend)
+                    _team_spend = float_of(_team_spend)
                     # round to 4 decimal places
                     _team_spend = round(_team_spend, 4)
                     _spend_message += f"Team: `{spend['team_alias']}` | Spend: `${_team_spend}`\n"
@@ -1976,7 +2018,7 @@ Model Info:
                 _spend_message += "\n*Tag Spend Report:*\n"
                 for spend in monthly_spend_per_tag:
                     _tag_spend = spend["total_spend"]
-                    _tag_spend = float(_tag_spend)
+                    _tag_spend = float_of(_tag_spend)
                     # round to 4 decimal places
                     _tag_spend = round(_tag_spend, 4)
                     _spend_message += f"Tag: `{spend['individual_request_tag']}` | Spend: `${_tag_spend}`\n"
@@ -2119,7 +2161,7 @@ Model Info:
                 message += f"{key}: `{value}`\n"
 
             await self.send_alert(
-                message=message,
+                message=redact_string(message),
                 level="High",
                 alert_type=alert_type,
                 alerting_metadata={},
@@ -2128,7 +2170,7 @@ Model Info:
         except Exception as e:
             verbose_proxy_logger.error("Error sending send_virtual_key_event_slack %s", e)
 
-    async def _request_is_completed(self, request_data: dict | None) -> bool:
+    async def _request_is_completed(self, request_data: Mapping[str, object] | None) -> bool:
         """
         Returns True if the request is completed - either as a success or failure
         """
