@@ -273,7 +273,6 @@ _TRUNCATION_FILL_PERCENT: Final = 98
 @dataclass(frozen=True, slots=True)
 class _Truncation:
     index: int
-    key: str
     message: dict[str, object]
     tokens: int
 
@@ -285,22 +284,20 @@ def _chars_for_budget(budget: int, chars: int, tokens: int) -> int:
 def _truncate_within_budget(
     original_message: dict[str, object],
     index: int,
-    key: str,
     max_chars: int,
     budget: int,
     model: str,
     attempts_left: int,
 ) -> _Truncation | None:
-    message: Final = truncate_message(original_message, max_chars=max_chars, key=key)
+    message: Final = truncate_message(original_message, max_chars=max_chars)
     tokens: Final = token_counter(model=model, text=_content_to_text(message.get("content", "")))
     if tokens <= budget:
-        return _Truncation(index=index, key=key, message=message, tokens=tokens)
+        return _Truncation(index=index, message=message, tokens=tokens)
     if attempts_left <= 1:
         return None
     return _truncate_within_budget(
         original_message,
         index=index,
-        key=key,
         max_chars=_chars_for_budget(budget, chars=max_chars, tokens=tokens),
         budget=budget,
         model=model,
@@ -378,7 +375,6 @@ def _select_kept_indices_for_budget(
             truncation = _truncate_within_budget(
                 original_messages[idx],
                 index=idx,
-                key=extract_key(normalized_messages[idx], fallback_index=idx, used_keys=set()),
                 max_chars=_chars_for_budget(
                     remaining, chars=len(text) if isinstance(text, str) else 0, tokens=msg_tokens
                 ),
@@ -467,6 +463,7 @@ def compress(
             compression_ratio=0.0,
             cache={},
             tools=[],
+            truncated=False,
             compression_skipped_reason="below_trigger",
         )
 
@@ -507,6 +504,7 @@ def compress(
                 compression_ratio=0.0,
                 cache={},
                 tools=[],
+                truncated=False,
                 compression_skipped_reason=tool_sequence_error,
             )
 
@@ -528,7 +526,7 @@ def compress(
     # Build compressed messages and cache
     compressed_messages: Final[list[dict[str, object]]] = []
     cache: Final[dict[str, str]] = {}
-    used_keys: Final[set[str]] = {truncation.key} if truncation is not None else set()
+    used_keys: Final[set[str]] = set()
     dropped_tool_span_indices: Final = _get_dropped_tool_span_indices(
         kept_indices=kept_indices, tool_exchange_spans=tool_exchange_spans
     )
@@ -537,7 +535,6 @@ def compress(
         if i in dropped_tool_span_indices:
             continue
         if truncation is not None and i == truncation.index:
-            cache[truncation.key] = _content_to_text(msg.get("content", ""))
             compressed_messages.append(truncation.message)
         elif i in kept_indices:
             compressed_messages.append(msg)
@@ -562,4 +559,5 @@ def compress(
         compression_ratio=(round(1 - (compressed_tokens / original_tokens), 4) if original_tokens > 0 else 0.0),
         cache=cache,
         tools=tools,
+        truncated=truncation is not None,
     )

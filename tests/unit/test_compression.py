@@ -540,7 +540,7 @@ def test_compress_anthropic_drops_irrelevant_tool_exchange_span(monkeypatch):
     assert "other_blob" in result["messages"][0]["content"]
     assert result["messages"][1]["content"] == "assistant_tail"
     assert result["messages"][2]["content"] == "final query"
-    assert result["cache"] == {"message_0": "other_blob " * 300}
+    assert result["cache"] == {}
 
 
 def test_compress_anthropic_keeps_relevant_tool_exchange_span(monkeypatch):

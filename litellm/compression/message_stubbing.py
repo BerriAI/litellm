@@ -8,6 +8,8 @@ from typing import Final
 from litellm.compression.content_detection import detect_content_type
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 
+_TRUNCATION_MARKER: Final = "\n...[truncated for context window]...\n"
+
 # Patterns for extracting file paths from content
 _FILE_PATH_PATTERNS: Final = [
     re.compile(r"^#\s*(\S+\.\w+)", re.MULTILINE),  # # filename.py
@@ -74,15 +76,10 @@ def stub_message(message: dict, key: str) -> dict[str, object]:
     return {**message, "content": stub_content}
 
 
-def truncation_marker(key: str) -> str:
-    return f"\n...[Truncated: {key}. Use litellm_content_retrieve tool to get full content.]...\n"
-
-
-def truncate_message(message: dict[str, object], max_chars: int, key: str) -> dict[str, object]:
+def truncate_message(message: dict[str, object], max_chars: int) -> dict[str, object]:
     """
     Truncate a message's text to at most max_chars characters by keeping a 70%
-    head and a 30% tail around a marker naming the key its full content is
-    retrievable under.
+    head and a 30% tail around a marker.
 
     It cuts by characters so the result fills the budget whatever the line
     layout, moving each cut to a nearby line break when there is one. Non-text
@@ -93,7 +90,7 @@ def truncate_message(message: dict[str, object], max_chars: int, key: str) -> di
     """
     content: Final = message.get("content", "")
     if isinstance(content, str):
-        return {**message, "content": _truncate_text(content, max_chars, key)}
+        return {**message, "content": _truncate_text(content, max_chars)}
     blocks: Final = as_object_list(content)
     if blocks is None:
         return message
@@ -103,7 +100,7 @@ def truncate_message(message: dict[str, object], max_chars: int, key: str) -> di
     if not text_positions:
         return message
     first_text: Final = text_positions[0]
-    truncated_text: Final = _truncate_text(" ".join(text for text in texts if text is not None), max_chars, key)
+    truncated_text: Final = _truncate_text(" ".join(text for text in texts if text is not None), max_chars)
     return {
         **message,
         "content": [
@@ -122,16 +119,15 @@ def _block_text(block: object) -> str | None:
     return text if isinstance(text, str) else None
 
 
-def _truncate_text(text: str, max_chars: int, key: str) -> str:
+def _truncate_text(text: str, max_chars: int) -> str:
     if len(text) <= max_chars:
         return text
-    marker: Final = truncation_marker(key)
-    kept_chars: Final = max(0, max_chars - len(marker))
+    kept_chars: Final = max(0, max_chars - len(_TRUNCATION_MARKER))
     head_chars: Final = kept_chars * 7 // 10
     tail_chars: Final = kept_chars - head_chars
     head: Final = text[:head_chars]
     tail: Final = text[len(text) - tail_chars :]
-    return _cut_head_at_line_break(head) + marker + _cut_tail_at_line_break(tail)
+    return _cut_head_at_line_break(head) + _TRUNCATION_MARKER + _cut_tail_at_line_break(tail)
 
 
 def _cut_head_at_line_break(head: str) -> str:

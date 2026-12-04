@@ -18,8 +18,7 @@ from litellm.types.utils import CallTypes
 
 
 
-def _truncation_marker(key: str) -> str:
-    return f"\n...[Truncated: {key}. Use litellm_content_retrieve tool to get full content.]...\n"
+_TRUNCATION_MARKER: Final = "\n...[truncated for context window]...\n"
 
 
 def test_protects_system_last_user_and_last_assistant():
@@ -274,7 +273,7 @@ def test_embedding_scorer(respx_mock: respx.MockRouter) -> None:
             "Fix auth",
         ],
     }
-    kept_head, kept_tail = cast(str, result["messages"][0]["content"]).split(_truncation_marker("message_0"))
+    kept_head, kept_tail = cast(str, result["messages"][0]["content"]).split(_TRUNCATION_MARKER)
     assert auth_context.startswith(kept_head) and auth_context.endswith(kept_tail)
     assert result["messages"][1:] == [
         {
@@ -285,7 +284,7 @@ def test_embedding_scorer(respx_mock: respx.MockRouter) -> None:
         },
         {"role": "user", "content": "Fix auth"},
     ]
-    assert result["cache"] == {"message_0": auth_context, "message_1": recipe_context}
+    assert result["cache"] == {"message_1": recipe_context}
 
 
 _TRUNCATION_TRIGGER: Final = 5_000
@@ -306,7 +305,8 @@ def _compress_single_relevant_message(history: str) -> str:
         compression_trigger=_TRUNCATION_TRIGGER,
         compression_target=_TRUNCATION_TARGET,
     )
-    assert result["cache"] == {"message_0": history}, "the truncated message must stay retrievable in full"
+    assert result["truncated"] is True
+    assert result["cache"] == {}, "a truncated message is not offered for retrieval"
     assert _TRUNCATION_TARGET * 4 // 5 < result["compressed_tokens"] <= _TRUNCATION_TARGET, (
         f"compressed to {result['compressed_tokens']} tokens, expected most of the {_TRUNCATION_TARGET} target used"
     )
@@ -337,7 +337,7 @@ def _compress_single_relevant_message(history: str) -> str:
 def test_relevant_message_is_truncated_to_fill_the_budget(history: str) -> None:
     truncated: Final = _compress_single_relevant_message(history)
 
-    head, tail = truncated.split(_truncation_marker("message_0"))
+    head, tail = truncated.split(_TRUNCATION_MARKER)
     assert history.startswith(head) and history.endswith(tail), "truncation must keep a verbatim head and tail"
     assert len(head) > len(tail) > len(head) // 4, f"expected a 70/30 head and tail, got {len(head)} and {len(tail)} chars"
 
@@ -345,7 +345,7 @@ def test_relevant_message_is_truncated_to_fill_the_budget(history: str) -> None:
 def test_multi_line_message_is_cut_at_line_breaks() -> None:
     truncated: Final = _compress_single_relevant_message(_MANY_SHORT_LINES)
 
-    head, tail = truncated.split(_truncation_marker("message_0"))
+    head, tail = truncated.split(_TRUNCATION_MARKER)
     whole_lines: Final = set(_MANY_SHORT_LINES.split("\n"))
     assert set(head.split("\n")) <= whole_lines, f"head ends mid-line: {head[-40:]!r}"
     assert set(tail.split("\n")) <= whole_lines, f"tail starts mid-line: {tail[:40]!r}"
@@ -368,7 +368,7 @@ def test_truncated_message_keeps_its_image() -> None:
 
     kept_image, kept_text = cast(list[dict[str, object]], result["messages"][0]["content"])
     assert kept_image == image
-    head, tail = cast(str, kept_text["text"]).split(_truncation_marker("message_0"))
+    head, tail = cast(str, kept_text["text"]).split(_TRUNCATION_MARKER)
     assert _ONE_LINE_RECORDS.startswith(head) and _ONE_LINE_RECORDS.endswith(tail)
 
 
@@ -388,29 +388,9 @@ def test_less_relevant_message_is_stubbed_once_truncation_fills_the_budget() -> 
         compression_target=_TRUNCATION_TARGET,
     )
 
-    assert result["cache"] == {"message_0": _ONE_LINE_RECORDS, "message_1": unrelated}
-    assert _truncation_marker("message_0") in cast(str, result["messages"][0]["content"])
+    assert result["cache"] == {"message_1": unrelated}
+    assert _TRUNCATION_MARKER in cast(str, result["messages"][0]["content"])
     assert cast(str, result["messages"][1]["content"]).startswith("[Compressed: message_1 ")
-
-
-def test_truncated_and_stubbed_messages_from_the_same_file_get_distinct_keys() -> None:
-    relevant: Final = "# records.py\n" + _ONE_LINE_RECORDS
-    unrelated: Final = "# records.py\n" + "".join(f"weather note {i} sunny; " for i in range(6_000))
-
-    result: Final = compress(
-        [
-            {"role": "user", "content": relevant},
-            {"role": "user", "content": unrelated},
-            {"role": "assistant", "content": "ok"},
-            {"role": "user", "content": "which record shipped"},
-        ],
-        model="gpt-4o",
-        call_type=CallTypes.completion,
-        compression_trigger=_TRUNCATION_TRIGGER,
-        compression_target=_TRUNCATION_TARGET,
-    )
-
-    assert result["cache"] == {"records.py": relevant, "records.py_2": unrelated}
 
 
 def test_budget_left_after_truncation_still_keeps_a_smaller_message() -> None:
@@ -429,7 +409,7 @@ def test_budget_left_after_truncation_still_keeps_a_smaller_message() -> None:
         compression_target=_TRUNCATION_TARGET,
     )
 
-    assert _truncation_marker("message_0") in cast(str, result["messages"][0]["content"])
+    assert _TRUNCATION_MARKER in cast(str, result["messages"][0]["content"])
     assert result["messages"][1] == {"role": "user", "content": short_aside}
-    assert result["cache"] == {"message_0": _ONE_LINE_RECORDS}
+    assert result["cache"] == {}
     assert result["compressed_tokens"] <= _TRUNCATION_TARGET

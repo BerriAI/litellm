@@ -143,6 +143,7 @@ async def test_pre_call_hook_below_trigger_does_not_inject_empty_tools(monkeypat
             "compression_ratio": 0.0,
             "cache": {},
             "tools": [],
+            "truncated": False,
             "compression_skipped_reason": "below_trigger",
         }
 
@@ -172,7 +173,7 @@ async def test_pre_call_hook_applies_a_compression_that_only_truncated():
     """
     A request whose only compressible message is too big to keep whole gets that
     message truncated and nothing stubbed. The hook must still send the
-    truncated messages, with the retrieval tool for the cut content.
+    truncated messages instead of the original request.
     """
     logger = CompressionInterceptionLogger(compression_trigger=5_000, compression_target=2_000)
     one_line_history = "".join(f"record {i} shipped; " for i in range(6_000))
@@ -189,11 +190,11 @@ async def test_pre_call_hook_applies_a_compression_that_only_truncated():
 
     assert result is not None
     truncated = result["messages"][0]["content"]
-    assert "[Truncated: message_0. Use litellm_content_retrieve tool to get full content.]" in truncated
+    assert "[truncated for context window]" in truncated
     assert len(truncated) < len(one_line_history) // 10
     assert result["messages"][1:] == messages[1:]
-    assert [tool["name"] for tool in result["tools"]] == ["litellm_content_retrieve"]
-    assert logger._compression_cache_by_call_id[result["litellm_call_id"]][0] == {"message_0": one_line_history}
+    assert "tools" not in result
+    assert result["litellm_call_id"] not in logger._compression_cache_by_call_id
     assert result["litellm_metadata"]["compression_savings"]["tokens_saved"] > 0
 
 
@@ -630,6 +631,7 @@ async def test_pre_call_hook_no_compression_records_no_savings(monkeypatch):
             "compressed_tokens": 100,
             "cache": {},
             "tools": [],
+            "truncated": False,
             "compression_skipped_reason": "below_trigger",
         },
     )
