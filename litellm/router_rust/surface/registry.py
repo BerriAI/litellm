@@ -545,6 +545,22 @@ def warn_on_unpriced_bedrock_application_profile(deployment: Deployment) -> str 
     return warning
 
 
+def _pricing_lookup_provider(
+    host: "PythonHost",
+    rates_model: str,
+    provider: str | None,
+    *,
+    allow_provider_fallback: bool,
+) -> str | None:
+    if not allow_provider_fallback or provider is None:
+        return provider
+    try:
+        _backend_model_info(host, rates_model, provider)
+    except Exception:  # noqa: BLE001  # explicit base_model may live under another provider's catalog entry
+        return None
+    return provider
+
+
 def deployment_model_cost_payload(host: "PythonHost", deployment: Deployment) -> Mapping[str, object]:
     """The ``model_info`` a deployment contributes to ``litellm.model_cost``
     (``_deployment_model_cost_payload``): its model_info, its custom pricing, then the inherited rates."""
@@ -566,25 +582,36 @@ def deployment_model_cost_payload(host: "PythonHost", deployment: Deployment) ->
     profile_pricing: Final[Mapping[str, object]] = (
         _bedrock_profile_pricing(backend_model, priced) if profile_backend else {}
     )
+    has_explicit_base_model: Final = bool(
+        base_model_for_pricing(deployment.model_info.base_model) or base_model_for_pricing(params.get("base_model"))
+    )
     rates_model: Final = (
         deployment.litellm_params.model if profile_backend and contains_bedrock_arn(backend_model) else backend_model
+    )
+    rates_provider: Final = _pricing_lookup_provider(
+        host,
+        rates_model,
+        provider,
+        allow_provider_fallback=(
+            has_explicit_base_model and rates_model == backend_model and deployment.model_info.pricing_provider is None
+        ),
     )
     with_profile: Final = {**priced, **profile_pricing}
     tier_only: Final = {
         **with_profile,
-        **_inherited_base_rates_for_service_tier_only(host, with_profile, rates_model, provider),
+        **_inherited_base_rates_for_service_tier_only(host, with_profile, rates_model, rates_provider),
     }
-    off_peak: Final = {**tier_only, **_inherited_off_peak_base_rates(host, tier_only, rates_model, provider)}
+    off_peak: Final = {**tier_only, **_inherited_off_peak_base_rates(host, tier_only, rates_model, rates_provider)}
     cached: Final = (
-        {**off_peak, **_inherited_cache_pricing(host, off_peak, rates_model, provider)}
+        {**off_peak, **_inherited_cache_pricing(host, off_peak, rates_model, rates_provider)}
         if off_peak.get("input_cost_per_token") is not None
         else off_peak
     )
-    tiers: Final = {**cached, **_inherited_service_tier_pricing(host, cached, rates_model, provider)}
-    tiered_output: Final = {**tiers, **_inherited_tiered_output_rate(host, tiers, rates_model, provider)}
+    tiers: Final = {**cached, **_inherited_service_tier_pricing(host, cached, rates_model, rates_provider)}
+    tiered_output: Final = {**tiers, **_inherited_tiered_output_rate(host, tiers, rates_model, rates_provider)}
     return {
         **tiered_output,
-        **_inherited_clip_rates(host, tiered_output, rates_model, provider, params.get("aws_region_name")),
+        **_inherited_clip_rates(host, tiered_output, rates_model, rates_provider, params.get("aws_region_name")),
     }
 
 

@@ -4689,7 +4689,7 @@ def _warn_unpriced_cache(unmatched: Mapping[str, Mapping[str, object]], warning_
     for key, registration in unmatched.items():
         if _prices_tokens_without_cache_pricing(registration):
             verbose_logger.warning(
-                "register_model: model=%s has custom pricing but not in built-in cost map and no prefix/region variant matched; cache_creation_input_token_cost and cache_read_input_token_cost will default to 0 for this model (input/output cost tracking is unaffected). To track cache cost, add them to model_info",
+                "register_model: model=%s has custom pricing but not in built-in cost map and no prefix/region variant matched; cache_creation_input_token_cost and cache_read_input_token_cost will fall back to input_cost_per_token for this model (input/output cost tracking is unaffected). To track cache cost separately, add them to model_info",
                 warning_display_name or key,
             )
 
