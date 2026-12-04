@@ -236,6 +236,16 @@ from litellm.types.proxy.auth.user_roles import (  # noqa: E402  # re-export aft
 
 CLAUDE_CODE_GATEWAY_PREFIX: Final = "/claude_code_gateway"
 MODEL_LIST_ROUTES: Final = ("/models", "/v1/models", "/claude_code_gateway/v1/models")
+# Kept out of openai_routes: "/openai_passthrough" is mounted ahead of these handlers, so the
+# "{provider}" segment would otherwise let that group grant the raw pass-through.
+PROVIDER_PREFIXED_BATCH_AND_FILE_ROUTES: Final = (
+    "/{provider}/v1/batches",
+    "/{provider}/v1/batches/{batch_id:path}",
+    "/{provider}/v1/batches/{batch_id:path}/cancel",
+    "/{provider}/v1/files",
+    "/{provider}/v1/files/{file_id:path}",
+    "/{provider}/v1/files/{file_id:path}/content",
+)
 
 
 class LiteLLMRoutes(enum.Enum):
@@ -299,9 +309,6 @@ class LiteLLMRoutes(enum.Enum):
         "/batches/{batch_id}",
         "/v1/batches/{batch_id}/cancel",
         "/batches/{batch_id}/cancel",
-        "/{provider}/v1/batches",
-        "/{provider}/v1/batches/{batch_id:path}",
-        "/{provider}/v1/batches/{batch_id:path}/cancel",
         # files
         "/v1/files",
         "/files",
@@ -309,9 +316,6 @@ class LiteLLMRoutes(enum.Enum):
         "/files/{file_id}",
         "/v1/files/{file_id}/content",
         "/files/{file_id}/content",
-        "/{provider}/v1/files",
-        "/{provider}/v1/files/{file_id:path}",
-        "/{provider}/v1/files/{file_id:path}/content",
         # fine_tuning
         "/fine_tuning/jobs",
         "/v1/fine_tuning/jobs",
@@ -610,6 +614,7 @@ class LiteLLMRoutes(enum.Enum):
 
     llm_api_routes = (
         openai_routes
+        + list(PROVIDER_PREFIXED_BATCH_AND_FILE_ROUTES)
         + anthropic_routes
         + google_routes
         + mapped_pass_through_routes

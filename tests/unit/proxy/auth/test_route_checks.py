@@ -5401,7 +5401,7 @@ def test_a_plain_virtual_key_can_call_provider_prefixed_batch_and_file_routes(me
     )
 
 
-@pytest.mark.parametrize("allowed_route", ["llm_api_routes", "llm_api_routes_without_mcp", "openai_routes"])
+@pytest.mark.parametrize("allowed_route", ["llm_api_routes", "llm_api_routes_without_mcp"])
 @pytest.mark.parametrize(("method", "route"), _PROVIDER_PREFIXED_BATCH_AND_FILE_CALLS)
 def test_an_llm_api_key_can_call_provider_prefixed_batch_and_file_routes(
     method: str, route: str, allowed_route: str
@@ -5411,6 +5411,29 @@ def test_an_llm_api_key_can_call_provider_prefixed_batch_and_file_routes(
     assert RouteChecks.is_virtual_key_allowed_to_call_route(
         route=route, valid_token=valid_token, request=_mock_request(method)
     )
+
+
+@pytest.mark.parametrize(
+    ("method", "route"),
+    (
+        ("GET", "/openai_passthrough/v1/files"),
+        ("GET", "/openai_passthrough/v1/batches"),
+        ("DELETE", "/openai_passthrough/v1/files/file-qa"),
+        ("GET", "/openai_passthrough/v1/files/file-qa/content"),
+        ("POST", "/openai_passthrough/v1/batches/batch_qa/cancel"),
+    ),
+)
+def test_an_openai_routes_key_cannot_reach_the_openai_pass_through_on_batch_and_file_paths(
+    method: str, route: str
+) -> None:
+    valid_token: Final = UserAPIKeyAuth(token="openai-routes-key", allowed_routes=["openai_routes"])
+
+    with pytest.raises(HTTPException) as exc_info:
+        RouteChecks.is_virtual_key_allowed_to_call_route(
+            route=route, valid_token=valid_token, request=_mock_request(method)
+        )
+
+    assert exc_info.value.status_code == 403
 
 
 @pytest.mark.parametrize(

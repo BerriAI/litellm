@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from fastapi import HTTPException
 
-from litellm.proxy._types import LiteLLMRoutes, UserAPIKeyAuth
+from litellm.proxy._types import PROVIDER_PREFIXED_BATCH_AND_FILE_ROUTES, LiteLLMRoutes, UserAPIKeyAuth
 from litellm.proxy.agent_endpoints.auth.managed_authorization import (
     actor_admission_failure,
     admit_managed_actor,
@@ -602,7 +602,10 @@ async def test_ordinary_agent_admission_preserves_legacy_authentication(
     "route",
     tuple(
         dict.fromkeys(
-            LiteLLMRoutes.openai_routes.value + LiteLLMRoutes.anthropic_routes.value + LiteLLMRoutes.google_routes.value
+            LiteLLMRoutes.openai_routes.value
+            + list(PROVIDER_PREFIXED_BATCH_AND_FILE_ROUTES)
+            + LiteLLMRoutes.anthropic_routes.value
+            + LiteLLMRoutes.google_routes.value
         )
     ),
 )

@@ -15,7 +15,7 @@ from fastapi import Request
 from starlette.datastructures import URL, Headers, QueryParams
 
 import litellm
-from litellm.proxy._types import LiteLLMRoutes
+from litellm.proxy._types import PROVIDER_PREFIXED_BATCH_AND_FILE_ROUTES, LiteLLMRoutes
 from litellm.proxy.auth.auth_utils import get_request_route
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.proxy_server import app
@@ -64,7 +64,7 @@ def test_routes_on_litellm_proxy():
     print("\n\n")
     print("ALL OPENAI ROUTES:", LiteLLMRoutes.openai_routes.value)
 
-    for route in LiteLLMRoutes.openai_routes.value:
+    for route in (*LiteLLMRoutes.openai_routes.value, *PROVIDER_PREFIXED_BATCH_AND_FILE_ROUTES):
         # realtime routes - /realtime?model=gpt-4o
         if "realtime" in route:
             assert "/realtime" in _all_routes

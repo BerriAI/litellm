@@ -7,6 +7,7 @@ from fastapi import HTTPException, Request, status
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy._types import (
     MODEL_LIST_ROUTES,
+    PROVIDER_PREFIXED_BATCH_AND_FILE_ROUTES,
     UI_TEAM_ID,
     CommonProxyErrors,
     KeyManagementRoutes,
@@ -551,6 +552,12 @@ class RouteChecks:
             if RouteChecks.is_wildcard_pattern(pattern=openai_route):
                 if RouteChecks.route_matches_wildcard_pattern(route=route, pattern=openai_route):
                     return True
+
+        if any(
+            RouteChecks._route_matches_pattern(route=route, pattern=provider_route)
+            for provider_route in PROVIDER_PREFIXED_BATCH_AND_FILE_ROUTES
+        ):
+            return True
 
         # Check for Google routes with placeholders like "/v1beta/models/{model_name}:generateContent"
         for google_route in LiteLLMRoutes.google_routes.value:
