@@ -224,6 +224,21 @@ class SpendCounterReseed:
         )
 
     @staticmethod
+    async def _team_member_row(prisma_client: "PrismaClient", suffix: str) -> object | None:
+        if ":" not in suffix:
+            return None
+        user_id, team_id = suffix.rsplit(":", 1)
+        table: Final = TeamMembershipRepository(prisma_client).table
+        last_colon_owner: Final = await table.find_unique(
+            where={"user_id_team_id": {"user_id": user_id, "team_id": team_id}}
+        )
+        earlier_pairs: Final = _earlier_colon_id_pairs(suffix)
+        if last_colon_owner is not None or not earlier_pairs:
+            return last_colon_owner
+        memberships: Final = await table.find_many(where={"OR": list(earlier_pairs)}, take=2)
+        return memberships[0] if len(memberships) == 1 else None
+
+    @staticmethod
     async def _counter_row(prisma_client: "PrismaClient", counter_key: str) -> object | None:
         async with db_lookup_gate.current():
             customer: Final = _CUSTOMER_COUNTER.fullmatch(counter_key)
@@ -275,19 +290,9 @@ class SpendCounterReseed:
                 token: Final = counter_key[len("spend:key:") :]
                 return await VerificationTokenRepository(prisma_client).table.find_unique(where={"token": token})
             if counter_key.startswith("spend:team_member:"):
-                suffix: Final = counter_key[len("spend:team_member:") :]
-                if ":" not in suffix:
-                    return None
-                user_id, team_id = suffix.rsplit(":", 1)
-                table: Final = TeamMembershipRepository(prisma_client).table
-                last_colon_owner: Final = await table.find_unique(
-                    where={"user_id_team_id": {"user_id": user_id, "team_id": team_id}}
+                return await SpendCounterReseed._team_member_row(
+                    prisma_client, counter_key[len("spend:team_member:") :]
                 )
-                earlier_pairs: Final = _earlier_colon_id_pairs(suffix)
-                if last_colon_owner is not None or not earlier_pairs:
-                    return last_colon_owner
-                memberships: Final = await table.find_many(where={"OR": list(earlier_pairs)}, take=2)
-                return memberships[0] if len(memberships) == 1 else None
             if counter_key.startswith("spend:team:"):
                 return await TeamRepository(prisma_client).table.find_unique(
                     where={"team_id": counter_key[len("spend:team:") :]}
