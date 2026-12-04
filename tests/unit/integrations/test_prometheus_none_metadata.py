@@ -15,6 +15,7 @@ from prometheus_client import REGISTRY
 
 from litellm.integrations.prometheus import PrometheusLogger
 from litellm.types.integrations.prometheus import UserAPIKeyLabelValues
+from litellm.types.interactions.generated import InteractionsAPIResponse
 
 
 @pytest.fixture(scope="function")
@@ -198,3 +199,48 @@ async def test_a_success_event_without_a_logging_payload_is_skipped(
     )
 
     assert _requests_recorded() == before
+
+
+async def test_a_background_interaction_create_without_usage_is_skipped(prometheus_logger: PrometheusLogger):
+    before: Final = _requests_recorded()
+
+    await prometheus_logger.async_log_success_event(
+        kwargs={
+            "model": "gemini-3-flash",
+            "call_type": "acreate_interaction",
+            "litellm_params": {},
+            "standard_logging_object": None,
+        },
+        response_obj=InteractionsAPIResponse(id="interaction-1", status="in_progress"),
+        start_time=datetime.now(),
+        end_time=datetime.now(),
+    )
+
+    assert _requests_recorded() == before
+
+
+@pytest.mark.parametrize(
+    ("call_type", "response_obj"),
+    [
+        ("acompletion", None),
+        (
+            "acreate_interaction",
+            InteractionsAPIResponse(id="interaction-1", status="completed", usage={"total_tokens": 12}),
+        ),
+    ],
+)
+async def test_a_billable_success_event_without_a_logging_payload_still_fails(
+    prometheus_logger: PrometheusLogger, call_type: str, response_obj: object
+):
+    with pytest.raises(ValueError, match="standard_logging_object is required"):
+        await prometheus_logger.async_log_success_event(
+            kwargs={
+                "model": "gemini-3-flash",
+                "call_type": call_type,
+                "litellm_params": {},
+                "standard_logging_object": None,
+            },
+            response_obj=response_obj,
+            start_time=datetime.now(),
+            end_time=datetime.now(),
+        )

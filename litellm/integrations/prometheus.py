@@ -663,6 +663,21 @@ def _bounded_requested_model_label(requested_model: object, router_originated: b
     return UNRECOGNIZED_REQUESTED_MODEL_LABEL
 
 
+_PAYLOADLESS_SUCCESS_CALL_TYPES: Final[frozenset[str]] = frozenset(
+    ("_arealtime", "aget_interaction", "adelete_interaction", "acancel_interaction", "avideo_content")
+)
+_INTERACTION_CREATE_CALL_TYPES: Final[frozenset[str]] = frozenset(("acreate_interaction", "acreate"))
+
+
+def _success_has_no_payload_by_design(kwargs: Mapping[str, object], response_obj: object) -> bool:
+    """Reads, deletes, cancels, and downloads never carry a logging payload. An interaction create
+    carries none only while it has no usage yet, as a background create does."""
+    call_type: Final = str(kwargs.get("call_type"))
+    if call_type in _PAYLOADLESS_SUCCESS_CALL_TYPES:
+        return True
+    return call_type in _INTERACTION_CREATE_CALL_TYPES and getattr(response_obj, "usage", None) is None
+
+
 class PrometheusLogger(CustomLogger):
     # Class variables or attributes
 
@@ -1882,7 +1897,7 @@ class PrometheusLogger(CustomLogger):
         # unpack kwargs
         standard_logging_object: Final = kwargs.get("standard_logging_object")
 
-        if standard_logging_object is None:
+        if standard_logging_object is None and _success_has_no_payload_by_design(kwargs, response_obj):
             verbose_logger.debug(
                 "prometheus Logging - skipping a success event with no standard logging payload, call_type=%s",
                 kwargs.get("call_type"),
