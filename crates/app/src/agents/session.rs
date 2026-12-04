@@ -1,11 +1,16 @@
 //! The session limits of an agent call (design §8.23.7, appendix A.3.3.1 D-S1 and D-I1): the
 //! session id the request carries and the budget and iteration limits the agent sets for it.
 
+use std::time::Duration;
+
 use litellm_domain::money::Money;
+use litellm_ports::billing::{BillingError, SessionBudgetReclaim};
+use litellm_ports::jobs::{JobError, JobName, LeaderLease};
 use rust_decimal::Decimal;
 use serde_json::Value;
 
 use crate::admission::SessionLimits;
+use crate::jobs::{Job, RunFailure, Schedule};
 
 pub const SESSION_HEADER: &str = "x-litellm-session-id";
 const SESSION_ID_MAX_CHARS: usize = 128;
@@ -81,4 +86,57 @@ pub fn limits(
         max_budget,
         max_iterations,
     }))
+}
+
+const SESSION_BUDGET_RECLAIM: JobName = JobName("agent_session_budget_reclaim");
+const RECLAIM_FAILED: &str = "agent_session_budget_reclaim_failed";
+const RECLAIM_PERIOD: Duration = Duration::from_secs(60);
+/// How many accounts one transaction deletes; a run repeats until a batch comes back short.
+pub const RECLAIM_BATCH: u32 = 500;
+
+/// Closes the budget accounts of agent sessions that went idle (design §8.23.7, D-S1): once a
+/// minute the leader deletes every `agent_session` account nothing touched for `idle`. A later
+/// call with the same session id opens a fresh account, so an idle session starts over, as the
+/// legacy per-session counter did when its key expired. Leader-elected, admin only.
+#[derive(Debug, Clone)]
+pub struct SessionBudgetReclaimJob<R> {
+    pub repo: R,
+    /// The `a2a.session_ttl`: how long an account may go untouched.
+    pub idle: Duration,
+}
+
+impl<R: SessionBudgetReclaim> Job for SessionBudgetReclaimJob<R> {
+    fn name(&self) -> JobName {
+        SESSION_BUDGET_RECLAIM
+    }
+
+    fn schedule(&self) -> Schedule {
+        Schedule::Every(RECLAIM_PERIOD)
+    }
+
+    fn admin_only(&self) -> bool {
+        true
+    }
+
+    async fn run_once(&self, lease: &LeaderLease) -> Result<(), JobError> {
+        let mut reclaimed = 0_u64;
+        loop {
+            let batch = self
+                .repo
+                .reclaim_idle_session_accounts(lease, self.idle, RECLAIM_BATCH)
+                .await
+                .map_err(|error| match error {
+                    BillingError::Fenced(fenced @ JobError::Fenced { .. }) => fenced,
+                    other => RunFailure::failed(other).into_job_error(RECLAIM_FAILED),
+                })?;
+            reclaimed = reclaimed.saturating_add(batch);
+            if batch < u64::from(RECLAIM_BATCH) {
+                break;
+            }
+        }
+        if reclaimed > 0 {
+            tracing::info!(event = "agent_session_budgets_reclaimed", reclaimed);
+        }
+        Ok(())
+    }
 }

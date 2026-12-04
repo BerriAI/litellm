@@ -3736,6 +3736,9 @@ pub(crate) struct A2aSection {
     #[serde(deserialize_with = "de_duration")]
     pub(crate) sse_keepalive: Duration,
     response_max_bytes: usize,
+    /// How long the budget account of an agent session may go untouched before it is closed.
+    #[serde(deserialize_with = "de_duration")]
+    session_ttl: Duration,
 }
 
 impl Default for A2aSection {
@@ -3744,6 +3747,7 @@ impl Default for A2aSection {
             forward_timeout: AgentCallConfig::default().forward_timeout,
             sse_keepalive: Duration::from_secs(15),
             response_max_bytes: A2aLimits::default().response_bytes,
+            session_ttl: Duration::from_secs(DEFAULT_A2A_SESSION_TTL_SECONDS),
         }
     }
 }
@@ -3767,7 +3771,17 @@ impl A2aSection {
             self.response_max_bytes,
             MIN_A2A_RESPONSE_BYTES,
             MAX_A2A_RESPONSE_BYTES,
+        )?;
+        within(
+            "a2a.session_ttl",
+            self.session_ttl.as_secs(),
+            MIN_A2A_SESSION_TTL_SECONDS,
+            MAX_A2A_SESSION_TTL_SECONDS,
         )
+    }
+
+    pub(crate) fn session_ttl(&self) -> Duration {
+        self.session_ttl
     }
 
     pub(crate) fn call_config(&self) -> AgentCallConfig {
@@ -3790,6 +3804,10 @@ const MAX_A2A_FORWARD_SECONDS: u64 = 3600;
 const MAX_A2A_KEEPALIVE_SECONDS: u64 = 300;
 const MIN_A2A_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_A2A_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
+/// The legacy per-session budget counter expired after one hour.
+const DEFAULT_A2A_SESSION_TTL_SECONDS: u64 = 3600;
+const MIN_A2A_SESSION_TTL_SECONDS: u64 = 60;
+const MAX_A2A_SESSION_TTL_SECONDS: u64 = 30 * 86_400;
 
 /// `[harness]` (plan P9 Task 25, design §8.23.6): how the gateway reaches the sandbox runner. Without
 /// `runner_url` there is no runner, so the harness API is not mounted and no session is reaped.

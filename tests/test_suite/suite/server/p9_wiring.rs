@@ -119,7 +119,7 @@ async fn startup_logs_the_effective_pdf_extraction_settings() {
 #[serial(pg_heavy)]
 async fn prompts_keys_outside_their_range_or_unknown_exit_2_with_the_key_path_only() {
     let fx = Fixture::new("server_p9_prompts_check");
-    let cases: [(&str, toml::Value); 6] = [
+    let cases: [(&str, toml::Value); 8] = [
         ("prompts.sync_interval", "29s".into()),
         ("prompts.sync_interval", "25h".into()),
         ("prompts.max_instructions", 999.into()),
@@ -348,6 +348,8 @@ async fn a2a_keys_outside_their_range_or_unknown_exit_2_with_the_key_path_only()
         ("a2a.sse_keepalive", "10m".into()),
         ("a2a.response_max_bytes", 1024.into()),
         ("a2a.response_max_bytes", (1_i64 << 40).into()),
+        ("a2a.session_ttl", "30s".into()),
+        ("a2a.session_ttl", "31d".into()),
     ];
     for (n, (key, value)) in cases.into_iter().enumerate() {
         let (code, stderr) = check_config(
@@ -373,10 +375,12 @@ async fn a2a_boundary_values_are_accepted() {
     set(&mut config, "a2a.forward_timeout", "1s".into());
     set(&mut config, "a2a.sse_keepalive", "1s".into());
     set(&mut config, "a2a.response_max_bytes", (1_i64 << 20).into());
+    set(&mut config, "a2a.session_ttl", "1m".into());
     let (code, stderr) = check_config("server_p9_a2a_low", &toml::to_string(&config).unwrap());
     assert_eq!(code, Some(0), "{stderr}");
     set(&mut config, "a2a.forward_timeout", "1h".into());
     set(&mut config, "a2a.sse_keepalive", "5m".into());
+    set(&mut config, "a2a.session_ttl", "30d".into());
     set(
         &mut config,
         "a2a.response_max_bytes",

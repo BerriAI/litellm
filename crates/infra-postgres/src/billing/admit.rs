@@ -563,31 +563,17 @@ async fn reserve(
     insert_accounts(tx, &accounts).await.map_err(persistence)?;
     let ids: Vec<Uuid> = accounts.keys().copied().collect();
     n.sent_lock();
-    let rows = sqlx::query!(
-        "SELECT id, hard_limit, soft_limit, policy_version, settled, reserved, adjustments
-           FROM budget_accounts WHERE id = ANY($1) ORDER BY id FOR UPDATE",
-        &ids
-    )
-    .fetch_all(&mut **tx)
-    .await
-    .map_err(persistence)?;
+    let mut locked = lock_accounts(tx, &ids).await?;
     n.lock_acquired();
-    let locked: BTreeMap<Uuid, Locked> = rows
-        .into_iter()
-        .map(|row| {
-            (
-                row.id,
-                Locked {
-                    hard_limit: row.hard_limit,
-                    soft_limit: row.soft_limit,
-                    policy_version: row.policy_version,
-                    settled: row.settled,
-                    reserved: row.reserved,
-                    adjustments: row.adjustments,
-                },
-            )
-        })
-        .collect();
+    if locked.len() != ids.len() {
+        // The reclaim of an idle agent session account deleted a row `insert_accounts` found
+        // present; no reservation can exist on it, so the account is created again, empty.
+        n.sent();
+        insert_accounts(tx, &accounts).await.map_err(persistence)?;
+        n.sent_lock();
+        locked = lock_accounts(tx, &ids).await?;
+        n.lock_acquired();
+    }
     for (load, id) in loads.iter().zip(&scope_accounts) {
         let row = locked
             .get(id)
@@ -610,6 +596,37 @@ async fn reserve(
     n.sent();
     write_reservations(tx, &accounts, &locked).await?;
     Ok(())
+}
+
+/// S3: locks the existing rows of `ids` in id order.
+async fn lock_accounts(
+    tx: &mut Transaction<'static, Postgres>,
+    ids: &[Uuid],
+) -> Result<BTreeMap<Uuid, Locked>, AdmitError> {
+    let rows = sqlx::query!(
+        "SELECT id, hard_limit, soft_limit, policy_version, settled, reserved, adjustments
+           FROM budget_accounts WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+        ids
+    )
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(persistence)?;
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            (
+                row.id,
+                Locked {
+                    hard_limit: row.hard_limit,
+                    soft_limit: row.soft_limit,
+                    policy_version: row.policy_version,
+                    settled: row.settled,
+                    reserved: row.reserved,
+                    adjustments: row.adjustments,
+                },
+            )
+        })
+        .collect())
 }
 
 /// S2: the batch's account rows, inserted in id order with the snapshot's limit copies; existing

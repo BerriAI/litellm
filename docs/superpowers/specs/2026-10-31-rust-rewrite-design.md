@@ -3183,6 +3183,7 @@ Codex 的典型用法是客户端 `store=false` 并自己携带包含 `encrypted
 | billing 归档 | 每日 | 超过围栏期限的 operation 移入 `billing_operations_archive`（§8.7.1） |
 | 导出产物清理 | 每日 | 删除 7 天前的 `spend_export_chunks`；telemetry 报告、autorouter baseline、smart router rollup 的保留期清理 |
 | 平台数据保留 `platform_retention` | 每日 03:45 UTC，`admin_only` 选主 | autorouter baseline 的 observations 与无 observation 的 comparisons、smart router rollup 的已折叠事件标记按保留期删除（`[retention] autorouter_baseline_days`、`smart_rollup_event_days`，默认 30 天，至少 1；标记保留期不得短于 `integrations.event_log_retention`，否则重放的事件会被再折叠一次）；删除事务以 fence 开头，rollup 行本身永久保留。telemetry 报告尚无表，不在其中 |
+| agent 会话预算回收 `agent_session_budget_reclaim` | 每分钟，`admin_only` 选主 | 删除空闲超过 `[a2a] session_ttl`（默认 1 小时，60 秒至 30 天）且无 held 预占的 `agent_session` 预算账户及其已结清预占与调整；事务以 fence 开头，按最久未动的账户顺序加行锁并跳过被占用的行。**[实现期回写 2026-12-04，按 Python 参考，待用户复核]**（§8.23.7 D-S1 的回收机制） |
 | 延迟 crypto-shred `dek_crypto_shred` | 每小时 | 已删除且责任结清的 team 的 DEK（§6.1），前提是无未决 operation 且托管资源已全部 `deleted` 或 `orphaned`（§8.18.6.7）；**[实现期回写]** 效果行在 `deferred_effects`，与级联同事务写入，单事务检查并销毁，见 §6.1 回写；组织私有凭证的销毁未实现 |
 | 实例心跳清理 | 每分钟 | 移除过期的 `instance_heartbeats` |
 | 外部配置同步 `prompt_external_sync` | 按配置（`[prompts] sync_interval`，默认 5 分钟），`admin_only` 选主 | prompt 外部源（GitLab、Bitbucket，§8.23.1）的跟踪 ref 同步；MCP server 与 search tools 属于配置快照，不需要重载任务 |
@@ -5916,7 +5917,7 @@ discover：`POST /admin/v1/agents/discover`，需要 `platform_admin` 或 `org_a
 **实现回写（E-P9T30b，session 限额与 agent 归因）**
 - session 取自请求头 `x-litellm-session-id`，否则 `params.metadata.session_id`（最长 128 字符、无控制字符，否则视为没有）。agent 的 `limit_policy.max_budget_per_session` 与 `max_iterations`（无法解析的值使调用被拒，500，不放行）决定会话限额；没有 session id 或 agent 未设会话限额的调用不增加 session 作用域。准入新增 `AdmissionService::admit_session` 与 `SessionLimits`：先对 `{org}:{session}` 计一次迭代（`RateLimiter::incr_iterations`，失败的请求也计，第 max+1 次 429，限流器不可用时 503 拒绝），再把 `agent_session` 硬预算（周期 `Total`，账户键 `{org}:{session}`）并入预占作用域，预算无法计界时按硬预算拒绝。会话预算拒绝仍是 402，错误码由 `AdmissionFailure::code()` 按作用域种类给出 `session_budget_exceeded`。
 - 归因：`UsageEvent` 增加 `agent_actor_id`、`agent_target_id`、`agent_billing_id`（`serde(default)`），`EventMeta.agent` 经 `settle.rs` 写入 `spend_events` 同名列（DDL 列早已存在，未改 `schema.sql`），`billing` 为 actor，没有时为 target。当前 `Principal` 不带 agent key 的 agent id，所以 actor 为空，`target` 与 `billing` 为被调用的 agent；agent key 随 P9 Task 31。
-- 顺延：会话预算账户在空闲 `session_ttl` 后关闭（账户为 `Total` 周期，没有清理任务，需要 budget 账户回收机制），迭代计数键的 TTL 沿用限流器的实现。
+- 会话预算账户的回收（原顺延项）**[实现期回写 2026-12-04，按 Python 参考，待用户复核]**：旧系统的会话计数在 Redis 键 TTL 1 小时后消失（`max_budget_per_session_limiter.py`），会话从零重新计。回收即对等这一点：`[a2a] session_ttl`（默认 3600 秒，60 秒至 30 天）内没有预占、结算或调整触及的 `agent_session` 账户，被 `agent_session_budget_reclaim` 任务（每分钟，`admin_only`，fence）连同其 settled/released 预占行与调整一并删除；同一 session id 之后再来的调用在准入时建立新账户。仍有 held 预占（含 0 金额）的账户不回收：其 operation 经计费状态机结算或释放恰一次，这会再次触及账户，下一轮才可能回收，所以回收本身不释放任何预占，也就不会重复释放。选取与删除分两条语句：第一条 `FOR UPDATE SKIP LOCKED` 锁账户（与准入、结算写账户前取的是同一把锁），第二条在持锁后重新判断 held 预占。准入在 `INSERT ... ON CONFLICT DO NOTHING` 与加锁之间若碰上账户被回收（行已消失），在同一事务内重建后再加锁一次，所以回收与新一轮调用并发时，调用不失败、预占只记一次。迭代计数键的 TTL 沿用限流器的实现。
 
 **实现回写（E-P9T30，安全复审后的修正）**
 - push 回调检查改为只读固定位置：`params` 与 `params.configuration` 下的 `pushNotificationConfig` 与 `taskPushNotificationConfig`，配置集合时再检查 `params` 自身的 `url`；`message/send` 与 `message/stream` 同样检查，消息 part 里的 `url` 是数据，不检查。配置不是对象或 `url` 不是字符串一律拒绝，不再按深度静默跳过。
