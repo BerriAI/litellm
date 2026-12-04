@@ -1328,6 +1328,7 @@ async fn start(
             &inference.services,
             &inference.edge,
             search_providers,
+            cfg.search.retry(),
         )
         .merge(plane.routes)
         .merge(p9_wiring::trace_routes(
