@@ -13,11 +13,12 @@ use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::cost::bound::GUARDRAIL_OUTPUT_CHARS_PER_TOKEN;
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::DriverFailure;
+use litellm_domain::guardrails::input::InlineImage;
 use litellm_domain::guardrails::verdict::Verdict;
 use litellm_infra_guardrails_core::StaticGuardrailRegistry;
 use litellm_ports::guardrail::{
-    Capabilities, DecideReply, EmbedReply, GuardrailCx, GuardrailDriver, Metering, ModeSet,
-    ModelCallError, PredicateQuestion, ResolvedGuardrail,
+    Capabilities, DecideReply, EmbedReply, GuardrailCx, GuardrailDriver, ImageCallRequest,
+    Metering, ModeSet, ModelCallError, ModelCallReply, PredicateQuestion, ResolvedGuardrail,
 };
 use litellm_ports::integration::ConfigError;
 use litellm_test_suite::tenant::{GroupPolicy, GuardrailFixture, InstanceSpec};
@@ -26,7 +27,7 @@ use super::binder::{body, publish_all, reached_upstream, serving, wire};
 use crate::app::admission::e2e::Setup;
 use crate::app::inference::attached::call;
 use crate::app::inference::images::{locked, media_group};
-use crate::app::inference::rig::{Rig, STUB_EMBED, TOKENS_PER_INPUT, closed_base};
+use crate::app::inference::rig::{Rig, STUB, STUB_EMBED, TOKENS_PER_INPUT, closed_base};
 use crate::support::bounded;
 use litellm_infra_postgres::ids::to_uuid;
 
@@ -37,11 +38,14 @@ const DECISIONS_MODEL: &str = "perplexity/pplx-decider-v1.2";
 enum Reply {
     Embed(Result<EmbedReply, ModelCallError>),
     Decide(Result<DecideReply, ModelCallError>),
+    Image(Result<ModelCallReply, ModelCallError>),
 }
 
 enum Ask {
     Embed(Vec<&'static str>),
     Decide(&'static str, Vec<&'static str>),
+    /// One image (its base64 payload) put to the `vision` group.
+    Image(&'static str),
 }
 
 struct ModelProbe {
@@ -99,6 +103,18 @@ impl GuardrailDriver for ModelProbe {
                                     instructions: format!("is it {name}?"),
                                 })
                                 .collect(),
+                        )
+                        .await,
+                ),
+                Ask::Image(base64) => Reply::Image(
+                    cx.models
+                        .call_with_images(
+                            "vision",
+                            ImageCallRequest {
+                                system: Some("Describe the image in detail.".to_owned()),
+                                images: InlineImage::new("image/png", base64).into_iter().collect(),
+                                max_output_tokens: None,
+                            },
                         )
                         .await,
                 ),
@@ -160,6 +176,10 @@ async fn through_the_pipeline(case: &str, ask: Ask, tweak: impl FnOnce(&Rig)) ->
     rig.deployment(emb, STUB_EMBED, closed_base(), EMBED_MODEL)
         .await;
     media_group(&mut rig, "dec", DECISIONS_MODEL, 1).await;
+    let vision = rig
+        .group("vision", ModelGroupKind::Exact, GroupPolicy::default())
+        .await;
+    rig.deployment(vision, STUB, closed_base(), "gpt-4o").await;
     tweak(&rig);
     let replies = Arc::new(Mutex::new(Vec::new()));
     let registry = StaticGuardrailRegistry::new()
@@ -336,6 +356,36 @@ async fn a_decisions_call_is_a_billed_child_and_answers_each_question_by_name() 
             for name in ["urgent", "angry"] {
                 assert!(rendered.contains(name), "{name} is asked: {rendered}");
             }
+        }
+        assert_eq!(system_children(&run).await, 1);
+        run.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_image_call_is_a_billed_child_and_the_image_reaches_the_model_as_a_data_url() {
+    bounded(async {
+        let run = through_the_pipeline("mc_image", Ask::Image("QUJD"), |_| {}).await;
+        {
+            let replies = run.replies.lock().unwrap_or_else(PoisonError::into_inner);
+            let [Reply::Image(Ok(_))] = replies.as_slice() else {
+                panic!("one description was expected: {replies:?}");
+            };
+        }
+        {
+            let seen = run.rig.stub.seen.lock().unwrap();
+            let described: Vec<String> = seen
+                .iter()
+                .map(|request| format!("{request:?}"))
+                .filter(|rendered| rendered.contains("data:image/png;base64,QUJD"))
+                .collect();
+            assert_eq!(described.len(), 1, "one call carried the image: {seen:?}");
+            assert!(
+                described[0].contains("Describe the image in detail."),
+                "{}",
+                described[0]
+            );
         }
         assert_eq!(system_children(&run).await, 1);
         run.rig.close().await;

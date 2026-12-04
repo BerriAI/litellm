@@ -10,7 +10,7 @@ use futures_util::future::BoxFuture;
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::DriverFailure;
 use litellm_domain::guardrails::input::{
-    Direction, GuardrailInput, RequestFacts, TextPath, TextRef,
+    Direction, GuardrailInput, ImageRef, InlineImage, RequestFacts, TextPath, TextRef,
 };
 use litellm_domain::guardrails::verdict::Verdict;
 use litellm_domain::ids::{GuardrailId, ModelGroupId};
@@ -689,4 +689,187 @@ async fn a_request_that_needs_more_calls_than_the_bound_makes_none() {
         let cfg = guardrail(config, &static_keys());
         assert!(BedrockDriver::new().validate(&cfg).await.is_err());
     }
+}
+
+fn inline(media_type: &str, base64: &str) -> ImageRef {
+    ImageRef {
+        path: TextPath::new("/messages/0/content/1"),
+        media_type: Some(media_type.to_owned()),
+        size_bytes: Some(3),
+        content: InlineImage::new(media_type, base64),
+    }
+}
+
+fn unreadable(media_type: &str) -> ImageRef {
+    ImageRef {
+        content: None,
+        ..inline(media_type, "QUJD")
+    }
+}
+
+fn with_images_declared(vendor: &FakeGuardrailVendor, declared: bool) -> ResolvedGuardrail {
+    let mut config = bedrock_config(vendor);
+    if declared {
+        config["data_categories"] = json!(["images"]);
+    }
+    guardrail(config, &static_keys())
+}
+
+async fn bedrock_images(
+    cfg: &ResolvedGuardrail,
+    vendor: &FakeGuardrailVendor,
+    images: Vec<ImageRef>,
+    units: &UnitMeter,
+) -> Result<Verdict, DriverFailure> {
+    let input = GuardrailInput {
+        direction: Direction::Request,
+        texts: Vec::new(),
+        images,
+        unscannable: Vec::new(),
+        tools: Vec::new(),
+        tool_calls: Vec::new(),
+        structured_messages: None,
+        mcp: None,
+        model: ModelGroupId::new(Ulid::from_parts(1, 1)),
+        stream_holdback_chars: None,
+    };
+    let egress = loopback(vendor);
+    let cx = GuardrailCx {
+        cfg,
+        mode: Mode::PreCall,
+        input: &input,
+        egress: egress.as_ref(),
+        models: &NoModels,
+        request: &RequestFacts::default(),
+        now: jiff::Timestamp::now(),
+        units,
+        vault: &litellm_ports::guardrail::PiiVault::default(),
+    };
+    BedrockDriver::new().check(&cx).await
+}
+
+#[tokio::test]
+async fn an_image_of_an_instance_that_declares_images_is_sent_as_an_image_block() {
+    let vendor = FakeGuardrailVendor::start().await.unwrap();
+    vendor.always(Behavior::Json(json!({
+        "action": "NONE",
+        "usage": { "contentPolicyImageUnits": 2 }
+    })));
+    let cfg = with_images_declared(&vendor, true);
+    let meter = UnitMeter::default();
+    let verdict = bedrock_images(
+        &cfg,
+        &vendor,
+        vec![inline("image/png", "QUJD"), inline("IMAGE/JPEG", "REVG")],
+        &meter,
+    )
+    .await;
+    assert!(matches!(verdict, Ok(Verdict::Allow)), "{verdict:?}");
+    let sent = vendor.requests();
+    assert_eq!(sent.len(), 1, "two images fit one call");
+    let body: Value = serde_json::from_slice(&sent[0].body).unwrap();
+    assert_eq!(body["source"], "INPUT");
+    assert_eq!(
+        body["content"],
+        json!([
+            { "image": { "format": "png", "source": { "bytes": "QUJD" } } },
+            { "image": { "format": "jpeg", "source": { "bytes": "REVG" } } },
+        ])
+    );
+    let units = meter.take();
+    assert_eq!(
+        units
+            .iter()
+            .find(|(unit, _)| unit.as_str() == "contentPolicyImageUnits")
+            .map(|(_, count)| *count),
+        Some(2),
+        "the image units the vendor billed are reported"
+    );
+}
+
+#[tokio::test]
+async fn more_than_twenty_images_are_sent_in_calls_of_twenty() {
+    let vendor = FakeGuardrailVendor::start().await.unwrap();
+    vendor.always(Behavior::Json(json!({ "action": "NONE" })));
+    let cfg = with_images_declared(&vendor, true);
+    let images = (0..25).map(|_| inline("image/png", "QUJD")).collect();
+    let verdict = bedrock_images(&cfg, &vendor, images, &UnitMeter::default()).await;
+    assert!(matches!(verdict, Ok(Verdict::Allow)), "{verdict:?}");
+    let counts: Vec<usize> = vendor
+        .requests()
+        .iter()
+        .map(|call| {
+            let body: Value = serde_json::from_slice(&call.body).unwrap();
+            body["content"].as_array().unwrap().len()
+        })
+        .collect();
+    assert_eq!(counts, vec![20, 5], "every image is sent once");
+}
+
+#[tokio::test]
+async fn an_intervention_on_an_image_blocks_even_when_it_only_anonymized() {
+    let vendor = FakeGuardrailVendor::start().await.unwrap();
+    vendor.always(Behavior::Json(json!({
+        "action": "GUARDRAIL_INTERVENED",
+        "assessments": [{ "sensitiveInformationPolicy": { "piiEntities": [
+            { "type": "EMAIL", "action": "ANONYMIZED" }] } }],
+        "outputs": [{ "text": "x" }]
+    })));
+    let cfg = with_images_declared(&vendor, true);
+    let verdict = bedrock_images(
+        &cfg,
+        &vendor,
+        vec![inline("image/png", "QUJD")],
+        &UnitMeter::default(),
+    )
+    .await;
+    assert!(matches!(verdict, Ok(Verdict::Block(_))), "{verdict:?}");
+}
+
+#[tokio::test]
+async fn an_image_that_cannot_be_shown_to_the_vendor_fails_closed_without_a_call() {
+    let cases = [
+        (
+            "the instance does not declare the images category",
+            false,
+            vec![inline("image/png", "QUJD")],
+        ),
+        (
+            "the request does not carry the bytes inline",
+            true,
+            vec![unreadable("image/png")],
+        ),
+        (
+            "a format the API does not take",
+            true,
+            vec![inline("image/webp", "QUJD")],
+        ),
+        (
+            "one unreadable image among readable ones",
+            true,
+            vec![inline("image/png", "QUJD"), unreadable("image/jpeg")],
+        ),
+    ];
+    for (name, declared, images) in cases {
+        let vendor = FakeGuardrailVendor::start().await.unwrap();
+        vendor.always(Behavior::Json(json!({ "action": "NONE" })));
+        let cfg = with_images_declared(&vendor, declared);
+        let verdict = bedrock_images(&cfg, &vendor, images, &UnitMeter::default()).await;
+        assert_eq!(verdict.unwrap_err(), DriverFailure::Error, "{name}");
+        assert!(vendor.requests().is_empty(), "{name}: nothing was sent");
+    }
+}
+
+#[tokio::test]
+async fn images_beyond_the_calls_an_instance_may_make_fail_closed_before_the_first_call() {
+    let vendor = FakeGuardrailVendor::start().await.unwrap();
+    vendor.always(Behavior::Json(json!({ "action": "NONE" })));
+    let mut config = bedrock_config(&vendor);
+    config["data_categories"] = json!(["images"]);
+    config["max_calls_per_request"] = json!(1);
+    let cfg = guardrail(config, &static_keys());
+    let images = (0..21).map(|_| inline("image/png", "QUJD")).collect();
+    let verdict = bedrock_images(&cfg, &vendor, images, &UnitMeter::default()).await;
+    assert_eq!(verdict.unwrap_err(), DriverFailure::Error);
+    assert!(vendor.requests().is_empty());
 }
