@@ -2823,7 +2823,7 @@ def completion_cost(
                     cache_read_input_tokens=cache_read_input_tokens,
                     usage_object=cost_per_token_usage_object
                     if completion_response is not None
-                    else _estimated_prompt_usage(model, messages, prompt_tokens or 0, completion_tokens or 0),
+                    else _estimated_prompt_usage(candidate_model, messages, prompt_tokens or 0, completion_tokens or 0),
                     call_type=call_type,
                     audio_transcription_file_duration=audio_transcription_file_duration,
                     rerank_billed_units=rerank_billed_units,
@@ -3150,7 +3150,7 @@ def _request_api_base(litellm_logging_obj: LitellmLoggingObject | None, response
 
 
 def _estimated_prompt_usage(
-    model: str, messages: Sequence[object], prompt_tokens: int, completion_tokens: int
+    model: str | None, messages: Sequence[object], prompt_tokens: int, completion_tokens: int
 ) -> Usage | None:
     audio_tokens: Final = input_audio_tokens(model, messages)
     if audio_tokens == 0:

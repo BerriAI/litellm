@@ -2001,7 +2001,7 @@ def input_audio_durations(messages: object) -> tuple[float, ...]:
     return tuple(seconds for seconds in durations if seconds is not None)
 
 
-def input_audio_tokens(model: str, messages: object) -> int:
+def input_audio_tokens(model: str | None, messages: object) -> int:
     """The part of ``token_counter(model=model, messages=messages)`` that counts the messages' ``input_audio`` clips."""
     if litellm.disable_token_counter is True:
         return 0
@@ -2026,36 +2026,36 @@ def input_audio_rate_delta(durations: Sequence[float], models: Sequence[str]) ->
 
 
 def _input_audio_blocks(messages: object) -> Iterator[Mapping[str, object]]:
-    parts: Final = chain.from_iterable(map(_message_parts, as_object_list(messages) or ()))
-    blocks: Final = (as_str_mapping(part) for part, _ in parts)
-    return (block for block in blocks if block is not None and block.get("type") == "input_audio")
+    return (block for block in _counted_blocks(messages) if block.get("type") == "input_audio")
 
 
 def _inline_pdf_data_urls(messages: object) -> Iterator[str]:
     """Each inline PDF the message counter prices, once per occurrence, read through the content the counter reads.
     A container inside itself is skipped, and the same document repeated elsewhere counts every time."""
+    data_urls: Final = map(_inline_pdf_data_url, _counted_blocks(messages))
+    return (data_url for data_url in data_urls if data_url is not None)
+
+
+def _counted_blocks(messages: object) -> Iterator[Mapping[str, object]]:
     pending: Final[list[tuple[object, frozenset[int]]]] = list(  # mutable-ok: traversal stack, recursion is banned
         chain.from_iterable(map(_message_parts, as_object_list(messages) or ()))
     )
     while pending:
         node, ancestors = pending.pop()
-        data_url, children = _inline_pdf_visit(node, ancestors)
-        if data_url is not None:
-            yield data_url
+        block, children = _counted_visit(node, ancestors)
+        if block is not None:
+            yield block
         pending.extend(children)
 
 
-def _inline_pdf_visit(
+def _counted_visit(
     node: object, ancestors: frozenset[int]
-) -> tuple[str | None, tuple[tuple[object, frozenset[int]], ...]]:
+) -> tuple[Mapping[str, object] | None, tuple[tuple[object, frozenset[int]], ...]]:
     fields: Final = as_str_mapping(node)
     if fields is None or id(node) in ancestors:
         return None, ()
-    data_url: Final = _inline_pdf_data_url(fields)
-    if data_url is not None:
-        return data_url, ()
     lineage: Final = ancestors | {id(node)}
-    return None, tuple((child, lineage) for child in _counted_children(fields))
+    return fields, tuple((child, lineage) for child in _counted_children(fields))
 
 
 def _message_parts(message: object) -> Iterator[tuple[object, frozenset[int]]]:
@@ -2097,6 +2097,8 @@ def _count_document_tokens(
     use_default_image_token_count: bool,
     default_token_count: int | None,
     pdf_pricing: PdfPagePricing = "claude",
+    *,
+    media_models: Sequence[str] = (),
 ) -> int:
     source: Final = document["source"]
     metadata_tokens: Final = sum(
@@ -2109,7 +2111,12 @@ def _count_document_tokens(
         if isinstance(content, str):
             return metadata_tokens + count_function(content)
         return metadata_tokens + _count_content_list(
-            count_function, content, use_default_image_token_count, default_token_count, pdf_pricing
+            count_function,
+            content,
+            use_default_image_token_count,
+            default_token_count,
+            pdf_pricing,
+            media_models=media_models,
         )
     return metadata_tokens + _count_opaque_document_tokens(
         _anthropic_image_source_data(source), count_function, use_default_image_token_count, pdf_pricing
@@ -2173,6 +2180,7 @@ def _count_anthropic_content(
     pdf_pricing: PdfPagePricing = "claude",
     *,
     _content_depth: int = 0,
+    media_models: Sequence[str] = (),
 ) -> int:
     """
     Count tokens in Anthropic-specific content blocks (tool_use, tool_result, etc.).
@@ -2189,6 +2197,7 @@ def _count_anthropic_content(
             use_default_image_token_count,
             default_token_count,
             pdf_pricing,
+            media_models=media_models,
         )
     server_fields: Final = _ANTHROPIC_SERVER_TOOL_FIELDS.get(content_type) if isinstance(content_type, str) else None
     fields: Final[Mapping[str, object]] = (
@@ -2217,6 +2226,7 @@ def _count_anthropic_content(
                     use_default_image_token_count,
                     default_token_count,
                     pdf_pricing,
+                    media_models=media_models,
                 )
             elif isinstance(field_value, dict):
                 if (
@@ -2231,6 +2241,7 @@ def _count_anthropic_content(
                         default_token_count,
                         pdf_pricing,
                         _content_depth=_content_depth + 1,
+                        media_models=media_models,
                     )
                 else:
                     tokens += count_function(str(field_value))
@@ -2344,6 +2355,7 @@ def _count_content_list(
                     use_default_image_token_count,
                     default_token_count,
                     pdf_pricing,
+                    media_models=media_models,
                 )
             elif c["type"] == "file":
                 num_tokens += _count_file_tokens(
@@ -2361,6 +2373,7 @@ def _count_content_list(
                     use_default_image_token_count,
                     default_token_count,
                     pdf_pricing,
+                    media_models=media_models,
                 )
             elif c["type"] == "tool_reference":
                 num_tokens += _count_tool_reference_block(c, count_function)

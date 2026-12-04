@@ -11816,6 +11816,53 @@ def test_predictive_cost_prices_input_audio_at_the_audio_token_rate(
     )
 
 
+def _spoken_alone(clip: Mapping[str, object]) -> Mapping[str, object]:
+    return clip
+
+
+def _spoken_in_tool_result(clip: Mapping[str, object]) -> Mapping[str, object]:
+    return {"type": "tool_result", "tool_use_id": "toolu_01", "content": [clip]}
+
+
+@pytest.mark.parametrize(
+    ("model", "provider", "place"),
+    [
+        ("openrouter/google/gemini-cc-spoken-question", "openrouter", _spoken_alone),
+        ("gemini/gemini-cc-spoken-question", "gemini", _spoken_in_tool_result),
+    ],
+)
+def test_predictive_cost_prices_all_gemini_input_audio_at_the_audio_token_rate(
+    _local_model_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    provider: str,
+    place: Callable[[Mapping[str, object]], Mapping[str, object]],
+) -> None:
+    audio_rate: Final = 1e-4
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {
+            "litellm_provider": provider,
+            "mode": "chat",
+            "input_cost_per_token": 1e-6,
+            "output_cost_per_token": 2e-6,
+            "input_cost_per_audio_token": audio_rate,
+        },
+    )
+    question: Final = {"type": "text", "text": "What does the audio say?"}
+    clip: Final = {"type": "input_audio", "input_audio": {"data": _silent_wav_base64(2), "format": "wav"}}
+    spoken: Final = [{"role": "user", "content": [question, place(clip)]}]
+    text_only: Final = [{"role": "user", "content": [question]}]
+
+    audio_cost: Final = completion_cost(model=model, messages=spoken) - completion_cost(model=model, messages=text_only)
+
+    assert audio_cost == pytest.approx(
+        (litellm.token_counter(model=model, messages=spoken) - litellm.token_counter(model=model, messages=text_only))
+        * audio_rate
+    )
+
+
 def test_predictive_cost_leaves_input_audio_uncounted_when_the_token_counter_is_disabled(
     _local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:

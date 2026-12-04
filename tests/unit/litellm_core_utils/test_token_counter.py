@@ -4379,6 +4379,28 @@ def _wav_clip(seconds: int) -> str:
     return base64.b64encode(buffer.getvalue()).decode()
 
 
+def _in_tool_result(block: Mapping[str, object]) -> Mapping[str, object]:
+    return {"type": "tool_result", "tool_use_id": "toolu_01", "content": [block]}
+
+
+def _in_document(block: Mapping[str, object]) -> Mapping[str, object]:
+    return {"type": "document", "source": {"type": "content", "content": [block]}}
+
+
+@pytest.mark.parametrize("nest", [_in_tool_result, _in_document])
+def test_token_counter_counts_nested_input_audio_at_the_model_audio_rate(
+    nest: Callable[[Mapping[str, object]], Mapping[str, object]],
+) -> None:
+    model: Final = "gemini/gemini-3.8-flash"
+    clip: Final = {"type": "input_audio", "input_audio": {"data": _wav_clip(30), "format": "wav"}}
+    prompt: Final = {"type": "text", "text": "Transcribe this recording."}
+
+    nested: Final = token_counter_new(model=model, messages=[{"role": "user", "content": [prompt, nest(clip)]}])
+    top_level: Final = token_counter_new(model=model, messages=[{"role": "user", "content": [prompt, clip]}])
+
+    assert nested == top_level
+
+
 def test_trim_messages_drops_an_older_audio_turn_that_no_longer_fits():
     history: Final = [
         {
