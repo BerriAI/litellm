@@ -265,8 +265,8 @@ class _UsageAccumulator:
 
     def add(self, rows: Sequence[_UsageRow]) -> None:
         for row in rows:
-            key = (row.kind, row.label)
-            previous = self.rows.get(key)
+            key: Final = (row.kind, row.label)
+            previous: Final = self.rows.get(key)
             if previous is not None:
                 self.rows[key] = row.model_copy(update={"requests": previous.requests + row.requests})
             elif len(self.rows) < _YEAR_GROUPS or row.kind == "day":
@@ -313,8 +313,8 @@ async def _load_summary(database: PrismaClient, year: int) -> tuple[str, int]:
     try:
         async with timeout(_REFRESH_SECONDS):
             for month in range(1, 13):
-                start = date(year, month, 1)
-                end = date(year, month, monthrange(year, month)[1])
+                start: Final = date(year, month, 1)
+                end: Final = date(year, month, monthrange(year, month)[1])
                 if not await _merge_chunk(database, start, end, merged):
                     merged.partial = True
     except _AsyncTimeoutError:

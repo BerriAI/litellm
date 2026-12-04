@@ -171,35 +171,61 @@ describe("LiteLLM Wrapped", () => {
     expect(wrapped).not.toHaveBeenCalled();
   });
 
-  it("does not show a recap when the gateway has no usage", async () => {
-    const { wrapped } = proxy({ usage: null });
+  it("requests the recap only after the admin opens Wrapped", async () => {
+    const { wrapped } = proxy();
+    const user = userEvent.setup();
     renderWithProviders(dashboard());
 
-    await waitFor(() => expect(wrapped).toHaveBeenCalledOnce());
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-    expect(screen.queryByRole("region", { name: announcementName })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "LiteLLM Wrapped" })).not.toBeInTheDocument();
+    const banner = await screen.findByRole("region", { name: announcementName });
+    await user.click(await screen.findByRole("button", { name: "Notifications, 2 unread" }));
+    expect(screen.getByRole("article", { name: announcementName })).toBeInTheDocument();
+    expect(wrapped).not.toHaveBeenCalled();
+
+    await user.click(within(banner).getByRole("button", { name: "Open Wrapped" }));
+    expect(await screen.findByText("custom-model")).toBeInTheDocument();
+    expect(wrapped).toHaveBeenCalledOnce();
   });
 
-  it("shows preparing without adding an unread announcement until the recap is ready", async () => {
+  it("tells the admin when the gateway has no usage", async () => {
+    proxy({ usage: null });
     const user = userEvent.setup();
-    const { wrapped } = proxy({ usage: { status: "preparing" } });
-    const first = renderWithProviders(dashboard());
-
-    expect(await screen.findByRole("button", { name: "Preparing your recap" })).toBeDisabled();
-    expect(screen.queryByRole("region", { name: announcementName })).not.toBeInTheDocument();
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Notifications, 1 unread" }));
-    expect(
-      within(screen.getByRole("dialog", { name: "Notifications" })).getByRole("button", {
-        name: "Preparing your recap",
-      }),
-    ).toBeDisabled();
-    first.unmount();
-    wrapped.mockImplementation(() => Response.json(summary));
     renderWithProviders(dashboard());
 
-    expect(await screen.findByRole("button", { name: "Notifications, 2 unread" })).toBeInTheDocument();
-    expect(screen.queryByRole("dialog", { name: dialogName })).not.toBeInTheDocument();
+    await user.click(await screen.findByRole("button", { name: "LiteLLM Wrapped" }));
+    const dialog = await screen.findByRole("dialog", { name: dialogName });
+    expect(await within(dialog).findByText("No usage recorded for this year yet.")).toBeInTheDocument();
+    expect(within(dialog).queryByRole("button", { name: "Download PNG" })).not.toBeInTheDocument();
+  });
+
+  it("tells the admin when the recap could not be built", async () => {
+    proxy({ usage: { status: "partial" } });
+    const user = userEvent.setup();
+    renderWithProviders(dashboard());
+
+    await user.click(await screen.findByRole("button", { name: "LiteLLM Wrapped" }));
+    expect(await screen.findByText("Recap unavailable")).toBeInTheDocument();
+  });
+
+  it("polls a preparing recap only while the dialog is open", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.setSystemTime(new Date("2026-12-03T00:00:00Z"));
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    const { wrapped } = proxy({ usage: { status: "preparing" } });
+    renderWithProviders(dashboard());
+
+    await user.click(await screen.findByRole("button", { name: "LiteLLM Wrapped" }));
+    const dialog = await screen.findByRole("dialog", { name: dialogName });
+    expect(within(dialog).getByText("Preparing your recap")).toBeInTheDocument();
+    await waitFor(() => expect(wrapped).toHaveBeenCalledOnce());
+    await vi.advanceTimersByTimeAsync(5_000);
+    await waitFor(() => expect(wrapped).toHaveBeenCalledTimes(2));
+
+    await user.click(within(dialog).getByRole("button", { name: "Close" }));
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(wrapped).toHaveBeenCalledTimes(2);
+
+    wrapped.mockImplementation(() => Response.json(summary));
+    await user.click(screen.getByRole("button", { name: "LiteLLM Wrapped" }));
+    expect(await screen.findByText("custom-model")).toBeInTheDocument();
   });
 });

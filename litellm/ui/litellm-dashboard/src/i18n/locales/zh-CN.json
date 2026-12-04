@@ -15917,6 +15917,7 @@
       "topModel": "最常用模型",
       "topAgents": "请求数最多的智能体",
       "topClients": "请求数最多的客户端",
+      "empty": "今年尚无使用记录。",
       "preparing": "正在准备您的年度回顾",
       "unavailable": "暂时无法查看年度回顾",
       "partial": "此回顾不完整，部分用量未能纳入。",

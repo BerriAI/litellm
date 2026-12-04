@@ -10,6 +10,7 @@ import { useLatestReleaseInfo } from "@/app/(dashboard)/hooks/latestRelease/useL
 import { markAnnouncementRead, useAnnouncementRead } from "@/app/(dashboard)/hooks/useAnnouncementRead";
 import { getProxyBaseUrl } from "@/components/networking";
 import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { useWorker } from "@/hooks/useWorker";
 import { backgroundFetchClient } from "@/lib/http/api";
 import type { components } from "@/lib/http/schema";
@@ -17,28 +18,21 @@ import { isProxyAdminRole } from "@/utils/roles";
 import monogram from "../../../public/assets/logos/litellm_monogram.svg";
 import { WrappedDialog, type WrappedSummary } from "./WrappedDialog";
 
-export type WrappedAnnouncement = { status: "ready"; year: number; readKey: string; open: () => void };
+export type WrappedAnnouncement = { year: number; readKey: string; open: () => void };
 export type WrappedStatus = components["schemas"]["WrappedStatus"];
 
-const WrappedContext = createContext<WrappedAnnouncement | WrappedStatus | null>(null);
+const WrappedContext = createContext<WrappedAnnouncement | null>(null);
 
 export function useWrappedAnnouncement() {
   return useContext(WrappedContext);
 }
 
 export function WrappedButton() {
-  const state = useWrappedAnnouncement();
+  const announcement = useWrappedAnnouncement();
   const { t } = useTranslation();
-  if (!state) return null;
-  if (state.status !== "ready") {
-    return (
-      <Button variant="outline" disabled>
-        {t(state.status === "preparing" ? "usage.wrapped.preparing" : "usage.wrapped.unavailable")}
-      </Button>
-    );
-  }
+  if (!announcement) return null;
   return (
-    <Button variant="outline" onClick={state.open}>
+    <Button variant="outline" onClick={announcement.open}>
       {t("usage.wrapped.open")}
     </Button>
   );
@@ -46,7 +40,7 @@ export function WrappedButton() {
 
 export function WrappedBanner() {
   const announcement = useWrappedAnnouncement();
-  return announcement?.status === "ready" ? <ReadyWrappedBanner announcement={announcement} /> : null;
+  return announcement ? <ReadyWrappedBanner announcement={announcement} /> : null;
 }
 
 function ReadyWrappedBanner({ announcement }: { announcement: WrappedAnnouncement }) {
@@ -79,84 +73,110 @@ function ReadyWrappedBanner({ announcement }: { announcement: WrappedAnnouncemen
   );
 }
 
-function useWrappedSummary(scope: string | null, connected: boolean) {
-  const year = new Date().getUTCFullYear();
+function useWrappedSummary(scope: string | null, year: number, enabled: boolean) {
   const options = {
     queryKey: ["wrapped", scope, year],
     queryFn: async ({ signal }: { signal: AbortSignal }): Promise<WrappedSummary | WrappedStatus | null> => {
       const { data } = await backgroundFetchClient.GET("/wrapped/summary", { params: { query: { year } }, signal });
       return data ?? null;
     },
-    enabled: scope !== null && connected,
-    refetchOnMount: true,
+    enabled: scope !== null && enabled,
     staleTime: (query: { state: { data?: WrappedSummary | WrappedStatus | null } }) =>
       query.state.data && "status" in query.state.data ? 0 : 5 * 60 * 1000,
-    refetchInterval: (query: { state: { data?: WrappedSummary | WrappedStatus | null; dataUpdateCount: number } }) => {
-      const { data, dataUpdateCount } = query.state;
-      if (!data || !("status" in data)) return false;
-      return data.status === "preparing" && dataUpdateCount < 9 ? 30_000 : false;
+    refetchInterval: (query: { state: { data?: WrappedSummary | WrappedStatus | null } }) => {
+      const { data } = query.state;
+      return data && "status" in data && data.status === "preparing" ? 5_000 : false;
     },
     retry: false,
   } as const;
-  return useQuery(options).data;
+  return useQuery(options);
 }
 
-function useWrappedRecap(accessToken: string | null) {
+function useWrappedAdmin(accessToken: string | null) {
   const { data: user, isError: userError } = useCurrentUser(accessToken);
   const admin = !userError && user && isProxyAdminRole(user.user_role ?? "") ? user : null;
   const adminToken = admin ? accessToken : null;
   const { data: health } = useHealthReadinessDetails(adminToken);
   const { data: release } = useLatestReleaseInfo(adminToken);
   const version = health?.litellm_version;
-  const scope =
-    adminToken && admin?.user_id && version ? JSON.stringify([getProxyBaseUrl(), admin.user_id, version]) : null;
-  const summary = useWrappedSummary(scope, health?.db === "connected");
-  if (!admin || !version) return null;
-  if (!scope || !summary) return null;
-  if ("status" in summary) return summary;
+  if (!admin?.user_id || !version || health?.db !== "connected") return null;
+  const scope = JSON.stringify([getProxyBaseUrl(), admin.user_id, version]);
   return {
+    scope,
     storageKey: `litellm:wrapped:${scope}`,
-    summary,
     version,
     handle: admin.user_email?.split("@")[0] || admin.user_id,
     releaseUrl: release?.version === version ? release.release_url : undefined,
   };
 }
 
+function wrappedStatusLabel(data: WrappedStatus | null | undefined, failed: boolean) {
+  if (failed || data?.status === "partial") return "usage.wrapped.unavailable";
+  return data === null ? "usage.wrapped.empty" : "usage.wrapped.preparing";
+}
+
+function WrappedStatusDialog({
+  year,
+  label,
+  onOpenChange,
+}: {
+  year: number;
+  label: ReturnType<typeof wrappedStatusLabel>;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <Dialog open onOpenChange={onOpenChange}>
+      <DialogContent showCloseButton={false}>
+        <DialogTitle>{t("usage.wrapped.title", { year: String(year) })}</DialogTitle>
+        <DialogDescription role="status">{t(label)}</DialogDescription>
+        <Button variant="outline" onClick={() => onOpenChange(false)}>
+          {t("usage.wrapped.close")}
+        </Button>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 export function WrappedProvider({ accessToken, children }: { accessToken: string | null; children: ReactNode }) {
-  const result = useWrappedRecap(accessToken);
-  const recap = result && "summary" in result ? result : null;
-  const dialogKey = recap ? `${recap.storageKey}:${recap.summary.year}` : null;
+  const admin = useWrappedAdmin(accessToken);
+  const year = new Date().getUTCFullYear();
+  const dialogKey = admin ? `${admin.storageKey}:${year}` : null;
   const [dialog, setDialog] = useState({ key: dialogKey, open: false });
   if (dialog.key !== dialogKey) setDialog({ key: dialogKey, open: false });
+  const open = admin !== null && dialog.key === dialogKey && dialog.open;
+  const { data, isError } = useWrappedSummary(admin?.scope ?? null, year, open);
   const { selectedWorker } = useWorker();
-  const pending = result && "status" in result ? result : null;
-  const announcement: WrappedAnnouncement | WrappedStatus | null = recap
+  const onOpenChange = (next: boolean) => setDialog({ key: dialogKey, open: next });
+  const announcement: WrappedAnnouncement | null = admin
     ? {
-        status: "ready",
-        year: recap.summary.year,
-        readKey: recap.storageKey,
+        year,
+        readKey: admin.storageKey,
         open: () => {
-          markAnnouncementRead(recap.storageKey);
+          markAnnouncementRead(admin.storageKey);
           setDialog({ key: dialogKey, open: true });
         },
       }
-    : pending;
+    : null;
 
   return (
     <WrappedContext.Provider value={announcement}>
       {children}
-      {recap && (
+      {open && data && "year" in data ? (
         <WrappedDialog
           key={dialogKey}
-          open={dialog.key === dialogKey && dialog.open}
-          onOpenChange={(open) => setDialog({ key: dialogKey, open })}
-          summary={recap.summary}
-          version={recap.version}
-          handle={recap.handle}
+          open
+          onOpenChange={onOpenChange}
+          summary={data}
+          version={admin.version}
+          handle={admin.handle}
           gateway={selectedWorker?.name}
-          releaseUrl={recap.releaseUrl}
+          releaseUrl={admin.releaseUrl}
         />
+      ) : (
+        open && (
+          <WrappedStatusDialog year={year} label={wrappedStatusLabel(data, isError)} onOpenChange={onOpenChange} />
+        )
       )}
     </WrappedContext.Provider>
   );

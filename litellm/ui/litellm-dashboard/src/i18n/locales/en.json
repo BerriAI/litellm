@@ -15917,6 +15917,7 @@
       "topModel": "Top model",
       "topAgents": "Top agents by requests",
       "topClients": "Top clients by requests",
+      "empty": "No usage recorded for this year yet.",
       "preparing": "Preparing your recap",
       "unavailable": "Recap unavailable",
       "partial": "Partial recap. Some usage could not be included.",

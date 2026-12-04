@@ -150,9 +150,7 @@ function useBellAnnouncements(
   const announcements = upgrade ? [upgrade, autoRouterAnnouncement()] : [autoRouterAnnouncement()];
   const wrapped = useWrappedAnnouncement();
   const readKeys = announcements.map(({ readKey }) => readKey);
-  const unreadCount = useUnreadAnnouncementCount(
-    wrapped?.status === "ready" ? [...readKeys, wrapped.readKey] : readKeys,
-  );
+  const unreadCount = useUnreadAnnouncementCount(wrapped ? [...readKeys, wrapped.readKey] : readKeys);
   return { announcements, wrapped, unreadCount };
 }
 
@@ -160,15 +158,10 @@ function BellAnnouncements({ announcements, wrapped }: Omit<ReturnType<typeof us
   const { t } = useTranslation();
   return (
     <>
-      {wrapped?.status === "ready" && <WrappedAnnouncementItem announcement={wrapped} />}
-      {wrapped?.status === "preparing" && (
-        <Button variant="outline" disabled>
-          {t("usage.wrapped.preparing")}
-        </Button>
-      )}
+      {wrapped && <WrappedAnnouncementItem announcement={wrapped} />}
       {announcements.map((announcement, index) => (
         <Fragment key={announcement.readKey}>
-          {index > 0 || wrapped?.status === "ready" ? <Separator /> : null}
+          {index > 0 || wrapped ? <Separator /> : null}
           <AnnouncementItem announcement={announcement} />
         </Fragment>
       ))}
