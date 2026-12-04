@@ -30,36 +30,20 @@ pending = [
   "POST /admin/v1/mcp-server-drafts/{id}/oauth/authorize",
   "POST /admin/v1/mcp-server-drafts/{id}/oauth/register",
   "POST /admin/v1/mcp-servers/{id}/oauth-client/register",
-  # Rows that no management route creates (tools, skills, memories, vector stores) or that need a vendor store: the rig has no seed hook for them.
+  # Memories, skills and vector stores: the services need a vendor store, an embedder and a team sealer that the rig does not build (production wiring: `p9_wiring.rs`), and no management route creates their rows.
   "DELETE /admin/v1/memories/{id}",
   "DELETE /admin/v1/skills/{id}",
-  "DELETE /admin/v1/tools/{id}/overrides/{override_id}",
   "DELETE /admin/v1/vector-stores/{id}",
-  "POST /admin/v1/tools/{id}/overrides",
   "PUT /admin/v1/memories/{id}",
   "PUT /admin/v1/skills/{id}/visibility",
-  "PUT /admin/v1/tools/{id}/policy",
   # Per-user provider connections: a credential with per_user_oauth set by SQL, a team data key and the ops rig fake flows.
   "DELETE /admin/v1/me/provider-connections/{credential_name}",
   "POST /admin/v1/me/provider-connections/{credential_name}/poll",
   "POST /admin/v1/me/provider-connections/{credential_name}/start",
-  # Needs a collaborator the sample rig lacks: a pending_claim key (leader job), an uncertain billing operation, a maintenance-mode gateway, a delivery worker for parked entries, a remote catalog or beta-header source, a probe that succeeds, a bitmap upload, a verified SSO session or a second session user, a sandbox runner instance, a non-builtin provider spec, an identity link from a completed login, or the exports route of the integrations router.
-  "DELETE /admin/v1/sandbox-instances/{id}",
-  "DELETE /admin/v1/user-identities/{id}",
-  "POST /admin/v1/billing-imports",
+  # Needs a collaborator the sample rig lacks: an uncertain billing operation with its ledger accounts and a quiesced worker, a remote catalog or beta-header source, a deployment probe that succeeds (the rig probe always fails), or a verified single sign-on session (a local session is answered invalid_token).
   "POST /admin/v1/billing-operations/{id}/resolve",
   "POST /admin/v1/catalog-versions:refresh",
   "POST /admin/v1/catalogs/anthropic-beta-headers/reload",
   "POST /admin/v1/deployments/{id}/health-checks",
-  "POST /admin/v1/exports/{integration_id}/run",
-  "POST /admin/v1/integrations/{id}/dlq/{seq}/discard",
-  "POST /admin/v1/integrations/{id}/dlq/{seq}/replay",
-  "POST /admin/v1/keys/{id}/claim",
   "POST /admin/v1/me/invitations/accept",
-  "POST /admin/v1/me/password",
-  "POST /admin/v1/provider-specs/{id}/attestations",
-  "PUT /admin/v1/ui-settings/favicon",
-  "PUT /admin/v1/ui-settings/logo",
-  # Organization auth policy: no step reaches it yet.
-  "PUT /admin/v1/organizations/{id}/auth-policy",
 ]

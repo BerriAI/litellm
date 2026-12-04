@@ -1,0 +1,16 @@
+# Ledger import of a point-in-time restore (design §8.7, §13.1). The runner's gateway is in
+# maintenance mode, the only mode that accepts an import. The step names its seed `billing_import`,
+# which records one settled price-contract operation of the fixture team under the embedded price
+# catalog as the request body. The file sorts before the one that replaces the active catalog.
+# Each imported record is one audit row naming the operation.
+
+[[step]]
+method = "POST"
+path = "/admin/v1/billing-imports"
+caller = "platform"
+headers = { idempotency-key = "samples-billing-import" }
+seed = "billing_import"
+body_from = "billing_import_body"
+status = 200
+audit_rows = 1
+audit = { action = "billing.import", target_kind = "billing_operation", actor_kind = "user", actor_id = "${platform_user}" }

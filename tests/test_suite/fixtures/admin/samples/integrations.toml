@@ -5,8 +5,7 @@
 # sets before the first step. Each write is one audit row (`integration.create`, `.update`,
 # `.pause`, `.resume`, `.rewind`, `.test`, `.delete`); the delete is the last step of the file. A
 # new destination starts its cursor at the event log watermark, which is 0 while nothing has been
-# sequenced, so the rewind is to 0. The dead letter replay and discard have no sample: a parked
-# event exists only after a delivery failed, which the rig's routes do not run.
+# sequenced, so the rewind is to 0. The dead letter replay and discard, and the export run, follow the test.
 
 [[step]]
 method = "POST"
@@ -57,6 +56,38 @@ caller = "platform"
 body = {}
 status = 200
 audit_rows = 1
+
+# A parked event (the runner puts one in the dead letter queue of the destination, as a failed
+# delivery would): the platform administrator replays it (the rig's replay port accepts it) and
+# discards it, then starts an export run (the rig's export port accepts it). Each is one audit row
+# naming the destination.
+[[step]]
+method = "POST"
+path = "/admin/v1/integrations/${integrations_hook}/dlq/7/replay"
+caller = "platform"
+seed = "dead_letter"
+body = {}
+status = 200
+audit_rows = 1
+audit = { action = "integration.dlq_replay", target_kind = "integration", target_id = "${integrations_hook}", actor_kind = "user", actor_id = "${platform_user}" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/integrations/${integrations_hook}/dlq/7/discard"
+caller = "platform"
+body = {}
+status = 204
+audit_rows = 1
+audit = { action = "integration.dlq_discard", target_kind = "integration", target_id = "${integrations_hook}", actor_kind = "user", actor_id = "${platform_user}" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/exports/${integrations_hook}/run"
+caller = "platform"
+body = {}
+status = 202
+audit_rows = 1
+audit = { action = "integration.export_run", target_kind = "integration", target_id = "${integrations_hook}", actor_kind = "user", actor_id = "${platform_user}" }
 
 # Logging policies of an organization, a team and a key (design §8.19.4), and the consent of the
 # organization to the global destination above (a consent names a platform-level destination).

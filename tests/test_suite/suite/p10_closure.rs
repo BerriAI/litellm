@@ -731,7 +731,7 @@ fn pending_writes() -> Vec<(String, String)> {
 }
 
 /// The size `samples_pending.toml` had when it was written; the list only shrinks.
-const PENDING_CEILING: usize = 305;
+const PENDING_CEILING: usize = 33;
 
 #[test]
 fn every_write_route_writes_one_audit_row() {

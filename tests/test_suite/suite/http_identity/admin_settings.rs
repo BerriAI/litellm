@@ -7,7 +7,7 @@ use serde_json::json;
 use super::admin_identity::{AdminRig, code};
 use super::{Req, body_bytes, body_json, header};
 
-const PNG: [u8; 12] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0];
+pub(super) const PNG: [u8; 12] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0];
 
 #[tokio::test]
 async fn pricing_setting_round_trips_with_version_and_etag() {
