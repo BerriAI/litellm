@@ -16,7 +16,7 @@ import time
 import traceback
 import weakref
 from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime as dt_object
@@ -1064,9 +1064,12 @@ def _cache_hit(value: object) -> bool | None:
 
 
 def billed_at_call_start(start_time: object) -> AbstractContextManager[None]:
-    if isinstance(start_time, datetime.datetime):
-        return call_started_at(start_time.astimezone(datetime.timezone.utc))
-    return nullcontext()
+    return call_started_at(
+        start_time.astimezone(datetime.timezone.utc) if isinstance(start_time, datetime.datetime) else None
+    )
+
+
+_SESSION_CALL_TYPES: Final = frozenset((CallTypes.arealtime.value, CallTypes.aresponses_websocket.value))
 
 
 _SYNC_CALL_TYPES: Final = frozenset(
@@ -1152,6 +1155,9 @@ class Logging(LiteLLMLoggingBaseClass):
     def _llm_caching_handler(self, value: LLMCachingHandler | None) -> None:
         self.llm_caching_handler = value
 
+    def set_priced_start(self, start_time: datetime.datetime | None) -> None:
+        self.priced_start_time = None if self.call_type in _SESSION_CALL_TYPES else start_time
+
     @property
     def _on_detached_stream_failure(self) -> Callable[["Logging", Exception], Awaitable[None]] | None:
         return self.on_detached_stream_failure
@@ -1215,6 +1221,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.applied_timeout: float | Timeout | None = None
         self.start_time = start_time  # log the call start time
         self.call_type = call_type
+        self.priced_start_time: datetime.datetime | None = None if call_type in _SESSION_CALL_TYPES else start_time
         self.relays_llm_passthrough: Final = call_type in (
             CallTypes.llm_passthrough_route.value,
             CallTypes.allm_passthrough_route.value,
@@ -2908,7 +2915,7 @@ class Logging(LiteLLMLoggingBaseClass):
         try:
             reported_cost: Final = self._provider_reported_cost
             route_cost: Final = self._route_priced_cost
-            with billed_at_call_start(self.start_time):
+            with billed_at_call_start(self.priced_start_time):
                 response_cost: Final = (
                     route_cost
                     if route_cost is not None

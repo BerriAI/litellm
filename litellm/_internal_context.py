@@ -260,7 +260,7 @@ def current_billing_time() -> datetime:
 
 
 @contextmanager
-def call_started_at(moment: datetime) -> Generator[None]:
+def call_started_at(moment: datetime | None) -> Generator[None]:
     token: Final = _call_start.set(moment)
     try:
         yield

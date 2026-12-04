@@ -377,7 +377,7 @@ fn logged_start(arguments: &Bound<'_, PyDict>) -> Option<jiff::Timestamp> {
     let seconds = arguments
         .get_item("litellm_logging_obj")
         .ok()??
-        .getattr("start_time")
+        .getattr("priced_start_time")
         .and_then(|start| start.call_method0("timestamp"))
         .and_then(|seconds| seconds.extract::<f64>())
         .ok()?;
@@ -1906,7 +1906,7 @@ mod tests {
             let arguments = PyDict::new(py);
             if let Some(start_time) = start_time {
                 let source =
-                    format!("__import__('types').SimpleNamespace(start_time={start_time})");
+                    format!("__import__('types').SimpleNamespace(priced_start_time={start_time})");
                 let globals = PyDict::new(py);
                 globals
                     .set_item("datetime", py.import("datetime").unwrap())

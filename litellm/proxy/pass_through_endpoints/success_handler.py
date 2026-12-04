@@ -1216,8 +1216,12 @@ class PassThroughEndpointLogging:
         background_response_settled_before: bool,
         forwarded: Mapping[str, object],
     ) -> bool:
+        priced_start: Final = (
+            None if isinstance(response_body, list) and self.is_websocket_session_route(url_route) else start_time
+        )
+        logging_obj.set_priced_start(priced_start)
         try:
-            with billed_at_call_start(start_time):
+            with billed_at_call_start(priced_start):
                 normalized_llm_passthrough_logging_payload: Final = self.normalize_llm_passthrough_logging_payload(
                     httpx_response=httpx_response,
                     response_body=response_body,
@@ -1346,6 +1350,13 @@ class PassThroughEndpointLogging:
 
     def is_openai_websocket_route(self, url_route: str) -> bool:
         return url_route.startswith(self.TRACKED_OPENAI_WEBSOCKET_ROUTES)
+
+    def is_websocket_session_route(self, url_route: str) -> bool:
+        return (
+            self.is_vertex_ai_live_route(url_route)
+            or self.is_openai_websocket_route(url_route)
+            or DeepgramListenPassthroughLoggingHandler.is_deepgram_listen_route(url_route)
+        )
 
     def is_cursor_route(self, url_route: str, custom_llm_provider: str | None = None):
         """Check if the URL route is a Cursor Cloud Agents API route."""
