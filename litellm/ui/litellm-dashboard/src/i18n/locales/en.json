@@ -15906,14 +15906,7 @@
       "insights": {
         "growth": "Request growth",
         "growthMonths": "{{first}} to {{last}}",
-        "breakout": "Breakout day",
-        "typical": "vs. a typical active day",
-        "streak": "Longest streak",
-        "days_one": "{{count}} day",
-        "days_other": "{{count}} days",
-        "loyalty": "Top model share",
         "tool": "Top AI tool",
-        "topModels": "Top models by requests",
         "multiple": "{{value}}×",
         "cacheBaseline": "of estimated pre-cache spend"
       },

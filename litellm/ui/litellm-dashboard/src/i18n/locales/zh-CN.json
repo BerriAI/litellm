@@ -15906,14 +15906,7 @@
       "insights": {
         "growth": "请求增长",
         "growthMonths": "{{first}}至{{last}}",
-        "breakout": "请求峰值日",
-        "typical": "相当于平常活跃日的倍数",
-        "streak": "最长连续活跃",
-        "days_one": "{{count}} 天",
-        "days_other": "{{count}} 天",
-        "loyalty": "首选模型请求占比",
         "tool": "最常用的 AI 工具",
-        "topModels": "请求最多的模型",
         "multiple": "{{value}} 倍",
         "cacheBaseline": "占预计未使用缓存时支出的比例"
       },

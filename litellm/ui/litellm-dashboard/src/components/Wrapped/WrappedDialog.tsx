@@ -32,31 +32,6 @@ function dateInYear(year: number, month: string, day: string) {
   return new Date(`${String(year).padStart(4, "0")}-${month}-${day}T00:00:00Z`);
 }
 
-function RankedUsage({
-  entries,
-  title,
-  format,
-}: {
-  entries: WrappedSummary["top_agents"];
-  title: string;
-  format: Intl.NumberFormat;
-}) {
-  if (!entries.length) return null;
-  return (
-    <div className="min-w-0 rounded-xl bg-[#161616] p-2.5">
-      <p className="font-mono text-[11px] font-bold tracking-wider uppercase">{title}</p>
-      <ol className="mt-1.5 space-y-1">
-        {entries.map(({ name, requests }) => (
-          <li key={name} className="flex items-baseline justify-between gap-2 text-xs">
-            <span className="min-w-0 font-bold [overflow-wrap:anywhere]">{name}</span>
-            <span className="shrink-0 font-mono text-[#c5c2b9]">{format.format(requests)}</span>
-          </li>
-        ))}
-      </ol>
-    </div>
-  );
-}
-
 function WrappedCard({
   summary,
   version,
@@ -73,7 +48,6 @@ function WrappedCard({
   const percent = new Intl.NumberFormat(i18n.language, { style: "percent", maximumFractionDigits: 1 });
   const month = new Intl.DateTimeFormat(i18n.language, { month: "short", timeZone: "UTC" });
   const peakDateFormat = new Intl.DateTimeFormat(i18n.language, { month: "short", day: "numeric", timeZone: "UTC" });
-  const weekdays = t("usage.wrapped.weekdays", { returnObjects: true });
   const maxMonth = Math.max(1, ...summary.monthly_requests);
   const maxDay = Math.max(1, ...summary.daily_requests.map((day) => day.requests));
   const dailyRequests = new Map(summary.daily_requests.map(({ date, requests }) => [date, requests]));
@@ -175,30 +149,7 @@ function WrappedCard({
           );
         })}
       </ul>
-      <dl className="mt-3 grid grid-cols-2 gap-2">
-        <div className="rounded-xl bg-[#161616] p-2.5">
-          <dt className={label}>{t("usage.wrapped.modelsUsed")}</dt>
-          <dd className="mt-1 text-lg font-black">{compact.format(summary.models_used)}</dd>
-        </div>
-        <div className="rounded-xl bg-[#161616] p-2.5">
-          <dt className={label}>{t("usage.wrapped.busiestWeekday")}</dt>
-          <dd className="mt-1 text-lg font-black">
-            {weekdays[summary.busiest_weekday as keyof typeof weekdays] ?? summary.busiest_weekday}
-          </dd>
-        </div>
-      </dl>
       <WrappedInsights summary={summary} metric={metric} />
-      {Boolean(summary.top_models?.length || summary.top_agents.length || summary.top_clients.length) && (
-        <div className="mt-2.5 grid gap-2 sm:auto-cols-fr sm:grid-flow-col">
-          <RankedUsage
-            entries={summary.top_models ?? []}
-            title={t("usage.wrapped.insights.topModels")}
-            format={compact}
-          />
-          <RankedUsage entries={summary.top_agents} title={t("usage.wrapped.topAgents")} format={compact} />
-          <RankedUsage entries={summary.top_clients} title={t("usage.wrapped.topClients")} format={compact} />
-        </div>
-      )}
       <div className="mt-3 flex items-center justify-between gap-2 rounded-xl border border-[#f3f1ea] px-3 py-2">
         <span className={label}>{t("usage.wrapped.gatewayLevel")}</span>
         <strong className="text-right text-base font-black">{t(levelLabels[summary.gateway_level])}</strong>

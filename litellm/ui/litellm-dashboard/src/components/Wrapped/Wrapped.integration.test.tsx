@@ -87,8 +87,8 @@ describe("LiteLLM Wrapped", () => {
     expect(within(dialog).getByRole("img", { name: "LiteLLM", exact: true })).toBeVisible();
     expect(within(dialog).getByText("My 2026")).toBeInTheDocument();
     expect(within(dialog).getByText("Top model", { exact: true })).toBeVisible();
-    expect(within(dialog).getByText("Support agent")).toBeVisible();
-    expect(within(dialog).getByText("425")).toBeVisible();
+    expect(within(dialog).queryByText("Request growth")).not.toBeInTheDocument();
+    expect(within(dialog).queryByText("Top AI tool")).not.toBeInTheDocument();
     expect(within(dialog).queryByText("Top clients by requests")).not.toBeInTheDocument();
     expect(within(dialog).queryByText("Total spend")).not.toBeInTheDocument();
 
@@ -237,7 +237,7 @@ describe("LiteLLM Wrapped", () => {
     expect(new URL(x.getAttribute("href") ?? "").searchParams.get("text")).toBe(caption);
   });
 
-  it("puts insights, mapped provider logos, and unknown providers on one card", async () => {
+  it("shows only the three selected insights with mapped and unknown providers", async () => {
     proxy({
       usage: {
         ...summary,
@@ -246,6 +246,7 @@ describe("LiteLLM Wrapped", () => {
           { name: "custom-model", requests: 600 },
           { name: "second-model", requests: 225 },
         ],
+        top_clients: [{ name: "curl", requests: 150 }],
         insights: {
           growth: { first_month: 1, last_month: 3, multiple: 2.5 },
           breakout_multiple: 8.4,
@@ -271,20 +272,35 @@ describe("LiteLLM Wrapped", () => {
     expect(card.getByRole("img", { name: "bedrock logo" })).toBeVisible();
     expect(card.getByText("custom-provider 10%")).toBeVisible();
     expect(card.queryByRole("img", { name: "custom-provider logo" })).not.toBeInTheDocument();
-    for (const stat of [
-      "2.5×",
-      "Jan to Mar",
-      "8.4×",
-      "4 days",
-      "72.7%",
-      "Claude Code",
-      "100 requests",
-      "21.1%",
-      "second-model",
-      "Support agent",
-    ]) {
+    expect(card.getByRole("img", { name: "Requests by day" })).toBeVisible();
+    for (const stat of ["2.5×", "Jan to Mar", "Claude Code", "100 requests", "21.1%"]) {
       expect(card.getByText(stat, { exact: true })).toBeVisible();
     }
+    for (const stat of [
+      "Models used",
+      "Busiest weekday",
+      "Breakout day",
+      "Longest streak",
+      "Top model share",
+      "Top models by requests",
+      "Top agents by requests",
+      "Top clients by requests",
+      "second-model",
+      "Support agent",
+      "curl",
+    ]) {
+      expect(card.queryByText(stat, { exact: true })).not.toBeInTheDocument();
+    }
+  });
+
+  it("omits cache savings when there are none", async () => {
+    proxy({ usage: { ...summary, cache_savings: 0 } });
+    const user = userEvent.setup();
+    renderWithProviders(dashboard());
+
+    await user.click(await homeCardButton());
+    const card = within(await screen.findByRole("article", { name: "My 2026" }));
+    expect(card.queryByText("Cache saved")).not.toBeInTheDocument();
   });
 
   it("tells the admin when the recap could not be built", async () => {
