@@ -104,6 +104,13 @@ def _payload_name_and_text(payload: object, text_key: str) -> tuple[object, obje
     return "", "" if payload is None else str(payload)
 
 
+def _custom_tool_call_ids(messages: Sequence[Mapping[str, object]]) -> frozenset[str]:
+    call_ids: Final = (
+        tool_call.get("id") for tool_call in _assistant_tool_calls(messages) if _is_custom_tool_call(tool_call)
+    )
+    return frozenset(call_id for call_id in call_ids if isinstance(call_id, str))
+
+
 def _responses_tool_call_item(tool_call: _FieldReader) -> Mapping[str, object]:
     call_id: Final = tool_call.get("id", "")
     if _is_custom_tool_call(tool_call):
@@ -314,9 +321,7 @@ class OpenAICountTokensConfig:
         """
         input_items: Final[list[dict[str, object]]] = []
         instructions_parts: Final[list[str]] = []
-        custom_tool_call_ids: Final = frozenset(
-            tool_call.get("id") for tool_call in _assistant_tool_calls(messages) if _is_custom_tool_call(tool_call)
-        )
+        custom_tool_call_ids: Final = _custom_tool_call_ids(messages)
 
         for msg in messages:
             role = msg.get("role", "")
@@ -358,7 +363,7 @@ class OpenAICountTokensConfig:
                 input_items.append(
                     {
                         "type": "custom_tool_call_output"
-                        if tool_call_id in custom_tool_call_ids
+                        if isinstance(tool_call_id, str) and tool_call_id in custom_tool_call_ids
                         else "function_call_output",
                         "call_id": tool_call_id,
                         "output": content if isinstance(content, str) else str(content),

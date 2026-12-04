@@ -268,6 +268,28 @@ def test_messages_to_responses_input_maps_custom_tool_calls_and_their_outputs():
     ]
 
 
+@pytest.mark.parametrize("call_id", ({"id": "call_custom"}, ["call_custom"]), ids=("dict", "list"))
+def test_messages_to_responses_input_passes_a_non_string_call_id_through_for_the_provider_to_reject(
+    call_id: object,
+) -> None:
+    input_items, _ = OpenAICountTokensConfig.messages_to_responses_input(
+        [
+            {"role": "user", "content": "Run it"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": call_id, "type": "custom", "custom": {"name": "code_exec", "input": "print(2+3)"}}],
+            },
+            {"role": "tool", "tool_call_id": call_id, "content": "5"},
+        ]
+    )
+
+    assert input_items[1:] == [
+        {"type": "custom_tool_call", "call_id": call_id, "name": "code_exec", "input": "print(2+3)"},
+        {"type": "function_call_output", "call_id": call_id, "output": "5"},
+    ]
+
+
 @pytest.mark.parametrize(
     ("tool_call", "expected"),
     (

@@ -499,16 +499,29 @@ _CUSTOM_CALL: Final = {"id": "call_1", "type": "custom", "custom": {"name": "cod
     (
         {**_CUSTOM_CALL, "function": {}},
         {**_CUSTOM_CALL, "type": "function"},
-        {**_CUSTOM_CALL, "function": {"name": "code_exec", "arguments": "{}"}},
     ),
-    ids=("custom-typed-empty-function", "function-typed-custom-only", "custom-typed-short-function"),
+    ids=("custom-typed-empty-function", "function-typed-custom-only"),
 )
 def test_token_counter_counts_the_custom_input_of_a_call_whatever_else_it_carries(
     call_with_custom_input: dict[str, object],
 ):
-    assert token_counter(model="gpt-4o", messages=_tool_call_turn(call_with_custom_input)) >= token_counter(
+    assert token_counter(model="gpt-4o", messages=_tool_call_turn(call_with_custom_input)) == token_counter(
         model="gpt-4o", messages=_tool_call_turn(_CUSTOM_CALL)
     )
+
+
+def test_token_counter_counts_both_payloads_of_a_call_carrying_both():
+    both, neither, custom_only, function_only = (
+        token_counter(model="gpt-4o", messages=_tool_call_turn(call))
+        for call in (
+            {**_CUSTOM_CALL, "function": _FUNCTION_CALL["function"]},
+            {**_FUNCTION_CALL, "function": {"name": "code_exec", "arguments": ""}},
+            _CUSTOM_CALL,
+            _FUNCTION_CALL,
+        )
+    )
+
+    assert both - neither == (custom_only - neither) + (function_only - neither)
 
 
 @pytest.mark.parametrize(
