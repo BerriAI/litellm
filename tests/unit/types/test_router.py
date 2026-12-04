@@ -117,8 +117,8 @@ def test_pricing_strings_are_coerced_to_float():
     assert info.output_cost_per_token == 2e-06
 
 
-@pytest.mark.parametrize("order", ["1", 1.0, 1.5, True])
-def test_a_wildcard_order_that_is_not_an_integer_is_rejected(order: object):
+@pytest.mark.parametrize("order", ["1", 1.0, 1.5, True, 2**63, -(2**63) - 1])
+def test_a_wildcard_order_that_is_not_a_signed_64_bit_integer_is_rejected(order: object):
     with pytest.raises(ValueError, match="wildcard_order"):
         ModelInfo(id="x", wildcard_order=order)
 

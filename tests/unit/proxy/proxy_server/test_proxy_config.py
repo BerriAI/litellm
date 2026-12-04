@@ -6739,8 +6739,8 @@ def test_validate_deployment_access_windows_rejects_unknown_timezone():
         validate_deployment_access_windows(model)
 
 
-@pytest.mark.parametrize("order", ["1", 1.0, 1.5, True, [1]])
-def test_validate_deployment_wildcard_order_rejects_what_is_not_an_integer(order: object):
+@pytest.mark.parametrize("order", ["1", 1.0, 1.5, True, [1], 2**63, -(2**63) - 1])
+def test_validate_deployment_wildcard_order_rejects_what_is_not_a_signed_64_bit_integer(order: object):
     model: Final = {
         "model_name": "or/*",
         "litellm_params": {"model": "openai/*"},
@@ -6751,7 +6751,7 @@ def test_validate_deployment_wildcard_order_rejects_what_is_not_an_integer(order
         validate_deployment_wildcard_order(model)
 
 
-@pytest.mark.parametrize("model_info", [{"wildcard_order": 1}, {"wildcard_order": -1}, {"wildcard_order": None}, {}])
+@pytest.mark.parametrize("model_info", [{"wildcard_order": 2**63 - 1}, {"wildcard_order": -(2**63)}, {"wildcard_order": None}, {}])
 def test_validate_deployment_wildcard_order_accepts_an_integer_or_none(model_info: dict[str, object]):
     model: Final = {"model_name": "or/*", "litellm_params": {"model": "openai/*"}, "model_info": model_info}
 
