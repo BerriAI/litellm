@@ -750,6 +750,171 @@ fn an_organization_credential_without_a_service_account_is_refused_at_validation
     assert!(validate_scope(&bare, &ConfigScope::Global, None).is_ok());
 }
 
+// ---- The stored credential of a Vertex deployment (user ruling 2026-12-04) ----
+
+const STORED_API_KEY: &str = "stored-api-key-0001";
+const KIND_REFUSED: &str = "the credential kind is not served by this provider";
+
+/// One stored api key credential, counting how often it is opened.
+struct ApiKeyStore {
+    row: litellm_ports::config::CredentialRow,
+    opened: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl litellm_app::providers::CredentialStore for ApiKeyStore {
+    fn row(
+        &self,
+        _: &DeploymentRow,
+        id: litellm_domain::ids::CredentialId,
+    ) -> Option<litellm_ports::config::CredentialRow> {
+        (self.row.id == id).then(|| self.row.clone())
+    }
+
+    fn open<'a>(
+        &'a self,
+        _: &'a litellm_ports::config::CredentialRow,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<litellm_domain::credential::CredentialPayload, litellm_app::error::AppError>,
+    > {
+        use litellm_domain::credential::{ApiKeyPayload, CredentialPayload};
+        self.opened
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
+            Ok(CredentialPayload::ApiKey(ApiKeyPayload {
+                api_key: litellm_domain::secret_ref::SecretField::Inline(SecretValue::new(
+                    STORED_API_KEY,
+                )),
+            }))
+        })
+    }
+
+    fn secret<'a>(
+        &'a self,
+        _: &'a litellm_ports::config::CredentialRow,
+        field: litellm_domain::secret_ref::SecretField,
+    ) -> futures_util::future::BoxFuture<'a, Result<SecretValue, litellm_app::error::AppError>>
+    {
+        use litellm_domain::secret_ref::SecretField;
+        Box::pin(async move {
+            match field {
+                SecretField::Inline(value) => Ok(value),
+                SecretField::Reference(_) => Err(litellm_app::error::AppError::Internal(
+                    "no references here",
+                )),
+            }
+        })
+    }
+}
+
+/// A Vertex deployment on `upstream` whose stored credential is an api key, the production
+/// credential resolver over the real Vertex adapter, and the count of credential opens.
+fn vertex_with_a_stored_api_key(
+    upstream: &Upstream,
+) -> (
+    Target,
+    litellm_app::providers::ProviderCredentials,
+    Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use litellm_ports::secrets::{KekId, SealedRecord};
+    let row = litellm_ports::config::CredentialRow {
+        id: litellm_domain::ids::CredentialId::new(Ulid::new()),
+        owner_org: None,
+        owner_user_id: None,
+        name: "vertex-api-key".to_owned(),
+        kind: litellm_domain::credential::CredentialKind::ApiKey,
+        allowed_provider: None,
+        allowed_origins: Vec::new(),
+        sealed: SealedRecord {
+            kek_id: KekId("kek-1".to_owned()),
+            wrapped_dek: b"wrapped".to_vec(),
+            ciphertext: b"cipher".to_vec(),
+        },
+        version: 1,
+    };
+    let mut target = Target::vertex(&upstream.base(), GEMINI_MODEL, &[]);
+    target.row.credential_id = Some(row.id);
+    let opened = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let registry =
+        litellm_ports::provider::ProviderRegistry::new([VertexAdapter::new(deps()).ports()])
+            .unwrap();
+    let creds = litellm_app::providers::ProviderCredentials::new(
+        Arc::new(registry),
+        Arc::new(ApiKeyStore {
+            row,
+            opened: Arc::clone(&opened),
+        }),
+        litellm_app::providers::TokenSources::new(),
+    );
+    (target, creds, opened)
+}
+
+/// What the pipeline does with a call: resolve its credentials, and only then call the adapter.
+async fn dispatch_vertex_chat(
+    creds: &litellm_app::providers::ProviderCredentials,
+    target: &Target,
+    client_key: Option<&SecretValue>,
+) -> Result<(), litellm_app::error::AppError> {
+    use litellm_app::inference::CredentialResolver;
+    let resolved = creds.resolve(&target.row, client_key).await?;
+    let adapter = VertexAdapter::new(deps());
+    let (view, span) = (target.view(), tracing::Span::none());
+    complete(
+        adapter
+            .chat(call(chat_request(json!({})), &view, &resolved, &span))
+            .await,
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stored_api_key_on_a_vertex_deployment_is_a_configuration_error_and_nothing_is_sent() {
+    let upstream = Upstream::start(Reply::json(200, &gemini_answer())).await;
+    let (target, creds, opened) = vertex_with_a_stored_api_key(&upstream);
+
+    let error = dispatch_vertex_chat(&creds, &target, None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, litellm_app::error::AppError::Internal(text) if text == KIND_REFUSED),
+        "{error:?}"
+    );
+    assert!(!format!("{error:?} {error}").contains(STORED_API_KEY));
+    assert_eq!(
+        opened.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the stored key is refused before it is opened"
+    );
+
+    let passthrough = creds
+        .format(vertex::PROVIDER_ID, &SecretValue::new(STORED_API_KEY))
+        .unwrap_err();
+    assert!(
+        matches!(passthrough, litellm_app::error::AppError::Internal(text) if text == KIND_REFUSED),
+        "a stored key bound to vertex_ai for a pass-through route is refused too: {passthrough:?}"
+    );
+    assert_eq!(upstream.requests(), 0, "the fake vendor saw no request");
+}
+
+#[tokio::test]
+async fn a_client_key_on_a_vertex_deployment_is_still_sent_as_the_access_token() {
+    let upstream = Upstream::start(Reply::json(200, &gemini_answer())).await;
+    let (target, creds, opened) = vertex_with_a_stored_api_key(&upstream);
+
+    dispatch_vertex_chat(&creds, &target, Some(&SecretValue::new(TOKEN)))
+        .await
+        .unwrap();
+    let seen = upstream.only_request();
+    assert_eq!(
+        seen.headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("Bearer {TOKEN}").as_str())
+    );
+    assert!(seen.headers.get("x-goog-api-key").is_none());
+    assert_eq!(opened.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
 #[test]
 fn generation_config_maps_caps_stop_candidates_and_penalties() {
     let request = chat_request(json!({

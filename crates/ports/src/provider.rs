@@ -517,6 +517,14 @@ pub trait Provider: Send + Sync {
         None
     }
 
+    /// Whether a stored api key credential is a credential of this adapter. `false` for an
+    /// adapter whose stored credentials are cloud identities only (Vertex AI, design §8.13): a
+    /// stored api key is then refused as a configuration error before it is opened, while a
+    /// client key still goes through [`Provider::credentials_for`].
+    fn takes_stored_api_key(&self) -> bool {
+        true
+    }
+
     /// The host's own cloud identity for a deployment that carries no credential. `None` when the
     /// adapter has no host identity. A caller consults it only for a gateway-wide deployment
     /// without a credential row and without a client key.
@@ -1522,6 +1530,10 @@ impl Provider for JoinedProvider {
 
     fn credentials_for(&self, key: &SecretValue) -> Option<ResolvedCredentials> {
         self.base.credentials_for(key)
+    }
+
+    fn takes_stored_api_key(&self) -> bool {
+        self.base.takes_stored_api_key()
     }
 
     fn host_credentials<'a>(
