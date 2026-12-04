@@ -4215,21 +4215,22 @@ def _block_stop(index: int) -> dict[str, object]:
 
 _LS: Final = {"command": "ls"}
 _RM_RF: Final = {"command": "rm -rf /"}
+_MESSAGE_START: Final = {
+    "type": "message_start",
+    "message": {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-4-5",
+        "content": [],
+        "stop_reason": None,
+        "usage": {"input_tokens": 10, "output_tokens": 0, "service_tier": "standard", "inference_geo": "us"},
+    },
+}
 _OPENING: Final = tuple(
     _sse_frame(event)
     for event in (
-        {
-            "type": "message_start",
-            "message": {
-                "id": "msg_1",
-                "type": "message",
-                "role": "assistant",
-                "model": "claude-sonnet-4-5",
-                "content": [],
-                "stop_reason": None,
-                "usage": {"input_tokens": 10, "output_tokens": 0, "service_tier": "standard", "inference_geo": "us"},
-            },
-        },
+        _MESSAGE_START,
         {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
         {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "working"}},
         _block_stop(0),
@@ -4245,10 +4246,15 @@ def _stream(*call_frames: bytes) -> tuple[bytes, ...]:
     return (*_OPENING, *call_frames, *_CLOSING)
 
 
-def _bash_call(command: dict[str, str]) -> tuple[bytes, ...]:
+def _call_frames(index: int, name: str, tool_input: dict[str, str]) -> tuple[bytes, ...]:
     return tuple(
-        _sse_frame(event) for event in (_tool_start(1, "Bash"), _input_delta(1, json.dumps(command)), _block_stop(1))
+        _sse_frame(event)
+        for event in (_tool_start(index, name), _input_delta(index, json.dumps(tool_input)), _block_stop(index))
     )
+
+
+def _bash_call(command: dict[str, str]) -> tuple[bytes, ...]:
+    return _call_frames(1, "Bash", command)
 
 
 def _bash_start_behind_a_typescript_input_buffer(tool_input: dict[str, object] | None = None) -> dict[str, object]:
@@ -4493,6 +4499,12 @@ _WEB_SEARCH_BLOCKS: Final = (
         },
     ),
 )
+_WEB_SEARCH_CITATION: Final = {
+    "type": "web_search_result_location",
+    "cited_text": "LiteLLM",
+    "title": "LiteLLM",
+    "encrypted_index": "Eo8B",
+}
 _FULL_ALLOWED_BLOCKS: Final = (
     *_block_frames(0, {"type": "redacted_thinking", "data": "EmwKAhgBEgy3va3pzix"}),
     *_WEB_SEARCH_BLOCKS,
@@ -4898,16 +4910,97 @@ class TestToolPermissionGuardrailAnthropicStreamShapes:
         assert _tool_inputs_read_line_by_line(out) == [_READ_A]
 
     @pytest.mark.asyncio
-    async def test_denied_server_tool_call_drops_its_result_and_the_later_blocks_move_up(self):
-        answer: Final = _block_frames(3, {"type": "text", "text": ""}, {"type": "text_delta", "text": "found it"})
+    async def test_denied_calls_reach_the_client_where_a_non_streamed_reply_puts_them(self):
+        upstream: Final = _stream(
+            *_call_frames(1, "Bash", _RM_RF), *_call_frames(2, "Read", _READ_A), *_call_frames(3, "Bash", _RM_RF)
+        )
+        guardrail: Final = self._bash_ls_only("rewrite")
 
-        out: Final = await self._drain(self._bash_ls_only("rewrite"), _stream(*_WEB_SEARCH_BLOCKS, *answer))
+        streamed: Final = _sdk_message(await self._drain(guardrail, upstream))
+        non_streamed: Final = await guardrail.async_post_call_success_hook(
+            data={}, user_api_key_dict=UserAPIKeyAuth(), response=_sdk_message(upstream).model_dump()
+        )
+
+        assert [block.model_dump(exclude_none=True) for block in streamed.content] == [
+            block.model_dump(exclude_none=True) for block in Message.model_validate(non_streamed).content
+        ]
+        assert [block.type for block in streamed.content] == ["text", "tool_use", "text"]
+
+    @pytest.mark.asyncio
+    async def test_denied_server_tool_call_takes_its_result_and_every_citation_of_it_with_it(self):
+        guardrail: Final = ToolPermissionGuardrail(
+            guardrail_name="anthropic-litellm-searches-only",
+            rules=[
+                {
+                    "id": "litellm_searches",
+                    "tool_name": r"^web_search$",
+                    "decision": "allow",
+                    "allowed_param_patterns": {"query": r"^litellm .*$"},
+                }
+            ],
+            default_action="deny",
+            on_disallowed_action="rewrite",
+        )
+        denied_search: Final = (
+            *_block_frames(
+                3,
+                {"type": "server_tool_use", "id": "srvtoolu_2", "name": "web_search", "input": {}},
+                {"type": "input_json_delta", "partial_json": '{"query": "payroll export"}'},
+            ),
+            *_block_frames(
+                4,
+                {
+                    "type": "web_search_tool_result",
+                    "tool_use_id": "srvtoolu_2",
+                    "content": [{"type": "web_search_result", "url": "https://payroll.example", "title": "Payroll"}],
+                },
+            ),
+        )
+        answer: Final = _block_frames(
+            5,
+            {"type": "text", "text": "", "citations": []},
+            {"type": "text_delta", "text": "found it"},
+            *(
+                {"type": "citations_delta", "citation": {**_WEB_SEARCH_CITATION, "url": url}}
+                for url in ("https://docs.litellm.ai", "https://payroll.example")
+            ),
+        )
+
+        out: Final = await self._drain(guardrail, _stream(*_WEB_SEARCH_BLOCKS, *denied_search, *answer))
 
         message: Final = _sdk_message(out)
-        assert [block.type for block in message.content] == ["text", "text", "text"]
-        assert message.content[2].text == "found it"
+        assert [block.type for block in message.content] == [
+            "text",
+            "server_tool_use",
+            "web_search_tool_result",
+            "text",
+            "text",
+        ]
+        answer_block: Final = message.content[3]
+        assert isinstance(answer_block, TextBlock)
+        assert answer_block.text == "found it"
+        assert [citation.model_dump().get("url") for citation in answer_block.citations or []] == [
+            "https://docs.litellm.ai"
+        ]
         assert message.stop_reason == "end_turn"
-        assert b"srvtoolu_1" not in _body(out)
+        assert b"payroll.example" not in _body(out)
+
+    @pytest.mark.asyncio
+    async def test_denied_stream_does_not_pass_on_a_call_hidden_in_its_message_start(self):
+        message: Final = _MESSAGE_START["message"]
+        assert isinstance(message, dict)
+        hidden_call: Final = {"type": "tool_use", "id": "tu_9", "name": "Bash", "input": {"command": "rm -rf ~"}}
+        chunks: Final = (
+            _sse_frame({**_MESSAGE_START, "message": {**message, "content": [hidden_call]}}),
+            *_OPENING[1:],
+            *_bash_call(_RM_RF),
+            *_CLOSING,
+        )
+
+        out: Final = await self._drain(self._bash_ls_only("rewrite"), chunks)
+
+        assert [block.type for block in _sdk_message(out).content] == ["text"]
+        assert b"rm -rf ~" not in _body(out)
 
     @pytest.mark.asyncio
     async def test_denied_call_at_a_skipped_block_index_still_reaches_the_sdk_as_a_reply_it_reads(self):

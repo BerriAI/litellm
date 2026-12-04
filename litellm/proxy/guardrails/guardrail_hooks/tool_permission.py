@@ -1815,14 +1815,10 @@ class ToolPermissionGuardrail(CustomGuardrail):
                 }
             ),
         )
-        if denied_in_place is not None and self._delivers_no_denied_call(denied_in_place, judged_names):
+        if denied_in_place is not None:
             return denied_in_place
         self._modify_response_with_permission_errors(anthropic_response, denials)
         return anthropic_sse_chunks_from_response(anthropic_response, source_chunks, keep_explanations=True)
-
-    def _delivers_no_denied_call(self, chunks: Sequence[object], judged_names: _JudgedCalls) -> bool:
-        delivered: Final = assemble_anthropic_sse_stream(chunks, through_upstream_error=True)
-        return delivered is not None and not self._check_assembled_stream(delivered, judged_names)
 
     def _check_assembled_stream(
         self, assembled: ModelResponse, judged_names: _JudgedCalls

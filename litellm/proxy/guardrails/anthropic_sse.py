@@ -15,7 +15,7 @@ from types import MappingProxyType
 from typing import Final
 
 from litellm._logging import verbose_proxy_logger
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.llms.anthropic.messages.native.utils import filtered_safeguard_results, redacted_stop_details
 from litellm.llms.anthropic.messages.stream_assembly import (
     AnthropicSseFrame,
@@ -223,33 +223,44 @@ def anthropic_sse_chunks_as_scanned(scanned: ModelResponse, source_chunks: Seque
 
 @dataclass(frozen=True, slots=True)
 class _CallReplacement:
-    texts: Mapping[int, str]
+    denial: str
     dropped: frozenset[int]
+    dropped_urls: frozenset[str]
     kept_tool_use_ids: frozenset[str]
     tool_use_left: bool
 
 
+def _result_urls(block: Mapping[str, object]) -> Iterator[str]:
+    content: Final = block.get("content")
+    items: Final = as_object_list(content) or (content,)
+    return (url for item in items if isinstance(url := (as_str_mapping(item) or {}).get("url"), str))
+
+
 def _call_replacement(
     started: Mapping[int, Mapping[str, object]], replacement_texts: Mapping[str, str]
-) -> _CallReplacement:
-    texts: Final = MappingProxyType(
+) -> _CallReplacement | None:
+    call_ids: Final = MappingProxyType(
         {
-            index: replacement_texts[block_id]
-            for index, block in started.items()
+            index: block_id
+            for index, block in sorted(started.items())
             if isinstance(block_id := block.get("id"), str) and block_id in replacement_texts
         }
     )
-    dropped: Final = frozenset(
-        index for index, block in started.items() if block.get("tool_use_id") in replacement_texts
-    ).difference(texts)
-    kept: Final = MappingProxyType(
-        {index: block for index, block in started.items() if index not in texts and index not in dropped}
+    if frozenset(call_ids.values()) != frozenset(replacement_texts):
+        return None
+    results: Final = frozenset(
+        index
+        for index, block in started.items()
+        if isinstance(call_id := block.get("tool_use_id"), str) and call_id in replacement_texts
     )
+    dropped: Final = results.union(call_ids)
+    kept: Final = tuple(block for index, block in started.items() if index not in dropped)
     return _CallReplacement(
-        texts=texts,
+        denial="\n".join(replacement_texts[call_id] for call_id in call_ids.values()),
         dropped=dropped,
-        kept_tool_use_ids=frozenset(kept_id for block in kept.values() if isinstance(kept_id := block.get("id"), str)),
-        tool_use_left=any(block.get("type") == "tool_use" for block in kept.values()),
+        dropped_urls=frozenset(chain.from_iterable(_result_urls(started[index]) for index in results)),
+        kept_tool_use_ids=frozenset(kept_id for block in kept if isinstance(kept_id := block.get("id"), str)),
+        tool_use_left=any(block.get("type") == "tool_use" for block in kept),
     )
 
 
@@ -261,31 +272,29 @@ def _message_delta_with_calls_replaced(frame: AnthropicSseFrame, replacement: _C
     return frame.raw if rewritten == delta else _sse_event({**frame.event, "delta": rewritten})
 
 
+def _moved_index(index: int, dropped: frozenset[int]) -> int:
+    return index - sum(1 for dropped_index in dropped if dropped_index < index)
+
+
+def _cites_a_dropped_result(event: Mapping[str, object], dropped_urls: frozenset[str]) -> bool:
+    delta: Final = as_str_mapping(event.get("delta")) or {}
+    url: Final = (as_str_mapping(delta.get("citation")) or {}).get("url")
+    return isinstance(url, str) and url in dropped_urls
+
+
 def _block_frame_with_calls_replaced(
     frame: AnthropicSseFrame, index: int, replacement: _CallReplacement
 ) -> Iterator[str]:
-    if index in replacement.dropped:
+    if index in replacement.dropped or _cites_a_dropped_result(frame.event, replacement.dropped_urls):
         return
-    new_index: Final = index - sum(1 for dropped_index in replacement.dropped if dropped_index < index)
-    text: Final = replacement.texts.get(index)
-    match frame.event.get("type"):
-        case "content_block_start" if text is not None:
-            yield _sse_event(
-                {"type": "content_block_start", "index": new_index, "content_block": {"type": "text", "text": ""}}
-            )
-            yield _block_delta(new_index, {"type": "text_delta", "text": text})
-        case "content_block_delta" if text is not None:
-            return
-        case _ if new_index == index:
-            yield frame.raw
-        case _:
-            yield _sse_event({**frame.event, "index": new_index})
+    new_index: Final = _moved_index(index, replacement.dropped)
+    yield frame.raw if new_index == index else _sse_event({**frame.event, "index": new_index})
 
 
 def _frame_with_calls_replaced(frame: AnthropicSseFrame, replacement: _CallReplacement) -> Iterator[str]:
     index: Final = frame.event.get("index")
     match frame.event.get("type"):
-        case "message_delta" if replacement.texts:
+        case "message_delta":
             yield _message_delta_with_calls_replaced(frame, replacement)
         case "content_block_start" | "content_block_delta" | "content_block_stop" if isinstance(index, int):
             yield from _block_frame_with_calls_replaced(frame, index, replacement)
@@ -293,24 +302,48 @@ def _frame_with_calls_replaced(frame: AnthropicSseFrame, replacement: _CallRepla
             yield frame.raw
 
 
+def _ends_the_content(frame: AnthropicSseFrame) -> bool:
+    return frame.error_data is not None or frame.event.get("type") in ("message_delta", "message_stop")
+
+
+def _denial_block(index: int, denial: str) -> tuple[str, ...]:
+    return (
+        _sse_event({"type": "content_block_start", "index": index, "content_block": {"type": "text", "text": ""}}),
+        _block_delta(index, {"type": "text_delta", "text": denial}),
+        _sse_event({"type": "content_block_stop", "index": index}),
+    )
+
+
 def anthropic_sse_chunks_with_calls_replaced(
     source_chunks: Sequence[object], replacement_texts: Mapping[str, str]
 ) -> tuple[bytes, ...] | None:
-    """The stream as its guardrail read it, with each tool call ``replacement_texts`` names by id sent as a text block.
+    """The stream as its guardrail read it, without the tool calls ``replacement_texts`` names by id and with one
+    text block joining their texts after the content, where a non-streamed reply puts it.
 
     Every other frame keeps every field the upstream sent, so the client still reads the upstream message id, usage,
-    null keys, each call's ``caller`` and block types assembly has no slot for. A replaced server tool call's result
-    block is left out with it, the blocks after it move up, ``message_delta`` keeps only the verdicts on calls the
-    client still gets, and a ``tool_use`` stop reason becomes ``end_turn`` once no ``tool_use`` block is left.
-    None when some client would read the result differently from the guardrail.
+    null keys, each call's ``caller`` and block types assembly has no slot for. A removed server tool call's result
+    block and every citation of it go with it, the blocks after it move up, ``message_delta`` keeps only the verdicts
+    on calls the client still gets, and a ``tool_use`` stop reason becomes ``end_turn`` once no ``tool_use`` block is
+    left. None when some named call is not in the stream or some client would read the result differently from the
+    guardrail.
     """
     frames_as_read: Final = anthropic_sse_frames_as_read(source_chunks)
-    replacement: Final = _call_replacement(anthropic_sse_started_blocks(frames_as_read), replacement_texts)
+    started: Final = anthropic_sse_started_blocks(frames_as_read)
+    replacement: Final = _call_replacement(started, replacement_texts)
+    if replacement is None:
+        return None
+    frames: Final = anthropic_sse_frames(frames_as_read)
+    content_end: Final = next(
+        (position for position, frame in enumerate(frames) if _ends_the_content(frame)), len(frames)
+    )
+    kept_indexes: Final = (
+        _moved_index(index, replacement.dropped) for index in started if index not in replacement.dropped
+    )
     replaced: Final = anthropic_sse_chunks_of_events(
-        tuple(
-            chain.from_iterable(
-                _frame_with_calls_replaced(frame, replacement) for frame in anthropic_sse_frames(frames_as_read)
-            )
+        (
+            *chain.from_iterable(_frame_with_calls_replaced(frame, replacement) for frame in frames[:content_end]),
+            *_denial_block(max(kept_indexes, default=-1) + 1, replacement.denial),
+            *chain.from_iterable(_frame_with_calls_replaced(frame, replacement) for frame in frames[content_end:]),
         )
     )
     return replaced if _reads_as_scanned(replaced) else None
