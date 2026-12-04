@@ -280,6 +280,7 @@ pub(crate) fn routes(parts: OpsParts<'_>) -> Result<Router, StartupError> {
             pods: K8sPods(http),
             limiter: RedisManualCheckGate::new(redis.clone(), keys.clone()),
             redactor,
+            audit: Arc::new(PgAuditSink::new(pools)),
         })),
         identity.edge(),
     );

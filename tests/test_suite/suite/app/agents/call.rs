@@ -574,6 +574,15 @@ impl AgentRepo for Down {
     ) -> Result<(), AgentRepoError> {
         Err(down())
     }
+    async fn record_discovery(
+        &self,
+        _: &AuditEntry,
+        _: Option<OrgId>,
+        _: &str,
+        _: &Value,
+    ) -> Result<(), AgentRepoError> {
+        Err(down())
+    }
     async fn grant(
         &self,
         _: &AuditEntry,

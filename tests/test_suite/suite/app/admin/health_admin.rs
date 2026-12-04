@@ -18,6 +18,7 @@ use litellm_app::admin::health::{
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::ids::{DeploymentId, ModelGroupId, OrgId, UserId};
 use litellm_domain::router::policy::K8sEndpoint;
+use litellm_infra_postgres::audit::PgAuditSink;
 use litellm_infra_postgres::billing::{BillingConfig, PgBillingRepo};
 use litellm_infra_postgres::health_checks::PgHealthChecks;
 use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
@@ -153,6 +154,7 @@ async fn rig(case: &str) -> Rig {
         pods: SharedPods(Arc::clone(&pods)),
         limiter: RedisManualCheckGate::new(client.clone(), KeySpace::new(redis.prefix())),
         redactor: SecretRedactor::new(DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH).unwrap(),
+        audit: Arc::new(PgAuditSink::new(&fx.h.pools)),
     });
     Rig {
         fx,
@@ -300,6 +302,7 @@ async fn the_manual_check_window_holds_across_instances_sharing_redis() {
             pods: SharedPods(Arc::clone(&first.pods)),
             limiter: RedisManualCheckGate::new(client, KeySpace::new(first._redis.prefix())),
             redactor: SecretRedactor::new(DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH).unwrap(),
+            audit: Arc::new(PgAuditSink::new(&first.fx.h.pools)),
         });
         let root = &first.fx.h.root;
         let (a, b) = tokio::join!(
@@ -428,6 +431,54 @@ async fn member_gets_403() {
         assert_eq!(
             rig.service.k8s_pods(member, id).await.unwrap_err(),
             AdminFailure::Forbidden
+        );
+    })
+    .await;
+}
+
+async fn health_check_audit_rows(rig: &Rig, id: DeploymentId) -> Vec<(String, String, String)> {
+    sqlx::query!(
+        r#"SELECT actor_id, target_kind, details->>'status' AS "status!"
+             FROM audit_log WHERE action = 'deployment.health_check' AND target_id = $1"#,
+        id.to_string()
+    )
+    .fetch_all(&rig.fx.h.pool)
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|row| (row.actor_id, row.target_kind, row.status))
+    .collect()
+}
+
+#[tokio::test]
+async fn a_manual_check_that_ran_writes_one_audit_row_and_a_refused_one_writes_none() {
+    bounded(async {
+        let rig = rig("health_manual_audit").await;
+        let id = deployment(&rig, Some(rig.fx.org), URL_ENDPOINT).await;
+        assert_eq!(
+            rig.service.manual_check(&rig.fx.member, id).await.unwrap_err(),
+            AdminFailure::Forbidden
+        );
+        assert!(health_check_audit_rows(&rig, id).await.is_empty());
+
+        let root = &rig.fx.h.root;
+        rig.service.manual_check(root, id).await.unwrap();
+        assert_eq!(
+            health_check_audit_rows(&rig, id).await,
+            [(
+                root.audit_id.clone(),
+                "deployment".to_owned(),
+                "healthy".to_owned()
+            )]
+        );
+        assert!(matches!(
+            rig.service.manual_check(root, id).await,
+            Err(AdminFailure::RateLimited { .. })
+        ));
+        assert_eq!(
+            health_check_audit_rows(&rig, id).await.len(),
+            1,
+            "a rate-limited check writes no row"
         );
     })
     .await;

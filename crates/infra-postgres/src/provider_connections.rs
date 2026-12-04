@@ -213,4 +213,27 @@ impl PersonalConnectionRepo for PgPersonalConnections {
         tx.commit().await.map_err(db)?;
         Ok(removed.is_some())
     }
+
+    async fn record_start(
+        &self,
+        audit: &AuditEntry,
+        credential: &PersonalCredential,
+        team: TeamId,
+    ) -> Result<(), ConnectionRepoError> {
+        let mut conn = self.pool.acquire().await.map_err(db)?;
+        write_audit_details(
+            &mut conn,
+            audit,
+            Audited {
+                action: "provider_connection.start",
+                target_kind: "provider_connection",
+                target_id: credential.id.to_string(),
+                org: credential.org,
+                team: Some(team),
+            },
+            &json!({"credential": credential.name}),
+        )
+        .await
+        .map_err(db)
+    }
 }

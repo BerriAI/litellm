@@ -567,7 +567,7 @@ cache_ttl_seconds = 30
 reconcile_interval_minutes = 5
 # How long a resource whose kind has no deleter on this instance waits in `deleting` before it is
 # orphaned with an alert, in minutes (1 to 1440).
-no_deleter_timeout_minutes = 60
+no_deleter_timeout_minutes = 15
 # The price of one GB of vector store storage for one day, as a decimal string. Without it the
 # storage meter has no rate and charges nothing.
 # vector_store_gb_day_price = "0.10"
@@ -772,6 +772,10 @@ retrieval_timeout = "10m"
 # session_ttl = "1h"
 
 [search]
+# The most fallbacks one search tool may list (0 to 10). A fallback is another tool of the same
+# owner, tried in order only after a failure the provider provably did not bill; each one is
+# admitted and billed on its own. A tool write that lists more is refused.
+max_fallbacks = 3
 # How a search call is repeated after a failure that cost nothing (the request never left, or the
 # provider declares the status unbilled). Counts are per error class, 0 to 10; a class left out
 # is not retried and `auth` is never retried. The backoff doubles from base_ms up to max_ms (1 to

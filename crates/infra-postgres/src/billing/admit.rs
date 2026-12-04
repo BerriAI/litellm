@@ -883,6 +883,7 @@ async fn continue_in(
     sqlx::query_scalar!(
         "UPDATE async_jobs
             SET state = $2, poll_generation = poll_generation + 1,
+                state_changed_at = CASE WHEN state = $2 THEN state_changed_at ELSE now() END,
                 deadline_at = timestamptz 'epoch' + $3::bigint * interval '1 microsecond',
                 next_poll_at = clock_timestamp() + $4::bigint * interval '1 microsecond',
                 poll_owner = NULL, poll_lease_until = NULL, last_error = NULL

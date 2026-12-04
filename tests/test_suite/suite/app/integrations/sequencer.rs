@@ -25,7 +25,7 @@ use litellm_ports::jobs::{JobError, JobName, LeaderEpoch, LeaderLease};
 use litellm_ports::ops::Role;
 use litellm_ports::telemetry::{
     AttemptOutcome, DeliveryOutcome, DeploymentLabel, NoopServiceMetrics, RequestLabels,
-    ServiceMetrics, StatusClass, Suppressed,
+    ServiceMetrics, ShapeLabel, StatusClass, Suppressed,
 };
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
 use litellm_util::secret::SecretValue;
@@ -311,7 +311,7 @@ impl ServiceMetrics for DepthRecorder {
 
     fn zero_cost_request(&self, _deployment: &litellm_ports::telemetry::DeploymentLabel) {}
 
-    fn ratelimit_rejected(&self, _scope_type: &'static str) {}
+    fn ratelimit_rejected(&self, _scope_type: &'static str, _shape: ShapeLabel) {}
 
     fn dependency_latency(&self, _dependency: &'static str, _took: Duration) {}
 

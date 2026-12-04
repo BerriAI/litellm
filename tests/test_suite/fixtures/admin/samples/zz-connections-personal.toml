@@ -3,8 +3,9 @@
 # is the user; the step that starts the flow names its seed `personal_connection`, which makes the
 # credential the rig's device flow grants and the team membership that seals the token, and
 # defines `${pc_credential_id}` and `${pc_user}`. Starting a flow stores nothing durable (the flow
-# handle is the sealed state), so it writes no audit row; connecting and disconnecting each write
-# one row naming the credential, in the transaction that changes the connection. The file sorts
+# handle is the sealed state) and writes one audit row naming the credential (user ruling
+# 2026-12-04); connecting and disconnecting each write one row naming the credential, in the
+# transaction that changes the connection. The file sorts
 # before the key-encryption-key rotation, which stays requested for the rest of the run.
 
 [[step]]
@@ -13,7 +14,8 @@ path = "/admin/v1/me/provider-connections/github-copilot/start"
 seed = "personal_connection"
 body = {}
 status = 200
-audit_rows = 0
+audit_rows = 1
+audit = { action = "provider_connection.start", target_kind = "provider_connection", target_id = "${pc_credential_id}", actor_kind = "user", actor_id = "${pc_user}" }
 capture = { pc_flow_handle = "flow_handle" }
 
 [[step]]

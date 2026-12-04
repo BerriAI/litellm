@@ -78,6 +78,7 @@ use litellm_ports::end_users::{EndUserError, EndUserRepo, EndUserRow};
 use litellm_ports::limits::{
     ConcurrencyLimiter, LimitKind, PriorityCheck, RateLimiter, ScopeGrant, ScopeRequest,
 };
+use litellm_ports::telemetry::{ServiceMetrics, ShapeLabel};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::auth::{KeyAdmission, Principal};
@@ -105,6 +106,8 @@ const TOKEN_OVERFLOW: Unboundable = Unboundable {
 /// Which limits a request shape counts (§8.2, §8.18.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AdmissionShape {
+    /// The shape's name, the `shape` label of a rate-limit refusal (a closed set).
+    pub name: ShapeLabel,
     pub counts_rpm: bool,
     pub counts_tpm: bool,
     pub counts_concurrency: bool,
@@ -119,6 +122,7 @@ impl AdmissionShape {
     /// `/v1/messages/count_tokens` and its peers (§8.2): rpm only; no tokens, no permit, no
     /// billing operation.
     pub const COUNT_TOKENS: AdmissionShape = AdmissionShape {
+        name: ShapeLabel::CountTokens,
         counts_rpm: true,
         counts_tpm: false,
         counts_concurrency: false,
@@ -129,6 +133,7 @@ impl AdmissionShape {
     /// tpm and tpd and its operations are billable. The batch itself took the request and the
     /// permit when its job was created, and a permit held for the whole run would block the key.
     pub const BATCH_LINES: AdmissionShape = AdmissionShape {
+        name: ShapeLabel::BatchLines,
         counts_rpm: false,
         counts_tpm: true,
         counts_concurrency: false,
@@ -137,6 +142,7 @@ impl AdmissionShape {
     };
     /// A model call (§4.2): every limit, a concurrency permit and its billing operations.
     pub const CALL: AdmissionShape = AdmissionShape {
+        name: ShapeLabel::Call,
         counts_rpm: true,
         counts_tpm: true,
         counts_concurrency: true,
@@ -145,6 +151,7 @@ impl AdmissionShape {
     };
     /// The session itself (§8.18.5.1): one request and one concurrency permit, no operation.
     pub const SESSION: AdmissionShape = AdmissionShape {
+        name: ShapeLabel::Session,
         counts_rpm: true,
         counts_tpm: false,
         counts_concurrency: true,
@@ -154,6 +161,7 @@ impl AdmissionShape {
     /// One turn of a session (§8.18.5.2, OD-14): its tokens count against tpm and tpd, its
     /// operation is billable, and rpm and the permit were taken by the session.
     pub const TURN: AdmissionShape = AdmissionShape {
+        name: ShapeLabel::Turn,
         counts_rpm: false,
         counts_tpm: true,
         counts_concurrency: false,
@@ -163,6 +171,7 @@ impl AdmissionShape {
     /// One WebRTC call (§8.18.3): one request and one operation settled on its bound, no tokens
     /// and no permit because the media never passes the gateway.
     pub const WEBRTC_CALL: AdmissionShape = AdmissionShape {
+        name: ShapeLabel::WebrtcCall,
         counts_rpm: true,
         counts_tpm: false,
         counts_concurrency: false,
@@ -172,6 +181,7 @@ impl AdmissionShape {
     /// A search of a vector store the caller owns (§8.18.3 A): one request and one operation
     /// settled on its queries, no tokens and no permit, judged by ownership and not by model.
     pub const VECTOR_STORE_SEARCH: AdmissionShape = AdmissionShape {
+        name: ShapeLabel::VectorStoreSearch,
         counts_rpm: true,
         counts_tpm: false,
         counts_concurrency: false,
@@ -182,6 +192,7 @@ impl AdmissionShape {
     /// on the units the vendor billed, no tokens and no permit, judged by the guardrail and not by
     /// a model.
     pub const GUARDRAIL_APPLY: AdmissionShape = AdmissionShape {
+        name: ShapeLabel::GuardrailApply,
         counts_rpm: true,
         counts_tpm: false,
         counts_concurrency: false,
@@ -192,6 +203,7 @@ impl AdmissionShape {
     /// operation of that request, billed against its scopes, that is not a request of its own and
     /// takes no tokens and no permit.
     pub const LOGGING_CHECK: AdmissionShape = AdmissionShape {
+        name: ShapeLabel::LoggingCheck,
         counts_rpm: false,
         counts_tpm: false,
         counts_concurrency: false,
@@ -201,6 +213,7 @@ impl AdmissionShape {
     /// A tool call that has no price (§8.10.8 step 4): the principal's and the server's rpm and
     /// concurrency, no tokens and no operation unless a hard budget applies.
     pub const TOOL_CALL: AdmissionShape = AdmissionShape {
+        name: ShapeLabel::ToolCall,
         counts_rpm: true,
         counts_tpm: false,
         counts_concurrency: true,
@@ -210,12 +223,14 @@ impl AdmissionShape {
     /// A tool call that may reserve (§8.10.8 step 5): [`TOOL_CALL`](Self::TOOL_CALL) with its
     /// operation admitted when the call is priced or a hard budget applies.
     pub const TOOL_CALL_BILLED: AdmissionShape = AdmissionShape {
+        name: ShapeLabel::ToolCallBilled,
         billable: true,
         ..AdmissionShape::TOOL_CALL
     };
     /// The read, delete and cancel of a stored resource (§8.15, §4.2 Resource shape): rpm only, no
     /// operation, no model permission check.
     pub const OWNED_READ: AdmissionShape = AdmissionShape {
+        name: ShapeLabel::OwnedRead,
         counts_rpm: true,
         counts_tpm: false,
         counts_concurrency: false,
@@ -1144,6 +1159,7 @@ pub struct AdmissionService<
     alarm: DegradedAlarm,
     settlements: Option<Arc<dyn SettlementObserver>>,
     settled_spend: Option<Arc<dyn SettledSpend>>,
+    refusals: Option<Arc<dyn ServiceMetrics>>,
 }
 
 impl<B, L, E, C, G> AdmissionService<B, L, E, C, G>
@@ -1170,6 +1186,7 @@ where
             alarm: DegradedAlarm::default(),
             settlements: None,
             settled_spend: None,
+            refusals: None,
         }
     }
 
@@ -1183,6 +1200,20 @@ where
     pub fn with_settlement_observer(mut self, observer: Arc<dyn SettlementObserver>) -> Self {
         self.settlements = Some(observer);
         self
+    }
+
+    /// Counts every rate-limit refusal in `litellm_ratelimit_rejections_total{scope_type, shape}`.
+    pub fn with_refusal_metrics(mut self, metrics: Arc<dyn ServiceMetrics>) -> Self {
+        self.refusals = Some(metrics);
+        self
+    }
+
+    /// Counts a rate-limit refusal of a request of `shape`; any other failure is not counted here.
+    fn count_refusal(&self, shape: AdmissionShape, failure: &AdmissionFailure) {
+        if let (Some(metrics), AdmissionFailure::RateLimited(rejection)) = (&self.refusals, failure)
+        {
+            metrics.ratelimit_rejected(rejection.scope.kind.as_str(), shape.name);
+        }
     }
 
     /// The output cap of a call to `served` (appendix A.3.3.1 D-T3, domain `output_cap`): the
@@ -1334,7 +1365,10 @@ where
             precheck_only: false,
             upstream_pressure,
         };
-        let (limited, armed, headers) = self.grant(&request, &token).await?;
+        let (limited, armed, headers) = self
+            .grant(&request, &token)
+            .await
+            .inspect_err(|failure| self.count_refusal(shape, failure))?;
         Ok(Pending {
             token,
             shape,
@@ -1360,7 +1394,9 @@ where
         self.refuse_in_maintenance()?;
         let (org, team) = chain(&snap, p)?;
         if let Some(session) = session {
-            self.count_iteration(p, session).await?;
+            self.count_iteration(p, session)
+                .await
+                .inspect_err(|failure| self.count_refusal(shape, failure))?;
         }
         let team_scope = p.facts.team.scope.clone();
         let (mut facts, tags) = with_tags(&p.facts, org, team, &p.key_admission, &plan.tags)?;
@@ -1420,7 +1456,10 @@ where
         let request = self
             .limit_request(&scopes, shape, &plan, priority, token.clone())
             .await?;
-        let (limited, armed, headers) = self.grant(&request, &token).await?;
+        let (limited, armed, headers) = self
+            .grant(&request, &token)
+            .await
+            .inspect_err(|failure| self.count_refusal(shape, failure))?;
         let budgets = [scopes, attached_budget_scopes(&facts, &plan)].concat();
         Ok(Pending {
             token,

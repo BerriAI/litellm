@@ -146,6 +146,16 @@ pub trait AgentRepo: Send + Sync {
         disable: bool,
     ) -> impl Future<Output = Result<(), AgentRepoError>> + Send;
 
+    /// Records a successful agent card discovery in the audit log: `origin` is the origin that
+    /// served the card (never a path, query or user info), `org` the organization it was made for.
+    fn record_discovery(
+        &self,
+        audit: &AuditEntry,
+        org: Option<OrgId>,
+        origin: &str,
+        details: &serde_json::Value,
+    ) -> impl Future<Output = Result<(), AgentRepoError>> + Send;
+
     fn grant(
         &self,
         audit: &AuditEntry,
@@ -1568,6 +1578,8 @@ pub enum SearchRepoError {
     DanglingReference,
     #[error("the credential cannot be used by this tool")]
     CredentialNotUsable,
+    #[error(transparent)]
+    Fallbacks(litellm_domain::platform::search::FallbacksInvalid),
     #[error("database error: {0}")]
     Db(String),
 }
@@ -1581,6 +1593,8 @@ pub struct StoredSearchTool {
     pub credential: Option<CredentialId>,
     pub params: serde_json::Map<String, serde_json::Value>,
     pub info: serde_json::Map<String, serde_json::Value>,
+    /// Names of tools of the same owner tried in order after a failure proven unbilled.
+    pub fallbacks: Vec<String>,
     pub created_at: jiff::Timestamp,
     pub updated_at: jiff::Timestamp,
     pub version: u64,
@@ -1595,6 +1609,7 @@ pub struct NewSearchTool {
     pub credential: Option<CredentialId>,
     pub params: serde_json::Map<String, serde_json::Value>,
     pub info: serde_json::Map<String, serde_json::Value>,
+    pub fallbacks: Vec<String>,
 }
 
 /// The mutable settings of a search tool; its name and owner never change.
@@ -1604,6 +1619,7 @@ pub struct SearchToolSettings {
     pub credential: Option<CredentialId>,
     pub params: serde_json::Map<String, serde_json::Value>,
     pub info: serde_json::Map<String, serde_json::Value>,
+    pub fallbacks: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1616,7 +1632,9 @@ pub struct SearchToolGrant {
 /// Search tools and their grants. A write is one transaction that writes the row, bumps the
 /// configuration revision of its scope and records the audit entry with its outbox event. A tool
 /// of an organization may use only a credential of that organization, a global tool only a
-/// platform credential, and the credential must allow the tool's provider.
+/// platform credential, and the credential must allow the tool's provider. A create or update
+/// locks the owner's live tools and refuses fallbacks that name none of them or close a cycle
+/// (`Fallbacks`); the list checks that need no rows (length, self, duplicates) are the caller's.
 pub trait SearchToolRepo: Send + Sync {
     fn create(
         &self,

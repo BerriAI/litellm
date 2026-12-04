@@ -59,7 +59,7 @@ impl Default for ResourcesConfig {
             cache_ttl: Duration::from_secs(30),
             reconcile_interval: Duration::from_secs(300),
             creating_timeout: Duration::from_secs(3600),
-            no_deleter_timeout: Duration::from_secs(3600),
+            no_deleter_timeout: Duration::from_secs(900),
             batch: 100,
         }
     }

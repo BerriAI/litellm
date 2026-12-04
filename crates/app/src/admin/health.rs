@@ -14,9 +14,10 @@ use std::sync::Arc;
 use futures_util::future::BoxFuture;
 use jiff::{SignedDuration, Timestamp};
 use litellm_domain::authz::{Action, AdminResource, Caller, RoleScope, Target};
-use litellm_domain::ids::{DeploymentId, OrgId};
+use litellm_domain::ids::{DeploymentId, EventId, OrgId};
 use litellm_domain::router::health::HealthState;
 use litellm_domain::router::policy::K8sEndpoint;
+use litellm_ports::audit::{AuditEntry, AuditSink};
 use litellm_ports::billing::BillingRepo;
 use litellm_ports::health::{HealthKey, HealthStore};
 pub use litellm_ports::health_log::{CheckSource, HealthCheckEntry, StoredHealthCheck};
@@ -32,6 +33,7 @@ use serde_json::{Value, json};
 use super::failure::{AdminFailure, FieldError};
 use super::idempotent::{principal_id, request_digest, resolve};
 use super::scope::permit;
+use super::tenancy::audit_entry;
 
 /// How often one deployment may be checked by hand.
 pub const MANUAL_CHECK_INTERVAL: SignedDuration = SignedDuration::from_secs(60);
@@ -135,6 +137,8 @@ pub struct HealthParts<R, P, B, I, K, L> {
     pub pods: K,
     pub limiter: L,
     pub redactor: SecretRedactor,
+    /// Where the audit row of a manual check goes.
+    pub audit: Arc<dyn AuditSink>,
 }
 
 pub struct HealthAdmin<R, P, B, I, K, L> {
@@ -238,13 +242,14 @@ where
 
     /// A real call against the deployment, at most once a minute each. The window is one atomic
     /// `SET NX PX` in the shared store, so it holds across instances; when the store cannot
-    /// answer, the check is refused (fail closed: a check is a billed upstream call).
+    /// answer, the check is refused (fail closed: a check is a billed upstream call). A check that
+    /// ran writes one audit row (user ruling 2026-12-04); a refused one writes none.
     pub async fn manual_check(
         &self,
         actor: &Actor,
         id: DeploymentId,
     ) -> Result<HealthCheckEntry, AdminFailure> {
-        self.facts_for(actor, id, &Action::RunHealthCheck).await?;
+        let facts = self.facts_for(actor, id, &Action::RunHealthCheck).await?;
         match self
             .parts
             .limiter
@@ -255,7 +260,7 @@ where
             None => {}
             Some(retry_after) => return Err(AdminFailure::RateLimited { retry_after }),
         }
-        self.parts.probe
+        let entry = self.parts.probe
             .check(id, actor.audit_id.clone())
             .await
             .map_err(|error| match error {
@@ -267,7 +272,33 @@ where
                     tracing::error!(%reason, deployment = %id, "a manual health check could not be accounted");
                     AdminFailure::Persistence
                 }
-            })
+            })?;
+        self.record_manual_check(actor, &facts, &entry).await;
+        Ok(entry)
+    }
+
+    /// The audit row of a manual check that ran. The upstream call is made and billed already, so
+    /// a failed write is logged and the check row is still returned.
+    async fn record_manual_check(
+        &self,
+        actor: &Actor,
+        facts: &DeploymentFacts,
+        entry: &HealthCheckEntry,
+    ) {
+        let base = audit_entry(actor, EventId::new(ulid::Ulid::new()));
+        let row = AuditEntry {
+            id: base.id,
+            actor_kind: base.actor_kind,
+            actor_id: base.actor_id,
+            action: "deployment.health_check",
+            target_kind: "deployment",
+            target_id: facts.id.to_string(),
+            org: facts.org,
+            details: json!({"source": "manual", "status": entry.status}),
+        };
+        if self.parts.audit.record(row).await.is_err() {
+            tracing::error!(event = "manual_health_check_audit_failed", deployment = %facts.id);
+        }
     }
 
     /// The most recent check of every deployment the caller may see, with its breaker state.

@@ -3,7 +3,10 @@
 //! same transaction. A tool references its credential, it never holds one.
 
 use litellm_domain::ids::{CredentialId, GrantId, OrgId, ProjectId, SearchToolId, TeamId, UserId};
+use std::collections::BTreeMap;
+
 use litellm_domain::platform::prompt::allowance::names_hash;
+use litellm_domain::platform::search::check_fallback_graph;
 use litellm_ports::config::{ConfigScope, Grantee};
 use litellm_ports::platform::{
     AgentScope, HolderAllowance, NewSearchTool, PolicyHolder, SearchAllowanceRepo, SearchRepoError,
@@ -95,6 +98,7 @@ struct ToolDbRow {
     credential_id: Option<Uuid>,
     params: Value,
     info: Value,
+    fallbacks: Vec<String>,
     created_us: i64,
     updated_us: i64,
     version: i64,
@@ -112,6 +116,7 @@ impl ToolDbRow {
                 .map(|id| CredentialId::new(from_uuid(id))),
             params: object(self.params, "params")?,
             info: object(self.info, "info")?,
+            fallbacks: self.fallbacks,
             created_at: ts_from_micros(self.created_us).map_err(db)?,
             updated_at: ts_from_micros(self.updated_us).map_err(db)?,
             version: u64::try_from(self.version).map_err(db)?,
@@ -125,7 +130,7 @@ async fn fetch_tool(
 ) -> Result<Option<StoredSearchTool>, SearchRepoError> {
     let row = sqlx::query_as!(
         ToolDbRow,
-        r#"SELECT id, owner_org, name, provider, credential_id, params, info,
+        r#"SELECT id, owner_org, name, provider, credential_id, params, info, fallbacks,
                   (extract(epoch from created_at) * 1000000)::bigint AS "created_us!",
                   (extract(epoch from updated_at) * 1000000)::bigint AS "updated_us!",
                   version
@@ -195,6 +200,33 @@ async fn check_credential(
     }
 }
 
+/// Locks the owner's live tools in id order and refuses `fallbacks` of tool `id` named `name`
+/// that name none of them or close a cycle. The lock serializes writers of one owner, so two
+/// updates cannot each add half of a cycle; the order keeps two of them from deadlocking.
+async fn check_fallbacks(
+    conn: &mut PgConnection,
+    owner: Option<OrgId>,
+    (id, name): (SearchToolId, &str),
+    fallbacks: &[String],
+) -> Result<(), SearchRepoError> {
+    let rows = sqlx::query!(
+        "SELECT id, name, fallbacks FROM search_tools
+          WHERE owner_org IS NOT DISTINCT FROM $1 AND deleted_at IS NULL
+          ORDER BY id FOR UPDATE",
+        org_uuid(owner)
+    )
+    .fetch_all(conn)
+    .await
+    .map_err(db)?;
+    let own = to_uuid(id.ulid());
+    let others: BTreeMap<String, Vec<String>> = rows
+        .into_iter()
+        .filter(|row| row.id != own)
+        .map(|row| (row.name, row.fallbacks))
+        .collect();
+    check_fallback_graph(name, fallbacks, &others).map_err(SearchRepoError::Fallbacks)
+}
+
 impl SearchToolRepo for PgSearchToolRepo {
     async fn create(
         &self,
@@ -203,16 +235,19 @@ impl SearchToolRepo for PgSearchToolRepo {
     ) -> Result<StoredSearchTool, SearchRepoError> {
         let mut tx = self.pool.begin().await.map_err(db)?;
         check_credential(&mut tx, new.owner_org, &new.provider, new.credential).await?;
+        check_fallbacks(&mut tx, new.owner_org, (new.id, &new.name), &new.fallbacks).await?;
         sqlx::query!(
-            "INSERT INTO search_tools (id, owner_org, name, provider, credential_id, params, info)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            "INSERT INTO search_tools (id, owner_org, name, provider, credential_id, params, info,
+                                       fallbacks)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
             to_uuid(new.id.ulid()),
             org_uuid(new.owner_org),
             new.name,
             new.provider,
             new.credential.map(|id| to_uuid(id.ulid())),
             Value::Object(new.params.clone()),
-            Value::Object(new.info.clone())
+            Value::Object(new.info.clone()),
+            &new.fallbacks
         )
         .execute(&mut *tx)
         .await
@@ -224,7 +259,7 @@ impl SearchToolRepo for PgSearchToolRepo {
             "search_tool.create",
             new.id.to_string(),
             new.owner_org,
-            &json!({"name": new.name, "provider": new.provider}),
+            &json!({"name": new.name, "provider": new.provider, "fallbacks": new.fallbacks}),
         )
         .await?;
         let stored = fetch_tool(&mut tx, new.id)
@@ -242,7 +277,7 @@ impl SearchToolRepo for PgSearchToolRepo {
     async fn list_all(&self) -> Result<Vec<StoredSearchTool>, SearchRepoError> {
         let rows = sqlx::query_as!(
             ToolDbRow,
-            r#"SELECT id, owner_org, name, provider, credential_id, params, info,
+            r#"SELECT id, owner_org, name, provider, credential_id, params, info, fallbacks,
                       (extract(epoch from created_at) * 1000000)::bigint AS "created_us!",
                       (extract(epoch from updated_at) * 1000000)::bigint AS "updated_us!",
                       version
@@ -261,6 +296,7 @@ impl SearchToolRepo for PgSearchToolRepo {
         let rows = sqlx::query_as!(
             ToolDbRow,
             r#"SELECT t.id, t.owner_org, t.name, t.provider, t.credential_id, t.params, t.info,
+                      t.fallbacks,
                       (extract(epoch from t.created_at) * 1000000)::bigint AS "created_us!",
                       (extract(epoch from t.updated_at) * 1000000)::bigint AS "updated_us!",
                       t.version
@@ -291,6 +327,18 @@ impl SearchToolRepo for PgSearchToolRepo {
         settings: &SearchToolSettings,
     ) -> Result<u64, SearchRepoError> {
         let mut tx = self.pool.begin().await.map_err(db)?;
+        // The owner and the name never change: they are read first so that the owner's rows, this
+        // one among them, are locked in id order before anything else.
+        let found = fetch_tool(&mut tx, id)
+            .await?
+            .ok_or(SearchRepoError::NotFound)?;
+        check_fallbacks(
+            &mut tx,
+            found.owner_org,
+            (id, &found.name),
+            &settings.fallbacks,
+        )
+        .await?;
         let current = lock_tool(&mut tx, id, true).await?;
         if current.version != expected_version {
             return Err(SearchRepoError::VersionConflict);
@@ -304,7 +352,7 @@ impl SearchToolRepo for PgSearchToolRepo {
         .await?;
         let version = sqlx::query_scalar!(
             "UPDATE search_tools SET provider = $2, credential_id = $3, params = $4, info = $5,
-                    version = version + 1, updated_at = now()
+                    fallbacks = $6, version = version + 1, updated_at = now()
               WHERE id = $1
           RETURNING version",
             to_uuid(id.ulid()),
@@ -313,7 +361,8 @@ impl SearchToolRepo for PgSearchToolRepo {
                 .credential
                 .map(|credential| to_uuid(credential.ulid())),
             Value::Object(settings.params.clone()),
-            Value::Object(settings.info.clone())
+            Value::Object(settings.info.clone()),
+            &settings.fallbacks
         )
         .fetch_one(&mut *tx)
         .await
@@ -325,7 +374,7 @@ impl SearchToolRepo for PgSearchToolRepo {
             "search_tool.update",
             id.to_string(),
             current.owner_org,
-            &json!({"provider": settings.provider}),
+            &json!({"provider": settings.provider, "fallbacks": settings.fallbacks}),
         )
         .await?;
         tx.commit().await.map_err(db)?;
