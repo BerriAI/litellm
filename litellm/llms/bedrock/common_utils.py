@@ -1045,6 +1045,11 @@ def _bedrock_price_map_value(model: str, flag: str) -> bool | None:
     return next((value for value in values if isinstance(value, bool)), None)
 
 
+def _bedrock_inference_profile_entries(model: str) -> tuple[Mapping[str, object] | None, ...]:
+    arn_profile_id: Final = extract_model_name_from_bedrock_arn(strip_bedrock_routing_prefix(model))
+    return (*_bedrock_price_map_entries(model), _model_cost_entry(arn_profile_id))
+
+
 def _price_map_entry_lists_endpoint(entry: Mapping[str, object] | None, endpoint: str) -> bool:
     endpoints: Final = None if entry is None else entry.get("supported_endpoints")
     return isinstance(endpoints, (list, tuple)) and endpoint in endpoints
@@ -1090,7 +1095,7 @@ def bedrock_rejects_stop_sequences(model: str) -> bool:
     """
     if any(
         entry is not None and entry.get("supports_stop_sequences") is False
-        for entry in _bedrock_price_map_entries(model)
+        for entry in _bedrock_inference_profile_entries(model)
     ):
         return True
     return _bedrock_runtime_chat_completions_default_family(model)
@@ -1103,7 +1108,10 @@ def bedrock_converse_takes_reasoning_effort_block(model: str) -> bool:
     effort only there and answers 200 to the Anthropic ``thinking`` field while ignoring it (checked live on
     2026-12-02), so without the flag every effort level was a no-op.
     """
-    return _bedrock_price_map_flag(model, "supports_bedrock_converse_reasoning_effort_block")
+    return any(
+        entry is not None and entry.get("supports_bedrock_converse_reasoning_effort_block") is True
+        for entry in _bedrock_inference_profile_entries(model)
+    )
 
 
 def bedrock_runtime_chat_completions_serves_tools_with_reasoning(model: str) -> bool:
