@@ -171,9 +171,7 @@ async fn nova_session_signs_with_the_gateway_keys_and_opens_the_prompt_on_first_
     session
         .sink
         .send(frame(json!({"type": "session.update", "session": {
-            "instructions": "Be brief.", "voice": "tiffany", "temperature": 0.3,
-            "tools": [{"type": "function", "name": "lookup", "description": "d",
-                       "parameters": {"type": "object"}}]
+            "instructions": "Be brief.", "voice": "tiffany", "temperature": 0.3, "tools": []
         }})))
         .await
         .unwrap();
@@ -207,10 +205,7 @@ async fn nova_session_signs_with_the_gateway_keys_and_opens_the_prompt_on_first_
     let prompt = &sent[1]["event"]["promptStart"];
     assert_eq!(prompt["audioOutputConfiguration"]["voiceId"], "tiffany");
     assert_eq!(prompt["audioOutputConfiguration"]["sampleRateHertz"], 24000);
-    assert_eq!(
-        prompt["toolConfiguration"]["tools"][0]["toolSpec"],
-        json!({"name": "lookup", "description": "d", "inputSchema": {"json": "{\"type\":\"object\"}"}})
-    );
+    assert!(prompt.get("toolConfiguration").is_none());
     assert_eq!(sent[2]["event"]["contentStart"]["role"], "SYSTEM");
     assert_eq!(sent[3]["event"]["textInput"]["content"], "Be brief.");
     let audio = &sent[5]["event"]["contentStart"];
@@ -339,13 +334,8 @@ async fn nova_user_transcript_streams_deltas_and_completes_without_speculative_t
 }
 
 #[tokio::test]
-async fn nova_tool_use_becomes_a_function_call_and_its_output_a_tool_result() {
-    let script = vec![
-        nova("toolUse", json!({"toolUseId": "t1", "toolName": "lookup", "content": "{\"q\":1}"})),
-        usage_event(5, 3, 0, 0),
-        nova("contentEnd", json!({"type": "TOOL"})),
-    ];
-    let (target, scripted, release) = sonic(script);
+async fn nova_items_the_engine_does_not_count_as_user_text_are_refused_and_nothing_is_sent() {
+    let (target, scripted, release) = sonic(Vec::new());
     let view = target.view();
     let credentials = sigv4();
     let mut session = target
@@ -353,40 +343,65 @@ async fn nova_tool_use_becomes_a_function_call_and_its_output_a_tool_result() {
         .connect(&view, &credentials, open(None))
         .await
         .unwrap();
+    let _created = session.events.next().await;
+    let refused = [
+        json!({"type": "function_call_output", "call_id": "t1", "output": "{\"a\":2}"}),
+        json!({"type": "message", "role": "system", "content": [{"type": "input_text", "text": "x"}]}),
+        json!({"type": "message", "role": "assistant", "content": [{"type": "input_text", "text": "x"}]}),
+        json!({"type": "message", "role": "user", "content": [{"type": "input_audio", "audio": "AAAA"}]}),
+        json!({"type": "message", "role": "user"}),
+        json!({"type": "function_call", "call_id": "t1", "name": "f", "arguments": "{}"}),
+    ];
+    for item in refused {
+        session
+            .sink
+            .send(frame(json!({"type": "conversation.item.create", "event_id": "i", "item": item})))
+            .await
+            .unwrap();
+        let error = json_of(session.events.next().await.unwrap().unwrap());
+        assert_eq!(error["error"]["code"], "invalid_value", "{item}");
+        assert_eq!(error["error"]["param"], "item");
+    }
+    assert!(scripted.sent().is_empty(), "no prompt was opened and nothing was sent");
     session
         .sink
-        .send(frame(json!({"type": "conversation.item.create", "item": {
-            "type": "function_call_output", "call_id": "t1", "output": "{\"a\":2}"}})))
+        .send(frame(json!({"type": "conversation.item.create", "item": {"type": "message",
+            "role": "user", "content": [{"type": "input_text", "text": "a"},
+                                        {"type": "input_audio", "audio": "AAAA"},
+                                        {"type": "input_text", "text": "b"}]}})))
         .await
         .unwrap();
     let sent = scripted.sent();
-    let tool = &sent[sent.len() - 3..];
-    assert_eq!(names(tool), ["contentStart", "toolResult", "contentEnd"]);
-    assert_eq!(
-        tool[0]["event"]["contentStart"]["toolResultInputConfiguration"]["toolUseId"],
-        "t1"
-    );
-    assert_eq!(tool[1]["event"]["toolResult"]["content"], "{\"a\":2}");
-    release.send(()).unwrap();
-    let events: Vec<Value> = session
-        .events
-        .map(|event| json_of(event.unwrap()))
-        .collect()
-        .await;
-    let arguments = events
+    let texts: Vec<&Value> = sent
         .iter()
-        .find(|event| event["type"] == "response.function_call_arguments.done")
+        .filter_map(|payload| payload["event"].get("textInput"))
+        .collect();
+    assert_eq!(texts.len(), 1, "one counted message is one Nova text input");
+    assert_eq!(texts[0]["content"], "a\nb");
+    drop(release);
+}
+
+#[tokio::test]
+async fn nova_session_update_with_tools_is_refused_as_tool_results_are_not_accounted() {
+    let (target, _scripted, release) = sonic(Vec::new());
+    let view = target.view();
+    let credentials = sigv4();
+    let mut session = target
+        .adapter
+        .connect(&view, &credentials, open(None))
+        .await
         .unwrap();
-    assert_eq!(
-        (arguments["call_id"].as_str(), arguments["name"].as_str()),
-        (Some("t1"), Some("lookup"))
-    );
-    let done = events
-        .iter()
-        .find(|event| event["type"] == "response.done")
+    let _created = session.events.next().await;
+    session
+        .sink
+        .send(frame(json!({"type": "session.update", "session": {"tools": [
+            {"type": "function", "name": "lookup", "parameters": {"type": "object"}}]}})))
+        .await
         .unwrap();
-    assert_eq!(done["response"]["output"][0]["type"], "function_call");
-    assert_eq!(done["response"]["usage"]["total_tokens"], 8);
+    let error = json_of(session.events.next().await.unwrap().unwrap());
+    assert_eq!(error["error"]["code"], "invalid_value");
+    assert_eq!(error["error"]["param"], "session.tools");
+    drop(release);
 }
 
 #[tokio::test]
