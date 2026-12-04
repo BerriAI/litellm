@@ -1470,21 +1470,36 @@ def _no_usage(_key: str, /) -> None:
 def get_usage_object(
     completion_response: object,
 ) -> Usage | None:
-    usage_obj: Final = cast(
-        Usage | ResponseAPIUsage | dict | BaseModel,
-        (
-            completion_response.get("usage")
-            if isinstance(completion_response, dict)
-            else getattr(completion_response, "get", _no_usage)("usage")
-        ),
-    )
-
     if isinstance(completion_response, (DecisionsResponse, OpenAIDecisionResponse)):
         return None if completion_response.usage is None else _decisions_usage(completion_response.usage)
     if isinstance(completion_response, ExtractionResponse):
         return _extraction_usage(completion_response.usage)
     if isinstance(completion_response, HttpxBinaryResponseContent):
         return completion_response.usage
+    fields: Final = as_str_mapping(completion_response)
+    return as_chat_usage(
+        fields.get("usage") if fields is not None else getattr(completion_response, "get", _no_usage)("usage")
+    )
+
+
+def reply_usage(reply: object) -> Usage | None:
+    """The usage a provider billed ``reply`` for, as litellm's chat ``Usage``; ``None`` when it reports none."""
+    image_usage: Final = image_chat_usage(reply.usage) if isinstance(reply, ImageResponse) else None
+    return image_usage or get_usage_object(completion_response=reply)
+
+
+def image_chat_usage(usage: object) -> Usage | None:
+    if not isinstance(usage, BaseModel):
+        return None
+    fields: Final = usage.model_dump()
+    if not ResponseAPILoggingUtils.is_response_api_usage(fields):
+        return None
+    return ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(fields)
+
+
+def as_chat_usage(usage: object) -> Usage | None:
+    """``usage``, as any API surface reports it, as litellm's chat ``Usage``; ``None`` when there is none."""
+    usage_obj: Final = cast(Usage | ResponseAPIUsage | dict | BaseModel | None, usage)
     if usage_obj is None:
         return None
     if isinstance(usage_obj, Usage):

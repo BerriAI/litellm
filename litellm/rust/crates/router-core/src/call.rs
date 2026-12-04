@@ -1470,31 +1470,37 @@ impl<H: RouterHost> Call<'_, H> {
         // (`increment_deployment_usage_for_response`), its success or failure when the host reports
         // the stream's end.
         let checks = &self.core.config.pre_call_checks;
-        let admitted = checks
-            .admit(self.host.cache(), &deployment, self.core.clock.now())
-            .await;
-        let ran = match admitted {
-            Err(refusal) => Err(refusal),
-            Ok(()) => self
-                .host
-                .attempt(&attempt)
-                .await
-                .map_err(|failure| self.record_attempt_failure(failure, Some(&deployment.id))),
-        };
+        let ran =
+            match self.host.prepare(&attempt).await {
+                Err(failure) => Err(self.record_attempt_failure(failure, Some(&deployment.id))),
+                Ok(()) => match checks
+                    .admit(self.host.cache(), &deployment, self.core.clock.now())
+                    .await
+                {
+                    Err(refusal) => {
+                        self.host.release(&attempt).await;
+                        Err(refusal)
+                    }
+                    Ok(()) => self.host.attempt(&attempt).await.map_err(|failure| {
+                        self.record_attempt_failure(failure, Some(&deployment.id))
+                    }),
+                },
+            };
         match ran {
             Ok(output) => {
-                if !output.deferred {
+                if let Some(used) = output.used.filter(|_| !output.deferred) {
                     checks
                         .settle(
                             self.host.cache(),
                             Settled::LoggedUsage {
                                 deployment: &deployment,
-                                total_tokens: output.total_tokens,
+                                used,
                             },
                             self.core.clock.now(),
                         )
                         .await;
                 }
+                let total = output.used.map_or(0, |used| used.total);
                 // `_should_raise_content_policy_error`: a blocked response is raised only when
                 // a content-policy fallback would serve it, and counts as no failure.
                 let routed = routed_name(target, &candidates);
@@ -1518,7 +1524,7 @@ impl<H: RouterHost> Call<'_, H> {
                 };
                 let recorded = match (output.deferred, tracks) {
                     (true, true) => {
-                        let tokens = output.total_tokens as f64;
+                        let tokens = total as f64;
                         self.health()
                             .add_usage(&deployment, None, tokens, 1.0)
                             .await
@@ -1527,7 +1533,7 @@ impl<H: RouterHost> Call<'_, H> {
                     (true, false) => Ok(()),
                     (false, _) => {
                         self.health()
-                            .record_success(callbacks, &deployment, output.total_tokens, tracks)
+                            .record_success(callbacks, &deployment, total, tracks)
                             .await
                     }
                 };
@@ -1739,7 +1745,11 @@ impl<H: RouterHost> Call<'_, H> {
             refused_ids: Vec::new(),
             provider_refused_window: level.chain.provider_refused_window,
         };
-        match self.host.attempt(&attempt).await {
+        let sent = match self.host.prepare(&attempt).await {
+            Ok(()) => self.host.attempt(&attempt).await,
+            Err(failure) => Err(failure),
+        };
+        match sent {
             Ok(output) => Ok(RouterResponse {
                 output,
                 deployment_id: String::new(),
@@ -1767,14 +1777,13 @@ impl<H: RouterHost> Call<'_, H> {
         deployment: &crate::registry::Deployment,
         failure: &AttemptError,
     ) {
-        let counted = if failure.billed_response_tokens > 0 {
+        let counted = if let Some(billed) = failure.billed().filter(|billed| {
+            billed
+                .tracks_usage
+                .unwrap_or_else(|| deployment.tracks_usage())
+        }) {
             self.health()
-                .add_usage(
-                    deployment,
-                    None,
-                    f64::from(failure.billed_response_tokens),
-                    1.0,
-                )
+                .add_usage(deployment, None, billed.used.total as f64, 1.0)
                 .await
                 .map(|_| ())
         } else if failure.uncounted_request {
@@ -1841,7 +1850,7 @@ impl<H: RouterHost> Call<'_, H> {
             kind: failure.kind,
             status: failure.status,
         });
-        if failure.billed_response_tokens > 0 {
+        if let Some(billed) = failure.billed() {
             self.core
                 .config
                 .pre_call_checks
@@ -1849,7 +1858,7 @@ impl<H: RouterHost> Call<'_, H> {
                     self.host.cache(),
                     Settled::LoggedUsage {
                         deployment,
-                        total_tokens: u64::from(failure.billed_response_tokens),
+                        used: billed.used,
                     },
                     self.core.clock.now(),
                 )

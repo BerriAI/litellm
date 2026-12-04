@@ -3,6 +3,8 @@
 
 use std::{sync::Arc, time::Duration};
 
+use crate::host::TokensUsed;
+
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     /// The config reached a host step its host does not answer.
@@ -471,10 +473,26 @@ pub struct AttemptError {
     /// The failure counts against no per-minute requests: `async_deployment_callback_on_failure`
     /// does not run for a sync call, and returns at once for a batch retrieve.
     pub uncounted_request: bool,
-    pub billed_response_tokens: u32,
+    /// An answer the provider billed although the attempt failed on it.
+    pub billed_response: Option<Box<BilledResponse>>,
+}
+
+/// An answer the provider billed although the attempt failed on it, such as an image request
+/// answered without an image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+pub struct BilledResponse {
+    pub used: TokensUsed,
+    /// Whether the answer counts against the deployment's usage, when the host knows better than
+    /// the deployment's own limits ([`crate::host::Served::tracks_usage`]).
+    pub tracks_usage: Option<bool>,
 }
 
 impl AttemptError {
+    /// The answer the provider billed for this failure.
+    pub fn billed(&self) -> Option<&BilledResponse> {
+        self.billed_response.as_deref()
+    }
+
     pub fn new(kind: FailureKind, status: Option<u16>) -> Self {
         Self {
             kind,
@@ -492,7 +510,7 @@ impl AttemptError {
             caller_scoped: false,
             status_absent: false,
             uncounted_request: false,
-            billed_response_tokens: 0,
+            billed_response: None,
         }
     }
 

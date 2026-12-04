@@ -29,6 +29,7 @@ from litellm.proxy.auth.host.facts import EndUserRow
 from litellm.redis.store_settings import RedisBreakerSettings, RedisStoreSettings
 from litellm.redis.stores.auth_cache.handle import TeamRoster
 from litellm.redis.stores.router_session_pins.keys import PinKey
+from litellm.router_rust.tokens_used import TokensUsed
 from litellm.rust_bridge.database import NativeClientIdentity, NativeDatabaseEvents
 from litellm.rust_bridge.execution import Execution
 from litellm.rust_bridge.public_call import NativeCall
@@ -3052,8 +3053,9 @@ class AttemptShape:
     @property
     def drops_mock_timeout(self) -> bool: ...
 
-class _AttemptStep(_Step):
-    kind: Literal["attempt"]
+# One attempt, readied by a `prepare_attempt` step and then sent by an `attempt` step once router-core
+# admits it.
+class _AttemptFields(_Step):
     deployment_id: str
     # The deployment as a `model_list` entry, with its id in `model_info`.
     deployment: dict[str, JsonValue]
@@ -3073,6 +3075,17 @@ class _AttemptStep(_Step):
     max_retries: int
     model_group_size: int
     shape: AttemptShape
+
+# Answered with None once the attempt is ready to send, or with the failure that ended it unsent.
+class _PrepareAttemptStep(_AttemptFields):
+    kind: Literal["prepare_attempt"]
+
+class _AttemptStep(_AttemptFields):
+    kind: Literal["attempt"]
+
+# router-core refused the prepared attempt: what readying it holds goes back, answered with None.
+class _ReleaseAttemptStep(_Step):
+    kind: Literal["release_attempt"]
 
 class _SleepStep(_Step):
     kind: Literal["sleep"]
@@ -3328,7 +3341,9 @@ class _Resolution(TypedDict):
 
 # The steps each kind of `RouterCall` returns, by the handle method that starts it.
 _CallSteps = (
-    _AttemptStep
+    _PrepareAttemptStep
+    | _AttemptStep
+    | _ReleaseAttemptStep
     | _SleepStep
     | _AllowFallbackStep
     | _RefuseFallbacksStep
@@ -3431,18 +3446,21 @@ class RouterCoreHandle:
         batch_api: bool = False,
     ) -> RouterCall[_FailureReportSteps]: ...
     # A success a logging callback saw, driven like `report_failure`; `done` carries `key`.
+    # `used` is the answer's `TokensUsed`, None when it used none; `counted` is the part of its total the attempt already counted
+    # with its request.
     def report_success(
         self,
         id: str,
-        total_tokens: float,
-        requests: float,
+        used: TokensUsed | None,
+        counted: int | None = None,
         usage_model: str | None = None,
         tracks_usage: bool | None = None,
         callbacks: Mapping[str, bool] | None = None,
     ) -> RouterCall[_SuccessReportSteps]: ...
-    # Count a success against any id, driven like `report_failure`; `done` carries `counted`.
+    # Count a success against any id, driven like `report_failure`; `done` carries `counted`. `used`
+    # (the answer's `TokensUsed`) settles a sync stream's tokens.
     def count_success(
-        self, id: str, callbacks: Mapping[str, bool] | None = None
+        self, id: str, used: TokensUsed | None, callbacks: Mapping[str, bool] | None = None
     ) -> RouterCall[_SuccessReportSteps]: ...
     # Every deployment as a `model_list` entry, in config order.
     def deployments(self) -> list[dict[str, JsonValue]]: ...

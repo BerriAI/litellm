@@ -13,7 +13,7 @@ use std::{sync::Arc, time::SystemTime};
 use litellm_router_types::OptionalPreCallCheck;
 use serde::Deserialize;
 
-use crate::{cache::RouterCache, error::Error, registry::Deployment};
+use crate::{cache::RouterCache, error::Error, host::TokensUsed, registry::Deployment};
 
 /// The `optional_pre_call_checks` entries the core runs itself, in the order listed.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -28,7 +28,7 @@ pub(crate) enum Settled<'a> {
     /// failed on, as their log reports them (`async_log_success_event`, `async_log_failure_event`).
     LoggedUsage {
         deployment: &'a Deployment,
-        total_tokens: u64,
+        used: TokensUsed,
     },
 }
 

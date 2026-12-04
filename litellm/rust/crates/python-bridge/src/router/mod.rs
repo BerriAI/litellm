@@ -19,7 +19,7 @@ use litellm_router_core::lookup::{ListScope, Lookup, Row};
 use litellm_router_core::{
     AttemptError, Blocked, BuildPath, Built, Deployment, DeploymentSpec, Error, FailureKind,
     FailureReport, Op, OutcomeCallbacks, PreRouted, Provided, RetryCause, Router, RouterEvent,
-    SecretAt, SuccessReport, UsageWindow,
+    SecretAt, SuccessReport, TokensUsed, UsageWindow,
     build::Install,
     registry::{DeploymentFilter, ResolveKind, ResolveScope},
     strategy::routing_context,
@@ -35,7 +35,7 @@ use serde_json::Value;
 use litellm_redis_store::router_usage::{Counter, Kind, Scope};
 
 use self::host::{
-    CacheOp, CacheOutcome, DriveError, Driver, Finish, HostCall, HostCallResponse,
+    AttemptPhase, CacheOp, CacheOutcome, DriveError, Driver, Finish, HostCall, HostCallResponse,
     PythonRandomness, PythonRouterCache, PythonRouterHost, Stage, Step, StepKind,
 };
 use crate::errors::RustBridgeDeclined;
@@ -198,7 +198,7 @@ impl RouterCoreHandle {
             router
                 .call(&PythonRouterHost, op, request)
                 .await
-                .map(Finish::Call)
+                .map(|response| Finish::Call(Box::new(response)))
                 .map_err(|ended| ended.error)
         }))
     }
@@ -467,23 +467,26 @@ impl RouterCoreHandle {
         }))
     }
 
-    /// Record a success a logging callback saw, driven like `report_failure`; it ends with
-    /// `done` (`key`: the tokens counter's key when usage was added, else None, as
-    /// `deployment_callback_on_success` returns it).
-    /// `usage_model` is the model its usage is keyed by, and `tracks_usage` the host's answer to
-    /// whether it counts any (see `Served::tracks_usage`). `callbacks`: see `report_failure`.
-    #[pyo3(signature = (id, total_tokens, requests, usage_model=None, tracks_usage=None, callbacks=None))]
+    /// Record a success a logging callback saw, or a stream's that ended, driven like
+    /// `report_failure`; it ends with `done` (`key`: the tokens counter's key when usage was
+    /// added, else None, as `deployment_callback_on_success` returns it). `used` is the answer's
+    /// `TokensUsed`, None when it used none, and `counted` the part of its total the attempt already counted
+    /// with its request (see `Router::report_success`). `usage_model` is the model its usage is keyed by, and
+    /// `tracks_usage` the host's answer to whether it counts any (see `Served::tracks_usage`).
+    /// `callbacks`: see `report_failure`.
+    #[pyo3(signature = (id, used, counted=None, usage_model=None, tracks_usage=None, callbacks=None))]
     fn report_success(
         &self,
         id: &str,
-        total_tokens: f64,
-        requests: f64,
+        used: &Bound<'_, PyAny>,
+        counted: Option<u64>,
         usage_model: Option<String>,
         tracks_usage: Option<bool>,
         callbacks: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<RouterCall> {
         let router = self.router.clone();
         let id = id.to_owned();
+        let used: Option<TokensUsed> = from_py_argument(used)?;
         let report = SuccessReport {
             tracks_usage,
             usage_model,
@@ -491,7 +494,7 @@ impl RouterCoreHandle {
         };
         Ok(RouterCall::new(async move {
             router
-                .report_success(&PythonRouterCache, &id, total_tokens, requests, report)
+                .report_success(&PythonRouterCache, &id, used, counted, report)
                 .await
                 .map(|window| Finish::Counted {
                     key: window.map(tokens_key),
@@ -499,20 +502,23 @@ impl RouterCoreHandle {
         }))
     }
 
-    /// Count a success against `id`, configured or not; ends with `done` (`counted`: whether it
-    /// counted one). `callbacks`: see `report_failure`.
-    #[pyo3(signature = (id, callbacks=None))]
+    /// Count a success against `id`, configured or not, settling what a sync stream that ended
+    /// `used` (its `TokensUsed`, None when it used none); ends with `done` (`counted`: whether it counted one).
+    /// `callbacks`: see `report_failure`.
+    #[pyo3(signature = (id, used, callbacks=None))]
     fn count_success(
         &self,
         id: &str,
+        used: &Bound<'_, PyAny>,
         callbacks: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<RouterCall> {
         let router = self.router.clone();
         let id = id.to_owned();
+        let used: Option<TokensUsed> = from_py_argument(used)?;
         let callbacks = outcome_callbacks(callbacks)?;
         Ok(RouterCall::new(async move {
             router
-                .count_success(&PythonRouterCache, &id, callbacks)
+                .count_success(&PythonRouterCache, &id, used, callbacks)
                 .await
                 .map(|counted| Finish::SuccessCounted { counted })
         }))
@@ -1211,7 +1217,25 @@ fn host_call_response(
             outcome.ok_or_else(missing)?.extract()?,
         )),
         HostCall::PreRoute { .. } => pre_route_outcome(outcome).map(HostCallResponse::PreRoute),
-        HostCall::Attempt { .. } => {
+        HostCall::Attempt {
+            phase: AttemptPhase::Prepare,
+            ..
+        } => match outcome {
+            Some(failure) if !failure.is_none() => {
+                match attempt_outcome(failure.cast::<PyDict>()?)? {
+                    Err(error) => Ok(HostCallResponse::Prepared(Err(error))),
+                    Ok(_) => Err(PyValueError::new_err(
+                        "a `prepare_attempt` outcome is None or a failure",
+                    )),
+                }
+            }
+            _ => Ok(HostCallResponse::Prepared(Ok(()))),
+        },
+        HostCall::ReleaseAttempt => Ok(HostCallResponse::Released),
+        HostCall::Attempt {
+            phase: AttemptPhase::Send,
+            ..
+        } => {
             let outcome = outcome.ok_or_else(missing)?;
             let outcome = outcome.cast::<PyDict>()?;
             let blocked = match outcome.get_item("blocked")? {
@@ -1234,9 +1258,9 @@ fn host_call_response(
                 .transpose()?
                 .flatten();
             attempt_outcome(outcome).map(|result| match result {
-                Ok(total_tokens) if blocked.is_some() || deferred || tracks_usage.is_some() => {
+                Ok(used) if blocked.is_some() || deferred || tracks_usage.is_some() => {
                     HostCallResponse::Served {
-                        total_tokens,
+                        used,
                         blocked,
                         deferred,
                         tracks_usage,
@@ -1371,12 +1395,16 @@ fn tokens_key(window: UsageWindow) -> String {
     .key()
 }
 
-/// `{"ok": True, "total_tokens": int}` (an attempt's may add `"blocked": str`, `"deferred": bool`
-/// and `"tracks_usage": bool`) or `{"ok": False, "kind": str, "status": int | None,
-/// "retry_after": float | None, "num_retries": int | None, "detail": str | None,
+/// `{"ok": True, "used": TokensUsed | None}` (an attempt's may add `"blocked": str`,
+/// `"deferred": bool` and `"tracks_usage": bool`) or `{"ok": False, "kind": str, "status": int |
+/// None, "retry_after": float | None, "num_retries": int | None, "detail": str | None,
 /// "outside_deployment": bool, "caller_scoped": bool, "status_absent": bool,
-/// "uncounted_request": bool, "billed_response_tokens": int}`.
-pub(crate) fn attempt_outcome(outcome: &Bound<'_, PyDict>) -> PyResult<Result<u64, AttemptError>> {
+/// "uncounted_request": bool, "billed_response": {"used": TokensUsed, "tracks_usage": bool}
+/// | None}`, where `TokensUsed` is `{"total": int, "split": BilledUsage | None}`: the total the
+/// answer's usage reported and its `billed_usage` document.
+pub(crate) fn attempt_outcome(
+    outcome: &Bound<'_, PyDict>,
+) -> PyResult<Result<Option<TokensUsed>, AttemptError>> {
     fn item<'py, T: FromPyObjectOwned<'py>>(
         outcome: &Bound<'py, PyDict>,
         key: &str,
@@ -1388,8 +1416,17 @@ pub(crate) fn attempt_outcome(outcome: &Bound<'_, PyDict>) -> PyResult<Result<u6
     }
     let ok: bool = item(outcome, "ok")?
         .ok_or_else(|| PyValueError::new_err("an attempt outcome needs `ok`"))?;
+    fn typed<'py, T: serde::de::DeserializeOwned>(
+        outcome: &Bound<'py, PyDict>,
+        key: &str,
+    ) -> PyResult<Option<T>> {
+        match outcome.get_item(key)? {
+            Some(value) if !value.is_none() => from_py_argument(&value).map(Some),
+            Some(_) | None => Ok(None),
+        }
+    }
     if ok {
-        return Ok(Ok(item(outcome, "total_tokens")?.unwrap_or(0)));
+        return typed(outcome, "used").map(Ok);
     }
     let kind: String = item(outcome, "kind")?
         .ok_or_else(|| PyValueError::new_err("a failed attempt outcome needs `kind`"))?;
@@ -1414,7 +1451,7 @@ pub(crate) fn attempt_outcome(outcome: &Bound<'_, PyDict>) -> PyResult<Result<u6
     failure.outside_deployment = item::<bool>(outcome, "outside_deployment")?.unwrap_or(false);
     failure.status_absent = item::<bool>(outcome, "status_absent")?.unwrap_or(false);
     failure.uncounted_request = item::<bool>(outcome, "uncounted_request")?.unwrap_or(false);
-    failure.billed_response_tokens = item::<u32>(outcome, "billed_response_tokens")?.unwrap_or(0);
+    failure.billed_response = typed(outcome, "billed_response")?;
     failure.caller_scoped = item::<bool>(outcome, "caller_scoped")?.unwrap_or(false);
     failure.classes = item::<Vec<String>>(outcome, "classes")?
         .unwrap_or_default()
@@ -1781,6 +1818,7 @@ pub(crate) struct NameServing {
 fn host_call_items(py: Python<'_>, dict: &Bound<'_, PyDict>, call: HostCall) -> PyResult<()> {
     match call {
         HostCall::Attempt {
+            phase: _,
             deployment_id,
             deployment,
             model,
@@ -1819,6 +1857,7 @@ fn host_call_items(py: Python<'_>, dict: &Bound<'_, PyDict>, call: HostCall) -> 
             dict.set_item("timeout", timeout)?;
             dict.set_item("params", params.map(|p| to_py(py, &p)).transpose()?)
         }
+        HostCall::ReleaseAttempt => Ok(()),
         HostCall::Sleep { seconds } => dict.set_item("seconds", seconds),
         HostCall::AllowFallback { target } => dict.set_item("target", target),
         HostCall::RefuseFallbacks { level, targets } => {
@@ -1948,7 +1987,10 @@ fn done_items(dict: &Bound<'_, PyDict>, finish: Finish) -> PyResult<()> {
             dict.set_item("attempted_retries", response.attempted_retries)?;
             dict.set_item("max_retries", response.max_retries)?;
             dict.set_item("attempted_fallbacks", response.attempted_fallbacks)?;
-            dict.set_item("total_tokens", response.output.total_tokens)
+            dict.set_item(
+                "total_tokens",
+                response.output.used.map_or(0, |used| used.total),
+            )
         }
         Finish::Selected {
             deployment_id,
@@ -2084,10 +2126,14 @@ def answer_cache(step):
         return None
     raise AssertionError(op)
 
+prepared = []
+
 def drive(call, outcome):
     step = call.next(outcome)
-    while step["kind"] == "cache":
-        step = call.next(answer_cache(step))
+    while step["kind"] in ("cache", "prepare_attempt"):
+        if step["kind"] == "prepare_attempt":
+            prepared.append(step["deployment_id"])
+        step = call.next(answer_cache(step) if step["kind"] == "cache" else None)
     return step
 
 handle = rust.RouterCoreHandle(config, {"num_retries": 1})
@@ -2102,8 +2148,9 @@ assert handle.apply({"delete": ["gone"]}) == version + 1
 steps = [drive(call, None)]
 steps.append(drive(call, {"ok": False, "kind": "RateLimitError", "status": 429}))
 steps.append(drive(call, None))
-steps.append(drive(call, {"ok": True, "total_tokens": 5}))
+steps.append(drive(call, {"ok": True, "used": {"total": 5}}))
 kinds = [step["kind"] for step in steps]
+assert prepared == [step["deployment_id"] for step in steps if step["kind"] == "attempt"], prepared
 
 cooled = rust.RouterCoreHandle(pair, {"num_retries": 0})
 call = cooled.start("acompletion", {"model": "primary"})

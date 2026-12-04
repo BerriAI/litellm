@@ -61,6 +61,7 @@ import anyio
 
 import litellm.exceptions as litellm_exceptions
 from litellm._logging import verbose_router_logger
+from litellm.cost_calculator import as_chat_usage, reply_usage
 from litellm.exceptions import MidStreamFallbackError
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     add_retry_headers_to_response,
@@ -81,6 +82,7 @@ from litellm.llms.custom_httpx.stream_close import aclose_if_supported
 from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
 from litellm.router_rust.invoke.slots import hold_slot_until_closed
 from litellm.router_rust.surface.health import failure_already_logged, logged_call
+from litellm.router_rust.tokens_used import TokensUsed, logged_usage, tokens_used
 from litellm.types.llms.openai import ResponsesAPIStreamEvents
 from litellm.types.utils import CostBreakdown, ModelResponseStream, Usage
 
@@ -251,13 +253,14 @@ class StreamAttempt:
         self.outcome_reported = True
         return True
 
-    def report_success(self, total_tokens: int, last: object = None) -> None:
-        """The stream ended: count its success and the tokens the attempt did not count, and re-pin
-        the session on ``last``, the stream's final item (``deployment_callback_on_success``), in the
-        background."""
+    def report_success(self, used: TokensUsed | None, last: object = None) -> None:
+        """The stream ended having ``used`` tokens: count its success and the tokens the attempt did not
+        count, and re-pin the session on ``last``, the stream's final item (``deployment_callback_on_success``),
+        in the background."""
         if self._claim():
-            logged: Final = {**self.logged(), "standard_logging_object": {"total_tokens": total_tokens}}
-            _record_in_background(self.core.report_stream_success(logged, last, self._callbacks(sync=False)))
+            _record_in_background(
+                self.core.report_stream_success(self.logged(), last, used, self._callbacks(sync=False))
+            )
 
     def report_failure(self, error: BaseException) -> None:
         """The stream failed after it opened: count the failure, cool down by the rules and count one
@@ -285,10 +288,11 @@ class StreamAttempt:
             self.core.report_stream_failure(self.failure_logged(error), self._callbacks(sync=False), sent=self.request)
         )
 
-    def report_success_sync(self) -> None:
-        """A sync stream ended: a sync call's success callback counts the success alone."""
+    def report_success_sync(self, used: TokensUsed | None) -> None:
+        """A sync stream ended having ``used`` tokens: a sync call's success callback counts the success
+        alone, and the core's checks settle the tokens."""
         if self._claim():
-            _record_now(lambda: self.core.report_stream_success_sync(self.logged(), self._callbacks(sync=True)))
+            _record_now(lambda: self.core.report_stream_success_sync(self.logged(), self._callbacks(sync=True), used))
 
     def report_failure_sync(self, error: BaseException) -> None:
         """A sync stream failed after it opened: counted and cooled down, with no request counted."""
@@ -341,13 +345,13 @@ _ItemT = TypeVar("_ItemT")
 async def _areported(
     attempt: StreamAttempt,
     items: AsyncIterable[_ItemT],
-    total_tokens: Callable[[object], int],
+    used: Callable[[object], TokensUsed | None],
     observe: Callable[[object], None] | None = None,
     *,
     fails_before_first_item: bool = True,
 ) -> AsyncGenerator[_ItemT, None]:
-    """``items``, reporting the attempt's stream once they end: a success with the tokens
-    ``total_tokens`` reads off the last item, or the failure they raise, unless they raise it before
+    """``items``, reporting the attempt's stream once they end: a success with the tokens ``used``
+    reads off the last item, or the failure they raise, unless they raise it before
     their first item and ``fails_before_first_item`` is off. Closed early, nothing is reported. The
     wrapper marks the attempt (``reports_outcome``) when it wraps the stream, before the attempt
     answers."""
@@ -366,40 +370,40 @@ async def _areported(
         else:
             attempt.outcome_reported = True  # rebind-ok: a stream that never opened counts nothing
         raise
-    attempt.report_success(total_tokens(last), last)
+    attempt.report_success(used(last), last)
 
 
-def _reported(attempt: StreamAttempt, items: Iterable[_ItemT]) -> Generator[_ItemT, None, None]:
-    """``_areported`` for a sync stream, whose success counts no tokens."""
+def _reported(
+    attempt: StreamAttempt, items: Iterable[_ItemT], used: Callable[[object], TokensUsed | None]
+) -> Generator[_ItemT, None, None]:
+    """``_areported`` for a sync stream."""
+    last: object = None  # rebind-ok: the newest item
     try:
-        yield from items
+        for item in items:
+            last = item
+            yield item
     except Exception as error:
         attempt.report_failure_sync(error)
         raise
-    attempt.report_success_sync()
+    attempt.report_success_sync(used(last))
 
 
-def _usage_total_tokens(usage: object) -> int:
-    mapping: Final = as_str_mapping(usage)
-    tokens: Final[object] = mapping.get("total_tokens") if mapping is not None else getattr(usage, "total_tokens", None)
-    return tokens if isinstance(tokens, int) and not isinstance(tokens, bool) and tokens > 0 else 0
+def _chat_usage(last: object) -> tuple[Usage | None, Usage | None]:
+    """The usage of a finished chat stream: its usage chunk's, then the final usage its last chunk's
+    hidden params carry once the stream assembled its response."""
+    return reply_usage(last), as_chat_usage((get_hidden_params(last) or {}).get("usage"))
 
 
-def _chat_total_tokens(last: object) -> int:
-    """The total tokens of a finished chat stream: its usage chunk's, else the final usage its last
-    chunk's hidden params carry once the stream assembled its response."""
-    return _usage_total_tokens(getattr(last, "usage", None)) or _usage_total_tokens(
-        (get_hidden_params(last) or {}).get("usage")
+def _chat_tokens_used(last: object) -> TokensUsed | None:
+    return tokens_used(*_chat_usage(last))
+
+
+def _responses_tokens_used(last: object, source: object) -> TokensUsed | None:
+    """The tokens a finished Responses stream used: its terminal event's response usage."""
+    return tokens_used(
+        reply_usage(getattr(last, "response", None)),
+        reply_usage(getattr(getattr(source, "completed_response", None), "response", None)),
     )
-
-
-def _responses_total_tokens(last: object, source: object) -> int:
-    """The total tokens of a finished Responses stream: its terminal event's response usage."""
-    for event in (last, getattr(source, "completed_response", None)):
-        tokens = _usage_total_tokens(getattr(getattr(event, "response", None), "usage", None))
-        if tokens:
-            return tokens
-    return 0
 
 
 class _AnthropicStreamUsage:
@@ -443,8 +447,8 @@ class _AnthropicStreamUsage:
         if isinstance(output, int) and not isinstance(output, bool):
             self._output = output
 
-    def total_tokens(self, _last: object = None) -> int:
-        return sum(self._prompt.values()) + self._output
+    def used(self, _last: object = None) -> TokensUsed | None:
+        return tokens_used(as_chat_usage({"input_tokens": 0, **self._prompt, "output_tokens": self._output}))
 
 
 # --- the first chunk ----------------------------------------------------------------------------
@@ -1055,10 +1059,10 @@ class _AsyncChatStream(FallbackAwareStreamWrapper):
             # a drain that began after the last chunk was returned reaches the end without an item,
             # and one stopped early has only the usage its partial spend was billed on
             self._attempt.report_success(
-                _chat_total_tokens(last)
-                or _usage_total_tokens(self._source_stream.final_usage())
-                or _usage_total_tokens(
-                    self._source_stream.logging_obj.model_call_details.get("standard_logging_object")
+                tokens_used(
+                    *_chat_usage(last),
+                    as_chat_usage(self._source_stream.final_usage()),
+                    logged_usage(self._source_stream.logging_obj.model_call_details.get("standard_logging_object")),
                 ),
                 last,
             )
@@ -1125,7 +1129,7 @@ def wrap_chat_stream(  # noqa: C901  # one function per Python wrapper it ports
     async def stream_with_fallbacks() -> AsyncGenerator[object, None]:
         fallback_response: object = None  # rebind-ok: tracked for cleanup
         try:
-            async for item in _areported(attempt, _achunks_with_first(model_response, first_chunk), _chat_total_tokens):
+            async for item in _areported(attempt, _achunks_with_first(model_response, first_chunk), _chat_tokens_used):
                 yield item
             _adopt_final_response_cost(wrapper_ref, model_response)
         except (MidStreamFallbackError, litellm_exceptions.ContextWindowExceededError) as stream_error:
@@ -1219,7 +1223,7 @@ def wrap_chat_stream_sync(
     def stream_with_fallbacks() -> Generator[object, None, None]:
         fallback_response: object = None  # rebind-ok: tracked for cleanup
         try:
-            yield from _reported(attempt, _chunks_with_first(model_response, first_chunk))
+            yield from _reported(attempt, _chunks_with_first(model_response, first_chunk), _chat_tokens_used)
             _adopt_final_response_cost(wrapper_ref, model_response)
         except (MidStreamFallbackError, litellm_exceptions.ContextWindowExceededError) as stream_error:
             e: Final = (
@@ -1645,7 +1649,7 @@ def wrap_anthropic_stream(
         buffered: tuple[bytes, ...] = ()  # rebind-ok: flushed once committed or on decline
         content_seen = False  # rebind-ok: set at the first chunk past message_start and pings
         try:
-            async for chunk in _areported(attempt, reads, usage.total_tokens, usage.observe):
+            async for chunk in _areported(attempt, reads, usage.used, usage.observe):
                 if _goes_out_live_while_held(chunk, not has_generated_content, sends_message_start_live, not buffered):
                     message_start_sent = message_start_sent or _opens_message_start(chunk)
                     wrapper.note_client_message_start(chunk)
@@ -2202,7 +2206,7 @@ def wrap_responses_stream(  # noqa: C901  # one function per Python wrapper it p
             async for item in _areported(
                 attempt,
                 cast("AsyncIterator[object]", source_iterator),  # cast-ok: an async stream
-                lambda last: _responses_total_tokens(last, source_iterator),
+                lambda last: _responses_tokens_used(last, source_iterator),
             ):
                 if not response_id_exposed and background_stream_can_release(item):
                     response_id_exposed = True
@@ -2496,7 +2500,7 @@ def _reported_transcription_stream(attempt: StreamAttempt, response: object) -> 
     if not isinstance(response, LoggingAsyncTranscriptionStream):
         return response
     attempt.take_outcome()
-    response._iterator = _areported(attempt, response._iterator, lambda _last: 0)  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # the stream's own iterator, wrapped
+    response._iterator = _areported(attempt, response._iterator, lambda _last: None)  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # the stream's own iterator, wrapped; rebind-ok: wraps the iterator with terminal reporting
     return response
 
 
@@ -2511,7 +2515,7 @@ def _reported_speech_stream(attempt: StreamAttempt, response: object) -> object:
             case StreamFailed(error=error):
                 attempt.report_failure(error)
             case StreamCompleted() | StreamClosedEarly():
-                attempt.report_success(0, response)
+                attempt.report_success(None, response)
 
     slot: Final = attempt.slot if attempt.slot is not None else contextlib.ExitStack()
     if hold_slot_until_closed(response, slot, report):
@@ -2561,7 +2565,7 @@ def _reported_text_completion_stream(attempt: StreamAttempt, response: object) -
     attempt.take_outcome()
     chunks: Final = cast("AsyncIterable[object]", response.completion_stream)  # cast-ok: an untyped attribute
     response.completion_stream = _areported(  # rebind-ok: the stream's own iterator, wrapped
-        attempt, chunks, _chat_total_tokens, fails_before_first_item=False
+        attempt, chunks, _chat_tokens_used, fails_before_first_item=False
     )
     return response
 
