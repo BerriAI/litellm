@@ -21,7 +21,7 @@ import { createParser, parseAsInteger, parseAsString, parseAsStringLiteral, useQ
 import { useCallback, useMemo, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 
-import { useModelsInfo } from "../../hooks/models/useModels";
+import { useModelDeploymentCounts, useModelsInfo } from "../../hooks/models/useModels";
 import { ROUTING_STATUS_FILTER_ID, routingStatusToBlocked } from "../utils/routingStatus";
 import { transformModelData } from "../utils/modelDataTransformer";
 import {
@@ -160,6 +160,7 @@ const AllModelsTab = ({
     wildcardOnlyForQuery,
     blockedForQuery,
   );
+  const { data: deploymentCounts, refetch: refetchDeploymentCounts } = useModelDeploymentCounts();
   const isLoading = isLoadingModelsInfo || isLoadingModelCostMap;
 
   const getProviderFromModel = useCallback(
@@ -304,7 +305,8 @@ const AllModelsTab = ({
 
   const handleRefresh = useCallback(() => {
     void refetchModels();
-  }, [refetchModels]);
+    void refetchDeploymentCounts();
+  }, [refetchModels, refetchDeploymentCounts]);
 
   const handleDeleteClick = useCallback((modelId: string) => {
     setDeleteModalModelId(modelId);
@@ -321,6 +323,7 @@ const AllModelsTab = ({
       <div className="flex flex-col gap-3">
         <AllModelsTable
           data={modelData.data}
+          deploymentCounts={deploymentCounts}
           rowCount={rawModelData?.total_count ?? 0}
           isLoading={isLoading}
           isRefreshing={isFetchingModelsInfo}

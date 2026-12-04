@@ -17,6 +17,7 @@ import { Switch } from "@/components/ui/switch";
 import { getDisplayModelName } from "@/components/view_model/model_name_display";
 import { copyToClipboard, formatPerSecondCost } from "@/utils/dataUtils";
 import i18n from "@/i18n/i18n";
+import { canViewModelApiBase } from "@/utils/roles";
 
 export const MODEL_ID_COLUMN_ID = "model_info_id";
 export const MODEL_NAME_COLUMN_ID = "model_name";
@@ -58,7 +59,15 @@ const formatShortDate = (value: string | null | undefined): string | null => {
   return Number.isNaN(date.getTime()) ? null : formatCellDate(date, "date");
 };
 
-function ModelInformationCell({ model, displayName }: { model: ModelData; displayName: string }) {
+function ModelInformationCell({
+  model,
+  displayName,
+  deploymentCount,
+}: {
+  model: ModelData;
+  displayName: string;
+  deploymentCount?: number;
+}) {
   const { t } = useTranslation();
   const litellmModelName = model.litellm_model_name || "-";
 
@@ -77,8 +86,15 @@ function ModelInformationCell({ model, displayName }: { model: ModelData; displa
           </span>
         )}
         <span className="flex min-w-0 flex-col gap-0.5">
-          <span className="max-w-60 truncate text-sm font-medium text-foreground" title={displayName}>
-            {displayName}
+          <span className="flex min-w-0 items-center gap-1.5">
+            <span className="max-w-60 truncate text-sm font-medium text-foreground" title={displayName}>
+              {displayName}
+            </span>
+            {deploymentCount !== undefined && (
+              <Badge variant="outline" className="shrink-0 font-normal text-muted-foreground">
+                {t("modelsAndEndpoints.modelsTableColumns.information.deploymentCount", { count: deploymentCount })}
+              </Badge>
+            )}
           </span>
           <span className="max-w-60 truncate font-mono text-xs text-muted-foreground" title={litellmModelName}>
             {litellmModelName}
@@ -414,6 +430,7 @@ export interface ModelsTableColumnDeps {
   onTogglePauseClick?: (modelId: string, blocked: boolean) => void | Promise<void>;
   pausingModelId?: string | null;
   credentialLabels?: ReadonlyMap<string, string>;
+  deploymentCounts?: ReadonlyMap<string, number>;
 }
 
 export const getModelsTableColumns = (
@@ -427,6 +444,7 @@ export const getModelsTableColumns = (
     onTogglePauseClick,
     pausingModelId,
     credentialLabels,
+    deploymentCounts,
   }: ModelsTableColumnDeps,
   t: TFunction = i18n.t.bind(i18n),
 ): ColumnDef<ModelData>[] => [
@@ -460,9 +478,31 @@ export const getModelsTableColumns = (
     size: 280,
     minSize: 160,
     cell: ({ row }) => (
-      <ModelInformationCell model={row.original} displayName={getDisplayModelName(row.original) || "-"} />
+      <ModelInformationCell
+        model={row.original}
+        displayName={getDisplayModelName(row.original) || "-"}
+        deploymentCount={deploymentCounts?.get(row.original.model_name)}
+      />
     ),
   },
+  ...(canViewModelApiBase(userRole, isViewOnly)
+    ? [
+        {
+          id: "api_base",
+          accessorFn: (row) => row.api_base,
+          meta: { title: t("modelsAndEndpoints.modelsTableColumns.columns.apiBase") },
+          header: t("modelsAndEndpoints.modelsTableColumns.columns.apiBase"),
+          enableSorting: false,
+          size: 245,
+          minSize: 130,
+          cell: ({ row }) => (
+            <span className="block truncate text-xs text-muted-foreground" title={row.original.api_base}>
+              {row.original.api_base || "-"}
+            </span>
+          ),
+        } satisfies ColumnDef<ModelData>,
+      ]
+    : []),
   {
     id: CREDENTIALS_COLUMN_ID,
     accessorFn: (row) => row.litellm_params?.litellm_credential_name ?? "",
