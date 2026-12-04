@@ -2588,7 +2588,7 @@ async def ui_view_spend_logs(
     ),
     session_id: str | None = fastapi.Query(
         default=None,
-        description="Filter spend logs by exact session_id. A blank value applies no session filter",
+        description="Filter spend logs by exact session_id. A blank value returns every log that has a session id",
     ),
     team_id: str | None = fastapi.Query(
         default=None,
@@ -2968,7 +2968,9 @@ async def ui_view_spend_logs(
             sql_params.extend(scope_params)
             p += len(scope_params)
 
-        if isinstance(session_id, str) and session_id:
+        if session_id == "":
+            sql_conditions.append("session_id IS NOT NULL")
+        elif isinstance(session_id, str):
             sql_conditions.append(f"session_id = ${p}")
             sql_params.append(session_id)
             p += 1

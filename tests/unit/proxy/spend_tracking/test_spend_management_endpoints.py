@@ -172,6 +172,8 @@ def _reconstruct_ui_where_from_sql(sql_query, params):
                 where["span_type"] = "batch"
         elif sess:
             where["session_id"] = {"equals": params[int(sess.group(1)) - 1]}
+        elif cond == "session_id IS NOT NULL":
+            where["session_id"] = {"not": None}
         elif status:
             where["status"] = {"equals": params[int(status.group(1)) - 1]}
         elif api_key_any:
@@ -1197,12 +1199,15 @@ async def test_ui_view_spend_logs_with_session_id(client, monkeypatch, session_i
         make_log("req2", "session-filter-demo-1"),
         make_log("req3", "session-filter-demo-2"),
         make_log("req4", "unrelated-abc"),
+        make_log("req5", None),
     ]
 
     def filter_by_session(where):
         session_filter = where.get("session_id")
         if session_filter is None:
             return mock_spend_logs
+        if "not" in session_filter:
+            return [log for log in mock_spend_logs if log["session_id"] is not None]
         return [log for log in mock_spend_logs if session_filter["equals"] == log["session_id"]]
 
     monkeypatch.setattr(
