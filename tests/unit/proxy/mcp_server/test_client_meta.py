@@ -55,18 +55,18 @@ def test_no_request_or_no_meta(ctx: SimpleNamespace | None):
 
 
 def test_only_reserved_keys_gives_none():
-    ctx = SimpleNamespace(meta={"progressToken": 1, "io.modelcontextprotocol/clientInfo": {}})
+    ctx: Final = SimpleNamespace(meta={"progressToken": 1, "io.modelcontextprotocol/clientInfo": {}})
     assert client_meta_for_upstream(_server(True), ctx) is None
 
 
 def test_oversized_meta_is_dropped_whole():
-    big = {"openai/blob": "x" * (MAX_FORWARDED_META_BYTES + 1), "openai/session": "v1/abc"}
+    big: Final = {"openai/blob": "x" * (MAX_FORWARDED_META_BYTES + 1), "openai/session": "v1/abc"}
     assert client_meta_for_upstream(_server(True), SimpleNamespace(meta=big)) is None
 
 
 def test_result_is_a_copy():
-    meta = {"openai/session": "v1/abc"}
-    out = client_meta_for_upstream(_server(True), SimpleNamespace(meta=meta))
+    meta: Final = {"openai/session": "v1/abc"}
+    out: Final = client_meta_for_upstream(_server(True), SimpleNamespace(meta=meta))
     out["openai/session"] = "changed"
     assert meta["openai/session"] == "v1/abc"
 
