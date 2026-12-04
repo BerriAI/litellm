@@ -142,7 +142,9 @@ def _validate_rules(value: object) -> tuple[AccessGroupRule, ...]:
 
 
 @with_service_target(AUTH_OBJECTS_TARGET)
-async def _resolve_name(name: str, prisma_client: DatabaseClient | None, cache: UserApiKeyCache) -> str | None:
+async def _resolve_name(
+    name: str, prisma_client: DatabaseClient | None, cache: UserApiKeyCache, *, use_writer: bool
+) -> str | None:
     from litellm.constants import DEFAULT_ACCESS_GROUP_CACHE_TTL
     from litellm.proxy._types import LiteLLM_AccessGroupTable
     from litellm.proxy.auth.auth_checks import get_access_group_tables
@@ -150,8 +152,13 @@ async def _resolve_name(name: str, prisma_client: DatabaseClient | None, cache: 
     from litellm.repositories.access_group_repository import AccessGroupRepository
 
     if prisma_client is None:
+        if use_writer:
+            raise RuntimeError("Access group rule resolution requires the writer database")
         verbose_proxy_logger.debug("Access group rule cannot resolve %s without a database", name)
         return None
+    if use_writer:
+        primary_group: Final = await AccessGroupRepository(prisma_client, use_writer=True).find_by_name(name)
+        return primary_group.access_group_id if primary_group is not None else None
     cache_key: Final = AuthObject.access_group_rule_name(name)
     cached: Final = await cache.async_get_cache(key=cache_key, model_type=LiteLLM_AccessGroupTable)
     if cached is not None:
@@ -177,6 +184,8 @@ async def access_group_ids_for_identity(
     prisma_client: DatabaseClient | None = None,
     cache: UserApiKeyCache | None = None,
 ) -> tuple[str, ...]:
+    if identity.is_delegated:
+        return ()
     if rules is None:
         from litellm.proxy import proxy_server
 
@@ -198,5 +207,10 @@ async def access_group_ids_for_identity(
         for rule in rules
         if any(enforcer.enforce(subject, rule.access_group) for subject in _subjects(rule, identity))
     )
-    ids: Final = tuple([await _resolve_name(name, prisma_client, cache) for name in sorted(names)])
+    ids: Final = tuple(
+        [
+            await _resolve_name(name, prisma_client, cache, use_writer=identity.requires_fresh_policy)
+            for name in sorted(names)
+        ]
+    )
     return tuple(group_id for group_id in ids if group_id is not None)

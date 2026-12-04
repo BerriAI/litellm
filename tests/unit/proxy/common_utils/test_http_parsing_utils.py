@@ -1623,7 +1623,7 @@ async def test_only_trace_ingest_skips_json_body(method: str, path: str, skip_pa
 @pytest.mark.asyncio
 async def test_auth_never_consumes_an_otlp_upload_body(path: str) -> None:
     from litellm.constants import OTLP_MAX_BODY_BYTES
-    from litellm.proxy.auth.user_api_key_auth import _read_request_body_deferring_parse_failure
+    from litellm.proxy.auth.user_api_key_auth import read_request_body_deferring_parse_failure
 
     chunk: Final = b"x" * (OTLP_MAX_BODY_BYTES // 2 + 1)
     receive: Final = AsyncMock(side_effect=[{"type": "http.request", "body": chunk, "more_body": True}] * 2)
@@ -1631,7 +1631,7 @@ async def test_auth_never_consumes_an_otlp_upload_body(path: str) -> None:
         {"type": "http", "method": "POST", "path": path, "headers": [(b"content-type", b"application/json")]},
         receive,
     )
-    parsed, parse_error = await _read_request_body_deferring_parse_failure(request)
+    parsed, parse_error = await read_request_body_deferring_parse_failure(request)
     assert parsed == {}
     assert parse_error is None
     receive.assert_not_awaited()

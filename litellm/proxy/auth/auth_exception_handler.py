@@ -215,14 +215,35 @@ class UserAPIKeyAuthExceptionHandler:
         Raises:
             - Original Exception in all other cases
         """
+        from litellm.proxy.auth.connected_app_admission import (
+            connected_admission_error,
+            connected_resource_decision,
+            is_connected_attempt,
+        )
         from litellm.proxy.proxy_server import (
             current_general_settings,
             general_settings,
+            general_settings_view,
             proxy_logging_obj,
         )
 
+        configured_header: Final = general_settings_view().get("litellm_key_header_name")
+        custom_header: Final = configured_header if isinstance(configured_header, str) else None
+        connected_attempt: Final = request.scope.get("type") == "http" and (
+            connected_resource_decision(request) is not None
+            or ("headers" in request.scope and is_connected_attempt(request, custom_header))
+        )
+        if connected_attempt:
+            denial: Final = connected_admission_error(e)
+            if denial is not None:
+                raise denial from e
+        requires_verified_identity: Final = resolved_identity is not None and (
+            resolved_identity.requires_fresh_policy or resolved_identity.is_delegated
+        )
+        may_use_fallback: Final = not connected_attempt and not requires_verified_identity
         if (
-            PrismaDBExceptionHandler.should_allow_request_on_db_unavailable()
+            may_use_fallback
+            and PrismaDBExceptionHandler.should_allow_request_on_db_unavailable()
             and PrismaDBExceptionHandler.is_database_connection_error(e)
         ):
             # log this as a DB failure on prometheus

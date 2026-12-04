@@ -6659,11 +6659,7 @@ async def reencrypt_credentials_for_aes_migration(
     encryption_key: Final = os.environ.get(SALT_KEY_ENV_VAR, new_master_key)
     stored_key: Final = os.environ.get(SALT_KEY_ENV_VAR, current_master_key)
     try:
-        models: list[object] | None = (
-            cast(  # cast-ok: find_many returns a real list, which TableActions widens to Sequence
-                "list[object]", await _prisma_table(ModelRepository(prisma_client)).find_many()
-            )
-        )
+        models = await ModelRepository(prisma_client).table.find_many()
     except Exception:
         models = None
     # 2. process model table
@@ -6676,7 +6672,7 @@ async def reencrypt_credentials_for_aes_migration(
                 for model in decrypted_models
                 if (
                     reencrypted := await add_model_to_db(
-                        model_params=Deployment(**model),
+                        model_params=Deployment.model_validate(model),
                         user_api_key_dict=user_api_key_dict,
                         prisma_client=prisma_client,
                         new_encryption_key=encryption_key,

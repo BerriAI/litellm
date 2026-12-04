@@ -3657,6 +3657,109 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/connected_apps/authorize": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Resume Authorization */
+        get: operations["resume_authorization_connected_apps_authorize_get"];
+        put?: never;
+        /** Resume Authorization */
+        post: operations["resume_authorization_connected_apps_authorize_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/connected_apps/clients": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Register Client */
+        post: operations["register_client_connected_apps_clients_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/connected_apps/clients/{client_id}/disable": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Disable Client */
+        post: operations["disable_client_connected_apps_clients__client_id__disable_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/connected_apps/clients/{client_id}/keys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Update Client Key */
+        post: operations["update_client_key_connected_apps_clients__client_id__keys_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/connected_apps/me": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Connected Me */
+        get: operations["connected_me_connected_apps_me_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/connected_apps/pairing/verify": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Verify Pairing */
+        post: operations["verify_pairing_connected_apps_pairing_verify_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/containers": {
         parameters: {
             query?: never;
@@ -32662,6 +32765,37 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /** ClientApprovalRequest */
+        ClientApprovalRequest: {
+            /** Allow Personal Context */
+            allow_personal_context: boolean;
+            /** Allowed Team Ids */
+            allowed_team_ids: string[] | null;
+            registration: components["schemas"]["RegistrationBundle"];
+            /** Scopes */
+            scopes: ("identity:read" | "models:read" | "models:invoke")[];
+        };
+        /** ClientApprovalResponse */
+        ClientApprovalResponse: {
+            /** Client Id */
+            client_id: string;
+            /**
+             * Installation Id
+             * Format: uuid
+             */
+            installation_id: string;
+        };
+        /** ClientKeyUpdateRequest */
+        ClientKeyUpdateRequest: {
+            /** Jkt */
+            jkt: string;
+            jwk: components["schemas"]["PublicJwk"];
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "client_auth" | "dpop";
+        };
         /**
          * CloudZeroExportRequest
          * @description Request model for CloudZero export operations
@@ -33357,6 +33491,11 @@ export interface components {
              * @description serve the Claude Code gateway protocol (https://code.claude.com/docs/en/claude-apps-gateway) under /claude_code_gateway: OAuth device-flow sign-in reusing proxy SSO, plus managed settings and OTLP telemetry ingestion. Off by default
              */
             enable_claude_code_gateway?: boolean | null;
+            /**
+             * Enable Connected Apps
+             * @default false
+             */
+            enable_connected_apps: boolean;
             /**
              * Enable Openai Websocket Passthrough
              * @description Serve the OpenAI pass-through WebSocket route, which relays frames to OpenAI under the proxy's own provider credential without reading them. Off by default.
@@ -46807,6 +46946,23 @@ export interface components {
              */
             user: string | null;
         };
+        /** PublicJwk */
+        PublicJwk: {
+            /**
+             * Crv
+             * @constant
+             */
+            crv: "P-256";
+            /**
+             * Kty
+             * @constant
+             */
+            kty: "EC";
+            /** X */
+            x: string;
+            /** Y */
+            y: string;
+        };
         /** PublicModelHubInfo */
         PublicModelHubInfo: {
             /** Custom Docs Description */
@@ -47211,6 +47367,27 @@ export interface components {
              * @description Operation status
              */
             status: string;
+        };
+        /** RegistrationBundle */
+        RegistrationBundle: {
+            /** Client Auth Jkt */
+            client_auth_jkt: string;
+            client_auth_jwk: components["schemas"]["PublicJwk"];
+            /** Dpop Jkt */
+            dpop_jkt: string;
+            dpop_jwk: components["schemas"]["PublicJwk"];
+            /**
+             * Installation Id
+             * Format: uuid
+             */
+            installation_id: string;
+            /**
+             * Protocol Version
+             * @constant
+             */
+            protocol_version: 1;
+            /** Redirect Uri */
+            redirect_uri: string;
         };
         /** RejectMCPServerRequest */
         RejectMCPServerRequest: {
@@ -63144,6 +63321,181 @@ export interface operations {
         };
     };
     test_hashicorp_vault_connection_config_overrides_hashicorp_vault_test_connection_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    resume_authorization_connected_apps_authorize_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    resume_authorization_connected_apps_authorize_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    register_client_connected_apps_clients_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ClientApprovalRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClientApprovalResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    disable_client_connected_apps_clients__client_id__disable_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                client_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_client_key_connected_apps_clients__client_id__keys_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                client_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ClientKeyUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    connected_me_connected_apps_me_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    verify_pairing_connected_apps_pairing_verify_post: {
         parameters: {
             query?: never;
             header?: never;

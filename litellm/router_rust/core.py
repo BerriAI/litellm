@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING, Annotated, Final, Literal, Protocol, TypeAlias
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator, model_validator
 from typing_extensions import assert_never
 
-from litellm._internal_context import request_parent_otel_span, service_target
+from litellm._internal_context import provider_attempt_guard, request_parent_otel_span, service_target
 from litellm.constants import DEFAULT_COOLDOWN_TIME_SECONDS, SEMANTIC_CACHE_POLICY_KEY
 from litellm.exceptions import UnknownPreviousResponseError
 from litellm.integrations.custom_guardrail import is_guardrail_intervention
@@ -5640,6 +5640,9 @@ class _Driver:
         return {"ok": True, "total_tokens": total_tokens(answered)}
 
     async def attempt(self, step: Mapping[str, object]) -> Mapping[str, object]:
+        guard: Final = provider_attempt_guard.get()
+        if guard is not None:
+            await guard(step.get("deployment_id"))
         if self._passthrough is not None and not step.get("deployment_id"):
             return await self._passthrough_attempt(step)
         with routed_attempt() as attempt:
@@ -5794,6 +5797,7 @@ class _Driver:
         return {**failed, "recorded": True}
 
     async def _routed_attempt(self, step: Mapping[str, object], attempt: RoutedAttempt) -> Mapping[str, object]:
+        guard: Final = provider_attempt_guard.get()
         step = await self._resolve_pods(step)  # rebind-ok: the picked deployment, resolved to a pod
         deployment: Mapping[str, object] = as_str_mapping(step.get("deployment")) or {}  # rebind-ok: the picked one
         # A guardrail configuration error is terminal and never a provider attempt failure.
@@ -5837,6 +5841,8 @@ class _Driver:
                             _log_refused_pick(self._request, refused)
                         await self._give_turn_back(admission)
                         return await self._refused(step, deployment, call, refused)
+                if guard is not None:
+                    await guard(step.get("deployment_id"))
                 first_to_log: Final = not failure_already_logged(call.kwargs, "async_failure")
                 logs_failure = first_to_log  # rebind-ok: whether a failure here is this attempt's to log
                 in_call = True  # rebind-ok: see above

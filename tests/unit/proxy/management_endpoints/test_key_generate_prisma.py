@@ -2236,7 +2236,7 @@ async def test_user_api_key_auth_db_unavailable(monkeypatch, rust_auth_stores: R
     )
 
     # Create test request
-    request = Request(scope={"type": "http"})
+    request = Request(scope={"type": "http", "headers": []})
     request._url = URL(url="/chat/completions")
 
     # Run test with a sample API key
@@ -2288,7 +2288,7 @@ async def test_user_api_key_auth_db_unavailable_not_allowed(monkeypatch, rust_au
     setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
 
     # Create test request
-    request = Request(scope={"type": "http"})
+    request = Request(scope={"type": "http", "headers": []})
     request._url = URL(url="/chat/completions")
 
     # Run test with a sample API key

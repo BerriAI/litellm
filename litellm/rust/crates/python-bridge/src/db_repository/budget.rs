@@ -18,18 +18,25 @@ impl RustBudgetRepository {
         ))))
     }
 
+    #[pyo3(signature = (budget_id, *, use_writer=false))]
     fn find_end_user_default_budget<'py>(
         &self,
         py: Python<'py>,
         budget_id: String,
+        use_writer: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let repository = Arc::clone(&self.0);
+        let side = if use_writer {
+            litellm_repositories::Side::Writer
+        } else {
+            litellm_repositories::Side::Read
+        };
         crate::execution::run_async_value(
             py,
             crate::db::for_caller(py, async move {
                 super::json(
                     repository
-                        .find_end_user_default(&budget_id)
+                        .find_end_user_default(&budget_id, side)
                         .await
                         .map_err(map_error)?
                         .as_ref(),

@@ -4235,6 +4235,7 @@ class SSOAuthenticationHandler:
         if custom_sso_handler is None:
             _require_sso_user_id(user_id)
 
+        connected_provider_id: Final = result.get("id") if isinstance(result, Mapping) else getattr(result, "id", None)
         user_info = await get_user_info_from_db(
             result=result,
             prisma_client=prisma_client,
@@ -4286,6 +4287,18 @@ class SSOAuthenticationHandler:
             max_budget=user_defined_values["max_budget"],
             budget_duration=user_defined_values["budget_duration"],
             table_name="key",
+            metadata=(
+                {"login_method": "sso", "connected_app_sso_id": connected_provider_id}
+                if isinstance(connected_provider_id, str)
+                and connected_provider_id.strip()
+                and user_info is not None
+                and (
+                    connected_provider_id == user_info.user_id
+                    or connected_provider_id == getattr(user_info, "sso_user_id", None)
+                )
+                and general_settings.get("enable_connected_apps") is True
+                else None
+            ),
         )
 
         key = response["token"]

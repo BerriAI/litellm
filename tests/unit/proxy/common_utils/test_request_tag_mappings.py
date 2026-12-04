@@ -50,7 +50,7 @@ async def test_mapping_rejection_keeps_string_metadata_safe_for_auth_failure_log
 @pytest.mark.parametrize("slot", ["metadata", "litellm_metadata"])
 @pytest.mark.parametrize("invalid_metadata", [[], 42, "not-json", '"not-an-object"'])
 async def test_invalid_mapper_metadata_maps_like_empty_metadata_and_keeps_the_client_cache(slot, invalid_metadata):
-    from litellm.proxy.auth.user_api_key_auth import _read_request_body_deferring_parse_failure
+    from litellm.proxy.auth.user_api_key_auth import read_request_body_deferring_parse_failure
     from litellm.utils import get_request_guardrails
 
     body = {"metadata": '{"tags":["client"]}', "litellm_metadata": '{"tags":["alternate"]}'}
@@ -63,7 +63,7 @@ async def test_invalid_mapper_metadata_maps_like_empty_metadata_and_keeps_the_cl
         {"type": "http", "method": "POST", "path": "/v1/responses", "headers": [(b"baggage", b"service=a")]},
         receive,
     )
-    data, parse_error = await _read_request_body_deferring_parse_failure(request)
+    data, parse_error = await read_request_body_deferring_parse_failure(request)
     assert parse_error is None
     await LiteLLMProxyRequestSetup.apply_baggage_tag_mappings_pre_auth(
         request,
@@ -337,9 +337,9 @@ async def test_mapping_survives_cached_body_read_without_leaking_auth_query_fiel
         },
         receive,
     )
-    from litellm.proxy.auth.user_api_key_auth import _read_request_body_deferring_parse_failure
+    from litellm.proxy.auth.user_api_key_auth import read_request_body_deferring_parse_failure
 
-    data, parse_error = await _read_request_body_deferring_parse_failure(request)
+    data, parse_error = await read_request_body_deferring_parse_failure(request)
     assert parse_error is None
     LiteLLMProxyRequestSetup.pre_seed_litellm_metadata_for_route(data, route)
     await LiteLLMProxyRequestSetup.apply_baggage_tag_mappings_pre_auth(
@@ -372,7 +372,7 @@ async def test_mapping_survives_cached_body_read_without_leaking_auth_query_fiel
 )
 async def test_mapped_tags_stay_out_of_requester_metadata(client_metadata):
     from litellm.proxy._types import UserAPIKeyAuth
-    from litellm.proxy.auth.user_api_key_auth import _read_request_body_deferring_parse_failure
+    from litellm.proxy.auth.user_api_key_auth import read_request_body_deferring_parse_failure
     from litellm.proxy.proxy_server import ProxyConfig
 
     body = {"model": "qa-model", "metadata": client_metadata}
@@ -392,7 +392,7 @@ async def test_mapped_tags_stay_out_of_requester_metadata(client_metadata):
         },
         receive,
     )
-    data, parse_error = await _read_request_body_deferring_parse_failure(request)
+    data, parse_error = await read_request_body_deferring_parse_failure(request)
     assert parse_error is None
     await LiteLLMProxyRequestSetup.apply_baggage_tag_mappings_pre_auth(
         request, data, {"request_tag_mappings": [{"key": "service", "tag_prefix": "app:"}]}, None, MagicMock()
@@ -424,7 +424,7 @@ async def test_mapped_tags_stay_out_of_requester_metadata(client_metadata):
 async def test_client_sent_tag_still_routes_when_baggage_maps_to_it(headers, body_fields):
     import litellm
     from litellm.proxy._types import UserAPIKeyAuth
-    from litellm.proxy.auth.user_api_key_auth import _read_request_body_deferring_parse_failure
+    from litellm.proxy.auth.user_api_key_auth import read_request_body_deferring_parse_failure
     from litellm.proxy.proxy_server import ProxyConfig
 
     body = {"model": "gpt-4", **body_fields}
@@ -444,7 +444,7 @@ async def test_client_sent_tag_still_routes_when_baggage_maps_to_it(headers, bod
         },
         receive,
     )
-    data, parse_error = await _read_request_body_deferring_parse_failure(request)
+    data, parse_error = await read_request_body_deferring_parse_failure(request)
     assert parse_error is None
     await LiteLLMProxyRequestSetup.apply_baggage_tag_mappings_pre_auth(
         request, data, {"request_tag_mappings": [{"key": "service", "tag_prefix": "app:"}]}, None, MagicMock()

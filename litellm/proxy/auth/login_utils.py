@@ -11,7 +11,7 @@ import secrets
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, cast
+from typing import TYPE_CHECKING, Final, Literal, NamedTuple, cast
 
 import jwt
 from fastapi import HTTPException
@@ -513,6 +513,41 @@ def encode_ui_session_jwt(returned_ui_token_object: ReturnedUITokenObject, maste
     """
     claims: Final[dict[str, object]] = {**cast(dict, returned_ui_token_object), "exp": _ui_session_exp_timestamp()}
     return jwt.encode(claims, master_key, algorithm="HS256")
+
+
+class UIBrowserSession(NamedTuple):
+    user_id: str
+    key: str | None
+    login_method: str
+    expiry: object
+    token_type: object
+    password_reset_required: bool
+
+
+def decode_ui_session_jwt(token: str | None, master_key: str | None) -> UIBrowserSession | None:
+    if not token or not master_key:
+        return None
+    try:
+        claims: Final[Mapping[str, object]] = jwt.decode(
+            token, master_key, algorithms=["HS256"], options={"require": ["exp"]}
+        )
+    except jwt.InvalidTokenError:
+        return None
+    user_id: Final = claims.get("user_id")
+    method: Final = claims.get("login_method")
+    if not isinstance(user_id, str) or not user_id or not isinstance(method, str):
+        return None
+    if method not in ("sso", "username_password"):
+        return None
+    key: Final = claims.get("key")
+    return UIBrowserSession(
+        user_id,
+        key if isinstance(key, str) and key else None,
+        method,
+        claims.get("exp"),
+        claims.get("type"),
+        claims.get("password_reset_required") is True,
+    )
 
 
 def create_ui_token_object(

@@ -30,6 +30,8 @@ from litellm.types.semantic_cache import SemanticCacheParams
 if TYPE_CHECKING:
     from opentelemetry.trace import Span as _Span
 
+    from litellm.proxy.auth.team_grants import TeamGrants
+
     Span: TypeAlias = _Span
 else:
     Span: TypeAlias = Any
@@ -221,6 +223,7 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
     # or to escape the caller-Authorization egress scrub. exclude=True keeps it out of serialization.
     mcp_admitted_user_subject: bool = Field(default=False, exclude=True)
     requires_fresh_policy: bool = Field(default=False, exclude=True)
+    is_delegated: bool = Field(default=False, exclude=True)
     mcp_explicit_grants_only: bool = Field(default=False, exclude=True)
     # team_id -> that team's mcp_rpm_limit map, for a keyless admitted subject that reaches MCP
     # servers through several teams at once and therefore has no single team_id for the limiter to
@@ -294,6 +297,43 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
     def apply_user_semantic_cache_params(self, params: SemanticCacheParams | None) -> None:
         self.user_semantic_cache_params = params
 
+    def apply_user_model_max_budget(self, budget: Mapping[str, object] | None) -> None:
+        self.user_model_max_budget = budget
+
+    def apply_object_permission(self, permission: LiteLLM_ObjectPermissionTable | None) -> None:
+        self.object_permission = permission
+
+    def apply_delegated_role_ceiling(self) -> None:
+        if self.is_delegated:
+            self.user_role = LitellmUserRoles.INTERNAL_USER
+
+    def apply_delegated_user_rate_limits(self, rpm_limit: int | None, tpm_limit: int | None) -> None:
+        self.user_rpm_limit = rpm_limit
+        self.user_tpm_limit = tpm_limit
+
+    def apply_delegated_team_grants(
+        self, grants: "TeamGrants", *, object_permission: LiteLLM_ObjectPermissionTable | None
+    ) -> None:
+        self.team_alias = grants.get("team_alias")
+        self.team_tpm_limit = grants.get("team_tpm_limit")
+        self.team_rpm_limit = grants.get("team_rpm_limit")
+        self.team_tpd_limit = grants.get("team_tpd_limit")
+        self.team_max_budget = grants.get("team_max_budget")
+        self.team_soft_budget = grants.get("team_soft_budget")
+        self.team_spend = grants.get("team_spend")
+        self.team_models = list(grants.get("team_models", ()))
+        self.team_blocked = grants.get("team_blocked", False)
+        metadata: Final = grants.get("team_metadata")
+        aliases: Final = grants.get("team_model_aliases")
+        self.team_metadata = dict(metadata) if metadata is not None else None
+        self.team_model_aliases = dict(aliases) if aliases is not None else None
+        self.team_object_permission_id = grants.get("team_object_permission_id")
+        self.team_object_permission = object_permission
+        self.team_member = grants.get("team_member")
+        self.team_member_spend = grants.get("team_member_spend")
+        self.team_member_tpm_limit = grants.get("team_member_tpm_limit")
+        self.team_member_rpm_limit = grants.get("team_member_rpm_limit")
+
     @model_validator(mode="before")
     @classmethod
     def check_api_key(cls, values: object) -> object:
@@ -305,6 +345,7 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
         # kwargs, model_validate, a JWT/key claim splat) so it can never be forged from caller data.
         values.pop("mcp_admitted_user_subject", None)
         values.pop("requires_fresh_policy", None)
+        values.pop("is_delegated", None)
         values.pop("customer_hierarchy_started_at", None)
         values.pop("mcp_explicit_grants_only", None)
         values.pop("mcp_source_team_rpm_limits", None)

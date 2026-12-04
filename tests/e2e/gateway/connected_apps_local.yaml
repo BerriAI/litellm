@@ -1,0 +1,13 @@
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  database_url: os.environ/DATABASE_URL
+  enable_connected_apps: true
+
+environment_variables:
+  LITELLM_CONNECTED_APPS_QUALIFICATION_MODE: "os.environ/LITELLM_CONNECTED_APPS_QUALIFICATION_MODE"
+
+model_list:
+  - model_name: qualification-openai
+    litellm_params:
+      model: openai/gpt-4.1-mini
+      api_key: os.environ/OPENAI_API_KEY

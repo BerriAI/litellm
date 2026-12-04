@@ -32,7 +32,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.staticfiles import StaticFiles
 from fastapi.testclient import TestClient
-from starlette.datastructures import URL
+from starlette.datastructures import URL, Headers
 from starlette.routing import Mount
 
 import litellm
@@ -992,7 +992,8 @@ def test_restructure_always_happens(monkeypatch):
 def _mock_scheduled_proxy_config() -> MagicMock:
     config: Final = proxy_server_module.ProxyConfig()
     return MagicMock(
-        spec=proxy_server_module.ProxyConfig,
+        spec=config,
+        connected_startup_digest=config.connected_startup_digest,
         check_periodic_reloads=create_autospec(config.check_periodic_reloads),
         get_credentials=create_autospec(config.get_credentials),
         add_deployment=create_autospec(config.add_deployment),
@@ -1188,6 +1189,16 @@ async def test_initialize_scheduled_jobs_registers_cleanup_when_retention_lives_
                 proxy_logging_obj=mock_proxy_logging,
             )
             assert scheduler.get_job("spend_log_cleanup_job") is not None, "DB-only retention was not scheduled at boot"
+            prune_job = scheduler.get_job("prune_connected_replay_claims_job")
+            assert prune_job is not None
+            with patch.object(
+                proxy_server_module.ConnectedAppRepository, "prune_replay", new_callable=AsyncMock
+            ) as prune:
+                await prune_job.func(*prune_job.args)
+                prune.assert_not_awaited()
+                db_settings.apply_db_row("general_settings", {"enable_connected_apps": True})
+                await prune_job.func(*prune_job.args)
+                prune.assert_awaited_once_with(batch_size=10_000)
     finally:
         scheduler.shutdown(wait=False)
 
@@ -8624,7 +8635,7 @@ async def test_update_general_settings_keeps_yaml_pass_through_endpoints_next_to
     def request_without_key(path: str) -> MagicMock:
         request: Final = MagicMock()
         request.url.path = path
-        request.headers = {}
+        request.headers = Headers()
         request.query_params = {}
         return request
 
@@ -8680,7 +8691,7 @@ async def test_update_general_settings_db_pass_through_endpoint_overrides_yaml_e
     request: Final = MagicMock()
     request.url.path = "/v1/cuopt/request"
     request.method = "POST"
-    request.headers = {}
+    request.headers = Headers()
     request.query_params = {}
 
     settings: Final = patch(

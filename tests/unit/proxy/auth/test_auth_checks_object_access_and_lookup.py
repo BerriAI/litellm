@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
-from fastapi import Request, status
+from fastapi import HTTPException, Request, status
 from prisma.errors import DataError
 
 import litellm
@@ -162,9 +162,10 @@ class _PrismaEndUserStore(FakeEndUserStore):
         super().__init__()
         self._prisma: Final = prisma
 
-    async def find_with_budget_and_object_permission(self, end_user_id: str) -> str | None:
+    async def find_with_budget_and_object_permission(self, end_user_id: str, *, use_writer: bool = False) -> str | None:
         self.lookups.append(end_user_id)
-        row: Final = await self._prisma.db.litellm_endusertable.find_unique(where={"user_id": end_user_id})
+        db: Final = self._prisma.writer_db if use_writer else self._prisma.db
+        row: Final = await db.litellm_endusertable.find_unique(where={"user_id": end_user_id})
         return None if row is None else to_json(_prisma_row(row)).decode()
 
     async def find_restricted_ids(self, limit: int) -> list[str]:
@@ -177,9 +178,10 @@ class _PrismaBudgetStore(FakeBudgetStore):
         super().__init__()
         self._prisma: Final = prisma
 
-    async def find_end_user_default_budget(self, budget_id: str) -> str | None:
+    async def find_end_user_default_budget(self, budget_id: str, *, use_writer: bool = False) -> str | None:
         self.lookups.append(budget_id)
-        row: Final = await self._prisma.db.litellm_budgettable.find_unique(where={"budget_id": budget_id})
+        db: Final = self._prisma.writer_db if use_writer else self._prisma.db
+        row: Final = await db.litellm_budgettable.find_unique(where={"budget_id": budget_id})
         return None if row is None else to_json(_prisma_row(row)).decode()
 
 
@@ -502,6 +504,82 @@ async def test_can_user_call_model_no_default_models_returns_forbidden():
 
     assert exc_info.value.type == ProxyErrorTypes.key_model_access_denied
     assert int(exc_info.value.code) == status.HTTP_403_FORBIDDEN
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "delegated,user_models,model,allowed",
+    [
+        (True, ["model-a"], "model-a", True),
+        (True, ["model-a"], "model-b", False),
+        (True, ["no-default-models", "model-a"], "model-b", False),
+        (True, ["no-default-models"], "model-b", True),
+        (False, ["model-a"], "model-b", True),
+    ],
+)
+async def test_only_delegated_team_requests_intersect_user_models(
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
+    delegated: bool,
+    user_models: list[str],
+    model: str,
+    allowed: bool,
+) -> None:
+    cache = UserApiKeyCache()
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    token = UserAPIKeyAuth(user_id="user", team_id="selected-team", user_role=LitellmUserRoles.INTERNAL_USER)
+    token.is_delegated = delegated
+    request = Request({"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": []})
+
+    check = common_checks(
+        request_body={"model": model},
+        team_object=LiteLLM_TeamTable(team_id="selected-team", models=["model-a", "model-b"]),
+        user_object=LiteLLM_UserTable(user_id="user", models=user_models, user_role=LitellmUserRoles.INTERNAL_USER),
+        end_user_object=None,
+        global_proxy_spend=None,
+        general_settings={},
+        route="/v1/chat/completions",
+        llm_router=None,
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=cache),
+        valid_token=token,
+        request=request,
+        skip_budget_checks=True,
+    )
+    if allowed:
+        assert await check is True
+    else:
+        with pytest.raises(ModelAccessDeniedProxyException) as error:
+            await check
+        assert error.value.code == "403"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delegated", [False, True])
+async def test_delegated_model_scope_does_not_inherit_stored_admin_role(delegated: bool) -> None:
+    user = LiteLLM_UserTable(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+    token = UserAPIKeyAuth(user_id=user.user_id, user_role=LitellmUserRoles.INTERNAL_USER)
+    token.is_delegated = delegated
+    request = Request({"type": "http", "method": "POST", "path": "/organization/new", "headers": []})
+    check = common_checks(
+        request_body={},
+        team_object=None,
+        user_object=user,
+        end_user_object=None,
+        global_proxy_spend=None,
+        general_settings={},
+        route="/organization/new",
+        llm_router=None,
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=None),
+        valid_token=token,
+        request=request,
+        skip_budget_checks=True,
+    )
+    if delegated:
+        with pytest.raises(ProxyException, match="Only proxy admins can create new organizations"):
+            await check
+    else:
+        assert await check is True
 
 
 @pytest.mark.asyncio
@@ -952,7 +1030,7 @@ async def test_fetch_key_object_from_db_fails_a_stalled_burst_within_the_deadlin
 
 
 class _StalledBudgetStore(FakeBudgetStore):
-    async def find_end_user_default_budget(self, budget_id: str) -> str | None:
+    async def find_end_user_default_budget(self, budget_id: str, *, use_writer: bool = False) -> str | None:
         await asyncio.Event().wait()
         return None
 
@@ -1017,7 +1095,7 @@ class _StalledTagStore:
         await asyncio.Event().wait()
         return []
 
-    async def find_many_with_budgets(self, tag_names: Sequence[str]) -> list[str]:
+    async def find_many_with_budgets(self, tag_names: Sequence[str], *, use_writer: bool = False) -> list[str]:
         await asyncio.Event().wait()
         return []
 
@@ -1044,7 +1122,7 @@ async def test_stalled_tag_reads_degrade_at_the_db_lookup_deadline(
 
 
 class _StalledEndUserStore(FakeEndUserStore):
-    async def find_with_budget_and_object_permission(self, end_user_id: str) -> str | None:
+    async def find_with_budget_and_object_permission(self, end_user_id: str, *, use_writer: bool = False) -> str | None:
         self.lookups.append(end_user_id)
         await asyncio.Event().wait()
         return None
@@ -4445,8 +4523,33 @@ class _YieldingTagStore:
         await asyncio.sleep(0)
         return await self._store.find_names(limit)
 
-    async def find_many_with_budgets(self, tag_names):
-        return await self._store.find_many_with_budgets(tag_names)
+    async def find_many_with_budgets(self, tag_names, *, use_writer=False):
+        return await self._store.find_many_with_budgets(tag_names, use_writer=use_writer)
+
+
+@pytest.mark.asyncio
+async def test_strict_tag_read_ignores_unregistered_tags(rust_auth_stores: RustAuthStores):
+    from litellm.proxy.auth.auth_checks import get_tag_objects_batch
+
+    rust_auth_stores.tag.reader["experiment-123"] = _tag_db_row("experiment-123", max_budget=5.0)
+    assert await get_tag_objects_batch(
+        ["experiment-123"], MagicMock(), UserApiKeyCache(), check_db_only=True
+    ) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("writer_error", [False, True])
+async def test_strict_tag_read_denies_unavailable_budget_policy(
+    rust_auth_stores: RustAuthStores, writer_error: bool
+):
+    from litellm.proxy.auth.auth_checks import get_tag_objects_batch
+
+    row = LiteLLM_TagTable(tag_name="tag", budget_id="missing-budget")
+    failure = RuntimeError("tag writer unavailable")
+    rust_auth_stores.tag.writer["tag"] = failure if writer_error else row
+    expected = RuntimeError if writer_error else HTTPException
+    with pytest.raises(expected, match="tag writer unavailable" if writer_error else "Tag budget not found"):
+        await get_tag_objects_batch(["tag"], MagicMock(), UserApiKeyCache(), check_db_only=True)
 
 
 @pytest.mark.asyncio

@@ -57,6 +57,7 @@ pub(super) const MANAGED_GENERAL_SETTINGS: &[&str] = &[
     "disable_spend_logs",
     "email_settings",
     "enable_claude_code_gateway",
+    "enable_connected_apps",
     "enable_openai_websocket_passthrough",
     "enable_public_model_hub",
     "enforce_fallback_model_access",

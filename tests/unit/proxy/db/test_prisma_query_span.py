@@ -81,6 +81,10 @@ def _engine_payload(root_field: str, sql: str | None = None) -> str:
             '{"query": "mutation { result: queryRaw(query: \\"SELECT 1\\", parameters: \\"[]\\") }"}',
             ("query_raw", "ping", None),
         ),
+        (
+            '{"query": "mutation { result: executeRaw(query: \\"SELECT connected_app_bump_revision()\\", parameters: \\"[]\\") }"}',
+            ("execute_raw", "update", "LiteLLM_ConnectedAppGateway"),
+        ),
     ],
 )
 def test_the_engine_names_a_round_trip_from_its_payload_without_copying_sql_text(
@@ -341,7 +345,8 @@ def _render_statement(method: str, text: str) -> str | None:
     verb, target = sql_operation(text)
     if verb is not None and target is None and verb != "ping" and _DYNAMIC in text:
         return f"postgres.{verb} {{relation built at runtime}}"
-    return _render(method, target, verb) if verb is not None else None
+    call_type: Final = "query_raw" if method == "query_first" else method
+    return _render(call_type, target, verb) if verb is not None else None
 
 
 def _render(call_type: str, table: str | None, operation: str | None = None) -> str:

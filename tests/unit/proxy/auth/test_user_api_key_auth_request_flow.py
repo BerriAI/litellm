@@ -5,13 +5,13 @@ import logging
 import os
 import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from io import BytesIO
 from types import MappingProxyType, SimpleNamespace
 from typing import Final, Literal
-from unittest.mock import ANY, AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 
 import fastapi
@@ -19,7 +19,7 @@ import httpx
 import jwt
 import orjson
 import pytest
-from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from starlette.routing import Route
 
 from litellm.redis.stores.connection import connect
@@ -35,7 +35,7 @@ from tests.unit.proxy.rust_auth_stores import (
 )
 from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
 from fastapi import HTTPException, Request, status
-from starlette.datastructures import UploadFile
+from starlette.datastructures import Headers, UploadFile
 
 import litellm
 import litellm.proxy.proxy_server
@@ -90,10 +90,13 @@ from litellm.proxy.common_utils.http_parsing_utils import cache_form_as_served_b
 from litellm.proxy.auth.user_api_key_auth import (
     check_key_model_budget_with_fallback,
     _check_team_member_model_budget_with_fallback,
+    _check_team_model_budget,
+    _check_end_user_model_budget,
+    _authorize_authenticated_request_checks,
     _ensure_litellm_received_at_on_request_state,
     _ensure_parent_otel_span_on_request_state,
     _load_team_member_default_model_budget,
-    _reserve_budget_after_common_checks,
+    reserve_budget_after_common_checks,
     _authorize_authenticated_request,
     run_centralized_common_checks,
     _run_post_custom_auth_checks,
@@ -187,7 +190,7 @@ async def _real_model_budget_limiter(
     }
     redis_cache: Final = MagicMock()
 
-    async def get_spend(*, key: str) -> object | None:
+    async def get_spend(*, key: str, raise_on_error: bool = False) -> object | None:
         if key in errors_by_key:
             raise errors_by_key[key]
         return spend_by_key.get(key)
@@ -263,7 +266,7 @@ async def test_should_clear_stale_budget_reservation_when_budget_checks_skip():
         },
     )
 
-    await _reserve_budget_after_common_checks(
+    await reserve_budget_after_common_checks(
         user_api_key_auth_obj=user_api_key_auth_obj,
         request_data={"model": "free-model"},
         route="/v1/chat/completions",
@@ -290,7 +293,7 @@ async def test_disable_budget_reservation_skips_reservation():
         "litellm.proxy.spend_tracking.budget_reservation.reserve_budget_for_request",
         new=AsyncMock(return_value={"reserved_cost": 0.5, "entries": []}),
     ) as mock_reserve:
-        await _reserve_budget_after_common_checks(
+        await reserve_budget_after_common_checks(
             user_api_key_auth_obj=user_api_key_auth_obj,
             request_data={"model": "gpt-4o"},
             route="/v1/chat/completions",
@@ -314,7 +317,7 @@ async def test_disable_budget_reservation_does_not_log_per_request(caplog):
 
     with caplog.at_level(logging.INFO, logger="LiteLLM Proxy"):
         for _ in range(3):
-            await _reserve_budget_after_common_checks(
+            await reserve_budget_after_common_checks(
                 user_api_key_auth_obj=user_api_key_auth_obj,
                 request_data={"model": "gpt-4o"},
                 route="/v1/chat/completions",
@@ -346,7 +349,7 @@ async def test_budget_reservation_runs_when_not_disabled():
         "litellm.proxy.spend_tracking.budget_reservation.reserve_budget_for_request",
         new=AsyncMock(return_value=reservation),
     ) as mock_reserve:
-        await _reserve_budget_after_common_checks(
+        await reserve_budget_after_common_checks(
             user_api_key_auth_obj=user_api_key_auth_obj,
             request_data={"model": "gpt-4o"},
             route="/v1/chat/completions",
@@ -381,7 +384,7 @@ async def test_fail_closed_budget_enforcement_reaches_reservation(general_settin
         "litellm.proxy.spend_tracking.budget_reservation.reserve_budget_for_request",
         new=AsyncMock(return_value=None),
     ) as mock_reserve:
-        await _reserve_budget_after_common_checks(
+        await reserve_budget_after_common_checks(
             user_api_key_auth_obj=user_api_key_auth_obj,
             request_data={"model": "gpt-4o"},
             route="/v1/chat/completions",
@@ -417,7 +420,7 @@ async def test_apply_user_budget_to_team_keys_reaches_reservation(general_settin
         "litellm.proxy.spend_tracking.budget_reservation.reserve_budget_for_request",
         new=AsyncMock(return_value=None),
     ) as mock_reserve:
-        await _reserve_budget_after_common_checks(
+        await reserve_budget_after_common_checks(
             user_api_key_auth_obj=user_api_key_auth_obj,
             request_data={"model": "gpt-4o"},
             route="/v1/chat/completions",
@@ -2221,7 +2224,7 @@ class TestJWTOAuth2Coexistence:
 
         mock_request = MagicMock()
         mock_request.url.path = "/v1/chat/completions"
-        mock_request.headers = {"authorization": f"Bearer {opaque_token}"}
+        mock_request.headers = Headers({"authorization": f"Bearer {opaque_token}"})
         mock_request.query_params = {}
 
         with (
@@ -2259,7 +2262,7 @@ class TestJWTOAuth2Coexistence:
 
         mock_request = MagicMock()
         mock_request.url.path = "/v1/chat/completions"
-        mock_request.headers = {"authorization": f"Bearer {opaque_token}"}
+        mock_request.headers = Headers({"authorization": f"Bearer {opaque_token}"})
         mock_request.query_params = {}
 
         with (
@@ -2297,7 +2300,7 @@ class TestJWTOAuth2Coexistence:
 
         mock_request = MagicMock()
         mock_request.url.path = "/v1/chat/completions"
-        mock_request.headers = {"authorization": f"Bearer {opaque_token}"}
+        mock_request.headers = Headers({"authorization": f"Bearer {opaque_token}"})
         mock_request.query_params = {}
 
         with (
@@ -2338,7 +2341,7 @@ class TestJWTOAuth2Coexistence:
         mock_request = MagicMock()
         mock_request.url.path = "/v1/chat/completions"
         mock_request.method = "POST"
-        mock_request.headers = {"authorization": f"Bearer {jwt_token}"}
+        mock_request.headers = Headers({"authorization": f"Bearer {jwt_token}"})
         mock_request.query_params = {}
 
         with (
@@ -2383,7 +2386,7 @@ class TestJWTOAuth2Coexistence:
 
         mock_request = MagicMock()
         mock_request.url.path = "/v1/chat/completions"
-        mock_request.headers = {"authorization": f"Bearer {jwt_token}"}
+        mock_request.headers = Headers({"authorization": f"Bearer {jwt_token}"})
         mock_request.query_params = {}
 
         with (
@@ -2431,7 +2434,7 @@ class TestJWTOAuth2Coexistence:
         }
         mock_request = MagicMock()
         mock_request.url.path = "/v1/chat/completions"
-        mock_request.headers = {"authorization": f"Bearer {jwt_token}"}
+        mock_request.headers = Headers({"authorization": f"Bearer {jwt_token}"})
         mock_request.query_params = {}
 
         with (
@@ -2486,7 +2489,7 @@ class TestJWTOAuth2Coexistence:
 
         mock_request = MagicMock()
         mock_request.url.path = "/v1/chat/completions"
-        mock_request.headers = {"authorization": f"Bearer {jwt_token}"}
+        mock_request.headers = Headers({"authorization": f"Bearer {jwt_token}"})
         mock_request.query_params = {}
 
         with (
@@ -2545,7 +2548,7 @@ class TestJWTOAuth2Coexistence:
 
         mock_request = MagicMock()
         mock_request.url.path = "/v1/chat/completions"
-        mock_request.headers = {"authorization": f"Bearer {jwt_token}"}
+        mock_request.headers = Headers({"authorization": f"Bearer {jwt_token}"})
         mock_request.query_params = {}
 
         with (
@@ -2597,7 +2600,7 @@ class TestJWTOAuth2Coexistence:
         }
         mock_request = MagicMock()
         mock_request.url.path = "/v1/chat/completions"
-        mock_request.headers = {"authorization": f"Bearer {jwt_token}"}
+        mock_request.headers = Headers({"authorization": f"Bearer {jwt_token}"})
         mock_request.query_params = {}
 
         with (
@@ -2656,7 +2659,7 @@ class TestJWTOAuth2Coexistence:
 
         mock_request = MagicMock()
         mock_request.url.path = "/v1/chat/completions"
-        mock_request.headers = {"authorization": f"Bearer {jwt_token}"}
+        mock_request.headers = Headers({"authorization": f"Bearer {jwt_token}"})
         mock_request.query_params = {}
 
         with (
@@ -2716,7 +2719,7 @@ class TestJWTOAuth2Coexistence:
 
         mock_request = MagicMock()
         mock_request.url.path = "/v1/chat/completions"
-        mock_request.headers = {"authorization": f"Bearer {jwt_token}"}
+        mock_request.headers = Headers({"authorization": f"Bearer {jwt_token}"})
         mock_request.query_params = {}
 
         with (
@@ -2766,7 +2769,7 @@ class TestJWTOAuth2Coexistence:
 
         mock_request = MagicMock()
         mock_request.url.path = "/v1/chat/completions"
-        mock_request.headers = {"authorization": f"Bearer {opaque_token}"}
+        mock_request.headers = Headers({"authorization": f"Bearer {opaque_token}"})
         mock_request.query_params = {}
 
         with (
@@ -2817,7 +2820,7 @@ class TestJWTOAuth2Coexistence:
 
         mock_request = MagicMock()
         mock_request.url.path = "/team/list"
-        mock_request.headers = {"authorization": f"Bearer {jwt_token}"}
+        mock_request.headers = Headers({"authorization": f"Bearer {jwt_token}"})
         mock_request.query_params = {}
 
         with (
@@ -2865,7 +2868,7 @@ class TestJWTOAuth2Coexistence:
         }
         mock_request = MagicMock()
         mock_request.url.path = "/key/generate"
-        mock_request.headers = {"authorization": f"Bearer {jwt_token}"}
+        mock_request.headers = Headers({"authorization": f"Bearer {jwt_token}"})
         mock_request.query_params = {}
 
         with (
@@ -2918,7 +2921,7 @@ class TestJWTOAuth2Coexistence:
 
         mock_request = MagicMock()
         mock_request.url.path = "/v1/chat/completions"
-        mock_request.headers = {"authorization": f"Bearer {jwt_like_token}"}
+        mock_request.headers = Headers({"authorization": f"Bearer {jwt_like_token}"})
         mock_request.query_params = {}
 
         with (
@@ -3851,7 +3854,7 @@ async def test_centralized_common_checks_routes_header_tags_to_litellm_metadata(
                 new_callable=AsyncMock,
             ),
             patch(
-                "litellm.proxy.auth.user_api_key_auth._reserve_budget_after_common_checks",
+                "litellm.proxy.auth.user_api_key_auth.reserve_budget_after_common_checks",
                 new_callable=AsyncMock,
             ),
         ):
@@ -4048,7 +4051,7 @@ async def _run_centralized_checks_with_key_end_user_budget(
                 "litellm.proxy.auth.user_api_key_auth.common_checks", new_callable=AsyncMock
             ),
             patch(  # test-quality-ok: reservation is the observable boundary; its input token is what is asserted
-                "litellm.proxy.auth.user_api_key_auth._reserve_budget_after_common_checks",
+                "litellm.proxy.auth.user_api_key_auth.reserve_budget_after_common_checks",
                 new_callable=AsyncMock,
             ) as mock_reserve,
         ):
@@ -4181,7 +4184,9 @@ class _RecordingTeamModelBudgetLimiter:
     def __init__(self):
         self.calls = []
 
-    async def is_team_within_model_budget(self, team_id, team_model_max_budget, key_model_max_budget, model):
+    async def is_team_within_model_budget(
+        self, team_id, team_model_max_budget, key_model_max_budget, model, *, strict=False
+    ):
         self.calls.append((team_id, dict(team_model_max_budget), key_model_max_budget, model))
         return True
 
@@ -4230,7 +4235,7 @@ async def test_centralized_common_checks_enforces_team_model_max_budget_from_the
                 "litellm.proxy.auth.user_api_key_auth.common_checks", new_callable=AsyncMock
             ),  # test-quality-ok: stubs the sibling check so only the team model-budget gate is under test
             patch(  # test-quality-ok: stubs the budget reservation so only the team model-budget gate is under test
-                "litellm.proxy.auth.user_api_key_auth._reserve_budget_after_common_checks",
+                "litellm.proxy.auth.user_api_key_auth.reserve_budget_after_common_checks",
                 new_callable=AsyncMock,
             ),
         ):
@@ -5527,6 +5532,833 @@ async def test_centralized_common_checks_runs_for_oauth2_fallback_token():
     finally:
         for k, v in originals.items():
             setattr(_proxy_server_mod, k, v)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "lookup_error",
+    [
+        RuntimeError("primary unreachable"),
+        HTTPException(status_code=404, detail="team does not exist"),
+    ],
+    ids=["outage", "missing"],
+)
+async def test_strict_centralized_checks_do_not_fall_back_to_token_team(monkeypatch, lookup_error):
+    token = UserAPIKeyAuth(team_id="selected-team", team_models=["model"])
+    token.requires_fresh_policy = True
+    request = Request(scope={"type": "http", "method": "POST", "headers": []})
+    for name, value in _proxy_attrs_for_centralized_checks(user_custom_auth=None).items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
+    with (
+        patch("litellm.proxy.auth.user_api_key_auth.get_team_object", side_effect=lookup_error) as read_team,
+        patch("litellm.proxy.auth.user_api_key_auth.common_checks") as check,
+    ):
+        with pytest.raises(type(lookup_error)) as error:
+            await run_centralized_common_checks(token, request, {}, "/v1/models")
+        assert error.value is lookup_error
+        assert read_team.call_args.kwargs["check_db_only"] is True
+        check.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", ["user", "access group", "object permission"])
+async def test_strict_centralized_checks_deny_missing_named_policy(
+    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores, missing: str
+) -> None:
+    auth = UserAPIKeyAuth(
+        user_id="strict-user",
+        access_group_ids=["removed-group"] if missing == "access group" else [],
+        object_permission_id="removed-permission" if missing == "object permission" else None,
+    )
+    auth.requires_fresh_policy = True
+    rust_auth_stores.user.rows["strict-user"] = {"user_id": "strict-user"}
+    rust_auth_stores.user.writer = {} if missing == "user" else dict(rust_auth_stores.user.rows)
+    attrs = {**_proxy_attrs_for_centralized_checks(), "prisma_client": prisma_with_empty_config()}
+    for name, value in attrs.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
+
+    with pytest.raises(HTTPException) as error:
+        await run_centralized_common_checks(auth, _chat_request(), {}, "/v1/models")
+
+    assert error.value.status_code in {403, 404}
+    [(identity, writer)] = rust_auth_stores.user.sign_ins
+    assert writer is True
+    assert identity["user_id"] == "strict-user"
+    assert identity["sso_user_id"] is None
+    assert identity["user_email"] is None
+    assert rust_auth_stores.user.inserts == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("policy_kind", ["project", "end_user"])
+async def test_strict_centralized_checks_reject_primary_policy_read_failure(
+    policy_kind: str, monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores
+) -> None:
+    auth = UserAPIKeyAuth()
+    cache = UserApiKeyCache()
+    failure = RuntimeError("Policy writer unavailable")
+    if policy_kind == "project":
+        auth.project_id = "named-policy"
+        cache.set_cache(key=AuthObject.project("named-policy"), value={"project_id": "named-policy"})
+        rust_auth_stores.project.writer["named-policy"] = failure
+    else:
+        auth.end_user_id = "named-policy"
+        cache.set_cache(key=AuthObject.end_user("named-policy"), value={"user_id": "named-policy", "blocked": False})
+        rust_auth_stores.end_user.writer = {"named-policy": failure}
+    for name, value in {
+        **_proxy_attrs_for_centralized_checks(),
+        "prisma_client": prisma_with_empty_config(),
+        "user_api_key_cache": cache,
+    }.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
+
+    await run_centralized_common_checks(auth, _chat_request(), {"model": "gpt-4o"}, "/chat/completions")
+    auth.requires_fresh_policy = True
+    with pytest.raises(RuntimeError, match="Policy writer unavailable") as denied:
+        await run_centralized_common_checks(auth, _chat_request(), {"model": "gpt-4o"}, "/chat/completions")
+    assert denied.value is failure
+
+
+@pytest.mark.asyncio
+async def test_recognized_connected_request_never_recovers_with_outage_identity(
+    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores,
+) -> None:
+    from prisma.engine.errors import EngineConnectionError
+    from starlette.applications import Starlette
+
+    from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError, ConnectedAppBoundary, ConnectedDecision
+    from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
+
+    auth = UserAPIKeyAuth(team_id="selected-team")
+    auth.requires_fresh_policy = True
+    rust_auth_stores.team.writer = {"selected-team": {"team_id": "selected-team"}}
+    decision = ConnectedDecision({"grant_id": "grant", "team_id": "selected-team"}, "gateway", 1, "", "", None, 25.0)
+    failure = EngineConnectionError("policy writer unreachable")
+    assert PrismaDBExceptionHandler.is_database_connection_error(failure)
+    monkeypatch.setattr(litellm, "max_budget", 10.0)
+    prisma = prisma_with_empty_config()
+    prisma.writer_db = MagicMock()
+    prisma.writer_db.litellm_usertable.find_unique = AsyncMock(side_effect=failure)
+    for name, value in {
+        **_proxy_attrs_for_centralized_checks(),
+        "general_settings": {"allow_requests_on_db_unavailable": True},
+        "prisma_client": prisma,
+    }.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
+
+    async def endpoint(request: Request) -> fastapi.Response:
+        request.state.connected_app_decision = decision
+        with pytest.raises(ConnectedAdmissionError) as denied:
+            await _authorize_authenticated_request_checks(auth, request, {"model": "gpt-4o"}, "/v1/chat/completions", "")
+        assert denied.value.__cause__ is failure
+        assert request.state.connected_app_decision is decision
+        assert auth.team_id == decision.record["team_id"]
+        return await litellm.proxy.proxy_server.connected_admission_exception_handler(request, denied.value)
+
+    inner = Starlette(routes=[Route("/v1/chat/completions", endpoint, methods=["POST"])])
+    transport = httpx.ASGITransport(app=ConnectedAppBoundary(inner, lambda: None))
+    async with httpx.AsyncClient(transport=transport, base_url="http://gateway") as client:
+        response = await client.post("/v1/chat/completions", headers={"DPoP": "proof"})
+    assert response.status_code == 503
+    assert response.headers["x-litellm-connected-app-admission"] == "denied"
+    assert response.headers["cache-control"] == "no-store"
+    assert "www-authenticate" not in response.headers
+    assert response.json()["error"]["code"] == "gateway_policy_unavailable"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entity", ["team", "team_member", "end_user"])
+async def test_strict_model_budget_checks_propagate_spend_store_failure(entity: str, monkeypatch: pytest.MonkeyPatch):
+    async def redis_get(*_args: object, raise_on_error: bool = False, **_kwargs: object) -> None:
+        if raise_on_error:
+            raise RuntimeError("Model spend store unavailable")
+
+    cache = DualCache()
+    monkeypatch.setattr(cache, "redis_cache", SimpleNamespace(async_get_cache=redis_get))
+    limiter = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=cache)
+    caps = {"gpt-4o": {"max_budget": 5.0, "budget_duration": "1d"}}
+    token = UserAPIKeyAuth(user_id="user", team_id="team", team_model_max_budget=caps, team_member_model_max_budget=caps)
+    async def check_budget() -> None:
+        if entity == "team":
+            await _check_team_model_budget(token, limiter, ["gpt-4o"], strict=True)
+        elif entity == "team_member":
+            await _check_team_member_model_budget_with_fallback(
+                token, limiter, ["gpt-4o"], {"model": "gpt-4o"}, _chat_request(), None, None, strict=True
+            )
+        else:
+            await _check_end_user_model_budget("customer", caps, limiter, ["gpt-4o"], "team", strict=True)
+    with pytest.raises(RuntimeError, match="Model spend store unavailable"):
+        await check_budget()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("redis_available", [True, False])
+async def test_strict_centralized_checks_enforce_user_model_budget_from_writer(
+    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores, redis_available: bool
+) -> None:
+    auth = UserAPIKeyAuth(user_id="strict-user")
+    rust_auth_stores.user.rows["strict-user"] = {"user_id": "strict-user"}
+    caps = {"gpt-4o": {"max_budget": 0.0, "budget_duration": "1d"}}
+    rust_auth_stores.user.writer = {"strict-user": {"user_id": "strict-user", "model_max_budget": caps}}
+    cache = UserApiKeyCache()
+    cache.set_cache(key=AuthObject.user("strict-user"), value=LiteLLM_UserTable(user_id="strict-user"))
+    spend_cache = DualCache()
+    if not redis_available:
+
+        async def redis_get(*_args: object, raise_on_error: bool = False, **_kwargs: object) -> None:
+            if raise_on_error:
+                raise RuntimeError("Model spend store unavailable")
+
+        monkeypatch.setattr(spend_cache, "redis_cache", SimpleNamespace(async_get_cache=redis_get))
+    attrs = {
+        **_proxy_attrs_for_centralized_checks(),
+        "prisma_client": prisma_with_empty_config(),
+        "user_api_key_cache": cache,
+        "model_max_budget_limiter": PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=spend_cache),
+    }
+    for name, value in attrs.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
+
+    await run_centralized_common_checks(auth, _chat_request(), {"model": "gpt-4o"}, "/chat/completions")
+    auth.requires_fresh_policy = True
+    error = (
+        pytest.raises(litellm.BudgetExceededError, match=r"strict-user.*gpt-4o")
+        if redis_available
+        else pytest.raises(RuntimeError, match="Model spend store unavailable")
+    )
+    with error:
+        await run_centralized_common_checks(auth, _chat_request(), {"model": "gpt-4o"}, "/chat/completions")
+
+    assert auth.user_model_max_budget == caps
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scope", ["organization", "organization permission", "team permission", "user permission", "team member"]
+)
+async def test_delegated_model_checks_intersect_organization_and_object_permissions(
+    scope: str, monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores
+) -> None:
+    auth = UserAPIKeyAuth(user_id="delegate", team_id="selected")
+    auth.requires_fresh_policy = True
+    auth.is_delegated = True
+    rust_auth_stores.user.writer = {
+        "delegate": {
+            "user_id": "delegate",
+            "user_role": "proxy_admin",
+            "object_permission_id": "restricted" if scope == "user permission" else None,
+        }
+    }
+    rust_auth_stores.team.writer = {
+        "selected": {
+            "team_id": "selected",
+            "organization_id": "org",
+            "object_permission_id": "restricted" if scope == "team permission" else None,
+        }
+    }
+    rust_auth_stores.organization.rows["org"] = LiteLLM_OrganizationTable(
+        organization_id="org",
+        budget_id="budget",
+        created_by="creator",
+        updated_by="creator",
+        models=["allowed"] if scope == "organization" else [],
+        object_permission_id="restricted" if scope == "organization permission" else None,
+        litellm_budget_table=LiteLLM_BudgetTable(budget_id="budget"),
+    )
+    rust_auth_stores.object_permission.writer["restricted"] = LiteLLM_ObjectPermissionTable(
+        object_permission_id="restricted", models=["allowed"]
+    )
+    if scope == "team member":
+        rust_auth_stores.team_membership.writer = {
+            ("delegate", "selected"): LiteLLM_TeamMembership(
+                user_id="delegate",
+                team_id="selected",
+                spend=2.0,
+                budget_id="member-budget",
+                litellm_budget_table=LiteLLM_BudgetTable(
+                    budget_id="member-budget", allowed_models=["allowed"], rpm_limit=4, tpm_limit=40
+                ),
+            ),
+        }
+    for name, value in {
+        **_proxy_attrs_for_centralized_checks(),
+        "prisma_client": prisma_with_empty_config(),
+    }.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
+
+    await run_centralized_common_checks(auth, _chat_request(), {"model": "allowed"}, "/chat/completions")
+    with pytest.raises(ProxyException) as denied:
+        await run_centralized_common_checks(auth, _chat_request(), {"model": "denied"}, "/chat/completions")
+    assert denied.value.code == "403"
+    assert auth.user_role == LitellmUserRoles.INTERNAL_USER
+    if scope == "team member":
+        assert (auth.team_member_spend, auth.team_member_rpm_limit, auth.team_member_tpm_limit) == (2.0, 4, 40)
+    assert all(writer for _, writer in rust_auth_stores.object_permission.lookups)
+    assert rust_auth_stores.team_membership.lookups == [
+        ("delegate", "selected", True),
+        ("delegate", "selected", True),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_delegated_model_listing_does_not_reject_an_organization_model_budget(
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
+) -> None:
+    route = "/v1/models"
+    auth = UserAPIKeyAuth(user_id="delegate", team_id="selected", request_route=route)
+    auth.requires_fresh_policy = True
+    auth.is_delegated = True
+    rust_auth_stores.user.writer = {"delegate": {"user_id": "delegate"}}
+    rust_auth_stores.team.writer = {"selected": {"team_id": "selected", "organization_id": "org"}}
+    rust_auth_stores.organization.rows["org"] = LiteLLM_OrganizationTable(
+        organization_id="org",
+        budget_id="budget",
+        created_by="creator",
+        updated_by="creator",
+        litellm_budget_table=LiteLLM_BudgetTable(
+            budget_id="budget", model_max_budget={"allowed": {"max_budget": 1.0}}
+        ),
+    )
+    for name, value in {
+        **_proxy_attrs_for_centralized_checks(),
+        "prisma_client": prisma_with_empty_config(),
+    }.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
+
+    request = Request(scope={"type": "http", "method": "GET", "path": route, "headers": []})
+    await run_centralized_common_checks(auth, request, {}, route)
+
+    assert auth.org_id == "org"
+    assert rust_auth_stores.team_membership.lookups == [("delegate", "selected", True)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "team_policy", "org_model_budget", "detail"),
+    [
+        ("/chat/completions", {"model_id": 1}, None, "Invalid delegated team policy"),
+        (
+            "/chat/completions",
+            {"litellm_model_table": {"model_aliases": "invalid", "created_by": "owner", "updated_by": "owner"}},
+            None,
+            "Invalid delegated team policy",
+        ),
+        (
+            "/chat/completions",
+            {"metadata": {"model_config": {"model": "override"}}},
+            None,
+            "Team credential overrides are not supported for delegated models",
+        ),
+        (
+            "/v1/models",
+            {"metadata": {"model_config": {"model": "override"}}},
+            None,
+            "Team credential overrides are not supported for delegated models",
+        ),
+        (
+            "/chat/completions",
+            {},
+            {"allowed": {"max_budget": 1.0}},
+            "Organization per-model budgets are not supported for delegated models",
+        ),
+    ],
+)
+async def test_delegated_finalizer_denies_unsupported_policy(
+    route: str,
+    team_policy: dict[str, object],
+    org_model_budget: dict[str, object] | None,
+    detail: str,
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
+) -> None:
+    auth = UserAPIKeyAuth(user_id="delegate", team_id="selected")
+    auth.requires_fresh_policy = True
+    auth.is_delegated = True
+    rust_auth_stores.user.writer = {"delegate": {"user_id": "delegate"}}
+    rust_auth_stores.team.writer = {"selected": {"team_id": "selected", "organization_id": "org", **team_policy}}
+    rust_auth_stores.organization.rows["org"] = LiteLLM_OrganizationTable(
+        organization_id="org",
+        budget_id="budget",
+        created_by="creator",
+        updated_by="creator",
+        litellm_budget_table=LiteLLM_BudgetTable(budget_id="budget", model_max_budget=org_model_budget),
+    )
+    for name, value in {
+        **_proxy_attrs_for_centralized_checks(),
+        "prisma_client": prisma_with_empty_config(),
+    }.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
+
+    with pytest.raises(HTTPException) as denied:
+        await run_centralized_common_checks(
+            auth, _chat_request(), {"model": "allowed"} if route != "/v1/models" else {}, route
+        )
+    assert (denied.value.status_code, denied.value.detail) == (503, detail)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "route", "body"),
+    [("GET", "/v1/models", {}), ("POST", "/v1/chat/completions", {"model": "allowed"})],
+)
+async def test_delegated_finalizer_denies_missing_team_group_even_with_direct_model_grant(
+    method: str,
+    route: str,
+    body: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
+) -> None:
+    from litellm.proxy._types import LiteLLM_AccessGroupTable
+
+    auth = UserAPIKeyAuth(user_id="delegate", team_id="selected", request_route=route)
+    auth.requires_fresh_policy = True
+    auth.is_delegated = True
+    rust_auth_stores.user.writer = {"delegate": {"user_id": "delegate"}}
+    rust_auth_stores.team.writer = {
+        "selected": {"team_id": "selected", "models": ["allowed"], "access_group_ids": ["removed-group"]}
+    }
+    group = LiteLLM_AccessGroupTable(access_group_id="removed-group", access_group_name="Removed group")
+    rust_auth_stores.access_group.reader["removed-group"] = group
+    cache = UserApiKeyCache()
+    cache.set_cache(key=AuthObject.access_group("removed-group"), value=group, model_type=LiteLLM_AccessGroupTable)
+    for name, value in {
+        **_proxy_attrs_for_centralized_checks(),
+        "prisma_client": prisma_with_empty_config(),
+        "user_api_key_cache": cache,
+    }.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
+
+    request = Request(scope={"type": "http", "method": method, "path": route, "headers": []})
+    with pytest.raises(HTTPException) as denied:
+        await run_centralized_common_checks(auth, request, body, route)
+
+    assert (denied.value.status_code, denied.value.detail) == (503, "Referenced access group policy is unavailable")
+    assert rust_auth_stores.access_group.lookups == [("removed-group", True)]
+
+
+@pytest.fixture
+def connected_model_entry(monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores):
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth import connected_app_oauth
+    from litellm.proxy.auth.connected_app_proofs import sha256_b64
+    from litellm.proxy.db.connected_app_model_policy import registry_generation
+
+    issuer = "https://gateway.example"
+    sender = ec.generate_private_key(ec.SECP256R1())
+    jwk = jwt.algorithms.ECAlgorithm.to_jwk(sender.public_key(), as_dict=True)
+    thumbprint = sha256_b64(json.dumps(jwk, sort_keys=True, separators=(",", ":")).encode())
+    instant = "2026-01-01T00:00:00+00:00"
+    now = int(datetime.fromisoformat(instant).timestamp())
+    team = {"team_id": "selected", "models": ["first", "second", "denied"]}
+    user = {"user_id": "delegate", "models": ["first", "second"]}
+    alias = {"shortcut": "first"}
+    claims = []
+    current = {"revision": 1, "generation": "registry"}
+
+    class Primary:
+        @asynccontextmanager
+        async def tx(self):
+            yield self
+
+        async def query_first(self, sql, *args):
+            if "durable_primary" in sql:
+                return {"durable_primary": True}
+            if "AS seconds" in sql:
+                return {"seconds": now}
+            if " AS fresh" in sql:
+                return {"fresh": args[1] == current["revision"]}
+            if " AS generation" in sql:
+                return {"generation": current["generation"]}
+            if "ConnectedAppAccessToken" in sql:
+                return {
+                    "issuer": issuer,
+                    "resource": issuer,
+                    "dpop_jkt": thumbprint,
+                    "gateway_id": "gateway",
+                    "authorization_revision": current["revision"],
+                    "validated_at": instant,
+                    "admission_expires_at": instant,
+                    "approved_config_digest": "startup",
+                    "user_id": user["user_id"],
+                    "team_id": team["team_id"],
+                    "user_object_permission_id": user.get("object_permission_id"),
+                    "scopes": [
+                        "models:read",
+                    "models:invoke",
+                    ],
+                }
+            raise AssertionError(sql)
+
+        async def execute_raw(self, sql, *args):
+            if "ReplayClaim" in sql:
+                claims.append(args[3])
+            else:
+                assert "ISOLATION LEVEL REPEATABLE READ" in sql
+            return 1
+
+    database = prisma_with_empty_config()
+    database.writer_db = Primary()
+    router = litellm.Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {"model": "openai/gpt-4o"},
+                "model_info": {"id": name, "blocked": name == "blocked"},
+            }
+            for name in (*team["models"], "blocked")
+        ]
+    )
+    config = proxy_server.ProxyConfig()
+    config.connected_loaded_registry = (
+        router,
+        router.registry().version,
+        config._connected_credential_digest(),
+        registry_generation("registry", "startup"),
+    )
+    cache = UserApiKeyCache()
+    for name, value in {
+        **_proxy_attrs_for_centralized_checks(),
+        "prisma_client": database,
+        "llm_router": router,
+        "proxy_config": config,
+        "user_api_key_cache": cache,
+        "proxy_logging_obj": proxy_utils.ProxyLogging(user_api_key_cache=cache),
+        "general_settings": {"enable_connected_apps": True},
+    }.items():
+        monkeypatch.setattr(proxy_server, name, value)
+    monkeypatch.setenv("PROXY_BASE_URL", issuer)
+    monkeypatch.setattr(connected_app_oauth, "RELEASE_GATES_PASSED", True)
+
+    def publish():
+        rust_auth_stores.team.writer = {
+            team["team_id"]: {
+                **team,
+                "litellm_model_table": {"model_aliases": dict(alias), "created_by": "owner", "updated_by": "owner"},
+            }
+        }
+        rust_auth_stores.user.writer = {user["user_id"]: dict(user)}
+
+    def request(model=None, *, path=None, query=b"", body=None):
+        method = "GET" if model is None and body is None else "POST"
+        path = path or ("/v1/models" if model is None else "/v1/chat/completions")
+        token = "llmca_at_" + "A" * 43
+        proof = jwt.encode(
+            {
+                "htm": method,
+                "htu": issuer + path,
+                "iat": now,
+                "jti": str(len(claims)),
+                "ath": sha256_b64(token.encode()),
+            },
+            sender,
+            algorithm="ES256",
+            headers={"typ": "dpop+jwt", "jwk": jwk},
+        )
+
+        async def receive():
+            data = body if body is not None else {"model": model, "messages": []}
+            return {"type": "http.request", "body": json.dumps(data).encode()}
+
+        return Request(
+            {
+                "type": "http",
+                "method": method,
+                "path": path,
+                "query_string": query,
+                "headers": [
+                    (b"authorization", f"DPoP {token}".encode()),
+                    (b"dpop", proof.encode()),
+                    (b"content-type", b"application/json"),
+                ],
+            },
+            receive,
+        )
+
+    publish()
+    yield SimpleNamespace(
+        request=request, publish=publish, user=user, team=team, alias=alias, claims=claims, current=current
+    )
+    router.retire()
+
+
+@pytest.mark.asyncio
+async def test_connected_listing_and_call_follow_fresh_user_permissions_and_team_aliases(connected_model_entry):
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError
+
+    entry = connected_model_entry
+
+    async def listed():
+        request = entry.request()
+        auth = await user_api_key_auth(request)
+        listing = await proxy_server.model_list(request, auth)
+        assert auth.budget_reservation is None
+        return {row["id"] for row in listing["data"]}
+
+    assert await listed() == {"first", "second", "shortcut"}
+    cached_team = await proxy_server.user_api_key_cache.async_get_cache(
+        key=AuthObject.team("selected"), model_type=LiteLLM_TeamTableCachedObj
+    )
+    assert cached_team.litellm_model_table.model_aliases == {"shortcut": "first"}
+    entry.user["models"] = ["second"]
+    entry.publish()
+    assert await listed() == {"second"}
+    with pytest.raises(ConnectedAdmissionError, match="gateway_permission_denied"):
+        await user_api_key_auth(entry.request("shortcut"))
+
+    entry.alias["shortcut"] = "second"
+    entry.user.update(rpm_limit=9, tpm_limit=90)
+    entry.publish()
+    assert await listed() == {"second", "shortcut"}
+    allowed = entry.request("shortcut")
+    auth = await user_api_key_auth(allowed)
+    assert allowed.state.connected_model == "second"
+    assert (auth.user_rpm_limit, auth.user_tpm_limit) == (9, 90)
+
+    entry.alias["shortcut"] = "denied"
+    entry.publish()
+    assert await listed() == {"second"}
+    with pytest.raises(ConnectedAdmissionError, match="gateway_permission_denied"):
+        await user_api_key_auth(entry.request("shortcut"))
+
+
+@pytest.mark.asyncio
+async def test_connected_listing_and_call_apply_member_and_deployment_ceilings(
+    connected_model_entry, rust_auth_stores: RustAuthStores
+):
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError
+
+    entry = connected_model_entry
+    entry.team.update(models=["first", "second", "blocked"], rpm_limit=12, tpm_limit=120)
+    entry.user["models"] = ["first", "second", "blocked"]
+    entry.publish()
+    rust_auth_stores.team_membership.writer = {
+        ("delegate", "selected"): LiteLLM_TeamMembership(
+            user_id="delegate",
+            team_id="selected",
+            budget_id="member-budget",
+            litellm_budget_table=LiteLLM_BudgetTable(
+                budget_id="member-budget", allowed_models=["first", "blocked"], rpm_limit=4, tpm_limit=40
+            ),
+        )
+    }
+    request = entry.request()
+    auth = await user_api_key_auth(request)
+    listing = await proxy_server.model_list(request, auth)
+    assert {row["id"] for row in listing["data"]} == {"first", "shortcut"}
+    assert (auth.team_rpm_limit, auth.team_tpm_limit) == (12, 120)
+    assert (auth.team_member_rpm_limit, auth.team_member_tpm_limit) == (4, 40)
+    allowed = await user_api_key_auth(entry.request("first"))
+    assert (allowed.team_member_rpm_limit, allowed.team_member_tpm_limit) == (4, 40)
+    for denied in ("second", "blocked"):
+        with pytest.raises(ConnectedAdmissionError, match="gateway_permission_denied"):
+            await user_api_key_auth(entry.request(denied))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", ["revision", "generation"])
+async def test_connected_dispatch_rejects_stale_policy_without_reclaiming_or_reserving(
+    connected_model_entry, monkeypatch: pytest.MonkeyPatch, changed: str
+):
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError
+    from litellm.proxy.auth.connected_app_models import dispatch_connected_model
+    from litellm.proxy.spend_tracking import budget_reservation
+
+    entry = connected_model_entry
+    entry.user["max_budget"] = 10.0
+    entry.publish()
+    reservation = {"reserved_cost": 1.0}
+    hold = AsyncMock(return_value=reservation)
+    monkeypatch.setattr(budget_reservation, "_native_budget_plan", hold)
+    request = entry.request("first")
+    auth = await user_api_key_auth(request)
+    assert auth.budget_reservation is reservation
+    assert len(entry.claims) == hold.await_count == 1
+
+    entry.current[changed] = 2 if changed == "revision" else "new-generation"
+    with pytest.raises(ConnectedAdmissionError, match="gateway_policy_unavailable"):
+        await dispatch_connected_model(request, {"model": "first"}, "acompletion", proxy_server.llm_router, auth)
+    assert len(entry.claims) == hold.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", [None, "first"])
+async def test_connected_model_entry_denies_dangling_team_group_even_with_direct_access(connected_model_entry, model):
+    from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError
+
+    entry = connected_model_entry
+    entry.team["access_group_ids"] = ["removed-group"]
+    entry.publish()
+    with pytest.raises(ConnectedAdmissionError, match="gateway_policy_unavailable"):
+        await user_api_key_auth(entry.request(model))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case", "status", "code", "challenge"),
+    [
+        ("member_budget", 503, "gateway_policy_unavailable", None),
+        ("default_budget", 503, "gateway_policy_unavailable", None),
+        ("organization", 503, "gateway_policy_unavailable", None),
+        ("organization_budget", 503, "gateway_policy_unavailable", None),
+        ("object_permission", 503, "gateway_policy_unavailable", None),
+        ("model_denied", 403, "gateway_permission_denied", None),
+        ("route_denied", 401, "reauthorization_required", 'DPoP error="invalid_token", algs="ES256"'),
+    ],
+)
+async def test_connected_shared_policy_errors_use_the_http_contract(
+    connected_model_entry, rust_auth_stores, monkeypatch, case, status, code, challenge
+):
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError, ConnectedAppBoundary
+
+    entry = connected_model_entry
+    if case == "member_budget":
+        rust_auth_stores.team_membership.writer = {
+            ("delegate", "selected"): LiteLLM_TeamMembership(
+                user_id="delegate", team_id="selected", budget_id="missing"
+            )
+        }
+    elif case == "default_budget":
+        entry.team["metadata"] = {"team_member_budget_id": "missing"}
+    elif case in ("organization", "organization_budget"):
+        entry.team["organization_id"] = "org"
+        if case == "organization_budget":
+            rust_auth_stores.organization.rows["org"] = {
+                "organization_id": "org",
+                "budget_id": "missing",
+                "created_by": "owner",
+                "updated_by": "owner",
+            }
+    elif case == "object_permission":
+        entry.user["object_permission_id"] = "missing"
+    elif case == "model_denied":
+        entry.user["models"] = ["second"]
+    else:
+        from litellm_enterprise.proxy.auth.route_checks import EnterpriseRouteChecks
+
+        monkeypatch.setattr(
+            EnterpriseRouteChecks, "should_call_route", MagicMock(side_effect=fastapi.HTTPException(401))
+        )
+    entry.publish()
+    request = entry.request("first")
+    app = fastapi.FastAPI()
+    app.add_exception_handler(ConnectedAdmissionError, proxy_server.connected_admission_exception_handler)
+
+    @app.post("/v1/chat/completions", dependencies=[fastapi.Depends(user_api_key_auth)])
+    async def unexpected_success():
+        pytest.fail("Denied requests must not reach the handler")
+
+    transport = httpx.ASGITransport(app=ConnectedAppBoundary(app, lambda: None))
+    async with httpx.AsyncClient(transport=transport, base_url="http://gateway") as client:
+        response = await client.post(request.url.path, headers=request.headers, content=await request.body())
+    assert response.status_code == status, response.text
+    assert response.json() == {
+        "error": {"code": code, "message": code.replace("_", " "), "retryable": status == 503}
+    }
+    assert response.headers["x-litellm-connected-app-admission"] == "denied"
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers.get("www-authenticate") == challenge
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("setting", [{"allowed_ips": ["192.0.2.1"]}, {"allowed_routes": ["/v1/models"]}])
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("GET", "/connected_apps/me"),
+        ("POST", "/v1/chat/completions"),
+    ],
+)
+async def test_connected_admission_enforces_proxy_ip_and_route_before_claim(
+    connected_model_entry, monkeypatch: pytest.MonkeyPatch, setting, method: str, path: str
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError, ConnectedAppBoundary
+    from litellm.proxy.auth.connected_app_oauth import router
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"enable_connected_apps": True, **setting})
+    entry = connected_model_entry
+    request = entry.request(path=path, body={"model": "first"} if method == "POST" else None)
+    app = fastapi.FastAPI()
+    app.include_router(router)
+    app.add_exception_handler(ConnectedAdmissionError, proxy_server.connected_admission_exception_handler)
+    if method == "POST":
+
+        @app.post(path, dependencies=[fastapi.Depends(user_api_key_auth)])
+        async def unexpected_success():
+            pytest.fail("Denied requests must not reach the handler")
+
+    transport = httpx.ASGITransport(app=ConnectedAppBoundary(app, lambda: None))
+    async with httpx.AsyncClient(transport=transport, base_url="http://gateway") as client:
+        response = await client.request(
+            method, path, headers=request.headers, content=await request.body() if method == "POST" else None
+        )
+    assert response.status_code == 403, response.text
+    assert response.json()["error"]["code"] == "gateway_permission_denied"
+    assert response.headers["x-litellm-connected-app-admission"] == "denied"
+    assert response.headers["cache-control"] == "no-store"
+    assert not entry.claims
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("safeguard", ["size", "unsafe_body"])
+async def test_connected_admission_enforces_proxy_request_safeguards_before_claim(
+    connected_model_entry, monkeypatch: pytest.MonkeyPatch, safeguard: str
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError
+
+    body = {"model": "first", "messages": []}
+    if safeguard == "size":
+        monkeypatch.setattr(proxy_server, "premium_user", True)
+        monkeypatch.setattr(proxy_server, "configured_max_request_size_mb", lambda: 0.000001)
+    else:
+        body["model_list"] = []
+    with pytest.raises(ConnectedAdmissionError, match="invalid_request") as denied:
+        await user_api_key_auth(connected_model_entry.request(path="/v1/chat/completions", body=body))
+    assert denied.value.status == 400
+    assert not connected_model_entry.claims
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["renamed", "removed"])
+async def test_connected_entry_does_not_inherit_cached_access_group_rule(
+    connected_model_entry, rust_auth_stores: RustAuthStores, change: str
+):
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import LiteLLM_AccessGroupTable
+    from litellm.proxy.auth.access_group_rules import access_group_ids_for_identity
+    from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError
+
+    entry = connected_model_entry
+    entry.team["models"] = ["first"]
+    entry.publish()
+    group = LiteLLM_AccessGroupTable(
+        access_group_id="rule-id", access_group_name="original", access_model_names=["second"]
+    )
+    cache = proxy_server.user_api_key_cache
+    cache.set_cache(AuthObject.access_group_rule_name("original"), group, model_type=LiteLLM_AccessGroupTable)
+    cache.set_cache(AuthObject.access_group("rule-id"), group, model_type=LiteLLM_AccessGroupTable)
+    proxy_server.general_settings["access_group_rules"] = [
+        {"attribute": "user_id", "equals": "delegate", "access_group": "original"}
+    ]
+    ordinary = UserAPIKeyAuth(user_id="delegate")
+    assert await access_group_ids_for_identity(ordinary) == ("rule-id",)
+
+    rust_auth_stores.access_group.writer = (
+        {"rule-id": {**group.model_dump(), "access_group_name": "renamed"}} if change == "renamed" else {}
+    )
+    request = entry.request()
+    auth = await user_api_key_auth(request)
+    assert not auth.access_group_ids
+    listed = await proxy_server.model_list(request, auth)
+    assert {row["id"] for row in listed["data"]} == {"first", "shortcut"}
+    with pytest.raises(ConnectedAdmissionError, match="gateway_permission_denied"):
+        await user_api_key_auth(entry.request("second"))
 
 
 @pytest.mark.asyncio
@@ -7811,7 +8643,7 @@ async def test_cli_session_token_authenticates_without_experimental_flag(monkeyp
     mock_request = MagicMock()
     mock_request.url.path = "/v1/messages"
     mock_request.method = "POST"
-    mock_request.headers = {"authorization": f"Bearer {cli_token}"}
+    mock_request.headers = Headers({"authorization": f"Bearer {cli_token}"})
     mock_request.query_params = {}
 
     with (
@@ -7840,7 +8672,7 @@ async def test_random_non_sk_token_is_rejected(monkeypatch):
     mock_request = MagicMock()
     mock_request.url.path = "/v1/messages"
     mock_request.method = "POST"
-    mock_request.headers = {"authorization": "Bearer not-a-real-token"}
+    mock_request.headers = Headers({"authorization": "Bearer not-a-real-token"})
     mock_request.query_params = {}
 
     with (
@@ -7881,7 +8713,7 @@ async def test_expired_cli_session_token_is_rejected(monkeypatch):
     mock_request = MagicMock()
     mock_request.url.path = "/v1/messages"
     mock_request.method = "POST"
-    mock_request.headers = {"authorization": f"Bearer {cli_token}"}
+    mock_request.headers = Headers({"authorization": f"Bearer {cli_token}"})
     mock_request.query_params = {}
 
     with (
@@ -8157,7 +8989,7 @@ async def test_cli_session_token_authenticates_when_jwt_auth_enabled_without_lic
     mock_request = MagicMock()
     mock_request.url.path = "/v1/messages"
     mock_request.method = "POST"
-    mock_request.headers = {"authorization": f"Bearer {cli_token}"}
+    mock_request.headers = Headers({"authorization": f"Bearer {cli_token}"})
     mock_request.query_params = {}
 
     with (
@@ -8189,7 +9021,7 @@ async def test_real_jwt_still_requires_license_when_jwt_auth_enabled(monkeypatch
     mock_request = MagicMock()
     mock_request.url.path = "/v1/messages"
     mock_request.method = "POST"
-    mock_request.headers = {"authorization": f"Bearer {jwt_token}"}
+    mock_request.headers = Headers({"authorization": f"Bearer {jwt_token}"})
     mock_request.query_params = {}
 
     with (
@@ -8678,6 +9510,88 @@ class TestCheckTeamMemberModelBudgetWithFallback:
 
     def _request(self, model: str) -> Request:
         return Request(scope={"type": "http", "path_params": {"model": model}, "headers": []})
+
+    @pytest.mark.asyncio
+    async def test_delegated_request_cannot_switch_to_an_allowed_fallback(self):
+        caps = {"gpt-4o": {"max_budget": 0.0, "budget_duration": "1d"}}
+        token = UserAPIKeyAuth(user_id="user", team_id="team-1", team_member_model_max_budget=caps)
+        token.requires_fresh_policy = True
+        token.is_delegated = True
+        limiter = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+        router = self._router(fallbacks=[{"gpt-4o": ["gpt-4o-mini"]}])
+        request_data = {"model": "gpt-4o"}
+        with pytest.raises(litellm.BudgetExceededError, match=r"Team Member.*gpt-4o"):
+            await _check_team_member_model_budget_with_fallback(
+                token, limiter, ["gpt-4o"], request_data, self._request("gpt-4o"), None, router, strict=True
+            )
+        assert request_data == {"model": "gpt-4o"}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("managed_agent", [False, True], ids=["fresh-non-agent", "managed-agent"])
+    async def test_fresh_team_member_fallback_preserves_agent_denial(
+        self, managed_agent: bool, rust_auth_stores: RustAuthStores
+    ) -> None:
+        from litellm.proxy.agent_endpoints.auth.managed_authorization import admit_managed_actor
+        from litellm.proxy.agent_endpoints.identity_store import AgentIdentityStore
+        from litellm.types.agents import AgentResponse
+        from litellm.types.proxy.agent_identity import AgentIdentityBinding, ManagedAgentContext
+
+        rust_auth_stores.team_membership.writer = {
+            ("user-1", "team-1"): LiteLLM_TeamMembership(user_id="user-1", team_id="team-1")
+        }
+        token = UserAPIKeyAuth(
+            agent_id="managed" if managed_agent else None,
+            user_id="user-1",
+            team_id="team-1",
+            models=["gpt-4o", "gpt-4o-mini"],
+            team_member_model_max_budget={
+                "gpt-4o": {"max_budget": 5.0, "budget_duration": "1d"},
+                "gpt-4o-mini": {"max_budget": 100.0, "budget_duration": "1d"},
+            },
+        )
+        if managed_agent:
+            database = prisma_with_empty_config()
+            database.writer_db.litellm_agentstable.find_unique = AsyncMock(
+                return_value=AgentResponse(
+                    agent_id="managed",
+                    agent_name="Managed",
+                    agent_card_params={},
+                    identity_managed=True,
+                    identity=AgentIdentityBinding(
+                        agent_id="managed",
+                        provider="microsoft_entra",
+                        tenant_id="tenant",
+                        client_id="application",
+                        service_principal_id="principal",
+                        issuer="issuer",
+                        revision="revision",
+                    ),
+                    object_permission={"models": ["gpt-4o", "gpt-4o-mini"]},
+                )
+            )
+            token.managed_agent_context = ManagedAgentContext(
+                agent_id="managed", binding_revision="revision", mode="autonomous"
+            )
+            await admit_managed_actor(token, AgentIdentityStore.from_client(database))
+        else:
+            token.requires_fresh_policy = True
+        assert token.requires_fresh_policy
+        assert not token.is_delegated
+        limiter, _ = await _real_model_budget_limiter(member_spend={"gpt-4o": 10.0, "gpt-4o-mini": 1.0})
+        request_data = {"model": "gpt-4o"}
+        call = _check_team_member_model_budget_with_fallback(
+            token, limiter, ["gpt-4o"], request_data, self._request("gpt-4o"), None,
+            self._router([{"gpt-4o": ["gpt-4o-mini"]}]),
+            strict=token.requires_fresh_policy,
+        )
+        if managed_agent:
+            with pytest.raises(litellm.BudgetExceededError, match=r"Team Member.*gpt-4o"):
+                await call
+            assert request_data == {"model": "gpt-4o"}
+        else:
+            await call
+            assert request_data == {"model": "gpt-4o-mini"}
+        assert rust_auth_stores.team_membership.lookups == [("user-1", "team-1", True)]
 
     @pytest.mark.asyncio
     async def test_within_budget_does_not_rewrite_request(self):
@@ -9962,6 +10876,52 @@ class TestCheckTeamMemberModelBudgetWithFallback:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cap", "primary_row", "expected"),
+    [(0.0, RuntimeError("writer unavailable"), None), (10.0, None, 503), (10.0, 42.5, 429)],
+)
+async def test_strict_global_cap_reads_primary_or_denies(
+    cap: float,
+    primary_row: float | RuntimeError | None,
+    expected: int | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "max_budget", cap)
+    auth = UserAPIKeyAuth()
+    auth.requires_fresh_policy = True
+    cache = UserApiKeyCache()
+    cache.set_cache(key=AuthObject.global_proxy_spend(), value=1.0)
+    prisma = prisma_with_empty_config()
+    prisma.writer_db = MagicMock()
+
+    async def read_primary(*, where: Mapping[str, object]) -> SimpleNamespace | None:
+        assert where == {"user_id": "litellm-proxy-budget"}
+        if isinstance(primary_row, RuntimeError):
+            raise primary_row
+        return None if primary_row is None else SimpleNamespace(spend=primary_row)
+
+    prisma.writer_db.litellm_usertable.find_unique = read_primary
+    prisma.db.litellm_usertable.find_unique = AsyncMock(return_value=SimpleNamespace(spend=1.0))
+    for name, value in {
+        **_proxy_attrs_for_centralized_checks(),
+        "prisma_client": prisma,
+        "user_api_key_cache": cache,
+    }.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
+
+    call = run_centralized_common_checks(auth, _chat_request(), {"model": "gpt-4o"}, "/chat/completions")
+    if expected is None:
+        assert await call is None
+    elif expected == 503:
+        with pytest.raises(HTTPException, match="Global proxy spend is unavailable") as denied:
+            await call
+        assert denied.value.status_code == 503
+    else:
+        with pytest.raises(litellm.BudgetExceededError):
+            await call
+
+
+@pytest.mark.asyncio
 async def test_global_proxy_spend_reads_resettable_proxy_budget_row():
     """Regression for the global proxy budget ignoring budget_duration
     (LIT-4309 / gh#31292): the enforced global spend must be loaded from the
@@ -10055,7 +11015,7 @@ async def test_temp_budget_increase_applied_for_cached_key():
     mock_request = MagicMock()
     mock_request.url.path = "/v1/chat/completions"
     mock_request.method = "POST"
-    mock_request.headers = {"authorization": f"Bearer {api_key}"}
+    mock_request.headers = Headers({"authorization": f"Bearer {api_key}"})
     mock_request.query_params = {}
     mock_request.state = SimpleNamespace()
 
@@ -10179,7 +11139,7 @@ async def test_cached_key_team_member_budget_blocks_at_exact_cap(team_member_spe
     mock_request = MagicMock()
     mock_request.url.path = route
     mock_request.method = "POST" if route == "/v1/messages" else "GET"
-    mock_request.headers = {"authorization": f"Bearer {api_key}"}
+    mock_request.headers = Headers({"authorization": f"Bearer {api_key}"})
     mock_request.query_params = {}
     mock_request.state = SimpleNamespace()
 
@@ -10388,7 +11348,7 @@ async def test_cached_key_team_member_budget_honours_temp_increase(expiry_offset
     mock_request = MagicMock()
     mock_request.url.path = "/v1/messages"
     mock_request.method = "POST"
-    mock_request.headers = {"authorization": f"Bearer {api_key}"}
+    mock_request.headers = Headers({"authorization": f"Bearer {api_key}"})
     mock_request.query_params = {}
     mock_request.state = SimpleNamespace()
 
@@ -10530,7 +11490,7 @@ async def test_cached_key_team_member_budget_emails_configured_thresholds(
     mock_request = MagicMock()
     mock_request.url.path = "/v1/messages"
     mock_request.method = "POST"
-    mock_request.headers = {"authorization": f"Bearer {api_key}"}
+    mock_request.headers = Headers({"authorization": f"Bearer {api_key}"})
     mock_request.query_params = {}
     mock_request.state = SimpleNamespace()
 
@@ -10589,7 +11549,7 @@ async def _proxy_exception_for_key(
     mock_request = MagicMock()
     mock_request.url.path = "/v1/chat/completions"
     mock_request.method = "POST"
-    mock_request.headers = {"authorization": f"Bearer {api_key}"}
+    mock_request.headers = Headers({"authorization": f"Bearer {api_key}"})
     mock_request.query_params = {}
     mock_request.state = SimpleNamespace()
 
@@ -11186,7 +12146,7 @@ async def test_reserve_budget_after_common_checks_hands_the_reservation_to_the_r
         "litellm.proxy.spend_tracking.budget_reservation.reserve_budget_for_request",
         new=AsyncMock(return_value=reservation),
     ):
-        await _reserve_budget_after_common_checks(
+        await reserve_budget_after_common_checks(
             user_api_key_auth_obj=user_api_key_auth_obj,
             request_data={"model": "gpt-4o"},
             route="/v1/batches/batch_123/cancel",
@@ -11212,7 +12172,7 @@ async def test_reserve_budget_after_common_checks_clears_the_request_state_when_
 
     request = Request(scope={"type": "http", "state": {"budget_reservation": {"reserved_cost": 0.5}}})
 
-    await _reserve_budget_after_common_checks(
+    await reserve_budget_after_common_checks(
         user_api_key_auth_obj=UserAPIKeyAuth(token="test_token"),
         request_data={"model": "free-model"},
         route="/v1/chat/completions",
@@ -12041,7 +13001,7 @@ async def test_exhausted_key_budget_spares_only_zero_spend_mcp_discovery(
     mock_request: Final = MagicMock()
     mock_request.url.path = route
     mock_request.method = "POST"
-    mock_request.headers = {"authorization": f"Bearer {api_key}"}
+    mock_request.headers = Headers({"authorization": f"Bearer {api_key}"})
     mock_request.query_params = {}
     mock_request.state = SimpleNamespace()
 
@@ -12254,7 +13214,7 @@ async def test_exhausted_key_budget_is_waived_only_when_the_served_model_is_free
     mock_request: Final = MagicMock()
     mock_request.url.path = "/v1/chat/completions"
     mock_request.method = "POST"
-    mock_request.headers = {"authorization": f"Bearer {api_key}"}
+    mock_request.headers = Headers({"authorization": f"Bearer {api_key}"})
     mock_request.query_params = {}
     mock_request.state = SimpleNamespace()
     mock_request.scope = {"route": Route("/v1/chat/completions", endpoint=lambda request: None)}

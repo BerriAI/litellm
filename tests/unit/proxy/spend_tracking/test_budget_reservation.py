@@ -11,16 +11,16 @@ from datetime import datetime, timedelta, timezone
 from datetime import time as dt_time
 from types import SimpleNamespace
 from typing import Final
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
-from fastapi import Request
+from fastapi import HTTPException, Request
 
 import litellm
 from litellm.caching import DualCache
+from litellm.llms.openai.responses.transformation import OPENAI_RESPONSES_API_MIN_MAX_OUTPUT_TOKENS
 from litellm.models.budget import BudgetLimit, LiteLLM_BudgetTable
 from litellm.proxy import proxy_server
-from litellm.llms.openai.responses.transformation import OPENAI_RESPONSES_API_MIN_MAX_OUTPUT_TOKENS
 from litellm.proxy._types import (
     LiteLLM_TeamMembership,
     LiteLLM_TeamTable,
@@ -30,17 +30,19 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.common_utils.timezone_utils import BudgetResetSettings, get_budget_window_reset_fields
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.auth.user_api_key_auth import reserve_budget_after_common_checks
+from litellm.proxy.spend_tracking import budget_reservation
 from litellm.proxy.spend_tracking.budget_reservation import (
     DEFAULT_MAX_OUTPUT_TOKENS_FALLBACK,
     _get_budget_counters,
     _get_team_member_budget_counter,
-    input_cost_for_cost_info,
-    max_cost_for_cost_info,
     count_request_input_tokens,
     customer_window_counters,
     estimate_request_input_cost,
     estimate_request_max_cost,
     get_budget_window_start,
+    input_cost_for_cost_info,
+    max_cost_for_cost_info,
     reconcile_budget_reservation,
     reserve_budget_for_request,
 )
@@ -48,7 +50,7 @@ from litellm.proxy.spend_tracking.input_tokens import count_input_tokens_for_mod
 from litellm.proxy.utils import ProxyLogging
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.connection import connect
-from litellm.redis.stores.spend_counters import SpendCounterStore, user_window_counter
+from litellm.redis.stores.spend_counters import SpendCounterStore, user_counter, user_window_counter
 from litellm.router import Router
 from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyAuth, CustomerScopeAuth
 from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
@@ -257,18 +259,24 @@ async def test_subscription_hold_uses_consumed_credential_and_prepared_model(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("team, apply, expected", [(False, False, 2), (True, False, 0), (True, True, 2)])
+@pytest.mark.parametrize(
+    "team, apply, delegated, expected",
+    [(False, False, False, 3), (True, False, False, 0), (True, True, False, 3), (True, False, True, 3)],
+)
 async def test_user_reservation_includes_each_window_only_when_user_budget_applies(
-    team: bool, apply: bool, expected: int
+    team: bool, apply: bool, delegated: bool, expected: int
 ) -> None:
     cache: Final = UserApiKeyCache()
+    token: Final = UserAPIKeyAuth()
+    token.is_delegated = delegated
     counters: Final = await _get_budget_counters(
         request_body={},
-        valid_token=UserAPIKeyAuth(),
+        valid_token=token,
         team_object=LiteLLM_TeamTable(team_id="t") if team else None,
         user_object=LiteLLM_UserTable.model_validate(
             {
                 "user_id": "u",
+                "max_budget": 150.0,
                 "budget_limits": [
                     {"budget_duration": "1h", "max_budget": 5.0, "reset_at": "2026-08-01T01:00:00Z"},
                     {"budget_duration": "30d", "max_budget": 100.0, "reset_at": "2026-08-31T00:00:00Z"},
@@ -282,8 +290,9 @@ async def test_user_reservation_includes_each_window_only_when_user_budget_appli
     )
     assert len(counters) == expected
     assert {counter.counter_key for counter in counters} == (
-        {user_window_counter("u", "1h"), user_window_counter("u", "30d")} if expected else set()
+        {user_counter("u"), user_window_counter("u", "1h"), user_window_counter("u", "30d")} if expected else set()
     )
+
 
 
 async def _reserve(route: str) -> dict | None:
@@ -298,6 +307,47 @@ async def _reserve(route: str) -> dict | None:
         user_api_key_cache=UserApiKeyCache(),
         proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["no estimate", "failed hold", "held", "model listing", "no caps"])
+async def test_shared_delegated_reservation_is_required(outcome: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    auth: Final = UserAPIKeyAuth(user_id="uncapped-user") if outcome == "no caps" else _budgeted_token()
+    auth.is_delegated = True
+    auth.requires_fresh_policy = True
+    reservation: Final = {"reserved_cost": 1.0}
+    hold: Final = AsyncMock(return_value=reservation if outcome == "held" else None)
+    monkeypatch.setattr(budget_reservation, "_native_budget_plan", hold)
+    model: Final = "unpriced-delegated-model" if outcome in {"no estimate", "no caps"} else "gpt-4o"
+
+    async def reserve() -> None:
+        await reserve_budget_after_common_checks(
+            request_data={"model": model, "messages": ANTHROPIC_MESSAGES, "max_tokens": 2},
+            route="/v1/models" if outcome == "model listing" else "/chat/completions",
+            llm_router=None,
+            user_api_key_auth_obj=auth,
+            team_object=None,
+            user_object=None,
+            prisma_client=None,
+            user_api_key_cache=UserApiKeyCache(),
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+            skip_budget_checks=False,
+            general_settings={"disable_budget_reservation": True},
+        )
+
+    if outcome == "held":
+        await reserve()
+        await reserve()
+        assert auth.budget_reservation is reservation
+    elif outcome in {"model listing", "no caps"}:
+        await reserve()
+        assert auth.budget_reservation is None
+    else:
+        with pytest.raises(HTTPException) as unavailable:
+            await reserve()
+        assert unavailable.value.status_code == 503
+        assert auth.budget_reservation is None
+    assert hold.await_count == (1 if outcome in {"held", "failed hold"} else 0)
 
 
 ANTHROPIC_MESSAGES: Final = [{"role": "user", "content": "hello!!!"}]

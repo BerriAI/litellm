@@ -1,0 +1,503 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "LiteLLM connected-app v1 capability",
+  "$ref": "#/$defs/Capability",
+  "x-feature-flag": {"key":"general_settings.enable_connected_apps","default":false},
+  "x-client-assertion": {
+    "endpoints": ["verify","token","revoke"],
+    "sole_audience": "issuer",
+    "audience_forms": ["string","singleton_array"],
+    "recommended_typ": "client-authentication+jwt",
+    "typ_required": false,
+    "dpop_htu": "endpoint",
+    "replay_namespace": "client_id"
+  },
+  "x-nonce-retry": {
+    "max_retries": 1,
+    "error": "use_dpop_nonce",
+    "nonce_header": "DPoP-Nonce",
+    "resource": {
+      "admission_header": {"name":"x-litellm-connected-app-admission","value":"denied"},
+      "challenge_header": {"name":"WWW-Authenticate","scheme":"DPoP"},
+      "strip_downstream_headers": ["x-litellm-connected-app-admission","DPoP-Nonce"],
+      "strip_downstream_www_authenticate_schemes": ["DPoP"],
+      "fresh_credentials": ["proof"]
+    },
+    "client_authenticated_protocol": {
+      "endpoints": ["verify","token","revoke"],
+      "http_status": 400,
+      "fresh_credentials": ["proof","assertion"]
+    }
+  },
+  "x-credential-prefixes": {"client_id":"llmca_client_","code":"llmca_code_","access_token":"llmca_at_","refresh_token":"llmca_rt_"},
+  "x-limits-seconds": {
+    "authorization_code": 60,
+    "access_token": 600,
+    "grant": 43200,
+    "refresh_absolute_ceiling": 2592000,
+    "refresh_idle_ceiling": 86400,
+    "proof_clock_skew": 60,
+    "assertion_lifetime": 60,
+    "replay_cleanup_margin": 30,
+    "authorization_freshness": 30,
+    "client_auth_key_overlap": 3600
+  },
+  "x-endpoints": {
+    "metadata": {
+      "method": "GET",
+      "path": "/.well-known/oauth-authorization-server",
+      "response_property": "connected_apps",
+      "response_schema": "Capability"
+    },
+    "register": {
+      "method": "POST",
+      "path": "/connected_apps/clients",
+      "authentication": "proxy_admin",
+      "request_schema": "ClientApprovalRequest",
+      "success": 201,
+      "response_schema": "ClientApprovalResponse"
+    },
+    "keys": {
+      "method": "POST",
+      "path": "/connected_apps/clients/{client_id}/keys",
+      "authentication": "proxy_admin",
+      "request_schema": "ClientKeyUpdateRequest",
+      "success": 204
+    },
+    "disable": {
+      "method": "POST",
+      "path": "/connected_apps/clients/{client_id}/disable",
+      "authentication": "proxy_admin",
+      "success": 204
+    },
+    "verify": {
+      "method": "POST",
+      "path": "/connected_apps/pairing/verify",
+      "authentication": "private_key_jwt+DPoP",
+      "request_schema": "PairingRequest",
+      "success": 200,
+      "response_schema": "PairingResponse"
+    },
+    "authorize": {
+      "method": "GET",
+      "path": "/authorize",
+      "authentication": "browser",
+      "request_schema": "AuthorizeQuery",
+      "success": 302,
+      "response_schema": "AuthorizeSuccessQuery"
+    },
+    "token": {
+      "method": "POST",
+      "path": "/token",
+      "authentication": "private_key_jwt+DPoP",
+      "request_schemas": ["CodeTokenRequest","RefreshTokenRequest"],
+      "success": 200,
+      "response_schema": "TokenResponse"
+    },
+    "revoke": {
+      "method": "POST",
+      "path": "/revoke",
+      "authentication": "private_key_jwt+DPoP",
+      "request_schema": "RevokeRequest",
+      "success": 200
+    }
+  },
+  "$defs": {
+    "PublicJwk": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kty","crv","x","y"],
+      "properties": {
+        "kty": {"const":"EC"},
+        "crv": {"const":"P-256"},
+        "x": {"type":"string","pattern":"^[A-Za-z0-9_-]{43}$"},
+        "y": {"type":"string","pattern":"^[A-Za-z0-9_-]{43}$"}
+      }
+    },
+    "Capability": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol_version",
+        "issuer",
+        "resource",
+        "gateway_instance_id",
+        "authorization_endpoint",
+        "token_endpoint",
+        "revocation_endpoint",
+        "pairing_verification_endpoint",
+        "identity_endpoint",
+        "code_challenge_methods_supported",
+        "token_endpoint_auth_methods_supported",
+        "token_endpoint_auth_signing_alg_values_supported",
+        "dpop_signing_alg_values_supported",
+        "scopes_supported",
+        "resource_routes"
+      ],
+      "properties": {
+        "protocol_version": {"const":1},
+        "qualification": {"enum":[true]},
+        "issuer": {"type":"string","format":"uri","pattern":"^https://"},
+        "resource": {"type":"string","format":"uri","pattern":"^https://"},
+        "gateway_instance_id": {"type":"string","format":"uuid"},
+        "authorization_endpoint": {"type":"string","format":"uri","pattern":"^https://"},
+        "token_endpoint": {"type":"string","format":"uri","pattern":"^https://"},
+        "revocation_endpoint": {"type":"string","format":"uri","pattern":"^https://"},
+        "pairing_verification_endpoint": {"type":"string","format":"uri","pattern":"^https://"},
+        "identity_endpoint": {"type":"string","format":"uri","pattern":"^https://"},
+        "code_challenge_methods_supported": {"const":["S256"]},
+        "token_endpoint_auth_methods_supported": {"const":["private_key_jwt"]},
+        "token_endpoint_auth_signing_alg_values_supported": {"const":["ES256"]},
+        "dpop_signing_alg_values_supported": {"const":["ES256"]},
+        "scopes_supported": {
+          "const": [
+            "identity:read",
+            "models:read",
+            "models:invoke"
+          ]
+        },
+        "resource_routes": {
+          "const": [
+            {"method":"GET","path":"/connected_apps/me","scope":"identity:read"},
+            {"method":"GET","path":"/v1/models","scope":"models:read"},
+            {"method":"POST","path":"/v1/chat/completions","scope":"models:invoke"},
+            {"method":"POST","path":"/v1/responses","scope":"models:invoke"},
+            {"method":"POST","path":"/v1/responses/compact","scope":"models:invoke"}
+          ]
+        }
+      }
+    },
+    "RegistrationBundle": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol_version",
+        "installation_id",
+        "redirect_uri",
+        "client_auth_jwk",
+        "client_auth_jkt",
+        "dpop_jwk",
+        "dpop_jkt"
+      ],
+      "properties": {
+        "protocol_version": {"const":1},
+        "installation_id": {"type":"string","format":"uuid"},
+        "redirect_uri": {"type":"string","format":"uri","pattern":"^https://"},
+        "client_auth_jwk": {"$ref":"#/$defs/PublicJwk"},
+        "client_auth_jkt": {"type":"string","pattern":"^[A-Za-z0-9_-]{43}$"},
+        "dpop_jwk": {"$ref":"#/$defs/PublicJwk"},
+        "dpop_jkt": {"type":"string","pattern":"^[A-Za-z0-9_-]{43}$"}
+      }
+    },
+    "ClientApprovalRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["registration","scopes","allowed_team_ids","allow_personal_context"],
+      "properties": {
+        "registration": {"$ref":"#/$defs/RegistrationBundle"},
+        "scopes": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "identity:read",
+              "models:read",
+              "models:invoke"
+            ]
+          }
+        },
+        "allowed_team_ids": {"anyOf":[{"type":"array","uniqueItems":true,"items":{"type":"string","minLength":1}},{"type":"null"}]},
+        "allow_personal_context": {"type":"boolean"}
+      }
+    },
+    "ClientApprovalResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["client_id","installation_id"],
+      "properties": {
+        "client_id": {"type":"string","pattern":"^llmca_client_[A-Za-z0-9_-]{43}$"},
+        "installation_id": {"type":"string","format":"uuid"}
+      }
+    },
+    "ClientKeyUpdateRequest": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind","jwk","jkt"],
+          "properties": {
+            "kind": {"const":"client_auth"},
+            "jwk": {"$ref":"#/$defs/PublicJwk"},
+            "jkt": {"type":"string","pattern":"^[A-Za-z0-9_-]{43}$"}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind","jwk","jkt"],
+          "properties": {
+            "kind": {"const":"dpop"},
+            "jwk": {"$ref":"#/$defs/PublicJwk"},
+            "jkt": {"type":"string","pattern":"^[A-Za-z0-9_-]{43}$"}
+          }
+        }
+      ]
+    },
+    "PairingRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["client_id","client_assertion_type","client_assertion","installation_id","protocol_version"],
+      "properties": {
+        "client_id": {"type":"string","pattern":"^llmca_client_[A-Za-z0-9_-]{43}$"},
+        "client_assertion_type": {"const":"urn:ietf:params:oauth:client-assertion-type:jwt-bearer"},
+        "client_assertion": {"type":"string","pattern":"^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$"},
+        "installation_id": {"type":"string","format":"uuid"},
+        "protocol_version": {"const":1}
+      }
+    },
+    "PairingResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["client_id","installation_id","connected_apps"],
+      "properties": {
+        "client_id": {"type":"string","pattern":"^llmca_client_[A-Za-z0-9_-]{43}$"},
+        "installation_id": {"type":"string","format":"uuid"},
+        "connected_apps": {"$ref":"#/$defs/Capability"}
+      }
+    },
+    "AuthorizeQuery": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "response_type",
+        "client_id",
+        "redirect_uri",
+        "resource",
+        "scope",
+        "state",
+        "code_challenge",
+        "code_challenge_method",
+        "dpop_jkt"
+      ],
+      "properties": {
+        "response_type": {"const":"code"},
+        "client_id": {"type":"string","pattern":"^llmca_client_[A-Za-z0-9_-]{43}$"},
+        "redirect_uri": {"type":"string","format":"uri","pattern":"^https://"},
+        "resource": {"type":"string","format":"uri","pattern":"^https://"},
+        "scope": {
+          "type": "string",
+          "pattern": "^(?:identity:read|models:read|models:invoke)(?: (?:identity:read|models:read|models:invoke))*$"
+        },
+        "state": {"type":"string","minLength":1},
+        "code_challenge": {"type":"string","pattern":"^[A-Za-z0-9_-]{43}$"},
+        "code_challenge_method": {"const":"S256"},
+        "dpop_jkt": {"type":"string","pattern":"^[A-Za-z0-9_-]{43}$"}
+      }
+    },
+    "AuthorizeSuccessQuery": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code","state","iss"],
+      "properties": {
+        "code": {"type":"string","pattern":"^llmca_code_[A-Za-z0-9_-]{43}$"},
+        "state": {"type":"string","minLength":1},
+        "iss": {"type":"string","format":"uri","pattern":"^https://"}
+      }
+    },
+    "AuthorizeErrorQuery": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["error","state","iss"],
+      "properties": {
+        "error": {
+          "enum": [
+            "invalid_request",
+            "invalid_scope",
+            "access_denied",
+            "unsupported_response_type",
+            "invalid_target",
+            "server_error",
+            "temporarily_unavailable"
+          ]
+        },
+        "state": {"type":"string","minLength":1},
+        "iss": {"type":"string","format":"uri","pattern":"^https://"},
+        "error_description": {"type":"string","minLength":1}
+      }
+    },
+    "CodeTokenRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "client_id",
+        "client_assertion_type",
+        "client_assertion",
+        "grant_type",
+        "code",
+        "redirect_uri",
+        "code_verifier",
+        "resource"
+      ],
+      "properties": {
+        "client_id": {"type":"string","pattern":"^llmca_client_[A-Za-z0-9_-]{43}$"},
+        "client_assertion_type": {"const":"urn:ietf:params:oauth:client-assertion-type:jwt-bearer"},
+        "client_assertion": {"type":"string","pattern":"^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$"},
+        "grant_type": {"const":"authorization_code"},
+        "code": {"type":"string","pattern":"^llmca_code_[A-Za-z0-9_-]{43}$"},
+        "redirect_uri": {"type":"string","format":"uri","pattern":"^https://"},
+        "code_verifier": {"type":"string","pattern":"^[A-Za-z0-9._~-]{43,128}$"},
+        "resource": {"type":"string","format":"uri","pattern":"^https://"}
+      }
+    },
+    "RefreshTokenRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["client_id","client_assertion_type","client_assertion","grant_type","refresh_token","resource"],
+      "properties": {
+        "client_id": {"type":"string","pattern":"^llmca_client_[A-Za-z0-9_-]{43}$"},
+        "client_assertion_type": {"const":"urn:ietf:params:oauth:client-assertion-type:jwt-bearer"},
+        "client_assertion": {"type":"string","pattern":"^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$"},
+        "grant_type": {"const":"refresh_token"},
+        "refresh_token": {"type":"string","pattern":"^llmca_rt_[A-Za-z0-9_-]{43}$"},
+        "resource": {"type":"string","format":"uri","pattern":"^https://"}
+      }
+    },
+    "TokenResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["token_type","access_token","expires_in","refresh_token","scope","grant_expires_at"],
+      "properties": {
+        "token_type": {"const":"DPoP"},
+        "access_token": {"type":"string","pattern":"^llmca_at_[A-Za-z0-9_-]{43}$"},
+        "expires_in": {"type":"integer","minimum":1,"maximum":600},
+        "refresh_token": {"type":"string","pattern":"^llmca_rt_[A-Za-z0-9_-]{43}$"},
+        "scope": {
+          "type": "string",
+          "pattern": "^(?:identity:read|models:read|models:invoke)(?: (?:identity:read|models:read|models:invoke))*$"
+        },
+        "grant_expires_at": {"type":"string","format":"date-time"}
+      }
+    },
+    "RevokeRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["client_id","client_assertion_type","client_assertion","token"],
+      "properties": {
+        "client_id": {"type":"string","pattern":"^llmca_client_[A-Za-z0-9_-]{43}$"},
+        "client_assertion_type": {"const":"urn:ietf:params:oauth:client-assertion-type:jwt-bearer"},
+        "client_assertion": {"type":"string","pattern":"^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$"},
+        "token": {"type":"string","pattern":"^llmca_rt_[A-Za-z0-9_-]{43}$"},
+        "token_type_hint": {"const":"refresh_token"}
+      }
+    },
+    "IdentityResponse": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "issuer",
+            "gateway_instance_id",
+            "sub",
+            "grant_id",
+            "context_kind",
+            "team_id",
+            "team_incarnation_id",
+            "grant_expires_at"
+          ],
+          "properties": {
+            "issuer": {"type":"string","format":"uri","pattern":"^https://"},
+            "gateway_instance_id": {"type":"string","format":"uuid"},
+            "sub": {"type":"string","format":"uuid"},
+            "grant_id": {"type":"string","format":"uuid"},
+            "context_kind": {"const":"team"},
+            "team_id": {"type":"string","minLength":1},
+            "team_incarnation_id": {"type":"string","format":"uuid"},
+            "grant_expires_at": {"type":"string","format":"date-time"},
+            "display_name": {"type":"string","minLength":1}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "issuer",
+            "gateway_instance_id",
+            "sub",
+            "grant_id",
+            "context_kind",
+            "team_id",
+            "team_incarnation_id",
+            "grant_expires_at"
+          ],
+          "properties": {
+            "issuer": {"type":"string","format":"uri","pattern":"^https://"},
+            "gateway_instance_id": {"type":"string","format":"uuid"},
+            "sub": {"type":"string","format":"uuid"},
+            "grant_id": {"type":"string","format":"uuid"},
+            "context_kind": {"const":"personal"},
+            "team_id": {"const":null},
+            "team_incarnation_id": {"const":null},
+            "grant_expires_at": {"type":"string","format":"date-time"},
+            "display_name": {"type":"string","minLength":1}
+          }
+        }
+      ]
+    },
+    "OAuthError": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["error"],
+      "properties": {
+        "error": {
+          "enum": [
+            "invalid_request",
+            "invalid_client",
+            "invalid_grant",
+            "unauthorized_client",
+            "unsupported_grant_type",
+            "invalid_scope",
+            "invalid_target",
+            "invalid_dpop_proof",
+            "use_dpop_nonce",
+            "temporarily_unavailable",
+            "unsupported_token_type"
+          ]
+        },
+        "error_description": {"type":"string","minLength":1}
+      }
+    },
+    "GatewayError": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["error"],
+      "properties": {
+        "error": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["code","message","retryable"],
+          "properties": {
+            "code": {
+              "enum": [
+                "invalid_request",
+                "reauthorization_required",
+                "invalid_dpop_proof",
+                "use_dpop_nonce",
+                "gateway_permission_denied",
+                "gateway_policy_unavailable",
+                "gateway_capability_unsupported",
+                "rate_limit_exceeded",
+                "not_found",
+                "conflict"
+              ]
+            },
+            "message": {"type":"string","minLength":1},
+            "retryable": {"type":"boolean"},
+            "request_id": {"type":"string","minLength":1}
+          }
+        }
+      }
+    }
+  }
+}

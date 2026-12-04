@@ -6026,6 +6026,142 @@ async def test_environment_variables_row_read_before_an_overlapping_newer_sync_i
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("revision_test_environment")
+@pytest.mark.parametrize("overlap", [False, True], ids=["authoritative-restore", "superseded-snapshot"])
+async def test_registry_reload_respects_environment_read_order(monkeypatch, overlap: bool) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.db.connected_apps import ConnectedAppPolicyUnavailable
+
+    pc: Final = ProxyConfig()
+    pc.connected_startup_digest = "startup"
+    router: Final = litellm.Router(model_list=[])
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", [])
+    monkeypatch.setattr(proxy_server, "general_settings", {"enable_connected_apps": True})
+    monkeypatch.setattr(proxy_server, "store_model_in_db", True)
+    monkeypatch.setattr(litellm, "credential_list", [])
+    await _sync_environment_variables_row(pc, {"REVISION_TEST_KEPT": "original"}, revision=2)
+    older: Final = _environment_variables_row({"REVISION_TEST_KEPT": "older"}, revision=1)
+    prisma: Final = _rows_database(older, older)
+    tx: Final = prisma.writer_db.tx.return_value.__aenter__.return_value
+    tx.execute_raw = AsyncMock()
+    tx.query_first = AsyncMock(side_effect=[{"durable_primary": True}, {"generation": "1"}])
+    tx.litellm_proxymodeltable.find_many = AsyncMock(return_value=[])
+    snapshot_read: Final = asyncio.Event()
+    resume_snapshot: Final = asyncio.Event()
+
+    async def query_rows(sql: str) -> list[dict[str, object]]:
+        if '"LiteLLM_Config" c' not in sql:
+            return []
+        snapshot_read.set()
+        if overlap:
+            await resume_snapshot.wait()
+        return [{"param_name": "environment_variables", "param_value": older.param_value, "reload_revision": 1}]
+
+    tx.query_raw = AsyncMock(side_effect=query_rows)
+    try:
+        reload_task: Final = asyncio.create_task(pc.reload_configured_registry(prisma, proxy_server.proxy_logging_obj))
+        await snapshot_read.wait()
+        if overlap:
+            await _sync_environment_variables_row(pc, {"REVISION_TEST_KEPT": "newer"}, revision=3)
+            resume_snapshot.set()
+            with pytest.raises(ConnectedAppPolicyUnavailable, match="snapshot was superseded"):
+                await reload_task
+            assert os.environ["REVISION_TEST_KEPT"] == "newer"
+            assert pc.loaded_connected_generation(router) is None
+        else:
+            await reload_task
+            assert os.environ["REVISION_TEST_KEPT"] == "older"
+            assert pc.loaded_connected_generation(router) is not None
+    finally:
+        router.retire()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("revision_test_environment")
+@pytest.mark.parametrize("revision", [None, 2], ids=["unversioned", "versioned"])
+@pytest.mark.parametrize("outcome", ["deleted", "inserted", "writer-unavailable", "writer-overlap"])
+async def test_registry_reload_rechecks_missing_environment_row(
+    monkeypatch: pytest.MonkeyPatch, revision: int | None, outcome: str
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.db.connected_apps import ConnectedAppPolicyUnavailable
+
+    pc: Final = ProxyConfig()
+    pc.connected_startup_digest = "startup"
+    router: Final = litellm.Router(model_list=[])
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", [])
+    monkeypatch.setattr(proxy_server, "general_settings", {"enable_connected_apps": True})
+    monkeypatch.setattr(proxy_server, "store_model_in_db", True)
+    monkeypatch.setattr(litellm, "credential_list", [])
+    newer: Final = _environment_variables_row({"REVISION_TEST_KEPT": "newer"}, revision=revision)
+    prisma: Final = _rows_database(None, newer if outcome == "inserted" else None)
+    tx: Final = prisma.writer_db.tx.return_value.__aenter__.return_value
+    tx.execute_raw = AsyncMock()
+    tx.query_first = AsyncMock(side_effect=[{"durable_primary": True}, {"generation": "1"}])
+    tx.litellm_proxymodeltable.find_many = AsyncMock(return_value=[])
+    earlier_read: Final = asyncio.Event()
+    snapshot_read: Final = asyncio.Event()
+    resume_snapshot: Final = asyncio.Event()
+    writer_started: Final = asyncio.Event()
+    resume_writer: Final = asyncio.Event()
+
+    async def read_newer_row() -> SimpleNamespace | None:
+        earlier_read.set()
+        await (writer_started if outcome == "writer-overlap" else snapshot_read).wait()
+        return newer
+
+    async def confirm_absence(where: Mapping[str, str]) -> None:
+        writer_started.set()
+        await resume_writer.wait()
+
+    async def query_rows(sql: str) -> list[dict[str, object]]:
+        if '"LiteLLM_Config" c' in sql:
+            snapshot_read.set()
+            if outcome == "inserted":
+                await resume_snapshot.wait()
+        return []
+
+    tx.query_raw = AsyncMock(side_effect=query_rows)
+    if outcome == "writer-unavailable":
+        prisma.writer_db.litellm_config.find_unique.side_effect = httpx.ConnectError("Can't reach database server")
+        prisma.attempt_db_reconnect = AsyncMock(return_value=False)
+    elif outcome == "writer-overlap":
+        prisma.writer_db.litellm_config.find_unique.side_effect = confirm_absence
+    try:
+        if outcome != "inserted":
+            await _sync_environment_variables_row(pc, {"REVISION_TEST_KEPT": "original"}, revision=revision)
+        if outcome in {"inserted", "writer-overlap"}:
+            sync_task: Final = asyncio.create_task(
+                _sync_from(pc, _config_database(read_newer_row, AsyncMock(return_value=newer)))
+            )
+            await earlier_read.wait()
+            reload_task: Final = asyncio.create_task(
+                pc.reload_configured_registry(prisma, proxy_server.proxy_logging_obj)
+            )
+            await sync_task
+            resume_snapshot.set()
+            resume_writer.set()
+            with pytest.raises(ConnectedAppPolicyUnavailable, match="snapshot was superseded"):
+                await reload_task
+            assert (os.environ.get("REVISION_TEST_KEPT"), pc.loaded_connected_generation(router)) == ("newer", None)
+        elif outcome == "writer-unavailable":
+            with pytest.raises(ConnectedAppPolicyUnavailable, match="Could not verify Connected environment snapshot"):
+                await pc.reload_configured_registry(prisma, proxy_server.proxy_logging_obj)
+            assert (os.environ.get("REVISION_TEST_KEPT"), pc.loaded_connected_generation(router)) == ("original", None)
+        else:
+            await pc.reload_configured_registry(prisma, proxy_server.proxy_logging_obj)
+            assert os.environ.get("REVISION_TEST_KEPT") is None
+            assert pc.loaded_connected_generation(router) is not None
+        prisma.writer_db.litellm_config.find_unique.assert_awaited_once_with(
+            where={"param_name": "environment_variables"}
+        )
+    finally:
+        router.retire()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("revision_test_environment")
 async def test_older_row_a_later_sync_read_before_a_newer_row_applied_is_not_applied_after_it():
     pc: Final = ProxyConfig()
     older_values: Final = {"REVISION_TEST_KEPT": "older", "REVISION_TEST_DB_ONLY": "removed-by-the-newer-row"}

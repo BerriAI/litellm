@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use litellm_repositories::OrganizationRepository;
+use litellm_repositories::{OrganizationRepository, Side};
 use pyo3::prelude::*;
 
 use crate::db::{RustDatabase, map_error};
@@ -19,19 +19,21 @@ impl RustOrganizationRepository {
         ))))
     }
 
-    #[pyo3(signature = (organization_id, *, include_budget_table=false))]
+    #[pyo3(signature = (organization_id, *, include_budget_table=false, use_writer=false))]
     fn find_with_optional_budget<'py>(
         &self,
         py: Python<'py>,
         organization_id: String,
         include_budget_table: bool,
+        use_writer: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let repository = Arc::clone(&self.0);
+        let side = if use_writer { Side::Writer } else { Side::Read };
         crate::execution::run_async_value(
             py,
             crate::db::for_caller(py, async move {
                 let organization = repository
-                    .find_with_optional_budget(&organization_id, include_budget_table)
+                    .find_on_side(&organization_id, include_budget_table, side)
                     .await
                     .map_err(map_error)?;
                 super::json(organization.as_ref())

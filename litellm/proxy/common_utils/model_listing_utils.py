@@ -159,6 +159,7 @@ class CallerAliases:
     key: object
     router: object = None
     team_id: str | None = None
+    registry: object = None
 
     @property
     def own(self) -> tuple[object, ...]:
@@ -261,6 +262,7 @@ def _alias_layers(aliases: CallerAliases) -> tuple[_AliasLayer, ...]:
         _AliasLayer(alias_map(litellm.model_alias_map), checks_target=False),
         key,
         router,
+        _AliasLayer(_router_alias_map(aliases.registry), checks_target=True),
     )
 
 

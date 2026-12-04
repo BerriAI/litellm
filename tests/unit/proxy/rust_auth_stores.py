@@ -241,7 +241,9 @@ class FakeModelAccessGroupStore:
             raise self.error
         return list(self.groups)[:limit]
 
-    async def find_budgets(self, names: Sequence[str]) -> list[tuple[str, float, float | None, float | None, bool]]:
+    async def find_budgets(
+        self, names: Sequence[str], *, use_writer: bool = False
+    ) -> list[tuple[str, float, float | None, float | None, bool]]:
         self.budget_lookups.append(tuple(names))
         if self.error is not None:
             raise self.error
@@ -266,9 +268,10 @@ class FakeBudgetStore:
     writer: dict[str, Mapping[str, object] | Exception] | None = None
     lookups: list[str] = field(default_factory=list)
 
-    async def find_end_user_default_budget(self, budget_id: str) -> str | None:
+    async def find_end_user_default_budget(self, budget_id: str, *, use_writer: bool = False) -> str | None:
         self.lookups.append(budget_id)
-        return _json(self.rows.get(budget_id))
+        rows: Final = self.writer if use_writer and self.writer is not None else self.rows
+        return _json(rows.get(budget_id))
 
     async def find_team_member_default_budget(self, budget_id: str, *, use_writer: bool = False) -> str | None:
         if use_writer and self.writer is not None:
@@ -290,14 +293,18 @@ class FakeEndUserStore:
     """``LiteLLM_EndUserTable`` rows by ``user_id``, with ``litellm_budget_table`` and ``object_permission`` nested."""
 
     rows: dict[str, Mapping[str, object] | Exception] = field(default_factory=dict)
+    writer: dict[str, Mapping[str, object] | Exception] | None = None
     error: Exception | None = None
     lookups: list[str] = field(default_factory=list)
 
-    async def find_with_budget_and_object_permission(self, end_user_id: str) -> str | None:
+    async def find_with_budget_and_object_permission(
+        self, end_user_id: str, *, use_writer: bool = False
+    ) -> str | None:
         self.lookups.append(end_user_id)
         if self.error is not None:
             raise self.error
-        return _json(self.rows.get(end_user_id))
+        rows: Final = self.writer if use_writer and self.writer is not None else self.rows
+        return _json(rows.get(end_user_id))
 
     async def find_restricted_ids(self, limit: int) -> list[str]:
         if self.error is not None:
@@ -591,7 +598,7 @@ class FakeOrganizationStore:
     lookups: list[tuple[str, bool]] = field(default_factory=list)
 
     async def find_with_optional_budget(
-        self, organization_id: str, *, include_budget_table: bool = False
+        self, organization_id: str, *, include_budget_table: bool = False, use_writer: bool = False
     ) -> str | None:
         self.lookups.append((organization_id, include_budget_table))
         row = self.rows.get(organization_id)
@@ -630,7 +637,7 @@ class RustStoreRows:
 
 @dataclass
 class TagRows(RustStoreRows):
-    """Tag rows, which are read from the reader only. ``batches`` logs each ``find_many_with_budgets`` call and
+    """Tag rows. ``batches`` logs each ``find_many_with_budgets`` call and
     ``name_listings`` each registry listing's limit; ``names_error`` makes the listing fail."""
 
     batches: list[tuple[str, ...]] = field(default_factory=list)
@@ -685,19 +692,19 @@ class FakeProjectStore:
     def __init__(self, rows: RustStoreRows) -> None:
         self._rows: Final = rows
 
-    async def find_with_budget(self, project_id: str) -> str | None:
-        self._rows.lookups.append((project_id, False))
-        return _encoded(self._rows.reader.get(project_id))
+    async def find_with_budget(self, project_id: str, *, use_writer: bool = False) -> str | None:
+        self._rows.lookups.append((project_id, use_writer))
+        return _encoded(self._rows.side(use_writer).get(project_id))
 
 
 class FakeTagStore:
     def __init__(self, rows: TagRows) -> None:
         self._rows: Final = rows
 
-    async def find_many_with_budgets(self, tag_names: Iterable[str]) -> list[str]:
+    async def find_many_with_budgets(self, tag_names: Iterable[str], *, use_writer: bool = False) -> list[str]:
         names: Final = tuple(tag_names)
         self._rows.batches.append(names)
-        return [encoded for name in names if (encoded := _encoded(self._rows.reader.get(name))) is not None]
+        return [encoded for name in names if (encoded := _encoded(self._rows.side(use_writer).get(name))) is not None]
 
     async def find_names(self, limit: int) -> list[str]:
         self._rows.name_listings.append(limit)

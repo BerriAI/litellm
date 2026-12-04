@@ -3604,17 +3604,12 @@ async def add_litellm_data_to_request(
     # Save pre-alias model name for credential override lookup
     _pre_alias_model: Final = data.get("model")
 
-    # Team Model Aliases
-    _update_model_if_team_alias_exists(
-        data=data,
-        user_api_key_dict=user_api_key_dict,
+    connected_model_bound: Final = (
+        user_api_key_dict.is_delegated and getattr(request.state, "connected_model", None) is not None
     )
-
-    # Key Model Aliases
-    _update_model_if_key_alias_exists(
-        data=data,
-        user_api_key_dict=user_api_key_dict,
-    )
+    if not connected_model_bound:
+        _update_model_if_team_alias_exists(data=data, user_api_key_dict=user_api_key_dict)
+        _update_model_if_key_alias_exists(data=data, user_api_key_dict=user_api_key_dict)
 
     data[_metadata_variable_name]["litellm_roi_estimator"] = (
         getattr(request.state, "litellm_roi_estimator", False) is True
@@ -4298,7 +4293,7 @@ def _apply_credential_overrides_from_model_config(
     6. Deployment default (no action needed)
     """
     # Feature flag gate — disabled by default, opt in with litellm.enable_model_config_credential_overrides = True
-    if not litellm.enable_model_config_credential_overrides:
+    if user_api_key_dict.is_delegated or not litellm.enable_model_config_credential_overrides:
         return
 
     # Respect clientside credentials — highest precedence

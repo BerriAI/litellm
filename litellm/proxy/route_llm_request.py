@@ -448,12 +448,9 @@ def _router_default_litellm_params(
     # merges only for a model `get_model_list` lists.
     if route_type in _ROUTE_TYPES_WITHOUT_ROUTER_DEFAULTS_MERGE:
         return {}
-    user_config: Final[Mapping[str, object] | None] = (
-        data.get("user_config") if isinstance(data.get("user_config"), Mapping) else None
-    )
+    user_config: Final = as_str_mapping(data.get("user_config"))
     if user_config is not None:
-        defaults: Final[Mapping[str, object] | None] = user_config.get("default_litellm_params")
-        return defaults if isinstance(defaults, Mapping) else {}
+        return as_str_mapping(user_config.get("default_litellm_params")) or {}
     model_name: Final = data.get("model")
     if (
         not isinstance(model_name, str)
@@ -906,11 +903,17 @@ async def route_request(
     user_model: str | None,
     route_type: RouteType,
     user_api_key_dict: UserAPIKeyAuth | None = None,
+    connected_router_only: bool = False,
 ) -> Awaitable[object]:
     """
     Common helper to route the request
     """
     enforce_total_timeout_scope(data)  # pyright: ignore[reportUnknownArgumentType]  # route_request takes an untyped dict body
+    if connected_router_only:
+        if llm_router is None:
+            raise RuntimeError("Connected dispatch requires a router")
+        await add_shared_session_to_data(data)
+        return _named_endpoint(llm_router, route_type)(**data)
     router_only_settings_from_override: Final = _merge_router_settings_override(data)  # pyright: ignore[reportUnknownArgumentType]  # route_request takes an untyped dict body
     try:
         return await _route_request_single_attempt(
