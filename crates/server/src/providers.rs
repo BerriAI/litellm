@@ -29,10 +29,7 @@ use litellm_infra_postgres::spec_attestations::PgSpecAttestationRepo;
 use litellm_infra_providers_agents::AgentDeps;
 use litellm_infra_providers_agents::platforms::DATABRICKS_AGENT_ID;
 use litellm_infra_providers_anthropic::{AnthropicDeps, BetaPolicy, SkillsDeps};
-use litellm_infra_providers_aws::{
-    AGENTCORE_ID, BedrockAdapter, BedrockDeps, POLLY_ID, PROVIDER_ID as BEDROCK_ID,
-    SAGEMAKER_CHAT_ID, SAGEMAKER_NOVA_ID, TEXTRACT_ID,
-};
+use litellm_infra_providers_aws::{BedrockAdapter, BedrockDeps, SIGNED_PROVIDERS as AWS_SIGNED};
 use litellm_infra_providers_azure_ai::PROVIDER_ID as AZURE_AI_ID;
 use litellm_infra_providers_compat::adapter::{CompatDeps, UnregisteredQuirk};
 use litellm_infra_providers_compat::appended::AppendedSpecs;
@@ -394,7 +391,8 @@ impl CredentialStore for StoredCredentials {
     }
 }
 
-/// Bedrock: every request is signed with the credential's own AWS identity. An organization's
+/// Bedrock and every other AWS provider (`SIGNED_PROVIDERS` of the AWS crate and sagemaker): every
+/// request is signed with the credential's own AWS identity. An organization's
 /// credential must carry its own access keys; the host chain is for gateway-wide credentials only.
 struct AwsSource {
     store: Arc<StoredCredentials>,
@@ -408,16 +406,8 @@ impl TokenSource for AwsSource {
         d: &'a DeploymentRow,
     ) -> BoxFuture<'a, Result<ResolvedCredentials, TokenSourceError>> {
         Box::pin(async move {
-            let aws_providers = [
-                BEDROCK_ID,
-                AGENTCORE_ID,
-                SAGEMAKER_ID,
-                SAGEMAKER_CHAT_ID,
-                SAGEMAKER_NOVA_ID,
-                POLLY_ID,
-                TEXTRACT_ID,
-            ];
-            if !aws_providers.contains(&d.provider.as_str()) {
+            let provider = d.provider.as_str();
+            if !AWS_SIGNED.contains(&provider) && provider != SAGEMAKER_ID {
                 return Err(refused(row));
             }
             let CredentialPayload::Aws(payload) = self.store.open(row).await.map_err(failed)?

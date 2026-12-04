@@ -82,6 +82,17 @@ pub const PARAM_DEFAULT_MAX_TOKENS: &str = "default_max_tokens";
 pub const PARAM_ANTHROPIC_VERSION: &str = "anthropic_version";
 /// The `anthropic_version` an InvokeModel body carries unless the deployment names another.
 pub const DEFAULT_ANTHROPIC_VERSION: &str = "bedrock-2023-05-31";
+/// Every provider this crate registers: each one signs its calls with an AWS identity, so a
+/// stored `aws` credential serves each of them.
+pub const SIGNED_PROVIDERS: [&str; 7] = [
+    PROVIDER_ID,
+    POLLY_ID,
+    DECIDER_ID,
+    AGENTCORE_ID,
+    TEXTRACT_ID,
+    SAGEMAKER_CHAT_ID,
+    SAGEMAKER_NOVA_ID,
+];
 /// Statuses Bedrock documents as not billed (design §7.3.8): validation, access, not found and
 /// throttling. 408 and 424 are excluded because the model may have run.
 const PROVEN_ZERO: [u16; 4] = [400, 403, 404, 429];
