@@ -69,11 +69,11 @@ pub const MAX_ERROR_BYTES: usize = 64 * 1024;
 pub const PARAM_DEFAULT_MAX_TOKENS: &str = "default_max_tokens";
 /// Deployment parameter: comma separated `anthropic-beta` values the deployment asks for; only
 /// those on the bootstrap allowlist are sent.
-pub const PARAM_ANTHROPIC_BETA: &str = "anthropic_beta";
+pub const PARAM_ANTHROPIC_BETA: &str = litellm_infra_providers_core::betas::PARAM_ANTHROPIC_BETA;
 const JSON: &str = "application/json";
 const EVENT_STREAM: &str = "text/event-stream";
 const VERSION_HEADER: &str = "anthropic-version";
-const BETA_HEADER: &str = "anthropic-beta";
+const BETA_HEADER: &str = litellm_infra_providers_core::betas::BETA_HEADER;
 const API_KEY_HEADER: &str = "x-api-key";
 const OAUTH_TOKEN_PREFIX: &str = "sk-ant-oat";
 const BEARER_PREFIX: &str = "Bearer ";
@@ -315,21 +315,10 @@ struct ErrorDetail {
 /// The deployment's own betas, plus the client's when the deployment lists the header in
 /// `forward_headers`; the bootstrap allowlist still filters the union.
 fn requested_betas(attempt: &Attempt<'_>) -> String {
-    let own = attempt
-        .deployment
-        .provider_params
-        .get(PARAM_ANTHROPIC_BETA)
-        .map_or("", String::as_str);
-    let forwarded = attempt
-        .deployment
-        .row
-        .params
-        .forward_headers
-        .contains(BETA_HEADER);
-    match (&attempt.client_beta, forwarded) {
-        (Some(client), true) => format!("{own},{client}"),
-        _ => own.to_owned(),
-    }
+    litellm_infra_providers_core::betas::requested(
+        attempt.deployment,
+        attempt.client_beta.as_deref(),
+    )
 }
 
 impl AnthropicAdapter {

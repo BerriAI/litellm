@@ -835,6 +835,8 @@ CREATE TABLE budget_reservations (
   CHECK ((state = 'settled') = (settled_amount IS NOT NULL))
 );
 CREATE INDEX budget_reservations_account ON budget_reservations (account_id) WHERE state = 'held';
+-- 空闲 agent 会话的预算账户回收（§8.23.7，D-S1）按最久未动的账户顺序扫描
+CREATE INDEX budget_accounts_agent_session_idle ON budget_accounts (updated_at) WHERE scope_kind = 'agent_session';
 CREATE TABLE budget_adjustments (
   id uuid PRIMARY KEY, account_id uuid NOT NULL REFERENCES budget_accounts (id), amount numeric NOT NULL CHECK (amount > 0),
   reason text NOT NULL CHECK (length(reason) BETWEEN 1 AND 1000), actor_user_id uuid NOT NULL,

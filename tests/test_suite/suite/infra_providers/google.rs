@@ -1225,7 +1225,7 @@ fn vertex_claude_body_has_the_vertex_version_and_no_model() {
     }))
     .unwrap();
     let body: Value = serde_json::from_slice(
-        &claude_body(&request, false, &["service_tier".to_owned()]).unwrap(),
+        &claude_body(&request, false, &["service_tier".to_owned()], &[]).unwrap(),
     )
     .unwrap();
     assert_eq!(body["anthropic_version"], vertex::ANTHROPIC_VERSION);
@@ -1241,7 +1241,7 @@ fn vertex_claude_body_has_the_vertex_version_and_no_model() {
     assert_eq!(body["max_tokens"], 32);
     assert_eq!(body["temperature"], 0.2);
     let streamed: Value =
-        serde_json::from_slice(&claude_body(&request, true, &[]).unwrap()).unwrap();
+        serde_json::from_slice(&claude_body(&request, true, &[], &[]).unwrap()).unwrap();
     assert_eq!(streamed["stream"], true);
 }
 
@@ -2165,4 +2165,129 @@ fn a_protocol_the_adapter_does_not_serve_is_unboundable() {
         (error.unit, error.reason),
         ("output_text", "protocol_not_served")
     );
+}
+
+// ---- Betas of Claude on Vertex (design 8.23.19) ----
+
+const VERTEX_BETAS_ASKED: &str = "computer-use-2025-01-24, advanced-tool-use-2025-11-20, \
+     compact-2026-09-04, inline-tools-2026-09-15, effort-2025-11-24, not-in-the-catalog";
+
+fn vertex_with_catalog() -> VertexAdapter {
+    VertexAdapter::new(deps()).with_betas(super::anthropic::embedded_placements())
+}
+
+async fn vertex_claude_seen(
+    adapter: &VertexAdapter,
+    provider: &[(&str, &str)],
+    forward_beta_header: bool,
+    client_beta: Option<&str>,
+    request: messages::Request,
+) -> Captured {
+    let upstream = Upstream::start(Reply::json(200, &claude_answer())).await;
+    let mut target = Target::vertex(&upstream.base(), "claude-haiku-4-5@20251001", provider);
+    if forward_beta_header {
+        target
+            .row
+            .params
+            .forward_headers
+            .insert("anthropic-beta".to_owned());
+    }
+    let creds = bearer();
+    let (view, span) = (target.view(), tracing::Span::none());
+    let mut c = call(request, &view, &creds, &span);
+    c.client_headers.anthropic_beta = client_beta.map(str::to_owned);
+    complete(adapter.messages(c).await);
+    upstream.only_request()
+}
+
+fn beta_header(seen: &Captured) -> Option<String> {
+    seen.headers
+        .get("anthropic-beta")
+        .map(|v| v.to_str().unwrap().to_owned())
+}
+
+#[tokio::test]
+async fn vertex_claude_sends_header_only_betas_in_the_header_and_the_rest_in_both() {
+    let seen = vertex_claude_seen(
+        &vertex_with_catalog(),
+        &[("anthropic_beta", VERTEX_BETAS_ASKED)],
+        false,
+        None,
+        messages_request(false),
+    )
+    .await;
+    assert_eq!(
+        beta_header(&seen).as_deref(),
+        Some(
+            "compact-2026-09-04,computer-use-2025-01-24,inline-tools-2026-09-15,\
+             tool-search-tool-2025-10-19"
+        ),
+        "null and unknown betas are dropped; the header carries every placed beta"
+    );
+    assert_eq!(
+        seen.body["anthropic_beta"],
+        json!(["computer-use-2025-01-24", "tool-search-tool-2025-10-19"]),
+        "header-only betas stay out of the body"
+    );
+}
+
+#[tokio::test]
+async fn vertex_claude_without_a_catalog_sends_no_beta() {
+    let seen = vertex_claude_seen(
+        &VertexAdapter::new(deps()),
+        &[("anthropic_beta", VERTEX_BETAS_ASKED)],
+        false,
+        None,
+        messages_request(false),
+    )
+    .await;
+    assert_eq!(beta_header(&seen), None);
+    assert!(seen.body.get("anthropic_beta").is_none());
+}
+
+#[tokio::test]
+async fn vertex_claude_client_beta_header_needs_forward_headers_and_stays_narrowed() {
+    let closed = vertex_claude_seen(
+        &vertex_with_catalog(),
+        &[],
+        false,
+        Some("computer-use-2025-01-24"),
+        messages_request(false),
+    )
+    .await;
+    assert_eq!(beta_header(&closed), None);
+    assert!(closed.body.get("anthropic_beta").is_none());
+
+    let open = vertex_claude_seen(
+        &vertex_with_catalog(),
+        &[],
+        true,
+        Some("computer-use-2025-01-24, effort-2025-11-24, not-in-the-catalog"),
+        messages_request(false),
+    )
+    .await;
+    assert_eq!(
+        beta_header(&open).as_deref(),
+        Some("computer-use-2025-01-24")
+    );
+    assert_eq!(
+        open.body["anthropic_beta"],
+        json!(["computer-use-2025-01-24"])
+    );
+}
+
+#[tokio::test]
+async fn vertex_claude_client_body_beta_field_is_replaced_by_the_catalog_list() {
+    let mut request = serde_json::to_value(messages_request(false)).unwrap();
+    request["anthropic_beta"] = json!(["effort-2025-11-24"]);
+    let seen = vertex_claude_seen(
+        &vertex_with_catalog(),
+        &[],
+        false,
+        None,
+        serde_json::from_value(request).unwrap(),
+    )
+    .await;
+    assert!(seen.body.get("anthropic_beta").is_none(), "{:?}", seen.body);
+    assert_eq!(beta_header(&seen), None);
 }
