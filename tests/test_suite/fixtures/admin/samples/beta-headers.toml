@@ -1,5 +1,6 @@
-# The refresh schedule of the Anthropic beta header catalog (platform only). The rig's source is
-# a closed loopback port, so the schedule is set and cleared but never fetched.
+# The refresh schedule of the Anthropic beta header catalog (platform only), and its reload on
+# demand. The rig's source serves the embedded document with one Bedrock name changed, which is a
+# new version: the reload activates it and writes one audit row (`beta_headers.reload`).
 
 [[step]]
 method = "PUT"
@@ -15,3 +16,11 @@ path = "/admin/v1/catalogs/anthropic-beta-headers/schedule"
 caller = "platform"
 status = 200
 audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/catalogs/anthropic-beta-headers/reload"
+caller = "platform"
+status = 200
+audit_rows = 1
+audit = { action = "beta_headers.reload", target_kind = "beta_header_catalog" }

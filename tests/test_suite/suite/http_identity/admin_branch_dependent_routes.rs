@@ -1,4 +1,5 @@
-//! Routes whose code is not on this branch: the Anthropic beta header catalog
+    let source = remote.map_or_else(closed_port_source, Remote::beta_header_source);
+    let admin = BetaHeaderAdmin::new(//! Routes whose code is not on this branch: the Anthropic beta header catalog
 //! (`/admin/v1/catalogs/anthropic-beta-headers/*`, appendix A.2 g30) and the router profile
 //! validation (`/admin/v1/router-profiles/validate`, appendix A.2 g31).
 //!
@@ -28,20 +29,16 @@ use litellm_infra_postgres::ids::to_uuid;
 use serde_json::{Value, json};
 use ulid::Ulid;
 
+use super::admin_collab_remote::Remote;
 use super::admin_identity::{AdminRig, Browser, code};
 use super::{Base, Req, body_bytes};
 
 const BETA: &str = "/admin/v1/catalogs/anthropic-beta-headers";
 const PROFILES: &str = "/admin/v1/router-profiles";
 
-/// The beta header routes over the real tables. The configured source is a closed loopback port:
-/// the schedule routes never fetch, and a reload fails as an unreachable source does.
-pub(super) fn beta_header_routes<Au: AdminAuthority>(
-    base: &Base,
-    auth: Au,
-    edge: PublicEdge,
-) -> Router {
-    let source = RemoteCatalogSource::new(
+/// A source whose address is a closed loopback port.
+fn closed_port_source() -> RemoteCatalogSource {
+    RemoteCatalogSource::new(
         &HttpClients::new(HttpConfig::default()).unwrap(),
         RefreshSourceConfig {
             url: url::Url::parse("http://127.0.0.1:9/anthropic_beta_headers.json").unwrap(),
@@ -55,7 +52,19 @@ pub(super) fn beta_header_routes<Au: AdminAuthority>(
             },
         },
     )
-    .unwrap();
+    .unwrap()
+}
+
+/// The beta header routes over the real tables. Without a `remote` the configured source is a
+/// closed loopback port: the schedule routes never fetch, and a reload fails as an unreachable
+/// source does. With one, the source is the beta header document the `remote` serves.
+pub(super) fn beta_header_routes<Au: AdminAuthority>(
+    base: &Base,
+    auth: Au,
+    edge: PublicEdge,
+    remote: Option<&Remote>,
+) -> Router {
+    let source = remote.map_or_else(closed_port_source, Remote::beta_header_source);
     let admin = BetaHeaderAdmin::new(
         PgBetaHeaderRepo::new(&base.pools, Arc::new(UlidGen)),
         PgCatalogStore::new(&base.pools, Arc::new(UlidGen)),
