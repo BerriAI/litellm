@@ -556,7 +556,7 @@ impl ServiceImpl for SonioxTranscription {
         languages.sort_unstable();
         languages.dedup();
         if let [language] = languages.as_slice() {
-            out.insert("language".to_owned(), Value::String(language.to_owned()));
+            out.insert("language".to_owned(), Value::String((*language).to_owned()));
         }
         if format == Some("verbose_json") && !pieces.is_empty() {
             out.insert("words".to_owned(), Value::Array(words_of(&pieces)));

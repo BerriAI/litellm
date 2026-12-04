@@ -1303,6 +1303,7 @@ impl OllamaAdapter {
         let base64 = call.request.encoding_format == Some(embeddings::EncodingFormat::Base64);
         let out = self.post(&attempt, "/api/embed", &body, JSON)?;
         let bytes = self
+            .sender
             .exchange(
                 out,
                 &attempt.timeouts,
@@ -1323,6 +1324,7 @@ impl OllamaAdapter {
         let body = request_body(Wire::SystemOne, &model, &request)?;
         let out = self.post(&attempt, DECISIONS_PATH, &body, JSON)?;
         let bytes = self
+            .sender
             .exchange(
                 out,
                 &attempt.timeouts,

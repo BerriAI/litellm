@@ -94,7 +94,8 @@ async fn a_generate_content_model_is_refused_before_anything_is_sent() {
     let error = adapter
         .chat(call(request, &view, &creds, &span))
         .await
-        .unwrap_err();
+        .err()
+        .expect("the call fails");
     assert_eq!(
         (error.class, error.sent),
         (UpstreamErrorClass::BadRequest, false)
@@ -210,7 +211,8 @@ async fn a_chat_model_asked_for_messages_is_refused_before_anything_is_sent() {
     let error = adapter
         .messages(call(request, &view, &creds, &span))
         .await
-        .unwrap_err();
+        .err()
+        .expect("the call fails");
     assert_eq!(
         (error.class, error.sent),
         (UpstreamErrorClass::BadRequest, false)

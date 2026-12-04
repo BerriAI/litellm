@@ -119,7 +119,7 @@ async fn startup_logs_the_effective_pdf_extraction_settings() {
 #[serial(pg_heavy)]
 async fn prompts_keys_outside_their_range_or_unknown_exit_2_with_the_key_path_only() {
     let fx = Fixture::new("server_p9_prompts_check");
-    let cases: [(&str, toml::Value); 8] = [
+    let cases: [(&str, toml::Value); 6] = [
         ("prompts.sync_interval", "29s".into()),
         ("prompts.sync_interval", "25h".into()),
         ("prompts.max_instructions", 999.into()),

@@ -726,7 +726,7 @@ async fn flaky_world(
         count_tokens: None,
         models: None,
         families: FamilyPorts {
-            search: Some(Arc::clone(&port)),
+            search: Some(Arc::clone(&port) as Arc<dyn litellm_ports::search::SearchProvider>),
             ..FamilyPorts::default()
         },
         bound: Arc::new(StubBound { id: PRICED }),
