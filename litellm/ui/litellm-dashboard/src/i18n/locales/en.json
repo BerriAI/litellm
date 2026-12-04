@@ -15892,6 +15892,63 @@
     "placeholder": "Select policies (production or published versions)"
   },
   "usage": {
+    "wrapped": {
+      "open": "LiteLLM Wrapped",
+      "announcement": "See your {{year}} Wrapped",
+      "banner": {
+        "description": "Revisit your gateway’s year in requests, models, and more.",
+        "open": "Open Wrapped",
+        "dismiss": "Dismiss"
+      },
+      "release": "Installed v{{version}}",
+      "version": "v{{version}}",
+      "cardTitle": "My {{year}}",
+      "title": "Your gateway’s {{year}}, wrapped.",
+      "description": "See what your team routed through this LiteLLM gateway this year. Download your recap to share it.",
+      "releaseNotes": "Read the release notes",
+      "download": "Download PNG",
+      "downloading": "Downloading PNG",
+      "downloadFailed": "Couldn’t download the image. Try again.",
+      "hideSpend": "Hide spend $",
+      "close": "Close",
+      "requests": "Requests",
+      "tokens": "Tokens",
+      "routed": "Routed through LiteLLM",
+      "topModel": "Top model",
+      "topAgents": "Top agents by requests",
+      "topClients": "Top clients by requests",
+      "empty": "No usage recorded for this year yet.",
+      "preparing": "Preparing your recap",
+      "unavailable": "Recap unavailable",
+      "partial": "Partial recap. Some usage could not be included.",
+      "peakDay": "Peak day",
+      "requestCount_one": "{{formatted}} request",
+      "requestCount_other": "{{formatted}} requests",
+      "cacheSaved": "Cache saved",
+      "providers": "Providers",
+      "unattributed": "Unattributed",
+      "modelsUsed": "Models used",
+      "busiestWeekday": "Busiest weekday",
+      "totalSpend": "Total spend",
+      "gatewayLevel": "Gateway level",
+      "monthlyRequests": "Requests by month",
+      "dailyRequests": "Requests by day",
+      "weekdays": {
+        "Monday": "Monday",
+        "Tuesday": "Tuesday",
+        "Wednesday": "Wednesday",
+        "Thursday": "Thursday",
+        "Friday": "Friday",
+        "Saturday": "Saturday",
+        "Sunday": "Sunday"
+      },
+      "levels": {
+        "active": "Active Gateway",
+        "single_model": "Model Specialist",
+        "multi_model": "Multi-Model Maestro",
+        "multi_provider": "Multi-Provider Maestro"
+      }
+    },
     "pageView": {
       "accessDenied": "You don't have access to that usage view",
       "linkCopied": "Link copied",
