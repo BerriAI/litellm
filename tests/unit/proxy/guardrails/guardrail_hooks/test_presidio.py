@@ -5028,7 +5028,7 @@ def test_get_session_iterator_reuses_one_session_per_background_loop(
 
 
 @pytest.mark.asyncio
-async def test_pre_call_masks_pii_in_speech_metadata_style_and_speaker(
+async def test_pre_call_masks_pii_in_speech_metadata_style_but_keeps_the_speaker(
     mock_user_api_key: UserAPIKeyAuth, mock_cache: DualCache
 ) -> None:
     data: Final = {
@@ -5065,7 +5065,7 @@ async def test_pre_call_masks_pii_in_speech_metadata_style_and_speaker(
                 {
                     "type": "text",
                     "text": "call <PERSON> about the order",
-                    "speech_metadata": {"style": "read like <PERSON>", "speaker": "<PERSON>"},
+                    "speech_metadata": {"style": "read like <PERSON>", "speaker": "Bob Jones"},
                 }
             ],
         }

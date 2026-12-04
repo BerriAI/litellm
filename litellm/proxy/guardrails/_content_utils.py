@@ -17,6 +17,8 @@ from typing import Any, Final
 
 from pydantic import TypeAdapter
 
+from litellm.llms.base_llm.guardrail_translation.utils import speech_style
+
 # Call types whose body carries free-form chat / prompt text that
 # text-content guardrails (banned keywords, content moderation, secret
 # detection, …) should inspect. The proxy ingress passes ``route_type``
@@ -213,6 +215,9 @@ def _iter_text_parts_in_content(content: object) -> Iterator[str]:
         text = _part_text(fields)
         if text is not None:
             yield text
+        style = speech_style(fields)
+        if style is not None:
+            yield style
 
 
 def _coerce_input_to_messages(input_value: object) -> list[dict[str, object]]:

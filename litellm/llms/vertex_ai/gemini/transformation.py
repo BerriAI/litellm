@@ -1097,6 +1097,11 @@ def _speech_metadata(value: object) -> SpeechMetadataType | None:
     return SpeechMetadataType(style=style) if style else SpeechMetadataType()
 
 
+_ASSISTANT_SPEECH_METADATA_REJECTED: Final = SpeechMetadataRejected(
+    "speech_metadata goes only on user messages. Move it, or set drop_params to ignore it."
+)
+
+
 def _gemini_user_text_part(
     element: ChatCompletionTextObject, model: str | None, custom_llm_provider: str | None, drop_params: bool
 ) -> PartType | SpeechMetadataRejected:
@@ -1341,6 +1346,10 @@ def gemini_convert_messages_with_history(
                     for element in _message_content:
                         if isinstance(element, dict):
                             if element["type"] == "text":
+                                if element.get("speech_metadata") is not None and not drop_params:
+                                    raise_speech_metadata_rejected(
+                                        _ASSISTANT_SPEECH_METADATA_REJECTED, model, custom_llm_provider
+                                    )
                                 _part = PartType(text=element["text"])
                                 _parts.append(_part)
                             elif (video_part := _assistant_video_url_part(element, video_url_part)) is not None:

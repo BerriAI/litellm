@@ -45,8 +45,8 @@ from litellm.integrations.custom_guardrail import (
 from litellm.llms.anthropic.pass_through.stream_assembly import has_unreadable_json_event
 from litellm.llms.base_llm.guardrail_translation.utils import (
     MessageTextSlot,
-    message_speech_metadata_texts,
-    with_speech_metadata_text,
+    message_speech_styles,
+    with_speech_style,
 )
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.sse_keepalive import last_sse_frame_end
@@ -1119,17 +1119,17 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                             )
                         )
                         task_mappings.append((msg_idx, int(content_idx)))
-                    metadata_texts = message_speech_metadata_texts(m)
+                    styles = message_speech_styles(m)
                     tasks.extend(
                         self.check_pii(
-                            text=metadata_text,
+                            text=style,
                             output_parse_pii=self.output_parse_pii,
                             presidio_config=presidio_config,
                             request_data=data,
                         )
-                        for _, _, metadata_text in metadata_texts
+                        for _, style in styles
                     )
-                    task_mappings.extend((msg_idx, content_idx, field) for content_idx, field, _ in metadata_texts)
+                    task_mappings.extend((msg_idx, content_idx, "style") for content_idx, _ in styles)
 
             responses: Final = await asyncio.gather(*tasks)
 
@@ -1144,9 +1144,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 if isinstance(content, str) and content_idx_optional is None:
                     messages[msg_idx]["content"] = r  # replace content with redacted string
                 elif isinstance(content, list) and len(mapping) == 3:
-                    content[mapping[1]]["speech_metadata"] = with_speech_metadata_text(
-                        messages[msg_idx], mapping[1], mapping[2], r
-                    )
+                    content[mapping[1]]["speech_metadata"] = with_speech_style(messages[msg_idx], mapping[1], r)
                 elif isinstance(content, list) and content_idx_optional is not None:
                     messages[msg_idx]["content"][content_idx_optional]["text"] = r
 

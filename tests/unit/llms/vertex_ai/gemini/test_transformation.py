@@ -1411,3 +1411,25 @@ def test_gemini_conversion_rejects_speech_metadata_it_cannot_send_unless_drop_pa
     assert error.value.status_code == 400
 
     assert _convert_speech_text(speech_metadata, model=model, drop_params=True) == _text_part()
+
+
+def test_gemini_conversion_rejects_speech_metadata_on_an_assistant_message_unless_drop_params(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, f"vertex_ai/{SPEECH_TTS_MODEL}", {"supports_speech_metadata": True})
+    messages: Final = [
+        {"role": "user", "content": "Say it"},
+        {"role": "assistant", "content": [{"type": "text", "text": TTS_TEXT, "speech_metadata": {"style": "Whisper"}}]},
+        {"role": "user", "content": "Again"},
+    ]
+
+    with pytest.raises(litellm.UnsupportedParamsError, match="only on user messages") as error:
+        transformation.gemini_convert_messages_with_history(
+            messages=messages, model=SPEECH_TTS_MODEL, custom_llm_provider="vertex_ai"
+        )
+    assert error.value.status_code == 400
+
+    dropped: Final = transformation.gemini_convert_messages_with_history(
+        messages=messages, model=SPEECH_TTS_MODEL, custom_llm_provider="vertex_ai", litellm_params={"drop_params": True}
+    )
+    assert dropped[1] == {"role": "model", "parts": [{"text": TTS_TEXT}]}
