@@ -61,13 +61,14 @@ from litellm._logging import verbose_router_logger
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
-from litellm.cost_calculator import (
+from litellm.cost.shared.model_resolution import (
     base_model_declares_rates,
     base_model_for_pricing,
     bedrock_profile_pricing,
     cost_map_entry_prices_anything,
     cost_map_key_declared_prices,
 )
+from litellm.cost.shared.utils import SERVICE_TIER_COST_KEY_SUFFIXES
 from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.access_windows import access_windows_config_error
 from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
@@ -85,7 +86,6 @@ from litellm.litellm_core_utils.get_llm_provider_logic import (
     is_registered_custom_provider,
     resolve_model_and_provider_for_metadata,
 )
-from litellm.litellm_core_utils.llm_cost_calc.utils import SERVICE_TIER_COST_KEY_SUFFIXES
 from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter
 from litellm.litellm_core_utils.ptu_pricing import (
     PTU_COST_ATTRIBUTION_ENV_VAR,
@@ -152,6 +152,7 @@ from litellm.utils import (
     ModelInfoLookupMiss,
     base_fields_replaced_by,
     catalog_with_runtime_registrations,
+    declares_foreign_provider,
     get_potential_model_names,
     get_secret,
     lookup_model_info_for_registration,
@@ -680,8 +681,13 @@ def register_deployment_in_model_cost(
             add_to_provider_model_sets=False,
         )
     backend_keys: Final = _backend_cost_map_keys(model=model, custom_llm_provider=custom_llm_provider)
+    catalog: Final = catalog_with_runtime_registrations()
+    if declares_foreign_provider(registered, model, custom_llm_provider) and any(
+        model_cost_registration_key(key) in catalog for key in backend_keys
+    ):
+        return
     shared_model_info: Final = _shared_backend_model_info_for_keys(
-        catalog=catalog_with_runtime_registrations(),
+        catalog=catalog,
         backend_keys=_catalog_backend_keys(model, custom_llm_provider, backend_keys),
         shared_model_info=shared_backend_model_info(registered),
     )

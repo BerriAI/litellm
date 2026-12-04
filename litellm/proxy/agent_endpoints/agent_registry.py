@@ -15,7 +15,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.constants import REDACTED_BY_LITELM_STRING
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
-from litellm.proxy.agent_endpoints.identity_store import forget_bindings
+from litellm.proxy.agent_endpoints.identity_store import evict_cached_bindings
 from litellm.proxy.agent_endpoints.kill_switch import restore_kill_switch
 from litellm.proxy.agent_endpoints.managed_identity import managed_write_fields, raise_identity_failure
 from litellm.proxy.management_helpers.object_permission_utils import (
@@ -205,10 +205,10 @@ class _BoundIdentity(Protocol):
     def client_id(self) -> str: ...
 
 
-async def _forget_bindings(*identities: _BoundIdentity | None) -> None:
+async def _evict_cached_bindings(*identities: _BoundIdentity | None) -> None:
     from litellm.proxy.proxy_server import user_api_key_cache
 
-    await forget_bindings(
+    await evict_cached_bindings(
         user_api_key_cache,
         tuple(
             (identity.provider, identity.tenant_id, identity.client_id)
@@ -713,7 +713,7 @@ class AgentRegistry:
             raise
         else:
             written: Final = AgentResponse.model_validate(created_agent.model_dump())
-            await _forget_bindings(written.identity)
+            await _evict_cached_bindings(written.identity)
             return written
 
     async def delete_agent_from_db(self, agent_id: str, prisma_client: PrismaClient) -> Mapping[str, object]:
@@ -743,7 +743,7 @@ class AgentRegistry:
             deleted_agent: Final = await tx.litellm_agentstable.delete(where=where)
             if deleted_agent is None:
                 raise ValueError(f"Agent not found, passed agent_id={agent_id}")
-        await _forget_bindings(existing.identity)
+        await _evict_cached_bindings(existing.identity)
         return deleted_agent.model_dump()
 
     async def patch_agent_in_db(
@@ -834,7 +834,7 @@ class AgentRegistry:
             raise
         else:
             written: Final = AgentResponse.model_validate(patched_agent.model_dump())
-            await _forget_bindings(previous.identity, written.identity)
+            await _evict_cached_bindings(previous.identity, written.identity)
             return written
 
     async def update_agent_in_db(
@@ -945,7 +945,7 @@ class AgentRegistry:
             raise
         else:
             written: Final = AgentResponse.model_validate(updated_agent.model_dump())
-            await _forget_bindings(previous.identity if previous else None, written.identity)
+            await _evict_cached_bindings(previous.identity if previous else None, written.identity)
             return written
 
     @staticmethod

@@ -12,7 +12,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain
 from types import CodeType, FrameType, MappingProxyType, TracebackType
-from typing import AsyncIterator, Callable, Final, Iterator, Literal, NoReturn, Optional, cast
+from typing import AsyncIterator, Callable, Final, Iterator, Literal, NoReturn, Optional, Tuple, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import anyio
@@ -23,8 +23,9 @@ from openai import AsyncOpenAI, AsyncStream, OpenAI, Stream
 from openai.types.chat import ChatCompletionChunk, ChatCompletionStreamOptionsParam
 from openai.types.completion import Completion
 from pydantic import BaseModel, ConfigDict, TypeAdapter
+
 import litellm
-from litellm import verbose_logger
+from litellm import completion, verbose_logger
 from litellm._logging import session_id_var, trace_id_var
 from litellm.exceptions import MidStreamFallbackError
 from litellm.integrations.custom_logger import CustomLogger
@@ -64,14 +65,12 @@ from litellm.types.utils import (
     ModelResponse,
     ModelResponseStream,
     PromptTokensDetailsWrapper,
-    StreamingChoices,
     StandardLoggingPayload,
+    StreamingChoices,
     Usage,
 )
 from litellm.utils import ModelResponseListIterator
 from tests.unit.litellm_core_utils.weakly_parked_logger import weakly_parked_logger
-from litellm import completion
-from typing import Tuple
 
 
 @pytest.mark.parametrize("async_stream", [False, True])
@@ -3857,7 +3856,7 @@ def test_openrouter_streaming_cost_propagates_to_hidden_params():
     )
 
     # Verify the cost calculator would pick this up
-    from litellm.cost_calculator import get_response_cost_from_hidden_params
+    from litellm.cost.entry import get_response_cost_from_hidden_params
 
     provider_cost = get_response_cost_from_hidden_params(
         complete_response._hidden_params
@@ -3867,10 +3866,8 @@ def test_openrouter_streaming_cost_propagates_to_hidden_params():
 
 def test_perplexity_streaming_dict_cost_bills_through_its_own_calculator():
     import litellm
-    from litellm.cost_calculator import (
-        get_response_cost_from_hidden_params,
-        response_cost_calculator,
-    )
+    from litellm.cost.entry import get_response_cost_from_hidden_params
+    from litellm.cost.entry import response_cost_calculator
 
     chunks = [
         ModelResponseStream(
@@ -3936,10 +3933,8 @@ def test_perplexity_streaming_dict_cost_bills_through_its_own_calculator():
 
 def test_openai_compatible_streaming_reported_cost_is_billed_instead_of_the_cost_map():
     import litellm
-    from litellm.cost_calculator import (
-        get_response_cost_from_hidden_params,
-        response_cost_calculator,
-    )
+    from litellm.cost.entry import get_response_cost_from_hidden_params
+    from litellm.cost.entry import response_cost_calculator
 
     model = "openai/streams-cost-in-nanodollars"
     litellm.register_model(
@@ -3973,10 +3968,8 @@ def test_openai_compatible_streaming_reported_cost_is_billed_instead_of_the_cost
 
 def test_xai_streaming_reported_cost_still_takes_the_margin(monkeypatch):
     import litellm
-    from litellm.cost_calculator import (
-        get_response_cost_from_hidden_params,
-        response_cost_calculator,
-    )
+    from litellm.cost.entry import get_response_cost_from_hidden_params
+    from litellm.cost.entry import response_cost_calculator
 
     complete_response = ModelResponse(
         id="chatcmpl-xai",

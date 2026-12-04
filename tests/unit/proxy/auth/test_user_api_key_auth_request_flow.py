@@ -12615,6 +12615,10 @@ class _FailureCallbackRequestRecorder(CustomLogger):
         self.seen["async_log_failure_event"] = (
             litellm_params.get("proxy_server_request") if isinstance(litellm_params, Mapping) else None
         )
+        standard_logging_object: Final = kwargs.get("standard_logging_object")
+        self.seen["trace_id"] = (
+            standard_logging_object.get("trace_id") if isinstance(standard_logging_object, Mapping) else None
+        )
         self.failure_event_logged.set()
 
 
@@ -12663,6 +12667,7 @@ async def test_rate_limited_key_refused_before_the_body_keeps_its_safe_request_h
                 (b"content-type", b"application/json"),
                 (b"content-length", str(len(body)).encode()),
                 (b"x-request-source", b"nightly-batch"),
+                (b"x-litellm-trace-id", b"caller-trace"),
             ],
         },
         receive=receive,
@@ -12691,11 +12696,13 @@ async def test_rate_limited_key_refused_before_the_body_keeps_its_safe_request_h
             "content-type": "application/json",
             "content-length": str(len(body)),
             "x-request-source": "nightly-batch",
+            "x-litellm-trace-id": "caller-trace",
         },
     }
     assert recorder.seen == {
         "async_post_call_failure_hook": logged_request,
         "async_log_failure_event": logged_request,
+        "trace_id": "caller-trace",
     }
 
 

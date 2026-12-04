@@ -14569,6 +14569,96 @@ async def test_bedrock_strict_tools_limit_rejection_is_not_sent_again_when_no_to
     assert len(sent) == 1
 
 
+@pytest.mark.parametrize(
+    ("model", "tier_field", "rejection", "stream"),
+    [
+        ("converse/us.anthropic.claude-sonnet-4-6", "serviceTier", "converse", False),
+        ("converse/us.anthropic.claude-sonnet-4-6", "serviceTier", "converse", True),
+        ("chat_completions/global.openai.gpt-5.6-terra", "service_tier", "native", False),
+        ("invoke/us.amazon.nova-2-lite-v1:0", "X-Amzn-Bedrock-Service-Tier", "converse", True),
+    ],
+)
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("drop_params", [False, True], ids=["preserve", "drop"])
+async def test_bedrock_retries_rejected_service_tier_only_when_dropping_params(
+    model: str,
+    tier_field: str,
+    rejection: str,
+    stream: bool,
+    asynchronous: bool,
+    drop_params: bool,
+    local_model_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base_rate: Final = 0.001
+    if not stream and rejection == "converse":
+        monkeypatch.setitem(
+            litellm.model_cost,
+            model.removeprefix("converse/"),
+            {
+                "litellm_provider": "bedrock_converse",
+                "mode": "chat",
+                "input_cost_per_token": base_rate,
+                "output_cost_per_token": base_rate,
+                "input_cost_per_token_priority": 0.01,
+                "output_cost_per_token_priority": 0.01,
+            },
+        )
+    sent: Final[list[object]] = []  # mutable-ok: capture requests at the transport boundary
+    error_body: Final = (
+        {"error": {"message": "'priority' is not supported for 'service_tier' on this model"}}
+        if rejection == "native"
+        else {"message": "The provided service tier is not supported for this model."}
+    )
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(
+            request.headers.get(tier_field)
+            if model.startswith("invoke/")
+            else json.loads(request.content).get(tier_field)
+        )
+        if len(sent) == 1:
+            return httpx.Response(400, json=error_body)
+        if rejection == "native":
+            return httpx.Response(200, json={**_openai_chat_answer().json(), "service_tier": "default"})
+        return httpx.Response(200, content=b"" if stream else CONVERSE_ANSWER)
+
+    kwargs: Final = {
+        "model": f"bedrock/{model}",
+        "messages": [{"role": "user", "content": "hi"}],
+        "aws_access_key_id": "<ACCESS_KEY_ID>",
+        "aws_secret_access_key": "<SECRET_ACCESS_KEY>",
+        "aws_region_name": "us-west-2",
+        "num_retries": 0,
+        "drop_params": drop_params,
+        "service_tier": "PrIoRiTy",
+        "stream": stream,
+    }
+    transport: Final = httpx.MockTransport(respond)
+
+    async def complete() -> object:
+        if asynchronous:
+            return await litellm.acompletion(client=AsyncHTTPHandler(transport=transport), **kwargs)
+        return litellm.completion(client=HTTPHandler(client=httpx.Client(transport=transport)), **kwargs)
+
+    expected_tier: Final = {"type": "priority"} if tier_field == "serviceTier" else "priority"
+    if not drop_params:
+        with pytest.raises(litellm.BadRequestError, match="not supported"):
+            await complete()
+        assert sent == [expected_tier]
+        return
+
+    response: Final = await complete()
+    assert sent == [expected_tier, None]
+    if rejection == "native":
+        assert isinstance(response, litellm.ModelResponse)
+        assert response.service_tier == "default"
+    elif not stream:
+        assert isinstance(response, litellm.ModelResponse)
+        assert response.choices[0].message.content == "hi"
+        assert response._hidden_params["response_cost"] == pytest.approx(2 * base_rate)
+
+
 def test_supplied_openai_client_base_url_decides_data_residency(monkeypatch: pytest.MonkeyPatch) -> None:
     """A caller-supplied OpenAI client sends the request to its own base_url, so billing must use that
     host and not an env-configured FedRAMP or regional base."""
