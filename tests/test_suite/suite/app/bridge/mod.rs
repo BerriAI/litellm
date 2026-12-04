@@ -83,3 +83,22 @@ fn bridge_lossy_counter_counts_lossy_fields_only() {
         assert!(!text.contains(not_counted), "{text}");
     }
 }
+
+#[test]
+fn image_urls_are_refused_for_a_vision_flag_that_is_false_and_for_one_the_catalog_omits() {
+    use litellm_domain::cost::catalog::Capabilities;
+    let flags = |supports: &[&str], unsupported: &[&str]| Capabilities {
+        supports: supports.iter().map(|s| (*s).to_owned()).collect(),
+        unsupported: unsupported.iter().map(|s| (*s).to_owned()).collect(),
+        ..Capabilities::default()
+    };
+    assert!(ModelCaps::of_catalog(&flags(&["vision"], &[])).image_url_source);
+    assert!(
+        !ModelCaps::of_catalog(&flags(&[], &["vision"])).image_url_source,
+        "stated false"
+    );
+    assert!(
+        !ModelCaps::of_catalog(&flags(&["tool_choice"], &[])).image_url_source,
+        "unknown stays fail-closed"
+    );
+}

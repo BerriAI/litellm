@@ -43,6 +43,10 @@ pub struct XLitellm {
     pub input_cost_per_mtok: Option<Decimal>,
     pub output_cost_per_mtok: Option<Decimal>,
     pub capabilities: Vec<String>,
+    /// The capabilities the catalog states the model does not have; one the catalog does not mention
+    /// is in neither list.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unsupported_capabilities: Vec<String>,
 }
 
 /// One base-tier online rate of the catalog entry.
@@ -60,6 +64,8 @@ pub struct ModelInfo {
     pub max_input_tokens: Option<u64>,
     pub max_output_tokens: Option<u64>,
     pub capabilities: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unsupported_capabilities: Vec<String>,
     pub prices: Vec<PriceRow>,
 }
 
@@ -283,6 +289,7 @@ fn unpriced() -> XLitellm {
         input_cost_per_mtok: None,
         output_cost_per_mtok: None,
         capabilities: Vec::new(),
+        unsupported_capabilities: Vec::new(),
     }
 }
 
@@ -321,6 +328,7 @@ fn x_litellm(entry: &CatalogEntry) -> XLitellm {
         input_cost_per_mtok: per_mtok(entry, Meter::Input(InputUnit::Token(TokenKind::Text))),
         output_cost_per_mtok: per_mtok(entry, Meter::Output(OutputUnit::Token(TokenKind::Text))),
         capabilities: facts.supports.iter().cloned().collect(),
+        unsupported_capabilities: facts.unsupported.iter().cloned().collect(),
     }
 }
 
@@ -332,6 +340,7 @@ fn model_info(entry: &CatalogEntry) -> ModelInfo {
         max_input_tokens: facts.max_input_tokens,
         max_output_tokens: facts.max_output_tokens,
         capabilities: facts.supports.iter().cloned().collect(),
+        unsupported_capabilities: facts.unsupported.iter().cloned().collect(),
         prices: entry
             .lowered
             .prices
