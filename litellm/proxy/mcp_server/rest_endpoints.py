@@ -691,8 +691,13 @@ if MCP_AVAILABLE:
         from litellm.proxy.mcp_server.db import get_mcp_catalog_revision
         from litellm.proxy.proxy_server import prisma_client, should_load_db_object
 
+        snapshot: Final = global_mcp_server_manager.catalog.current()
+        admitted_catalog: Final[object] = getattr(request.state, "connected_mcp_admission_catalog", None)
+        if request.method == "POST" and (
+            snapshot is None or admitted_catalog != (snapshot.revision, snapshot.identity)
+        ):
+            raise ConnectedAdmissionError("gateway_policy_unavailable", 503)
         if should_load_db_object("mcp"):
-            snapshot: Final = global_mcp_server_manager.catalog.current()
             if prisma_client is None or snapshot is None or snapshot.revision is None:
                 raise ConnectedAdmissionError("gateway_policy_unavailable", 503)
             if snapshot.revision != await get_mcp_catalog_revision(prisma_client):

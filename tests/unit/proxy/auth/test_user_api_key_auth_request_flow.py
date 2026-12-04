@@ -6641,6 +6641,7 @@ async def test_connected_mcp_call_enforces_fresh_team_budget_without_consuming_b
     from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError
 
     entry = connected_model_entry
+    monkeypatch.setitem(litellm.proxy.proxy_server.general_settings, "supported_db_objects", [])
     _register_a_charging_mcp_server(monkeypatch)
     body = {"server_id": "paid-id", "name": "lookup", "arguments": {"query": "test"}}
     request = entry.request(path="/mcp-rest/tools/call", body=body)
@@ -6653,6 +6654,86 @@ async def test_connected_mcp_call_enforces_fresh_team_budget_without_consuming_b
         await user_api_key_auth(entry.request(path="/mcp-rest/tools/call", body=body))
     assert denied.value.status == 429
     assert len(entry.claims) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cost", "capped", "denied"),
+    [(0.5, True, True), (0.5, False, False), (0.0, True, False)],
+)
+async def test_connected_mcp_budget_uses_catalog_price_not_worker_price(
+    connected_model_entry, monkeypatch: pytest.MonkeyPatch, cost: float, capped: bool, denied: bool
+) -> None:
+    from litellm.models.mcp_server import LiteLLM_MCPServerTable
+    from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError
+    from litellm.proxy.mcp_server import db, mcp_server_manager
+    from litellm.types.mcp import MCPTransport
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    entry = connected_model_entry
+    if capped:
+        entry.user["max_budget"] = 10
+        entry.team["max_budget"] = 10
+        entry.publish()
+    manager = mcp_server_manager.MCPServerManager()
+    manager.registry["server"] = MCPServer(
+        server_id="server", name="lookup_server", transport=MCPTransport.http, url="https://example.invalid/mcp"
+    )
+    monkeypatch.setattr(mcp_server_manager, "global_mcp_server_manager", manager)
+    row = LiteLLM_MCPServerTable(
+        server_id="server",
+        server_name="lookup_server",
+        transport=MCPTransport.http,
+        url="https://example.invalid/mcp",
+        mcp_info={"server_name": "lookup_server", "mcp_server_cost_info": {"default_cost_per_query": cost}},
+    )
+    monkeypatch.setattr(db, "get_runtime_mcp_server_rows", AsyncMock(return_value=[row]))
+    monkeypatch.setattr(db, "get_mcp_catalog_revision", AsyncMock(return_value=2))
+    request = entry.request(path="/mcp-rest/tools/call", body={"server_id": "server", "name": "lookup"})
+
+    if denied:
+        with pytest.raises(ConnectedAdmissionError, match="gateway_policy_unavailable") as error:
+            await user_api_key_auth(request)
+        assert error.value.status == 503
+    else:
+        assert (await user_api_key_auth(request)).budget_reservation is None
+    assert len(entry.claims) == 1
+
+
+@pytest.mark.asyncio
+async def test_connected_mcp_rejects_catalog_change_between_admission_and_dispatch(
+    connected_model_entry, monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores
+) -> None:
+    from mcp.types import CallToolResult, Tool
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError
+    from litellm.proxy.mcp_server import rest_endpoints
+
+    entry = connected_model_entry
+    entry.team.update(max_budget=10, object_permission_id="team-grant")
+    entry.publish()
+    rust_auth_stores.object_permission.writer = {
+        "team-grant": LiteLLM_ObjectPermissionTable(object_permission_id="team-grant", mcp_servers=["paid-id"])
+    }
+    monkeypatch.setitem(proxy_server.general_settings, "supported_db_objects", [])
+    manager = rest_endpoints.global_mcp_server_manager
+    monkeypatch.setattr(manager, "config_mcp_servers", {})
+    request = entry.request(path="/mcp-rest/tools/call", body={"server_id": "paid-id", "name": "lookup"})
+    auth = await user_api_key_auth(request)
+    assert auth.budget_reservation is None
+
+    _register_a_charging_mcp_server(monkeypatch)
+    monkeypatch.setattr(
+        manager, "get_tools_from_server", AsyncMock(return_value=[Tool(name="lookup", inputSchema={"type": "object"})])
+    )
+    outbound = AsyncMock(return_value=CallToolResult(content=[], isError=False))
+    monkeypatch.setattr(manager, "call_tool", outbound)
+    with pytest.raises(ConnectedAdmissionError, match="gateway_policy_unavailable") as error:
+        await rest_endpoints.call_tool_rest_api(request, auth)
+    assert error.value.status == 503
+    outbound.assert_not_awaited()
+    assert len(entry.claims) == 1
 
 
 @pytest.mark.asyncio
@@ -6671,6 +6752,7 @@ async def test_connected_billable_resource_call_requires_a_priced_hold(
     from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError
 
     entry = connected_model_entry
+    monkeypatch.setitem(litellm.proxy.proxy_server.general_settings, "supported_db_objects", [])
     _register_a_charging_mcp_server(monkeypatch)
     body = {"server_id": "paid-id", "name": "lookup"} if path.startswith("/mcp-rest/") else {}
     assert (await user_api_key_auth(entry.request(path=path, body=body))).budget_reservation is None

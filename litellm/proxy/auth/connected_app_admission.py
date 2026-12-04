@@ -214,10 +214,19 @@ async def authenticate_connected_resource(
         if route in CONNECTED_AGENT_ROUTES or (route in CONNECTED_MCP_ROUTES and auth.team_id is None):
             permission_id: Final = decision.record.get("user_object_permission_id")
             auth.object_permission_id = permission_id if isinstance(permission_id, str) else None
-        body: Final = await _connected_mcp_budget_body(request) if route is ConnectedRoute.MCP_CALL else {}
-        await run_centralized_common_checks(
-            auth, connected_model_processing_request(request), dict(body), route.value[1]
-        )
+        policy_request: Final = connected_model_processing_request(request)
+        if route is ConnectedRoute.MCP_CALL:
+            from litellm.proxy.mcp_server.catalog import global_manager
+
+            body: Final = await _connected_mcp_budget_body(request)
+            async with global_manager().catalog.operation() as snapshot:
+                await run_centralized_common_checks(auth, policy_request, dict(body), route.value[1])
+                request.state.connected_mcp_admission_catalog = (  # rebind-ok: shared with the dispatch guard
+                    snapshot.revision,
+                    snapshot.identity,
+                )
+        else:
+            await run_centralized_common_checks(auth, policy_request, {}, route.value[1])
     except Exception as exc:
         error: Final = connected_admission_error(exc)
         if error is not None:
