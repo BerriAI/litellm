@@ -34,6 +34,7 @@ if TYPE_CHECKING:
 _PAID_SEARCH_TOOLS: Final = frozenset({"web_search", "web_search_image", "image_search"})
 _LIST_VALUED_PARAMS: Final = frozenset({"modalities"})
 _WEB_SEARCH_TOOL: Final = MappingProxyType({"type": "web_search"})
+_SEARCH_FUNCTION_NAMES: Final = frozenset({"search", "web_search"})
 _PAYLOAD_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
 _ITEMS_ADAPTER: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
 _TOOL_USAGE_ADAPTER: Final[TypeAdapter[Mapping[str, int]]] = TypeAdapter(Mapping[str, int])
@@ -92,16 +93,44 @@ def _as_items(value: object) -> tuple[object, ...] | None:
 
 
 def _is_accepted(param: str, value: object, accepted: tuple[AcceptedValue, ...]) -> bool:
-    items: Final = _as_items(value) if param in _LIST_VALUED_PARAMS else None
-    return value in accepted if items is None else all(item in accepted for item in items)
+    if param not in _LIST_VALUED_PARAMS:
+        return value in accepted
+    items: Final = _as_items(value)
+    return items is not None and all(item in accepted for item in items)
 
 
-def _with_web_search_options_as_tool(params: Mapping[str, object]) -> Mapping[str, object]:
+def _function_name(value: object) -> str | None:
+    holder: Final = _as_mapping(value)
+    function: Final = _as_mapping(holder.get("function")) if holder is not None else None
+    name: Final = function.get("name") if function is not None else None
+    return name if isinstance(name, str) else None
+
+
+def _with_web_search_options_as_tool(
+    params: Mapping[str, object], *, provider_slug: str, model: str, drop_params: bool
+) -> Mapping[str, object]:
     if "web_search_options" not in params:
         return params
     tools: Final = _as_items(params.get("tools")) or ()
+    tool_choice: Final = params.get("tool_choice")
+    forced_function: Final = _function_name(tool_choice)
+    forces_search: Final = forced_function == "web_search" or (tool_choice == "required" and not tools)
+    function_names: Final = frozenset(_function_name(tool) for tool in tools)
+    conflicts: Final = not function_names.isdisjoint(_SEARCH_FUNCTION_NAMES) or (
+        not forces_search and (tool_choice == "required" or forced_function is not None)
+    )
     rest: Final = {param: value for param, value in params.items() if param != "web_search_options"}
-    return MappingProxyType({**rest, "tools": [*tools, dict(_WEB_SEARCH_TOOL)]})
+    if conflicts and drop_params:
+        return MappingProxyType(rest)
+    if conflicts:
+        raise litellm.UnsupportedParamsError(
+            message=f"{provider_slug} cannot combine web_search_options with a forced tool_choice or a function named "
+            "search or web_search. To drop web_search_options from the call, set `litellm.drop_params = True`",
+            llm_provider=provider_slug,
+            model=model,
+        )
+    kept: Final = {param: value for param, value in rest.items() if not (forces_search and param == "tool_choice")}
+    return MappingProxyType({**kept, "tools": [*tools, dict(_WEB_SEARCH_TOOL)]})
 
 
 def _values_outside_accepted(
@@ -120,10 +149,14 @@ def _describe(params: Mapping[str, object]) -> str:
     return ", ".join(f"{param}={json.dumps(value)}" for param, value in params.items())
 
 
+def _describe_values(param: str, values: tuple[AcceptedValue, ...]) -> str:
+    if param in _LIST_VALUED_PARAMS:
+        return json.dumps(list(values))
+    return " or ".join(json.dumps(value) for value in values)
+
+
 def _describe_accepted(accepted_values: Mapping[str, tuple[AcceptedValue, ...]]) -> str:
-    return ", ".join(
-        f"{param}={' or '.join(json.dumps(value) for value in values)}" for param, values in accepted_values.items()
-    )
+    return ", ".join(f"{param}={_describe_values(param, values)}" for param, values in accepted_values.items())
 
 
 def _as_mapping(value: object) -> Mapping[str, object] | None:
@@ -425,7 +458,12 @@ def create_config_class(provider: SimpleProviderConfig):
             )
 
             mapped_params: Final = (
-                _with_web_search_options_as_tool(accepted_params)
+                _with_web_search_options_as_tool(
+                    accepted_params,
+                    provider_slug=provider.slug,
+                    model=model,
+                    drop_params=drop_params or litellm.drop_params is True,
+                )
                 if provider.special_handling_for(model).get("web_search_options_as_tool")
                 else accepted_params
             )

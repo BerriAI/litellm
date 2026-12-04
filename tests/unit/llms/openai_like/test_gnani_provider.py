@@ -1,4 +1,5 @@
 import json
+import re
 from typing import Final
 
 import httpx
@@ -131,10 +132,11 @@ def test_evon_chat_url_from_the_provider_config_carries_the_v1_path(api_base: st
     [
         ("audio", {"voice": "alloy", "format": "wav"}),
         ("modalities", ["text", "audio"]),
+        ("modalities", "text"),
     ],
 )
 def test_evon_chat_drops_settings_gnani_rejects_only_when_drop_params_is_set(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, param: str, value: dict[str, str] | list[str]
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, param: str, value: dict[str, str] | list[str] | str
 ) -> None:
     monkeypatch.setenv("GNANI_API_KEY", "gnani-test-value")
     monkeypatch.delenv("GNANI_API_BASE", raising=False)
@@ -149,6 +151,14 @@ def test_evon_chat_drops_settings_gnani_rejects_only_when_drop_params_is_set(
         "messages": messages,
         "temperature": 0.2,
     }
+
+
+def test_evon_chat_modalities_error_names_the_list_gnani_accepts(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GNANI_API_KEY", "gnani-test-value")
+    with pytest.raises(litellm.UnsupportedParamsError, match=re.escape('only accepts modalities=["text"]')):
+        litellm.completion(
+            model="gnani/evon-v3.5", messages=[{"role": "user", "content": "Reply only with mango."}], modalities="text"
+        )
 
 
 def test_evon_chat_forwards_the_text_only_modality_gnani_accepts(
@@ -204,3 +214,57 @@ def test_evon_anthropic_web_search_tool_reaches_gnani_web_search(
         tools=[{"type": "web_search_20250305", "name": "web_search"}],
     )
     assert json.loads(route.calls.last.request.content)["tools"] == [{"type": "web_search"}]
+
+
+_GET_TIME: Final = {"type": "function", "function": {"name": "get_time"}}
+
+
+@pytest.mark.parametrize(
+    ("tools", "tool_choice"),
+    [
+        ([_GET_TIME], "required"),
+        ([_GET_TIME], {"type": "function", "function": {"name": "get_time"}}),
+        ([{"type": "function", "function": {"name": "search"}}], "auto"),
+    ],
+)
+def test_evon_chat_web_search_that_conflicts_with_the_tools_is_dropped_only_when_drop_params_is_set(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    tools: list[dict[str, object]],
+    tool_choice: str | dict[str, object],
+) -> None:
+    monkeypatch.setenv("GNANI_API_KEY", "gnani-test-value")
+    monkeypatch.delenv("GNANI_API_BASE", raising=False)
+    route: Final = respx_mock.post("https://api.vachana.ai/v1/chat/completions").respond(json=_MANGO_REPLY)
+    request: Final = {
+        "model": "gnani/evon-v3.5",
+        "messages": [{"role": "user", "content": "What time is it in Mumbai?"}],
+        "tools": tools,
+        "tool_choice": tool_choice,
+        "web_search_options": {},
+    }
+    with pytest.raises(litellm.UnsupportedParamsError, match="web_search_options"):
+        litellm.completion(**request)
+    assert not route.called
+    litellm.completion(**request, drop_params=True)
+    body: Final = json.loads(route.calls.last.request.content)
+    assert (body["tools"], body["tool_choice"]) == (tools, tool_choice)
+
+
+@pytest.mark.parametrize("tool_choice", [{"type": "tool", "name": "web_search"}, {"type": "any"}])
+def test_evon_anthropic_forced_web_search_reaches_gnani_as_its_web_search_tool(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, tool_choice: dict[str, str]
+) -> None:
+    monkeypatch.setenv("GNANI_API_KEY", "gnani-test-value")
+    monkeypatch.delenv("GNANI_API_BASE", raising=False)
+    route: Final = respx_mock.post("https://api.vachana.ai/v1/chat/completions").respond(json=_MANGO_REPLY)
+    litellm.anthropic.messages.create(
+        model="gnani/evon-v3.5",
+        messages=[{"role": "user", "content": "Weather in Mumbai?"}],
+        max_tokens=64,
+        tools=[{"type": "web_search_20250305", "name": "web_search"}],
+        tool_choice=tool_choice,
+    )
+    body: Final = json.loads(route.calls.last.request.content)
+    assert body["tools"] == [{"type": "web_search"}]
+    assert "tool_choice" not in body
