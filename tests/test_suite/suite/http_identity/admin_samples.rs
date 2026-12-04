@@ -407,6 +407,17 @@ async fn run(case: &str) -> (AdminRig, Vec<String>) {
             .expect("the administrator's profile names its user")
             .to_owned(),
     );
+    // Its home organization is the fixture organization, as an invited administrator's is: the
+    // per-user MCP credential routes serve only a user with a home organization.
+    let boss_id: Ulid = vars["oa_user"].parse().unwrap();
+    sqlx::query!(
+        "UPDATE users SET home_org_id = $2 WHERE id = $1",
+        to_uuid(boss_id),
+        to_uuid(rig.base.org.ulid())
+    )
+    .execute(&rig.base.pool)
+    .await
+    .unwrap();
     vars.insert(
         "srl_envelope".to_owned(),
         String::from_utf8(rig.base.srl_envelope(3, LicenseId::new(Ulid::new()))).unwrap(),

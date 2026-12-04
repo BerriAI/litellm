@@ -228,6 +228,33 @@ fn shape(path: &str) -> String {
         .join("/")
 }
 
+/// The document operation a sample step names: its own shape when the document has it, else the
+/// only operation of that method whose template the concrete path is an instance of (a literal
+/// segment of the sample, such as a seeded sequence number or a fixed credential name, fills a
+/// `{name}` segment). Several such operations name none, so an ambiguous sample fails.
+fn operation_of(
+    ops: &BTreeSet<(String, String)>,
+    method: &str,
+    path: &str,
+) -> Option<(String, String)> {
+    let exact = (method.to_owned(), shape(path));
+    if ops.contains(&exact) {
+        return Some(exact);
+    }
+    let segments: Vec<&str> = exact.1.split('/').collect();
+    let mut matching = ops.iter().filter(|(op_method, template)| {
+        let template: Vec<&str> = template.split('/').collect();
+        op_method == method
+            && template.len() == segments.len()
+            && template
+                .iter()
+                .zip(&segments)
+                .all(|(fixed, given)| *fixed == "{}" || fixed == given)
+    });
+    let first = matching.next()?;
+    matching.next().is_none().then(|| first.clone())
+}
+
 /// The steps of every `samples/*.toml`.
 fn sample_steps() -> Vec<toml::Value> {
     files_under(
@@ -256,7 +283,7 @@ fn every_sample_route_exists_in_the_management_document() {
         let method = step["method"].as_str().unwrap();
         let path = step["path"].as_str().unwrap();
         assert!(
-            documented.contains(&(method.to_owned(), shape(path))),
+            operation_of(&documented, method, path).is_some(),
             "the sample `{method} {path}` is not an operation of the management document"
         );
         if is_write(method) {
@@ -736,17 +763,16 @@ fn every_write_route_writes_one_audit_row() {
     // `samples/*.toml` (which `http_identity::admin_samples` runs and which states the audit rows
     // the step writes) or still listed as pending; none is in both, and the pending list stays
     // empty. A read step states no audit row.
+    let writes = admin_writes();
     let sampled: BTreeSet<(String, String)> = sample_steps()
         .iter()
         .filter(|step| is_write(step["method"].as_str().unwrap()))
         .map(|step| {
-            (
-                step["method"].as_str().unwrap().to_owned(),
-                shape(step["path"].as_str().unwrap()),
-            )
+            let method = step["method"].as_str().unwrap();
+            let path = step["path"].as_str().unwrap();
+            operation_of(&writes, method, path).unwrap_or_else(|| (method.to_owned(), shape(path)))
         })
         .collect();
-    let writes = admin_writes();
     let pending = pending_writes();
     let pending_set: BTreeSet<(String, String)> = pending.iter().cloned().collect();
     assert_eq!(

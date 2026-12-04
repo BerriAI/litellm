@@ -42,7 +42,7 @@ const CHAT: &str = "/v1/chat/completions";
 const GROUP: &str = "chat-main";
 pub(crate) const DEFAULT_UPSTREAM_MODEL: &str = "mistral-small-latest";
 pub(crate) const UPSTREAM_KEY: &str = "sk-upstream-test-credential";
-const NATIVE_PROVIDERS: [&str; 27] = [
+const NATIVE_PROVIDERS: [&str; 28] = [
     "a2a",
     "ollama",
     "anthropic",
@@ -70,6 +70,7 @@ const NATIVE_PROVIDERS: [&str; 27] = [
     "reducto",
     "sagemaker_chat",
     "sagemaker_nova",
+    "pg_vector",
 ];
 const COMPLETION: &str = r#"{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"mistral-small-latest","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}"#;
 const REQUEST_BODY: &str =
