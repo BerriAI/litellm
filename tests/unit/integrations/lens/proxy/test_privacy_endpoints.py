@@ -1,5 +1,4 @@
-from collections.abc import AsyncIterator, Mapping
-from contextlib import asynccontextmanager
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Final
@@ -24,39 +23,31 @@ from tests.unit.proxy.rust_auth_stores import FakeKeyStore, RustAuthStores, inst
 
 class _ExclusionsDB:
     def __init__(self) -> None:
-        self.metadata: dict[str, object] = {"lens_self_opted_out": True, "other": "preserved"}
+        self.opted_out = True
+        self.excluded = False
         self.excluded_users = ("alder", "birch", "cedar")
         self.allow_opt_out = False
-        self.writer_db = SimpleNamespace(litellm_uisettings=self, litellm_usertable=self)
+        self.writer_db = SimpleNamespace(litellm_uisettings=self, query_raw=self.query_raw)
 
     async def find_unique(self, *, where: Mapping[str, str]) -> object:
-        if where == {"id": "ui_settings"}:
-            return SimpleNamespace(ui_settings={"allow_lens_self_opt_out": self.allow_opt_out})
-        if where == {"user_id": "owner"}:
-            return LiteLLM_UserTable(user_id="owner", metadata=self.metadata)
-        return None
+        return SimpleNamespace(ui_settings={"allow_lens_self_opt_out": self.allow_opt_out})
 
-    async def find_many(
-        self, *, take: int, where: Mapping[str, Mapping[str, object]], order: Mapping[str, str]
-    ) -> tuple[SimpleNamespace, ...]:
-        assert order == {"user_id": "asc"}
-        assert where["metadata"]["path"] == ["lens_admin_excluded"]
-        cursor: Final = where.get("user_id", {}).get("gt")
-        return tuple(
-            SimpleNamespace(user_id=user)
-            for user in self.excluded_users
-            if not isinstance(cursor, str) or user > cursor
-        )[:take]
-
-    @asynccontextmanager
-    async def tx(self) -> AsyncIterator["_ExclusionsDB"]:
-        yield self
-
-    async def query_raw(self, _sql: str, flag: str, user_id: str, enabled: bool) -> tuple[Mapping[str, object], ...]:
-        if user_id != "owner":
-            return ()
-        self.metadata[flag] = enabled
-        return ({"metadata": self.metadata},)
+    async def query_raw(self, _sql: str, *args: object) -> tuple[Mapping[str, object], ...]:
+        match args:
+            case (cursor, int(limit)):
+                return tuple(
+                    {"user_id": user} for user in self.excluded_users if not isinstance(cursor, str) or user > cursor
+                )[:limit]
+            case ("owner", opted_out, excluded):
+                if isinstance(opted_out, bool):
+                    self.opted_out = opted_out
+                if isinstance(excluded, bool):
+                    self.excluded = excluded
+            case ("owner",):
+                pass
+            case _:
+                return ()
+        return ({"opted_out": self.opted_out, "excluded": self.excluded},)
 
 
 def _client(role: LitellmUserRoles) -> TestClient:
@@ -83,16 +74,11 @@ def test_read_only_admin_cannot_access_lens_exclusions(verb: str, suffix: str) -
     )
 
 
-def test_removing_exclusion_preserves_personal_preference_and_evicts_owner(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_removing_exclusion_preserves_personal_preference(monkeypatch: pytest.MonkeyPatch) -> None:
     client: Final = _client(LitellmUserRoles.PROXY_ADMIN)
     db: Final = _ExclusionsDB()
-    calls: Final[list[str]] = []
-
-    async def delete_cache(key: str) -> None:
-        calls.append(key)
 
     monkeypatch.setattr(proxy_server, "prisma_client", db)
-    monkeypatch.setattr(proxy_server, "user_api_key_cache", SimpleNamespace(async_delete_cache=delete_cache))
     excluded: Final = client.put("/lens/admin/privacy/exclusions/owner")
     cleared: Final = client.delete("/lens/admin/privacy/exclusions/owner")
     assert (excluded.status_code, excluded.json(), cleared.status_code, cleared.json()) == (
@@ -101,8 +87,7 @@ def test_removing_exclusion_preserves_personal_preference_and_evicts_owner(monke
         200,
         {"user_id": "owner", "excluded": False},
     )
-    assert db.metadata == {"lens_self_opted_out": True, "lens_admin_excluded": False, "other": "preserved"}
-    assert calls == ["owner", "owner"]
+    assert db.opted_out and not db.excluded
 
 
 def test_exclusion_cursor_does_not_skip_the_first_user_on_the_next_page(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -120,17 +105,12 @@ def test_self_service_only_changes_the_dashboard_users_preference(
 ) -> None:
     client: Final = _client(LitellmUserRoles.INTERNAL_USER)
     db: Final = _ExclusionsDB()
-    calls: Final[list[str]] = []
 
     async def dashboard_session(_request: Request) -> UserAPIKeyAuth:
         return UserAPIKeyAuth(user_id="owner")
 
-    async def delete_cache(key: str) -> None:
-        calls.append(key)
-
     monkeypatch.setattr(privacy_endpoints, "dashboard_session", dashboard_session)
     monkeypatch.setattr(proxy_server, "prisma_client", db)
-    monkeypatch.setattr(proxy_server, "user_api_key_cache", SimpleNamespace(async_delete_cache=delete_cache))
     path: Final = "/lens/privacy/me"
     same_origin: Final = {"origin": "http://testserver"}
     preference: Final = {"opted_out": False}
@@ -144,14 +124,13 @@ def test_self_service_only_changes_the_dashboard_users_preference(
     )
     cross_user: Final = client.patch(path, json={**preference, "user_id": "key-owner"}, headers=same_origin)
     assert cross_user.status_code == 422
-    assert db.metadata == {"lens_self_opted_out": True, "other": "preserved"}
+    assert db.opted_out
     saved: Final = client.patch(path, json=preference, headers=same_origin)
     enabled_status: Final = {"opted_out": False, "excluded": False, "allow_lens_self_opt_out": True}
     assert (saved.status_code, saved.json()) == (200, enabled_status)
     status: Final = client.get(path)
     assert (status.status_code, status.json()) == (200, enabled_status)
-    assert db.metadata == {"lens_self_opted_out": False, "other": "preserved"}
-    assert calls == ["owner"]
+    assert not db.opted_out
 
 
 @pytest.mark.parametrize("header", ("authorization", "x-dashboard-key"))
@@ -189,7 +168,6 @@ def test_cross_origin_privacy_accepts_only_dashboard_session_keys(
     prisma: Final = prisma_with_empty_config()
     db.writer_db.litellm_config = prisma.db.litellm_config
     prisma.writer_db = db.writer_db
-    prisma.tx = db.tx
     monkeypatch.setattr(proxy_server, "prisma_client", prisma)
     monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
     monkeypatch.setattr(proxy_server, "master_key", "dashboard privacy fixture")
@@ -199,7 +177,7 @@ def test_cross_origin_privacy_accepts_only_dashboard_session_keys(
     with time_machine.travel(now, tick=False):
         status: Final = client.get(path, headers=headers)
         saved: Final = client.patch(path, headers=headers, json={"opted_out": False})
-    assert (status.status_code, saved.status_code, db.metadata["lens_self_opted_out"]) == (
+    assert (status.status_code, saved.status_code, db.opted_out) == (
         expected,
         expected,
         expected != 200,

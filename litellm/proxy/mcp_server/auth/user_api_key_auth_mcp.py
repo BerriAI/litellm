@@ -1499,7 +1499,9 @@ class MCPRequestHandler:
         # Server-only marker, set AFTER construction: the before-validator strips it from any validated
         # input, so caller-supplied data (key metadata, JWT claims) can never forge it.
         admitted.mcp_admitted_user_subject = True
-        admitted.set_lens_user_collection_allowed(await lens_owner_allows_collection(user_object, prisma_client))
+        admitted.set_lens_user_collection_allowed(
+            await lens_owner_allows_collection(user_object.user_id, prisma_client)
+        )
         admitted.requires_fresh_policy = requires_fresh_policy
         # Carry each granting team's per-server mcp_rpm_limit: this subject reaches servers through
         # several teams under its own identity, so without this a cross-team user outruns every team's

@@ -46,12 +46,7 @@ def _build_prisma_with_keys(user_keys, mock_user=None, updated_user=None):
         yield mock_db
 
     mock_client.tx = tx
-    async def query_raw(sql: str, *args: object) -> list[dict[str, object]]:
-        if sql.startswith("SELECT metadata FROM") and mock_user is not None and args == (mock_user.user_id,):
-            return [{"metadata": mock_user.metadata}]
-        return []
-
-    mock_db.query_raw = AsyncMock(side_effect=query_raw)
+    mock_db.query_raw = AsyncMock(return_value=[])
     if mock_user is not None:
         mock_db.litellm_usertable.find_unique = AsyncMock(return_value=mock_user)
     mock_db.litellm_usertable.find_many = AsyncMock(return_value=[mock_user] if mock_user is not None else [])

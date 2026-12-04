@@ -758,6 +758,33 @@ async def test_budget_alerts_soft_budget_crossed(base_email_logger, mock_send_em
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "user_info",
+    [
+        CallInfo(spend=105.0, soft_budget=100.0, tag="tag-a", event_group=Litellm_EntityType.TAG),
+        CallInfo(
+            spend=105.0,
+            soft_budget=100.0,
+            model_access_group="group-a",
+            event_group=Litellm_EntityType.MODEL_ACCESS_GROUP,
+        ),
+    ],
+    ids=["tag", "model_access_group"],
+)
+async def test_budget_alerts_soft_budget_without_a_recipient_claims_no_send_slot(
+    base_email_logger, mock_send_email, user_info
+):
+    mock_cache = mock.AsyncMock()
+    mock_cache.async_increment_cache = mock.AsyncMock(return_value=1)
+    base_email_logger.internal_usage_cache = mock_cache
+
+    await base_email_logger.budget_alerts(type="soft_budget", user_info=user_info)
+
+    assert mock_cache.async_increment_cache.call_count == 0, "a tag or group alert has no one to email"
+    assert mock_send_email.call_count == 0
+
+
+@pytest.mark.asyncio
 async def test_budget_alerts_soft_budget_not_crossed(
     base_email_logger, mock_send_email
 ):

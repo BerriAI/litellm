@@ -511,21 +511,6 @@ async def test_only_proxy_admin_grants_customer_management_apps_to_a_created_use
 
 
 @pytest.mark.asyncio
-async def test_bulk_create_reserves_user_privacy_flags_for_the_lens_endpoints() -> None:
-    database: Final = _FakePrisma()
-    response: Final = await _run(
-        database,
-        [
-            {"user_id": "birch", "metadata": {"lens_self_opted_out": False}},
-            {"user_id": "cedar", "metadata": {"lens_admin_excluded": True}},
-            {"user_id": "elm", "metadata": {"department": "engineering"}},
-        ],
-    )
-    assert [row.success for row in response.data] == [False, False, True]
-    assert set(database.db.litellm_usertable.rows) == {"elm"}
-
-
-@pytest.mark.asyncio
 async def test_only_proxy_admin_sets_batch_limits_on_a_created_key():
     limits = {"max_file_downloads_per_minute": 1000}
     calls: list[dict[str, object]] = []

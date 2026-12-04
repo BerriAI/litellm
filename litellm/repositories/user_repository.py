@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING, Final, NamedTuple, Protocol
 
 from pydantic import BaseModel, ConfigDict, Json, JsonValue, TypeAdapter
 
-from litellm.integrations.lens.policy import LENS_USER_EXCLUDED, LENS_USER_PRIVACY_FIELDS
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.models.user import LiteLLM_UserTable, SCIMPlaceholder
 from litellm.repositories import rust_database
@@ -28,16 +27,40 @@ if TYPE_CHECKING:
     from prisma import models as prisma_models
 
 _JSON_ENCODED_COLUMNS: Final = frozenset({"metadata", "model_spend", "model_max_budget", "budget_limits"})
-_SET_LENS_PRIVACY_FLAG_SQL: Final = """
-UPDATE "LiteLLM_UserTable"
-SET metadata = jsonb_set(
-    CASE WHEN jsonb_typeof(metadata) = 'object' THEN metadata ELSE '{}'::jsonb END,
-    ARRAY[$1::text], to_jsonb($3::boolean)
-), updated_at = NOW()
-WHERE user_id = $2
-RETURNING metadata
+
+
+class LensUserPrivacy(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    opted_out: bool
+    excluded: bool
+
+
+class _PrivacyWriter(Protocol):
+    async def query_raw(self, query: str, *args: object) -> object: ...
+
+
+class _PrivacyClient(Protocol):
+    @property
+    def writer_db(self) -> _PrivacyWriter: ...
+
+
+_PRIVACY_ROWS: Final = TypeAdapter(tuple[LensUserPrivacy, ...])
+_PRIVACY_USER_IDS: Final = TypeAdapter(tuple[dict[str, str], ...])
+_GET_LENS_PRIVACY_SQL: Final = """
+SELECT COALESCE(p.opted_out, false) AS opted_out, COALESCE(p.excluded, false) AS excluded
+FROM "LiteLLM_UserTable" u LEFT JOIN "LiteLLM_LensUserPrivacy" p USING (user_id)
+WHERE u.user_id = $1
 """
-_LENS_FLAG_ROWS: Final = TypeAdapter(tuple[dict[str, dict[str, JsonValue]], ...])
+_SET_LENS_PRIVACY_SQL: Final = """
+INSERT INTO "LiteLLM_LensUserPrivacy" (user_id, opted_out, excluded)
+SELECT user_id, COALESCE($2::boolean, false), COALESCE($3::boolean, false)
+FROM "LiteLLM_UserTable" WHERE user_id = $1
+ON CONFLICT (user_id) DO UPDATE SET
+    opted_out = COALESCE($2::boolean, "LiteLLM_LensUserPrivacy".opted_out),
+    excluded = COALESCE($3::boolean, "LiteLLM_LensUserPrivacy".excluded)
+RETURNING opted_out, excluded
+"""
 
 _SHADOWING_PLACEHOLDERS_SQL: Final = """
 SELECT p.user_id AS placeholder_user_id,
@@ -165,28 +188,34 @@ class UserRepository(BaseRepository[LiteLLM_UserTable]):
     async def find_by_id(self, id_value: str, id_field: str = "user_id") -> LiteLLM_UserTable | None:
         return await super().find_by_id(id_value, id_field)
 
+    @property
+    def _privacy_writer(self) -> _PrivacyWriter:
+        return require_attributes(self._connected_client(), _PrivacyClient, "writer_db").writer_db
+
     async def list_lens_exclusions(self, cursor: str | None, limit: int) -> tuple[str, ...]:
-        from prisma import Json
-
-        rows: Final = await self.table.find_many(
-            take=limit,
-            where={
-                "metadata": {"path": [LENS_USER_EXCLUDED], "equals": Json(True)},
-                **({"user_id": {"gt": cursor}} if cursor is not None else {}),
-            },
-            order={"user_id": "asc"},
-        )
-        return tuple(row.user_id for row in rows)
-
-    async def set_lens_privacy_flag(self, flag: str, user_id: str, enabled: bool) -> Mapping[str, JsonValue] | None:
-        if flag not in LENS_USER_PRIVACY_FIELDS:
-            raise ValueError("Unknown Lens user privacy flag.")
-        client: Final = require_attributes(self._connected_client(), _PrismaClientView, "tx")
-        async with client.tx() as transaction:
-            rows: Final = _LENS_FLAG_ROWS.validate_python(
-                await transaction.query_raw(_SET_LENS_PRIVACY_FLAG_SQL, flag, user_id, enabled)
+        rows: Final = _PRIVACY_USER_IDS.validate_python(
+            await self._privacy_writer.query_raw(
+                'SELECT user_id FROM "LiteLLM_LensUserPrivacy" WHERE excluded AND ($1::text IS NULL OR user_id > $1) '
+                "ORDER BY user_id LIMIT $2",
+                cursor,
+                limit,
             )
-        return rows[0]["metadata"] if rows else None
+        )
+        return tuple(row["user_id"] for row in rows)
+
+    async def lens_privacy(self, user_id: str) -> LensUserPrivacy | None:
+        rows: Final = _PRIVACY_ROWS.validate_python(
+            await self._privacy_writer.query_raw(_GET_LENS_PRIVACY_SQL, user_id)
+        )
+        return rows[0] if rows else None
+
+    async def set_lens_privacy(
+        self, user_id: str, *, opted_out: bool | None = None, excluded: bool | None = None
+    ) -> LensUserPrivacy | None:
+        rows: Final = _PRIVACY_ROWS.validate_python(
+            await self._privacy_writer.query_raw(_SET_LENS_PRIVACY_SQL, user_id, opted_out, excluded)
+        )
+        return rows[0] if rows else None
 
     async def resolve_for_auth(
         self,
