@@ -1681,6 +1681,29 @@ async def test_retry_stream_explicit_close_does_not_race_cancelled_reader() -> N
 
 
 @pytest.mark.asyncio
+async def test_retry_stream_concurrent_close_waits_for_cleanup() -> None:
+    body: Final = _RetryBody(block_read=True, block_close=True)
+    async with _retry_handler(body) as (handler, transport):
+        response: Final = await handler.post("https://upstream.test", stream=True)
+        reading: Final = asyncio.create_task(response.aread())
+        await body.read_started.wait()
+        reading.cancel()
+        await body.close_started.wait()
+        closing: Final = asyncio.create_task(response.aclose())
+        try:
+            await anyio.lowlevel.checkpoint()
+            assert not closing.done(), "response close returned while the upstream stream was still closing"
+        finally:
+            body.close_allowed.set()
+            with pytest.raises(asyncio.CancelledError):
+                await reading
+            await closing
+        assert body.closed.is_set()
+        assert transport.closed.is_set()
+        assert body.close_count == transport.close_count == 1
+
+
+@pytest.mark.asyncio
 async def test_cancelled_retry_closes_transport_before_propagating_cancellation() -> None:
     started: Final = asyncio.Event()
     closed: Final = asyncio.Event()
