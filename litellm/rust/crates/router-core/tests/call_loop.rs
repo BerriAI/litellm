@@ -6151,6 +6151,43 @@ async fn a_caller_that_may_not_use_the_matching_wildcard_is_served_by_the_litell
     assert_eq!(served.as_deref().ok(), Some("g1"), "{served:?}");
 }
 
+#[rstest]
+#[case::authorized_exact(&["g1", "o1"], false)]
+#[case::authorized_reserved_wildcard(&["w1", "g1"], true)]
+#[tokio::test]
+async fn a_reserved_wildcard_only_claims_requests_its_caller_can_route(
+    #[case] accessible_ids: &'static [&'static str],
+    #[case] reserved: bool,
+) {
+    let config = serde_json::from_value(json!({
+        "model_list": [
+            {"model_name":"one","litellm_params":{"model":"openai/shared"},"model_info":{"id":"g1"}},
+            {"model_name":"two","litellm_params":{"model":"openai/shared"},"model_info":{"id":"o1"}},
+            {"model_name":"openai/*","litellm_params":{"model":"openai/*"},
+             "model_info":{"id":"w1","ptu_shares":{"another-team":1}}}
+        ]
+    })).unwrap();
+    let host = Arc::new(ScriptedHost {
+        accessible_ids: Some(accessible_ids),
+        ..ScriptedHost::default()
+    });
+    let router = router(config, json!({"num_retries":0}), host);
+    let result = router
+        .call(Op::from("acompletion"), authorizing("openai/shared", false))
+        .await;
+    if reserved {
+        assert!(
+            matches!(result, Err(Error::PtuReserved { .. })),
+            "{result:?}"
+        );
+    } else {
+        assert!(matches!(
+            result.unwrap().deployment_id.as_str(),
+            "g1" | "o1"
+        ));
+    }
+}
+
 #[tokio::test]
 async fn a_fallback_to_another_name_is_not_narrowed_by_the_access_check() {
     let config = serde_json::from_value(json!({

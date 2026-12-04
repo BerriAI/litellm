@@ -438,19 +438,30 @@ impl<H: RouterHost> Call<'_, H> {
         // `_filter_reserved_deployments`: PTU shares keep holders to their share and everyone
         // else to the deployments split into none.
         let (shared, withheld) = crate::ptu::filter_shared(usable, team_id);
-        if withheld && shared.is_empty() {
-            return Err(Error::PtuReserved {
+        let scope = StrategyScope::Default;
+        let ctx = self.context(snapshot, op, request, &resolution.group, name, scope);
+        let hop_to = inputs.requested.as_deref().unwrap_or(name);
+        let fallback_hop = inputs.fallback_hop && hop_to != request.model;
+        let kept = if withheld && shared.is_empty() {
+            let reserved = Error::PtuReserved {
                 model: match resolution.kind {
                     ResolveKind::Id => first_model.unwrap_or_else(|| name.to_owned()),
                     ResolveKind::Wildcard | ResolveKind::SpecificDeployment => name.to_owned(),
                     _ => resolution.group.clone(),
                 },
-            });
-        }
-        let scope = StrategyScope::Default;
-        let ctx = self.context(snapshot, op, request, &resolution.group, name, scope);
-        let hop_to = inputs.requested.as_deref().unwrap_or(name);
-        let kept = if inputs.fallback_hop && hop_to != request.model {
+            };
+            if resolution.kind != ResolveKind::Wildcard
+                || !request.authorize_candidates
+                || fallback_hop
+            {
+                return Err(reserved);
+            }
+            let reserved_candidates = filter_team_based(resolution.deployments.clone(), request)?;
+            match self.authorized(&ctx, reserved_candidates).await {
+                Ok(_) => return Err(reserved),
+                Err(error) => Err(error),
+            }
+        } else if fallback_hop {
             Ok(shared)
         } else {
             self.authorized(&ctx, shared).await
