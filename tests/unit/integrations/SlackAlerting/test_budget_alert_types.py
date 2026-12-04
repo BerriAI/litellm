@@ -6,6 +6,7 @@ from litellm.integrations.SlackAlerting.budget_alert_types import (
     ProjectBudgetAlert,
     SoftBudgetAlert,
     TokenBudgetAlert,
+    get_budget_entity_id,
 )
 from litellm.proxy._types import CallInfo, Litellm_EntityType
 
@@ -126,7 +127,5 @@ class TestTokenBudgetAlert:
     ],
 )
 def test_budget_delivery_identity_uses_the_entity_policy(group: Litellm_EntityType, field: str, expected: str) -> None:
-    from litellm.integrations.SlackAlerting.budget_alert_types import get_budget_entity_id
-
     caller: Final = CallInfo(spend=2, token="calling-key", user_id="member", team_id="calling-team", event_group=group)
     assert get_budget_entity_id(caller.model_copy(update={field: "budget-owner"})) == expected

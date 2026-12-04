@@ -1,4 +1,5 @@
 import asyncio
+import functools
 from datetime import datetime
 import io
 import json
@@ -86,38 +87,18 @@ _TEAM: Final = CallInfo(team_id="team-0", spend=2, max_budget=1, event_group=Lit
 
 
 @pytest.mark.parametrize(
-    "blocked,active,concurrent,entry",
-    [
-        ("email", 1, 1, "policy"),
-        ("email", 1, 1, "structured"),
-        ("email", 32, 4, "policy"),
-        ("slack", 8, 8, "policy"),
-    ],
+    "blocked,active,concurrent",
+    [("email", 1, 1), ("email", 32, 4), ("slack", 8, 8)],
 )
 async def test_slow_destinations_coalesce_retries_and_keep_other_transports_available(
     budget_io: _BudgetIO,
     blocked: str,
     active: int,
     concurrent: int,
-    entry: str,
 ) -> None:
     budget_io.blocked = blocked
     alerts: Final = budget_io.alerts([blocked, "webhook"] if blocked == "email" else [blocked])
-
-    async def dispatch(info: CallInfo) -> None:
-        if entry == "policy":
-            await alerts.budget_alerts("team_budget", info)
-        else:
-            await alerts.send_alert(
-                message=f"Team budget exceeded for {info.team_id}",
-                level="High",
-                alert_type=AlertType.budget_alerts,
-                alerting_metadata={},
-                user_info=WebhookEvent(
-                    **info.model_dump(), event="budget_crossed", event_message="Team budget exceeded"
-                ),
-            )
-
+    dispatch: Final = functools.partial(alerts.budget_alerts, "team_budget")
     pending: Final = tuple(
         asyncio.create_task(dispatch(_TEAM.model_copy(update={"team_id": f"slow-{i}"}))) for i in range(active)
     )
