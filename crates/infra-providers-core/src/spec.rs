@@ -11,6 +11,7 @@ use litellm_domain::usage::UsageSource;
 use litellm_domain::usage::detail::EndpointFamily;
 use litellm_ports::provider::{
     Capabilities, DeploymentView, JobTerminal, ModelFlags, ParamMatrix, Protocol, ProtocolSet,
+    UnsupportedFlags,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -805,13 +806,15 @@ pub struct ParamTable {
     pub allowed_values: BTreeMap<String, Vec<toml::Value>>,
     #[serde(default)]
     pub model_rules: Vec<ParamRule>,
-    /// Narrows or widens the table by what the price catalog says the model can do, after the
-    /// model rules.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub capability_rules: Vec<CapabilityRule>,
+    /// Parameter -> the catalog capability it needs. The parameter is sent when the catalog says
+    /// the model has the capability or does not say; when the catalog states the model lacks it,
+    /// the parameter is unsupported and the deployment's `unsupported_params` policy applies
+    /// (user ruling 2026-12-04).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub requires_capability: BTreeMap<String, CapabilityFlag>,
 }
 
-/// A catalog capability a rule can require.
+/// A catalog capability a parameter can require.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CapabilityFlag {
@@ -823,26 +826,18 @@ pub enum CapabilityFlag {
 }
 
 impl CapabilityFlag {
-    pub fn of(self, flags: ModelFlags) -> bool {
+    /// The catalog states the model lacks this capability (`supports_x: false`); a capability
+    /// the catalog leaves out, or a model it does not list, is not stated unsupported.
+    pub fn stated_unsupported(self, flags: ModelFlags) -> bool {
+        let lacks = flags.unsupported;
         match self {
-            CapabilityFlag::Reasoning => flags.reasoning,
-            CapabilityFlag::ThinkingAlwaysOn => flags.thinking_always_on,
-            CapabilityFlag::AdaptiveThinking => flags.adaptive_thinking,
-            CapabilityFlag::FunctionCalling => flags.function_calling,
-            CapabilityFlag::ResponseSchema => flags.response_schema,
+            CapabilityFlag::Reasoning => lacks.reasoning,
+            CapabilityFlag::ThinkingAlwaysOn => lacks.thinking_always_on,
+            CapabilityFlag::AdaptiveThinking => lacks.adaptive_thinking,
+            CapabilityFlag::FunctionCalling => lacks.function_calling,
+            CapabilityFlag::ResponseSchema => lacks.response_schema,
         }
     }
-}
-
-/// Applies when the model's flags have `requires` set.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CapabilityRule {
-    pub requires: CapabilityFlag,
-    #[serde(default)]
-    pub remove: BTreeSet<String>,
-    #[serde(default)]
-    pub add: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1156,8 +1151,8 @@ pub struct CapabilitiesSpec {
     #[serde(default)]
     pub assistant_prefill: bool,
     /// What a model the price catalog does not list is taken to be able to do: the vendor's
-    /// latest behavior, written by the spec's author. Required when a rule or a hook reads the
-    /// catalog flags.
+    /// latest behavior, written by the spec's author. Required when a hook reads the catalog
+    /// flags.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unknown_model: Option<UnknownModelProfile>,
 }
@@ -1179,6 +1174,7 @@ pub struct UnknownModelProfile {
 }
 
 impl UnknownModelProfile {
+    /// The profile as flags; a model the catalog does not list states nothing unsupported.
     pub fn flags(self) -> ModelFlags {
         ModelFlags {
             reasoning: self.reasoning,
@@ -1186,6 +1182,7 @@ impl UnknownModelProfile {
             adaptive_thinking: self.adaptive_thinking,
             function_calling: self.function_calling,
             response_schema: self.response_schema,
+            unsupported: UnsupportedFlags::default(),
         }
     }
 }
@@ -1319,8 +1316,10 @@ impl ValidatedSpec {
     }
 
     /// The client-facing parameters `model` accepts on `protocol`: the support table plus the
-    /// rename sources and the fixed parameters (the spec overrides their values), then every matching model rule in order, less the deployment's
-    /// `params_remove` (a deployment can only narrow, §7.4.7).
+    /// rename sources and the fixed parameters (the spec overrides their values), then every
+    /// matching model rule in order, less the parameters whose required capability the catalog
+    /// states the model lacks, less the deployment's `params_remove` (a deployment can only
+    /// narrow, §7.4.7).
     pub fn param_matrix(
         &self,
         protocol: SpecProtocol,
@@ -1354,18 +1353,17 @@ impl ValidatedSpec {
                     .cloned()
                     .collect()
             });
-        let capable = table
-            .capability_rules
-            .iter()
-            .filter(|rule| rule.requires.of(flags))
-            .fold(ruled, |set, rule| {
-                set.difference(&rule.remove)
-                    .chain(rule.add.iter())
-                    .cloned()
-                    .collect()
-            });
         ParamMatrix {
-            supported: capable.difference(&d.params_remove).cloned().collect(),
+            supported: ruled
+                .into_iter()
+                .filter(|name| {
+                    table
+                        .requires_capability
+                        .get(name)
+                        .is_none_or(|capability| !capability.stated_unsupported(flags))
+                })
+                .filter(|name| !d.params_remove.contains(name))
+                .collect(),
         }
     }
 
@@ -1581,15 +1579,8 @@ pub enum SpecError {
         protocol: SpecProtocol,
         name: String,
     },
-    #[error("{protocol} capability rule changes nothing")]
-    CapabilityRuleEmpty { protocol: SpecProtocol },
-    #[error("{protocol} capability rule adds `{name}`, which the table already supports")]
-    CapabilityRuleAddsSupported {
-        protocol: SpecProtocol,
-        name: String,
-    },
-    #[error("{protocol} capability rule removes `{name}`, which the table does not support")]
-    CapabilityRuleRemovesUnsupported {
+    #[error("{protocol} requires_capability names `{name}`, which the table does not offer")]
+    RequiredCapabilityNotOffered {
         protocol: SpecProtocol,
         name: String,
     },
