@@ -2455,6 +2455,8 @@ pub(in crate::app) struct StubMessages {
     id: &'static str,
     pub(in crate::app) calls: AtomicUsize,
     pub(in crate::app) seen: Mutex<Vec<litellm_protocol::messages::Request>>,
+    /// The upstream model of the deployment each call went to, in call order.
+    pub(in crate::app) served: Mutex<Vec<String>>,
     pub(in crate::app) scripts: Mutex<VecDeque<Vec<Scripted>>>,
 }
 
@@ -2470,6 +2472,7 @@ impl StubMessages {
             id,
             calls: AtomicUsize::new(0),
             seen: Mutex::default(),
+            served: Mutex::default(),
             scripts: Mutex::default(),
         }
     }
@@ -2542,6 +2545,16 @@ impl litellm_ports::provider::MessagesProvider for StubMessages {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(call.request.clone());
+        self.served
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(
+                litellm_ports::provider::upstream_model_of(
+                    call.deployment.row,
+                    call.deployment.captured_model,
+                )
+                .into_owned(),
+            );
         let script = self
             .scripts
             .lock()

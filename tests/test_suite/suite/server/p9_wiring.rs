@@ -1291,22 +1291,29 @@ async fn policy_keys_outside_their_range_or_unknown_exit_2_with_the_key_path_onl
 #[serial(pg_heavy)]
 async fn search_retry_keys_outside_their_range_or_unknown_exit_2_with_the_key_path_only() {
     let fx = Fixture::new("server_p9_search_check");
-    let cases: [(&str, toml::Value); 6] = [
-        ("search.retry.base_ms", 0.into()),
-        ("search.retry.base_ms", 60_001.into()),
-        ("search.retry.max_ms", 60_001.into()),
-        ("search.retry.per_class.server", 11.into()),
-        ("search.retry.per_class.not_a_class", 1.into()),
-        ("search.retry.attempts", 2.into()),
+    // What the message names: the key's leaf, except for a map key that is not an error class,
+    // which the path reader cannot name (`per_class.?`), so the map's own path and the refusal are.
+    let cases: [(&str, toml::Value, &[&str]); 6] = [
+        ("search.retry.base_ms", 0.into(), &["base_ms"]),
+        ("search.retry.base_ms", 60_001.into(), &["base_ms"]),
+        ("search.retry.max_ms", 60_001.into(), &["max_ms"]),
+        ("search.retry.per_class.server", 11.into(), &["server"]),
+        (
+            "search.retry.per_class.not_a_class",
+            1.into(),
+            &["search.retry.per_class", "unknown variant"],
+        ),
+        ("search.retry.attempts", 2.into(), &["attempts"]),
     ];
-    for (n, (key, value)) in cases.into_iter().enumerate() {
+    for (n, (key, value, named)) in cases.into_iter().enumerate() {
         let (code, stderr) = check_config(
             &format!("server_p9_search_range_{n}"),
             &rag_config(&fx, key, value),
         );
         assert_eq!(code, Some(2), "{key}: {stderr}");
-        let leaf = key.rsplit('.').next().unwrap();
-        assert!(stderr.contains(leaf), "{key}: {stderr}");
+        for part in named {
+            assert!(stderr.contains(part), "{key}: {stderr}");
+        }
     }
     let mut config = fx.config();
     set(&mut config, "search.retry.base_ms", 100.into());

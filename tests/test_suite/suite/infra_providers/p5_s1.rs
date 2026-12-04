@@ -36,7 +36,7 @@ use serde_json::{Value, json};
 use super::p5_services::{adapter, adapter_priced, frozen};
 use super::wire::{SECRET, Target, call, price};
 
-const SERVICES: [(&str, &[&str]); 50] = [
+const SERVICES: [(&str, &[&str]); 55] = [
     ("deepseek", &["search"]),
     ("groq", &["audio_speech", "audio_transcription"]),
     ("nscale", &["images_generate"]),
@@ -77,7 +77,10 @@ const SERVICES: [(&str, &[&str]); 50] = [
     ),
     ("databricks", &["decisions"]),
     ("lm_studio", &["decisions"]),
-    ("openrouter", &["decisions"]),
+    (
+        "openrouter",
+        &["decisions", "images_edit", "images_generate"],
+    ),
     ("perplexity", &["decisions"]),
     ("jina_ai", &["rerank"]),
     ("tavily", &["search"]),
@@ -109,6 +112,20 @@ const SERVICES: [(&str, &[&str]); 50] = [
     ("azure_speech", &["audio_speech"]),
     ("topaz", &["images_variation"]),
     ("stability", &["images_generate"]),
+    (
+        "dashscope",
+        &[
+            "audio_speech",
+            "images_edit",
+            "images_generate",
+            "rerank",
+            "video_create",
+        ],
+    ),
+    ("deepinfra", &["rerank"]),
+    ("huggingface", &["rerank"]),
+    ("minimax", &["audio_speech", "video_create"]),
+    ("tencent", &["images_edit", "images_generate"]),
 ];
 
 fn spec_text(id: &str) -> &'static str {

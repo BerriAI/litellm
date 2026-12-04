@@ -91,21 +91,25 @@ fn the_buckets_are_priced_at_the_cache_rates_of_the_catalog() {
 
 #[test]
 fn a_model_without_a_price_for_a_meter_the_request_uses_has_no_cost() {
-    // gpt-4o has a cache-read price and no cache-write price.
-    let lowered = entry("gpt-4o");
+    // azure/gpt-image-1 prices text input and cache reads, and no text output token. A text cache
+    // write borrows the input price (`Meter::fallback`), so only the output is unpriced.
+    let lowered = entry("azure/gpt-image-1");
     let at = ctx(AT_PEAK);
-    let cost = |observed: Option<u64>| {
+    let cost = |output_tokens: u64| {
         priced_cost(
             &lowered.prices,
             &lowered.adjustments,
-            split_input(1100, 1000, observed),
+            split_input(1100, 1000, None),
             300,
-            10,
+            output_tokens,
             &at,
         )
     };
-    assert!(cost(None).is_none(), "the write cannot be priced");
-    assert!(cost(Some(1000)).is_some(), "a read alone can");
+    assert!(cost(10).is_none(), "the text output cannot be priced");
+    assert!(
+        cost(0).is_some(),
+        "without output, the input, read and write are priced"
+    );
 }
 
 #[test]

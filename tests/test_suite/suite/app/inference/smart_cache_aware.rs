@@ -103,6 +103,11 @@ async fn open(case: &str, tiers: Value, extra: Value) -> (Rig, DeploymentId, Dep
 
 /// What the provider reported for the shared prefix on `deployment`: all of it cached.
 async fn warm(rig: &Rig, deployment: DeploymentId) {
+    warm_by(rig, deployment, 5000).await;
+}
+
+/// What the provider reported for the shared prefix on `deployment`: `cached` tokens of it.
+async fn warm_by(rig: &Rig, deployment: DeploymentId, cached: u64) {
     let now = jiff::Timestamp::now().as_millisecond();
     let scope = ObservationScope {
         org: rig.stack.fx.org,
@@ -119,7 +124,7 @@ async fn warm(rig: &Rig, deployment: DeploymentId) {
             ObservedUsage {
                 input_total: 5100,
                 cache_read: 0,
-                cache_write_5m: 5000,
+                cache_write_5m: cached,
                 cache_write_1h: 0,
             },
             (now - 1000, now),
@@ -146,11 +151,7 @@ async fn served(rig: &Rig) -> String {
         }
         ResponseBody::Complete(_) => panic!("a stream was expected"),
     }
-    let seen = rig.stub_messages_anthropic.seen.lock().unwrap();
-    serde_json::to_value(&seen[0]).unwrap()["model"]
-        .as_str()
-        .unwrap()
-        .to_owned()
+    rig.stub_messages_anthropic.served.lock().unwrap()[0].clone()
 }
 
 /// Every tier but the top on the dear model, the top on the cheaper one.
@@ -218,14 +219,16 @@ async fn another_teams_observation_is_not_read() {
 #[tokio::test]
 async fn a_warm_model_that_is_not_cheaper_does_not_replace_the_placed_one() {
     bounded(async {
-        // The placed model is the cheaper one; the dear one is warm.
+        // The placed model is the cheaper one; the dear one is warm for only a few tokens of the
+        // prefix, so the rest would be written at its higher write rate. (Fully warm, the dear
+        // model is the cheaper one at the catalog's rates: a read is 5e-7 against a 3.75e-6 write.)
         let (rig, dear, _mid) = open(
             "cache_aware_not_cheaper",
             json!({"SIMPLE": "mid", "MEDIUM": "mid", "COMPLEX": "mid", "REASONING": "dear"}),
             json!({}),
         )
         .await;
-        warm(&rig, dear).await;
+        warm_by(&rig, dear, 10).await;
 
         assert_eq!(served(&rig).await, MID);
         rig.close().await;
@@ -274,9 +277,8 @@ async fn a_request_that_is_not_a_single_prefix_keeps_the_placement() {
         if let ResponseBody::Stream(stream) = response.body {
             all_frames(stream).await;
         }
-        let first =
-            serde_json::to_value(&rig.stub_messages_anthropic.seen.lock().unwrap()[0]).unwrap();
-        assert_eq!(first["model"], DEAR);
+        let first = rig.stub_messages_anthropic.served.lock().unwrap()[0].clone();
+        assert_eq!(first, DEAR);
         rig.close().await;
     })
     .await;

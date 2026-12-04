@@ -28,6 +28,8 @@ use super::{
 
 const CONTEXT_WINDOW_CODE: &str = "1261";
 const CONTENT_POLICY_CODE: &str = "1301";
+/// The status of the errors the two named business codes raise in the reference.
+const NAMED_CODE_STATUS: u16 = 400;
 const THINKING: &str = "thinking";
 const DISABLED: &str = "disabled";
 const LOWEST_EFFORT: &str = "low";
@@ -159,8 +161,16 @@ impl CompatQuirks for Zai {
             Some(CONTENT_POLICY_CODE) => Some(UpstreamErrorClass::ContentPolicy),
             _ => None,
         };
+        // The two named codes raise the reference's ContextWindowExceededError and
+        // ContentPolicyViolationError, both 400, whether the code came as a string or a number;
+        // any other code takes the status the reference derives from it.
+        let status = if class.is_some() {
+            NAMED_CODE_STATUS
+        } else {
+            envelope_status(code)
+        };
         Some(BusinessFailure {
-            status: envelope_status(code),
+            status,
             class,
             provider_code: text,
         })
