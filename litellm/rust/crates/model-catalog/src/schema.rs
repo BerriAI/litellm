@@ -44,7 +44,7 @@ struct PriceBlocks {
 #[derive(JsonSchema)]
 #[allow(dead_code)]
 struct ScheduledPriceChange {
-    /// A calendar date (YYYY-MM-DD, read as 00:00 UTC) or a timestamp to the second with Z or a UTC offset (YYYY-MM-DDTHH:MM:SSZ).
+    /// A timestamp to the second with Z or a UTC offset (YYYY-MM-DDTHH:MM:SSZ). A calendar date with no time is refused.
     effective_at: String,
     /// Where the provider announced the change.
     source: Option<String>,
@@ -92,7 +92,7 @@ pub(crate) const FLAT_KEY_PATTERN: &str = concat!(
 /// A leap day in a year that has none passes the pattern, and that entry is never applied.
 const EFFECTIVE_AT_PATTERN: &str = concat!(
     r"^\d{4}-((0[13578]|1[02])-(0[1-9]|[12]\d|3[01])|(0[469]|11)-(0[1-9]|[12]\d|30)|02-(0[1-9]|[12]\d))",
-    r"(T([01]\d|2[0-3]):[0-5]\d:[0-5]\d(Z|[+-]\d{2}:\d{2}))?$",
+    r"T([01]\d|2[0-3]):[0-5]\d:[0-5]\d(Z|[+-]\d{2}:\d{2})$",
 );
 
 /// JSON Schema for one model entry, including registry validation constraints.
@@ -226,14 +226,14 @@ mod tests {
     use crate::wire::FlatKey;
 
     #[rstest]
-    #[case::calendar_date("2026-12-01", true)]
+    #[case::calendar_date("2026-12-01", false)]
     #[case::zulu("2026-12-01T00:00:00Z", true)]
     #[case::offset("2026-12-01T00:00:00-08:00", true)]
-    #[case::leap_day("2028-02-29", true)]
+    #[case::leap_day("2028-02-29T00:00:00Z", true)]
     #[case::no_offset("2026-12-01T00:00:00", false)]
-    #[case::a_day_the_month_lacks("2026-02-30", false)]
-    #[case::month_thirteen("2026-13-01", false)]
-    #[case::day_thirty_one_of_april("2026-04-31", false)]
+    #[case::a_day_the_month_lacks("2026-02-30T00:00:00Z", false)]
+    #[case::month_thirteen("2026-13-01T00:00:00Z", false)]
+    #[case::day_thirty_one_of_april("2026-04-31T00:00:00Z", false)]
     #[case::hour_twenty_five("2026-12-01T25:00:00Z", false)]
     #[case::no_seconds("2026-12-01T00:00Z", false)]
     #[case::words("next tuesday", false)]
@@ -250,22 +250,22 @@ mod tests {
 
     #[rstest]
     #[case::a_price_and_a_block(serde_json::json!({
-        "effective_at": "2026-12-01", "source": "https://example.com", "input_cost_per_token": null,
+        "effective_at": "2026-12-01T00:00:00Z", "source": "https://example.com", "input_cost_per_token": null,
         "tiered_pricing": [{"range": [0, 1000], "input_cost_per_token": 1e-6}]
     }), true)]
-    #[case::a_removed_tier_block(serde_json::json!({"effective_at": "2026-12-01", "tiered_pricing": null}), true)]
+    #[case::a_removed_tier_block(serde_json::json!({"effective_at": "2026-12-01T00:00:00Z", "tiered_pricing": null}), true)]
     #[case::a_removed_search_block(
-        serde_json::json!({"effective_at": "2026-12-01", "search_context_cost_per_query": null}),
+        serde_json::json!({"effective_at": "2026-12-01T00:00:00Z", "search_context_cost_per_query": null}),
         true
     )]
-    #[case::no_price(serde_json::json!({"effective_at": "2026-12-01"}), false)]
+    #[case::no_price(serde_json::json!({"effective_at": "2026-12-01T00:00:00Z"}), false)]
     #[case::a_source_and_no_price(
-        serde_json::json!({"effective_at": "2026-12-01", "source": "https://example.com"}),
+        serde_json::json!({"effective_at": "2026-12-01T00:00:00Z", "source": "https://example.com"}),
         false
     )]
     #[case::no_date(serde_json::json!({"input_cost_per_token": 1e-6}), false)]
-    #[case::not_a_price(serde_json::json!({"effective_at": "2026-12-01", "max_tokens": 5}), false)]
-    #[case::negative_price(serde_json::json!({"effective_at": "2026-12-01", "input_cost_per_token": -1}), false)]
+    #[case::not_a_price(serde_json::json!({"effective_at": "2026-12-01T00:00:00Z", "max_tokens": 5}), false)]
+    #[case::negative_price(serde_json::json!({"effective_at": "2026-12-01T00:00:00Z", "input_cost_per_token": -1}), false)]
     fn the_schema_checks_a_scheduled_entry(#[case] entry: serde_json::Value, #[case] valid: bool) {
         let validator = jsonschema::validator_for(model_entry_json_schema().as_value()).unwrap();
         let row = serde_json::json!({"litellm_provider": "openai", "scheduled_pricing": [entry]});
