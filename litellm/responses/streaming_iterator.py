@@ -26,7 +26,6 @@ from typing import (
 )
 
 import anyio
-import anyio.to_thread
 import httpx
 from openai._streaming import ServerSentEvent, SSEDecoder
 from pydantic import BaseModel, TypeAdapter, ValidationError
@@ -1125,20 +1124,16 @@ class BaseResponsesAPIStreamingIterator:
         if self._failure_handled or self._reading_on_after_consumer_left:
             return
         self._failure_handled = True
-        running_loop: Final = _running_loop()
-        offload_partial_usage: Final = running_loop is not None and litellm.disable_token_counter is True
-        if not offload_partial_usage:
-            self._record_partial_usage_for_failure()
+        self._record_partial_usage_for_failure()
 
         traceback_exception: Final = traceback.format_exc()
         end_time: Final = datetime.now()
+        running_loop: Final = _running_loop()
         if running_loop is not None:
             self._record_pending_logging_task(
                 spawn_logging_task(
                     running_loop,
-                    self._run_failure_handlers_in_order(
-                        exception, traceback_exception, end_time, offload_partial_usage=offload_partial_usage
-                    ),
+                    self._run_failure_handlers_in_order(exception, traceback_exception, end_time),
                     task_name="Responses stream failure logging",
                 )
             )
@@ -1156,15 +1151,8 @@ class BaseResponsesAPIStreamingIterator:
         self._submit_sync_failure_handler(exception, traceback_exception, end_time)
 
     async def _run_failure_handlers_in_order(
-        self, exception: Exception, traceback_exception: str, end_time: datetime, *, offload_partial_usage: bool
+        self, exception: Exception, traceback_exception: str, end_time: datetime
     ) -> None:
-        if offload_partial_usage:
-            try:
-                await anyio.to_thread.run_sync(self._record_partial_usage_for_failure)
-            except Exception as recover_error:  # noqa: BLE001  # best-effort partial usage must not drop failure logs
-                verbose_logger.debug(
-                    "could not recover partial usage for interrupted responses stream: %s", recover_error
-                )
         try:
             await self.logging_obj.async_failure_handler(
                 exception=exception,

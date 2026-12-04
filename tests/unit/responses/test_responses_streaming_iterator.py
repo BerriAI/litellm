@@ -629,27 +629,7 @@ def test_partial_response_on_disconnect_bills_the_relayed_text_at_the_served_ser
     assert partial.usage.total_tokens == partial.usage.input_tokens + partial.usage.output_tokens
 
 
-async def test_async_responses_failure_still_logs_when_offloaded_partial_usage_raises(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def fail_estimate(*_args: object, **_kwargs: object) -> object:  # kwargs-ok: matches the estimator's call form
-        raise RuntimeError("pricing lookup failed")
-
-    monkeypatch.setattr(litellm, "disable_token_counter", True)
-    monkeypatch.setattr(responses_streaming_iterator_module, "_estimate_usage_safely", fail_estimate)
-    recorder: Final = FailureRecorder()
-    monkeypatch.setattr(litellm, "failure_callback", [recorder])
-    monkeypatch.setattr(litellm, "_async_failure_callback", [recorder])
-    logging_obj: Final = _openai_responses_logging_obj()
-    iterator: Final = _live_iterator(logging_obj, upstream=_UpstreamThatTimesOutAfterCreated())
-
-    with pytest.raises(litellm.Timeout):
-        await _ChunkRecorder().drain(iterator)
-
-    assert len(recorder.failure_payloads) == 1
-
-
-def test_native_responses_failure_without_local_counting_bills_zero_tokens_and_the_fixed_margin(
+async def test_native_responses_failure_without_local_counting_bills_zero_tokens_and_the_fixed_margin_before_returning(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(litellm, "disable_token_counter", True)
@@ -659,12 +639,14 @@ def test_native_responses_failure_without_local_counting_bills_zero_tokens_and_t
     iterator._process_chunk(json.dumps(_CREATED_WITH_PRIORITY_TIER))
     iterator._process_chunk(json.dumps(_text_delta("Once upon a time", 1)))
 
-    iterator._record_partial_usage_for_failure()
-
+    iterator._handle_failure(RuntimeError("upstream dropped"))
     recorded: Final[object] = logging_obj.model_call_details.get("combined_usage_object")
+    recorded_cost: Final[object] = logging_obj.model_call_details.get("response_cost")
+    await iterator._await_pending_logging()
+
     assert isinstance(recorded, Usage)
     assert (recorded.prompt_tokens, recorded.completion_tokens) == (0, 0)
-    assert logging_obj.model_call_details.get("response_cost") == pytest.approx(0.001)
+    assert recorded_cost == pytest.approx(0.001)
 
 
 def test_native_responses_disconnect_without_local_counting_bills_zero_tokens_and_the_fixed_margin(
