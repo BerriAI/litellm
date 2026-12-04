@@ -1318,6 +1318,7 @@ class LiteLLMCompletionResponsesConfig:
             item_cache_control=keeps_item_marks,
             client_response_ids=previous_response_client_ids,
             replays_runs_in_order=_replays_runs_in_order(model, provider),
+            keeps_assistant_block_order=_builds_anthropic_request(model, provider),
         )
         chat_completion_session: Final = (
             await lookup(previous_response_id)

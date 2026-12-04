@@ -229,6 +229,7 @@ class ResponsesSessionHandler:
         item_cache_control: bool = False,
         client_response_ids: tuple[str, ...] = (),
         replays_runs_in_order: bool = False,
+        keeps_assistant_block_order: bool = False,
     ) -> ChatCompletionSession:
         """
         Return the chat completion message history for a previous response id
@@ -277,6 +278,7 @@ class ResponsesSessionHandler:
                     chat_completion_message_history=chat_completion_message_history,
                     item_cache_control=item_cache_control,
                     replays_runs_in_order=replays_runs_in_order,
+                    keeps_assistant_block_order=keeps_assistant_block_order,
                 )
             )
 
@@ -314,6 +316,7 @@ class ResponsesSessionHandler:
         ],
         item_cache_control: bool = False,
         replays_runs_in_order: bool = False,
+        keeps_assistant_block_order: bool = False,
     ):
         """
         Extend the chat completion message history with the spend log payload
@@ -353,6 +356,7 @@ class ResponsesSessionHandler:
                     replay_reasoning=True,
                     item_cache_control=item_cache_control,
                     replay_tool_search=True,
+                    keeps_assistant_block_order=keeps_assistant_block_order,
                 )
             )
 
@@ -369,6 +373,7 @@ class ResponsesSessionHandler:
                     replay_reasoning=True,
                     item_cache_control=item_cache_control,
                     replay_tool_search=True,
+                    keeps_assistant_block_order=keeps_assistant_block_order,
                 )
             )
         elif isinstance(_response_output, dict) and _response_output and _response_output != {}:

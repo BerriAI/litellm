@@ -92,8 +92,14 @@ def extend_layout(layout: ThinkingTextLayout, run: LayoutRun) -> ThinkingTextLay
     return (*layout[:-1], merged)
 
 
+def _text_follows_a_tool_call(layout: ThinkingTextLayout) -> bool:
+    return any(isinstance(run, ToolCallRun) and isinstance(after, TextRun) for run, after in pairwise(layout))
+
+
 def interleaved_layout(runs: Iterable[LayoutRun]) -> ThinkingTextLayout | None:
     layout: Final[ThinkingTextLayout] = reduce(extend_layout, runs, ())
+    if _text_follows_a_tool_call(layout):
+        return layout
     first_thinking: Final = next((index for index, run in enumerate(layout) if isinstance(run, ThinkingRun)), None)
     if first_thinking is None:
         return layout if any(isinstance(run, SearchRun) for run in layout) else None
@@ -223,7 +229,10 @@ def _assembled_message_may_split(response: object) -> bool:
     choices: Final = as_object_list(_field(response, "choices"))
     message: Final = _field(choices[0], "message") if choices else None
     return bool(
-        _field(message, "reasoning_content") or _field(message, "thinking_blocks") or _hosted_tool_call_ids(message)
+        _field(message, "reasoning_content")
+        or _field(message, "thinking_blocks")
+        or _hosted_tool_call_ids(message)
+        or (_field(message, "tool_calls") and _field(message, "content"))
     )
 
 

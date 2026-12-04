@@ -1315,6 +1315,8 @@ _INTERLEAVED_TURNS: Final = pytest.mark.parametrize(
         (_STORY_WEATHER_CALL, _TWIST_THINKING, _SECOND_WEATHER_CALL),
         (_FIRST_THINKING, _FIRST_TEXT, _STORY_WEATHER_CALL, _TWIST_THINKING, _TWIST_TEXT),
         (_FIRST_THINKING, _FIRST_TEXT, _STORY_WEATHER_CALL, _TWIST_TEXT, _TWIST_THINKING, _SECOND_WEATHER_CALL),
+        (_FIRST_THINKING, _FIRST_TEXT, _STORY_WEATHER_CALL, _TWIST_TEXT),
+        (_FIRST_TEXT, _STORY_WEATHER_CALL, _TWIST_TEXT),
         (_FIRST_TEXT, _TWIST_THINKING, _TWIST_TEXT),
         (_FIRST_THINKING, _CITED_FIRST_TEXT, _TWIST_THINKING, _TWIST_TEXT),
         (_FIRST_THINKING, _FIRST_TEXT, _STORY_SEARCH, _STORY_SEARCH_RESULT, _TWIST_THINKING, _SEARCH_CITED_TWIST_TEXT),
@@ -1343,6 +1345,8 @@ _INTERLEAVED_TURNS: Final = pytest.mark.parametrize(
         "tool_call_first",
         "tool_call_between_runs",
         "text_between_tool_calls",
+        "text_after_tool_call_without_more_thinking",
+        "text_after_tool_call_without_thinking",
         "text_first",
         "cited_text",
         "text_search_thinking",
@@ -1903,6 +1907,39 @@ async def test_previous_response_id_sends_a_stored_interleaved_turn_back_in_its_
         )
 
     assert _sent_assistant_content(route) == list(map(_without_citations, content))
+
+
+@_INTERLEAVED_TURNS
+@pytest.mark.asyncio
+async def test_previous_response_id_sends_claude_items_a_stored_turn_resent_back_in_their_original_order(
+    respx_mock: respx.MockRouter, content: Sequence[Mapping[str, object]]
+) -> None:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        side_effect=[
+            httpx.Response(200, json=_story_turn(content)),
+            httpx.Response(200, json=_story_turn(content)),
+            _anthropic_message({"type": "text", "text": "The Mark"}),
+        ]
+    )
+    output: Final = _first_story_turn(stream=False)
+    stored_turn: Final = {
+        **_stored_story_turn(content, stream=False),
+        "proxy_server_request": {"model": _MODEL, "input": _replayed_story(output), "tools": [_STORY_WEATHER_TOOL]},
+    }
+
+    with patch("litellm.proxy.proxy_server.prisma_client", _FakePrismaClient([stored_turn])):
+        await litellm.aresponses(
+            model=_MODEL,
+            previous_response_id="chatcmpl-story-turn",
+            input=list(_STORY_FOLLOW_UP),
+            tools=[_STORY_WEATHER_TOOL],
+            api_key="mock_api_key",
+            client=AsyncHTTPHandler(transport=httpx.AsyncHTTPTransport()),
+        )
+
+    assert [_hosted_search_as_call_id(block) for block in _sent_assistant_content(route)] == [
+        _resent_from_output(block) for block in content if block["type"] != "web_search_tool_result"
+    ]
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
