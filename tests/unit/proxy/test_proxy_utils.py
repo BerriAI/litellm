@@ -4,9 +4,10 @@ from collections.abc import AsyncIterator, Awaitable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import datetime, timedelta
 from types import SimpleNamespace
-from typing import Any, Dict, Final, List, Optional, TypeAlias, Union
+from typing import TYPE_CHECKING, Any, Dict, Final, List, Optional, TypeAlias, Union
 from unittest.mock import Mock
 
+import httpx
 import pytest
 from fastapi import HTTPException, Request
 from starlette.datastructures import State
@@ -33,6 +34,9 @@ from litellm.proxy.litellm_pre_call_utils import (
 )
 from litellm.router import Router
 from pydantic import ValidationError
+
+if TYPE_CHECKING:
+    from prisma.types import HttpConfig
 
 pytestmark = pytest.mark.xdist_group("proxy_heavy")
 
@@ -4249,11 +4253,11 @@ async def test_a_metadata_write_waits_out_a_row_lock_longer_than_the_default_tra
     assert [json.loads(upsert["update"]["metadata"]) for upsert in db.upserts] == [{"owner": "platform"}]
 
 
-def _team_metadata_write(db: _RowLockedDb) -> Awaitable[object]:
+def _team_metadata_write(client: PrismaClient) -> Awaitable[object]:
     from litellm.repositories import budget_limits_repository
 
     return budget_limits_repository.write_preserving_reset_record(
-        _client_on(db),
+        client,
         "LiteLLM_TeamTable",
         "team-1",
         {"metadata": json.dumps({"owner": "platform"})},
@@ -4279,7 +4283,7 @@ async def test_a_metadata_write_waits_for_a_pooled_connection_as_long_as_a_stand
     monkeypatch.setenv("DATABASE_URL", database_url)
     db: Final = _RowLockedDb("litellm_teamtable", lock_held_for=timedelta(0), pool_busy_for=pool_busy_for)
 
-    assert await _team_metadata_write(db) == {"team_id": "team-1"}
+    assert await _team_metadata_write(_client_on(db)) == {"team_id": "team-1"}
     assert [json.loads(upsert["update"]["metadata"]) for upsert in db.upserts] == [{"owner": "platform"}]
 
 
@@ -4304,7 +4308,51 @@ async def test_a_metadata_write_gives_up_on_a_busy_pool_when_a_standalone_write_
     db: Final = _RowLockedDb("litellm_teamtable", lock_held_for=timedelta(0), pool_busy_for=pool_busy_for)
 
     with pytest.raises(_TransactionExpired):
-        await _team_metadata_write(db)
+        await _team_metadata_write(_client_on(db))
+    assert db.upserts == []
+
+
+def _client_with_http(monkeypatch: pytest.MonkeyPatch, http_client: "HttpConfig", db: _RowLockedDb) -> PrismaClient:
+    monkeypatch.delenv("DATABASE_URL_READ_REPLICA", raising=False)
+    client: Final = PrismaClient(database_url="mock://test", proxy_logging_obj=MagicMock(), http_client=http_client)
+    client.db = db
+    return client
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "http_client",
+    [
+        pytest.param({"timeout": 60}, id="seconds"),
+        pytest.param({"timeout": httpx.Timeout(60)}, id="httpx timeout"),
+    ],
+)
+async def test_a_metadata_write_waits_for_its_row_lock_as_long_as_the_clients_http_timeout(
+    monkeypatch: pytest.MonkeyPatch, http_client: "HttpConfig"
+):
+    db: Final = _RowLockedDb("litellm_teamtable", lock_held_for=timedelta(seconds=45))
+
+    assert await _team_metadata_write(_client_with_http(monkeypatch, http_client, db)) == {"team_id": "team-1"}
+    assert len(db.upserts) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "http_client",
+    [
+        pytest.param({"timeout": None}, id="disabled"),
+        pytest.param({"timeout": httpx.Timeout(30, read=None)}, id="disabled read"),
+        pytest.param({"timeout": float("inf")}, id="infinite"),
+        pytest.param({"timeout": 1e300}, id="too long to represent"),
+    ],
+)
+async def test_a_client_without_a_finite_http_timeout_keeps_the_default_statement_bound(
+    monkeypatch: pytest.MonkeyPatch, http_client: "HttpConfig"
+):
+    db: Final = _RowLockedDb("litellm_teamtable", lock_held_for=timedelta(seconds=45))
+
+    with pytest.raises(_TransactionExpired):
+        await _team_metadata_write(_client_with_http(monkeypatch, http_client, db))
     assert db.upserts == []
 
 

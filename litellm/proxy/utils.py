@@ -6287,19 +6287,24 @@ _PRISMA_HTTP_STATEMENT_TIMEOUT: Final = timedelta(seconds=30)
 # How long Prisma's engine waits for a pooled connection when the URL sets no pool_timeout (Prisma connection URL
 # reference, read 2026-12-04).
 _PRISMA_DEFAULT_POOL_TIMEOUT: Final = timedelta(seconds=10)
+_LONGEST_STATEMENT_TIMEOUT: Final = timedelta.max - _STATEMENT_TIMEOUT_TRANSACTION_GRACE
 
 
 def _http_statement_timeout(http_client: "HttpConfig | None") -> timedelta:
-    configured: Final = (http_client or {}).get("timeout")
-    if isinstance(configured, httpx.Timeout) and configured.read is not None and configured.read > 0:
-        return timedelta(seconds=configured.read)
-    if isinstance(configured, (int, float)) and not isinstance(configured, bool) and configured > 0:
-        return timedelta(seconds=configured)
-    return _PRISMA_HTTP_STATEMENT_TIMEOUT
+    """The read timeout the client's HttpConfig gives each statement. A disabled or unrepresentable one falls back to
+    the default, since an interactive transaction needs a finite timeout."""
+    if http_client is None or "timeout" not in http_client:
+        return _PRISMA_HTTP_STATEMENT_TIMEOUT
+    configured: Final = http_client["timeout"]
+    seconds: Final = configured.read if isinstance(configured, httpx.Timeout) else configured
+    if seconds is None or not math.isfinite(seconds) or not 0 < seconds < _LONGEST_STATEMENT_TIMEOUT.total_seconds():
+        return _PRISMA_HTTP_STATEMENT_TIMEOUT
+    return timedelta(seconds=seconds)
 
 
 def _pool_timeout(database_url: str | None) -> timedelta | None:
-    """The URL's pool_timeout, Prisma's default when it sets none, or None when 0 turns the limit off."""
+    """The URL's pool_timeout, Prisma's default when it sets none, or None when 0 turns the limit off or it is too long
+    to represent."""
     raw: Final = str(connection_params_from_url(database_url).get("pool_timeout", "")) if database_url else ""
     try:
         seconds: Final = float(raw)
@@ -6307,7 +6312,7 @@ def _pool_timeout(database_url: str | None) -> timedelta | None:
         return _PRISMA_DEFAULT_POOL_TIMEOUT
     if not math.isfinite(seconds) or seconds < 0:
         return _PRISMA_DEFAULT_POOL_TIMEOUT
-    return None if seconds == 0 else timedelta(seconds=seconds)
+    return None if seconds == 0 or seconds >= _LONGEST_STATEMENT_TIMEOUT.total_seconds() else timedelta(seconds=seconds)
 
 
 def reset_record_transaction_limits(
