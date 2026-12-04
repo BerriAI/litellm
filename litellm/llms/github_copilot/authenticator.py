@@ -99,7 +99,11 @@ def _api_base_cache_key(access_token: str, endpoints: "GithubHostEndpoints") -> 
 
 async def _alookup_api_base(access_token: str, endpoints: "GithubHostEndpoints") -> str | None:
     """Run the lookup in a worker thread, sharing one unfinished lookup between the calls waiting on the same login."""
-    lookup_key: Final = (id(asyncio.get_running_loop()), _api_base_cache_key(access_token, endpoints))
+    cache_key: Final = _api_base_cache_key(access_token, endpoints)
+    cached_api_base: Final[object] = _COPILOT_API_BASE_CACHE.get_cache(cache_key)
+    if isinstance(cached_api_base, str):
+        return cached_api_base
+    lookup_key: Final = (id(asyncio.get_running_loop()), cache_key)
     unfinished: Final = _UNFINISHED_API_BASE_LOOKUPS.get(lookup_key)
     if unfinished is not None:
         return await asyncio.shield(unfinished)

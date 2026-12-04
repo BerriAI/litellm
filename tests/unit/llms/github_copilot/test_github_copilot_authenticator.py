@@ -514,6 +514,50 @@ async def test_async_call_that_never_reads_the_shared_login_endpoint_skips_the_l
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("explicit_base", ["api_base", "base_url"])
+async def test_async_messages_call_looks_up_the_endpoint_off_the_event_loop_even_with_an_explicit_base(
+    logged_in_token_dir: tuple[Path, str], explicit_base: str
+) -> None:
+    loop_thread: Final = threading.current_thread()
+    lookup_threads: Final[list[threading.Thread]] = []
+
+    def lookup(_request: httpx.Request) -> httpx.Response:
+        lookup_threads.append(threading.current_thread())
+        return httpx.Response(200, json={"endpoints": {"api": TENANT_API}})
+
+    with respx.mock(assert_all_called=True) as router:
+        _ = router.get(COPILOT_USER_URL).mock(side_effect=lookup)
+        async with github_copilot_shared_login_api_base(
+            {explicit_base: "https://copilot.example.com"}, "github_copilot/claude-sonnet-4", "anthropic_messages"
+        ):
+            assert Authenticator().get_api_base() == TENANT_API
+
+    assert len(lookup_threads) == 1
+    assert loop_thread not in lookup_threads, "the messages call ran the GitHub lookup on the event loop"
+
+
+@pytest.mark.asyncio
+async def test_async_call_with_a_remembered_endpoint_does_not_wait_on_a_worker_thread(
+    logged_in_token_dir: tuple[Path, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with respx.mock(assert_all_called=True) as router:
+        route: Final = router.get(COPILOT_USER_URL).mock(
+            return_value=httpx.Response(200, json={"endpoints": {"api": TENANT_API}})
+        )
+        async with github_copilot_shared_login_api_base({}, "github_copilot/gpt-4o"):
+            pass
+
+        async def no_worker_thread(*_args: object) -> None:
+            raise AssertionError("a remembered endpoint was read through a worker thread")
+
+        monkeypatch.setattr(asyncio, "to_thread", no_worker_thread)
+        async with github_copilot_shared_login_api_base({}, "github_copilot/gpt-4o"):
+            assert Authenticator().get_api_base() == TENANT_API
+
+    assert route.call_count == 1
+
+
+@pytest.mark.asyncio
 async def test_async_failed_shared_login_lookup_is_not_repeated_on_the_event_loop(
     logged_in_token_dir: tuple[Path, str],
 ) -> None:

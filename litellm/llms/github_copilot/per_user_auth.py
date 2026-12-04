@@ -879,7 +879,11 @@ def attach_github_copilot_user_session(
     _strip_caller_authorization(kwargs)
 
 
-def _uses_shared_login_endpoint_lookup(kwargs: Mapping[str, object], model: object) -> bool:
+# /v1/messages ignores a caller-supplied api_base so the Copilot token never goes to a caller-chosen URL
+_ANTHROPIC_MESSAGES_CALL_TYPE: Final = "anthropic_messages"
+
+
+def _uses_shared_login_endpoint_lookup(kwargs: Mapping[str, object], model: object, call_type: str | None) -> bool:
     from .app_auth import app_config
 
     is_github_copilot: Final = kwargs.get("custom_llm_provider") == _LLM_PROVIDER or (
@@ -887,8 +891,7 @@ def _uses_shared_login_endpoint_lookup(kwargs: Mapping[str, object], model: obje
     )
     return (
         is_github_copilot
-        and not kwargs.get("api_base")
-        and not kwargs.get("base_url")
+        and (call_type == _ANTHROPIC_MESSAGES_CALL_TYPE or not (kwargs.get("api_base") or kwargs.get("base_url")))
         and app_config(kwargs) is None
         and not github_copilot_auth_mode(
             kwargs.get("litellm_credential_name"), kwargs.get(GITHUB_COPILOT_AUTH_TYPE_KEY)
@@ -898,10 +901,10 @@ def _uses_shared_login_endpoint_lookup(kwargs: Mapping[str, object], model: obje
 
 @asynccontextmanager
 async def github_copilot_shared_login_api_base(
-    kwargs: Mapping[str, object], model: object
+    kwargs: Mapping[str, object], model: object, call_type: str | None = None
 ) -> AsyncGenerator[None, None]:
     """Resolve the shared login's Copilot endpoint off the event loop for the enclosed call."""
-    if not _uses_shared_login_endpoint_lookup(kwargs, model if model is not None else kwargs.get("model")):
+    if not _uses_shared_login_endpoint_lookup(kwargs, model if model is not None else kwargs.get("model"), call_type):
         yield
         return
     from .authenticator import Authenticator

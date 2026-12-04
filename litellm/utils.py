@@ -2942,7 +2942,7 @@ def client(original_function):
                 else kwargs
             )
             try:
-                async with github_copilot_shared_login_api_base(kwargs, model):  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
+                async with github_copilot_shared_login_api_base(kwargs, model, call_type):  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
                     result = await original_function(*args, **call_kwargs)
             except Exception as deployment_error:
                 _deployment_call_end_time = datetime.datetime.now()  # noqa: DTZ005  # matches the naive datetimes this whole function already times start_time/end_time with
@@ -3122,7 +3122,7 @@ def client(original_function):
                 from litellm.llms.github_copilot.per_user_auth import github_copilot_shared_login_api_base as pinned
 
                 retry_model: Final = retry_kwargs.get("model", retry_args[0] if retry_args else None)
-                async with pinned(retry_kwargs, retry_model):
+                async with pinned(retry_kwargs, retry_model, retry_call_type):
                     return await original_function(*retry_args, **retry_kwargs)  # pyright: ignore[reportUnknownVariableType]  # original_function is the untyped wrapped callable
 
             num_retries, kwargs = _get_wrapper_num_retries(kwargs=kwargs, exception=e)
