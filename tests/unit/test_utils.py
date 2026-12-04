@@ -1173,6 +1173,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
                     "guardrail",
                     "image_generation",
                     "video_generation",
+                    "3d_generation",
                     "moderation",
                     "rerank",
                     "realtime",
