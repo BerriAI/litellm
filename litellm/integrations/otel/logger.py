@@ -844,7 +844,11 @@ class OpenTelemetryV2(CustomLogger):
         return self.config.emit_background_service_spans if override is None else override
 
     def _drops_service_span(self, parent_context: Context) -> bool:
-        return not self.emits_background_service_spans and not is_recordable_span(get_current_span(parent_context))
+        return (
+            not self.emits_background_service_spans
+            and not request_traces_excluded()
+            and not is_recordable_span(get_current_span(parent_context))
+        )
 
     @contextmanager
     def start_background_job_span(self, job: str, start_time: float | None = None) -> "Generator[None]":

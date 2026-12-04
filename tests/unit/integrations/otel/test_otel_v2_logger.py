@@ -58,6 +58,7 @@ from litellm.integrations.otel.model.spans import (  # noqa: E402
 from litellm.integrations.otel.model.utils import to_ns, to_seconds  # noqa: E402
 from litellm.integrations.otel.plumbing import providers  # noqa: E402
 from litellm.integrations.otel.plumbing.context import (  # noqa: E402
+    request_trace_scope,
     reset_mcp_message_trace_carrier,
     reset_mcp_message_transport_span,
     set_mcp_message_trace_carrier,
@@ -2719,15 +2720,20 @@ def test_disabled_background_service_spans_drop_service_calls_detached_from_thei
     assert [s.name for s in exporter.get_finished_spans()] == [LITELLM_PROXY_REQUEST_SPAN_NAME]
 
 
-def test_disabled_background_service_spans_drop_the_post_response_cache_write_but_keep_request_cache_reads() -> None:
+@pytest.mark.parametrize("write_fails", [False, True])
+def test_disabled_background_service_spans_drop_the_post_response_cache_write_but_keep_request_cache_reads(
+    write_fails: bool,
+) -> None:
     logger, exporter = _logger_without_background_service_spans()
     server: Final = _service_parent(logger)
 
     async def _write_task() -> None:
+        payload: Final = _ServicePayload("redis", "async_set_cache", target="llm_response")
         with logger.start_phase_span("cache.set llm_response"):
-            await logger.async_service_success_hook(
-                payload=_ServicePayload("redis", "async_set_cache", target="llm_response"),
-                parent_otel_span=server,
+            await (
+                logger.async_service_failure_hook(payload=payload, error="redis down", parent_otel_span=server)
+                if write_fails
+                else logger.async_service_success_hook(payload=payload, parent_otel_span=server)
             )
 
     async def _request() -> None:
@@ -2796,6 +2802,19 @@ def test_disabled_background_service_spans_drop_phases_with_no_parent_and_their_
                 )
 
     asyncio.run(_sdk_call())
+    assert exporter.get_finished_spans() == ()
+
+
+@pytest.mark.parametrize("emit_background_service_spans", [True, False])
+def test_a_route_excluded_from_tracing_still_anchors_its_request_trace_id(emit_background_service_spans: bool) -> None:
+    logger, exporter = _logger(
+        config=OpenTelemetryV2Config(exporter="in_memory", emit_background_service_spans=emit_background_service_spans)
+    )
+
+    with request_trace_scope(True), logger.start_phase_span("auth /v1/chat/completions"):
+        anchored: Final = logger.create_litellm_proxy_request_started_span(start_time=datetime.now(), headers=None)
+
+    assert anchored is not None and anchored.get_span_context().is_valid
     assert exporter.get_finished_spans() == ()
 
 
