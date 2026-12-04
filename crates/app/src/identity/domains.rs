@@ -245,10 +245,17 @@ where
             .await?)
     }
 
-    /// Frees the domain; platform administrators only.
+    /// Frees the domain. A pending claim is withdrawn by whoever may open claims for its
+    /// organization (the organization's own admin, or a platform administrator); a verified claim
+    /// is a proof the platform stands behind, so only platform administrators revoke it.
     pub async fn revoke(&self, actor: &Actor, id: EmailDomainClaimId) -> Result<(), DomainsError> {
-        let row = self.row(actor, Action::ApproveEmailDomain, id).await?;
-        permit(actor, Action::ApproveEmailDomain, &org_target(row.org))?;
+        let write = Action::Write(AdminResource::EmailDomains);
+        let row = self.row(actor, write, id).await?;
+        let action = match row.status {
+            ClaimStatus::Pending => write,
+            ClaimStatus::Verified | ClaimStatus::Revoked => Action::ApproveEmailDomain,
+        };
+        permit(actor, action, &org_target(row.org))?;
         Ok(self.repo.revoke(&self.audit(actor), id).await?)
     }
 

@@ -324,7 +324,9 @@ pub enum OwnerReach {
 /// - `GatedConfigs`: `org` = the row's `owner_org`, `None` for global rows (org admins cannot see
 ///   them)
 /// - `DebugLogin`: platform_admin only, independent of the Target
-/// - email-domain revoke uses `ApproveEmailDomain`; merges only go through `authorize_merge`
+/// - email-domain revoke of a verified claim uses `ApproveEmailDomain`, of a pending claim
+///   `Write(EmailDomains)` (the organization's own admin may withdraw it); merges only go through
+///   `authorize_merge`
 /// - `OwnerReach::` literals appear only in `crates/domain` and tests; app code always calls this
 ///
 /// A Target without `owner_reach` is denied for org admins on these resources, for reads and

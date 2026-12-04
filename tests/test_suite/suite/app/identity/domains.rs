@@ -576,6 +576,64 @@ async fn domain_is_claimable_by_only_one_org() {
 }
 
 #[tokio::test]
+async fn an_org_admin_withdraws_its_own_pending_claim_and_nothing_else() {
+    bounded(async {
+        let rig = Rig::new("domains_withdraw").await;
+        let (a, b) = (rig.fx.org, rig.org("beta").await);
+        let (_, admin_a) = rig.org_admin(a).await;
+        let (_, admin_b) = rig.org_admin(b).await;
+
+        let own = rig
+            .domains
+            .claim(&admin_a, a, "withdraw.example")
+            .await
+            .unwrap();
+        assert_eq!(
+            rig.domains.revoke(&admin_b, own.id).await.unwrap_err(),
+            DomainsError::Forbidden,
+            "another organization's admin cannot withdraw the claim"
+        );
+        assert_eq!(rig.claim_state(own.id).await.0, "pending");
+        assert_eq!(rig.audits("email_domain.revoke").await, 0);
+
+        rig.domains.revoke(&admin_a, own.id).await.unwrap();
+        assert_eq!(rig.claim_state(own.id).await.0, "revoked");
+        assert_eq!(rig.audits("email_domain.revoke").await, 1);
+        assert_eq!(
+            rig.domains.revoke(&admin_a, own.id).await.unwrap_err(),
+            DomainsError::Forbidden,
+            "a revoked claim is nobody's to withdraw but the platform's"
+        );
+        rig.domains
+            .claim(&admin_b, b, "withdraw.example")
+            .await
+            .expect("the withdrawn claim freed the domain");
+
+        let verified = rig
+            .domains
+            .claim(&admin_a, a, "verified.example")
+            .await
+            .unwrap();
+        rig.domains.approve(rig.root(), verified.id).await.unwrap();
+        assert_eq!(
+            rig.domains.revoke(&admin_a, verified.id).await.unwrap_err(),
+            DomainsError::Forbidden,
+            "a verified claim is revoked by the platform only"
+        );
+        assert_eq!(rig.claim_state(verified.id).await.0, "verified");
+
+        let pending = rig
+            .domains
+            .claim(&admin_a, a, "platform-withdraws.example")
+            .await
+            .unwrap();
+        rig.domains.revoke(rig.root(), pending.id).await.unwrap();
+        assert_eq!(rig.claim_state(pending.id).await.0, "revoked");
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn concurrent_claims_have_one_winner() {
     bounded(async {
         let rig = Rig::new("domains_race").await;

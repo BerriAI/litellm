@@ -811,7 +811,7 @@ fn owner_reach_from_grants() {
 }
 
 #[test]
-fn email_domain_revoke_is_platform_admin_only() {
+fn email_domain_revoke_of_a_verified_claim_is_platform_admin_only() {
     let claim = target(At::OwnOrg, false);
     assert_eq!(
         authorize(
