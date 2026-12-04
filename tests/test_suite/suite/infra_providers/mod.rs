@@ -43,6 +43,7 @@ mod p5_spec_loader;
 mod reducto;
 mod rerank_services;
 mod soniox;
+mod soniox_realtime;
 mod spec;
 mod vendor_media_services;
 mod video_tasks;

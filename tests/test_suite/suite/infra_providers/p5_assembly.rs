@@ -26,7 +26,7 @@ use litellm_ports::provider::{
 
 use super::wire::{FixedClock, RealCatalog, ScriptedDialer, Ulids, http, loopback};
 
-fn compat_deps() -> CompatDeps {
+pub(super) fn compat_deps() -> CompatDeps {
     CompatDeps {
         http: http(),
         global_policy: loopback(),
@@ -155,7 +155,7 @@ fn every_family(specs: &SpecSet) -> Vec<ProviderPorts> {
     .concat()
 }
 
-fn builtin_specs() -> SpecSet {
+pub(super) fn builtin_specs() -> SpecSet {
     SpecSet::builtin(&builtin_names(), &litellm_infra_providers_openai::QUIRKS).unwrap()
 }
 
