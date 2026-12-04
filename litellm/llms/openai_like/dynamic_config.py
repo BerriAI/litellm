@@ -202,6 +202,10 @@ class MapsAllowedResponsesParams(ABC):
         return params
 
 
+def _with_model_api_path(api_base: str, api_path: str | None) -> str:
+    return api_base if api_path is None else ensure_api_route(api_base, api_path)
+
+
 def create_config_class(provider: SimpleProviderConfig):
     """Generate config class dynamically from JSON configuration"""
 
@@ -295,7 +299,7 @@ def create_config_class(provider: SimpleProviderConfig):
                 or provider.default_base_url(model)
             )
             resolved_key: Final = api_key or provider.api_key_from(get_secret_str)
-            return resolved_base, resolved_key
+            return _with_model_api_path(resolved_base, provider.api_path_for(model)), resolved_key
 
         def get_complete_url(
             self,
@@ -307,7 +311,10 @@ def create_config_class(provider: SimpleProviderConfig):
             stream: bool | None = None,
         ) -> str:
             """Build complete URL for the API endpoint"""
-            return ensure_api_route(api_base or provider.default_base_url(model), "chat/completions")
+            return ensure_api_route(
+                _with_model_api_path(api_base or provider.default_base_url(model), provider.api_path_for(model)),
+                "chat/completions",
+            )
 
         def get_supported_openai_params(self, model: str) -> list[str]:
             """Get supported OpenAI params, excluding tool-related params for models

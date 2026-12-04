@@ -88,8 +88,8 @@
   },
   "gnani": {
     "base_url": "https://api.vachana.ai",
-    "model_base_urls": {
-      "evon-v3.5": "https://api.vachana.ai/v1"
+    "model_api_paths": {
+      "evon-v3.5": "v1"
     },
     "api_key_env": "GNANI_API_KEY",
     "api_base_env": "GNANI_API_BASE"

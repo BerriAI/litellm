@@ -1974,7 +1974,7 @@
         "key": "api_base",
         "label": "API Base",
         "placeholder": "https://api.vachana.ai",
-        "tooltip": "Leave blank to use the model's default. For a custom Evon chat deployment, include the /v1 base path.",
+        "tooltip": "Gnani API host. LiteLLM adds each service's path, such as /v1 for Evon chat and /stt/v3 for Prisma transcription.",
         "required": false,
         "field_type": "text",
         "options": null,

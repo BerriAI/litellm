@@ -166,6 +166,20 @@ When some models are served at a different base URL than the rest, list them und
 }
 ```
 
+When the provider's `api_base_env` or a deployment's `api_base` names a host shared with non-chat routes, list the path each chat model needs under `model_api_paths`. LiteLLM adds it to whichever base wins, unless that base already ends with it, so `https://api.example.com` and `https://api.example.com/v1` both resolve to `https://api.example.com/v1`:
+
+```json
+{
+  "your_provider": {
+    "base_url": "https://api.example.com",
+    "api_base_env": "YOUR_PROVIDER_API_BASE",
+    "model_api_paths": {
+      "chat-model": "v1"
+    }
+  }
+}
+```
+
 When only some models need a `special_handling` flag, set it under `model_special_handling`. A model's flags override the provider's:
 
 ```json
