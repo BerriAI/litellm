@@ -51,7 +51,14 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from datetime import datetime, timezone
 from functools import lru_cache, partial
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypeVar, cast  # noqa: TID251  # entries as a caller wrote them
+from typing import (  # noqa: TID251  # entries as a caller wrote them
+    TYPE_CHECKING,
+    Final,
+    Literal,
+    TypeAlias,
+    TypeVar,
+    cast,
+)
 
 from pydantic import BaseModel, TypeAdapter
 
