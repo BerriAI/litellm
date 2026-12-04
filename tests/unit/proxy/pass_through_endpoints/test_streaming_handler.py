@@ -531,9 +531,16 @@ async def test_gemini_json_array_pass_through_stream_cut_after_its_finish_ends_w
         pytest.param((_gemini_candidates_event(None), _gemini_candidates_event("STOP")[:-2]), id="finish-unterminated"),
         pytest.param((_GEMINI_JSON_ARRAY_OPEN,), id="json-array-before-any-finish"),
         pytest.param((_GEMINI_JSON_ARRAY_OPEN, _GEMINI_JSON_ARRAY_FINISH[:-3]), id="json-array-finish-item-cut"),
+        pytest.param(
+            (_GEMINI_JSON_ARRAY_OPEN, _GEMINI_JSON_ARRAY_FINISH, b"\n,"), id="json-array-cut-after-separator"
+        ),
+        pytest.param(
+            (_GEMINI_JSON_ARRAY_OPEN, _GEMINI_JSON_ARRAY_FINISH, b'\n,\r\n{"candidates": ['),
+            id="json-array-cut-inside-later-item",
+        ),
     ),
 )
-async def test_gemini_pass_through_stream_cut_before_every_candidate_finishes_still_raises(
+async def test_gemini_pass_through_stream_cut_before_it_can_end_cleanly_still_raises(
     endpoint_type: EndpointType, events: tuple[bytes, ...]
 ) -> None:
     logged: Final[list[bytes]] = []

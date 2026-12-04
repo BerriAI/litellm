@@ -162,7 +162,8 @@ class PassThroughStreamingHandler:
                 yield chunk
         except UPSTREAM_CONNECTION_LOST as e:
             relayed_stream: Final = b"".join(relayed)
-            if not every_candidate_finished(relayed_stream):
+            closing: Final = unclosed_json_array_end(relayed_stream)
+            if closing is None or not every_candidate_finished(relayed_stream):
                 raise
             verbose_proxy_logger.warning(
                 "%s pass-through stream lost its upstream connection after every candidate finished, "
@@ -171,7 +172,6 @@ class PassThroughStreamingHandler:
                 type(e).__name__,
                 e,
             )
-            closing: Final = unclosed_json_array_end(relayed_stream)
             if closing:
                 yield closing
 

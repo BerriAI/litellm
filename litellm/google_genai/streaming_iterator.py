@@ -102,12 +102,18 @@ def _event_payloads(stream: bytes) -> Iterator[str]:
     return _json_array_item_payloads(stream) if _is_json_array(stream) else _sse_event_payloads(stream)
 
 
-def unclosed_json_array_end(stream: bytes) -> bytes:
+def unclosed_json_array_end(stream: bytes) -> bytes | None:
     if not _is_json_array(stream):
         return b""
     text: Final = stream.decode("utf-8", errors="replace")
     last_end: Final = max((end for _, end in _json_array_item_spans(text)), default=text.index("[") + 1)
-    return b"]" if not text[last_end:].strip() else b""
+    match text[last_end:].strip():
+        case "":
+            return b"]"
+        case "]":
+            return b""
+        case _:
+            return None
 
 
 def every_candidate_finished(stream: bytes) -> bool:

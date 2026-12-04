@@ -2510,7 +2510,7 @@ class CustomStreamWrapper:
     def _upstream_finished_every_choice(self) -> bool:
         if self.finished_choice_indices or len(self.streamed_choice_indices) > 1:
             return self.streamed_choice_indices.issubset(self.finished_choice_indices)
-        return self.received_finish_reason is not None
+        return bool(self.received_finish_reason)
 
     def _warn_connection_lost_after_finish(self, error: httpx.HTTPError) -> None:
         verbose_logger.warning(

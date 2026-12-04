@@ -6136,6 +6136,18 @@ async def test_text_completion_stream_reset_after_both_choices_finish_ends_clean
     assert received[-1].choices[0].finish_reason == "stop"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_stream", [True, False], ids=["sync", "async"])
+@pytest.mark.parametrize("custom_llm_provider", ["text-completion-openai", "azure_text"])
+async def test_text_completion_stream_reset_after_only_empty_finish_reasons_still_fails(
+    custom_llm_provider: str, sync_stream: bool, logging_obj: Logging
+) -> None:
+    chunks: Final = (_text_completion_choice_chunk(0, "Hello", ""), _text_completion_choice_chunk(0, " wor", ""))
+
+    with pytest.raises(MidStreamFallbackError):
+        _ = await _drain_openai_stream_cut_after(chunks, logging_obj, sync_stream, custom_llm_provider, Completion)
+
+
 _OLLAMA_TEXT_LINES: Final = tuple(
     json.dumps({"model": "llama3", "response": text, "done": False}) for text in ("Hello", " world")
 )
