@@ -2383,7 +2383,7 @@ async def test_anthropic_count_tokens_answers_claude_code_the_inference_400_when
         model_list=[
             {
                 "model_name": "strict-count",
-                "litellm_params": {"model": "anthropic/claude-sonnet-5-5", "api_key": "sk-test", "drop_params": False},
+                "litellm_params": {"model": "anthropic/claude-sonnet-5-5", "api_key": "<API_KEY>", "drop_params": False},
             }
         ]
     )

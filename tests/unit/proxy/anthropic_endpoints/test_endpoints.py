@@ -1059,72 +1059,47 @@ async def test_count_tokens_keeps_claude_code_malformed_tools_when_operator_sets
     counter.assert_not_awaited()
 
 
-@pytest.mark.asyncio
-async def test_count_tokens_keeps_claude_code_malformed_tools_when_the_deployment_sets_drop_params_false() -> None:
-    import litellm.proxy.anthropic_endpoints.endpoints as ep
-    import litellm.proxy.proxy_server as proxy_server
-    from litellm.proxy._types import UserAPIKeyAuth
-
-    router: Final = Router(
-        model_list=[
-            {
-                "model_name": "claude-sonnet",
-                "litellm_params": {"model": "anthropic/claude-sonnet-5-5", "api_key": "sk-test", "drop_params": False},
-            }
-        ]
+@pytest.mark.parametrize(
+    ("router_defaults", "expected"),
+    [({}, (400, ())), ({"drop_params": True}, (200, (False,)))],
+    ids=["strict-deployment", "router-default-drops-over-a-strict-deployment"],
+)
+def test_claude_code_count_tokens_drops_malformed_tools_only_when_a_router_default_overrides_a_strict_deployment(
+    monkeypatch: pytest.MonkeyPatch,
+    router_defaults: dict[str, object],
+    expected: tuple[int, tuple[bool, ...]],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {
+                    "model_name": "claude-sonnet",
+                    "litellm_params": {
+                        "model": "anthropic/claude-sonnet-5-5",
+                        "api_key": "<API_KEY>",
+                        "drop_params": False,
+                    },
+                }
+            ],
+            default_litellm_params=router_defaults,
+        ),
     )
-    request: Final = MagicMock()
-    request.headers = {"user-agent": "claude-cli/2.1.0 (external, cli)"}
-    counter: Final = AsyncMock(return_value=_SEVEN_TOKENS)
-    body: Final = {"model": "claude-sonnet", "messages": [{"role": "user", "content": "hi"}], "tools": 5}
-
-    with (
-        patch.object(ep, "read_request_body", new=AsyncMock(return_value=body)),  # test-quality-ok: endpoint reads the body via a module function; no injection seam
-        patch.object(proxy_server, "count_request_tokens", new=counter),  # test-quality-ok: module global imported at call time; the test asserts it is never reached
-        patch.object(proxy_server, "llm_router", new=router),  # test-quality-ok: module global imported at call time; no injection seam on this route
-    ):
-        response: Final = await ep.count_tokens(
-            request=request, fastapi_response=Response(), user_api_key_dict=UserAPIKeyAuth()
+    app: Final = FastAPI()
+    app.include_router(messages_router)
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth()
+    with respx.mock(assert_all_called=False) as upstream:
+        count: Final = upstream.route().mock(return_value=httpx.Response(200, json={"input_tokens": 7}))
+        response: Final = TestClient(app).post(
+            "/v1/messages/count_tokens",
+            headers={"user-agent": "claude-cli/2.1.0 (external, cli)"},
+            json={"model": "claude-sonnet", "messages": [{"role": "user", "content": "hi"}], "tools": 5},
         )
 
-    assert response.status_code == 400
-    assert json.loads(response.body)["error"]["type"] == "invalid_request_error"
-    counter.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_count_tokens_drops_claude_code_malformed_tools_when_a_router_default_drops_over_a_strict_deployment() -> (
-    None
-):
-    import litellm.proxy.anthropic_endpoints.endpoints as ep
-    import litellm.proxy.proxy_server as proxy_server
-    from litellm.proxy._types import UserAPIKeyAuth
-
-    router: Final = Router(
-        model_list=[
-            {
-                "model_name": "claude-sonnet",
-                "litellm_params": {"model": "anthropic/claude-sonnet-5-5", "api_key": "sk-test", "drop_params": False},
-            }
-        ],
-        default_litellm_params={"drop_params": True},
-    )
-    request: Final = MagicMock()
-    request.headers = {"user-agent": "claude-cli/2.1.0 (external, cli)"}
-    counter: Final = AsyncMock(return_value=_SEVEN_TOKENS)
-    body: Final = {"model": "claude-sonnet", "messages": [{"role": "user", "content": "hi"}], "tools": 5}
-
-    with (
-        patch.object(ep, "read_request_body", new=AsyncMock(return_value=body)),  # test-quality-ok: endpoint reads the body via a module function; no injection seam
-        patch.object(proxy_server, "count_request_tokens", new=counter),  # test-quality-ok: module global imported at call time; the test asserts what it receives
-        patch.object(proxy_server, "llm_router", new=router),  # test-quality-ok: module global imported at call time; no injection seam on this route
-    ):
-        response: Final = await ep.count_tokens(
-            request=request, fastapi_response=Response(), user_api_key_dict=UserAPIKeyAuth()
-        )
-
-    assert response == {"input_tokens": 7}
-    assert counter.await_args.kwargs["request"].tools is None
+    sent_bodies: Final = tuple(json.loads(call.request.content) for call in count.calls)
+    assert (response.status_code, tuple("tools" in body for body in sent_bodies)) == expected, response.text
 
 
 @pytest.mark.asyncio
