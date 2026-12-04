@@ -629,10 +629,12 @@ fn owner_calls(
 > {
     litellm_app::resources::vector_store_admin::VectorStoreOwnerCalls::new(
         Arc::clone(&w.service),
-        Arc::new(litellm_app::resources::vector_store_admin::PipelineOwnerCalls::new(
-            Arc::clone(&w.stores),
-            Arc::clone(&w.ingest),
-        )),
+        Arc::new(
+            litellm_app::resources::vector_store_admin::PipelineOwnerCalls::new(
+                Arc::clone(&w.stores),
+                Arc::clone(&w.ingest),
+            ),
+        ),
         Arc::new(OwnerSeat(Arc::clone(&w.owner))),
         (
             Arc::clone(audit) as Arc<dyn litellm_ports::audit::AuditSink>,
@@ -729,14 +731,20 @@ async fn an_administrator_outside_the_owners_scope_ingests_and_searches_nothing(
         for (who, actor) in &actors {
             let ingested = calls.ingest(actor, &w.store.id, notes_document()).await;
             assert!(
-                matches!(ingested, Err(OwnerCallFailure::Admin(AdminFailure::Forbidden))),
+                matches!(
+                    ingested,
+                    Err(OwnerCallFailure::Admin(AdminFailure::Forbidden))
+                ),
                 "{who} ingests nothing: {ingested:?}"
             );
             let searched = calls
                 .search(actor, &w.store.id, super::search_req(json!("q")))
                 .await;
             assert!(
-                matches!(searched, Err(OwnerCallFailure::Admin(AdminFailure::Forbidden))),
+                matches!(
+                    searched,
+                    Err(OwnerCallFailure::Admin(AdminFailure::Forbidden))
+                ),
                 "{who} searches nothing: {searched:?}"
             );
         }
@@ -745,14 +753,20 @@ async fn an_administrator_outside_the_owners_scope_ingests_and_searches_nothing(
             .search(&admin, "not-an-id", super::search_req(json!("q")))
             .await;
         assert!(
-            matches!(missing, Err(OwnerCallFailure::Admin(AdminFailure::Forbidden))),
+            matches!(
+                missing,
+                Err(OwnerCallFailure::Admin(AdminFailure::Forbidden))
+            ),
             "a store that does not exist is refused like one that is not the caller's: {missing:?}"
         );
         assert!(w.provider_files.received().is_empty(), "no file was stored");
         assert!(locked(&w.v.stub.attached).is_empty());
         assert!(locked(&w.v.stub.searches).is_empty());
         assert_eq!(super::search_operations(&w.v, w.owner.team).await, 0);
-        assert!(locked(&audit.0).is_empty(), "a refused call leaves no audit row");
+        assert!(
+            locked(&audit.0).is_empty(),
+            "a refused call leaves no audit row"
+        );
         w.v.close().await;
     })
     .await;
@@ -778,14 +792,22 @@ async fn a_team_admin_search_is_billed_to_the_owner_and_shows_files_and_scores_o
         let actor = super::actor_with(Role::TeamAdmin, RoleScope::Team(w.owner.team));
         assert_eq!(super::search_operations(&w.v, w.owner.team).await, 0);
         let found = calls
-            .search(&actor, &w.store.id, super::search_req(json!(["secret q1", "q2"])))
+            .search(
+                &actor,
+                &w.store.id,
+                super::search_req(json!(["secret q1", "q2"])),
+            )
             .await
             .unwrap();
         assert_eq!(found.hits.len(), 2);
         assert_eq!(found.hits[0].filename.as_deref(), Some("doc.pdf"));
         assert_eq!(found.hits[0].score, Some(0.9));
         assert!(found.has_more);
-        assert_eq!(locked(&w.v.stub.searches).len(), 1, "the store was searched once");
+        assert_eq!(
+            locked(&w.v.stub.searches).len(),
+            1,
+            "the store was searched once"
+        );
         assert_eq!(
             super::search_operations(&w.v, w.owner.team).await,
             1,

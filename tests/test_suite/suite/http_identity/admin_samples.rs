@@ -129,7 +129,9 @@ fn steps_of(text: &str) -> Vec<Step> {
                     .map(|name| name.as_str().unwrap().to_owned()),
                 raw: step.get("raw").map(|raw| raw.as_str().unwrap().to_owned()),
                 headers,
-                seed: step.get("seed").map(|seed| seed.as_str().unwrap().to_owned()),
+                seed: step
+                    .get("seed")
+                    .map(|seed| seed.as_str().unwrap().to_owned()),
                 status: u16::try_from(step["status"].as_integer().unwrap()).unwrap(),
                 audit_rows: step["audit_rows"].as_integer().unwrap(),
                 audit: {
@@ -314,12 +316,8 @@ async fn seed(
                 overrides: OverridesRevision(0),
             };
             ensure_current_partition(pool).await;
-            let record = serde_json::to_value(contract_record(
-                rig.base.org,
-                rig.base.team,
-                price,
-            ))
-            .map_err(|error| error.to_string())?;
+            let record = serde_json::to_value(contract_record(rig.base.org, rig.base.team, price))
+                .map_err(|error| error.to_string())?;
             vars.insert(
                 "billing_import_body".to_owned(),
                 json!({ "items": [record] }).to_string(),
@@ -442,7 +440,9 @@ async fn run(case: &str) -> (AdminRig, Vec<String>) {
             .await;
     rig.sandbox_runner.push_live(instance, rig.base.org);
     vars.insert("sandbox_instance".to_owned(), instance.to_string());
-    rig.base.grant(&["scoped_policies", "ui_customization"]).await;
+    rig.base
+        .grant(&["scoped_policies", "ui_customization"])
+        .await;
     // One license is effective at a time and features are never merged (design §8.17.6), the
     // newest `issued_at` winning: the license of the identity samples is made after the one
     // above and holds its feature too, so the policy samples that follow it still run licensed
@@ -467,10 +467,7 @@ async fn run(case: &str) -> (AdminRig, Vec<String>) {
     for (index, step) in steps().into_iter().enumerate() {
         let label = format!("#{index} {} {}", step.method, step.path);
         if step.caller == Caller::Spare && spare.is_none() {
-            let user = rig
-                .base
-                .user_with_password(SPARE_EMAIL, PASSWORD)
-                .await;
+            let user = rig.base.user_with_password(SPARE_EMAIL, PASSWORD).await;
             spare = Some(rig.login(SPARE_EMAIL, PASSWORD).await);
             vars.insert("spare_user".to_owned(), user.to_string());
             vars.insert("spare_password".to_owned(), PASSWORD.to_owned());
@@ -478,7 +475,9 @@ async fn run(case: &str) -> (AdminRig, Vec<String>) {
         if let Some(name) = &step.seed
             && let Err(reason) = seed(&rig, name, &mut vars).await
         {
-            failures.push(format!("{label}: skipped, the seed `{name}` failed: {reason}"));
+            failures.push(format!(
+                "{label}: skipped, the seed `{name}` failed: {reason}"
+            ));
             responses.push(String::new());
             continue;
         }

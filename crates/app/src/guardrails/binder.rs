@@ -39,11 +39,11 @@ use serde_json::{Map, Value};
 use url::Url;
 
 use super::plugin::{GuardrailPlugin, GuardrailPluginSpec};
-use super::retrieval::{Retrieval, RetrievalBackend};
 use super::resolver::{
     AppliedPolicy, Disclosure, GuardrailBindError, GuardrailResolver, ResolveRequest, ResolveStage,
     ResolvedGuardrails,
 };
+use super::retrieval::{Retrieval, RetrievalBackend};
 use super::runner::{GuardrailInstance, GuardrailRunner, RequestModels, RunCtx};
 use super::stream::{
     AbortCause, StageSpec, StreamAbort, StreamGuard, StreamGuardConfig, StreamLimits,

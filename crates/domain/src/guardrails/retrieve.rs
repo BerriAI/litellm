@@ -39,7 +39,9 @@ impl RetrieveTool {
 
     /// The tool of `name`, `None` for any other name.
     pub fn of_name(name: &str) -> Option<RetrieveTool> {
-        RetrieveTool::ALL.into_iter().find(|tool| tool.name() == name)
+        RetrieveTool::ALL
+            .into_iter()
+            .find(|tool| tool.name() == name)
     }
 
     /// What is appended to a compressed text so the model can ask for the original.
@@ -94,7 +96,10 @@ pub fn content_hash(text: &str) -> String {
 /// Whether `hash` has the shape of a marker hash. A model-supplied hash is checked before it is
 /// echoed anywhere.
 pub fn is_hash(hash: &str) -> bool {
-    hash.len() == HASH_CHARS && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    hash.len() == HASH_CHARS
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// The retrieval id a tool description ends with, `None` when it carries none.

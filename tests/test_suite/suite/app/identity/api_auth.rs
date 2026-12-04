@@ -549,7 +549,10 @@ async fn an_owner_seat_is_a_keyless_inference_principal_of_an_owner_who_can_stil
         assert_eq!(by_user.scopes, BTreeSet::from([KeyScope::Inference]));
         assert!(by_user.facts.key.is_none() && by_user.membership.is_some());
 
-        let by_account = auth.owner_seat(SeatOwner::ServiceAccount(sa)).await.unwrap();
+        let by_account = auth
+            .owner_seat(SeatOwner::ServiceAccount(sa))
+            .await
+            .unwrap();
         assert_eq!(
             (by_account.key, by_account.user, by_account.team),
             (None, None, team)

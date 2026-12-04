@@ -223,9 +223,9 @@ impl Retrieval {
                                 .and_then(|text| serde_json::from_str::<Value>(text).ok());
                             (
                                 string_at(call, "/id"),
-                                arguments.as_ref().map_or_else(String::new, |args| {
-                                    string_at(args, "/hash")
-                                }),
+                                arguments
+                                    .as_ref()
+                                    .map_or_else(String::new, |args| string_at(args, "/hash")),
                             )
                         })
                         .collect(),

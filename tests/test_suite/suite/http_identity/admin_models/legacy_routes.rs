@@ -12,9 +12,9 @@ use std::time::Duration;
 use axum::Router;
 use futures_util::future::BoxFuture;
 use http::{Method, StatusCode};
+use jiff::Timestamp;
 use litellm_api_http::admin::extract::AdminAuthority;
 use litellm_api_http::session::PublicEdge;
-use jiff::Timestamp;
 use litellm_app::UlidGen;
 use litellm_app::admin::health::{HealthAdmin, HealthParts, PodLookup};
 use litellm_app::admin::models::ReachabilityProbe;
@@ -80,7 +80,12 @@ impl DeploymentProbe for ReachabilityManualProbe {
                             ProbeError::Timeout => "timeout",
                             ProbeError::NoAddress => "no_address",
                         };
-                        ("unhealthy", 0, Some(class.to_owned()), Some(error.to_string()))
+                        (
+                            "unhealthy",
+                            0,
+                            Some(class.to_owned()),
+                            Some(error.to_string()),
+                        )
                     }
                 };
             let entry = HealthCheckEntry {

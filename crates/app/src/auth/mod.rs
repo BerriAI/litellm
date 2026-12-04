@@ -187,7 +187,10 @@ impl<T: DryRunSeats> DryRunSeats for Arc<T> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeatOwner {
     /// A user acting in `team`.
-    User { user: UserId, team: TeamId },
+    User {
+        user: UserId,
+        team: TeamId,
+    },
     ServiceAccount(ServiceAccountId),
 }
 

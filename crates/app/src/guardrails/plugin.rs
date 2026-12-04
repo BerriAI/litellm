@@ -576,7 +576,9 @@ impl Plugin for GuardrailPlugin {
     fn pre_call<'a>(&'a self, ctx: &'a mut CallContextView) -> BoxFuture<'a, PluginResult> {
         Box::pin(async move {
             if self.continues_retrieval(&ctx.request) {
-                return Ok(PluginOutcome::CONTINUE.settled(self.metered.then(|| settlement_of(&[]))));
+                return Ok(
+                    PluginOutcome::CONTINUE.settled(self.metered.then(|| settlement_of(&[])))
+                );
             }
             let outcome = self
                 .run(Mode::PreCall, Direction::Request, &ctx.request)

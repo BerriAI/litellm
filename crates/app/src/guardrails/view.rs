@@ -193,7 +193,10 @@ impl GuardrailView for ProtocolView {
                 map.insert("tools".to_owned(), Value::Array(vec![entry]));
             }
             Some(Value::Array(tools)) => {
-                if tools.iter().any(|existing| tool_name_of(existing) == Some(tool.name)) {
+                if tools
+                    .iter()
+                    .any(|existing| tool_name_of(existing) == Some(tool.name))
+                {
                     return Err(EditError::ToolNotDeclared);
                 }
                 tools.push(entry);

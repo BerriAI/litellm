@@ -25,13 +25,13 @@ use futures_util::stream;
 use litellm_api_http::admin::extract::AdminAuthority;
 use litellm_api_http::admin::{memories, skills, vector_stores};
 use litellm_api_http::session::PublicEdge;
+use litellm_app::auth::{OwnerSeats, Principal};
 use litellm_app::config::SnapshotHandle;
 use litellm_app::error::AppError;
 use litellm_app::inference::CredentialResolver;
+use litellm_app::inference::rag::{IngestCall, IngestReply};
 use litellm_app::platform::memory::MemoryAdmin;
 use litellm_app::platform::skills::SkillAdmin;
-use litellm_app::auth::{OwnerSeats, Principal};
-use litellm_app::inference::rag::{IngestCall, IngestReply};
 use litellm_app::resources::vector_store_admin::{
     OwnerDataPlane, VectorStoreAdmin, VectorStoreOwnerCalls,
 };
@@ -54,9 +54,9 @@ use litellm_infra_secrets::KeyRing;
 use litellm_ports::blob::{BlobError, BlobStore, ChunkSealer, SealFailure};
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::config::DeploymentRow;
-use litellm_ports::tenancy::NewMembership;
 use litellm_ports::provider::{ProviderPorts, ProviderRegistry, ResolvedCredentials};
 use litellm_ports::secrets::{Envelope, TeamDekRepo};
+use litellm_ports::tenancy::NewMembership;
 use litellm_protocol::vector_stores::SearchRequest;
 use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
@@ -122,9 +122,9 @@ pub(super) fn routes<Au: AdminAuthority>(
         )),
         edge.clone(),
     );
-    memory
-        .merge(skill)
-        .merge(vector_store_routes(base, snapshot, sealer, seats, auth, edge))
+    memory.merge(skill).merge(vector_store_routes(
+        base, snapshot, sealer, seats, auth, edge,
+    ))
 }
 
 /// The vector store routes, built as `p9_wiring::vector_store_admin_routes` builds them.
@@ -314,16 +314,34 @@ pub(super) async fn seed(
             skill(rig, "closure-skill-remove", "res_skill_remove", vars).await
         }
         "platform_skill_visibility" => {
-            skill(rig, "closure-skill-visibility", "res_skill_visibility", vars).await
+            skill(
+                rig,
+                "closure-skill-visibility",
+                "res_skill_visibility",
+                vars,
+            )
+            .await
         }
         "platform_vector_store" => {
             vector_store(rig, STORE_OWNER_EMAIL, "res_vector_store", vars).await
         }
         "platform_vector_store_ingest" => {
-            vector_store(rig, STORE_INGEST_OWNER_EMAIL, "res_vector_store_ingest", vars).await
+            vector_store(
+                rig,
+                STORE_INGEST_OWNER_EMAIL,
+                "res_vector_store_ingest",
+                vars,
+            )
+            .await
         }
         "platform_vector_store_search" => {
-            vector_store(rig, STORE_SEARCH_OWNER_EMAIL, "res_vector_store_search", vars).await
+            vector_store(
+                rig,
+                STORE_SEARCH_OWNER_EMAIL,
+                "res_vector_store_search",
+                vars,
+            )
+            .await
         }
         _ => return None,
     })
@@ -415,10 +433,7 @@ async fn vector_store(
     vars: &mut BTreeMap<String, String>,
 ) -> Result<(), String> {
     let (org, team) = (rig.base.org, rig.base.team);
-    let owner = rig
-        .base
-        .user_with_password(email, PASSWORD)
-        .await;
+    let owner = rig.base.user_with_password(email, PASSWORD).await;
     // The owner acts as itself when an administrator ingests or searches: the seat needs a
     // membership that covers the team.
     rig.base
