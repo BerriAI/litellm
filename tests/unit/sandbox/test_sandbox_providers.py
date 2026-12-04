@@ -8,13 +8,12 @@ Real-network tests live in tests/integration/sandbox/test_sandbox_providers.py.
 import asyncio
 import inspect
 import sys
+import time
 import types
 from collections.abc import Callable
 from typing import Final
 
 import httpx
-import time
-
 import pytest
 
 import litellm
@@ -22,10 +21,8 @@ import litellm.sandbox.main as sandbox_main
 from litellm.llms.base_llm.sandbox.transformation import (
     SANDBOX_MAX_OUTPUT_BYTES,
     ContainerHandle,
-    SandboxCost,
     estimate_sandbox_cost,
     get_sandbox_prices,
-    shell_command,
 )
 from litellm.llms.blaxel.sandbox.transformation import MIN_TTL_SECONDS
 

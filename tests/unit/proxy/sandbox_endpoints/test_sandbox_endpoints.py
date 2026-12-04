@@ -8,8 +8,7 @@ from fastapi.testclient import TestClient
 
 import litellm
 import litellm.proxy.proxy_server as ps
-from litellm.llms.base_llm.sandbox.transformation import ContainerHandle
-from litellm.llms.base_llm.sandbox.transformation import CodeExecutionResult
+from litellm.llms.base_llm.sandbox.transformation import CodeExecutionResult, ContainerHandle
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.proxy_server import app
 from litellm.sandbox import sandbox_tools
