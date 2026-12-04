@@ -1850,8 +1850,11 @@ async def test_add_litellm_data_to_request_honors_header_tags():
     [None, {}, {"tags": []}],
     ids=["no_metadata", "empty_metadata", "empty_metadata_tags"],
 )
+@pytest.mark.parametrize(
+    "body_tags", [["other"], ["other", "usecase:a"]], ids=["header_tag_not_in_body", "header_tag_repeated_in_body"]
+)
 async def test_add_litellm_data_to_request_merges_header_tags_with_root_tags(
-    metadata: dict[str, list[str]] | None, header_tags: str
+    metadata: dict[str, list[str]] | None, header_tags: str, body_tags: list[str]
 ) -> None:
     from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
 
@@ -1866,7 +1869,7 @@ async def test_add_litellm_data_to_request_merges_header_tags_with_root_tags(
 
     data: Final = {
         "model": "gpt-3.5-turbo",
-        "tags": ["other", "usecase:a"],
+        "tags": body_tags,
         **({"metadata": metadata} if metadata is not None else {}),
     }
 
