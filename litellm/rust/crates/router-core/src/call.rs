@@ -1407,7 +1407,11 @@ impl<H: RouterHost> Call<'_, H> {
         let pick_started = self.health().now_time();
         let (deployment, candidates) = match self.pick_for_attempt(level, inputs, retry).await {
             Ok(picked) => picked,
-            Err(failed) if request.passthrough_on_no_deployment && !ends_call(&failed.error) => {
+            Err(failed)
+                if request.passthrough_on_no_deployment
+                    && !ends_call(&failed.error)
+                    && !matches!(*failed.error, Error::PtuReserved { .. }) =>
+            {
                 self.pick_failed(level, &failed.error);
                 return self.unrouted_attempt(level, (retry, max_retries)).await;
             }

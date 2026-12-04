@@ -6160,6 +6160,7 @@ async fn a_reserved_wildcard_only_claims_requests_its_caller_can_route(
     #[case] accessible_ids: &'static [&'static str],
     #[case] reserve_exact: bool,
     #[case] reserved: bool,
+    #[values(false, true)] passthrough_on_no_deployment: bool,
 ) {
     let shares = reserve_exact.then(|| json!({"another-team": 1}));
     let config = serde_json::from_value(json!({
@@ -6176,7 +6177,13 @@ async fn a_reserved_wildcard_only_claims_requests_its_caller_can_route(
     });
     let router = router(config, json!({"num_retries":0}), host);
     let result = router
-        .call(Op::from("acompletion"), authorizing("openai/shared", false))
+        .call(
+            Op::from("acompletion"),
+            RouterRequest {
+                passthrough_on_no_deployment,
+                ..authorizing("openai/shared", false)
+            },
+        )
         .await;
     if reserved {
         assert!(
