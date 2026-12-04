@@ -996,7 +996,7 @@ where
                 continue;
             }
             def.approval_status = ApprovalStatus::Active;
-            match validate(actor, &def, None) {
+            match validate(actor, &def, None, None) {
                 Ok(()) => items.push(None),
                 Err(ServerAdminError::Invalid(reason)) => {
                     items.push(Some(ImportItemError::Invalid(reason)));
@@ -1057,7 +1057,7 @@ where
                 ) {
                     return Err(ServerAdminError::NotTestable);
                 }
-                validate(actor, def, None)?;
+                validate(actor, def, None, None)?;
                 self.probe.list_tools(ProbeTarget::Unsaved(def)).await
             }
             ProbeInput::Saved(id) => {
@@ -1229,7 +1229,7 @@ where
             def.owner_org,
         )?;
         let user = acting_user(actor).ok_or(ServerAdminError::Forbidden)?;
-        validate(actor, def, None)?;
+        validate(actor, def, None, None)?;
         let id = self.ids.ulid().to_string();
         let record = DraftRecord {
             creator: user.to_string(),
@@ -1335,7 +1335,7 @@ where
             )));
         }
         def.approval_status = ApprovalStatus::Active;
-        validate(actor, &def, None)?;
+        validate(actor, &def, None, None)?;
         let server = McpServerId::new(self.ids.ulid());
         let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
         let key = idempotency_key(actor, idempotency);
@@ -1352,7 +1352,7 @@ where
                 &audit,
                 server,
                 &def,
-                None,
+                litellm_ports::mcp::ServerCredentialRefs::default(),
                 user,
                 promoted.as_ref(),
                 key.as_ref(),

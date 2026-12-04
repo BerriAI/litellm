@@ -1397,7 +1397,7 @@ async fn a_client_credential_is_refused_when_the_key_that_sealed_it_is_no_longer
         },
         server_id,
         &parse_def(&body),
-        None,
+        litellm_ports::mcp::ServerCredentialRefs::default(),
         w.admin,
         Some(&litellm_ports::mcp_server_ops::PromotedOAuthClient {
             issuer: "https://issuer.example.org".to_owned(),
@@ -2507,6 +2507,129 @@ async fn an_update_keeps_sets_or_clears_the_credential_but_a_signing_key_only_ro
     let (status, row) = put(signed.clone(), created["version"].clone(), signer(None)).await;
     assert_eq!(status, StatusCode::OK, "{row}");
     assert_eq!(row["credential_id"], key.as_str(), "the signing key stays");
+    w.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_variables_credential_is_a_same_owner_integration_secret_and_a_read_shows_only_names() {
+    let w = world("http_mcp_server_variables_credential").await;
+    let own = w
+        .credential_row("integration_secret", Some(w.org_a), None)
+        .await;
+    let other_org = w
+        .credential_row("integration_secret", Some(w.org_b), None)
+        .await;
+    let platform = w.credential_row("integration_secret", None, None).await;
+    let api_key = w.credential_row("api_key", Some(w.org_a), None).await;
+    let org_admin = w.org_admin(w.org_a);
+    let with_variables = |name: &str, credential: &str| {
+        let mut body = server(name, Some(w.org_a), "https://mcp.example.com/mcp");
+        body["variables_credential_id"] = json!(credential);
+        body
+    };
+
+    let (status, created) = w
+        .call(
+            "POST",
+            "/admin/v1/mcp-servers",
+            &org_admin,
+            Some(with_variables("with_globals", &own)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["variables_credential_id"], own.as_str());
+    assert_eq!(created["credential_id"], Value::Null);
+    let id = created["id"].as_str().unwrap().to_owned();
+
+    let (status, reply) = w
+        .call(
+            "POST",
+            "/admin/v1/mcp-servers",
+            &org_admin,
+            Some(with_variables("other_org_globals", &other_org)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["error"]["code"], "credential_unavailable");
+    for (actor, name, credential, reason) in [
+        (
+            org_admin.as_str(),
+            "api_key_globals",
+            &api_key,
+            "must be an integration_secret",
+        ),
+        (
+            "platform",
+            "platform_globals",
+            &platform,
+            "must belong to the server's owner",
+        ),
+    ] {
+        let (status, reply) = w
+            .call(
+                "POST",
+                "/admin/v1/mcp-servers",
+                actor,
+                Some(with_variables(name, credential)),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{name}: {reply}");
+        assert_eq!(reply["error"]["code"], "invalid_server", "{name}");
+        assert!(
+            reply["error"]["details"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains(reason),
+            "{name}: {reply}"
+        );
+    }
+
+    sqlx::query!(
+        "UPDATE mcp_servers SET variables = $2::jsonb WHERE id = $1",
+        litellm_infra_postgres::ids::to_uuid(id.parse::<McpServerId>().unwrap().ulid()),
+        json!([
+            {"name": "REGION", "scope": "global", "secret": true},
+            {"name": "TENANT", "scope": "user", "secret": true}
+        ])
+    )
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let (status, row) = w
+        .call(
+            "GET",
+            &format!("/admin/v1/mcp-servers/{id}"),
+            &org_admin,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    assert_eq!(row["global_variable_names"], json!(["REGION"]));
+    assert!(row.get("variables").is_none(), "no values: {row}");
+
+    let mut cleared = server("with_globals", Some(w.org_a), "https://mcp.example.com/mcp");
+    cleared["variables_credential_id"] = Value::Null;
+    let (status, row) = w
+        .call_as(
+            "PUT",
+            &format!("/admin/v1/mcp-servers/{id}"),
+            &org_admin,
+            w.admin,
+            &[("if-match", row["version"].to_string())],
+            Some(cleared),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    assert_eq!(row["variables_credential_id"], Value::Null);
+    let details = sqlx::query_scalar!(
+        "SELECT details FROM audit_log WHERE action = 'mcp_server.update' AND target_id = $1",
+        id
+    )
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(details["variables_credential_id"], Value::Null);
+    assert_eq!(w.server_total().await, 1);
     w.close().await;
 }
 

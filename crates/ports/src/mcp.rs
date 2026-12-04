@@ -1517,6 +1517,14 @@ pub trait McpSettingsRepo: Send + Sync {
     ) -> impl Future<Output = Result<StoredMcpSettings, McpSettingsRepoError>> + Send;
 }
 
+/// The credentials a server references: the one its auth uses and the `integration_secret` one
+/// that holds the values of its global variables.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ServerCredentialRefs {
+    pub credential: Option<CredentialId>,
+    pub variables: Option<CredentialId>,
+}
+
 /// What the write path reads about a credential an MCP server references: its kind and owners.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReferencedCredential {
@@ -1574,7 +1582,7 @@ pub trait McpServerRepo: Send + Sync {
     ) -> impl Future<Output = Result<Vec<crate::config::McpServerRow>, ServerRepoError>> + Send;
 
     /// Inserts a server. A definition that is `pending_review` records `created_by` as submitter.
-    /// `credential` is the reference the write path checked.
+    /// `credentials` are the references the write path checked.
     /// `client` is linked to the new server and `idempotency` recorded in the same transaction;
     /// when the key made a server before, that server's id is returned and nothing is written.
     fn create(
@@ -1582,14 +1590,14 @@ pub trait McpServerRepo: Send + Sync {
         audit: &AuditEntry,
         id: McpServerId,
         def: &McpServerDef,
-        credential: Option<CredentialId>,
+        credentials: ServerCredentialRefs,
         created_by: UserId,
         client: Option<&crate::mcp_server_ops::PromotedOAuthClient>,
         idempotency: Option<&crate::idempotency::IdempotencyKey>,
     ) -> impl Future<Output = Result<McpServerId, ServerRepoError>> + Send;
 
     /// Writes the mutable part of the definition (alias, short prefix, url, protocol, auth, static
-    /// and forwarded headers, visibility, network exposure), the credential reference and the
+    /// and forwarded headers, visibility, network exposure), the credential references and the
     /// settings (features, timeout, rpm, concurrency) when the stored version is `expected`, and
     /// raises the version and the config version. A default sampling model group the server's owner
     /// cannot use is `InvalidSettings`.
@@ -1598,7 +1606,7 @@ pub trait McpServerRepo: Send + Sync {
         audit: &AuditEntry,
         id: McpServerId,
         def: &McpServerDef,
-        credential: Option<CredentialId>,
+        credentials: ServerCredentialRefs,
         settings: &crate::config::ServerSettings,
         expected_version: u64,
         updated_by: UserId,

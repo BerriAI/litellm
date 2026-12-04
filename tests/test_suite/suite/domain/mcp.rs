@@ -169,6 +169,7 @@ fn ctx() -> ServerWriteContext {
     ServerWriteContext {
         platform_admin: true,
         credential: None,
+        variables_credential: None,
         login_idp_saml: false,
     }
 }
@@ -1638,6 +1639,38 @@ fn a_whole_server_write_carries_the_saml_login_rule() {
         Err(ServerInvalid::Auth(AuthInvalid::RefreshTokenWithSamlLogin))
     );
     assert_eq!(validate_server(&def, &ctx()), Ok(()));
+}
+
+#[test]
+fn a_variables_credential_must_be_an_integration_secret_of_the_server_owner() {
+    let with = |owner: Option<OrgId>, kind: CredentialKind, credential_org: Option<OrgId>| {
+        let def = McpServerDef {
+            owner_org: owner,
+            ..global_http()
+        };
+        let ctx = ServerWriteContext {
+            variables_credential: facts(kind, credential_org),
+            ..ctx()
+        };
+        validate_server(&def, &ctx)
+    };
+    let secret = CredentialKind::IntegrationSecret;
+    assert_eq!(with(None, secret, None), Ok(()));
+    assert_eq!(with(Some(org(1)), secret, Some(org(1))), Ok(()));
+    assert_eq!(
+        with(Some(org(1)), CredentialKind::ApiKey, Some(org(1))),
+        Err(ServerInvalid::VariablesCredentialKind("api_key"))
+    );
+    for (owner, credential_org) in [
+        (Some(org(1)), None),
+        (None, Some(org(1))),
+        (Some(org(1)), Some(org(2))),
+    ] {
+        assert_eq!(
+            with(owner, secret, credential_org),
+            Err(ServerInvalid::VariablesCredentialOrgMismatch)
+        );
+    }
 }
 
 fn client_credentials_auth(method: ClientAuthMethod, client_id: Option<&str>) -> UpstreamAuth {

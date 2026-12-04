@@ -16,7 +16,6 @@ use litellm_domain::mcp::server::{
 };
 use litellm_domain::mcp::variable::{McpVariable, Resolved, VarScope};
 use litellm_domain::sandbox::wire::WireSpec;
-use litellm_domain::secret_ref::SecretRef;
 use litellm_ports::config::McpServerRow;
 use litellm_ports::mcp::{
     CallContext, CallerScope, CredentialSource, NewStdioSpec, OutboundHeaders, ResolvedCredential,
@@ -95,7 +94,7 @@ impl UserVariableStore for Vars {
     }
 }
 
-/// The server's own credential is an api key; a global variable's reference is its value.
+/// The server's own credential is an api key; every declared global variable has a value.
 struct Secrets {
     credential: ServerSecret,
 }
@@ -108,8 +107,13 @@ impl ServerSecrets for Secrets {
         })
     }
 
-    async fn reference(&self, _: &SecretRef) -> Result<SecretValue, SecretFailure> {
-        Ok(SecretValue::new("global-token-1"))
+    async fn global_values(&self, server: &McpServerRow) -> Result<Resolved, SecretFailure> {
+        Ok(server
+            .variables
+            .iter()
+            .filter(|variable| variable.scope == VarScope::Global)
+            .map(|variable| (variable.name.clone(), SecretValue::new("global-token-1")))
+            .collect())
     }
 }
 
@@ -137,8 +141,6 @@ fn variable(name: &str, scope: VarScope) -> McpVariable {
         scope,
         secret: true,
         description: None,
-        reference: (scope == VarScope::Global)
-            .then(|| "secret://env/GLOBAL_TOKEN".parse().unwrap()),
     }
 }
 
@@ -189,6 +191,7 @@ fn setup(
         id,
         def: server.clone(),
         credential_id: Some(credential),
+        variables_credential_id: None,
         variables: vec![
             variable("GLOBAL", VarScope::Global),
             variable("MINE", VarScope::User),

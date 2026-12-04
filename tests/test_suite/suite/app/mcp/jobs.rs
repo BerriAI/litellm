@@ -70,6 +70,7 @@ fn server(name: &str, transport: UpstreamTransport, auth: UpstreamAuth) -> McpSe
             approval_status: ApprovalStatus::Active,
         },
         credential_id: None,
+        variables_credential_id: None,
         variables: Vec::new(),
         allow_caller_credential_override: false,
         filter: ServerFilter::default(),

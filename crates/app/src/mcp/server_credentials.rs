@@ -9,10 +9,11 @@ use std::sync::Arc;
 
 use litellm_domain::credential::CredentialPayload;
 use litellm_domain::ids::{McpServerId, ServiceAccountId, UserId};
+use litellm_domain::integrations::binding::origin_matches;
 use litellm_domain::mcp::auth::{ClientAuthMethod, UpstreamAuth};
 use litellm_domain::mcp::server::{ApprovalStatus, McpServerDef, UpstreamTransport};
 use litellm_domain::mcp::variable::{Resolved, VarScope, merge};
-use litellm_domain::secret_ref::{SecretField, SecretRef};
+use litellm_domain::secret_ref::SecretField;
 use litellm_ports::config::McpServerRow;
 use litellm_ports::credentials::CredentialRepo;
 use litellm_ports::mcp::{
@@ -72,11 +73,13 @@ pub trait ServerSecrets: Send + Sync {
         server: &McpServerRow,
     ) -> impl Future<Output = Result<ServerSecret, SecretFailure>> + Send;
 
-    /// The value a global variable of a platform server references.
-    fn reference(
+    /// The values of a server's global variables: the key/value map of the `integration_secret`
+    /// credential the server references for them, bound to the server's owner and, for a server
+    /// with a url, to an allowed origin of the credential. A server without one has no values.
+    fn global_values(
         &self,
-        reference: &SecretRef,
-    ) -> impl Future<Output = Result<SecretValue, SecretFailure>> + Send;
+        server: &McpServerRow,
+    ) -> impl Future<Output = Result<Resolved, SecretFailure>> + Send;
 }
 
 pub struct CredentialServerSecrets<
@@ -149,9 +152,35 @@ impl<R: CredentialRepo, E: Envelope, S: SecretResolver, C: CredentialRows>
 impl<R: CredentialRepo, E: Envelope, S: SecretResolver, C: CredentialRows> ServerSecrets
     for CredentialServerSecrets<R, E, S, C>
 {
-    async fn reference(&self, reference: &SecretRef) -> Result<SecretValue, SecretFailure> {
-        self.plain(SecretField::Reference(reference.clone()), true)
-            .await
+    async fn global_values(&self, server: &McpServerRow) -> Result<Resolved, SecretFailure> {
+        let Some(id) = server.variables_credential_id else {
+            return Ok(Resolved::new());
+        };
+        let row = self.rows.row(id).ok_or(SecretFailure::NotFound)?;
+        if row.owner_org != server.def.owner_org || row.owner_user_id.is_some() {
+            return Err(SecretFailure::NotFound);
+        }
+        if let Some(url) = &server.def.url
+            && !row
+                .allowed_origins
+                .iter()
+                .any(|entry| origin_matches(entry, url))
+        {
+            return Err(SecretFailure::NotFound);
+        }
+        let platform = server.def.owner_org.is_none();
+        let payload = self.service.open(&row).await.map_err(|error| {
+            tracing::error!(credential = %row.id, %error, "mcp_server_variables_unreadable");
+            SecretFailure::Invalid
+        })?;
+        let CredentialPayload::IntegrationSecret(secret) = payload else {
+            return Err(SecretFailure::Invalid);
+        };
+        let mut values = Resolved::new();
+        for (name, field) in secret.values {
+            values.insert(name, self.plain(field, platform).await?);
+        }
+        Ok(values)
     }
 
     async fn open(&self, server: &McpServerRow) -> Result<ServerSecret, SecretFailure> {
@@ -409,32 +438,23 @@ where
             .map_err(|error| subject_issue(row, error))
     }
 
-    /// The values of the global variables a platform server declares with a `secret://`
-    /// reference. A variable without a reference stays unset, and so does a server that is not
-    /// the platform's: it cannot name a secret at all.
+    /// The values of the global variables a server declares, from the `integration_secret`
+    /// credential it references for them. Only names declared `global` take a value, so the map
+    /// never stands in for a user variable; a declared global variable without a value stays unset.
     async fn global_values(&self, row: &McpServerRow) -> Result<Resolved, AccessIssue> {
-        let mut values = Resolved::new();
-        for variable in &row.variables {
-            let Some(reference) = variable
-                .reference
-                .as_ref()
-                .filter(|_| variable.scope == VarScope::Global)
-            else {
-                continue;
-            };
-            if row.def.owner_org.is_some() {
-                return Err(internal(
-                    row,
-                    "an organization server cannot reference a secret",
-                ));
-            }
-            let value = self.secrets.reference(reference).await.map_err(|error| {
-                tracing::error!(server = %row.id, variable = %variable.name, %error, "mcp_global_variable_unavailable");
-                AccessIssue::Internal
-            })?;
-            values.insert(variable.name.clone(), value);
-        }
-        Ok(values)
+        let global = |name: &str| {
+            row.variables
+                .iter()
+                .any(|variable| variable.scope == VarScope::Global && variable.name == name)
+        };
+        let stored = self.secrets.global_values(row).await.map_err(|error| {
+            tracing::error!(server = %row.id, %error, "mcp_global_variable_unavailable");
+            AccessIssue::Internal
+        })?;
+        Ok(stored
+            .into_iter()
+            .filter(|(name, _)| global(name))
+            .collect())
     }
 
     async fn client_credentials(
