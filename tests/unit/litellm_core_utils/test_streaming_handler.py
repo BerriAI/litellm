@@ -5924,6 +5924,64 @@ def test_sync_gemini_stream_closed_after_its_finish_reason_event_ends_with_stop(
     assert "gemini stream lost its upstream connection after every choice finished" in caplog.text
 
 
+_GEMINI_TOOL_CALL_PART: Final = {"functionCall": {"name": "get_weather", "args": {"city": "Paris"}}}
+_GEMINI_TOOL_CALL_STREAMS_WITHOUT_A_FINISH: Final = (
+    pytest.param(
+        ({"candidates": [{"content": {"parts": [_GEMINI_TOOL_CALL_PART], "role": "model"}, "index": 0}]},),
+        id="no-finish-reason",
+    ),
+    pytest.param(
+        (
+            {
+                "candidates": [
+                    {
+                        "content": {"parts": [_GEMINI_TOOL_CALL_PART], "role": "model"},
+                        "finishReason": "FINISH_REASON_UNSPECIFIED",
+                        "index": 0,
+                    }
+                ]
+            },
+        ),
+        id="unspecified-finish",
+    ),
+)
+
+
+async def _async_sse_lines(events: Sequence[Mapping[str, object]]) -> AsyncIterator[str]:
+    for event in events:
+        yield f"data: {json.dumps(event)}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_stream", [True, False], ids=["sync", "async"])
+@pytest.mark.parametrize("events", _GEMINI_TOOL_CALL_STREAMS_WITHOUT_A_FINISH)
+async def test_gemini_tool_call_stream_that_ends_without_a_finish_reason_ends_with_tool_calls(
+    events: Sequence[Mapping[str, object]], sync_stream: bool, logging_obj: Logging
+) -> None:
+    logging_obj.update_environment_variables(
+        model="gemini-3.8-flash", user=None, optional_params={}, litellm_params={"litellm_call_id": "gemini-tool-end"}
+    )
+    iterator: Final = GeminiModelResponseIterator(
+        streaming_response=iter([f"data: {json.dumps(event)}" for event in events])
+        if sync_stream
+        else _async_sse_lines(events),
+        sync_stream=sync_stream,
+        logging_obj=logging_obj,
+    )
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=iter(iterator) if sync_stream else iterator,
+        model="gemini-3.8-flash",
+        custom_llm_provider="gemini",
+        logging_obj=logging_obj,
+    )
+
+    received: Final = list(wrapper) if sync_stream else [chunk async for chunk in wrapper]
+
+    choices: Final = [chunk.choices[0] for chunk in received if chunk.choices]
+    assert any(choice.delta.tool_calls for choice in choices)
+    assert [choice.finish_reason for choice in choices if choice.finish_reason] == ["tool_calls"]
+
+
 _UNFINISHED_GEMINI_STREAMS: Final = (
     pytest.param((), id="before-any-event"),
     pytest.param((_GEMINI_TEXT_EVENT,), id="before-any-finish"),

@@ -529,6 +529,7 @@ async def test_gemini_json_array_pass_through_stream_cut_after_its_finish_ends_w
         pytest.param((_gemini_candidates_event(None),), id="before-any-finish"),
         pytest.param((_gemini_candidates_event(None, None), _gemini_candidates_event("STOP", None)), id="second-open"),
         pytest.param((_gemini_candidates_event(None), _gemini_candidates_event("STOP")[:-2]), id="finish-unterminated"),
+        pytest.param((_gemini_candidates_event("STOP"), b'data: {"candidates": ['), id="cut-inside-later-event"),
         pytest.param((_GEMINI_JSON_ARRAY_OPEN,), id="json-array-before-any-finish"),
         pytest.param((_GEMINI_JSON_ARRAY_OPEN, _GEMINI_JSON_ARRAY_FINISH[:-3]), id="json-array-finish-item-cut"),
         pytest.param(
