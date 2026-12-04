@@ -616,7 +616,7 @@ fn retry_headers(headers: &mut HeaderMap, wait: Duration) {
 
 /// The wait a response asks for: the error's own when it knows one, otherwise the default. A
 /// limit configured as 0 never recovers by waiting, so it asks for none.
-fn retry_wait(error: &AppError, status: StatusCode) -> Option<Duration> {
+pub(crate) fn retry_wait(error: &AppError, status: StatusCode) -> Option<Duration> {
     if !matches!(
         status,
         StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
@@ -667,7 +667,7 @@ pub fn ratelimit_headers(source: &RateLimitHeaders) -> HeaderMap {
     headers
 }
 
-fn log_internal(error: &AppError) {
+pub(crate) fn log_internal(error: &AppError) {
     match error {
         AppError::Admission(AdmissionFailure::InvalidPlan(detail)) => {
             tracing::error!(code = "invalid_plan", detail = %detail, "the call plan contradicts what was admitted");

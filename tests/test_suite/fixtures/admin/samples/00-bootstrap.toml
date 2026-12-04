@@ -9,3 +9,4 @@ caller = "master"
 body = { email = "first-admin@example.test", password = "initial-admin-password" }
 status = 201
 audit_rows = 1
+capture = { platform_user = "user_id" }

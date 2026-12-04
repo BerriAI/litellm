@@ -14,16 +14,23 @@ use futures_util::future::BoxFuture;
 use http::{Method, StatusCode};
 use litellm_api_http::admin::extract::AdminAuthority;
 use litellm_api_http::session::PublicEdge;
+use jiff::Timestamp;
 use litellm_app::UlidGen;
 use litellm_app::admin::health::{HealthAdmin, HealthParts, PodLookup};
+use litellm_app::admin::models::ReachabilityProbe;
 use litellm_domain::ids::DeploymentId;
 use litellm_domain::router::policy::K8sEndpoint;
+use litellm_infra_http::{HttpAgentOutbound, HttpClients, HttpConfig};
+use litellm_infra_postgres::admin_models::PgModelAdminRepo;
 use litellm_infra_postgres::billing::{BillingConfig, PgBillingRepo};
 use litellm_infra_postgres::health_checks::PgHealthChecks;
 use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
 use litellm_infra_redis::{KeySpace, RedisHealthStore, RedisManualCheckGate};
+use litellm_ports::admin::{DeploymentProbe as ReachabilityCheck, ModelAdminRepo, ProbeError};
 use litellm_ports::health::HealthStore;
-use litellm_ports::health_log::{DeploymentProbe, HealthCheckEntry, ManualCheckError};
+use litellm_ports::health_log::{
+    CheckSource, DeploymentProbe, HealthCheckEntry, HealthCheckLog, ManualCheckError,
+};
 use litellm_util::redaction::{DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH, SecretRedactor};
 use serde_json::json;
 
@@ -34,15 +41,66 @@ use crate::support::license_kit::Condition;
 
 const POD: &str = "10.0.0.7";
 
-struct NoProbe;
+/// The manual check of the rig: a real request to the base address of the stored deployment (the
+/// outbound the connection check uses, loopback allowed), recorded as a `manual` health check
+/// row. The production probe needs the loaded snapshot (the rig's is never reloaded), an adapter
+/// registry, a credential resolver and a billing ledger; this one needs none of them, so the
+/// route, its authorization, its once-a-minute window and its row are the real ones.
+struct ReachabilityManualProbe {
+    deployments: PgModelAdminRepo,
+    reach: ReachabilityProbe<HttpAgentOutbound>,
+    log: PgHealthChecks,
+}
 
-impl DeploymentProbe for NoProbe {
+impl DeploymentProbe for ReachabilityManualProbe {
     fn check(
         &self,
-        _deployment: DeploymentId,
-        _requested_by: String,
+        deployment: DeploymentId,
+        requested_by: String,
     ) -> BoxFuture<'_, Result<HealthCheckEntry, ManualCheckError>> {
-        Box::pin(async { Err(ManualCheckError::Failed("no probe in this rig".to_owned())) })
+        Box::pin(async move {
+            let row = self
+                .deployments
+                .deployment(deployment)
+                .await
+                .map_err(|error| ManualCheckError::Failed(error.to_string()))?
+                .ok_or(ManualCheckError::NotFound)?;
+            let (status, latency_ms, error_class, error_message) =
+                match self.reach.probe(&row, None).await {
+                    Ok(summary) => (
+                        "healthy",
+                        u32::try_from(summary.latency_ms).unwrap_or(u32::MAX),
+                        None,
+                        None,
+                    ),
+                    Err(error) => {
+                        let class = match error {
+                            ProbeError::Refused => "refused",
+                            ProbeError::Unreachable => "unreachable",
+                            ProbeError::Timeout => "timeout",
+                            ProbeError::NoAddress => "no_address",
+                        };
+                        ("unhealthy", 0, Some(class.to_owned()), Some(error.to_string()))
+                    }
+                };
+            let entry = HealthCheckEntry {
+                deployment_id: deployment,
+                model_group_id: Some(row.model_group_id),
+                checked_at: Timestamp::now(),
+                source: CheckSource::Manual,
+                status: status.to_owned(),
+                latency_ms: Some(latency_ms),
+                error_class,
+                error_message,
+                checked_by: Some(requested_by),
+                instance_id: None,
+            };
+            self.log
+                .record(entry.clone())
+                .await
+                .map_err(|error| ManualCheckError::Failed(error.to_string()))?;
+            Ok(entry)
+        })
     }
 }
 
@@ -60,7 +118,7 @@ impl PodLookup for FixedPods {
 
 /// The health routes of `/admin/v1/deployments/{id}` over the real use case; the pod lookup is a
 /// fixed answer (the real resolver is DNS, which is the external boundary), the manual check is
-/// not exercised here.
+/// `ReachabilityManualProbe`.
 pub(in crate::http_identity) fn health_routes<Au: AdminAuthority>(
     base: &Base,
     auth: Au,
@@ -68,7 +126,14 @@ pub(in crate::http_identity) fn health_routes<Au: AdminAuthority>(
 ) -> Router {
     let service = HealthAdmin::new(HealthParts {
         reads: PgHealthChecks::new(&base.pools),
-        probe: NoProbe,
+        probe: ReachabilityManualProbe {
+            deployments: PgModelAdminRepo::new(&base.pools),
+            reach: ReachabilityProbe::new(Arc::new(HttpAgentOutbound::new(
+                Arc::new(HttpClients::new(HttpConfig::default()).unwrap()),
+                vec!["127.0.0.0/8".parse().unwrap()],
+            ))),
+            log: PgHealthChecks::new(&base.pools),
+        },
         store: Arc::new(RedisHealthStore::new(
             base.client.clone(),
             KeySpace::new(base.redis.prefix()),

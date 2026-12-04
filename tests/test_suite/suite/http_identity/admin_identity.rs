@@ -82,6 +82,10 @@ pub(super) struct AdminRig {
     pub(super) oauth: crate::app::oauth::support::Rig,
     /// The receiver the sample integrations deliver to; it lives as long as the rig.
     pub(super) webhook: litellm_test_suite::fake_destination::FakeDestination,
+    /// The sandbox runner behind the sample instance routes; an instance listed here is live.
+    pub(super) sandbox_runner: super::admin_mcp_stdio::FakeRunner,
+    /// The remote catalog servers of the sample rig; they live as long as the rig.
+    _remote: Option<super::admin_collab_remote::Remote>,
 }
 
 struct NoWebhookSecrets;
@@ -191,7 +195,7 @@ impl AdminRig {
     }
 
     pub(super) async fn with_invitations(case: &str, creation: InvitationCreation) -> AdminRig {
-        AdminRig::build(case, creation, None, false).await
+        AdminRig::build(case, creation, None, false, false).await
     }
 
     /// A rig whose management calls are counted against `limits` per principal.
@@ -199,12 +203,19 @@ impl AdminRig {
         case: &str,
         limits: litellm_app::admin::throttle::AdminThrottleConfig,
     ) -> AdminRig {
-        AdminRig::build(case, InvitationCreation::Mounted, Some(limits), false).await
+        AdminRig::build(case, InvitationCreation::Mounted, Some(limits), false, false).await
     }
 
     /// A rig whose gateway runs in maintenance mode: ledger imports are accepted.
     pub(super) async fn in_maintenance(case: &str) -> AdminRig {
-        AdminRig::build(case, InvitationCreation::Mounted, None, true).await
+        AdminRig::build(case, InvitationCreation::Mounted, None, true, false).await
+    }
+
+    /// The rig of the sample runner (`admin_samples`): in maintenance mode, and the remote catalog
+    /// sources of a price catalog refresh and a beta header reload serve documents
+    /// (`admin_collab_remote`).
+    pub(super) async fn for_samples(case: &str) -> AdminRig {
+        AdminRig::build(case, InvitationCreation::Mounted, None, true, true).await
     }
 
     async fn build(
@@ -212,8 +223,14 @@ impl AdminRig {
         creation: InvitationCreation,
         throttle: Option<litellm_app::admin::throttle::AdminThrottleConfig>,
         maintenance: bool,
+        samples: bool,
     ) -> AdminRig {
         let base = Base::new(case).await;
+        let remote = if samples {
+            Some(super::admin_collab_remote::start().await)
+        } else {
+            None
+        };
         let public_edge = edge(&[], true, None);
         let source = PgSnapshotSource::new(
             &base.pools,
@@ -639,8 +656,12 @@ impl AdminRig {
             admin_auth.clone(),
             public_edge.clone(),
         );
-        let pricing_routes =
-            super::admin_pricing::routes(&base, admin_auth.clone(), public_edge.clone());
+        let pricing_routes = super::admin_pricing::routes(
+            &base,
+            admin_auth.clone(),
+            public_edge.clone(),
+            remote.as_ref(),
+        );
         let passthrough_routes =
             super::admin_passthrough::routes(&base, admin_auth.clone(), public_edge.clone());
         let workflow_routes = litellm_api_http::admin::workflows::router(
@@ -677,6 +698,7 @@ impl AdminRig {
             &base,
             admin_auth.clone(),
             public_edge.clone(),
+            remote.as_ref(),
         );
         let provider_budget_routes = super::admin_provider_budget_routes::routes(
             &base,
@@ -689,6 +711,7 @@ impl AdminRig {
             admin_auth.clone(),
         )
         .await;
+        let sandbox_runner = super::admin_mcp_stdio::FakeRunner::default();
         let app = admin_router(state)
             .merge(workflow_routes)
             .merge(compliance_routes)
@@ -760,6 +783,7 @@ impl AdminRig {
                 &base,
                 admin_auth.clone(),
                 public_edge.clone(),
+                sandbox_runner.clone(),
             ))
             .merge(crate::api_http::alerting::routes(
                 &base.pools,
@@ -778,12 +802,31 @@ impl AdminRig {
             .merge(integration_routes)
             .merge(super::admin_policies::rig_routes(
                 &base,
-                snapshot,
+                snapshot.clone(),
                 admin_auth.clone(),
                 public_edge.clone(),
             ))
             .merge(super::admin_policy_templates::rig_routes(
                 &base,
+                admin_auth.clone(),
+                public_edge.clone(),
+            ))
+            .merge(super::admin_collab_agents::routes(
+                &base,
+                snapshot.clone(),
+                admin_auth.clone(),
+                public_edge.clone(),
+            ))
+            .merge(super::admin_collab_resources::routes(
+                &base,
+                snapshot.clone(),
+                Arc::clone(&authenticator) as Arc<dyn litellm_app::auth::OwnerSeats>,
+                admin_auth.clone(),
+                public_edge.clone(),
+            ))
+            .merge(super::admin_collab_mcp::routes(
+                &base,
+                snapshot.clone(),
                 admin_auth.clone(),
                 public_edge.clone(),
             ))
@@ -795,6 +838,8 @@ impl AdminRig {
             plugins,
             oauth,
             webhook,
+            sandbox_runner,
+            _remote: remote,
         }
     }
 

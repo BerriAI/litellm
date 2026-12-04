@@ -523,11 +523,62 @@ pub(crate) fn routes<Au: litellm_api_http::admin::extract::AdminAuthority>(
     )
     .merge(litellm_api_http::admin::mcp_server_ops::router(
         auth.clone(),
-        ops,
+        ops.clone(),
+        edge.clone(),
+    ))
+    .merge(litellm_api_http::admin::mcp_server_ops::draft_oauth_router(
+        auth.clone(),
+        ops.clone(),
+        draft_relay(ops, base.org),
         edge.clone(),
     ))
     .merge(litellm_api_http::admin::mcp_server_ops::specs_router(
         auth, specs, edge,
+    ))
+}
+
+/// The draft OAuth relay over the server operations `ops` and its drafts: the real use case over
+/// the fake upstream authorization server, flow store, lock and users of the relay tests, every
+/// user a member of `org`.
+fn draft_relay(
+    ops: Arc<Ops>,
+    org: OrgId,
+) -> Arc<
+    litellm_app::mcp::draft_oauth::DraftOAuth<
+        litellm_app::mcp::draft_oauth::OpsDrafts<Ops>,
+        crate::app::mcp::draft_oauth::Upstream,
+        crate::app::oauth::support::MemFlows,
+        crate::app::mcp::draft_oauth::Lock,
+        crate::app::mcp::draft_oauth::Users,
+        crate::app::mcp::draft_oauth::Actors,
+        litellm_app::oauth::SharedKeys,
+    >,
+> {
+    let base = url::Url::parse("https://gw.example.com").unwrap();
+    Arc::new(litellm_app::mcp::draft_oauth::DraftOAuth::new(
+        litellm_app::mcp::draft_oauth::OpsDrafts(ops),
+        crate::app::mcp::draft_oauth::Upstream::default(),
+        crate::app::oauth::support::MemFlows::default(),
+        crate::app::mcp::draft_oauth::Lock::default(),
+        crate::app::mcp::draft_oauth::Users { org },
+        crate::app::mcp::draft_oauth::Actors,
+        crate::app::oauth::support::shared_keys(),
+        Arc::new(litellm_api_http::admin::mcp_servers::draft_definition),
+        Arc::new(crate::app::oauth::support::TestClock::new()),
+        Arc::new(litellm_app::oauth::OAuthConfig::new(
+            base.clone(),
+            litellm_domain::oauth::redirect::RedirectPolicy {
+                gateway_origin: base,
+                trusted_https: Vec::new(),
+                native_callbacks: Vec::new(),
+            },
+        )),
+        litellm_app::mcp::draft_oauth::DraftOAuthConfig {
+            ephemeral_ttl: Duration::from_secs(600),
+            state_ttl: Duration::from_secs(600),
+            lock_ttl: Duration::from_secs(5),
+            lock_poll: Duration::from_millis(10),
+        },
     ))
 }
 

@@ -351,6 +351,8 @@ pub struct GrantBody {
         super::agent_identity::status,
         super::agent_identity::bind,
         super::agent_identity::unbind,
+        super::vector_stores::ingest,
+        super::vector_stores::search,
     ),
     components(schemas(
         ErrorEnvelope, ErrorBody, IssuedSecret, PlaygroundKeyReply, CliLoginKeyReply, KeyView, KeyPage, VersionReply,

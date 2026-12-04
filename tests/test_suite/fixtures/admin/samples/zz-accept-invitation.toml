@@ -1,0 +1,25 @@
+# An existing account accepts an invitation addressed to it (design §8.11.1, OD-5). Only a console
+# session whose single sign-on provider asserted the invited address as verified can; a password
+# session is answered `invalid_token`. The administrator of the fixture organization invites its
+# own address into the fixture team, and the step that accepts names its seed
+# `sso_verified_session`, which turns the live sessions of that account into single sign-on
+# sessions that vouch for the address (the record a single sign-on login stores), reads the link
+# the recording delivery port received, and defines `${accept_token}` and `${accept_user}`. The
+# acceptance writes the membership and one audit row naming the invitation.
+
+[[step]]
+method = "POST"
+path = "/admin/v1/invitations"
+body = { org_id = "${org}", team_id = "${team}", email = "closure-oa@example.test", role = "member" }
+status = 201
+audit_rows = 1
+capture = { accept_invitation = "id" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/me/invitations/accept"
+seed = "sso_verified_session"
+body = { invitation_link = "${accept_token}" }
+status = 204
+audit_rows = 1
+audit = { action = "invitation.accept_existing", target_kind = "invitation", target_id = "${accept_invitation}", actor_kind = "user", actor_id = "${accept_user}" }

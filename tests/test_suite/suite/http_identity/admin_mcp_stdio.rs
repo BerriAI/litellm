@@ -48,10 +48,17 @@ impl AdminAuthority for Fixed {
 }
 
 #[derive(Clone, Default)]
-struct FakeRunner {
+pub(super) struct FakeRunner {
     live: Arc<Mutex<Vec<(InstanceId, OrgId)>>>,
     deleted: Arc<Mutex<Vec<InstanceId>>>,
     down: Arc<Mutex<bool>>,
+}
+
+impl FakeRunner {
+    /// Makes the runner report `instance` of `org` as live, so that a forced recycle finds it.
+    pub(super) fn push_live(&self, instance: InstanceId, org: OrgId) {
+        lock(&self.live).push((instance, org));
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -134,11 +141,12 @@ fn limits() -> StdioSpecLimits {
 }
 
 /// The stdio spec and sandbox instance routes of the management API over the services of `base`,
-/// with the runner a fake that lists nothing.
+/// with `runner` the fake that lists the instances a test made live.
 pub(super) fn routes<Au: AdminAuthority>(
     base: &super::Base,
     auth: Au,
     edge: litellm_api_http::session::PublicEdge,
+    runner: FakeRunner,
 ) -> axum::Router {
     mcp_stdio::specs_router(
         auth.clone(),
@@ -153,7 +161,7 @@ pub(super) fn routes<Au: AdminAuthority>(
         auth,
         Arc::new(SandboxInstanceService::new(
             SandboxInstancesView::new(&base.pools),
-            FakeRunner::default(),
+            runner,
             PgAuditSink::new(&base.pools),
             UlidGen,
         )),
@@ -373,7 +381,7 @@ async fn stdio_spec_write_is_platform_admin_only_and_immutable_versioned() {
     .await;
 }
 
-async fn insert_instance(pool: &PgPool, org: Ulid, user: Ulid) -> InstanceId {
+pub(super) async fn insert_instance(pool: &PgPool, org: Ulid, user: Ulid) -> InstanceId {
     let id = Ulid::new();
     sqlx::query!(
         "INSERT INTO sandbox.instances
