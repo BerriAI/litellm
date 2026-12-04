@@ -10,13 +10,13 @@ from contextlib import contextmanager, suppress
 from itertools import chain
 from pathlib import Path
 from queue import SimpleQueue
-from typing import Final
+from typing import Final, Literal, TypeAlias
 
 import pytest
 import yaml
 from integration._support.client import JSON_OBJECT, Gateway, object_value, string_value
 from integration._support.ports import allocate_port
-from integration._support.process import owned_proxy
+from integration._support.process import graceful_stop_seconds, owned_proxy
 from integration._support.responses_stream import completed, created, data_frames, delta, frame, sse_events
 from integration._support.tls import server_context, write_self_signed_cert
 from integration._support.wire import read_body
@@ -26,6 +26,7 @@ _MODEL: Final = "retry-stream"
 _PIECES: Final = ("first part", " and final part")
 _ANSWER: Final = "".join(_PIECES)
 _MESSAGES: Final = [{"role": "user", "content": "Test the stream after a connection reset."}]
+_Outcome: TypeAlias = Literal["complete", "buffered", "retry-reset", "truncated"]
 
 
 def _chat_frame(body: Mapping[str, JsonValue], content: str, finish_reason: str | None = None) -> bytes:
@@ -58,9 +59,20 @@ def _upstream_frames(path: str, body: Mapping[str, JsonValue]) -> tuple[bytes, b
     )
 
 
+def _buffered_reply(body: Mapping[str, JsonValue]) -> bytes:
+    completion: Final = {
+        "id": "chatcmpl-retry",
+        "object": "chat.completion",
+        "created": 1,
+        "model": body["model"],
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": _ANSWER}, "finish_reason": "stop"}],
+    }
+    return json.dumps(completion).encode()
+
+
 @contextmanager
 def _upstream(
-    tls: ssl.SSLContext, port: int
+    tls: ssl.SSLContext, port: int, outcome: _Outcome
 ) -> Iterator[tuple[SimpleQueue[None], SimpleQueue[tuple[str, str, Mapping[str, JsonValue]]]]]:
     connections: Final[SimpleQueue[None]] = SimpleQueue()
     requests: Final[SimpleQueue[tuple[str, str, Mapping[str, JsonValue]]]] = SimpleQueue()
@@ -70,7 +82,7 @@ def _upstream(
 
         def handle(self) -> None:
             self.request.settimeout(5)
-            if connections.qsize() == 1:
+            if connections.qsize() == 1 or outcome == "retry-reset":
                 self.request.recv(1, socket.MSG_PEEK)
                 self.request.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
                 self.request.close()
@@ -83,6 +95,14 @@ def _upstream(
                 )
                 body: Final = JSON_OBJECT.validate_json(read_body(headers, incoming))
                 requests.put((method, path, body))
+                if outcome == "buffered":
+                    payload: Final = _buffered_reply(body)
+                    peer.sendall(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json"
+                        + f"\r\nContent-Length: {len(payload)}\r\nConnection: close\r\n\r\n".encode()
+                        + payload
+                    )
+                    return
                 head, tail = _upstream_frames(path, body)
                 peer.sendall(
                     b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
@@ -91,7 +111,8 @@ def _upstream(
                 if not select.select((peer,), (), (), 0.25)[0]:
                     with suppress(ConnectionError, ssl.SSLEOFError):
                         peer.sendall(head)
-                        peer.sendall(tail)
+                        if outcome != "truncated":
+                            peer.sendall(tail)
 
     class Server(socketserver.ThreadingTCPServer):
         def process_request(self, request: socket.socket, client_address: tuple[str, int]) -> None:
@@ -133,17 +154,39 @@ def _stream_result(endpoint: str, text: str) -> tuple[str, bool]:
     )
 
 
+@pytest.mark.timeout(2 * graceful_stop_seconds() + 120)
 @pytest.mark.parametrize(
-    ("endpoint", "model", "upstream_path", "payload"),
+    ("endpoint", "model", "upstream_path", "payload", "outcome"),
     (
-        ("/v1/chat/completions", "hosted_vllm/gpt-5.6", "/chat/completions", {"messages": _MESSAGES}),
-        ("/v1/messages", "hosted_vllm/gpt-5.6", "/chat/completions", {"messages": _MESSAGES, "max_tokens": 32}),
-        ("/v1/responses", "openai/gpt-6", "/responses", {"input": "Test the stream after a connection reset."}),
+        ("/v1/chat/completions", "hosted_vllm/gpt-5.6", "/chat/completions", {"messages": _MESSAGES}, "complete"),
+        (
+            "/v1/messages",
+            "hosted_vllm/gpt-5.6",
+            "/chat/completions",
+            {"messages": _MESSAGES, "max_tokens": 32},
+            "complete",
+        ),
+        (
+            "/v1/responses",
+            "openai/gpt-6",
+            "/responses",
+            {"input": "Test the stream after a connection reset."},
+            "complete",
+        ),
+        ("/v1/chat/completions", "hosted_vllm/gpt-5.6", "/chat/completions", {"messages": _MESSAGES}, "buffered"),
+        ("/v1/chat/completions", "hosted_vllm/gpt-5.6", "/chat/completions", {"messages": _MESSAGES}, "retry-reset"),
+        ("/v1/responses", "openai/gpt-6", "/responses", {"input": "Send one delta, then close."}, "truncated"),
     ),
-    ids=("chat-completions", "messages", "responses"),
+    ids=("chat-completions", "messages", "responses", "buffered", "retry-reset", "truncated"),
 )
-def test_stream_finishes_after_a_connection_reset(
-    gateway: Gateway, tmp_path: Path, endpoint: str, model: str, upstream_path: str, payload: Mapping[str, JsonValue]
+def test_response_after_a_connection_reset(
+    gateway: Gateway,
+    tmp_path: Path,
+    endpoint: str,
+    model: str,
+    upstream_path: str,
+    payload: Mapping[str, JsonValue],
+    outcome: _Outcome,
 ) -> None:
     port: Final = allocate_port()
     cert, key = write_self_signed_cert(tmp_path)
@@ -167,14 +210,33 @@ def test_stream_finishes_after_a_connection_reset(
     )
     with (
         owned_proxy(gateway, tmp_path, {"SSL_CERT_FILE": str(cert)}, config=config, workers=2) as proxy,
-        _upstream(server_context(cert, key), port) as (connections, requests),
+        _upstream(server_context(cert, key), port, outcome) as (connections, requests),
     ):
-        response: Final = proxy.request("POST", endpoint, {"model": _MODEL, "stream": True, **payload})
+        stream: Final = outcome != "buffered"
+        response: Final = proxy.request("POST", endpoint, {"model": _MODEL, "stream": stream, **payload})
         observed: Final = tuple(requests.get_nowait() for _ in range(requests.qsize()))
         assert connections.qsize() == 2, response.text
+        if outcome == "retry-reset":
+            assert observed == (), observed
+            assert response.status_code == 500, response.text
+            error: Final = response.json()["error"]
+            assert (error["type"], error["code"]) == ("internal_server_error", "500"), response.text
+            return
         assert tuple((method, path, body["stream"]) for method, path, body in observed) == (
-            ("POST", upstream_path, True),
+            ("POST", upstream_path, stream),
         ), response.text
+        if outcome == "buffered":
+            assert response.status_code == 200, response.text
+            choice: Final = response.json()["choices"][0]
+            assert (choice["message"]["content"], choice["finish_reason"]) == (_ANSWER, "stop"), response.text
+            return
+        if outcome == "truncated":
+            assert response.status_code == 200 and _stream_result(endpoint, response.text) == (_PIECES[0], False), (
+                response.status_code,
+                response.text,
+            )
+            assert sum(event["type"] == "response.failed" for event in data_frames(response.text)) == 1, response.text
+            return
         assert response.status_code == 200 and _stream_result(endpoint, response.text) == (_ANSWER, True), (
             response.status_code,
             response.text,
