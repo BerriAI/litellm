@@ -11826,20 +11826,17 @@ class ProxyStartupEvent:
             # the add_deployment job that carries it in store_model_in_db=True mode is not scheduled.
             await proxy_config.reload_search_tools_from_db()
             await proxy_config.reload_sandbox_tools_from_db()
-            if prisma_client is not None:
+            for tools_name, reload_tools in (
+                ("search_tools", proxy_config.reload_search_tools_from_db),
+                ("sandbox_tools", proxy_config.reload_sandbox_tools_from_db),
+            ):
+                if prisma_client is None:
+                    break
                 scheduler.add_job(
-                    traced_background_job("sandbox_tools_reload", proxy_config.reload_sandbox_tools_from_db),
+                    traced_background_job(f"{tools_name}_reload", reload_tools),
                     "interval",
                     seconds=config_reload_interval_seconds,
-                    id="reload_sandbox_tools_job",
-                    replace_existing=True,
-                    misfire_grace_time=APSCHEDULER_MISFIRE_GRACE_TIME,
-                )
-                scheduler.add_job(
-                    traced_background_job("search_tools_reload", proxy_config.reload_search_tools_from_db),
-                    "interval",
-                    seconds=config_reload_interval_seconds,
-                    id="reload_search_tools_job",
+                    id=f"reload_{tools_name}_job",
                     replace_existing=True,
                     misfire_grace_time=APSCHEDULER_MISFIRE_GRACE_TIME,
                 )

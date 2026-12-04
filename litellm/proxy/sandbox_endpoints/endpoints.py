@@ -7,7 +7,7 @@ created it, so the proxy keeps no sandbox state and one key cannot reach another
 
 import base64
 from collections.abc import Mapping
-from typing import Annotated, Final
+from typing import Annotated, Final, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
@@ -133,13 +133,16 @@ async def _logging_metadata(request: Request, user_api_key_dict: UserAPIKeyAuth)
         version,
     )
 
-    data: Final[Mapping[str, object]] = await add_litellm_data_to_request(
-        data={},
-        request=request,
-        user_api_key_dict=user_api_key_dict,
-        proxy_config=proxy_config,
-        general_settings=general_settings,  # pyright: ignore[reportUnknownArgumentType]  # untyped proxy global
-        version=version,
+    data: Final = cast(
+        "Mapping[str, object]",
+        await add_litellm_data_to_request(
+            data={},
+            request=request,
+            user_api_key_dict=user_api_key_dict,
+            proxy_config=proxy_config,
+            general_settings=general_settings,  # pyright: ignore[reportUnknownArgumentType]  # untyped proxy global
+            version=version,
+        ),
     )
     return data.get("metadata") or data.get("litellm_metadata") or {}
 

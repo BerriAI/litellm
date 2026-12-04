@@ -5,13 +5,16 @@ A sandbox tool maps a name to a sandbox provider plus its credentials, so the
 code interpreter interceptor can resolve a tool by name to provider/key/base.
 """
 
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping
 from types import MappingProxyType
 from typing import Final
 
+from pydantic import TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_logger
+
+_FALLBACKS: Final[TypeAdapter[tuple[str, ...]]] = TypeAdapter(tuple[str, ...])
 
 
 class ResolvedSandboxTool(TypedDict):
@@ -37,7 +40,7 @@ class _DbSandboxTools:
 _DB_SANDBOX_TOOLS: Final = _DbSandboxTools()
 
 
-def _resolve_secret_value(value: str | None) -> str | None:
+def _resolve_secret_value(value: object) -> str | None:
     if not isinstance(value, str):
         return None
     if value.startswith("os.environ/"):
@@ -48,10 +51,10 @@ def _resolve_secret_value(value: str | None) -> str | None:
 
 
 def _fallback_names(value: object) -> tuple[str, ...]:
-    if isinstance(value, str) or not isinstance(value, Sequence):
+    try:
+        return tuple(_FALLBACKS.validate_python(value or ()))
+    except ValidationError:
         return ()
-    names: Final[Sequence[object]] = value
-    return tuple(name for name in names if isinstance(name, str))
 
 
 def _iter_valid_tools(tools: Iterable[object]) -> Iterator[tuple[str, ResolvedSandboxTool]]:
@@ -63,9 +66,9 @@ def _iter_valid_tools(tools: Iterable[object]) -> Iterator[tuple[str, ResolvedSa
         if not name:
             verbose_logger.warning("sandbox_tools: skipping entry missing 'sandbox_tool_name': %r", tool)
             continue
-        params = tool.get("litellm_params") or {}
+        params: Mapping[str, object] = tool.get("litellm_params") or {}
         provider = params.get("sandbox_provider")
-        if not provider:
+        if not isinstance(provider, str) or not provider:
             verbose_logger.warning("sandbox_tools: skipping entry missing 'sandbox_provider': %r", tool)
             continue
         yield (

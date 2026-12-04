@@ -68,7 +68,7 @@ def _update_logging(kwargs: dict, provider: str, operation: str) -> None:
         kwargs=kwargs,
         model=f"{provider}/{operation}",
         optional_params={},
-        litellm_params={"litellm_call_id": kwargs.get("litellm_call_id"), "metadata": kwargs.get("metadata")},
+        litellm_params={key: kwargs.get(key) for key in ("litellm_call_id", "metadata")},
         custom_llm_provider=provider,
     )
 

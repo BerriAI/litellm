@@ -4,7 +4,7 @@ Stores sandbox tools (a name mapped to a sandbox provider, its credentials, and 
 
 from collections.abc import Iterator, Mapping, Sequence
 from datetime import datetime, timezone
-from typing import Final, Protocol
+from typing import TYPE_CHECKING, Final, Protocol
 
 from pydantic import TypeAdapter, ValidationError
 from typing_extensions import NotRequired, ReadOnly, TypedDict
@@ -16,7 +16,11 @@ from litellm.proxy.search_endpoints.search_tool_registry import (
     encrypt_search_tool_litellm_params,
 )
 from litellm.proxy.utils import PrismaClient
+from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import SandboxToolsRepository
+
+if TYPE_CHECKING:
+    from prisma import models as prisma_models
 
 
 class SandboxToolLiteLLMParams(TypedDict):
@@ -48,29 +52,8 @@ class _SandboxToolRecord(Protocol):
     def __iter__(self) -> Iterator[tuple[str, object]]: ...
 
 
-class _SandboxToolTableClient(Protocol):
-    async def create(self, data: Mapping[str, object]) -> _SandboxToolRecord: ...
-
-    async def find_unique(self, where: Mapping[str, object]) -> _SandboxToolRecord | None: ...
-
-    async def find_many(self, order: Mapping[str, str] | None = None) -> Sequence[_SandboxToolRecord]: ...
-
-    async def update(self, where: Mapping[str, object], data: Mapping[str, object]) -> _SandboxToolRecord: ...
-
-    async def delete(self, where: Mapping[str, object]) -> _SandboxToolRecord: ...
-
-
-class _SandboxToolsRepositoryView(Protocol):
-    @property
-    def table(self) -> _SandboxToolTableClient: ...
-
-
-def _table_of(repository: _SandboxToolsRepositoryView) -> _SandboxToolTableClient:
-    return repository.table
-
-
-def _table(prisma_client: PrismaClient) -> _SandboxToolTableClient:
-    return _table_of(SandboxToolsRepository(prisma_client))
+def _table(prisma_client: PrismaClient) -> TableActions["prisma_models.LiteLLM_SandboxToolsTable"]:
+    return SandboxToolsRepository(prisma_client).table
 
 
 _STORED_PARAMS: Final = TypeAdapter(Mapping[str, object])
@@ -114,18 +97,14 @@ async def update_sandbox_tool_in_db(
 ) -> SandboxTool | None:
     table: Final = _table(prisma_client)
     where: Final = {"sandbox_tool_id": sandbox_tool_id}
-    if await table.find_unique(where=where) is None:
-        return None
-    return _stored_tool(await table.update(where=where, data=_row_data(sandbox_tool)))
+    row: Final = await table.update(where=where, data=_row_data(sandbox_tool))
+    return None if row is None else _stored_tool(row)
 
 
 async def delete_sandbox_tool_from_db(sandbox_tool_id: str, prisma_client: PrismaClient) -> bool:
     table: Final = _table(prisma_client)
     where: Final = {"sandbox_tool_id": sandbox_tool_id}
-    if await table.find_unique(where=where) is None:
-        return False
-    await table.delete(where=where)
-    return True
+    return await table.delete(where=where) is not None
 
 
 async def get_all_sandbox_tools_from_db(prisma_client: PrismaClient) -> tuple[SandboxTool, ...]:
