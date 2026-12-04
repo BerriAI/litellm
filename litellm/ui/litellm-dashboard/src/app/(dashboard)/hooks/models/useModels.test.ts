@@ -1,14 +1,16 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import React, { ReactNode } from "react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
+  AUTO_ROUTER_LIST_STALE_MS,
   isAutoRouterDeployment,
   selectAutoRouterModelGroups,
   selectPlainChatModelGroups,
   useAllProxyModels,
   useAutoRouterModelGroups,
   useAutoRouters,
+  useShowCreatedAutoRouter,
   useInfiniteModelInfo,
   useModelHub,
   useModelAccessGroupNames,
@@ -1334,6 +1336,54 @@ describe("useAutoRouterModelGroups", () => {
 
     await waitFor(() => expect(modelInfoCall).toHaveBeenCalled());
     expect(result.current.size).toBe(0);
+  });
+
+  it("refetches the whole auto-router list after a create when the list never loaded", async () => {
+    const existing: AutoRouterDeployment = {
+      model_name: "existing-router",
+      litellm_params: { model: "auto_router/complexity_router" },
+      model_info: { id: "existing-1", db_model: true },
+    };
+    const created: AutoRouterDeployment = {
+      model_name: "created-router",
+      litellm_params: { model: "auto_router/complexity_router" },
+      model_info: { id: "created-1", db_model: true },
+    };
+    vi.mocked(modelInfoCall).mockRejectedValueOnce(new Error("list unavailable"));
+    const { result } = renderHook(() => ({ list: useAutoRouters(), showCreated: useShowCreatedAutoRouter() }), {
+      wrapper,
+    });
+    await waitFor(() => expect(result.current.list.isError).toBe(true));
+
+    vi.mocked(modelInfoCall).mockResolvedValueOnce({
+      data: [existing, created],
+      total_count: 2,
+      current_page: 1,
+      total_pages: 1,
+      size: 1000,
+    });
+    await act(() => result.current.showCreated(created));
+
+    await waitFor(() => expect(result.current.list.data).toEqual([existing, created]));
+    expect(modelInfoCall).toHaveBeenCalledTimes(2);
+  });
+
+  it("serves a remount from the cached auto-router list until it is a minute old", async () => {
+    vi.mocked(modelInfoCall).mockResolvedValue(mockPaginatedModelInfoResponse);
+    const loadedAt = Date.parse("2026-08-02T00:00:00Z");
+    const now = vi.spyOn(Date, "now").mockReturnValue(loadedAt);
+    onTestFinished(() => now.mockRestore());
+    const first = renderHook(() => useAutoRouters(), { wrapper });
+    await waitFor(() => expect(first.result.current.isSuccess).toBe(true));
+    first.unmount();
+
+    now.mockReturnValue(loadedAt + AUTO_ROUTER_LIST_STALE_MS - 1);
+    renderHook(() => useAutoRouters(), { wrapper }).unmount();
+    expect(modelInfoCall).toHaveBeenCalledTimes(1);
+
+    now.mockReturnValue(loadedAt + AUTO_ROUTER_LIST_STALE_MS + 1);
+    renderHook(() => useAutoRouters(), { wrapper });
+    await waitFor(() => expect(modelInfoCall).toHaveBeenCalledTimes(2));
   });
 
   // The Auto-Routers tab and the models table read the same /v2/model/info data. Six call

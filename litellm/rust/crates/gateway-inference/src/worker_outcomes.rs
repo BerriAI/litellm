@@ -24,7 +24,7 @@ impl Window {
         window.filter(|window| window.ends > now)
     }
 
-    fn counted(window: Option<Self>, now: Instant) -> Self {
+    fn increment(window: Option<Self>, now: Instant) -> Self {
         match Self::live(window, now) {
             Some(live) => Self {
                 count: live.count + 1,
@@ -60,12 +60,12 @@ impl Counts {
 
     fn count_success(&mut self, id: &str, now: Instant) {
         let windows = self.0.entry(id.to_owned()).or_default();
-        windows.successes = Some(Window::counted(windows.successes, now));
+        windows.successes = Some(Window::increment(windows.successes, now));
     }
 
     fn count_failure(&mut self, id: &str, now: Instant) {
         let windows = self.0.entry(id.to_owned()).or_default();
-        windows.fails = Some(Window::counted(windows.fails, now));
+        windows.fails = Some(Window::increment(windows.fails, now));
     }
 }
 

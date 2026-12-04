@@ -1840,6 +1840,91 @@ def test_optional_params_image_gen_with_aspect_ratio():
     assert optional_params["aspect_ratio"] == "16:9"
 
 
+@pytest.mark.parametrize(
+    ("custom_llm_provider", "model"),
+    [
+        ("gemini", "gemini-3.1-flash-image"),
+        ("vertex_ai", "gemini-3.1-flash-image"),
+        ("azure_ai", "FLUX.1-Kontext-pro"),
+    ],
+)
+def test_image_gen_accepts_b64_json_from_providers_that_only_return_base64(
+    custom_llm_provider: str, model: str
+) -> None:
+    provider_config = litellm.ProviderConfigManager.get_provider_image_generation_config(
+        model=model, provider=litellm.LlmProviders(custom_llm_provider)
+    )
+    with_b64_json = get_optional_params_image_gen(
+        model=model,
+        n=2,
+        response_format="b64_json",
+        custom_llm_provider=custom_llm_provider,
+        provider_config=provider_config,
+    )
+    without_response_format = get_optional_params_image_gen(
+        model=model, n=2, custom_llm_provider=custom_llm_provider, provider_config=provider_config
+    )
+    assert with_b64_json == without_response_format
+
+    with pytest.raises(UnsupportedParamsError, match="response_format"):
+        get_optional_params_image_gen(
+            model=model,
+            response_format="url",
+            custom_llm_provider=custom_llm_provider,
+            provider_config=provider_config,
+        )
+
+    assert (
+        get_optional_params_image_gen(
+            model=model,
+            n=2,
+            response_format="url",
+            custom_llm_provider=custom_llm_provider,
+            provider_config=provider_config,
+            drop_params=True,
+        )
+        == without_response_format
+    )
+
+
+def test_azure_ai_flux2_image_gen_still_rejects_response_format() -> None:
+    model: Final = "FLUX.2-pro"
+    provider_config: Final = litellm.ProviderConfigManager.get_provider_image_generation_config(
+        model=model, provider=litellm.LlmProviders.AZURE_AI
+    )
+    with pytest.raises(UnsupportedParamsError, match="response_format"):
+        get_optional_params_image_gen(
+            model=model, response_format="b64_json", custom_llm_provider="azure_ai", provider_config=provider_config
+        )
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "amazon.nova-canvas-v1:0",
+        "amazon.titan-image-generator-v2:0",
+        "stability.sd3-5-large-v1:0",
+        "stability.stable-diffusion-xl-v1",
+    ],
+)
+def test_bedrock_image_gen_accepts_b64_json_and_still_rejects_url(model: str) -> None:
+    without_response_format: Final = get_optional_params_image_gen(model=model, custom_llm_provider="bedrock")
+    assert (
+        get_optional_params_image_gen(model=model, response_format="b64_json", custom_llm_provider="bedrock")
+        == without_response_format
+    )
+
+    with pytest.raises(UnsupportedParamsError, match="response_format"):
+        get_optional_params_image_gen(model=model, response_format="url", custom_llm_provider="bedrock")
+
+    assert (
+        get_optional_params_image_gen(
+            model=model, response_format="url", custom_llm_provider="bedrock", drop_params=True
+        )
+        == without_response_format
+    )
+
+
 def test_validate_openai_optional_params_stop_truncation():
     """
     Test that validate_openai_optional_params truncates stop sequences to 4 elements
@@ -2416,3 +2501,70 @@ def test_image_params_keep_the_builtin_mapping_when_a_custom_provider_reuses_its
     assert get_optional_params_image_gen(
         model="imagegeneration", custom_llm_provider=custom_provider_named, n=2, size="1024x1024"
     ) == {"sampleCount": 2, "aspectRatio": "1:1"}
+
+
+def _dropped_param_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [record.getMessage() for record in caplog.records if "Dropping unsupported params" in record.getMessage()]
+
+
+def test_dropping_an_unsupported_param_warns_once_per_model_and_param_set(
+    local_model_cost_map: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    litellm.utils._warned_dropped_params.clear()
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        dropped: Final = tuple(
+            get_optional_params(
+                model="claude-sonnet-4-5",
+                custom_llm_provider="anthropic",
+                logit_bias={"1": 1},
+                temperature=0.5,
+                drop_params=True,
+            )
+            for _ in range(2)
+        )
+        get_optional_params(
+            model="claude-sonnet-4-5", custom_llm_provider="anthropic", logit_bias={"1": 1}, n=3, drop_params=True
+        )
+
+    assert all("logit_bias" not in params and params["temperature"] == 0.5 for params in dropped)
+    warnings: Final = _dropped_param_warnings(caplog)
+    assert len(warnings) == 2
+    assert all(fragment in warnings[0] for fragment in ("['logit_bias']", "claude-sonnet-4-5", "anthropic"))
+    assert "temperature" not in warnings[0]
+    assert "['logit_bias', 'n']" in warnings[1]
+
+
+def test_no_dropped_param_warning_when_every_param_is_supported(
+    local_model_cost_map: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    litellm.utils._warned_dropped_params.clear()
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        get_optional_params(
+            model="claude-sonnet-4-5", custom_llm_provider="anthropic", temperature=0.5, drop_params=True
+        )
+
+    assert _dropped_param_warnings(caplog) == []
+
+
+def test_dropping_an_unsupported_embedding_param_warns(caplog: pytest.LogCaptureFixture) -> None:
+    litellm.utils._warned_dropped_params.clear()
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        optional_params: Final = get_optional_params_embeddings(
+            model="text-embedding-ada-002", custom_llm_provider="openai", dimensions=8, drop_params=True
+        )
+
+    assert "dimensions" not in optional_params
+    assert any("['dimensions']" in warning for warning in _dropped_param_warnings(caplog))
+
+
+def test_dropped_param_warnings_never_repeat_once_the_dedup_set_is_full(caplog: pytest.LogCaptureFixture) -> None:
+    litellm.utils._warned_dropped_params.clear()
+    models: Final = tuple(f"model-{i}" for i in range(litellm.utils._MAX_DROPPED_PARAM_WARNINGS + 5))
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        for _ in range(2):
+            for model in models:
+                litellm.utils._warn_dropped_params(("logit_bias",), model, "anthropic")
+
+    assert len(_dropped_param_warnings(caplog)) == litellm.utils._MAX_DROPPED_PARAM_WARNINGS
+    assert sum("further ones are suppressed" in record.getMessage() for record in caplog.records) == 1
+    litellm.utils._warned_dropped_params.clear()

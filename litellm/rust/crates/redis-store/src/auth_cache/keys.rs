@@ -1,6 +1,6 @@
 use litellm_python_compat::{Value, json};
 
-/// One object the auth cache holds. `key` writes the bytes `main`'s Python writes for it. Some of
+/// One object the auth cache holds. `key` writes the bytes Python writes for it. Some of
 /// those spellings are ambiguous (a bare user id, `{team_id}_{user_id}`, a JWT claim value holding
 /// `:`), so a key is never parsed back: writers name the object, and evictions carry wire keys.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -16,7 +16,7 @@ pub enum AuthObject {
         team_id: String,
         user_id: String,
     },
-    /// The budget reservation's copy of the same row, under a key of its own on `main`.
+    /// The budget reservation's copy of the same row, under a key of its own in Python.
     TeamMembershipReservation {
         user_id: String,
         team_id: String,
@@ -63,6 +63,7 @@ pub enum AuthObject {
         claim_value: String,
     },
     AgentIdentity {
+        provider: String,
         tenant_id: String,
         client_id: String,
     },
@@ -134,9 +135,13 @@ impl AuthObject {
                 Some(issuer) => format!("jwt_key_mapping:{issuer}:{claim_name}:{claim_value}"),
             },
             Self::AgentIdentity {
+                provider,
                 tenant_id,
                 client_id,
-            } => format!("agent_identity:{}", json_strings(&[tenant_id, client_id])),
+            } => format!(
+                "agent_identity:{}",
+                json_strings(&[provider, tenant_id, client_id])
+            ),
             Self::GlobalProxySpend => "default_user_id:spend".to_owned(),
         }
     }
