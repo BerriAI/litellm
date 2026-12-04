@@ -9564,7 +9564,7 @@ def _upstream_token_response(status_code: int, *, json_body: object = None, text
 
 
 async def _exchange_with_upstream_response(
-    upstream_response, *, server_client_id="web-client.apps.googleusercontent.com"
+    upstream_response, *, server_client_id="web-client.apps.googleusercontent.com", grant_type="authorization_code"
 ):
     """Run the raw (non-bridge) authorization_code exchange against a canned upstream token-endpoint
     response and return what the gateway would hand the client. ``server_client_id=None`` models the
@@ -9602,12 +9602,13 @@ async def _exchange_with_upstream_response(
         return await exchange_token_with_server(
             request=mock_request,
             mcp_server=server,
-            grant_type="authorization_code",
-            code="auth-code",
+            grant_type=grant_type,
+            code="auth-code" if grant_type == "authorization_code" else None,
             redirect_uri="https://litellm.example.com/ui/mcp/oauth/callback",
             client_id="web-client.apps.googleusercontent.com",
             client_secret=None,
             code_verifier="verifier",
+            refresh_token="upstream-refresh-token" if grant_type == "refresh_token" else None,
         )
 
 
@@ -9630,6 +9631,19 @@ async def test_token_exchange_gateway_credential_rejection_is_502_with_gateway_p
     assert "client_id and client_secret" in body["error_description"]
     assert "The OAuth client was not found." not in body["error_description"]
     assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.asyncio
+async def test_token_refresh_rejected_as_unauthorized_client_asks_the_client_to_reauthorize():
+    response = await _exchange_with_upstream_response(
+        _upstream_token_response(
+            403, json_body={"error": "unauthorized_client", "error_description": "refresh_token is invalid"}
+        ),
+        grant_type="refresh_token",
+    )
+
+    assert response.status_code == 400
+    assert json.loads(response.body) == {"error": "invalid_grant", "error_description": "refresh_token is invalid"}
 
 
 @pytest.mark.asyncio

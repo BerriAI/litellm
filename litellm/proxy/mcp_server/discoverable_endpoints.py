@@ -1515,6 +1515,7 @@ async def exchange_token_with_server(
             exc.response,
             credential_source="gateway_stored" if cimd_client_id else _token_credential_source(resolved_server),
             log_context=resolved_server.server_id,
+            grant_type=grant_type,
         )
         upstream_rejected_bridge_refresh: Final = (
             is_bridge
