@@ -79,9 +79,10 @@ class DeploymentStateSeriesTracker:
     A cooldown marks the series it is reported on, labeled from the config with the model group name, and each
     series written since the last success, as the request labels can differ from the config labels. Until the
     cooldown's known length has passed, a success leaves them at 2 and a failure reads 2. After it, a failure reads
-    1 and the next success clears them. A cooldown with no known length lasts until the next success. A series
-    pushed out of a cooldown's marks reads 1, like a failure outside one. Serving deployments are capped, and a
-    cooling deployment is kept until its next success.
+    1 and the next success clears them. A cooldown reported again while its known length runs keeps its end, as
+    the router's in-memory cooldown keeps its first deadline. A cooldown with no known length lasts until the next
+    success. A series pushed out of a cooldown's marks reads 1, like a failure outside one. Serving deployments are
+    capped, and a cooling deployment is kept until its next success.
     """
 
     def __init__(
@@ -128,14 +129,20 @@ class DeploymentStateSeriesTracker:
         with self._lock:
             history: Final = self._history(derived_from_config.model_id)
             marked: Final = including(history.written, derived_from_config)
+            ends_at: Final = (
+                history.ends_at
+                if isinstance(history, CoolingDown) and known_cooldown_running(history, self._clock())
+                else math.inf
+            )
             self._write_all(DeploymentState.COMPLETE_OUTAGE, marked)
-            self._remember(derived_from_config.model_id, CoolingDown(written=marked, ends_at=math.inf))
+            self._remember(derived_from_config.model_id, CoolingDown(written=marked, ends_at=ends_at))
 
     def cooldown_lasts(self, model_id: object, seconds: float) -> None:
         with self._lock:
             cooling: Final = self._cooling.get(model_id)
             if cooling is not None:
-                self._cooling[model_id] = CoolingDown(written=cooling.written, ends_at=self._clock() + seconds)
+                ends_at: Final = min(cooling.ends_at, self._clock() + seconds)
+                self._cooling[model_id] = CoolingDown(written=cooling.written, ends_at=ends_at)
 
     def _write_all(self, state: DeploymentState, series: Iterable[DeploymentStateSeries]) -> None:
         for item in series:
