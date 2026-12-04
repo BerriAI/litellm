@@ -2779,19 +2779,20 @@ class LiteLLMProxyRequestSetup:
         data: dict[str, object],
     ) -> list[str] | None:
         tags = None
+        _strip_system_tags(data)
 
         # Check request headers for tags
         if "x-litellm-tags" in headers:
             if isinstance(headers["x-litellm-tags"], str):
                 _tags: Final = headers["x-litellm-tags"].split(",")
-                tags = [tag.strip() for tag in _tags]
+                tags = [tag.strip() for tag in _tags if not is_system_tag(tag.strip())]
             elif isinstance(headers["x-litellm-tags"], list):
                 tags = headers["x-litellm-tags"]
         # Check request body for tags
         if "tags" in data and isinstance(data["tags"], list):
             tags = data["tags"]
 
-        return [tag for tag in tags if not is_system_tag(tag)] if tags is not None else None
+        return tags
 
     @staticmethod
     def pre_seed_litellm_metadata_for_route(

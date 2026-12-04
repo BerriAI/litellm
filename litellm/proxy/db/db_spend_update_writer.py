@@ -860,6 +860,12 @@ def _iso_timestamp(value: datetime | str) -> str:
     return value.isoformat() if isinstance(value, datetime) else value
 
 
+def _ai_tool(payload: SpendLogsPayload) -> str:
+    if "ai_tool" not in payload:
+        return ""
+    return payload["ai_tool"] or ""
+
+
 class DBSpendUpdateWriter:
     """
     Module responsible for
@@ -3705,7 +3711,7 @@ class DBSpendUpdateWriter:
 
         endpoint_str: Final = base_daily_transaction.get("endpoint") or ""
         user_id: Final = payload["user"]
-        ai_tool: Final = (payload["ai_tool"] if "ai_tool" in payload else None) or ""
+        ai_tool: Final = _ai_tool(payload)
         daily_transaction_key: Final = safe_dumps(
             (
                 payload["team_id"],
