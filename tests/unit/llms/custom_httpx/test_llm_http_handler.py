@@ -8992,3 +8992,54 @@ async def test_an_encrypted_content_rejection_without_replayed_reasoning_is_not_
         await _switched_thread_answer(upstream, _SwitchedThreadCall("openai", False, request_input), is_async=is_async)
 
     assert len(upstream.inputs) == 1
+
+
+def _switched_thread_replaying_sdk_output() -> ResponseInputParam:
+    azure_turn: Final = ResponsesAPIResponse.model_validate(
+        {
+            "id": "resp_azure",
+            "object": "response",
+            "created_at": 0,
+            "status": "completed",
+            "model": "gpt-6.1-sol",
+            "output": [
+                {
+                    "type": "reasoning",
+                    "id": "rs_azure",
+                    "encrypted_content": _FOREIGN_REASONING_BLOB,
+                    "summary": [{"type": "summary_text", "text": "I should read the file"}],
+                },
+                {
+                    "type": "message",
+                    "id": "msg_azure",
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "The value is 42", "annotations": []}],
+                },
+            ],
+        }
+    )
+    return [
+        {"role": "user", "content": "read the file"},
+        *azure_turn.output,  # pyright: ignore[reportAssignmentType]  # SDK callers replay output objects as input
+        {"role": "user", "content": "what was the value?"},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_a_switched_thread_replaying_sdk_output_objects_resends_without_the_reasoning(is_async: bool) -> None:
+    upstream: Final = _UpstreamThatOnlyDecryptsItsOwnReasoning()
+
+    answer: Final = await _switched_thread_answer(
+        upstream, _SwitchedThreadCall("openai", False, _switched_thread_replaying_sdk_output()), is_async=is_async
+    )
+
+    assert answer == "hello"
+    assert len(upstream.inputs) == 2
+    resent: Final = upstream.inputs[1]
+    assert not isinstance(resent, str)
+    assert [item.get("summary") for item in resent if item.get("type") == "reasoning"] == [
+        [{"type": "summary_text", "text": "I should read the file"}]
+    ]
+    assert not _carries_foreign_reasoning(resent)
