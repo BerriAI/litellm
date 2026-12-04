@@ -7572,6 +7572,21 @@ class PotentialModelNamesAndCustomLLMProvider(TypedDict):
     custom_llm_provider: str
 
 
+def cost_map_entry_foreign_provider(entry: Mapping[str, object], custom_llm_provider: str | None) -> str | None:
+    provider: Final = entry.get("litellm_provider")
+    if not isinstance(provider, str) or _check_provider_match(dict(entry), custom_llm_provider):
+        return None
+    return provider
+
+
+def declares_foreign_provider(model_info: Mapping[str, object], model: str, custom_llm_provider: str | None) -> bool:
+    from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
+
+    return model_info.get("litellm_provider") is not None and (
+        cost_map_entry_foreign_provider(model_info, custom_llm_provider or inferred_provider(model)) is not None
+    )
+
+
 def _first_registered_match(
     candidates: Sequence[str], custom_llm_provider: str | None
 ) -> tuple[str | None, dict[str, object] | None]:
@@ -11517,6 +11532,8 @@ class ProviderConfigManager:
             # bedrock-runtime serves the OpenAI models on an OpenAI-compatible surface
             # (/openai/v1/responses) alongside Converse. The adapter decides whether a
             # given model is on it; None keeps the chat-completions bridge.
+            if model is None:
+                return litellm.BedrockOpenAIResponsesConfig()
             return litellm.BedrockOpenAIResponsesConfig.for_model(model)
         elif litellm.LlmProviders.BEDROCK_MANTLE == provider:
             # Capability and wire path are data-driven from the model's price-map
@@ -12335,6 +12352,7 @@ class ProviderConfigManager:
         from litellm.llms.firecrawl.search.transformation import FirecrawlSearchConfig
         from litellm.llms.google_pse.search.transformation import GooglePSESearchConfig
         from litellm.llms.linkup.search.transformation import LinkupSearchConfig
+        from litellm.llms.litellm_proxy.search.transformation import LiteLLMProxySearchConfig
         from litellm.llms.nimble.search.transformation import NimbleSearchConfig
         from litellm.llms.parallel_ai.search.transformation import (
             ParallelAISearchConfig,
@@ -12373,6 +12391,7 @@ class ProviderConfigManager:
             SearchProviders.WEBIQ: WebIQSearchConfig,
             SearchProviders.DEEPSEEK: DeepSeekSearchConfig,
             SearchProviders.XAI: XAISearchConfig,
+            SearchProviders.LITELLM_PROXY: LiteLLMProxySearchConfig,
         }
         config_class: Final = PROVIDER_TO_CONFIG_MAP.get(provider, None)
         if config_class is None:
