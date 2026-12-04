@@ -3388,11 +3388,12 @@ def _shared_key_file_call(api_base: str) -> Mapping[str, object]:
     [
         pytest.param(0, None, 1 + litellm.constants.DEFAULT_MAX_RETRIES, id="retries-off-then-default"),
         pytest.param(None, 0, 1, id="default-then-retries-off"),
+        pytest.param(0, 3.0, 4, id="retries-off-then-whole-number-float"),
     ],
 )
 async def test_azure_file_download_retries_as_asked_after_a_retrieve_with_the_same_key(
     retrieve_max_retries: int | None,
-    download_max_retries: int | None,
+    download_max_retries: float | None,
     download_attempts: int,
     no_azure_api_key,
     respx_mock,
@@ -3462,6 +3463,45 @@ async def test_azure_file_calls_with_many_timeouts_keep_another_resources_cached
 
     assert tuple(call.request.extensions["timeout"]["read"] for call in retrieve.calls) == timeouts
     assert BaseAzureLLM().get_azure_openai_client(**other_resource) is other_client
+
+
+async def test_azure_file_list_with_an_empty_timeout_uses_the_default_timeout(
+    no_azure_api_key, respx_mock, monkeypatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    api_base: Final = "https://empty-timeout.openai.azure.com"
+    listing: Final = respx_mock.get(
+        f"{api_base}/openai/files", params={"api-version": _SHARED_KEY_FILES_API_VERSION}
+    ).respond(200, json={"object": "list", "data": [dict(_SHARED_KEY_FILE_JSON)]})
+
+    listed: Final = await litellm.afile_list(
+        custom_llm_provider="azure",
+        api_base=api_base,
+        api_key="shared-key",
+        api_version=_SHARED_KEY_FILES_API_VERSION,
+        timeout="",
+    )
+
+    assert [file.id for file in listed.data] == ["file-abc123"]
+    assert listing.calls.last.request.extensions["timeout"]["read"] == openai.DEFAULT_TIMEOUT.read
+
+
+@pytest.mark.parametrize("is_async", [True, False], ids=["async", "sync"])
+def test_azure_caller_client_is_used_whatever_timeout_and_retries_the_call_carries(is_async: bool, no_azure_api_key):
+    caller_client: Final = (openai.AsyncAzureOpenAI if is_async else openai.AzureOpenAI)(
+        api_key="caller-key", azure_endpoint="https://caller-client.openai.azure.com", api_version="2024-10-21"
+    )
+
+    assert (
+        BaseAzureLLM().get_azure_openai_client(
+            api_key="caller-key",
+            api_base="https://caller-client.openai.azure.com",
+            client=caller_client,
+            litellm_params={"timeout": "not-a-number", "max_retries": "not-a-number"},
+            _is_async=is_async,
+        )
+        is caller_client
+    )
 
 
 @pytest.mark.parametrize("is_async", [True, False], ids=["async", "sync"])

@@ -754,7 +754,7 @@ def _call_timeout(timeout: object) -> float | httpx.Timeout:
     match timeout:
         case httpx.Timeout() | float() | int():
             return timeout
-        case str():
+        case str() if timeout.strip():
             return float(timeout)
         case _:
             return DEFAULT_TIMEOUT
@@ -764,7 +764,9 @@ def _call_max_retries(max_retries: object) -> int:
     match max_retries:
         case int():
             return max_retries
-        case str():
+        case float() if max_retries.is_integer():
+            return int(max_retries)
+        case str() if max_retries.strip():
             return int(max_retries)
         case _:
             return DEFAULT_MAX_RETRIES
@@ -823,8 +825,6 @@ class BaseAzureLLM(BaseOpenAILLM):
         client_initialization_params: Final[dict[str, object]] = locals()
         client_initialization_params["is_async"] = _is_async
         _lp: Final = litellm_params or {}
-        call_timeout: Final = _call_timeout(_lp.get("timeout"))
-        call_max_retries: Final = _call_max_retries(_lp.get("max_retries"))
         _ad_provider: Final = _lp.get("azure_ad_token_provider")
         _ad_token: Final = _lp.get("azure_ad_token")
         _client_secret: Final = _lp.get("client_secret")
@@ -853,6 +853,8 @@ class BaseAzureLLM(BaseOpenAILLM):
                 )
             return client
 
+        call_timeout: Final = _call_timeout(_lp.get("timeout"))
+        call_max_retries: Final = _call_max_retries(_lp.get("max_retries"))
         cached_client: Final = self.get_cached_openai_client(
             client_initialization_params=client_initialization_params,
             client_type="azure",
