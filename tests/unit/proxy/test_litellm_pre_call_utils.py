@@ -1844,6 +1844,43 @@ async def test_add_litellm_data_to_request_honors_header_tags():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "metadata",
+    [None, {}, {"tags": []}],
+    ids=["no_metadata", "empty_metadata", "empty_metadata_tags"],
+)
+async def test_add_litellm_data_to_request_merges_header_tags_with_root_tags(metadata):
+    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
+
+    request_mock = MagicMock(spec=Request)
+    request_mock.url = MagicMock()
+    request_mock.url.__str__.return_value = "http://localhost/v1/chat/completions"
+    request_mock.method = "POST"
+    request_mock.query_params = {}
+    request_mock.headers = {"Content-Type": "application/json", "x-litellm-tags": "usecase:a"}
+    request_mock.client = MagicMock()
+    request_mock.client.host = "127.0.0.1"
+
+    data = {
+        "model": "gpt-3.5-turbo",
+        "tags": ["other", "usecase:a"],
+        **({"metadata": metadata} if metadata is not None else {}),
+    }
+
+    updated = await add_litellm_data_to_request(
+        data=data,
+        request=request_mock,
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", metadata={}, team_metadata={}),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+
+    assert updated["metadata"]["tags"] == ["usecase:a", "other"]
+    assert tuple(updated["metadata"]["caller_tags"]) == ("usecase:a", "other")
+
+
+@pytest.mark.asyncio
 async def test_add_litellm_data_to_request_preserves_caller_metadata_tags():
     """Caller-supplied metadata.tags are preserved and reach the router."""
     from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
