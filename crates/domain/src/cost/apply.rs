@@ -47,7 +47,9 @@ pub struct CostLine {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CostBreakdown {
-    /// Sum of the line amounts; excludes every meter in `price_missing`.
+    /// Sum of the line amounts; excludes every meter in `price_missing`. Once settled, a breakdown
+    /// with a meter in `price_missing` has no lines and totals the operation's reservation (user
+    /// ruling 2026-12-05).
     pub total: Money,
     pub lines: Vec<CostLine>,
     /// Non-zero meters the entry has no price for (spec §6.4: flagged, never billed as 0).

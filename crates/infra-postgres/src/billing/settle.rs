@@ -650,6 +650,8 @@ fn item_op(a: &Applied) -> OperationId {
 /// locked in key order after the operations and before every budget account, so no transaction
 /// holds an account while it waits for a counter. Only an operation that settles in this
 /// transaction gets here (a final one keeps its result), so a repeated settlement counts nothing.
+/// An operation settled at its reservation for an unpriced meter (`reserved_cost`) neither counts
+/// nor discounts: the reservation is what it settles at.
 async fn deduct_free_quota(
     tx: &mut Transaction<'static, Postgres>,
     applied: &mut [Applied],
@@ -663,7 +665,7 @@ async fn deduct_free_quota(
         .filter(|(index, _)| {
             applied
                 .get(*index)
-                .is_some_and(|a| matches!(a.effect, Effect::Settle(_)))
+                .is_some_and(|a| matches!(&a.effect, Effect::Settle(s) if s.cost.is_complete()))
         })
         .collect();
     work.sort_by_key(|(_, claim)| {
@@ -904,17 +906,24 @@ fn admitted_version(row: &OpRow) -> Result<PriceVersion, BillingError> {
     })
 }
 
+/// The `settled_by` evidence of an operation settled at its reservation because the reported usage
+/// carried a meter the admission bound did not price.
+const PRICE_MISSING_RESERVED: &str = "price_missing_reserved";
+
 /// A metered settlement: a proven-zero basis carries amount 0, the cost is priced under the
 /// admission's price version, a contract estimate carries estimated usage (M7). Upstream-reported
 /// usage (`Authoritative` on a metered contract) beyond the operation's bound is a contract
-/// overage of its deployment (R8); estimates and price-contract amounts are not compared.
+/// overage of its deployment (R8); estimates and price-contract amounts are not compared. A cost
+/// with any unpriced meter settles at the reservation (`reserved_cost`).
 fn settlement(
     row: &OpRow,
     basis: Option<SettlementBasis>,
     contract: SettlementContract,
     m: Metered,
 ) -> Result<Settlement, BillingError> {
-    if basis == Some(SettlementBasis::ProvenZero) && m.cost.total != Money::ZERO {
+    if basis == Some(SettlementBasis::ProvenZero)
+        && (m.cost.total != Money::ZERO || !m.cost.is_complete())
+    {
         return Err(BillingError::InvalidBatch(
             "a proven-zero settlement carries a non-zero amount",
         ));
@@ -940,14 +949,52 @@ fn settlement(
             serde_json::from_value(row.bound_units.clone()).map_err(persistence)?;
         overage = exceeds(&bound, u);
     }
+    let (cost, evidence) = if m.cost.is_complete() {
+        (m.cost, m.evidence)
+    } else {
+        reserved_cost(row, m.cost, m.evidence)?
+    };
     Ok(Settlement {
         detail: m.detail,
-        cost: m.cost,
-        evidence: m.evidence,
+        cost,
+        evidence,
         meta: m.meta,
         status: UsageEventStatus::Settled,
         overage,
     })
+}
+
+/// A reported cost with a meter the admission bound did not price settles at the operation's
+/// reservation (`upper_bound`), never at the partial sum of the priced lines, never at zero and
+/// never above the reservation (user ruling 2026-12-05). The breakdown keeps the unpriced meters
+/// and has no lines, so its total is the reservation; the evidence records why and what was
+/// reported. Such an event is not backfilled: the reservation already charged its unpriced meters.
+fn reserved_cost(
+    row: &OpRow,
+    reported: CostBreakdown,
+    evidence: Option<Value>,
+) -> Result<(CostBreakdown, Option<Value>), BillingError> {
+    let reserved = Money::new(row.upper_bound);
+    let missing = serde_json::to_value(&reported.price_missing).map_err(persistence)?;
+    tracing::warn!(
+        event = "settlement_price_missing_reserved",
+        operation = %row.id,
+        reserved = %reserved.amount(),
+        reported = %reported.total.amount(),
+        price_missing = %missing,
+    );
+    let evidence = serde_json::json!({
+        "settled_by": PRICE_MISSING_RESERVED,
+        "price_missing": missing,
+        "reported_amount": reported.total.amount().to_string(),
+        "reported": evidence,
+    });
+    let cost = CostBreakdown {
+        total: reserved,
+        lines: Vec::new(),
+        ..reported
+    };
+    Ok((cost, Some(evidence)))
 }
 
 /// A manual resolution at `verified`: no basis, a `resolved` event described by the operation row
