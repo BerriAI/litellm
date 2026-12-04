@@ -500,7 +500,10 @@ class BedrockPassthroughConfig(BaseAWSLLM, BedrockModelInfo, BedrockEventStreamD
             invoke_provider: Final = AmazonInvokeConfig.get_bedrock_invoke_provider(invoke_model)
             if invoke_provider is None:
                 verbose_logger.warning(
-                    "Bedrock passthrough spend tracking skipped: no invoke provider for model %s", model
+                    "Bedrock passthrough spend tracking skipped: no invoke provider for model %s. For an "
+                    "application inference profile ARN, set model_info.base_model to the Bedrock cost map id of "
+                    "the model the profile was copied from, such as bedrock/us.<model id>",
+                    model,
                 )
                 return None
             return get_bedrock_event_stream_decoder(

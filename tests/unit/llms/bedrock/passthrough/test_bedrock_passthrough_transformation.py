@@ -1,6 +1,7 @@
 import base64
 import gc
 import json
+import logging
 import struct
 import sys
 import types
@@ -1267,3 +1268,32 @@ async def test_invoke_stream_on_an_app_profile_deployment_is_priced_by_its_base_
     assert isinstance(profile_cost, float)
     assert profile_cost > 0
     assert profile_cost == pytest.approx(await _relayed_invoke_stream_cost(CONVERSE_MODEL, {}))
+
+
+@pytest.mark.asyncio
+async def test_invoke_stream_on_an_app_profile_without_base_model_relays_and_names_the_setting(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    endpoint: Final = f"/model/{APP_PROFILE_ARN}/invoke-with-response-stream"
+    stream: Final = _invoke_text_stream(["po", "ng"])
+
+    async def provider_reply() -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/vnd.amazon.eventstream"},
+            content=stream,
+            request=httpx.Request("POST", f"https://bedrock-runtime.us-east-1.amazonaws.com{endpoint}"),
+        )
+
+    relay: Final = AsyncPassthroughStreamingResponse(
+        response=provider_reply(),
+        litellm_logging_obj=_stream_logging_obj(endpoint, model=APP_PROFILE_ARN),
+        provider_config=BedrockPassthroughConfig(),
+    )
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        assert b"".join([chunk async for chunk in relay]) == stream
+        await relay.wait_for_spend_flush()
+
+    assert APP_PROFILE_ARN in caplog.text
+    assert "model_info.base_model" in caplog.text
