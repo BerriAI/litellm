@@ -5956,7 +5956,7 @@ class _Driver:
 
     async def select(self, step: Mapping[str, object]) -> object:
         request: Final = self._request
-        messages, input = self._plan.pick_input(request)
+        messages, input = self._plan.pick_input(request, for_context_window=step.get("stage") == "pre_call")
         if step.get("stage") == "callback_filters":
             answer, error = await self._core._answer_callback_filters(step, request, messages, input)  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
             if isinstance(error, Exception):
@@ -5970,8 +5970,9 @@ class _Driver:
 
     def select_sync(self, step: Mapping[str, object]) -> object:
         request: Final = self._request
+        messages, input = self._plan.pick_input(request, for_context_window=step.get("stage") == "pre_call")
         try:
-            return self._core._answer_select_sync(step, request, *self._plan.pick_input(request))  # pyright: ignore[reportPrivateUsage]  # see above
+            return self._core._answer_select_sync(step, request, messages, input)  # pyright: ignore[reportPrivateUsage]  # see above
         except Exception as error:  # noqa: BLE001  # see select
             return self._pick_raised(error, logged=False)
 

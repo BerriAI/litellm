@@ -122,12 +122,6 @@ def test_an_input_one_token_over_the_window_is_rejected_before_the_provider(rig:
 
 
 @pytest.mark.timeout(_TIMEOUT)
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="BUG: the embedding pre-call check overcounts long text and rejects inputs within max_input_tokens "
-    "https://github.com/BerriAI/litellm/issues/55572",
-)
 @pytest.mark.parametrize("shape", ["list", "string"])
 def test_an_input_exactly_at_the_window_reaches_the_provider(rig: _Rig, shape: str) -> None:
     control_status, control_text, _ = _embed(rig, ["a short embedding input"])
