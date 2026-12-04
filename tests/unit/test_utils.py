@@ -29,6 +29,7 @@ import respx
 from jsonschema import Draft7Validator, validate
 
 import litellm
+from litellm.litellm_core_utils.asyncify import run_async_function
 from litellm.exceptions import MidStreamFallbackError
 from litellm._internal_context import is_internal_call
 from litellm._logging import (
@@ -13339,3 +13340,15 @@ def test_changing_a_keyed_get_model_info_result_leaves_later_lookups_alone() -> 
         litellm.get_model_info.cache_clear()
 
     assert shared_after == shared_before
+
+
+@pytest.mark.asyncio
+async def test_run_async_function_preserves_runtime_error_inside_running_loop() -> None:
+    error: Final = RuntimeError("operation failed")
+
+    async def operation() -> None:
+        raise error
+
+    with pytest.raises(RuntimeError) as caught:
+        run_async_function(operation)
+    assert caught.value is error
