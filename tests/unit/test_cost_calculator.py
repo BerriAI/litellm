@@ -1674,6 +1674,15 @@ def _transcription(duration: float | None, response_ms: float) -> TranscriptionR
             id="embedding-input-price-only",
         ),
         pytest.param(
+            "openai/text-embedding-3-large",
+            {"input_cost_per_token": 2e-7, "input_cost_per_character": 1e-3},
+            "embedding",
+            lambda: EmbeddingResponse(data=[], usage=Usage(prompt_tokens=10, total_tokens=10)),
+            "a" * 600,
+            10 * 2e-7,
+            id="embedding-character-price-billed-only-for-speech",
+        ),
+        pytest.param(
             "mistral/mistral-ocr-latest",
             {"ocr_cost_per_page": 0.01, "input_cost_per_token": 1e-6},
             "ocr",
