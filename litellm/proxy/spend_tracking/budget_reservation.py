@@ -1351,6 +1351,7 @@ class _RequestCaps(TypedDict):
     input_only: ReadOnly[bool]
     inline_audio: ReadOnly[bool]
     cached_content: ReadOnly[bool]
+    sized_prompt: ReadOnly[bool]
 
 
 class _BoundDocument(TypedDict):
@@ -1486,6 +1487,7 @@ def _request_caps(request_body: Mapping[str, object], route: str) -> _RequestCap
         input_only=_is_input_only_route(route=route),
         inline_audio=gemini_body_has_inline_audio(request_body),
         cached_content=gemini_body and any(cached_contents),
+        sized_prompt=gemini_body,
     )
 
 

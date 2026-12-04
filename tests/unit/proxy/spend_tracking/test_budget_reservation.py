@@ -1129,6 +1129,25 @@ def test_a_counted_prompt_past_a_price_threshold_is_held_at_the_higher_rates(
     assert reserved == pytest.approx(250_000 * 2e-06 + 100 * 6e-06)
 
 
+@pytest.mark.parametrize(
+    ("request_body", "route", "input_rate"),
+    [
+        (GEMINI_QUESTION | {"generationConfig": {"maxOutputTokens": 100}}, GEMINI_ROUTES[0], 2e-06),
+        ({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 100}, "/v1/chat/completions", 1e-06),
+        ({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 100}, "/v1/messages", 1e-06),
+    ],
+    ids=["generate-content", "chat-completions", "messages"],
+)
+def test_a_cancelled_call_past_a_price_threshold_settles_at_the_higher_rate_only_for_a_gemini_body(
+    request_body: dict[str, object], route: str, input_rate: float
+) -> None:
+    floor: Final = input_cost_for_cost_info(
+        request_body=request_body, route=route, model_info=_THRESHOLD_PRICED, input_tokens=250_000
+    )
+
+    assert floor == pytest.approx(250_000 * input_rate)
+
+
 def test_a_gemini_body_held_at_the_whole_window_it_could_not_count_keeps_the_base_rates() -> None:
     image_body: Final = {
         "contents": [{"role": "user", "parts": [{"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgo="}}]}],
@@ -2312,6 +2331,7 @@ async def test_a_key_without_fail_closed_enforcement_holds_a_long_prompt_at_its_
 
 _MESSAGES_QUESTION: Final = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 16}
 _RESPONSES_QUESTION: Final = {"input": "hi", "max_output_tokens": 16}
+_LONG_SCHEMA: Final = {"type": "object", "description": _LONG_PROMPT}
 
 
 @pytest.mark.asyncio
@@ -2326,8 +2346,31 @@ _RESPONSES_QUESTION: Final = {"input": "hi", "max_output_tokens": 16}
             _RESPONSES_QUESTION
             | {"tools": [{"type": "function", "name": "lookup", "description": _LONG_PROMPT, "parameters": {}}]},
         ),
+        (
+            "/v1/chat/completions",
+            _MESSAGES_QUESTION
+            | {"response_format": {"type": "json_schema", "json_schema": {"name": "answer", "schema": _LONG_SCHEMA}}},
+        ),
+        ("/v1/messages", _MESSAGES_QUESTION | {"output_format": {"type": "json_schema", "schema": _LONG_SCHEMA}}),
+        (
+            "/v1/messages",
+            _MESSAGES_QUESTION | {"output_config": {"format": {"type": "json_schema", "schema": _LONG_SCHEMA}}},
+        ),
+        (
+            "/v1/responses",
+            _RESPONSES_QUESTION | {"text": {"format": {"type": "json_schema", "name": "answer", "schema": _LONG_SCHEMA}}},
+        ),
     ],
-    ids=["messages-system", "messages-system-blocks", "responses-instructions", "responses-tools"],
+    ids=[
+        "messages-system",
+        "messages-system-blocks",
+        "responses-instructions",
+        "responses-tools",
+        "chat-response-format",
+        "messages-output-format",
+        "messages-output-config",
+        "responses-text-format",
+    ],
 )
 @pytest.mark.parametrize(
     ("group", "backend_model"),
@@ -2456,6 +2499,8 @@ async def test_a_strict_key_refuses_a_long_llama_prompt_counted_offline_with_tik
         ("gpt-3.5-turbo-instruct", "text-completion-openai/gpt-3.5-turbo-instruct"),
         ("priced-model", "text-completion-openai/davinci-002"),
         ("priced-model", "azure/litellm-qa-custom-deployment"),
+        ("priced-model", "openai/ft:o4-mini-2025-04-16:acme::AbC123"),
+        ("priced-model", "bedrock/openai.gpt-oss-120b-1:0"),
     ],
 )
 async def test_a_long_prompt_counted_with_the_serving_models_own_tokenizer_holds_at_the_count(

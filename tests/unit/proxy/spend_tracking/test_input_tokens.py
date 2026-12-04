@@ -289,6 +289,27 @@ async def test_history_before_a_compaction_item_beside_a_prompt_template_is_not_
     )
 
 
+def _responses_image_body(image_bytes: int) -> dict[str, object]:
+    image: Final = f"data:image/png;base64,{base64.b64encode(b'x' * image_bytes).decode()}"
+    parts: Final = [{"type": "input_text", "text": "Describe it."}, {"type": "input_image", "image_url": image}]
+    return {"input": [{"role": "user", "content": parts}]}
+
+
+@pytest.mark.asyncio
+async def test_a_responses_image_is_counted_and_bounded_at_the_same_count_whatever_its_size() -> None:
+    model: Final = "claude-sonnet-5-5"
+
+    small_count: Final = await count_input_tokens(request_body=_responses_image_body(3), raw_body=None, models=(model,))
+    large_count: Final = await count_input_tokens(
+        request_body=_responses_image_body(300_000), raw_body=None, models=(model,)
+    )
+    small_bound: Final = await count_input_token_bounds(_responses_image_body(3), (model,))
+    large_bound: Final = await count_input_token_bounds(_responses_image_body(300_000), (model,))
+
+    assert small_count == large_count
+    assert small_bound == large_bound
+
+
 def _compaction_item_carrying(extra_block_fields: dict[str, str]) -> dict[str, str]:
     return {
         "type": "compaction",

@@ -25,7 +25,7 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_proxy_logger
-from litellm.constants import OPENAI_CHAT_PDF_FILE_TOKENS, PDF_DATA_URL_PREFIX
+from litellm.constants import DEFAULT_IMAGE_TOKEN_COUNT, OPENAI_CHAT_PDF_FILE_TOKENS, PDF_DATA_URL_PREFIX
 from litellm.google_genai.adapters.transformation import (
     GOOGLE_GENAI_CONFIG_FIELDS,
     genai_media_part,
@@ -40,6 +40,7 @@ from litellm.litellm_core_utils.deployment_pricing import (
 )
 from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import split_media_for_tpm
 from litellm.litellm_core_utils.token_counter import (
+    calculate_img_tokens,
     deployment_openai_model,
     is_openai_model,
     pdf_page_pricing,
@@ -247,8 +248,8 @@ def _count_input_token_bounds(
 
 async def count_unread_input_tokens(request_body: Mapping[str, object], models: Sequence[str]) -> Mapping[str, int]:
     """Input tokens per model in the billed fields `count_input_tokens_for_model` skips: an Anthropic Messages `system`,
-    a Responses `instructions` and `tools`, and every prompt field after the first it reads, such as a Responses `input`
-    beside a `prompt` template."""
+    a response schema, a Responses `instructions` and `tools`, and every prompt field after the first it reads, such as
+    a Responses `input` beside a `prompt` template."""
     unread: Final = _unread_input(request_body)
     if not unread:
         return MappingProxyType({})
@@ -258,7 +259,12 @@ async def count_unread_input_tokens(request_body: Mapping[str, object], models: 
     return await asyncio.to_thread(count)
 
 
-_UNREAD_INPUT_FIELDS: Final = MappingProxyType({"messages": ("system",), "input": ("instructions", "tools")})
+_UNREAD_INPUT_FIELDS: Final = MappingProxyType(
+    {
+        "messages": ("system", "response_format", "output_format", "output_config"),
+        "input": ("instructions", "tools", "text"),
+    }
+)
 _PROMPT_FIELDS: Final = (("messages",), ("prompt",), ("input",), ("query", "documents"), ("contents",))
 
 
@@ -321,7 +327,13 @@ def _unrouted_held_name(model: str) -> str | None:
 
 
 def _encoded_by_tiktoken(model: str) -> bool:
-    return is_openai_model(model) or _tiktoken_model_encoding(model.rsplit("/", 1)[-1]) is not None
+    return is_openai_model(model) or _tiktoken_model_encoding(_tiktoken_model_name(model)) is not None
+
+
+def _tiktoken_model_name(model: str) -> str:
+    name: Final = model.rsplit("/", 1)[-1]
+    fine_tuned_base: Final = name.split(":")[1] if name.startswith("ft:") else name
+    return fine_tuned_base.rpartition("openai.")[2]
 
 
 def _tiktoken_model_encoding(model: str) -> str | None:
@@ -439,10 +451,8 @@ def count_input_tokens_for_model(
         if "prompt" in request_body:
             return _count_text_tokens(model=model, text=request_body.get("prompt"), custom_tokenizer=tokenizer)
         if "input" in request_body:
-            return _count_text_tokens(
-                model=model,
-                text=billable_input_since_newest_compaction(request_body.get("input")),
-                custom_tokenizer=tokenizer,
+            return _count_responses_input_tokens(
+                model=model, value=billable_input_since_newest_compaction(request_body.get("input")), counting=counting
             )
         if "query" in request_body or "documents" in request_body:
             query_tokens: Final = _count_text_tokens(
@@ -462,6 +472,43 @@ def count_input_tokens_for_model(
     except Exception:
         verbose_proxy_logger.debug("Unable to count input tokens for budget reservation", exc_info=True)
     return None
+
+
+def _count_responses_input_tokens(model: str, value: object, counting: _Counting) -> int:
+    text_tokens: Final = _count_text_tokens(
+        model=model, text=_without_input_images(value), custom_tokenizer=counting.custom_tokenizer
+    )
+    images: Final = (part for part in _content_parts(value) if _is_input_image(part))
+    return text_tokens + sum(_input_image_tokens(image, counting) for image in images)
+
+
+def _input_image_tokens(part: Mapping[str, object], counting: _Counting) -> int:
+    url: Final = part.get("image_url")
+    detail: Final = part.get("detail")
+    tokens: Final = calculate_img_tokens(
+        data=url if isinstance(url, str) else "",
+        mode="low" if detail == "low" else "auto",
+        use_default_image_token_count=counting.use_default_image_token_count,
+    )
+    return tokens or DEFAULT_IMAGE_TOKEN_COUNT
+
+
+def _without_input_images(value: object) -> object:
+    items: Final = _as_list(value)
+    return tuple(map(_item_without_input_images, items)) if isinstance(value, list) else value
+
+
+def _item_without_input_images(item: object) -> object:
+    fields: Final = str_keyed(item)
+    content: Final = fields.get("content")
+    parts: Final = _as_list(content)
+    if not isinstance(content, list):
+        return item
+    return {**fields, "content": tuple(part for part in parts if not _is_input_image(part))}
+
+
+def _is_input_image(part: object) -> bool:
+    return str_keyed(part).get("type") == "input_image"
 
 
 def _count_contents_tokens(

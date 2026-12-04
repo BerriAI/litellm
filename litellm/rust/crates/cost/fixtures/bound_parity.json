@@ -1,5 +1,5 @@
 {
- "source": "main f631dbd13213 budget_reservation estimate_request_max_cost, a counted prompt reading its above-threshold prices",
+ "source": "main f631dbd13213 budget_reservation estimate_request_max_cost, a counted prompt held at its above-threshold prices",
  "cases": [
   {
    "name": "anthropic_requested_output",
@@ -66,9 +66,9 @@
    "counted": 300000,
    "expected": {
     "max": 0.47,
-    "input": 0.15,
+    "input": 0.03,
     "max_direct": 0.47,
-    "input_direct": 0.15
+    "input_direct": 0.03
    }
   },
   {
@@ -118,9 +118,9 @@
    "counted": 250001,
    "expected": {
     "max": 0.1377728,
-    "input": 0.13750055,
+    "input": 0.02750011,
     "max_direct": 0.1377728,
-    "input_direct": 0.13750055
+    "input_direct": 0.02750011
    }
   },
   {
@@ -144,9 +144,9 @@
    "counted": 120000,
    "expected": {
     "max": 0.06128,
-    "input": 0.06,
+    "input": 0.012,
     "max_direct": 0.06128,
-    "input_direct": 0.06
+    "input_direct": 0.012
    }
   },
   {
