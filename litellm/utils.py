@@ -3699,15 +3699,28 @@ def _off_peak_problem(registration: Mapping[str, object]) -> ValidationError | N
     return None
 
 
+def _off_peak_field_name(loc: tuple[int | str, ...]) -> str:
+    if not loc:
+        return "off_peak_pricing"
+    if loc[0] not in _OFF_PEAK_FIELDS:
+        return str(loc[0])
+    return ".".join(str(part) for part in loc)
+
+
 def _warn_unreadable_off_peak_pricing(
     entries: Mapping[str, Mapping[str, object]], warning_display_name: str | None
 ) -> None:
     for key, registration in entries.items():
         if (problem := _off_peak_problem(registration)) is not None:
             verbose_logger.warning(
-                "register_model: model=%s has off_peak_pricing fields that are not valid, and pricing ignores them. An unknown priced_at prices the call at its completion time. %s",
+                "register_model: model=%s has off_peak_pricing fields LiteLLM cannot read, and pricing ignores them: %s.%s",
                 warning_display_name or key,
-                problem,
+                ", ".join(dict.fromkeys(_off_peak_field_name(error["loc"]) for error in problem.errors())),
+                (
+                    " An unknown priced_at prices the call at its completion time."
+                    if any("priced_at" in error["loc"] for error in problem.errors())
+                    else ""
+                ),
             )
 
 

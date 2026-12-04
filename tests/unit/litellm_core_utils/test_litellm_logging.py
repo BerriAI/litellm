@@ -12848,6 +12848,52 @@ def test_a_websocket_session_prices_at_its_finish_even_when_its_row_asks_for_the
     assert cost == pytest.approx(_OFF_PEAK_COST)
 
 
+def test_a_responses_websocket_turn_prices_at_its_own_start_not_the_connection_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    turn_started, turn_finished = _LEAVES_THE_WINDOW
+    model: Final = "off-peak-websocket-turn-test"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {
+            "input_cost_per_token": 0.01,
+            "output_cost_per_token": 0.02,
+            "litellm_provider": "openai",
+            "mode": "responses",
+            "off_peak_pricing": {
+                "hours_utc": "23:00-00:00",
+                "priced_at": "request_start",
+                "input_cost_per_token": 0.001,
+                "output_cost_per_token": 0.002,
+            },
+        },
+    )
+    connection: Final = LitellmLogging(
+        model=model,
+        messages=[],
+        stream=False,
+        call_type="_aresponses_websocket",
+        start_time=(_OFF_PEAK_OPENS - datetime.timedelta(hours=2)).astimezone().replace(tzinfo=None),
+        litellm_call_id="off-peak-websocket-connection",
+        function_id="off-peak-websocket-connection",
+    )
+    connection.update_environment_variables(
+        model=model, optional_params={}, custom_llm_provider="openai", litellm_params={}
+    )
+    turn: Final = connection.copy_for_new_call(
+        litellm_call_id="off-peak-websocket-turn", start_time=turn_started.astimezone().replace(tzinfo=None)
+    )
+    response: Final = litellm.ModelResponse(
+        model=model, usage=litellm.Usage(prompt_tokens=100, completion_tokens=10, total_tokens=110)
+    )
+
+    with pinned_billing_time(turn_finished):
+        cost: Final = turn.response_cost_calculator(response)
+
+    assert cost == pytest.approx(_OFF_PEAK_COST)
+
+
 @pytest.mark.asyncio
 async def test_a_logger_reused_by_a_later_attempt_prices_the_call_at_that_attempt_start(
     monkeypatch: pytest.MonkeyPatch,

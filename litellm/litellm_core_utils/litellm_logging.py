@@ -894,6 +894,7 @@ class Logging(LiteLLMLoggingBaseClass):
         new_call: Final = copy.copy(self)
         new_call.litellm_call_id = litellm_call_id
         new_call.start_time = start_time
+        new_call.priced_start_time = start_time
         new_call.litellm_params = litellm_params
         new_call.model_call_details = {
             **self.model_call_details,

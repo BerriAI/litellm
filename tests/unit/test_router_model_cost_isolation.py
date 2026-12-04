@@ -3386,6 +3386,7 @@ def test_register_deployment_in_model_cost_writes_both_key_families():
             model_info={"id": "both-families-id", "max_input_tokens": 999, "litellm_provider": "hosted_vllm"},
             model="hosted_vllm/both-families-backend",
             custom_llm_provider=None,
+            deployment_name="both-families",
         )
 
         assert litellm.model_cost["both-families-id"]["max_input_tokens"] == 999
@@ -4727,3 +4728,32 @@ def test_router_capacity_reads_a_model_info_base_model_before_a_litellm_params_o
     assert _effective_max_input_tokens(router) == 1024
     assert _deployments_allowed_for_2048_input_tokens(router) == 0
     _invalidate_model_cost_lowercase_map()
+
+
+@pytest.mark.parametrize(
+    ("model_name", "model_info", "shown_name"),
+    [
+        ("ds", {}, "ds"),
+        ("model_name_team-1_5d1e", {"team_id": "team-1", "team_public_model_name": "ds-team"}, "ds-team"),
+    ],
+)
+def test_an_unreadable_off_peak_block_on_a_deployment_names_the_alias_and_the_backend_model(
+    caplog: pytest.LogCaptureFixture, model_name: str, model_info: dict[str, object], shown_name: str
+):
+    with caplog.at_level(logging.WARNING, logger=litellm.verbose_logger.name):
+        Router(
+            model_list=[
+                {
+                    "model_name": model_name,
+                    "litellm_params": {"model": "deepseek/deepseek-v4-flash", "api_key": "test-key"},
+                    "model_info": {
+                        **model_info,
+                        "off_peak_pricing": {"hours_utc": "23:00-00:00", "priced_at": "request-start"},
+                    },
+                }
+            ]
+        )
+
+    warnings: Final = [record.getMessage() for record in caplog.records if "off_peak_pricing" in record.getMessage()]
+    assert len(warnings) == 1
+    assert f"model={shown_name} (deepseek/deepseek-v4-flash)" in warnings[0]
