@@ -5,7 +5,7 @@ from typing import Final
 from pydantic import TypeAdapter, ValidationError
 
 import litellm
-from litellm.litellm_core_utils.core_helpers import normalize_drop_params
+from litellm.litellm_core_utils.core_helpers import drop_params_defers_to_deployment, normalize_drop_params
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,6 +80,10 @@ def _drops_priority_by_name(scope: Mapping[str, object]) -> bool:
     return isinstance(names, list) and "priority" in names
 
 
+def _deployment_drops_params(kwargs: Mapping[str, object], request_flag: bool, params: Mapping[str, object]) -> bool:
+    return _explicit_drop_params(params) is True if drop_params_defers_to_deployment(kwargs, params) else request_flag
+
+
 def request_drops_params(
     kwargs: Mapping[str, object],
     router_defaults: Mapping[str, object],
@@ -90,7 +94,11 @@ def request_drops_params(
         return True
     request_flag: Final = _explicit_drop_params(kwargs)
     if request_flag is not None:
-        return request_flag
+        return (
+            any(_deployment_drops_params(kwargs, request_flag, params) for params in deployments)
+            if deployments
+            else request_flag
+        )
     router_flag: Final = _explicit_drop_params(router_defaults)
     if router_flag is not None:
         return router_flag
