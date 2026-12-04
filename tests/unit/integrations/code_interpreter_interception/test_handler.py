@@ -7,6 +7,7 @@ config and records how it is called.
 
 import asyncio
 import json
+import math
 import time
 from datetime import datetime, timezone
 from collections.abc import Callable, Mapping, Sequence
@@ -1844,7 +1845,7 @@ class _SuccessLogRecorder(CustomLogger):
         self.logged = (*self.logged, (kwargs.get("litellm_call_id"), kwargs["standard_logging_object"]))
 
     async def success_logs_of(self, litellm_call_id: str) -> tuple[StandardLoggingPayload, ...]:
-        await drain_logging_tasks()
+        await drain_logging_tasks(timeout=math.inf)
         await GLOBAL_LOGGING_WORKER.flush()
         return tuple(payload for logged_call_id, payload in self.logged if logged_call_id == litellm_call_id)
 

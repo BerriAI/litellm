@@ -20,17 +20,23 @@ removed, so `test_internal_control_fields_never_leak_into_provider_body` proves
 they stay out of the body even without it.
 """
 
+import asyncio
 import datetime
 import json
-from collections.abc import Callable, Mapping, Sequence
+import math
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from typing import Any, ClassVar, Dict, Final, List, Optional, Tuple
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import pytest_asyncio
 from openai._legacy_response import LegacyAPIResponse
 
 import litellm
 from litellm.caching.caching import Cache
+from litellm.caching.caching_handler import (
+    _PENDING_CACHE_WRITES,  # pyright: ignore[reportPrivateUsage]  # a warmed cache entry must land before it is read
+)
 from litellm.integrations.code_interpreter_interception.handler import (
     CodeInterpreterInterceptionLogger,
 )
@@ -956,7 +962,7 @@ class _OptedInFollowUps(CustomLogger):
         self.success_logs = (*self.success_logs, kwargs["standard_logging_object"])
 
     async def success_logs_of(self, litellm_call_id: str) -> tuple[Any, ...]:
-        await drain_logging_tasks()
+        await drain_logging_tasks(timeout=math.inf)
         await GLOBAL_LOGGING_WORKER.flush()
         return tuple(logged for logged in self.success_logs if logged["litellm_call_id"] == litellm_call_id)
 
@@ -1012,7 +1018,22 @@ async def test_acompletion_bills_the_round_a_follow_up_answers_only_for_a_plan_t
 _ONE_MORE_RUN: Final = (*_patched_messages(), {"role": "user", "content": "run it once more"})
 
 
+async def _cache_writes_on_this_loop() -> None:
+    loop: Final = asyncio.get_running_loop()
+    await asyncio.gather(*[write for write in tuple(_PENDING_CACHE_WRITES) if write.get_loop() is loop])
+
+
+@pytest_asyncio.fixture(loop_scope="function")
+async def cached_one_more_run(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[None]:
+    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
+    await litellm.acompletion(model="openai/gpt-4o-mini", messages=list(_ONE_MORE_RUN), mock_response="42")
+    await _cache_writes_on_this_loop()
+    yield
+    await _cache_writes_on_this_loop()
+
+
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("cached_one_more_run")
 @pytest.mark.parametrize(
     ("follow_ups", "billed_rounds"),
     [
@@ -1034,8 +1055,6 @@ async def test_acompletion_bills_a_request_whose_last_follow_up_is_cached_as_ser
     follow_ups: tuple[tuple[Sequence[Mapping[str, object]], Mapping[str, object]], ...],
     billed_rounds: tuple[tuple[int, int], ...],
 ):
-    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
-    await litellm.acompletion(model="openai/gpt-4o-mini", messages=list(_ONE_MORE_RUN), mock_response="42")
     logger: Final = _OptedInFollowUps(*follow_ups)
 
     response: Final = await _first_round_of_5_and_3(monkeypatch, logger)
