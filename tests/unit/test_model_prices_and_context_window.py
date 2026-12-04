@@ -1615,3 +1615,20 @@ def test_region_pinned_bedrock_converse_rows_carry_their_base_rows_capabilities(
     assert {base for _, base in rows} >= set(BEDROCK_CONVERSE_MISTRAL_TOOL_CHOICE_MODELS)
 
     assert list(chain.from_iterable(_capabilities_missing_from_one_side(prices, key, base) for key, base in rows)) == []
+
+def test_github_copilot_gemini_context_window() -> None:
+    import json
+    from pathlib import Path
+
+    cost_map = json.loads(
+        Path("model_prices_and_context_window.json").read_text(encoding="utf-8")
+    )
+    for model_name in (
+        "github_copilot/gemini-4-neon",
+        "github_copilot/gemini-4-hydrogen",
+        "github_copilot/gemini-4-carbon",
+        "github_copilot/gemini-4-argon",
+        "github_copilot/gemini-3.7-flash",
+        "github_copilot/gemini-3.8-flash",
+    ):
+        assert cost_map[model_name]["max_input_tokens"] == 1048576
