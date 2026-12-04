@@ -32,6 +32,8 @@ if TYPE_CHECKING:
     from litellm.types.llms.openai import ChatCompletionToolParam
 
 _PAID_SEARCH_TOOLS: Final = frozenset({"web_search", "web_search_image", "image_search"})
+_LIST_VALUED_PARAMS: Final = frozenset({"modalities"})
+_WEB_SEARCH_TOOL: Final = MappingProxyType({"type": "web_search"})
 _PAYLOAD_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
 _ITEMS_ADAPTER: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
 _TOOL_USAGE_ADAPTER: Final[TypeAdapter[Mapping[str, int]]] = TypeAdapter(Mapping[str, int])
@@ -89,9 +91,17 @@ def _as_items(value: object) -> tuple[object, ...] | None:
         return None
 
 
-def _is_accepted(value: object, accepted: tuple[AcceptedValue, ...]) -> bool:
-    items: Final = _as_items(value)
+def _is_accepted(param: str, value: object, accepted: tuple[AcceptedValue, ...]) -> bool:
+    items: Final = _as_items(value) if param in _LIST_VALUED_PARAMS else None
     return value in accepted if items is None else all(item in accepted for item in items)
+
+
+def _with_web_search_options_as_tool(params: Mapping[str, object]) -> Mapping[str, object]:
+    if "web_search_options" not in params:
+        return params
+    tools: Final = _as_items(params.get("tools")) or ()
+    rest: Final = {param: value for param, value in params.items() if param != "web_search_options"}
+    return MappingProxyType({**rest, "tools": [*tools, dict(_WEB_SEARCH_TOOL)]})
 
 
 def _values_outside_accepted(
@@ -101,7 +111,7 @@ def _values_outside_accepted(
         {
             param: value
             for param, value in params.items()
-            if param in accepted_values and not _is_accepted(value, accepted_values[param])
+            if param in accepted_values and not _is_accepted(param, value, accepted_values[param])
         }
     )
 
@@ -329,10 +339,10 @@ def create_config_class(provider: SimpleProviderConfig):
             stream: bool | None = None,
         ) -> str:
             """Build complete URL for the API endpoint"""
-            return ensure_api_route(
-                _with_model_api_path(api_base or provider.default_base_url(model), provider.api_path_for(model)),
-                "chat/completions",
+            base: Final = api_base or _with_model_api_path(
+                provider.default_base_url(model), provider.api_path_for(model)
             )
+            return ensure_api_route(base, "chat/completions")
 
         def get_supported_openai_params(self, model: str) -> list[str]:
             """Get supported OpenAI params, excluding tool-related params for models
@@ -414,8 +424,14 @@ def create_config_class(provider: SimpleProviderConfig):
                 allowed_openai_params=allowed_openai_params,
             )
 
+            mapped_params: Final = (
+                _with_web_search_options_as_tool(accepted_params)
+                if provider.special_handling_for(model).get("web_search_options_as_tool")
+                else accepted_params
+            )
+
             # Apply supported params
-            for param, value in accepted_params.items():
+            for param, value in mapped_params.items():
                 # Check parameter mappings first
                 if param in provider.param_mappings:
                     optional_params[provider.param_mappings[param]] = value
