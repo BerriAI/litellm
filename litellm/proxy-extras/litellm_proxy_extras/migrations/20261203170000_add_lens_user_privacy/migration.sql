@@ -1,3 +1,5 @@
+SET LOCAL lock_timeout = '10s';
+
 CREATE TABLE IF NOT EXISTS "LiteLLM_LensUserPrivacy" (
     "user_id" TEXT NOT NULL,
     "opted_out" BOOLEAN NOT NULL DEFAULT false,
