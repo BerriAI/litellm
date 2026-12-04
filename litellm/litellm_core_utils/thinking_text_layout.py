@@ -117,6 +117,18 @@ def interleaved_layout(runs: Iterable[LayoutRun]) -> ThinkingTextLayout | None:
     return layout
 
 
+_MERGED_REPLAY_ORDER: Final = (SearchRun, TextRun, ToolCallRun)
+
+
+def merged_replay_keeps_order(layout: ThinkingTextLayout | None) -> bool:
+    if layout is None:
+        return True
+    if any(isinstance(run, ThinkingRun) for run in layout):
+        return False
+    positions: Final = tuple(_MERGED_REPLAY_ORDER.index(type(run)) for run in layout)
+    return all(before <= after for before, after in pairwise(positions))
+
+
 def _run_json(run: LayoutRun) -> Mapping[str, str | int]:
     match run:
         case ThinkingRun(blocks=blocks, chars=chars):

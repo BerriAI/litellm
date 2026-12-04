@@ -41,8 +41,7 @@ from litellm.litellm_core_utils.logging_utils import (
 )
 from litellm.litellm_core_utils.thinking_text_layout import (
     THINKING_TEXT_LAYOUT_KEY,
-    ThinkingRun,
-    ThinkingTextLayout,
+    merged_replay_keeps_order,
     read_thinking_text_layout,
 )
 from litellm.llms.base_llm.embedding.transformation import extra_body_for_inputs
@@ -375,16 +374,12 @@ def _request_cache_key(request_kwargs: Mapping[str, object]) -> object:
     return request_kwargs.get("cache_key", None)
 
 
-def _has_thinking(layout: ThinkingTextLayout | None) -> bool:
-    return layout is not None and any(isinstance(run, ThinkingRun) for run in layout)
-
-
-def _stream_replay_loses_thinking_order(cached_result: object, kwargs: Mapping[str, object]) -> bool:
+def _stream_replay_loses_order(cached_result: object, kwargs: Mapping[str, object]) -> bool:
     bridged: Final = kwargs.get("_skip_responses_api_bridge") is True
     return (
         bridged
         and _stream_replay_requested(kwargs)
-        and _has_thinking(read_thinking_text_layout(as_str_mapping(cached_result)))
+        and not merged_replay_keeps_order(read_thinking_text_layout(as_str_mapping(cached_result)))
     )
 
 
@@ -725,7 +720,7 @@ class LLMCachingHandler:
             if is_response_without_output(cached_result):
                 verbose_logger.debug("LiteLLM Cache: cached response has no output, treating it as a miss")
                 return CachingHandlerResponse(cached_result=None)
-            if _stream_replay_loses_thinking_order(cached_result, new_kwargs):
+            if _stream_replay_loses_order(cached_result, new_kwargs):
                 return CachingHandlerResponse(cached_result=None)
             if cached_result is not None:
                 if json_contains(cached_result, "detail"):
@@ -1240,7 +1235,7 @@ class LLMCachingHandler:
             verbose_logger.debug("LiteLLM Cache: cached response has no output, treating it as a miss")
             self._forget_worker_copy()
             return None
-        if _stream_replay_loses_thinking_order(cached_result, kwargs):
+        if _stream_replay_loses_order(cached_result, kwargs):
             return None
         return cached_result
 
