@@ -1851,6 +1851,9 @@ class _GrantIssuer:
             case _:
                 assert_never(principal.audience)
 
+    async def token_endpoint_proof(self) -> DpopProof | None:
+        return await _unreplayed_proof(self._request, self._guard, "/token")
+
     async def _issue_session_pair(
         self, principal: SessionPrincipal, claim_key: str, claim_ttl_seconds: int, replayed: str, family: str | None
     ) -> Response:
@@ -1970,7 +1973,7 @@ async def _authorization_code_grant(
     if not _pkce_verifier_matches(code_verifier, parsed.code_challenge):
         return _oauth_error(400, "invalid_grant", "PKCE verification failed")
     hosted: Final = parsed.audience is not None and not is_loopback_redirect_host(urlparse(parsed.redirect_uri))
-    proof: Final = _token_endpoint_proof(request) if hosted else None
+    proof: Final = await issue.token_endpoint_proof() if hosted else None
     if hosted and proof is None:
         return _oauth_error(400, "invalid_dpop_proof", _DPOP_REQUIRED_DESCRIPTION)
     # The marker's TTL derives from the code's own remaining lifetime so it outlives
@@ -1990,20 +1993,11 @@ async def _authorization_code_grant(
     )
 
 
-def _token_endpoint_proof(request: Request) -> DpopProof | None:
-    return open_dpop_proof(
-        request.headers.get("dpop"),
-        method="POST",
-        url=f"{get_request_base_url(request)}/token",
-        now=datetime.now(timezone.utc).timestamp(),
-    )
-
-
-async def admits_dpop_bound_request(
-    request: Request, route: str, access_token: str, dpop_jkt: object, cache: DualCache
-) -> bool:
-    """Whether a request carrying a key-bound proxy credential also carries a fresh, unreplayed proof
-    for this exact method, URL and credential, signed by the key the credential is bound to."""
+async def _unreplayed_proof(
+    request: Request, guard: _SingleUseGuard, route: str, access_token: str | None = None
+) -> DpopProof | None:
+    """The request's DPoP proof when it is valid for this exact method, URL and credential and its
+    ``jti`` has not been presented before, on the token endpoint and the API alike."""
     proof: Final = open_dpop_proof(
         request.headers.get("dpop"),
         method=request.method,
@@ -2011,12 +2005,21 @@ async def admits_dpop_bound_request(
         now=datetime.now(timezone.utc).timestamp(),
         access_token=access_token,
     )
-    if proof is None or not isinstance(dpop_jkt, str) or not hmac.compare_digest(proof.jkt, dpop_jkt):
-        return False
-    claimed: Final = await _SingleUseGuard(cache).claim(
-        f"{_DPOP_REPLAY_CACHE_PREFIX}{dpop_jkt}:{proof.jti}", 2 * DPOP_PROOF_WINDOW_SECONDS
+    if proof is None:
+        return None
+    claimed: Final = await guard.claim(
+        f"{_DPOP_REPLAY_CACHE_PREFIX}{proof.jkt}:{proof.jti}", 2 * DPOP_PROOF_WINDOW_SECONDS
     )
-    return claimed == "first"
+    return proof if claimed == "first" else None
+
+
+async def admits_dpop_bound_request(
+    request: Request, route: str, access_token: str, dpop_jkt: object, cache: DualCache
+) -> bool:
+    """Whether a request carrying a key-bound proxy credential also carries a fresh, unreplayed proof
+    signed by the key the credential is bound to."""
+    proof: Final = await _unreplayed_proof(request, _SingleUseGuard(cache), route, access_token)
+    return proof is not None and isinstance(dpop_jkt, str) and hmac.compare_digest(proof.jkt, dpop_jkt)
 
 
 def _open_presented_refresh_token(
@@ -2044,7 +2047,7 @@ async def _refresh_token_grant(
     if _resource_conflicts_with_scope(request, resource, opened.principal.resource_server_ids):
         return _oauth_error(400, "invalid_target", "resource does not match the scope this token was issued for")
     bound_key: Final = opened.principal.dpop_jkt
-    if bound_key is not None and getattr(_token_endpoint_proof(request), "jkt", None) != bound_key:
+    if bound_key is not None and getattr(await issue.token_endpoint_proof(), "jkt", None) != bound_key:
         return _oauth_error(400, "invalid_dpop_proof", _DPOP_REQUIRED_DESCRIPTION)
     # Refresh-token rotation (OAuth 2.0 Security BCP section 4.13): the presented refresh token is
     # single-use, so a captured or replayed refresh token cannot mint a second pair after the

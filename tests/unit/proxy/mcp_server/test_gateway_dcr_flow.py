@@ -2033,9 +2033,14 @@ async def test_connected_moyai_login_mints_a_short_lived_key_bound_team_credenti
     for stranger in (None, ec.generate_private_key(ec.SECP256R1())):
         refused = await _redeem(None, client_id, request=_token_request(stranger), **renewal)
         assert (refused.status_code, json.loads(refused.body)["error"]) == (400, "invalid_dpop_proof")
-    refreshed = await _redeem(None, client_id, request=_token_request(), **renewal)
+    proven = _token_request()
+    refreshed = await _redeem(None, client_id, request=proven, **renewal)
     assert refreshed.status_code == 200
     assert json.loads(refreshed.body)["token_type"] == "DPoP"
+    replayed = await _redeem(
+        None, client_id, request=proven, **{**renewal, "refresh_token": json.loads(refreshed.body)["refresh_token"]}
+    )
+    assert (replayed.status_code, json.loads(replayed.body)["error"]) == (400, "invalid_dpop_proof")
     assert minter.calls == [("u1", "team-b"), ("u1", "team-b")]
     assert minter.allowed_routes == [HOSTED_CLIENT_ROUTES, HOSTED_CLIENT_ROUTES]
     assert minter.server_held == [(HOSTED_CREDENTIAL_TTL_SECONDS, MOYAI_JKT)] * 2
