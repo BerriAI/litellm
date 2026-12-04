@@ -27,7 +27,7 @@ from litellm.llms.gemini.empty_image_response import ImageRefusalError, Unserved
 from litellm.proxy._types import CallInfo, Litellm_EntityType
 from litellm.router import Router
 from litellm.types.router import ModelInfo as RouterModelInfo
-from litellm.types.integrations.slack_alerting import AlertQueueItem, AlertType, SlackAlertingCacheKeys
+from litellm.types.integrations.slack_alerting import AlertQueueItem, AlertType, AlertTypeConfig, SlackAlertingCacheKeys
 from litellm.utils import get_api_base
 from datetime import timedelta
 from typing import Optional
@@ -37,368 +37,264 @@ from litellm.types.integrations.slack_alerting import VirtualKeyEvent
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
 
 
+class _BudgetIO:
+    def __init__(self) -> None:
+        self.requests: Final[list[httpx.Request]] = []  # mutable-ok: HTTP transport receipts
+        self.posts: Final[asyncio.Queue[httpx.Request]] = asyncio.Queue()
+        self.slack_started: Final[asyncio.Queue[None]] = asyncio.Queue()
+        self.lookups: Final[asyncio.Queue[str | None]] = asyncio.Queue()
+        self.release: Final = asyncio.Event()
+        self.blocked: str | None = None
+        self.recipients: Final = AsyncMock(return_value=())
+        self.handler: Final = AsyncHTTPHandler(client=httpx.AsyncClient(transport=httpx.MockTransport(self.receive)))
+
+    async def receive(self, request: httpx.Request) -> httpx.Response:
+        if self.blocked == "slack" and request.url.path == "/slack":
+            self.slack_started.put_nowait(None)
+            await self.release.wait()
+        self.requests.append(request)
+        self.posts.put_nowait(request)
+        return httpx.Response(200)
+
+    async def resolve(self, event: WebhookEvent) -> tuple[str, ...]:
+        self.lookups.put_nowait(event.team_id)
+        if self.blocked == "email":
+            await self.release.wait()
+        return await self.recipients(event)
+
+    def alerts(self, transports: list[str]) -> SlackAlerting:
+        alerts: Final = SlackAlerting(
+            alerting=transports,
+            async_http_handler=self.handler,
+            budget_email_recipient_resolver=self.resolve,
+            budget_recipient_cache_timer=time.time,
+        )
+        alerts.periodic_started = True
+        return alerts
+
 
 @pytest_asyncio.fixture
-async def budget_http(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[tuple[SlackAlerting, list[httpx.Request]]]:
-    requests: Final[list[httpx.Request]] = []  # mutable-ok: record requests accepted by the HTTP transport
-    def record(request: httpx.Request) -> httpx.Response:
-        requests.append(request)
-        return httpx.Response(200, json={"accepted": True})
-    monkeypatch.setenv("SLACK_WEBHOOK_URL", "https://alerts.example.test/slack")
-    monkeypatch.setenv("WEBHOOK_URL", "https://alerts.example.test/webhook")
-    handler: Final = AsyncHTTPHandler(client=httpx.AsyncClient(transport=httpx.MockTransport(record)))
-    alerts: Final = SlackAlerting(alerting=["slack"], internal_usage_cache=DualCache(), async_http_handler=handler)
-    alerts.periodic_started = True
-    yield alerts, requests
-    await handler.client.aclose()
+async def budget_io(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_BudgetIO]:
+    for env, path in (("SLACK_WEBHOOK_URL", "slack"), ("WEBHOOK_URL", "webhook"), ("MS_TEAMS_WEBHOOK_URL", "teams")):
+        monkeypatch.setenv(env, f"https://alerts.example.test/{path}")
+    io: Final = _BudgetIO()
+    yield io
+    await io.handler.client.aclose()
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("entry", ["policy", "structured"])
-async def test_pending_email_lookup_does_not_delay_chat_or_repeat_recipient_discovery(
-    monkeypatch: pytest.MonkeyPatch,
+_TEAM: Final = CallInfo(team_id="team-0", spend=2, max_budget=1, event_group=Litellm_EntityType.TEAM)
+
+
+@pytest.mark.parametrize(
+    "blocked,active,concurrent,entry",
+    [
+        ("email", 1, 1, "policy"),
+        ("email", 1, 1, "structured"),
+        ("email", 32, 4, "policy"),
+        ("slack", 8, 8, "policy"),
+    ],
+)
+async def test_slow_destinations_coalesce_retries_and_keep_other_transports_available(
+    budget_io: _BudgetIO,
+    blocked: str,
+    active: int,
+    concurrent: int,
     entry: str,
 ) -> None:
-    entered: Final = asyncio.Event()
-    release: Final = asyncio.Event()
-    delivered: Final = asyncio.Event()
-    lookups: Final[asyncio.Queue[str | None]] = asyncio.Queue()
-    requests: Final[list[httpx.Request]] = []  # mutable-ok: record accepted external HTTP requests
+    budget_io.blocked = blocked
+    alerts: Final = budget_io.alerts([blocked, "webhook"] if blocked == "email" else [blocked])
 
-    async def recipients(event: WebhookEvent) -> tuple[str, ...]:
-        lookups.put_nowait(event.team_id)
-        entered.set()
-        await release.wait()
-        return ()
-
-    def receive(request: httpx.Request) -> httpx.Response:
-        requests.append(request)
-        delivered.set()
-        return httpx.Response(200)
-
-    monkeypatch.setenv("WEBHOOK_URL", "https://alerts.example.test/webhook")
-    async with httpx.AsyncClient(transport=httpx.MockTransport(receive)) as client:
-        alerts: Final = SlackAlerting(
-            alerting=["webhook", "email"],
-            async_http_handler=AsyncHTTPHandler(client=client),
-            budget_email_recipient_resolver=recipients,
-        )
-        alerts.periodic_started = True
-        info: Final = CallInfo(team_id="team-1", spend=2, max_budget=1, event_group=Litellm_EntityType.TEAM)
-        async def dispatch(spend: float) -> None:
-            if entry == "policy":
-                await alerts.budget_alerts("team_budget", info.model_copy(update={"spend": spend}))
-                return
+    async def dispatch(info: CallInfo) -> None:
+        if entry == "policy":
+            await alerts.budget_alerts("team_budget", info)
+        else:
             await alerts.send_alert(
-                message="Team budget exceeded", level="High", alert_type=AlertType.budget_alerts, alerting_metadata={},
+                message=f"Team budget exceeded for {info.team_id}",
+                level="High",
+                alert_type=AlertType.budget_alerts,
+                alerting_metadata={},
                 user_info=WebhookEvent(
-                    team_id="team-1", spend=spend, max_budget=1, event_group=Litellm_EntityType.TEAM,
-                    event="budget_crossed", event_message="Team budget exceeded",
+                    **info.model_dump(), event="budget_crossed", event_message="Team budget exceeded"
                 ),
             )
-        first: Final = asyncio.create_task(dispatch(2))
-        try:
-            await asyncio.wait_for(entered.wait(), 2)
-            await asyncio.wait_for(delivered.wait(), 2)
-            await dispatch(3)
-            assert not first.done()
-            assert lookups.qsize() == 1
-            assert len(requests) == 1
-            assert json.loads(requests[0].content)["team_id"] == "team-1"
-        finally:
-            release.set()
-            await first
-        await dispatch(4)
-        assert len(requests) == 1
 
-
-@pytest.mark.asyncio
-async def test_email_saturation_keeps_chat_available_and_leaves_overflow_retryable(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    release: Final = asyncio.Event()
-    entered: Final[asyncio.Queue[str | None]] = asyncio.Queue()
-    resolved: Final[list[str | None]] = []  # mutable-ok: records recipient service calls
-    posts: Final[list[httpx.Request]] = []  # mutable-ok: records requests accepted by the HTTP transport
-
-    async def recipients(event: WebhookEvent) -> tuple[str, ...]:
-        resolved.append(event.team_id)
-        entered.put_nowait(event.team_id)
-        await release.wait()
-        return ()
-
-    def receive(request: httpx.Request) -> httpx.Response:
-        posts.append(request)
-        return httpx.Response(200)
-
-    monkeypatch.setenv("WEBHOOK_URL", "https://alerts.example.test/webhook")
-    async with httpx.AsyncClient(transport=httpx.MockTransport(receive)) as client:
-        alerts: Final = SlackAlerting(
-            alerting=["webhook", "email"], async_http_handler=AsyncHTTPHandler(client=client),
-            budget_email_recipient_resolver=recipients,
-        )
-        alerts.periodic_started = True
-        info: Final = CallInfo(team_id="overflow", spend=2, max_budget=1, event_group=Litellm_EntityType.TEAM)
-        pending: Final = tuple(
-            asyncio.create_task(alerts.budget_alerts("team_budget", info.model_copy(update={"team_id": f"team-{i}"})))
-            for i in range(32)
-        )
-        try:
-            await asyncio.wait_for(asyncio.gather(*(entered.get() for _ in range(4))), 2)
-            await asyncio.wait_for(alerts.budget_alerts("team_budget", info), 2)
-            assert len(posts) == 33
-            assert "overflow" not in resolved
-        finally:
-            release.set()
-            await asyncio.gather(*pending)
-        await alerts.budget_alerts("team_budget", info)
-        assert resolved.count("overflow") == 1
-        assert len(posts) == 33
-
-
-@pytest.mark.asyncio
-async def test_saturated_slack_does_not_block_webhook_or_teams_budget_delivery(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    release: Final = asyncio.Event()
-    slack_started: Final[asyncio.Queue[None]] = asyncio.Queue()
-    healthy_receipts: Final[asyncio.Queue[httpx.Request]] = asyncio.Queue()
-    receipts: Final[asyncio.Queue[httpx.Request]] = asyncio.Queue()
-
-    async def receive(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/slack":
-            slack_started.put_nowait(None)
-            await release.wait()
-        else:
-            healthy_receipts.put_nowait(request)
-        receipts.put_nowait(request)
-        return httpx.Response(200)
-
-    monkeypatch.setenv("SLACK_WEBHOOK_URL", "https://alerts.example.test/slack")
-    monkeypatch.setenv("MS_TEAMS_WEBHOOK_URL", "https://alerts.example.test/teams")
-    monkeypatch.setenv("WEBHOOK_URL", "https://alerts.example.test/webhook")
-    async with httpx.AsyncClient(transport=httpx.MockTransport(receive)) as client:
-        alerts: Final = SlackAlerting(
-            alerting=["slack"],
-            async_http_handler=AsyncHTTPHandler(client=client),
-        )
-        alerts.periodic_started = True
-        info: Final = CallInfo(team_id="probe-team", spend=2, max_budget=1, event_group=Litellm_EntityType.TEAM)
-        pending: Final = tuple(
-            asyncio.create_task(alerts.budget_alerts("team_budget", info.model_copy(update={"team_id": f"slow-{i}"})))
-            for i in range(8)
-        )
-
-        async def probe_after_slack_saturates() -> None:
-            await asyncio.gather(*(slack_started.get() for _ in range(8)))
-            alerts.alerting = ["slack", "ms_teams", "webhook"]
-            await alerts.budget_alerts("team_budget", info)
-
-        probe: Final = asyncio.create_task(probe_after_slack_saturates())
-        try:
-            healthy: Final = await asyncio.wait_for(
-                asyncio.gather(healthy_receipts.get(), healthy_receipts.get()), timeout=5
-            )
-            assert {request.url.path for request in healthy} == {"/webhook", "/teams"}
-            assert all("probe-team" in request.content.decode() for request in healthy)
-            assert not probe.done()
-            assert all(not task.done() for task in pending)
-        finally:
-            release.set()
-            await asyncio.gather(*pending, probe)
-
-        assert receipts.qsize() == 11
-        await alerts.budget_alerts("team_budget", info)
-        assert receipts.qsize() == 11
-
-
-@pytest.mark.asyncio
-async def test_budget_digest_keeps_receipts_and_buckets_per_webhook(
-    budget_http: tuple[SlackAlerting, list[httpx.Request]],
-) -> None:
-    from litellm.types.integrations.slack_alerting import AlertTypeConfig
-
-    alerts, requests = budget_http
-    first_url: Final = "https://alerts.example.test/first"
-    second_url: Final = "https://alerts.example.test/second"
-    alerts.alert_type_config[AlertType.budget_alerts.value] = AlertTypeConfig(digest=True, digest_interval=0)
-    alerts.alert_to_webhook_url = {AlertType.budget_alerts: [first_url]}
-    info: Final = CallInfo(team_id="digest-team", spend=2, max_budget=1, event_group=Litellm_EntityType.TEAM)
-    await alerts.budget_alerts("team_budget", info)
-    alerts.alert_to_webhook_url = {AlertType.budget_alerts: [first_url, second_url]}
-    await alerts.budget_alerts("team_budget", info)
-
-    assert tuple(bucket["webhook_url"] for bucket in alerts.digest_buckets.values()) == (first_url, second_url)
-    assert tuple(bucket["count"] for bucket in alerts.digest_buckets.values()) == (1, 1)
-    await alerts._flush_digest_buckets()
-    assert not alerts.digest_buckets
-    assert len(alerts.log_queue) == 2
-    await alerts.async_send_batch()
-    assert sorted(str(request.url) for request in requests) == [first_url, second_url]
-
-
-@pytest.mark.asyncio
-async def test_budget_digest_preserves_distinct_entities_and_resolved_events(
-    budget_http: tuple[SlackAlerting, list[httpx.Request]],
-) -> None:
-    from litellm.types.integrations.slack_alerting import AlertTypeConfig
-
-    alerts, requests = budget_http
-    alerts.alert_type_config[AlertType.budget_alerts.value] = AlertTypeConfig(digest=True, digest_interval=0)
-    events: Final = (
-        CallInfo(team_id="first-team", spend=85, max_budget=100, event_group=Litellm_EntityType.TEAM),
-        CallInfo(team_id="first-team", spend=100, max_budget=100, event_group=Litellm_EntityType.TEAM),
-        CallInfo(team_id="second-team", spend=100, max_budget=100, event_group=Litellm_EntityType.TEAM),
+    pending: Final = tuple(
+        asyncio.create_task(dispatch(_TEAM.model_copy(update={"team_id": f"slow-{i}"}))) for i in range(active)
     )
-    for event in events:
-        await alerts.budget_alerts("team_budget", event)
-        await alerts.budget_alerts("team_budget", event)
-    await alerts._flush_digest_buckets()  # pyright: ignore[reportPrivateUsage]  # flush the controlled window without a periodic worker
-    await alerts.async_send_batch()
+    entered: Final = budget_io.lookups if blocked == "email" else budget_io.slack_started
+    await asyncio.wait_for(asyncio.gather(*(entered.get() for _ in range(concurrent))), 2)
+    if blocked == "email":
+        original: Final = await asyncio.wait_for(asyncio.gather(*(budget_io.posts.get() for _ in pending)), 2)
+        assert {json.loads(post.content)["team_id"] for post in original} == {f"slow-{i}" for i in range(active)}
+    await dispatch(_TEAM.model_copy(update={"team_id": "slow-0", "spend": 3}))
+    assert budget_io.lookups.empty()
+    assert budget_io.posts.empty()
+    alerts.alerting = [blocked, "webhook", "ms_teams"]
+    probe: Final = asyncio.create_task(dispatch(_TEAM))
+    try:
+        healthy: Final = await asyncio.wait_for(asyncio.gather(budget_io.posts.get(), budget_io.posts.get()), 2)
+        assert {post.url.path for post in healthy} == {"/webhook", "/teams"}
+        assert all(_TEAM.team_id in post.content.decode() for post in healthy)
+        assert all(not task.done() for task in pending)
+        assert budget_io.lookups.qsize() == (1 if active == 1 else 0)
+    finally:
+        budget_io.release.set()
+        await asyncio.gather(*pending, probe)
+    total: Final = active + (3 if blocked == "slack" else 2)
+    assert len(budget_io.requests) == total
+    await dispatch(_TEAM)
+    assert len(budget_io.requests) == total
+    assert sum(call.args[0].team_id == _TEAM.team_id for call in budget_io.recipients.await_args_list) == (
+        0 if blocked == "slack" else 1
+    )
 
-    payload: Final = TypeAdapter(dict[str, str])
-    texts: Final = tuple(payload.validate_json(request.content)["text"] for request in requests)
-    assert len(texts) == 3
-    assert all("Count: `1`" in text for text in texts)
-    for team_id, message in (
-        ("first-team", "15% or less of budget remaining"),
-        ("first-team", "Budget Crossed"),
-        ("second-team", "Budget Crossed"),
-    ):
-        assert sum(f"*team_id:* `{team_id}`" in text and message in text for text in texts) == 1
+
+@pytest.mark.parametrize("digest", [False, True])
+async def test_budget_delivery_preserves_endpoint_entity_and_event_identity(budget_io: _BudgetIO, digest: bool) -> None:
+    alerts: Final = budget_io.alerts(["slack", "webhook"])
+    alerts.alert_type_config[AlertType.budget_alerts.value] = AlertTypeConfig(digest=digest, digest_interval=0)
+
+    team: Final = _TEAM.model_copy(update={"team_id": "first", "spend": 100, "max_budget": 100})
+    tag: Final = CallInfo(tag="shared", spend=2, soft_budget=1, event_group=Litellm_EntityType.TAG)
+    group: Final = CallInfo(
+        model_access_group="shared", spend=2, soft_budget=1, event_group=Litellm_EntityType.MODEL_ACCESS_GROUP
+    )
+    events: Final = (
+        team.model_copy(update={"spend": 85}),
+        team,
+        team.model_copy(update={"team_id": "second"}),
+        tag,
+        tag.model_copy(update={"tag": "other"}),
+        group,
+        group.model_copy(update={"model_access_group": "other"}),
+    )
+    expected: Final = ("threshold_crossed", "budget_crossed", "budget_crossed") + ("soft_budget_crossed",) * 4
+    messages: Final = ("15% or less of budget remaining", "Budget Crossed", "Budget Crossed") + (
+        "Total Soft Budget",
+    ) * 4
+    endpoints: Final = ["https://alerts.example.test/first", "https://alerts.example.test/second"]
+    for info in events:
+        policy: Final = "team_budget" if info.event_group == Litellm_EntityType.TEAM else "soft_budget"
+        alerts.alert_to_webhook_url = {AlertType.budget_alerts: endpoints[:1]}
+        await alerts.budget_alerts(policy, info)
+        alerts.alert_to_webhook_url = {AlertType.budget_alerts: endpoints}
+        await alerts.budget_alerts(policy, info.model_copy(update={"token": "another-caller"}))
+    if digest:
+        assert len(alerts.digest_buckets) == 2 * len(events)
+        assert all(bucket["count"] == 1 for bucket in alerts.digest_buckets.values())
+        assert all(post.url.path == "/webhook" for post in budget_io.requests)
+        await alerts._flush_digest_buckets()
+        assert not alerts.digest_buckets
+        assert len(alerts.log_queue) == 2 * len(events)
+        await alerts.async_send_batch()
+    webhooks: Final = tuple(
+        WebhookEvent.model_validate_json(post.content) for post in budget_io.requests if post.url.path == "/webhook"
+    )
+    assert tuple(event.model_dump(exclude={"event", "event_message"}) for event in webhooks) == tuple(
+        info.model_dump() for info in events
+    )
+    assert tuple(event.event for event in webhooks) == expected
+    for endpoint in endpoints:
+        texts: Final = tuple(
+            json.loads(post.content)["text"] for post in budget_io.requests if str(post.url) == endpoint
+        )
+        assert len(texts) == len(events)
+        assert all(("Count: `1`" in text) == digest for text in texts)
+        for info, message in zip(events, messages, strict=True):
+            identity: Final = next(
+                (field, value)
+                for field, value in info.model_dump().items()
+                if field in ("team_id", "tag", "model_access_group") and value
+            )
+            field, name = identity
+            assert sum(f"*{field}:* `{name}`" in text and message in text for text in texts) == 1
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["recipient_rejection", "missing_sender", "recipient_lookup"])
-async def test_budget_email_recovery_retries_only_undelivered_destinations(
+@pytest.mark.parametrize(
+    "group,failure",
+    [
+        (Litellm_EntityType.TEAM, "recipient_rejection"),
+        (Litellm_EntityType.TEAM, "missing_sender"),
+        (Litellm_EntityType.TEAM, "recipient_lookup"),
+        (Litellm_EntityType.KEY, "none"),
+        (Litellm_EntityType.USER, "none"),
+        (Litellm_EntityType.TEAM_MEMBER, "none"),
+        (Litellm_EntityType.ORGANIZATION, "none"),
+    ],
+)
+async def test_email_retries_and_membership_snapshots_follow_recipient_scope(
+    budget_io: _BudgetIO,
     monkeypatch: pytest.MonkeyPatch,
-    budget_http: tuple[SlackAlerting, list[httpx.Request]],
     failure: str,
+    group: Litellm_EntityType,
 ) -> None:
     import smtplib
-    from email.message import Message
 
-    accepted: Final[list[str]] = []  # mutable-ok: receipts from the SMTP transport
-    lookups: Final[asyncio.Queue[str | None]] = asyncio.Queue()
-    membership_changed: Final = asyncio.Event()
+    accepted: Final[list[str]] = []  # mutable-ok: SMTP transport receipts
     rejecting: Final = asyncio.Event()
     rejecting.set()
 
-    def accept(msg: Message, from_addr: str, to_addrs: str) -> None:
+    def accept(msg: object, from_addr: str, to_addrs: str) -> None:
         if failure == "recipient_rejection" and rejecting.is_set() and to_addrs == "second@example.test":
-            raise smtplib.SMTPRecipientsRefused({to_addrs: (451, b"try again")})
+            raise smtplib.SMTPRecipientsRefused({to_addrs: (451, b"retry")})
         accepted.append(to_addrs)
-
-    async def recipients(event: WebhookEvent) -> tuple[str, ...]:
-        lookups.put_nowait(event.team_id)
-        if failure == "recipient_lookup" and rejecting.is_set():
-            raise RuntimeError("Recipient store unavailable")
-        if membership_changed.is_set():
-            return ("first@example.test", "new@example.test")
-        return ("first@example.test", "second@example.test", "first@example.test")
 
     connection: Final = MagicMock()
     connection.__enter__.return_value.send_message.side_effect = accept
     monkeypatch.setattr(smtplib, "SMTP", MagicMock(return_value=connection))
     monkeypatch.setenv("SMTP_HOST", "smtp.example.test")
     monkeypatch.setenv("SMTP_TLS", "False")
+    monkeypatch.setenv("SMTP_SENDER_EMAIL", "alerts@example.test")
     if failure == "missing_sender":
-        monkeypatch.delenv("SMTP_SENDER_EMAIL", raising=False)
-    else:
-        monkeypatch.setenv("SMTP_SENDER_EMAIL", "alerts@example.test")
-    http_alerts, requests = budget_http
-    alerts: Final = SlackAlerting(
-        alerting=["webhook", "email"],
-        async_http_handler=http_alerts.async_http_handler,
-        budget_email_recipient_resolver=recipients,
-        budget_recipient_cache_timer=time.time,
-    )
-    alerts.periodic_started = True
-    info: Final = CallInfo(team_id="team-1", spend=2, max_budget=1, event_group=Litellm_EntityType.TEAM)
+        monkeypatch.delenv("SMTP_SENDER_EMAIL")
+    if failure == "recipient_lookup":
+        budget_io.recipients.side_effect = RuntimeError("Recipient store unavailable")
+    budget_io.recipients.return_value = ("first@example.test", "second@example.test", "first@example.test")
+    alerts: Final = budget_io.alerts(["webhook", "email"])
+    info: Final = _TEAM.model_copy(update={"event_group": group, "token": "key-1"})
+    team: Final = group == Litellm_EntityType.TEAM
     with travel("2026-12-03T12:00:00Z", tick=False) as clock:
         await alerts.budget_alerts("team_budget", info)
-        assert accepted == (["first@example.test"] if failure == "recipient_rejection" else [])
-        assert len(requests) == 1
-        assert lookups.qsize() == 1
+        assert sorted(accepted) == {
+            "recipient_rejection": ["first@example.test"],
+            "none": ["first@example.test", "second@example.test"],
+        }.get(failure, [])
+        assert (len(budget_io.requests), budget_io.lookups.qsize()) == (1, 1)
         rejecting.clear()
         monkeypatch.setenv("SMTP_SENDER_EMAIL", "alerts@example.test")
-        await alerts.budget_alerts("team_budget", info)
-        await alerts.budget_alerts("team_budget", info)
-        recovered_lookups: Final = 2 if failure == "recipient_lookup" else 1
-        assert lookups.qsize() == recovered_lookups
-        assert sorted(accepted) == ["first@example.test", "second@example.test"]
-
-        membership_changed.set()
-        clock.shift(4)
-        await alerts.budget_alerts("team_budget", info)
-        assert lookups.qsize() == recovered_lookups
-        assert sorted(accepted) == ["first@example.test", "second@example.test"]
-
-        clock.shift(2)
-        await alerts.budget_alerts("team_budget", info)
-        assert lookups.qsize() == recovered_lookups + 1
-        assert sorted(accepted) == ["first@example.test", "new@example.test", "second@example.test"]
-        assert len(requests) == 1
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "group",
-    (Litellm_EntityType.KEY, Litellm_EntityType.USER, Litellm_EntityType.TEAM_MEMBER, Litellm_EntityType.ORGANIZATION),
-)
-async def test_non_team_recipient_discovery_stays_fresh(
-    group: Litellm_EntityType,
-    budget_http: tuple[SlackAlerting, list[httpx.Request]],
-) -> None:
-    lookups: Final[asyncio.Queue[Litellm_EntityType]] = asyncio.Queue()
-
-    async def recipients(event: WebhookEvent) -> tuple[str, ...]:
-        lookups.put_nowait(event.event_group)
-        return ()
-
-    http_alerts, _ = budget_http
-    alerts: Final = SlackAlerting(
-        alerting=["email"],
-        async_http_handler=http_alerts.async_http_handler,
-        budget_email_recipient_resolver=recipients,
-        budget_recipient_cache_timer=lambda: 0.0,
-    )
-    info: Final = CallInfo(token="key-1", team_id="team-1", spend=2, max_budget=1, event_group=group)
-    await alerts.budget_alerts("token_budget", info)
-    await alerts.budget_alerts("token_budget", info)
-    assert tuple(lookups.get_nowait() for _ in range(lookups.qsize())) == (group, group)
-
-
-@pytest.mark.asyncio
-async def test_team_recipient_snapshot_evicts_old_teams_and_is_local_to_the_dispatcher(
-    budget_http: tuple[SlackAlerting, list[httpx.Request]],
-) -> None:
-    lookups: Final[asyncio.Queue[str | None]] = asyncio.Queue()
-
-    async def recipients(event: WebhookEvent) -> tuple[str, ...]:
-        lookups.put_nowait(event.team_id)
-        return ()
-
-    http_alerts, _ = budget_http
-    dispatchers: Final = tuple(
-        SlackAlerting(
-            alerting=["email"],
-            async_http_handler=http_alerts.async_http_handler,
-            budget_email_recipient_resolver=recipients,
-            budget_recipient_cache_timer=lambda: 0.0,
+        budget_io.recipients.side_effect = None
+        for _ in range(2):
+            await alerts.budget_alerts("team_budget", info)
+        recovered: Final = (2 if failure == "recipient_lookup" else 1) if team else 3
+        assert (budget_io.lookups.qsize(), sorted(accepted)) == (
+            recovered,
+            ["first@example.test", "second@example.test"],
         )
-        for _ in range(2)
-    )
-    first, second = dispatchers
-    info: Final = CallInfo(team_id="team-0", spend=2, max_budget=1, event_group=Litellm_EntityType.TEAM)
-    for index in range(129):
-        await first.budget_alerts("team_budget", info.model_copy(update={"team_id": f"team-{index}"}))
-    await first.budget_alerts("team_budget", info.model_copy(update={"team_id": "team-128"}))
-    assert lookups.qsize() == 129
-    await first.budget_alerts("team_budget", info)
-    assert lookups.qsize() == 130
-    await second.budget_alerts("team_budget", info)
-    assert lookups.qsize() == 131
+        budget_io.recipients.return_value = ("first@example.test", "new@example.test")
+        for shift, expected_lookups, expected_emails in (
+            (
+                4,
+                recovered if team else 4,
+                ["first@example.test", "second@example.test"]
+                if team
+                else ["first@example.test", "new@example.test", "second@example.test"],
+            ),
+            (2, recovered + 1 if team else 5, ["first@example.test", "new@example.test", "second@example.test"]),
+        ):
+            clock.shift(shift)
+            await alerts.budget_alerts("team_budget", info)
+            assert (budget_io.lookups.qsize(), sorted(accepted)) == (expected_lookups, expected_emails)
+        assert len(budget_io.requests) == 1
+        budget_io.recipients.return_value = ()
+        for index in range(1, 129):
+            await alerts.budget_alerts("team_budget", info.model_copy(update={"team_id": f"team-{index}"}))
+        before: Final = budget_io.lookups.qsize()
+        await alerts.budget_alerts("team_budget", info.model_copy(update={"team_id": "team-128"}))
+        assert budget_io.lookups.qsize() == before + (0 if team else 1)
+        await alerts.budget_alerts("team_budget", info)
+        assert budget_io.lookups.qsize() == before + (1 if team else 2)
+        await budget_io.alerts(["email"]).budget_alerts("team_budget", info)
+        assert budget_io.lookups.qsize() == before + (2 if team else 3)
 
 
 @pytest.mark.asyncio
@@ -1146,16 +1042,6 @@ async def test_budget_alerts_crossed(slack_alerting):
         mock_send_alert.assert_awaited_once()
 
 @pytest.mark.asyncio
-async def test_budget_alerts_crossed_again(budget_http: tuple[SlackAlerting, list[httpx.Request]]) -> None:
-    alerts, requests = budget_http
-    info: Final = CallInfo(user_id="user-1", spend=101, max_budget=100, event_group=Litellm_EntityType.USER)
-    await alerts.budget_alerts("user_budget", info)
-    await alerts.budget_alerts("user_budget", info)
-    assert len(requests) == 1
-    assert "User Budget: Budget Crossed" in requests[0].content.decode()
-
-
-@pytest.mark.asyncio
 async def test_daily_reports_unit_test(slack_alerting):
     with patch.object(slack_alerting, "send_alert", new=AsyncMock()) as mock_send_alert:
         router = litellm.Router(
@@ -1291,110 +1177,44 @@ async def test_send_daily_reports_all_zero_or_none():
         "projected_limit_exceeded",
     ],
 )
-@pytest.mark.asyncio
-async def test_send_token_budget_crossed_alerts(
-    alerting_type: Literal["token_budget", "user_budget", "team_budget", "organization_budget", "proxy_budget", "projected_limit_exceeded"],
-    budget_http: tuple[SlackAlerting, list[httpx.Request]],
-) -> None:
-    alerts, requests = budget_http
-    info: Final = CallInfo(token="key-1", spend=86, max_budget=100, user_id="user-1", user_email="owner@example.test",
-                          key_alias="budget-key", projected_spend=200, event_group=Litellm_EntityType.KEY)
-    for _ in range(50):
-        await alerts.budget_alerts(type=alerting_type, user_info=info)
-    assert len(requests) == 1
-    assert "budget-key" in requests[0].content.decode()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("digest", (False, True))
-async def test_soft_budget_delivery_keeps_distinct_tags_and_groups(
-    digest: bool,
-    budget_http: tuple[SlackAlerting, list[httpx.Request]],
-) -> None:
-    from litellm.types.integrations.slack_alerting import AlertTypeConfig
-
-    alerts, requests = budget_http
-    alerts.alerting = ["slack", "webhook"]
-    alerts.alert_type_config[AlertType.budget_alerts.value] = AlertTypeConfig(digest=digest, digest_interval=0)
-    events: Final = (
-        CallInfo(spend=2, soft_budget=1, tag="shared-name", event_group=Litellm_EntityType.TAG),
-        CallInfo(spend=2, soft_budget=1, tag="other-name", event_group=Litellm_EntityType.TAG),
-        CallInfo(
-            spend=2, soft_budget=1, model_access_group="shared-name", event_group=Litellm_EntityType.MODEL_ACCESS_GROUP
-        ),
-        CallInfo(
-            spend=2, soft_budget=1, model_access_group="other-name", event_group=Litellm_EntityType.MODEL_ACCESS_GROUP
-        ),
-    )
-    for info in events:
-        await alerts.budget_alerts(type="soft_budget", user_info=info)
-        await alerts.budget_alerts(type="soft_budget", user_info=info.model_copy(update={"token": "another-caller"}))
-    if digest:
-        assert all(request.url.path == "/webhook" for request in requests)
-        await alerts._flush_digest_buckets()  # pyright: ignore[reportPrivateUsage]  # flush the controlled window without a periodic worker
-        await alerts.async_send_batch()
-
-    webhooks: Final = tuple(
-        WebhookEvent.model_validate_json(request.content) for request in requests if request.url.path == "/webhook"
-    )
-    assert tuple(event.model_dump(exclude={"event", "event_message"}) for event in webhooks) == tuple(
-        info.model_dump() for info in events
-    )
-    assert all(event.event == "soft_budget_crossed" for event in webhooks)
-    payload: Final = TypeAdapter(dict[str, str])
-    texts: Final = tuple(
-        payload.validate_json(request.content)["text"] for request in requests if request.url.path == "/slack"
-    )
-    assert len(texts) == 4
-    for field, name in (
-        ("tag", "shared-name"),
-        ("tag", "other-name"),
-        ("model_access_group", "shared-name"),
-        ("model_access_group", "other-name"),
-    ):
-        assert sum(f"*{field}:* `{name}`" in text for text in texts) == 1
-    assert all(("Count: `1`" in text) == digest for text in texts)
-
-
-@pytest.mark.asyncio
-async def test_budget_alert_without_receiver_email_still_reaches_slack(
-    budget_http: tuple[SlackAlerting, list[httpx.Request]],
-) -> None:
-    alerts, requests = budget_http
-    alerts.alerting = ["email", "slack"]
-    info: Final = CallInfo(
-        token="key-1", spend=2, max_budget=1, key_alias="key-without-owner", event_group=Litellm_EntityType.KEY
-    )
-    await alerts.budget_alerts(type="token_budget", user_info=info)
-    await alerts.budget_alerts(type="token_budget", user_info=info)
-    assert len(requests) == 1
-    assert "key-without-owner" in requests[0].content.decode()
-
-
-
 @pytest.mark.parametrize(
-    "alerting_type",
+    "transport,spend,group,email",
     [
-        "token_budget",
-        "user_budget",
-        "team_budget",
-        "organization_budget",
-        "proxy_budget",
-        "projected_limit_exceeded",
+        ("slack", 86, Litellm_EntityType.KEY, "owner@example.test"),
+        ("webhook", 101, Litellm_EntityType.KEY, None),
+        ("slack", 101, Litellm_EntityType.USER, None),
+        ("slack", 101, Litellm_EntityType.KEY, None),
     ],
 )
-@pytest.mark.asyncio
-async def test_webhook_alerting(
-    alerting_type: Literal["token_budget", "user_budget", "team_budget", "organization_budget", "proxy_budget", "projected_limit_exceeded"],
-    budget_http: tuple[SlackAlerting, list[httpx.Request]],
+async def test_send_token_budget_crossed_alerts(
+    alerting_type: str,
+    budget_io: _BudgetIO,
+    transport: str,
+    spend: int,
+    group: Litellm_EntityType,
+    email: str | None,
 ) -> None:
-    alerts, requests = budget_http
-    alerts.alerting = ["webhook"]
-    info: Final = CallInfo(token="key-1", spend=1, max_budget=0, key_alias="budget-key", event_group=Litellm_EntityType.KEY)
+    slack_alerting: Final = budget_io.alerts([transport] if email else [transport, "email"])
+    requests: Final = budget_io.requests
+    user_info: Final = CallInfo(
+        token="budget-key",
+        spend=spend,
+        max_budget=100,
+        user_id="budget-owner",
+        user_email=email,
+        key_alias="Budget key",
+        projected_exceeded_date="10/20/2024",
+        projected_spend=200,
+        event_group=group,
+    )
     for _ in range(50):
-        await alerts.budget_alerts(type=alerting_type, user_info=info)
+        await slack_alerting.budget_alerts(type=alerting_type, user_info=user_info)
     assert len(requests) == 1
-    assert json.loads(requests[0].content)["event"] == "budget_crossed"
+    assert "Budget key" in requests[0].content.decode()
+    if transport == "webhook":
+        assert json.loads(requests[0].content)["event"] == "budget_crossed"
+    if alerting_type == "user_budget" and spend == 101:
+        assert "User Budget: Budget Crossed" in requests[0].content.decode()
 
 
 @pytest.mark.parametrize(
