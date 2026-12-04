@@ -2753,10 +2753,10 @@ class MCPServerManager:
             self._lens_fallback = previous
             self.catalog.invalidate_snapshot()
 
-    def live_registry(self) -> dict[str, MCPServer]:
+    def live_registry(self) -> Mapping[str, MCPServer]:
         return self.with_lens_fallback(self.config_mcp_servers | self.registry)
 
-    def with_lens_fallback(self, servers: dict[str, MCPServer]) -> dict[str, MCPServer]:
+    def with_lens_fallback(self, servers: Mapping[str, MCPServer]) -> Mapping[str, MCPServer]:
         lens: Final = self._lens_fallback
         if lens is None or lens.server_id in servers or lens.name in servers:
             return servers
@@ -6105,7 +6105,7 @@ class MCPServerManager:
     def assign_unique_short_prefix(
         self,
         server: MCPServer,
-        registry: dict[str, MCPServer] | None = None,
+        registry: Mapping[str, MCPServer] | None = None,
     ) -> None:
         """Resolve and cache a collision-free short tool prefix on ``server``.
 

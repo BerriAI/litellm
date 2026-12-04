@@ -429,7 +429,7 @@ class CatalogSnapshots:
 
     async def _stage_servers(
         self, rows: Sequence[BaseModel], *, reuse_unchanged: bool
-    ) -> dict[str, MCPServer]:  # mutable-ok: assign_unique_short_prefix requires a dict registry
+    ) -> Mapping[str, MCPServer]:
         from litellm.proxy.mcp_server.db import LiteLLM_MCPServerTable
         from litellm.proxy.mcp_server.mcp_server_manager import (
             carry_forward_resolved_oauth_endpoints,
