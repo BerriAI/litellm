@@ -1,7 +1,7 @@
 # The agent registry (design §8.23.7) over the rig of `admin_collab_agents`: the administrator of
 # the fixture organization registers an agent with a kill switch, changes it under the version last
 # read, fires the kill switch (the rig's outbound client acknowledges it), grants it to the fixture
-# team and takes the grant back, discovers a card (a read: no audit row), issues a key that acts as
+# team and takes the grant back, discovers a card (one audit row naming the origin that served the card, user ruling 2026-12-04), issues a key that acts as
 # the agent, binds it to an identity issuer the organization trusts and unbinds it, and deletes it.
 # The first platform administrator registers a gateway-wide agent and makes it public. Every write
 # is one audit row that names the agent (or, for the key, the key) and the user who acted.
@@ -44,7 +44,8 @@ method = "POST"
 path = "/admin/v1/agents/discover"
 body = { org_id = "${org}", url = "https://remote.example.com/" }
 status = 200
-audit_rows = 0
+audit_rows = 1
+audit = { action = "agent.discover", target_kind = "agent_card", target_id = "https://remote.example.com", actor_kind = "user", actor_id = "${agents_user}" }
 
 [[step]]
 method = "POST"

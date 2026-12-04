@@ -146,6 +146,16 @@ pub trait AgentRepo: Send + Sync {
         disable: bool,
     ) -> impl Future<Output = Result<(), AgentRepoError>> + Send;
 
+    /// Records a successful agent card discovery in the audit log: `origin` is the origin that
+    /// served the card (never a path, query or user info), `org` the organization it was made for.
+    fn record_discovery(
+        &self,
+        audit: &AuditEntry,
+        org: Option<OrgId>,
+        origin: &str,
+        details: &serde_json::Value,
+    ) -> impl Future<Output = Result<(), AgentRepoError>> + Send;
+
     fn grant(
         &self,
         audit: &AuditEntry,

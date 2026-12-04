@@ -86,17 +86,17 @@ status = 200
 audit_rows = 0
 
 # A manual health check calls the deployment now and answers 201 with the new check row. It writes
-# a `health_checks` row (source `manual`) and no audit row: `HealthAdmin::manual_check` (crates/app/
-# src/admin/health.rs) and the probe record the check in the health log and the ledger settles the
-# probe call, and none of them calls `write_audit`; the only audited health route is the clearing
-# of a contract pause. No other outcome of the route (404, 429, 400) writes an audit row either.
+# a `health_checks` row (source `manual`) and one audit row naming the deployment
+# (`HealthAdmin::manual_check`, crates/app/src/admin/health.rs; user ruling 2026-12-04). A refused
+# check (404, 429, 400) writes no audit row.
 # The rig's probe requests the deployment's base address, `${upstream}`.
 [[step]]
 method = "POST"
 path = "/admin/v1/deployments/${dep_probe}/health-checks"
 caller = "platform"
 status = 201
-audit_rows = 0
+audit_rows = 1
+audit = { action = "deployment.health_check", target_kind = "deployment", target_id = "${dep_probe}", actor_kind = "user", actor_id = "${platform_user}" }
 
 # Deleting the group deletes its deployments with one audit row.
 [[step]]

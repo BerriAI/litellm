@@ -18,8 +18,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
-use litellm_domain::ids::{McpServerId, UserId};
+use litellm_domain::ids::{EventId, McpServerId, OrgId, UserId};
 use litellm_domain::mcp::server::McpServerDef;
+use litellm_ports::audit::{AuditEntry, AuditSink};
 use litellm_ports::clock::Clock;
 use litellm_ports::mcp::{CredentialUser, CredentialUsers, TokenLock};
 pub use litellm_ports::mcp_server_ops::RelayFault;
@@ -33,13 +34,14 @@ use litellm_ports::tenancy::Actor;
 use litellm_util::secret::SecretValue;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use ulid::Ulid;
 use url::Url;
 use zeroize::Zeroizing;
 
 use super::server_ops::{DraftContents, DraftOAuthToken, ServerOpsFlows};
 use super::servers::ServerAdminError;
+use crate::admin::tenancy::audit_entry;
 use crate::oauth::authorize::UpstreamResult;
 use crate::oauth::{OAuthConfig, OAuthError, Sealer, sha256_hex};
 use crate::platform::acting_user;
@@ -303,6 +305,7 @@ pub struct DraftOAuth<H, Up, F, L, U, A, K> {
     clock: Arc<dyn Clock>,
     oauth: Arc<OAuthConfig>,
     cfg: DraftOAuthConfig,
+    audit: Arc<dyn AuditSink>,
 }
 
 impl<H, Up, F, L, U, A, K> DraftOAuth<H, Up, F, L, U, A, K>
@@ -322,6 +325,7 @@ where
         clock: Arc<dyn Clock>,
         oauth: Arc<OAuthConfig>,
         cfg: DraftOAuthConfig,
+        audit: Arc<dyn AuditSink>,
     ) -> DraftOAuth<H, Up, F, L, U, A, K> {
         DraftOAuth {
             drafts,
@@ -335,6 +339,7 @@ where
             clock,
             oauth,
             cfg,
+            audit,
         }
     }
 }
@@ -416,6 +421,33 @@ where
 
     fn now(&self) -> i64 {
         self.clock.now().as_second()
+    }
+
+    /// The audit row of a relay step of a draft that succeeded (user ruling 2026-12-04); a refused
+    /// step writes none. The upstream has already acted, so a failed write is logged and the step
+    /// still answers.
+    async fn record_step(
+        &self,
+        actor: &Actor,
+        action: &'static str,
+        draft: &str,
+        org: Option<OrgId>,
+        details: Value,
+    ) {
+        let base = audit_entry(actor, EventId::new(Ulid::new()));
+        let row = AuditEntry {
+            id: base.id,
+            actor_kind: base.actor_kind,
+            actor_id: base.actor_id,
+            action,
+            target_kind: "mcp_server_draft",
+            target_id: draft.to_owned(),
+            org,
+            details,
+        };
+        if self.audit.record(row).await.is_err() {
+            tracing::error!(event = "mcp_draft_oauth_audit_failed", draft, action);
+        }
     }
 
     async fn user(&self, id: UserId) -> Result<CredentialUser, DraftOAuthError> {
@@ -564,6 +596,14 @@ where
         self.drafts
             .attach(actor, id, Some(stored.clone()), None)
             .await?;
+        self.record_step(
+            actor,
+            "mcp_server_draft.oauth_register",
+            id,
+            def.owner_org,
+            json!({"issuer": stored.issuer, "has_secret": client.client_secret.is_some()}),
+        )
+        .await;
         tracing::info!(
             event = "mcp_draft_client_registered",
             draft = id,
@@ -777,6 +817,14 @@ where
             .put(FlowKind::OAuthFlow, &key, &sealed, self.cfg.state_ttl)
             .await
             .map_err(|_| DraftOAuthError::Unavailable)?;
+        self.record_step(
+            actor,
+            "mcp_server_draft.oauth_authorize",
+            id,
+            def.owner_org,
+            json!({"issuer": issuer.as_str(), "scopes": request.scopes}),
+        )
+        .await;
         tracing::info!(event = "mcp_draft_authorization_started", draft = id, user = %creator);
         Ok(url)
     }

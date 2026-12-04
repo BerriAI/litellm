@@ -342,8 +342,34 @@ impl TokenLock for Lock {
 type Service =
     DraftOAuth<Drafts, Upstream, MemFlows, Lock, Users, Actors, litellm_app::oauth::SharedKeys>;
 
+/// The audit port at the boundary of the relay: the rows it is asked to write.
+#[derive(Clone, Default)]
+struct RecordingAudit(Arc<Mutex<Vec<litellm_ports::audit::AuditEntry>>>);
+
+impl litellm_ports::audit::AuditSink for RecordingAudit {
+    fn record(
+        &self,
+        entry: litellm_ports::audit::AuditEntry,
+    ) -> futures_util::future::BoxFuture<'_, Result<(), litellm_ports::audit::AuditError>> {
+        self.0.lock().unwrap().push(entry);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+impl RecordingAudit {
+    fn rows(&self) -> Vec<(&'static str, String, String)> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|row| (row.action, row.target_id.clone(), row.actor_id.clone()))
+            .collect()
+    }
+}
+
 struct World {
     service: Service,
+    audited: RecordingAudit,
     drafts: Drafts,
     upstream: Upstream,
     flows: MemFlows,
@@ -375,6 +401,7 @@ fn definition(owner_org: Option<OrgId>) -> McpServerDef {
 
 fn world() -> World {
     let drafts = Drafts::default();
+    let audited = RecordingAudit::default();
     let upstream = Upstream::default();
     let flows = MemFlows::default();
     let clock = TestClock::new();
@@ -411,9 +438,11 @@ fn world() -> World {
             lock_ttl: Duration::from_secs(5),
             lock_poll: Duration::from_millis(10),
         },
+        Arc::new(audited.clone()),
     );
     World {
         service,
+        audited,
         drafts,
         upstream,
         flows,
@@ -1038,5 +1067,59 @@ async fn nothing_is_registered_upstream_for_a_server_the_caller_cannot_write_or_
         w.upstream.0.registrations.lock().unwrap().len(),
         1,
         "a second registration never reaches the upstream"
+    );
+}
+
+#[tokio::test]
+async fn each_relay_step_that_succeeds_writes_one_audit_row_and_a_refused_one_writes_none() {
+    let w = world();
+    *w.upstream.0.with_secret.lock().unwrap() = true;
+    let id = w.drafts.insert(w.creator, None);
+    let def = definition(None);
+    let intruder = actor_of(w.other);
+    assert!(
+        w.service
+            .register(&intruder, &id, &def, ClientRequest::default())
+            .await
+            .is_err()
+    );
+    assert!(
+        w.service
+            .authorize(&intruder, &id, &def, authorize_request(Some("c")))
+            .await
+            .is_err()
+    );
+    assert!(w.audited.rows().is_empty(), "a refused step writes no row");
+
+    let creator = actor_of(w.creator);
+    w.service
+        .register(&creator, &id, &def, ClientRequest::default())
+        .await
+        .unwrap();
+    w.service
+        .authorize(&creator, &id, &def, authorize_request(None))
+        .await
+        .unwrap();
+    assert_eq!(
+        w.audited.rows(),
+        [
+            (
+                "mcp_server_draft.oauth_register",
+                id.clone(),
+                creator.audit_id.clone()
+            ),
+            (
+                "mcp_server_draft.oauth_authorize",
+                id.clone(),
+                creator.audit_id.clone()
+            ),
+        ]
+    );
+    let rows = w.audited.0.lock().unwrap().clone();
+    assert!(rows.iter().all(|row| row.target_kind == "mcp_server_draft"));
+    assert!(
+        rows.iter()
+            .all(|row| !row.details.to_string().contains(MINTED_SECRET)),
+        "no secret is audited"
     );
 }

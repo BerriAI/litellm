@@ -665,3 +665,38 @@ async fn a_stale_kek_while_sealing_a_flow_handle_is_kek_rotating() {
     })
     .await;
 }
+
+async fn start_audit_rows(rig: &Rig) -> Vec<(String, String)> {
+    sqlx::query!(
+        r#"SELECT target_id, actor_id FROM audit_log
+            WHERE action = 'provider_connection.start' ORDER BY at"#
+    )
+    .fetch_all(&rig.fx.h.pool)
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|row| (row.target_id, row.actor_id))
+    .collect()
+}
+
+#[tokio::test]
+async fn a_started_flow_writes_one_audit_row_and_a_refused_start_writes_none() {
+    bounded(async {
+        let rig = rig("pc_start_audit").await;
+        let me = &rig.fx.member;
+        credential(&rig.fx, "plain-device", false, "oauth_device", "github_copilot").await;
+        assert_eq!(
+            rig.service.start(me, "plain-device").await.unwrap_err(),
+            AdminFailure::NotFound
+        );
+        assert!(start_audit_rows(&rig).await.is_empty());
+
+        start(&rig, me).await;
+        assert_eq!(
+            start_audit_rows(&rig).await,
+            [(rig.credential.to_string(), me.audit_id.clone())]
+        );
+        assert_eq!(rows(&rig).await, 0, "a start still stores no connection");
+    })
+    .await;
+}

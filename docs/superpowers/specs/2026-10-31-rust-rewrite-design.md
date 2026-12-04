@@ -2096,7 +2096,7 @@ PG outbox 只传播已提交事实，不负责财务结算：业务事务只写�
   - 后台任务：每个任务的最近成功时间、失败次数、当前 leader。
   - 上述每类均配 SLO 告警规则（随部署产物提供）。
 - **日志**：`tracing` JSON 结构化日志；移植官方 `tracing` crate 的 `SecretRedactor`，所有 `SecretValue` 在 `Debug`/日志中自动脱敏。
-- **审计**：所有管理面写操作写 `audit_log`（谁、何时、对象、前后差异）。
+- **审计**：所有管理面写操作写 `audit_log`（谁、何时、对象、前后差异）。**[用户裁定 2026-12-04：此前不写审计行的 5 条管理写路由各在成功时写恰好一行，被拒绝（403、404、429、400 等）时不写，与其他写路由同口径：`POST /admin/v1/deployments/{id}/health-checks`（`deployment.health_check`，target `deployment`/deployment id，`details` 含 `source`、`status`；上游调用已发生并计费，审计写入失败记 ERROR 日志、仍返回检查结果）、`POST /admin/v1/me/provider-connections/{name}/start`（`provider_connection.start`，target `provider_connection`/credential id，经连接仓库与 outbox 同语句写入）、`POST /admin/v1/agents/discover`（`agent.discover`，target `agent_card`/提供卡片的 origin，不含路径、查询与 user info；写入失败时不返回卡片）、`POST /admin/v1/mcp-server-drafts/{id}/oauth/register` 与 `.../oauth/authorize`（`mcp_server_draft.oauth_register`、`mcp_server_draft.oauth_authorize`，target `mcp_server_draft`/草稿 id，`details` 不含任何 secret；上游已动作，写入失败记 ERROR 日志）。actor 一律取 `audit_entry`（调用方的 `audit_id` 与种类）]**
 
 ### 8.10 MCP 网关（app::mcp + infra-mcp）
 
