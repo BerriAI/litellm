@@ -85,10 +85,9 @@ async def mint_proxy_credential(
     selected: Final = selected_cli_sso_team_detail(details, team_id)
     if selected is None:
         return "not_a_member"
+    role: Final = effective_user_role(user.user_role).value
     key: Final = ExperimentalUIJWTToken.get_cli_jwt_auth_token(
-        user_info=LiteLLM_UserTable(
-            user_id=user.user_id, user_role=effective_user_role(user.user_role).value, models=user.models
-        ),
+        user_info=LiteLLM_UserTable(user_id=user.user_id, user_role=role, models=user.models),
         team_id=team_id,
         team_alias=selected.team_alias,
         team_models=selected.team_models,
@@ -102,6 +101,7 @@ async def mint_proxy_credential(
         expires_in=expires_in or CLI_JWT_EXPIRATION_HOURS * 3600,
         user_id=user.user_id,
         team_id=team_id,
+        user_role=role,
     )
 
 
