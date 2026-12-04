@@ -143,6 +143,7 @@ pub const BUILTIN_SPECS: &[(&str, &str)] = &[
     ("volcengine", include_str!("../specs/volcengine.toml")),
     ("bytez", include_str!("../specs/bytez.toml")),
     ("snowflake", include_str!("../specs/snowflake.toml")),
+    ("gdc", include_str!("../specs/gdc.toml")),
     ("databricks", include_str!("../specs/databricks.toml")),
     ("perplexity", include_str!("../specs/perplexity.toml")),
     (
@@ -178,6 +179,8 @@ pub const BUILTIN_SPECS: &[(&str, &str)] = &[
     ("searxng", include_str!("../specs/searxng.toml")),
     ("tinyfish", include_str!("../specs/tinyfish.toml")),
     ("apiserpent", include_str!("../specs/apiserpent.toml")),
+    ("google_pse", include_str!("../specs/google_pse.toml")),
+    ("duckduckgo", include_str!("../specs/duckduckgo.toml")),
     ("dataforseo", include_str!("../specs/dataforseo.toml")),
     ("fal_ai", include_str!("../specs/fal_ai.toml")),
     ("runwayml", include_str!("../specs/runwayml.toml")),
