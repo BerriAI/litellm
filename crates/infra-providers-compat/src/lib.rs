@@ -125,6 +125,7 @@ pub const BUILTIN_SPECS: &[(&str, &str)] = &[
     ("ragflow", include_str!("../specs/ragflow.toml")),
     ("openrouter", include_str!("../specs/openrouter.toml")),
     ("opencode_go", include_str!("../specs/opencode_go.toml")),
+    ("assemblyai", include_str!("../specs/assemblyai.toml")),
     (
         "vercel_ai_gateway",
         include_str!("../specs/vercel_ai_gateway.toml"),
