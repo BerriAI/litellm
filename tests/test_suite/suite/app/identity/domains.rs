@@ -2154,3 +2154,33 @@ async fn repository_failures_are_persistence_errors_and_leave_claims_unverified(
     })
     .await;
 }
+
+#[tokio::test]
+async fn an_org_admin_cannot_withdraw_a_claim_that_was_verified_after_it_was_judged_pending() {
+    bounded(async {
+        let rig = Rig::new("domains_withdraw_race").await;
+        let org = rig.fx.org;
+        let (_, admin) = rig.org_admin(org).await;
+        let switches = Arc::new(DomainSwitches::default());
+        let domains = EmailDomains::new(
+            FlakyDomain::new(
+                PgDomainRepo::new(&rig.fx.h.pools, Arc::new(UlidGen)),
+                Arc::clone(&switches),
+            ),
+            rig.dns.clone(),
+            UlidGen,
+        );
+        let claim = domains.claim(&admin, org, "raced.example").await.unwrap();
+
+        // The verification commits after the claim was read as pending and before the revoke.
+        switches.verify_before_revoke.store(true, Ordering::SeqCst);
+        assert_eq!(
+            domains.revoke(&admin, claim.id).await.unwrap_err(),
+            DomainsError::Forbidden,
+            "the org admin's right was judged on a pending claim"
+        );
+        assert_eq!(rig.claim_state(claim.id).await.0, "verified");
+        assert_eq!(rig.audits("email_domain.revoke").await, 0);
+    })
+    .await;
+}
