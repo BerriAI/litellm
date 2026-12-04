@@ -506,3 +506,39 @@ impl Sampler {
 pub(super) fn recovered(rows: &[TimelineRow]) -> bool {
     matches!(rto_from_timeline(rows, STABLE_ROWS), Outage::Recovered(_))
 }
+
+/// Fails unless each of `tools` (libpq client programs, resolved from `PATH` like every other
+/// drill binary) is of the server's major version. A client of another major writes settings the
+/// server does not have: pg_restore 18 sets `transaction_timeout`, which PostgreSQL 16 refuses, so
+/// a dump and restore round trip would stop half way with an unrelated error.
+pub(super) async fn assert_pg_clients_match_the_server(pool: &PgPool, tools: &[&str]) {
+    let server =
+        sqlx::query_scalar!(r#"SELECT current_setting('server_version_num')::int AS "version!""#)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+            / 10_000;
+    for tool in tools {
+        let out = std::process::Command::new(tool)
+            .arg("--version")
+            .output()
+            .unwrap();
+        let printed = String::from_utf8_lossy(&out.stdout);
+        let client = client_major(&printed)
+            .unwrap_or_else(|| panic!("`{tool} --version` printed no version: {printed:?}"));
+        assert_eq!(
+            client,
+            server,
+            "`{tool}` on PATH is `{}`, the server is PostgreSQL {server}: the drill needs the \
+             PostgreSQL {server} client tools",
+            printed.trim()
+        );
+    }
+}
+
+/// The major version in `pg_dump (PostgreSQL) 18.6` or `pg_restore (PostgreSQL) 16.15 (Homebrew)`.
+fn client_major(printed: &str) -> Option<i32> {
+    printed
+        .split_whitespace()
+        .find_map(|word| word.split('.').next()?.parse().ok())
+}

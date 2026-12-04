@@ -103,8 +103,10 @@ other projects use it too. Rules:
 `server::*` runs the prebuilt `target/release-fast/litellm-server` as a child process (the suite
 must not depend on the server crate). Build it first with
 `cargo build --profile release-fast -p litellm-server`; `litellm_test_suite::server::binary_path()`
-fails with `StaleServerBinary` when any file under `crates/`, the root `Cargo.toml`,
-`Cargo.lock` or `scripts/schema.sql` is newer than the binary. Each child gets only the
+fails with `StaleServerBinary` when a file in a crate the server links (its normal and build
+dependencies in `cargo metadata`), the root `Cargo.toml`, `Cargo.lock` or `scripts/schema.sql`
+is newer than the binary. `xtask sqlx-prepare` touches the crate roots of the crates that use the
+`sqlx` macros (`crates/server/src/main.rs` among them), so build the binary after it. Each child gets only the
 environment the test passes (PostgreSQL URL and KEK by `secret://env/...` reference), a `TestDb::fresh` database, the
 test's Redis key prefix and a free loopback port; it is killed and reaped when its
 `ServerProcess` is dropped, before the database (declare the `ServerProcess` after the `TestDb`).
@@ -228,4 +230,6 @@ The live drills in `e2e::drills` (runbook: `docs/release/dr-drills.md`) skip in 
 | `LITELLM_TEST_PREVIOUS_SERVER_BIN` | Absolute path of the `litellm-server` binary of the previous release, for the binary swap drill. |
 
 The local drills need `redis-server`, `pg_dump` and `pg_restore` on `PATH`. A missing binary is a recorded skip in
-`local` mode and a failure in `release` mode.
+`local` mode and a failure in `release` mode. `pg_dump` and `pg_restore` must be of the test server's major version
+(a newer client writes settings an older server refuses, for example `transaction_timeout`); the dump and restore
+drills check this first and fail naming both versions.

@@ -25,7 +25,7 @@ use sqlx::PgPool;
 use ulid::Ulid;
 use uuid::Uuid;
 
-use super::support::{chat, ledger_totals, require_binary};
+use super::support::{assert_pg_clients_match_the_server, chat, ledger_totals, require_binary};
 use crate::infra_postgres::billing::{Ledger, money, monthly, settle_item, settlement};
 use crate::server::p3_wiring::{DEFAULT_UPSTREAM_MODEL, Gateway, Upstream};
 use litellm_infra_postgres::revision::bump;
@@ -85,6 +85,7 @@ async fn dump_restore_into_a_fresh_database_preserves_the_ledger() {
         return;
     }
     let l = Ledger::open("e2e_drills_backup_source", 2).await;
+    assert_pg_clients_match_the_server(&l.pool, &["pg_dump", "pg_restore"]).await;
     let first = operation(&l, true).await;
     let second = operation(&l, true).await;
     operation(&l, false).await;
