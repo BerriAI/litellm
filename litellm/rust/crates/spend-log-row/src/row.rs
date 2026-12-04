@@ -351,6 +351,12 @@ impl Attribution<'_> {
         self.payload
             .map_or(&NONE, |payload| payload.hidden_param(field))
     }
+
+    fn nested_text(&self, field: &str, key: &str) -> String {
+        as_str(get_or_none(self.payload_get(field), key))
+            .unwrap_or_default()
+            .to_owned()
+    }
 }
 
 /// `get_logging_payload(kwargs, response_obj, start_time, end_time)`: the whole row.
@@ -468,6 +474,7 @@ pub(crate) fn build(
     } else {
         model_group
     };
+    let uses_catalog_attribution = !failed && !model_is_placeholdered;
     let persisted_metadata = if model_is_placeholdered {
         let mut scrubbed = Dict::from_entries(entries(metadata).unwrap_or_default());
         scrubbed.set(
@@ -739,8 +746,15 @@ pub(crate) fn build(
         request_tags,
         end_user: end_user_id.unwrap_or_default(),
         api_base,
-        model_group: persisted_model_group,
-        model_id,
+        model_group: first_non_empty(Some(persisted_model_group.as_str()), || {
+            uses_catalog_attribution
+                .then(|| attribution.nested_text("model_map_information", "model_map_key"))
+        })
+        .unwrap_or_default(),
+        model_id: first_non_empty(Some(model_id.as_str()), || {
+            uses_catalog_attribution.then(|| attribution.nested_text("hidden_params", "model_id"))
+        })
+        .unwrap_or_default(),
         mcp_namespaced_tool_name,
         agent_id,
         billing_agent_id,
@@ -977,5 +991,76 @@ mod tests {
         );
         assert_eq!(row.prompt_tokens, stored_prompt_tokens);
         assert_eq!(row.spend, Some(0.125));
+    }
+
+    fn attributed_row(
+        row_builder: &SpendLogRowBuilder,
+        metadata: &str,
+        payload: &str,
+    ) -> SpendLogRow {
+        let input = format!(
+            r#"{{
+                "now": 1,
+                "fallback_session_id": "session",
+                "start_time": {{"utc": "2026-01-01T00:00:00+00:00", "raw": "2026-01-01T00:00:00+00:00"}},
+                "end_time": {{"utc": "2026-01-01T00:00:01+00:00", "raw": "2026-01-01T00:00:01+00:00"}},
+                "usage": {{"prompt_tokens": 5, "completion_tokens": 2}},
+                "standard_logging_object": {{
+                    "prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7,
+                    "model": "gemini-3-flash-preview",
+                    {payload}
+                }},
+                "metadata": {{{metadata}}},
+                "kwargs": {{"response_cost": 0.125, "model": "gemini-3-flash-preview"}},
+                "cache_key": "Cache OFF"
+            }}"#
+        );
+        let parsed = RowInput::from_json(&input).expect("row input");
+        row_builder.build_row(&parsed).expect("row")
+    }
+
+    #[rstest]
+    #[case::no_router_attribution(
+        r#""status": "success""#,
+        r#""model_group": "", "model_id": "", "model_map_information": {"model_map_key": "gemini-3-flash-preview"}, "hidden_params": {"model_id": "vertex-deployment"}"#,
+        "gemini-3-flash-preview",
+        "vertex-deployment"
+    )]
+    #[case::request_metadata_wins(
+        r#""status": "success", "model_group": "configured-group", "model_info": {"id": "configured-id"}"#,
+        r#""model_group": "payload-group", "model_id": "payload-id", "model_map_information": {"model_map_key": "gemini-3-flash-preview"}, "hidden_params": {"model_id": "vertex-deployment"}"#,
+        "configured-group",
+        "configured-id"
+    )]
+    #[case::payload_attribution_wins(
+        r#""status": "success""#,
+        r#""model_group": "payload-group", "model_id": "payload-id", "model_map_information": {"model_map_key": "gemini-3-flash-preview"}, "hidden_params": {"model_id": "vertex-deployment"}"#,
+        "payload-group",
+        "payload-id"
+    )]
+    #[case::non_string_fallbacks(
+        r#""status": "success""#,
+        r#""model_group": "", "model_id": "", "model_map_information": {"model_map_key": 7}, "hidden_params": {"model_id": 7}"#,
+        "",
+        ""
+    )]
+    #[case::failed_request(
+        r#""status": "failure""#,
+        r#""status": "failure", "model_group": "", "model_id": "", "model_map_information": {"model_map_key": "gemini-3-flash-preview"}, "hidden_params": {"model_id": "vertex-deployment"}"#,
+        "",
+        ""
+    )]
+    fn attribution_falls_back_to_catalog_key_and_deployment_only_on_success(
+        row_builder: SpendLogRowBuilder,
+        #[case] metadata: &str,
+        #[case] payload: &str,
+        #[case] model_group: &str,
+        #[case] model_id: &str,
+    ) {
+        let row = attributed_row(&row_builder, metadata, payload);
+        assert_eq!(
+            (row.model_group.as_str(), row.model_id.as_str()),
+            (model_group, model_id)
+        );
     }
 }

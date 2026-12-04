@@ -319,14 +319,11 @@ def test_s3_v2_sink_rejection_requeues_and_delivers_every_id_once(gateway: Gatew
         ):
             model: Final = scenario.model(api_base=provider.url + "/v1", api_key="synthetic-provider-key")
             key: Final = scenario.key(models=[model])
-            sink.fail_until = time.time() + 10
+            sink.fail_until = math.inf
             ids: Final = _burst(owned.gateway, model, key, marker)
+            eventually(lambda: owned.log.read_text(), lambda text: "S3BatchUploadError" in text, seconds=60)
+            sink.fail_until = time.time()
             payloads: Final = collect_payloads(sink, REQUESTS, seconds=90)
-            eventually(
-                lambda: owned.log.read_text(),
-                lambda text: "S3BatchUploadError" in text,
-                seconds=15,
-            )
             readiness: Final = owned.gateway.client.get("/health/readiness")
             assert readiness.status_code == 200, readiness.text
     assert sum(1 for r in provider.drain() if r.method == "POST") == REQUESTS

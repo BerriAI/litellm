@@ -66,6 +66,7 @@ from litellm.proxy.spend_tracking.spend_tracking_utils import (
     should_store_prompts_and_responses_in_spend_logs,
     spend_log_row_with_retained_metadata,
 )
+from litellm.proxy.spend_tracking.spend_logs_ledger_setting import capture_spend_logs_ledger_setting
 from litellm.proxy.spend_tracking.legacy_spend_log_rows import (
     _get_messages_for_spend_logs_payload,
     _get_proxy_server_request_for_spend_logs_payload,
@@ -6691,6 +6692,143 @@ def test_get_logging_payload_drops_a_client_model_group_that_is_not_a_string(cli
     )
 
     assert payload["model_group"] == ""
+
+
+_CATALOG_MODEL: Final = "gemini-3-flash-preview"
+_ATTRIBUTION_TIME: Final = datetime.datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+
+@pytest.fixture(params=[True, False], ids=["ledger", "legacy"])
+def spend_log_writer(request: pytest.FixtureRequest) -> Iterator[None]:
+    forget: Final = capture_spend_logs_ledger_setting({"use_spend_logs_ledger": request.param})
+    yield
+    forget()
+
+
+def _attribution_row(
+    request_metadata: Mapping[str, object],
+    payload_fields: Mapping[str, object],
+    requested_model: str = _CATALOG_MODEL,
+    response_obj: object = None,
+) -> SpendLogsPayload:
+    standard_logging_object: Final = {
+        **_make_standard_logging_payload_with_usage_object(usage_object={}),
+        "call_type": "agenerate_content",
+        "model": requested_model,
+        "model_group": "",
+        "model_id": "",
+        "custom_llm_provider": "vertex_ai",
+        "model_map_information": {"model_map_key": _CATALOG_MODEL, "model_map_value": None},
+        "hidden_params": {"model_id": "vertex-deployment"},
+        **payload_fields,
+    }
+    return get_logging_payload(
+        kwargs={
+            "model": requested_model,
+            "call_type": "agenerate_content",
+            "litellm_params": {"metadata": {"user_api_key": "test-key", **request_metadata}},
+            "standard_logging_object": standard_logging_object,
+        },
+        response_obj={"id": "resp-attribution"} if response_obj is None else response_obj,
+        start_time=_ATTRIBUTION_TIME,
+        end_time=_ATTRIBUTION_TIME,
+    )
+
+
+@pytest.mark.usefixtures("spend_log_writer")
+@pytest.mark.parametrize(
+    "request_metadata,payload_fields,expected",
+    [
+        pytest.param({}, {}, (_CATALOG_MODEL, "vertex-deployment"), id="no_router_attribution"),
+        pytest.param(
+            {"model_group": "configured-group", "model_info": {"id": "configured-id"}},
+            {"model_group": "payload-group", "model_id": "payload-id"},
+            ("configured-group", "configured-id"),
+            id="request_metadata_wins",
+        ),
+        pytest.param(
+            {},
+            {"model_group": "payload-group", "model_id": "payload-id"},
+            ("payload-group", "payload-id"),
+            id="payload_attribution_wins",
+        ),
+        pytest.param(
+            {"model_group": "configured-group"}, {}, ("configured-group", "vertex-deployment"), id="only_group_known"
+        ),
+        pytest.param({}, {"model_id": "payload-id"}, (_CATALOG_MODEL, "payload-id"), id="only_id_known"),
+        pytest.param(
+            {"model_group": 7},
+            {"model_group": ["payload-group"]},
+            (_CATALOG_MODEL, "vertex-deployment"),
+            id="non_string_router_group_on_success",
+        ),
+        pytest.param(
+            {},
+            {
+                "model_map_information": {"model_map_key": "", "model_map_value": None},
+                "hidden_params": {"model_id": ""},
+            },
+            ("", ""),
+            id="empty_fallbacks",
+        ),
+        pytest.param(
+            {},
+            {"model_map_information": {"model_map_key": 7, "model_map_value": None}, "hidden_params": {"model_id": 7}},
+            ("", ""),
+            id="non_string_fallbacks",
+        ),
+        pytest.param(
+            {},
+            {"model_map_information": _CATALOG_MODEL, "hidden_params": {}},
+            ("", ""),
+            id="malformed_catalog_and_missing_deployment",
+        ),
+    ],
+)
+def test_get_logging_payload_fills_success_attribution_from_catalog_and_deployment(
+    request_metadata: Mapping[str, object],
+    payload_fields: Mapping[str, object],
+    expected: tuple[str, str],
+):
+    row: Final = _attribution_row(request_metadata, payload_fields)
+
+    assert (row["model_group"], row["model_id"]) == expected
+
+
+@pytest.mark.usefixtures("spend_log_writer")
+def test_get_logging_payload_leaves_failed_request_attribution_empty_without_router_values():
+    row: Final = _attribution_row({"status": "failure"}, {"status": "failure"}, response_obj=ValueError("timed out"))
+
+    assert (row["model"], row["model_group"], row["model_id"]) == (_CATALOG_MODEL, "", "")
+
+
+@pytest.mark.usefixtures("spend_log_writer")
+@pytest.mark.parametrize(
+    "requested_model,failure",
+    [
+        pytest.param(
+            "please summarize my secret notes",
+            ValueError("provider timed out"),
+            id="prompt_shaped_failure",
+        ),
+        pytest.param(
+            _CATALOG_MODEL,
+            ProxyModelNotFoundError(route="agenerate_content", model_name=_CATALOG_MODEL),
+            id="rejected_as_unknown_model",
+        ),
+    ],
+)
+def test_get_logging_payload_keeps_placeholdered_rows_free_of_catalog_attribution(
+    requested_model: str, failure: Exception
+):
+    row: Final = _attribution_row(
+        {"status": "failure"},
+        {"status": "failure", "model": None, "model_map_information": {"model_map_key": requested_model}},
+        requested_model=requested_model,
+        response_obj=failure,
+    )
+
+    assert (row["model"], row["model_group"], row["model_id"]) == (UNKNOWN_MODEL_SPEND_LOG_MODEL, "", "")
 
 
 def test_get_logging_payload_router_rejected_request_without_router_leaves_provider_empty():
