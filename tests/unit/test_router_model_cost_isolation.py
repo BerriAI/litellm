@@ -5941,8 +5941,8 @@ def _complexity_router_entry(name: str, classifier: _SimpleOnceClassifier) -> di
 async def test_complexity_routers_sharing_one_classifier_plugin_keep_sharing_its_state(load: str) -> None:
     classifier: Final = _SimpleOnceClassifier()
     model_list: Final = [
-        {"model_name": "small-model", "litellm_params": {"model": "openai/small-model", "api_key": "sk-fake"}},
-        {"model_name": "large-model", "litellm_params": {"model": "openai/large-model", "api_key": "sk-fake"}},
+        {"model_name": "small-model", "litellm_params": {"model": "openai/small-model", "api_key": "<API_KEY>"}},
+        {"model_name": "large-model", "litellm_params": {"model": "openai/large-model", "api_key": "<API_KEY>"}},
         _complexity_router_entry("router-a", classifier),
         _complexity_router_entry("router-b", classifier),
     ]
@@ -5980,7 +5980,7 @@ model_list:
   - model_name: claude-sonnet-5
     litellm_params:
       model: anthropic/claude-sonnet-5
-      api_key: sk-fake
+      api_key: <API_KEY>
       input_cost_per_token: 0.000002
       output_cost_per_token: 0.000010
     model_info: &anth_info
@@ -5989,14 +5989,14 @@ model_list:
   - model_name: claude-opus-5-5
     litellm_params:
       model: anthropic/claude-opus-5.5
-      api_key: sk-fake
+      api_key: <API_KEY>
       input_cost_per_token: 0.000004
       output_cost_per_token: 0.000020
     model_info: *anth_info
   - model_name: claude-haiku-5-5
     litellm_params:
       model: anthropic/claude-haiku-5.5
-      api_key: sk-fake
+      api_key: <API_KEY>
       input_cost_per_token: 0.0000001
       output_cost_per_token: 0.0000005
     model_info: *anth_info
@@ -6032,7 +6032,7 @@ def test_router_input_that_contains_itself_is_refused_as_circular(load: Callable
     model_list: Final = yaml.safe_load(
         """
 - model_name: gpt-x
-  litellm_params: {model: openai/gpt-x, api_key: sk-fake}
+  litellm_params: {model: openai/gpt-x, api_key: <API_KEY>}
   model_info: &info {mode: chat, self: *info}
 """
     )
@@ -6053,14 +6053,14 @@ def test_deployments_built_on_one_model_info_object_each_keep_their_own_prices(
     opus: Final = Deployment(
         model_name="claude-opus-5-5",
         litellm_params=LiteLLM_Params(
-            model="anthropic/claude-opus-5-5", api_key="sk-fake", input_cost_per_token=0.000004
+            model="anthropic/claude-opus-5-5", api_key="<API_KEY>", input_cost_per_token=0.000004
         ),
         model_info=shared_info,
     )
     haiku: Final = Deployment(
         model_name="claude-haiku-5-5",
         litellm_params=LiteLLM_Params(
-            model="anthropic/claude-haiku-5-5", api_key="sk-fake", input_cost_per_token=0.0000001
+            model="anthropic/claude-haiku-5-5", api_key="<API_KEY>", input_cost_per_token=0.0000001
         ),
         model_info=shared_info,
     )
