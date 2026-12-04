@@ -58,7 +58,9 @@ pub(super) fn close(left: f64, right: f64) -> bool {
 /// The labels of a request series of `group` served by the chat stub (`org` is `global` for the
 /// rig's global groups).
 pub(super) fn group_labels(group: &str) -> String {
-    format!(r#"model_group="{group}",org="global",protocol="chat",provider="stubchat""#)
+    format!(
+        r#"endpoint_family="chat",model_group="{group}",org="global",protocol="chat",provider="stubchat""#
+    )
 }
 
 /// The `litellm_tokens_total` series of one direction.
@@ -76,6 +78,14 @@ pub(super) fn tokens_series(
 /// The labels of a series that carries no `org` or `status_class`.
 pub(super) fn series_labels(group: &str) -> String {
     format!(r#"{{model_group="{group}",protocol="chat",provider="stubchat"}}"#)
+}
+
+/// The labels of a `litellm_request_duration_seconds` series: the group labels and the endpoint
+/// family.
+pub(super) fn request_series_labels(group: &str) -> String {
+    format!(
+        r#"{{endpoint_family="chat",model_group="{group}",protocol="chat",provider="stubchat"}}"#
+    )
 }
 
 #[tokio::test]
@@ -127,8 +137,18 @@ async fn a_served_call_counts_one_request_with_its_tokens_spend_and_durations() 
             ),
             "{text}"
         );
+        assert_eq!(
+            value_of(
+                &text,
+                &format!(
+                    "litellm_request_duration_seconds_count{}",
+                    request_series_labels("metered")
+                )
+            ),
+            1.0,
+            "{text}"
+        );
         for histogram in [
-            "litellm_request_duration_seconds",
             "litellm_upstream_duration_seconds",
             "litellm_gateway_overhead_seconds",
         ] {
@@ -163,11 +183,18 @@ async fn a_stream_adds_its_first_token_time_and_counts_once() {
             1.0,
             "{text}"
         );
-        for histogram in [
-            "litellm_ttft_seconds",
-            "litellm_upstream_duration_seconds",
-            "litellm_request_duration_seconds",
-        ] {
+        assert_eq!(
+            value_of(
+                &text,
+                &format!(
+                    "litellm_request_duration_seconds_count{}",
+                    request_series_labels("metered")
+                )
+            ),
+            1.0,
+            "{text}"
+        );
+        for histogram in ["litellm_ttft_seconds", "litellm_upstream_duration_seconds"] {
             assert_eq!(
                 value_of(&text, &format!("{histogram}_count{series}")),
                 1.0,
@@ -254,7 +281,8 @@ async fn a_client_that_leaves_before_dispatch_is_cancelled_not_failed() {
             "{outcome:?}"
         );
         let text = rig.metrics.render();
-        let labels = r#"model_group="metered",org="global",protocol="chat",provider="none""#;
+        let labels =
+            r#"endpoint_family="chat",model_group="metered",org="global",protocol="chat",provider="none""#;
         assert_eq!(
             value_of(
                 &text,
@@ -550,7 +578,7 @@ async fn zero_cost_counter_excludes_cache_hits() {
 }
 
 #[tokio::test]
-async fn a_rate_limit_refusal_is_counted_by_scope_type() {
+async fn a_rate_limit_refusal_is_counted_by_scope_type_and_shape() {
     bounded(async {
         let mut rig = Rig::open(
             "met_ratelimit",
@@ -574,7 +602,7 @@ async fn a_rate_limit_refusal_is_counted_by_scope_type() {
         };
         let text = rig.metrics.render();
         let series = format!(
-            r#"litellm_ratelimit_rejections_total{{scope_type="{}"}}"#,
+            r#"litellm_ratelimit_rejections_total{{scope_type="{}",shape="call"}}"#,
             rejection.scope.kind.as_str()
         );
         assert_eq!(value_of(&text, &series), 1.0, "{text}");
@@ -914,7 +942,7 @@ async fn a_tool_loop_counts_one_request_and_the_tokens_and_spend_of_every_round(
                 &text,
                 &format!(
                     "litellm_request_duration_seconds_count{}",
-                    series_labels("chat")
+                    request_series_labels("chat")
                 )
             ),
             1.0,

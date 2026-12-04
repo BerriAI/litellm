@@ -1266,7 +1266,7 @@ async fn a_fan_out_is_one_request_and_its_root_operation_is_not_counted() {
         );
         let text = rig.metrics.render();
         let group = format!(
-            r#"model_group="embedder",org="global",protocol="embeddings",provider="{STUB_EMBED}""#
+            r#"endpoint_family="embeddings",model_group="embedder",org="global",protocol="embeddings",provider="{STUB_EMBED}""#
         );
         assert_eq!(
             value_of(
@@ -1286,10 +1286,13 @@ async fn a_fan_out_is_one_request_and_its_root_operation_is_not_counted() {
         );
         let series =
             format!(r#"{{model_group="embedder",protocol="embeddings",provider="{STUB_EMBED}"}}"#);
+        let request_series = format!(
+            r#"{{endpoint_family="embeddings",model_group="embedder",protocol="embeddings",provider="{STUB_EMBED}"}}"#
+        );
         assert_eq!(
             value_of(
                 &text,
-                &format!("litellm_request_duration_seconds_count{series}")
+                &format!("litellm_request_duration_seconds_count{request_series}")
             ),
             1.0,
             "{text}"
@@ -1322,7 +1325,7 @@ async fn a_failed_fan_out_still_counts_the_parts_it_billed() {
             "{outcome:?}"
         );
         let text = rig.metrics.render();
-        let group = r#"model_group="embedder",org="global",protocol="embeddings",provider="none""#;
+        let group = r#"endpoint_family="embeddings",model_group="embedder",org="global",protocol="embeddings",provider="none""#;
         assert_eq!(
             value_of(
                 &text,

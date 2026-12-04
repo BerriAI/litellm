@@ -411,11 +411,6 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         started: Instant,
         later_round: bool,
     ) {
-        if let Err(AppError::Admission(AdmissionFailure::RateLimited(rejection))) = result {
-            self.svc
-                .service_metrics
-                .ratelimit_rejected(rejection.scope.kind.as_str());
-        }
         let Some(labels) = &seen.labels else {
             return;
         };

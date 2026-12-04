@@ -319,7 +319,7 @@ async fn a_count_is_a_request_of_its_own_surface() {
         native_group(&mut rig, "counted").await;
         count(&rig, count_body("counted", "hello")).await.unwrap();
         let text = rig.metrics.render();
-        let group = r#"model_group="counted",org="global",protocol="count_tokens",provider="none""#;
+        let group = r#"endpoint_family="other",model_group="counted",org="global",protocol="count_tokens",provider="none""#;
         assert_eq!(
             value_of(
                 &text,
@@ -336,7 +336,7 @@ async fn a_count_is_a_request_of_its_own_surface() {
             COUNTED.to_f64().unwrap(),
             "{text}"
         );
-        assert!(!has_series(&text, "litellm_requests_total{model_group=\"counted\",org=\"global\",protocol=\"messages\""), "{text}");
+        assert!(!has_series(&text, "litellm_requests_total{endpoint_family=\"messages\",model_group=\"counted\",org=\"global\",protocol=\"messages\""), "{text}");
         assert_eq!(
             value_of(
                 &text,
@@ -367,7 +367,7 @@ async fn a_count_the_upstream_refuses_is_a_failed_request() {
         assert_eq!(
             value_of(
                 &text,
-                r#"litellm_request_failures_total{model_group="counted",org="global",protocol="count_tokens",provider="none",status_class="5xx"}"#
+                r#"litellm_request_failures_total{endpoint_family="other",model_group="counted",org="global",protocol="count_tokens",provider="none",status_class="5xx"}"#
             ),
             1.0,
             "{text}"

@@ -47,6 +47,80 @@ pub struct RequestLabels {
     pub tenant: TenantDims,
 }
 
+/// The request shape an admission counted (app `AdmissionShape`), as the `shape` label of
+/// `litellm_ratelimit_rejections_total`: a closed set, so no tenant or client text becomes a label
+/// value (user ruling 2026-12-04).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ShapeLabel {
+    CountTokens,
+    BatchLines,
+    Call,
+    Session,
+    Turn,
+    WebrtcCall,
+    VectorStoreSearch,
+    GuardrailApply,
+    LoggingCheck,
+    ToolCall,
+    ToolCallBilled,
+    OwnedRead,
+    Agent,
+    AgentStream,
+    AgentForward,
+    Search,
+    Passthrough,
+    PassthroughSession,
+    PassthroughWindow,
+}
+
+impl ShapeLabel {
+    pub const ALL: [ShapeLabel; 19] = [
+        ShapeLabel::CountTokens,
+        ShapeLabel::BatchLines,
+        ShapeLabel::Call,
+        ShapeLabel::Session,
+        ShapeLabel::Turn,
+        ShapeLabel::WebrtcCall,
+        ShapeLabel::VectorStoreSearch,
+        ShapeLabel::GuardrailApply,
+        ShapeLabel::LoggingCheck,
+        ShapeLabel::ToolCall,
+        ShapeLabel::ToolCallBilled,
+        ShapeLabel::OwnedRead,
+        ShapeLabel::Agent,
+        ShapeLabel::AgentStream,
+        ShapeLabel::AgentForward,
+        ShapeLabel::Search,
+        ShapeLabel::Passthrough,
+        ShapeLabel::PassthroughSession,
+        ShapeLabel::PassthroughWindow,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ShapeLabel::CountTokens => "count_tokens",
+            ShapeLabel::BatchLines => "batch_lines",
+            ShapeLabel::Call => "call",
+            ShapeLabel::Session => "session",
+            ShapeLabel::Turn => "turn",
+            ShapeLabel::WebrtcCall => "webrtc_call",
+            ShapeLabel::VectorStoreSearch => "vector_store_search",
+            ShapeLabel::GuardrailApply => "guardrail_apply",
+            ShapeLabel::LoggingCheck => "logging_check",
+            ShapeLabel::ToolCall => "tool_call",
+            ShapeLabel::ToolCallBilled => "tool_call_billed",
+            ShapeLabel::OwnedRead => "owned_read",
+            ShapeLabel::Agent => "agent",
+            ShapeLabel::AgentStream => "agent_stream",
+            ShapeLabel::AgentForward => "agent_forward",
+            ShapeLabel::Search => "search",
+            ShapeLabel::Passthrough => "passthrough",
+            ShapeLabel::PassthroughSession => "passthrough_session",
+            ShapeLabel::PassthroughWindow => "passthrough_window",
+        }
+    }
+}
+
 /// The class of an HTTP status, as the `status_class` label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusClass {
@@ -324,7 +398,7 @@ pub trait ServiceMetrics: Send + Sync {
 
     fn zero_cost_request(&self, deployment: &DeploymentLabel);
 
-    fn ratelimit_rejected(&self, scope_type: &'static str);
+    fn ratelimit_rejected(&self, scope_type: &'static str, shape: ShapeLabel);
 
     fn dependency_latency(&self, dependency: &'static str, took: Duration);
 
@@ -412,7 +486,7 @@ impl ServiceMetrics for NoopServiceMetrics {
 
     fn zero_cost_request(&self, _deployment: &DeploymentLabel) {}
 
-    fn ratelimit_rejected(&self, _scope_type: &'static str) {}
+    fn ratelimit_rejected(&self, _scope_type: &'static str, _shape: ShapeLabel) {}
 
     fn dependency_latency(&self, _dependency: &'static str, _took: Duration) {}
 

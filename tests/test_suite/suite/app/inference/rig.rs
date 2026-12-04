@@ -82,6 +82,7 @@ use litellm_ports::session_summary::{
     SessionDelta, SessionKey, SessionSummary, SessionSummaryError, SessionSummaryFallback,
     SessionSummaryStore,
 };
+use litellm_ports::telemetry::ServiceMetrics;
 use litellm_test_suite::redis::TestRedis;
 use litellm_test_suite::tenant::{GroupPolicy, ModelFixture};
 use litellm_util::secret::SecretValue;
@@ -1320,7 +1321,11 @@ impl Rig {
         };
         tune(&mut cfg);
         let admission: Arc<dyn CallAdmission> = Arc::new(Admission {
-            inner: Arc::new(stack.service_with(stack.cfg)),
+            inner: Arc::new(
+                stack
+                    .service_with(stack.cfg)
+                    .with_refusal_metrics(Arc::clone(&metrics) as Arc<dyn ServiceMetrics>),
+            ),
             plans: Arc::clone(&plans),
             delay: Arc::clone(&admit_delay),
             window: Arc::clone(&admit_window),

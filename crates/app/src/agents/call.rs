@@ -51,6 +51,7 @@ use litellm_ports::billing::{AdmittedOp, EventMeta, OperationKey, SettleItem};
 use litellm_ports::passthrough::PassthroughCredentials;
 use litellm_ports::platform::{AgentGrants, AgentRepo, AgentScope, NetworkScope};
 use litellm_ports::provider::{ResolvedCredentials, UpstreamError};
+use litellm_ports::telemetry::ShapeLabel;
 use litellm_protocol::a2a::{
     FAILED_STATES, Unrepresentable, chat_request, message_of_chat, result_text, state_of,
     unsent_params,
@@ -89,6 +90,7 @@ const UNBOUNDABLE: Unboundable = Unboundable {
 /// A call to an agent is counted in the request and token rates and takes a concurrency permit;
 /// it is judged by the agent, not by a model group.
 pub const AGENT_SHAPE: AdmissionShape = AdmissionShape {
+    name: ShapeLabel::Agent,
     counts_rpm: true,
     counts_tpm: true,
     counts_concurrency: true,
@@ -99,6 +101,7 @@ pub const AGENT_SHAPE: AdmissionShape = AdmissionShape {
 /// A stream the gateway relays and does not bill (`tasks/resubscribe`): the task was billed when it
 /// started, but the stream holds a concurrency permit while it is open.
 pub const AGENT_STREAM_SHAPE: AdmissionShape = AdmissionShape {
+    name: ShapeLabel::AgentStream,
     counts_rpm: true,
     counts_tpm: false,
     counts_concurrency: true,
@@ -108,6 +111,7 @@ pub const AGENT_STREAM_SHAPE: AdmissionShape = AdmissionShape {
 
 /// A method the gateway forwards and does not bill: one request, no permit, no operation.
 pub const AGENT_FORWARD_SHAPE: AdmissionShape = AdmissionShape {
+    name: ShapeLabel::AgentForward,
     counts_rpm: true,
     counts_tpm: false,
     counts_concurrency: false,

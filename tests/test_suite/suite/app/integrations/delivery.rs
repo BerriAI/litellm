@@ -46,8 +46,8 @@ use litellm_ports::integration::{
 };
 use litellm_ports::secrets::{Envelope, KekId, KekStore, SecretError, SecretResolver};
 use litellm_ports::telemetry::{
-    AttemptOutcome, DeliveryOutcome, DeploymentLabel, RequestLabels, ServiceMetrics, StatusClass,
-    Suppressed,
+    AttemptOutcome, DeliveryOutcome, DeploymentLabel, RequestLabels, ServiceMetrics, ShapeLabel,
+    StatusClass, Suppressed,
 };
 use litellm_test_suite::fake_destination::{
     Behavior, FakeDestination, FakeDestinationDriver, FakeRegistry, PauseGate,
@@ -185,7 +185,7 @@ impl ServiceMetrics for Recorder {
 
     fn zero_cost_request(&self, _deployment: &litellm_ports::telemetry::DeploymentLabel) {}
 
-    fn ratelimit_rejected(&self, _scope_type: &'static str) {}
+    fn ratelimit_rejected(&self, _scope_type: &'static str, _shape: ShapeLabel) {}
 
     fn dependency_latency(&self, _dependency: &'static str, _took: Duration) {}
 

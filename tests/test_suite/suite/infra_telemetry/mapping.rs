@@ -21,7 +21,8 @@ use litellm_ports::provider::Protocol;
 use litellm_ports::telemetry::{
     AttemptOutcome, DeliveryOutcome, DeploymentLabel, MEDIA_IMAGES_GENERATED, MEDIA_VIDEO_SECONDS,
     McpMetrics, Metrics, OrgBudgetBalance, PlatformCounts, PlatformStats, RequestLabels,
-    RequestOutcome, ScrapeSource, ServiceMetrics, StatsError, StatusClass, Surface, TenantDims,
+    RequestOutcome, ScrapeSource, ServiceMetrics, ShapeLabel, StatsError, StatusClass, Surface,
+    TenantDims,
 };
 use rust_decimal::Decimal;
 use ulid::Ulid;
@@ -398,7 +399,7 @@ fn drive(registry: &MetricsRegistry, listed: OrgId) {
     registry.fallback_outcome(false);
     registry.latency_per_output_token(&d, Duration::from_millis(7));
     registry.zero_cost_request(&d);
-    registry.ratelimit_rejected("team");
+    registry.ratelimit_rejected("team", ShapeLabel::Call);
     registry.guardrail(
         "content_filter",
         Mode::PreCall,

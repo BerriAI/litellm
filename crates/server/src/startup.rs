@@ -1904,7 +1904,8 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         },
     )
     .with_settlement_observer(p8.settlements())
-    .with_settled_spend(Arc::new(budget_windows));
+    .with_settled_spend(Arc::new(budget_windows))
+    .with_refusal_metrics(Arc::clone(&service_metrics));
     let sealer = KeyRingSealer::new(&secrets.keyring, active_kek).map_err(fail(
         SCHEDULER,
         Exit::Other,
