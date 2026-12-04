@@ -1568,6 +1568,11 @@ def test_a_valid_partitioned_parent_index_under_another_name_is_renamed_with_its
         f"to {CALL_ID_INDEX} instead of building a second one",
         "Building index LiteLLM_DailyUserSpend_api_key_date_idx on LiteLLM_DailyUserSpend concurrently",
         "Building index LiteLLM_EndUserTable_restricted_idx on LiteLLM_EndUserTable concurrently",
+        "Building index LiteLLM_AuditLog_updated_at_idx on LiteLLM_AuditLog concurrently",
+        "Building index LiteLLM_AuditLog_object_id_updated_at_idx on LiteLLM_AuditLog concurrently",
+        "Building index LiteLLM_AuditLog_changed_by_updated_at_idx on LiteLLM_AuditLog concurrently",
+        "Building index LiteLLM_AuditLog_table_name_updated_at_idx on LiteLLM_AuditLog concurrently",
+        "Building index LiteLLM_ErrorLogs_model_group_startTime_status_code_idx on LiteLLM_ErrorLogs concurrently",
         "Request-log indexes are all in place",
     ]
     oids: Final = _index_oids(partitioned_database)
@@ -2015,3 +2020,51 @@ def test_a_sql_ascii_database_migrates_on_every_boot_and_gets_its_request_log_in
             (API_KEY_INDEX, CALL_ID_INDEX),
         ).fetchall()
     assert sorted(valid) == sorted([(API_KEY_INDEX, True), (CALL_ID_INDEX, True)])
+
+
+@dataclass(frozen=True, slots=True)
+class _IndexCatalogRow:
+    name: str
+    table: str
+    valid: bool
+    columns: tuple[str, ...]
+
+
+@requires_db
+def test_audit_log_and_error_log_indexes_are_built_valid_and_not_rebuilt(scratch_database: str) -> None:
+    expected_columns: Final = MappingProxyType(
+        {
+            "LiteLLM_AuditLog_updated_at_idx": ("LiteLLM_AuditLog", ("updated_at",)),
+            "LiteLLM_AuditLog_object_id_updated_at_idx": ("LiteLLM_AuditLog", ("object_id", "updated_at")),
+            "LiteLLM_AuditLog_changed_by_updated_at_idx": ("LiteLLM_AuditLog", ("changed_by", "updated_at")),
+            "LiteLLM_AuditLog_table_name_updated_at_idx": ("LiteLLM_AuditLog", ("table_name", "updated_at")),
+            "LiteLLM_ErrorLogs_model_group_startTime_status_code_idx": (
+                "LiteLLM_ErrorLogs",
+                ("model_group", "startTime", "status_code"),
+            ),
+        }
+    )
+
+    assert ensure_request_log_indexes(scratch_database, "public") is True
+
+    with psycopg.connect(scratch_database) as conn, conn.cursor(row_factory=class_row(_IndexCatalogRow)) as cursor:
+        rows: Final = cursor.execute(
+            'SELECT c.relname AS name, t.relname AS "table", i.indisvalid AS valid, '
+            "(SELECT array_agg(a.attname::text ORDER BY k.ord) "
+            "FROM unnest(i.indkey::int2[]) WITH ORDINALITY k(attnum, ord) "
+            "JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum) AS columns "
+            "FROM pg_index i "
+            "JOIN pg_class c ON c.oid = i.indexrelid "
+            "JOIN pg_class t ON t.oid = i.indrelid "
+            "WHERE c.relname = ANY(%s)",
+            (list(expected_columns),),
+        ).fetchall()
+    catalog: Final = {row.name: (row.table, row.valid, tuple(row.columns)) for row in rows}
+    assert catalog == {name: (table, True, cols) for name, (table, cols) in expected_columns.items()}
+
+    audit_oids: Final = _index_oids(scratch_database, "LiteLLM_AuditLog")
+    error_oids: Final = _index_oids(scratch_database, "LiteLLM_ErrorLogs")
+
+    assert ensure_request_log_indexes(scratch_database, "public") is True
+    assert _index_oids(scratch_database, "LiteLLM_AuditLog") == audit_oids
+    assert _index_oids(scratch_database, "LiteLLM_ErrorLogs") == error_oids

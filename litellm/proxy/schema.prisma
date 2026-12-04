@@ -1000,6 +1000,8 @@ model LiteLLM_ErrorLogs {
   exception_type      String   @default("")
   exception_string    String   @default("")
   status_code         String   @default("")
+
+  @@index([model_group, startTime, status_code])
 }
 
 // Beta - allow team members to request access to a model
@@ -1100,6 +1102,11 @@ model LiteLLM_AuditLog {
   object_id          String      // id of the object being audited. This can be the key id, team id, user id, model id
   before_value       Json?       // value of the row 
   updated_values     Json?       // value of the row after change
+
+  @@index([updated_at])
+  @@index([object_id, updated_at])
+  @@index([changed_by, updated_at])
+  @@index([table_name, updated_at])
 }
 
 // Track daily user spend metrics per model and key
