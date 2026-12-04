@@ -254,6 +254,25 @@ async def test_missing_row_is_seeded_from_spend_logs_once():
 
 
 @pytest.mark.asyncio
+async def test_scheduled_period_row_is_never_seeded_from_spend_logs():
+    """Spend logs are keyed by model start time, so a request admitted in the previous period would leak in."""
+    db = _FakeDB(existing_rows=[])
+    aggregate = _RecordingAggregate(total=5.0)
+    duration = "sched:Europe/Berlin:mon:13:00-18:00@2026-08-03T11:00:00+00:00"
+
+    await commit_window_spend_updates(
+        prisma_client=_FakePrismaClient(db),
+        transactions=(build_window_spend_transaction("team", "t1", duration, WINDOW_A, 1.0),),
+        spend_logs_aggregate=aggregate,
+    )
+
+    ((_, params),) = db.batcher.calls
+    assert aggregate.calls == []
+    assert params[INSERT_SPEND] == pytest.approx(1.0)
+    assert params[INCREMENT] == pytest.approx(1.0)
+
+
+@pytest.mark.asyncio
 async def test_existing_row_is_never_reseeded():
     """The seed is a full LiteLLM_SpendLogs scan; running it for a row that is
     already maintained would both cost a scan and double count."""
@@ -477,7 +496,9 @@ async def test_many_window_rolls_deduplicate_at_the_newest_start_in_one_guarded_
     shifted: Final = WINDOW_B.astimezone(timezone(timedelta(hours=-7)))
 
     await roll_window_spend_rows(
-        transaction, "team", "t1",
+        transaction,
+        "team",
+        "t1",
         (("30d", shifted), ("1d", WINDOW_A), ("30d", WINDOW_A), ("30d", WINDOW_B.replace(tzinfo=None))),
     )
 
