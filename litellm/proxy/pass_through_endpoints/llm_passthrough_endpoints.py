@@ -5472,7 +5472,7 @@ async def _watsonx_pass_through_auth(
             raise ProxyException(
                 message=(
                     "No watsonx deployment with use_in_pass_through matches this request "
-                    f"(model_id={selector.model_id}, project_id={selector.project_id}, space_id={selector.space_id})"
+                    f"(model={selector.model_id}, project_id={selector.project_id}, space_id={selector.space_id})"
                 ),
                 type=ProxyErrorTypes.bad_request_error,
                 param=None,

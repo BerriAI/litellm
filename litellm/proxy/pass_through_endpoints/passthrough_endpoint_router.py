@@ -192,14 +192,9 @@ class PassthroughEndpointRouter:
 
     @staticmethod
     def get_watsonx_deployment_auth(deployment: DeploymentTypedDict) -> WatsonxPassThroughAuth:
-        litellm_params: Final = _str_keyed(deployment["litellm_params"])
-        credential_name: Final = litellm_params.get("litellm_credential_name")
-        credential_values: Final = (
-            CredentialAccessor.get_credential_values(credential_name) if isinstance(credential_name, str) else None
-        )
+        effective_params: Final = with_named_credential(_str_keyed(deployment["litellm_params"]))
         api_key, api_base, token, zen_api_key = (
-            _get_str_value(credential_values, field) or _get_str_value(litellm_params, field)
-            for field in ("api_key", "api_base", "token", "zen_api_key")
+            _get_str_value(effective_params, field) for field in ("api_key", "api_base", "token", "zen_api_key")
         )
         return WatsonxPassThroughAuth(
             api_key=_resolve_oidc_reference(api_key),

@@ -782,15 +782,15 @@ async def test_watsonx_route_ranks_scope_first_then_an_exact_model_over_a_wildca
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("field", ["model_id", "project_id", "space_id"])
-async def test_watsonx_route_refuses_a_selector_value_that_is_not_a_string(monkeypatch, field):
+@pytest.mark.parametrize(("field", "label"), [("model_id", "model"), ("project_id", "project_id"), ("space_id", "space_id")])
+async def test_watsonx_route_refuses_a_selector_value_that_is_not_a_string(monkeypatch, field, label):
     llm_router = litellm.Router(model_list=[_flagged("wx-any", _EU_DE, "key-any", model="watsonx/*")])
 
     with pytest.raises(ProxyException) as refused:
         await _route_target_and_iam_apikey(monkeypatch, llm_router, env={}, body={"input": "hi", field: 7})
 
     assert refused.value.code == "400"
-    assert f"{field}=7" in refused.value.message
+    assert f"{label}=7" in refused.value.message
 
 
 def _tag_filtering_key(tag: str) -> UserAPIKeyAuth:
@@ -971,3 +971,26 @@ async def test_watsonx_route_authenticates_with_the_deployments_token_or_zen_api
     )
 
     assert (authorization, iam_apikey) == (expected_authorization, None)
+
+
+@pytest.mark.asyncio
+async def test_watsonx_route_prefers_the_deployments_own_auth_over_its_saved_credential(monkeypatch):
+    llm_router = litellm.Router(
+        model_list=[
+            _flagged("wx-project-a", _US_SOUTH, "dep-key", project_id="project-a", litellm_credential_name="wx-a")
+        ]
+    )
+
+    target, _, iam_apikey = await _route_target_and_iam_apikey(
+        monkeypatch,
+        llm_router,
+        env={},
+        body=_generation(project_id="project-a"),
+        credentials=[
+            CredentialItem(
+                credential_name="wx-a", credential_values={"api_key": "cred-key", "api_base": _EU_DE}, credential_info={}
+            )
+        ],
+    )
+
+    assert (target, iam_apikey) == (f"{_US_SOUTH}/ml/v1/text/generation", "dep-key")
