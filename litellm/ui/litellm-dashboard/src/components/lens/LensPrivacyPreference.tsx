@@ -27,7 +27,10 @@ export function LensPrivacyPreference({ userId }: { userId: string }) {
   const save = useMutation({
     mutationFn: async (opted_out: boolean) =>
       (await backgroundFetchClient.PATCH(preferencePath, { body: { opted_out }, credentials: "same-origin" })).data,
-    onSuccess: (status) => queryClient.setQueryData(queryKey, status),
+    onSuccess: async (status) => {
+      await queryClient.cancelQueries({ queryKey, exact: true });
+      queryClient.setQueryData(queryKey, status);
+    },
     onError: () => {
       toast.error(t("lensPrivacy.preferenceSaveFailed"));
       void queryClient.invalidateQueries({ queryKey });

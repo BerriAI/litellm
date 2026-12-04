@@ -1,5 +1,5 @@
 import { registerAuthHeaderNameGetter, registerAuthTokenGetter, registerBaseUrlGetter } from "@/lib/http/runtime";
-import { fireEvent, renderWithProviders, screen, testQueryClient, waitFor } from "@/../tests/test-utils";
+import { act, fireEvent, renderWithProviders, screen, testQueryClient, waitFor } from "@/../tests/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LensExclusions } from "./LensExclusions";
 import { LensPrivacyPreference } from "./LensPrivacyPreference";
@@ -44,6 +44,26 @@ describe("Lens privacy preference", () => {
     renderWithProviders(<LensPrivacyPreference userId="member" />);
     expect(await screen.findByText(exclusionLabel)).toBeVisible();
     expect(screen.queryByRole("switch", { name: optOutName })).not.toBeInTheDocument();
+  });
+
+  it("keeps the saved opt-out when an earlier background refresh finishes late", async () => {
+    const stale = Promise.withResolvers<Response>();
+    network
+      .mockResolvedValueOnce(preference(true, false, false))
+      .mockReturnValueOnce(stale.promise)
+      .mockResolvedValueOnce(preference(true, false, true));
+    renderWithProviders(<LensPrivacyPreference userId="member" />);
+    const toggle = await screen.findByRole("switch", { name: optOutName });
+    const reload = testQueryClient.refetchQueries();
+    await waitFor(() => expect(network).toHaveBeenCalledTimes(2));
+    fireEvent.click(toggle);
+    await waitFor(() => expect(toggle).toBeChecked());
+    await act(async () => {
+      stale.resolve(preference(true, false, false));
+      await reload;
+    });
+    expect(testQueryClient.getQueryData(["lens-privacy", "preference", "member"])).toMatchObject({ opted_out: true });
+    expect(toggle).toBeChecked();
   });
 
   it("changes the user's preference independently of an admin exclusion", async () => {
