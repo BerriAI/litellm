@@ -6290,13 +6290,13 @@ _PRISMA_DEFAULT_POOL_TIMEOUT: Final = timedelta(seconds=10)
 _LONGEST_STATEMENT_TIMEOUT: Final = timedelta.max - _STATEMENT_TIMEOUT_TRANSACTION_GRACE
 
 
-def _http_statement_timeout(http_client: "HttpConfig | None") -> timedelta:
+def _http_statement_timeout(http_client: Mapping[str, object] | None) -> timedelta:
     """The read timeout the client's HttpConfig gives each statement. A disabled or unrepresentable one falls back to
     the default, since an interactive transaction needs a finite timeout."""
-    if http_client is None or "timeout" not in http_client:
+    if http_client is None:
         return _PRISMA_HTTP_STATEMENT_TIMEOUT
-    configured: Final[object] = http_client["timeout"]
-    seconds: Final[object] = configured.read if isinstance(configured, httpx.Timeout) else configured
+    configured: Final = http_client.get("timeout")
+    seconds: Final = configured.read if isinstance(configured, httpx.Timeout) else configured
     if not isinstance(seconds, (int, float)) or isinstance(seconds, bool) or not math.isfinite(seconds):
         return _PRISMA_HTTP_STATEMENT_TIMEOUT
     if not 0 < seconds < _LONGEST_STATEMENT_TIMEOUT.total_seconds():
