@@ -477,6 +477,8 @@ CREATE TABLE mcp_servers (
   submitted_by_user_id uuid REFERENCES users (id), submitted_at timestamptz, reviewed_by_user_id uuid REFERENCES users (id), reviewed_at timestamptz, review_notes text,
   public_listing boolean NOT NULL DEFAULT false, source_url text,
   variables jsonb NOT NULL DEFAULT '[]', allow_caller_credential_override boolean NOT NULL DEFAULT false, retry_read_only boolean NOT NULL DEFAULT false,
+  -- 用户裁定 2026-12-04（33）：全局变量的值存在一个 integration_secret 凭证的加密 key/value 表里，与 credential_id 分开；同所有者规则与 credential_id 相同
+  variables_credential_id uuid REFERENCES credentials (id),
   core_tools text[] NOT NULL DEFAULT '{}', token_validation jsonb, identity_binding jsonb,
   discovery_mode text CHECK (discovery_mode IN ('per_server','aggregate')), dcr_mode text CHECK (dcr_mode IN ('bridge','upstream','ephemeral','none')),
   config_version bigint NOT NULL DEFAULT 1 CHECK (config_version >= 1), version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),

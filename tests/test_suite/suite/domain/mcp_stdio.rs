@@ -658,7 +658,6 @@ fn declared(pairs: &[(&str, VarScope)]) -> Vec<McpVariable> {
             scope: *scope,
             secret: true,
             description: None,
-            reference: None,
         })
         .collect()
 }

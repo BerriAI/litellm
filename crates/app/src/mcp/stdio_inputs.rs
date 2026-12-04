@@ -18,10 +18,10 @@ use crate::config::SnapshotHandle;
 
 /// Resolves what the launch of a stdio server needs for one call (design §8.10.13): the spec
 /// version the server pins, the instance key part of the spec's isolation, and the environment its
-/// whitelist names. A literal is taken as it is, a variable from the server's global reference or
-/// the caller's own values, a header from the caller's request, and a credential only when it is
-/// the server's own. Anything missing fails the call; nothing is replaced by another caller's
-/// value.
+/// whitelist names. A literal is taken as it is, a variable from the server's global variables
+/// credential or the caller's own values, a header from the caller's request, and a credential
+/// only when it is the server's own. Anything missing fails the call; nothing is replaced by
+/// another caller's value.
 /// The live row of a server definition: its id, variables and credential.
 pub trait ServerRows: Send + Sync {
     fn row(&self, server: &McpServerDef) -> Option<McpServerRow>;
@@ -107,6 +107,7 @@ where
             };
             let org = server.owner_org.or(caller.org).ok_or(E::Missing)?;
             let mut user_values = None;
+            let mut global_values = None;
             let mut env = Vec::with_capacity(stored.spec.env.len());
             for item in &stored.spec.env {
                 match item {
@@ -143,11 +144,19 @@ where
                             .ok_or(E::Invalid)?;
                         let value = match declared.scope {
                             VarScope::Global => {
-                                let reference = declared.reference.as_ref().ok_or(E::Missing)?;
-                                self.secrets.reference(reference).await.map_err(|error| {
-                                    tracing::error!(event = "stdio_variable_unavailable", %error);
-                                    E::Unavailable
-                                })?
+                                if global_values.is_none() {
+                                    let stored =
+                                        self.secrets.global_values(&row).await.map_err(|error| {
+                                            tracing::error!(event = "stdio_variable_unavailable", %error);
+                                            E::Unavailable
+                                        })?;
+                                    global_values = Some(stored);
+                                }
+                                global_values
+                                    .as_ref()
+                                    .and_then(|values| values.get(variable))
+                                    .cloned()
+                                    .ok_or(E::Missing)?
                             }
                             VarScope::User => {
                                 if user_values.is_none() {

@@ -13,8 +13,8 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use http::StatusCode;
 use litellm_app::mcp::servers::{
-    CredentialEdit, IdempotencyRequest, McpServerRow, ServerAdminError, ServerFlows,
-    ServerSettingsPatch,
+    CredentialEdit, IdempotencyRequest, McpServerRow, ServerAdminError, ServerCredentialEdits,
+    ServerCredentialRefs, ServerFlows, ServerSettingsPatch,
 };
 use litellm_domain::ids::{
     CredentialId, McpOpenapiSpecId, McpServerId, McpStdioSpecId, ModelGroupId, OrgId,
@@ -24,6 +24,7 @@ use litellm_domain::mcp::server::{
     ApprovalStatus, McpServerDef, NetworkExposure, ProtocolPin, ProtocolVersion, UpstreamTransport,
     Visibility,
 };
+use litellm_domain::mcp::variable::VarScope;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -191,6 +192,12 @@ pub(super) struct ServerBody {
     #[serde(default, deserialize_with = "present")]
     #[schema(value_type = Option<String>)]
     credential_id: Option<Option<String>>,
+    /// The `integration_secret` credential whose key/value map holds the values of the global
+    /// variables, by reference only and under the same rules as `credential_id`. A read shows the
+    /// names of the global variables, never their values.
+    #[serde(default, deserialize_with = "present")]
+    #[schema(value_type = Option<String>)]
+    variables_credential_id: Option<Option<String>>,
     /// Written by an update only; a create, submission or import that carries it is refused.
     #[serde(default)]
     settings: Option<SettingsBody>,
@@ -255,9 +262,9 @@ pub(super) fn definition(body: ServerBody) -> Result<McpServerDef, AdminError> {
             "`settings` can only be written by an update",
         ));
     }
-    if body.credential_id.is_some() {
+    if body.credential_id.is_some() || body.variables_credential_id.is_some() {
         return Err(AdminError::bad_request(
-            "`credential_id` can only be written by a create, a submission or an update",
+            "credential references can only be written by a create, a submission or an update",
         ));
     }
     let protocol = match body.protocol_version.as_deref() {
@@ -312,21 +319,31 @@ pub(super) fn definition(body: ServerBody) -> Result<McpServerDef, AdminError> {
     })
 }
 
-/// The credential a create or submission references; `null` is the same as absent.
-fn credential_ref(body: &mut ServerBody) -> Result<Option<CredentialId>, AdminError> {
-    body.credential_id
-        .take()
-        .flatten()
-        .map(|raw| parsed::<CredentialId>(&raw, "credential_id"))
-        .transpose()
+/// The credentials a create or submission references; `null` is the same as absent.
+fn credential_refs(body: &mut ServerBody) -> Result<ServerCredentialRefs, AdminError> {
+    let reference = |raw: Option<Option<String>>, field: &'static str| {
+        raw.flatten()
+            .map(|raw| parsed::<CredentialId>(&raw, field))
+            .transpose()
+    };
+    Ok(ServerCredentialRefs {
+        credential: reference(body.credential_id.take(), "credential_id")?,
+        variables: reference(
+            body.variables_credential_id.take(),
+            "variables_credential_id",
+        )?,
+    })
 }
 
-/// What an update does with the credential reference: absent keeps it, `null` removes it.
-fn credential_edit(body: &mut ServerBody) -> Result<CredentialEdit, AdminError> {
-    Ok(match body.credential_id.take() {
+/// What an update does with a credential reference: absent keeps it, `null` removes it.
+fn credential_edit(
+    raw: Option<Option<String>>,
+    field: &'static str,
+) -> Result<CredentialEdit, AdminError> {
+    Ok(match raw {
         None => CredentialEdit::Keep,
         Some(None) => CredentialEdit::Clear,
-        Some(Some(raw)) => CredentialEdit::Set(parsed::<CredentialId>(&raw, "credential_id")?),
+        Some(Some(raw)) => CredentialEdit::Set(parsed::<CredentialId>(&raw, field)?),
     })
 }
 
@@ -383,6 +400,10 @@ pub struct McpServerView {
     pub network_exposure: String,
     /// The id of the credential the auth uses; never its contents.
     pub credential_id: Option<String>,
+    /// The id of the credential that holds the global variables' values; never its contents.
+    pub variables_credential_id: Option<String>,
+    /// The names of the global variables; their values are never shown.
+    pub global_variable_names: Vec<String>,
     pub approval_status: String,
     pub version: u64,
     pub allow_sampling: bool,
@@ -427,6 +448,13 @@ pub(super) fn row_view(row: &McpServerRow) -> Result<McpServerView, AdminError> 
         visibility: def.visibility.name().to_owned(),
         network_exposure: def.network_exposure.name().to_owned(),
         credential_id: row.credential_id.map(|id| id.to_string()),
+        variables_credential_id: row.variables_credential_id.map(|id| id.to_string()),
+        global_variable_names: row
+            .variables
+            .iter()
+            .filter(|variable| variable.scope == VarScope::Global)
+            .map(|variable| variable.name.clone())
+            .collect(),
         approval_status: def.approval_status.name().to_owned(),
         version: row.version,
         allow_sampling: row.features.allow_sampling,
@@ -482,13 +510,13 @@ async fn create_server<Au: AdminAuthority, S: ServerFlows>(
     let digest = request_digest(&raw);
     let mut body: ServerBody = serde_json::from_value(raw)
         .map_err(|_| AdminError::bad_request("the body is not a valid request"))?;
-    let credential = credential_ref(&mut body)?;
+    let credentials = credential_refs(&mut body)?;
     let id = st
         .service
         .create(
             &caller.actor,
             definition(body)?,
-            credential,
+            credentials,
             idempotent(idempotency, digest),
         )
         .await?;
@@ -507,13 +535,13 @@ async fn submit<Au: AdminAuthority, S: ServerFlows>(
     let digest = request_digest(&raw);
     let mut body: ServerBody = serde_json::from_value(raw)
         .map_err(|_| AdminError::bad_request("the body is not a valid request"))?;
-    let credential = credential_ref(&mut body)?;
+    let credentials = credential_refs(&mut body)?;
     let id = st
         .service
         .submit(
             &caller.actor,
             definition(body)?,
-            credential,
+            credentials,
             idempotent(idempotency, digest),
         )
         .await?;
@@ -541,14 +569,20 @@ async fn update<Au: AdminAuthority, S: ServerFlows>(
         .map(settings_patch)
         .transpose()?
         .unwrap_or_default();
-    let credential = credential_edit(&mut body)?;
+    let credentials = ServerCredentialEdits {
+        credential: credential_edit(body.credential_id.take(), "credential_id")?,
+        variables: credential_edit(
+            body.variables_credential_id.take(),
+            "variables_credential_id",
+        )?,
+    };
     let row = st
         .service
         .update(
             &caller.actor,
             id,
             definition(body)?,
-            credential,
+            credentials,
             patch,
             version,
         )

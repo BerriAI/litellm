@@ -6,6 +6,7 @@ use url::Url;
 
 use super::auth::{AuthInvalid, AuthWriteContext, CredentialFacts, UpstreamAuth, validate_auth};
 use super::name::Prefix;
+use crate::credential::CredentialKind;
 use crate::ids::{McpOpenapiSpecId, McpStdioSpecId, OrgId};
 use crate::net::is_internal_host_literal;
 use crate::passthrough::headers::client_floor;
@@ -102,6 +103,8 @@ pub struct McpServerDef {
 pub struct ServerWriteContext {
     pub platform_admin: bool,
     pub credential: Option<CredentialFacts>,
+    /// The credential that holds the values of the global variables.
+    pub variables_credential: Option<CredentialFacts>,
     pub login_idp_saml: bool,
 }
 
@@ -129,6 +132,10 @@ pub enum ServerInvalid {
     InternalUrl,
     #[error("forwarding the `{0}` header is not allowed")]
     ForbiddenForwardHeader(String),
+    #[error("the global variables credential must be an integration_secret, not `{0}`")]
+    VariablesCredentialKind(&'static str),
+    #[error("the global variables credential must belong to the server's owner")]
+    VariablesCredentialOrgMismatch,
     #[error(transparent)]
     Auth(#[from] AuthInvalid),
 }
@@ -170,6 +177,27 @@ pub fn validate_server(def: &McpServerDef, ctx: &ServerWriteContext) -> Result<(
             login_idp_saml: ctx.login_idp_saml,
         },
     )?;
+    check_variables_credential(def, ctx.variables_credential)?;
+    Ok(())
+}
+
+/// The global variables credential is an `integration_secret` of the server's own owner: an
+/// organization's, or the platform's for a global server.
+fn check_variables_credential(
+    def: &McpServerDef,
+    credential: Option<CredentialFacts>,
+) -> Result<(), ServerInvalid> {
+    let Some(credential) = credential else {
+        return Ok(());
+    };
+    if credential.kind != CredentialKind::IntegrationSecret {
+        return Err(ServerInvalid::VariablesCredentialKind(
+            credential.kind.name(),
+        ));
+    }
+    if credential.owner_org != def.owner_org {
+        return Err(ServerInvalid::VariablesCredentialOrgMismatch);
+    }
     Ok(())
 }
 

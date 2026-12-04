@@ -382,6 +382,9 @@ pub struct McpServerRow {
     pub def: McpServerDef,
     pub credential_id: Option<CredentialId>,
     pub variables: Vec<McpVariable>,
+    /// The `integration_secret` credential whose encrypted key/value map holds the values of the
+    /// global variables (separate from `credential_id`, bound to the same owner).
+    pub variables_credential_id: Option<CredentialId>,
     pub allow_caller_credential_override: bool,
     pub filter: ServerFilter,
     pub prompts_enabled: bool,

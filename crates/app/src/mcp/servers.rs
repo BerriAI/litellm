@@ -17,6 +17,7 @@ use litellm_ports::clock::IdGen;
 pub use litellm_ports::config::McpServerRow;
 use litellm_ports::config::{ServerFeatures, ServerSettings};
 use litellm_ports::idempotency::{IdempotencyKey, principal_id};
+pub use litellm_ports::mcp::ServerCredentialRefs;
 use litellm_ports::mcp::{McpServerRepo, ServerRepoError};
 use litellm_ports::tenancy::Actor;
 
@@ -119,6 +120,13 @@ pub struct ServerSettingsPatch {
     pub max_concurrent_requests: Option<Option<u32>>,
 }
 
+/// What an update does with the two credential references of a server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerCredentialEdits {
+    pub credential: CredentialEdit,
+    pub variables: CredentialEdit,
+}
+
 /// The longest call timeout an administrator may set.
 const MAX_TIMEOUT: Duration = Duration::from_secs(3600);
 
@@ -175,13 +183,14 @@ pub trait ServerFlows: Send + Sync + 'static {
     ) -> impl Future<Output = Result<McpServerRow, ServerAdminError>> + Send;
 
     /// Creates a server; a key that made a server before answers with that server's id.
-    /// `credential` is a reference the actor must be allowed to use: a credential of the server.s
-    /// owner whose kind the auth variant takes.
+    /// Each credential reference must be one the actor may use and of the server's owner: the
+    /// auth credential of a kind the auth variant takes, the variables credential an
+    /// `integration_secret`.
     fn create(
         &self,
         actor: &Actor,
         def: McpServerDef,
-        credential: Option<CredentialId>,
+        credentials: ServerCredentialRefs,
         idempotency: Option<IdempotencyRequest>,
     ) -> impl Future<Output = Result<McpServerId, ServerAdminError>> + Send;
 
@@ -190,7 +199,7 @@ pub trait ServerFlows: Send + Sync + 'static {
         &self,
         actor: &Actor,
         def: McpServerDef,
-        credential: Option<CredentialId>,
+        credentials: ServerCredentialRefs,
         idempotency: Option<IdempotencyRequest>,
     ) -> impl Future<Output = Result<McpServerId, ServerAdminError>> + Send;
 
@@ -201,7 +210,7 @@ pub trait ServerFlows: Send + Sync + 'static {
         actor: &Actor,
         id: McpServerId,
         def: McpServerDef,
-        credential: CredentialEdit,
+        credentials: ServerCredentialEdits,
         patch: ServerSettingsPatch,
         expected_version: u64,
     ) -> impl Future<Output = Result<McpServerRow, ServerAdminError>> + Send;
@@ -297,20 +306,27 @@ impl<R: McpServerRepo, G: IdGen> ServerService<R, G> {
         }
     }
 
-    /// The facts of the credential an update leaves on a server: a kept reference was checked when
-    /// it was set, a new one must be usable by `actor`.
-    async fn updated_credential(
+    /// The facts of both credentials a create or submission references.
+    async fn usable_refs(
+        &self,
+        actor: &Actor,
+        refs: ServerCredentialRefs,
+    ) -> Result<(Option<CredentialFacts>, Option<CredentialFacts>), ServerAdminError> {
+        Ok((
+            self.usable_credential(actor, refs.credential).await?,
+            self.usable_credential(actor, refs.variables).await?,
+        ))
+    }
+
+    /// The reference an update leaves in place of `stored` and its facts: a kept reference was
+    /// checked when it was set, a new one must be usable by `actor`.
+    async fn edited_credential(
         &self,
         actor: &Actor,
         edit: CredentialEdit,
-        current: &McpServerRow,
+        stored: Option<CredentialId>,
     ) -> Result<(Option<CredentialId>, Option<CredentialFacts>), ServerAdminError> {
-        let credential = edit.apply(current.credential_id);
-        if credential != current.credential_id
-            && matches!(current.def.auth, UpstreamAuth::JwtSigner { .. })
-        {
-            return Err(ServerAdminError::SigningKeyRotationRequired);
-        }
+        let credential = edit.apply(stored);
         let facts = match (edit, credential) {
             (CredentialEdit::Set(_), _) => self.usable_credential(actor, credential).await?,
             (_, Some(kept)) => self
@@ -339,16 +355,18 @@ pub(crate) fn check(
     }
 }
 
-/// The write rules of a server definition as the actor's role sees them; `credential` describes the
-/// credential the server references.
+/// The write rules of a server definition as the actor's role sees them; `credential` and
+/// `variables` describe the auth and the global variables credentials the server references.
 pub(crate) fn validate(
     actor: &Actor,
     def: &McpServerDef,
     credential: Option<CredentialFacts>,
+    variables: Option<CredentialFacts>,
 ) -> Result<(), ServerAdminError> {
     let ctx = ServerWriteContext {
         platform_admin: allowed(actor, Action::Write(AdminResource::McpServers), None),
         credential,
+        variables_credential: variables,
         login_idp_saml: false,
     };
     validate_server(def, &ctx).map_err(ServerAdminError::Invalid)
@@ -388,7 +406,7 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
         &self,
         actor: &Actor,
         mut def: McpServerDef,
-        credential: Option<CredentialId>,
+        credentials: ServerCredentialRefs,
         idempotency: Option<IdempotencyRequest>,
     ) -> Result<McpServerId, ServerAdminError> {
         check(
@@ -398,14 +416,14 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
         )?;
         let by = acting_user(actor).ok_or(ServerAdminError::Forbidden)?;
         def.approval_status = ApprovalStatus::Active;
-        let facts = self.usable_credential(actor, credential).await?;
-        validate(actor, &def, facts)?;
+        let (credential, variables) = self.usable_refs(actor, credentials).await?;
+        validate(actor, &def, credential, variables)?;
         let id = McpServerId::new(self.ids.ulid());
         let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
         let key = idempotency_key(actor, idempotency);
         Ok(self
             .repo
-            .create(&audit, id, &def, credential, by, None, key.as_ref())
+            .create(&audit, id, &def, credentials, by, None, key.as_ref())
             .await?)
     }
 
@@ -413,7 +431,7 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
         &self,
         actor: &Actor,
         mut def: McpServerDef,
-        credential: Option<CredentialId>,
+        credentials: ServerCredentialRefs,
         idempotency: Option<IdempotencyRequest>,
     ) -> Result<McpServerId, ServerAdminError> {
         let Some(org) = def.owner_org else {
@@ -425,14 +443,14 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
             return Err(ServerAdminError::StdioSubmission);
         }
         def.approval_status = ApprovalStatus::PendingReview;
-        let facts = self.usable_credential(actor, credential).await?;
-        validate(actor, &def, facts)?;
+        let (credential, variables) = self.usable_refs(actor, credentials).await?;
+        validate(actor, &def, credential, variables)?;
         let id = McpServerId::new(self.ids.ulid());
         let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
         let key = idempotency_key(actor, idempotency);
         Ok(self
             .repo
-            .create(&audit, id, &def, credential, by, None, key.as_ref())
+            .create(&audit, id, &def, credentials, by, None, key.as_ref())
             .await?)
     }
 
@@ -441,7 +459,7 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
         actor: &Actor,
         id: McpServerId,
         def: McpServerDef,
-        credential: CredentialEdit,
+        credentials: ServerCredentialEdits,
         patch: ServerSettingsPatch,
         expected_version: u64,
     ) -> Result<McpServerRow, ServerAdminError> {
@@ -453,7 +471,22 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
         )?;
         let by = acting_user(actor).ok_or(ServerAdminError::Forbidden)?;
         let settings = patch.apply(&current.settings())?;
-        let (credential, facts) = self.updated_credential(actor, credential, &current).await?;
+        let stored = current.credential_id;
+        if credentials.credential.apply(stored) != stored
+            && matches!(current.def.auth, UpstreamAuth::JwtSigner { .. })
+        {
+            return Err(ServerAdminError::SigningKeyRotationRequired);
+        }
+        let (credential, credential_facts) = self
+            .edited_credential(actor, credentials.credential, stored)
+            .await?;
+        let (variables, variables_facts) = self
+            .edited_credential(
+                actor,
+                credentials.variables,
+                current.variables_credential_id,
+            )
+            .await?;
         let merged = McpServerDef {
             alias: def.alias,
             short_prefix: def.short_prefix,
@@ -466,7 +499,7 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
             network_exposure: def.network_exposure,
             ..current.def
         };
-        validate(actor, &merged, facts)?;
+        validate(actor, &merged, credential_facts, variables_facts)?;
         let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
         Ok(self
             .repo
@@ -474,7 +507,10 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
                 &audit,
                 id,
                 &merged,
-                credential,
+                ServerCredentialRefs {
+                    credential,
+                    variables,
+                },
                 &settings,
                 expected_version,
                 by,

@@ -23,7 +23,6 @@ use litellm_domain::mcp::server::{
 use litellm_domain::mcp::variable::{McpVariable, VarScope};
 use litellm_domain::money::Money;
 use litellm_domain::resource::ResourceRef;
-use litellm_domain::secret_ref::SecretRef;
 use litellm_domain::usage::event::UsageEvent;
 use litellm_ports::config::{
     ConfigScope, Grantee, McpConfig, McpGrantRow, McpGrantTarget, McpPermissionRow, McpServerRow,
@@ -86,6 +85,7 @@ struct ServerRecord {
     auth: serde_json::Value,
     credential_id: Option<Uuid>,
     variables: serde_json::Value,
+    variables_credential_id: Option<Uuid>,
     allow_caller_credential_override: bool,
     static_headers: serde_json::Value,
     forward_headers: Vec<String>,
@@ -126,8 +126,6 @@ struct VariableRecord {
     secret: bool,
     #[serde(default)]
     description: Option<String>,
-    #[serde(default)]
-    reference: Option<String>,
 }
 
 fn variables_of(id: Uuid, raw: serde_json::Value) -> Result<Vec<McpVariable>, SnapshotError> {
@@ -136,24 +134,11 @@ fn variables_of(id: Uuid, raw: serde_json::Value) -> Result<Vec<McpVariable>, Sn
     records
         .into_iter()
         .map(|record| {
-            let scope = parse_name::<VarScope>(id, "variables.scope", &record.scope)?;
-            let reference = record
-                .reference
-                .as_deref()
-                .map(|raw| {
-                    raw.parse::<SecretRef>()
-                        .map_err(|_| decode("mcp_servers", id, "variables.reference"))
-                })
-                .transpose()?;
-            if reference.is_some() && scope != VarScope::Global {
-                return Err(decode("mcp_servers", id, "variables.reference"));
-            }
             Ok(McpVariable {
-                scope,
+                scope: parse_name::<VarScope>(id, "variables.scope", &record.scope)?,
                 name: record.name,
                 secret: record.secret,
                 description: record.description,
-                reference,
             })
         })
         .collect()
@@ -227,6 +212,9 @@ fn server_row(r: ServerRecord) -> Result<McpServerRow, SnapshotError> {
             )?,
         },
         credential_id: r.credential_id.map(|id| CredentialId::new(from_uuid(id))),
+        variables_credential_id: r
+            .variables_credential_id
+            .map(|id| CredentialId::new(from_uuid(id))),
         variables,
         allow_caller_credential_override: r.allow_caller_credential_override,
         filter: ServerFilter {
@@ -270,6 +258,7 @@ async fn fetch_servers(
         ServerRecord,
         "SELECT id, owner_org, name, alias, short_prefix, transport, url, protocol_version,
                 stdio_spec_id, openapi_spec_id, auth, credential_id, variables,
+                variables_credential_id,
                 allow_caller_credential_override, static_headers, forward_headers,
                 visibility, network_exposure, approval_status, allowed_tools,
                 disallowed_tools, allowed_params, tool_display_names, tool_descriptions,
@@ -1037,6 +1026,7 @@ pub(crate) async fn fetch_server(
         ServerRecord,
         "SELECT id, owner_org, name, alias, short_prefix, transport, url, protocol_version,
                 stdio_spec_id, openapi_spec_id, auth, credential_id, variables,
+                variables_credential_id,
                 allow_caller_credential_override, static_headers, forward_headers,
                 visibility, network_exposure, approval_status, allowed_tools,
                 disallowed_tools, allowed_params, tool_display_names, tool_descriptions,
@@ -1062,6 +1052,7 @@ pub(crate) async fn fetch_scope_servers(
         ServerRecord,
         "SELECT id, owner_org, name, alias, short_prefix, transport, url, protocol_version,
                 stdio_spec_id, openapi_spec_id, auth, credential_id, variables,
+                variables_credential_id,
                 allow_caller_credential_override, static_headers, forward_headers,
                 visibility, network_exposure, approval_status, allowed_tools,
                 disallowed_tools, allowed_params, tool_display_names, tool_descriptions,
