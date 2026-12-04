@@ -13132,60 +13132,16 @@ def test_a_deployment_with_a_batch_control_plane_endpoint_keeps_it_out_of_chat_r
     assert "aws_bedrock_control_plane_endpoint" not in route.calls[0].request.content.decode()
 
 
-def test_converse_service_tier_dropped_on_models_without_that_tier_under_drop_params(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setitem(litellm.model_cost, "standard.model-v1:0", {"input_cost_per_token_priority": None})
-    config: Final = AmazonConverseConfig()
-
-    result: Final = config.map_openai_params(
-        non_default_params={"service_tier": "priority"},
-        optional_params={},
-        model="standard.model-v1:0",
-        drop_params=True,
-    )
-
-    assert "serviceTier" not in result
-
-
-def test_converse_service_tier_raises_on_models_without_that_tier_without_drop_params(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(litellm, "drop_params", False)
-    monkeypatch.setitem(litellm.model_cost, "standard.model-v1:0", {"input_cost_per_token_flex": None})
-    config: Final = AmazonConverseConfig()
-
-    with pytest.raises(litellm.utils.UnsupportedParamsError, match="service_tier='flex'"):
-        config.map_openai_params(
-            non_default_params={"service_tier": "flex"},
-            optional_params={},
-            model="standard.model-v1:0",
-            drop_params=False,
-        )
-
-
-@pytest.mark.parametrize("service_tier", ["priority", "flex"])
-def test_converse_service_tier_forwarded_on_models_that_sell_it(
-    monkeypatch: pytest.MonkeyPatch, service_tier: str
-) -> None:
-    monkeypatch.setattr(litellm, "drop_params", False)
-    monkeypatch.setitem(litellm.model_cost, "tiered.model-v1:0", {f"input_cost_per_token_{service_tier}": 1e-6})
-    config: Final = AmazonConverseConfig()
-
-    result: Final = config.map_openai_params(
-        non_default_params={"service_tier": service_tier},
-        optional_params={},
-        model="tiered.model-v1:0",
-        drop_params=False,
-    )
-
-    assert result["serviceTier"] == {"type": service_tier}
-
-
 @pytest.mark.parametrize(
     ("service_tier", "sent_tier"),
-    [("default", "default"), ("StAnDaRd", "default"), ("standard_only", "default"), ("reserved", "reserved"),
-     ("AUTO", None), (None, None)],
+    [
+        ("default", "default"),
+        ("StAnDaRd", "default"),
+        ("standard_only", "default"),
+        ("reserved", "reserved"),
+        ("AUTO", None),
+        (None, None),
+    ],
 )
 def test_converse_keeps_standard_and_reserved_tiers_and_omits_auto(
     monkeypatch: pytest.MonkeyPatch, service_tier: str | None, sent_tier: str | None

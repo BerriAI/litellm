@@ -39,9 +39,11 @@ from litellm import verbose_logger
 from litellm.constants import DROP_UNSUPPORTED_PARAMS_HINT
 from litellm.litellm_core_utils.aws_partition import get_aws_dns_suffix
 from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
     decoded_json_object,
     int_of,
     lax_bool,
+    loads_json_object,
     require_attributes,
     require_get,
 )
@@ -1535,33 +1537,32 @@ def bedrock_service_tier_name(requested_tier: str) -> str:
     return _BEDROCK_SERVICE_TIER_ALIASES.get(tier, tier)
 
 
-def bedrock_serves_service_tier(model: str, service_tier: str) -> bool:
-    if service_tier not in ("flex", "priority"):
-        return True
-    candidates: Final = (*_bedrock_price_map_entries(model), _model_cost_entry(get_bedrock_base_model(model)))
-    entries: Final = tuple(entry for entry in candidates if entry is not None)
-    return not entries or any(entry.get(f"input_cost_per_token_{service_tier}") is not None for entry in entries)
-
-
 def resolve_bedrock_service_tier(value: object, model: str, drop_params: bool) -> str | None:
     tier: Final = bedrock_service_tier_name(value) if isinstance(value, str) else None
     if value is None or tier == "auto":
         return None
-    if tier is not None and tier in BEDROCK_SERVICE_TIERS and bedrock_serves_service_tier(model, tier):
+    if tier is not None and tier in BEDROCK_SERVICE_TIERS:
         return tier
     if not (litellm.drop_params or drop_params):
-        supported_values: Final = (
-            ""
-            if tier in BEDROCK_SERVICE_TIERS
-            else f", which takes auto, standard, or one of {', '.join(BEDROCK_SERVICE_TIERS)}"
-        )
         raise litellm.utils.UnsupportedParamsError(
-            message=f"{model} does not support service_tier={value!r} on this Bedrock route{supported_values}. "
-            f"{DROP_UNSUPPORTED_PARAMS_HINT}",
+            message=f"{model} does not support service_tier={value!r} on this Bedrock route, which takes "
+            f"auto, standard, or one of {', '.join(BEDROCK_SERVICE_TIERS)}. {DROP_UNSUPPORTED_PARAMS_HINT}",
             status_code=400,
         )
     verbose_logger.warning("Dropping service_tier=%r for %s, since this Bedrock route does not serve it.", value, model)
     return None
+
+
+def is_bedrock_service_tier_rejection(error: BedrockError, tier: str) -> bool:
+    if error.status_code != 400 or error.status_code_is_synthesized:
+        return False
+    body: Final = loads_json_object(error.message)
+    if body is None:
+        return False
+    if body.get("message") == "The provided service tier is not supported for this model.":
+        return True
+    nested: Final = as_str_mapping(body.get("error"))
+    return nested is not None and nested.get("message") == f"'{tier}' is not supported for 'service_tier' on this model"
 
 
 DROP_DISABLED_REASONING_EFFORT_WARNING: Final = (

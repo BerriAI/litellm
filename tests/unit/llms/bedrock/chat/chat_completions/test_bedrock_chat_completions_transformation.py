@@ -2051,40 +2051,6 @@ def test_positional_tool_call_ids_are_minted_for_gpt_too(local_cost_map, fake_aw
     assert all(re.fullmatch(r"call_[0-9a-f]{32}", tool_call_id) for tool_call_id in ids)
 
 
-def test_native_chat_completions_drops_service_tier_the_model_does_not_sell(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(litellm, "drop_params", False)
-    monkeypatch.setitem(litellm.model_cost, "standard.model-v1:0", {"input_cost_per_token_priority": None})
-    config: Final = AmazonBedrockRuntimeChatCompletionsConfig()
-
-    result: Final = config.map_openai_params(
-        non_default_params={"service_tier": "priority", "max_tokens": 5},
-        optional_params={},
-        model="standard.model-v1:0",
-        drop_params=True,
-    )
-
-    assert "service_tier" not in result
-    assert result["max_completion_tokens"] == 5
-
-
-def test_native_chat_completions_raises_on_service_tier_the_model_does_not_sell(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(litellm, "drop_params", False)
-    monkeypatch.setitem(litellm.model_cost, "standard.model-v1:0", {"input_cost_per_token_priority": None})
-    config: Final = AmazonBedrockRuntimeChatCompletionsConfig()
-
-    with pytest.raises(litellm.utils.UnsupportedParamsError, match="service_tier='priority'"):
-        config.map_openai_params(
-            non_default_params={"service_tier": "priority"},
-            optional_params={},
-            model="standard.model-v1:0",
-            drop_params=False,
-        )
-
-
 def test_native_chat_completions_keeps_default_service_tier(
     local_cost_map: object, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -11,7 +11,6 @@ from litellm.llms.bedrock.common_utils import (
     BedrockModelInfo,
     NativeOutputFallback,
     bedrock_native_output_is_opt_in,
-    bedrock_serves_service_tier,
     bedrock_strict_tools_fallback,
     bedrock_model_name_without_provider,
     deployment_model_info,
@@ -2793,48 +2792,6 @@ def test_bedrock_strict_tools_fallback_retries_only_when_the_request_sent_strict
     fallback: Final = bedrock_strict_tools_fallback(model, {"tools": tools}, litellm_params)
 
     assert (fallback is not None) == sent_strict
-
-
-_TIER_PRICED_ROW: Final = {
-    "litellm_provider": "bedrock_converse",
-    "input_cost_per_token": 1e-6,
-    "input_cost_per_token_priority": 2e-6,
-    "input_cost_per_token_flex": 5e-7,
-}
-_STANDARD_ONLY_ROW: Final = {
-    "litellm_provider": "bedrock_converse",
-    "input_cost_per_token": 1e-6,
-    "input_cost_per_token_priority": None,
-    "input_cost_per_token_flex": None,
-}
-
-
-@pytest.mark.parametrize(
-    ("model", "service_tier", "expected"),
-    [
-        ("tiered.model-v1:0", "priority", True),
-        ("tiered.model-v1:0", "flex", True),
-        ("bedrock/us-west-2/tiered.model-v1:0", "flex", True),
-        ("eu.tiered.model-v1:0", "priority", True),
-        ("standard.model-v1:0", "priority", False),
-        ("standard.model-v1:0", "flex", False),
-        ("standard.model-v1:0", "default", True),
-        ("standard.model-v1:0", "reserved", True),
-        ("a-model-the-price-map-has-never-heard-of", "priority", True),
-    ],
-)
-def test_bedrock_serves_service_tier_follows_price_map_tier_rows(
-    monkeypatch: pytest.MonkeyPatch, model: str, service_tier: str, expected: bool
-) -> None:
-    """A Bedrock model serves a tier exactly when its price-map row carries a non-null price for that tier.
-    The proxy expands every row to the full ModelInfo shape, so a null price (standard-only row) is no signal,
-    `default` and `auto` are always served, and an unknown model keeps being forwarded. A regional CRIS row
-    that omits the tier prices does not hide the base row that carries them."""
-    monkeypatch.setitem(litellm.model_cost, "tiered.model-v1:0", dict(_TIER_PRICED_ROW))
-    monkeypatch.setitem(litellm.model_cost, "eu.tiered.model-v1:0", dict(_STANDARD_ONLY_ROW))
-    monkeypatch.setitem(litellm.model_cost, "standard.model-v1:0", dict(_STANDARD_ONLY_ROW))
-
-    assert bedrock_serves_service_tier(model, service_tier) is expected
 
 
 def test_normalize_json_schema_custom_types_to_object_reaches_subschemas_under_defs():

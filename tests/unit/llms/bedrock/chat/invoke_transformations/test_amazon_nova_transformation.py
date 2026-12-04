@@ -206,29 +206,6 @@ def test_invoke_sends_the_service_tier_in_the_header_invoke_model_takes(service_
     assert "serviceTier" not in json.loads(request.content)
 
 
-def test_invoke_omits_the_tier_header_when_the_model_does_not_sell_the_tier(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setitem(litellm.model_cost, MODEL, {"input_cost_per_token_priority": None})
-    monkeypatch.setitem(litellm.model_cost, "amazon.nova-pro-v1:0", {"input_cost_per_token_priority": None})
-    send: Final = MagicMock(return_value=httpx.Response(200))
-    client: Final = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(send)))
-
-    litellm.completion(
-        model=f"bedrock/invoke/{MODEL}",
-        messages=[{"role": "user", "content": "hi"}],
-        stream=True,
-        service_tier="priority",
-        drop_params=True,
-        client=client,
-        aws_access_key_id="fake",
-        aws_secret_access_key="fake",
-        aws_region_name="us-east-1",
-    )
-
-    assert "X-Amzn-Bedrock-Service-Tier" not in send.call_args.args[0].headers
-
-
 @pytest.mark.parametrize(("requested_tier", "served_tier"), [("priority", "flex"), ("flex", "priority")])
 def test_invoke_reports_and_bills_the_tier_bedrock_served_over_the_tier_requested(
     requested_tier: str, served_tier: str
