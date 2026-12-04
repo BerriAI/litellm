@@ -719,8 +719,6 @@ def get_or_create_metadata_bucket(
 
 
 def claude_subscription_covers_cost(usage: "ClaudeSubscriptionUsage | None") -> bool:
-    import litellm
-
     return usage is not None and not usage["is_overage"] and not litellm.price_subscriptions_at_api_rates
 
 
