@@ -893,6 +893,22 @@ impl UnreadableUsageSpec {
     }
 }
 
+/// `prompt_tokens` (the OpenAI field), or `total_tokens` for an upstream whose embeddings answer
+/// reports only the total, which for embeddings is the input alone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmbeddingsInputSpec {
+    #[default]
+    PromptTokens,
+    TotalTokens,
+}
+
+impl EmbeddingsInputSpec {
+    fn is_default(&self) -> bool {
+        *self == EmbeddingsInputSpec::default()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UsageSpec {
@@ -903,6 +919,9 @@ pub struct UsageSpec {
     /// fails the call, `estimated` bills the admission bound.
     #[serde(default, skip_serializing_if = "UnreadableUsageSpec::is_default")]
     pub unreadable: UnreadableUsageSpec,
+    /// The usage field an embeddings answer counts its input tokens in.
+    #[serde(default, skip_serializing_if = "EmbeddingsInputSpec::is_default")]
+    pub embeddings_input: EmbeddingsInputSpec,
     #[serde(default)]
     pub extras: Vec<String>,
     #[serde(default)]

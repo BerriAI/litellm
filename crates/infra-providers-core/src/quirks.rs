@@ -176,4 +176,10 @@ pub trait CompatQuirks: Send + Sync {
     fn resolve_url(&self, _cx: &QuirkCx<'_>, _endpoint: &Endpoint) -> Option<Url> {
         None
     }
+
+    /// Top-level request keys the upstream names differently, `(from, to)`: applied when the
+    /// request is serialized, after every check, so a key is only renamed, never added or changed.
+    fn wire_renames(&self, _cx: &QuirkCx<'_>) -> &'static [(&'static str, &'static str)] {
+        &[]
+    }
 }

@@ -1088,6 +1088,7 @@ P8 的 live 欠账汇总。代码与用例已写全的行缺环境变量时 skip
 | 用例 | 变量 | 说明 |
 |---|---|---|
 | snowflake chat | Snowflake 账号主机与令牌 | 输出上限参数名与是否强制（未核实，按 `max_tokens`），流式帧与错误 JSON 体（未核实），`response_format` 除 `json_schema` 外是否可用（未核实），会话令牌过期的 200 加 390112 响应，PAT、JWT、OAuth 三种令牌类型头可省略是否对三者都成立（页面说按令牌推断） |
+| snowflake embeddings（`/api/v2/cortex/inference:embed`） | Snowflake 账号主机与令牌 | [实现期回写 2026-12-04，按 Python 参考] 来源只有参考实现（厂商页只有 SQL 函数 `AI_EMBED`）：路径、`{text, model}` 请求体、向量外的一层列表、`usage.total_tokens` 作为输入计数、错误体都未核实 |
 | 未实现：snowflake 的 embeddings | 同上 | embeddings 在 `cortex/v1` 基址之外且答复要拆平嵌套列表（`/messages` 见 §76） |
 | 未实现：gigachat | Sber 授权密钥 | `RqUID` 令牌请求头、俄罗斯可信根证书、新旧主机、`functions` 与 `tools`，需要用户裁定引擎项 |
 | 未实现：sap | SAP AI Core 服务密钥 | 响应体、编排路径与用量字段没有官方证据 |
