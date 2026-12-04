@@ -7,6 +7,7 @@ import struct
 import threading
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, suppress
+from itertools import chain
 from pathlib import Path
 from queue import SimpleQueue
 from typing import Final
@@ -124,13 +125,8 @@ def _stream_result(endpoint: str, text: str) -> tuple[str, bool]:
             "".join(string_value(event["delta"]) for event in frames if event["type"] == "response.output_text.delta"),
             any(event["type"] == "response.completed" for event in frames),
         )
-    choices: Final = tuple(
-        choice
-        for event in frames
-        if isinstance(event.get("choices"), list)
-        for choice in event["choices"]
-        if isinstance(choice, dict)
-    )
+    choice_lists: Final = tuple(group for event in frames if isinstance(group := event.get("choices"), list))
+    choices: Final = tuple(choice for choice in chain.from_iterable(choice_lists) if isinstance(choice, dict))
     return (
         "".join(string_value(object_value(choice["delta"]).get("content") or "") for choice in choices),
         any(choice.get("finish_reason") == "stop" for choice in choices) and text.rstrip().endswith("data: [DONE]"),
