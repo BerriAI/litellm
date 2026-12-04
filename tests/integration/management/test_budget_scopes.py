@@ -48,10 +48,10 @@ def test_claude_code_and_codex_share_one_team_budget(gateway: Gateway, scenario:
         with Redis(host=os.environ["REDIS_HOST"], port=int(os.environ["REDIS_PORT"]), decode_responses=True) as cache:
             live: Final = eventually(
                 lambda: [cache.get(name) for name in cache.scan_iter(f"*spend:scope:{scope}:*")],
-                lambda values: values == [str(cost)] or any(float(value) > cost for value in values if value),
+                lambda values: [float(value) for value in values if value] == [pytest.approx(cost)],
                 seconds=30,
             )
-        assert [float(value) for value in live if value] == [pytest.approx(cost)]
+        assert len(live) == 1
         gateway.post("/budget/scope/update", {"scope_id": scope, "max_budget": cost / 2})
         blocked: Final = gateway.request("POST", path, body, key=key, headers={"User-Agent": "codex_cli_rs/1.0"})
         assert blocked.status_code == 422, blocked.text
