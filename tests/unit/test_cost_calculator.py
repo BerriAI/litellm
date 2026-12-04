@@ -1957,6 +1957,48 @@ def test_a_call_to_a_deployment_declaring_another_provider_leaves_the_catalog_ro
     assert litellm.get_model_info("gpt-6.1-sol", custom_llm_provider="openai") == catalog_info
 
 
+def _chat(router: litellm.Router, prices: Mapping[str, float]) -> float:
+    response: Final = router.completion(
+        model="foreign-deployment", messages=[{"role": "user", "content": "hi"}], mock_response="hello", **prices
+    )
+    return response._hidden_params["response_cost"]
+
+
+def _embedding(router: litellm.Router, prices: Mapping[str, float]) -> float:
+    response: Final = router.embedding(model="foreign-deployment", input=["hi"], mock_response=[0.1], **prices)
+    return response._hidden_params["response_cost"]
+
+
+@pytest.mark.parametrize(
+    ("model", "call"),
+    [
+        pytest.param("openai/gpt-6.1-sol", _chat, id="chat"),
+        pytest.param("openai/text-embedding-3-small", _embedding, id="embedding"),
+    ],
+)
+def test_a_call_to_a_deployment_declaring_another_provider_bills_the_prices_passed_with_it(
+    model: str, call: Callable[[litellm.Router, Mapping[str, float]], float]
+) -> None:
+    configured: Final = {"input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6}
+    passed: Final = {"input_cost_per_token": 3e-5, "output_cost_per_token": 6e-5}
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "foreign-deployment",
+                "litellm_params": {"model": model, **configured},
+                "model_info": {"litellm_provider": "azure"},
+            }
+        ]
+    )
+
+    configured_cost: Final = call(router, {})
+    passed_cost: Final = call(router, passed)
+
+    assert configured_cost > 0
+    assert passed_cost == pytest.approx(configured_cost * 30)
+    assert call(router, {}) == pytest.approx(configured_cost)
+
+
 def test_a_deployment_declaring_another_provider_still_describes_a_model_the_cost_map_lacks() -> None:
     litellm.Router(
         model_list=[

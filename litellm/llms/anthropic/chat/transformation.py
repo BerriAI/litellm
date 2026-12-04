@@ -122,6 +122,7 @@ from litellm.utils import (
     Usage,
     add_dummy_tool,
     any_assistant_message_has_thinking_blocks,
+    declares_foreign_provider,
     get_max_tokens,
     has_tool_call_blocks,
     last_assistant_with_tool_calls_has_no_thinking_blocks,
@@ -2699,11 +2700,14 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         model_info: Final[object] = cast(  # cast-ok: request parameters are a Mapping
             Mapping[str, object], litellm_params
         ).get("model_info")
-        configured_max_output_tokens: Final = (
-            coerce_token_limit(
-                cast(Mapping[str, object], model_info).get("max_output_tokens")  # cast-ok: runtime Mapping check
-            )
+        deployment_info: Final[Mapping[str, object]] = (
+            cast(Mapping[str, object], model_info)  # cast-ok: runtime Mapping check
             if isinstance(model_info, Mapping)
+            else MappingProxyType({})
+        )
+        configured_max_output_tokens: Final = (
+            coerce_token_limit(deployment_info.get("max_output_tokens"))
+            if declares_foreign_provider(deployment_info, model, self._resolved_provider)
             else None
         )
         config: Final = litellm.AnthropicConfig.get_config(

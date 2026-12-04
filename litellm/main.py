@@ -1338,9 +1338,8 @@ def register_custom_pricing_for_request(
     pricing overrides (e.g. a zero-cost wildcard) from clobbering built-in
     pricing used by sibling deployments of the same backend model. Direct SDK
     calls keep the legacy behavior of registering the shared key with pricing.
-    A deployment naming another provider registers nothing here when the
-    catalog has its model, since the router already holds its whole entry
-    under its id.
+    A deployment naming another provider leaves the shared key alone when the
+    catalog has its model, and its id entry keeps the provider it names.
     """
     entry: Final = _build_custom_pricing_entry(
         custom_llm_provider=custom_llm_provider,
@@ -1357,6 +1356,12 @@ def register_custom_pricing_for_request(
         and declares_foreign_provider(model_info, model, custom_llm_provider)
         and catalog_has_registration_row(shared_key, custom_llm_provider)
     ):
+        litellm.register_model(
+            {deployment_id: {**entry, "litellm_provider": model_info["litellm_provider"]}},
+            persist_across_reloads=False,
+            warning_display_name=shared_key,
+            custom_llm_provider=custom_llm_provider,
+        )
         return
     litellm.register_model(
         {
