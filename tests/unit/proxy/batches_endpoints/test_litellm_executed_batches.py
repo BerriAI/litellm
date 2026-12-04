@@ -246,10 +246,14 @@ class FakeRouter:
         default_litellm_params: Mapping[str, object] = MappingProxyType({}),
         deployment_drop_params: bool | str | None = None,
         deployment_params: Mapping[str, object] = MappingProxyType({}),
+        other_deployments: Sequence[tuple[str | None, Mapping[str, object]]] = (),
+        routes_by_name: bool = True,
     ) -> None:
         self.default_litellm_params = default_litellm_params
         self.deployment_drop_params = deployment_drop_params
         self.deployment_params = deployment_params
+        self.other_deployments = other_deployments
+        self.routes_by_name = routes_by_name
         self.acompletion = AsyncMock(return_value=chat_response("default"))
         self.atext_completion = AsyncMock(return_value=chat_response("default"))
         self.aembedding = AsyncMock(
@@ -260,7 +264,7 @@ class FakeRouter:
         self.aresponses = AsyncMock(return_value=chat_response("default"))
 
     def registry(self) -> "FakeRegistry":
-        return FakeRegistry(self.deployment_drop_params, self.deployment_params)
+        return FakeRegistry(self)
 
     def sent_chat_requests(self) -> list[dict[str, object]]:
         return [
@@ -276,15 +280,16 @@ class FakeRouter:
 
 
 class FakeRegistry:
-    def __init__(self, deployment_drop_params: bool | str | None, deployment_params: Mapping[str, object]) -> None:
-        self.deployment_drop_params = deployment_drop_params
-        self.deployment_params = deployment_params
+    def __init__(self, router: FakeRouter) -> None:
+        self.router = router
 
     def credentials(self, id: str, *, form: Literal["deployment"], team_id: str | None = None) -> Deployment:
         return Deployment(
             model_name=BATCH_MODEL,
             litellm_params=LiteLLM_Params(
-                model="fireworks_ai/batch-model", drop_params=self.deployment_drop_params, **self.deployment_params
+                model="fireworks_ai/batch-model",
+                drop_params=self.router.deployment_drop_params,
+                **self.router.deployment_params,
             ),
         )
 
@@ -305,9 +310,23 @@ class FakeRegistry:
         return None
 
     def deployments(
-        self, model_name: str | None = None, *, source: str = "group", team_id: str | None = None
+        self,
+        model_name: str | None = None,
+        *,
+        source: str = "group",
+        team_id: str | None = None,
+        request: Mapping[str, Mapping[str, object]] | None = None,
     ) -> list[object]:
-        return []
+        if source != "for_request" or model_name != BATCH_MODEL or not self.router.routes_by_name:
+            return []
+        request_team: Final = (request or {}).get("metadata", {}).get("user_api_key_team_id")
+        usable: Final = (
+            params for owner, params in self.router.other_deployments if owner is None or owner == request_team
+        )
+        return [
+            {"model_name": BATCH_MODEL, "litellm_params": {"model": "fireworks_ai/batch-model", **params}}
+            for params in (self.router.deployment_params, *usable)
+        ]
 
 
 class FakeSettings:
@@ -951,6 +970,7 @@ async def test_fireworks_batch_runs_every_line_in_the_requested_region(extra: Ma
     assert dispatched_geos(harness.router) == {"hi 1": "us", "hi 2": "us"}
 
 
+@pytest.mark.parametrize("routes_by_name", [True, False], ids=["model name", "wildcard route"])
 @pytest.mark.parametrize(
     ("configured", "request_fields"),
     [
@@ -961,9 +981,9 @@ async def test_fireworks_batch_runs_every_line_in_the_requested_region(extra: Ma
     ids=["US placement", "inference_geo", "null region fields in the create body"],
 )
 async def test_fireworks_batch_runs_every_line_in_the_region_from_the_model_config(
-    configured: Mapping[str, object], request_fields: Mapping[str, object]
+    configured: Mapping[str, object], request_fields: Mapping[str, object], routes_by_name: bool
 ) -> None:
-    harness = make_runner(router=FakeRouter(deployment_params=configured))
+    harness = make_runner(router=FakeRouter(deployment_params=configured, routes_by_name=routes_by_name))
 
     finished = await run_fireworks_batch(harness, request_fields)
 
@@ -987,6 +1007,81 @@ async def test_fireworks_batch_never_sends_the_model_config_placement_to_firewor
 
     assert finished.status == "completed"
     assert [request.get("placement") for request in harness.router.sent_chat_requests()] == [None, None]
+
+
+@pytest.mark.parametrize(
+    ("configured", "other_deployments"),
+    [
+        ({"placement": {"multiRegion": "US"}}, ((None, {}),)),
+        ({}, ((None, {"inference_geo": "us"}),)),
+        ({}, (("team-1", {"placement": {"multiRegion": "US"}}),)),
+    ],
+    ids=["second deployment has no region", "first deployment has no region", "team deployment in another region"],
+)
+async def test_fireworks_batch_rejects_a_model_whose_deployments_run_in_different_regions(
+    configured: Mapping[str, object], other_deployments: Sequence[tuple[str | None, Mapping[str, object]]]
+) -> None:
+    harness = make_runner(router=FakeRouter(deployment_params=configured, other_deployments=other_deployments))
+    with pytest.raises(ProxyException) as raised:
+        await harness.create(provider="fireworks_ai")
+    assert raised.value.code == "400"
+    assert f'The deployments of model "{BATCH_MODEL}" run in different regions' in raised.value.message
+    assert harness.store.calls == []
+    assert harness.router.acompletion.await_count == 0
+
+
+@pytest.mark.parametrize(
+    ("configured", "other_deployments", "geo"),
+    [
+        ({"placement": {"multiRegion": "US"}}, ((None, {"inference_geo": "us"}),), "us"),
+        ({}, (("another-team", {"inference_geo": "us"}),), None),
+    ],
+    ids=["same region set two ways", "another team's deployment in another region"],
+)
+async def test_fireworks_batch_runs_a_model_whose_usable_deployments_share_a_region(
+    configured: Mapping[str, object], other_deployments: Sequence[tuple[str | None, Mapping[str, object]]], geo: object
+) -> None:
+    harness = make_runner(router=FakeRouter(deployment_params=configured, other_deployments=other_deployments))
+
+    finished = await run_fireworks_batch(harness, {})
+
+    assert finished.status == "completed"
+    assert dispatched_geos(harness.router) == {"hi 1": geo, "hi 2": geo}
+
+
+async def test_fireworks_batch_region_from_the_create_body_runs_a_model_whose_deployments_disagree() -> None:
+    harness = make_runner(
+        router=FakeRouter(deployment_params={"placement": {"multiRegion": "US"}}, other_deployments=((None, {}),))
+    )
+
+    finished = await run_fireworks_batch(harness, {"inference_geo": "us"})
+
+    assert finished.status == "completed"
+    assert dispatched_geos(harness.router) == {"hi 1": "us", "hi 2": "us"}
+
+
+@pytest.mark.parametrize(
+    ("deployment_drop_params", "request_drop_params"),
+    [(True, None), (None, True)],
+    ids=["deployment drop_params", "request drop_params"],
+)
+async def test_fireworks_batch_keeps_the_model_config_region_when_it_drops_the_create_placement(
+    deployment_drop_params: bool | None, request_drop_params: bool | None
+) -> None:
+    harness = make_runner(
+        router=FakeRouter(
+            deployment_drop_params=deployment_drop_params, deployment_params={"placement": {"multiRegion": "US"}}
+        )
+    )
+    request_fields: Final = {
+        "placement": {"region": "US_VIRGINIA_1"},
+        **({} if request_drop_params is None else {"drop_params": request_drop_params}),
+    }
+
+    finished = await run_fireworks_batch(harness, request_fields)
+
+    assert finished.status == "completed"
+    assert dispatched_geos(harness.router) == {"hi 1": "us", "hi 2": "us"}
 
 
 async def test_fireworks_batch_region_from_the_create_body_wins_over_the_model_config() -> None:

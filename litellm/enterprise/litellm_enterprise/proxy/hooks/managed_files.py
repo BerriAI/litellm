@@ -69,6 +69,7 @@ from litellm.llms.base_llm.managed_resources.isolation import (
 )
 from litellm.llms.vertex_ai.common_utils import GEMINI_FILES_API_URI_PREFIXES
 from litellm.llms.xai.batches.transformation import is_xai_batch_results_id
+from litellm.proxy.common_utils.token_count_log import deployment_model_id
 from litellm.proxy._types import (
     CallTypes,
     LiteLLM_ManagedFileTable,
@@ -172,14 +173,25 @@ def _decode_json_blob(blob: object) -> object:
     return json.loads(blob) if isinstance(blob, str) else blob
 
 
-def _deployment_provider(deployment: "Deployment") -> str | None:
+def _model_provider(model: str, custom_llm_provider: str | None) -> str | None:
     try:
-        return litellm.get_llm_provider(
-            model=deployment.litellm_params.model,
-            custom_llm_provider=deployment.litellm_params.custom_llm_provider,
-        )[1]
+        return litellm.get_llm_provider(model=model, custom_llm_provider=custom_llm_provider)[1]
     except Exception:  # noqa: BLE001  # a deployment whose model maps to no provider matches no provider filter
         return None
+
+
+def _deployment_provider(deployment: "Deployment") -> str | None:
+    return _model_provider(deployment.litellm_params.model, deployment.litellm_params.custom_llm_provider)
+
+
+def _model_list_entry_provider(entry: Mapping[str, object]) -> str | None:
+    match entry:
+        case {"litellm_params": {"model": str() as model, "custom_llm_provider": str() as custom_llm_provider}}:
+            return _model_provider(model, custom_llm_provider)
+        case {"litellm_params": {"model": str() as model}}:
+            return _model_provider(model, None)
+        case _:
+            return None
 
 
 def _stored_model_provider(row: "PrismaManagedObjectRow", llm_router: Router) -> str | None:
@@ -208,11 +220,10 @@ def _batch_id_prefix(model_id: str) -> str:
 
 
 def _without_other_providers_batches(provider: str, llm_router: Router) -> Mapping[str, object]:
-    registry: Final = llm_router.registry()
     other_ids: Final = tuple(
         model_id
-        for model_id in registry.names(kind="ids")
-        if (deployment := registry.deployment(model_id)) is not None and _deployment_provider(deployment) != provider
+        for entry in llm_router.registry().deployments() or ()
+        if (model_id := deployment_model_id(entry)) is not None and _model_list_entry_provider(entry) != provider
     )
     if not other_ids:
         return MappingProxyType({})

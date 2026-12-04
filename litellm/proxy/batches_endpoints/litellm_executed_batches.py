@@ -370,11 +370,40 @@ def _region_fields(source: Mapping[str, object]) -> Mapping[str, object]:
     return MappingProxyType({field: source[field] for field in _REGION_FIELDS if source.get(field) is not None})
 
 
-def _configured_region(llm_router: "Router", model: str, team_id: str | None) -> Mapping[str, object]:
-    deployment: Final = llm_router.registry().credentials(model, form="deployment", team_id=team_id)
-    if deployment is None:
-        return _NO_FIELDS
-    return _region_fields(deployment.litellm_params.model_extra or _NO_FIELDS)
+def _candidate_litellm_params(llm_router: "Router", model: str, team_id: str | None) -> Sequence[Mapping[str, object]]:
+    registry: Final = llm_router.registry()
+    named: Final = registry.deployments(
+        model, source="for_request", request={"metadata": {"user_api_key_team_id": team_id}}
+    )
+    if named:
+        return tuple(deployment["litellm_params"] for deployment in named)
+    fallback: Final = registry.credentials(model, form="deployment", team_id=team_id)
+    return () if fallback is None else (fallback.litellm_params.model_extra or _NO_FIELDS,)
+
+
+def _configured_region(
+    llm_router: "Router", model: str, team_id: str | None, drops_params: bool
+) -> Mapping[str, object]:
+    regions: Final = tuple(
+        _fireworks_region_params(_region_fields(params), drops_params)
+        for params in _candidate_litellm_params(llm_router, model, team_id)
+    )
+    if any(region != regions[0] for region in regions[1:]):
+        raise batch_error(
+            400,
+            f"The deployments of model {json.dumps(model)} run in different regions, and a batch runs every line in "
+            "one region. Send placement or inference_geo in the batch create, or give every deployment the same "
+            "placement or inference_geo in the model's config",
+        )
+    return regions[0] if regions else _NO_FIELDS
+
+
+def _fireworks_line_params(
+    llm_router: "Router", create_request: LiteLLMBatchCreateRequest, model: str, team_id: str | None
+) -> Mapping[str, object]:
+    drops_params: Final = _drops_params(create_request, configured_drop_params(llm_router, model, create_request))
+    requested: Final = _fireworks_region_params(_region_fields(create_request), drops_params)
+    return requested or _configured_region(llm_router, model, team_id, drops_params)
 
 
 def _fireworks_region_params(region: Mapping[str, object], drops_params: bool) -> Mapping[str, object]:
@@ -570,10 +599,7 @@ class LiteLLMExecutedBatchRunner:
     ) -> LiteLLMBatch:
         runs_on_fireworks: Final = provider == LlmProviders.FIREWORKS_AI.value
         line_params: Final[Mapping[str, object]] = (
-            _fireworks_region_params(
-                _region_fields(create_request) or _configured_region(self.llm_router, model, user_api_key_dict.team_id),
-                _drops_params(create_request, configured_drop_params(self.llm_router, model, create_request)),
-            )
+            _fireworks_line_params(self.llm_router, create_request, model, user_api_key_dict.team_id)
             if runs_on_fireworks
             else MappingProxyType({})
         )
