@@ -101,12 +101,18 @@ pub struct BedrockDeps {
 pub struct BedrockAdapter {
     pub(crate) deps: BedrockDeps,
     pub(crate) responses: Arc<CompatAdapter>,
+    pub(crate) sender: Arc<litellm_infra_providers_core::send::Sender>,
 }
 
 impl BedrockAdapter {
     pub fn new(deps: BedrockDeps) -> Result<BedrockAdapter, BuildError> {
         let responses = Arc::new(responses::build(&deps)?);
-        Ok(BedrockAdapter { deps, responses })
+        let sender = Arc::new(crate::transport::sender(&deps));
+        Ok(BedrockAdapter {
+            deps,
+            responses,
+            sender,
+        })
     }
 
     /// Every port the adapter serves natively: chat, messages (Claude on InvokeModel) and token

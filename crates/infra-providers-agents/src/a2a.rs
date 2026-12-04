@@ -80,7 +80,7 @@ pub struct A2aAdapter {
     ids: Arc<dyn IdGen>,
 }
 
-fn code_of(_status: u16, _body: &[u8]) -> Option<String> {
+fn code_of(_status: u16, _headers: &HeaderMap, _body: &[u8]) -> Option<String> {
     None
 }
 
