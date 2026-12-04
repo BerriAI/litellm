@@ -1138,15 +1138,15 @@ class ResetBudgetJob:
     ) -> tuple[_EndUserRow, ...]:
         """The page's customers on an expiring tier. A failed key default lookup keeps the linked
         ones, so the walk goes on to the later pages."""
-        try:
-            return self._rows_on_expiring_tiers(rows, await self._enduser_tiers(rows, cascade))
-        except Exception as e:
+        (tiers,) = await asyncio.gather(self._enduser_tiers(rows, cascade), return_exceptions=True)
+        if isinstance(tiers, BaseException):
             verbose_proxy_logger.warning(
                 "Failed to read which customers spent through a key default tier: %s. "
                 "The unlinked customers of this page keep their cached spend until it expires.",
-                e,
+                tiers,
             )
             return tuple(row for row in rows if row.budget_id is not None)
+        return self._rows_on_expiring_tiers(rows, tiers)
 
     async def _closing_windows(
         self, budgets_to_reset: Sequence[LiteLLM_BudgetTableFull], now: datetime
