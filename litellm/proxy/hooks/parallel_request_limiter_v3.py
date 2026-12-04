@@ -44,7 +44,7 @@ from litellm.constants import (
     NO_MAX_TOKENS_TPM_RESERVATION_FRACTION,
     RESPONSES_WEBSOCKET_CALL_ID_METADATA_KEY,
 )
-from litellm.exceptions import ServiceUnavailableError
+from litellm.exceptions import ServiceUnavailableError, is_stream_ttft_expiry
 from litellm.google_genai.adapters.transformation import (
     generate_content_body_to_completion,
     google_genai_config_field,
@@ -107,7 +107,6 @@ from litellm.redis.stores.rate_limits import (
     RateLimitStore,
 )
 from litellm.responses.litellm_completion_transformation.compaction_items import billable_input_since_newest_compaction
-from litellm.router_utils.cooldown_handlers import is_stream_ttft_expiry
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType
 from litellm.types.proxy.auth.customer_hierarchy import CustomerScopeAuth

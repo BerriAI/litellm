@@ -24,6 +24,7 @@ import litellm
 from litellm import Router
 from litellm._logging import verbose_router_logger
 from litellm.caching.caching import DualCache
+from litellm.exceptions import is_stream_ttft_expiry
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.hidden_params import get_hidden_params
@@ -36,7 +37,7 @@ from litellm.router_api import ChangeSet
 from litellm.router_rust.core import RustCore
 from litellm.router_rust.invoke.streaming import StreamAttempt, first_output_deadline, open_attempt_stream
 from litellm.router_rust.surface.health import logged_call
-from litellm.router_utils.cooldown_handlers import is_caller_timeout_408, is_stream_ttft_expiry
+from litellm.router_utils.cooldown_handlers import is_caller_timeout_408
 from litellm.types.integrations.custom_logger import WEBSEARCH_INTERCEPTION_PREFIX, as_converted_stream
 from litellm.types.llms.openai import AllMessageValues
 from tests._support.rust_parallel_request_limiter import PROXY_MaxParallelRequestsHandler_v3

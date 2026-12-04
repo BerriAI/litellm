@@ -26,7 +26,12 @@ from litellm.constants import (
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
     SINGLE_DEPLOYMENT_TRAFFIC_FAILURE_THRESHOLD,
 )
-from litellm.exceptions import MidStreamFallbackError, MissingMessageRoleError, UnresolvablePreviousResponseError
+from litellm.exceptions import (
+    MidStreamFallbackError,
+    MissingMessageRoleError,
+    UnresolvablePreviousResponseError,
+    is_stream_ttft_expiry,
+)
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.get_litellm_params import AWS_CREDENTIAL_KWARGS_KEYS
@@ -914,13 +919,6 @@ def cast_exception_status_to_int(exception_status: object) -> int:
     ):
         return 500
     return exception_status
-
-
-def is_stream_ttft_expiry(exception: BaseException | None) -> bool:
-    return getattr(exception, "stream_ttft_expired", None) is True or (
-        isinstance(exception, MidStreamFallbackError)
-        and getattr(exception.original_exception, "stream_ttft_expired", None) is True
-    )
 
 
 def is_deployment_stream_ttft_expiry(exception: BaseException | None) -> bool:
