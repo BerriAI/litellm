@@ -92,7 +92,13 @@ _PROVIDERS: Final = (
     _Provider("typesafe", "typesafe/jev-1.13.0", "/v1/systemone", "jev-1.13.0", _API_KEY, False, "typesafe/jev-1.13.0"),
     _Provider("nace", "nace/drex-v2.0", "/v1/systemone", "drex-v2.0", _API_KEY, False, "nace/drex-v2.0"),
     _Provider(
-        "decisionmodels", "decisionmodels/s1-fast", "/v1/systemone", "s1-fast", _API_KEY, False, "decisionmodels/s1-fast"
+        "decisionmodels",
+        "decisionmodels/s1-fast",
+        "/v1/systemone",
+        "s1-fast",
+        _API_KEY,
+        False,
+        "decisionmodels/s1-fast",
     ),
     _Provider(
         "openrouter",

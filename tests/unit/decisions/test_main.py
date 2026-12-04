@@ -6771,4 +6771,3 @@ async def test_other_decisions_providers_do_not_get_the_nace_client_header(
     )
 
     assert "x-nace-client" not in route.calls[0].request.headers
-
