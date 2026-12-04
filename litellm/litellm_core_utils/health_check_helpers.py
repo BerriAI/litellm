@@ -398,7 +398,14 @@ class HealthCheckHelpers:
                 filtered_model_params=_filter_model_params(model_params=model_params),
             ),
             "responses": lambda: litellm.aresponses(
-                **_filter_model_params(model_params=model_params),
+                **{k: v for k, v in _filter_model_params(model_params=model_params).items() if k != "max_tokens"},
+                # Responses API has no max_tokens, map the bounded probe cap to max_output_tokens.
+                # An explicit max_output_tokens (e.g. via health_check_params) wins.
+                **(
+                    {"max_output_tokens": model_params["max_tokens"]}
+                    if model_params.get("max_tokens") is not None and "max_output_tokens" not in model_params
+                    else {}
+                ),
                 input=prompt or "test",
             ),
             "anthropic_messages": lambda: litellm.anthropic_messages(

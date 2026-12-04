@@ -2239,3 +2239,56 @@ async def test_calls_after_a_health_check_still_use_the_global_model_fallbacks(
     response: Final = await litellm.acompletion(**deployment, messages=[{"role": "user", "content": "hi"}])
 
     assert response.choices[0].message.content == "ok"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("probe_params", "expected_body"),
+    (
+        ({"max_tokens": 16}, {"input": "test", "max_output_tokens": 16, "model": "gpt-5"}),
+        (
+            {"max_tokens": 16, "max_output_tokens": 32},
+            {"input": "test", "max_output_tokens": 32, "model": "gpt-5"},
+        ),
+        ({}, {"input": "test", "model": "gpt-5"}),
+    ),
+    ids=("default-cap", "explicit-max-output-tokens-wins", "no-cap-sent-when-unset"),
+)
+async def test_ahealth_check_responses_maps_max_tokens_to_max_output_tokens(
+    local_model_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    probe_params: dict[str, int],
+    expected_body: dict[str, object],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/responses").respond(
+        json={
+            "id": "resp_1",
+            "object": "response",
+            "created_at": 1,
+            "status": "completed",
+            "model": "gpt-5",
+            "output": [
+                {
+                    "type": "message",
+                    "id": "m1",
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "hi", "annotations": []}],
+                }
+            ],
+            "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+        }
+    )
+
+    result: Final = await ahealth_check(
+        {"model": "openai/gpt-5", "api_key": "sk-test", **probe_params},
+        mode="responses",
+    )
+
+    assert "error" not in result, result
+    assert upstream.called
+    sent: Final = json.loads(upstream.calls[0].request.content)
+    assert sent == expected_body, sent
