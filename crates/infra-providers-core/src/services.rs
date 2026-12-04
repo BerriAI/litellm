@@ -217,7 +217,11 @@ pub struct JobLocation {
 /// `location` on the origin of `base`: the id and every other segment is one escaped path segment
 /// that cannot change the path.
 fn job_url(base: &Url, location: &JobLocation) -> Result<Url, UpstreamError> {
-    if !location.segments.iter().all(|segment| is_plain_segment(segment)) {
+    if !location
+        .segments
+        .iter()
+        .all(|segment| is_plain_segment(segment))
+    {
         return Err(refusal(UpstreamErrorClass::BadRequest));
     }
     let mut url = base.clone();
