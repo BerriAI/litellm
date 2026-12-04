@@ -909,6 +909,7 @@ CREATE TABLE event_log (
   seq bigint NOT NULL, event_day date NOT NULL, event_id uuid NOT NULL, kind text NOT NULL,
   org_id uuid, team_id uuid, key_id uuid, metadata jsonb NOT NULL, payload_ref uuid,
   sequenced_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  enqueued_at timestamptz NOT NULL DEFAULT clock_timestamp(),   -- 取自 event_outbox.created_at，排序后 outbox 行被删除，滞后 sequenced_at - enqueued_at（adr_007 G6c）仅靠此列可读
   PRIMARY KEY (event_day, seq)
 ) PARTITION BY RANGE (event_day);
 CREATE TABLE event_log_default PARTITION OF event_log DEFAULT;

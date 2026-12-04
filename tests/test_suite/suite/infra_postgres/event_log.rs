@@ -307,6 +307,41 @@ async fn sequence_assigns_dense_seq_and_empties_outbox() {
 }
 
 #[tokio::test]
+async fn sequencing_keeps_the_outbox_insert_time_as_enqueued_at() {
+    bounded(async {
+        let h = harness("event_log_enqueued_at").await;
+        let lease = h.elect(1).await;
+        let id = h.outbox("ops", json!({"alert_type": "x"}), None).await;
+        let created = sqlx::query_scalar!(
+            r#"SELECT (extract(epoch FROM created_at) * 1000000)::bigint AS "us!"
+               FROM event_outbox WHERE event_id = $1"#,
+            id
+        )
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+
+        h.log.sequence_batch(&lease, 10).await.unwrap();
+        let row = sqlx::query!(
+            r#"SELECT (extract(epoch FROM enqueued_at) * 1000000)::bigint AS "enqueued!",
+                      (extract(epoch FROM sequenced_at) * 1000000)::bigint AS "sequenced!"
+               FROM event_log WHERE event_id = $1"#,
+            id
+        )
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            row.enqueued, created,
+            "enqueued_at is the outbox row's created_at"
+        );
+        assert_eq!(row.sequenced, t0().as_microsecond());
+        h.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn seq_stays_dense_after_a_rolled_back_batch() {
     bounded(async {
         let h = harness("event_log_rollback").await;

@@ -287,7 +287,8 @@ fn seq_of(high: u64, index: usize) -> Result<i64, EventLogError> {
 }
 
 /// Writes the survivors as `high + 1 ..` in outbox order; `sequenced_at` and `event_day` (its
-/// UTC date) come from the batch's single clock reading.
+/// UTC date) come from the batch's single clock reading, `enqueued_at` is the outbox row's own
+/// `created_at`.
 async fn insert_log(
     tx: &mut sqlx::PgConnection,
     survivors: &[&OutboxRow],
@@ -304,10 +305,10 @@ async fn insert_log(
     }
     sqlx::query!(
         r#"INSERT INTO event_log (seq, event_day, event_id, kind, org_id, team_id, key_id,
-                                  metadata, payload_ref, sequenced_at)
+                                  metadata, payload_ref, sequenced_at, enqueued_at)
            SELECT u.seq, (t.at AT TIME ZONE 'UTC')::date, o.event_id, o.kind, o.org_id, o.team_id,
                   NULLIF(u.key_id, '00000000-0000-0000-0000-000000000000'::uuid),
-                  o.metadata, o.payload_ref, t.at
+                  o.metadata, o.payload_ref, t.at, o.created_at
              FROM unnest($1::bigint[], $2::bigint[], $3::uuid[]) AS u(created_seq, seq, key_id)
              JOIN event_outbox o ON o.created_seq = u.created_seq
             CROSS JOIN (SELECT timestamptz 'epoch' + $4::bigint * interval '1 microsecond' AS at) t"#,

@@ -1,12 +1,14 @@
 #![deny(warnings)]
 #![forbid(unsafe_code)]
-//! SQL checks and seeds of the adr_007 gates (G5 `seed-async-jobs`, G9 `backlog`). The database
-//! URL is never printed.
+//! SQL checks and seeds of the adr_007 gates (G5 `seed-async-jobs`, G6c `outbox-lag`, G9
+//! `backlog`). The database URL is never printed.
 
 use std::process::ExitCode;
 
 use litellm_test_suite::async_job_seed::{SEED_JOBS_USAGE, SeedJobsArgs, run_seed_jobs};
-use litellm_test_suite::sql_checks::{BacklogArgs, USAGE, run_backlog};
+use litellm_test_suite::sql_checks::{
+    BacklogArgs, OUTBOX_LAG_USAGE, OutboxLagArgs, USAGE, run_backlog, run_outbox_lag,
+};
 
 async fn run(flags: &[String]) -> ExitCode {
     match flags.first().map(String::as_str) {
@@ -29,11 +31,32 @@ async fn run(flags: &[String]) -> ExitCode {
                 }
             }
         }
+        Some("outbox-lag") => {
+            let args = match OutboxLagArgs::parse(flags) {
+                Ok(args) => args,
+                Err(err) => {
+                    eprintln!("bench_sql_checks: {err}\n{OUTBOX_LAG_USAGE}");
+                    return ExitCode::from(2);
+                }
+            };
+            match run_outbox_lag(&args).await {
+                Ok(lag) => {
+                    print!("{}", lag.to_toml());
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("bench_sql_checks: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         _ => {
             let args = match BacklogArgs::parse(flags) {
                 Ok(args) => args,
                 Err(err) => {
-                    eprintln!("bench_sql_checks: {err}\n{USAGE}\n{SEED_JOBS_USAGE}");
+                    eprintln!(
+                        "bench_sql_checks: {err}\n{USAGE}\n{OUTBOX_LAG_USAGE}\n{SEED_JOBS_USAGE}"
+                    );
                     return ExitCode::from(2);
                 }
             };
