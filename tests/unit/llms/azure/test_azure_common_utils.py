@@ -3430,3 +3430,31 @@ async def test_azure_file_calls_with_the_same_key_each_run_with_their_own_timeou
     await litellm.afile_content(**_shared_key_file_call(api_base), timeout=7.0)
 
     assert [route.calls.last.request.extensions["timeout"]["read"] for route in (retrieve, download)] == [2.0, 7.0]
+
+
+async def test_azure_file_calls_with_many_timeouts_keep_another_resources_cached_client(
+    no_azure_api_key, respx_mock, monkeypatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    other_resource: Final = MappingProxyType(
+        {
+            "api_key": "other-key",
+            "api_base": "https://other-resource.openai.azure.com",
+            "api_version": _SHARED_KEY_FILES_API_VERSION,
+            "_is_async": True,
+        }
+    )
+    other_client: Final = BaseAzureLLM().get_azure_openai_client(**other_resource)
+    api_base: Final = "https://many-timeouts.openai.azure.com"
+    retrieve: Final = respx_mock.get(
+        f"{api_base}/openai/files/file-abc123", params={"api-version": _SHARED_KEY_FILES_API_VERSION}
+    ).respond(200, json=dict(_SHARED_KEY_FILE_JSON))
+    timeouts: Final = tuple(
+        30 + n / 1000 for n in range(litellm.in_memory_llm_clients_cache.max_size_in_memory + 1)
+    )
+
+    for timeout in timeouts:
+        await litellm.afile_retrieve(**_shared_key_file_call(api_base), timeout=timeout)
+
+    assert tuple(call.request.extensions["timeout"]["read"] for call in retrieve.calls) == timeouts
+    assert BaseAzureLLM().get_azure_openai_client(**other_resource) is other_client
