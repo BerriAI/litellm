@@ -54,7 +54,24 @@ class TestSoftBudgetAlert:
         )
 
         result = alert.get_id(user_info)
-        assert result == "team_456"
+        assert result == "team:team_456"
+
+    @pytest.mark.parametrize(
+        ("team_id", "colliding"),
+        [
+            ("tag:shared", CallInfo(spend=1.0, tag="shared", event_group=Litellm_EntityType.TAG)),
+            (
+                "model_access_group:shared",
+                CallInfo(spend=1.0, model_access_group="shared", event_group=Litellm_EntityType.MODEL_ACCESS_GROUP),
+            ),
+            ("project:shared", CallInfo(spend=1.0, project_id="shared", event_group=Litellm_EntityType.PROJECT)),
+        ],
+    )
+    def test_get_id_keeps_team_apart_from_same_named_entity(self, team_id: str, colliding: CallInfo) -> None:
+        alert = SoftBudgetAlert()
+        team = CallInfo(spend=1.0, team_id=team_id, event_group=Litellm_EntityType.TEAM)
+
+        assert alert.get_id(team) != alert.get_id(colliding)
 
     def test_get_id_returns_default_id_for_team_event_group_without_team_id(self):
         alert = SoftBudgetAlert()
