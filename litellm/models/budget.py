@@ -95,7 +95,13 @@ BudgetLimits: TypeAlias = Annotated[
 BudgetLimitList: TypeAlias = Annotated[
     list[BudgetLimit], AfterValidator(reject_budget_schedules), AfterValidator(validate_budget_limits)
 ]
-TeamBudgetLimitList: TypeAlias = Annotated[list[BudgetLimit], AfterValidator(validate_budget_limits)]
+
+
+class TeamBudgetLimit(BudgetLimit):
+    model_config = ConfigDict(frozen=True, from_attributes=True, json_schema_extra={"required": ["max_budget"]})
+
+
+TeamBudgetLimitList: TypeAlias = Annotated[list[TeamBudgetLimit], AfterValidator(validate_budget_limits)]
 
 
 def carry_budget_limit_resets(

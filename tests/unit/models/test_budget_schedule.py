@@ -386,3 +386,11 @@ def test_a_scheduled_window_documents_the_same_shape_for_requests_and_responses(
         "schedule"
     ] == {"timezone": BERLIN, "days": list(WEEKDAYS), "start": "08:00", "end": "13:00"}
 
+
+def test_team_request_schema_lets_a_scheduled_window_omit_budget_duration() -> None:
+    assert "budget_duration" in TypeAdapter(BudgetLimit).json_schema()["required"]
+    limits: Final = TypeAdapter(TeamBudgetLimitList)
+    assert limits.json_schema()["$defs"]["TeamBudgetLimit"]["required"] == ["max_budget"]
+    assert limits.validate_python([{"max_budget": 1, "schedule": WORKDAY_MORNING}])[0].schedule == (WORKDAY_MORNING)
+    with pytest.raises(ValidationError, match="budget_duration"):
+        limits.validate_python([{"max_budget": 1}])

@@ -43691,7 +43691,7 @@ export interface components {
             /** Budget Duration */
             budget_duration?: string | null;
             /** Budget Limits */
-            budget_limits?: components["schemas"]["BudgetLimit"][] | null;
+            budget_limits?: components["schemas"]["TeamBudgetLimit"][] | null;
             /** Default Estimated Output Tokens */
             default_estimated_output_tokens?: number | null;
             /** Default Estimated Output Tokens Per Model */
@@ -45297,7 +45297,7 @@ export interface components {
             /** Budget Duration */
             budget_duration?: string | null;
             /** Budget Limits */
-            budget_limits?: components["schemas"]["BudgetLimit"][] | null;
+            budget_limits?: components["schemas"]["TeamBudgetLimit"][] | null;
             /** Default Estimated Output Tokens */
             default_estimated_output_tokens?: number | null;
             /** Default Estimated Output Tokens Per Model */
@@ -52307,6 +52307,25 @@ export interface components {
             /** Updated Users */
             updated_users: components["schemas"]["LiteLLM_UserTable"][];
         };
+        /** TeamBudgetLimit */
+        TeamBudgetLimit: {
+            /**
+             * Budget Duration
+             * @description Positive duration such as '1h', '7d', '1mo' or '12mo'.
+             */
+            budget_duration?: string;
+            /** Max Budget */
+            max_budget: number;
+            /** Reset At */
+            reset_at?: string | null;
+            /** @description Recurring local wall-clock period this window applies to. Its budget_duration is derived. */
+            schedule?: components["schemas"]["BudgetSchedule"] | null;
+            /**
+             * Window Start
+             * @description Server-managed start of the current spend window.
+             */
+            window_start?: string | null;
+        };
         /** TeamCallbackDeleteResponse */
         TeamCallbackDeleteResponse: {
             data: components["schemas"]["TeamCallbackDeleteResponseData"];
@@ -54961,7 +54980,7 @@ export interface components {
             /** Budget Duration */
             budget_duration?: string | null;
             /** Budget Limits */
-            budget_limits?: components["schemas"]["BudgetLimit"][] | null;
+            budget_limits?: components["schemas"]["TeamBudgetLimit"][] | null;
             /** Default Estimated Output Tokens */
             default_estimated_output_tokens?: number | null;
             /** Default Estimated Output Tokens Per Model */
