@@ -10,9 +10,9 @@ BEGIN
     IF TG_LEVEL = 'ROW' THEN
         IF NOT (
             (TG_OP <> 'INSERT' AND OLD."param_name" IN
-                ('model_list', 'router_settings', 'environment_variables', 'general_settings', 'litellm_settings'))
+                ('router_settings', 'environment_variables', 'general_settings', 'litellm_settings'))
             OR (TG_OP <> 'DELETE' AND NEW."param_name" IN
-                ('model_list', 'router_settings', 'environment_variables', 'general_settings', 'litellm_settings'))
+                ('router_settings', 'environment_variables', 'general_settings', 'litellm_settings'))
         ) THEN
             RETURN NULL;
         END IF;

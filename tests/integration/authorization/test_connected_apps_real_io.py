@@ -382,7 +382,14 @@ async def test_connected_registry_generation_tracks_primary_rows(
         proxy_config.connected_startup_config = {
             "search_tools": [{"search_tool_name": "connected-search", "litellm_params": {"search_provider": "tavily"}}]
         }
-        router = litellm.Router(model_list=[], ignore_invalid_deployments=False)
+        router = litellm.Router(
+            model_list=[{
+                "model_name": "startup",
+                "litellm_params": {"model": "openai/startup"},
+                "model_info": {"id": "startup-file"},
+            }],
+            ignore_invalid_deployments=False,
+        )
         monkeypatch.setattr(litellm, "credential_list", litellm.credential_list)
         monkeypatch.setattr(litellm, "success_callback", [])
         monkeypatch.setattr(proxy_server, "store_model_in_db", True)
@@ -416,9 +423,14 @@ async def test_connected_registry_generation_tracks_primary_rows(
                              WHERE param_name = 'router_settings'""")
             configured = await reload_registry()
             assert configured is not None and configured != rotated
+            with psycopg.connect(database) as conn:
+                conn.execute("""INSERT INTO "LiteLLM_Config" (param_name, param_value) VALUES
+                    ('model_list', '[{"model_name":"legacy-only","litellm_params":{"model":"openai/legacy"},
+                        "model_info":{"id":"legacy-only"}}]')""")
+            assert await reload_registry() == configured
+            assert set(router.registry().names(kind="ids")) == {"startup-file", "deployment"}
             for change in (
                 """UPDATE "LiteLLM_ProxyModelTable" SET blocked = true""",
-                """INSERT INTO "LiteLLM_Config" (param_name, param_value) VALUES ('model_list', '[]')""",
                 """INSERT INTO "LiteLLM_Config" (param_name, param_value, reload_revision)
                    VALUES ('environment_variables', '{"CONNECTED_REGISTRY_TEST_ENV":"database"}', 1)""",
                 """INSERT INTO "LiteLLM_ConfigOverrides" VALUES ('future-override', '{}')""",
