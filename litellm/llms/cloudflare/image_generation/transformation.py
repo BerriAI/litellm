@@ -3,7 +3,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final, Literal
 
 import httpx
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from litellm.images.fan_out import image_request_count
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -22,6 +22,11 @@ from litellm.types.utils import ImageObject, ImageResponse
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
     from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
+
+
+_REQUEST_ONLY_PARAMS: Final = frozenset({"n", "extra_body", "extra_headers"})
+_EXTRA_BODY: Final = TypeAdapter(Mapping[str, object])
+_ERROR_BODY_LIMIT: Final = 500
 
 
 class _WorkersAIImageResult(BaseModel):
@@ -109,7 +114,11 @@ class CloudflareImageGenerationConfig(BaseImageGenerationConfig):
         litellm_params: Mapping[str, object],
         headers: Mapping[str, object],
     ) -> dict[str, object]:  # mutable-ok: inherited contract
-        return {"prompt": prompt, **{key: value for key, value in optional_params.items() if key != "n"}}
+        return {
+            "prompt": prompt,
+            **{key: value for key, value in optional_params.items() if key not in _REQUEST_ONLY_PARAMS},
+            **_EXTRA_BODY.validate_python(optional_params.get("extra_body") or {}),
+        }
 
     def transform_image_generation_response(
         self,
@@ -133,7 +142,7 @@ class CloudflareImageGenerationConfig(BaseImageGenerationConfig):
             return _WorkersAIImageResult.model_validate(unwrap_workers_ai_result(raw_response.json())).image
         except (ValueError, ValidationError) as e:
             raise self.get_error_class(
-                error_message=f"Cloudflare Workers AI returned no image: {e}",
-                status_code=raw_response.status_code,
+                error_message=f"Cloudflare Workers AI returned no image: {raw_response.text[:_ERROR_BODY_LIMIT]}",
+                status_code=raw_response.status_code if raw_response.is_error else httpx.codes.BAD_GATEWAY,
                 headers=raw_response.headers,
             ) from e

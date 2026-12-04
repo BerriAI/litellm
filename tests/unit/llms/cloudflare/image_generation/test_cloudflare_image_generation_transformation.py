@@ -54,6 +54,10 @@ def _transform(response: httpx.Response) -> ImageResponse:
         ({"size": "512x768"}, {"prompt": "a cyberpunk lizard", "width": 512, "height": 768}),
         ({"n": 2, "response_format": "b64_json"}, {"prompt": "a cyberpunk lizard"}),
         (
+            {"extra_body": {"seed": 7, "guidance": 3.5}, "extra_headers": {"x-trace": "1"}, "num_steps": 10},
+            {"prompt": "a cyberpunk lizard", "num_steps": 10, "seed": 7, "guidance": 3.5},
+        ),
+        (
             {"negative_prompt": "blurry", "guidance": 3.5, "seed": 7, "num_steps": 10},
             {"prompt": "a cyberpunk lizard", "negative_prompt": "blurry", "guidance": 3.5, "seed": 7, "num_steps": 10},
         ),
@@ -94,7 +98,9 @@ def test_url_response_format_is_rejected_because_workers_ai_only_returns_base64(
 )
 def test_url_targets_the_workers_ai_run_endpoint_of_the_model(api_base, monkeypatch):
     monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "acct-123")
-    url = _config().get_complete_url(api_base=api_base, api_key=None, model=MODEL, optional_params={}, litellm_params={})
+    url = _config().get_complete_url(
+        api_base=api_base, api_key=None, model=MODEL, optional_params={}, litellm_params={}
+    )
     assert url == f"https://api.cloudflare.com/client/v4/accounts/acct-123/ai/run/{MODEL}"
 
 
@@ -124,7 +130,12 @@ def test_missing_api_key_is_reported(monkeypatch):
 def test_json_envelope_image_is_returned_as_b64_json():
     response = httpx.Response(
         200,
-        json={"result": {"image": JPEG_B64, "usage": {"neurons": 172.8}}, "success": True, "errors": [], "messages": []},
+        json={
+            "result": {"image": JPEG_B64, "usage": {"neurons": 172.8}},
+            "success": True,
+            "errors": [],
+            "messages": [],
+        },
     )
     assert [image.b64_json for image in _transform(response).data] == [JPEG_B64]
 
@@ -143,5 +154,14 @@ def test_binary_image_body_is_base64_encoded():
     ],
 )
 def test_response_without_an_image_raises_instead_of_returning_an_empty_result(response):
-    with pytest.raises(BaseLLMException, match="returned no image"):
+    with pytest.raises(BaseLLMException, match="returned no image") as raised:
+        _transform(response)
+    assert raised.value.status_code == 502
+
+
+def test_response_without_an_image_reports_the_cloudflare_error_text():
+    response = httpx.Response(
+        200, json={"result": {}, "success": False, "errors": [{"code": 3030, "message": "prompt was flagged"}]}
+    )
+    with pytest.raises(BaseLLMException, match="prompt was flagged"):
         _transform(response)
