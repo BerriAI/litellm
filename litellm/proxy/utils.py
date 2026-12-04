@@ -91,7 +91,6 @@ from litellm.proxy._types import (
     ProxyException,
     SpendLogsMetadata,
     SpendLogsPayload,
-    StreamingCallbackError,
 )
 from litellm.proxy.auth.auth_utils import model_name_holds_a_newline
 from litellm.proxy.auth.password_policy import MIN_ALLOWED_LENGTH
@@ -106,7 +105,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
 )
 from litellm.proxy.spend_tracking.spend_log_error_logger import spend_log_error
 from litellm.responses.litellm_completion_transformation.compaction_items import messages_since_newest_compaction
-from litellm.responses.mcp.parked_stream_dispatch import held_round_spend
+from litellm.responses.mcp.parked_stream_dispatch import bill_in_flight_round, held_round_spend
 from litellm.responses.streaming_iterator import spawn_logging_task
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.proxy.model_listing import ModelInfoResponse
@@ -2043,8 +2042,7 @@ GUARDRAIL_ENDPOINT_FAILURE: Final = object()
 spend logs keep that failure although the route is not an LLM API route. A sentinel for the same reason as above."""
 
 _PROXY_ONLY_LLM_API_ERRORS: Final = (HTTPException, ProxyException, GuardrailRaisedException)
-_STREAM_ONLY_REFUSAL_ERRORS: Final = (BlockedPiiEntityError, StreamingCallbackError)
-_STREAM_REFUSAL_ERRORS: Final = (*_PROXY_ONLY_LLM_API_ERRORS, *_STREAM_ONLY_REFUSAL_ERRORS)
+_STREAM_REFUSAL_ERRORS: Final = (*_PROXY_ONLY_LLM_API_ERRORS, BlockedPiiEntityError)
 _PROXY_ONLY_ERROR_LOGGED_FIELDS: Final = frozenset(
     {"model", "messages", "input", "prompt", "user", "stream", "litellm_call_id"}
 )
@@ -4952,7 +4950,7 @@ class ProxyLogging:
 
         return (
             isinstance(original_exception, _PROXY_ONLY_LLM_API_ERRORS)
-            or (stream_refused and isinstance(original_exception, _STREAM_ONLY_REFUSAL_ERRORS))
+            or (stream_refused and isinstance(original_exception, BlockedPiiEntityError))
             or (error_type == ProxyErrorTypes.auth_error)
             or (isinstance(original_exception, ModifyResponseException) and original_exception.log_as_failure)
         )
@@ -6120,19 +6118,19 @@ class ProxyLogging:
     async def bill_stream_ended_by_proxy_error(
         request_data: Mapping[str, object], stream: object, error: Exception
     ) -> bool:
-        """Bill a stream a proxy-side refusal ended on its failure row. Returns False when a parked success dispatch
-        should still be flushed by the caller."""
+        """Bill a stream a proxy-side error ended on its failure row: a refusal moves a parked success there, and any
+        error that cut the stream mid-flight bills what streamed before the cut. Returns False when a parked success
+        dispatch should still be flushed by the caller."""
+        await bill_in_flight_round(request_data.get("litellm_logging_obj"))
         if ProxyLogging._discard_deferred_stream_logging_for_failure(request_data, error):
             return True
-        await ProxyLogging._record_cut_stream_usage_for_failure(request_data, stream, error)
+        await ProxyLogging._record_cut_stream_usage_for_failure(request_data, stream)
         return False
 
     @staticmethod
-    async def _record_cut_stream_usage_for_failure(
-        request_data: Mapping[str, object], stream: object, error: Exception
-    ) -> None:
+    async def _record_cut_stream_usage_for_failure(request_data: Mapping[str, object], stream: object) -> None:
         logging_obj: Final = request_data.get("litellm_logging_obj")
-        if not isinstance(error, _STREAM_REFUSAL_ERRORS) or not isinstance(logging_obj, Logging):
+        if not isinstance(logging_obj, Logging):
             return
         if getattr(logging_obj, "_on_deferred_stream_complete", None) is None:
             return

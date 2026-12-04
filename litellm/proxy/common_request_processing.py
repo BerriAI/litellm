@@ -236,7 +236,7 @@ from litellm.proxy.utils import (  # noqa: F401  # legacy module exports
     routes_through_apply_guardrail,
     run_hook_subscribers,
 )
-from litellm.responses.mcp.parked_stream_dispatch import in_flight_round_biller, parked_success
+from litellm.responses.mcp.parked_stream_dispatch import bill_in_flight_round, parked_success
 from litellm.responses.streaming_iterator import (
     OutlivesItsConsumer,
     partial_responses_incomplete_event_on_disconnect,
@@ -869,16 +869,6 @@ def _with_received_finish_reason(choice: Choices, received_finish_reason: str | 
     finish_reason: Final = map_finish_reason(received_finish_reason)
     ends_a_tool_call_turn: Final = finish_reason == "stop" and bool(choice.message.tool_calls)
     return choice.model_copy(update={"finish_reason": "tool_calls" if ends_a_tool_call_turn else finish_reason})
-
-
-async def _bill_in_flight_round_on_disconnect(request_data: Mapping[str, object]) -> None:
-    bill_in_flight_round: Final = in_flight_round_biller(request_data.get("litellm_logging_obj"))
-    if bill_in_flight_round is None:
-        return
-    try:
-        await bill_in_flight_round()
-    except Exception as e:  # noqa: BLE001  # disconnect billing is best-effort; never break stream teardown
-        verbose_proxy_logger.debug("Failed to bill the in-flight round after client disconnect: %s", e)
 
 
 async def _log_google_genai_stream_on_disconnect(
@@ -5924,7 +5914,7 @@ class ProxyBaseLLMRequestProcessing:
                 response, drain=recorded_client_disconnect
             )
             if recorded_client_disconnect:
-                await _bill_in_flight_round_on_disconnect(_REQUEST_FIELDS.validate_python(request_data))
+                await bill_in_flight_round(request_logging_obj)
                 deferred_stream_logging_armed: Final = _deferred_stream_logging_is_armed(request_data)
                 fire_deferred_logging: Final[Callable[[], None]] = partial(
                     ProxyLogging.fire_deferred_stream_logging, request_data

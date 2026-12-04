@@ -1954,10 +1954,9 @@ async def test_stream_auto_execute_blocked_by_a_post_call_guardrail_bills_both_r
     assert recorder.failed[0]["response_cost"] == pytest.approx(charged_once)
 
 
-@pytest.mark.asyncio
-async def test_stream_auto_execute_rejected_by_the_proxy_during_the_follow_up_bills_round_one_with_its_own_breakdown(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
-):
+async def _rejected_by_the_proxy_after(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, read: Callable[[CustomStreamWrapper], object]
+) -> _ChatRoundRecorder:
     from fastapi import HTTPException
     from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
     from litellm.proxy.utils import ProxyLogging
@@ -1965,7 +1964,7 @@ async def test_stream_auto_execute_rejected_by_the_proxy_during_the_follow_up_bi
     monkeypatch.setattr(litellm, "cost_margin_config", {"openai": {"fixed_amount": _FIXED_MARGIN}})
     _serve_chat_rounds(respx_mock, monkeypatch, (_streamed(_CHAT_ROUND_ONE), _streamed(_CHAT_ROUND_TWO)))
     recorder: Final = _ChatRoundRecorder()
-    logging_obj: Final = _chat_rounds_logging_obj(recorder, "mcp-chat-stream-rejected-mid-follow-up", stream=True)
+    logging_obj: Final = _chat_rounds_logging_obj(recorder, "mcp-chat-stream-rejected-mid-stream", stream=True)
     rejected: Final = HTTPException(status_code=400, detail="rejected by a stream hook")
 
     with _echo_tool_served():
@@ -1973,17 +1972,56 @@ async def test_stream_auto_execute_rejected_by_the_proxy_during_the_follow_up_bi
         ProxyBaseLLMRequestProcessing(data={})._arm_deferred_stream_dispatch(
             response=stream, route_type="acompletion", user_api_key_dict=MagicMock(), logging_obj=logging_obj
         )
-        await _read_until(stream, "PING")
-        assert ProxyLogging._discard_deferred_stream_logging_for_failure({"litellm_logging_obj": logging_obj}, rejected)
+        await read(stream)
+        assert await ProxyLogging.bill_stream_ended_by_proxy_error(
+            {"litellm_logging_obj": logging_obj}, stream, rejected
+        ) == (len(respx_mock.calls) == 2)
         await logging_obj.async_failure_handler(rejected, "rejected by a stream hook")
         await recorder.settled(failed=1)
+    return recorder
 
-    assert recorder.logged == ()
-    assert len(recorder.failed) == 1
+
+def _priced_on_gpt_5_6(prompt_tokens: int, completion_tokens: int) -> float:
+    return litellm.completion_cost(
+        completion_response=ModelResponse(
+            model="gpt-5.6",
+            usage=Usage(
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=prompt_tokens + completion_tokens,
+            ),
+        ),
+        model="gpt-5.6",
+        custom_llm_provider="openai",
+    )
+
+
+@pytest.mark.asyncio
+async def test_stream_auto_execute_rejected_by_the_proxy_mid_first_round_bills_what_it_streamed_on_the_failure_row(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    recorder: Final = await _rejected_by_the_proxy_after(respx_mock, monkeypatch, lambda stream: anext(aiter(stream)))
+
+    assert (len(respx_mock.calls), recorder.logged, len(recorder.failed)) == (1, (), 1)
+    failed: Final = recorder.failed[0]
+    assert (failed["prompt_tokens"] > 0, failed["completion_tokens"] > 0) == (True, True)
+    assert failed["response_cost"] == pytest.approx(
+        _priced_on_gpt_5_6(failed["prompt_tokens"], failed["completion_tokens"])
+    )
+
+
+@pytest.mark.asyncio
+async def test_stream_auto_execute_rejected_by_the_proxy_during_the_follow_up_bills_round_one_and_the_partial_answer(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    recorder: Final = await _rejected_by_the_proxy_after(
+        respx_mock, monkeypatch, lambda stream: _read_until(stream, "PING")
+    )
+
+    assert (recorder.logged, len(recorder.failed)) == ((), 1)
     failed: Final = recorder.failed[0]
     breakdown: Final = failed["cost_breakdown"]
-    assert (failed["prompt_tokens"], failed["completion_tokens"]) == (71, 19)
-    assert failed["response_cost"] == pytest.approx(_chat_round_cost(_CHAT_ROUND_ONE))
+    _assert_bills_round_one_and_the_partial_answer(failed, respx_mock)
     assert breakdown is not None
     assert breakdown["total_cost"] == pytest.approx(failed["response_cost"])
 
@@ -2270,29 +2308,20 @@ async def test_stream_auto_execute_sends_its_usage_chunk_under_the_id_of_the_row
     assert usage_chunks[0].id == chunks[0].id == recorder.logged[0]["id"] == _CHAT_ROUND_ONE["id"]
 
 
-def _assert_one_row_bills_round_one_and_the_partial_answer(
-    recorder: _ChatRoundRecorder, respx_mock: respx.MockRouter
-) -> None:
-    assert len(recorder.logged) == 1
-    row: Final = recorder.logged[0]
-    assert row["id"] == _CHAT_ROUND_ONE["id"]
+def _assert_bills_round_one_and_the_partial_answer(row: StandardLoggingPayload, respx_mock: respx.MockRouter) -> None:
     partial_prompt, partial_completion = (row["prompt_tokens"] - 71, row["completion_tokens"] - 19)
     assert partial_prompt == _prompt_tokens_the_follow_up_sent(respx_mock)
     assert partial_completion > 0
-    partial_answer: Final = litellm.completion_cost(
-        completion_response=ModelResponse(
-            model="gpt-5.6",
-            usage=Usage(
-                prompt_tokens=partial_prompt,
-                completion_tokens=partial_completion,
-                total_tokens=partial_prompt + partial_completion,
-            ),
-        ),
-        model="gpt-5.6",
-        custom_llm_provider="openai",
-    )
+    partial_answer: Final = _priced_on_gpt_5_6(partial_prompt, partial_completion)
     assert row["response_cost"] == pytest.approx(_chat_round_cost(_CHAT_ROUND_ONE) + partial_answer - _FIXED_MARGIN)
-    assert recorder.failed == ()
+
+
+def _assert_one_row_bills_round_one_and_the_partial_answer(
+    recorder: _ChatRoundRecorder, respx_mock: respx.MockRouter
+) -> None:
+    assert (len(recorder.logged), recorder.failed) == (1, ())
+    assert recorder.logged[0]["id"] == _CHAT_ROUND_ONE["id"]
+    _assert_bills_round_one_and_the_partial_answer(recorder.logged[0], respx_mock)
 
 
 @pytest.mark.asyncio

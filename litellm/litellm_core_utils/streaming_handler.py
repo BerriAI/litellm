@@ -3224,7 +3224,11 @@ class CustomStreamWrapper:
     def partial_response(self) -> "ModelResponse | TextCompletionResponse | None":
         partial: Final = (
             litellm.stream_chunk_builder(
-                chunks=self.chunks,
+                chunks=(
+                    [chunk.model_copy(update={"usage": None}) for chunk in self.chunks]
+                    if self.custom_llm_provider == "cached_response"
+                    else self.chunks
+                ),
                 messages=self.messages if isinstance(self.messages, list) else None,
                 logging_obj=self.logging_obj,
                 count_prompt_tokens=self.count_prompt_tokens,
