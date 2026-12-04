@@ -6,6 +6,7 @@ import type { DailyActivityAggregatedResponse } from "@/components/UsagePage/dai
 import { EMPTY_DAILY_ACTIVITY_METADATA } from "@/components/UsagePage/dailyActivityApi";
 import { all_admin_roles } from "@/utils/roles";
 import { LiteAdminFrame } from "@/components/liteadmin/LiteAdmin";
+import { WrappedProvider } from "@/components/Wrapped/Wrapped";
 import HomePage from "./HomePage";
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push: vi.fn() }) }));
 
@@ -143,6 +144,29 @@ describe("HomePage", () => {
     auth.isViewOnly = true;
     renderHome();
     expect(screen.queryByRole("link", { name: /create new virtual key/i })).not.toBeInTheDocument();
+  });
+
+  it("offers proxy admins a Wrapped recap from a card on Home", async () => {
+    vi.stubGlobal("fetch", (input: RequestInfo | URL) => {
+      const path = new URL(requestUrl(input), "http://proxy.test").pathname;
+      if (path === "/management/v1/users/me") {
+        return Promise.resolve(Response.json({ user_id: "u1", user_role: "proxy_admin" }));
+      }
+      if (path === "/health/readiness/details") {
+        return Promise.resolve(Response.json({ db: "connected", litellm_version: "1.103.0" }));
+      }
+      return fakeFetch(input);
+    });
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <WrappedProvider accessToken="<API_KEY>">
+          <HomePage />
+        </WrappedProvider>
+      </QueryClientProvider>,
+    );
+
+    const card = await screen.findByRole("region", { name: "LiteLLM Wrapped" });
+    expect(within(card).getByRole("button", { name: "Open Wrapped" })).toBeEnabled();
   });
 
   it("keeps Home focused on usage without an embedded Aria composer", async () => {

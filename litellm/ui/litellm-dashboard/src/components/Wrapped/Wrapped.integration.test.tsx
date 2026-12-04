@@ -2,7 +2,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NotificationsBellView } from "@/components/Navbar/NotificationsBell/NotificationsBell";
 import { renderWithProviders, screen, testQueryClient, waitFor, within } from "../../../tests/test-utils";
-import { WrappedBanner, WrappedButton, WrappedProvider, type WrappedStatus } from "./Wrapped";
+import { WrappedBanner, WrappedHomeCard, WrappedProvider, type WrappedStatus } from "./Wrapped";
 import type { WrappedSummary } from "./WrappedDialog";
 
 const summary: WrappedSummary = {
@@ -48,7 +48,7 @@ function dashboard() {
   return (
     <WrappedProvider accessToken="<API_KEY>">
       <NotificationsBellView currentVersion={undefined} latestRelease={undefined} />
-      <WrappedButton />
+      <WrappedHomeCard />
       <WrappedBanner />
     </WrappedProvider>
   );
@@ -56,6 +56,9 @@ function dashboard() {
 
 const dialogName = "Your gateway’s 2026, wrapped.";
 const announcementName = "See your 2026 Wrapped";
+const homeCardName = "LiteLLM Wrapped";
+const homeCardButton = async () =>
+  within(await screen.findByRole("region", { name: homeCardName })).getByRole("button", { name: "Open Wrapped" });
 
 describe("LiteLLM Wrapped", () => {
   beforeEach(() => {
@@ -99,7 +102,7 @@ describe("LiteLLM Wrapped", () => {
 
     testQueryClient.clear();
     const second = renderWithProviders(dashboard());
-    const reopen = await screen.findByRole("button", { name: "LiteLLM Wrapped" });
+    const reopen = await homeCardButton();
     expect(screen.queryByRole("dialog", { name: dialogName })).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Notifications, 1 unread" }));
     const readAnnouncement = within(screen.getByRole("article", { name: announcementName }));
@@ -134,7 +137,7 @@ describe("LiteLLM Wrapped", () => {
     await user.click(within(dialog).getByRole("button", { name: "Close" }));
     expect(screen.queryByRole("region", { name: announcementName })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Notifications, 1 unread" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "LiteLLM Wrapped" })).toBeEnabled();
+    expect(await homeCardButton()).toBeEnabled();
   });
 
   it("dismisses the Usage banner without opening the recap and remembers it for that version", async () => {
@@ -151,7 +154,7 @@ describe("LiteLLM Wrapped", () => {
 
     testQueryClient.clear();
     const second = renderWithProviders(dashboard());
-    expect(await screen.findByRole("button", { name: "LiteLLM Wrapped" })).toBeEnabled();
+    expect(await homeCardButton()).toBeEnabled();
     expect(screen.queryByRole("region", { name: announcementName })).not.toBeInTheDocument();
     second.unmount();
 
@@ -166,7 +169,7 @@ describe("LiteLLM Wrapped", () => {
     renderWithProviders(dashboard());
 
     await waitFor(() => expect(currentUser).toHaveBeenCalledOnce());
-    expect(screen.queryByRole("button", { name: "LiteLLM Wrapped" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: homeCardName })).not.toBeInTheDocument();
     expect(screen.queryByRole("region", { name: announcementName })).not.toBeInTheDocument();
     expect(wrapped).not.toHaveBeenCalled();
   });
@@ -191,7 +194,7 @@ describe("LiteLLM Wrapped", () => {
     const user = userEvent.setup();
     renderWithProviders(dashboard());
 
-    await user.click(await screen.findByRole("button", { name: "LiteLLM Wrapped" }));
+    await user.click(await homeCardButton());
     const dialog = await screen.findByRole("dialog", { name: dialogName });
     expect(await within(dialog).findByText("No usage recorded for this year yet.")).toBeInTheDocument();
     expect(within(dialog).queryByRole("button", { name: "Download PNG" })).not.toBeInTheDocument();
@@ -202,7 +205,7 @@ describe("LiteLLM Wrapped", () => {
     const user = userEvent.setup();
     renderWithProviders(dashboard());
 
-    await user.click(await screen.findByRole("button", { name: "LiteLLM Wrapped" }));
+    await user.click(await homeCardButton());
     expect(await screen.findByText("Recap unavailable")).toBeInTheDocument();
   });
 
@@ -213,7 +216,7 @@ describe("LiteLLM Wrapped", () => {
     const { wrapped } = proxy({ usage: { status: "preparing" } });
     renderWithProviders(dashboard());
 
-    await user.click(await screen.findByRole("button", { name: "LiteLLM Wrapped" }));
+    await user.click(await homeCardButton());
     const dialog = await screen.findByRole("dialog", { name: dialogName });
     expect(within(dialog).getByText("Preparing your recap")).toBeInTheDocument();
     await waitFor(() => expect(wrapped).toHaveBeenCalledOnce());
@@ -225,7 +228,7 @@ describe("LiteLLM Wrapped", () => {
     expect(wrapped).toHaveBeenCalledTimes(2);
 
     wrapped.mockImplementation(() => Response.json(summary));
-    await user.click(screen.getByRole("button", { name: "LiteLLM Wrapped" }));
+    await user.click(await homeCardButton());
     expect(await screen.findByText("custom-model")).toBeInTheDocument();
   });
 });

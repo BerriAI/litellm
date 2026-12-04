@@ -10,6 +10,7 @@ import { useLatestReleaseInfo } from "@/app/(dashboard)/hooks/latestRelease/useL
 import { markAnnouncementRead, useAnnouncementRead } from "@/app/(dashboard)/hooks/useAnnouncementRead";
 import { getProxyBaseUrl } from "@/components/networking";
 import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { useWorker } from "@/hooks/useWorker";
 import { backgroundFetchClient } from "@/lib/http/api";
@@ -26,14 +27,29 @@ export function useWrappedAnnouncement() {
   return useContext(WrappedContext);
 }
 
-export function WrappedButton() {
+export function WrappedHomeCard() {
   const announcement = useWrappedAnnouncement();
   const { t } = useTranslation();
   if (!announcement) return null;
   return (
-    <Button variant="outline" onClick={announcement.open}>
-      {t("usage.wrapped.open")}
-    </Button>
+    <section aria-labelledby="home-wrapped-title">
+      <Card size="sm" className="flex-col gap-4 px-4 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex items-center gap-3">
+          <span className="grid size-9 shrink-0 place-items-center rounded-md bg-muted">
+            <Image src={monogram} alt="" width={24} height={24} unoptimized />
+          </span>
+          <div>
+            <h2 id="home-wrapped-title" className="text-base font-semibold">
+              {t("usage.wrapped.open")}
+            </h2>
+            <p className="text-sm text-muted-foreground">{t("usage.wrapped.banner.description")}</p>
+          </div>
+        </div>
+        <Button variant="outline" className="shrink-0 self-start sm:self-auto" onClick={announcement.open}>
+          {t("usage.wrapped.banner.open")}
+        </Button>
+      </Card>
+    </section>
   );
 }
 
