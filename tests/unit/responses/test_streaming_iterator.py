@@ -590,8 +590,9 @@ class _LocalSseUpstream:
             connection.sendall(self._response)
             if not self._ends_body:
                 break
-        while connection.recv(65536):
-            pass
+        with suppress(BrokenPipeError, ConnectionResetError):
+            while connection.recv(65536):
+                pass
         self.closed_by_client.set()
 
 
