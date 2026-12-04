@@ -917,7 +917,7 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 
 ### Task 34: E1 prompt 渲染与 REST 批（7 个）
 
-**状态（2026-11-21，E-P5T34-1 至 E-P5T34-5，已回写设计）**：已实现 petals、replicate、triton（只 text completion 的 generate）、nlp_cloud、predibase（后两者按第三方证据）与 bytez（改为 compat 纯配置 spec，鉴权为原始密钥，见设计回写①）。scaledown 的 chat 不实现：厂商只文档了 `/compress/raw/`，没有 chat 端点，压缩留给 P8。triton 的 `infer` 与 embeddings 不实现（后端参数名与张量名没有文档）。与计划的偏差：文件是 `src/{prompt.rs, rest.rs, petals.rs, replicate.rs, triton.rs, nlp_cloud.rs, predibase.rs}`（`bytez.rs` 改为 `specs/bytez.toml`，`scaledown.rs` 不建），测试在 `p5_e1.rs`（bytez 在 `p5_c1.rs`），`petals_library_mode_is_not_applicable` 不写（库模式没有代码路径，台账 `note` 对 compat 与 native 行必须为空，所以只在设计 A.1 行记为不适用）。
+**状态（2026-11-21，E-P5T34-1 至 E-P5T34-5，已回写设计）**：已实现 petals、replicate、triton（只 text completion 的 generate）、nlp_cloud、predibase（后两者按第三方证据）与 bytez（改为 compat 纯配置 spec，鉴权为原始密钥，见设计回写①）。scaledown 的 chat 不实现：厂商只文档了 `/compress/raw/`，没有 chat 端点，压缩留给 P8。[用户裁定 2026-12-04：按 Python 参考做原生适配器，覆盖本句] scaledown 已由 `crates/infra-providers-native/src/scaledown.rs` 实现（chat 按模型名映射到五个原生操作，每模型参数白名单，extract schema 上限，input token 价与显式 0.0 output 价，不提供流式），测试在 `tests/test_suite/suite/infra_providers/scaledown.rs`，设计 E-P5T34 回写②同步。triton 的 `infer` 与 embeddings 不实现（后端参数名与张量名没有文档）。与计划的偏差：文件是 `src/{prompt.rs, rest.rs, petals.rs, replicate.rs, triton.rs, nlp_cloud.rs, predibase.rs}`（`bytez.rs` 改为 `specs/bytez.toml`，`scaledown.rs` 不建），测试在 `p5_e1.rs`（bytez 在 `p5_c1.rs`），`petals_library_mode_is_not_applicable` 不写（库模式没有代码路径，台账 `note` 对 compat 与 native 行必须为空，所以只在设计 A.1 行记为不适用）。
 
 **Files:**
 - Create: `crates/infra-providers-native/src/{bytez.rs, nlp_cloud.rs, petals.rs, predibase.rs, replicate.rs, scaledown.rs, triton.rs}`

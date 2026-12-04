@@ -42,7 +42,7 @@ const CHAT: &str = "/v1/chat/completions";
 const GROUP: &str = "chat-main";
 pub(crate) const DEFAULT_UPSTREAM_MODEL: &str = "mistral-small-latest";
 pub(crate) const UPSTREAM_KEY: &str = "sk-upstream-test-credential";
-const NATIVE_PROVIDERS: [&str; 29] = [
+const NATIVE_PROVIDERS: [&str; 30] = [
     "a2a",
     "ollama",
     "anthropic",
@@ -68,6 +68,7 @@ const NATIVE_PROVIDERS: [&str; 29] = [
     "watsonx_text",
     "gigachat",
     "reducto",
+    "scaledown",
     "sagemaker_chat",
     "sagemaker_nova",
     "pg_vector",
