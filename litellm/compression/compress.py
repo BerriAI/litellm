@@ -302,15 +302,16 @@ def _truncate_within_budget(
     attempts_left: int,
 ) -> _Truncation | None:
     message: Final = truncate_message(original_message, max_chars=max_chars)
-    tokens: Final = token_counter(model=model, text=_content_to_text(message.get("content", "")))
+    tokens: Final = token_counter(model=model, messages=[message])
     if tokens <= budget:
         return _Truncation(index=index, message=message, tokens=tokens)
     if attempts_left <= 1:
         return None
+    text_tokens: Final = token_counter(model=model, text=_content_to_text(message.get("content", "")))
     return _truncate_within_budget(
         original_message,
         index=index,
-        max_chars=_chars_for_budget(budget, chars=max_chars, tokens=tokens),
+        max_chars=_chars_for_budget(budget - (tokens - text_tokens), chars=max_chars, tokens=text_tokens),
         budget=budget,
         model=model,
         attempts_left=attempts_left - 1,

@@ -479,7 +479,7 @@ def test_compress_anthropic_drops_irrelevant_tool_exchange_span(monkeypatch):
 
     def fake_token_counter(model, messages=None, text=None):
         if messages is not None:
-            return 1000
+            return sum(fake_token_counter(model, text=str(message["content"])) for message in messages)
         if text is None:
             return 0
         if "final query" in text:
