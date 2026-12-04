@@ -11,7 +11,7 @@ import pytest
 from litellm.google_genai.adapters.transformation import GoogleGenAIAdapter
 from litellm.google_genai.main import agenerate_content
 from litellm.types.router import GenericLiteLLMParams
-from tests.unit.llms.anthropic_google_cloud.gateway import MESSAGES_URL, PROJECT, WORKSPACE, Gateway
+from tests.unit.llms.anthropic_google_cloud.gateway import GOOGLE_TOKEN, MESSAGES_URL, PROJECT, WORKSPACE, Gateway
 
 
 
@@ -957,7 +957,7 @@ async def test_a_gemini_request_reaches_the_workspace_its_claude_on_google_cloud
     completion_request: Final = GoogleGenAIAdapter().translate_generate_content_to_completion(
         model="anthropic_google_cloud/claude-opus-5-5",
         contents=[{"role": "user", "parts": [{"text": "hi"}]}],
-        litellm_params=GenericLiteLLMParams(api_key="ya29.explicit", vertex_project=PROJECT, workspace_id=WORKSPACE),
+        litellm_params=GenericLiteLLMParams(api_key=GOOGLE_TOKEN, vertex_project=PROJECT, workspace_id=WORKSPACE),
     )
 
     await litellm.acompletion(**completion_request, client=gateway.async_client())

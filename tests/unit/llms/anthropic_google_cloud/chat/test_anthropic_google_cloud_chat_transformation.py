@@ -8,10 +8,13 @@ import pytest
 import litellm
 from litellm.llms.anthropic_google_cloud.chat.transformation import AnthropicGoogleCloudConfig
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
+from litellm.types.llms.anthropic import ANTHROPIC_OAUTH_TOKEN_PREFIX
 from litellm.types.llms.vertex_ai import VertexPartnerProvider
 from litellm.types.utils import ChatCompletionDeltaToolCall
 from tests.unit.llms.anthropic_google_cloud.gateway import (
+    GOOGLE_TOKEN,
     MESSAGES_URL,
+    MINTED_TOKEN,
     PROJECT,
     WORKSPACE,
     Gateway,
@@ -21,7 +24,6 @@ from tests.unit.llms.anthropic_google_cloud.gateway import (
 
 MODEL: Final = "anthropic_google_cloud/claude-opus-5-5"
 HELLO: Final = [{"role": "user", "content": "hi"}]
-GOOGLE_TOKEN: Final = "ya29.explicit"
 WEATHER_TOOL: Final = {
     "type": "function",
     "function": {
@@ -34,7 +36,7 @@ WEATHER_TOOL: Final = {
 
 @pytest.fixture(autouse=True)
 def first_party_key_in_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-must-never-be-sent")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "<ANTHROPIC_API_KEY>")
     monkeypatch.delenv("ANTHROPIC_GOOGLE_CLOUD_WORKSPACE_ID", raising=False)
     monkeypatch.delenv("ANTHROPIC_GOOGLE_CLOUD_PROJECT", raising=False)
     monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
@@ -173,10 +175,13 @@ def test_a_missing_workspace_names_both_ways_to_set_it() -> None:
 
 
 def test_without_an_api_key_the_minted_google_token_replaces_every_anthropic_credential() -> None:
-    config: Final = AnthropicGoogleCloudConfig(token_source=GoogleTokens(token="ya29.minted"))
+    config: Final = AnthropicGoogleCloudConfig(token_source=GoogleTokens(token=MINTED_TOKEN))
 
     headers: Final = config.validate_environment(
-        headers={"x-api-key": "sk-ant-from-the-client", "Authorization": "Bearer sk-ant-oat01-client"},
+        headers={
+            "x-api-key": "<CLIENT_ANTHROPIC_API_KEY>",
+            "Authorization": f"Bearer {ANTHROPIC_OAUTH_TOKEN_PREFIX}01-client",
+        },
         model="claude-opus-5-5",
         messages=[{"role": "user", "content": "hi"}],
         optional_params={"workspace_id": WORKSPACE},
@@ -185,7 +190,7 @@ def test_without_an_api_key_the_minted_google_token_replaces_every_anthropic_cre
     )
 
     assert {name.lower(): value for name, value in headers.items() if name.lower() in ("authorization", "x-api-key")} == {
-        "authorization": "Bearer ya29.minted"
+        "authorization": f"Bearer {MINTED_TOKEN}"
     }
 
 
@@ -211,7 +216,7 @@ def test_a_completion_costs_what_the_first_party_api_charges(
     first_party: Final = litellm.completion(
         model="anthropic/claude-opus-5-5",
         messages=HELLO,
-        api_key="sk-ant-first-party",
+        api_key="<ANTHROPIC_API_KEY>",
         client=Gateway(reply=reply).sync_client(),
     )
 
