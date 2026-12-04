@@ -1,6 +1,8 @@
 //! The unified check input (§8.20.1) and the scan scope that bounds what a driver sees.
 
 use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -44,12 +46,60 @@ pub struct UnscannableRef {
     pub kind: String,
 }
 
-/// Image metadata only; the bytes never reach a driver through this type.
+/// The bytes of an image the request carries inline (a base64 `data:` URL, an Anthropic base64
+/// source, Gemini `inlineData`). `Debug` prints the size only, so the bytes reach no log.
+#[derive(Clone, PartialEq, Eq)]
+pub struct InlineImage {
+    media_type: String,
+    base64: Arc<str>,
+}
+
+impl InlineImage {
+    /// `None` unless `media_type` is an `image/` type and there is a payload.
+    pub fn new(media_type: &str, base64: &str) -> Option<InlineImage> {
+        let media_type = media_type.trim().to_ascii_lowercase();
+        let usable = media_type.starts_with("image/")
+            && media_type
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && b != b';' && b != b',');
+        (usable && !base64.is_empty()).then(|| InlineImage {
+            media_type,
+            base64: Arc::from(base64),
+        })
+    }
+
+    pub fn media_type(&self) -> &str {
+        &self.media_type
+    }
+
+    pub fn base64(&self) -> &str {
+        &self.base64
+    }
+
+    /// The image as a `data:` URL, which is how chat models take an inline image.
+    pub fn data_url(&self) -> String {
+        format!("data:{};base64,{}", self.media_type, self.base64)
+    }
+}
+
+impl fmt::Debug for InlineImage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InlineImage")
+            .field("media_type", &self.media_type)
+            .field("base64_chars", &self.base64.len())
+            .finish()
+    }
+}
+
+/// An image of the request. `content` is `None` when the view cannot read the bytes (a URL, a
+/// provider file id, a payload that is not base64): a driver that has to look at the image
+/// treats that as unreadable and fails closed, never as clean.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageRef {
     pub path: TextPath,
     pub media_type: Option<String>,
     pub size_bytes: Option<u64>,
+    pub content: Option<InlineImage>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

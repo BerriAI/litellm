@@ -124,6 +124,7 @@ fn full_input() -> GuardrailInput {
             path: TextPath::new("/messages/0/content/1"),
             media_type: Some("image/png".to_owned()),
             size_bytes: Some(2048),
+            content: None,
         }],
         tools: vec![ToolDef {
             name: "lookup".to_owned(),

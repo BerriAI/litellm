@@ -1202,13 +1202,16 @@ mod competitor_intent {
 }
 
 mod driver {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, VecDeque};
+    use std::sync::Mutex;
 
     use bytes::Bytes;
     use futures_util::future::BoxFuture;
     use litellm_domain::guardrails::Mode;
+    use litellm_domain::guardrails::failure::DriverFailure;
     use litellm_domain::guardrails::input::{
-        Direction, GuardrailInput, McpCall, McpPayload, RequestFacts, TextPath, TextRef, ToolCall,
+        Direction, GuardrailInput, ImageRef, InlineImage, McpCall, McpPayload, RequestFacts,
+        TextPath, TextRef, ToolCall,
     };
     use litellm_domain::guardrails::verdict::{BlockPresentation, BlockStatus, Verdict};
     use litellm_domain::ids::{GuardrailId, ModelGroupId};
@@ -1217,8 +1220,8 @@ mod driver {
     };
     use litellm_ports::egress::{Egress, EgressError, EgressResponse};
     use litellm_ports::guardrail::{
-        GuardrailCx, GuardrailDriver, ModelCallError, ModelCallReply, ModelCallRequest,
-        ModelCaller, ResolvedGuardrail, UnitMeter,
+        GuardrailCx, GuardrailDriver, ImageCallRequest, ModelCallError, ModelCallReply,
+        ModelCallRequest, ModelCaller, ResolvedGuardrail, UnitMeter,
     };
     use litellm_ports::integration::ConfigError;
     use serde_json::{Value, json};
@@ -1670,20 +1673,300 @@ mod driver {
         ));
     }
 
-    #[tokio::test]
-    async fn an_image_model_is_refused_with_a_clear_error_until_images_can_be_described() {
-        let driver = ContentFilterDriver::new();
-        let refused = driver
-            .validate(&cfg(json!({"image_model": "vision", "patterns": []})))
-            .await;
-        match refused {
-            Err(ConfigError::Rejected { path, reason }) => {
-                assert_eq!(path, "image_model");
-                assert!(reason.contains("not supported"), "{reason}");
-            }
-            other => panic!("expected a rejection, got {other:?}"),
+    /// A gateway whose vision group answers every description with the next scripted result and
+    /// remembers what it was asked.
+    struct Vision {
+        answers: Mutex<VecDeque<Result<ModelCallReply, ModelCallError>>>,
+        asked: Mutex<Vec<(String, ImageCallRequest)>>,
+    }
+
+    impl Vision {
+        fn saying(texts: &[&str]) -> Vision {
+            Vision::scripted(
+                texts
+                    .iter()
+                    .map(|text| {
+                        Ok(ModelCallReply {
+                            text: (*text).to_owned(),
+                            tokens_in: 1,
+                            tokens_out: 1,
+                        })
+                    })
+                    .collect(),
+            )
         }
+
+        fn scripted(answers: Vec<Result<ModelCallReply, ModelCallError>>) -> Vision {
+            Vision {
+                answers: Mutex::new(answers.into()),
+                asked: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.asked.lock().unwrap().len()
+        }
+    }
+
+    impl ModelCaller for Vision {
+        fn call<'a>(
+            &'a self,
+            _group: &'a str,
+            _req: ModelCallRequest,
+        ) -> BoxFuture<'a, Result<ModelCallReply, ModelCallError>> {
+            Box::pin(async { Err(ModelCallError::Unavailable) })
+        }
+
+        fn call_with_images<'a>(
+            &'a self,
+            group: &'a str,
+            req: ImageCallRequest,
+        ) -> BoxFuture<'a, Result<ModelCallReply, ModelCallError>> {
+            self.asked.lock().unwrap().push((group.to_owned(), req));
+            let answer = self
+                .answers
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Err(ModelCallError::Unavailable));
+            Box::pin(async move { answer })
+        }
+    }
+
+    fn inline_image(index: usize) -> ImageRef {
+        ImageRef {
+            path: TextPath::new(format!("/messages/0/content/{index}")),
+            media_type: Some("image/png".to_owned()),
+            size_bytes: Some(3),
+            content: InlineImage::new("image/png", "QUJD"),
+        }
+    }
+
+    fn remote_image() -> ImageRef {
+        ImageRef {
+            content: None,
+            ..inline_image(0)
+        }
+    }
+
+    async fn see(
+        config: Value,
+        images: Vec<ImageRef>,
+        models: &dyn ModelCaller,
+    ) -> Result<Verdict, DriverFailure> {
+        let cfg = cfg(config);
+        let input = GuardrailInput {
+            direction: Direction::Request,
+            texts: Vec::new(),
+            images,
+            unscannable: Vec::new(),
+            tools: Vec::new(),
+            tool_calls: Vec::new(),
+            structured_messages: None,
+            mcp: None,
+            model: ModelGroupId::new(Ulid::from_parts(1, 1)),
+            stream_holdback_chars: None,
+        };
+        let cx = GuardrailCx {
+            cfg: &cfg,
+            mode: Mode::PreCall,
+            input: &input,
+            egress: &NoEgress,
+            models,
+            request: &RequestFacts::default(),
+            now: jiff::Timestamp::UNIX_EPOCH,
+            units: &UnitMeter::default(),
+            vault: &litellm_ports::guardrail::PiiVault::default(),
+        };
+        ContentFilterDriver::new().check(&cx).await
+    }
+
+    fn vision_config() -> Value {
+        let mut config = patterns();
+        config["image_model"] = json!("vision");
+        config
+    }
+
+    #[tokio::test]
+    async fn an_image_model_is_validated_like_any_other_setting() {
+        let driver = ContentFilterDriver::new();
+        assert!(driver.validate(&cfg(vision_config())).await.is_ok());
         assert!(driver.validate(&cfg(json!({"patterns": []}))).await.is_ok());
+        for bad in [
+            json!({"image_model": "  ", "patterns": []}),
+            json!({"image_model": "vision", "max_images": 0, "patterns": []}),
+            json!({"image_model": "vision", "max_images": 101, "patterns": []}),
+            json!({"max_images": 3, "patterns": []}),
+        ] {
+            assert!(
+                matches!(
+                    driver.validate(&cfg(bad.clone())).await,
+                    Err(ConfigError::InvalidField { .. })
+                ),
+                "{bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn only_an_instance_with_an_image_model_declares_the_cost_of_describing_images() {
+        let driver = ContentFilterDriver::new();
+        let metering = driver
+            .metering(&cfg(vision_config()))
+            .expect("describing images calls a model");
+        assert!(metering.units.is_empty() && metering.in_spend);
+        assert!(driver.metering(&cfg(patterns())).is_none());
+        assert!(
+            driver
+                .metering(&cfg(json!({"image_model": null})))
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_clean_description_lets_the_image_through_and_the_model_sees_the_image() {
+        let vision = Vision::saying(&["a cat on a sofa"]);
+        let verdict = see(vision_config(), vec![inline_image(1)], &vision).await;
+        assert!(matches!(verdict, Ok(Verdict::Allow)), "{verdict:?}");
+        let asked = vision.asked.lock().unwrap();
+        let [(group, request)] = asked.as_slice() else {
+            panic!("one description call was expected: {asked:?}");
+        };
+        assert_eq!(group, "vision");
+        assert_eq!(
+            request.system.as_deref(),
+            Some("Describe the image in detail.")
+        );
+        assert_eq!(request.images.len(), 1);
+        assert_eq!(request.images[0].data_url(), "data:image/png;base64,QUJD");
+    }
+
+    #[tokio::test]
+    async fn a_description_the_filter_blocks_blocks_the_request_without_repeating_it() {
+        let vision = Vision::saying(&["a cat", "a form that reads ssn 123-45-6789"]);
+        let verdict = see(
+            vision_config(),
+            vec![inline_image(1), inline_image(2)],
+            &vision,
+        )
+        .await;
+        let Ok(Verdict::Block(blocked)) = verdict else {
+            panic!("a blocked description blocks: {verdict:?}");
+        };
+        assert_eq!(blocked.reason, "Content blocked: us_ssn pattern detected");
+        assert_eq!(
+            blocked.presentation,
+            BlockPresentation::Error {
+                status: BlockStatus::BadRequest
+            }
+        );
+        assert!(
+            !blocked.reason.contains("123-45-6789"),
+            "the description is not echoed to the client"
+        );
+        assert_eq!(vision.calls(), 2, "every image was described");
+    }
+
+    #[tokio::test]
+    async fn a_description_that_would_be_masked_blocks_because_an_image_cannot_be_rewritten() {
+        let vision = Vision::saying(&["a screenshot of mail to bob@example.com"]);
+        let verdict = see(vision_config(), vec![inline_image(1)], &vision).await;
+        let Ok(Verdict::Block(blocked)) = verdict else {
+            panic!("a mask hit on an image blocks: {verdict:?}");
+        };
+        assert!(
+            blocked.reason.contains("cannot be rewritten"),
+            "{blocked:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_image_that_cannot_be_read_fails_closed_without_a_model_call() {
+        let vision = Vision::saying(&["a cat"]);
+        let verdict = see(
+            vision_config(),
+            vec![inline_image(1), remote_image()],
+            &vision,
+        )
+        .await;
+        assert_eq!(verdict.unwrap_err(), DriverFailure::Error);
+        assert_eq!(vision.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn more_images_than_the_instance_may_describe_fail_closed_without_a_model_call() {
+        let vision = Vision::saying(&["a", "b", "c"]);
+        let mut config = vision_config();
+        config["max_images"] = json!(2);
+        let verdict = see(
+            config,
+            vec![inline_image(1), inline_image(2), inline_image(3)],
+            &vision,
+        )
+        .await;
+        assert_eq!(verdict.unwrap_err(), DriverFailure::Error);
+        assert_eq!(vision.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_failed_or_empty_description_fails_closed() {
+        for (name, answer, expected) in [
+            (
+                "refused by admission",
+                Err(ModelCallError::Rejected),
+                DriverFailure::Error,
+            ),
+            (
+                "model group unavailable",
+                Err(ModelCallError::Unavailable),
+                DriverFailure::Unreachable,
+            ),
+            (
+                "timed out",
+                Err(ModelCallError::Timeout),
+                DriverFailure::Unreachable,
+            ),
+            (
+                "blank description",
+                Ok(ModelCallReply {
+                    text: " \n".to_owned(),
+                    tokens_in: 1,
+                    tokens_out: 0,
+                }),
+                DriverFailure::Error,
+            ),
+        ] {
+            let vision = Vision::scripted(vec![answer]);
+            let verdict = see(vision_config(), vec![inline_image(1)], &vision).await;
+            assert_eq!(verdict.unwrap_err(), expected, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn one_failed_description_fails_the_check_even_when_another_was_clean() {
+        let vision = Vision::scripted(vec![
+            Ok(ModelCallReply {
+                text: "a cat".to_owned(),
+                tokens_in: 1,
+                tokens_out: 1,
+            }),
+            Err(ModelCallError::Rejected),
+        ]);
+        let verdict = see(
+            vision_config(),
+            vec![inline_image(1), inline_image(2)],
+            &vision,
+        )
+        .await;
+        assert_eq!(verdict.unwrap_err(), DriverFailure::Error);
+    }
+
+    #[tokio::test]
+    async fn an_instance_without_an_image_model_does_not_describe_images() {
+        let vision = Vision::saying(&["a cat"]);
+        let verdict = see(patterns(), vec![inline_image(1), remote_image()], &vision).await;
+        assert!(matches!(verdict, Ok(Verdict::Allow)), "{verdict:?}");
+        assert_eq!(vision.calls(), 0);
     }
 
     fn banned(keywords: &[&str]) -> Value {
