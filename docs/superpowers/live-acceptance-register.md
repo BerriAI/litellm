@@ -494,7 +494,7 @@ P4 协议示例缺口（本表第 2.6 节补-e）中 images、audio、OCR 的请
 
 ## 26. P3 Task 41 至 43 登记（路由、流式、缓存、批次与 SDK 流式契约）
 
-代码与用例已写全。缺录制样本或 SDK 环境时 skip 并写入 `skipped.tsv`，验收行保持"实现中"。录制样本放 `tests/test_suite/fixtures/replay/<provider>/<family>/<mode>/`，批次流程见该目录 README。录制到位后这些用例因网关级回放驱动（把多个录制交换喂给运行中的网关）尚未建成而失败，建成后才能验收。
+代码与用例已写全。缺录制样本或 SDK 环境时 skip 并写入 `skipped.tsv`，验收行保持"实现中"。录制样本放 `tests/test_suite/fixtures/replay/<provider>/<family>/<mode>/`，批次流程见该目录 README。网关级回放驱动（把多个录制交换喂给运行中的网关）已建成：通用的 `e2e::replay_all`（`tests/test_suite/suite/e2e/replay_all.rs`，含 b8 的 generateContent 与 b10 的 a2a 客户端）加上 `e2e/recorded/{routing,streaming,cache,embeddings,bridges}.rs` 里按 `Scenario` 写成的记录用例（`driver_pending` 壳已全部换成真实驱动）。缺样本时这些用例 skip 并写 `skipped.tsv`，有录制但没有所需形状的样本时同样写 `skipped.tsv`，不会空通过；它们验收的前提只剩录制样本与凭证。首批真实录制到位后，续写样本按末尾 assistant 消息识别、hedge 样本按两个相同请求体识别的形状判断要对着真实样本复核。
 
 | 用例 | 变量或样本 | 说明 |
 |---|---|---|
@@ -506,7 +506,7 @@ P4 协议示例缺口（本表第 2.6 节补-e）中 images、audio、OCR 的请
 | `e2e::recorded::cache::two_requests_same_cache_entry_settle_zero` | 样本 `replay/openai/chat/non_stream` | 命中缓存的第二个请求结算为零 |
 | `e2e::recorded::embeddings_cases::{embeddings_max_batch_1_is_2_plus_1_txns,embeddings_sub_batch_failure_fails_whole_and_bills_successes}` | 样本 `replay/openai/emb/non_stream`，需三个不同子批 | `embeddings_max_batch = 1` 时事务数为 2 加 1，子批失败整体失败并为成功部分计费 |
 | `sdk::{stream_openai_parses_chunks_and_usage,stream_post_commit_error_openai,cancel_mid_stream_settles_partial}` | `LITELLM_TEST_NETWORK=1`、`node` 与 `npm`（装官方 SDK） | 上游是 `FakeOllama`（D2 窄例外），不是录制。同名 `*_wire` 用例不需要 Node，已在本机运行。录制流到位后改用 Task 34、35 的流式样本作上游，才算验收 |
-| `sdk::{stream_anthropic_parses_events,stream_post_commit_error_anthropic}` | 样本 `replay/anthropic/msg/stream` | Messages 客户端经 Chat deployment（Ollama）现在返回 501 "bridge response direction that is not available yet"，桥接响应方向（Task 40a、40b）尚未接进流水线，所以不能用 FakeOllama 做上游。样本到位且回放驱动建成后验收 |
+| `sdk::{stream_anthropic_parses_events,stream_post_commit_error_anthropic}` | 样本 `replay/anthropic/msg/stream` | 上游是 `FakeAnthropic`（`tests/test_suite/src/fake_anthropic.rs`，按 Anthropic 流式文档示例写成的 SSE 形状，经 anthropic deployment 的网关），不是录制，不声称真实字节。样本到位后由网关级回放驱动验收 |
 | 发现 F-43-1：`include_usage` 的用量块（已关闭） | 无 | 用户裁定在流水线合成一次：客户端要求 usage 而上游只在带外报告时，流水线在 finish 之后、`[DONE]` 之前发一个空 choices 的用量块，数字与账本同源，上游已带用量块时不重复。OpenAI 形上游的真实字节仍待录制核对 |
 | SDK 脚本 `sdk/cases/stream_{openai,anthropic}.mjs` | 同上 | 未在本机执行过（无网络与 Node），首次运行时核对 openai 与 anthropic SDK 对流内 `error` 帧的异常类型，以及 `stream.controller.abort()` 的用法 |
 

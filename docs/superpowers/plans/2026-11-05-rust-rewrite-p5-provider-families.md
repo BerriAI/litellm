@@ -870,7 +870,7 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 
 批内：cometapi、edenai、openrouter、opencode_go、sail、perplexity、vercel_ai_gateway、nvidia_nim、codestral、text-completion-codestral（变体 codestral，FIM）、cloudflare。perplexity 的 `search` 经 Task 17 的端口（实现放本任务，端口调用归 P9），`dec`、`extr` 归 P9。
 
-**状态（Task 32 已实现 openrouter、vercel_ai_gateway、cloudflare，E-P5T32-1 至 E-P5T32-3，已回写设计 §7.4.2，live 登记 §64）**：三个都是纯配置 spec，没有钩子。cometapi、edenai、sail（文档站抓取失败或互相矛盾）、nvidia_nim（鉴权头未核实）、codestral 与 text-completion-codestral（FIM 响应形状未核实）未实现。opencode_go（逐模型选端点，引擎里没有）与 perplexity（Sonar 已停服，用量字段无证据）待用户裁定。台账这些行保持 not_started。
+**状态（2026-12-04 按 `tests/test_suite/fixtures/provider_ledger.toml` 核对；2026-11-21 的原段只记了 openrouter、vercel_ai_gateway、cloudflare，已被后续批次取代，批次一的设计回写仍是 E-P5T32-1 至 E-P5T32-3，live 登记 §64）**：本任务 11 行里 10 行为 `implemented`，全部是 compat 纯配置 spec：openrouter、vercel_ai_gateway、cloudflare、cometapi、edenai、sail、nvidia_nim、codestral（spec，`specs/codestral.toml`）、text-completion-codestral（`spec_quirks`，FIM 在 `codestral_fim.rs`）、perplexity（`spec_quirks`，`decisions_hosted_providers.rs`）；cometapi、edenai、sail、nvidia_nim、perplexity 的用例在 `infra_providers/p5_c1.rs`。只剩 opencode_go 为 `not_implemented`（逐模型选端点需要引擎支持，等用户裁定，台账理由原文）。原段"文档站抓取失败""鉴权头未核实""FIM 响应形状未核实""Sonar 已停服"等未实现理由，已由后续批次的证据取代，不再成立。
 
 
 - [ ] **Step 1: 核对并写失败测试**：BT-D 通用用例（`d3`），钩子用例 `cometapi_quirk_cache_control_stripped_and_custom_stream_parse`、`edenai_quirk_upstream_quote_header_is_recorded_not_settled`、`openrouter_quirk_cache_control_moved_into_content`、`openrouter_quirk_provider_routing_params_are_passed_only_when_in_the_support_table`、`opencode_go_quirk_endpoint_selected_per_model`、`sail_quirk_extra_body_rewrite`、`perplexity_quirk_citations_to_annotations`、`perplexity_search_billing_fields_map_to_server_tool_calls`、`vercel_ai_gateway_quirk_model_listing`、`nvidia_nim_quirk_per_model_param_table`、`codestral_quirk_fim_completion`、`cloudflare_quirk_account_level_base_url_goes_through_url_policy`，计费用例 `upstream_quoted_costs_never_change_the_settled_amount`（edenai 头、openrouter usage 费用字段、opencode_go 上游报价，OD-15，改坏版本：采信上游报价必须失败）。
@@ -936,7 +936,7 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 
 ### Task 35: E2 双协议、OAuth 与变体批（8 个）
 
-**状态（2026-11-21，E-P5T35-1 至 E-P5T35-3，已回写设计）**：已实现 snowflake 的 OpenAI 形 chat（改为 compat 纯配置 spec，测试在 `p5_c1.rs`，没有 `snowflake.rs`）。gigachat、sap 与五个变体行未实现，原因见设计回写，等用户裁定引擎项（逐 provider 信任根与令牌请求头、别名装配点）或补证据。
+**状态（2026-12-04 按台账与代码核对，取代 2026-11-21 的原段；设计回写仍是 E-P5T35-1 至 E-P5T35-3）**：本任务 8 行里 7 行为 `implemented`。snowflake 只实现 OpenAI 形 chat（compat 纯配置 spec `specs/snowflake.toml`，测试在 `p5_c1.rs`，没有 `snowflake.rs`），gigachat 与 sap 已有原生适配器（`gigachat.rs`、`sap.rs`，用例在 `infra_providers/p5_e1.rs`，令牌在 `infra_cloud_auth/p5_token_providers.rs`，live 在 `e2e/p5_token_live.rs`）。变体行已由 Task 13 的别名表落地：`app::providers::aliases::builtin_aliases` 声明 openai 的 `aiohttp_openai`、`text-completion-openai`，cohere 的 `cohere_chat`，ollama 的 `ollama_chat`，`server/src/providers.rs` 装配进 `AliasTable`（用例 `app::providers::p5_ledger::implemented_native_rows_are_exactly_the_adapters_the_crates_register`、`infra_providers::p5_assembly::every_declared_alias_resolves_to_the_adapter_it_stands_for`）。**仍未关闭**：① `anthropic_text` 为 `not_implemented`：目录没有给 claude-2 或 claude-instant-1 文本模型定价，每次调用都会在准入被拒，路由不可达，价格来源出现之前不实现（台账理由原文）；② snowflake 的 Anthropic 形 `/messages` 与 embeddings 没有被别名表关闭，别名表只解决变体行的路由，这两项缺的是官方证据（Cortex 页没有 `/messages` 的用量字段名，embeddings 只有 SQL 函数 `AI_EMBED` 而没有 REST 端点，见 `specs/snowflake.toml` 头注释与设计 §7.3.8 A.1 snowflake 行），需要证据后再做。
 
 **Files:**
 - Create: `crates/infra-providers-native/src/{snowflake.rs, gigachat.rs, sap.rs}`
@@ -1005,7 +1005,7 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 
 ### Task 38: G1 embedding、rerank、OCR 与图像批（10 个，创建 `infra-providers-media`）
 
-**状态（2026-11-21）**：已实现 jina_ai 的 embeddings 与 rerank（compat 纯配置 spec，证据是厂商 OpenAPI 文档，测试在 `p5_c1.rs`），其余未实现：voyage 的 rerank、contextual、multimodal 与 reducto、aiml、recraft 需要原生映射，stability、black_forest_labs、topaz 的线形态引擎不能表达，aws_textract 需要 SigV4，infinity 的文档不可读。
+**状态（2026-12-04 按台账核对，取代 2026-11-21 的原段）**：本任务 10 行均为 `implemented`：compat 纯配置 spec 的 jina_ai、voyage、aiml、recraft、stability、black_forest_labs、topaz、infinity（用例在 `p5_c1.rs`、`p5_s1.rs`，recraft 另在 `p5_services_media.rs`），原生 `reducto`（`infra-providers-native/src/reducto.rs`，用例 `infra_providers/reducto.rs`），以及 aws_textract（`infra-providers-aws/src/textract.rs`，SigV4，用例 `infra_providers/bedrock/p5_aws_services.rs`）。2026-11-21 原段所说"线形态引擎不能表达""需要 SigV4""infinity 文档不可读""需要原生映射"的理由已由后续批次取代，不再成立。
 
 **Files:**
 - Create: `crates/infra-providers-media/{Cargo.toml, src/{lib.rs, jina_ai.rs, voyage.rs, infinity.rs, reducto.rs, recraft.rs, stability.rs, black_forest_labs.rs, topaz.rs, aiml.rs}}`、`crates/infra-providers-aws/src/textract.rs`、`crates/infra-providers-compat/specs/aiml.toml`（aiml 的 chat 用 spec，图像用 media 适配器）
@@ -1024,7 +1024,7 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 
 ### Task 39: G2 音频、视频与生成式媒体批（8 个）
 
-**状态（2026-11-21，已回写设计"Task 36 至 43"段）**：未实现。没有 Bearer JSON 形的行：soniox（REST 加 websocket）、deepgram、elevenlabs 的 stt（multipart）、fal_ai（队列 URL，`Authorization: Key`）、assemblyai、runwayml、nvidia_riva（无可用官方文档）引擎不能表达，aws_polly 需要 SigV4 且返回二进制音频，elevenlabs 的 tts 需要原生映射。
+**状态（2026-12-04 按台账核对，取代 2026-11-21 的原段；设计"Task 36 至 43"段仍是首批回写）**：本任务 8 行里 5 行为 `implemented`：compat spec 的 deepgram、elevenlabs、fal_ai、runwayml（用例在 `p5_c1.rs`、`p5_s1.rs`）与 aws_polly（`infra-providers-aws/src/polly.rs`，SigV4 与二进制音频，用例在 `infra_providers/bedrock/p5_aws_services.rs`）。仍为 `not_implemented` 的 3 行：soniox（REST 加 websocket，引擎之外）、assemblyai（转写 API 是引擎之外的异步作业，网关聊天文档里是裸 key）、nvidia_riva（没有可用的官方文档），理由取自台账原文。
 
 **Files:**
 - Create: `crates/infra-providers-media/src/{soniox.rs, deepgram.rs, nvidia_riva.rs, elevenlabs.rs, runwayml.rs, fal_ai.rs, assemblyai.rs}`、`crates/infra-providers-aws/src/polly.rs`、`crates/infra-providers-compat/specs/assemblyai.toml`
@@ -1062,7 +1062,7 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 
 ### Task 41: G4 搜索批一（9 个，创建 `infra-providers-search`）
 
-**状态（2026-11-21）**：已实现 firecrawl、linkup、fastcrw（compat 纯配置 spec 加 `json_search` 表，测试在 `p5_s2c.rs`）。其余未实现，原先的候选说明是：用 `[services.search]` 的原生映射承接，dataforseo（响应体内状态码）、google_pse（2027-01-01 终止、端点未确认）、duckduckgo（无官方 API）、bing_grounding（agent 工具，无独立搜索端点）、searchapi 与 searxng（GET）不实现。
+**状态（2026-12-04 按台账核对，取代 2026-11-21 的原段）**：本任务 8 行里 5 行为 `implemented`，都是 compat 纯配置 spec 加 `json_search` 表：firecrawl、linkup、fastcrw、searchapi、searxng（GET 型已由引擎支持，searxng 另见 `p5_s2c.rs`）。仍为 `not_implemented` 的 3 行：google_pse（对新客户关闭，2027-01-01 终止，端点未确认）、duckduckgo（没有官方搜索 API）、bing_grounding（agent 工具，没有独立搜索端点）。dataforseo 也已实现（台账归在 Task 42，响应体内状态码在 `p5_s2c.rs` 有用例）。
 
 **Files:**
 - Create: `crates/infra-providers-search/{Cargo.toml, src/{lib.rs, duckduckgo.rs, searxng.rs, searchapi.rs, google_pse.rs, bing_grounding.rs, dataforseo.rs, fastcrw.rs, firecrawl.rs, linkup.rs}}`
@@ -1081,7 +1081,7 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 
 ### Task 42: G5 搜索批二（9 个）
 
-**状态（2026-11-21）**：已实现 tavily、exa_ai、parallel_ai、you_com（compat 纯配置 spec 加 `json_search` 表，测试在 `p5_s2c.rs`，提高厂商单价的字段不透传，结果数有上限，parallel_ai 在读到定价页后重新实现）。未实现 nimble（字段只有示例）、serper、brave、tinyfish、apiserpent（GET 型引擎不支持），原先的候选说明是：用 `[services.search]` 的原生映射承接而不新建 crate，GET 型（brave、apiserpent、tinyfish）引擎不支持，serper 只读到落地页，其余不实现。
+**状态（2026-12-04 按台账核对，取代 2026-11-21 的原段）**：本任务 10 行均为 `implemented`，全部是 compat 纯配置 spec 加 `json_search` 表：tavily、exa_ai、parallel_ai、you_com、nimble、serper、brave、tinyfish、apiserpent、dataforseo（提高厂商单价的字段不透传，结果数有上限，parallel_ai 在读到定价页后重新实现；GET 型 brave、apiserpent、tinyfish 已由引擎支持）。2026-11-21 原段所说 nimble、serper、brave、tinyfish、apiserpent 未实现的理由已由后续批次取代。用例入口 `p5_s2c.rs`；台账对 GET 型各行只登记状态，逐行的行为用例未在本次逐一核对，核对时以 `p5_s2c.rs` 与 `p5_s1.rs` 为准。
 
 **Files:**
 - Create: `crates/infra-providers-search/src/{nimble.rs, tavily.rs, exa_ai.rs, parallel_ai.rs, apiserpent.rs, tinyfish.rs, you_com.rs, serper.rs, brave.rs}`
@@ -1100,7 +1100,7 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 
 ### Task 43: G6 向量库批（6 个加 ragflow 的 vs，创建 `infra-providers-vector`）
 
-**状态（2026-11-21，已回写设计"Task 36 至 43"段）**：未实现。候选是 s3_vectors（SigV4 JSON）与 milvus（Bearer REST v2），VectorStoresProvider 端口已存在，等磁盘与裁定后再做；mongodb、pg_vector、valkey 没有 HTTP/JSON 途径，opensearch 证据只有导航页，不实现。
+**状态（2026-12-04 按台账核对，与 2026-11-21 的原段一致，设计"Task 36 至 43"段）**：本任务 6 行均仍为 `not_implemented`（代码中没有 `infra-providers-vector` 的适配器）：s3_vectors 与 milvus（向量端口形状未核实，台账记为裁定不实现）、mongodb（没有 HTTP 或 JSON 途径，Data API 已终止）、pg_vector（只有 SQL）、valkey（Redis 协议上的 `FT.SEARCH`）、opensearch（厂商页面只有导航）。
 
 **Files:**
 - Create: `crates/infra-providers-vector/{Cargo.toml, src/{lib.rs, milvus.rs, mongodb.rs, pg_vector.rs, valkey.rs, opensearch.rs}}`、`crates/infra-providers-aws/src/s3_vectors.rs`、`crates/infra-providers-compat/src/native_services/ragflow_vector_stores.rs`
