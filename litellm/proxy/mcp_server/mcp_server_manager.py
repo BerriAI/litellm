@@ -8051,9 +8051,9 @@ class MCPServerManager:
         status: Literal["healthy", "reachable", "unhealthy", "unknown"] = "unknown"
         health_check_error = None
 
+        needs_caller: Final = isinstance(server, BuiltinLensServer) or server.requires_per_user_auth
         if (
-            isinstance(server, BuiltinLensServer)
-            or server.requires_per_user_auth
+            needs_caller
             or (
                 server.auth_type
                 and server.auth_type != MCPAuth.none
