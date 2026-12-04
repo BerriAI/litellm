@@ -453,6 +453,7 @@ async def _call_tripo(
     api_base: str = "https://openapi.tripo3d.ai/v3",
     method: str = "GET",
     body: bytes = b"",
+    upstream_status: int = 200,
 ) -> tuple[int, dict[str, object], tuple[str, ...]]:
     import httpx
     from starlette.requests import Request
@@ -478,7 +479,7 @@ async def _call_tripo(
 
     def upstream(request: httpx.Request) -> httpx.Response:
         forwarded.append(str(request.url))
-        return httpx.Response(200, json={"code": 0, "data": {"balance": 1}}, request=request)
+        return httpx.Response(upstream_status, json={"code": 0, "data": {"balance": 1}}, request=request)
 
     handler: Final = get_async_httpx_client(
         httpxSpecialProvider.PassThroughEndpoint,
@@ -605,3 +606,43 @@ async def test_tripo_region_without_a_deployment_answers_in_tripo_shape(monkeypa
     assert body["status"] == "error"
     assert "cn" in str(body["message"])
     assert forwarded == ()
+
+
+class _FailureModels(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.models: list[object] = []  # mutable-ok: records the model each failure is logged under
+
+    async def async_post_call_failure_hook(
+        self,
+        request_data: dict[str, object],
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        traceback_str: str | None = None,
+    ) -> None:
+        self.models.append(request_data.get("model"))
+
+
+@pytest.mark.asyncio
+async def test_tripo_failed_task_create_is_logged_under_the_tripo_task_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    import litellm
+    from litellm.proxy import proxy_server
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.utils import ProxyLogging
+
+    failures: Final = _FailureModels()
+    monkeypatch.setattr(litellm, "callbacks", [failures])
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=UserApiKeyCache()))
+
+    status_code, _, _ = await _call_tripo(
+        monkeypatch,
+        "/tripo/v3/task",
+        "v3/task",
+        UserAPIKeyAuth(models=["tripo-test"]),
+        method="POST",
+        body=b'{"type": "text_to_model", "model": "caller-chosen-name"}',
+        upstream_status=400,
+    )
+
+    assert status_code == 400
+    assert failures.models == ["tripo/task"]

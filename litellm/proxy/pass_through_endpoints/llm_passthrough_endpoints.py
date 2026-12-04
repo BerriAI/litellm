@@ -236,6 +236,7 @@ from litellm.types.passthrough_endpoints.tinyfish import (
     TINYFISH_REJECTED_ENVELOPE_FIELDS,
     is_allowed_tinyfish_endpoint,
 )
+from litellm.types.passthrough_endpoints.tripo import TRIPO_COST_MAP_KEY
 from litellm.types.passthrough_endpoints.vertex_ai import VertexPassThroughCredentials
 from litellm.types.router import LiteLLMParamsTypedDict, RouterRateLimitError
 from litellm.types.utils import (
@@ -998,6 +999,7 @@ async def tripo_proxy_route(
         custom_llm_provider="tripo",
         stream=False,
         body_controls_stream=False,
+        logged_model=TRIPO_COST_MAP_KEY,
         upstream_headers_filter=lambda headers: {
             **{key: value for key, value in headers.items() if key.lower() != "authorization"},
             "Authorization": authorization,
