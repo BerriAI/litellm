@@ -64,7 +64,7 @@ async def read_registry_rows(tx: "PrismaTransaction") -> ConnectedRegistryRows:
     overrides: Final = await tx.query_raw(
         """SELECT config_type, config_value FROM "LiteLLM_ConfigOverrides" ORDER BY config_type"""
     )
-    config: Final[dict[str, RegistryConfigRow]] = {}
+    config: Final[dict[str, RegistryConfigRow]] = {}  # mutable-ok: one pass indexes the validated snapshot rows
     for row in config_rows:
         name = row["param_name"]
         revision = row["reload_revision"]

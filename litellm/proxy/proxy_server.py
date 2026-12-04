@@ -13147,7 +13147,7 @@ async def _key_model_listing(
         if llm_router is None:
             raise ConnectedAdmissionError("gateway_policy_unavailable", 503)
         router: Final = llm_router
-        authorized: Final[dict[str, bool]] = {}
+        authorized: Final[dict[str, bool]] = {}  # mutable-ok: caches one policy check per deployment target
         accepted: Final[list[tuple[str, str]]] = []
         for name, _ in alias_entries:
             target = dispatched_model(name, caller_aliases)

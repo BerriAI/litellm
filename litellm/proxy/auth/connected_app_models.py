@@ -148,7 +148,7 @@ async def _authenticate_connected_model(request: Request, custom_header: str | N
     auth: Final = delegated_model_auth(decision, route)
     path: Final = route.value[1]
     RouteChecks.should_call_route(route=path, valid_token=auth, request=request)
-    body: Final[dict[str, object]] = {}
+    body: Final[dict[str, object]] = {}  # mutable-ok: the shared auth owner normalizes the request body in place
     if route is not ConnectedRoute.MODELS:
         try:
             body.update(validate_connected_model_request(route, await read_request_body(request)))
