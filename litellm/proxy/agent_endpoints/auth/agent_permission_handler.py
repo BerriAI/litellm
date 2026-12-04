@@ -146,7 +146,12 @@ class AgentRequestHandler:
             lookup_key_access=lookup_key_access,
             lookup_team_access=lookup_team_access,
         )
-        deny_undefined: Final = strict or (not _is_proxy_admin(user_api_key_auth) and default_deny())
+        exempt_admin: Final = (
+            user_api_key_auth is not None
+            and user_api_key_auth.allowed_scope is None
+            and _is_proxy_admin(user_api_key_auth)
+        )
+        deny_undefined: Final = strict or (not exempt_admin and default_deny())
         if deny_undefined and isinstance(key_team_access, UnrestrictedAgentAccess):
             return RestrictedAgentAccess(frozenset())
         caller_access: Final = await AgentRequestHandler.agent_caller_access(user_api_key_auth, strict=strict)
