@@ -209,13 +209,50 @@ def _reads_as_scanned(chunks: Sequence[object]) -> bool:
     return anthropic_sse_reads_alike(chunks) and anthropic_sse_assembles_every_tool_input(chunks)
 
 
+def _adds_to_its_block(event: Mapping[str, object]) -> bool:
+    return event.get("type") == "content_block_delta" and event.get("delta") != {"type": "text_delta", "text": ""}
+
+
+def _finished_empty_text_blocks(frames_as_read: Sequence[object]) -> frozenset[int]:
+    unfinished: Final = anthropic_sse_unfinished_blocks(frames_as_read)
+    filled: Final = frozenset(
+        frame.event.get("index") for frame in anthropic_sse_frames(frames_as_read) if _adds_to_its_block(frame.event)
+    )
+    return frozenset(
+        index
+        for index, block in anthropic_sse_started_blocks(frames_as_read).items()
+        if block.get("type") == "text" and not block.get("text") and index not in unfinished and index not in filled
+    )
+
+
+def _frame_without_blocks(frame: AnthropicSseFrame, dropped: frozenset[int]) -> Iterator[str]:
+    index: Final = frame.event.get("index")
+    match frame.event.get("type"):
+        case "content_block_start" | "content_block_delta" | "content_block_stop" if isinstance(index, int):
+            yield from _block_frame_without(frame, index, dropped)
+        case _:
+            yield frame.raw
+
+
+def _without_blocks(frames_as_read: Sequence[object], dropped: frozenset[int]) -> tuple[bytes, ...]:
+    frames: Final = anthropic_sse_frames(frames_as_read)
+    return anthropic_sse_chunks_of_events(
+        tuple(chain.from_iterable(_frame_without_blocks(frame, dropped) for frame in frames))
+    )
+
+
 def anthropic_sse_chunks_as_scanned(scanned: ModelResponse, source_chunks: Sequence[object]) -> Sequence[object]:
     """What goes out for a stream a guardrail scanned and left as it was: the upstream's own frames when every
     client reads them as the guardrail did, else only what the guardrail read, which for a stream an upstream error
-    ended is what came before the failure and then that error."""
-    if not anthropic_sse_error_events(source_chunks) and _reads_as_scanned(source_chunks):
+    ended is what came before the failure, minus any finished text block with no text, and then that error, since
+    Claude Code does not retry a stream that shows a finished block."""
+    error_events: Final = anthropic_sse_error_events(source_chunks)
+    if not error_events and _reads_as_scanned(source_chunks):
         return source_chunks
-    frames_as_scanned: Final = anthropic_sse_frames_as_read(source_chunks)
+    frames_as_read: Final = anthropic_sse_frames_as_read(source_chunks)
+    frames_as_scanned: Final = (
+        _without_blocks(frames_as_read, _finished_empty_text_blocks(frames_as_read)) if error_events else frames_as_read
+    )
     if _reads_as_scanned(frames_as_scanned):
         return frames_as_scanned
     return anthropic_sse_chunks_from_response(scanned, source_chunks, keep_explanations=True)
@@ -308,13 +345,19 @@ def _cites_a_dropped_result(event: Mapping[str, object], replacement: _CallRepla
     return replacement.drops_a_document and "document_index" in citation
 
 
+def _block_frame_without(frame: AnthropicSseFrame, index: int, dropped: frozenset[int]) -> Iterator[str]:
+    if index in dropped:
+        return
+    new_index: Final = _moved_index(index, dropped)
+    yield frame.raw if new_index == index else _sse_event({**frame.event, "index": new_index})
+
+
 def _block_frame_with_calls_replaced(
     frame: AnthropicSseFrame, index: int, replacement: _CallReplacement
 ) -> Iterator[str]:
-    if index in replacement.dropped or _cites_a_dropped_result(frame.event, replacement):
+    if _cites_a_dropped_result(frame.event, replacement):
         return
-    new_index: Final = _moved_index(index, replacement.dropped)
-    yield frame.raw if new_index == index else _sse_event({**frame.event, "index": new_index})
+    yield from _block_frame_without(frame, index, replacement.dropped)
 
 
 def _frame_with_calls_replaced(frame: AnthropicSseFrame, replacement: _CallReplacement) -> Iterator[str]:

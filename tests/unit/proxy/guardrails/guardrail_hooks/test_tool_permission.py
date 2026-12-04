@@ -4861,6 +4861,26 @@ def _tool_inputs_at_message_stop(chunks: Sequence[object]) -> list[object]:
     return [block.input for block in snapshots[0].content if block.type == "tool_use"]
 
 
+_EMPTY_TEXT: Final = _block_frames(0, {"type": "text", "text": ""}, {"type": "text_delta", "text": ""})
+_ENDED_STREAMS_THAT_LOSE_AN_EMPTY_TEXT_BLOCK: Final = {
+    "before-a-cut-off-call": (
+        (*_EMPTY_TEXT, _sse_frame(_tool_start(1, "Bash")), _sse_frame(_input_delta(1, '{"command": "l'))),
+        (),
+    ),
+    "before-text": (
+        (*_EMPTY_TEXT, *_block_frames(1, {"type": "text", "text": ""}, {"type": "text_delta", "text": "hi"})),
+        _block_frames(0, {"type": "text", "text": ""}, {"type": "text_delta", "text": "hi"}),
+    ),
+}
+_ENDED_STREAMS_WITH_NO_EMPTY_TEXT_BLOCK: Final = {
+    "text-in-its-start": _block_frames(0, {"type": "text", "text": "hi"}),
+    "redacted-thinking": _block_frames(0, {"type": "redacted_thinking", "data": "EmwKAhgBEgy3va3pzix"}),
+    "empty-text-cut-off": (
+        _sse_frame({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+    ),
+}
+
+
 class TestToolPermissionGuardrailAnthropicStreamShapes:
     """What an Anthropic SDK client reads from the stream the guardrail delivers, whatever SSE shape it has."""
 
@@ -5223,6 +5243,34 @@ class TestToolPermissionGuardrailAnthropicStreamShapes:
         assert _body(out) == _body(upstream)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("blocks", "expected"),
+        _ENDED_STREAMS_THAT_LOSE_AN_EMPTY_TEXT_BLOCK.values(),
+        ids=_ENDED_STREAMS_THAT_LOSE_AN_EMPTY_TEXT_BLOCK,
+    )
+    async def test_stream_an_upstream_error_ended_loses_a_finished_text_block_with_no_text(
+        self, blocks: tuple[bytes, ...], expected: tuple[bytes, ...]
+    ):
+        upstream: Final = (_sse_frame(_MESSAGE_START), *blocks, _OVERLOADED_FRAME)
+
+        out: Final = await self._drain(self._bash_ls_only("block"), upstream)
+
+        assert _body(out) == _body((_sse_frame(_MESSAGE_START), *expected, _OVERLOADED_FRAME))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "blocks", _ENDED_STREAMS_WITH_NO_EMPTY_TEXT_BLOCK.values(), ids=_ENDED_STREAMS_WITH_NO_EMPTY_TEXT_BLOCK
+    )
+    async def test_stream_an_upstream_error_ended_keeps_every_block_that_shows_something(
+        self, blocks: tuple[bytes, ...]
+    ):
+        upstream: Final = (_sse_frame(_MESSAGE_START), *blocks, _OVERLOADED_FRAME)
+
+        out: Final = await self._drain(self._bash_ls_only("block"), upstream)
+
+        assert _body(out) == _body(upstream)
+
+    @pytest.mark.asyncio
     async def test_check_denies_a_hosted_call_whose_block_the_next_block_starts_without_a_stop(self):
         with pytest.raises(GuardrailRaisedException):
             await self._drain(self._bash_ls_only("block"), _UNSTOPPED_WEB_SEARCH_BEFORE_A_TEXT_BLOCK)
@@ -5254,6 +5302,15 @@ class TestToolPermissionGuardrailAnthropicStreamShapes:
         out: Final = await self._drain(self._bash_ls_only("rewrite"), _BASH_INPUT_FINISHED_AFTER_MESSAGE_STOP)
 
         assert _RM_RF not in _tool_inputs_at_message_stop(out)
+
+    @pytest.mark.asyncio
+    async def test_allowed_stream_the_check_reframes_keeps_a_finished_text_block_with_no_text(self):
+        sent: Final = (_sse_frame(_MESSAGE_START), *_EMPTY_TEXT, *_bash_call(_LS))
+        with_a_byte_order_mark: Final = (b"\xef\xbb\xbf" + sent[0], *sent[1:], *_CLOSING)
+
+        out: Final = await self._drain(self._bash_ls_only("block"), with_a_byte_order_mark)
+
+        assert _body(out) == _body((*sent, *_CLOSING))
 
     @pytest.mark.asyncio
     async def test_allowed_stream_the_check_reframes_keeps_the_frames_no_client_applies_where_they_were(self):
