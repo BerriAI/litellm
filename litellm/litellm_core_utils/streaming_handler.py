@@ -9,6 +9,7 @@ import time
 import traceback
 from collections.abc import AsyncIterator, Callable, Container, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import chain
 from types import MappingProxyType
 from typing import Any, Final, NoReturn, Protocol, TypeVar, cast, runtime_checkable
 
@@ -16,7 +17,7 @@ import anyio
 import httpx
 from openai.types.chat import ChatCompletionChunk
 from openai.types.chat.chat_completion_chunk import Choice as ChunkChoice
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 from typing_extensions import NotRequired, TypedDict
 
 import litellm
@@ -24,15 +25,17 @@ from litellm import verbose_logger
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hidden_params, set_hidden_param
+from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import object_items, object_mapping
 from litellm.litellm_core_utils.model_response_utils import (
     is_model_response_stream_empty,
 )
+from litellm.litellm_core_utils.prompt_templates.factory import chat_completion_tools_for, is_flat_responses_tool
 from litellm.litellm_core_utils.redact_messages import LiteLLMLoggingObject
 from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.llms.base_llm.base_model_iterator import UpstreamAbortError, upstream_abort_error
 from litellm.llms.ollama.common_utils import OllamaResponseIdNormalizer
 from litellm.types.llms.base import LiteLLMBaseModel
-from litellm.types.llms.openai import OpenAIChatCompletionChunk
+from litellm.types.llms.openai import ChatCompletionToolParam, OpenAIChatCompletionChunk
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import (
     CacheCreationTokenDetails,
@@ -264,6 +267,26 @@ def _parsed_provider_hidden_params(hidden: object) -> _ParsedChunkHiddenParams |
         return _ParsedChunkHiddenParams.model_validate(hidden)
     except ValidationError:
         return None
+
+
+_REQUEST_TOOL: Final = TypeAdapter(ChatCompletionToolParam)
+
+
+def _chat_tool(tool: Mapping[str, object]) -> ChatCompletionToolParam | None:
+    try:
+        return _REQUEST_TOOL.validate_python(tool)
+    except ValidationError:
+        return None
+
+
+def _request_tools(logging_obj: object) -> tuple[ChatCompletionToolParam, ...]:
+    optional_params: Final = object_mapping(getattr(logging_obj, "optional_params", None))
+    request_tools: Final = None if optional_params is None else optional_params.get("tools")
+    tools: Final = filter(None, map(object_mapping, object_items(request_tools)))
+    chat_tools: Final = chain.from_iterable(
+        chat_completion_tools_for(tool) if is_flat_responses_tool(tool) else (tool,) for tool in tools
+    )
+    return tuple(chat_tool for chat_tool in map(_chat_tool, chat_tools) if chat_tool is not None)
 
 
 def _provider_hidden_params(
@@ -2536,6 +2559,7 @@ class CustomStreamWrapper:
                 messages=self.messages if isinstance(self.messages, list) else None,
                 logging_obj=self.logging_obj,
                 count_prompt_tokens=self.count_prompt_tokens,
+                tools=_request_tools(self.logging_obj),
             )
             if partial_response is None:
                 return

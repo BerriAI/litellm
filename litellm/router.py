@@ -1176,13 +1176,9 @@ class FallbackAwareStreamWrapper(CustomStreamWrapper):
     _serving_stream: object = None
 
     def record_streamed_usage_for_failure(self) -> None:
-        match self._serving_stream:
-            case RecordsPartialStreamUsage() as serving:
-                serving.record_streamed_usage_for_failure()
-            case None if not self._source_stream.has_dispatched_failure_logging:
-                super().record_streamed_usage_for_failure()
-            case _:
-                return
+        serving: Final = self._source_stream if self._serving_stream is None else self._serving_stream
+        if isinstance(serving, RecordsPartialStreamUsage):
+            serving.record_streamed_usage_for_failure()
 
     def adopt_fallback_response_headers(
         self,

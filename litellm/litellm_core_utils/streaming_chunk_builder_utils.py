@@ -20,6 +20,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
 from litellm.types.llms.openai import (
     ChatCompletionAssistantContentValue,
     ChatCompletionAudioDelta,
+    ChatCompletionToolParam,
 )
 from litellm.types.utils import (
     CacheCreationTokenDetails,
@@ -1094,6 +1095,7 @@ class ChunkProcessor:
         messages: Sequence | None = None,
         reasoning_tokens: int | None = None,
         count_prompt_tokens: Callable[[], int] | None = None,
+        tools: Sequence[ChatCompletionToolParam] = (),
     ) -> Usage:
         """
         Calculate usage for the given chunks.
@@ -1121,7 +1123,11 @@ class ChunkProcessor:
             returned_usage.prompt_tokens = (
                 prompt_tokens
                 if prompt_tokens is not None
-                else (count_prompt_tokens() if count_prompt_tokens else token_counter(model=model, messages=messages))
+                else (
+                    count_prompt_tokens()
+                    if count_prompt_tokens
+                    else token_counter(model=model, messages=messages, tools=list(tools))
+                )
             )
         except Exception:  # don't allow this failing to block a complete streaming response from being returned
             print_verbose("token_counter failed, assuming prompt tokens is 0")
@@ -1430,6 +1436,7 @@ def stream_chunk_builder(
     end_time=None,
     logging_obj: Optional["Logging"] = None,
     count_prompt_tokens: Callable[[], int] | None = None,
+    tools: Sequence[ChatCompletionToolParam] = (),
 ) -> ModelResponse | TextCompletionResponse | None:
     try:
         if chunks is None:
@@ -1484,6 +1491,7 @@ def stream_chunk_builder(
                 messages=messages,
                 reasoning_tokens=0,
                 count_prompt_tokens=count_prompt_tokens,
+                tools=tools,
             )
             setattr(response, "usage", usage)
 
@@ -1671,6 +1679,7 @@ def stream_chunk_builder(
             messages=messages,
             reasoning_tokens=reasoning_tokens,
             count_prompt_tokens=count_prompt_tokens,
+            tools=tools,
         )
 
         setattr(response, "usage", usage)
