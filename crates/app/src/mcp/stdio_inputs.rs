@@ -145,12 +145,14 @@ where
                         let value = match declared.scope {
                             VarScope::Global => {
                                 if global_values.is_none() {
-                                    let stored =
-                                        self.secrets.global_values(&row).await.map_err(|error| {
-                                            tracing::error!(event = "stdio_variable_unavailable", %error);
-                                            E::Unavailable
-                                        })?;
-                                    global_values = Some(stored);
+                                    let stored = self.secrets.global_values(&row).await;
+                                    global_values = Some(stored.map_err(|error| {
+                                        tracing::error!(
+                                            event = "stdio_variable_unavailable",
+                                            %error
+                                        );
+                                        E::Unavailable
+                                    })?);
                                 }
                                 global_values
                                     .as_ref()

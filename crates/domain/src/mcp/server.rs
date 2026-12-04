@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 
 use url::Url;
 
-use super::auth::{AuthInvalid, AuthWriteContext, CredentialFacts, UpstreamAuth, validate_auth};
+use super::auth::{
+    AuthInvalid, AuthWriteContext, ClientAuthMethod, CredentialFacts, UpstreamAuth, validate_auth,
+};
 use super::name::Prefix;
 use crate::credential::CredentialKind;
 use crate::ids::{McpOpenapiSpecId, McpStdioSpecId, OrgId};
@@ -105,7 +107,17 @@ pub struct ServerWriteContext {
     pub credential: Option<CredentialFacts>,
     /// The credential that holds the values of the global variables.
     pub variables_credential: Option<CredentialFacts>,
+    /// The linked upstream OAuth client of a `client_credentials` server that authenticates with
+    /// `private_key_jwt` or `none`, as it stands once the write is done; for another auth, a client
+    /// the write would link.
+    pub linked_client: Option<LinkedClientFacts>,
     pub login_idp_saml: bool,
+}
+
+/// What the write path knows of a linked client: the credential holding its key, if any.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkedClientFacts {
+    pub credential: Option<CredentialFacts>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -136,6 +148,18 @@ pub enum ServerInvalid {
     VariablesCredentialKind(&'static str),
     #[error("the global variables credential must belong to the server's owner")]
     VariablesCredentialOrgMismatch,
+    #[error("a client_credentials server with private_key_jwt or none needs a linked client")]
+    LinkedClientRequired,
+    #[error("only a client_credentials server with private_key_jwt or none takes a linked client")]
+    LinkedClientNotAllowed,
+    #[error("a private_key_jwt client needs an oauth_private_key credential")]
+    LinkedClientKeyRequired,
+    #[error("a client with token_endpoint_auth none takes no credential")]
+    LinkedClientKeyNotAllowed,
+    #[error("the client key credential kind `{0}` is not oauth_private_key")]
+    LinkedClientKeyKind(&'static str),
+    #[error("the client key credential must belong to the server's owner")]
+    LinkedClientKeyOrgMismatch,
     #[error(transparent)]
     Auth(#[from] AuthInvalid),
 }
@@ -178,7 +202,38 @@ pub fn validate_server(def: &McpServerDef, ctx: &ServerWriteContext) -> Result<(
         },
     )?;
     check_variables_credential(def, ctx.variables_credential)?;
+    check_linked_client(def, ctx.linked_client)?;
     Ok(())
+}
+
+/// A `client_credentials` server with `private_key_jwt` or `none` takes its client id from its
+/// linked client; the key of `private_key_jwt` is the client's `oauth_private_key` credential of
+/// the server's owner, and `none` has no credential. No other auth takes such a client.
+fn check_linked_client(
+    def: &McpServerDef,
+    client: Option<LinkedClientFacts>,
+) -> Result<(), ServerInvalid> {
+    let Some((method, _)) = def.auth.linked_client() else {
+        return match client {
+            Some(_) => Err(ServerInvalid::LinkedClientNotAllowed),
+            None => Ok(()),
+        };
+    };
+    let client = client.ok_or(ServerInvalid::LinkedClientRequired)?;
+    match (method, client.credential) {
+        (ClientAuthMethod::PrivateKeyJwt, None) => Err(ServerInvalid::LinkedClientKeyRequired),
+        (ClientAuthMethod::PrivateKeyJwt, Some(key)) => {
+            if key.kind != CredentialKind::OauthPrivateKey {
+                return Err(ServerInvalid::LinkedClientKeyKind(key.kind.name()));
+            }
+            if key.owner_org != def.owner_org {
+                return Err(ServerInvalid::LinkedClientKeyOrgMismatch);
+            }
+            Ok(())
+        }
+        (_, Some(_)) => Err(ServerInvalid::LinkedClientKeyNotAllowed),
+        (_, None) => Ok(()),
+    }
 }
 
 /// The global variables credential is an `integration_secret` of the server's own owner: an

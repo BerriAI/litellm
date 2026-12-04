@@ -11,13 +11,14 @@ use litellm_domain::authz::{Action, AdminResource, Decision, Role, RoleScope, Ta
 use litellm_domain::ids::{CredentialId, EventId, McpServerId, ModelGroupId, OrgId, UserId};
 use litellm_domain::mcp::auth::{CredentialFacts, UpstreamAuth};
 use litellm_domain::mcp::server::{
-    ApprovalStatus, McpServerDef, ServerInvalid, ServerWriteContext, validate_server,
+    ApprovalStatus, LinkedClientFacts, McpServerDef, ServerInvalid, ServerWriteContext,
+    validate_server,
 };
 use litellm_ports::clock::IdGen;
 pub use litellm_ports::config::McpServerRow;
 use litellm_ports::config::{ServerFeatures, ServerSettings};
 use litellm_ports::idempotency::{IdempotencyKey, principal_id};
-pub use litellm_ports::mcp::ServerCredentialRefs;
+pub use litellm_ports::mcp::{LinkedClientChange, LinkedClientWrite, ServerCredentialRefs};
 use litellm_ports::mcp::{McpServerRepo, ServerRepoError};
 use litellm_ports::tenancy::Actor;
 
@@ -121,10 +122,13 @@ pub struct ServerSettingsPatch {
 }
 
 /// What an update does with the two credential references of a server.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerCredentialEdits {
     pub credential: CredentialEdit,
     pub variables: CredentialEdit,
+    /// A new linked client for a `client_credentials` server with `private_key_jwt` or `none`;
+    /// `None` keeps the one there is.
+    pub client: Option<LinkedClientWrite>,
 }
 
 /// The longest call timeout an administrator may set.
@@ -306,16 +310,40 @@ impl<R: McpServerRepo, G: IdGen> ServerService<R, G> {
         }
     }
 
-    /// The facts of both credentials a create or submission references.
+    /// The facts of the credentials and the client a create or submission references.
     async fn usable_refs(
         &self,
         actor: &Actor,
-        refs: ServerCredentialRefs,
-    ) -> Result<(Option<CredentialFacts>, Option<CredentialFacts>), ServerAdminError> {
-        Ok((
-            self.usable_credential(actor, refs.credential).await?,
-            self.usable_credential(actor, refs.variables).await?,
-        ))
+        refs: &ServerCredentialRefs,
+    ) -> Result<ReferencedFacts, ServerAdminError> {
+        Ok(ReferencedFacts {
+            credential: self.usable_credential(actor, refs.credential).await?,
+            variables: self.usable_credential(actor, refs.variables).await?,
+            linked_client: match &refs.client {
+                LinkedClientChange::Replace(write) => Some(LinkedClientFacts {
+                    credential: self.usable_credential(actor, write.credential).await?,
+                }),
+                LinkedClientChange::Keep | LinkedClientChange::Remove => None,
+            },
+        })
+    }
+
+    /// The facts of a reference that is already stored: it was checked when it was set.
+    async fn stored_facts(
+        &self,
+        id: Option<CredentialId>,
+    ) -> Result<Option<CredentialFacts>, ServerAdminError> {
+        let Some(id) = id else {
+            return Ok(None);
+        };
+        Ok(self
+            .repo
+            .credential(id)
+            .await?
+            .map(|found| CredentialFacts {
+                kind: found.kind,
+                owner_org: found.owner_org,
+            }))
     }
 
     /// The reference an update leaves in place of `stored` and its facts: a kept reference was
@@ -327,17 +355,9 @@ impl<R: McpServerRepo, G: IdGen> ServerService<R, G> {
         stored: Option<CredentialId>,
     ) -> Result<(Option<CredentialId>, Option<CredentialFacts>), ServerAdminError> {
         let credential = edit.apply(stored);
-        let facts = match (edit, credential) {
-            (CredentialEdit::Set(_), _) => self.usable_credential(actor, credential).await?,
-            (_, Some(kept)) => self
-                .repo
-                .credential(kept)
-                .await?
-                .map(|found| CredentialFacts {
-                    kind: found.kind,
-                    owner_org: found.owner_org,
-                }),
-            (_, None) => None,
+        let facts = match edit {
+            CredentialEdit::Set(_) => self.usable_credential(actor, credential).await?,
+            CredentialEdit::Keep | CredentialEdit::Clear => self.stored_facts(credential).await?,
         };
         Ok((credential, facts))
     }
@@ -355,18 +375,26 @@ pub(crate) fn check(
     }
 }
 
-/// The write rules of a server definition as the actor's role sees them; `credential` and
-/// `variables` describe the auth and the global variables credentials the server references.
+/// What the write path looked up about the credentials and the linked client of a server.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ReferencedFacts {
+    pub(crate) credential: Option<CredentialFacts>,
+    pub(crate) variables: Option<CredentialFacts>,
+    pub(crate) linked_client: Option<LinkedClientFacts>,
+}
+
+/// The write rules of a server definition as the actor's role sees them, with what `facts` tells
+/// of the credentials and the client it references.
 pub(crate) fn validate(
     actor: &Actor,
     def: &McpServerDef,
-    credential: Option<CredentialFacts>,
-    variables: Option<CredentialFacts>,
+    facts: ReferencedFacts,
 ) -> Result<(), ServerAdminError> {
     let ctx = ServerWriteContext {
         platform_admin: allowed(actor, Action::Write(AdminResource::McpServers), None),
-        credential,
-        variables_credential: variables,
+        credential: facts.credential,
+        variables_credential: facts.variables,
+        linked_client: facts.linked_client,
         login_idp_saml: false,
     };
     validate_server(def, &ctx).map_err(ServerAdminError::Invalid)
@@ -416,14 +444,14 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
         )?;
         let by = acting_user(actor).ok_or(ServerAdminError::Forbidden)?;
         def.approval_status = ApprovalStatus::Active;
-        let (credential, variables) = self.usable_refs(actor, credentials).await?;
-        validate(actor, &def, credential, variables)?;
+        let facts = self.usable_refs(actor, &credentials).await?;
+        validate(actor, &def, facts)?;
         let id = McpServerId::new(self.ids.ulid());
         let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
         let key = idempotency_key(actor, idempotency);
         Ok(self
             .repo
-            .create(&audit, id, &def, credentials, by, None, key.as_ref())
+            .create(&audit, id, &def, &credentials, by, None, key.as_ref())
             .await?)
     }
 
@@ -443,14 +471,14 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
             return Err(ServerAdminError::StdioSubmission);
         }
         def.approval_status = ApprovalStatus::PendingReview;
-        let (credential, variables) = self.usable_refs(actor, credentials).await?;
-        validate(actor, &def, credential, variables)?;
+        let facts = self.usable_refs(actor, &credentials).await?;
+        validate(actor, &def, facts)?;
         let id = McpServerId::new(self.ids.ulid());
         let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
         let key = idempotency_key(actor, idempotency);
         Ok(self
             .repo
-            .create(&audit, id, &def, credentials, by, None, key.as_ref())
+            .create(&audit, id, &def, &credentials, by, None, key.as_ref())
             .await?)
     }
 
@@ -487,6 +515,8 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
                 current.variables_credential_id,
             )
             .await?;
+        let current_linked = current.def.auth.linked_client().is_some();
+        let kept_client = current.oauth_client.clone();
         let merged = McpServerDef {
             alias: def.alias,
             short_prefix: def.short_prefix,
@@ -499,7 +529,39 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
             network_exposure: def.network_exposure,
             ..current.def
         };
-        validate(actor, &merged, credential_facts, variables_facts)?;
+        let (client, linked_client) = match (credentials.client, merged.auth.linked_client()) {
+            (Some(write), _) => {
+                let facts = LinkedClientFacts {
+                    credential: self.usable_credential(actor, write.credential).await?,
+                };
+                (LinkedClientChange::Replace(write), Some(facts))
+            }
+            // Only a client this kind of auth linked is kept: a client registered for another auth
+            // (an authorization code server's) never becomes the client_credentials client.
+            (None, Some((method, _))) => {
+                match kept_client.filter(|kept| current_linked && kept.auth_method == method) {
+                    Some(kept) => (
+                        LinkedClientChange::Keep,
+                        Some(LinkedClientFacts {
+                            credential: self.stored_facts(kept.credential_id).await?,
+                        }),
+                    ),
+                    None => (LinkedClientChange::Keep, None),
+                }
+            }
+            // The auth no longer takes a linked client: the one it had goes with it.
+            (None, None) if current_linked => (LinkedClientChange::Remove, None),
+            (None, None) => (LinkedClientChange::Keep, None),
+        };
+        validate(
+            actor,
+            &merged,
+            ReferencedFacts {
+                credential: credential_facts,
+                variables: variables_facts,
+                linked_client,
+            },
+        )?;
         let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
         Ok(self
             .repo
@@ -507,9 +569,10 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
                 &audit,
                 id,
                 &merged,
-                ServerCredentialRefs {
+                &ServerCredentialRefs {
                     credential,
                     variables,
+                    client,
                 },
                 &settings,
                 expected_version,

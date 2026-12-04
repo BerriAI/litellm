@@ -1519,10 +1519,31 @@ pub trait McpSettingsRepo: Send + Sync {
 
 /// The credentials a server references: the one its auth uses and the `integration_secret` one
 /// that holds the values of its global variables.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ServerCredentialRefs {
     pub credential: Option<CredentialId>,
     pub variables: Option<CredentialId>,
+    pub client: LinkedClientChange,
+}
+
+/// The linked client a write gives a `client_credentials` server that authenticates with
+/// `private_key_jwt` or `none`: its id and, for `private_key_jwt`, the `oauth_private_key`
+/// credential holding its key. The method and the issuer (the token endpoint) come from the
+/// server's auth.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkedClientWrite {
+    pub client_id: String,
+    pub credential: Option<CredentialId>,
+}
+
+/// What a write does with the linked client: keep the one there is, replace it (the old row is
+/// deleted, its credential kept), or remove it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum LinkedClientChange {
+    #[default]
+    Keep,
+    Replace(LinkedClientWrite),
+    Remove,
 }
 
 /// What the write path reads about a credential an MCP server references: its kind and owners.
@@ -1590,7 +1611,7 @@ pub trait McpServerRepo: Send + Sync {
         audit: &AuditEntry,
         id: McpServerId,
         def: &McpServerDef,
-        credentials: ServerCredentialRefs,
+        credentials: &ServerCredentialRefs,
         created_by: UserId,
         client: Option<&crate::mcp_server_ops::PromotedOAuthClient>,
         idempotency: Option<&crate::idempotency::IdempotencyKey>,
@@ -1606,7 +1627,7 @@ pub trait McpServerRepo: Send + Sync {
         audit: &AuditEntry,
         id: McpServerId,
         def: &McpServerDef,
-        credentials: ServerCredentialRefs,
+        credentials: &ServerCredentialRefs,
         settings: &crate::config::ServerSettings,
         expected_version: u64,
         updated_by: UserId,

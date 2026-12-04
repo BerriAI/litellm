@@ -71,6 +71,7 @@ fn server(name: &str, transport: UpstreamTransport, auth: UpstreamAuth) -> McpSe
         },
         credential_id: None,
         variables_credential_id: None,
+        oauth_client: None,
         variables: Vec::new(),
         allow_caller_credential_override: false,
         filter: ServerFilter::default(),

@@ -3008,7 +3008,11 @@ fn rewritten_arguments_are_checked_against_every_keyword_of_the_fixed_schema() {
         "properties": {
             "count": {"type": "integer", "minimum": 1, "maximum": 10},
             "mode": {"enum": ["fast", "safe"]},
-            "tags": {"type": "array", "items": {"type": "string", "pattern": "^[a-z]+$"}, "maxItems": 2}
+            "tags": {
+                "type": "array",
+                "items": {"type": "string", "pattern": "^[a-z]+$"},
+                "maxItems": 2
+            }
         },
         "required": ["count"],
         "additionalProperties": false
