@@ -550,7 +550,7 @@ def test_agent_routes_reject_a_template_endpoint_override_with_default_settings(
         return_value=httpx.Response(200, json={})
     )
 
-    response: Final = _send_with_template(proxy_client, method, path, {"api_key": "AIza-caller", **override})
+    response: Final = _send_with_template(proxy_client, method, path, {"api_key": "caller-key", **override})
 
     assert response.status_code == 400, response.text
     assert not upstream.called
@@ -567,7 +567,7 @@ def test_agent_routes_reject_a_template_api_base_when_client_side_credentials_ar
     upstream: Final = respx_mock.route(host=_OVERRIDE_HOST).mock(return_value=httpx.Response(200, json={}))
 
     response: Final = _send_with_template(
-        proxy_client, method, path, {"api_key": "AIza-caller", "api_base": _OVERRIDE_URL}
+        proxy_client, method, path, {"api_key": "caller-key", "api_base": _OVERRIDE_URL}
     )
 
     assert response.status_code == 400, response.text
@@ -585,7 +585,7 @@ def test_create_agent_route_rejects_a_body_api_base_when_client_side_credentials
     upstream: Final = respx_mock.route(host=_OVERRIDE_HOST).mock(return_value=httpx.Response(200, json={}))
 
     response: Final = proxy_client.post(
-        "/v1beta/agents", json={"id": "my-agent", "api_key": "AIza-caller", "api_base": _OVERRIDE_URL}
+        "/v1beta/agents", json={"id": "my-agent", "api_key": "caller-key", "api_base": _OVERRIDE_URL}
     )
 
     assert response.status_code == 400, response.text
