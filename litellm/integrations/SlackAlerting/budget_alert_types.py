@@ -53,7 +53,7 @@ class UserBudgetAlert(BaseBudgetAlertType):
         return "User Budget: "
 
     def get_id(self, user_info: CallInfo) -> str:
-        return user_info.user_id or "default_id"
+        return f"user:{user_info.user_id}" if user_info.user_id else "default_id"
 
 
 class TeamBudgetAlert(BaseBudgetAlertType):
@@ -69,7 +69,7 @@ class OrganizationBudgetAlert(BaseBudgetAlertType):
         return "Organization Budget: "
 
     def get_id(self, user_info: CallInfo) -> str:
-        return user_info.organization_id or "default_id"
+        return f"organization:{user_info.organization_id}" if user_info.organization_id else "default_id"
 
 
 class TokenBudgetAlert(BaseBudgetAlertType):

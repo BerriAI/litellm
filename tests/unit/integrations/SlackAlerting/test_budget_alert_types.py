@@ -3,10 +3,12 @@ from typing import Final
 import pytest
 
 from litellm.integrations.SlackAlerting.budget_alert_types import (
+    OrganizationBudgetAlert,
     ProjectBudgetAlert,
     SoftBudgetAlert,
     TeamBudgetAlert,
     TokenBudgetAlert,
+    UserBudgetAlert,
 )
 from litellm.proxy._types import CallInfo, Litellm_EntityType
 
@@ -83,6 +85,23 @@ class TestSoftBudgetAlert:
         )
 
         assert SoftBudgetAlert().get_id(team) == TeamBudgetAlert().get_id(team)
+
+    @pytest.mark.parametrize("entity_id", ["shared", "team:shared", "user:shared", "organization:shared"])
+    def test_max_budget_ids_keep_team_user_and_organization_apart(self, entity_id: str) -> None:
+        team: Final = TeamBudgetAlert().get_id(
+            CallInfo(spend=1.0, team_id="shared", event_group=Litellm_EntityType.TEAM)
+        )
+        same_name_team: Final = TeamBudgetAlert().get_id(
+            CallInfo(spend=1.0, team_id=entity_id, event_group=Litellm_EntityType.TEAM)
+        )
+        user: Final = UserBudgetAlert().get_id(
+            CallInfo(spend=1.0, user_id=entity_id, event_group=Litellm_EntityType.USER)
+        )
+        organization: Final = OrganizationBudgetAlert().get_id(
+            CallInfo(spend=1.0, organization_id=entity_id, event_group=Litellm_EntityType.ORGANIZATION)
+        )
+
+        assert len({team, same_name_team, user, organization}) == (3 if entity_id == "shared" else 4)
 
     def test_get_id_returns_default_id_for_team_event_group_without_team_id(self):
         alert = SoftBudgetAlert()
