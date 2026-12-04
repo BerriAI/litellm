@@ -1108,6 +1108,10 @@ def routed_model_name(llm_router: Router, listed_name: str) -> str:
     return llm_router.registry().resolve(listed_name, kind="alias") or listed_name
 
 
+def non_empty_str(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
 def _catalog_entry(model: str, custom_llm_provider: str | None = None) -> Mapping[str, object]:
     try:
         return get_catalog_model_info(model, custom_llm_provider)
@@ -1115,16 +1119,27 @@ def _catalog_entry(model: str, custom_llm_provider: str | None = None) -> Mappin
         return MappingProxyType({})
 
 
-def model_info_cost_map_entry(model: str) -> Mapping[str, object]:
+def model_info_cost_map_entry(model: str, custom_llm_provider: str | None = None) -> Mapping[str, object]:
+    if custom_llm_provider:
+        return _catalog_entry(model, custom_llm_provider=custom_llm_provider) or _catalog_entry(
+            model.rsplit("/", 1)[-1], custom_llm_provider=custom_llm_provider
+        )
     provider, _, _ = model.partition("/")
     return _catalog_entry(model) or _catalog_entry(model.rsplit("/", 1)[-1], custom_llm_provider=provider)
 
 
-def deployment_model_info(model: str, litellm_params: Mapping[str, object]) -> Mapping[str, object]:
+def deployment_model_info(
+    model: str, litellm_params: Mapping[str, object], custom_llm_provider: str | None = None
+) -> Mapping[str, object]:
     """``get_model_info`` for a deployment, asking the server it is served from when the provider has to be asked."""
-    if not looks_up_model_info_at_runtime(model, None):
-        return litellm.get_model_info(model)
-    return with_batch_rates(get_model_info_for_call(model, None, *deployment_server(litellm_params)))
+    provider: Final = custom_llm_provider or None
+    if not looks_up_model_info_at_runtime(model, provider):
+        return (
+            litellm.get_model_info(model, custom_llm_provider=provider)
+            if provider is not None
+            else litellm.get_model_info(model)
+        )
+    return with_batch_rates(get_model_info_for_call(model, provider, *deployment_server(litellm_params)))
 
 
 def _get_wildcard_models(
