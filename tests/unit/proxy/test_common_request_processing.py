@@ -6857,7 +6857,7 @@ async def test_nonstreaming_response_model_keeps_the_upstream_model_when_the_glo
         model_list=[
             {
                 "model_name": "public-alias",
-                "litellm_params": {"model": "openai/upstream-model", "api_key": "sk-test", "mock_response": "pong"},
+                "litellm_params": {"model": "openai/upstream-model", "api_key": "<API_KEY>", "mock_response": "pong"},
             }
         ]
     )
@@ -6874,7 +6874,7 @@ async def test_nonstreaming_response_model_keeps_the_upstream_model_when_the_glo
             }
         ),
         fastapi_response=Response(),
-        user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-test"),
+        user_api_key_dict=ProxyUserAPIKeyAuth(api_key="<API_KEY>"),
         route_type="acompletion",
         proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
         general_settings={"return_raw_model_name": return_raw_model_name},
@@ -7033,7 +7033,7 @@ async def test_raw_model_name_returns_the_upstream_model_without_litellm_provide
                 "litellm_params": {
                     "model": deployment_model,
                     "api_base": "https://upstream.example/v1",
-                    "api_key": "sk-upstream",
+                    "api_key": "<API_KEY>",
                 },
             }
         ]
@@ -7058,7 +7058,7 @@ async def test_raw_model_name_returns_the_upstream_model_without_litellm_provide
                 }
             ),
             fastapi_response=Response(),
-            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-test"),
+            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="<API_KEY>"),
             route_type=route_type,
             proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
             general_settings=dict(general_settings),
@@ -7087,7 +7087,7 @@ async def test_raw_model_name_returns_the_upstream_embedding_model_without_litel
                 "litellm_params": {
                     "model": "snowflake/e5-base-v2",
                     "api_base": "https://upstream.example/v1",
-                    "api_key": "sk-upstream",
+                    "api_key": "<API_KEY>",
                 },
             }
         ]
@@ -7117,7 +7117,7 @@ async def test_raw_model_name_returns_the_upstream_embedding_model_without_litel
                 }
             ),
             fastapi_response=Response(),
-            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-test"),
+            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="<API_KEY>"),
             route_type="aembedding",
             proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
             general_settings={"return_raw_model_name": return_raw_model_name},
@@ -7229,7 +7229,7 @@ async def test_raw_model_name_strips_the_provider_prefix_litellm_adds_to_the_req
                 "litellm_params": {
                     "model": deployment_model,
                     "api_base": "https://upstream.example/v1",
-                    "api_key": "sk-upstream",
+                    "api_key": "<API_KEY>",
                 },
             }
         ]
@@ -7254,7 +7254,7 @@ async def test_raw_model_name_strips_the_provider_prefix_litellm_adds_to_the_req
                 }
             ),
             fastapi_response=Response(),
-            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-test"),
+            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="<API_KEY>"),
             route_type=route_type,
             proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
             general_settings={"return_raw_model_name": True},
@@ -7349,7 +7349,7 @@ async def test_raw_model_name_strips_the_provider_prefix_on_a_response_cache_hit
     from litellm.types.caching import LiteLLMCacheType
 
     monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.REDIS, url="redis://router-unit.example:6379/0"))
-    upstream_params: Final = {"api_base": "https://upstream.example/v1", "api_key": "sk-upstream"}
+    upstream_params: Final = {"api_base": "https://upstream.example/v1", "api_key": "<API_KEY>"}
     router: Final = (
         Router(
             model_list=[{"model_name": "public-alias", "litellm_params": {"model": deployment_model, **upstream_params}}],
@@ -7373,7 +7373,7 @@ async def test_raw_model_name_strips_the_provider_prefix_on_a_response_cache_hit
                 }
             ),
             fastapi_response=Response(),
-            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-test"),
+            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="<API_KEY>"),
             route_type=route_type,
             proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
             general_settings={"return_raw_model_name": True},
@@ -7455,7 +7455,7 @@ async def test_raw_model_name_strips_the_provider_prefix_from_every_streamed_mod
                 "litellm_params": {
                     "model": "deepinfra/my-endpoint",
                     "api_base": "https://upstream.example/v1",
-                    "api_key": "sk-upstream",
+                    "api_key": "<API_KEY>",
                 },
             }
         ]
@@ -7481,7 +7481,7 @@ async def test_raw_model_name_strips_the_provider_prefix_from_every_streamed_mod
                 }
             ),
             fastapi_response=Response(),
-            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-test"),
+            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="<API_KEY>"),
             route_type=route_type,
             proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
             general_settings={"return_raw_model_name": True},
@@ -7551,7 +7551,7 @@ async def test_messages_stream_start_keeps_the_upstream_model_when_the_global_op
             }
         ),
         fastapi_response=Response(),
-        user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-test"),
+        user_api_key_dict=ProxyUserAPIKeyAuth(api_key="<API_KEY>"),
         route_type="anthropic_messages",
         proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
         general_settings={"return_raw_model_name": return_raw_model_name},
