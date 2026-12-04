@@ -28,14 +28,14 @@ const CHAT_OUTPUT_CAPS: &[&str] = &["max_tokens", "max_completion_tokens"];
 const RESPONSES_OUTPUT_CAPS: &[&str] = &["max_output_tokens"];
 
 /// What an attempt took from each of its deployment's token windows.
-#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct IoReservation {
     pub input: Option<Taken>,
     pub output: Option<Taken>,
 }
 
 /// Tokens taken from one window's counter.
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct Taken {
     pub counter: LimitCounter,
     pub tokens: u64,

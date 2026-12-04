@@ -1913,6 +1913,27 @@ def partial_responses_incomplete_event_on_disconnect(stream: object) -> Response
     return partial if isinstance(partial, ResponseIncompleteEvent) else None
 
 
+@dataclass(frozen=True, slots=True)
+class DisconnectBill:
+    event: ResponseIncompleteEvent | None
+    settle: Callable[[], None] | None = None
+
+
+@runtime_checkable
+class _SettlesPartialResponse(Protocol):
+    def disconnect_bill(self) -> DisconnectBill: ...
+
+
+def responses_disconnect_bill(stream: object) -> DisconnectBill:
+    if not isinstance(stream, _SettlesPartialResponse):
+        return DisconnectBill(partial_responses_incomplete_event_on_disconnect(stream))
+    try:
+        return stream.disconnect_bill()
+    except Exception as error:  # noqa: BLE001  # billing must not interrupt disconnect cleanup
+        verbose_logger.debug("Failed to build partial Responses API bill: %s", error)
+        return DisconnectBill(None)
+
+
 @runtime_checkable
 class OutlivesItsConsumer(Protocol):
     def outlive_consumer_until_settled(self) -> None: ...

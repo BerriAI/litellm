@@ -604,6 +604,7 @@ def _with_agent_context(callback: Callable[_CallbackArgs, _CallbackResult]) -> C
 
 
 class CustomStreamWrapper:
+    partial_failure_usage: Usage | None = None
     _earlier_rounds_spend: "BilledRoundsSpend | None" = None
     _drains_upstream_on_disconnect: bool = False
     _upstream_iterator: AsyncIterator[object] | None = None
@@ -3258,6 +3259,7 @@ class CustomStreamWrapper:
             usage: Final[object] = getattr(partial_response, "usage", None)
             if not isinstance(usage, Usage):
                 return
+            self.partial_failure_usage = usage
             partial_cost: Final = self.logging_obj.response_cost_calculator(result=partial_response) or 0.0
             if self._earlier_rounds_spend is None:
                 self.logging_obj.model_call_details["combined_usage_object"] = usage
