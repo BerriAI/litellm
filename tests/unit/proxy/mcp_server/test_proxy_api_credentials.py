@@ -298,12 +298,12 @@ async def test_mint_for_a_server_held_grant_is_short_lived_and_bound_to_the_clie
     minted = await mint_proxy_credential("u1", "team-a", expires_in=600, dpop_jkt="key-thumbprint")
     assert isinstance(minted, MintedProxyCredential)
     assert minted.expires_in == 600
-    assert _decoded(minted).dpop_jkt == "key-thumbprint"
+    assert _decoded(minted).metadata == {"dpop_jkt": "key-thumbprint"}
     remaining = TypeAdapter(datetime).validate_python(_decoded(minted).expires) - datetime.now(timezone.utc)
     assert timedelta(seconds=590) < remaining <= timedelta(seconds=600)
     unbound = await mint_proxy_credential("u1", "team-a")
     assert isinstance(unbound, MintedProxyCredential)
-    assert (unbound.expires_in, _decoded(unbound).dpop_jkt) == (CLI_JWT_EXPIRATION_HOURS * 3600, None)
+    assert (unbound.expires_in, _decoded(unbound).metadata) == (CLI_JWT_EXPIRATION_HOURS * 3600, {})
 
 
 @pytest.mark.asyncio

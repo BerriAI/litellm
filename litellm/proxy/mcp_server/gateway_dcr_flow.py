@@ -2000,7 +2000,7 @@ def _token_endpoint_proof(request: Request) -> DpopProof | None:
 
 
 async def admits_dpop_bound_request(
-    request: Request, route: str, access_token: str, dpop_jkt: str, cache: DualCache
+    request: Request, route: str, access_token: str, dpop_jkt: object, cache: DualCache
 ) -> bool:
     """Whether a request carrying a key-bound proxy credential also carries a fresh, unreplayed proof
     for this exact method, URL and credential, signed by the key the credential is bound to."""
@@ -2011,7 +2011,7 @@ async def admits_dpop_bound_request(
         now=datetime.now(timezone.utc).timestamp(),
         access_token=access_token,
     )
-    if proof is None or not hmac.compare_digest(proof.jkt, dpop_jkt):
+    if proof is None or not isinstance(dpop_jkt, str) or not hmac.compare_digest(proof.jkt, dpop_jkt):
         return False
     claimed: Final = await _SingleUseGuard(cache).claim(
         f"{_DPOP_REPLAY_CACHE_PREFIX}{dpop_jkt}:{proof.jti}", 2 * DPOP_PROOF_WINDOW_SECONDS

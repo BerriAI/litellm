@@ -13,6 +13,9 @@ from litellm.llms.base_llm.auth.jwt_signing import rfc7638_thumbprint
 
 DPOP_ALGORITHM: Final = "ES256"
 DPOP_PROOF_WINDOW_SECONDS: Final = 60
+DPOP_JKT_METADATA_KEY: Final = "dpop_jkt"
+"""Where a key-bound credential names its key: the credential's own metadata, a field every copy and
+cache of the credential already carries, so the binding cannot be dropped along the way."""
 _JWK: Final = TypeAdapter(dict[str, object])
 
 

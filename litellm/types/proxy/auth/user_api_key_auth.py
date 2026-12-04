@@ -233,7 +233,6 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
     team_member_model_max_budget: Mapping[str, object] | None = Field(default=None, exclude=True)
     request_route: str | None = None
     is_session_token: bool = False
-    dpop_jkt: str | None = None
     # Server-only marker set exclusively by the MCP gateway admission path
     # (reload_admitted_user) for a keyless user-subject admitted via a gateway DCR session
     # bearer or bridge envelope. Not a DB column and never populated from caller-controlled key
