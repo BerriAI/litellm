@@ -109,6 +109,9 @@ class AmazonAnthropicClaudeMessagesConfig(
         model: str,
         custom_llm_provider: str,
         max_tokens: int | None,
+        *,
+        warn: bool = True,
+        effort_decided: bool = False,
     ) -> None:
         """Keep the clear_thinking edit: it makes
         ``_ensure_thinking_for_clear_thinking_context_management`` add thinking back,

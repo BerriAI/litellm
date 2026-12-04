@@ -103,8 +103,13 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         model: str,
         custom_llm_provider: str,
         max_tokens: int | None,
+        *,
+        warn: bool = True,
+        effort_decided: bool = False,
     ) -> None:
-        drop_clear_thinking_edits_for_model(optional_params, model, custom_llm_provider)
+        drop_clear_thinking_edits_for_model(
+            optional_params, model, custom_llm_provider, warn=warn, effort_decided=effort_decided
+        )
 
     def keeps_clear_thinking_edits_under_effort_none(
         self, context_management: object, model: str, custom_llm_provider: str, max_tokens: int | None
@@ -114,7 +119,9 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             "thinking": {"type": "adaptive"},
             "reasoning_effort": "none",
         }
-        self._translate_reasoning_effort_to_anthropic(model, pinned, max_tokens, custom_llm_provider, drop_params=True)
+        self._translate_reasoning_effort_to_anthropic(
+            model, pinned, max_tokens, custom_llm_provider, drop_params=True, warn_on_edit_removal=False
+        )
         return pinned.get("context_management") == context_management
 
     def thinking_signature_rule_provider(self) -> str:
@@ -424,6 +431,8 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         max_tokens: int | None,
         custom_llm_provider: str,
         drop_params: bool = False,
+        *,
+        warn_on_edit_removal: bool = True,
     ) -> None:
         """Map OpenAI-style ``reasoning_effort`` to native Anthropic params.
 
@@ -459,7 +468,14 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
 
         if mapped_thinking is None:
             if drops_clear_thinking_edits:
-                self._drop_clear_thinking_edits(optional_params, model, custom_llm_provider, max_tokens)
+                self._drop_clear_thinking_edits(
+                    optional_params,
+                    model,
+                    custom_llm_provider,
+                    max_tokens,
+                    warn=warn_on_edit_removal,
+                    effort_decided=True,
+                )
             return
 
         fitted_thinking: Final = AnthropicConfig.cap_thinking_budget_to_max_tokens(mapped_thinking, max_tokens)
@@ -472,7 +488,14 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         optional_params.setdefault("thinking", fitted_thinking)
         if fitted_thinking.get("type") in ("disabled", "between_tools"):
             if drops_clear_thinking_edits:
-                self._drop_clear_thinking_edits(optional_params, model, custom_llm_provider, max_tokens)
+                self._drop_clear_thinking_edits(
+                    optional_params,
+                    model,
+                    custom_llm_provider,
+                    max_tokens,
+                    warn=warn_on_edit_removal,
+                    effort_decided=True,
+                )
             return
         if AnthropicModelInfo.is_adaptive_thinking_model(model, custom_llm_provider):
             mapped_effort: Final = REASONING_EFFORT_TO_OUTPUT_CONFIG_EFFORT.get(reasoning_effort)

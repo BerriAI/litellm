@@ -51,9 +51,14 @@ class BedrockMantleAnthropicMessagesConfig(BedrockMantleAuthMixin, AmazonMantleM
         model: str,
         custom_llm_provider: str,
         max_tokens: int | None,
+        *,
+        warn: bool = True,
+        effort_decided: bool = False,
     ) -> None:
         if not self._adds_thinking_back_for_clear_thinking(optional_params, model, max_tokens):
-            drop_clear_thinking_edits_for_model(optional_params, model, custom_llm_provider)
+            drop_clear_thinking_edits_for_model(
+                optional_params, model, custom_llm_provider, warn=warn, effort_decided=effort_decided
+            )
 
     def _adds_thinking_back_for_clear_thinking(
         self, optional_params: Mapping[str, object], model: str, max_tokens: int | None

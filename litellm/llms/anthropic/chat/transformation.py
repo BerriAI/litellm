@@ -2295,7 +2295,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             and not drops_unsupported_params(drop_params)
         )
         if not client_keeps_edit and (thinking_changed or requested_effort is not None):
-            drop_clear_thinking_edits_for_model(mapped_params, model, self._resolved_provider)
+            drop_clear_thinking_edits_for_model(
+                mapped_params, model, self._resolved_provider, effort_decided=requested_effort is not None
+            )
 
         ## handle thinking tokens
         self.update_optional_params_with_thinking_tokens(

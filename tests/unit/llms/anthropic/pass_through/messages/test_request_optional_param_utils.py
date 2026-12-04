@@ -222,6 +222,12 @@ def test_deployment_dropped_thinking_drops_the_clear_thinking_edit(
             id="reasoning-effort-none-takes-the-edit",
         ),
         pytest.param(
+            "claude-sonnet-5",
+            {"reasoning_effort": "none"},
+            [CLEAR_TOOL_USES_EDIT],
+            id="reasoning-effort-none-takes-the-edit-from-a-model-thinking-by-default",
+        ),
+        pytest.param(
             "claude-opus-4-5",
             {"output_config": {"effort": "high"}},
             [CLEAR_TOOL_USES_EDIT],

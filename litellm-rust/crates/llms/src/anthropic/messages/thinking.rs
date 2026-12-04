@@ -188,11 +188,15 @@ fn has_clear_thinking_edit(request: &MessagesRequest) -> bool {
     )
 }
 
-fn warn_removed_clear_thinking_edit(had_edit: bool, request: &MessagesRequest) {
+fn warn_removed_clear_thinking_edit(
+    had_edit: bool,
+    effort_decided: bool,
+    request: &MessagesRequest,
+) {
     if !had_edit || has_clear_thinking_edit(request) {
         return;
     }
-    let hint = if request.params.thinking.is_none() {
+    let hint = if request.params.thinking.is_none() && !effort_decided {
         " If this model thinks by default, set model_info.thinking_on_by_default to true to keep the edit."
     } else {
         ""
@@ -232,8 +236,14 @@ fn with_thinking_off(
     context: &ThinkingContext,
 ) -> MessagesOptionalParams {
     let capabilities = &context.capabilities;
+    let effort_turns_thinking_off = matches!(
+        params.reasoning_effort,
+        Some(Recognized::Known(ReasoningEffort::None))
+    );
     let still_thinks = capabilities.thinking_always_on
-        || (disabled.is_none() && capabilities.thinking_on_by_default);
+        || (disabled.is_none()
+            && !effort_turns_thinking_off
+            && capabilities.thinking_on_by_default);
     let context_management = if still_thinks {
         params.context_management
     } else {
@@ -270,11 +280,12 @@ pub fn without_dropped_thinking(
         return request;
     }
     let had_edit = has_clear_thinking_edit(&request);
+    let effort_decided = request.params.reasoning_effort.is_some();
     let request = MessagesRequest {
         params: without_thinking(request.params, context),
         ..request
     };
-    warn_removed_clear_thinking_edit(had_edit, &request);
+    warn_removed_clear_thinking_edit(had_edit, effort_decided, &request);
     request
 }
 
@@ -561,6 +572,7 @@ pub fn translate_thinking(
     context: &ThinkingContext,
 ) -> Result<MessagesRequest, Error> {
     let had_edit = has_clear_thinking_edit(&request);
+    let effort_decided = request.params.reasoning_effort.is_some();
     let request = translate_reasoning_effort(request, context)?;
     let client_disabled_thinking = disables_thinking(&request);
     let request = map_disabled_thinking(request, context);
@@ -572,7 +584,7 @@ pub fn translate_thinking(
     } else {
         request
     };
-    warn_removed_clear_thinking_edit(had_edit, &request);
+    warn_removed_clear_thinking_edit(had_edit, effort_decided, &request);
     Ok(request)
 }
 

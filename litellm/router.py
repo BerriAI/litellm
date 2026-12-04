@@ -14763,8 +14763,13 @@ class Router:
     def _effort_none_pin_breaks_clear_thinking_edits(
         self, model: str, request_kwargs: Mapping[str, object], max_tokens: object
     ) -> bool:
-        from litellm.llms.anthropic.common_utils import effort_none_pin_drops_clear_thinking_edits
+        from litellm.llms.anthropic.common_utils import (
+            effort_none_pin_drops_clear_thinking_edits,
+            has_clear_thinking_edit,
+        )
 
+        if not has_clear_thinking_edit(request_kwargs):
+            return False
         deployments: Final = self.get_model_list(model_name=model) or ()
         upstreams: Final = (Router._deployment_upstream(deployment, model) for deployment in deployments)
         return any(
