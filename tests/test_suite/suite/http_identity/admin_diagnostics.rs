@@ -829,3 +829,66 @@ async fn diagnostics_refuse_a_public_base_url_that_cannot_carry_a_path() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_successful_jwks_refresh_is_recorded_on_the_provider_and_bumps_the_revision() {
+    bounded(async {
+        let rig = AdminRig::new("admin_diag_refresh_marker").await;
+        rig.bootstrap().await;
+        let idp = debug_idp().await;
+        let oidc = add_oidc(&rig, &idp).await;
+        let uri = provider_uri(oidc, "jwks/refresh");
+        let provider = litellm_infra_postgres::ids::to_uuid(oidc.ulid());
+        let marker = || async {
+            sqlx::query_scalar!(
+                r#"SELECT (jwks_refreshed_at IS NOT NULL) AS "set!" FROM identity_providers WHERE id = $1"#,
+                provider
+            )
+            .fetch_one(&rig.base.pool)
+            .await
+            .unwrap()
+        };
+        let revision = || async {
+            sqlx::query_scalar!(
+                r#"SELECT revision AS "r!" FROM config_revision WHERE org_id IS NULL"#
+            )
+            .fetch_one(&rig.base.pool)
+            .await
+            .unwrap()
+        };
+        let audits = || async {
+            sqlx::query_scalar!(
+                r#"SELECT count(*) AS "n!" FROM audit_log WHERE action = 'identity_provider.jwks_refresh'"#
+            )
+            .fetch_one(&rig.base.pool)
+            .await
+            .unwrap()
+        };
+
+        idp.set_jwks_fault(Some(Fault::Status(500)));
+        let (revision_before, audits_before) = (revision().await, audits().await);
+        let failed = rig.key(Method::POST, &uri).send(&rig.app).await;
+        assert_eq!(
+            body_json(failed).await,
+            json!({"name": "jwks", "status": "error:jwks"})
+        );
+        assert!(!marker().await, "a refresh that failed changes nothing anywhere");
+        assert_eq!(revision().await, revision_before);
+        assert_eq!(audits().await, audits_before);
+
+        idp.set_jwks_fault(None);
+        let refreshed = rig.key(Method::POST, &uri).send(&rig.app).await;
+        assert_eq!(
+            body_json(refreshed).await,
+            json!({"name": "jwks", "status": "ok"})
+        );
+        assert!(marker().await, "the refresh is on the provider row");
+        assert_eq!(
+            revision().await,
+            revision_before + 1,
+            "the revision bump reaches the other instances"
+        );
+        assert_eq!(audits().await, audits_before + 1);
+    })
+    .await;
+}

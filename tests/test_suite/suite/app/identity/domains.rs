@@ -576,6 +576,64 @@ async fn domain_is_claimable_by_only_one_org() {
 }
 
 #[tokio::test]
+async fn an_org_admin_withdraws_its_own_pending_claim_and_nothing_else() {
+    bounded(async {
+        let rig = Rig::new("domains_withdraw").await;
+        let (a, b) = (rig.fx.org, rig.org("beta").await);
+        let (_, admin_a) = rig.org_admin(a).await;
+        let (_, admin_b) = rig.org_admin(b).await;
+
+        let own = rig
+            .domains
+            .claim(&admin_a, a, "withdraw.example")
+            .await
+            .unwrap();
+        assert_eq!(
+            rig.domains.revoke(&admin_b, own.id).await.unwrap_err(),
+            DomainsError::Forbidden,
+            "another organization's admin cannot withdraw the claim"
+        );
+        assert_eq!(rig.claim_state(own.id).await.0, "pending");
+        assert_eq!(rig.audits("email_domain.revoke").await, 0);
+
+        rig.domains.revoke(&admin_a, own.id).await.unwrap();
+        assert_eq!(rig.claim_state(own.id).await.0, "revoked");
+        assert_eq!(rig.audits("email_domain.revoke").await, 1);
+        assert_eq!(
+            rig.domains.revoke(&admin_a, own.id).await.unwrap_err(),
+            DomainsError::Forbidden,
+            "a revoked claim is nobody's to withdraw but the platform's"
+        );
+        rig.domains
+            .claim(&admin_b, b, "withdraw.example")
+            .await
+            .expect("the withdrawn claim freed the domain");
+
+        let verified = rig
+            .domains
+            .claim(&admin_a, a, "verified.example")
+            .await
+            .unwrap();
+        rig.domains.approve(rig.root(), verified.id).await.unwrap();
+        assert_eq!(
+            rig.domains.revoke(&admin_a, verified.id).await.unwrap_err(),
+            DomainsError::Forbidden,
+            "a verified claim is revoked by the platform only"
+        );
+        assert_eq!(rig.claim_state(verified.id).await.0, "verified");
+
+        let pending = rig
+            .domains
+            .claim(&admin_a, a, "platform-withdraws.example")
+            .await
+            .unwrap();
+        rig.domains.revoke(rig.root(), pending.id).await.unwrap();
+        assert_eq!(rig.claim_state(pending.id).await.0, "revoked");
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn concurrent_claims_have_one_winner() {
     bounded(async {
         let rig = Rig::new("domains_race").await;
@@ -2093,6 +2151,36 @@ async fn repository_failures_are_persistence_errors_and_leave_claims_unverified(
 
         job.run_once(&lease).await.unwrap();
         assert_eq!(rig.claim_state(unmet).await.0, "pending");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_org_admin_cannot_withdraw_a_claim_that_was_verified_after_it_was_judged_pending() {
+    bounded(async {
+        let rig = Rig::new("domains_withdraw_race").await;
+        let org = rig.fx.org;
+        let (_, admin) = rig.org_admin(org).await;
+        let switches = Arc::new(DomainSwitches::default());
+        let domains = EmailDomains::new(
+            FlakyDomain::new(
+                PgDomainRepo::new(&rig.fx.h.pools, Arc::new(UlidGen)),
+                Arc::clone(&switches),
+            ),
+            rig.dns.clone(),
+            UlidGen,
+        );
+        let claim = domains.claim(&admin, org, "raced.example").await.unwrap();
+
+        // The verification commits after the claim was read as pending and before the revoke.
+        switches.verify_before_revoke.store(true, Ordering::SeqCst);
+        assert_eq!(
+            domains.revoke(&admin, claim.id).await.unwrap_err(),
+            DomainsError::Forbidden,
+            "the org admin's right was judged on a pending claim"
+        );
+        assert_eq!(rig.claim_state(claim.id).await.0, "verified");
+        assert_eq!(rig.audits("email_domain.revoke").await, 0);
     })
     .await;
 }

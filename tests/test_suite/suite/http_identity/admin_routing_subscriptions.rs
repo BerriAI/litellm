@@ -1372,6 +1372,7 @@ fn jwt_provider(owner: Option<OrgId>, issuer: &str) -> Arc<LoadedProvider> {
             jit_enabled: false,
             created_by_role: None,
             version: 1,
+            jwks_refreshed_at: None,
         },
         config: ProviderConfig::Jwt(JwtConfig {
             issuer: issuer.to_owned(),

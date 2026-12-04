@@ -66,6 +66,7 @@ pub(crate) fn provider_row(kind: ProviderKind) -> ProviderRow {
         jit_enabled: false,
         created_by_role: None,
         version: 1,
+        jwks_refreshed_at: None,
     }
 }
 
