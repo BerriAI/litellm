@@ -266,12 +266,12 @@ impl Admit {
     /// model group the call can be served by, its fallbacks' too, with a deployment the route does
     /// not price the body at, such as one whose row has no search price for a body offering web
     /// search. One unpriced deployment anywhere in the group or its fallbacks sends the whole
-    /// call to Python on purpose, since that is the safe direction for budgets.
+    /// call to Python on purpose, since that is the safe direction for budgets. A deployment that
+    /// names a `base_model` sends every caller's call there when the route does not price it, since
+    /// Python prices such a call from rows the route does not find and writes its spend log row.
     fn unpriced_reason(&self, caller: &Authenticated<RustRows>, fields: &Fields) -> Option<Reason> {
-        if budgets::counters(caller, budgets::Settings::default()).is_empty() {
-            return None;
-        }
-        if let Some(unpriced) = litellm_inference_messages::detect_unpriced(fields) {
+        let budgeted = !budgets::counters(caller, budgets::Settings::default()).is_empty();
+        if budgeted && let Some(unpriced) = litellm_inference_messages::detect_unpriced(fields) {
             let over = format!("unpriced {}", <&str>::from(unpriced));
             return Some(Reason::new(Refused::Body, over));
         }
@@ -286,6 +286,9 @@ impl Admit {
                     model_name: Some(&reached.group),
                     ..DeploymentFilter::default()
                 })
+            })
+            .filter(|deployment| {
+                budgeted || litellm_gateway_inference::base_model(deployment).is_some()
             })
             .find(|deployment| !inference.prices(deployment, fields))
             .map(|deployment| {
