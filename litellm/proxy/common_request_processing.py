@@ -250,6 +250,7 @@ from litellm.router_api import RoutingContext, fallback_target_name
 from litellm.router_strategy.auto_router.auto_router_model_naming import AUTO_ROUTER_MODEL_PREFIX
 from litellm.types.extraction import ExtractionResponse
 from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.interactions import InteractionsAPIResponse
 from litellm.types.router import RouterRateLimitError
 from litellm.types.router_weights import RouterWeights, validate_router_weights
 from litellm.types.semantic_cache import semantic_cache_policy
@@ -2351,6 +2352,32 @@ def is_azure_model_router_request(model: str, hidden_params: Mapping[str, object
 
 
 _is_azure_model_router_request: Final = is_azure_model_router_request
+
+
+_INTERACTION_TOKEN_TOTALS: Final = ("total_input_tokens", "total_output_tokens")
+
+
+def _with_completed_interaction_cost(
+    response: _ResponseT, job_cost: float | str, logging_obj: LiteLLMLoggingObj
+) -> _ResponseT:
+    if not isinstance(response, InteractionsAPIResponse) or response.status != "completed" or not response.usage:
+        return response
+    stamped_cost: Final = finite_cost(response.hidden_params.get("response_cost"))
+    cost: Final = stamped_cost if stamped_cost is not None else finite_cost(job_cost)
+    if cost is None or (cost == 0 and not _is_known_zero_interaction_price(response, response.usage, logging_obj)):
+        return response
+    return response.model_copy(update={"usage": {**response.usage, "cost": cost}})
+
+
+def _is_known_zero_interaction_price(
+    response: InteractionsAPIResponse, usage: Mapping[str, object], logging_obj: LiteLLMLoggingObj
+) -> bool:
+    reports_zero_tokens: Final = all(
+        type(usage.get(field)) is int and usage.get(field) == 0 for field in _INTERACTION_TOKEN_TOTALS
+    )
+    return logging_obj.is_usage_explicitly_free(response) or (
+        reports_zero_tokens and logging_obj.prices_zero_token_usage(response)
+    )
 
 
 def _override_openai_response_model(
@@ -4795,6 +4822,10 @@ class ProxyBaseLLMRequestProcessing:
         if callback_headers:
             fastapi_response.headers.update(callback_headers)
 
+        if route_type == "aget_interaction":
+            response = _with_completed_interaction_cost(  # rebind-ok: the client receives a priced copy
+                response, computed_cost_for_headers, logging_obj
+            )
         await check_response_size_is_safe(response=response)
 
         if route_type in {"aresponses", "aget_responses"}:

@@ -45,6 +45,8 @@ from litellm.redis.stores.connection import connect
 from litellm.redis.stores.spend_counters import SpendCounterStore, user_counter
 from litellm.repositories.database import Database
 from tests.integration._support.database import scratch_database
+from tests.integration._support.openai_wire import chat_reply
+from tests.integration._support.wire import wire_server
 
 if TYPE_CHECKING:
     from prisma import Prisma
@@ -198,10 +200,10 @@ async def test_connected_agent_scopes_survive_nullable_grant_arrays(
             conn.execute(_MIGRATION.read_text(), prepare=False)
             for migration in (
                 "20261204000000_connected_app_policy_revisions",
-                "20261205000000_connected_app_resource_revisions",
+                "20261206000000_connected_app_registry_revision",
+                "20261207000000_connected_app_resource_revisions",
             ):
                 conn.execute((_MIGRATION.parent.parent / migration / "migration.sql").read_text(), prepare=False)
-            conn.execute(_REGISTRY_MIGRATION.read_text(), prepare=False)
             conn.execute(
                 """INSERT INTO "LiteLLM_AgentsTable"
                        (agent_id, agent_name, agent_card_params, agent_access_groups, created_by, updated_by, updated_at)
@@ -463,9 +465,9 @@ async def test_connected_registry_generation_tracks_primary_rows(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("policy_change", ["user", "team"])
+@pytest.mark.parametrize("policy_change", [None, "user", "team"])
 async def test_connected_entry_uses_primary_policy_and_rechecks_revision(
-    monkeypatch: pytest.MonkeyPatch, policy_change: str
+    monkeypatch: pytest.MonkeyPatch, policy_change: str | None
 ) -> None:
     import litellm
     from litellm.proxy import proxy_server
@@ -496,7 +498,10 @@ async def test_connected_entry_uses_primary_policy_and_rechecks_revision(
         )
 
         async def receive():
-            return {"type": "http.request", "body": b'{"model":"alias","messages":[]}'}
+            return {
+                "type": "http.request",
+                "body": b'{"model":"alias","messages":[{"role":"user","content":"Hello"}]}',
+            }
 
         return Request(
             {
@@ -513,7 +518,8 @@ async def test_connected_entry_uses_primary_policy_and_rechecks_revision(
             receive,
         )
 
-    with scratch_database("connected_shared_entry") as dsn:
+    reply = chat_reply("chatcmpl-connected", "gpt-4o", "Connected reply", stream=False)
+    with scratch_database("connected_shared_entry") as dsn, wire_server(lambda _: reply) as upstream:
         schema = Path(litellm.__file__).parent / "proxy" / "schema.prisma"
         subprocess.run(
             [sys.executable, "-I", "-m", "prisma", "db", "push", "--skip-generate", "--schema", str(schema)],
@@ -546,7 +552,15 @@ async def test_connected_entry_uses_primary_policy_and_rechecks_revision(
         db = await Database.open(prisma, dsn, None, writer_connections=2, reader_connections=0)
         router = litellm.Router(
             model_list=[
-                {"model_name": "served", "litellm_params": {"model": "openai/gpt-4o"}, "model_info": {"id": "served"}}
+                {
+                    "model_name": "served",
+                    "litellm_params": {
+                        "model": "openai/gpt-4o",
+                        "api_base": f"{upstream.url}/v1",
+                        "api_key": "synthetic-connected-provider",
+                    },
+                    "model_info": {"id": "served"},
+                }
             ]
         )
         cache = UserApiKeyCache()
@@ -631,6 +645,18 @@ async def test_connected_entry_uses_primary_policy_and_rechecks_revision(
                     assert conn.execute('SELECT count(*) FROM "LiteLLM_ConnectedAppReplayClaim"').fetchone() == (2,)
                     conn.execute("""INSERT INTO "LiteLLM_Config" (param_name, param_value) VALUES ('roi_report', '{}')""")
                 assert await verify_connected_model_dispatch(inference, router) is router
+                if policy_change is None:
+                    result = await dispatch_connected_model(
+                        inference,
+                        {"model": "served", "messages": [{"role": "user", "content": "Hello"}]},
+                        "acompletion",
+                        router,
+                        auth,
+                    )
+                    assert isinstance(result, litellm.ModelResponse)
+                    assert result.id == "chatcmpl-connected"
+                    assert tuple(item.target for item in upstream.drain()) == ("/v1/chat/completions",)
+                    return
                 with psycopg.connect(dsn) as conn:
                     if policy_change == "user":
                         conn.execute("""UPDATE "LiteLLM_UserTable" SET models = ARRAY['other'] WHERE user_id = 'u'""")
@@ -638,6 +664,7 @@ async def test_connected_entry_uses_primary_policy_and_rechecks_revision(
                         conn.execute("""UPDATE "LiteLLM_TeamTable" SET models = ARRAY['other'] WHERE team_id = 't'""")
                 with pytest.raises(ConnectedAdmissionError, match="gateway_policy_unavailable"):
                     await dispatch_connected_model(inference, {"model": "served"}, "acompletion", router, auth)
+                assert upstream.drain() == ()
                 assert ((await counters.read(user_counter("u")))[0]) == pytest.approx(held)
                 with psycopg.connect(dsn) as conn:
                     assert conn.execute('SELECT count(*) FROM "LiteLLM_ConnectedAppReplayClaim"').fetchone() == (2,)
