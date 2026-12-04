@@ -1010,18 +1010,6 @@ def with_unpaired_tool_outputs_after_answered_ones(
     )
 
 
-def with_callless_tool_outputs_after_answered_ones(
-    messages: Sequence[_MessageT],
-) -> tuple[_MessageT | ChatCompletionUserMessage, ...]:
-    sent: Final = tuple(
-        _tool_output_as_user_turn(message)
-        if _message_field(message, "role") == "tool" and not _tool_output_call_id(message)
-        else message
-        for message in messages
-    )
-    return _with_converted_tool_outputs_after_answered_ones(messages, sent)
-
-
 def _call_ids_with_a_tool_output(messages: Sequence[object]) -> frozenset[str]:
     return frozenset(filter(None, map(_tool_output_call_id, messages)))
 
@@ -1039,9 +1027,13 @@ def _output_call_ids_at_turn(indexed_message: tuple[int, object]) -> tuple[tuple
     return ((call_id, index),) if call_id else ()
 
 
-def _latest_turn_outside_tool_runs(latest: int, indexed_message: tuple[int, object]) -> int:
-    index, message = indexed_message
-    return latest if _message_field(message, "role") in ("assistant", "tool") else index
+def _latest_turn_outside_tool_runs(latest: int, indexed_pair: tuple[int, tuple[object, object]]) -> int:
+    index, (previous, message) = indexed_pair
+    role: Final = _message_field(message, "role")
+    starts_a_turn: Final = role not in ("assistant", "tool") or (
+        role == "assistant" and _message_field(previous, "role") == "tool"
+    )
+    return index if starts_a_turn else latest
 
 
 def _first_turn_by_call_id(call_ids_at_turns: Iterable[tuple[str | None, int]]) -> Mapping[str | None, int]:
@@ -1059,7 +1051,7 @@ class _ToolCallTurns:
         return (
             bool(call_ids)
             and not _message_field(message, "content")
-            and None not in call_ids
+            and all(call_ids)
             and all(self.first_call[call_id] < turn <= self.first_output.get(call_id, turn) for call_id in call_ids)
             and self.latest_turn_outside_tool_runs[turn] < min(self.first_call[call_id] for call_id in call_ids)
         )
@@ -1070,7 +1062,9 @@ def without_repeated_tool_call_turns(messages: Sequence[_MessageT]) -> tuple[_Me
     turns: Final = _ToolCallTurns(
         first_call=_first_turn_by_call_id(chain.from_iterable(map(_call_ids_at_turn, indexed))),
         first_output=_first_turn_by_call_id(chain.from_iterable(map(_output_call_ids_at_turn, indexed))),
-        latest_turn_outside_tool_runs=tuple(accumulate(indexed, _latest_turn_outside_tool_runs, initial=-1)),
+        latest_turn_outside_tool_runs=tuple(
+            accumulate(enumerate(zip((None, *messages), messages)), _latest_turn_outside_tool_runs, initial=-1)
+        ),
     )
     return tuple(message for turn, message in indexed if not turns.only_repeats_open_calls(message, turn))
 
@@ -2121,7 +2115,7 @@ class LiteLLMCompletionResponsesConfig:
         combined_messages = list(
             with_unpaired_tool_outputs_after_answered_ones(
                 LiteLLMCompletionResponsesConfig._ensure_tool_results_have_corresponding_tool_calls(
-                    messages=combined_messages, tools=request_tools
+                    messages=combined_messages
                 )
             )
         )
@@ -2660,25 +2654,6 @@ class LiteLLMCompletionResponsesConfig:
         return False
 
     @staticmethod
-    def _reconstruct_tool_call_from_tools(tool_call_id: str, tools: Sequence[object]) -> dict[str, object] | None:
-        """Reconstruct a minimal tool_call definition from tools list."""
-        for tool in tools:
-            if isinstance(tool, dict):
-                tool_map = _ANY_KEY_DICT_ADAPTER.validate_python(tool)
-                tool_function = _ANY_KEY_DICT_ADAPTER.validate_python(tool_map.get("function") or {})
-                tool_name = tool_function.get("name") or tool_map.get("name") or ""
-                if tool_name:
-                    return {
-                        "id": tool_call_id,
-                        "type": "function",
-                        "function": {
-                            "name": tool_name,
-                            "arguments": "{}",  # We don't know the arguments, use empty
-                        },
-                    }
-        return None
-
-    @staticmethod
     def _get_mapping_or_attr_value(obj: object, key: str, default: object = None) -> object:
         """
         Safely read a field from dict-like or attribute-based objects.
@@ -2790,7 +2765,6 @@ class LiteLLMCompletionResponsesConfig:
             | ChatCompletionMessageToolCall
             | Message
         ],
-        tools: Sequence[object] | None = None,
     ) -> list[
         AllMessageValues
         | GenericChatCompletionMessage
@@ -2806,7 +2780,6 @@ class LiteLLMCompletionResponsesConfig:
 
         Args:
             messages: List of messages that may include tool_result messages
-            tools: Optional list of tools that can be used to reconstruct tool_calls if not in cache
 
         Returns:
             List of messages with tool_calls added to assistant messages when needed
@@ -2865,11 +2838,6 @@ class LiteLLMCompletionResponsesConfig:
                     sent[prev_assistant_idx]
                 ) and not LiteLLMCompletionResponsesConfig._check_tool_call_exists(tool_calls, tool_call_id):
                     _tool_use_definition: object = TOOL_CALLS_CACHE.get_cache(key=tool_call_id)
-
-                    if not _tool_use_definition and tools:
-                        _tool_use_definition = LiteLLMCompletionResponsesConfig._reconstruct_tool_call_from_tools(
-                            tool_call_id, tools
-                        )
 
                     normalized_tool_use_definition = LiteLLMCompletionResponsesConfig._normalize_tool_use_definition(
                         _tool_use_definition, tool_call_id

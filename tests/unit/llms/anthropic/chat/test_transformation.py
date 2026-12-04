@@ -56,7 +56,7 @@ def test_tool_call_id_recovered_from_previous_assistant():
     ]
 
     fixed_messages = LiteLLMCompletionResponsesConfig._ensure_tool_results_have_corresponding_tool_calls(
-        messages=messages, tools=None
+        messages=messages
     )
 
     # The tool message should have its tool_call_id recovered
@@ -90,11 +90,6 @@ def test_tool_calls_added_when_missing():
         },
     )
 
-    shell_tool = {
-        "type": "function",
-        "function": {"name": "shell", "description": "Runs a shell command"},
-    }
-
     # Messages with tool_result but missing tool_calls in assistant message
     messages = [
         {
@@ -106,7 +101,7 @@ def test_tool_calls_added_when_missing():
     ]
 
     fixed_messages = LiteLLMCompletionResponsesConfig._ensure_tool_results_have_corresponding_tool_calls(
-        messages=messages, tools=[shell_tool]
+        messages=messages
     )
 
     # The assistant message should now have tool_calls
@@ -168,7 +163,7 @@ def test_anthropic_transformation_with_fixed_messages():
 
     # Apply the fix
     fixed_messages = LiteLLMCompletionResponsesConfig._ensure_tool_results_have_corresponding_tool_calls(
-        messages=messages, tools=[shell_tool]
+        messages=messages
     )
 
     # Transform to Anthropic format
@@ -298,7 +293,7 @@ def test_fix_ensures_tool_calls_for_tool_results():
 
     # Apply the fix
     fixed_messages = LiteLLMCompletionResponsesConfig._ensure_tool_results_have_corresponding_tool_calls(
-        messages=messages_missing_tool_calls, tools=[shell_tool]
+        messages=messages_missing_tool_calls
     )
 
     # Verify the fix worked

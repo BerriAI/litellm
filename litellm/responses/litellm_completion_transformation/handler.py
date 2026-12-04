@@ -42,8 +42,8 @@ from litellm.responses.litellm_completion_transformation.transformation import (
     previous_response_ids_metadata,
     previous_response_not_found,
     previous_response_refusal,
-    with_callless_tool_outputs_after_answered_ones,
     with_compaction_items_as_params,
+    with_unpaired_tool_outputs_after_answered_ones,
 )
 from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
 from litellm.types.llms.openai import (
@@ -88,9 +88,9 @@ def _chat_completion_request(
     }
 
 
-def _with_callless_tool_outputs_as_user_turns(chat_request: Mapping[str, object]) -> Mapping[str, object]:
+def _with_unpaired_tool_outputs_as_user_turns(chat_request: Mapping[str, object]) -> Mapping[str, object]:
     messages: Final = _OBJECT_LIST_ADAPTER.validate_python(chat_request.get("messages") or [])
-    return {**chat_request, "messages": list(with_callless_tool_outputs_after_answered_ones(messages))}
+    return {**chat_request, "messages": list(with_unpaired_tool_outputs_after_answered_ones(messages))}
 
 
 def _proxy_database_connected() -> bool:
@@ -311,7 +311,7 @@ class LiteLLMCompletionTransformationHandler:
             )
         _log_full_tool_names(request_kwargs, echoed_request, bridged_input)
         sent_request: Final = (
-            _with_callless_tool_outputs_as_user_turns(litellm_completion_request)
+            _with_unpaired_tool_outputs_as_user_turns(litellm_completion_request)
             if previous_response_id
             else litellm_completion_request
         )
