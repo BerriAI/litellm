@@ -10,7 +10,7 @@ use futures_util::StreamExt;
 use futures_util::stream;
 use litellm_app::responses::background::{
     BackgroundRegistry, Close, ReserveError, SEQ_KEY, SeqTable, Stop, close_generating,
-    generating_body, listen_for_cancels, stored_body,
+    fold_output, generating_body, listen_for_cancels, stored_body,
 };
 use litellm_app::responses::{Event, ResponsesService};
 use litellm_domain::ids::ResponseId;
@@ -335,6 +335,146 @@ async fn poll_returns_partial_output_folded_from_persisted_events() {
         assert_eq!(body["status"], "in_progress");
         assert_eq!(body["id"], id.to_string());
         assert_eq!(body["object"], "response");
+        w.rig.close().await;
+    })
+    .await;
+}
+
+/// The events of an output item at `index` that was opened and grew to `text` without being
+/// finished, from `seq` on.
+pub(super) fn open_message(seq: u64, index: u64, text: &[&str]) -> Vec<Event> {
+    let id = format!("msg_open_{index}");
+    let mut events = vec![
+        event(
+            seq,
+            "response.output_item.added",
+            json!({"output_index": index, "item": {"id": id, "type": "message", "status": "in_progress", "role": "assistant", "content": []}}),
+        ),
+        event(
+            seq + 1,
+            "response.content_part.added",
+            json!({"item_id": id, "output_index": index, "content_index": 0, "part": {"type": "output_text", "text": "", "annotations": []}}),
+        ),
+    ];
+    for (offset, piece) in (seq + 2..).zip(text) {
+        events.push(event(
+            offset,
+            "response.output_text.delta",
+            json!({"item_id": id, "output_index": index, "content_index": 0, "delta": piece, "logprobs": []}),
+        ));
+    }
+    events
+}
+
+/// The message an open item folds to, with `status`.
+pub(super) fn folded_message(index: u64, text: &str, status: &str) -> Value {
+    json!({
+        "id": format!("msg_open_{index}"), "type": "message", "status": status, "role": "assistant",
+        "content": [{"type": "output_text", "text": text, "annotations": []}],
+    })
+}
+
+/// User ruling 2026-12-04 (design §8.18.4.1): an item that is still open folds from its persisted
+/// deltas with the status `in_progress`, after the finished items, which keep their shape.
+#[test]
+fn an_open_item_folds_from_its_deltas_as_in_progress_after_the_finished_ones() {
+    let mut events = vec![event(0, "response.created", json!({})), item_done(1, "A")];
+    events.extend(open_message(2, 1, &["ke", "pt"]));
+    assert_eq!(
+        fold_output(&events),
+        vec![message("A"), folded_message(1, "kept", "in_progress")]
+    );
+
+    let mut finished = events.clone();
+    finished.push(event(
+        6,
+        "response.output_item.done",
+        json!({"output_index": 1, "item": message("kept")}),
+    ));
+    assert_eq!(
+        fold_output(&finished),
+        vec![message("A"), message("kept")],
+        "the done event replaces the open item in its place"
+    );
+}
+
+#[test]
+fn open_reasoning_and_function_call_items_fold_their_deltas() {
+    let events = [
+        event(
+            0,
+            "response.output_item.added",
+            json!({"output_index": 0, "item": {"id": "rs_0", "type": "reasoning", "status": "in_progress", "summary": []}}),
+        ),
+        event(
+            1,
+            "response.reasoning_summary_part.added",
+            json!({"item_id": "rs_0", "output_index": 0, "summary_index": 0, "part": {"type": "summary_text", "text": ""}}),
+        ),
+        event(
+            2,
+            "response.reasoning_summary_text.delta",
+            json!({"item_id": "rs_0", "output_index": 0, "summary_index": 0, "delta": "think"}),
+        ),
+        event(
+            3,
+            "response.output_item.added",
+            json!({"output_index": 1, "item": {"id": "fc_1", "type": "function_call", "status": "in_progress", "call_id": "c1", "name": "f", "arguments": ""}}),
+        ),
+        event(
+            4,
+            "response.function_call_arguments.delta",
+            json!({"item_id": "fc_1", "output_index": 1, "delta": "{\"a\":"}),
+        ),
+        event(
+            5,
+            "response.function_call_arguments.delta",
+            json!({"item_id": "fc_1", "output_index": 1, "delta": "1}"}),
+        ),
+    ];
+    assert_eq!(
+        fold_output(&events),
+        vec![
+            json!({"id": "rs_0", "type": "reasoning", "status": "in_progress", "summary": [{"type": "summary_text", "text": "think"}]}),
+            json!({"id": "fc_1", "type": "function_call", "status": "in_progress", "call_id": "c1", "name": "f", "arguments": "{\"a\":1}"}),
+        ]
+    );
+}
+
+#[test]
+fn a_delta_for_an_item_that_was_never_opened_changes_nothing() {
+    let events = [
+        item_done(0, "A"),
+        event(
+            1,
+            "response.output_text.delta",
+            json!({"output_index": 0, "content_index": 0, "delta": "late"}),
+        ),
+        event(
+            2,
+            "response.output_text.delta",
+            json!({"output_index": 7, "content_index": 0, "delta": "orphan"}),
+        ),
+    ];
+    assert_eq!(fold_output(&events), vec![message("A")]);
+}
+
+#[tokio::test]
+async fn poll_folds_the_open_item_of_a_generating_resource() {
+    bounded(async {
+        let w = world("bg_poll_open_item").await;
+        let id = queued(&w, "in_progress").await;
+        let mut events = vec![event(0, "response.created", json!({}))];
+        events.extend(open_message(1, 0, &["kept"]));
+        append(&w, &id, &events, true).await;
+        let current = row(&w, &id).await;
+        let body = generating_body(&*w.rig.svc.responses.store, &current, current.status, 2)
+            .await
+            .unwrap();
+        assert_eq!(
+            body["output"],
+            json!([folded_message(0, "kept", "in_progress")])
+        );
         w.rig.close().await;
     })
     .await;

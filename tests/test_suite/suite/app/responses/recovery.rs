@@ -102,6 +102,40 @@ async fn executor_loss_marks_uncertain_and_failed() {
     .await;
 }
 
+/// User ruling 2026-12-04 (design §8.18.4.1): the item a lost executor left open is kept from its
+/// persisted deltas, marked `incomplete`, after the finished ones.
+#[tokio::test]
+async fn executor_loss_keeps_the_open_item_as_incomplete() {
+    bounded(async {
+        let w = world("bg_recovery_lost_open").await;
+        let id = queued(&w, "in_progress").await;
+        let mut events = vec![
+            super::background::event(0, "response.created", json!({})),
+            super::background::item_done(1, "partial"),
+        ];
+        events.extend(super::background::open_message(2, 1, &["ke", "pt"]));
+        append(&w, &id, &events, true).await;
+        hook(&w)
+            .on_expired(&op_of(Some(id)), ExpireOutcome::Uncertain)
+            .await
+            .unwrap();
+        let ended = current(&w, &id).await;
+        assert_eq!(ended.status, ResponseState::Failed);
+        let cut = super::background::folded_message(1, "kept", "incomplete");
+        let read = super::reader(&w.rig)
+            .get(
+                &*super::principal(&w.rig, &w.rig.stack.key.secret).await,
+                &id.to_string(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read.body["error"]["code"], "gateway_execution_lost");
+        assert_eq!(read.body["output"], json!([message("partial"), cut]));
+        w.rig.close().await;
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_lost_executor_with_a_cancel_request_ends_cancelled_unconfirmed() {
     bounded(async {
