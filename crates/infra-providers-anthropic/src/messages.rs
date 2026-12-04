@@ -15,9 +15,7 @@ use litellm_ports::provider::{Call, Outcome, StreamItem, UpstreamError, upstream
 use litellm_protocol::messages as wire;
 use serde_json::{Map, Value};
 
-use crate::{
-    AnthropicAdapter, Attempt, MAX_RESPONSE_BYTES, malformed, sent_failure, truncated,
-};
+use crate::{AnthropicAdapter, Attempt, MAX_RESPONSE_BYTES, malformed, sent_failure, truncated};
 
 pub(crate) const MESSAGES_PATH: &str = "/v1/messages";
 const MESSAGE_OBJECT: &str = "message";
@@ -36,12 +34,7 @@ impl AnthropicAdapter {
             model,
             ..call.request
         };
-        let out = self.post(
-            &attempt,
-            MESSAGES_PATH,
-            &body,
-            streaming,
-        )?;
+        let out = self.post(&attempt, MESSAGES_PATH, &body, streaming)?;
         if !streaming {
             let (response, usage) = self.unary(&attempt, out).await?;
             return Ok(Outcome::Complete(response, usage));

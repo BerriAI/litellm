@@ -27,7 +27,9 @@ use litellm_infra_providers_media::proto::nvidia::riva::asr::{
     RivaSpeechRecognitionConfigResponse, SpeechRecognitionAlternative, SpeechRecognitionResult,
     StreamingRecognitionResult, StreamingRecognizeRequest, StreamingRecognizeResponse, WordInfo,
 };
-use litellm_infra_providers_media::riva::{PARAM_NVCF_FUNCTION_ID, PROVIDER_ID, RivaAdapter, RivaDeps};
+use litellm_infra_providers_media::riva::{
+    PARAM_NVCF_FUNCTION_ID, PROVIDER_ID, RivaAdapter, RivaDeps,
+};
 use litellm_ports::media::{MediaBody, Staged, StagedFile};
 use litellm_ports::provider::{
     AudioProvider, CostBoundProvider, FrozenBody, Outcome, Provider, ResolvedCredentials, Upload,
@@ -86,10 +88,7 @@ impl FakeRiva {
             .map(str::to_owned);
     }
 
-    fn alternative(
-        transcript: &str,
-        words: &[(String, i32, i32)],
-    ) -> SpeechRecognitionAlternative {
+    fn alternative(transcript: &str, words: &[(String, i32, i32)]) -> SpeechRecognitionAlternative {
         SpeechRecognitionAlternative {
             transcript: transcript.to_owned(),
             words: words
@@ -410,7 +409,12 @@ async fn offline_sends_the_whole_audio_in_one_call_and_counts_every_result() {
     let rig = Rig::new(final_results()).await;
     let target = rig.target();
     let (response, _) = rig
-        .transcribe(&target, wav(RATE, 0.5), "clip.wav", json!({"riva_offline": "true"}))
+        .transcribe(
+            &target,
+            wav(RATE, 0.5),
+            "clip.wav",
+            json!({"riva_offline": "true"}),
+        )
         .await
         .unwrap();
     assert_eq!(response.text, "ignored interimhello world");
@@ -429,8 +433,17 @@ async fn audio_at_another_rate_is_resampled_to_sixteen_kilohertz() {
         .await
         .unwrap();
     let billed = seconds(&usage, ServiceUnit::AudioInSeconds).unwrap();
-    assert!(billed > Decimal::new(49, 2) && billed < Decimal::new(51, 2), "{billed}");
-    rig.seen(|seen| assert!((15_800..=16_200).contains(&seen.audio_bytes), "{}", seen.audio_bytes));
+    assert!(
+        billed > Decimal::new(49, 2) && billed < Decimal::new(51, 2),
+        "{billed}"
+    );
+    rig.seen(|seen| {
+        assert!(
+            (15_800..=16_200).contains(&seen.audio_bytes),
+            "{}",
+            seen.audio_bytes
+        )
+    });
 }
 
 #[tokio::test]
@@ -445,7 +458,10 @@ async fn what_cannot_be_sent_is_refused_before_any_connection() {
         (wav(RATE, 0.1), json!({"riva_offline": "maybe"})),
         (wav(RATE, 0.1), json!({"max_alternatives": 0})),
         (wav(RATE, 0.1), json!({"use_ssl": true})),
-        (wav(RATE, 0.1), json!({"endpointing_config": {"unknown": 1}})),
+        (
+            wav(RATE, 0.1),
+            json!({"endpointing_config": {"unknown": 1}}),
+        ),
     ];
     for (audio, extra) in cases {
         let error = rig
@@ -485,7 +501,12 @@ async fn the_connector_refuses_a_private_address_of_an_organizations_deployment(
 #[tokio::test]
 async fn a_server_error_is_mapped_through_the_http_equivalent_of_its_status() {
     let cases = [
-        (Code::Unauthenticated, "bad key", 401, UpstreamErrorClass::Auth),
+        (
+            Code::Unauthenticated,
+            "bad key",
+            401,
+            UpstreamErrorClass::Auth,
+        ),
         (
             Code::ResourceExhausted,
             "quota",
@@ -533,7 +554,12 @@ async fn a_message_the_server_found_too_large_is_the_clients_413() {
     .await;
     let target = rig.target();
     let error = rig
-        .transcribe(&target, wav(RATE, 0.1), "clip.wav", json!({"riva_offline": true}))
+        .transcribe(
+            &target,
+            wav(RATE, 0.1),
+            "clip.wav",
+            json!({"riva_offline": true}),
+        )
         .await
         .unwrap_err();
     assert_eq!(error.status, Some(413));

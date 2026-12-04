@@ -15,8 +15,8 @@ use litellm_infra_providers_compat::BUILTIN_SPECS;
 use litellm_infra_providers_compat::adapter::CompatAdapter;
 use litellm_ports::media::{MediaBody, Staged, StagedFile};
 use litellm_ports::provider::{
-    AudioProvider, CostBoundProvider, FrozenBody, Outcome, ResolvedCredentials, Upload,
-    UploadPart, UpstreamError,
+    AudioProvider, CostBoundProvider, FrozenBody, Outcome, ResolvedCredentials, Upload, UploadPart,
+    UpstreamError,
 };
 use litellm_protocol::audio;
 use litellm_test_suite::recording_server::{Recorded, RecordingServer, Reply};
@@ -92,9 +92,12 @@ impl Rig {
     /// The upload, create and completed poll answers of a job whose transcript is `transcript`
     /// and whose audio lasts `duration_ms`.
     fn answer_job(&self, transcript: &Value, duration_ms: u64) {
-        self.server.queue(Reply::json(200, &json!({"id": "file-1"})));
         self.server
-            .queue(Reply::json(200, &json!({"id": "job-1", "status": "queued"})));
+            .queue(Reply::json(200, &json!({"id": "file-1"})));
+        self.server.queue(Reply::json(
+            200,
+            &json!({"id": "job-1", "status": "queued"}),
+        ));
         self.server.queue(Reply::json(
             200,
             &json!({"id": "job-1", "status": "completed", "audio_duration_ms": duration_ms}),
@@ -154,8 +157,10 @@ fn token(text: &str, start: i64, end: i64) -> Value {
 async fn a_transcription_uploads_creates_polls_reads_and_deletes_under_the_key() {
     let rig = Rig::new(MODEL).await;
     rig.server.queue(Reply::json(200, &json!({"id": "file-1"})));
-    rig.server
-        .queue(Reply::json(200, &json!({"id": "job-1", "status": "queued"})));
+    rig.server.queue(Reply::json(
+        200,
+        &json!({"id": "job-1", "status": "queued"}),
+    ));
     rig.server.queue(Reply::json(
         200,
         &json!({"id": "job-1", "status": "processing"}),
@@ -326,7 +331,10 @@ async fn subtitle_cues_join_cjk_tokens_and_leave_out_translations() {
         .transcribe(json!({"response_format": "vtt"}))
         .await
         .unwrap();
-    assert_eq!(vtt.text, "WEBVTT\n\n00:00:00.000 --> 00:00:00.400\n你好。\n");
+    assert_eq!(
+        vtt.text,
+        "WEBVTT\n\n00:00:00.000 --> 00:00:00.400\n你好。\n"
+    );
 }
 
 #[tokio::test]
@@ -416,23 +424,26 @@ async fn what_the_wire_cannot_carry_is_refused_before_any_call() {
         ("stt-async-v5", json!({"temperature": 0.2})),
         ("stt-async-v5", json!({"stream": true})),
         ("stt-async-v5", json!({"include": ["logprobs"]})),
-        (
-            "stt-async-v5",
-            json!({"timestamp_granularities": ["word"]}),
-        ),
+        ("stt-async-v5", json!({"timestamp_granularities": ["word"]})),
         ("stt-async-v5", json!({"chunking_strategy": "auto"})),
         ("stt-async-v5", json!({"known_speaker_names": ["a"]})),
         ("stt-async-v5", json!({"response_format": "xml"})),
         ("stt-async-v5", json!({"language": "en&x=1"})),
         ("stt-async-v5", json!({"audio_url": "https://a.test/x.wav"})),
         ("stt-async-v5", json!({"file_id": "someone-elses-file"})),
-        ("stt-async-v5", json!({"webhook_url": "https://a.test/hook"})),
+        (
+            "stt-async-v5",
+            json!({"webhook_url": "https://a.test/hook"}),
+        ),
         ("stt-async-v5", json!({"webhook_auth_header_value": "s"})),
         ("stt-async-v5", json!({"soniox_cleanup": "[]"})),
         ("stt-async-v5", json!({"soniox_polling_interval": "0"})),
         ("stt-async-v5", json!({"filename": "x.wav"})),
         ("stt-async-v5", json!({"unknown_option": "1"})),
-        ("stt-async-v5", json!({"enable_speaker_diarization": "maybe"})),
+        (
+            "stt-async-v5",
+            json!({"enable_speaker_diarization": "maybe"}),
+        ),
         ("stt-async-v5", json!({"language_hints": "[1, 2]"})),
         ("stt-async-v5", json!({"translation": "not an object"})),
         ("stt-async-v5", json!({"client_reference_id": 7})),
@@ -455,14 +466,19 @@ async fn what_the_wire_cannot_carry_is_refused_before_any_call() {
 async fn an_error_job_fails_the_call_and_deletes_the_job_and_the_file() {
     let rig = Rig::new(MODEL).await;
     rig.server.queue(Reply::json(200, &json!({"id": "file-1"})));
-    rig.server
-        .queue(Reply::json(200, &json!({"id": "job-1", "status": "queued"})));
+    rig.server.queue(Reply::json(
+        200,
+        &json!({"id": "job-1", "status": "queued"}),
+    ));
     rig.server.queue(Reply::json(
         200,
         &json!({"id": "job-1", "status": "error", "error_message": "bad audio"}),
     ));
     let error = rig.transcribe(json!({})).await.unwrap_err();
-    assert_eq!((error.class, error.sent), (UpstreamErrorClass::Server, true));
+    assert_eq!(
+        (error.class, error.sent),
+        (UpstreamErrorClass::Server, true)
+    );
     let calls = rig.calls();
     assert_eq!(
         calls[calls.len() - 2..],
@@ -520,37 +536,49 @@ async fn an_id_that_could_change_the_path_fails_closed_before_it_is_used() {
 async fn a_job_status_the_reference_does_not_know_fails_closed() {
     let rig = Rig::new(MODEL).await;
     rig.server.queue(Reply::json(200, &json!({"id": "file-1"})));
-    rig.server
-        .queue(Reply::json(200, &json!({"id": "job-1", "status": "queued"})));
+    rig.server.queue(Reply::json(
+        200,
+        &json!({"id": "job-1", "status": "queued"}),
+    ));
     rig.server.queue(Reply::json(
         200,
         &json!({"id": "job-1", "status": "paused"}),
     ));
     let error = rig.transcribe(json!({})).await.unwrap_err();
-    assert_eq!((error.class, error.sent), (UpstreamErrorClass::Server, true));
+    assert_eq!(
+        (error.class, error.sent),
+        (UpstreamErrorClass::Server, true)
+    );
 }
 
 #[tokio::test]
 async fn a_duration_that_is_not_a_number_fails_closed() {
     let rig = Rig::new(MODEL).await;
     rig.server.queue(Reply::json(200, &json!({"id": "file-1"})));
-    rig.server
-        .queue(Reply::json(200, &json!({"id": "job-1", "status": "queued"})));
+    rig.server.queue(Reply::json(
+        200,
+        &json!({"id": "job-1", "status": "queued"}),
+    ));
     rig.server.queue(Reply::json(
         200,
         &json!({"id": "job-1", "status": "completed", "audio_duration_ms": "long"}),
     ));
     rig.server.queue(Reply::json(200, &json!({"text": "x"})));
     let error = rig.transcribe(json!({})).await.unwrap_err();
-    assert_eq!((error.class, error.sent), (UpstreamErrorClass::Server, true));
+    assert_eq!(
+        (error.class, error.sent),
+        (UpstreamErrorClass::Server, true)
+    );
 }
 
 #[tokio::test]
 async fn a_job_that_reports_no_duration_settles_at_the_admission_bound() {
     let rig = Rig::new(MODEL).await;
     rig.server.queue(Reply::json(200, &json!({"id": "file-1"})));
-    rig.server
-        .queue(Reply::json(200, &json!({"id": "job-1", "status": "queued"})));
+    rig.server.queue(Reply::json(
+        200,
+        &json!({"id": "job-1", "status": "queued"}),
+    ));
     rig.server.queue(Reply::json(
         200,
         &json!({"id": "job-1", "status": "completed"}),
@@ -622,11 +650,12 @@ async fn a_call_cancelled_while_the_job_is_being_created_still_deletes_the_store
 async fn a_call_cancelled_while_the_job_runs_deletes_the_job_and_the_stored_file() {
     let rig = Rig::new(MODEL).await;
     rig.server.queue(Reply::json(200, &json!({"id": "file-1"})));
+    rig.server.queue(Reply::json(
+        200,
+        &json!({"id": "job-1", "status": "queued"}),
+    ));
     rig.server
-        .queue(Reply::json(200, &json!({"id": "job-1", "status": "queued"})));
-    rig.server.queue(
-        Reply::json(200, &json!({"id": "job-1", "status": "processing"})).with_delay(HELD),
-    );
+        .queue(Reply::json(200, &json!({"id": "job-1", "status": "processing"})).with_delay(HELD));
     rig.server.queue(Reply::json(200, &json!({})));
     rig.server.queue(Reply::json(200, &json!({})));
     rig.cancel_after(3, 5).await;

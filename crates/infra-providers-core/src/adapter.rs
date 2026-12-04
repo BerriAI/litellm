@@ -55,8 +55,7 @@ use crate::bound::{Exposure, SpecCostBound};
 use crate::params::{self, ContentRefused, ParamShape, ParamTarget};
 use crate::quirks::{
     BusinessFailure, ChunkAction, CompatQuirks, QuirkCx, QuirkRegistry, UpstreamChunk,
-    UpstreamRequest,
-    UpstreamResponse,
+    UpstreamRequest, UpstreamResponse,
 };
 use crate::spec::{
     AuthKind, ContentMode, KEY_PLACEHOLDER, ModelListingKind, ProtocolsSpec, SpecProtocol,
@@ -937,10 +936,7 @@ impl Upstream {
         response: OutboundResponse,
         cx: &QuirkCx<'_>,
     ) -> Result<OutboundResponse, UpstreamError> {
-        let Some(hook) = self
-            .hook
-            .filter(|hook| hook.answers_stream_with_json(cx))
-        else {
+        let Some(hook) = self.hook.filter(|hook| hook.answers_stream_with_json(cx)) else {
             return Ok(response);
         };
         let is_json = response
