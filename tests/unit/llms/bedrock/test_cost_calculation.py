@@ -41,6 +41,12 @@ def test_claude_platform_cost_matches_claude_api_cost(local_model_cost_map: None
     assert sum(claude_platform_cost) > 0
 
 
+AWS_TIER_PRICE_SOURCE: Final = (
+    "AWS price list API, https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/current/index.json, "
+    "published 2026-12-04T18:40:17Z"
+)
+
+
 @pytest.mark.parametrize(
     ("model", "service_tier", "input_rate", "output_rate"),
     [
@@ -61,4 +67,6 @@ def test_a_bedrock_service_tier_request_is_billed_at_the_tier_rate_aws_publishes
         service_tier=service_tier,
     )
 
-    assert cost == pytest.approx((1_000 * input_rate, 200 * output_rate)), f"{model} at service_tier={service_tier}"
+    assert cost == pytest.approx((1_000 * input_rate, 200 * output_rate)), (
+        f"{model} at service_tier={service_tier}, expected rates from the {AWS_TIER_PRICE_SOURCE}"
+    )
