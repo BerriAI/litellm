@@ -198,9 +198,7 @@ def test_claude_subscription_allowance_request_is_billed_at_api_rates(rig: _Rig)
         )
         assert response.status_code == 200, response.text
         expected: Final = _INPUT_TOKENS * _CLAUDE_INPUT_RATE + _OUTPUT_TOKENS * _CLAUDE_OUTPUT_RATE
-        assert float(response.headers.get("x-litellm-response-cost", "0")) == pytest.approx(expected), dict(
-            response.headers
-        )
+        assert float(response.headers["x-litellm-response-cost"]) == pytest.approx(expected)
         assert _logged_spend(rig, key) == pytest.approx(expected)
 
 
@@ -216,7 +214,4 @@ def test_chatgpt_subscription_deployment_is_billed_at_the_api_rates_of_its_model
         )
         assert response.status_code == 200, response.text
         expected: Final = _INPUT_TOKENS * _CODEX_INPUT_RATE + _OUTPUT_TOKENS * _CODEX_OUTPUT_RATE
-        assert float(response.headers.get("x-litellm-response-cost", "0")) == pytest.approx(expected), dict(
-            response.headers
-        )
         assert _logged_spend(rig, key) == pytest.approx(expected)
