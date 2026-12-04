@@ -30,7 +30,8 @@ use litellm_infra_providers_agents::AgentDeps;
 use litellm_infra_providers_agents::platforms::DATABRICKS_AGENT_ID;
 use litellm_infra_providers_anthropic::{AnthropicDeps, BetaPolicy, SkillsDeps};
 use litellm_infra_providers_aws::{BedrockAdapter, BedrockDeps, SIGNED_PROVIDERS as AWS_SIGNED};
-use litellm_infra_providers_azure_ai::PROVIDER_ID as AZURE_AI_ID;
+use litellm_infra_providers_azure_ai::agents::PROVIDER_ID as AZURE_AI_AGENTS_ID;
+use litellm_infra_providers_azure_ai::{PROVIDER_ID as AZURE_AI_ID, ad_scope};
 use litellm_infra_providers_compat::adapter::{CompatDeps, UnregisteredQuirk};
 use litellm_infra_providers_compat::appended::AppendedSpecs;
 use litellm_infra_providers_compat::validate::SpecSet;
@@ -449,7 +450,8 @@ impl TokenSource for AwsSource {
     }
 }
 
-/// Azure OpenAI and Azure AI: an Azure AD token of the credential's service principal.
+/// Azure OpenAI, Azure AI and its Agent Service: an Azure AD token of the credential's service
+/// principal, for the scope `ad_scope` names for the deployment's provider.
 struct AzureAdSource {
     store: Arc<StoredCredentials>,
     identities: CloudIdentities,
@@ -462,7 +464,7 @@ impl TokenSource for AzureAdSource {
         d: &'a DeploymentRow,
     ) -> BoxFuture<'a, Result<ResolvedCredentials, TokenSourceError>> {
         Box::pin(async move {
-            if d.provider != AZURE_ID && d.provider != AZURE_AI_ID {
+            if ![AZURE_ID, AZURE_AI_ID, AZURE_AI_AGENTS_ID].contains(&d.provider.as_str()) {
                 return Err(refused(row));
             }
             let CredentialPayload::AzureClientSecret(principal) =
@@ -483,7 +485,9 @@ impl TokenSource for AzureAdSource {
                 .identities
                 .azure_client_secret(&principal.tenant_id, &principal.client_id, &secret)
                 .map_err(token_failed)?;
-            azure::ad_credentials(&auth).await.map_err(token_failed)
+            azure::ad_credentials(&auth, ad_scope(&d.provider))
+                .await
+                .map_err(token_failed)
         })
     }
 }

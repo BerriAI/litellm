@@ -90,13 +90,14 @@ impl AliasTable {
 /// The names the built-in adapters answer to besides their spec aliases: the variant rows of the
 /// ledger. Each parent serves the variant's route natively, so a variant is a plain alias of it.
 pub fn builtin_aliases() -> Vec<Declared> {
-    const NAMES: [(&str, &[&str]); 6] = [
+    const NAMES: [(&str, &[&str]); 7] = [
         ("openai", &["aiohttp_openai", "text-completion-openai"]),
         ("azure", &["azure_text"]),
         ("cohere", &["cohere_chat"]),
         ("ollama", &["ollama_chat"]),
         ("azure_ai", &["azure_ai/doc-intelligence"]),
         ("vertex_ai", &["vertex_ai_beta"]),
+        ("azure_ai_agents", &["azure_ai/agents"]),
     ];
     NAMES
         .into_iter()

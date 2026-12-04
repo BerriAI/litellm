@@ -245,10 +245,10 @@ crate = "infra-providers-azure-ai"
 mode = "cloud"
 task = "Task 36（F1）"
 tier = "T2"
-status = "not_implemented"
+status = "implemented"
 deferred_to = ""
 note = ""
-reason = "the agent protocol belongs to P9"
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "azure_ai/doc-intelligence"

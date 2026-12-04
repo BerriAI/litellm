@@ -30,6 +30,7 @@ use litellm_ports::provider::{
 use litellm_protocol::a2a::unsent_params;
 use litellm_protocol::chat::{self, Content, ContentPart};
 use litellm_protocol::{Extra, Nullable};
+use url::Url;
 
 use crate::exchange::refused;
 
@@ -120,6 +121,19 @@ pub fn bound(
             })
         }
     }
+}
+
+/// `base` with `segments` appended, each one percent-encoded as one path segment; the query and
+/// fragment of `base` are dropped.
+pub fn with_segments(base: &Url, segments: &[&str]) -> Result<Url, UpstreamError> {
+    let mut url = base.clone();
+    url.set_query(None);
+    url.set_fragment(None);
+    url.path_segments_mut()
+        .map_err(|()| refused(UpstreamErrorClass::BadRequest))?
+        .pop_if_empty()
+        .extend(segments);
+    Ok(url)
 }
 
 /// A request the agent cannot carry; the tenant's `BadRequest`, nothing sent.
