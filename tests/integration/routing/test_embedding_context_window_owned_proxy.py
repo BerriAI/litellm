@@ -96,9 +96,14 @@ def _text_with_tokens(count: int) -> str:
     return text
 
 
-def _embed(rig: _Rig, value: JsonValue) -> tuple[int, str, tuple[str, ...]]:
+def _embed(rig: _Rig, value: JsonValue) -> tuple[int, str, tuple[Request, ...]]:
     response: Final = rig.owned.gateway.request("POST", "/v1/embeddings", {"model": _MODEL, "input": value})
-    return response.status_code, response.text, tuple(request.target for request in rig.wire.drain())
+    return response.status_code, response.text, rig.wire.drain()
+
+
+def _assert_provider_input(requests: tuple[Request, ...], value: JsonValue) -> None:
+    assert tuple(request.target for request in requests) == (_TARGET,)
+    assert _BODY.validate_json(requests[0].body)["input"] == value
 
 
 def _shaped(text: str, shape: str) -> JsonValue:
@@ -107,18 +112,20 @@ def _shaped(text: str, shape: str) -> JsonValue:
 
 @pytest.mark.timeout(_TIMEOUT)
 def test_a_short_embedding_input_reaches_the_provider(rig: _Rig) -> None:
-    status, text, targets = _embed(rig, ["a short embedding input"])
+    value: Final[JsonValue] = ["a short embedding input"]
+    status, text, requests = _embed(rig, value)
     assert status == 200, text
-    assert targets == (_TARGET,)
+    _assert_provider_input(requests, value)
 
 
 @pytest.mark.timeout(_TIMEOUT)
 @pytest.mark.parametrize("shape", ["list", "string"])
 def test_an_input_one_token_over_the_window_is_rejected_before_the_provider(rig: _Rig, shape: str) -> None:
-    status, text, targets = _embed(rig, _shaped(_text_with_tokens(_WINDOW + 1), shape))
+    status, text, requests = _embed(rig, _shaped(_text_with_tokens(_WINDOW + 1), shape))
     assert status == 400, text
     assert "ContextWindowExceededError" in text, text
-    assert targets == ()
+    assert requests == ()
+    assert f"Got={_WINDOW + 1}" in text, text
 
 
 @pytest.mark.timeout(_TIMEOUT)
@@ -127,6 +134,7 @@ def test_an_input_exactly_at_the_window_reaches_the_provider(rig: _Rig, shape: s
     control_status, control_text, _ = _embed(rig, ["a short embedding input"])
     if control_status != 200:
         pytest.fail(f"the control embedding request failed with {control_status}: {control_text}")
-    status, text, targets = _embed(rig, _shaped(_text_with_tokens(_WINDOW), shape))
+    value: Final = _shaped(_text_with_tokens(_WINDOW), shape)
+    status, text, requests = _embed(rig, value)
     assert status == 200, text
-    assert targets == (_TARGET,)
+    _assert_provider_input(requests, value)
