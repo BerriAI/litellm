@@ -9,7 +9,7 @@ import base64
 from typing import Final
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_proxy_logger
@@ -39,6 +39,24 @@ class _SandboxToken(BaseModel):
     handle: ContainerHandle
     sandbox_tool_name: str
     owner: str
+    provider_state: dict[str, JsonValue] = {}
+
+
+_JSON_VALUE: Final = TypeAdapter(JsonValue)
+_NOT_PROVIDER_STATE: Final = frozenset(
+    {"api_key", "response_cost", "additional_headers", "litellm_call_id", "_response_ms"}
+)
+
+
+def _is_provider_state(key: str, value: object) -> bool:
+    """What the provider needs to reach the sandbox again (its url, access tokens), never the provider API key or what logging attached."""
+    if key in _NOT_PROVIDER_STATE:
+        return False
+    try:
+        _JSON_VALUE.validate_python(value, strict=True)
+    except ValidationError:
+        return False
+    return True
 
 
 def _owner(user_api_key_dict: UserAPIKeyAuth) -> str:
@@ -65,6 +83,7 @@ def _decode_sandbox_id(sandbox_id: str, user_api_key_dict: UserAPIKeyAuth) -> _S
     is_admin: Final = user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN
     if token.owner != _owner(user_api_key_dict) and not is_admin:
         raise not_found
+    token.handle.hidden_params.update(token.provider_state)
     return token
 
 
@@ -131,7 +150,10 @@ async def create_sandbox(
             verbose_proxy_logger.warning("sandbox tool %s failed to create a sandbox: %s", name, type(e).__name__)
             errors.append(f"{name}: {e}")
             continue
-        return _sandbox_response(_SandboxToken(handle=handle, sandbox_tool_name=name, owner=owner))
+        provider_state = {k: v for k, v in handle.hidden_params.items() if _is_provider_state(k, v)}
+        return _sandbox_response(
+            _SandboxToken(handle=handle, sandbox_tool_name=name, owner=owner, provider_state=provider_state)
+        )
     raise HTTPException(status_code=502, detail={"error": "Every sandbox provider failed", "attempts": errors})
 
 
