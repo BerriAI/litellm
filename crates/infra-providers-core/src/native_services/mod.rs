@@ -29,7 +29,9 @@ mod mistral_tts;
 mod openrouter_images;
 mod rerank_wire;
 mod runwayml_images;
+mod soniox_transcription;
 mod stability_images;
+mod subtitles;
 mod tencent_images;
 mod topaz_variations;
 mod typesafe_decisions;
@@ -68,6 +70,8 @@ static MISTRAL_MODERATIONS: mistral_moderations::MistralModerations =
     mistral_moderations::MistralModerations;
 static MISTRAL_TTS: mistral_tts::MistralTts = mistral_tts::MistralTts;
 static RUNWAYML_IMAGES: runwayml_images::RunwaymlImages = runwayml_images::RunwaymlImages;
+static SONIOX_TRANSCRIPTION: soniox_transcription::SonioxTranscription =
+    soniox_transcription::SonioxTranscription;
 static STABILITY_IMAGES: stability_images::StabilityImages = stability_images::StabilityImages;
 static TOPAZ_VARIATIONS: topaz_variations::TopazVariations = topaz_variations::TopazVariations;
 static TYPESAFE_DECISIONS: typesafe_decisions::TypesafeDecisions =
@@ -315,6 +319,7 @@ pub static SERVICE_IMPLS: ServiceRegistry = phf::phf_map! {
     "mistral_moderations" => &MISTRAL_MODERATIONS,
     "mistral_tts" => &MISTRAL_TTS,
     "runwayml_images" => &RUNWAYML_IMAGES,
+    "soniox_transcription" => &SONIOX_TRANSCRIPTION,
     "stability_images" => &STABILITY_IMAGES,
     "topaz_variations" => &TOPAZ_VARIATIONS,
     "typesafe_decisions" => &TYPESAFE_DECISIONS,

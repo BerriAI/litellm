@@ -58,6 +58,7 @@ const OCTET_STREAM: &str = "application/octet-stream";
 const MASK: &str = "mask";
 const SSE: &str = "sse";
 const POLL_INTERVAL: Duration = Duration::from_millis(1500);
+const CLEANUP_WINDOW: Duration = Duration::from_secs(10);
 const MAX_POLLS: u32 = 200;
 const ANNOTATION_FIELDS: [&str; 2] = ["bbox_annotation_format", "document_annotation_format"];
 
@@ -224,6 +225,50 @@ pub trait ServiceImpl: Send + Sync {
     fn result_url_allowed(&self, _url: &Url) -> bool {
         false
     }
+
+    /// Where the audio of a transcription is stored before its job is created, when the upstream
+    /// takes the file in a call of its own: path segments from the root of the deployment's host.
+    /// Such a transcription is `upload_location`, `uploaded`, `staged_request`, the submit and the
+    /// polls (`polls`, `PollStep::Fetch`, `poll_finished`), `staged_response`, then
+    /// `staged_cleanup`.
+    fn upload_location(&self) -> Option<JobLocation> {
+        None
+    }
+
+    /// The id the upstream gave the stored audio, from the answer of the upload.
+    fn uploaded(&self, _wire: Bytes) -> Result<String, UpstreamError> {
+        Err(refusal(UpstreamErrorClass::Server))
+    }
+
+    /// The JSON body that creates the job from the upstream fields `form_fields` validated and the
+    /// id of the stored audio.
+    fn staged_request(&self, _fields: Value, _file: &str) -> Result<Value, UpstreamError> {
+        Err(refusal(UpstreamErrorClass::BadRequest))
+    }
+
+    /// The document `staged_response` reads, from the poll answer `held` that said the job is done
+    /// and the answer of the read `PollStep::Fetch` named.
+    fn poll_finished(&self, _held: Bytes, _polled: Bytes) -> Result<Bytes, UpstreamError> {
+        Err(refusal(UpstreamErrorClass::Server))
+    }
+
+    /// The canonical transcription from the document `poll_finished` built, shaped by the
+    /// canonical request (its `response_format`).
+    fn staged_response(&self, _answer: Bytes, _request: &Value) -> Result<Bytes, UpstreamError> {
+        Err(refusal(UpstreamErrorClass::Server))
+    }
+
+    /// What is deleted once the transcription ended, in order, whether it succeeded or not: the
+    /// job (when the submit answer `submitted` named one) and the stored audio `file`.
+    fn staged_cleanup(&self, _file: &str, _submitted: Option<&Bytes>) -> Vec<JobLocation> {
+        Vec::new()
+    }
+
+    /// Whether the upstream prices a transcription's audio seconds on its output side as well: the
+    /// seconds are then bounded and settled as input and as output seconds.
+    fn bills_output_seconds(&self) -> bool {
+        false
+    }
 }
 
 /// The largest result the engine fetches on a vendor's link.
@@ -298,11 +343,13 @@ pub enum PollTarget {
 }
 
 /// What one poll answer says: the job still runs, its result lives at another URL the next poll
-/// reads (held to the deployment's origin like the first), or it is done with the canonical
-/// response.
+/// reads (held to the deployment's origin like the first), the job is done and its result is read
+/// at `target` (the answer `held` is handed to `ServiceImpl::poll_finished` with that read), or it
+/// is done with the canonical response.
 pub enum PollStep {
     Running,
     Next(String),
+    Fetch { target: PollTarget, held: Bytes },
     Done(Bytes),
 }
 
@@ -790,65 +837,77 @@ impl CompatAdapter {
         target: &ServiceTarget,
     ) -> Result<Bytes, UpstreamError> {
         let native = self.native(service)?;
-        let out = match native.filter(|native| native.polls()) {
-            Some(native) => {
-                let segments = native.submit_path(&model_of(env.d))?;
-                let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
-                let target = ResourceRequest {
-                    method: Method::POST,
-                    path: ResourcePath::Under(&segments),
-                    query: &[],
-                    accept: JSON,
-                    streaming: false,
-                };
-                self.resource_outbound(env.d, env.credentials, env.route, service, &target, body)?
-            }
-            None => {
-                let by_model = if target.segments.is_empty() {
-                    native.map_or_else(Vec::new, |native| native.model_segments(&model_of(env.d)))
-                } else {
-                    Vec::new()
-                };
-                let segments: Vec<&str> = target
-                    .segments
-                    .iter()
-                    .chain(&by_model)
-                    .map(String::as_str)
-                    .collect();
-                let query: Vec<(&str, &str)> = target
-                    .query
-                    .iter()
-                    .map(|(name, value)| (name.as_str(), value.as_str()))
-                    .collect();
-                let accept = if service == SpecService::AudioSpeech
-                    || native.is_some_and(|native| native.binary_answer())
-                {
-                    ANY_CONTENT
-                } else {
-                    JSON
-                };
-                let on_host = host_path_url(native, env.d);
-                let request = ResourceRequest {
-                    method: Method::POST,
-                    path: match &on_host {
-                        Some(url) => ResourcePath::Vendor(url),
-                        None => ResourcePath::Under(&segments),
-                    },
-                    query: &query,
-                    accept,
-                    streaming: false,
-                };
-                self.resource_outbound(env.d, env.credentials, env.route, service, &request, body)?
-            }
+        if let Some(native) = native.filter(|native| native.polls()) {
+            let submitted = self.submit_job(env, service, native, body).await?;
+            return self.poll_job(env, service, native, submitted).await;
+        }
+        let by_model = if target.segments.is_empty() {
+            native.map_or_else(Vec::new, |native| native.model_segments(&model_of(env.d)))
+        } else {
+            Vec::new()
         };
+        let segments: Vec<&str> = target
+            .segments
+            .iter()
+            .chain(&by_model)
+            .map(String::as_str)
+            .collect();
+        let query: Vec<(&str, &str)> = target
+            .query
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        let accept = if service == SpecService::AudioSpeech
+            || native.is_some_and(|native| native.binary_answer())
+        {
+            ANY_CONTENT
+        } else {
+            JSON
+        };
+        let on_host = host_path_url(native, env.d);
+        let request = ResourceRequest {
+            method: Method::POST,
+            path: match &on_host {
+                Some(url) => ResourcePath::Vendor(url),
+                None => ResourcePath::Under(&segments),
+            },
+            query: &query,
+            accept,
+            streaming: false,
+        };
+        let out =
+            self.resource_outbound(env.d, env.credentials, env.route, service, &request, body)?;
         let wire = self
             .exchange(out, service.protocol(), &env.timeouts, env.budget)
             .await?;
         match native {
-            Some(native) if native.polls() => self.poll_job(env, service, native, wire).await,
             Some(native) => native.response(wire),
             None => Ok(wire),
         }
+    }
+
+    /// The answer of the call that creates the job a polling service runs, below the segments the
+    /// native names for the deployment's model.
+    async fn submit_job(
+        &self,
+        env: &Env<'_>,
+        service: SpecService,
+        native: &dyn ServiceImpl,
+        body: ServiceBody,
+    ) -> Result<Bytes, UpstreamError> {
+        let segments = native.submit_path(&model_of(env.d))?;
+        let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
+        let target = ResourceRequest {
+            method: Method::POST,
+            path: ResourcePath::Under(&segments),
+            query: &[],
+            accept: JSON,
+            streaming: false,
+        };
+        let out =
+            self.resource_outbound(env.d, env.credentials, env.route, service, &target, body)?;
+        self.exchange(out, service.protocol(), &env.timeouts, env.budget)
+            .await
     }
 
     /// The result a speech answer names by address: fetched by the outbound URL policy of the
@@ -897,6 +956,7 @@ impl CompatAdapter {
         submitted: Bytes,
     ) -> Result<Bytes, UpstreamError> {
         let mut location = native.polling_url(submitted)?;
+        let mut held: Option<Bytes> = None;
         let deadline = attempt_deadline(Instant::now(), env.timeouts.total_non_stream, env.budget);
         let polling = async {
             for _ in 0..MAX_POLLS {
@@ -933,8 +993,19 @@ impl CompatAdapter {
                     .exchange(out, service.protocol(), &env.timeouts, env.budget)
                     .await
                     .map_err(sent)?;
-                match native.poll_result(wire)? {
+                let step = match held.take() {
+                    Some(held) => PollStep::Done(native.poll_finished(held, wire)?),
+                    None => native.poll_result(wire)?,
+                };
+                match step {
                     PollStep::Done(done) => return Ok(done),
+                    PollStep::Fetch {
+                        target,
+                        held: carried,
+                    } => {
+                        held = Some(carried);
+                        location = target;
+                    }
                     PollStep::Next(next) => {
                         if matches!(&location, PollTarget::Url(current) if *current == next) {
                             return Err(malformed());
@@ -1109,6 +1180,108 @@ fn transcript_usage(units: ServiceUnits, response: &audio::TranscriptionResponse
     }))
 }
 
+impl CompatAdapter {
+    /// A transcription whose audio the upstream stores first: the request is validated, the audio
+    /// is streamed to the upstream's store (within `MAX_UPLOAD_BYTES`, never buffered), the job is
+    /// created from the stored audio's id and polled, and the stored audio and the job are deleted
+    /// afterwards whatever the outcome. Once the upload went, every failure is a sent one.
+    async fn staged_transcription(
+        &self,
+        env: &Env<'_>,
+        native: &dyn ServiceImpl,
+        fields: &audio::TranscriptionRequest,
+        files: Vec<UploadPart>,
+    ) -> Result<Outcome<audio::TranscriptionResponse, audio::TranscriptEvent>, UpstreamError> {
+        let service = SpecService::AudioTranscription;
+        let location = native
+            .upload_location()
+            .ok_or_else(|| self.unserved_error(service))?;
+        let canonical =
+            serde_json::to_value(fields).map_err(|_| refusal(UpstreamErrorClass::Server))?;
+        let wire_fields = native.form_fields(canonical.clone())?;
+        let stored_at = job_url(env.d.base_url, &location)?;
+        let body = self.upload(env, &serde_json::Map::new(), files, &AUDIO_FIELDS)?;
+        let stored = self
+            .resource_bytes(
+                env,
+                service,
+                Method::POST,
+                ResourcePath::Vendor(&stored_at),
+                body,
+            )
+            .await?;
+        let file = native.uploaded(stored)?;
+        let mut submitted = None;
+        let answer = async {
+            let body = json_body(&native.staged_request(wire_fields, &file)?)?;
+            let created = self.submit_job(env, service, native, body).await?;
+            submitted = Some(created.clone());
+            self.poll_job(env, service, native, created).await
+        }
+        .await;
+        self.staged_cleanup(env, service, native, &file, submitted.as_ref())
+            .await;
+        let shaped = native
+            .staged_response(answer.map_err(sent)?, &canonical)
+            .map_err(sent)?;
+        let response: audio::TranscriptionResponse = parse_json(&shaped)?;
+        let units = self.units(service).unwrap_or(ServiceUnits::Seconds);
+        let mut usage = transcript_usage(units, &response);
+        if native.bills_output_seconds()
+            && let Some(seconds) = usage.service.get(&ServiceUnit::AudioInSeconds).copied()
+        {
+            usage.service.insert(ServiceUnit::AudioOutSeconds, seconds);
+        }
+        Ok(Outcome::Complete(response, usage))
+    }
+
+    /// Deletes what a staged transcription left at the upstream, in the order the native names,
+    /// within a window of its own (the request's may be spent by then). A delete that fails is
+    /// logged, never an error of the call.
+    async fn staged_cleanup(
+        &self,
+        env: &Env<'_>,
+        service: SpecService,
+        native: &dyn ServiceImpl,
+        file: &str,
+        submitted: Option<&Bytes>,
+    ) {
+        let cleanup = Env {
+            d: env.d,
+            credentials: env.credentials,
+            timeouts: env.timeouts,
+            budget: Instant::now()
+                .checked_add(CLEANUP_WINDOW)
+                .unwrap_or_else(Instant::now),
+            route: env.route,
+            cancel: env.cancel.clone(),
+        };
+        for location in native.staged_cleanup(file, submitted) {
+            let deleted = match job_url(env.d.base_url, &location) {
+                Ok(url) => {
+                    self.resource_bytes(
+                        &cleanup,
+                        service,
+                        Method::DELETE,
+                        ResourcePath::Vendor(&url),
+                        ServiceBody::Empty,
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            };
+            if let Err(error) = deleted {
+                tracing::warn!(
+                    spec = %self.spec().spec().id,
+                    class = ?error.class,
+                    status = ?error.status,
+                    "compat_staged_cleanup_failed"
+                );
+            }
+        }
+    }
+}
+
 impl ImagesProvider for CompatAdapter {
     fn generate<'a>(
         &'a self,
@@ -1239,6 +1412,14 @@ impl AudioProvider for CompatAdapter {
             }
             fields.model = model_of(env.d).into_owned();
             let service = SpecService::AudioTranscription;
+            if let Some(native) = self
+                .native(service)?
+                .filter(|native| native.upload_location().is_some())
+            {
+                return self
+                    .staged_transcription(&env, native, &fields, files)
+                    .await;
+            }
             let target = self.service_target(service, &fields)?;
             let raw = self
                 .native(service)?

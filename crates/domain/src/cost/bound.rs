@@ -226,7 +226,6 @@ pub fn unit_upper_bound(unit: BoundUnit, inp: &BoundInputs) -> Result<Quantity, 
         | BoundUnit::ImageIn
         | BoundUnit::VideoIn
         | BoundUnit::Citation
-        | BoundUnit::AudioOutSeconds
         | BoundUnit::VideoInSeconds
         | BoundUnit::ComputerUseTokensIn
         | BoundUnit::ComputerUseTokensOut
@@ -238,7 +237,8 @@ pub fn unit_upper_bound(unit: BoundUnit, inp: &BoundInputs) -> Result<Quantity, 
             let pixels = unit.mul(u64::from(width), u64::from(height))?;
             count(unit.mul(u64::from(unit.need(inp.image_n)?), pixels)?)
         }
-        BoundUnit::AudioInSeconds => audio_seconds(unit, inp),
+        // A transcription priced on its output seconds too is billed for the audio it reads.
+        BoundUnit::AudioInSeconds | BoundUnit::AudioOutSeconds => audio_seconds(unit, inp),
         BoundUnit::TtsCharacters => count(unit.need(inp.tts_chars)?),
         BoundUnit::TextCharsIn => count(unit.need(inp.text_chars)?),
         BoundUnit::ImageInCount => count(unit.need(inp.image_in_n)?),

@@ -2133,14 +2133,14 @@ live = "exception: live acceptance pending until credentials are provided (Task 
 [[row]]
 id = "soniox"
 family = "媒体与工具类"
-crate = "infra-providers-media"
-mode = "media"
+crate = "infra-providers-compat"
+mode = "spec"
 task = "Task 39（G2）"
 tier = "T1"
-status = "not_implemented"
+status = "implemented"
 deferred_to = ""
-note = ""
-reason = "upload, create, poll, fetch and cleanup are five dependent calls (reference litellm/llms/soniox/audio_transcription/handler.py) and the engine polls only from the create call, with no bounded-buffer step before it"
+note = "stt: asynchronous transcription (upload, create, poll, transcript, cleanup). rt: the stt-rt websocket session is not implemented, it needs a transcription session adapter on the realtime port (reference litellm/llms/soniox/realtime/transformation.py and base_llm/realtime/transcription_protocol.py) that the gateway does not have"
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "stability"
