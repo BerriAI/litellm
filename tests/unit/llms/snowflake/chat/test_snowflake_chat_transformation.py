@@ -21,6 +21,16 @@ from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.anthropic.messages.adapters.transformation import LiteLLMAnthropicMessagesAdapter
 from litellm.llms.snowflake.chat.transformation import SnowflakeConfig, SnowflakeStreamingHandler
 from litellm.types.utils import ModelResponse
+from tests.unit.llms.anthropic.anthropic_cache_usage import (
+    ADAPTER_CACHE_CASES,
+    Delivery,
+    anthropic_http_response,
+    completed_response,
+    custom_priced_usage,
+    expected_custom_priced_usage,
+    stream_options,
+    streams,
+)
 
 
 class TestSnowflakeToolTransformation:
@@ -1065,3 +1075,33 @@ async def test_snowflake_claude_async_completion_inlines_remote_images_off_the_e
     assert async_only_image_fetch.fetched == [image_url]
     assert image_url not in captured["body"]
     assert async_only_image_fetch.base64_png in captured["body"]
+
+
+@pytest.mark.parametrize(("delivery", "fresh", "cache_read", "cache_creation"), ADAPTER_CACHE_CASES)
+def test_snowflake_claude_custom_pricing_bills_each_cache_token_once(
+    delivery: Delivery, fresh: int, cache_read: int, cache_creation: int
+) -> None:
+    client: Final = HTTPHandler(
+        client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda request: anthropic_http_response(
+                    delivery, "claude-sonnet-5-5", fresh, cache_read, cache_creation, request
+                )
+            )
+        )
+    )
+
+    result: Final = completion(
+        model="snowflake/claude-sonnet-5-5",
+        messages=[{"role": "user", "content": "hello"}],
+        api_key="fake-jwt",
+        account_id="FAKE-ACCOUNT",
+        api_base=FAKE_API_BASE,
+        client=client,
+        stream=streams(delivery),
+        stream_options=stream_options(delivery),
+    )
+
+    assert custom_priced_usage(completed_response(delivery, result), "snowflake") == pytest.approx(
+        expected_custom_priced_usage(fresh, cache_read, cache_creation)
+    )

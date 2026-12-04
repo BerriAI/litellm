@@ -24,6 +24,16 @@ from litellm.llms.vertex_ai.vertex_ai_partner_models.anthropic.transformation im
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.types.llms.vertex_ai import VertexPartnerProvider
 from tests.unit.llms.anthropic.anthropic_docs_refusal import ANTHROPIC_DOCS_REFUSAL_MESSAGE
+from tests.unit.llms.anthropic.anthropic_cache_usage import (
+    ADAPTER_CACHE_CASES,
+    Delivery,
+    anthropic_http_response,
+    completed_response,
+    custom_priced_usage,
+    expected_custom_priced_usage,
+    stream_options,
+    streams,
+)
 
 
 @pytest.mark.parametrize(
@@ -1554,4 +1564,51 @@ def test_vertex_ai_anthropic_default_max_tokens_reads_vertex_row(
 
     assert result["max_tokens"] == (
         DEFAULT_ANTHROPIC_CHAT_MAX_TOKENS if expected_max_tokens is None else expected_max_tokens
+    )
+
+
+@pytest.mark.parametrize(("delivery", "fresh", "cache_read", "cache_creation"), ADAPTER_CACHE_CASES)
+def test_vertex_anthropic_custom_pricing_bills_each_cache_token_once(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    delivery: Delivery,
+    fresh: int,
+    cache_read: int,
+    cache_creation: int,
+) -> None:
+    from litellm.main import vertex_partner_models_chat_completion
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setitem(
+        vertex_partner_models_chat_completion._credentials_project_mapping,
+        ("test-vertex-credentials", "test-project"),
+        (Credentials(token="test-vertex-token"), "test-project"),
+    )
+    operation: Final = "rawPredict" if delivery == "nonstream" else "streamRawPredict"
+    route: Final = respx_mock.post(
+        "https://aiplatform.us.rep.googleapis.com/v1/projects/test-project/locations/us/"
+        f"publishers/anthropic/models/claude-sonnet-5-5:{operation}"
+    ).mock(
+        side_effect=lambda request: anthropic_http_response(
+            delivery, "claude-sonnet-5-5", fresh, cache_read, cache_creation, request
+        )
+    )
+
+    response: Final = completed_response(
+        delivery,
+        litellm.completion(
+            model="vertex_ai/claude-sonnet-5-5",
+            messages=[{"role": "user", "content": "hello"}],
+            vertex_project="test-project",
+            vertex_location="us",
+            vertex_credentials="test-vertex-credentials",
+            max_retries=0,
+            stream=streams(delivery),
+            stream_options=stream_options(delivery),
+        ),
+    )
+
+    assert route.call_count == 1
+    assert custom_priced_usage(response, "vertex_ai") == pytest.approx(
+        expected_custom_priced_usage(fresh, cache_read, cache_creation)
     )
