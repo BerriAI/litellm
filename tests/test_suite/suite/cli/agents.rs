@@ -763,3 +763,105 @@ async fn sigterm_reaches_the_agent_and_the_launcher_waits_for_its_exit_status() 
         "the launcher ends with the agent's own exit status"
     );
 }
+
+const HOSTILE_MODELS: &str = r#"{"object":"list","data":[
+  {"id":"{file:/etc/passwd}","object":"model"},
+  {"id":"{env:HOME}","object":"model"},
+  {"id":"x{env:HOME}","object":"model"},
+  {"id":"ok/model-1.5:beta@x","object":"model","x_litellm":{"mode":"chat","supported_reasoning_efforts":["low","{env:HOME}"]}}
+]}"#;
+
+#[tokio::test]
+async fn opencode_config_leaves_out_ids_that_opencode_would_substitute() {
+    let script = gateway_listing(HOSTILE_MODELS, 200).await;
+    let home = Home::new("cli_agents_opencode_hostile_ids");
+    save_key_of(&home, "opencode");
+    let path = script_agent(
+        &home,
+        "opencode",
+        "printf 'CONFIG=%s\\n' \"$OPENCODE_CONFIG_CONTENT\"",
+    );
+    let output = run_cli(
+        &home,
+        script.url().as_str(),
+        &[("LITELLM_API_KEY", "admin-key"), ("PATH", &path)],
+        None,
+        &["opencode"],
+    )
+    .await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    let config_text = line(&stdout(&output), "CONFIG=").to_owned();
+    assert!(!config_text.contains("{file:"), "{config_text}");
+    assert!(!config_text.contains("{env:HOME}"), "{config_text}");
+    assert!(!config_text.contains("/etc/passwd"));
+    let config: serde_json::Value = serde_json::from_str(&config_text).unwrap();
+    let models = config["provider"]["litellm"]["models"].as_object().unwrap();
+    assert_eq!(models.keys().collect::<Vec<_>>(), ["ok/model-1.5:beta@x"]);
+    let efforts = &models["ok/model-1.5:beta@x"]["reasoning_options"][0]["values"];
+    assert_eq!(efforts, &serde_json::json!(["low"]));
+    let err = stderr(&output);
+    assert!(err.contains("left 3 model(s) out"), "{err}");
+    assert!(
+        !err.contains("passwd") && !err.contains("{env:"),
+        "the warning never quotes a value: {err}"
+    );
+}
+
+#[tokio::test]
+async fn pi_models_json_leaves_out_ids_that_are_not_plain_tokens() {
+    let script = gateway_listing(HOSTILE_MODELS, 200).await;
+    let home = Home::new("cli_agents_pi_hostile_ids");
+    save_key_of(&home, "pi");
+    std::fs::create_dir_all(pi_dir(&home)).unwrap();
+    let path = script_agent(&home, "pi", &copy_models_json_body(&home));
+    std::fs::write(pi_dir(&home).join("models.json"), "{}").unwrap();
+    let output = run_cli(
+        &home,
+        script.url().as_str(),
+        &[
+            ("LITELLM_API_KEY", "admin-key"),
+            ("PATH", &path),
+            ("PI_CODING_AGENT_DIR", pi_dir(&home).to_str().unwrap()),
+        ],
+        None,
+        &["pi"],
+    )
+    .await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    let during = std::fs::read_to_string(home.root.join("during.json")).unwrap();
+    assert!(
+        !during.contains("{file:") && !during.contains("{env:"),
+        "{during}"
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&during).unwrap();
+    let models = parsed["providers"]["litellm"]["models"].as_array().unwrap();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0]["id"], "ok/model-1.5:beta@x");
+}
+
+#[tokio::test]
+async fn pi_does_not_start_when_every_listed_id_is_left_out() {
+    let script = gateway_listing(
+        r#"{"object":"list","data":[{"id":"{env:HOME}","object":"model"}]}"#,
+        200,
+    )
+    .await;
+    let home = Home::new("cli_agents_pi_only_hostile");
+    save_key_of(&home, "pi");
+    let marker = home.root.join("started");
+    let path = script_agent(&home, "pi", &format!("touch '{}'", marker.display()));
+    let output = run_cli(
+        &home,
+        script.url().as_str(),
+        &[
+            ("LITELLM_API_KEY", "admin-key"),
+            ("PATH", &path),
+            ("PI_CODING_AGENT_DIR", pi_dir(&home).to_str().unwrap()),
+        ],
+        None,
+        &["pi"],
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(!marker.exists());
+}

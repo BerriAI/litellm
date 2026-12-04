@@ -132,26 +132,54 @@ struct ListedModel {
     efforts: Option<Vec<String>>,
 }
 
-/// The models the key may use, each once, in the order the gateway lists them.
+/// Whether a gateway-supplied id or effort may enter a generated tool config. OpenCode replaces
+/// `{env:NAME}` and `{file:PATH}` inside its config text, and the model list comes from the
+/// gateway (a model name can be set by another tenant's admin), so only plain identifier
+/// characters pass: `[A-Za-z0-9._:/@-]+`. Braces never do.
+fn is_plain_token(text: &str) -> bool {
+    !text.is_empty()
+        && text.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'@' | b'-')
+        })
+}
+
+/// The models the key may use, each once, in the order the gateway lists them. A model whose id
+/// is not a plain token is left out and counted in one warning that never quotes the value;
+/// reasoning efforts that are not plain tokens are dropped the same way.
 async fn list_models(ctx: &Ctx, key: &SecretValue) -> Result<Vec<ListedModel>, CliError> {
     let client = ctx.client_with_key(key.clone())?;
     let list = client.data().models().await?;
     let mut seen = std::collections::HashSet::new();
-    Ok(list
-        .data
-        .into_iter()
-        .filter(|model| seen.insert(model.id.clone()))
-        .map(|model| {
-            let info = model.x_litellm.unwrap_or_default();
-            ListedModel {
-                id: model.id,
-                mode: info.mode,
-                max_input_tokens: info.max_input_tokens,
-                max_output_tokens: info.max_output_tokens,
-                efforts: info.supported_reasoning_efforts,
-            }
-        })
-        .collect())
+    let mut skipped = 0_usize;
+    let mut models = Vec::new();
+    for model in list.data {
+        if !seen.insert(model.id.clone()) {
+            continue;
+        }
+        if !is_plain_token(&model.id) {
+            skipped += 1;
+            continue;
+        }
+        let info = model.x_litellm.unwrap_or_default();
+        models.push(ListedModel {
+            id: model.id,
+            mode: info.mode,
+            max_input_tokens: info.max_input_tokens,
+            max_output_tokens: info.max_output_tokens,
+            efforts: info.supported_reasoning_efforts.map(|efforts| {
+                efforts
+                    .into_iter()
+                    .filter(|effort| is_plain_token(effort))
+                    .collect()
+            }),
+        });
+    }
+    if skipped > 0 {
+        eprintln!(
+            "litellm: left {skipped} model(s) out of the tool config: the id has characters outside A-Za-z0-9._:/@-"
+        );
+    }
+    Ok(models)
 }
 
 /// An OpenCode model entry. OpenCode 1.x builds its own variants for a reasoning model and
