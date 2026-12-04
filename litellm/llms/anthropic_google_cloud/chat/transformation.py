@@ -46,7 +46,12 @@ class AnthropicGoogleCloudConfig(AnthropicConfig):
         api_base: str | None,
     ) -> tuple[Mapping[str, str], str | None, str | None, bool]:
         deployment: Final = GoogleCloudDeployment.from_params(params_mapping or {})
-        return without_route_owned_headers(headers), None, self._auth.access_token(api_key, api_base, deployment), False
+        return (
+            without_route_owned_headers(headers),
+            None,
+            self._auth.access_token(api_key, api_base, deployment, model),
+            False,
+        )
 
     def get_complete_url(
         self,

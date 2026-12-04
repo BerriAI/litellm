@@ -129458,7 +129458,7 @@
         "prompt_cache_min_tokens": 512.0,
         "provider_specific_entry": {"us":1.1,"fast":2},
         "search_context_cost_per_query": {"search_context_size_high":0.01,"search_context_size_low":0.01,"search_context_size_medium":0.01},
-        "source": "https://platform.claude.com/docs/en/build-with-claude/claude-models-on-google-cloud/anthropic-managed",
+        "source": "https://platform.claude.com/docs/en/about-claude/pricing",
         "supports_adaptive_thinking": true,
         "supports_anthropic_compaction": true,
         "supports_assistant_prefill": false,
@@ -129526,7 +129526,7 @@
         "supports_output_config": true,
         "prompt_cache_min_tokens": 512,
         "supports_native_structured_output": true,
-        "source": "https://platform.claude.com/docs/en/build-with-claude/claude-models-on-google-cloud/anthropic-managed"
+        "source": "https://platform.claude.com/docs/en/about-claude/pricing"
     },
     "anthropic_google_cloud/claude-fable-5": {
         "supports_low_reasoning_effort": true,
@@ -129571,7 +129571,7 @@
         "supports_output_config": true,
         "prompt_cache_min_tokens": 512,
         "supports_native_structured_output": true,
-        "source": "https://platform.claude.com/docs/en/build-with-claude/claude-models-on-google-cloud/anthropic-managed"
+        "source": "https://platform.claude.com/docs/en/about-claude/pricing"
     },
     "anthropic_google_cloud/claude-mythos-5-2": {
         "supports_anthropic_compaction": true,
@@ -129616,7 +129616,7 @@
         "supports_output_config": true,
         "prompt_cache_min_tokens": 512,
         "supports_native_structured_output": true,
-        "source": "https://platform.claude.com/docs/en/build-with-claude/claude-models-on-google-cloud/anthropic-managed",
+        "source": "https://platform.claude.com/docs/en/about-claude/pricing",
         "supports_fast_mode": true,
         "supports_speed": true
     },
@@ -129662,7 +129662,7 @@
         "supports_output_config": true,
         "prompt_cache_min_tokens": 512,
         "supports_native_structured_output": true,
-        "source": "https://platform.claude.com/docs/en/build-with-claude/claude-models-on-google-cloud/anthropic-managed"
+        "source": "https://platform.claude.com/docs/en/about-claude/pricing"
     },
     "anthropic_google_cloud/claude-mythos-5": {
         "supports_anthropic_compaction": true,
@@ -129685,7 +129685,7 @@
             "search_context_size_low": 0.01,
             "search_context_size_medium": 0.01
         },
-        "source": "https://platform.claude.com/docs/en/build-with-claude/claude-models-on-google-cloud/anthropic-managed",
+        "source": "https://platform.claude.com/docs/en/about-claude/pricing",
         "supports_adaptive_thinking": true,
         "thinking_always_on": true,
         "supports_mid_conversation_system": true,
@@ -129752,7 +129752,7 @@
         "supports_speed": true,
         "supports_fast_mode": true,
         "prompt_cache_min_tokens": 512,
-        "source": "https://platform.claude.com/docs/en/build-with-claude/claude-models-on-google-cloud/anthropic-managed"
+        "source": "https://platform.claude.com/docs/en/about-claude/pricing"
     },
     "anthropic_google_cloud/claude-opus-5": {
         "supports_low_reasoning_effort": true,
@@ -129802,7 +129802,7 @@
         "supports_speed": false,
         "supports_fast_mode": false,
         "prompt_cache_min_tokens": 512,
-        "source": "https://platform.claude.com/docs/en/build-with-claude/claude-models-on-google-cloud/anthropic-managed"
+        "source": "https://platform.claude.com/docs/en/about-claude/pricing"
     },
     "anthropic_google_cloud/claude-opus-4-8": {
         "supports_low_reasoning_effort": true,
@@ -129847,7 +129847,7 @@
         "supports_speed": false,
         "supports_fast_mode": false,
         "prompt_cache_min_tokens": 1024,
-        "source": "https://platform.claude.com/docs/en/build-with-claude/claude-models-on-google-cloud/anthropic-managed"
+        "source": "https://platform.claude.com/docs/en/about-claude/pricing"
     },
     "anthropic_google_cloud/claude-opus-4-7": {
         "supports_low_reasoning_effort": true,
@@ -129891,7 +129891,7 @@
         },
         "supports_output_config": true,
         "prompt_cache_min_tokens": 2048,
-        "source": "https://platform.claude.com/docs/en/build-with-claude/claude-models-on-google-cloud/anthropic-managed"
+        "source": "https://platform.claude.com/docs/en/about-claude/pricing"
     },
     "anthropic_google_cloud/claude-opus-4-6": {
         "supports_low_reasoning_effort": true,
@@ -129935,7 +129935,7 @@
         "supports_max_reasoning_effort": true,
         "supports_speed": false,
         "prompt_cache_min_tokens": 4096,
-        "source": "https://platform.claude.com/docs/en/build-with-claude/claude-models-on-google-cloud/anthropic-managed"
+        "source": "https://platform.claude.com/docs/en/about-claude/pricing"
     },
     "anthropic_google_cloud/claude-opus-4-5-20251101": {
         "supports_low_reasoning_effort": true,
@@ -129973,7 +129973,7 @@
         "supports_vision": true,
         "supports_output_config": true,
         "prompt_cache_min_tokens": 4096,
-        "source": "https://platform.claude.com/docs/en/build-with-claude/claude-models-on-google-cloud/anthropic-managed",
+        "source": "https://platform.claude.com/docs/en/about-claude/pricing",
         "successor_model": "claude-opus-5-5"
     },
     "anthropic_google_cloud/claude-sonnet-5-5": {
@@ -130020,7 +130020,7 @@
         "supports_forced_tool_use": false,
         "thinking_always_on": true,
         "prompt_cache_min_tokens": 512,
-        "source": "https://platform.claude.com/docs/en/build-with-claude/claude-models-on-google-cloud/anthropic-managed",
+        "source": "https://platform.claude.com/docs/en/about-claude/pricing",
         "supports_web_search": true
     },
     "anthropic_google_cloud/claude-sonnet-5": {
@@ -130067,7 +130067,7 @@
         },
         "supports_output_config": true,
         "prompt_cache_min_tokens": 1024,
-        "source": "https://platform.claude.com/docs/en/build-with-claude/claude-models-on-google-cloud/anthropic-managed"
+        "source": "https://platform.claude.com/docs/en/about-claude/pricing"
     },
     "anthropic_google_cloud/claude-sonnet-4-6": {
         "supports_low_reasoning_effort": true,
@@ -130110,7 +130110,7 @@
         "provider_specific_entry": {
             "us": 1.1
         },
-        "source": "https://platform.claude.com/docs/en/build-with-claude/claude-models-on-google-cloud/anthropic-managed"
+        "source": "https://platform.claude.com/docs/en/about-claude/pricing"
     },
     "anthropic_google_cloud/claude-haiku-5-5": {
         "supports_low_reasoning_effort": true,
@@ -130161,7 +130161,7 @@
         "supports_forced_tool_use": true,
         "thinking_always_on": false,
         "prompt_cache_min_tokens": 512,
-        "source": "https://platform.claude.com/docs/en/build-with-claude/claude-models-on-google-cloud/anthropic-managed",
+        "source": "https://platform.claude.com/docs/en/about-claude/pricing",
         "supports_web_search": true,
         "input_cost_per_token_above_100k_tokens": 5e-07,
         "output_cost_per_token_above_100k_tokens": 2.5e-06,
@@ -130195,7 +130195,7 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "prompt_cache_min_tokens": 4096,
-        "source": "https://platform.claude.com/docs/en/build-with-claude/claude-models-on-google-cloud/anthropic-managed"
+        "source": "https://platform.claude.com/docs/en/about-claude/pricing"
     },
     "anthropic_google_cloud/claude-fable-latest": {
         "alias_of": "anthropic_google_cloud/claude-fable-5-2"

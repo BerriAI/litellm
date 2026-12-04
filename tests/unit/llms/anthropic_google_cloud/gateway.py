@@ -6,6 +6,7 @@ from typing import Final
 import httpx
 
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+from litellm.llms.vertex_ai.vertex_llm_base import GoogleProjectNotResolvedError
 from litellm.types.llms.vertex_ai import VERTEX_CREDENTIALS_TYPES
 
 WORKSPACE: Final = "wrkspc_01TEST"
@@ -14,18 +15,21 @@ INVOKE_BASE: Final = (
     f"https://claude.googleapis.com/v1/projects/{PROJECT}/locations/global/workspaces/{WORKSPACE}/invoke"
 )
 MESSAGES_URL: Final = f"{INVOKE_BASE}/v1/messages"
+GOOGLE_TOKEN: Final = "<GOOGLE_ACCESS_TOKEN>"
+MINTED_TOKEN: Final = "<MINTED_GOOGLE_ACCESS_TOKEN>"
+MINTED_ASYNC_TOKEN: Final = "<MINTED_ASYNC_GOOGLE_ACCESS_TOKEN>"
 
 
 def resolved_project(project_id: str | None, credentials_project: str | None) -> str:
     project: Final = project_id or credentials_project
     if project is None:
-        raise ValueError("Could not resolve project_id")
+        raise GoogleProjectNotResolvedError()
     return project
 
 
 @dataclass(frozen=True, slots=True)
 class GoogleTokens:
-    token: str = "ya29.minted"
+    token: str = MINTED_TOKEN
     credentials_project: str | None = "project-of-the-credentials"
 
     def get_access_token(
@@ -41,7 +45,7 @@ class GoogleTokens:
 
 @dataclass(frozen=True, slots=True)
 class AsyncOnlyGoogleTokens:
-    token: str = "ya29.minted-async"
+    token: str = MINTED_ASYNC_TOKEN
     credentials_project: str | None = "project-of-the-credentials"
 
     def get_access_token(
@@ -53,6 +57,19 @@ class AsyncOnlyGoogleTokens:
         self, credentials: VERTEX_CREDENTIALS_TYPES | None, project_id: str | None
     ) -> tuple[str, str]:
         return self.token, resolved_project(project_id, self.credentials_project)
+
+
+@dataclass(frozen=True, slots=True)
+class NoGoogleTokens:
+    def get_access_token(
+        self, credentials: VERTEX_CREDENTIALS_TYPES | None, project_id: str | None
+    ) -> tuple[str, str]:
+        raise AssertionError("minted a Google token from the proxy's credentials")
+
+    async def get_access_token_async(
+        self, credentials: VERTEX_CREDENTIALS_TYPES | None, project_id: str | None
+    ) -> tuple[str, str]:
+        raise AssertionError("minted a Google token from the proxy's credentials")
 
 
 def message(usage: Mapping[str, object], content: tuple[Mapping[str, object], ...]) -> dict[str, object]:

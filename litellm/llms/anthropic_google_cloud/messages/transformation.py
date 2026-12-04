@@ -53,7 +53,7 @@ class AnthropicGoogleCloudMessagesConfig(AnthropicMessagesConfig):
     ) -> tuple[dict[str, object], str | None]:  # mutable-ok: the handler keeps writing to the returned headers
         deployment: Final = GoogleCloudDeployment.from_params(litellm_params)
         invoke_base: Final = self._auth.api_base(api_base, deployment, model)
-        token: Final = self._auth.access_token(api_key, api_base, deployment)
+        token: Final = self._auth.access_token(api_key, api_base, deployment, model)
         return self._authorized(headers, token, optional_params, messages), invoke_base
 
     async def avalidate_anthropic_messages_environment(
@@ -68,7 +68,7 @@ class AnthropicGoogleCloudMessagesConfig(AnthropicMessagesConfig):
     ) -> tuple[dict[str, object], str | None]:  # mutable-ok: the handler keeps writing to the returned headers
         deployment: Final = GoogleCloudDeployment.from_params(litellm_params)
         invoke_base: Final = await self._auth.aapi_base(api_base, deployment, model)
-        token: Final = await self._auth.aaccess_token(api_key, api_base, deployment)
+        token: Final = await self._auth.aaccess_token(api_key, api_base, deployment, model)
         return self._authorized(headers, token, optional_params, messages), invoke_base
 
     def _authorized(
