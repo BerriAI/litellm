@@ -1678,7 +1678,8 @@ class TestProxySettingEndpoints:
             where={"id": "ui_settings"}
         )
 
-    def test_get_ui_settings_reports_sources(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    @pytest.mark.parametrize("stored_opt_out", [None, False, True])
+    def test_get_ui_settings_reports_sources(self, monkeypatch: pytest.MonkeyPatch, stored_opt_out: bool | None) -> None:
         from unittest.mock import AsyncMock, MagicMock
 
         from litellm.proxy import proxy_server
@@ -1689,6 +1690,7 @@ class TestProxySettingEndpoints:
         mock_db_record.ui_settings = {
             "disable_model_add_for_internal_users": True,
             "require_auth_for_public_ai_hub": True,
+            **({"allow_lens_self_opt_out": stored_opt_out} if stored_opt_out is not None else {}),
         }
         mock_prisma.db.litellm_uisettings.find_unique = AsyncMock(
             return_value=mock_db_record
@@ -1700,6 +1702,7 @@ class TestProxySettingEndpoints:
             {
                 "disable_model_add_for_internal_users": False,
                 "forward_client_headers_to_llm_api": True,
+                "allow_lens_self_opt_out": not stored_opt_out,
             }
         )
         store.apply_db_row(
@@ -1719,6 +1722,8 @@ class TestProxySettingEndpoints:
         assert data["source"]["disable_model_add_for_internal_users"] == "config"
         assert data["source"]["forward_client_headers_to_llm_api"] == "config"
         assert data["source"]["require_auth_for_public_ai_hub"] == "db"
+        assert data["values"]["allow_lens_self_opt_out"] is bool(stored_opt_out)
+        assert data["source"]["allow_lens_self_opt_out"] == ("default" if stored_opt_out is None else "db")
 
     def test_get_ui_settings_schema_description_preserved_with_extensions(
         self, mock_auth, monkeypatch
