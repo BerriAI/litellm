@@ -35,6 +35,8 @@ from litellm.llms.custom_httpx.http_handler import (
     get_httpx_client,
 )
 from litellm.llms.custom_httpx.stream_close import (
+    AsyncStreamThatClosesItsResponse,
+    SyncStreamThatClosesItsResponse,
     aclose_if_supported,
     aiter_bytes_then_close,
     close_if_supported,
@@ -312,8 +314,11 @@ async def make_call(
                 sync_stream=False,
                 response_format_schema=response_format_schema_from_request(data, json_mode),
             )
-            completion_stream = decoder.aiter_bytes(
-                aiter_bytes_then_close(response, chunk_size=stream_chunk_size), response_headers=response.headers
+            completion_stream = AsyncStreamThatClosesItsResponse(
+                decoder.aiter_bytes(
+                    aiter_bytes_then_close(response, chunk_size=stream_chunk_size), response_headers=response.headers
+                ),
+                response,
             )
 
         # LOGGING
@@ -412,8 +417,11 @@ def make_sync_call(
                 sync_stream=True,
                 response_format_schema=response_format_schema_from_request(data, json_mode),
             )
-            completion_stream = decoder.iter_bytes(
-                iter_bytes_then_close(response, chunk_size=stream_chunk_size), response_headers=response.headers
+            completion_stream = SyncStreamThatClosesItsResponse(
+                decoder.iter_bytes(
+                    iter_bytes_then_close(response, chunk_size=stream_chunk_size), response_headers=response.headers
+                ),
+                response,
             )
 
         # LOGGING

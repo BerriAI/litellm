@@ -179,46 +179,64 @@ async def test_openai_route_async_stream_decodes_content_and_usage_from_the_aws_
     assert "stream" not in json.loads(post.call_args.kwargs["data"])
 
 
-def test_openai_route_stream_closed_before_the_end_releases_the_upstream_response() -> None:
+@pytest.mark.parametrize("chunks_read_before_close", [0, 1])
+def test_openai_route_stream_closed_before_the_end_releases_the_upstream_response(
+    chunks_read_before_close: int,
+) -> None:
     client: Final = HTTPHandler()
     response: Final = _streamed_bedrock_response()
     with patch.object(client, "post", new=Mock(return_value=response)):
         stream: Final = litellm.completion(**_STREAM_REQUEST, client=client)
-        next(stream)
-        still_open_while_reading: Final = not response.is_closed
+        for _ in range(chunks_read_before_close):
+            next(stream)
+        open_before_close: Final = not response.is_closed
         stream.close()
 
-    assert (still_open_while_reading, response.is_closed) == (True, True)
+    assert (open_before_close, response.is_closed) == (True, True)
 
 
 @pytest.mark.asyncio
-async def test_openai_route_async_stream_closed_before_the_end_releases_the_upstream_response() -> None:
+@pytest.mark.parametrize("chunks_read_before_close", [0, 1])
+async def test_openai_route_async_stream_closed_before_the_end_releases_the_upstream_response(
+    chunks_read_before_close: int,
+) -> None:
     client: Final = AsyncHTTPHandler()
     response: Final = _streamed_bedrock_response()
     with patch.object(client, "post", new=AsyncMock(return_value=response)):
         stream: Final = await litellm.acompletion(**_STREAM_REQUEST, client=client)
-        await stream.__anext__()
-        still_open_while_reading: Final = not response.is_closed
+        for _ in range(chunks_read_before_close):
+            await stream.__anext__()
+        open_before_close: Final = not response.is_closed
         await stream.aclose()
 
-    assert (still_open_while_reading, response.is_closed) == (True, True)
+    assert (open_before_close, response.is_closed) == (True, True)
 
 
 def test_openai_route_stream_with_ssl_verify_disabled_uses_the_unverified_client() -> None:
-    with patch.object(HTTPHandler, "post", autospec=True, return_value=_streamed_bedrock_response()) as post:
+    unverified_client: Final = get_httpx_client(params={"ssl_verify": False})
+    with (
+        patch.object(unverified_client, "post", new=Mock(return_value=_streamed_bedrock_response())) as unverified_post,
+        patch.object(get_httpx_client(), "post", new=Mock(return_value=_streamed_bedrock_response())) as default_post,
+    ):
         chunks: Final = list(litellm.completion(**_STREAM_REQUEST, ssl_verify=False))
 
     assert _content_and_usage(chunks) == ("12345", (100, 5, 50))
-    assert post.call_args.args[0] is get_httpx_client(params={"ssl_verify": False})
-    assert post.call_args.args[0] is not get_httpx_client()
+    assert (unverified_post.call_count, default_post.call_count) == (1, 0)
 
 
 @pytest.mark.asyncio
 async def test_openai_route_async_stream_with_ssl_verify_disabled_uses_the_unverified_client() -> None:
-    with patch.object(AsyncHTTPHandler, "post", autospec=True, return_value=_streamed_bedrock_response()) as post:
+    unverified_client: Final = get_async_httpx_client(
+        llm_provider=litellm.LlmProviders.BEDROCK, params={"ssl_verify": False}
+    )
+    default_client: Final = get_async_httpx_client(llm_provider=litellm.LlmProviders.BEDROCK)
+    with (
+        patch.object(
+            unverified_client, "post", new=AsyncMock(return_value=_streamed_bedrock_response())
+        ) as unverified_post,
+        patch.object(default_client, "post", new=AsyncMock(return_value=_streamed_bedrock_response())) as default_post,
+    ):
         chunks: Final = [chunk async for chunk in await litellm.acompletion(**_STREAM_REQUEST, ssl_verify=False)]
 
     assert _content_and_usage(chunks) == ("12345", (100, 5, 50))
-    assert post.call_args.args[0] is get_async_httpx_client(
-        llm_provider=litellm.LlmProviders.BEDROCK, params={"ssl_verify": False}
-    )
+    assert (unverified_post.call_count, default_post.call_count) == (1, 0)
