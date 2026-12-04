@@ -212,6 +212,15 @@ jobs:
         env:
           RELEASE_WHEEL_COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
 
+      - name: Run the config linter from the built wheel
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/lint-config-venv
+        run: |
+          .github/scripts/uv_sync_with_retries.sh --frozen --no-dev --no-install-project --python 3.12
+          uv pip install --no-deps --python "$UV_PROJECT_ENVIRONMENT/bin/python" dist/*.whl
+          printf 'general_settings:\n  database_statement_timeout: 30\n' > "$RUNNER_TEMP/lint-config.yaml"
+          "$UV_PROJECT_ENVIRONMENT/bin/python" -I -m litellm.proxy.lint_config --strict "$RUNNER_TEMP/lint-config.yaml"
+
       - run: python tests/unit/rust_bridge/native_route_wheel_test.py dist/*.whl
 
       - name: Run pytest tests/test_litellm_rust with the compiled extension

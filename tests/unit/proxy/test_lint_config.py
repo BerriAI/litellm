@@ -1,11 +1,19 @@
+import fnmatch
+import importlib.util
 import os
+import re
+import runpy
+import sys
+import tomllib
+from contextvars import ContextVar
+from importlib.machinery import ModuleSpec
 from pathlib import Path
 from typing import Final, cast
 
 import pytest
 
 import litellm
-from litellm.scripts.lint_config import format_finding, lint_file, main
+from litellm.proxy.lint_config import _GATEWAY_GENERAL_SETTINGS, format_finding, lint_file, main
 
 VALID: Final = """\
 model_list:
@@ -29,6 +37,7 @@ router_settings:
   routing_strategy: simple-shuffle
 """
 ENVIRON: Final = {"OPENAI_API_KEY": "sk-test", "ANTHROPIC_API_KEY": "sk-test", "LITELLM_MASTER_KEY": "sk-test"}
+REPO: Final = Path(__file__).parents[3]
 
 
 def _lint(tmp_path: Path, text: str, environ: dict[str, str] | None = None) -> list[str]:
@@ -110,6 +119,30 @@ def test_malformed_yaml_is_one_error_with_a_line(tmp_path: Path) -> None:
     assert findings[0].startswith("config.yaml:15: error: <root>: invalid YAML: "), findings[0]
 
 
+def test_yaml_alias_that_contains_itself_is_linted_instead_of_crashing(tmp_path: Path) -> None:
+    assert _lint(tmp_path, VALID + "loop: &loop [*loop]\n") == [
+        "config.yaml:20: warning: loop[0]: YAML alias refers to itself, values inside it are not checked",
+        "config.yaml:20: warning: loop: unknown key",
+    ]
+
+
+def test_alias_chain_deeper_than_the_recursion_limit_is_an_error_instead_of_a_crash(tmp_path: Path) -> None:
+    depth: Final = sys.getrecursionlimit() + 100
+    chain: Final = "".join(f"  A{index}: &a{index} [*a{index - 1}]\n" for index in range(1, depth))
+    assert _lint(tmp_path, f"environment_variables:\n  A0: &a0 [x]\n{chain}") == [
+        "config.yaml: error: <root>: config nests too deeply to check, through YAML aliases or indentation"
+    ]
+
+
+def test_alias_that_refers_to_itself_in_an_included_file_is_reported(tmp_path: Path) -> None:
+    included: Final = tmp_path / "settings.yaml"
+    included.write_text("environment_variables:\n  NESTED: &loop {inner: *loop}\n", encoding="utf-8")
+    assert _lint(tmp_path, VALID + "include:\n  - settings.yaml\n") == [
+        f"config.yaml:20: warning: include: {included}:2: environment_variables.NESTED.inner: "
+        "YAML alias refers to itself, values inside it are not checked"
+    ]
+
+
 def test_unset_environment_variable_is_reported_unless_declared_in_config(tmp_path: Path) -> None:
     assert _lint(tmp_path, VALID, {"LITELLM_MASTER_KEY": "sk-test", "ANTHROPIC_API_KEY": "sk-test"}) == [
         "config.yaml:5: warning: model_list[0].litellm_params.api_key: environment variable OPENAI_API_KEY is not set"
@@ -157,6 +190,137 @@ def test_litellm_setting_under_general_settings_is_reported(tmp_path: Path) -> N
     ]
 
 
+def test_name_only_the_linter_itself_mentions_is_an_unknown_general_setting(tmp_path: Path) -> None:
+    assert _lint(tmp_path, "general_settings:\n  openai_service_account_id: sa-123\n") == [
+        "config.yaml:2: warning: general_settings.openai_service_account_id: unknown key"
+    ]
+
+
+def _rust_general_settings() -> frozenset[str]:
+    settings: Final = REPO / "litellm/rust/crates/config/src/settings.rs"
+    fields: Final = settings.read_text(encoding="utf-8").split("pub struct GeneralSettings {", 1)[1].split("\n}\n")[0]
+    return frozenset(name for name in re.findall(r"pub (\w+):", fields) if name != "additional_fields")
+
+
+def test_every_general_setting_the_rust_gateway_reads_is_known(tmp_path: Path) -> None:
+    keys: Final = sorted(_rust_general_settings())
+    assert len(keys) > 50
+    findings: Final = _lint(tmp_path, "general_settings:\n" + "".join(f"  {key}: null\n" for key in keys))
+    assert [finding for finding in findings if ": unexpected value: " not in finding] == []
+
+
+def test_built_in_gateway_settings_are_all_still_read_by_the_rust_gateway() -> None:
+    assert _GATEWAY_GENERAL_SETTINGS - _rust_general_settings() == frozenset()
+
+
+def test_typo_of_a_gateway_only_general_setting_suggests_that_setting(tmp_path: Path) -> None:
+    assert _lint(tmp_path, "general_settings:\n  database_statment_timeout: 5\n") == [
+        'config.yaml:2: warning: general_settings.database_statment_timeout: unknown key, '
+        'did you mean "database_statement_timeout"?'
+    ]
+
+
+def test_old_checkout_command_runs_the_same_linter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config_path: Final = tmp_path / "config.yaml"
+    config_path.write_text("general_settings:\n  database_statment_timeout: 5\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["lint_config", "--strict", str(config_path)])
+    with pytest.raises(SystemExit) as exited:
+        runpy.run_module("litellm.scripts.lint_config", run_name="__main__")
+    old_command_output: Final = capsys.readouterr().out
+    new_command_exit_code: Final = main(["--strict", str(config_path)])
+    assert 'did you mean "database_statement_timeout"?' in old_command_output
+    assert (exited.value.code, old_command_output) == (new_command_exit_code, capsys.readouterr().out)
+
+
+_WHEEL_EXCLUDES_WHILE_LINTING: Final[ContextVar[tuple[str, ...]]] = ContextVar("wheel_excludes", default=())
+
+
+class _ReadAFileTheWheelLeavesOut(Exception):
+    pass
+
+
+def _wheel_excludes() -> tuple[str, ...]:
+    maturin: Final = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["maturin"]
+    return tuple(
+        entry if isinstance(entry, str) else entry["path"]
+        for entry in maturin["exclude"]
+        if isinstance(entry, str) or entry.get("format") == "wheel"
+    )
+
+
+def _left_out_of_the_wheel(path: Path, excludes: tuple[str, ...]) -> bool:
+    return path.is_relative_to(REPO) and any(
+        fnmatch.fnmatchcase(path.relative_to(REPO).as_posix(), glob) for glob in excludes
+    )
+
+
+def _spec_locations(spec: object) -> tuple[str, ...]:
+    if not isinstance(spec, ModuleSpec):
+        return ()
+    return (*((spec.origin,) if spec.origin else ()), *(spec.submodule_search_locations or ()))
+
+
+def _imported_modules_the_wheel_leaves_out(excludes: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(
+        name
+        for name, module in tuple(sys.modules.items())
+        if any(
+            _left_out_of_the_wheel(Path(where).resolve(), excludes)
+            for where in _spec_locations(getattr(module, "__spec__", None))
+        )
+    )
+
+
+def _refuse_data_files_the_wheel_leaves_out(event: str, args: tuple[object, ...]) -> None:
+    excludes: Final = _WHEEL_EXCLUDES_WHILE_LINTING.get()
+    opened: Final = args[0] if event == "open" and args else None
+    if not excludes or not isinstance(opened, (str, bytes, os.PathLike)):
+        return
+    path: Final = Path(os.fsdecode(opened)).resolve()
+    if path.suffix not in (".py", ".pyc") and _left_out_of_the_wheel(path, excludes):
+        raise _ReadAFileTheWheelLeavesOut(path)
+
+
+sys.addaudithook(_refuse_data_files_the_wheel_leaves_out)
+
+
+def test_the_linter_and_every_file_it_reads_or_imports_ship_in_the_wheel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    excludes: Final = _wheel_excludes()
+    shipped: Final = importlib.util.find_spec("litellm.proxy.lint_config")
+    assert shipped is not None and shipped.origin is not None
+    assert not _left_out_of_the_wheel(Path(shipped.origin).resolve(), excludes)
+    spec: Final = importlib.util.spec_from_file_location("lint_config_with_empty_caches", shipped.origin)
+    assert spec is not None and spec.loader is not None
+    fresh_linter: Final = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, fresh_linter)
+    config_path: Final = tmp_path / "config.yaml"
+    config_path.write_text(
+        "litellm_settings:\n  drop_paramz: true\ngeneral_settings:\n  database_statment_timeout: 5\n",
+        encoding="utf-8",
+    )
+    for name in _imported_modules_the_wheel_leaves_out(excludes):
+        monkeypatch.delitem(sys.modules, name)
+    token: Final = _WHEEL_EXCLUDES_WHILE_LINTING.set(excludes)
+    try:
+        spec.loader.exec_module(fresh_linter)
+        findings: Final = [
+            fresh_linter.format_finding(Path("config.yaml"), finding)
+            for finding in fresh_linter.lint_file(config_path, ENVIRON)
+        ]
+    finally:
+        _WHEEL_EXCLUDES_WHILE_LINTING.reset(token)
+    assert _imported_modules_the_wheel_leaves_out(excludes) == ()
+    assert findings == [
+        'config.yaml:2: warning: litellm_settings.drop_paramz: unknown key, did you mean "drop_params"?',
+        "config.yaml:4: warning: general_settings.database_statment_timeout: unknown key, "
+        'did you mean "database_statement_timeout"?',
+    ]
+
+
 def test_fallback_targets_that_are_not_a_list_are_an_error(tmp_path: Path) -> None:
     assert _lint(tmp_path, VALID.replace('["backup"]', "backup")) == [
         'config.yaml:15: error: litellm_settings.fallbacks[0]: fallbacks for "chat" must be a list of model groups, '
@@ -181,11 +345,19 @@ def test_duplicate_key_in_included_file_is_reported_beside_its_other_mistakes(tm
         "litellm_settings:\n  set_verbose: true\n  set_verbose: false\n  drop_parms: true\n", encoding="utf-8"
     )
     assert _lint(tmp_path, VALID + "include:\n  - settings.yaml\n") == [
-        f"config.yaml:20: error: include: {included}:3: duplicate key litellm_settings.set_verbose, "
+        f"config.yaml:20: error: include: {included}:3: litellm_settings.set_verbose: duplicate key, "
         "only the last value is used",
         'config.yaml:20: warning: litellm_settings.drop_parms: unknown key, did you mean "drop_params"? '
         "(in an included file)",
     ]
+
+
+def test_missing_included_file_still_reports_the_root_files_duplicate_keys(tmp_path: Path) -> None:
+    text: Final = "general_settings: {}\ngeneral_settings: {}\ninclude:\n  - missing.yaml\n"
+    findings: Final = _lint(tmp_path, text)
+    assert len(findings) == 2
+    assert findings[0] == "config.yaml:2: error: general_settings: duplicate key, only the last value is used"
+    assert findings[1].startswith("config.yaml:3: error: include: cannot load included config: "), findings[1]
 
 
 def test_fallback_shape_is_checked_when_models_live_in_the_db(tmp_path: Path) -> None:
