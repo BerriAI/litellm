@@ -12,7 +12,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import AbstractContextManager, asynccontextmanager
 from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
@@ -87,36 +87,49 @@ def _unique_violation(field: str) -> UniqueViolationError:
     )
 
 
+class _UserRows:
+    def __init__(self, rows: Mapping[str, Mapping[str, object]]) -> None:
+        self.rows: Mapping[str, Mapping[str, object]] = MappingProxyType(dict(rows))
+
+    def add(self, row: Mapping[str, str]) -> None:
+        self.rows = MappingProxyType({**self.rows, row["user_id"]: dict(row)})
+
+    def commit(self, staged: _UserRows) -> None:
+        self.rows = staged.rows
+
+
 def _invitation_database(
     starting_users: Mapping[str, Mapping[str, object]],
     users_a_concurrent_request_inserts: frozenset[str] = frozenset(),
     users_the_read_replica_has_not_seen: frozenset[str] = frozenset(),
-) -> tuple[MagicMock, Mapping[str, Mapping[str, object]]]:
+) -> tuple[MagicMock, _UserRows]:
     from litellm.proxy._types import LiteLLM_UserTable
 
-    committed: Final[dict[str, dict[str, object]]] = {user_id: dict(row) for user_id, row in starting_users.items()}
+    committed: Final = _UserRows(starting_users)
 
-    def tables(users: dict[str, dict[str, object]]) -> SimpleNamespace:
+    def tables(users: _UserRows) -> SimpleNamespace:
         async def find_unique(where: Mapping[str, str]) -> LiteLLM_UserTable | None:
-            row: Final = users.get(where["user_id"])
+            row: Final = users.rows.get(where["user_id"])
             return None if row is None else LiteLLM_UserTable(**row)
 
         async def create_user(data: Mapping[str, str]) -> LiteLLM_UserTable:
             user_id: Final = data["user_id"]
-            if user_id in users_a_concurrent_request_inserts and user_id not in committed:
-                committed[user_id] = dict(data)
+            if user_id in users_a_concurrent_request_inserts and user_id not in committed.rows:
+                committed.add(data)
                 raise _unique_violation("user_id")
-            if user_id in users:
+            if user_id in users.rows:
                 raise _unique_violation("user_id")
-            users[user_id] = dict(data)
+            users.add(data)
             return LiteLLM_UserTable(**data)
 
         async def count(where: Mapping[str, object] | None = None) -> int:
-            return sum(1 for row in users.values() if where is None or row.get("metadata") == {"scim_active": False})
+            return sum(
+                1 for row in users.rows.values() if where is None or row.get("metadata") == {"scim_active": False}
+            )
 
         async def create_invitation(data: Mapping[str, object]) -> SimpleNamespace:
             missing: Final = next(
-                (constraint for field, constraint in _INVITATION_FOREIGN_KEYS if data[field] not in users), None
+                (constraint for field, constraint in _INVITATION_FOREIGN_KEYS if data[field] not in users.rows), None
             )
             if missing is not None:
                 raise _foreign_key_violation(missing)
@@ -129,14 +142,19 @@ def _invitation_database(
 
     @asynccontextmanager
     async def transaction() -> AsyncIterator[SimpleNamespace]:
-        staged: Final = {user_id: dict(row) for user_id, row in committed.items()}
+        staged: Final = _UserRows(committed.rows)
         yield tables(staged)
-        committed.clear()
-        committed.update(staged)
+        committed.commit(staged)
 
     def read_replica() -> SimpleNamespace:
         return tables(
-            {user_id: row for user_id, row in committed.items() if user_id not in users_the_read_replica_has_not_seen}
+            _UserRows(
+                {
+                    user_id: row
+                    for user_id, row in committed.rows.items()
+                    if user_id not in users_the_read_replica_has_not_seen
+                }
+            )
         )
 
     async def replica_find_unique(where: Mapping[str, str]) -> LiteLLM_UserTable | None:
@@ -214,7 +232,7 @@ def test_invitation_new_with_master_key_invites_an_existing_user(
             "updated_by": "default_user_id",
         },
     )
-    assert users == {"user-target": {"user_id": "user-target"}, "default_user_id": admin_row_after}
+    assert users.rows == {"user-target": {"user_id": "user-target"}, "default_user_id": admin_row_after}
 
 
 def test_invitation_new_with_master_key_survives_a_concurrent_first_invite(
@@ -234,7 +252,7 @@ def test_invitation_new_with_master_key_survives_a_concurrent_first_invite(
     with auth_as(LitellmUserRoles.PROXY_ADMIN, user_id="default_user_id"):
         response: Final = client.post("/invitation/new", json={"user_id": "user-target"})
 
-    assert (response.status_code, response.json()["created_by"], users) == (
+    assert (response.status_code, response.json()["created_by"], users.rows) == (
         200,
         "default_user_id",
         {"user-target": {"user_id": "user-target"}, "default_user_id": {"user_id": "default_user_id"}},
@@ -295,7 +313,7 @@ def test_invitation_new_with_master_key_adds_its_user_only_within_the_license_se
     with auth_as(LitellmUserRoles.PROXY_ADMIN, user_id="default_user_id"):
         response: Final = client.post("/invitation/new", json={"user_id": "user-target"})
 
-    assert (response.status_code, set(users)) == (status_code, users_after)
+    assert (response.status_code, set(users.rows)) == (status_code, users_after)
 
 
 @pytest.mark.parametrize(
@@ -332,7 +350,7 @@ def test_invitation_new_names_the_user_that_does_not_exist(
     with auth_as(LitellmUserRoles.PROXY_ADMIN, user_id=inviter_user_id):
         response: Final = client.post("/invitation/new", json={"user_id": "user-target"})
 
-    assert (response.status_code, response.json(), users_after) == (
+    assert (response.status_code, response.json(), users_after.rows) == (
         400,
         {"error": {"message": str({"error": error}), "type": "invalid_request_error", "param": None, "code": "400"}},
         users,
