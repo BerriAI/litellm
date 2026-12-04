@@ -1683,6 +1683,7 @@ fn provider_services(
         native,
         BetaPolicy::new(cfg.providers.anthropic.betas.iter().cloned())
             .with_catalog(Arc::new(SnapshotBetaPlacements::new(snapshot.clone()))),
+        Arc::new(SnapshotBetaPlacements::new(snapshot.clone())),
     )
     .map_err(fail(SCHEDULER, Exit::Other, "providers_invalid"))?;
     let registry = Arc::clone(&built.registry);

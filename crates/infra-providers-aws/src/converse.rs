@@ -9,6 +9,7 @@ use bytes::Bytes;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::usage::normalize::{BedrockConverseUsage, CacheWriteTtl};
 use litellm_domain::usage::{Usage, UsageSource};
+use litellm_infra_providers_core::betas::{self, PARAM_ANTHROPIC_BETA};
 use litellm_ports::provider::{Call, DeploymentView, Outcome, UpstreamError, upstream_model_of};
 use litellm_protocol::{ContentSource, Extra, Nullable, chat};
 use serde::{Deserialize, Serialize};
@@ -25,6 +26,8 @@ use crate::{
 const ASSISTANT: &str = "assistant";
 const USER: &str = "user";
 const FUNCTION: &str = "function";
+/// The provider of the beta header catalog whose column Converse follows.
+const PROVIDER_BEDROCK_CONVERSE: &str = "bedrock_converse";
 const OBJECT_COMPLETION: &str = "chat.completion";
 const OBJECT_CHUNK: &str = "chat.completion.chunk";
 const MAX_TOOL_CALLS: u32 = 1024;
@@ -633,6 +636,7 @@ fn additional_fields(
     req: &chat::Request,
     claude: bool,
     cap: Option<u64>,
+    betas: &[String],
 ) -> Result<Option<Map<String, Value>>, UpstreamError> {
     if !claude {
         return Ok(None);
@@ -644,6 +648,9 @@ fn additional_fields(
     }
     if let Some(thinking) = thinking_of(req, cap)? {
         fields.insert("thinking".to_owned(), thinking);
+    }
+    if !betas.is_empty() {
+        fields.insert(PARAM_ANTHROPIC_BETA.to_owned(), Value::from(betas));
     }
     Ok((!fields.is_empty()).then_some(fields))
 }
@@ -694,6 +701,7 @@ fn chat_params(req: &chat::Request) -> Vec<String> {
 pub(crate) fn build(
     req: &chat::Request,
     d: &DeploymentView<'_>,
+    betas: &[String],
 ) -> Result<(ConverseBody, CacheWriteTtl), UpstreamError> {
     let claude = is_claude(d);
     check_params(&chat_supported(claude), &chat_params(req), d)?;
@@ -713,7 +721,7 @@ pub(crate) fn build(
             stop_sequences: stop_list(req.stop.as_ref()),
         },
         tool_config: tool_config(req, &mut cx)?,
-        additional_model_request_fields: additional_fields(req, claude, cap)?,
+        additional_model_request_fields: additional_fields(req, claude, cap, betas)?,
     };
     let ttl = if cx.one_hour {
         CacheWriteTtl::OneHour
@@ -1188,7 +1196,12 @@ impl BedrockAdapter {
     ) -> Result<Outcome<chat::Response, chat::Chunk>, UpstreamError> {
         let attempt = Attempt::of(&call);
         let model = upstream_model_of(call.deployment.row, call.deployment.captured_model);
-        let (body, ttl) = build(&call.request, call.deployment)?;
+        let requested = betas::requested(
+            call.deployment,
+            call.client_headers.anthropic_beta.as_deref(),
+        );
+        let placed = betas::place(&*self.betas, PROVIDER_BEDROCK_CONVERSE, &requested);
+        let (body, ttl) = build(&call.request, call.deployment, &placed.body)?;
         let streaming = call.request.stream == Some(true);
         let bytes = serde_json::to_vec(&body).map_err(|_| refused(UpstreamErrorClass::Server))?;
         let (action, accept) = if streaming {

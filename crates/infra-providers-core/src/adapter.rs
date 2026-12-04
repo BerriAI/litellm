@@ -32,7 +32,7 @@ use litellm_infra_http::{HttpClients, OutboundResponse, UploadBody, UploadSource
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::decisions::{DecisionsProvider, ExtractionProvider};
 use litellm_ports::provider::{
-    AudioProvider, BatchesProvider, Call, CallResult, Capabilities, ChatProvider,
+    AudioProvider, BatchesProvider, BetaPlacements, Call, CallResult, Capabilities, ChatProvider,
     CompletionProvider, CostBoundProvider, CountTokensProvider, DeploymentView, EmbeddingsProvider,
     FamilyPorts, FilesProvider, FrozenBody, FrozenRequest, ImagesProvider, ListedModel,
     MessagesProvider, ModelFlags, ModelListingProvider, ModerationsProvider, OcrProvider, Outcome,
@@ -120,6 +120,14 @@ pub struct CompatAdapter {
     pub(crate) ids: Arc<dyn IdGen>,
     bound: SpecCostBound,
     upstream: Upstream,
+    betas: Option<BetaGate>,
+}
+
+/// The beta header catalog a Messages call to a hosted Claude is placed by, and the provider
+/// whose column it reads (design §8.23.19).
+struct BetaGate {
+    provider: &'static str,
+    catalog: Arc<dyn BetaPlacements>,
 }
 
 /// The parts of the adapter a response stream keeps after the call returns.
@@ -159,7 +167,33 @@ impl CompatAdapter {
             ids: deps.ids,
             bound,
             upstream: Upstream { spec, hook },
+            betas: None,
         })
+    }
+
+    /// This adapter sending the `anthropic-beta` header of its Messages calls as `catalog` places
+    /// the requested betas for `provider`; without a catalog attached no beta is sent.
+    pub fn with_betas(
+        mut self,
+        provider: &'static str,
+        catalog: Arc<dyn BetaPlacements>,
+    ) -> CompatAdapter {
+        self.betas = Some(BetaGate { provider, catalog });
+        self
+    }
+
+    /// The `anthropic-beta` header of a Messages call, `None` when the adapter has no catalog or
+    /// the catalog places no requested beta in the header.
+    fn beta_header<W: Wire>(&self, call: &Call<'_, W>) -> Option<HeaderValue> {
+        let gate = self.betas.as_ref()?;
+        if W::PROTOCOL.protocol() != Protocol::Messages {
+            return None;
+        }
+        let requested = crate::betas::requested(
+            call.deployment,
+            call.client_headers.anthropic_beta.as_deref(),
+        );
+        crate::betas::place(&*gate.catalog, gate.provider, &requested).header_value()
     }
 
     pub fn spec(&self) -> &Arc<ValidatedSpec> {
@@ -595,7 +629,13 @@ impl CompatAdapter {
     ) -> Result<Outcome<W::Resp, W::Chunk>, UpstreamError> {
         let wanted = call.request.streaming();
         let route = PodRoute::of(&call);
-        let out = self.outbound(call.request, call.deployment, call.credentials, route)?;
+        let beta = self.beta_header(&call);
+        let mut out = self.outbound(call.request, call.deployment, call.credentials, route)?;
+        if let (Some(beta), Outgoing::Buffered(request)) = (beta, &mut out.request) {
+            request
+                .headers_mut()
+                .insert(HeaderName::from_static(crate::betas::BETA_HEADER), beta);
+        }
         let model = out.model.clone();
         let flags = out.flags;
         match (wanted, out.streaming) {

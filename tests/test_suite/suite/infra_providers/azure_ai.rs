@@ -1206,3 +1206,97 @@ fn claude_is_bounded_by_the_counted_input_and_chat_is_not_bounded() {
             .is_err()
     );
 }
+
+// ---- Betas of Claude on Azure AI (design 8.23.19) ----
+
+const AZURE_BETAS_ASKED: &str = "computer-use-2025-01-24, advanced-tool-use-2025-11-20, \
+     compact-2026-09-04, advisor-tool-2026-03-01, bash_20241022, not-in-the-catalog";
+
+/// The one Claude request an adapter sends, with the client's own `anthropic-beta` header.
+async fn claude_sent(
+    adapter: &AzureAiAdapter,
+    params: DeploymentParams,
+    client_beta: Option<&str>,
+) -> Sent {
+    let proxy = FaultProxy::start(unused_target(), Fault::CaptureThenReset)
+        .await
+        .unwrap();
+    let row = deployment_row(
+        "azure_ai",
+        &format!("http://{}", proxy.addr()),
+        CLAUDE,
+        params,
+    );
+    let base = base_of(&row);
+    let view = deployment_view(&row, &base);
+    let span = tracing::Span::none();
+    let credentials = key();
+    let Body::Messages(request) = user_messages(CLAUDE) else {
+        panic!("a messages request");
+    };
+    let mut c = call(request, &view, &credentials, &span);
+    c.client_headers.anthropic_beta = client_beta.map(str::to_owned);
+    let err = adapter.messages(c).await.err().unwrap();
+    assert!(err.sent, "{err:?}");
+    let mut requests: Vec<Sent> = proxy.captured_requests().iter().map(parsed).collect();
+    assert_eq!(requests.len(), 1);
+    requests.remove(0)
+}
+
+fn forwarding_beta_header(mut params: DeploymentParams) -> DeploymentParams {
+    params.forward_headers.insert("anthropic-beta".to_owned());
+    params
+}
+
+fn adapter_with_catalog() -> AzureAiAdapter {
+    adapter().with_betas(super::anthropic::embedded_placements())
+}
+
+#[tokio::test]
+async fn claude_sends_only_the_betas_the_catalog_names_for_azure_ai_in_the_header() {
+    let sent = claude_sent(
+        &adapter_with_catalog(),
+        with_provider_params(&[("anthropic_beta", AZURE_BETAS_ASKED)]),
+        None,
+    )
+    .await;
+    assert_eq!(
+        sent.header("anthropic-beta").as_deref(),
+        Some("advanced-tool-use-2025-11-20,compact-2026-09-04,computer-use-2025-01-24"),
+        "null and unknown betas are dropped"
+    );
+    assert!(sent.body.get("anthropic_beta").is_none());
+}
+
+#[tokio::test]
+async fn claude_without_a_catalog_sends_no_beta() {
+    let sent = claude_sent(
+        &adapter(),
+        with_provider_params(&[("anthropic_beta", AZURE_BETAS_ASKED)]),
+        Some("computer-use-2025-01-24"),
+    )
+    .await;
+    assert!(sent.header("anthropic-beta").is_none());
+}
+
+#[tokio::test]
+async fn claude_client_beta_header_needs_forward_headers_and_stays_narrowed() {
+    let closed = claude_sent(
+        &adapter_with_catalog(),
+        DeploymentParams::default(),
+        Some("computer-use-2025-01-24"),
+    )
+    .await;
+    assert!(closed.header("anthropic-beta").is_none());
+
+    let open = claude_sent(
+        &adapter_with_catalog(),
+        forwarding_beta_header(DeploymentParams::default()),
+        Some("computer-use-2025-01-24, advisor-tool-2026-03-01, not-in-the-catalog"),
+    )
+    .await;
+    assert_eq!(
+        open.header("anthropic-beta").as_deref(),
+        Some("computer-use-2025-01-24")
+    );
+}

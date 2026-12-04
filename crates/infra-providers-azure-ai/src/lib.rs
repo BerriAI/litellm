@@ -395,7 +395,7 @@ macro_rules! guard_family {
 pub struct AzureAiAdapter {
     chat: Arc<CompatAdapter>,
     chat_completion_tokens: Arc<CompatAdapter>,
-    claude: Arc<CompatAdapter>,
+    claude: CompatAdapter,
     services: Arc<CompatAdapter>,
     doc_intelligence: doc_intelligence::DocIntelligence,
     host: OnceLock<Arc<AzureAuth>>,
@@ -411,7 +411,7 @@ impl AzureAiAdapter {
                 deps,
                 &NO_QUIRKS,
             )?),
-            claude: Arc::new(build_builtin(CLAUDE_SPEC, &[], deps, &NO_QUIRKS)?),
+            claude: build_builtin(CLAUDE_SPEC, &[], deps, &NO_QUIRKS)?,
             services: Arc::new(build_builtin(SERVICES_SPEC, &[], deps, &NO_QUIRKS)?),
             doc_intelligence: doc_intelligence::DocIntelligence::new(deps),
             host: OnceLock::new(),
@@ -443,6 +443,13 @@ impl AzureAiAdapter {
         auth.token(COGNITIVE_SERVICES_SCOPE)
             .await
             .map(ResolvedCredentials::AzureAd)
+    }
+
+    /// This adapter sending the `anthropic-beta` header of Claude calls as `betas` places the
+    /// requested betas for `azure_ai` (design §8.23.19); without a catalog no beta is sent.
+    pub fn with_betas(mut self, betas: Arc<dyn BetaPlacements>) -> AzureAiAdapter {
+        self.claude = self.claude.with_betas(PROVIDER_ID, betas);
+        self
     }
 
     pub fn ports(self) -> ProviderPorts {
@@ -707,8 +714,11 @@ impl OcrProvider for AzureAiAdapter {
     }
 }
 
-pub fn all(deps: &CompatDeps) -> Result<Vec<ProviderPorts>, BuildError> {
-    Ok(vec![AzureAiAdapter::new(deps)?.ports()])
+pub fn all(
+    deps: &CompatDeps,
+    betas: Arc<dyn BetaPlacements>,
+) -> Result<Vec<ProviderPorts>, BuildError> {
+    Ok(vec![AzureAiAdapter::new(deps)?.with_betas(betas).ports()])
 }
 
 impl DecisionsProvider for AzureAiAdapter {

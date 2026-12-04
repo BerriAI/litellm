@@ -1,8 +1,8 @@
 //! The Anthropic beta header catalog (design §8.23.19) over the document the gateway embeds.
 
 use litellm_domain::catalog::beta_headers::{
-    CatalogIssue, IntegrityError, MAX_BETA_CATALOG_BYTES, Placement, check_integrity, parse,
-    resolve,
+    CatalogIssue, IntegrityError, MAX_BETA_CATALOG_BYTES, Placed, Placement, check_integrity,
+    parse, place, resolve,
 };
 use litellm_domain::cost::catalog::content_sha256;
 use serde_json::{Value, json};
@@ -148,4 +148,44 @@ fn a_document_that_lost_most_entries_is_refused_by_the_shrink_guard() {
             loaded: 242
         })
     );
+}
+
+#[test]
+fn place_table_splits_header_and_body_by_provider() {
+    let catalog = parse(&real_bytes()).unwrap();
+    let placed = |provider: &str, beta: &str| place(&catalog, provider, beta);
+    let both = |name: &str| Placed {
+        header: Some(name.to_owned()),
+        body: Some(name.to_owned()),
+    };
+    assert_eq!(
+        placed("vertex_ai", "computer-use-2025-01-24"),
+        both("computer-use-2025-01-24")
+    );
+    assert_eq!(
+        placed("vertex_ai", "advanced-tool-use-2025-11-20"),
+        both("tool-search-tool-2025-10-19"),
+        "a renamed beta is placed under the provider's name in both places"
+    );
+    assert_eq!(
+        placed("vertex_ai", "compact-2026-09-04"),
+        Placed {
+            header: Some("compact-2026-09-04".to_owned()),
+            body: None
+        },
+        "a header-only beta never reaches the body"
+    );
+    for (provider, beta) in [
+        ("bedrock", "bash_20241022"),
+        ("bedrock_converse", "advanced-tool-use-2025-11-20"),
+        ("azure_ai", "advisor-tool-2026-03-01"),
+        ("vertex_ai", "not-in-the-catalog"),
+        ("not-a-provider", "computer-use-2025-01-24"),
+    ] {
+        assert_eq!(
+            placed(provider, beta),
+            Placed::default(),
+            "{provider} {beta}"
+        );
+    }
 }
