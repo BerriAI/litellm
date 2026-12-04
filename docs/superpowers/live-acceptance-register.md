@@ -1483,7 +1483,7 @@ google_pse、duckduckgo、gdc、pg_vector 与 snowflake 的 `/messages` 来自�
 
 ## 107. agent 平台 chat provider（2026-12-04，用户裁定 28，Python 参考，未录制）
 
-langgraph、langflow、databricks_agent 与 agentcore 的线格式来自参考基线 `a713ed6bab`，用例只用 `RecordingServer` 与 bedrock `Fake` 桩，没有厂商页或实机核对。需要实机核对的点：langgraph `runs/wait` 的应答是否总带 `messages` 或 `values.messages`，以及 `user` 改写为 `human` 是否被所有图接受；langflow 的 `outputs[0].outputs[0].results.message.text` 是否覆盖非 chat 输出的 flow（现按 malformed 拒绝）；databricks ResponsesAgent 的 `usage` 是否稳定出现（未出现按一次请求计费），`/serving-endpoints/responses` 统一入口与 Apps 主机的 OAuth token（现在 Apps 主机不在凭证的工作区内时拒绝）；agentcore 运行时 JSON 与 SSE 应答的真实形状、`metadata.usage` 的字段名，以及 Bearer JWT 是否被所有运行时接受。四个 provider 的价格目录都没有条目，部署必须由运营方写入 `input_cost_per_request`（databricks_agent 与 agentcore 另需 token 价格），否则准入拒绝（`price_required`）。
+langgraph、langflow、databricks_agent 与 agentcore 的线格式来自参考基线 `a713ed6bab`，用例只用 `RecordingServer` 与 bedrock `Fake` 桩，没有厂商页或实机核对。需要实机核对的点：langgraph `runs/wait` 的应答是否总带 `messages` 或 `values.messages`，以及 `user` 改写为 `human` 是否被所有图接受；langflow 的 `outputs[0].outputs[0].results.message.text` 是否覆盖非 chat 输出的 flow（现按 malformed 拒绝）；databricks ResponsesAgent 的 `usage` 是否稳定出现（未出现按一次请求计费），`/serving-endpoints/responses` 统一入口与 Apps 主机的 OAuth token（现在 Apps 主机不在凭证的工作区内时拒绝）；agentcore 运行时 JSON 与 SSE 应答的真实形状、`metadata.usage` 的字段名，以及 Bearer JWT 是否被所有运行时接受。四个 provider 的价格目录都没有条目，部署必须由运营方写入 `input_cost_per_request`（databricks_agent 与 agentcore 另需 token 价格），否则准入拒绝（`price_required`）。 [用户裁定 2026-12-04：裁定 28 补齐] azure_ai/agents（provider id `azure_ai_agents`）、vertex_ai/agent_engine（provider id `vertex_ai_agent_engine`）与 agentcore search 随后实现，线格式按参考 `azure_ai/agents`、`vertex_ai/agent_engine`、`bedrock/search/transformation.py`，用例只用 `RecordingServer`、google 本地上游与 bedrock `Fake` 桩；两个 chat provider 同样需要运营方写入按次价格（agent_engine 另需 token 价格），agentcore search 需要目录的搜索价格，否则准入拒绝。
 
 | 用例 | 变量 | 说明 |
 |---|---|---|
@@ -1491,5 +1491,6 @@ langgraph、langflow、databricks_agent 与 agentcore 的线格式来自参考�
 | langflow chat | Langflow 实例 URL 与 `x-api-key`、flow id | flow 运行应答、最后一条 user 消息作输入 |
 | databricks_agent chat | 工作区 URL、PAT 或 `databricks_oauth`、端点名 | 三种选址、`usage` 有无两种计费 |
 | agentcore chat | AgentCore 运行时 ARN、AWS 凭证或 Bearer JWT | SigV4 服务 `bedrock-agentcore`、会话头、JSON 与 SSE 应答 |
-| 未实现：azure_ai/agents | Azure AI Foundry 项目与服务主体 | 裁定 28 要求实现，本批未完成；令牌 scope 为 `https://ai.azure.com/.default` |
-| 未实现：vertex_ai/agent_engine | GCP 服务账号与 reasoning engine id | 裁定 28 要求实现，本批未完成 |
+| azure_ai/agents chat | Azure AI Foundry 项目端点、agent id（`asst_...`）、服务主体或 AD token | threads/messages/runs 轮询流程、`api-version=2025-05-01` 是否仍被接受、令牌 scope `https://ai.azure.com/.default`、`url_citation` 注解形状、按次计费 |
+| vertex_ai/agent_engine chat | GCP 服务账号、project、location、reasoning engine id | `:streamQuery` 换行分隔 JSON 事件形状、无 `session_id` 时引擎是否接受、`usage_metadata` 字段名与每轮求和 |
+| agentcore search | AgentCore Gateway MCP 地址（web-search 连接器目标）、AWS 凭证或网关 JWT | `tools/call` 体、`MCP-Protocol-Version: 2025-03-26` 是否被网关接受、文本块 JSON 与 `structuredContent` 的结果形状、搜索价目录条目 |
