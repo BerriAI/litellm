@@ -31,9 +31,18 @@ use ulid::Ulid;
 type StoredEntries = BTreeMap<(TeamId, String), (Vec<u8>, Duration)>;
 
 #[derive(Default)]
-struct Store {
+pub(crate) struct Store {
     entries: Mutex<StoredEntries>,
-    fail: Mutex<bool>,
+    pub(crate) fail: Mutex<bool>,
+}
+
+impl Store {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    }
 }
 
 impl OriginalsStore for Store {
@@ -74,7 +83,7 @@ impl OriginalsStore for Store {
 
 /// Seals as `aad | plain` reversed byte-wise, so the sealed bytes show nothing readable and a
 /// different `aad` cannot open them.
-struct Sealer;
+pub(crate) struct Sealer;
 
 fn scramble(bytes: &[u8]) -> Vec<u8> {
     bytes.iter().map(|b| b ^ 0xa5).collect()
@@ -113,7 +122,7 @@ impl ChunkSealer for Sealer {
     }
 }
 
-struct Retention(RetentionLimits);
+pub(crate) struct Retention(pub(crate) RetentionLimits);
 
 impl RetentionSource for Retention {
     fn limits<'a>(

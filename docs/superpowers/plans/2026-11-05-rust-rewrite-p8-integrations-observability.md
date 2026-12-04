@@ -1978,7 +1978,7 @@ P11 的 `litellm statusline` 依赖 `GET /v1/sessions/{id}/summary`，此前所�
 | 项 | 状态 | 依赖 | 影响 |
 |---|---|---|---|
 | `decision_model` 驱动 | done（E-T58-2） | 已落地：`ModelCaller::decide` 与 `RequestCaller` 经 `DecisionsEndpoint` 的子操作 | 已知限制见 E-T58-2 |
-| retrieve 工具注入（headroom `ccr` 与 `/v1/retrieve`、compresr `compresr_retrieve`） | deferred | `GuardrailEdits` 的受限 tool-append、manifest 的 `adds_tools` 声明、冻结前改写阶段与 `rebound` | Task 57 的压缩有损且不可取回，作为已知限制记录 |
+| retrieve 工具注入（headroom `ccr` 与 `/v1/retrieve`、compresr `compresr_retrieve`） | **已落地 2026-12-04**（见设计 §8.20 末尾回写与本计划账本 2026-12-04 一节，待编译与测试） | `GuardrailEdits` 的受限 tool-append、manifest 的 `adds_tools` 声明、冻结前改写阶段与 `rebound` | Task 57 的压缩有损且不可取回，作为已知限制记录 |
 | `GuardrailTranscriptionCheck` | done（E-T61-2） | 已落地：引擎在转写完成后才发 `response.create` | 已知限制：会话必须开启 `input_audio_transcription`，无 `on_violation` 与 `end_session_after_n_fails`，编辑请求与计量型驱动拒绝 |
 | `GuardrailMcpHooks` | done（E-T61-3），服务端装配 deferred | 钩子与三模式已落地，本分支的 `startup.rs` 没有 MCP 网关装配（`CatalogService`、`ToolCallPipeline` 只在测试里构造），所以没有 `NoMcpHooks` 可替换 | 装配随 P7 的服务端接线做；MCP 三模式端到端验收保持"实现中" |
 | presidio 可逆脱敏（`output_parse_pii`） | done（E-T56-2） | 已落地：请求级 `PiiVault`，post_call 还原与流式还原阶段 | 工具调用参数不还原，无截断 token 回退 |

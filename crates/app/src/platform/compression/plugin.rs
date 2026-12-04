@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 use litellm_domain::cache::cache_ttl;
-use litellm_domain::ids::TeamId;
 use litellm_domain::platform::compression::bm25;
 use litellm_domain::platform::compression::select::{
     Msg, Protected, RETRIEVE_TOOL, Role, Scores, hybrid, plan,
@@ -22,6 +21,7 @@ use litellm_ports::tokenizer::Tokenizer;
 use serde_json::{Value, json};
 
 use super::messages::{self, content_to_text};
+use super::vault::OriginalsVault;
 use super::{
     CompressionConfig, SavingsSink, ScoreEmbedder, is_retrieval_tool, retrieval_call,
     retrieval_tool,
@@ -46,16 +46,18 @@ pub struct CompressionDeps {
 
 pub struct CompressionPlugin {
     deps: CompressionDeps,
+    vault: OriginalsVault,
     config: CompressionConfig,
 }
 
 impl CompressionPlugin {
     pub fn new(deps: CompressionDeps, config: CompressionConfig) -> CompressionPlugin {
-        CompressionPlugin { deps, config }
-    }
-
-    fn aad(ctx: &CallContextView, team: TeamId, call: &str) -> Vec<u8> {
-        format!("lgw:cmp:{team}:{}:{call}", ctx.principal.key_id).into_bytes()
+        let vault = OriginalsVault::new(Arc::clone(&deps.store), Arc::clone(&deps.sealer), "cmp");
+        CompressionPlugin {
+            deps,
+            vault,
+            config,
+        }
     }
 
     async fn embedding_scores(
@@ -160,7 +162,8 @@ impl CompressionPlugin {
         let call = self.deps.ids.ulid().to_string();
         if !compressed.originals.is_empty()
             && !self
-                .store_originals(ctx, team, &call, &compressed.originals, ttl)
+                .vault
+                .put(&ctx.principal, team, &call, &compressed.originals, ttl)
                 .await
         {
             return PluginOutcome::CONTINUE;
@@ -196,75 +199,6 @@ impl CompressionPlugin {
         PluginOutcome::MODIFY
     }
 
-    /// Seals and stores the originals; `false` when that failed, so the request goes out as it came.
-    async fn store_originals(
-        &self,
-        ctx: &CallContextView,
-        team: TeamId,
-        call: &str,
-        originals: &BTreeMap<String, String>,
-        ttl: std::time::Duration,
-    ) -> bool {
-        let Ok(plain) = serde_json::to_vec(&json!({ "originals": originals })) else {
-            return false;
-        };
-        let sealed = match self
-            .deps
-            .sealer
-            .seal(team, &Self::aad(ctx, team, call), &plain)
-            .await
-        {
-            Ok(sealed) => sealed,
-            Err(error) => {
-                tracing::warn!(event = "compression_seal_failed", %error);
-                return false;
-            }
-        };
-        match self.deps.store.put(team, call, &sealed, ttl).await {
-            Ok(()) => true,
-            Err(error) => {
-                tracing::warn!(event = "compression_store_failed", %error);
-                false
-            }
-        }
-    }
-
-    /// The originals of `call`: `Ok(None)` once they expired, an error when they cannot be read.
-    async fn load_originals(
-        &self,
-        ctx: &CallContextView,
-        team: TeamId,
-        call: &str,
-    ) -> Result<Option<BTreeMap<String, String>>, ()> {
-        let sealed = match self.deps.store.get(team, call).await {
-            Ok(Some(sealed)) => sealed,
-            Ok(None) => return Ok(None),
-            Err(error) => {
-                tracing::warn!(event = "compression_store_failed", %error);
-                return Err(());
-            }
-        };
-        let plain = match self
-            .deps
-            .sealer
-            .open(team, &Self::aad(ctx, team, call), &sealed)
-            .await
-        {
-            Ok(plain) => plain,
-            // Sealed under another key or call: for this caller it is as good as gone.
-            Err(_) => return Ok(None),
-        };
-        let parsed: Value = serde_json::from_slice(&plain).map_err(|_| ())?;
-        let map = parsed
-            .get("originals")
-            .and_then(Value::as_object)
-            .ok_or(())?
-            .iter()
-            .filter_map(|(key, text)| Some((key.clone(), text.as_str()?.to_owned())))
-            .collect();
-        Ok(Some(map))
-    }
-
     async fn answer_retrievals(
         &self,
         ctx: &CallContextView,
@@ -288,7 +222,7 @@ impl CompressionPlugin {
                 };
             };
             if originals.is_none() {
-                match self.load_originals(ctx, team, &call).await {
+                match self.vault.get(&ctx.principal, team, &call).await {
                     Ok(loaded) => originals = Some(loaded),
                     Err(()) => {
                         return PluginOutcome::reject(

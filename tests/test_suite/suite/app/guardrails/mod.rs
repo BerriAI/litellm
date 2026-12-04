@@ -6,6 +6,7 @@ mod mcp_hooks;
 mod model_caller;
 pub(in crate::app) mod plugin;
 mod resolver;
+mod retrieval;
 mod runner;
 mod stream;
 mod view;

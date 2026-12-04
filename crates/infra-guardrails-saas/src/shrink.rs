@@ -4,6 +4,7 @@
 //! was priced on can only shrink.
 
 use litellm_domain::guardrails::input::{GuardrailInput, Role, TextRef};
+use litellm_domain::guardrails::retrieve::{RetrieveTool, content_hash};
 use litellm_domain::guardrails::verdict::{GuardrailEdits, TextEdit, Verdict};
 
 /// The last user message of the conversation, the question a tool output is relevant to.
@@ -20,11 +21,25 @@ pub(crate) fn query(input: &GuardrailInput) -> Option<&str> {
 /// The edits that replace `texts[i]` by `replacements[i]` where that is strictly shorter, as a
 /// verdict (`Allow` when nothing shrinks).
 pub(crate) fn shortened(texts: &[&TextRef], replacements: Vec<Option<String>>) -> Verdict {
+    shortened_retrievable(texts, replacements, None)
+}
+
+/// [`shortened`] that also asks the gateway to keep the originals and offer `retrieval` to the
+/// model, so a text the vendor cut can be read back in full. Each replacement then ends with the
+/// marker that names the hash of its original, and the marker counts toward "strictly shorter".
+pub(crate) fn shortened_retrievable(
+    texts: &[&TextRef],
+    replacements: Vec<Option<String>>,
+    retrieval: Option<RetrieveTool>,
+) -> Verdict {
     let edits: Vec<TextEdit> = texts
         .iter()
         .zip(replacements)
         .filter_map(|(text, new)| {
-            let new = new?;
+            let new = match retrieval {
+                Some(tool) => new? + &tool.marker(&content_hash(&text.text)),
+                None => new?,
+            };
             (new.chars().count() < text.text.chars().count()).then(|| TextEdit {
                 path: text.path.clone(),
                 span: None,
@@ -37,6 +52,7 @@ pub(crate) fn shortened(texts: &[&TextRef], replacements: Vec<Option<String>>) -
     }
     Verdict::Modify(GuardrailEdits {
         texts: edits,
+        retrieval,
         ..GuardrailEdits::default()
     })
 }

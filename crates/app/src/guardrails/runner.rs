@@ -19,6 +19,7 @@ use litellm_domain::guardrails::input::{
     TextRef, apply_oversize,
 };
 use litellm_domain::guardrails::mounts::{FrozenGuardrailSet, FrozenMember, order};
+use litellm_domain::guardrails::retrieve::RetrieveTool;
 use litellm_domain::guardrails::verdict::{
     AppliedEdits, BlockPresentation, BlockStatus, Blocked, Detection, Verdict,
 };
@@ -107,6 +108,9 @@ pub struct GuardrailRefusal {
 pub struct RunOutcome {
     pub verdict: Result<Verdict, GuardrailRefusal>,
     pub edits: Option<AppliedEdits>,
+    /// The retrieve tool a driver that declares `adds_tools` asked to have offered for the texts
+    /// `edits` shortened; `None` when no edit survived the run.
+    pub retrieval: Option<RetrieveTool>,
     pub results: Vec<GuardrailResult>,
 }
 
@@ -149,6 +153,7 @@ struct Acc {
     working: GuardrailInput,
     edits: BTreeMap<TextPath, String>,
     dropped: BTreeSet<TextPath>,
+    retrieval: Option<RetrieveTool>,
     route: Option<ModelGroupId>,
     results: Vec<GuardrailResult>,
 }
@@ -284,6 +289,7 @@ impl GuardrailRunner {
             working: input.clone(),
             edits: BTreeMap::new(),
             dropped: BTreeSet::new(),
+            retrieval: None,
             route: None,
             results: Vec::new(),
         };
@@ -366,6 +372,14 @@ impl GuardrailRunner {
         self.registry
             .driver(&instance.cfg.driver)
             .and_then(|driver| driver.metering(&instance.cfg))
+    }
+
+    /// The retrieve tool `instance` asks the gateway to offer for the texts it shortens.
+    pub fn retrieve_tool(&self, instance: &GuardrailInstance) -> Option<RetrieveTool> {
+        self.registry
+            .driver(&instance.cfg.driver)
+            .filter(|driver| driver.capabilities().adds_tools)
+            .and_then(|driver| driver.retrieve_tool(&instance.cfg))
     }
 
     /// Whether `instance` masks into the request's vault and restores the response from it.
@@ -615,6 +629,11 @@ impl GuardrailRunner {
         } = ev;
         let mut detection = None;
         let failed = matches!(step, Step::Failed { .. });
+        let may_add_tools = driver.is_some_and(|name| {
+            self.registry
+                .driver(name)
+                .is_some_and(|driver| driver.capabilities().adds_tools)
+        });
         let (status, flow) = match step {
             Step::NotRun => (GuardrailStatus::NotRun, Flow::Continue),
             Step::Failed {
@@ -628,7 +647,7 @@ impl GuardrailRunner {
             Step::Done { verdict, floor } => {
                 let (status, flow) = self.absorb_verdict(
                     acc,
-                    (guardrail, &policy),
+                    (guardrail, &policy, may_add_tools),
                     verdict,
                     (mode, apply),
                     &mut detection,
@@ -657,7 +676,7 @@ impl GuardrailRunner {
     fn absorb_verdict(
         &self,
         acc: &mut Acc,
-        (guardrail, policy): (GuardrailId, &FailurePolicy),
+        (guardrail, policy, may_add_tools): (GuardrailId, &FailurePolicy, bool),
         verdict: Verdict,
         (mode, apply): (Mode, bool),
         detection: &mut Option<Detection>,
@@ -689,9 +708,12 @@ impl GuardrailRunner {
                 tracing::warn!(guardrail = %guardrail, mode = mode.name(), "edits are not honoured in this mode");
                 (GuardrailStatus::Flagged, Flow::Continue)
             }
-            Verdict::Modify(edits) => match edits.apply(&acc.working) {
-                Ok(applied) => {
+            Verdict::Modify(edits) => match edits.apply_for(&acc.working, may_add_tools) {
+                Ok((applied, retrieval)) => {
                     merge_edits(acc, applied);
+                    if let Some(tool) = retrieval {
+                        acc.retrieval.get_or_insert(tool);
+                    }
                     (GuardrailStatus::Intervened, Flow::Continue)
                 }
                 Err(err) => {
@@ -769,9 +791,11 @@ fn finish(acc: Acc, verdict: Result<Verdict, GuardrailRefusal>) -> RunOutcome {
                 dropped: acc.dropped.into_iter().collect(),
             }
         });
+    let retrieval = acc.retrieval.filter(|_| edits.is_some());
     RunOutcome {
         verdict,
         edits,
+        retrieval,
         results: acc.results,
     }
 }

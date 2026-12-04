@@ -30,7 +30,7 @@ use litellm_domain::usage::Usage;
 use litellm_domain::usage::event::{EventControls, TraceRef};
 use litellm_ports::billing::{AdmitEffect, OperationKey};
 use litellm_ports::config::{DeploymentRow, GroupSettings, ModelGroupRow};
-use litellm_ports::plugin::{CallContextView, PrincipalSummary, RejectDetail, ResponseView};
+use litellm_ports::plugin::{CallContextView, RejectDetail, ResponseView};
 use litellm_ports::provider::{
     ClientHeaders, DeploymentView, FrozenRequest, Protocol, ProviderId, upstream_model_of,
 };
@@ -66,7 +66,7 @@ use crate::error::AppError;
 use crate::guardrails::binder::{BindCtx, BoundGuardrails, CallerFacts};
 use crate::identity::api_auth::ApiAuthentication;
 use crate::platform::error::PlatformError;
-use crate::plugins::{PluginBinding, PluginChain};
+use crate::plugins::{PluginBinding, PluginChain, principal_summary};
 use crate::resources::ResourceRefSet;
 use crate::responses::background::{BackgroundRun, Close, Stop, close_generating};
 use crate::router::smart::hook::{
@@ -971,13 +971,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let chain = PluginChain::new(bindings.clone(), false)
             .map_err(|_| AppError::Internal("plugin chain"))?;
         let mut view = CallContextView {
-            principal: PrincipalSummary {
-                key_id: principal
-                    .key
-                    .unwrap_or_else(|| litellm_domain::ids::ApiKeyId::new(ulid::Ulid::nil())),
-                team_id: Some(principal.team),
-                org_id: Some(principal.org),
-            },
+            principal: principal_summary(principal),
             group: row.name.clone(),
             model: E::model(req).to_owned(),
             tags: controls.tags.clone(),

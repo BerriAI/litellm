@@ -12,6 +12,7 @@ use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::{DriverFailure, GuardrailStatus};
 use litellm_domain::guardrails::input::{GuardrailInput, RequestFacts};
 use litellm_domain::guardrails::mounts::{MountCandidate, MountSource};
+use litellm_domain::guardrails::retrieve::RetrieveTool;
 use litellm_domain::guardrails::verdict::Verdict;
 use litellm_domain::ids::{
     ApiKeyId, ContentFilterListId, GuardrailId, ModelGroupId, OrgId, ProjectId, RequestId, TeamId,
@@ -62,6 +63,9 @@ pub struct Capabilities {
     pub flag: bool,
     pub reversible_mask: bool,
     pub stream_incremental: bool,
+    /// Asks the gateway to offer the model a retrieve tool for the texts it shortens
+    /// (`GuardrailEdits::retrieval`).
+    pub adds_tools: bool,
 }
 
 /// A guardrail instance with its secrets opened. `Debug` prints secret names only.
@@ -393,6 +397,12 @@ pub trait GuardrailDriver: Send + Sync {
     /// back in the response, instead of checking the response.
     fn restores(&self, _cfg: &ResolvedGuardrail) -> bool {
         false
+    }
+
+    /// The retrieve tool the instance asks the gateway to offer for the texts it shortens, when it
+    /// is configured to and its driver declares `adds_tools`.
+    fn retrieve_tool(&self, _cfg: &ResolvedGuardrail) -> Option<RetrieveTool> {
+        None
     }
 
     fn check<'a>(
