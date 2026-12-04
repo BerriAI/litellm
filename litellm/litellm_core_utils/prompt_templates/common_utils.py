@@ -364,9 +364,9 @@ def handle_any_messages_to_chat_completion_str_messages_conversion(
         return [{"input": str(messages)}]
 
 
-def _message_with_str_content(message: AllMessageValues) -> AllMessageValues:
+def message_with_str_content(message: AllMessageValues) -> AllMessageValues:
     texts: Final = convert_content_list_to_str(message=message)
-    if not texts:
+    if not texts or texts == message.get("content") or _media_beside_only_reference_text(message):
         return message
     return cast(  # cast-ok: the same message with its content flattened to one string
         AllMessageValues, {**message, "content": texts}
@@ -379,7 +379,7 @@ def handle_messages_with_content_list_to_str_conversion(
     """
     Returns new messages with each content list flattened to a string, leaving the caller's messages untouched
     """
-    return [_message_with_str_content(message) for message in messages]
+    return [message_with_str_content(message) for message in messages]
 
 
 def _text_part(part: object) -> str | None:
@@ -506,7 +506,7 @@ def convert_content_list_to_str(
     Motivation: mistral api + azure ai don't support content as a list
     """
     texts = ""
-    reference_text: Final = _tool_reference_result_text(message)
+    reference_text: Final = tool_reference_result_text(message)
     message_content: Final = message.get("content") if reference_text is None else reference_text
     if message_content:
         if message_content is not None and isinstance(message_content, list):
@@ -1841,8 +1841,8 @@ def tool_reference_text(part: object) -> str | None:
 def _tool_message_carries_tool_reference(message: Mapping[str, object]) -> bool:
     if message.get("role") != "tool":
         return False
-    content = message.get("content")
-    return isinstance(content, list) and any(is_tool_reference_part(part) for part in content)
+    content: Final = as_object_list(message.get("content"))
+    return content is not None and any(map(is_tool_reference_part, content))
 
 
 def _tool_reference_part_as_text(part: object) -> tuple[object, ...]:
@@ -1852,42 +1852,47 @@ def _tool_reference_part_as_text(part: object) -> tuple[object, ...]:
     return () if text is None else (ChatCompletionTextObject(type="text", text=text),)
 
 
-def _plain_text(part: object) -> str | None:
-    match as_str_mapping(part):
-        case {"type": "text", "text": str(text), **other_keys} if not other_keys:
-            return text
-        case _:
-            return None
-
-
-def joined_plain_texts(parts: Sequence[object]) -> str | None:
-    texts: Final = tuple(map(_plain_text, parts))
-    plain_texts: Final = tuple(text for text in texts if text is not None)
-    return "\n".join(plain_texts) if len(plain_texts) == len(texts) else None
-
-
 def _tool_reference_parts_as_text(message: AllMessageValues) -> AllMessageValues:
     if not _tool_message_carries_tool_reference(message):
         return message
-    content: Final = cast(list, message.get("content"))  # cast-ok: checked by _tool_message_carries_tool_reference
-    rendered_parts: Final = list(chain.from_iterable(map(_tool_reference_part_as_text, content)))
-    joined_text: Final = joined_plain_texts(rendered_parts)
-    rewritten: Final = {**message, "content": rendered_parts if joined_text is None else joined_text}
+    content: Final = as_object_list(message.get("content")) or ()
+    rendered_content: Final = (
+        tool_reference_result_text(message)
+        if all(map(is_tool_reference_part, content))
+        else list(chain.from_iterable(map(_tool_reference_part_as_text, content)))
+    )
+    rewritten: Final = {**message, "content": rendered_content}
     return cast(AllMessageValues, rewritten)  # cast-ok: dict spread keeps keys like cache_control
 
 
-def _tool_reference_result_text(message: Mapping[str, object]) -> str | None:
+def _media_beside_only_reference_text(message: AllMessageValues) -> bool:
+    content: Final = as_object_list(message.get("content"))
+    return (
+        content is not None
+        and _tool_message_carries_media(message)
+        and _tool_message_carries_tool_reference(message)
+        and not any(map(_part_text_value, content))
+    )
+
+
+def tool_reference_result_text(message: Mapping[str, object]) -> str | None:
     if not _tool_message_carries_tool_reference(message):
         return None
-    content: Final = cast("list[object]", message.get("content"))  # cast-ok: the guard above ensures a list
-    runs: Final = groupby(content, key=is_tool_reference_part)
-    return "\n".join(filter(None, (_tool_result_run_text(is_reference, parts) for is_reference, parts in runs)))
+    content: Final = as_object_list(message.get("content")) or ()
+    return text_with_tool_reference_lines(content, _part_text_value)
 
 
-def _tool_result_run_text(is_reference: bool, parts: Iterable[object]) -> str:
+def text_with_tool_reference_lines(parts: Iterable[object], part_text: Callable[[object], str | None]) -> str:
+    runs: Final = groupby(parts, key=is_tool_reference_part)
+    return "\n".join(filter(None, (_tool_result_run_text(is_reference, run, part_text) for is_reference, run in runs)))
+
+
+def _tool_result_run_text(
+    is_reference: bool, parts: Iterable[object], part_text: Callable[[object], str | None]
+) -> str:
     if is_reference:
         return "\n".join(filter(None, map(tool_reference_text, parts)))
-    return "".join(filter(None, map(_part_text_value, parts)))
+    return "".join(filter(None, map(part_text, parts)))
 
 
 def _part_text_value(part: object) -> str | None:
@@ -1905,10 +1910,10 @@ def tool_reference_parts_as_text_in_tool_messages(
     The OpenAI chat spec only accepts text in tool messages, so a tool_reference
     part carried through the Anthropic adapter makes strict providers reject the
     request. Each named reference becomes the same "Loaded tool <name>." text the
-    Responses routes send and a nameless one is dropped. A result left with only
-    plain text parts is sent as one string with a line per part, so a result left
-    with no parts keeps its tool message with empty text and the preceding
-    tool_call stays answered.
+    Responses routes send and a nameless one is dropped. A result with other parts
+    keeps its list with each reference in its place, and a result of only references
+    is sent as one string with a line per reference, empty when none is named, so the
+    preceding tool_call stays answered.
     """
     if not any(_tool_message_carries_tool_reference(message) for message in messages):
         return messages

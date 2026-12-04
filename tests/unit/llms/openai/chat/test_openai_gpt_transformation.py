@@ -2095,18 +2095,40 @@ class TestToolReferenceAsText:
             },
         ]
 
-    def test_transform_request_keeps_text_and_names_the_loaded_tool(self):
+    @pytest.mark.parametrize(
+        "text_parts",
+        [
+            pytest.param(({"type": "text", "text": "loaded"},), id="one-text-part"),
+            pytest.param(({"type": "text", "text": "foo"}, {"type": "text", "text": "bar"}), id="split-text"),
+        ],
+    )
+    def test_transform_request_keeps_each_text_part_and_names_the_loaded_tool(self, text_parts):
         request = self.config.transform_request(
             model="gpt-4.1",
-            messages=self._messages_with_tool_reference(extra_parts=({"type": "text", "text": "loaded"},)),
+            messages=self._messages_with_tool_reference(extra_parts=text_parts),
             optional_params={},
             litellm_params={},
             headers={},
         )
 
         tool_message = request["messages"][2]
-        assert tool_message["content"] == "loaded\nLoaded tool WebFetch."
+        assert tool_message["content"] == [*text_parts, {"type": "text", "text": "Loaded tool WebFetch."}]
         assert tool_message["tool_call_id"] == "call_1"
+
+    def test_transform_request_names_the_loaded_tool_beside_a_hoisted_image(self):
+        image_part: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
+
+        request = self.config.transform_request(
+            model="gpt-4.1",
+            messages=self._messages_with_tool_reference(extra_parts=(image_part,)),
+            optional_params={},
+            litellm_params={},
+            headers={},
+        )
+
+        assert request["messages"][2] == {"role": "tool", "tool_call_id": "call_1", "content": "Loaded tool WebFetch."}
+        assert request["messages"][3]["role"] == "user"
+        assert image_part in request["messages"][3]["content"]
 
     def test_transform_request_reference_only_result_names_the_loaded_tool(self):
         request = self.config.transform_request(

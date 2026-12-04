@@ -637,13 +637,14 @@ class AzureAIStudioConfig(OpenAIConfig):
             if reads_breakpoints is None
             else reads_breakpoints
         )
-        copied_messages: Final = copy.deepcopy(tool_reference_parts_as_text_in_tool_messages(messages))
+        copied_messages: Final = copy.deepcopy(messages)
+        rendered_messages: Final = tool_reference_parts_as_text_in_tool_messages(copied_messages)
         stripped_messages: Final = (
-            [_with_breakpoints_for_foundry(message, drop_params) for message in copied_messages]
+            [_with_breakpoints_for_foundry(message, drop_params) for message in rendered_messages]
             if deployment_reads_breakpoints
-            else copied_messages
+            else rendered_messages
         )
-        for message in stripped_messages:
+        for unrendered_message, message in zip(copied_messages, stripped_messages, strict=True):
             message_dict = cast(dict, message)  # cast-ok: TypedDict is a runtime dict stripped on our copy
             for field in _message_fields_to_strip(model, base_model):
                 filter_value_from_dict(message_dict, field)
@@ -655,7 +656,7 @@ class AzureAIStudioConfig(OpenAIConfig):
                 message_dict["content"] = list(text_parts)
                 continue
 
-            texts = convert_content_list_to_str(message=message)
+            texts = convert_content_list_to_str(message=unrendered_message)
             if texts:
                 message["content"] = texts
         return stripped_messages

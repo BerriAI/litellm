@@ -512,6 +512,30 @@ class TestDeepSeekVisionMultimodalContent:
         assert isinstance(content, list)
         assert any(block.get("type") == "image_url" for block in content)
 
+    def test_tool_search_result_names_the_loaded_tool_and_keeps_its_image(self):
+        image_part: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
+        messages: Final = [
+            {"role": "user", "content": "load the weather tool"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "ToolSearch", "arguments": "{}"}}
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": [{"type": "tool_reference", "tool_name": "get_weather"}, image_part],
+            },
+        ]
+
+        result: Final = self.config.transform_messages(messages, model=self.NON_VISION_MODEL)
+
+        assert result[2] == {"role": "tool", "tool_call_id": "call_1", "content": "Loaded tool get_weather."}
+        assert result[3]["role"] == "user"
+        assert image_part in result[3]["content"]
+
 
 @pytest.mark.usefixtures("_deepseek_httpx_transport")
 @pytest.mark.parametrize("stream", (False, True))

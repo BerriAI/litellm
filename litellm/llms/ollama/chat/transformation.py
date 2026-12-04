@@ -25,7 +25,6 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
     extract_images_from_message,
-    tool_reference_parts_as_text_in_tool_messages,
 )
 from litellm.litellm_core_utils.prompt_templates.factory import (
     concatenated_argument_object_count,
@@ -364,7 +363,7 @@ class OllamaChatConfig(BaseConfig):
             messages, concatenated_argument_object_count, str, "_"
         )
         new_messages: Final[list[OllamaChatCompletionMessage]] = []
-        for message_index, m in enumerate(tool_reference_parts_as_text_in_tool_messages(messages)):
+        for message_index, m in enumerate(messages):
             if isinstance(
                 m, BaseModel
             ):  # avoid message serialization issues - https://github.com/BerriAI/litellm/issues/5319

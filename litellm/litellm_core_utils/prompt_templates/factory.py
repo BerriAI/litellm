@@ -89,6 +89,8 @@ from .common_utils import (
     native_redacted_thinking_data,
     parse_tool_call_arguments,
     salvage_concatenated_tool_arguments,
+    text_with_tool_reference_lines,
+    tool_reference_result_text,
     tool_reference_text,
 )
 from .image_handling import convert_url_to_base64, is_pdf_media_type
@@ -1714,6 +1716,14 @@ def gemini_media_source(content: Mapping[str, object], *, prefer_file_id: bool =
     )
 
 
+def _gemini_tool_result_text(part: object) -> str | None:
+    match part:
+        case {"type": "text", "text": str() as text}:
+            return text
+        case _:
+            return None
+
+
 def _gemini_tool_media_part(
     content: Mapping[str, object],
     custom_llm_provider: str | None,
@@ -1900,7 +1910,11 @@ def convert_to_gemini_tool_call_result(
     """
     from litellm.types.llms.vertex_ai import BlobType
 
-    content_str: str = ""
+    content_str: str = (
+        text_with_tool_reference_lines(tool_content, _gemini_tool_result_text)
+        if isinstance(tool_content := message.get("content"), list)
+        else ""
+    )
     media_parts: Final[list[VertexPartType]] = []
 
     if "content" in message:
@@ -1922,12 +1936,9 @@ def convert_to_gemini_tool_call_result(
         elif isinstance(message["content"], list):
             content_list: Final = message["content"]
             for content in content_list:
-                content_type = content.get("type", "")
-                if content_type == "text":
-                    content_str += content.get("text", "")
-                elif (reference_text := tool_reference_text(content)) is not None:
-                    content_str += f"\n{reference_text}" if content_str else reference_text
-                elif (
+                if content.get("type", "") == "text" or is_tool_reference_part(content):
+                    continue
+                if (
                     media_part := _gemini_tool_media_part(
                         content,
                         custom_llm_provider,
@@ -4508,6 +4519,8 @@ def azure_text_pt(messages: Sequence[Mapping[str, object]]):
     for message in messages:
         if isinstance(message["content"], str):
             prompt += message["content"]
+        elif (reference_text := tool_reference_result_text(message)) is not None:
+            prompt += reference_text
         elif isinstance(message["content"], list):
             # see https://docs.litellm.ai/docs/providers/openai#openai-vision-models
             for element in message["content"]:
@@ -7064,6 +7077,12 @@ def custom_prompt(
         )
         if isinstance(message["content"], str):
             prompt += pre_message_str + message["content"] + post_message_str
+        elif (
+            reference_text := tool_reference_result_text(
+                cast("Mapping[str, object]", message)  # cast-ok: custom_prompt takes untyped chat message dicts
+            )
+        ) is not None:
+            prompt += pre_message_str + reference_text + post_message_str
         elif isinstance(message["content"], list):
             text_str = ""
             for content in message["content"]:

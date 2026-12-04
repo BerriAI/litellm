@@ -4250,7 +4250,10 @@ async def test_a_chat_backend_reads_which_tools_a_tool_search_loaded(
 
     search_results: Final = [message for message in body["messages"] if message.get("tool_call_id") == "toolu_search"]
     assert len(search_results) == 1
-    assert search_results[0]["content"] == "Loaded tool mcp__weather__get_forecast.\nTool loaded."
+    assert search_results[0]["content"] == [
+        {"type": "text", "text": "Loaded tool mcp__weather__get_forecast."},
+        {"type": "text", "text": "Tool loaded."},
+    ]
 
 
 _LONG_FORECAST_TOOL_NAME: Final = "mcp__weather_forecasts_for_every_city__get_the_daily_forecast_for_one_city"
