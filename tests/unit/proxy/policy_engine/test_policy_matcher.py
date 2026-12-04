@@ -258,7 +258,7 @@ def _inherited_registries(monkeypatch, parent_condition=None):
     return policies
 
 
-def _pipeline_registries(monkeypatch):
+def _pipeline_registries(monkeypatch, policy_overrides=None):
     policies = PolicyRegistry()
     policies.load_policies(
         {
@@ -270,6 +270,7 @@ def _pipeline_registries(monkeypatch):
                 "guardrails": {"add": ["custom-input-scan"]},
                 "pipeline": {"mode": "pre_call", "steps": [{"guardrail": "custom-input-scan"}]},
             },
+            **(policy_overrides or {}),
         }
     )
     attachments = AttachmentRegistry()
@@ -301,6 +302,64 @@ class TestGetMatchingPoliciesFallback:
         context = PolicyMatchContext(team_alias="t", key_alias="k", model="gpt-5.5", tags=["custom"])
 
         assert PolicyMatcher.get_matching_policies(context=context) == ["default-output", "custom-input"]
+
+    @pytest.mark.parametrize(
+        ("policy_overrides", "expected"),
+        [
+            pytest.param(
+                {
+                    "custom-input": {
+                        "guardrails": {"add": ["custom-input-scan", "custom-output-scan"]},
+                        "pipeline": {"mode": "pre_call", "steps": [{"guardrail": "custom-input-scan"}]},
+                    }
+                },
+                ["custom-input"],
+                id="override-runs-a-guardrail-outside-its-pipeline",
+            ),
+            pytest.param(
+                {
+                    "parent-input": {"guardrails": {"add": ["input-scan"]}},
+                    "default-output": {
+                        "inherit": "parent-input",
+                        "guardrails": {"add": ["output-scan"]},
+                        "pipeline": {"mode": "post_call", "steps": [{"guardrail": "output-scan"}]},
+                    },
+                },
+                ["custom-input"],
+                id="default-inherits-a-guardrail-outside-its-pipeline",
+            ),
+            pytest.param(
+                {
+                    "parent-input": {"guardrails": {"add": ["input-scan"]}},
+                    "default-output": {
+                        "inherit": "parent-input",
+                        "condition": {"model": "some-other-model"},
+                        "guardrails": {"add": ["output-scan"]},
+                        "pipeline": {"mode": "post_call", "steps": [{"guardrail": "output-scan"}]},
+                    },
+                },
+                ["custom-input"],
+                id="default-whose-own-condition-misses-still-runs-its-inherited-guardrail",
+            ),
+            pytest.param(
+                {
+                    "base": {"guardrails": {"add": ["custom-input-scan", "custom-output-scan"]}},
+                    "custom-input": {
+                        "inherit": "base",
+                        "guardrails": {"remove": ["custom-output-scan"]},
+                        "pipeline": {"mode": "pre_call", "steps": [{"guardrail": "custom-input-scan"}]},
+                    },
+                },
+                ["default-output", "custom-input"],
+                id="override-removes-the-inherited-guardrail-outside-its-pipeline",
+            ),
+        ],
+    )
+    def test_guardrails_outside_a_policys_pipeline_count_on_every_hook(self, monkeypatch, policy_overrides, expected):
+        _pipeline_registries(monkeypatch, policy_overrides)
+        context = PolicyMatchContext(team_alias="t", key_alias="k", model="gpt-5.5", tags=["custom"])
+
+        assert PolicyMatcher.get_matching_policies(context=context) == expected
 
     def test_policy_applies_reads_registry_once(self, monkeypatch):
         policies = _global_registries(monkeypatch)

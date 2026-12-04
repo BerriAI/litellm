@@ -170,14 +170,18 @@ class PolicyMatcher:
     @staticmethod
     def policy_hooks(policies: Mapping[str, Policy] | None = None) -> Callable[[str], frozenset[str]]:
         """
-        Lookup of the hooks a policy runs on: its pipeline's mode, or every hook for a policy
-        without a pipeline or missing from `policies`.
+        Lookup of the hooks a policy runs on: its pipeline's mode when every guardrail the policy resolves to,
+        inherited ones included, is a step of that pipeline, else every hook.
         """
         resolved: Final = policies if policies is not None else PolicyMatcher._registry_policies()
 
         def hooks(policy_name: str) -> frozenset[str]:
             policy: Final = resolved.get(policy_name)
             if policy is None or policy.pipeline is None:
+                return VALID_PIPELINE_MODES
+            steps: Final = frozenset(step.guardrail for step in policy.pipeline.steps)
+            guardrails: Final = PolicyResolver.resolve_policy_guardrails(policy_name=policy_name, policies=resolved)
+            if not steps.issuperset(guardrails.guardrails):
                 return VALID_PIPELINE_MODES
             return frozenset({policy.pipeline.mode})
 
