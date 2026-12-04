@@ -33,6 +33,10 @@ function agy {{
         if [ -f {script} ]; then
             . {script} || exit $?
         fi
+        if [ -n "${{_LITELLM_AGY_SUBSCRIPTION_URL:-}}" ]; then
+            REQUESTS_CA_BUNDLE="${{REQUESTS_CA_BUNDLE:-${{AGY_CA_CERT:-}}}}" "$_LITELLM_AGY_LITE" configure antigravity --auth subscription --gateway-url "$_LITELLM_AGY_SUBSCRIPTION_URL" -- "$@"
+            exit $?
+        fi
         command agy "$@"
     )
 }}
@@ -61,13 +65,15 @@ def save_antigravity_profile(login_url: str, gateway: str, model: str) -> None:
     _save_profile(config)
 
 
-def save_antigravity_subscription_profile(endpoint: str) -> None:
+def save_antigravity_subscription_profile(gateway: str) -> None:
+    companion: Final = Path(sys.executable).with_name("lite")
+    lite: Final = shlex.quote(str(companion) if companion.is_file() else shutil.which("lite") or "lite")
     ca: Final = os.environ.get("AGY_CA_CERT")
     trust: Final = f"export AGY_CA_CERT={shlex.quote(str(Path(ca).absolute()))}\n" if ca else ""
     _save_profile(
-        "unset AGY_LLM_GATEWAY_URL AGY_LLM_GATEWAY_API_KEY AGY_LLM_GATEWAY_MODELS "
+        "unset CLOUD_CODE_URL AGY_LLM_GATEWAY_URL AGY_LLM_GATEWAY_API_KEY AGY_LLM_GATEWAY_MODELS "
         "AGY_LLM_GATEWAY_WIRE_PROTOCOL AGY_LLM_GATEWAY_CA_CERT\n"
-        f"{trust}export CLOUD_CODE_URL={shlex.quote(endpoint)}\n"
+        f"{trust}_LITELLM_AGY_SUBSCRIPTION_URL={shlex.quote(gateway)}\n_LITELLM_AGY_LITE={lite}\n"
     )
 
 

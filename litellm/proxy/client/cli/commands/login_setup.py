@@ -56,7 +56,7 @@ def _guide_antigravity(base_url: str, api_key: str, *, stored: bool) -> bool:
             return False
         if auth == "subscription":
             try:
-                launch_antigravity_subscription(base_url, ())
+                launch_antigravity_subscription(base_url, api_key, (), save_setup=stored)
             except click.ClickException as error:
                 click.echo(error.format_message(), err=True)
                 continue

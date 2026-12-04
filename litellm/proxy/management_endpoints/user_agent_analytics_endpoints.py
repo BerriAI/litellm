@@ -16,7 +16,7 @@ from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Annotated, Final, Protocol, TypeVar, overload
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import TypeAdapter
+from pydantic import BaseModel, TypeAdapter
 
 from litellm.types.llms.base import LiteLLMBaseModel
 
@@ -78,7 +78,7 @@ class TagSummaryResponse(LiteLLMBaseModel):
     results: list[TagSummaryMetrics]
 
 
-class ClientUsageMetrics(LiteLLMBaseModel):
+class ClientUsageMetrics(BaseModel, frozen=True):
     product: str
     subscription: bool
     requests: int
@@ -86,8 +86,8 @@ class ClientUsageMetrics(LiteLLMBaseModel):
     spend: float
 
 
-class ClientUsageResponse(LiteLLMBaseModel):
-    results: list[ClientUsageMetrics]
+class ClientUsageResponse(BaseModel, frozen=True):
+    results: Sequence[ClientUsageMetrics]
 
 
 class DistinctTagResponse(LiteLLMBaseModel):
@@ -152,7 +152,7 @@ _ACTIVE_USERS_ROWS: Final = TypeAdapter(list[_ActiveUsersRow])
 _TAG_SUMMARY_ROWS: Final = TypeAdapter(list[_TagSummaryRow])
 _CLIENT_USAGE_ROWS: Final = TypeAdapter(list[ClientUsageMetrics])
 assert callable(user_api_key_auth)
-_CLIENT_USAGE_AUTH: Final = Depends(user_api_key_auth)
+_CLIENT_USAGE_AUTH: Final = Depends(user_api_key_auth)  # pyright: ignore[reportUnknownArgumentType, reportAny]  # FastAPI and the legacy auth callable are dynamically typed
 
 _RowT_co = TypeVar("_RowT_co", covariant=True)
 
@@ -574,8 +574,8 @@ async def get_client_usage(
     user_api_key_dict: Annotated[UserAPIKeyAuth, _CLIENT_USAGE_AUTH],
 ) -> ClientUsageResponse:
     """Summarize each logged request once, including requests without a user agent."""
-    from litellm.proxy.pass_through_endpoints.antigravity_subscription import ANTIGRAVITY_SUBSCRIPTION_CALL_TYPE
     from litellm.proxy.proxy_server import prisma_client
+    from litellm.proxy.spend_tracking.subscription_estimates import ANTIGRAVITY_SUBSCRIPTION_CALL_TYPE
 
     if user_api_key_dict.user_role not in (LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY):
         raise HTTPException(status_code=403, detail="Proxy-wide client usage requires a proxy admin role.")

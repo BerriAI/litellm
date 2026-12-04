@@ -84,14 +84,22 @@ export default function ClientUsageSplit({ start, end }: { start: Date; end: Dat
           <table aria-label={title} className="w-full text-left text-sm">
             <thead className="text-xs text-muted-foreground">
               <tr>
-                <th scope="col" className="px-2 py-2">{t("usage.clientUsage.split.client")}</th>
-                <th scope="col" className="px-2 py-2">{t("usage.clientUsage.split.estimatedSubscription")}</th>
-                <th scope="col" className="px-2 py-2">{t("logs.requestClient.apiKey")}</th>
+                <th scope="col" className="px-2 py-2">
+                  {t("usage.clientUsage.split.client")}
+                </th>
+                <th scope="col" className="px-2 py-2">
+                  {t("usage.clientUsage.split.estimatedSubscription")}
+                </th>
+                <th scope="col" className="px-2 py-2">
+                  {t("logs.requestClient.apiKey")}
+                </th>
               </tr>
             </thead>
             <tbody className="divide-y border-t">
               <tr className="bg-muted/40 font-medium">
-                <th scope="row" className="px-2 py-3">{t("usage.clientUsage.split.allClients")}</th>
+                <th scope="row" className="px-2 py-3">
+                  {t("usage.clientUsage.split.allClients")}
+                </th>
                 <td className="px-2 py-2 tabular-nums">{metrics(total.subscription)}</td>
                 <td className="px-2 py-2 tabular-nums">{metrics(total.apiKey)}</td>
               </tr>
@@ -101,7 +109,9 @@ export default function ClientUsageSplit({ start, end }: { start: Date; end: Dat
                   <tr key={client.id}>
                     <th scope="row" className="px-2 py-2 font-medium">
                       <span className="flex items-center gap-2">
-                        <span aria-hidden="true"><AgentMark agent={{ ...client, label }} /></span>
+                        <span aria-hidden="true">
+                          <AgentMark agent={{ ...client, label }} />
+                        </span>
                         {agentDisplayLabel(label, t)}
                       </span>
                     </th>

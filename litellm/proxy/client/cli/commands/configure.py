@@ -17,7 +17,7 @@ from .antigravity_setup import (
     launch_antigravity,
     launch_antigravity_subscription,
 )
-from .auth import CliContextObj
+from .auth import CliContextObj, context_secret_vault, get_stored_api_key
 from .claude_settings import (
     ClaudeSettingsError,
     UnconfigureOutcome,
@@ -218,10 +218,14 @@ def configure_antigravity(
         if settings.get("base_url_explicit")
         else click.prompt("LiteLLM gateway URL", default=settings["base_url"])
     )
-    if mode == "subscription":
-        launch_antigravity_subscription(url, agy_args)
-        return
     supplied_key: Final = settings.get("api_key")
+    if mode == "subscription":
+        stored_key: Final = (
+            get_stored_api_key(expected_base_url=url, vault=context_secret_vault(ctx)) if supplied_key is None else None
+        )
+        subscription_key: Final = supplied_key or stored_key or click.prompt("LiteLLM virtual key", hide_input=True)
+        launch_antigravity_subscription(url, subscription_key, agy_args, save_setup=stored_key is not None)
+        return
     key: Final = supplied_key if supplied_key is not None else click.prompt("LiteLLM virtual key", hide_input=True)
     selected_model: Final = model or (
         choose_antigravity_model(url, key) if terminal else click.prompt("Gemini model name on the gateway")

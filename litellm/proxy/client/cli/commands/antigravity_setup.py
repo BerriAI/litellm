@@ -9,6 +9,7 @@ import click
 import requests
 
 from ..presentation import interactive_terminal, select, show_next
+from .antigravity_forwarder import subscription_forwarder
 from .antigravity_profile import save_antigravity_profile, save_antigravity_subscription_profile
 from .config import normalize_base_url
 from .pi import PiSyncError, fetch_model_listing
@@ -18,8 +19,8 @@ _AUTH_CHOICES: Final = (
     ("gateway", "Route through LiteLLM"),
 )
 _AUTH_DESCRIPTIONS: Final = {
-    "subscription": "Use your Google account · tracked in LiteLLM",
-    "gateway": "Pay-as-you-go · no seat quota",
+    "subscription": "Use your Google account \xb7 tracked in LiteLLM",
+    "gateway": "Pay-as-you-go \xb7 no seat quota",
 }
 _BACK: Final = "\u2039  Back"
 
@@ -94,8 +95,28 @@ def launch_antigravity(url: str, key: str, model: str, args: tuple[str, ...], *,
     _run_agy(args, env)
 
 
-def launch_antigravity_subscription(url: str, args: tuple[str, ...]) -> None:
+def launch_antigravity_subscription(url: str, key: str, args: tuple[str, ...], *, save_setup: bool = False) -> None:
     endpoint: Final = _https_gateway(url) + "/antigravity/code-assist"
+    if not key or len(key) > 8192 or any(not 32 < ord(char) < 127 for char in key):
+        raise click.UsageError("LiteLLM requires a valid user credential.")
+    _check_subscription_status(endpoint)
+    if save_setup:
+        save_antigravity_subscription_profile(url)
+        click.echo("Setup saved.")
+    click.echo("Launching agy with your Google subscription.")
+    click.echo("LiteLLM reports a Gemini list-price estimate, not a Google billing charge.")
+    if save_setup and interactive_terminal():
+        show_next("03")
+    env: Final = {
+        name: value
+        for name, value in os.environ.items()
+        if not name.startswith("AGY_LLM_GATEWAY_") and name != "LITELLM_PROXY_API_KEY"
+    }
+    with subscription_forwarder(endpoint, key, os.environ.get("AGY_CA_CERT")) as local_endpoint:
+        _run_agy(args, {**env, "CLOUD_CODE_URL": local_endpoint})
+
+
+def _check_subscription_status(endpoint: str) -> None:
     try:
         status: Final = requests.get(
             f"{endpoint}/status",
@@ -107,13 +128,6 @@ def launch_antigravity_subscription(url: str, args: tuple[str, ...]) -> None:
         raise click.ClickException("Could not check Antigravity subscription routing on this proxy.") from error
     if status != 204:
         raise click.ClickException("Antigravity subscription routing is not enabled on this proxy.")
-    save_antigravity_subscription_profile(endpoint)
-    click.echo("Setup saved. Launching agy with your Google subscription.")
-    click.echo("LiteLLM reports a Gemini list-price estimate, not a Google billing charge.")
-    if interactive_terminal():
-        show_next("03")
-    env: Final = {name: value for name, value in os.environ.items() if not name.startswith("AGY_LLM_GATEWAY_")}
-    _run_agy(args, {**env, "CLOUD_CODE_URL": endpoint})
 
 
 def _try_save_setup(url: str, gateway: str, model: str) -> bool:

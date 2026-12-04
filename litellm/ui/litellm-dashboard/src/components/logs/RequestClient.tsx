@@ -30,7 +30,9 @@ export function RequestClient({ log }: { log: LogEntry }) {
   const metadataAgent: unknown = log.metadata?.user_agent;
   const taggedUserAgent = typeof taggedAgent === "string" ? taggedAgent.slice("User-Agent: ".length) : "";
   const agent = typeof metadataAgent === "string" ? metadataAgent.trim() : "";
-  const client = subscription ? clients[0] : clients.find(({ pattern }) => pattern.test(agent || taggedUserAgent.trim()));
+  const client = subscription
+    ? clients[0]
+    : clients.find(({ pattern }) => pattern.test(agent || taggedUserAgent.trim()));
 
   return (
     <span className="inline-flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">

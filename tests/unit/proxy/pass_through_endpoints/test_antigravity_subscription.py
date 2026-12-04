@@ -1,4 +1,5 @@
 import json
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from urllib.parse import parse_qs
@@ -12,6 +13,19 @@ from litellm.proxy import proxy_server
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
 from litellm.proxy.pass_through_endpoints import antigravity_subscription as relay
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth, hash_token
+
+
+@pytest.fixture
+def relay_key(monkeypatch):
+    key = uuid4().hex
+
+    async def standard_auth(request, api_key, azure, anthropic, google, apim, custom_key):
+        assert custom_key == key
+        return UserAPIKeyAuth(api_key=hash_token(key), user_id="test-user", team_id="test-team")
+
+    monkeypatch.setattr(relay, "user_api_key_auth", standard_auth)
+    return key
 
 
 def test_disabled_route_does_not_accept_google_credentials(monkeypatch):
@@ -23,7 +37,21 @@ def test_disabled_route_does_not_accept_google_credentials(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_code_assist_stream_uses_one_tokeninfo_lookup_and_records_separate_spend(monkeypatch, caplog):
+async def test_code_assist_reuses_client_without_environment_proxies_redirects_or_cookies():
+    url = "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist"
+    async with relay._client() as client:
+        client.cookies.extract_cookies(
+            httpx.Response(200, headers={"set-cookie": "session=one; Path=/"}, request=httpx.Request("POST", url))
+        )
+
+        assert relay._client() is client
+        assert not client.trust_env
+        assert not client.follow_redirects
+        assert "cookie" not in client.build_request("POST", url).headers
+
+
+@pytest.mark.asyncio
+async def test_code_assist_stream_uses_one_tokeninfo_lookup_and_records_separate_spend(monkeypatch, caplog, relay_key):
     authorization = f"Bearer {uuid4().hex}"
     model = "gemini-2.5-flash"
     request_body = {"model": model, "project": "test-project", "request": {"contents": []}}
@@ -47,7 +75,7 @@ async def test_code_assist_stream_uses_one_tokeninfo_lookup_and_records_separate
             assert parse_qs(request.content.decode()) == {"access_token": [authorization.split()[1]]}
             return httpx.Response(
                 200,
-                json={"aud": "client-id", "email": "tester@example.test", "email_verified": "true", "expires_in": 60},
+                json={"aud": "client-id", "email": "test_er@example.test", "email_verified": "true", "expires_in": 60},
             )
         assert request.headers["Authorization"] == authorization
         if request.url.path.endswith(":loadCodeAssist"):
@@ -71,7 +99,7 @@ async def test_code_assist_stream_uses_one_tokeninfo_lookup_and_records_separate
 
     monkeypatch.setattr(relay._SPEND_LOGGER, "async_log_success_event", write_callback)
     client = TestClient(proxy_server.app)
-    headers = {"Authorization": authorization, "x-litellm-api-key": "not-forwarded"}
+    headers = {"Authorization": authorization, "x-litellm-api-key": relay_key}
 
     startup = client.post("/antigravity/code-assist/v1internal:loadCodeAssist", json={}, headers=headers)
     reply = client.post(
@@ -81,6 +109,7 @@ async def test_code_assist_stream_uses_one_tokeninfo_lookup_and_records_separate
     )
 
     assert startup.json() == {"cloudaicompanionProject": "test-project"}
+    assert lookup.await_args.kwargs["where"]["user_email"]["equals"] == r"test\_er@example.test"
     assert reply.content == sse
     assert seen == [
         "https://oauth2.googleapis.com/tokeninfo",
@@ -92,6 +121,10 @@ async def test_code_assist_stream_uses_one_tokeninfo_lookup_and_records_separate
     assert row["call_type"] == "antigravity_subscription_list_price_estimate"
     assert row["model"] == model
     assert row["user"] == "test-user"
+    assert row["team_id"] == "test-team"
+    assert row["api_key"] == hash_token(relay_key)
+    assert json.loads(row["metadata"])["user_api_key_user_email"] == "test_er@example.test"
+    assert relay_key not in repr(row)
     assert (row["prompt_tokens"], row["completion_tokens"], row["total_tokens"]) == (100, 25, 125)
     assert row["spend"] > 0
     assert authorization not in repr(row)
@@ -119,11 +152,75 @@ async def test_code_assist_stream_uses_one_tokeninfo_lookup_and_records_separate
     assert authorization.split()[1] not in caplog.text
 
 
+@pytest.mark.asyncio
+async def test_code_assist_interrupted_stream_propagates_error_without_recording_success(monkeypatch):
+    class InterruptedStream(httpx.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self):
+            yield b'data: {"response":{"usageMetadata":{"totalTokenCount":125}}}\n\n'
+            raise httpx.RemoteProtocolError("upstream disconnected")
+
+        async def aclose(self):
+            self.closed = True
+
+    upstream = InterruptedStream()
+    reply = httpx.Response(200, stream=upstream)
+    write = AsyncMock()
+    monkeypatch.setattr(relay._SPEND_LOGGER, "async_log_success_event", write)
+    response = relay._stream(
+        reply,
+        UserAPIKeyAuth(user_id="test-user"),
+        "test@example.test",
+        "gemini-2.5-flash",
+        datetime(2026, 1, 1, tzinfo=timezone.utc),
+        "https://cloudcode-pa.googleapis.com",
+    )
+
+    assert (await anext(response)).startswith(b"data: ")
+    with pytest.raises(httpx.RemoteProtocolError, match="upstream disconnected"):
+        await anext(response)
+    assert upstream.closed
+    write.assert_not_awaited()
+
+
+def test_code_assist_returns_redacted_quota_error_with_retry_guidance(monkeypatch, relay_key):
+    token = uuid4().hex
+
+    def mock_google(request):
+        if request.url.host == "oauth2.googleapis.com":
+            return httpx.Response(
+                200, json={"aud": "client-id", "email": "tester@example.test", "email_verified": True, "expires_in": 60}
+            )
+        return httpx.Response(
+            429, json={"error": {"message": f"Quota exhausted for {token}"}}, headers={"Retry-After": "30"}
+        )
+
+    lookup = AsyncMock(return_value=[SimpleNamespace(user_id="test-user")])
+    monkeypatch.setattr(proxy_server, "general_settings", {"antigravity_subscription_google_client_ids": ["client-id"]})
+    monkeypatch.setattr(
+        proxy_server,
+        "prisma_client",
+        SimpleNamespace(db=SimpleNamespace(litellm_usertable=SimpleNamespace(find_many=lookup))),
+    )
+    monkeypatch.setattr(relay, "_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(mock_google)))
+    client = TestClient(proxy_server.app)
+    response = client.post(
+        "/antigravity/code-assist/v1internal:loadCodeAssist",
+        json={},
+        headers={"Authorization": f"Bearer {token}", "x-litellm-api-key": relay_key},
+    )
+
+    assert response.status_code == 429
+    assert response.headers["Retry-After"] == "30"
+    assert response.json() == {"error": {"code": 429, "message": "Quota exhausted for [REDACTED]"}}
+
+
 @pytest.mark.parametrize(
     "method",
     ["fetchAdminControls", "fetchAvailableModels", "fetchUserInfo", "retrieveUserQuotaSummary"],
 )
-def test_relays_signed_in_eligibility_methods(monkeypatch, method):
+def test_relays_signed_in_eligibility_methods(monkeypatch, method, relay_key):
     authorization = f"Bearer {uuid4().hex}"
     body = {"project": "test-project"}
     output = {"test": "eligibility-response"}
@@ -166,15 +263,17 @@ def test_relays_signed_in_eligibility_methods(monkeypatch, method):
     reply = client.post(
         f"/antigravity/code-assist/v1internal:{method}",
         json=body,
-        headers={"Authorization": authorization},
+        headers={"Authorization": authorization, "x-litellm-api-key": relay_key},
     )
 
     assert reply.status_code == 200
     assert reply.json() == output
-    lookup.assert_awaited_once_with(where={"user_email": {"equals": "tester@example.test", "mode": "insensitive"}}, take=2)
+    lookup.assert_awaited_once_with(
+        where={"user_email": {"equals": "tester@example.test", "mode": "insensitive"}}, take=2
+    )
 
 
-def test_tokeninfo_refuses_wrong_audience_without_contacting_code_assist(monkeypatch):
+def test_tokeninfo_refuses_wrong_audience_without_contacting_code_assist(monkeypatch, relay_key):
     def wrong_audience(request):
         assert request.url.host == "oauth2.googleapis.com"
         return httpx.Response(
@@ -186,8 +285,45 @@ def test_tokeninfo_refuses_wrong_audience_without_contacting_code_assist(monkeyp
 
     reply = TestClient(proxy_server.app).post(
         "/antigravity/code-assist/v1internal:loadCodeAssist",
-        headers={"Authorization": f"Bearer {uuid4().hex}"},
+        json={},
+        headers={"Authorization": f"Bearer {uuid4().hex}", "x-litellm-api-key": relay_key},
     )
 
     assert reply.status_code == 403
     assert reply.json() == {"detail": "Google account or OAuth client is not allowed."}
+
+
+def test_google_token_alone_does_not_authenticate_to_litellm(monkeypatch):
+    monkeypatch.setattr(proxy_server, "general_settings", {"antigravity_subscription_google_client_ids": ["client-id"]})
+    response = TestClient(proxy_server.app).post(
+        "/antigravity/code-assist/v1internal:loadCodeAssist",
+        json={},
+        headers={"Authorization": f"Bearer {uuid4().hex}"},
+    )
+    assert response.status_code == 401
+    assert response.json() == {"detail": "A LiteLLM key is required in x-litellm-api-key."}
+
+
+def test_verified_google_account_must_belong_to_key_owner(monkeypatch, relay_key):
+    def tokeninfo(request):
+        assert request.url.host == "oauth2.googleapis.com"
+        return httpx.Response(
+            200, json={"aud": "client-id", "email": "other@example.test", "email_verified": True, "expires_in": 60}
+        )
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"antigravity_subscription_google_client_ids": ["client-id"]})
+    monkeypatch.setattr(
+        proxy_server,
+        "prisma_client",
+        SimpleNamespace(
+            db=SimpleNamespace(litellm_usertable=SimpleNamespace(find_many=AsyncMock(return_value=[{"user_id": "other"}])))
+        ),
+    )
+    monkeypatch.setattr(relay, "_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(tokeninfo)))
+    reply = TestClient(proxy_server.app).post(
+        "/antigravity/code-assist/v1internal:loadCodeAssist",
+        json={},
+        headers={"Authorization": f"Bearer {uuid4().hex}", "x-litellm-api-key": relay_key},
+    )
+    assert reply.status_code == 403
+    assert reply.json() == {"detail": "The LiteLLM key and Google account must belong to the same user."}

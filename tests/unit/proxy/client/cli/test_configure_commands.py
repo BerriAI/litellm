@@ -118,7 +118,9 @@ def test_disabled_antigravity_subscription_keeps_google_sign_in_without_launchin
     gateway = "https://subscription.example.test"
     responses.get(f"{gateway}/antigravity/code-assist/status", status=404)
     with patch("subprocess.run") as run:
-        result = runner.invoke(cli, ["configure", "antigravity", "--gateway-url", gateway], input="subscription\n")
+        result = runner.invoke(
+            cli, ["configure", "antigravity", "--gateway-url", gateway], input=f"subscription\n{uuid4().hex}\n"
+        )
     assert result.exit_code == 1, result.output
     assert "Antigravity subscription routing is not enabled on this proxy." in result.output
     assert settings.read_text() == original
@@ -616,8 +618,8 @@ class TestConfigureAgents:
 
 
 @responses.activate
-def test_configure_antigravity_subscription_saves_cloud_code_url_without_gateway_credentials(
-    runner, monkeypatch, tmp_path
+def test_configure_antigravity_subscription_saves_route_without_gateway_credentials(
+    runner, monkeypatch, tmp_path, secret_vault_factory
 ):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("SHELL", "/bin/bash")
@@ -625,17 +627,31 @@ def test_configure_antigravity_subscription_saves_cloud_code_url_without_gateway
     subscription = "https://subscription.example.test"
     endpoint = f"{subscription}/antigravity/code-assist"
     responses.get(f"{endpoint}/status", status=204)
-    with patch("litellm.proxy.client.cli.commands.antigravity_setup.subprocess.run") as launch:
+    key = uuid4().hex
+    vault = secret_vault_factory(json.dumps({"base_url": subscription, "key": key, "jwt_token": ""}))
+    token_path = tmp_path / ".litellm" / "token.json"
+    token_path.parent.mkdir()
+    token_path.write_text(json.dumps({"base_url": subscription, "timestamp": time.time()}))
+    local_url = "http://127.0.0.1:12345/local-route"
+    setup = "litellm.proxy.client.cli.commands.antigravity_setup"
+    with patch(f"{setup}.subprocess.run") as launch, patch(f"{setup}.subscription_forwarder") as forward:
         launch.return_value.returncode = 0
-        result = runner.invoke(cli, ["configure", "antigravity", "--auth", "subscription", "--gateway-url", subscription])
+        forward.return_value.__enter__.return_value = local_url
+        result = runner.invoke(
+            cli,
+            ["configure", "antigravity", "--auth", "subscription", "--gateway-url", subscription],
+            obj={"secret_vault": vault},
+        )
 
     assert result.exit_code == 0, result.output
-    assert "Setup saved. Launching agy with your Google subscription." in result.output
+    assert "Setup saved.\nLaunching agy with your Google subscription." in result.output
     assert "LiteLLM reports a Gemini list-price estimate, not a Google billing charge." in result.output
     profile = tmp_path / ".litellm" / "antigravity.sh"
     assert profile.stat().st_mode & 0o777 == 0o600
-    assert profile.read_text().endswith(f"export CLOUD_CODE_URL={endpoint}\n")
-    assert launch.call_args.kwargs["env"]["CLOUD_CODE_URL"] == endpoint
+    assert f"_LITELLM_AGY_SUBSCRIPTION_URL={subscription}\n" in profile.read_text()
+    assert key not in profile.read_text() + result.output
+    forward.assert_called_once_with(endpoint, key, None)
+    assert launch.call_args.kwargs["env"]["CLOUD_CODE_URL"] == local_url
     assert "AGY_LLM_GATEWAY_URL" not in launch.call_args.kwargs["env"]
 
 

@@ -1,5 +1,5 @@
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from shutil import get_terminal_size
 from typing import Final
 from urllib.parse import urlparse
@@ -45,33 +45,38 @@ def _unicode_terminal() -> bool:
 
 def show_banner(description: str) -> None:
     unicode: Final = _unicode_terminal()
-    mark: Final = click.style("▰▱" if unicode else "##", fg=ACCENT)
+    mark: Final = click.style("\u25b0\u25b1" if unicode else "##", fg=ACCENT)
     title: Final = click.style("LiteLLM", fg=ACCENT, bold=True)
     subtitle: Final = click.style(description, dim=True)
-    rule: Final = click.style(("─" if unicode else "-") * 42, dim=True)
+    rule: Final = click.style(("\u2500" if unicode else "-") * 42, dim=True)
     click.echo(f"\n  {mark}  {title}   {subtitle}\n  {rule}")
     click.echo()
 
 
-def _color_tool_marks(fragments: Sequence[tuple[str, str]]) -> Sequence[tuple[str, str]]:
-    styled: Final = list[tuple[str, str]]()
+def _marked_fragments(fragments: Iterable[tuple[str, str]]) -> Iterator[tuple[str, str]]:
     for style, label in fragments:
         color = next((color for mark, color in _TOOL_COLORS if label.startswith(mark + "  ")), None)
         if color is None:
-            styled.append((style, label))
+            yield style, label
         else:
-            styled.extend(((f"{style} {color}", label[0]), (style, label[1:])))
-    return styled
+            yield f"{style} {color}", label[0]
+            yield style, label[1:]
 
 
-def _split_menu_columns(fragments: Sequence[tuple[str, str]]) -> Sequence[tuple[str, str]]:
-    result: Final = list[tuple[str, str]]()
+def _color_tool_marks(fragments: Iterable[tuple[str, str]]) -> Sequence[tuple[str, str]]:
+    return list(_marked_fragments(fragments))
+
+
+def _column_fragments(fragments: Iterable[tuple[str, str]]) -> Iterator[tuple[str, str]]:
     for style, value in fragments:
         title, separator, description = value.partition("\t")
-        result.append((style, title))
+        yield style, title
         if separator:
-            result.append(("#858d9e", description))
-    return result
+            yield "#858d9e", description
+
+
+def _split_menu_columns(fragments: Iterable[tuple[str, str]]) -> Sequence[tuple[str, str]]:
+    return list(_column_fragments(fragments))
 
 
 def _panel_width() -> int:
@@ -85,10 +90,11 @@ def _aligned(left: str, right: str, width: int) -> str:
 def show_next(number: str) -> None:
     width: Final = _panel_width()
     unicode: Final = _unicode_terminal()
-    lead: Final = f"{'▏' if unicode else '|'} {number}"
+    bar: Final = "\u258f" if unicode else "|"
+    lead: Final = f"{bar} {number}"
     click.echo(f"\n{click.style(lead, fg=ACCENT)}  {click.style('Next', bold=True)}")
-    click.secho(("─" if unicode else "-") * width, dim=True)
-    marker: Final = "❯" if unicode else ">"
+    click.secho(("\u2500" if unicode else "-") * width, dim=True)
+    marker: Final = "\u276f" if unicode else ">"
     for command, description in (
         ("agy", "Open Antigravity with saved routing"),
         ("lite unconfigure antigravity", "Remove saved routing"),
@@ -107,10 +113,11 @@ def select(
 ) -> str:
     unicode: Final = _unicode_terminal()
     width: Final = _panel_width()
-    lead: Final = f"{'▏' if unicode else '|'} {section} " if section else "  ◆"
-    movement: Final = "↑↓ move · Enter select"
+    bar: Final = "\u258f" if unicode else "|"
+    lead: Final = f"{bar} {section} " if section else "  \u25c6"
+    movement: Final = "\u2191\u2193 move \xb7 Enter select"
     host: Final = urlparse(proxy_url).hostname if proxy_url else None
-    status: Final = _aligned(movement, f"LiteLLM · {host}" if host else "LiteLLM", width) if section else movement
+    status: Final = _aligned(movement, f"LiteLLM \xb7 {host}" if host else "LiteLLM", width) if section else movement
     hint: Final = "select one"
     available: Final = width - len(lead) - len(message) - len(hint) - 3
 
@@ -158,7 +165,7 @@ def select(
     )
     if section or separate_back and unicode:
         control: Final = prompt.content_control  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # Optional CLI dependency outside the typecheck environment.
-        fragments: Final = control.text  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # InquirerPy sets this to its list renderer.
+        fragments: Final[object] = control.text  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # InquirerPy sets this to its list renderer.
         if callable(fragments):
 
             def render() -> Sequence[tuple[str, str]]:
@@ -166,8 +173,7 @@ def select(
                 styled: Final = _color_tool_marks(rows) if unicode else rows
                 if not section:
                     return styled
-                rule: Final = ("─" if unicode else "-") * (width - 2)
-                bar: Final = "▏" if unicode else "|"
+                rule: Final = ("\u2500" if unicode else "-") * (width - 2)
                 return [("#7399ff", f"{bar} "), ("#858d9e", f"{rule}\n"), *styled]
 
             control.text = render
