@@ -8060,8 +8060,7 @@ class MCPServerManager:
             needs_caller
             or (
                 server.auth_type
-                and server.auth_type != MCPAuth.none
-                and server.auth_type != MCPAuth.aws_sigv4
+                and server.auth_type not in (MCPAuth.none, MCPAuth.aws_sigv4)
                 and not server.authentication_token
             )
             or self._references_per_user_env_var(server)
