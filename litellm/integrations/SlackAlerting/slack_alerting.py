@@ -27,7 +27,11 @@ from litellm.constants import (
 )
 from litellm.cost_calculator import base_model_for_pricing
 from litellm.integrations.custom_batch_logger import CustomBatchLogger
-from litellm.integrations.SlackAlerting.budget_alert_types import get_budget_alert_type
+from litellm.integrations.SlackAlerting.budget_alert_types import (
+    get_budget_alert_type,
+    uses_dedicated_budget_email,
+    uses_generic_budget_email,
+)
 from litellm.integrations.SlackAlerting.hanging_request_check import (
     AlertingHangingRequestCheck,
 )
@@ -566,6 +570,7 @@ class SlackAlerting(CustomBatchLogger):
             "project_budget",
         ],
         user_info: CallInfo,
+        owner_email_is_dedicated: bool = False,
     ):
         """
         Send a budget alert on slack or webhook
@@ -573,6 +578,7 @@ class SlackAlerting(CustomBatchLogger):
         Args:
             type: The type of budget alert to send
             user_info: The user info to send the alert for
+            owner_email_is_dedicated: Skip the generic email because the percentage email already goes to the owner
         """
         ## PREVENTITIVE ALERTING ## - https://github.com/BerriAI/litellm/issues/2727
         # - Alert once within 24hr period
@@ -607,7 +613,6 @@ class SlackAlerting(CustomBatchLogger):
         if user_info.max_budget is None and user_info.soft_budget is None:
             return
 
-        # check if crossed budget
         event, event_message = self._get_event_and_event_message(
             event=event,
             user_info=user_info,
@@ -616,6 +621,11 @@ class SlackAlerting(CustomBatchLogger):
 
         # send alert
         if event is not None and user_info.event_group is not None:
+            include_budget_email: Final = not owner_email_is_dedicated and uses_generic_budget_email(type, event)
+            if not any(channel in self.alerting for channel in ("slack", "ms_teams", "webhook")) and not (
+                include_budget_email and "email" in self.alerting
+            ):
+                return
             _cache_key: Final = f"budget_alerts:{event}:{_id}"
             result: Final = await _cache.async_get_cache(key=_cache_key)
             if result is None:
@@ -631,6 +641,7 @@ class SlackAlerting(CustomBatchLogger):
                     team_id=user_info.team_id,
                     team_alias=user_info.team_alias,
                     organization_id=user_info.organization_id,
+                    project_id=user_info.project_id,
                     user_email=user_info.user_email,
                     key_alias=user_info.key_alias,
                     tag=user_info.tag,
@@ -647,6 +658,7 @@ class SlackAlerting(CustomBatchLogger):
                     alert_type=AlertType.budget_alerts,
                     user_info=webhook_event,
                     alerting_metadata={},
+                    include_budget_email=include_budget_email,
                 )
                 await _cache.async_set_cache(
                     key=_cache_key,
@@ -1488,6 +1500,7 @@ Model Info:
         user_info: WebhookEvent | None = None,
         request_model: str | None = None,
         api_base: str | None = None,
+        include_budget_email: bool = True,
         **kwargs: object,
     ):
         """
@@ -1509,6 +1522,9 @@ Model Info:
         if self.alerting is None:
             return
 
+        if alert_type not in self.alert_types:
+            return
+
         # Start periodic flush if not already started
         if self.alerting is not None and len(self.alerting) > 0:
             self._ensure_periodic_flush_task()
@@ -1516,7 +1532,13 @@ Model Info:
         if "webhook" in self.alerting and alert_type == "budget_alerts" and user_info is not None:
             await self.send_webhook_alert(webhook_event=user_info)
 
-        if "email" in self.alerting and alert_type == "budget_alerts" and user_info is not None:
+        if (
+            include_budget_email
+            and "email" in self.alerting
+            and alert_type == "budget_alerts"
+            and user_info is not None
+            and not uses_dedicated_budget_email(user_info.event)
+        ):
             # only send budget alerts over Email
             await self.send_email_alert_using_smtp(webhook_event=user_info, alert_type=alert_type)
 
