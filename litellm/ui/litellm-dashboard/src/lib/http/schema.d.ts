@@ -18104,6 +18104,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/tag/client-usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Client Usage
+         * @description Summarize each logged request once, including requests without a user agent.
+         */
+        get: operations["get_client_usage_tag_client_usage_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/tag/daily/activity": {
         parameters: {
             query?: never;
@@ -32692,6 +32712,24 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /** ClientUsageMetrics */
+        ClientUsageMetrics: {
+            /** Product */
+            product: string;
+            /** Requests */
+            requests: number;
+            /** Spend */
+            spend: number;
+            /** Subscription */
+            subscription: boolean;
+            /** Tokens */
+            tokens: number;
+        };
+        /** ClientUsageResponse */
+        ClientUsageResponse: {
+            /** Results */
+            results: components["schemas"]["ClientUsageMetrics"][];
+        };
         /**
          * CloudZeroExportRequest
          * @description Request model for CloudZero export operations
@@ -33214,6 +33252,12 @@ export interface components {
              * @default []
              */
             antigravity_subscription_google_client_ids: string[];
+            /**
+             * Antigravity Subscription Use Daily Upstream
+             * @description Use daily-cloudcode-pa.googleapis.com for the Antigravity subscription relay.
+             * @default false
+             */
+            antigravity_subscription_use_daily_upstream: boolean;
             /**
              * Apply User Budget To Team Keys
              * @description If True, a user's personal max_budget is enforced on every request they make, including requests made with a team-scoped key. Defaults to False, where a team-scoped key is governed only by the team and team-member budgets and the key owner's personal max_budget does not apply (see GitHub issue #12905).
@@ -83687,6 +83731,38 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DecisionsResponse"];
+                };
+            };
+        };
+    };
+    get_client_usage_tag_client_usage_get: {
+        parameters: {
+            query: {
+                start_date: string;
+                end_date: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClientUsageResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

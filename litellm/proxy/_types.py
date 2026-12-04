@@ -2647,6 +2647,10 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         (),
         description="Allowed Google OAuth client IDs for Antigravity subscription relay. Empty disables the relay.",
     )
+    antigravity_subscription_use_daily_upstream: bool = Field(
+        False,
+        description="Use daily-cloudcode-pa.googleapis.com for the Antigravity subscription relay.",
+    )
 
     ldap_sync: LDAPSyncSettings | None = Field(
         None,

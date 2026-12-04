@@ -11,9 +11,9 @@ These endpoints use optimized single SQL queries with joins to efficiently calcu
 user metrics from tag activity data and return time series for dashboard visualization.
 """
 
-from collections.abc import Mapping, Sequence
-from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Final, Protocol, TypeVar, overload
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from datetime import date, datetime, timedelta
+from typing import TYPE_CHECKING, Final, Protocol, TypeVar, cast, overload
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import TypeAdapter
@@ -27,7 +27,7 @@ if TYPE_CHECKING:
 
     from litellm.proxy.utils import PrismaClient
 
-from litellm.proxy._types import CommonProxyErrors, UserAPIKeyAuth
+from litellm.proxy._types import CommonProxyErrors, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.repositories.table_repositories import DailyTagSpendRepository
 from litellm.repositories.user_repository import UserRepository
@@ -76,6 +76,18 @@ class TagSummaryResponse(LiteLLMBaseModel):
     """Response for tag summary analytics"""
 
     results: list[TagSummaryMetrics]
+
+
+class ClientUsageMetrics(LiteLLMBaseModel):
+    product: str
+    subscription: bool
+    requests: int
+    tokens: int
+    spend: float
+
+
+class ClientUsageResponse(LiteLLMBaseModel):
+    results: list[ClientUsageMetrics]
 
 
 class DistinctTagResponse(LiteLLMBaseModel):
@@ -138,6 +150,7 @@ class _TagSummaryRow(LiteLLMBaseModel):
 _DISTINCT_TAG_ROWS: Final = TypeAdapter(list[_DistinctTagRow])
 _ACTIVE_USERS_ROWS: Final = TypeAdapter(list[_ActiveUsersRow])
 _TAG_SUMMARY_ROWS: Final = TypeAdapter(list[_TagSummaryRow])
+_CLIENT_USAGE_ROWS: Final = TypeAdapter(list[ClientUsageMetrics])
 
 _RowT_co = TypeVar("_RowT_co", covariant=True)
 
@@ -546,6 +559,46 @@ async def get_monthly_active_users(
             status_code=500,
             detail=f"Failed to fetch MAU analytics: {e}",
         )
+
+
+@router.get(
+    "/tag/client-usage",
+    response_model=ClientUsageResponse,
+    tags=["user agent analytics"],
+)
+async def get_client_usage(
+    start_date: date,
+    end_date: date,
+    user_api_key_dict: UserAPIKeyAuth = Depends(cast(Callable[..., Awaitable[UserAPIKeyAuth]], user_api_key_auth)),
+) -> ClientUsageResponse:
+    """Summarize each logged request once, including requests without a user agent."""
+    from litellm.proxy.pass_through_endpoints.antigravity_subscription import ANTIGRAVITY_SUBSCRIPTION_CALL_TYPE
+    from litellm.proxy.proxy_server import prisma_client
+
+    if user_api_key_dict.user_role not in (LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY):
+        raise HTTPException(status_code=403, detail="Proxy-wide client usage requires a proxy admin role.")
+    if start_date > end_date:
+        raise HTTPException(status_code=400, detail="Start date must be on or before end date.")
+    if prisma_client is None:
+        raise HTTPException(status_code=500, detail=CommonProxyErrors.db_not_connected_error.value)
+
+    sql: Final = """
+        SELECT
+            CASE WHEN call_type = $3 THEN 'antigravity'
+                 ELSE COALESCE(LEFT(LOWER(BTRIM(SPLIT_PART(metadata->>'user_agent', '/', 1))), 128), '')
+            END AS product,
+            call_type = $3 AS subscription,
+            COUNT(*) AS requests,
+            SUM(total_tokens) AS tokens,
+            SUM(spend) AS spend
+        FROM "LiteLLM_SpendLogs"
+        WHERE "startTime" >= $1::text::date AND "startTime" < $2::text::date + INTERVAL '1 day'
+        GROUP BY 1, 2
+    """
+    rows: Final = await _query_raw(
+        prisma_client, sql, start_date.isoformat(), end_date.isoformat(), ANTIGRAVITY_SUBSCRIPTION_CALL_TYPE
+    )
+    return ClientUsageResponse(results=_CLIENT_USAGE_ROWS.validate_python(rows))
 
 
 @router.get(

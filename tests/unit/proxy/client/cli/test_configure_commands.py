@@ -630,7 +630,8 @@ def test_configure_antigravity_subscription_saves_cloud_code_url_without_gateway
         result = runner.invoke(cli, ["configure", "antigravity", "--auth", "subscription", "--gateway-url", subscription])
 
     assert result.exit_code == 0, result.output
-    assert "not yet live-verified with a seat" in result.output
+    assert "Setup saved. Launching agy with your Google subscription." in result.output
+    assert "LiteLLM reports a Gemini list-price estimate, not a Google billing charge." in result.output
     profile = tmp_path / ".litellm" / "antigravity.sh"
     assert profile.stat().st_mode & 0o777 == 0o600
     assert profile.read_text().endswith(f"export CLOUD_CODE_URL={endpoint}\n")

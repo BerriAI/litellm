@@ -16,6 +16,7 @@ import { getBatchIdFromRequestId, getBatchRequestCounts, isBatchCallType } from 
 import type { LogEntry } from "../types";
 import { customerLogIdentity } from "../customerIdentity";
 import { AGENT_CALL_TYPES, MCP_CALL_TYPES } from "../constants";
+import { RequestClient } from "../RequestClient";
 import { readMetaString } from "../detail/utils";
 import { AgentBadge, AgentIcon, BatchBadge, LlmBadge, McpBadge, SparkleIcon, WrenchIcon } from "./TypeBadges";
 
@@ -351,9 +352,11 @@ export const getRequestLogsTableColumns = (
       const latestModel = log.model || sessionModels[0] || "";
       const otherModels = sessionModels.filter((model) => model !== latestModel);
       const models = [latestModel, ...otherModels].filter((model) => model !== "");
-      if (models.length === 0) return <span className="text-muted-foreground">-</span>;
+      if (models.length === 0) {
+        return <RequestClient log={log} />;
+      }
       return (
-        <div className="flex min-w-0 items-center">
+        <div className="flex min-w-0 flex-col items-start gap-1">
           <CellTooltip
             content={
               <div className="flex max-w-[280px] flex-col gap-0.5">
@@ -386,6 +389,7 @@ export const getRequestLogsTableColumns = (
               </span>
             }
           />
+          <RequestClient log={log} />
         </div>
       );
     },

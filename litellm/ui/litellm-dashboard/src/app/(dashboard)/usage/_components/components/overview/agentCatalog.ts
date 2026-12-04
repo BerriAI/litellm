@@ -1,6 +1,9 @@
 import anthropicLogo from "../../../../../../../public/assets/logos/anthropic.svg";
+import antigravityLogo from "../../../../../../../public/assets/logos/antigravity.svg";
 import claudeLogo from "../../../../../../../public/assets/logos/claude.svg";
 import cursorLogo from "../../../../../../../public/assets/logos/cursor.svg";
+import codexLogo from "../../../../../../../public/assets/logos/codex.svg";
+import geminiLogo from "../../../../../../../public/assets/logos/gemini.svg";
 import copilotLogo from "../../../../../../../public/assets/logos/github_copilot.svg";
 import githubLogo from "../../../../../../../public/assets/logos/github.svg";
 import hermesLogo from "../../../../../../../public/assets/logos/hermes.png";
@@ -63,6 +66,22 @@ interface AgentFamily {
  */
 const FAMILIES: readonly AgentFamily[] = [
   {
+    id: "antigravity",
+    label: "Antigravity",
+    description: "usage.agentCatalog.descriptions.antigravity",
+    kind: "agent",
+    logo: antigravityLogo.src,
+    match: /^(antigravity|agy)\b/i,
+  },
+  {
+    id: "gemini-cli",
+    label: "Gemini CLI",
+    description: "usage.agentCatalog.descriptions.geminiCli",
+    kind: "agent",
+    logo: geminiLogo.src,
+    match: /^gemini[-_ ]?cli\b/i,
+  },
+  {
     id: UsageClient.ClaudeDesktop,
     label: "Claude Desktop",
     description: "usage.agentCatalog.descriptions.claudeDesktop",
@@ -91,7 +110,7 @@ const FAMILIES: readonly AgentFamily[] = [
     label: "Codex",
     description: "usage.agentCatalog.descriptions.codex",
     kind: "agent",
-    logo: openaiLogo.src,
+    logo: codexLogo.src,
     match: /^(codex[ _-]|codex$)/i,
   },
   {
@@ -259,6 +278,13 @@ export const userAgentProduct = (tag: string): string => {
 
 const familyFor = (product: string): AgentFamily | null =>
   FAMILIES.find((family) => family.match.test(product)) ?? null;
+
+export const clientIdentityForProduct = (product: string) => {
+  const family = familyFor(product);
+  return family
+    ? { id: family.id, label: family.label, logo: family.logo }
+    : { id: product, label: product, logo: null };
+};
 
 export const usageClientFromUserAgent = (userAgent: string): UsageClient | null =>
   parseUsageClient(familyFor(userAgent.trim().replace(USER_AGENT_PREFIX, ""))?.id ?? null);

@@ -17,15 +17,27 @@ from litellm.types.utils import PromptTokensDetailsWrapper, Usage
 
 router: Final = APIRouter(prefix="/antigravity/code-assist")
 _UPSTREAM: Final = "https://cloudcode-pa.googleapis.com"
+_DAILY_UPSTREAM: Final = "https://daily-cloudcode-pa.googleapis.com"
 _TOKENINFO: Final = "https://oauth2.googleapis.com/tokeninfo"
-_CALL_TYPE: Final = "antigravity_subscription_list_price_estimate"
+ANTIGRAVITY_SUBSCRIPTION_CALL_TYPE: Final = "antigravity_subscription_list_price_estimate"
 _TTL: Final = 30
 _CACHE: Final = InMemoryCache(default_ttl=_TTL)
 _OBJECT: Final = TypeAdapter(dict[str, object])
 _CLIENT_IDS: Final = TypeAdapter(tuple[str, ...])
 _INFERENCE: Final = frozenset({"generateContent", "streamGenerateContent"})
 _METHODS: Final = _INFERENCE | frozenset(
-    {"countTokens", "loadCodeAssist", "onboardUser", "listExperiments", "retrieveUserQuota", "listModelConfigs"}
+    {
+        "countTokens",
+        "fetchAdminControls",
+        "fetchAvailableModels",
+        "fetchUserInfo",
+        "loadCodeAssist",
+        "onboardUser",
+        "listExperiments",
+        "retrieveUserQuota",
+        "retrieveUserQuotaSummary",
+        "listModelConfigs",
+    }
 )
 _SPEND_LOGGER: Final = ProxyDBLogger()
 
@@ -53,6 +65,13 @@ def _settings() -> tuple[str, ...]:
         )
     except ValidationError:
         return ()
+
+
+def _upstream_url() -> str:
+    from litellm.proxy.proxy_server import general_settings_view
+
+    use_daily = general_settings_view().get("antigravity_subscription_use_daily_upstream") is True
+    return _DAILY_UPSTREAM if use_daily else _UPSTREAM
 
 
 @router.get("/status")
@@ -156,7 +175,7 @@ def _usage(data: bytes) -> Usage | None:
     )
 
 
-async def _record_usage(user_id: str, model: str, usage: Usage | None, started: datetime) -> None:
+async def _record_usage(user_id: str, model: str, usage: Usage | None, started: datetime, upstream_url: str) -> None:
     if usage is None or not model:
         return
     try:
@@ -165,12 +184,12 @@ async def _record_usage(user_id: str, model: str, usage: Usage | None, started: 
         input_cost, output_cost = 0.0, 0.0
     await _SPEND_LOGGER.async_log_success_event(
         {
-            "call_type": _CALL_TYPE,
+            "call_type": ANTIGRAVITY_SUBSCRIPTION_CALL_TYPE,
             "litellm_call_id": str(uuid4()),
             "model": model,
             "response_cost": input_cost + output_cost,
             "custom_llm_provider": "gemini",
-            "litellm_params": {"api_base": _UPSTREAM, "metadata": {"user_api_key_user_id": user_id}},
+            "litellm_params": {"api_base": upstream_url, "metadata": {"user_api_key_user_id": user_id}},
         },
         {"usage": usage.model_dump()},
         started,
@@ -200,6 +219,7 @@ async def _stream(
     user_id: str,
     model: str,
     started: datetime,
+    upstream_url: str,
 ) -> AsyncIterator[bytes]:
     meter: Final = _StreamUsage()
     try:
@@ -212,7 +232,7 @@ async def _stream(
     finally:
         await reply.aclose()
         await client.aclose()
-        await _record_usage(user_id, model, meter.last, started)
+        await _record_usage(user_id, model, meter.last, started, upstream_url)
 
 
 async def _relay(request: Request, path: str, *, inference: bool = False) -> Response:
@@ -225,6 +245,7 @@ async def _relay(request: Request, path: str, *, inference: bool = False) -> Res
     body: Final = await request.body()
     requested_model: Final = _fields(body).get("model") if inference else None
     model: Final = requested_model.removeprefix("models/") if isinstance(requested_model, str) else ""
+    upstream_url: Final = _upstream_url()
     headers: Final = {
         name: request.headers[name]
         for name in ("accept", "authorization", "content-type", "user-agent", "x-goog-api-client")
@@ -234,7 +255,7 @@ async def _relay(request: Request, path: str, *, inference: bool = False) -> Res
     try:
         upstream: Final = client.build_request(
             request.method,
-            _UPSTREAM + path,
+            upstream_url + path,
             params={"alt": "sse"} if request.query_params.get("alt") == "sse" else None,
             headers=headers,
             content=body,
@@ -245,7 +266,7 @@ async def _relay(request: Request, path: str, *, inference: bool = False) -> Res
         raise HTTPException(502, "Code Assist is unavailable.") from None
     content_type: Final = dict(reply.headers.items()).get("content-type", "application/json")
     if reply.is_success and content_type.startswith("text/event-stream"):
-        return StreamingResponse(_stream(client, reply, user_id, model, started), media_type=content_type)
+        return StreamingResponse(_stream(client, reply, user_id, model, started, upstream_url), media_type=content_type)
     try:
         if not reply.is_success:
             return Response(status_code=reply.status_code if reply.is_error else 502)
@@ -256,7 +277,7 @@ async def _relay(request: Request, path: str, *, inference: bool = False) -> Res
         await reply.aclose()
         await client.aclose()
     if inference:
-        await _record_usage(user_id, model, _usage(content), started)
+        await _record_usage(user_id, model, _usage(content), started, upstream_url)
     return Response(content, status_code=reply.status_code, media_type=content_type)
 
 

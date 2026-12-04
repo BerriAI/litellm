@@ -18,7 +18,7 @@ _AUTH_CHOICES: Final = (
     ("gateway", "Route through LiteLLM"),
 )
 _AUTH_DESCRIPTIONS: Final = {
-    "subscription": "Sign in in agy · tracked in LiteLLM",
+    "subscription": "Use your Google account · tracked in LiteLLM",
     "gateway": "Pay-as-you-go · no seat quota",
 }
 _BACK: Final = "\u2039  Back"
@@ -108,8 +108,8 @@ def launch_antigravity_subscription(url: str, args: tuple[str, ...]) -> None:
     if status != 204:
         raise click.ClickException("Antigravity subscription routing is not enabled on this proxy.")
     save_antigravity_subscription_profile(endpoint)
-    click.echo("Setup saved. Run agy in a new terminal.")
-    click.echo("Sign in to Google in agy. Subscription routing is not yet live-verified with a seat.")
+    click.echo("Setup saved. Launching agy with your Google subscription.")
+    click.echo("LiteLLM reports a Gemini list-price estimate, not a Google billing charge.")
     if interactive_terminal():
         show_next("03")
     env: Final = {name: value for name, value in os.environ.items() if not name.startswith("AGY_LLM_GATEWAY_")}

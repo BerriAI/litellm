@@ -1,16 +1,21 @@
+from datetime import date
 from types import SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock
 
 import pytest
+from fastapi import HTTPException
 
 from litellm.proxy import proxy_server
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.management_endpoints.user_agent_analytics_endpoints import (
     ActiveUsersAnalyticsResponse,
+    ClientUsageMetrics,
+    ClientUsageResponse,
     DistinctTagResponse,
     DistinctTagsResponse,
     TagActiveUsersResponse,
+    get_client_usage,
     get_daily_active_users,
     get_distinct_user_agent_tags,
 )
@@ -52,3 +57,31 @@ async def test_daily_active_users_forwards_each_tag_filter_as_a_query_parameter(
     sql_query, *params = prisma.db.query_raw.await_args.args
     assert params[2:] == ["User-Agent:curl", "prod"]
     assert "dts.tag = $3 OR dts.tag = $4" in sql_query
+
+
+@pytest.mark.asyncio
+async def test_client_usage_binds_the_date_range_and_subscription_call_type(monkeypatch: pytest.MonkeyPatch) -> None:
+    row = ClientUsageMetrics(product="antigravity", subscription=True, requests=2, tokens=500, spend=0.01)
+    prisma: Final = _prisma_returning([row.model_dump()])
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+
+    response = await get_client_usage(
+        date(2026, 12, 3), date(2026, 12, 4), UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY)
+    )
+
+    assert response == ClientUsageResponse(results=[row])
+    sql, *params = prisma.db.query_raw.await_args.args
+    assert params == ["2026-12-03", "2026-12-04", "antigravity_subscription_list_price_estimate"]
+    assert 'FROM "LiteLLM_SpendLogs"' in sql
+
+
+@pytest.mark.asyncio
+async def test_client_usage_denies_non_proxy_admins_before_querying(monkeypatch: pytest.MonkeyPatch) -> None:
+    prisma: Final = _prisma_returning([])
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+
+    with pytest.raises(HTTPException) as exc:
+        await get_client_usage(date(2026, 12, 3), date(2026, 12, 4), UserAPIKeyAuth())
+
+    assert exc.value.status_code == 403
+    prisma.db.query_raw.assert_not_awaited()

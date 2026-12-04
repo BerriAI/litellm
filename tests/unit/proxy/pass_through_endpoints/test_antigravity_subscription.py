@@ -119,6 +119,61 @@ async def test_code_assist_stream_uses_one_tokeninfo_lookup_and_records_separate
     assert authorization.split()[1] not in caplog.text
 
 
+@pytest.mark.parametrize(
+    "method",
+    ["fetchAdminControls", "fetchAvailableModels", "fetchUserInfo", "retrieveUserQuotaSummary"],
+)
+def test_relays_signed_in_eligibility_methods(monkeypatch, method):
+    authorization = f"Bearer {uuid4().hex}"
+    body = {"project": "test-project"}
+    output = {"test": "eligibility-response"}
+    upstream = "https://daily-cloudcode-pa.googleapis.com"
+
+    def mock_google(request):
+        if request.url.host == "oauth2.googleapis.com":
+            return httpx.Response(
+                200,
+                json={
+                    "aud": "client-id",
+                    "azp": "client-id",
+                    "email": "tester@example.test",
+                    "email_verified": True,
+                    "expires_in": 60,
+                },
+            )
+        assert request.url == httpx.URL(f"{upstream}/v1internal:{method}")
+        assert request.headers["Authorization"] == authorization
+        assert json.loads(request.content) == body
+        return httpx.Response(200, json=output)
+
+    monkeypatch.setattr(
+        proxy_server,
+        "general_settings",
+        {
+            "antigravity_subscription_google_client_ids": ["client-id"],
+            "antigravity_subscription_use_daily_upstream": True,
+        },
+    )
+    lookup = AsyncMock(return_value=[SimpleNamespace(user_id="test-user")])
+    monkeypatch.setattr(
+        proxy_server,
+        "prisma_client",
+        SimpleNamespace(db=SimpleNamespace(litellm_usertable=SimpleNamespace(find_many=lookup))),
+    )
+    monkeypatch.setattr(relay, "_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(mock_google)))
+    client = TestClient(proxy_server.app)
+
+    reply = client.post(
+        f"/antigravity/code-assist/v1internal:{method}",
+        json=body,
+        headers={"Authorization": authorization},
+    )
+
+    assert reply.status_code == 200
+    assert reply.json() == output
+    lookup.assert_awaited_once_with(where={"user_email": {"equals": "tester@example.test", "mode": "insensitive"}}, take=2)
+
+
 def test_tokeninfo_refuses_wrong_audience_without_contacting_code_assist(monkeypatch):
     def wrong_audience(request):
         assert request.url.host == "oauth2.googleapis.com"
