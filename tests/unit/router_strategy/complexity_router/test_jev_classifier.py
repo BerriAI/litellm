@@ -285,14 +285,12 @@ async def test_jev_accounts_once_with_parent_identity_even_when_the_verdict_fail
 async def test_oss_classifier_honors_classifier_caller_system_prompt(
     classifier: dict[str, str], mode: str, user_agent: str, forwards_system: bool
 ) -> None:
-    captured: list[Mapping[str, object]] = []
-
-    def respond(request: httpx.Request) -> httpx.Response:
-        captured.append(json.loads(request.content))
-        return httpx.Response(200, json={"answers": {"tier": _answer().model_dump()}})
-
+    upstream: Final = respx.Router(assert_all_called=True)
+    route: Final = upstream.post("https://typesafe.test/v1/systemone").respond(
+        200, json={"answers": {"tier": _answer().model_dump()}}
+    )
     handler: Final = AsyncHTTPHandler()
-    handler.client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    handler.client = httpx.AsyncClient(transport=httpx.MockTransport(upstream.async_handler))
     router: Final = ComplexityRouter(
         "oss-system-prompt",
         RoutingContext(litellm.Router(model_list=[])),
@@ -322,8 +320,8 @@ async def test_oss_classifier_honors_classifier_caller_system_prompt(
 
     assert result is not None and result.routing_decision is not None
     assert result.routing_decision["cause"] == "jev_classifier"
-    assert len(captured) == 1
-    state: Final = str(captured[0]["state"])
+    assert route.call_count == 1
+    state: Final = str(json.loads(route.calls.last.request.content)["state"])
     assert "ok, go ahead" in state
     assert ("HARNESS_SYSTEM_PROMPT" in state) is forwards_system
 
