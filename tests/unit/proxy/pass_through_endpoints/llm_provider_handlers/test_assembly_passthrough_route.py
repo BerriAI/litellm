@@ -43,7 +43,7 @@ class _SuccessRecorder(CustomLogger):
             self.loop.call_soon_threadsafe(self.logged.set)
 
 
-def _request(method: str, path: str, body: bytes = b"") -> Request:
+def _request(method: str, path: str, body: bytes = b"", content_type: str = "application/json") -> Request:
     scope: Final = {
         "type": "http",
         "http_version": "1.1",
@@ -53,7 +53,7 @@ def _request(method: str, path: str, body: bytes = b"") -> Request:
         "raw_path": path.encode(),
         "root_path": "",
         "query_string": b"",
-        "headers": [(b"content-type", b"application/json")],
+        "headers": [(b"content-type", content_type.encode())],
         "client": ("127.0.0.1", 51234),
         "server": ("proxy.local", 4000),
         "state": {},
@@ -170,3 +170,29 @@ async def test_assemblyai_transcribe_with_non_admin_key_logs_key_identity(
     assert logged["metadata"]["user_api_key_user_id"] == "non-admin-user"
     assert logged["metadata"]["user_api_key_team_id"] == "non-admin-team"
     assert logged["custom_llm_provider"] == "assemblyai"
+
+
+@pytest.mark.asyncio
+async def test_assemblyai_upload_binary_body_forwards_raw_bytes(
+    respx_mock: respx.MockRouter, httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_recorder(monkeypatch, "tr_upload")
+    audio: Final = bytes([0x00, 0x01, 0x02, 0xFF, 0xFE, 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+    upload_route: Final = respx_mock.post("https://api.assemblyai.com/v2/upload").mock(
+        return_value=httpx.Response(200, json={"upload_url": "https://cdn.assemblyai.com/upload/abc123"})
+    )
+    admin: Final = UserAPIKeyAuth(api_key="sk-master", user_role=LitellmUserRoles.PROXY_ADMIN)
+
+    response: Final = await assemblyai_proxy_route(
+        endpoint="v2/upload",
+        request=_request("POST", "/assemblyai/v2/upload", audio, content_type="application/octet-stream"),
+        fastapi_response=Response(),
+        user_api_key_dict=admin,
+    )
+
+    assert isinstance(response, Response)
+    assert response.status_code == 200, response.body
+    assert json.loads(response.body)["upload_url"] == "https://cdn.assemblyai.com/upload/abc123"
+    assert upload_route.call_count == 1
+    assert upload_route.calls[0].request.content == audio
+    assert upload_route.calls[0].request.headers["authorization"] == _KEY
