@@ -3219,7 +3219,7 @@ async def test_openai_two_choice_stream_reset_after_both_finish_ends_cleanly(
     assert received[-1].choices[0].finish_reason == "stop"
 
 
-def _text_completion_choice_chunk(index: int, text: str, finish_reason: Literal["stop"] | None) -> Completion:
+def _text_completion_choice_chunk(index: int, text: str, finish_reason: Literal["stop", ""] | None) -> Completion:
     return Completion.model_construct(
         id="cmpl-cut",
         object="text_completion",
@@ -3261,6 +3261,54 @@ async def test_text_completion_stream_reset_after_both_choices_finish_ends_clean
 
     assert "".join(chunk.choices[0].delta.content or "" for chunk in received if chunk.choices) == "AB"
     assert received[-1].choices[0].finish_reason == "stop"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_stream", [True, False], ids=["sync", "async"])
+@pytest.mark.parametrize("custom_llm_provider", ["text-completion-openai", "azure_text"])
+async def test_text_completion_stream_reset_after_only_empty_finish_reasons_still_fails(
+    custom_llm_provider: str, sync_stream: bool, logging_obj: Logging
+) -> None:
+    chunks: Final = (_text_completion_choice_chunk(0, "Hello", ""), _text_completion_choice_chunk(0, " wor", ""))
+    wrapper: Final = _stream_cut_after(chunks, custom_llm_provider, logging_obj, sync_stream)
+
+    with pytest.raises(MidStreamFallbackError, match="Response payload is not completed"):
+        await _drain(wrapper, sync_stream)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_stream", [True, False], ids=["sync", "async"])
+async def test_azure_text_stream_reset_after_its_finish_leaves_upstream_choice_extras_off_the_last_chunk(
+    sync_stream: bool, logging_obj: Logging
+) -> None:
+    finish: Final = Completion.model_validate(
+        {
+            "id": "cmpl-cut",
+            "object": "text_completion",
+            "created": 1,
+            "model": "gpt-5.4-mini",
+            "choices": [
+                {
+                    "index": 0,
+                    "text": "B",
+                    "finish_reason": "stop",
+                    "logprobs": None,
+                    "stop_reason": 13,
+                    "provider_specific_fields": {"k": "v"},
+                }
+            ],
+        }
+    )
+    chunks: Final = (_text_completion_choice_chunk(0, "A", None), finish)
+    wrapper: Final = _stream_cut_after(chunks, "azure_text", logging_obj, sync_stream)
+
+    received: Final = list(wrapper) if sync_stream else [chunk async for chunk in wrapper]
+
+    last_choice: Final = received[-1].choices[0]
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in received if chunk.choices) == "AB"
+    assert last_choice.finish_reason == "stop"
+    assert getattr(last_choice, "stop_reason", None) is None
+    assert getattr(last_choice, "provider_specific_fields", None) is None
 
 
 _TRITON_TEXT_CHUNK: Final = {"text_output": "A", "is_finished": False}

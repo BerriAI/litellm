@@ -1955,7 +1955,7 @@ class CustomStreamWrapper:
             response_obj = self.handle_azure_text_completion_chunk(chunk)
             completion_obj["content"] = response_obj["text"]
             print_verbose(f"completion obj content: {completion_obj['content']}")
-            self._record_streamed_choices(chunk)
+            _ = self._record_streamed_finishes(chunk)
             if response_obj["is_finished"]:
                 self.received_finish_reason = response_obj["finish_reason"]
         elif self.custom_llm_provider == "cached_response":
@@ -2383,12 +2383,17 @@ class CustomStreamWrapper:
             unindexed=None if self.received_finish_reasons else self.received_finish_reason,
         )
 
-    def _record_streamed_choices(self, upstream_chunk: object) -> None:
+    def _record_streamed_finishes(self, upstream_chunk: object) -> Mapping[int, str]:
         self.streamed_choice_indices = self.streamed_choice_indices | _streamed_choice_indices(upstream_chunk)
         received: Final = _finish_reasons_by_index(upstream_chunk)
+        if received:
+            self.received_finish_reasons = MappingProxyType({**self.received_finish_reasons, **received})
+        return received
+
+    def _record_streamed_choices(self, upstream_chunk: object) -> None:
+        received: Final = self._record_streamed_finishes(upstream_chunk)
         if not received:
             return
-        self.received_finish_reasons = MappingProxyType({**self.received_finish_reasons, **received})
         self.received_finish_choice_fields = MappingProxyType(
             {
                 **self.received_finish_choice_fields,
@@ -2497,7 +2502,7 @@ class CustomStreamWrapper:
     def _upstream_finished_every_choice(self) -> bool:
         if self.received_finish_reasons or len(self.streamed_choice_indices) > 1:
             return self.streamed_choice_indices.issubset(self.received_finish_reasons)
-        return self.received_finish_reason is not None
+        return bool(self.received_finish_reason)
 
     def _warn_connection_lost_after_finish(self, error: httpx.HTTPError) -> None:
         verbose_logger.warning(
