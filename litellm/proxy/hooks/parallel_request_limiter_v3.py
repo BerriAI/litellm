@@ -370,7 +370,24 @@ def _resolve_media_models_via_proxy_router(model: str, team_id: str | None) -> t
     return _resolve_media_models(llm_router, model, team_id)
 
 
-def _resolve_model_group_alias_via_proxy_router(model: str) -> str | None:
+def resolve_deployment_id_group(router: "Router | None", model: str) -> str | None:
+    """The model group of the deployment ``model`` names by id, or None when ``model`` is a group name or unknown."""
+    if router is None:
+        return None
+    registry: Final = router.registry()
+    if model in registry.names(kind="group_set") or not registry.has_deployment(model):
+        return None
+    deployment: Final = registry.deployment(model)
+    return None if deployment is None else deployment.model_name
+
+
+def _resolve_deployment_id_group_via_proxy_router(model: str) -> str | None:
+    from litellm.proxy.proxy_server import llm_router
+
+    return resolve_deployment_id_group(llm_router, model)
+
+
+def resolve_model_group_alias_via_proxy_router(model: str) -> str | None:
     from litellm.proxy.proxy_server import llm_router
 
     if llm_router is None:
@@ -492,7 +509,6 @@ PROJECT_ITPM_DESCRIPTOR_KEY: Final = "model_per_project_itpm"
 PROJECT_OTPM_DESCRIPTOR_KEY: Final = "model_per_project_otpm"
 ITPM_DESCRIPTOR_KEYS: Final = frozenset({PROJECT_ITPM_DESCRIPTOR_KEY, "model_per_key_itpm", "model_per_team_itpm"})
 OTPM_DESCRIPTOR_KEYS: Final = frozenset({PROJECT_OTPM_DESCRIPTOR_KEY, "model_per_key_otpm", "model_per_team_otpm"})
-PTU_TEAM_DESCRIPTOR_KEY: Final = "model_per_team_ptu"
 # How long an acquired slot counts toward the in-flight total before it is
 # considered leaked (worker crashed without any release callback firing) and
 # pruned. Also the longest request duration the gauge can track: a request
@@ -971,26 +987,6 @@ def request_stash_for_callback(kwargs: Mapping[str, object]) -> RequestRateLimit
     return get_request_stash() if _is_socket_turn(kwargs) else None
 
 
-_SOCKET_TURN_UNCOUNTED_DESCRIPTOR_KEYS: Final = frozenset(
-    {*ITPM_DESCRIPTOR_KEYS, *OTPM_DESCRIPTOR_KEYS, PTU_TEAM_DESCRIPTOR_KEY}
-)
-
-
-def socket_turn_tpm_windows(descriptors: Sequence[RateLimitDescriptor]) -> tuple[RateLimitDescriptor, ...]:
-    return tuple(
-        RateLimitDescriptor(
-            key=descriptor["key"],
-            value=descriptor["value"],
-            rate_limit=RateLimitDescriptorRateLimitObject(
-                tokens_per_unit=tokens_per_unit, window_size=(descriptor.get("rate_limit") or {}).get("window_size")
-            ),
-        )
-        for descriptor in descriptors
-        if descriptor["key"] not in _SOCKET_TURN_UNCOUNTED_DESCRIPTOR_KEYS
-        and (tokens_per_unit := (descriptor.get("rate_limit") or {}).get("tokens_per_unit")) is not None
-    )
-
-
 def _mcp_scope(user_api_key_dict: UserAPIKeyAuth | None, server: MCPServer) -> Mapping[str, object]:
     """The server an MCP tool call reaches and the per-server RPM limits its key and teams configure."""
     from litellm.proxy.auth.auth_utils import get_team_mcp_rpm_limit
@@ -1147,10 +1143,11 @@ def _merge_ratelimit_statuses_into_additional_headers(
     """
     Return ``additional_headers`` extended with
     ``x-ratelimit-{descriptor_key}-{remaining|limit}-{rate_limit_type}``
-    entries. Non-mutating so callers pick their own target dict.
+    entries, the tightest remaining allowance winning when several counters share
+    a header. Non-mutating so callers pick their own target dict.
     """
     merged: Final[dict[str, object]] = dict(additional_headers)
-    for status in statuses:
+    for status in sorted(statuses, key=lambda status: status["limit_remaining"], reverse=True):
         prefix = f"x-ratelimit-{status['descriptor_key']}"
         merged[f"{prefix}-remaining-{status['rate_limit_type']}"] = status["limit_remaining"]
         merged[f"{prefix}-limit-{status['rate_limit_type']}"] = status["current_limit"]
@@ -1188,7 +1185,8 @@ class ParallelRequestLimiterHook(CustomLogger):
         internal_usage_cache: InternalUsageCache,
         time_provider: Callable[[], datetime] | None = None,
         tag_rate_limit_resolver: TagRateLimitResolver = resolve_tag_rate_limits_from_db,
-        model_group_resolver: Callable[[str], str | None] = _resolve_model_group_alias_via_proxy_router,
+        model_group_resolver: Callable[[str], str | None] = resolve_model_group_alias_via_proxy_router,
+        deployment_id_group_resolver: Callable[[str], str | None] = _resolve_deployment_id_group_via_proxy_router,
         counted_models_resolver: Callable[[str, str | None], Sequence[str]] = _resolve_counted_models_via_proxy_router,
         media_model_resolver: Callable[[str, str | None], tuple[str, ...]] = _resolve_media_models_via_proxy_router,
         ptu_team_ceiling_resolver: Callable[
@@ -1202,6 +1200,7 @@ class ParallelRequestLimiterHook(CustomLogger):
         self.time_provider = time_provider or datetime.now
         self.tag_rate_limit_resolver = tag_rate_limit_resolver
         self.model_group_resolver = model_group_resolver
+        self.deployment_id_group_resolver = deployment_id_group_resolver
         self.counted_models_resolver = counted_models_resolver
         self.media_model_resolver = media_model_resolver
         self.ptu_team_ceiling_resolver = ptu_team_ceiling_resolver
@@ -1928,6 +1927,13 @@ def rate_limited_model(limiter: ParallelRequestLimiterHook, requested_model: str
     )
 
 
+def rate_limit_candidates(limiter: ParallelRequestLimiterHook, model: str) -> tuple[str, ...]:
+    """Every name ``model`` is rate limited under: itself, its ``-latest`` target, and its model group when it is a deployment id."""
+    latest: Final = expand_model_latest_alias(model)
+    group: Final = limiter.deployment_id_group_resolver(model) if model else None
+    return latest if not group or group in latest else (*latest, group)
+
+
 def _rate_limited_models(
     limiter: ParallelRequestLimiterHook, model: RateLimitedModel | None
 ) -> tuple[RateLimitedModel, ...]:
@@ -1937,7 +1943,7 @@ def _rate_limited_models(
         model,
         *(
             target
-            for candidate in expand_model_latest_alias(model.requested)[1:]
+            for candidate in rate_limit_candidates(limiter, model.requested)[1:]
             if (target := rate_limited_model(limiter, candidate)) is not None
         ),
     )
@@ -2995,7 +3001,7 @@ def token_rate_limit_type() -> Literal["output", "input", "total"]:
 
 def resolve_rate_limited_model(
     requested_model: str | None,
-    model_group_resolver: Callable[[str], str | None] = _resolve_model_group_alias_via_proxy_router,
+    model_group_resolver: Callable[[str], str | None] = resolve_model_group_alias_via_proxy_router,
 ) -> RateLimitedModel | None:
     if not requested_model:
         return None

@@ -24,6 +24,7 @@ from litellm.constants import (
     OPENAI_LIVE_TERMINAL_RESPONSE_EVENT_TYPES,
     REALTIME_METERED_USAGE_KEY,
     REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY,
+    TRANSCRIPTION_ADDON_PRICING_MODELS_KEY,
 )
 from litellm.litellm_core_utils.audio_utils.utils import normalized_audio_duration_seconds
 from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
@@ -380,6 +381,27 @@ def _transcription_duration_for_cost(completion_response: object) -> float:
     return measured_duration if measured_duration is not None and measured_duration > 0 else 0.0
 
 
+def _transcription_addon_pricing_models_of(response: object) -> tuple[str, ...]:
+    hidden_params: Final = as_str_mapping(attribute_or_none(response, "_hidden_params")) or {}
+    try:
+        return _ADDON_PRICING_MODELS.validate_python(hidden_params.get(TRANSCRIPTION_ADDON_PRICING_MODELS_KEY, ()))
+    except ValidationError:
+        return ()
+
+
+def _transcription_addon_cost(response: object, custom_llm_provider: str | None, duration: float) -> float:
+    from litellm.llms.openai.cost_calculation import cost_per_second as openai_cost_per_second
+
+    return sum(
+        (
+            openai_cost_per_second(model=addon, custom_llm_provider=custom_llm_provider, duration=duration)[0]
+            for addon in _transcription_addon_pricing_models_of(response)
+            if _raw_cost_map_entry(addon) is not None
+        ),
+        0.0,
+    )
+
+
 OCRPricingField = Literal["ocr_cost_per_page", "ocr_cost_per_credit", "annotation_cost_per_page"]
 
 
@@ -518,6 +540,12 @@ def cost_per_token(
     if model is None:
         raise Exception("Invalid arg. Model cannot be none.")
 
+    # `model` is normally a string, but callers that mock the transport can pass
+    # non-string objects. Only run the string-based dedup/prefix-join when it is
+    # actually a string — e.g. a MagicMock's `.startswith()` is always truthy and
+    # its slices return new mocks, which would spin the dedup loop forever.
+    model_is_str: Final = isinstance(model, str)
+
     ## RECONSTRUCT USAGE BLOCK ##
     if usage_object is not None:
         usage_block = usage_object
@@ -569,9 +597,13 @@ def cost_per_token(
 
     # Anthropic reports prompt_tokens as input_tokens (excluding cache tokens).
     # Adjust so the helper's "prompt_tokens includes cache tokens" invariant holds.
-    _normalized_prompt_tokens = float(prompt_tokens)
-    if _is_anthropic_style:
-        _normalized_prompt_tokens += _cache_read_tokens + _cache_creation_tokens
+    copilot_chat_usage: Final = usage_object is not None and (
+        custom_llm_provider == "github_copilot"
+        or (custom_llm_provider is None and model_is_str and model.startswith("github_copilot/"))
+    )
+    _normalized_prompt_tokens: Final = float(prompt_tokens) + (
+        _cache_read_tokens + _cache_creation_tokens if _is_anthropic_style and not copilot_chat_usage else 0
+    )
 
     response_cost: Final = _cost_per_token_custom_pricing_helper(
         prompt_tokens=_normalized_prompt_tokens,
@@ -614,12 +646,6 @@ def cost_per_token(
     # behavior: `model_with_provider` stays equal to the raw `model` string
     # (provider is detected below for downstream use only).
     caller_supplied_provider: Final = custom_llm_provider is not None
-
-    # `model` is normally a string, but callers that mock the transport can pass
-    # non-string objects. Only run the string-based dedup/prefix-join when it is
-    # actually a string — e.g. a MagicMock's `.startswith()` is always truthy and
-    # its slices return new mocks, which would spin the dedup loop forever.
-    model_is_str: Final = isinstance(model, str)
 
     # Router/proxy deployments may repeat the provider segment (e.g. model_name
     # "openai/openai/gpt-5.5"). Strip duplicated `{provider}/` chains before joining.
@@ -786,10 +812,14 @@ def cost_per_token(
         )
         from litellm.llms.openai.cost_calculation import cost_per_second as openai_cost_per_second
 
-        return openai_cost_per_second(
+        transcription_prompt_cost, transcription_completion_cost = openai_cost_per_second(
             model=model_without_prefix,
             custom_llm_provider=transcription_provider,
             duration=billed_duration,
+        )
+        return (
+            transcription_prompt_cost + _transcription_addon_cost(response, transcription_provider, billed_duration),
+            transcription_completion_cost,
         )
     elif call_type == "search" or call_type == "asearch":
         # Search providers use per-query pricing
@@ -1000,12 +1030,12 @@ def _is_rate_field(field: str) -> bool:
     return field in _NON_TOKEN_RATE_FIELDS or ("cost_per" in field and "token" in field)
 
 
-def _cost_map_entry_prices_anything(entry: Mapping[str, object]) -> bool:
+def cost_map_entry_prices_anything(entry: Mapping[str, object]) -> bool:
     return any(value is not None and _is_rate_field(field) for field, value in entry.items())
 
 
 def _bedrock_registration_has_prices(entry: Mapping[str, object]) -> bool:
-    return _cost_map_entry_prices_anything(entry) or any(
+    return cost_map_entry_prices_anything(entry) or any(
         value is not None and field.startswith("cache_") and is_server_derived_pricing_key(field)
         for field, value in entry.items()
     )
@@ -1059,7 +1089,7 @@ def _served_model_rates(model: str, profile_key: str) -> Mapping[str, object]:
 
 def cost_map_key_prices_anything(key: str) -> bool:
     entry: Final = _raw_cost_map_entry(key)
-    return entry is not None and _cost_map_entry_prices_anything(entry)
+    return entry is not None and cost_map_entry_prices_anything(entry)
 
 
 def _declared_pricing_fields(entry: Mapping[str, object]) -> Mapping[str, object]:
@@ -1087,6 +1117,13 @@ def unpriced_bedrock_arn(model: str) -> bool:
     return key is None or not cost_map_key_declared_prices(key)
 
 
+def bedrock_arn_without_rates(model: str) -> bool:
+    if not contains_bedrock_arn(model):
+        return False
+    key: Final = cached_cost_map_key(model, "bedrock")
+    return key is None or not cost_map_key_prices_anything(key)
+
+
 def base_model_for_pricing(base_model: object) -> str | None:
     return base_model if isinstance(base_model, str) and not unpriced_bedrock_arn(base_model) else None
 
@@ -1100,6 +1137,12 @@ def _base_model_pricing_provider(base_model: str, custom_llm_provider: str | Non
     if own_model_info is None or not _declares_rates(own_model_info):
         return None
     return own_model_info["litellm_provider"]
+
+
+def base_model_declares_rates(base_model: str, custom_llm_provider: str | None) -> bool:
+    return _declares_rates(_cost_map_model_info(base_model, custom_llm_provider)) or (
+        _base_model_pricing_provider(base_model, custom_llm_provider) is not None
+    )
 
 
 def _routed_model_pricing_provider(
@@ -1177,7 +1220,7 @@ def select_model_name_for_cost_calc(
     if custom_pricing is True:
         if router_model_id is not None and router_model_id in litellm.model_cost:
             entry: Final = litellm.model_cost[router_model_id]
-            if _cost_map_entry_prices_anything(entry):
+            if cost_map_entry_prices_anything(entry):
                 return_model = router_model_id
             else:
                 return_model = model
@@ -1233,7 +1276,7 @@ def declared_cost_map_pricing(key: str, model: str, custom_llm_provider: str | N
 
 def _resolves_to_rates(model: str, custom_llm_provider: str | None) -> bool:
     key: Final = cached_cost_map_key(model, custom_llm_provider)
-    return key is not None and _cost_map_entry_prices_anything(
+    return key is not None and cost_map_entry_prices_anything(
         declared_cost_map_pricing(key, model, custom_llm_provider)
     )
 
@@ -2021,15 +2064,19 @@ def _is_unbilled_anthropic_refusal(
 ) -> bool:
     if usage is None:
         return False
-    hidden_provider: Final = _hidden_params_of(completion_response).get("custom_llm_provider")
+    hidden_params: Final = _hidden_params_of(completion_response)
+    hidden_provider: Final = hidden_params.get("custom_llm_provider")
     provider: Final = _get_provider_for_cost_calc(
         model=model,
         custom_llm_provider=custom_llm_provider or (hidden_provider if isinstance(hidden_provider, str) else None),
     )
     if provider != "anthropic":
         return False
+    from litellm.litellm_core_utils.core_helpers import UPSTREAM_BILLS_REFUSALS_HIDDEN_PARAM
     from litellm.llms.anthropic.cost_calculation import is_unbilled_refusal as is_unbilled_anthropic_refusal
 
+    if hidden_params.get(UPSTREAM_BILLS_REFUSALS_HIDDEN_PARAM) is True:
+        return False
     try:
         attempts: Final = _USAGE_ITERATIONS.validate_python(attribute_or_none(usage, "iterations"))
     except ValidationError:
@@ -2587,6 +2634,7 @@ def completion_cost(
                     prompt_characters = _speech_billed_characters(
                         completion_response if isinstance(completion_response, HttpxBinaryResponseContent) else None,
                         prompt,
+                        custom_llm_provider,
                     )
                 elif call_type in _TRANSCRIPTION_CALL_TYPES:
                     audio_transcription_file_duration = _transcription_duration_for_cost(completion_response)
@@ -3026,9 +3074,15 @@ def response_cost_calculator(
         raise e
 
 
-def _speech_billed_characters(speech_response: HttpxBinaryResponseContent | None, prompt: str) -> int:
+def _speech_billed_characters(
+    speech_response: HttpxBinaryResponseContent | None, prompt: str, custom_llm_provider: str | None
+) -> int:
     reported: Final = speech_response.hidden_params.get("billed_characters") if speech_response is not None else None
-    return reported if isinstance(reported, int) else litellm.utils.count_characters(text=prompt)
+    if isinstance(reported, int):
+        return reported
+    if custom_llm_provider == "openai":
+        return len(prompt)
+    return litellm.utils.count_characters(text=prompt)
 
 
 _VIDEO_USAGE_NUMBER: Final[TypeAdapter[float | None]] = TypeAdapter(float | None)
@@ -3170,7 +3224,7 @@ def _is_unpriced_generalized_candidate(candidate: _CostCandidate) -> bool:
     if model is None:
         return False
     rule_info: Final = unmapped_model_generalization(model, pricing_provider)
-    return rule_info is not None and not _cost_map_entry_prices_anything(rule_info)
+    return rule_info is not None and not cost_map_entry_prices_anything(rule_info)
 
 
 def _ai21_catalog_candidates(
@@ -3200,7 +3254,7 @@ def _resolves_to_numeric_rates(model: str, custom_llm_provider: str) -> bool:
     scalar_rates: Final = tuple(
         value for field, value in entry.items() if field != "tiered_pricing" and _is_rate_field(field)
     )
-    return _cost_map_entry_prices_anything(entry) and all(
+    return cost_map_entry_prices_anything(entry) and all(
         value is None or (isinstance(value, (int, float)) and not isinstance(value, bool)) for value in scalar_rates
     )
 
@@ -3469,7 +3523,7 @@ def _has_registered_rerank_price(call_type: str | None, model: str | None, custo
     if call_type not in _RERANK_CALL_TYPES or model is None or custom_llm_provider is None:
         return False
     return any(
-        _cost_map_entry_prices_anything(entry)
+        cost_map_entry_prices_anything(entry)
         for _, entry in provider_matched_runtime_model_cost_registrations(model, custom_llm_provider)
     )
 
@@ -4438,7 +4492,7 @@ def _cost_map_entry_declares_pricing(model_name: str, custom_llm_provider: str) 
         litellm.model_cost.get(model_name),
         litellm.model_cost.get(f"{custom_llm_provider}/{model_name}"),
     )
-    return any(entry is not None and _cost_map_entry_prices_anything(entry) for entry in entries)
+    return any(entry is not None and cost_map_entry_prices_anything(entry) for entry in entries)
 
 
 def _first_priced_realtime_token_costs(

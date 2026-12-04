@@ -149,7 +149,6 @@ import { Alert, AlertDescription } from "@/components/shared/Alert";
 import { BudgetAlertEmailsEditor } from "../key_team_helpers/BudgetAlertEmailsEditor";
 import { TeamVirtualKeysTable } from "./TeamVirtualKeysTable";
 import ResetMemberBudgetsDialog from "./ResetMemberBudgetsDialog";
-import { AIToolBudgets } from "./AIToolBudgets";
 import { customBudgetMemberUserIds, shouldPromptMemberBudgetReset } from "./memberBudgetReset";
 import { useMemberBudgetReset } from "./useMemberBudgetReset";
 import { fetchClient } from "@/lib/http/api";
@@ -1764,11 +1763,6 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
                   })}
                 </p>
               )}
-              {canEditTeam && (
-                <div className="mt-4">
-                  <AIToolBudgets key={teamId} teamId={teamId} />
-                </div>
-              )}
             </div>
           </Card>
 
@@ -1989,6 +1983,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
           onMemberSpendReset={refreshTeamData}
           onMemberBudgetReset={refreshTeamData}
           onMemberKeysCreated={refreshTeamData}
+          onMembersAdded={refreshTeamData}
           setSelectedEditMember={setSelectedEditMember}
           setIsEditMemberModalVisible={setIsEditMemberModalVisible}
           setIsAddMemberModalVisible={setIsAddMemberModalVisible}
@@ -3028,11 +3023,6 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
         onSubmit={handleMemberUpdate}
         initialData={selectedEditMember}
         mode="edit"
-        perToolLimits={
-          isEditMemberModalVisible && selectedEditMember?.user_id ? (
-            <AIToolBudgets key={selectedEditMember.user_id} teamId={teamId} userId={selectedEditMember.user_id} />
-          ) : null
-        }
         config={{
           title: t("teams.teamInfo.editMember.title"),
           showEmail: true,
