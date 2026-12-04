@@ -9337,6 +9337,7 @@ _VERTEX_GEMINI_ENDPOINTS: Final = (
         ("gemini-4-argon", "gemini", {}, True),
         ("gemini-4-argon", "vertex_ai", {}, True),
         *_VERTEX_GEMINI_ENDPOINTS,
+        ("my-gemini", "litellm_proxy", {}, True),
         ("mistral-large-latest", "mistral", {}, False),
         ("llama-3.3-70b-versatile", "groq", {}, False),
         ("claude-sonnet-5-5", "vertex_ai", {}, False),
@@ -9365,41 +9366,72 @@ def test_responses_bridge_sends_gemini_slice_fields_only_to_gemini_models(
     ) == (keeps_slices,) * 5
 
 
-@pytest.mark.parametrize(
-    ("model", "custom_llm_provider"),
-    [("gemini-4-argon", "gemini"), ("claude-sonnet-5-5", "anthropic")],
+_MALFORMED_SLICE_ITEMS: Final = (
+    pytest.param(
+        {"type": "input_file", "file_data": "data:application/pdf;base64,JVBERg==", "document_metadata": "2-3"},
+        id="input_file",
+    ),
+    pytest.param(
+        {"type": "input_image", "image_url": "data:audio/wav;base64,c291bmQ=", "audio_metadata": ["60s"]},
+        id="input_image",
+    ),
+    pytest.param(
+        {"type": "input_audio", "input_audio": {"data": "c291bmQ=", "format": "wav", "audio_metadata": "60s"}},
+        id="inside-input_audio",
+    ),
+    pytest.param(
+        {"type": "input_audio", "input_audio": {"data": "c291bmQ=", "format": "wav"}, "audio_metadata": "60s"},
+        id="beside-input_audio",
+    ),
 )
+_SLICE_KEYS: Final = frozenset({"video_metadata", "document_metadata", "spreadsheet_metadata", "audio_metadata"})
+
+
+def _slice_keys_in(part: Mapping[str, object]) -> frozenset[str]:
+    nested: Final = [value for value in part.values() if isinstance(value, Mapping)]
+    return _SLICE_KEYS.intersection(part, *nested)
+
+
+@pytest.mark.parametrize("drop_params", [None, True])
 @pytest.mark.parametrize(
-    "media_item",
-    [
-        pytest.param(
-            {"type": "input_file", "file_data": "data:application/pdf;base64,JVBERg==", "document_metadata": "2-3"},
-            id="input_file",
-        ),
-        pytest.param(
-            {"type": "input_image", "image_url": "data:audio/wav;base64,c291bmQ=", "audio_metadata": ["60s"]},
-            id="input_image",
-        ),
-        pytest.param(
-            {"type": "input_audio", "input_audio": {"data": "c291bmQ=", "format": "wav", "audio_metadata": "60s"}},
-            id="inside-input_audio",
-        ),
-        pytest.param(
-            {"type": "input_audio", "input_audio": {"data": "c291bmQ=", "format": "wav"}, "audio_metadata": "60s"},
-            id="beside-input_audio",
-        ),
-    ],
+    ("model", "custom_llm_provider"), [("claude-sonnet-5-5", "anthropic"), ("mistral-small-latest", "mistral")]
 )
-def test_responses_bridge_answers_400_on_a_slice_that_is_not_an_object(
-    model: str, custom_llm_provider: str, media_item: dict[str, object]
+@pytest.mark.parametrize("media_item", _MALFORMED_SLICE_ITEMS)
+def test_responses_bridge_drops_a_malformed_slice_sent_to_a_model_that_ignores_slices(
+    model: str, custom_llm_provider: str, media_item: dict[str, object], drop_params: bool | None
 ) -> None:
-    with pytest.raises(litellm.BadRequestError, match="Invalid Responses media content"):
-        LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
-            model=model,
-            input=cast(ResponseInputParam, [{"role": "user", "content": [media_item]}]),
-            responses_api_request={},
-            custom_llm_provider=custom_llm_provider,
-        )
+    request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model=model,
+        input=cast(ResponseInputParam, [{"role": "user", "content": [media_item]}]),
+        responses_api_request={},
+        custom_llm_provider=custom_llm_provider,
+        drop_params=drop_params,
+    )
+
+    assert _slice_keys_in(request["messages"][0]["content"][0]) == frozenset()
+
+
+@pytest.mark.usefixtures(httpx_transport.__name__)
+@respx.mock
+@pytest.mark.parametrize("media_item", _MALFORMED_SLICE_ITEMS)
+def test_responses_gemini_refuses_a_malformed_slice_unless_drop_params(
+    monkeypatch: pytest.MonkeyPatch, media_item: dict[str, object]
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    gemini: Final = respx.post(url__regex=r"https://generativelanguage\.googleapis\.com/.*:generateContent.*").respond(
+        json={
+            "candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}, "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 9, "candidatesTokenCount": 1, "totalTokenCount": 10},
+        }
+    )
+    sliced_input: Final = cast(ResponseInputParam, [{"role": "user", "content": [media_item]}])
+
+    with pytest.raises(litellm.BadRequestError, match="must be an object"):
+        litellm.responses(model="gemini/gemini-4-argon", input=sliced_input, api_key="gemini-test-key")
+    litellm.responses(model="gemini/gemini-4-argon", input=sliced_input, api_key="gemini-test-key", drop_params=True)
+
+    sent_part: Final = json.loads(gemini.calls.last.request.content)["contents"][0]["parts"][0]
+    assert ("inline_data" in sent_part, _slice_keys_in(sent_part)) == (True, frozenset())
 
 
 def test_responses_bridge_media_input_for_github_copilot_starts_no_device_login(
@@ -9423,6 +9455,7 @@ def test_responses_bridge_media_input_for_github_copilot_starts_no_device_login(
     [
         ("gemini-4-argon", "gemini", {}, True),
         *_VERTEX_GEMINI_ENDPOINTS,
+        ("my-gemini", "litellm_proxy", {}, True),
         ("mistral-small-latest", "mistral", {}, False),
         ("gpt-6-luna", "openai", {}, False),
     ],

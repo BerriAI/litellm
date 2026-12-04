@@ -14062,6 +14062,27 @@ def test_drop_params_drops_gemini_slices_sent_to_another_provider(
     )
 
 
+def test_drop_params_keeps_gemini_slices_sent_to_another_litellm_proxy(respx_mock: respx.MockRouter) -> None:
+    api_base: Final = "http://localhost:12362"
+    _mock_pdf_chat_route(respx_mock, api_base)
+    sliced_file: Final = {
+        **_AUDIO_FILE,
+        "audio_metadata": _AUDIO_SLICE,
+        "document_metadata": {"start_page": 2, "end_page": 3},
+        "video_metadata": {"start_offset": "0s", "end_offset": "10s", "content_layers": ["VISUAL"]},
+    }
+
+    litellm.completion(
+        model="litellm_proxy/my-gemini",
+        messages=[{"role": "user", "content": [_SUMMARIZE_TEXT_PART, {"type": "file", "file": sliced_file}]}],
+        api_base=api_base,
+        api_key="fake_litellm_proxy_key",
+        drop_params=True,
+    )
+
+    assert _sent_messages(respx_mock)[0]["content"][1]["file"] == sliced_file
+
+
 def test_drop_params_keeps_gemini_slices_sent_to_gemini(respx_mock: respx.MockRouter) -> None:
     route: Final = respx_mock.post(
         url__regex=r"https://generativelanguage\.googleapis\.com/[^/]+/models/gemini-4-argon:generateContent.*"
