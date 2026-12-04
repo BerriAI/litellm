@@ -6270,6 +6270,68 @@ async def test_connected_shared_policy_errors_use_the_http_contract(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("setting", [{"allowed_ips": ["192.0.2.1"]}, {"allowed_routes": ["/v1/models"]}])
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("GET", "/connected_apps/me"),
+        ("POST", "/v1/chat/completions"),
+        ("POST", "/mcp-rest/tools/call"),
+        ("POST", "/a2a/selected-agent"),
+    ],
+)
+async def test_connected_admission_enforces_proxy_ip_and_route_before_claim(
+    connected_model_entry, monkeypatch: pytest.MonkeyPatch, setting, method: str, path: str
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError, ConnectedAppBoundary
+    from litellm.proxy.auth.connected_app_oauth import router
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"enable_connected_apps": True, **setting})
+    entry = connected_model_entry
+    request = entry.request(path=path, body={"model": "first"} if method == "POST" else None)
+    app = fastapi.FastAPI()
+    app.include_router(router)
+    app.add_exception_handler(ConnectedAdmissionError, proxy_server.connected_admission_exception_handler)
+    if method == "POST":
+
+        @app.post(path, dependencies=[fastapi.Depends(user_api_key_auth)])
+        async def unexpected_success():
+            pytest.fail("Denied requests must not reach the handler")
+
+    transport = httpx.ASGITransport(app=ConnectedAppBoundary(app, lambda: None))
+    async with httpx.AsyncClient(transport=transport, base_url="http://gateway") as client:
+        response = await client.request(
+            method, path, headers=request.headers, content=await request.body() if method == "POST" else None
+        )
+    assert response.status_code == 403, response.text
+    assert response.json()["error"]["code"] == "gateway_permission_denied"
+    assert response.headers["x-litellm-connected-app-admission"] == "denied"
+    assert response.headers["cache-control"] == "no-store"
+    assert not entry.claims
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("safeguard", ["size", "unsafe_body"])
+async def test_connected_admission_enforces_proxy_request_safeguards_before_claim(
+    connected_model_entry, monkeypatch: pytest.MonkeyPatch, safeguard: str
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError
+
+    body = {"model": "first", "messages": []}
+    if safeguard == "size":
+        monkeypatch.setattr(proxy_server, "premium_user", True)
+        monkeypatch.setattr(proxy_server, "configured_max_request_size_mb", lambda: 0.000001)
+    else:
+        body["model_list"] = []
+    with pytest.raises(ConnectedAdmissionError, match="invalid_request") as denied:
+        await user_api_key_auth(connected_model_entry.request(path="/v1/chat/completions", body=body))
+    assert denied.value.status == 400
+    assert not connected_model_entry.claims
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["renamed", "removed"])
 async def test_connected_entry_does_not_inherit_cached_access_group_rule(
     connected_model_entry, rust_auth_stores: RustAuthStores, change: str

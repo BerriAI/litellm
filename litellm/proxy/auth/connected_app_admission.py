@@ -13,7 +13,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from litellm import BudgetExceededError
 from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import is_str_keyed_dict
 from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAuth
-from litellm.proxy.auth.auth_utils import get_request_route, is_unauthorized_error
+from litellm.proxy.auth.auth_utils import get_request_route, is_unauthorized_error, pre_db_read_auth_checks
 from litellm.proxy.auth.connected_app_oauth import (
     configured_issuer,
     connected_execution_enabled,
@@ -329,6 +329,19 @@ async def admit_connected_request(
     mount: Final = str(request.scope.get("app_root_path", request.scope.get("root_path", ""))).rstrip("/")
     if mount != urlsplit(issuer).path:
         raise InvalidGrant("Request mount does not match the connected Gateway issuer")
+    from litellm.proxy.auth.user_api_key_auth import _read_request_body_deferring_parse_failure
+
+    request_data, _ = (
+        await _read_request_body_deferring_parse_failure(request) if request.method == "POST" else ({}, None)
+    )
+    try:
+        await pre_db_read_auth_checks(request=request, request_data=request_data, route=get_request_route(request))
+    except ValueError as exc:
+        raise ConnectedAdmissionError("invalid_request", 400) from exc
+    except ProxyException as exc:
+        if exc.code == "400":
+            raise ConnectedAdmissionError("invalid_request", 400) from exc
+        raise
     async with repository().transaction(issuance=True) as tx:
         record: Final = await read_access_identity(
             tx, access_token=token, dpop=proofs[0], method=request.method, uri=issuer + get_request_route(request)

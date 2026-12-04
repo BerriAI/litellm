@@ -346,8 +346,8 @@ def resource_error(request: Request, code: str, status: int, challenge: str | No
 async def connected_me(request: Request) -> Response:
     from litellm.proxy.auth.connected_app_admission import (
         ConnectedRoute,
-        ConnectedScopeDenied,
         admit_connected_request,
+        connected_admission_error,
     )
     from litellm.proxy.proxy_server import general_settings_view
 
@@ -378,17 +378,8 @@ async def connected_me(request: Request) -> Response:
             identity["display_name"] = record["display_name"]
         await decision.verify_current()
         return JSONResponse(identity, headers=NO_STORE)
-    except ConnectedScopeDenied as exc:
-        return resource_error(
-            request, "gateway_permission_denied", 403, f'DPoP error="insufficient_scope", scope="{exc.required_scope}"'
-        )
-    except InvalidGrant:
-        return resource_error(request, "reauthorization_required", 401, 'DPoP error="invalid_token", algs="ES256"')
-    except InvalidProof:
-        return resource_error(request, "invalid_dpop_proof", 401, 'DPoP error="invalid_dpop_proof", algs="ES256"')
-    except ConnectedAppPolicyUnavailable:
-        return resource_error(request, "gateway_policy_unavailable", 503)
     except Exception as exc:
-        if PrismaDBExceptionHandler.is_database_outage_in_chain(exc):
-            return resource_error(request, "gateway_policy_unavailable", 503)
+        error: Final = connected_admission_error(exc)
+        if error is not None:
+            return resource_error(request, error.error, error.status, error.challenge)
         raise
