@@ -5023,6 +5023,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/admin/v1/router-profiles/classifier-prompt": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["router_profiles_classifier_prompt"];
+        put?: never;
+        post: operations["router_profiles_classifier_prompt_edited"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/admin/v1/router-profiles/session": {
         parameters: {
             query?: never;
@@ -7307,6 +7323,22 @@ export interface components {
         ClaimBody: {
             domain: string;
             org_id: string;
+        };
+        ClassifierPromptBody: {
+            classification_examples?: string | null;
+            classification_prompt?: string | null;
+            /** @description `legacy`, `agentic`, `chat` or `business`. */
+            classification_rubric?: string | null;
+            /** Format: int32 */
+            context_window_size?: number | null;
+            /** @description An operator-defined tier set; absent for the built-in tiers. */
+            tier_definitions?: Record<string, never>[] | null;
+            /** @description Display names of the built-in tiers, by canonical tier name. */
+            tier_labels?: Record<string, never> | null;
+        };
+        /** @description The system prompt an LLM classifier sends. */
+        ClassifierPromptReply: {
+            system_prompt: string;
         };
         /** @description The body of a registration. */
         ClaudeCodePluginBody: {
@@ -25480,6 +25512,79 @@ export interface operations {
                 };
             };
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    router_profiles_classifier_prompt: {
+        parameters: {
+            query?: {
+                context_window_size?: number;
+                /** @description a JSON object of tier name to display name */
+                tier_labels?: string;
+                classification_rubric?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The system prompt a router with these settings sends to its LLM classifier */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClassifierPromptReply"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    router_profiles_classifier_prompt_edited: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ClassifierPromptBody"];
+            };
+        };
+        responses: {
+            /** @description The system prompt an edited tier set sends; the operator's text travels in the body, never in a URL */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClassifierPromptReply"];
+                };
+            };
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

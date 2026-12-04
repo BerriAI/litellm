@@ -731,6 +731,33 @@ pub struct ClaimBody {
     pub domain: ::std::string::String,
     pub org_id: ::std::string::String,
 }
+#[doc = "`ClassifierPromptBody`"]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug, Default)]
+pub struct ClassifierPromptBody {
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub classification_examples: ::std::option::Option<::std::string::String>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub classification_prompt: ::std::option::Option<::std::string::String>,
+    #[doc = "`legacy`, `agentic`, `chat` or `business`."]
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub classification_rubric: ::std::option::Option<::std::string::String>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub context_window_size: ::std::option::Option<i32>,
+    #[doc = "An operator-defined tier set; absent for the built-in tiers."]
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub tier_definitions: ::std::option::Option<
+        ::std::vec::Vec<::serde_json::Map<::std::string::String, ::serde_json::Value>>,
+    >,
+    #[doc = "Display names of the built-in tiers, by canonical tier name."]
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub tier_labels:
+        ::std::option::Option<::serde_json::Map<::std::string::String, ::serde_json::Value>>,
+}
+#[doc = "The system prompt an LLM classifier sends."]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct ClassifierPromptReply {
+    pub system_prompt: ::std::string::String,
+}
 #[doc = "The body of a registration."]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
 pub struct ClaudeCodePluginBody {

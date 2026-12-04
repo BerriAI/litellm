@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"n!\" FROM budget_adjustments j\n                 JOIN budget_accounts a ON a.id = j.account_id\n                WHERE a.scope_kind = 'agent_session' AND a.scope_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "055f0add3fe1f6dd27ccd718c9be6adcae74089ff81f4d6095dd8023272e93e0"
+}
