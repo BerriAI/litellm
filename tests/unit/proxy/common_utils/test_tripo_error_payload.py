@@ -6,6 +6,7 @@ from starlette.requests import Request
 
 from litellm.proxy._types import ProxyErrorTypes, ProxyException
 from litellm.proxy.proxy_server import openai_exception_handler
+from litellm.types.passthrough_endpoints.pass_through_endpoints import LITELLM_PASS_THROUGH_ENDPOINT_MARKER
 
 _MISSING_KEY: Final = "Authentication Error, No api key passed in."
 _MALFORMED_KEY: Final = "Authentication Error, Malformed API Key passed in. Ensure Key has `Bearer ` prefix."
@@ -25,6 +26,14 @@ def _request(path: str, root_path: str = "") -> Request:
     if root_path:
         scope["root_path"] = root_path
     return Request(scope)
+
+
+def _configured_endpoint_request(path: str) -> Request:
+    def endpoint() -> None:
+        return None
+
+    setattr(endpoint, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, True)
+    return Request({"type": "http", "method": "POST", "path": path, "headers": [], "endpoint": endpoint})
 
 
 def _proxy_error(message: str, error_type: str, code: int) -> ProxyException:
@@ -181,7 +190,7 @@ async def test_proxy_rate_limit_on_tripo_route_uses_tripo_body(path: str) -> Non
 
     assert response is not None
     assert response.status_code == 429
-    assert body["code"] == 9105
+    assert body["code"] == 1007
     assert body["status"] == "error"
     assert body["message"] == detail
     assert body["suggestion"] == "Retry after the limit resets"
@@ -210,3 +219,23 @@ async def test_rate_limit_on_other_routes_and_other_http_errors_on_tripo_keep_th
     assert json.loads(unavailable.body) == {
         "detail": "No Tripo use_in_pass_through deployment configured for cn"
     }
+
+
+@pytest.mark.asyncio
+async def test_operator_configured_route_under_tripo_prefix_keeps_the_proxy_envelope() -> None:
+    from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
+    from litellm.proxy.proxy_server import otlp_http_exception_handler
+
+    denied: Final = await openai_exception_handler(
+        _configured_endpoint_request("/tripo/legacy"),
+        _proxy_error(_MISSING_KEY, ProxyErrorTypes.auth_error, 401),
+    )
+    limited: Final = await otlp_http_exception_handler(
+        _configured_endpoint_request("/tripo/legacy"),
+        ProxyRateLimitError(detail="Rate limit exceeded for api_key: alias."),
+    )
+
+    assert denied.status_code == 401
+    assert json.loads(denied.body)["error"]["message"] == _MISSING_KEY
+    assert limited is not None
+    assert json.loads(limited.body) == {"detail": "Rate limit exceeded for api_key: alias."}

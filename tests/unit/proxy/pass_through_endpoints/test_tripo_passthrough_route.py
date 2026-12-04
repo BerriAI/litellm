@@ -400,7 +400,7 @@ async def test_tripo_route_keeps_proxy_rate_limit_for_the_tripo_body(
     response: Final = await otlp_http_exception_handler(request, caught.value)
     body: Final = json.loads(response.body)
     assert response.status_code == 429
-    assert body["code"] == 9105
+    assert body["code"] == 1007
     assert body["message"].startswith("Rate limit exceeded for api_key: alias.")
     assert body["suggestion"] == "Retry after the limit resets"
     assert response.headers["retry-after"] == "60"
@@ -442,3 +442,117 @@ async def test_other_passthrough_still_wraps_proxy_rate_limit(monkeypatch: pytes
         )
     assert caught.value.type == "throttling_error"
     assert caught.value.code == "429"
+
+
+async def _get_tripo(
+    monkeypatch: pytest.MonkeyPatch, path: str, endpoint: str, token: UserAPIKeyAuth
+) -> tuple[int, dict[str, object], tuple[str, ...]]:
+    import httpx
+    from starlette.requests import Request
+    from starlette.types import Message
+
+    import litellm
+    from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import resolve_pass_through_request_timeout
+    from litellm.proxy.pass_through_endpoints.passthrough_endpoint_router import PassthroughEndpointRouter
+    from litellm.types.llms.custom_http import httpxSpecialProvider
+
+    router: Final = litellm.Router(model_list=[{
+        "model_name": "tripo-test",
+        "litellm_params": {
+            "model": "tripo/task", "custom_llm_provider": "tripo", "api_key": "test-key",
+            "api_base": "https://openapi.tripo3d.ai/v3", "use_in_pass_through": True,
+        },
+    }])
+    forwarded: Final[list[str]] = []  # mutable-ok: records upstream calls
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        forwarded.append(str(request.url))
+        return httpx.Response(200, json={"code": 0, "data": {"balance": 1}}, request=request)
+
+    handler: Final = get_async_httpx_client(
+        httpxSpecialProvider.PassThroughEndpoint,
+        params={"timeout": resolve_pass_through_request_timeout(None)},
+    )
+    client_cache: Final = litellm.in_memory_llm_clients_cache.cache_dict
+    cache_key: Final = next(key for key, value in client_cache.items() if value is handler)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        monkeypatch.setitem(client_cache, cache_key, SimpleNamespace(client=client))
+        response: Final = await endpoints.tripo_proxy_route(
+            endpoint=endpoint,
+            request=Request({
+                "type": "http", "method": "GET", "path": path, "headers": [],
+                "query_string": b"", "scheme": "http", "server": ("test", 80),
+            }, receive=receive),
+            user_api_key_dict=token,
+            credentials_router=PassthroughEndpointRouter(llm_router_getter=lambda: router),
+        )
+    return response.status_code, json.loads(response.body), tuple(forwarded)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ["v3/account/balance", "v3/account/usage/history", "v3/Account/usage"])
+async def test_tripo_account_endpoints_need_a_proxy_admin_key(monkeypatch: pytest.MonkeyPatch, endpoint: str) -> None:
+    from litellm.proxy._types import LitellmUserRoles
+
+    member: Final = await _get_tripo(
+        monkeypatch, f"/tripo/{endpoint}", endpoint, UserAPIKeyAuth(models=["tripo-test"])
+    )
+    admin: Final = await _get_tripo(
+        monkeypatch,
+        f"/tripo/{endpoint}",
+        endpoint,
+        UserAPIKeyAuth(models=["tripo-test"], user_role=LitellmUserRoles.PROXY_ADMIN),
+    )
+
+    assert member[0] == 403
+    assert member[1]["code"] == 9105
+    assert member[2] == ()
+    assert admin[0] == 200
+    assert admin[2] == (f"https://openapi.tripo3d.ai/{endpoint}",)
+
+
+@pytest.mark.asyncio
+async def test_tripo_task_reads_stay_open_to_keys_with_model_access(monkeypatch: pytest.MonkeyPatch) -> None:
+    status_code, _, forwarded = await _get_tripo(
+        monkeypatch, "/tripo/v3/tasks/abc", "v3/tasks/abc", UserAPIKeyAuth(models=["tripo-test"])
+    )
+
+    assert status_code == 200
+    assert forwarded == ("https://openapi.tripo3d.ai/v3/tasks/abc",)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "endpoint",
+    ["v3", "v4/tasks/abc", "v3/../v3/account/balance", "v3/./account/balance", "v3/tasks//abc", "v3/tasks/%2e%2e"],
+)
+async def test_tripo_rejects_paths_outside_the_v3_api(monkeypatch: pytest.MonkeyPatch, endpoint: str) -> None:
+    from litellm.proxy._types import LitellmUserRoles
+
+    status_code, body, forwarded = await _get_tripo(
+        monkeypatch,
+        f"/tripo/{endpoint}",
+        endpoint,
+        UserAPIKeyAuth(models=["tripo-test"], user_role=LitellmUserRoles.PROXY_ADMIN),
+    )
+
+    assert status_code == 400
+    assert body["code"] == 9107
+    assert forwarded == ()
+
+
+@pytest.mark.asyncio
+async def test_tripo_region_without_a_deployment_answers_in_tripo_shape(monkeypatch: pytest.MonkeyPatch) -> None:
+    status_code, body, forwarded = await _get_tripo(
+        monkeypatch, "/cn.tripo/v3/tasks/abc", "v3/tasks/abc", UserAPIKeyAuth(models=["tripo-test"])
+    )
+
+    assert status_code == 503
+    assert body["code"] == 9106
+    assert body["status"] == "error"
+    assert "cn" in str(body["message"])
+    assert forwarded == ()

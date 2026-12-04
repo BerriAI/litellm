@@ -173,6 +173,12 @@ from litellm.proxy.common_utils.token_count_log import (
     logged_provider_token_count,
     rejected_token_count,
 )
+from litellm.proxy.common_utils.tripo_error_payload import (
+    TRIPO_ACCOUNT_NEEDS_ADMIN,
+    TRIPO_INVALID_PATH,
+    tripo_error_response,
+    tripo_proxy_misconfigured,
+)
 from litellm.proxy.pass_through_endpoints.injected_stream_usage import (
     stream_usage_relay,
     without_injected_usage_frames,
@@ -892,6 +898,21 @@ def get_passthrough_endpoint_router() -> PassthroughEndpointRouter:
     return passthrough_endpoint_router
 
 
+def _valid_tripo_path(endpoint: str) -> bool:
+    segments: Final = endpoint.split("/")
+    return (
+        len(segments) >= 2
+        and segments[0] == "v3"
+        and all(part not in ("", ".", "..") for part in segments)
+        and "%" not in endpoint
+        and "\\" not in endpoint
+    )
+
+
+def _tripo_account_path(endpoint: str) -> bool:
+    return endpoint.split("/")[1].lower() == "account"
+
+
 @router.api_route(
     "/tripo/{endpoint:path}",
     methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
@@ -943,9 +964,13 @@ async def tripo_proxy_route(
     region: Final = "cn" if route.startswith("/cn.tripo/") else "global"
     credentials: Final = credentials_router.get_credentials_with_api_base("tripo", region)
     if credentials is None or credentials.api_base is None:
-        raise HTTPException(503, f"No Tripo use_in_pass_through deployment configured for {region}")
+        return tripo_error_response(
+            tripo_proxy_misconfigured(f"No Tripo use_in_pass_through deployment configured for {region}")
+        )
     if not credentials.model_name:
-        raise HTTPException(503, "Tripo deployment must have a model_name for access checks")
+        return tripo_error_response(
+            tripo_proxy_misconfigured("Tripo deployment must have a model_name for access checks")
+        )
     await can_key_call_resolved_model(
         model=credentials.model_name,
         llm_model_list=_proxy_model_list(),
@@ -954,11 +979,13 @@ async def tripo_proxy_route(
     )
     base: Final = httpx.URL(credentials.api_base)
     if base.path.rstrip("/") != "/v3" or base.query or base.fragment:
-        raise HTTPException(503, "Tripo deployment api_base must end in /v3 without a query or fragment")
-    if not endpoint.startswith("v3/") or any(part in ("", ".", "..") for part in endpoint.split("/")):
-        raise HTTPException(400, "Tripo paths must start with v3/ and contain no empty or relative segments")
-    if "%" in endpoint or "\\" in endpoint:
-        raise HTTPException(400, "Invalid Tripo path")
+        return tripo_error_response(
+            tripo_proxy_misconfigured("Tripo deployment api_base must end in /v3 without a query or fragment")
+        )
+    if not _valid_tripo_path(endpoint):
+        return tripo_error_response(TRIPO_INVALID_PATH)
+    if _tripo_account_path(endpoint) and user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+        return tripo_error_response(TRIPO_ACCOUNT_NEEDS_ADMIN)
     target: Final = base.copy_with(path=f"/v3/{endpoint.removeprefix('v3/')}")
     authorization: Final = f"Bearer {credentials.api_key}"
     content_type: Final = request.headers.get("content-type")

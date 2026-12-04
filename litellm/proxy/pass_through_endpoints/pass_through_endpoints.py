@@ -160,7 +160,7 @@ from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitErro
 from litellm.proxy.common_utils.sse_keepalive import (
     wrap_passthrough_sse_bytes_with_keepalive_pings,
 )
-from litellm.proxy.common_utils.tripo_error_payload import is_tripo_pass_through_route
+from litellm.proxy.common_utils.tripo_error_payload import is_builtin_tripo_request
 from litellm.proxy.hooks.parallel_request_limiter_v3 import ResponsesWebSocketClose
 from litellm.proxy.litellm_pre_call_utils import (  # noqa: F401  # legacy module exports
     ROUTER_RESERVED_METADATA_FIELDS,
@@ -1547,7 +1547,7 @@ def _prepare_passthrough_client_body(
 
 
 def _tripo_route_keeps_rate_limit(request: Request, exc: Exception) -> bool:
-    return isinstance(exc, ProxyRateLimitError) and is_tripo_pass_through_route(get_request_route(request))
+    return isinstance(exc, ProxyRateLimitError) and is_builtin_tripo_request(request)
 
 
 def _passthrough_streams(parsed_body: Mapping[str, object], stream: bool | None, body_controls_stream: bool) -> bool:

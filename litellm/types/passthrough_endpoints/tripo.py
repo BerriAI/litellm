@@ -7,8 +7,9 @@ from pydantic import BaseModel, ConfigDict, Field
 TRIPO_COST_MAP_KEY: Final = "tripo/task"
 TRIPO_TERMINAL_STATUSES: Final = frozenset({"success", "failed", "cancelled", "canceled", "banned", "expired"})
 TRIPO_POLLING_INTERVAL: Final = 10.0
+TRIPO_MAX_POLLING_BACKOFF: Final = 60.0
 TRIPO_MAX_POLLING_ATTEMPTS: Final = 180
-TRIPO_MAX_CONSECUTIVE_POLL_FAILURES: Final = 6
+TRIPO_MAX_CONSECUTIVE_POLL_FAILURES: Final = 10
 
 
 class TripoTaskData(BaseModel):

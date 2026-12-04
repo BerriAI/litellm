@@ -172,6 +172,33 @@ async def test_poll_survives_transient_failures_before_the_terminal_status() -> 
 
 
 @pytest.mark.asyncio
+async def test_poll_backs_off_during_an_outage_and_resets_after_a_reply() -> None:
+    waits: Final[list[float]] = []  # mutable-ok: records the poll intervals
+    replies: Final = iter(
+        (
+            *(lambda request: httpx.Response(503, request=request) for _ in range(4)),
+            lambda request: _task_response(request, "running", 5),
+            lambda request: _task_response(request, "success", 30),
+        )
+    )
+
+    async def record(seconds: float) -> None:
+        waits.append(seconds)
+
+    task: Final = await poll_tripo_task(
+        httpx.URL(GLOBAL_SUBMISSION_URL),
+        "Bearer key",
+        "outage-task",
+        _client(lambda request: next(replies)(request))(),
+        sleep=record,
+    )
+
+    assert task is not None
+    assert task.status == "success"
+    assert waits == [20.0, 40.0, 60.0, 60.0, 10.0]
+
+
+@pytest.mark.asyncio
 async def test_poll_gives_up_after_consecutive_failures() -> None:
     calls: Final[list[int]] = []  # mutable-ok: counts upstream calls
 
@@ -245,7 +272,6 @@ async def test_completed_task_bills_the_deployment_price_through_success_callbac
         {"code": 0, "data": {"task_id": "completed-task"}},
         logging,
         datetime(2026, 1, 1),
-        {"model": "tripo/unlisted-test-model"},
         PassThroughEndpointLogging().handle_logging,
         {},
     )
@@ -254,7 +280,7 @@ async def test_completed_task_bills_the_deployment_price_through_success_callbac
     payload: Final = observed.result()
     assert payload["response_cost"] == pytest.approx(expected_cost)
     assert payload["custom_llm_provider"] == "tripo"
-    assert payload["model"] == "tripo/unlisted-test-model"
+    assert payload["model"] == TRIPO_COST_MAP_KEY
     assert logging.model_call_details["response_cost"] == pytest.approx(expected_cost)
 
 
@@ -276,15 +302,14 @@ async def test_status_reads_and_failed_submissions_are_not_billed() -> None:
     task_body: Final = {"code": 0, "data": {"task_id": "t1", "status": "success", "credits_consumed": 20}}
 
     assert not handler.schedule(
-        status_read, task_body, _call_log("read"), datetime(2026, 1, 1), {}, unexpected_dispatch, {}
+        status_read, task_body, _call_log("read"), datetime(2026, 1, 1), unexpected_dispatch, {}
     )
-    assert not handler.schedule(rejected, task_body, _call_log("rej"), datetime(2026, 1, 1), {}, unexpected_dispatch, {})
+    assert not handler.schedule(rejected, task_body, _call_log("rej"), datetime(2026, 1, 1), unexpected_dispatch, {})
     assert not handler.schedule(
         _submission(GLOBAL_SUBMISSION_URL),
         {"code": 1004, "message": "insufficient credits"},
         _call_log("err"),
         datetime(2026, 1, 1),
-        {},
         unexpected_dispatch,
         {},
     )
@@ -326,7 +351,6 @@ async def test_in_flight_polls_wait_together_then_both_bill() -> None:
             {"code": 0, "data": {"task_id": task_id}},
             _call_log(task_id),
             datetime(2026, 1, 1),
-            {},
             record,
             {},
         )

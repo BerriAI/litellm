@@ -1,9 +1,10 @@
 """Tripo-shaped client errors for the native passthrough routes.
 
-The shared gate still raises the proxy exception. Only ``/tripo/`` and
-``/cn.tripo/`` rewrite the response. Codes 9101-9105 are local: Tripo's catalog
-has no budget, blocked-key, expired-key, model-access, or proxy rate-limit code.
-Other routes keep the envelope they already return.
+The shared gate still raises the proxy exception. Only the built-in ``/tripo/`` and
+``/cn.tripo/`` routes rewrite the response, never an operator-configured pass-through
+endpoint under those prefixes. Codes 9101-9107 are local: Tripo's catalog has no budget,
+blocked-key, expired-key, model-access, admin-only, proxy-configuration, or proxy-path code.
+A proxy rate limit reuses Tripo's own 429 code. Other routes keep the envelope they already return.
 """
 
 from collections.abc import Mapping
@@ -17,7 +18,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm.proxy._types import ProxyErrorTypes, ProxyException
-from litellm.proxy.auth.auth_utils import get_request_route
+from litellm.proxy.auth.auth_utils import get_request_route, request_dispatched_to_pass_through_endpoint
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 
 _AUTH_REQUIRED_MESSAGES: Final = (
@@ -31,7 +32,7 @@ _BUDGET_CODE: Final = 9101
 _BLOCKED_CODE: Final = 9102
 _EXPIRED_CODE: Final = 9103
 _MODEL_ACCESS_CODE: Final = 9104
-_RATE_LIMIT_CODE: Final = 9105
+_RATE_LIMIT_CODE: Final = 1007
 _BUDGET_SUGGESTION: Final = "Check the configured budget"
 _BLOCKED_SUGGESTION: Final = "Unblock the key or use a different key"
 _EXPIRED_SUGGESTION: Final = "Use a key that has not expired"
@@ -85,10 +86,37 @@ _MALFORMED_BODY: Final = _TripoClientFault(
     message="The request body is malformed",
     suggestion="Refer to the API documentation for request schema",
 )
+TRIPO_ACCOUNT_NEEDS_ADMIN: Final = _TripoClientFault(
+    http_status=status.HTTP_403_FORBIDDEN,
+    code=9105,
+    message="Tripo account endpoints need a proxy admin key",
+    suggestion="Ask a proxy admin for account balance and usage",
+)
+TRIPO_INVALID_PATH: Final = _TripoClientFault(
+    http_status=status.HTTP_400_BAD_REQUEST,
+    code=9107,
+    message="Tripo paths must start with v3/ and contain no empty, relative, or encoded segments",
+    suggestion="Call a path from the Tripo v3 API reference",
+)
+
+
+def tripo_proxy_misconfigured(message: str) -> _TripoClientFault:
+    return _TripoClientFault(
+        http_status=status.HTTP_503_SERVICE_UNAVAILABLE,
+        code=9106,
+        message=message,
+        suggestion="Ask a proxy admin to check the Tripo deployment",
+    )
 
 
 def is_tripo_pass_through_route(route: str) -> bool:
     return route.startswith(("/tripo/", "/cn.tripo/"))
+
+
+def is_builtin_tripo_request(request: Request) -> bool:
+    return is_tripo_pass_through_route(get_request_route(request)) and not request_dispatched_to_pass_through_endpoint(
+        request
+    )
 
 
 def tripo_error_content(fault: _TripoClientFault, request_id: str) -> TripoErrorContent:
@@ -110,11 +138,11 @@ def tripo_error_response(fault: _TripoClientFault, headers: Mapping[str, str] | 
 
 
 def uses_tripo_error_envelope(request: Request, exc: ProxyException) -> bool:
-    return is_tripo_pass_through_route(get_request_route(request)) and _fault_for_proxy_exception(exc) is not None
+    return is_builtin_tripo_request(request) and _fault_for_proxy_exception(exc) is not None
 
 
 def uses_tripo_rate_limit_envelope(request: Request, exc: StarletteHTTPException) -> bool:
-    return isinstance(exc, ProxyRateLimitError) and is_tripo_pass_through_route(get_request_route(request))
+    return isinstance(exc, ProxyRateLimitError) and is_builtin_tripo_request(request)
 
 
 def tripo_rate_limit_json_response(request: Request, exc: StarletteHTTPException) -> JSONResponse:

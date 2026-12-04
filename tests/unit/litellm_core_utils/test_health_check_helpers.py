@@ -2239,3 +2239,20 @@ async def test_calls_after_a_health_check_still_use_the_global_model_fallbacks(
     response: Final = await litellm.acompletion(**deployment, messages=[{"role": "user", "content": "hi"}])
 
     assert response.choices[0].message.content == "ok"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "code", "healthy"),
+    [(200, 0, True), (401, 1002, False), (200, 1002, False)],
+)
+async def test_ahealth_check_probes_a_tripo_deployment_with_its_key(status: int, code: int, healthy: bool) -> None:
+    with recording_service() as server:
+        server.default_response = ResponseSpec(body={"code": code, "data": {"balance": 10}}, status=status)
+        result: Final = await ahealth_check(
+            {"model": "tripo/task", "api_key": "tripo-key", "api_base": f"{server.base_url}/v3"}
+        )
+
+        assert ("error" not in result) is healthy, result
+        assert [(sent.method, sent.path) for sent in server.requests] == [("GET", "/v3/account/balance")]
+        assert server.requests[0].headers["authorization"] == "Bearer tripo-key"

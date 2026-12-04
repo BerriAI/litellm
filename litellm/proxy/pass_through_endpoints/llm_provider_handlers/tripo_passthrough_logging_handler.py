@@ -21,6 +21,7 @@ from litellm.types.passthrough_endpoints.tripo import (
     TRIPO_COST_MAP_KEY,
     TRIPO_MAX_CONSECUTIVE_POLL_FAILURES,
     TRIPO_MAX_POLLING_ATTEMPTS,
+    TRIPO_MAX_POLLING_BACKOFF,
     TRIPO_POLLING_INTERVAL,
     TRIPO_TERMINAL_STATUSES,
     TripoResponse,
@@ -102,7 +103,7 @@ async def poll_tripo_task(
     consecutive_failures = 0  # rebind-ok: poll-loop state
     for attempt in range(max_attempts):
         if attempt:
-            await sleep(TRIPO_POLLING_INTERVAL)
+            await sleep(min(TRIPO_POLLING_INTERVAL * 2.0**consecutive_failures, TRIPO_MAX_POLLING_BACKOFF))
         task = await _fetch_tripo_task(client, target, authorization, task_id)
         if task is not None and task.status in TRIPO_TERMINAL_STATUSES:
             return task
@@ -134,7 +135,6 @@ class TripoPassthroughLoggingHandler:
         response_body: object,
         logging_obj: LiteLLMLoggingObj,
         start_time: datetime,
-        request_body: Mapping[str, object],
         dispatch: PassThroughLogDispatch,
         kwargs: Mapping[str, object],
     ) -> bool:
@@ -143,13 +143,12 @@ class TripoPassthroughLoggingHandler:
         task: Final = submitted_tripo_task(response_body)
         if task is None or task.task_id is None:
             return False
-        model: Final = request_body.get("model")
         pending: Final = asyncio.create_task(
             self._poll_and_log(
                 response.request.url,
                 next(iter(response.request.headers.get_list("authorization")), ""),
                 task.task_id,
-                model if isinstance(model, str) else TRIPO_COST_MAP_KEY,
+                TRIPO_COST_MAP_KEY,
                 logging_obj,
                 start_time,
                 dispatch,

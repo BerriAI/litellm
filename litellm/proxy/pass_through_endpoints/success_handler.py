@@ -1102,7 +1102,6 @@ class PassThroughEndpointLogging:
                 response_body=response_body,
                 logging_obj=logging_obj,
                 start_time=start_time,
-                request_body=request_body,
                 dispatch=self._log_dispatch,
                 kwargs=kwargs,
             )

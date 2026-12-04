@@ -3964,7 +3964,8 @@
     "tripo/task": {
         "cost_per_credit": 0.01,
         "litellm_provider": "tripo",
-        "mode": "3d_generation"
+        "mode": "3d_generation",
+        "source": "https://developers.tripo3d.ai/en/docs/billing"
     },
     "assemblyai/best": {
         "input_cost_per_second": 3.333e-05,
