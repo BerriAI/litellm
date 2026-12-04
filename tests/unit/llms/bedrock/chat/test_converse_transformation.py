@@ -1884,10 +1884,12 @@ def _signed_redacted_content(provider: str) -> str:
     return base64.b64encode(b"rsn_" + token.encode()).decode()
 
 
-# Synthetic stand-ins shaped like the redactedContent GPT and Ergo returned on Converse in us-east-1 on 2026-12-03:
-# base64 of "rsn_" and a JWS whose signer certificate lists providers ["oai"] on GPT and ["amazon"] on Ergo
+# Synthetic stand-ins shaped like the redactedContent GPT, Ergo and Grok returned on Converse in us-east-1 on
+# 2026-12-03 and 2026-12-04: base64 of "rsn_" and a JWS whose signer certificate lists providers ["oai"] on GPT,
+# ["amazon"] on Ergo and ["xai"] on Grok
 _GPT_REDACTED_CONTENT: Final = _signed_redacted_content("oai")
 _ERGO_REDACTED_CONTENT: Final = _signed_redacted_content("amazon")
+_GROK_REDACTED_CONTENT: Final = _signed_redacted_content("xai")
 _UNSIGNED_RSN_REDACTED_CONTENT: Final = base64.b64encode(b"rsn_" + base64.b64encode(b"no signer")).decode()
 _CLAUDE_REDACTED_CONTENT: Final = base64.b64encode(
     b"EmwKAhgBEgy3va3pzix/LafPsn4aDFIT2Xlxh0L5L8rLVyIwxtE3rAFBa8cr3qpP"
@@ -1916,6 +1918,18 @@ _CLAUDE_REDACTED_CONTENT: Final = base64.b64encode(
         ("us.amazon.ergo-1.0", {}, _ERGO_REDACTED_CONTENT, True),
         ("converse/global.amazon.ergo-1.0", {}, _ERGO_REDACTED_CONTENT, True),
         (_APPLICATION_PROFILE_ARN, {"base_model": "us.amazon.ergo-1.0"}, _ERGO_REDACTED_CONTENT, True),
+        ("arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.openai.gpt-6-luna", {}, _GPT_REDACTED_CONTENT, True),
+        (
+            "converse/arn:aws:bedrock:us-east-1:123456789012:inference-profile/global.amazon.ergo-1.0",
+            {"base_model": "us.amazon.ergo-1.0"},
+            _ERGO_REDACTED_CONTENT,
+            True,
+        ),
+        ("us.xai.grok-4.7", {}, _GROK_REDACTED_CONTENT, True),
+        ("converse/global.xai.grok-4.6", {}, _GROK_REDACTED_CONTENT, True),
+        (_APPLICATION_PROFILE_ARN, {"base_model": "us.xai.grok-4.7"}, _GROK_REDACTED_CONTENT, True),
+        ("converse/in.openai.gpt-5.6-luna", {}, _GPT_REDACTED_CONTENT, True),
+        ("arn:aws:bedrock:us-east-1::foundation-model/openai.gpt-6-luna", {}, _GPT_REDACTED_CONTENT, True),
         ("openai.gpt-oss-120b-1:0", {}, _GPT_REDACTED_CONTENT, False),
         ("us.xai.grok-4.7", {}, _GPT_REDACTED_CONTENT, False),
         ("us.xai.grok-4.7", {}, _ERGO_REDACTED_CONTENT, False),
@@ -1964,12 +1978,16 @@ async def test_transform_request_replays_signed_redacted_reasoning_exactly_as_co
         ("us.amazon.ergo-1.0", _CLAUDE_REDACTED_CONTENT),
         ("us.anthropic.claude-sonnet-4-5-20250929-v1:0", _GPT_REDACTED_CONTENT),
         ("us.anthropic.claude-sonnet-4-5-20250929-v1:0", _ERGO_REDACTED_CONTENT),
+        ("us.openai.gpt-6-luna", _GROK_REDACTED_CONTENT),
+        ("us.amazon.ergo-1.0", _GROK_REDACTED_CONTENT),
+        ("us.anthropic.claude-sonnet-4-5-20250929-v1:0", _GROK_REDACTED_CONTENT),
+        ("us.xai.grok-4.7", _CLAUDE_REDACTED_CONTENT),
     ],
 )
 async def test_transform_request_drops_redacted_reasoning_another_model_family_returned(
     use_async: bool, model: str, redacted_content: str
 ):
-    """Claude, GPT and Ergo on Converse 400 on redactedContent another family returned, so each gets only its own."""
+    """Claude, GPT, Ergo and Grok on Converse 400 on redactedContent another family returned, so each gets only its own."""
     config: Final = AmazonConverseConfig()
     returned_blocks: Final = config._transform_thinking_blocks([{"redactedContent": redacted_content}])
     messages: Final = [
@@ -1984,6 +2002,29 @@ async def test_transform_request_drops_redacted_reasoning_another_model_family_r
     )
 
     assert request["messages"][1] == {"role": "assistant", "content": [{"text": "hello"}]}
+
+
+def test_transform_request_warns_when_it_drops_signed_redacted_reasoning_it_cannot_read(
+    caplog: pytest.LogCaptureFixture,
+):
+    config: Final = AmazonConverseConfig()
+    messages: Final = [
+        {"role": "user", "content": "hi"},
+        {
+            "role": "assistant",
+            "content": "hello",
+            "thinking_blocks": config._transform_thinking_blocks([{"redactedContent": _UNSIGNED_RSN_REDACTED_CONTENT}]),
+        },
+        {"role": "user", "content": "again"},
+    ]
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        request: Final = config._transform_request(
+            model="us.openai.gpt-6-luna", messages=messages, optional_params={}, litellm_params={}
+        )
+
+    assert request["messages"][1] == {"role": "assistant", "content": [{"text": "hello"}]}
+    assert any("signer could not be read" in record.getMessage() for record in caplog.records)
 
 
 def test_transform_request_drops_lookaround_regex_around_pre_formatted_tool_blocks():

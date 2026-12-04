@@ -7,6 +7,7 @@ from typing import Final, cast  # noqa: TID251  # Existing casts retained unchan
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
+from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.llms.openai import (
     ChatCompletionReasoningItem,
@@ -259,8 +260,8 @@ def converse_redacted_reasoning_signers(data: str) -> frozenset[str]:
     """Who signed the `redactedContent` a non-Claude model returned on Converse.
 
     It is `rsn_` and a compact JWS whose header carries the signer's certificate, itself a compact JWS whose
-    payload lists `providers`: `oai` on OpenAI GPT and `amazon` on Ergo (us-east-1, 2026-12-03). Anything that
-    does not parse that way has no signer.
+    payload lists `providers`: `oai` on OpenAI GPT, `amazon` on Ergo and `xai` on Grok (us-east-1, 2026-12-03 and
+    2026-12-04). Anything that does not parse that way has no signer.
     """
     token: Final = _signed_reasoning_token(data)
     if token is None:
@@ -269,6 +270,9 @@ def converse_redacted_reasoning_signers(data: str) -> frozenset[str]:
         header: Final = _SignedReasoningHeader.model_validate_json(_jws_segment(token, 0))
         claims: Final = _SignerCertificateClaims.model_validate_json(_jws_segment(header.certificate, 1))
     except (ValueError, IndexError):
+        verbose_logger.warning(
+            "Bedrock Converse returned signed redactedContent whose signer could not be read, so it is not replayed"
+        )
         return frozenset()
     return frozenset(claims.providers)
 
