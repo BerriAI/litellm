@@ -25,8 +25,8 @@ const JSON: &str = "application/json";
 const EVENT_STREAM: &str = "text/event-stream";
 const DEFAULT_RETRY_AFTER: &str = "retry-after";
 
-/// The `provider_code` of an error answer: its status and body.
-pub type CodeOf = fn(u16, &[u8]) -> Option<String>;
+/// The `provider_code` of an error answer: its status, headers and body.
+pub type CodeOf = fn(u16, &HeaderMap, &[u8]) -> Option<String>;
 
 pub struct Outbound {
     transport: Transport,
@@ -88,12 +88,36 @@ impl Sender {
         headers.insert(CONTENT_TYPE, HeaderValue::from_static(JSON));
         let accept = if streaming { EVENT_STREAM } else { JSON };
         headers.insert(ACCEPT, HeaderValue::from_static(accept));
+        self.request(d, route, Method::POST, url, headers, body)
+    }
+
+    /// A request of any method; `headers` carry every header the vendor needs, content type and
+    /// accept included.
+    pub fn request(
+        &self,
+        d: &DeploymentView<'_>,
+        route: PodRoute<'_>,
+        method: Method,
+        url: &Url,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> Result<Outbound, UpstreamError> {
         let mut request = http::Request::builder()
-            .method(Method::POST)
+            .method(method)
             .uri(url.as_str())
             .body(body)
             .map_err(|_| refused(UpstreamErrorClass::Server))?;
         *request.headers_mut() = headers;
+        self.wrap(d, route, request)
+    }
+
+    /// A request the adapter built and signed itself, bound to its `Transport`.
+    pub fn wrap(
+        &self,
+        d: &DeploymentView<'_>,
+        route: PodRoute<'_>,
+        request: http::Request<Bytes>,
+    ) -> Result<Outbound, UpstreamError> {
         let transport = Transport::new(self.http.clone(), self.global_policy.clone(), d, route)?;
         Ok(Outbound { transport, request })
     }
@@ -114,7 +138,7 @@ impl Sender {
         Err(UpstreamError {
             class,
             status: Some(status),
-            provider_code: (self.code_of)(status, &body),
+            provider_code: (self.code_of)(status, &headers, &body),
             retry_after: retry_after(&headers, &[DEFAULT_RETRY_AFTER], self.clock.now()),
             sent: true,
         })
@@ -128,14 +152,29 @@ impl Sender {
         budget: Instant,
         max_bytes: usize,
     ) -> Result<Bytes, UpstreamError> {
+        self.exchange_with_headers(out, timeouts, budget, max_bytes)
+            .await
+            .map(|(_, body)| body)
+    }
+
+    /// Like `exchange`, with the response headers.
+    pub async fn exchange_with_headers(
+        &self,
+        out: Outbound,
+        timeouts: &Timeouts,
+        budget: Instant,
+        max_bytes: usize,
+    ) -> Result<(HeaderMap, Bytes), UpstreamError> {
         let deadline = attempt_deadline(Instant::now(), timeouts.total_non_stream, budget);
         let attempt = async {
             let sent = out.transport.send(out.request, timeouts).await?;
             let response = self.success(sent.response).await?;
-            response
+            let headers = response.headers.clone();
+            let body = response
                 .bytes_limited(max_bytes)
                 .await
-                .map_err(|err| after_send(&err))
+                .map_err(|err| after_send(&err))?;
+            Ok((headers, body))
         };
         complete_by(attempt, deadline).await
     }

@@ -105,15 +105,18 @@ pub struct BedrockAdapter {
     /// Places the `anthropic-beta` values of a Claude call (design §8.23.19); without a catalog
     /// no beta is sent.
     pub(crate) betas: Arc<dyn BetaPlacements>,
+    pub(crate) sender: Arc<litellm_infra_providers_core::send::Sender>,
 }
 
 impl BedrockAdapter {
     pub fn new(deps: BedrockDeps) -> Result<BedrockAdapter, BuildError> {
         let responses = Arc::new(responses::build(&deps)?);
+        let sender = Arc::new(crate::transport::sender(&deps));
         Ok(BedrockAdapter {
             deps,
             responses,
             betas: Arc::new(NoBetaPlacements),
+            sender,
         })
     }
 

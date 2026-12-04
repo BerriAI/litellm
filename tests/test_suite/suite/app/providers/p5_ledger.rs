@@ -9,7 +9,7 @@ use litellm_infra_providers_compat::validate::SpecSet;
 use litellm_infra_tokenizer::builtin_names;
 
 const TOTAL: usize = 215;
-const SPECS_IN_COMPAT: usize = 158;
+const SPECS_IN_COMPAT: usize = 159;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Row {
@@ -197,19 +197,7 @@ fn compat_crate_spec_count_matches_the_ledger() {
     for row in &rows {
         *by_crate.entry(row.krate.as_str()).or_default() += 1;
     }
-    let chat_specs: Vec<&str> = rows
-        .iter()
-        .filter(|row| !row.note.is_empty())
-        .map(|row| {
-            assert_eq!(row.krate, "infra-providers-media", "{}", row.id);
-            row.id.as_str()
-        })
-        .collect();
-    assert_eq!(chat_specs, ["assemblyai"]);
-    assert_eq!(
-        by_crate["infra-providers-compat"] + chat_specs.len(),
-        SPECS_IN_COMPAT
-    );
+    assert_eq!(by_crate["infra-providers-compat"], SPECS_IN_COMPAT);
 }
 
 #[test]
@@ -245,6 +233,7 @@ fn implemented_native_rows_are_exactly_the_adapters_the_crates_register() {
         litellm_infra_providers_native::watsonx::TEXT_PROVIDER_ID,
         litellm_infra_providers_native::gigachat::PROVIDER_ID,
         litellm_infra_providers_native::reducto::PROVIDER_ID,
+        litellm_infra_providers_media::riva::PROVIDER_ID,
         litellm_infra_providers_aws::SAGEMAKER_CHAT_ID,
         litellm_infra_providers_aws::SAGEMAKER_NOVA_ID,
     ]);

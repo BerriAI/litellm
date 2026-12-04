@@ -1,0 +1,46 @@
+# Soniox asynchronous speech to text [实现期回写 2026-12-04，按 Python 参考，待用户复核]. Evidence: litellm/llms/soniox (reference gateway, read 2026-12-04, not recorded), no vendor page was read. One transcription is five dependent calls under the Bearer key on the deployment's host: POST /v1/files (the audio, streamed, never buffered), POST /v1/transcriptions with the model, the file id and the options, GET /v1/transcriptions/{id} until its status is completed (an error status fails the call), GET /v1/transcriptions/{id}/transcript, then DELETE of the transcription and the file whatever the outcome. The answer is the tokens rendered as text (speaker and language tags, or SRT and WebVTT cues for those response formats), the job's audio duration, the one language every token agrees on, and the tokens as words for verbose_json. Sent options are language (as language_hints when no hints are given), language_hints, language_hints_strict, enable_language_identification, enable_speaker_diarization, context, translation and client_reference_id, decoded from form strings as the reference does. The reference's audio_url and file_id (a file id names a file of the shared account), webhook options (the upstream would call a caller-chosen address under the shared account), polling and cleanup options (the engine's poll window and cleanup are fixed), prompt, temperature, granularities, streaming and every other option are refused, and so is a realtime model (stt-rt-*, a websocket on another host, not declared). The catalog prices the audio seconds on the input and output sides, so the seconds are bounded and settled as both.
+schema_version = 1
+id = "soniox"
+display_name = "Soniox"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://api.soniox.com"
+base_url_override = "deployment"
+
+[endpoint.paths]
+audio_transcriptions = "/v1/transcriptions"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+unreadable = "estimated"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "none"
+file_input = "unbounded"
+
+[services.audio_transcription]
+units = "seconds"
+native = "soniox_transcription"
+
+[capabilities]
+tools = false

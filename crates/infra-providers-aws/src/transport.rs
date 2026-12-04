@@ -1,6 +1,7 @@
 //! Sending a Bedrock request: the runtime endpoint of the deployment, the signing region, SigV4
 //! or bearer authorization, failure classification and the deadlines of one attempt.
 
+use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
 use bytes::Bytes;
@@ -10,12 +11,12 @@ use http::header::{ACCEPT, CONTENT_TYPE};
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
 use litellm_domain::router::{Timeouts, UpstreamErrorClass};
 use litellm_infra_cloud_auth::aws::is_valid_region;
-use litellm_infra_http::{HttpError, OutboundResponse};
-use litellm_infra_providers_core::deadline::{attempt_deadline, complete_by, stream_by};
-use litellm_infra_providers_core::error::{ErrorRule, classify, transport_error};
-use litellm_infra_providers_core::retry_after::retry_after;
+use litellm_infra_providers_core::deadline::stream_by;
+use litellm_infra_providers_core::error::ErrorRule;
+pub(crate) use litellm_infra_providers_core::send::Outbound;
+use litellm_infra_providers_core::send::Sender;
 use litellm_infra_providers_core::stream::aws_event_frames;
-use litellm_infra_providers_core::transport::{PodRoute, Transport};
+use litellm_infra_providers_core::transport::PodRoute;
 use litellm_ports::provider::{
     Call, DeploymentView, ResolvedCredentials, StreamItem, UpstreamError,
 };
@@ -23,7 +24,7 @@ use url::Url;
 
 use crate::decider::runtime_arn_region;
 use crate::event_stream::{Dialect, events};
-use crate::{BedrockAdapter, refused};
+use crate::{BedrockAdapter, BedrockDeps, refused};
 
 /// The SigV4 service name of Bedrock Runtime.
 pub const SERVICE: &str = "bedrock";
@@ -31,8 +32,6 @@ pub const SERVICE: &str = "bedrock";
 pub const PARAM_REGION: &str = "region";
 /// Largest non-streaming response body read.
 pub const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
-/// Largest error body read for classification.
-pub const MAX_ERROR_BYTES: usize = 64 * 1024;
 const MAX_ERROR_TYPE_BYTES: usize = 128;
 const JSON: &str = "application/json";
 pub(crate) const ACCEPT_JSON: &str = JSON;
@@ -99,11 +98,6 @@ pub(crate) struct Wire {
     pub(crate) target: Option<&'static str>,
     /// Headers the adapter sets before the request is signed, so the signature covers them.
     pub(crate) extra_headers: Vec<(HeaderName, HeaderValue)>,
-}
-
-pub(crate) struct Outbound {
-    transport: Transport,
-    request: http::Request<Bytes>,
 }
 
 /// The AWS service whose official hosts a deployment's endpoint may name. A request is signed
@@ -236,7 +230,7 @@ fn error_rules() -> Vec<ErrorRule> {
 }
 
 /// The error type Bedrock names in `x-amzn-errortype` (`ThrottlingException:http://...`).
-fn provider_code(headers: &HeaderMap) -> Option<String> {
+fn provider_code(_status: u16, headers: &HeaderMap, _body: &[u8]) -> Option<String> {
     let value = headers.get(ERROR_TYPE_HEADER)?.to_str().ok()?;
     let name = value.split(':').next()?;
     (!name.is_empty()
@@ -245,11 +239,15 @@ fn provider_code(headers: &HeaderMap) -> Option<String> {
     .then(|| name.to_owned())
 }
 
-fn after_send(err: &HttpError) -> UpstreamError {
-    UpstreamError {
-        sent: true,
-        ..transport_error(err)
-    }
+/// The sender of every Bedrock request: Bedrock's error rules and its error type header.
+pub(crate) fn sender(deps: &BedrockDeps) -> Sender {
+    Sender::new(
+        deps.http.clone(),
+        deps.global_policy.clone(),
+        Arc::clone(&deps.clock),
+        error_rules(),
+        provider_code,
+    )
 }
 
 impl BedrockAdapter {
@@ -332,13 +330,8 @@ impl BedrockAdapter {
         }
         self.authorize(&mut request, attempt, service, model)
             .await?;
-        let transport = Transport::new(
-            self.deps.http.clone(),
-            self.deps.global_policy.clone(),
-            attempt.deployment,
-            attempt.route,
-        )?;
-        Ok(Outbound { transport, request })
+        self.sender
+            .wrap(attempt.deployment, attempt.route, request)
     }
 
     async fn authorize(
@@ -386,28 +379,6 @@ impl BedrockAdapter {
         }
     }
 
-    /// The response when its status is 2xx, else its classified failure.
-    async fn success(&self, response: OutboundResponse) -> Result<OutboundResponse, UpstreamError> {
-        if response.status.is_success() {
-            return Ok(response);
-        }
-        let status = response.status.as_u16();
-        let headers = response.headers.clone();
-        let body = response
-            .bytes_limited(MAX_ERROR_BYTES)
-            .await
-            .unwrap_or_default();
-        let class = classify(status, &body, &error_rules());
-        tracing::debug!(status, class = class.name(), "bedrock_upstream_error");
-        Err(UpstreamError {
-            class,
-            status: Some(status),
-            provider_code: provider_code(&headers),
-            retry_after: retry_after(&headers, &["retry-after"], self.deps.clock.now()),
-            sent: true,
-        })
-    }
-
     /// One non-streaming exchange within `total_non_stream`: the body of a 2xx response.
     pub(crate) async fn exchange(
         &self,
@@ -427,23 +398,9 @@ impl BedrockAdapter {
         attempt: &Attempt<'_>,
         max_bytes: usize,
     ) -> Result<(HeaderMap, Bytes), UpstreamError> {
-        let timeouts = attempt.timeouts;
-        let deadline = attempt_deadline(
-            Instant::now(),
-            timeouts.total_non_stream,
-            attempt.request_budget,
-        );
-        let exchange = async {
-            let sent = out.transport.send(out.request, &timeouts).await?;
-            let response = self.success(sent.response).await?;
-            let headers = response.headers.clone();
-            let body = response
-                .bytes_limited(max_bytes)
-                .await
-                .map_err(|err| after_send(&err))?;
-            Ok((headers, body))
-        };
-        complete_by(exchange, deadline).await
+        self.sender
+            .exchange_with_headers(out, &attempt.timeouts, attempt.request_budget, max_bytes)
+            .await
     }
 
     /// The items of an event-stream response: the stream opens within `ttft`, the first content
@@ -456,12 +413,10 @@ impl BedrockAdapter {
     ) -> Result<BoxStream<'static, Result<StreamItem<D::Chunk>, UpstreamError>>, UpstreamError>
     {
         let timeouts = attempt.timeouts;
-        let first_by = attempt_deadline(Instant::now(), timeouts.ttft, attempt.request_budget);
-        let opened = async {
-            let sent = out.transport.send(out.request, &timeouts).await?;
-            self.success(sent.response).await
-        };
-        let response = complete_by(opened, first_by).await?;
+        let (response, first_by) = self
+            .sender
+            .open(out, &timeouts, attempt.request_budget)
+            .await?;
         let frames = aws_event_frames(response.into_stream()).boxed();
         Ok(stream_by(
             events(frames, dialect),

@@ -57,6 +57,16 @@ fn cohere_deps() -> CohereDeps {
     }
 }
 
+fn riva_deps() -> litellm_infra_providers_media::riva::RivaDeps {
+    litellm_infra_providers_media::riva::RivaDeps {
+        resolver: Arc::new(litellm_infra_http::SystemResolver),
+        global_policy: loopback(),
+        proxy_required: false,
+        prices: Arc::new(RealCatalog),
+        clock: Arc::new(FixedClock),
+    }
+}
+
 fn rest_deps() -> RestDeps {
     RestDeps {
         http: http(),
@@ -133,6 +143,7 @@ fn every_family(specs: &SpecSet) -> Vec<ProviderPorts> {
     };
     [
         litellm_infra_providers_native::all(ollama_deps(), cohere_deps(), rest_deps()),
+        litellm_infra_providers_media::all(riva_deps()),
         litellm_infra_providers_agents::all(agents_deps()),
         litellm_infra_providers_anthropic::all(anthropic, skills),
         litellm_infra_providers_openai::all(&deps, openai).unwrap(),
@@ -172,6 +183,7 @@ fn the_family_crates_register_every_native_provider_and_every_compat_spec() {
         litellm_infra_providers_native::watsonx::PROVIDER_ID,
         litellm_infra_providers_native::watsonx::TEXT_PROVIDER_ID,
         litellm_infra_providers_native::gigachat::PROVIDER_ID,
+        litellm_infra_providers_media::riva::PROVIDER_ID,
         litellm_infra_providers_anthropic::PROVIDER_ID,
         litellm_infra_providers_openai::OPENAI_ID,
         litellm_infra_providers_openai::AZURE_ID,

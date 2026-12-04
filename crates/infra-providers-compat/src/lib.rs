@@ -124,6 +124,8 @@ pub const BUILTIN_SPECS: &[(&str, &str)] = &[
     ("huggingface", include_str!("../specs/huggingface.toml")),
     ("ragflow", include_str!("../specs/ragflow.toml")),
     ("openrouter", include_str!("../specs/openrouter.toml")),
+    ("opencode_go", include_str!("../specs/opencode_go.toml")),
+    ("assemblyai", include_str!("../specs/assemblyai.toml")),
     (
         "vercel_ai_gateway",
         include_str!("../specs/vercel_ai_gateway.toml"),
@@ -185,6 +187,7 @@ pub const BUILTIN_SPECS: &[(&str, &str)] = &[
     ("fal_ai", include_str!("../specs/fal_ai.toml")),
     ("runwayml", include_str!("../specs/runwayml.toml")),
     ("deepgram", include_str!("../specs/deepgram.toml")),
+    ("soniox", include_str!("../specs/soniox.toml")),
     ("elevenlabs", include_str!("../specs/elevenlabs.toml")),
     ("azure_speech", include_str!("../specs/azure_speech.toml")),
     ("topaz", include_str!("../specs/topaz.toml")),

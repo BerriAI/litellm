@@ -13,6 +13,8 @@ base_url_override = "deployment"
 
 [endpoint.paths]
 chat = "/chat/completions"
+image_generations = "/wand/si-image/generation"
+image_edits = "/wand/si-image/generation"
 
 [auth]
 kind = "header"
@@ -64,3 +66,15 @@ tools = true
 [capabilities.unknown_model]
 reasoning = true
 function_calling = true
+
+# Image generation (write-back 2026-12-04 from litellm/llms/tencent/image_generation/transformation.py): POST
+# {base}/wand/si-image/generation, one image per request, answered OpenAI shaped with `tokenhub_usage.total_tokens`
+# billed as image output tokens (the catalog prices seedream per image token and per image; an answer without
+# tokens is billed per image). Image edit (write-back 2026-12-04 from litellm/llms/tencent/image_edit) posts to the same URL with `images`, the uploaded images read whole (at most 32 MiB in all, a byte more is refused, never cut) as data URLs; vendor fields beyond the canonical edit are refused.
+[services.images_generate]
+units = "count"
+native = "tencent_images"
+
+[services.images_edit]
+units = "count"
+native = "tencent_image_edit"

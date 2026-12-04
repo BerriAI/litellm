@@ -40,12 +40,12 @@ use litellm_domain::cost::catalog::Capabilities as CatalogCapabilities;
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::router::{Timeouts, UpstreamErrorClass};
 use litellm_domain::usage::Usage;
-use litellm_infra_http::{HttpClients, OutboundResponse, UrlPolicy};
-use litellm_infra_providers_core::deadline::{attempt_deadline, complete_by, stream_by};
-use litellm_infra_providers_core::error::{classify, transport_error};
-use litellm_infra_providers_core::retry_after::retry_after;
+use litellm_infra_http::{HttpClients, UrlPolicy};
+use litellm_infra_providers_core::deadline::stream_by;
+use litellm_infra_providers_core::error::classify;
+use litellm_infra_providers_core::send::{self, Outbound};
 use litellm_infra_providers_core::stream::{Frame, sse_frames};
-use litellm_infra_providers_core::transport::{PodRoute, Transport};
+use litellm_infra_providers_core::transport::PodRoute;
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::media::{MediaBody, bound_inputs};
 use litellm_ports::provider::{
@@ -63,8 +63,6 @@ const REASONING: &str = "reasoning";
 const REASONING_OFF: &str = "none";
 /// Largest non-streaming response body read.
 pub const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
-/// Largest error body read for classification.
-pub const MAX_ERROR_BYTES: usize = 64 * 1024;
 const MAX_PROVIDER_CODE_BYTES: usize = 64;
 
 /// What every adapter of one gateway shares.
@@ -205,11 +203,6 @@ impl<'a> Attempt<'a> {
     }
 }
 
-pub(crate) struct Outbound {
-    transport: Transport,
-    request: http::Request<Bytes>,
-}
-
 /// The status of a body the upstream sent in place of an answer: Google's `error.code`, else a
 /// `5xx`.
 fn error_status(error: &Value) -> u16 {
@@ -257,14 +250,31 @@ fn error_object(body: &[u8]) -> Option<Value> {
     object.get("error").cloned()
 }
 
+/// The `provider_code` of an error answer: Google's `status` token, else `model_not_found` for a
+/// 404.
+fn provider_code(status: u16, _headers: &HeaderMap, body: &[u8]) -> Option<String> {
+    error_object(body)
+        .as_ref()
+        .and_then(status_code_of)
+        .or_else(|| (status == 404).then(|| "model_not_found".to_owned()))
+}
+
 #[derive(Clone)]
 pub(crate) struct Sender {
     pub(crate) deps: GoogleDeps,
+    http: Arc<send::Sender>,
 }
 
 impl Sender {
     pub(crate) fn new(deps: GoogleDeps) -> Sender {
-        Sender { deps }
+        let http = Arc::new(send::Sender::new(
+            deps.http.clone(),
+            deps.global_policy.clone(),
+            Arc::clone(&deps.clock),
+            Vec::new(),
+            provider_code,
+        ));
+        Sender { deps, http }
     }
 
     pub(crate) fn post(
@@ -309,45 +319,8 @@ impl Sender {
             headers.insert(http::HeaderName::from_static(name), value.clone());
         }
         authorize(&mut headers, attempt.credentials)?;
-        let mut request = http::Request::builder()
-            .method(method)
-            .uri(url.as_str())
-            .body(body)
-            .map_err(|_| refused(UpstreamErrorClass::Server))?;
-        *request.headers_mut() = headers;
-        let transport = Transport::new(
-            self.deps.http.clone(),
-            self.deps.global_policy.clone(),
-            attempt.deployment,
-            attempt.route,
-        )?;
-        Ok(Outbound { transport, request })
-    }
-
-    /// The response when its status is 2xx, else its classified failure.
-    async fn success(&self, response: OutboundResponse) -> Result<OutboundResponse, UpstreamError> {
-        if response.status.is_success() {
-            return Ok(response);
-        }
-        let status = response.status.as_u16();
-        let headers = response.headers.clone();
-        let body = response
-            .bytes_limited(MAX_ERROR_BYTES)
-            .await
-            .unwrap_or_default();
-        let class = classify(status, &body, &[]);
-        tracing::debug!(status, class = class.name(), "google_upstream_error");
-        let provider_code = error_object(&body)
-            .as_ref()
-            .and_then(status_code_of)
-            .or_else(|| (status == 404).then(|| "model_not_found".to_owned()));
-        Err(UpstreamError {
-            class,
-            status: Some(status),
-            provider_code,
-            retry_after: retry_after(&headers, &["retry-after"], self.deps.clock.now()),
-            sent: true,
-        })
+        self.http
+            .request(attempt.deployment, attempt.route, method, url, headers, body)
     }
 
     /// One non-streaming exchange within `total_non_stream`: the body of a 2xx response.
@@ -357,9 +330,9 @@ impl Sender {
         attempt: &Attempt<'_>,
         max_bytes: usize,
     ) -> Result<Bytes, UpstreamError> {
-        self.exchange_with_headers(out, attempt, max_bytes)
+        self.http
+            .exchange(out, &attempt.timeouts, attempt.request_budget, max_bytes)
             .await
-            .map(|(_, body)| body)
     }
 
     /// Like `exchange`, with the response headers.
@@ -369,25 +342,9 @@ impl Sender {
         attempt: &Attempt<'_>,
         max_bytes: usize,
     ) -> Result<(HeaderMap, Bytes), UpstreamError> {
-        let deadline = attempt_deadline(
-            Instant::now(),
-            attempt.timeouts.total_non_stream,
-            attempt.request_budget,
-        );
-        let exchange = async {
-            let sent = out.transport.send(out.request, &attempt.timeouts).await?;
-            let response = self.success(sent.response).await?;
-            let headers = response.headers.clone();
-            let body = response
-                .bytes_limited(max_bytes)
-                .await
-                .map_err(|err| UpstreamError {
-                    sent: true,
-                    ..transport_error(&err)
-                })?;
-            Ok((headers, body))
-        };
-        complete_by(exchange, deadline).await
+        self.http
+            .exchange_with_headers(out, &attempt.timeouts, attempt.request_budget, max_bytes)
+            .await
     }
 
     /// The chunks of an SSE stream and, once it ends, its usage. The first content chunk must
@@ -399,17 +356,11 @@ impl Sender {
         decoder: D,
     ) -> Result<BoxStream<'static, Result<StreamItem<D::Chunk>, UpstreamError>>, UpstreamError>
     {
-        let first_by = attempt_deadline(
-            Instant::now(),
-            attempt.timeouts.ttft,
-            attempt.request_budget,
-        );
         let timeouts = attempt.timeouts;
-        let opened = async {
-            let sent = out.transport.send(out.request, &timeouts).await?;
-            self.success(sent.response).await
-        };
-        let response = complete_by(opened, first_by).await?;
+        let (response, first_by) = self
+            .http
+            .open(out, &timeouts, attempt.request_budget)
+            .await?;
         let frames = sse_frames(response.into_stream()).boxed();
         Ok(stream_by(
             events(frames, decoder),
