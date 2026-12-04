@@ -81,7 +81,7 @@ interface TeamOption {
 }
 
 const shouldRefreshBudget = (user: UserInfoV2Response, changes: Record<string, unknown>) =>
-  user.rollover_max_budget != null || changes.rollover_max_budget !== undefined;
+  user.rollover_max_budget != null || changes.rollover_max_budget !== undefined || changes.budget_limits !== undefined;
 
 export default function UserInfoView({
   userId,
@@ -421,6 +421,7 @@ export default function UserInfoView({
       tpm_limit: userData.tpm_limit,
       rpm_limit: userData.rpm_limit,
       budget_duration: userData.budget_duration,
+      budget_limits: userData.budget_limits,
       metadata: userData.metadata,
       // Without these the per-model budget editor mounts empty and a save
       // replaces the user's existing budgets with whatever was typed.

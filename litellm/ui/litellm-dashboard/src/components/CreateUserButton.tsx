@@ -1,3 +1,4 @@
+import { BudgetWindowsEditor } from "@/components/key_team_helpers/BudgetWindowsEditor";
 import { availableRoleDisplayLabel } from "@/utils/roles";
 import { useQueryClient } from "@tanstack/react-query";
 import { useOrganizations } from "@/app/(dashboard)/hooks/organizations/useOrganizations";
@@ -233,6 +234,12 @@ export const CreateUserButton: React.FC<CreateuserProps> = ({
     description,
   }));
 
+  const budgetWindowField = (
+    <FormField control={form.control} name="budget_limits" label={t("createKey.budgetWindows.label")}>
+      {({ value, onChange }) => <BudgetWindowsEditor value={value ?? []} onChange={onChange} validateWindows />}
+    </FormField>
+  );
+
   const userEmailField = (
     <FormField control={form.control} name="user_email" label={t("users.createUser.fields.userEmail")}>
       {({ ref, value, ...control }) => <Input {...control} ref={ref} value={value ?? ""} />}
@@ -345,6 +352,7 @@ export const CreateUserButton: React.FC<CreateuserProps> = ({
             {userIdField}
             {roleField(t("users.createUser.fields.userRole"))}
             {teamField}
+            {budgetWindowField}
             {metadataField}
             {sendInviteEmailField}
           </FieldGroup>
@@ -380,6 +388,7 @@ export const CreateUserButton: React.FC<CreateuserProps> = ({
                   labelWithHint(t("users.createUser.fields.globalRole"), t("users.createUser.fields.globalRoleHint")),
                 )}
                 {teamField}
+                {budgetWindowField}
 
                 <FormField
                   control={form.control}
