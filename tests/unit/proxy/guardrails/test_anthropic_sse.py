@@ -440,6 +440,8 @@ def test_healthy_stream_with_a_tool_input_that_is_not_json_still_raises():
     ids=["only-a-missing-call", "a-present-and-a-missing-call"],
 )
 def test_replacing_a_call_the_stream_does_not_carry_is_declined(replacement_texts: dict[str, str]):
-    upstream = _upstream_stream({"stop_reason": "tool_use", "stop_sequence": None}, tool_uses=(("toolu_bash", "Bash"),))
+    upstream: Final = _upstream_stream(
+        {"stop_reason": "tool_use", "stop_sequence": None}, tool_uses=(("toolu_bash", "Bash"),)
+    )
 
     assert anthropic_sse_chunks_with_calls_replaced(upstream, replacement_texts) is None
