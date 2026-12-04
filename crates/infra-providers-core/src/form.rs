@@ -207,3 +207,34 @@ pub async fn read_parts(
     }
     Ok(read)
 }
+
+/// The bare ISO 639-1 codes a transcription `language` commonly carries, with the BCP-47 tag speech
+/// APIs take for each (reference `BARE_ISO_639_1_TO_BCP47`,
+/// `litellm/litellm_core_utils/audio_utils/utils.py`).
+const BARE_LANGUAGES: [(&str, &str); 12] = [
+    ("en", "en-US"),
+    ("es", "es-ES"),
+    ("de", "de-DE"),
+    ("fr", "fr-FR"),
+    ("it", "it-IT"),
+    ("pt", "pt-BR"),
+    ("ja", "ja-JP"),
+    ("ko", "ko-KR"),
+    ("zh", "zh-CN"),
+    ("ru", "ru-RU"),
+    ("hi", "hi-IN"),
+    ("ar", "ar-SA"),
+];
+
+/// A transcription `language` as a BCP-47 tag: a region-qualified tag is kept, a listed bare code
+/// becomes its tag, and anything else is sent as it is for the upstream to judge.
+pub fn bcp47_language(language: &str) -> String {
+    if language.contains('-') {
+        return language.to_owned();
+    }
+    let lowered = language.to_ascii_lowercase();
+    BARE_LANGUAGES
+        .iter()
+        .find(|(bare, _)| *bare == lowered)
+        .map_or_else(|| language.to_owned(), |(_, tag)| (*tag).to_owned())
+}

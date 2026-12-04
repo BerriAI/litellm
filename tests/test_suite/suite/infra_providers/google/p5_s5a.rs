@@ -43,7 +43,7 @@ async fn rerank_call(
         .await
 }
 
-fn media_bound(
+pub(super) fn media_bound(
     target: &Target,
     body: MediaBody,
     prices: &InlinePrices,
@@ -70,10 +70,10 @@ fn media_bound(
 }
 
 #[derive(Clone)]
-struct InlinePrices(Arc<CatalogDocument>);
+pub(super) struct InlinePrices(pub(super) Arc<CatalogDocument>);
 
 impl InlinePrices {
-    fn real() -> InlinePrices {
+    pub(super) fn real() -> InlinePrices {
         InlinePrices(Arc::new(
             parse_document(&std::fs::read(litellm_test_suite::catalog_path()).unwrap()).unwrap(),
         ))

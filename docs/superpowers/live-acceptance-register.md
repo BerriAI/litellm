@@ -685,7 +685,7 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 | bedrock files（未实现） | 同上 | Bedrock 没有 Files API，文件只能是 S3 对象，需要 S3 的 SigV4（签名名 `s3`）PUT、GET、DELETE 与桶配置，且客户端给出的 `s3://` 不得直接发往上游 |
 | bedrock vs（未实现） | 同上 | 没有对应的官方线格式：OpenAI 向量库与 Bedrock 知识库（控制面 CreateKnowledgeBase 需要嵌入模型与存储配置）、S3 Vectors 不是一一映射，不发明 |
 
-## 41. P5 Task 22a 登记（vertex_ai 的 rerank 与 img 已实现，ocr、stt、tts、imgedit、字符计价未实现，E-P5T22-1 至 E-P5T22-3）
+## 41. P5 Task 22a 登记（vertex_ai 的 rerank、img、tts、stt 已实现，imgedit 未实现，ocr 豁免，字符计价已裁定，E-P5T22-1 至 E-P5T22-3）
 
 下列事实取自 Google Cloud 文档（2026-11-12，`rankingConfigs.rank`、排序 API 概览、Imagen 生成与编辑页，文档示例，未录制）
 
@@ -694,9 +694,10 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 | vertex rerank | `LITELLM_TEST_VERTEX_*`，可选 `LITELLM_TEST_VERTEX_RANKING_LOCATION` | `POST https://discoveryengine.googleapis.com/v1/projects/{project}/locations/global/rankingConfigs/default_ranking_config:rank`，模型 `semantic-ranker-default-004`、`semantic-ranker-fast-004` 或 `@latest`。待核对：一个计费 query 对应多少 records（实现按每 100 条一个 query 的保守上界，页面未写，价目页取回为空），项目字段是项目编号还是项目 id 都被接受，`us` 与 `eu` 位置的主机前缀，分数是否恒在 0 到 1 |
 | vertex img | 同上 | `predict` 请求 `instances[{prompt}]`、`parameters{sampleCount 1 至 4, aspectRatio}`，响应 `predictions[{bytesBase64Encoded, mimeType, raiFilteredReason, prompt}]`。待核对：被安全过滤的预测是否计费（实现不计数），`raiFilteredReason` 在默认参数下是否返回（页面说需 `includeRaiReason`，因此全部被过滤时可能只得到空 predictions，实现按 malformed 处理），Imagen 4 的 `imagen-4.0-generate-001` 价格目录条目缺失，需要覆盖价 |
 | vertex imgedit（未实现） | 同上 | `imagen-3.0-capability-001` 的 `referenceImages`（`REFERENCE_TYPE_RAW`、`REFERENCE_TYPE_MASK`）、`editMode`、`editConfig.baseSteps`，文档标注该模型 2026-06-30 下线并建议改用 `gemini-2.5-flash-image`。问题：是否仍为已下线模型实现 predict 编辑，还是把编辑改走 Gemini 图像输出（generateContent，归 Task 22c 的 gemini 形态）。遮罩语义与 Bedrock 同样不能不解码图片就互转 |
-| vertex stt、tts（未实现） | 同上 | Speech-to-Text（`speech.googleapis.com`）与 Text-to-Speech（`texttospeech.googleapis.com`）是独立服务与主机，不在 aiplatform 主机下。问题：主机与项目配额参数如何配置，令牌是否复用 `cloud-platform` 范围，计费分别按 15 秒与字符，响应 `totalBilledTime` 是否可读 |
-| vertex ocr（未实现） | 同上 | Mistral OCR 的 Vertex 页（`partner-models/mistral-ocr`）当前返回 404，无法核对 rawPredict 路径与 `usage_info.pages_processed`，Document AI 是处理器形态（`processors/{id}:process`）。问题：承接哪一种，目录里只有 `vertex_ai/mistral-ocr-2505`（每页 0.0005）与 `deepseek-ocr-maas` |
-| vertex 字符计价聊天（未实现） | 同上 | `TextCharsIn` 在域层与 `apply.rs` 已有，但没有适配器生产它，Vertex 的 `usageMetadata` 没有字符数字段。问题：以请求文本字符数估算（Estimated）还是视为不可界定，选择影响所有按字符计价的老 Gemini 条目 |
+| vertex tts（已实现，用户裁定 2026-12-04） | 同上 | `POST https://texttospeech.googleapis.com/v1/text:synthesize`，模型 `chirp`，请求 `input{text}` 或 `input{ssml}`、`voice{languageCode,name}`、`audioConfig{audioEncoding,speakingRate}`，头 `x-goog-user-project`，响应 `audioContent`（base64）。用例 `infra_providers::google::vertex_audio::*` 只证明请求形态与读取文档形状（doc example, not recorded）。待核对：真实服务账号令牌（cloud-platform）被接受，`x-goog-user-project` 是否必需，aac 映射为 MP3 时上游实际编码，计费字符是否含 SSML 标记（实现按输入全部字符计数），`chirp` 之外的音色名在 chirp 价下是否同价 |
+| vertex stt（已实现，用户裁定 2026-12-04） | 同上 | `POST https://{location}-speech.googleapis.com/v2/projects/{project}/locations/{location}/recognizers/_:recognize`（`global` 为 `speech.googleapis.com`），模型 `chirp_2`、`chirp_3`，内联 `content` 上限 10 MiB。待核对：响应 `metadata.totalBilledDuration` 是否恒返回及其取整粒度（实现读到即以它结算 Upstream，缺失按网关估算），`languageCodes: ["auto"]` 是否被 chirp_2 接受，chirp 模型可用区域 |
+| vertex ocr（豁免：不适用，用户裁定 2026-12-04） | 同上 | 无可用线格式，不实现。原记录：Mistral OCR 的 Vertex 页（`partner-models/mistral-ocr`）当前返回 404，无法核对 rawPredict 路径与 `usage_info.pages_processed`，Document AI 是处理器形态（`processors/{id}:process`）。问题：承接哪一种，目录里只有 `vertex_ai/mistral-ocr-2505`（每页 0.0005）与 `deepseek-ocr-maas` |
+| vertex 字符计价聊天（已裁定 2026-12-04） | 同上 | 目录同时有 token 价时按 token 结算，只有字符价的模型在准入以 `price_missing` 拒绝，网关不估算字符数（用例 `a_character_priced_chat_model_settles_by_tokens_and_a_character_only_one_is_refused`）。无 live 待核对项 |
 
 ## 42. P5 Task 22b 登记（vertex_ai 的 video、files、batch、ft 已实现，vs 未实现，E-P5T22-4 至 E-P5T22-7）
 
