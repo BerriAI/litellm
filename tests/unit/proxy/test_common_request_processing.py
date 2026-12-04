@@ -4615,10 +4615,10 @@ class TestOverrideOpenAIResponseModel:
     def test_frozen_decisions_response_comes_back_with_the_requested_model(self):
         from litellm.types.decisions import DecisionsResponse
 
-        response_obj = DecisionsResponse(model="Cloudflare/clef-backend-name", answers={})
+        response_obj: Final = DecisionsResponse(model="Cloudflare/clef-backend-name", answers={})
         response_obj.set_hidden_params({"response_cost": 0.0000031})
 
-        stamped = _override_openai_response_model(
+        stamped: Final = _override_openai_response_model(
             response_obj=response_obj,
             requested_model="clef",
             log_context="test_context",
@@ -4629,9 +4629,9 @@ class TestOverrideOpenAIResponseModel:
         assert stamped.hidden_params["response_cost"] == 0.0000031
 
     def test_mutable_model_response_is_restamped_in_place(self):
-        response_obj = litellm.ModelResponse(model="hosted_vllm/backend-name")
+        response_obj: Final = litellm.ModelResponse(model="hosted_vllm/backend-name")
 
-        stamped = _override_openai_response_model(
+        stamped: Final = _override_openai_response_model(
             response_obj=response_obj,
             requested_model="my-model",
             log_context="test_context",
