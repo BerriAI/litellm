@@ -1,8 +1,9 @@
 import json
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from typing import Final
 
 import httpx
+from pydantic import TypeAdapter
 
 import litellm
 from litellm.anthropic_beta_headers_manager import (
@@ -28,7 +29,11 @@ from ..common_utils import (
     get_all_bedrock_regions,
     strip_bedrock_runtime_route_suffix,
 )
+from .converse_transformation import converse_original_tool_names
 from .invoke_handler import AWSEventStreamDecoder, MockResponseIterator, make_call
+
+_OPTIONAL_PARAMS: Final = TypeAdapter(Mapping[str, object])
+_MESSAGES: Final = TypeAdapter(tuple[object, ...])
 
 
 def make_sync_call(
@@ -43,6 +48,7 @@ def make_sync_call(
     fake_stream: bool = False,
     stream_chunk_size: int | None = None,
     timeout: float | httpx.Timeout | None = None,
+    optional_params: Mapping[str, object] | None = None,
 ) -> tuple[MockResponseIterator | Iterator[object], httpx.Headers]:
     if client is None:
         client = get_httpx_client()  # Create a new client if none provided
@@ -64,6 +70,9 @@ def make_sync_call(
             response=response,
         )
 
+    original_tool_names: Final = converse_original_tool_names(
+        optional_params or {}, _MESSAGES.validate_python(messages)
+    )
     if fake_stream:
         model_response: Final[ModelResponse] = litellm.AmazonConverseConfig()._transform_response(
             model=model,
@@ -76,12 +85,15 @@ def make_sync_call(
             data=data,
             messages=messages,
             encoding=litellm.encoding,
+            original_tool_names=original_tool_names,
         )
         completion_stream: MockResponseIterator | Iterator[object] = MockResponseIterator(
             model_response=model_response, json_mode=json_mode
         )
     else:
-        decoder: Final = AWSEventStreamDecoder(model=model, json_mode=json_mode)
+        decoder: Final = AWSEventStreamDecoder(
+            model=model, json_mode=json_mode, original_tool_names=original_tool_names
+        )
         completion_stream = decoder.iter_bytes(
             response.iter_bytes(chunk_size=stream_chunk_size), response_headers=response.headers
         )
@@ -165,6 +177,7 @@ class BedrockConverseLLM(BaseAWSLLM):
             json_mode=json_mode,
             stream_chunk_size=stream_chunk_size,
             timeout=timeout,
+            optional_params=_OPTIONAL_PARAMS.validate_python(optional_params),
         )
         streaming_response: Final = CustomStreamWrapper(
             completion_stream=completion_stream,
@@ -474,6 +487,7 @@ class BedrockConverseLLM(BaseAWSLLM):
                 fake_stream=fake_stream,
                 stream_chunk_size=stream_chunk_size,
                 timeout=timeout,
+                optional_params=_OPTIONAL_PARAMS.validate_python(optional_params),
             )
             streaming_response: Final = CustomStreamWrapper(
                 completion_stream=completion_stream,

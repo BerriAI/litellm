@@ -262,6 +262,7 @@ class BytezChatConfig(BaseConfig):
         signed_json_body: bytes | None = None,
         *,
         litellm_params: Mapping[str, object],
+        optional_params: Mapping[str, object] | None = None,
         timeout: float | httpx.Timeout | None = None,
     ) -> "BytezCustomStreamWrapper":
         if client is None or isinstance(client, AsyncHTTPHandler):
@@ -307,6 +308,7 @@ class BytezChatConfig(BaseConfig):
         signed_json_body: bytes | None = None,
         *,
         litellm_params: Mapping[str, object],
+        optional_params: Mapping[str, object] | None = None,
         timeout: float | httpx.Timeout | None = None,
     ) -> "BytezCustomStreamWrapper":
         if client is None or isinstance(client, HTTPHandler):

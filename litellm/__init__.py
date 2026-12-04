@@ -2384,11 +2384,6 @@ if TYPE_CHECKING:
     module_level_aclient: AsyncHTTPHandler
     module_level_client: HTTPHandler
 
-    # Bedrock tool name mappings instance (lazy-loaded)
-    from litellm.caching.caching import InMemoryCache
-
-    bedrock_tool_name_mappings: InMemoryCache
-
     # Azure exception class (lazy-loaded)
     from litellm.llms.azure.common_utils import AzureOpenAIError
 
@@ -2495,20 +2490,6 @@ def __getattr__(name: str) -> Any:
 
             _globals["encoding"] = _encoding
         return _globals["encoding"]
-
-    # Lazy load bedrock_tool_name_mappings instance
-    if name == "bedrock_tool_name_mappings":
-        from ._lazy_imports import get_litellm_globals
-
-        _globals = get_litellm_globals()
-        # Check if already cached
-        if "bedrock_tool_name_mappings" not in _globals:
-            from .llms.bedrock.chat.invoke_handler import (
-                bedrock_tool_name_mappings as _bedrock_tool_name_mappings,
-            )
-
-            _globals["bedrock_tool_name_mappings"] = _bedrock_tool_name_mappings
-        return _globals["bedrock_tool_name_mappings"]
 
     # Lazy load AzureOpenAIError exception class
     if name == "AzureOpenAIError":
