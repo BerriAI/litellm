@@ -2,8 +2,11 @@ import asyncio
 import gzip
 import os
 import time
+from collections.abc import Mapping
 from datetime import datetime
 from typing import Final
+
+from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_logger
 from litellm.integrations.custom_batch_logger import CustomBatchLogger
@@ -26,6 +29,29 @@ from litellm.types.integrations.datadog_metrics import (
     DatadogMetricsPayload,
 )
 from litellm.types.utils import StandardLoggingPayload
+
+
+class _LitellmParams(TypedDict, total=False, extra_items=object):
+    metadata: ReadOnly[Mapping[str, object] | None]
+    litellm_metadata: ReadOnly[Mapping[str, object] | None]
+
+
+def _proxy_received_at(litellm_params: _LitellmParams) -> datetime | None:
+    in_litellm_metadata: Final = (litellm_params.get("litellm_metadata") or {}).get("litellm_received_at")
+    if isinstance(in_litellm_metadata, datetime):
+        return in_litellm_metadata
+    in_metadata: Final = (litellm_params.get("metadata") or {}).get("litellm_received_at")
+    return in_metadata if isinstance(in_metadata, datetime) else None
+
+
+class _DatadogMetricsLoggingKwargs(TypedDict, total=False, extra_items=object):
+    """The logging kwargs this logger reads its timings and standard logging payload from."""
+
+    standard_logging_object: ReadOnly[StandardLoggingPayload | None]
+    start_time: ReadOnly[datetime | None]
+    end_time: ReadOnly[datetime | None]
+    api_call_start_time: ReadOnly[datetime | None]
+    litellm_params: ReadOnly[_LitellmParams | None]
 
 
 class DatadogMetricsLogger(CustomBatchLogger):
@@ -105,7 +131,7 @@ class DatadogMetricsLogger(CustomBatchLogger):
     def _add_metrics_from_log(
         self,
         log: StandardLoggingPayload,
-        kwargs: dict,
+        kwargs: _DatadogMetricsLoggingKwargs,
         status_code: str | int = "200",
     ):
         """
@@ -118,9 +144,9 @@ class DatadogMetricsLogger(CustomBatchLogger):
         timestamp: Final = int(end_time_dt.timestamp())
 
         # 1. Total Request Latency Metric (End to End)
-        start_time_dt: Final = kwargs.get("start_time")
+        start_time_dt: Final = _proxy_received_at(kwargs.get("litellm_params") or {}) or kwargs.get("start_time")
         if start_time_dt and end_time_dt:
-            total_duration: Final = (end_time_dt - start_time_dt).total_seconds()
+            total_duration: Final = end_time_dt.timestamp() - start_time_dt.timestamp()
             series_total_latency: Final[DatadogMetricSeries] = {
                 "metric": "litellm.request.total_latency",
                 "type": 3,  # gauge
@@ -169,7 +195,9 @@ class DatadogMetricsLogger(CustomBatchLogger):
         }
         self.log_queue.append(series_count)
 
-    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+    async def async_log_success_event(
+        self, kwargs: _DatadogMetricsLoggingKwargs, response_obj: object, start_time: object, end_time: object
+    ) -> None:
         try:
             standard_logging_object: Final[StandardLoggingPayload | None] = kwargs.get("standard_logging_object", None)
 
@@ -184,7 +212,9 @@ class DatadogMetricsLogger(CustomBatchLogger):
         except Exception as e:
             verbose_logger.exception("Datadog Metrics: Error in async_log_success_event: %s", e)
 
-    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+    async def async_log_failure_event(
+        self, kwargs: _DatadogMetricsLoggingKwargs, response_obj: object, start_time: object, end_time: object
+    ) -> None:
         try:
             standard_logging_object: Final[StandardLoggingPayload | None] = kwargs.get("standard_logging_object", None)
 
@@ -283,5 +313,5 @@ class DatadogMetricsLogger(CustomBatchLogger):
         request_id: str,
         start_time_utc: datetime | None,
         end_time_utc: datetime | None,
-    ) -> dict | None:
+    ) -> dict[str, object] | None:
         pass

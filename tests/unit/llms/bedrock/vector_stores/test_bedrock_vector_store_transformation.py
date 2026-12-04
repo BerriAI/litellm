@@ -1,14 +1,20 @@
 import json
+import traceback
+from collections.abc import Mapping
 from typing import Final
 from unittest.mock import MagicMock
 
+import botocore.session
 import httpx
+import openai
 import pytest
 import respx
 
 import litellm
 from litellm.llms.bedrock.common_utils import BedrockError
 from litellm.llms.bedrock.vector_stores.transformation import BedrockVectorStoreConfig
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+from litellm.types.vector_stores import VectorStoreSearchResponse
 
 
 def test_transform_search_request():
@@ -205,43 +211,175 @@ def test_transform_search_request_prefers_extra_body_user_context_over_top_level
     assert body["userContext"] == {"userId": "alice@example.com"}
 
 
-def test_get_file_id_from_metadata():
-    """Test that file_id is correctly extracted from metadata."""
-    config = BedrockVectorStoreConfig()
-
-    metadata_with_uri = {
-        "x-amz-bedrock-kb-source-uri": "https://www.litellm.ai",
-        "x-amz-bedrock-kb-chunk-id": "1%3A0%3AjNYPg5YByRuP5PdK96co",
-    }
-    file_id = config._get_file_id_from_metadata(metadata_with_uri)
-    assert file_id == "https://www.litellm.ai"
-
-    metadata_without_uri = {"x-amz-bedrock-kb-chunk-id": "1%3A0%3AjNYPg5YByRuP5PdK96co"}
-    file_id = config._get_file_id_from_metadata(metadata_without_uri)
-    assert file_id == "bedrock-kb-1%3A0%3AjNYPg5YByRuP5PdK96co"
-
-    file_id = config._get_file_id_from_metadata({})
-    assert file_id == "bedrock-kb-unknown"
+S3_VECTORS_METADATA: Final = {
+    "x-amz-bedrock-kb-chunk-id": "764f684b-5a68-4950-9881-50250f22e87d",
+    "x-amz-bedrock-kb-data-source-id": "CYQOANZ7OJ",
+}
 
 
-def test_get_filename_from_metadata():
-    """Test that filename is correctly extracted from metadata."""
-    config = BedrockVectorStoreConfig()
+@pytest.mark.parametrize(
+    ("location", "metadata", "expected_filename", "expected_file_id"),
+    [
+        (
+            {"type": "S3", "s3Location": {"uri": "s3://kb-docs/hr/hr-2024.txt"}},
+            S3_VECTORS_METADATA,
+            "hr-2024.txt",
+            "s3://kb-docs/hr/hr-2024.txt",
+        ),
+        (
+            {"type": "WEB", "webLocation": {"url": "https://docs.litellm.ai/tutorial/setup.html"}},
+            S3_VECTORS_METADATA,
+            "setup.html",
+            "https://docs.litellm.ai/tutorial/setup.html",
+        ),
+        (
+            {"type": "CONFLUENCE", "confluenceLocation": {"url": "https://wiki.example.com/display/ENG/Runbook"}},
+            S3_VECTORS_METADATA,
+            "bedrock-kb-document-CYQOANZ7OJ",
+            "bedrock-kb-764f684b-5a68-4950-9881-50250f22e87d",
+        ),
+        (
+            {"type": "SALESFORCE", "salesforceLocation": {"url": "https://example.my.salesforce.com/0015g00000Abc"}},
+            S3_VECTORS_METADATA,
+            "bedrock-kb-document-CYQOANZ7OJ",
+            "bedrock-kb-764f684b-5a68-4950-9881-50250f22e87d",
+        ),
+        (
+            {"type": "SHAREPOINT", "sharePointLocation": {"url": "https://example.sharepoint.com/sites/hr/policy.docx"}},
+            S3_VECTORS_METADATA,
+            "bedrock-kb-document-CYQOANZ7OJ",
+            "bedrock-kb-764f684b-5a68-4950-9881-50250f22e87d",
+        ),
+        (
+            {"type": "GOOGLEDRIVE", "googleDriveLocation": {"url": "https://drive.google.com/file/d/1AbC/view"}},
+            S3_VECTORS_METADATA,
+            "bedrock-kb-document-CYQOANZ7OJ",
+            "bedrock-kb-764f684b-5a68-4950-9881-50250f22e87d",
+        ),
+        (
+            {"type": "ONEDRIVE", "oneDriveLocation": {"url": "https://onedrive.live.com/docs/plan.pdf"}},
+            S3_VECTORS_METADATA,
+            "bedrock-kb-document-CYQOANZ7OJ",
+            "bedrock-kb-764f684b-5a68-4950-9881-50250f22e87d",
+        ),
+        (
+            {"type": "KENDRA", "kendraDocumentLocation": {"uri": "https://kendra.example.com/faq.html"}},
+            S3_VECTORS_METADATA,
+            "faq.html",
+            "https://kendra.example.com/faq.html",
+        ),
+        (
+            {"type": "CUSTOM", "customDocumentLocation": {"id": "manual:folder/doc-42"}},
+            S3_VECTORS_METADATA,
+            "manual:folder/doc-42",
+            "manual:folder/doc-42",
+        ),
+        (
+            {"type": "S3", "s3Location": {"uri": "s3://kb-docs/reports/Q1#draft?.txt"}},
+            S3_VECTORS_METADATA,
+            "Q1#draft?.txt",
+            "s3://kb-docs/reports/Q1#draft?.txt",
+        ),
+        (
+            {"type": "S3", "s3Location": {"uri": "s3://kb-docs/?summary.txt"}},
+            S3_VECTORS_METADATA,
+            "?summary.txt",
+            "s3://kb-docs/?summary.txt",
+        ),
+        (
+            {"type": "WEB", "webLocation": {"url": "https://blog.example.com/?p=123"}},
+            S3_VECTORS_METADATA,
+            "blog.example.com",
+            "https://blog.example.com/?p=123",
+        ),
+        (
+            {"type": "WEB", "webLocation": {"url": "https://docs.example.com/guide/setup/"}},
+            S3_VECTORS_METADATA,
+            "setup",
+            "https://docs.example.com/guide/setup/",
+        ),
+        ({"type": "S3", "s3Location": {"uri": "s3://kb-docs/"}}, S3_VECTORS_METADATA, "kb-docs", "s3://kb-docs/"),
+        (
+            {"type": "S3", "s3Location": {"uri": "s3://kb-docs/reports/"}},
+            S3_VECTORS_METADATA,
+            "reports",
+            "s3://kb-docs/reports/",
+        ),
+        (
+            {"type": "S3", "s3Location": {"uri": "s3:///"}},
+            S3_VECTORS_METADATA,
+            "bedrock-kb-document-CYQOANZ7OJ",
+            "bedrock-kb-764f684b-5a68-4950-9881-50250f22e87d",
+        ),
+        (
+            {"type": "WEB", "webLocation": {"url": "https://docs.example.com/"}},
+            S3_VECTORS_METADATA,
+            "docs.example.com",
+            "https://docs.example.com/",
+        ),
+        (
+            {"type": "WEB", "webLocation": {"url": "http://[::1/broken"}},
+            S3_VECTORS_METADATA,
+            "http://[::1/broken",
+            "http://[::1/broken",
+        ),
+        (
+            {"type": "KENDRA", "kendraDocumentLocation": {"uri": "/"}},
+            S3_VECTORS_METADATA,
+            "bedrock-kb-document-CYQOANZ7OJ",
+            "bedrock-kb-764f684b-5a68-4950-9881-50250f22e87d",
+        ),
+        (
+            {"type": "SQL", "sqlLocation": {"query": "SELECT * FROM policies"}},
+            S3_VECTORS_METADATA,
+            "bedrock-kb-document-CYQOANZ7OJ",
+            "bedrock-kb-764f684b-5a68-4950-9881-50250f22e87d",
+        ),
+        (
+            {"type": "S3", "s3Location": {"uri": "s3://kb-docs/hr/hr-2024.txt"}},
+            {**S3_VECTORS_METADATA, "x-amz-bedrock-kb-source-uri": "https://www.litellm.ai"},
+            "www.litellm.ai",
+            "https://www.litellm.ai",
+        ),
+        (
+            None,
+            {**S3_VECTORS_METADATA, "x-amz-bedrock-kb-source-uri": "s3://kb-docs/reports/Q1#draft?.txt"},
+            "Q1",
+            "s3://kb-docs/reports/Q1#draft?.txt",
+        ),
+        (
+            None,
+            {**S3_VECTORS_METADATA, "x-amz-bedrock-kb-source-uri": "https://docs.example.com/guide/setup/"},
+            "docs.example.com",
+            "https://docs.example.com/guide/setup/",
+        ),
+        (None, {**S3_VECTORS_METADATA, "x-amz-bedrock-kb-source-uri": "s3://kb-docs"}, "kb-docs", "s3://kb-docs"),
+        (
+            None,
+            {"x-amz-bedrock-kb-source-uri": "http://[::1/broken"},
+            "http://[::1/broken",
+            "http://[::1/broken",
+        ),
+        (None, S3_VECTORS_METADATA, "bedrock-kb-document-CYQOANZ7OJ", "bedrock-kb-764f684b-5a68-4950-9881-50250f22e87d"),
+        (None, {}, "bedrock-kb-document-unknown", "bedrock-kb-unknown"),
+    ],
+)
+def test_search_hit_names_its_source_document_from_metadata_or_location(
+    location: dict[str, object] | None,
+    metadata: dict[str, str],
+    expected_filename: str,
+    expected_file_id: str,
+):
+    retrieval_result: Final = {"content": {"text": "chunk"}, "metadata": metadata, "score": 0.7}
+    body: Final = {"retrievalResults": [retrieval_result if location is None else {**retrieval_result, "location": location}]}
+    logging_obj: Final = MagicMock(model_call_details={"query": "vacation policy"})
 
-    metadata_with_path = {"x-amz-bedrock-kb-source-uri": "https://docs.litellm.ai/tutorial/setup.html"}
-    filename = config._get_filename_from_metadata(metadata_with_path)
-    assert filename == "setup.html"
+    response: Final = BedrockVectorStoreConfig().transform_search_vector_store_response(
+        httpx.Response(200, json=body), logging_obj
+    )
 
-    metadata_domain_only = {"x-amz-bedrock-kb-source-uri": "https://www.litellm.ai"}
-    filename = config._get_filename_from_metadata(metadata_domain_only)
-    assert filename == "www.litellm.ai"
-
-    metadata_without_uri = {"x-amz-bedrock-kb-data-source-id": "CCEJIRXXFI"}
-    filename = config._get_filename_from_metadata(metadata_without_uri)
-    assert filename == "bedrock-kb-document-CCEJIRXXFI"
-
-    filename = config._get_filename_from_metadata({})
-    assert filename == "bedrock-kb-document-unknown"
+    assert [(hit["filename"], hit["file_id"]) for hit in response["data"]] == [(expected_filename, expected_file_id)]
+    assert response["data"][0]["attributes"] == metadata
 
 
 def test_get_attributes_from_metadata():
@@ -377,6 +515,500 @@ async def test_bedrock_search_with_credentials_managed_registry(
 
     assert search_response["data"][0]["score"] == 0.9
     assert search_response["data"][0]["content"][0]["text"] == "Mock search result"
+
+
+async def _search_with_filters(respx_mock: respx.MockRouter, filters: object, **kwargs: object) -> respx.Route:
+    import litellm
+
+    retrieve_route: Final = respx_mock.post(BEDROCK_RETRIEVE_URL).mock(
+        return_value=httpx.Response(200, json=BEDROCK_RETRIEVE_RESPONSE)
+    )
+    await litellm.vector_stores.asearch(
+        vector_store_id="T37J8R4WTM",
+        query="vacation policy",
+        filters=filters,
+        custom_llm_provider="bedrock",
+        aws_access_key_id="test_access_key",
+        aws_secret_access_key="test_secret_key",
+        aws_region_name="us-east-1",
+        **kwargs,
+    )
+    return retrieve_route
+
+
+def _sent_filter(retrieve_route: respx.Route) -> object:
+    body: Final = json.loads(retrieve_route.calls.last.request.read())
+    return body.get("retrievalConfiguration", {}).get("vectorSearchConfiguration", {}).get("filter")
+
+
+@pytest.mark.parametrize(
+    ("openai_filter", "aws_filter"),
+    [
+        pytest.param(
+            {"type": "eq", "key": "department", "value": "hr"},
+            {"equals": {"key": "department", "value": "hr"}},
+            id="eq",
+        ),
+        pytest.param(
+            {"type": "ne", "key": "archived", "value": True},
+            {"notEquals": {"key": "archived", "value": True}},
+            id="ne-bool",
+        ),
+        pytest.param(
+            {"type": "gt", "key": "year", "value": 2022},
+            {"greaterThan": {"key": "year", "value": 2022}},
+            id="gt-int",
+        ),
+        pytest.param(
+            {"type": "gte", "key": "score", "value": 0.5},
+            {"greaterThanOrEquals": {"key": "score", "value": 0.5}},
+            id="gte-float",
+        ),
+        pytest.param(
+            {"type": "lt", "key": "year", "value": 2024},
+            {"lessThan": {"key": "year", "value": 2024}},
+            id="lt",
+        ),
+        pytest.param(
+            {"type": "lte", "key": "year", "value": 2024},
+            {"lessThanOrEquals": {"key": "year", "value": 2024}},
+            id="lte",
+        ),
+        pytest.param(
+            {"type": "in", "key": "department", "value": ["hr", "sales"]},
+            {"in": {"key": "department", "value": ["hr", "sales"]}},
+            id="in",
+        ),
+        pytest.param(
+            {"type": "nin", "key": "department", "value": ["hr", "sales"]},
+            {"notIn": {"key": "department", "value": ["hr", "sales"]}},
+            id="nin",
+        ),
+        pytest.param(
+            {"type": "in", "key": "year", "value": [2023, 2024]},
+            {"orAll": [{"equals": {"key": "year", "value": 2023}}, {"equals": {"key": "year", "value": 2024}}]},
+            id="in-numbers-as-or-of-equals",
+        ),
+        pytest.param(
+            {"type": "nin", "key": "year", "value": [2022, 2023]},
+            {"andAll": [{"notEquals": {"key": "year", "value": 2022}}, {"notEquals": {"key": "year", "value": 2023}}]},
+            id="nin-numbers-as-and-of-not-equals",
+        ),
+        pytest.param(
+            {"type": "in", "key": "code", "value": ["hr", 7]},
+            {"orAll": [{"equals": {"key": "code", "value": "hr"}}, {"equals": {"key": "code", "value": 7}}]},
+            id="in-strings-and-numbers-as-or-of-equals",
+        ),
+        pytest.param(
+            {"type": "in", "key": "year", "value": [2023]},
+            {"equals": {"key": "year", "value": 2023}},
+            id="in-one-number-unwrapped",
+        ),
+        pytest.param(
+            {
+                "type": "and",
+                "filters": [
+                    {"type": "eq", "key": "department", "value": "hr"},
+                    {"type": "gte", "key": "year", "value": 2024},
+                ],
+            },
+            {
+                "andAll": [
+                    {"equals": {"key": "department", "value": "hr"}},
+                    {"greaterThanOrEquals": {"key": "year", "value": 2024}},
+                ]
+            },
+            id="and",
+        ),
+        pytest.param(
+            {
+                "type": "or",
+                "filters": [
+                    {"type": "eq", "key": "department", "value": "sales"},
+                    {
+                        "type": "and",
+                        "filters": [
+                            {"type": "eq", "key": "department", "value": "hr"},
+                            {"type": "lt", "key": "year", "value": 2024},
+                        ],
+                    },
+                ],
+            },
+            {
+                "orAll": [
+                    {"equals": {"key": "department", "value": "sales"}},
+                    {
+                        "andAll": [
+                            {"equals": {"key": "department", "value": "hr"}},
+                            {"lessThan": {"key": "year", "value": 2024}},
+                        ]
+                    },
+                ]
+            },
+            id="or-with-nested-and",
+        ),
+        pytest.param(
+            {"type": "or", "filters": [{"type": "eq", "key": "department", "value": "hr"}]},
+            {"equals": {"key": "department", "value": "hr"}},
+            id="one-member-compound-unwrapped",
+        ),
+        pytest.param(
+            {
+                "type": "and",
+                "filters": [
+                    {"type": "eq", "key": "department", "value": "hr"},
+                    {
+                        "type": "and",
+                        "filters": [
+                            {"type": "gte", "key": "year", "value": 2023},
+                            {"type": "lt", "key": "year", "value": 2025},
+                        ],
+                    },
+                ],
+            },
+            {
+                "andAll": [
+                    {"equals": {"key": "department", "value": "hr"}},
+                    {"greaterThanOrEquals": {"key": "year", "value": 2023}},
+                    {"lessThan": {"key": "year", "value": 2025}},
+                ]
+            },
+            id="and-inside-and-joins-the-group",
+        ),
+        pytest.param(
+            {
+                "type": "and",
+                "filters": [
+                    {"type": "eq", "key": "department", "value": "hr"},
+                    {"type": "nin", "key": "year", "value": [2022, 2023]},
+                ],
+            },
+            {
+                "andAll": [
+                    {"equals": {"key": "department", "value": "hr"}},
+                    {"notEquals": {"key": "year", "value": 2022}},
+                    {"notEquals": {"key": "year", "value": 2023}},
+                ]
+            },
+            id="nin-numbers-inside-and-joins-the-group",
+        ),
+        pytest.param(
+            {
+                "type": "and",
+                "filters": [
+                    {"type": "eq", "key": "department", "value": "hr"},
+                    {
+                        "type": "or",
+                        "filters": [
+                            {"type": "in", "key": "year", "value": [2023, 2024]},
+                            {"type": "eq", "key": "department", "value": "sales"},
+                        ],
+                    },
+                ],
+            },
+            {
+                "andAll": [
+                    {"equals": {"key": "department", "value": "hr"}},
+                    {
+                        "orAll": [
+                            {"equals": {"key": "year", "value": 2023}},
+                            {"equals": {"key": "year", "value": 2024}},
+                            {"equals": {"key": "department", "value": "sales"}},
+                        ]
+                    },
+                ]
+            },
+            id="in-numbers-inside-or-joins-the-group",
+        ),
+        pytest.param(
+            {"andAll": [{"equals": {"key": "a", "value": 1}}, {"startsWith": {"key": "b", "value": "x"}}]},
+            {"andAll": [{"equals": {"key": "a", "value": 1}}, {"startsWith": {"key": "b", "value": "x"}}]},
+            id="aws-native-unchanged",
+        ),
+        pytest.param(
+            {"key": "department", "value": "hr", "operator": "ne"},
+            {"notEquals": {"key": "department", "value": "hr"}},
+            id="operator-shape-still-mapped",
+        ),
+        pytest.param(
+            {"key": "department", "value": "hr", "operator": "eq", "type": "string"},
+            {"equals": {"key": "department", "value": "hr"}},
+            id="operator-shape-with-type-key-still-mapped",
+        ),
+        pytest.param(
+            {
+                "and": [
+                    {"key": "department", "value": "hr", "operator": "eq"},
+                    {"key": "year", "value": 2024, "operator": "gte"},
+                ]
+            },
+            {
+                "andAll": [
+                    {"equals": {"key": "department", "value": "hr"}},
+                    {"greaterThanOrEquals": {"key": "year", "value": 2024}},
+                ]
+            },
+            id="and-list-shape-still-mapped",
+        ),
+        pytest.param(
+            {
+                "type": "and",
+                "and": [
+                    {"key": "department", "value": "hr", "operator": "eq"},
+                    {"key": "year", "value": 2024, "operator": "gte"},
+                ],
+            },
+            {
+                "andAll": [
+                    {"equals": {"key": "department", "value": "hr"}},
+                    {"greaterThanOrEquals": {"key": "year", "value": 2024}},
+                ]
+            },
+            id="and-list-shape-with-type-key-still-mapped",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_search_sends_openai_filters_as_aws_retrieval_filters(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    openai_filter: dict[str, object],
+    aws_filter: dict[str, object],
+):
+    import litellm
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+    retrieve_route: Final = await _search_with_filters(respx_mock, openai_filter)
+
+    assert _sent_filter(retrieve_route) == aws_filter
+
+
+AWS_RETRIEVAL_FILTER_KEYS: Final = tuple(
+    botocore.session.get_session().get_service_model("bedrock-agent-runtime").shape_for("RetrievalFilter").members
+)
+
+
+@pytest.mark.parametrize("aws_key", AWS_RETRIEVAL_FILTER_KEYS)
+@pytest.mark.asyncio
+async def test_search_sends_aws_native_filters_with_a_type_key_unchanged(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, aws_key: str
+):
+    import litellm
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    aws_filter: Final = {aws_key: {"key": "department", "value": "hr"}, "type": "eq"}
+
+    retrieve_route: Final = await _search_with_filters(respx_mock, aws_filter)
+
+    assert _sent_filter(retrieve_route) == aws_filter
+
+
+INVALID_FILTERS: Final = (
+    ("unknown-type", {"type": "regex", "key": "department", "value": "h.*"}, "'regex'"),
+    ("missing-value", {"type": "eq", "key": "department"}, "filters.eq.value"),
+    ("empty-compound", {"type": "and", "filters": []}, "filters.and.filters:"),
+    (
+        "untyped-member",
+        {"type": "and", "filters": [{"type": "eq", "key": "department", "value": "hr"}, {"key": "year"}]},
+        "filters.and.filters.1",
+    ),
+    ("bools-in-list", {"type": "in", "key": "remote", "value": [True, False]}, "filters.in.value"),
+    ("not-an-object", [{"type": "eq", "key": "department", "value": "hr"}], "filters must be an object, got list"),
+    ("empty-object", {}, "filters must not be empty"),
+    (
+        "extra-key-on-comparison",
+        {"type": "eq", "key": "department", "value": "hr", "filters": [{"type": "eq", "key": "year", "value": 2024}]},
+        "filters.eq.filters: Extra inputs are not permitted",
+    ),
+    (
+        "extra-key-on-compound",
+        {"type": "or", "filters": [{"type": "eq", "key": "department", "value": "hr"}], "key": "year"},
+        "filters.or.key: Extra inputs are not permitted",
+    ),
+    ("in-scalar", {"type": "in", "key": "department", "value": "hr"}, "filters.in.value"),
+    ("in-empty-list", {"type": "in", "key": "department", "value": []}, "filters.in.value: Value error, must not be"),
+    ("eq-list", {"type": "eq", "key": "department", "value": ["hr"]}, "filters.eq.value"),
+    ("gt-string", {"type": "gt", "key": "year", "value": "2023"}, "filters.gt.value"),
+    ("gte-bool", {"type": "gte", "key": "year", "value": True}, "filters.gte.value"),
+)
+
+
+@pytest.mark.parametrize(
+    ("filters", "reason"), [pytest.param(filters, reason, id=case) for case, filters, reason in INVALID_FILTERS]
+)
+@pytest.mark.asyncio
+async def test_search_rejects_invalid_filters_with_400_without_calling_aws(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, filters: object, reason: str
+):
+    import litellm
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "drop_params", False)
+    retrieve_route: Final = respx_mock.post(BEDROCK_RETRIEVE_URL).mock(
+        return_value=httpx.Response(200, json=BEDROCK_RETRIEVE_RESPONSE)
+    )
+
+    with pytest.raises(litellm.BadRequestError) as error:
+        await litellm.vector_stores.asearch(
+            vector_store_id="T37J8R4WTM",
+            query="vacation policy",
+            filters=filters,
+            custom_llm_provider="bedrock",
+            aws_access_key_id="test_access_key",
+            aws_secret_access_key="test_secret_key",
+            aws_region_name="us-east-1",
+        )
+
+    assert error.value.status_code == 400
+    assert reason in error.value.message
+    assert retrieve_route.call_count == 0
+
+
+@pytest.mark.parametrize("filters", [pytest.param(filters, id=case) for case, filters, _ in INVALID_FILTERS])
+@pytest.mark.parametrize("drop_params_source", ["request", "global"])
+@pytest.mark.asyncio
+async def test_search_drops_invalid_filters_under_drop_params(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, filters: object, drop_params_source: str
+):
+    import litellm
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "drop_params", drop_params_source == "global")
+    request_kwargs: Final = {"drop_params": True} if drop_params_source == "request" else {}
+
+    retrieve_route: Final = await _search_with_filters(respx_mock, filters, **request_kwargs)
+
+    assert retrieve_route.call_count == 1
+    assert _sent_filter(retrieve_route) is None
+
+
+async def _rejection(respx_mock: respx.MockRouter, filters: object) -> BaseException:
+    import litellm
+
+    with pytest.raises(litellm.BadRequestError) as error:
+        await _search_with_filters(respx_mock, filters)
+    return error.value
+
+
+def _nested_compound(depth: int) -> Mapping[str, object]:
+    if depth == 0:
+        return {"type": "eq", "key": "year"}
+    return {"type": "and", "filters": [_nested_compound(depth - 1)]}
+
+
+@pytest.mark.parametrize(
+    ("one_bad_item", "many_bad_items"),
+    [
+        pytest.param(
+            {"type": "in", "key": "remote", "value": [True]},
+            {"type": "in", "key": "remote", "value": [True] * 1000},
+            id="bools-in-list",
+        ),
+        pytest.param(
+            {"type": "and", "filters": [{"key": "year"}]},
+            {"type": "and", "filters": [{"key": "year"}] * 1000},
+            id="untyped-members",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_search_rejection_names_the_first_bad_item_however_many_follow(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    one_bad_item: dict[str, object],
+    many_bad_items: dict[str, object],
+):
+    import litellm
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    assert str(await _rejection(respx_mock, many_bad_items)) == str(await _rejection(respx_mock, one_bad_item))
+
+
+@pytest.mark.asyncio
+async def test_search_rejection_and_its_traceback_do_not_grow_with_nesting_depth(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    import litellm
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    shallow: Final = await _rejection(respx_mock, _nested_compound(160))
+    deep: Final = await _rejection(respx_mock, _nested_compound(240))
+
+    assert len(str(deep)) == len(str(shallow))
+    assert "eq.value" in str(deep)
+    assert len("".join(traceback.format_exception(deep))) == len("".join(traceback.format_exception(shallow)))
+
+
+@pytest.mark.asyncio
+async def test_search_rejection_names_a_bad_member_the_same_wherever_it_sits(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    import litellm
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "drop_params", False)
+    good: Final = {"type": "eq", "key": "department", "value": "hr"}
+    bad: Final = {"key": "year"}
+
+    bad_first: Final = str(await _rejection(respx_mock, {"type": "and", "filters": [bad, good]}))
+    bad_last: Final = str(await _rejection(respx_mock, {"type": "and", "filters": [good, bad]}))
+
+    assert bad_first.replace("filters.and.filters.0", "filters.and.filters.1") == bad_last
+    assert "..." not in bad_last
+
+
+async def _search_knowledge_base(
+    asynchronous: bool, respond: MagicMock, extra_headers: Mapping[str, object]
+) -> VectorStoreSearchResponse:
+    request_kwargs: Final = {
+        "vector_store_id": "T37J8R4WTM",
+        "query": "what happens after we add a model",
+        "custom_llm_provider": "bedrock",
+        "aws_access_key_id": "test_access_key",
+        "aws_secret_access_key": "test_secret_key",
+        "aws_region_name": "us-east-1",
+        "extra_headers": extra_headers,
+    }
+    if asynchronous:
+        return await litellm.vector_stores.asearch(
+            **request_kwargs, client=AsyncHTTPHandler(transport=httpx.MockTransport(respond))
+        )
+    with httpx.Client(transport=httpx.MockTransport(respond)) as transport:
+        return litellm.vector_stores.search(**request_kwargs, client=HTTPHandler(client=transport))
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.asyncio
+async def test_a_null_extra_header_still_searches_the_knowledge_base(asynchronous: bool) -> None:
+    respond: Final = MagicMock(return_value=httpx.Response(200, json=BEDROCK_RETRIEVE_RESPONSE))
+
+    response: Final = await _search_knowledge_base(
+        asynchronous, respond, {"x-trace-id": None, "x-gateway-key": "gateway-secret"}
+    )
+
+    assert response["data"][0]["content"][0]["text"] == "Mock search result"
+    (call,) = respond.call_args_list
+    request: Final = call.args[0]
+    assert str(request.url) == BEDROCK_RETRIEVE_URL
+    assert "AWS4-HMAC-SHA256 Credential=test_access_key" in request.headers["authorization"]
+    assert request.headers["x-gateway-key"] == "gateway-secret"
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.asyncio
+async def test_a_non_string_extra_header_error_does_not_echo_its_value(asynchronous: bool) -> None:
+    respond: Final = MagicMock(return_value=httpx.Response(200, json=BEDROCK_RETRIEVE_RESPONSE))
+
+    with pytest.raises(openai.APIError) as error:
+        await _search_knowledge_base(asynchronous, respond, {"x-tenant-pin": 918273645})
+
+    assert "918273645" not in str(error.value)
+    respond.assert_not_called()
 
 
 def _image_search_body(media_type: str, extra_body: dict[str, object] | None) -> dict[str, object]:

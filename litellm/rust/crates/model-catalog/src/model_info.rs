@@ -1,7 +1,7 @@
 use indexmap::IndexMap;
 use serde_json::Value;
 
-/// The fields main's `ModelInfoBase(...)` copies (`litellm/utils.py` at c7c895db45), one typed field each,
+/// The fields Python's `ModelInfoBase(...)` copies (`litellm/utils.py` at c7c895db45), one typed field each,
 /// read from the raw row without lowering it, so building one never fails
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ModelInfoFields {
@@ -31,6 +31,7 @@ pub struct ModelInfoFields {
     pub cache_read_input_image_token_cost_batches: Option<f64>,
     pub explicit_cache_read_input_token_cost: Option<f64>,
     pub prompt_cache_min_tokens: Option<i64>,
+    pub min_billed_input_tokens: Option<i64>,
     pub cache_read_input_token_cost_above_200k_tokens: Option<f64>,
     pub cache_read_input_token_cost_above_200k_tokens_priority: Option<f64>,
     pub cache_read_input_token_cost_above_272k_tokens: Option<f64>,
@@ -115,11 +116,13 @@ pub struct ModelInfoFields {
     pub output_cost_per_token_above_512k_tokens: Option<f64>,
     pub output_cost_per_second: Option<f64>,
     pub output_cost_per_second_1080p: Option<f64>,
+    pub output_cost_per_video_clip: Option<IndexMap<String, IndexMap<String, f64>>>,
     pub output_cost_per_second_480p: Option<f64>,
     pub output_cost_per_second_720p: Option<f64>,
     pub output_cost_per_second_768p: Option<f64>,
     pub output_cost_per_second_2k: Option<f64>,
     pub output_cost_per_second_4k: Option<f64>,
+    pub output_cost_per_video: Option<f64>,
     pub output_cost_per_video_per_second: Option<f64>,
     pub output_cost_per_image: Option<f64>,
     pub output_cost_per_billable_unit: Option<f64>,
@@ -158,8 +161,10 @@ pub struct ModelInfoFields {
     pub supports_adaptive_thinking: Option<bool>,
     pub supports_legacy_thinking: Option<bool>,
     pub thinking_always_on: Option<bool>,
+    pub supports_between_tools_thinking: Option<bool>,
     pub supports_tool_search: Option<bool>,
     pub supports_mid_conversation_system: Option<bool>,
+    pub supports_per_turn_effort: Option<bool>,
     pub supports_anthropic_thinking_payload: Option<bool>,
     pub supports_anthropic_compaction: Option<bool>,
     pub supports_none_reasoning_effort: Option<bool>,

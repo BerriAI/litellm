@@ -16,7 +16,8 @@ vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({
 const { POST } = vi.hoisted(() => ({ POST: vi.fn() }));
 vi.mock("@/lib/http/api", () => ({ fetchClient: { POST } }));
 
-vi.mock("@/utils/roles", () => ({
+vi.mock("@/utils/roles", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/utils/roles")>()),
   isUserTeamAdminForSingleTeam: vi.fn(() => false),
   isProxyAdminRole: vi.fn(() => false),
 }));
@@ -31,6 +32,8 @@ const mockSetIsEditMemberModalVisible = vi.fn();
 const mockSetIsAddMemberModalVisible = vi.fn();
 const mockOnMemberSpendReset = vi.fn();
 const mockOnMemberBudgetReset = vi.fn();
+const mockOnMemberKeysCreated = vi.fn();
+const mockOnMembersAdded = vi.fn();
 
 const budgetResetIso = "2026-07-15T12:00:00.000Z";
 
@@ -126,9 +129,12 @@ describe("TeamMembersComponent", () => {
       <TeamMembersComponent
         teamData={createMockTeamData()}
         canEditTeam={false}
+        canCreateMemberKeys={false}
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
+        onMemberKeysCreated={mockOnMemberKeysCreated}
+        onMembersAdded={mockOnMembersAdded}
         setSelectedEditMember={mockSetSelectedEditMember}
         setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
         setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -143,9 +149,12 @@ describe("TeamMembersComponent", () => {
       <TeamMembersComponent
         teamData={createMockTeamData()}
         canEditTeam={false}
+        canCreateMemberKeys={false}
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
+        onMemberKeysCreated={mockOnMemberKeysCreated}
+        onMembersAdded={mockOnMembersAdded}
         setSelectedEditMember={mockSetSelectedEditMember}
         setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
         setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -163,9 +172,12 @@ describe("TeamMembersComponent", () => {
       <TeamMembersComponent
         teamData={createMockTeamData()}
         canEditTeam={false}
+        canCreateMemberKeys={false}
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
+        onMemberKeysCreated={mockOnMemberKeysCreated}
+        onMembersAdded={mockOnMembersAdded}
         setSelectedEditMember={mockSetSelectedEditMember}
         setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
         setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -183,9 +195,12 @@ describe("TeamMembersComponent", () => {
   it("clears the member search when a different team is shown", () => {
     const props = {
       canEditTeam: false,
+      canCreateMemberKeys: false,
       handleMemberDelete: mockHandleMemberDelete,
       onMemberSpendReset: mockOnMemberSpendReset,
       onMemberBudgetReset: mockOnMemberBudgetReset,
+      onMemberKeysCreated: mockOnMemberKeysCreated,
+      onMembersAdded: mockOnMembersAdded,
       setSelectedEditMember: mockSetSelectedEditMember,
       setIsEditMemberModalVisible: mockSetIsEditMemberModalVisible,
       setIsAddMemberModalVisible: mockSetIsAddMemberModalVisible,
@@ -208,9 +223,12 @@ describe("TeamMembersComponent", () => {
       <TeamMembersComponent
         teamData={createMockTeamData()}
         canEditTeam={true}
+        canCreateMemberKeys={true}
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
+        onMemberKeysCreated={mockOnMemberKeysCreated}
+        onMembersAdded={mockOnMembersAdded}
         setSelectedEditMember={mockSetSelectedEditMember}
         setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
         setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -236,9 +254,12 @@ describe("TeamMembersComponent", () => {
           },
         })}
         canEditTeam={false}
+        canCreateMemberKeys={false}
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
+        onMemberKeysCreated={mockOnMemberKeysCreated}
+        onMembersAdded={mockOnMembersAdded}
         setSelectedEditMember={mockSetSelectedEditMember}
         setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
         setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -264,9 +285,12 @@ describe("TeamMembersComponent", () => {
           },
         })}
         canEditTeam={false}
+        canCreateMemberKeys={false}
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
+        onMemberKeysCreated={mockOnMemberKeysCreated}
+        onMembersAdded={mockOnMembersAdded}
         setSelectedEditMember={mockSetSelectedEditMember}
         setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
         setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -281,9 +305,12 @@ describe("TeamMembersComponent", () => {
       <TeamMembersComponent
         teamData={createMockTeamData()}
         canEditTeam={false}
+        canCreateMemberKeys={false}
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
+        onMemberKeysCreated={mockOnMemberKeysCreated}
+        onMembersAdded={mockOnMembersAdded}
         setSelectedEditMember={mockSetSelectedEditMember}
         setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
         setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -304,9 +331,12 @@ describe("TeamMembersComponent", () => {
       <TeamMembersComponent
         teamData={createMockTeamData()}
         canEditTeam={false}
+        canCreateMemberKeys={false}
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
+        onMemberKeysCreated={mockOnMemberKeysCreated}
+        onMembersAdded={mockOnMembersAdded}
         setSelectedEditMember={mockSetSelectedEditMember}
         setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
         setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -323,9 +353,12 @@ describe("TeamMembersComponent", () => {
       <TeamMembersComponent
         teamData={teamData}
         canEditTeam={false}
+        canCreateMemberKeys={false}
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
+        onMemberKeysCreated={mockOnMemberKeysCreated}
+        onMembersAdded={mockOnMembersAdded}
         setSelectedEditMember={mockSetSelectedEditMember}
         setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
         setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -346,9 +379,12 @@ describe("TeamMembersComponent", () => {
       <TeamMembersComponent
         teamData={teamData}
         canEditTeam={false}
+        canCreateMemberKeys={false}
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
+        onMemberKeysCreated={mockOnMemberKeysCreated}
+        onMembersAdded={mockOnMembersAdded}
         setSelectedEditMember={mockSetSelectedEditMember}
         setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
         setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -367,9 +403,12 @@ describe("TeamMembersComponent", () => {
       <TeamMembersComponent
         teamData={teamData}
         canEditTeam={false}
+        canCreateMemberKeys={false}
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
+        onMemberKeysCreated={mockOnMemberKeysCreated}
+        onMembersAdded={mockOnMembersAdded}
         setSelectedEditMember={mockSetSelectedEditMember}
         setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
         setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -408,9 +447,12 @@ describe("TeamMembersComponent", () => {
       <TeamMembersComponent
         teamData={teamData}
         canEditTeam={false}
+        canCreateMemberKeys={false}
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
+        onMemberKeysCreated={mockOnMemberKeysCreated}
+        onMembersAdded={mockOnMembersAdded}
         setSelectedEditMember={mockSetSelectedEditMember}
         setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
         setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -446,9 +488,12 @@ describe("TeamMembersComponent", () => {
       <TeamMembersComponent
         teamData={teamData}
         canEditTeam={false}
+        canCreateMemberKeys={false}
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
+        onMemberKeysCreated={mockOnMemberKeysCreated}
+        onMembersAdded={mockOnMembersAdded}
         setSelectedEditMember={mockSetSelectedEditMember}
         setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
         setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -469,9 +514,12 @@ describe("TeamMembersComponent", () => {
       <TeamMembersComponent
         teamData={createMockTeamData()}
         canEditTeam={false}
+        canCreateMemberKeys={false}
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
+        onMemberKeysCreated={mockOnMemberKeysCreated}
+        onMembersAdded={mockOnMembersAdded}
         setSelectedEditMember={mockSetSelectedEditMember}
         setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
         setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -487,9 +535,12 @@ describe("TeamMembersComponent", () => {
       <TeamMembersComponent
         teamData={createMockTeamData()}
         canEditTeam={false}
+        canCreateMemberKeys={false}
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
+        onMemberKeysCreated={mockOnMemberKeysCreated}
+        onMembersAdded={mockOnMembersAdded}
         setSelectedEditMember={mockSetSelectedEditMember}
         setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
         setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -508,9 +559,12 @@ describe("TeamMembersComponent", () => {
       <TeamMembersComponent
         teamData={createMockTeamData()}
         canEditTeam={true}
+        canCreateMemberKeys={true}
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
+        onMemberKeysCreated={mockOnMemberKeysCreated}
+        onMembersAdded={mockOnMembersAdded}
         setSelectedEditMember={mockSetSelectedEditMember}
         setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
         setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -544,9 +598,12 @@ describe("TeamMembersComponent", () => {
       <TeamMembersComponent
         teamData={teamData}
         canEditTeam={true}
+        canCreateMemberKeys={true}
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
+        onMemberKeysCreated={mockOnMemberKeysCreated}
+        onMembersAdded={mockOnMembersAdded}
         setSelectedEditMember={mockSetSelectedEditMember}
         setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
         setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -613,6 +670,28 @@ describe("TeamMembersComponent", () => {
     });
   });
 
+  it("should offer bulk add only to people who can edit the team", () => {
+    const props = {
+      teamData: createMockTeamData(),
+      canCreateMemberKeys: false,
+      handleMemberDelete: mockHandleMemberDelete,
+      onMemberSpendReset: mockOnMemberSpendReset,
+      onMemberBudgetReset: mockOnMemberBudgetReset,
+      onMemberKeysCreated: mockOnMemberKeysCreated,
+      onMembersAdded: mockOnMembersAdded,
+      setSelectedEditMember: mockSetSelectedEditMember,
+      setIsEditMemberModalVisible: mockSetIsEditMemberModalVisible,
+      setIsAddMemberModalVisible: mockSetIsAddMemberModalVisible,
+    };
+    const { rerender } = renderWithProviders(<TeamMembersComponent {...props} canEditTeam={false} />);
+
+    expect(screen.queryByRole("button", { name: "Bulk add members" })).not.toBeInTheDocument();
+
+    rerender(<TeamMembersComponent {...props} canEditTeam={true} />);
+
+    expect(screen.getByRole("button", { name: "Bulk add members" })).toBeInTheDocument();
+  });
+
   it("should call setIsAddMemberModalVisible when Add Member button is clicked", async () => {
     const user = userEvent.setup();
 
@@ -620,16 +699,19 @@ describe("TeamMembersComponent", () => {
       <TeamMembersComponent
         teamData={createMockTeamData()}
         canEditTeam={true}
+        canCreateMemberKeys={true}
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
+        onMemberKeysCreated={mockOnMemberKeysCreated}
+        onMembersAdded={mockOnMembersAdded}
         setSelectedEditMember={mockSetSelectedEditMember}
         setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
         setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
       />,
     );
 
-    const addButton = screen.getByRole("button", { name: /add member/i });
+    const addButton = screen.getByRole("button", { name: /^add member$/i });
     await user.click(addButton);
 
     expect(mockSetIsAddMemberModalVisible).toHaveBeenCalledWith(true);
@@ -652,9 +734,12 @@ describe("TeamMembersComponent", () => {
       <TeamMembersComponent
         teamData={createMockTeamData()}
         canEditTeam={true}
+        canCreateMemberKeys={true}
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
+        onMemberKeysCreated={mockOnMemberKeysCreated}
+        onMembersAdded={mockOnMembersAdded}
         setSelectedEditMember={mockSetSelectedEditMember}
         setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
         setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -673,9 +758,12 @@ describe("TeamMembersComponent", () => {
       <TeamMembersComponent
         teamData={createMockTeamData()}
         canEditTeam={true}
+        canCreateMemberKeys={true}
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
+        onMemberKeysCreated={mockOnMemberKeysCreated}
+        onMembersAdded={mockOnMembersAdded}
         setSelectedEditMember={mockSetSelectedEditMember}
         setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
         setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -691,9 +779,12 @@ describe("TeamMembersComponent", () => {
       <TeamMembersComponent
         teamData={createMockTeamData()}
         canEditTeam={false}
+        canCreateMemberKeys={false}
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
+        onMemberKeysCreated={mockOnMemberKeysCreated}
+        onMembersAdded={mockOnMembersAdded}
         setSelectedEditMember={mockSetSelectedEditMember}
         setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
         setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -710,9 +801,12 @@ describe("TeamMembersComponent", () => {
         <TeamMembersComponent
           teamData={createMockTeamData()}
           canEditTeam={true}
+          canCreateMemberKeys={true}
           handleMemberDelete={mockHandleMemberDelete}
           onMemberSpendReset={mockOnMemberSpendReset}
           onMemberBudgetReset={mockOnMemberBudgetReset}
+          onMemberKeysCreated={mockOnMemberKeysCreated}
+          onMembersAdded={mockOnMembersAdded}
           setSelectedEditMember={mockSetSelectedEditMember}
           setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
           setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -850,9 +944,12 @@ describe("TeamMembersComponent", () => {
         <TeamMembersComponent
           teamData={teamData}
           canEditTeam={canEditTeam}
+          canCreateMemberKeys={canEditTeam}
           handleMemberDelete={mockHandleMemberDelete}
           onMemberSpendReset={mockOnMemberSpendReset}
           onMemberBudgetReset={mockOnMemberBudgetReset}
+          onMemberKeysCreated={mockOnMemberKeysCreated}
+          onMembersAdded={mockOnMembersAdded}
           setSelectedEditMember={mockSetSelectedEditMember}
           setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
           setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
@@ -978,5 +1075,39 @@ describe("TeamMembersComponent", () => {
       await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
       expect(POST).not.toHaveBeenCalled();
     });
+  });
+});
+
+describe("TeamMemberTab bulk key creation", () => {
+  const renderTab = (canCreateMemberKeys: boolean) =>
+    renderWithProviders(
+      <TeamMembersComponent
+        teamData={createMockTeamData()}
+        canEditTeam={true}
+        canCreateMemberKeys={canCreateMemberKeys}
+        handleMemberDelete={mockHandleMemberDelete}
+        onMemberSpendReset={mockOnMemberSpendReset}
+        onMemberBudgetReset={mockOnMemberBudgetReset}
+        onMemberKeysCreated={mockOnMemberKeysCreated}
+        onMembersAdded={mockOnMembersAdded}
+        setSelectedEditMember={mockSetSelectedEditMember}
+        setIsEditMemberModalVisible={mockSetIsEditMemberModalVisible}
+        setIsAddMemberModalVisible={mockSetIsAddMemberModalVisible}
+      />,
+    );
+
+  it("offers bulk key creation to a team or proxy admin and opens the form for this team", async () => {
+    renderTab(true);
+
+    await userEvent.setup().click(screen.getByRole("button", { name: "Create keys for members" }));
+
+    expect(await screen.findByRole("heading", { name: "Create a key for every member" })).toBeInTheDocument();
+  });
+
+  it("hides bulk key creation from an editor the bulk route would refuse, such as an organization admin", () => {
+    renderTab(false);
+
+    expect(screen.getByText("Add Member")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Create keys for members" })).not.toBeInTheDocument();
   });
 });

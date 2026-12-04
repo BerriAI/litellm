@@ -4,8 +4,11 @@ import re
 import time
 import traceback
 from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime
+from itertools import chain
 from types import MappingProxyType
-from typing import Final, Literal, cast
+from typing import Final, Literal, NoReturn, Protocol, TypeAlias, cast
 
 from pydantic import ConfigDict, TypeAdapter, ValidationError, with_config
 from typing_extensions import ReadOnly, TypedDict
@@ -18,8 +21,8 @@ from litellm.constants import (
     STREAM_FINISH_CHOICE_FIELDS,
     VLLM_CHOICE_FIELDS,
 )
-from litellm.litellm_core_utils.core_helpers import iter_items, subscript
-from litellm.litellm_core_utils.hidden_params import get_hidden_params
+from litellm.litellm_core_utils.core_helpers import iter_items, json_contains, require_attributes, subscript
+from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_extra_attribute
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     extract_reasoning_content,
 )
@@ -31,6 +34,7 @@ from litellm.types.llms.openai import (
     ImageURLListItem,
     OpenAIModerationResponse,
 )
+from litellm.types.rerank import provider_usage_or_none
 from litellm.types.utils import (
     ChatCompletionDeltaToolCall,
     ChatCompletionMessageCustomToolCall,
@@ -61,12 +65,44 @@ from litellm.types.utils import Logprobs as TextCompletionLogprobs
 
 from .get_headers import get_response_headers
 
-_MESSAGE_FIELDS: Final[frozenset] = frozenset(Message.model_fields.keys())
-_CHOICES_FIELDS: Final[frozenset] = frozenset(Choices.model_fields.keys())
-_MODEL_RESPONSE_FIELDS: Final[frozenset] = frozenset(ModelResponse.model_fields.keys()) | {"usage"}
+_MESSAGE_FIELDS: Final[frozenset[str]] = frozenset(Message.model_fields.keys())
+_CHOICES_FIELDS: Final[frozenset[str]] = frozenset(Choices.model_fields.keys())
+_MODEL_RESPONSE_FIELDS: Final[frozenset[str]] = frozenset(ModelResponse.model_fields.keys()) | {"usage"}
 
 
 _ANNOTATION_ENTRIES: Final = TypeAdapter(tuple[object, ...])
+
+JsonArrayOrScalar: TypeAlias = list[object] | str | int | float
+DecodedJson: TypeAlias = dict[str, object] | JsonArrayOrScalar | None
+
+
+class JsonResponse(Protocol):
+    def json(self) -> DecodedJson: ...
+
+
+def decoded_json(response: JsonResponse) -> DecodedJson:
+    return response.json()
+
+
+def _raise_missing_attribute(value: object, name: str) -> NoReturn:
+    require_attributes(value, object, name)
+    raise AttributeError(f"{type(value).__name__!r} object has no attribute {name!r}")
+
+
+def _raise_unsubscriptable(value: object, key: str) -> NoReturn:
+    subscript(value, key)
+    raise TypeError(f"{type(value).__name__!r} object is not subscriptable")
+
+
+def _raise_on_present_keys(value: object, keys: Iterable[str]) -> None:
+    for key in keys:
+        if json_contains(value, key):
+            _raise_unsubscriptable(value, key)
+
+
+def _raise_invalid_rerank_fields(value: object) -> NoReturn:
+    _RERANK_RESPONSE_FIELDS.validate_python(value)
+    raise TypeError(f"{type(value).__name__!r} object is not a mapping")
 
 
 class _ImageResponseFields(TypedDict, total=False, extra_items=object):
@@ -100,7 +136,7 @@ def partition_annotations(annotations: object) -> tuple[object, tuple[object, ..
 
 
 def _normalize_images_for_message(
-    images: list[dict] | None,
+    images: list[dict[str, object]] | None,
 ) -> list[ImageURLListItem] | None:
     """
     Ensure each image has an 'index' field, as required by ImageURLListItem.
@@ -186,9 +222,9 @@ def _split_assembled_content_for_replay(content: str | None) -> list[str]:
 
 
 def _drop_choice_fields(choice: StreamingChoices, fields: Iterable[str]) -> None:
-    for field in fields:
-        if hasattr(choice, field):
-            delattr(choice, field)
+    for name in fields:
+        if hasattr(choice, name):
+            delattr(choice, name)
 
 
 def _vllm_choice_fields(choice: Mapping[str, object]) -> Mapping[str, object]:
@@ -217,44 +253,92 @@ def _fields_in(fields: Mapping[str, object], keys: frozenset[str]) -> dict[str, 
     return {key: value for key, value in fields.items() if key in keys}
 
 
-def _replay_deltas(delta: Delta) -> tuple[Delta, ...]:
+def _content_pieces(content: str | None) -> tuple[str, ...]:
+    return tuple(_split_assembled_content_for_replay(content)) or ((content,) if content else ())
+
+
+def _pieces_in_phase(text: str, phase: Mapping[str, object]) -> Iterator[tuple[str, Mapping[str, object]]]:
+    return ((piece, phase) for piece in _content_pieces(text))
+
+
+_NO_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
+
+
+@dataclass(frozen=True, slots=True)
+class _ReplayChunk:
+    delta: Delta
+    provider_specific_fields: Mapping[str, object] = field(default_factory=lambda: _NO_FIELDS)
+
+
+def _replay_pieces(
+    content: str | None, provider_specific_fields: object
+) -> tuple[tuple[str, Mapping[str, object]], ...]:
+    from litellm.completion_extras.litellm_responses_transformation.history import PHASE_FIELD, phased_message_texts
+
+    messages: Final = phased_message_texts(provider_specific_fields, content) if content else ()
+    if not messages:
+        return tuple(_pieces_in_phase(content or "", _NO_FIELDS))
+    return tuple(
+        chain.from_iterable(
+            _pieces_in_phase(text, MappingProxyType({PHASE_FIELD: phase}) if phase is not None else _NO_FIELDS)
+            for text, phase in messages
+        )
+    )
+
+
+def _replay_chunks(delta: Delta) -> tuple[_ReplayChunk, ...]:
     fields: Final[dict[str, object]] = delta.model_dump(exclude_none=True)
     lead: Final = _fields_in(fields, _REPLAY_LEAD_FIELDS) if _REPLAY_REASONING_FIELDS.intersection(fields) else {}
-    pieces: Final = _split_assembled_content_for_replay(delta.content) or ([delta.content] if delta.content else [])
+    pieces: Final = _replay_pieces(delta.content, fields.get("provider_specific_fields"))
     if not pieces and not lead:
-        return (delta,)
+        return (_ReplayChunk(delta),)
     if not pieces:
         held_back: Final = lead.keys() | {"content"}
         rest: Final = {key: value for key, value in fields.items() if key not in held_back}
-        return (Delta.model_validate(lead),) + ((Delta.model_validate(rest),) if rest else ())
+        return (_ReplayChunk(Delta.model_validate(lead)),) + (
+            (_ReplayChunk(Delta.model_validate(rest)),) if rest else ()
+        )
     tools: Final = _fields_in(fields, _REPLAY_TOOL_FIELDS)
     annotations: Final = _fields_in(fields, frozenset({"annotations"}))
     moved: Final = lead.keys() | _REPLAY_TOOL_FIELDS | _REPLAY_TEXT_FIELDS
     first_slice: Final = {key: value for key, value in fields.items() if key not in moved}
     last_index: Final = len(pieces) - 1
     return (
-        ((Delta.model_validate(lead),) if lead else ())
+        ((_ReplayChunk(Delta.model_validate(lead)),) if lead else ())
         + tuple(
-            Delta.model_validate(
-                {
-                    **(first_slice if index == 0 else {}),
-                    "content": piece,
-                    **(annotations if index == last_index else {}),
-                }
+            _ReplayChunk(
+                Delta.model_validate(
+                    {
+                        **(first_slice if index == 0 else {}),
+                        "content": piece,
+                        **(annotations if index == last_index else {}),
+                    }
+                ),
+                phase,
             )
-            for index, piece in enumerate(pieces)
+            for index, (piece, phase) in enumerate(pieces)
         )
-        + ((Delta.model_validate(tools),) if tools else ())
+        + ((_ReplayChunk(Delta.model_validate(tools)),) if tools else ())
     )
 
 
+def _cached_prompt_fields(cached: "_CachedPromptFields") -> Mapping[str, object]:
+    return MappingProxyType({field: value for field, value in cached.items() if value is not None})
+
+
 def _replay_frame(
-    response: ModelResponseStream, delta: Delta, finish_reason: str | None, keeps_choice_metadata: bool
+    response: ModelResponseStream,
+    chunk: _ReplayChunk,
+    finish_reason: str | None,
+    keeps_choice_metadata: bool,
+    prompt_fields: Mapping[str, object] = _NO_FIELDS,
 ) -> ModelResponseStream:
-    frame: Final = response.model_copy(deep=True)
+    frame: Final = response.model_copy(deep=True, update=dict(prompt_fields))
     choice: Final = frame.choices[0]
-    choice.delta = delta
+    choice.delta = chunk.delta
     choice.finish_reason = finish_reason
+    if chunk.provider_specific_fields:
+        frame.provider_specific_fields = {**(frame.provider_specific_fields or {}), **chunk.provider_specific_fields}
     if not keeps_choice_metadata:
         choice.logprobs = None
         _drop_choice_fields(choice, ("enhancements", *STREAM_CHUNK_CHOICE_FIELDS))
@@ -263,20 +347,26 @@ def _replay_frame(
     return frame
 
 
-def _replay_frames(response: ModelResponseStream) -> Iterator[ModelResponseStream]:
+def _replay_frames(response: ModelResponseStream, prompt_fields: Mapping[str, object]) -> Iterator[ModelResponseStream]:
     if len(response.choices) != 1:
-        yield response
+        yield response.model_copy(update=dict(prompt_fields))
         return
     usage: Final = getattr(response, "usage", None)
     if usage is not None:
         delattr(response, "usage")
     choice: Final = response.choices[0]
-    deltas: Final = _replay_deltas(choice.delta)
-    first_text: Final = next((index for index, delta in enumerate(deltas) if delta.content), 0)
-    for index, delta in enumerate(deltas):
-        yield _replay_frame(response, delta, finish_reason=None, keeps_choice_metadata=index == first_text)
+    chunks: Final = _replay_chunks(choice.delta)
+    first_text: Final = next((index for index, chunk in enumerate(chunks) if chunk.delta.content), 0)
+    for index, chunk in enumerate(chunks):
+        yield _replay_frame(
+            response,
+            chunk,
+            finish_reason=None,
+            keeps_choice_metadata=index == first_text,
+            prompt_fields=prompt_fields if index == 0 else _NO_FIELDS,
+        )
     finish_frame: Final = _replay_frame(
-        response, Delta(), finish_reason=choice.finish_reason, keeps_choice_metadata=False
+        response, _ReplayChunk(Delta()), finish_reason=choice.finish_reason, keeps_choice_metadata=False
     )
     if usage is not None:
         setattr(finish_frame, "usage", usage)
@@ -389,13 +479,15 @@ async def convert_to_streaming_response_async(
     if "model" in response_object:
         model_response_object.model = response_object["model"]
 
-    for frame in _replay_frames(model_response_object):
+    for frame in _replay_frames(
+        model_response_object, _cached_prompt_fields(_CACHED_PROMPT_FIELDS.validate_python(response_object))
+    ):
         yield frame
         await asyncio.sleep(0)
 
 
 def convert_to_streaming_response(
-    response_object: dict | None = None,
+    response_object: dict | JsonArrayOrScalar | None = None,
 ) -> Generator[ModelResponseStream, None, None]:
     # used for yielding Cache hits when stream == True
     if response_object is None:
@@ -403,6 +495,9 @@ def convert_to_streaming_response(
 
     model_response_object: Final = ModelResponseStream()
     choice_list: Final[list[StreamingChoices]] = []
+
+    if isinstance(response_object, (list, str, int, float)):
+        _raise_missing_attribute(response_object, "get")
 
     if not isinstance(response_object.get("choices"), list):
         from litellm.exceptions import APIError
@@ -453,7 +548,9 @@ def convert_to_streaming_response(
     if "model" in response_object:
         model_response_object.model = response_object["model"]
 
-    yield from _replay_frames(model_response_object)
+    yield from _replay_frames(
+        model_response_object, _cached_prompt_fields(_CACHED_PROMPT_FIELDS.validate_python(response_object))
+    )
 
 
 from collections import defaultdict
@@ -478,6 +575,11 @@ class _CachedMessageProviderFields(TypedDict, total=False):
     provider_specific_fields: ReadOnly[object]
 
 
+class _CachedPromptFields(TypedDict, total=False):
+    prompt_token_ids: ReadOnly[object]
+    prompt_text: ReadOnly[object]
+
+
 class _CachedUsageDetails(TypedDict, total=False):
     completion_tokens: ReadOnly[object]
     prompt_tokens: ReadOnly[object]
@@ -494,8 +596,10 @@ class _PromptCacheTokenCounts(TypedDict, total=False):
 
 
 _CACHED_MESSAGE_PROVIDER_FIELDS: Final = TypeAdapter(_CachedMessageProviderFields)
+_CACHED_PROMPT_FIELDS: Final = TypeAdapter(_CachedPromptFields)
 _CACHED_USAGE_DETAILS: Final = TypeAdapter(_CachedUsageDetails)
 _FIELD_MAP: Final = TypeAdapter(dict[str, object])
+_RERANK_RESPONSE_FIELDS: Final[TypeAdapter[Mapping[object, object]]] = TypeAdapter(Mapping[object, object])
 _COMPLETION_TOKENS_DETAILS: Final = TypeAdapter(CompletionTokensDetailsWrapper)
 _PROMPT_TOKENS_DETAILS: Final = TypeAdapter(PromptTokensDetailsWrapper)
 _PROMPT_CACHE_TOKEN_COUNTS: Final = TypeAdapter(_PromptCacheTokenCounts)
@@ -609,7 +713,7 @@ class LiteLLMResponseObjectHandler:
     def convert_to_image_response(
         response_object: dict,
         model_response_object: ImageResponse | None = None,
-        hidden_params: dict | None = None,
+        hidden_params: Mapping[str, object] | None = None,
     ) -> ImageResponse:
         response_object.update({"hidden_params": hidden_params})
 
@@ -732,15 +836,20 @@ def should_convert_tool_call_to_json_mode(
     """
     if convert_tool_call_to_json_mode and tool_calls is not None and len(tool_calls) == 1:
         function: Final = tool_calls[0].get("function")
-        return function is not None and function["name"] == RESPONSE_FORMAT_TOOL_NAME
+        return function is not None and subscript(function, "name") == RESPONSE_FORMAT_TOOL_NAME
     return False
 
 
 _should_convert_tool_call_to_json_mode = should_convert_tool_call_to_json_mode
 
 
+def _transcription_optional_keys(hidden_params: Mapping[str, object]) -> tuple[str, ...]:
+    cache_hit_keys: Final = ("request_id", "truncated") if hidden_params.get("cache_hit") is True else ()
+    return ("language", "task", "duration", "words", "segments", *cache_hit_keys)
+
+
 def convert_to_model_response_object(
-    response_object: dict | None = None,
+    response_object: dict | JsonArrayOrScalar | None = None,
     model_response_object: ModelResponse
     | EmbeddingResponse
     | ImageResponse
@@ -750,12 +859,14 @@ def convert_to_model_response_object(
     response_type: Literal[
         "completion", "embedding", "image_generation", "audio_transcription", "rerank"
     ] = "completion",
-    stream=False,
-    start_time=None,
-    end_time=None,
+    stream: object = False,
+    start_time: datetime | None = None,
+    end_time: datetime | None = None,
     hidden_params: dict | None = None,
     _response_headers: dict | None = None,
     convert_tool_call_to_json_mode: bool | None = None,  # used for supporting 'json_schema' on older models
+    *,
+    preserve_stored_finish_reason: bool = False,
 ):
     additional_headers = get_response_headers(_response_headers)
 
@@ -778,7 +889,9 @@ def convert_to_model_response_object(
     ### CHECK IF ERROR IN RESPONSE ### - openrouter returns these in the dictionary
     # Some OpenAI-compatible providers (e.g., Apertis) return empty error objects
     # even on success. Only raise if the error contains meaningful data.
-    if response_object is not None and "error" in response_object and response_object["error"] is not None:
+    if isinstance(response_object, (list, str, int, float)):
+        _raise_on_present_keys(response_object, ("error",))
+    elif response_object is not None and "error" in response_object and response_object["error"] is not None:
         error_obj: Final = response_object["error"]
         has_meaningful_error = False
 
@@ -820,6 +933,9 @@ def convert_to_model_response_object(
                 # for returning cached responses, we need to yield a generator
                 return convert_to_streaming_response(response_object=response_object)
             choice_list: Final[list[Choices]] = []
+
+            if isinstance(response_object, (list, str, int, float)):
+                _raise_missing_attribute(response_object, "get")
 
             if not isinstance(response_object.get("choices"), list):
                 from litellm.exceptions import APIError
@@ -897,7 +1013,9 @@ def convert_to_model_response_object(
                 if finish_reason is None:
                     # gpt-4 vision can return 'finish_reason' or 'finish_details'
                     finish_reason = choice.get("finish_details") or "stop"
-                if finish_reason == "stop" and message.tool_calls and len(message.tool_calls) > 0:
+                    if finish_reason == "stop" and message.tool_calls:
+                        finish_reason = "tool_calls"
+                elif not preserve_stored_finish_reason and finish_reason == "stop" and message.tool_calls:
                     finish_reason = "tool_calls"
 
                 ## PROVIDER SPECIFIC FIELDS ##
@@ -970,6 +1088,10 @@ def convert_to_model_response_object(
             if model_response_object is None:
                 model_response_object = EmbeddingResponse()
 
+            if isinstance(response_object, (list, str, int, float)):
+                _raise_on_present_keys(response_object, ("model", "object"))
+                _raise_unsubscriptable(response_object, "data")
+
             if "model" in response_object:
                 model_response_object.model = response_object["model"]
 
@@ -1003,6 +1125,9 @@ def convert_to_model_response_object(
             if response_object is None:
                 raise Exception("Error in response object format")
 
+            if isinstance(response_object, (list, str, int, float)):
+                _raise_missing_attribute(response_object, "update")
+
             return LiteLLMResponseObjectHandler.convert_to_image_response(
                 response_object=response_object,
                 model_response_object=model_response_object,
@@ -1018,10 +1143,17 @@ def convert_to_model_response_object(
             if model_response_object is None:
                 model_response_object = TranscriptionResponse()
 
+            if isinstance(response_object, (list, str, int, float)):
+                _raise_on_present_keys(response_object, ("text",))
+                _raise_on_present_keys(
+                    response_object, _transcription_optional_keys(_FIELD_MAP.validate_python(hidden_params))
+                )
+                _raise_missing_attribute(response_object, "get")
+
             if "text" in response_object:
                 model_response_object.text = response_object["text"]
 
-            optional_keys: Final = ["language", "task", "duration", "words", "segments"]
+            optional_keys: Final = _transcription_optional_keys(_FIELD_MAP.validate_python(hidden_params))
             for key in optional_keys:  # not guaranteed to be in response
                 if key in response_object:
                     setattr(model_response_object, key, response_object[key])
@@ -1062,8 +1194,12 @@ def convert_to_model_response_object(
                 raise Exception("Error in response object format")
 
             if model_response_object is None:
-                model_response_object = RerankResponse(**response_object)
+                model_response_object = RerankResponse.model_validate(response_object)
                 return model_response_object
+
+            if isinstance(response_object, (list, str, int, float)):
+                _raise_on_present_keys(response_object, ("id", "meta", "results"))
+                _raise_invalid_rerank_fields(response_object)
 
             if "id" in response_object:
                 model_response_object.id = response_object["id"]
@@ -1074,6 +1210,13 @@ def convert_to_model_response_object(
             if "results" in response_object:
                 model_response_object.results = response_object["results"]
 
+            rerank_fields: Final = _RERANK_RESPONSE_FIELDS.validate_python(response_object)
+            if "usage" in rerank_fields or "provider_usage" in rerank_fields:
+                set_extra_attribute(
+                    model_response_object,
+                    "provider_usage",
+                    provider_usage_or_none(rerank_fields.get("usage", rerank_fields.get("provider_usage"))),
+                )
             return model_response_object
     except Exception as e:
         from litellm.exceptions import APIError

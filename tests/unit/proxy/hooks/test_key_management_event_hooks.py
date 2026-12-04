@@ -7,13 +7,70 @@ Validates that email and secret manager operations are independent and non-block
 import asyncio
 import json
 from collections.abc import Sequence
+from types import SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+import litellm
 
+from litellm.proxy._types import (
+    GenerateKeyRequest,
+    GenerateKeyResponse,
+    LiteLLM_UserTable,
+    LiteLLM_VerificationToken,
+    UpdateKeyRequest,
+    UserAPIKeyAuth,
+)
 from litellm.proxy.hooks.key_management_event_hooks import KeyManagementEventHooks
+from litellm.proxy.management_helpers.audit_logs import drain_audit_tasks
+from litellm.proxy.utils import hash_token
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["created", "updated", "rotated", "deleted"])
+async def test_impersonated_key_writes_preserve_actor_attribution(action: str) -> None:
+    actor_hash: Final = hash_token("sk-original-audit-actor")
+    auth: Final = UserAPIKeyAuth(api_key=None, token=actor_hash, user_id="subject").model_copy(
+        update={"impersonated_by": "service-key"}
+    )
+    database: Final = MagicMock()
+    database.db.litellm_auditlog.create = AsyncMock()
+    database.db.litellm_auditlog.create_many = AsyncMock()
+    existing: Final = LiteLLM_VerificationToken(token="target-hash")
+    response: Final = GenerateKeyResponse(key="sk-new", token_id="new-hash")
+    with (
+        patch("litellm.store_audit_logs", True),
+        patch("litellm.proxy.proxy_server.premium_user", True),
+        patch("litellm.proxy.proxy_server.prisma_client", database),
+        patch("litellm.audit_log_callbacks", []),
+    ):
+        if action == "created":
+            await KeyManagementEventHooks.async_key_generated_hook(GenerateKeyRequest(), response, auth)
+        elif action == "updated":
+            await KeyManagementEventHooks.async_key_updated_hook(
+                UpdateKeyRequest(key="target-hash", max_budget=42), existing, None, auth
+            )
+        elif action == "rotated":
+            await KeyManagementEventHooks.async_key_rotated_hook(None, existing, response, auth)
+        else:
+            KeyManagementEventHooks.create_key_deleted_audit_logs((existing,), auth)
+        await asyncio.sleep(0)
+        await drain_audit_tasks()
+    row: Final = (
+        database.db.litellm_auditlog.create_many.call_args.kwargs["data"][0]
+        if action == "deleted"
+        else database.db.litellm_auditlog.create.call_args.kwargs["data"]
+    )
+    assert row["action"] == action
+    assert row["changed_by_api_key"] == actor_hash
+    assert row["changed_by"] == "subject"
+    assert json.loads(row["updated_values"])["_litellm_impersonation"] == {
+        "impersonated_by": "service-key",
+        "subject": "subject",
+    }
+    assert auth.api_key is None
 
 
 class TestKeyManagementEventHooksIndependentOperations:
@@ -200,12 +257,12 @@ class TestRotateVirtualKeyInSecretManager:
     @pytest.mark.asyncio
     async def test_rotate_virtual_key_with_team_id(self):
         """Test that team_id is passed to async_rotate_secret."""
-        from litellm.types.secret_managers.main import (
-            KeyManagementSystem,
-            KeyManagementSettings,
-        )
-        from litellm.secret_managers.base_secret_manager import BaseSecretManager
         import litellm
+        from litellm.secret_managers.base_secret_manager import BaseSecretManager
+        from litellm.types.secret_managers.main import (
+            KeyManagementSettings,
+            KeyManagementSystem,
+        )
 
         # Setup - Create a mock that inherits from BaseSecretManager
         mock_secret_manager = MagicMock(spec=BaseSecretManager)
@@ -276,12 +333,12 @@ class TestRotateVirtualKeyInSecretManager:
     @pytest.mark.asyncio
     async def test_rotate_virtual_key_without_team_id(self):
         """Test that None team_id is handled correctly."""
-        from litellm.types.secret_managers.main import (
-            KeyManagementSystem,
-            KeyManagementSettings,
-        )
-        from litellm.secret_managers.base_secret_manager import BaseSecretManager
         import litellm
+        from litellm.secret_managers.base_secret_manager import BaseSecretManager
+        from litellm.types.secret_managers.main import (
+            KeyManagementSettings,
+            KeyManagementSystem,
+        )
 
         # Setup - Create a mock that inherits from BaseSecretManager
         mock_secret_manager = MagicMock(spec=BaseSecretManager)
@@ -340,16 +397,16 @@ class TestRotateVirtualKeyInSecretManager:
     @pytest.mark.asyncio
     async def test_rotate_virtual_key_in_key_rotated_hook(self):
         """Test that async_key_rotated_hook passes team_id to _rotate_virtual_key_in_secret_manager."""
+        import litellm
         from litellm.proxy._types import (
-            LiteLLM_VerificationToken,
             GenerateKeyResponse,
+            LiteLLM_VerificationToken,
             RegenerateKeyRequest,
         )
         from litellm.types.secret_managers.main import (
-            KeyManagementSystem,
             KeyManagementSettings,
+            KeyManagementSystem,
         )
-        import litellm
 
         # Setup
         mock_secret_manager = MagicMock()
@@ -459,11 +516,11 @@ class TestRotateVirtualKeyInSecretManager:
     @pytest.mark.asyncio
     async def test_rotate_virtual_key_when_store_virtual_keys_disabled(self):
         """Test that rotation is skipped when store_virtual_keys is False."""
-        from litellm.types.secret_managers.main import (
-            KeyManagementSystem,
-            KeyManagementSettings,
-        )
         import litellm
+        from litellm.types.secret_managers.main import (
+            KeyManagementSettings,
+            KeyManagementSystem,
+        )
 
         # Setup
         mock_secret_manager = MagicMock()
@@ -489,8 +546,8 @@ class TestRotateVirtualKeyInSecretManager:
     @pytest.mark.asyncio
     async def test_rotate_virtual_key_when_secret_manager_not_set(self):
         """Test that rotation is skipped when secret_manager_client is None."""
-        from litellm.types.secret_managers.main import KeyManagementSettings
         import litellm
+        from litellm.types.secret_managers.main import KeyManagementSettings
 
         # Setup
         litellm.secret_manager_client = None
@@ -810,3 +867,104 @@ async def test_secret_manager_optional_params_come_from_the_team_metadata(
     monkeypatch.setattr("litellm.proxy.auth.auth_checks.get_team_object", fake_get_team_object)
 
     assert await KeyManagementEventHooks._get_secret_manager_optional_params("team-a") == expected
+
+
+class _LegacyEmailAlerting:
+    def __init__(self, *, delivered: bool) -> None:
+        self._delivered: Final = delivered
+
+    async def send_key_created_or_user_invited_email(self, webhook_event: object) -> bool:
+        return self._delivered
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delivered", [True, False])
+async def test_awaited_legacy_key_created_email_reports_whether_it_was_delivered(
+    delivered: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"alerting": ["email"]})
+    monkeypatch.setattr(
+        proxy_server.proxy_logging_obj, "slack_alerting_instance", _LegacyEmailAlerting(delivered=delivered)
+    )
+    monkeypatch.setattr(litellm.logging_callback_manager, "get_custom_loggers_for_type", lambda callback_type: [])
+    response: Final = GenerateKeyResponse(key="sk-legacy-email", token="hashed", user_id="alice")
+
+    if delivered:
+        assert await KeyManagementEventHooks.send_key_created_email(response, await_delivery=True) is True
+    else:
+        with pytest.raises(ValueError, match="could not deliver"):
+            await KeyManagementEventHooks.send_key_created_email(response, await_delivery=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("await_delivery", [True, False])
+async def test_key_created_email_reports_a_refusing_mail_server_only_when_delivery_is_awaited(
+    await_delivery: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm_enterprise.enterprise_callbacks.send_emails.base_email import BaseEmailLogger
+
+    class _RefusingEmailLogger(BaseEmailLogger):
+        async def send_email(self, from_email: str, to_email: list[str], subject: str, html_body: str) -> None:
+            return None
+
+        async def send_email_and_confirm(
+            self, from_email: str, to_email: list[str], subject: str, html_body: str
+        ) -> None:
+            raise ValueError("The SMTP server did not accept the email, see the proxy logs")
+
+    class _UserTable:
+        async def find_unique(self, where: dict[str, str]) -> LiteLLM_UserTable:
+            return LiteLLM_UserTable(user_id=where["user_id"], user_email="alice@example.com")
+
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=SimpleNamespace(litellm_usertable=_UserTable()))
+    )
+    monkeypatch.setattr(
+        litellm.logging_callback_manager, "get_custom_loggers_for_type", lambda callback_type: [_RefusingEmailLogger()]
+    )
+    response: Final = GenerateKeyResponse(key="sk-smtp-email", token="hashed", user_id="alice")
+
+    if await_delivery:
+        with pytest.raises(ValueError, match="did not accept the email"):
+            await KeyManagementEventHooks.send_key_created_email(response, await_delivery=True)
+    else:
+        assert await KeyManagementEventHooks.send_key_created_email(response) is True
+
+
+@pytest.mark.asyncio
+async def test_awaited_key_created_email_counts_as_sent_when_another_provider_accepts_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm_enterprise.enterprise_callbacks.send_emails.base_email import BaseEmailLogger
+
+    class _RefusingEmailLogger(BaseEmailLogger):
+        async def send_email_and_confirm(
+            self, from_email: str, to_email: list[str], subject: str, html_body: str
+        ) -> None:
+            raise ValueError("The SMTP server did not accept the email, see the proxy logs")
+
+    class _AcceptingEmailLogger(BaseEmailLogger):
+        recipients: tuple[str, ...] = ()
+
+        async def send_email(self, from_email: str, to_email: list[str], subject: str, html_body: str) -> None:
+            self.recipients = (*self.recipients, *to_email)
+
+    class _UserTable:
+        async def find_unique(self, where: dict[str, str]) -> LiteLLM_UserTable:
+            return LiteLLM_UserTable(user_id=where["user_id"], user_email="alice@example.com")
+
+    accepting: Final = _AcceptingEmailLogger()
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=SimpleNamespace(litellm_usertable=_UserTable()))
+    )
+
+    def _email_loggers(callback_type: type[BaseEmailLogger]) -> list[BaseEmailLogger]:
+        return [_RefusingEmailLogger(), accepting]
+
+    monkeypatch.setattr(litellm.logging_callback_manager, "get_custom_loggers_for_type", _email_loggers)
+    response: Final = GenerateKeyResponse(key="sk-smtp-email", token="hashed", user_id="alice")
+
+    assert await KeyManagementEventHooks.send_key_created_email(response, await_delivery=True) is True
+    assert accepting.recipients == ("alice@example.com",)

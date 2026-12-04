@@ -33,7 +33,11 @@ impl ToolFormatter {
     }
 
     fn write_function(&mut self, tool: &ToolDefinition) -> Result<(), Error> {
-        let (name, description, parameters) = resolve_function(tool);
+        let FunctionParts {
+            name,
+            description,
+            parameters,
+        } = resolve_function(tool);
         let Some(name) = name.filter(|name| !name.is_empty()) else {
             return Ok(());
         };
@@ -157,18 +161,24 @@ impl ToolFormatter {
     }
 }
 
-fn resolve_function(tool: &ToolDefinition) -> (Option<&str>, Option<&str>, Option<&Schema>) {
+struct FunctionParts<'a> {
+    name: Option<&'a str>,
+    description: Option<&'a str>,
+    parameters: Option<&'a Schema>,
+}
+
+fn resolve_function(tool: &ToolDefinition) -> FunctionParts<'_> {
     match &tool.function {
-        Some(function) => (
-            function.name.as_deref(),
-            function.description.as_deref(),
-            function.parameters.as_ref(),
-        ),
-        None => (
-            tool.name.as_deref(),
-            tool.description.as_deref(),
-            tool.input_schema.as_ref().or(tool.parameters.as_ref()),
-        ),
+        Some(function) => FunctionParts {
+            name: function.name.as_deref(),
+            description: function.description.as_deref(),
+            parameters: function.parameters.as_ref(),
+        },
+        None => FunctionParts {
+            name: tool.name.as_deref(),
+            description: tool.description.as_deref(),
+            parameters: tool.input_schema.as_ref().or(tool.parameters.as_ref()),
+        },
     }
 }
 

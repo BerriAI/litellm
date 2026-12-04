@@ -7,7 +7,9 @@ use std::{
     sync::Arc,
 };
 
-use litellm_router_types::{LitellmParams, Spelled};
+use litellm_core_utils::get_llm_provider_logic::get_llm_provider;
+use litellm_python_compat::{json, repr::float_repr, truthy::json_truthy};
+use litellm_router_types::{LitellmParams, RoutingGroupSpec, Spelled};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -35,17 +37,6 @@ pub struct DeploymentSpec {
     /// read from a config or an `apply`.
     #[serde(skip)]
     pub provider: Option<String>,
-}
-
-/// `routing_groups`: a named subset of model groups sharing a routing strategy.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
-pub struct RoutingGroupSpec {
-    pub group_name: String,
-    pub models: Vec<String>,
-    pub routing_strategy: crate::config::RoutingStrategy,
-    /// A priority group's member priorities, served as each member's `order`.
-    #[serde(default)]
-    pub model_priorities: Option<BTreeMap<String, i64>>,
 }
 
 /// The `model_info` fields the router reads; every other key stays in [`Self::raw`].
@@ -92,6 +83,23 @@ impl ModelInfo {
                 .cloned(),
             raw,
         }
+    }
+}
+
+/// What a deployment is called as: its provider, and its model as that provider is sent it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServedModel<'a> {
+    pub provider: Option<&'a str>,
+    pub model: &'a str,
+}
+
+pub fn parse_model_name(
+    name: &str,
+    is_provider: impl FnOnce(&str) -> bool,
+) -> (Option<&str>, &str) {
+    match name.split_once('/') {
+        Some((prefix, model)) if is_provider(prefix) => (Some(prefix), model),
+        _ => (None, name),
     }
 }
 
@@ -154,7 +162,7 @@ impl Deployment {
     }
 
     /// The stand-in an unrouted attempt carries: the requested name as its group and model, no id.
-    pub fn unrouted(name: &str) -> Result<Self, ConfigError> {
+    pub fn unrouted_stand_in(name: &str) -> Result<Self, ConfigError> {
         let mut params = Map::new();
         params.insert("model".to_owned(), Value::String(name.to_owned()));
         let mut info = Map::new();
@@ -168,19 +176,25 @@ impl Deployment {
         })
     }
 
-    /// The provider: the one the host resolved when it built the deployment, else
-    /// `custom_llm_provider`, else the `model` prefix before `/`.
+    /// The provider and model `get_llm_provider` splits `litellm_params.model` into. A declared
+    /// `custom_llm_provider` drops only its own prefix, so a model id that holds a `/` (a Bedrock
+    /// ARN, a routed id) stays whole. The provider the host resolved wins over both.
+    pub fn served_model(&self) -> ServedModel<'_> {
+        let named = get_llm_provider(
+            &self.params.model,
+            self.params.custom_llm_provider.as_deref(),
+        );
+        ServedModel {
+            provider: self
+                .resolved_provider
+                .as_deref()
+                .or(named.map(|named| named.custom_llm_provider)),
+            model: named.map_or(self.params.model.as_str(), |named| named.model),
+        }
+    }
+
     pub fn provider(&self) -> &str {
-        self.resolved_provider
-            .as_deref()
-            .or(self.params.custom_llm_provider.as_deref())
-            .or_else(|| {
-                self.params
-                    .model
-                    .split_once('/')
-                    .map(|(provider, _)| provider)
-            })
-            .unwrap_or("openai")
+        self.served_model().provider.unwrap_or("openai")
     }
 
     /// A numeric `litellm_params` value, as `simple_shuffle._metric_weight` reads it.
@@ -207,6 +221,33 @@ impl Deployment {
             Some(Value::Bool(flag)) => Some(f64::from(u8::from(*flag))),
             Some(Value::Number(number)) => number.as_f64(),
             Some(_) => None,
+        }
+    }
+
+    /// The deployment's own `cooldown_time`: `model_info` first, then `litellm_params`
+    /// (`_first_present(model_info, litellm_params, key="cooldown_time")`).
+    pub fn cooldown_time(&self) -> Option<f64> {
+        self.model_info
+            .cooldown_time
+            .or_else(|| self.params_cooldown_time())
+    }
+
+    /// `litellm_params.cooldown_time` when it is a number. `_first_present` skips a bool or a
+    /// string, as `Value::as_f64` reads none.
+    pub(crate) fn params_cooldown_time(&self) -> Option<f64> {
+        self.raw_params.get("cooldown_time").and_then(Value::as_f64)
+    }
+
+    /// The deployment's own `litellm_params.num_retries`, written as a count or as its digits.
+    /// A call to the deployment carries it, so it is the retry budget of a level whose first
+    /// attempt failed here, and of a stream this deployment served.
+    pub fn num_retries(&self) -> Option<u32> {
+        match self.raw_params.get("num_retries")? {
+            Value::Number(count) => count.as_u64().and_then(|count| u32::try_from(count).ok()),
+            Value::String(digits) if digits.chars().all(|digit| digit.is_ascii_digit()) => {
+                digits.parse().ok()
+            }
+            _ => None,
         }
     }
 
@@ -239,23 +280,45 @@ impl Deployment {
         self.model_info.raw.get("mode").and_then(Value::as_str) == Some("batch")
     }
 
-    /// `_cannot_run_batches`: an Azure (or Azure AI) deployment not declared batch-capable, by
-    /// its `custom_llm_provider`, else its model's provider prefix.
-    pub(crate) fn cannot_run_batches(&self) -> bool {
+    fn is_azure(&self) -> bool {
         let provider = self.params.custom_llm_provider.as_deref().or_else(|| {
             self.params
                 .model
                 .split_once('/')
                 .map(|(provider, _)| provider)
         });
-        matches!(provider, Some("azure" | "azure_ai")) && !self.is_batch_capable()
+        matches!(provider, Some("azure" | "azure_ai"))
+    }
+
+    /// `_cannot_run_batches`: an Azure (or Azure AI) deployment not declared batch-capable, by
+    /// its `custom_llm_provider`, else its model's provider prefix.
+    pub(crate) fn cannot_run_batches(&self) -> bool {
+        self.is_azure() && !self.is_batch_capable()
+    }
+
+    pub(crate) fn serves_only_batches(&self) -> bool {
+        self.is_azure() && self.is_batch_capable()
+    }
+
+    /// Whether `peer` could take this deployment's place: on a batch or file call (`batch_call`)
+    /// any peer can, while on every other call a deployment serving only batches stands in only
+    /// for another deployment serving only batches.
+    pub(crate) fn shares_calls_with(&self, peer: &Deployment, batch_call: bool) -> bool {
+        batch_call || self.serves_only_batches() || !peer.serves_only_batches()
+    }
+
+    pub(crate) fn peers_in(&self, group: &[Arc<Deployment>], batch_call: bool) -> usize {
+        group
+            .iter()
+            .filter(|peer| self.shares_calls_with(peer, batch_call))
+            .count()
     }
 
     pub(crate) fn supports_web_search(&self) -> bool {
         self.model_info
             .raw
             .get("supports_web_search")
-            .is_none_or(|flag| flag.is_null() || crate::host_index::truthy(flag))
+            .is_none_or(|flag| flag.is_null() || json_truthy(flag))
     }
 
     /// Whether `team_id` may use this deployment (`deployment_usable_by_team`).
@@ -277,17 +340,28 @@ impl Deployment {
     /// the model catalog knows, which the host decides by): `tpm` or `rpm`, `itpm` or `otpm`, on
     /// the entry itself, in `litellm_params` or in `model_info`.
     pub fn tracks_usage(&self) -> bool {
-        let declared = |section: &Map<String, Value>| {
-            ["tpm", "rpm", "itpm", "otpm"]
-                .iter()
-                .any(|key| section.get(*key).is_some_and(|limit| !limit.is_null()))
-        };
         self.params.tpm.is_some()
             || self.params.rpm.is_some()
-            || self.params.itpm.is_some()
+            || self.declares_any_key(&["tpm", "rpm"])
+            || self.has_io_token_limits()
+    }
+
+    /// `deployment_has_io_token_limits`: `itpm` or `otpm` on the entry itself, in `litellm_params`
+    /// or in `model_info`.
+    pub fn has_io_token_limits(&self) -> bool {
+        self.params.itpm.is_some()
             || self.params.otpm.is_some()
-            || declared(&self.extra)
-            || declared(&self.model_info.raw)
+            || self.declares_any_key(&["itpm", "otpm"])
+    }
+
+    /// Whether the entry itself or its `model_info` sets one of `keys` to a value.
+    fn declares_any_key(&self, keys: &[&str]) -> bool {
+        [&self.extra, &self.model_info.raw]
+            .into_iter()
+            .any(|section| {
+                keys.iter()
+                    .any(|key| section.get(*key).is_some_and(|limit| !limit.is_null()))
+            })
     }
 }
 
@@ -454,7 +528,7 @@ impl Registry {
         let mut host = HostIndexes::default();
         for (position, deployment) in deployments.iter().enumerate() {
             let record = deployment.record();
-            host.added(
+            host.index_added_deployment(
                 record.as_object().expect("a record is an object"),
                 position,
                 false,
@@ -554,15 +628,15 @@ impl Registry {
         let mut deployments = match &changes.replace {
             Some(specs) => specs
                 .iter()
-                .map(|spec| self.carried(spec.clone()).map(Arc::new))
+                .map(|spec| self.build_deployment(spec.clone()).map(Arc::new))
                 .collect::<Result<Vec<_>, _>>()?,
             None => self.deployments.clone(),
         };
         for spec in &changes.appends {
-            deployments.push(Arc::new(self.carried(spec.clone())?));
+            deployments.push(Arc::new(self.build_deployment(spec.clone())?));
         }
         for spec in &changes.upserts {
-            let deployment = self.carried(spec.clone())?;
+            let deployment = self.build_deployment(spec.clone())?;
             deployments.retain(|existing| existing.id != deployment.id);
             deployments.push(Arc::new(deployment));
         }
@@ -573,7 +647,7 @@ impl Registry {
             && position < deployments.len()
         {
             deployments.remove(position);
-            host.removed(id, position)
+            host.update_deployment_indices_after_removal(id, position)
                 .map_err(|error| ConfigError::Removal(error.to_string()))?;
         }
         if let Some(write) = &changes.host_index {
@@ -610,7 +684,7 @@ impl Registry {
     /// The next registry for a build starting over (`set_model_list`): no deployments, and the
     /// indexes [`HostIndexes::reset`] clears cleared.
     #[must_use]
-    pub fn emptied(&self) -> Self {
+    pub fn to_empty(&self) -> Self {
         let mut host = HostIndexes::clone(&self.host);
         host.reset();
         Self {
@@ -633,7 +707,7 @@ impl Registry {
         install: crate::build::Install,
     ) -> Result<(), ConfigError> {
         if install == crate::build::Install::Upsert {
-            let id = self.carried(spec.clone())?.id;
+            let id = self.build_deployment(spec.clone())?.id;
             if self.by_id.contains_key(&id) {
                 *self = self.apply(
                     &ChangeSet {
@@ -652,10 +726,10 @@ impl Registry {
     /// own this way, so a list of n deployments builds in O(n) rather than reindexing per
     /// deployment.
     pub fn push_built(&mut self, spec: DeploymentSpec, add: bool) -> Result<(), ConfigError> {
-        let deployment = Arc::new(self.carried(spec)?);
+        let deployment = Arc::new(self.build_deployment(spec)?);
         let index = self.deployments.len();
         let record = deployment.record();
-        Arc::make_mut(&mut self.host).added(
+        Arc::make_mut(&mut self.host).index_added_deployment(
             record.as_object().expect("a record is an object"),
             index,
             add,
@@ -707,7 +781,7 @@ impl Registry {
     /// The deployment `spec` describes, keeping the provider the host resolved for the
     /// deployment it replaces (same id, same params) when the spec carries none: a host that
     /// hands back its whole list after a write does not resolve every provider again.
-    fn carried(&self, mut spec: DeploymentSpec) -> Result<Deployment, ConfigError> {
+    fn build_deployment(&self, mut spec: DeploymentSpec) -> Result<Deployment, ConfigError> {
         let deployment = Deployment::from_spec(spec.clone())?;
         if spec.provider.is_none()
             && let Some(previous) = self
@@ -767,7 +841,7 @@ impl Registry {
 
     /// `_core_deployments_named(name)`: the deployments the model-name index holds for `name`
     /// (whatever their own name), or `None` when it does not index the name.
-    pub(crate) fn named(&self, name: &str) -> Option<Vec<Arc<Deployment>>> {
+    pub(crate) fn core_deployments_named(&self, name: &str) -> Option<Vec<Arc<Deployment>>> {
         match self.overrides.as_ref().and_then(|o| o.model_name.as_ref()) {
             Some(index) => index.get(name).map(|indices| self.at(indices)),
             None => self.by_group.get(name).map(|indices| self.at(indices)),
@@ -943,7 +1017,7 @@ impl Registry {
             .as_ref()
             .is_some_and(|o| o.model_name.is_some())
         {
-            return self.named(name).map(|deployments| {
+            return self.core_deployments_named(name).map(|deployments| {
                 deployments
                     .into_iter()
                     .filter(|d| d.model_name == name)
@@ -987,7 +1061,7 @@ impl Registry {
     pub fn resolve_routing_group_strategy(
         &self,
         group_name: &str,
-    ) -> Option<crate::config::RoutingStrategy> {
+    ) -> Option<litellm_router_types::RoutingStrategy> {
         self.routing_groups
             .iter()
             .find(|group| group.group_name == group_name)
@@ -1012,7 +1086,7 @@ impl Registry {
     }
 
     /// The group `model_group_alias` rewrites `name` to.
-    pub(crate) fn alias_of(&self, name: &str) -> Option<&str> {
+    pub fn alias_of(&self, name: &str) -> Option<&str> {
         self.aliases.get(name).map(String::as_str)
     }
 
@@ -1024,7 +1098,7 @@ impl Registry {
     }
 
     /// Whether any deployment is listed under a wildcard pattern.
-    pub(crate) fn has_wildcards(&self) -> bool {
+    pub fn has_wildcards(&self) -> bool {
         !self.wildcards.is_empty()
     }
 
@@ -1154,20 +1228,25 @@ fn pattern_specificity(pattern: &str) -> (usize, usize) {
     (regex.chars().count(), complexity)
 }
 
-/// `*` matches any run of characters, as the pattern router's `(.*)` does under `re.match`:
-/// anchored at the start only, so the name may run on past the pattern's last literal.
+/// `*` matches any run of characters before `\n`, as the pattern router's `(.*)` does under
+/// `re.match`: anchored at the start only, so the name may run on past the pattern's last literal.
+/// Each `*` can be matched greedily at its earliest valid occurrence because any later start that
+/// also reaches a suffix would allow the earlier occurrence to bridge into the same suffix without
+/// crossing `\n`, so existence requires no backtracking.
 fn wildcard_matches(pattern: &str, name: &str) -> bool {
     let mut parts = pattern.split('*');
     let first = parts.next().unwrap_or_default();
     let Some(mut rest) = name.strip_prefix(first) else {
         return false;
     };
-    let parts: Vec<&str> = parts.collect();
     for part in parts {
-        match rest.find(part) {
-            Some(at) => rest = &rest[at + part.len()..],
-            None => return false,
+        let Some(at) = rest.find(part) else {
+            return false;
+        };
+        if rest[..at].contains('\n') {
+            return false;
         }
+        rest = &rest[at + part.len()..];
     }
     true
 }
@@ -1181,9 +1260,12 @@ pub fn deployment_id(model_group: &str, litellm_params: &Map<String, Value>) -> 
         text.push_str(key);
         match value {
             Value::String(value) => text.push_str(value),
-            Value::Object(_) => json_dumps(value, &mut text),
+            // `json.dumps` of a JSON object cannot fail: every key is a string.
+            Value::Object(_) => {
+                text.push_str(&json::dumps(&json::from_json(value.clone())).unwrap_or_default());
+            }
             Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) => {
-                python_str(value, &mut text);
+                hash_text(value, &mut text);
             }
         }
     }
@@ -1195,133 +1277,29 @@ pub fn deployment_id(model_group: &str, litellm_params: &Map<String, Value>) -> 
     hex
 }
 
-/// Python's `repr(float)`: the shortest round-trip digits, positional for exponents in
-/// `-4..16`, scientific otherwise.
-fn python_float(value: f64, out: &mut String) {
-    if value.is_nan() {
-        out.push_str("nan");
-        return;
-    }
-    if value.is_infinite() {
-        out.push_str(if value > 0.0 { "inf" } else { "-inf" });
-        return;
-    }
-    let scientific = format!("{value:e}");
-    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
-    let exponent: i32 = exponent.parse().unwrap_or(0);
-    let (sign, mantissa) = mantissa
-        .strip_prefix('-')
-        .map_or(("", mantissa), |m| ("-", m));
-    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
-    out.push_str(sign);
-    if (-4..16).contains(&exponent) {
-        if exponent < 0 {
-            out.push_str("0.");
-            out.extend(std::iter::repeat_n('0', (-exponent - 1) as usize));
-            out.push_str(&digits);
-        } else {
-            let point = exponent as usize + 1;
-            if digits.len() <= point {
-                out.push_str(&digits);
-                out.extend(std::iter::repeat_n('0', point - digits.len()));
-                out.push_str(".0");
-            } else {
-                out.push_str(&digits[..point]);
-                out.push('.');
-                out.push_str(&digits[point..]);
-            }
-        }
-    } else {
-        out.push_str(&digits[..1]);
-        if digits.len() > 1 {
-            out.push('.');
-            out.push_str(&digits[1..]);
-        }
-        let _ = write!(
-            out,
-            "e{}{:02}",
-            if exponent < 0 { '-' } else { '+' },
-            exponent.abs()
-        );
-    }
-}
-
 fn number(value: &serde_json::Number, out: &mut String) {
     match value.as_f64() {
-        Some(float) if !value.is_i64() && !value.is_u64() => python_float(float, out),
+        Some(float) if !value.is_i64() && !value.is_u64() => out.push_str(&float_repr(float)),
         Some(_) | None => out.push_str(&value.to_string()),
     }
 }
 
-/// `json.dumps` with its defaults: `", "` and `": "` separators and `ensure_ascii`.
-fn json_dumps(value: &Value, out: &mut String) {
-    match value {
-        Value::Null => out.push_str("null"),
-        Value::Bool(flag) => out.push_str(if *flag { "true" } else { "false" }),
-        Value::Number(value) => number(value, out),
-        Value::String(text) => json_string(text, out),
-        Value::Array(items) => {
-            out.push('[');
-            for (index, item) in items.iter().enumerate() {
-                if index > 0 {
-                    out.push_str(", ");
-                }
-                json_dumps(item, out);
-            }
-            out.push(']');
-        }
-        Value::Object(entries) => {
-            out.push('{');
-            for (index, (key, item)) in entries.iter().enumerate() {
-                if index > 0 {
-                    out.push_str(", ");
-                }
-                json_string(key, out);
-                out.push_str(": ");
-                json_dumps(item, out);
-            }
-            out.push('}');
-        }
-    }
-}
-
-fn json_string(text: &str, out: &mut String) {
-    out.push('"');
-    for ch in text.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            ch if ch.is_ascii() && !ch.is_ascii_control() => out.push(ch),
-            ch => {
-                let mut units = [0u16; 2];
-                for unit in ch.encode_utf16(&mut units) {
-                    let _ = write!(out, "\\u{unit:04x}");
-                }
-            }
-        }
-    }
-    out.push('"');
-}
-
-/// Python's `str()` of a JSON value: `repr` for the items of a list or dict.
-fn python_str(value: &Value, out: &mut String) {
+/// The text `deployment_id` hashes for a non-string, non-dict param. Generated ids end up in batch
+/// and file handles, so this encoding stays fixed: strings escape only C0 controls and DEL, where
+/// `repr()` escapes more.
+fn hash_text(value: &Value, out: &mut String) {
     match value {
         Value::Null => out.push_str("None"),
         Value::Bool(flag) => out.push_str(if *flag { "True" } else { "False" }),
         Value::Number(value) => number(value, out),
-        Value::String(text) => python_repr_str(text, out),
+        Value::String(text) => hash_quoted(text, out),
         Value::Array(items) => {
             out.push('[');
             for (index, item) in items.iter().enumerate() {
                 if index > 0 {
                     out.push_str(", ");
                 }
-                python_str(item, out);
+                hash_text(item, out);
             }
             out.push(']');
         }
@@ -1331,16 +1309,16 @@ fn python_str(value: &Value, out: &mut String) {
                 if index > 0 {
                     out.push_str(", ");
                 }
-                python_repr_str(key, out);
+                hash_quoted(key, out);
                 out.push_str(": ");
-                python_str(item, out);
+                hash_text(item, out);
             }
             out.push('}');
         }
     }
 }
 
-fn python_repr_str(text: &str, out: &mut String) {
+fn hash_quoted(text: &str, out: &mut String) {
     let quote = if text.contains('\'') && !text.contains('"') {
         '"'
     } else {
@@ -1378,6 +1356,81 @@ mod tests {
             "model_name": model_name, "litellm_params": params, "model_info": info,
         }))
         .unwrap()
+    }
+
+    #[rstest]
+    #[case::the_models_prefix(json!({"model": "anthropic/claude-x"}), None, (Some("anthropic"), "claude-x"))]
+    #[case::no_prefix(json!({"model": "claude-x"}), None, (None, "claude-x"))]
+    #[case::a_declared_provider_drops_its_own_prefix(
+        json!({"model": "bedrock/converse/claude-x", "custom_llm_provider": "bedrock"}),
+        None,
+        (Some("bedrock"), "converse/claude-x")
+    )]
+    #[case::a_declared_provider_keeps_another_prefix(
+        json!({"model": "arn:aws:bedrock:us-east-1:1:application-inference-profile/abc", "custom_llm_provider": "bedrock"}),
+        None,
+        (Some("bedrock"), "arn:aws:bedrock:us-east-1:1:application-inference-profile/abc")
+    )]
+    #[case::the_hosts_provider_wins(
+        json!({"model": "cohere/command-r"}),
+        Some("cohere_chat"),
+        (Some("cohere_chat"), "command-r")
+    )]
+    #[case::the_hosts_provider_for_a_bare_name(json!({"model": "gpt-x"}), Some("openai"), (Some("openai"), "gpt-x"))]
+    #[case::a_mantle_prefix_drops_the_region_it_routes_by(
+        json!({"model": "bedrock_mantle/eu-west-1/anthropic.claude-x"}),
+        None,
+        (Some("bedrock_mantle"), "anthropic.claude-x")
+    )]
+    #[case::only_mantle_drops_a_region(
+        json!({"model": "us-east-1/claude-x", "custom_llm_provider": "anthropic"}),
+        None,
+        (Some("anthropic"), "us-east-1/claude-x")
+    )]
+    fn a_deployment_is_served_as_its_provider_and_the_model_that_provider_is_sent(
+        #[case] params: Value,
+        #[case] resolved: Option<&str>,
+        #[case] expected: (Option<&str>, &str),
+    ) {
+        let deployment = Deployment::from_spec(DeploymentSpec {
+            provider: resolved.map(str::to_owned),
+            ..spec("group", params, json!({"id": "1"}))
+        })
+        .unwrap();
+        let served = deployment.served_model();
+        assert_eq!((served.provider, served.model), expected);
+        assert_eq!(deployment.provider(), expected.0.unwrap_or("openai"));
+    }
+
+    #[rstest]
+    #[case::a_count(json!({"model": "a/b", "num_retries": 2}), Some(2))]
+    #[case::digits(json!({"model": "a/b", "num_retries": "3"}), Some(3))]
+    #[case::unset(json!({"model": "a/b"}), None)]
+    #[case::digits_with_a_sign(json!({"model": "a/b", "num_retries": "+3"}), None)]
+    fn a_deployments_own_num_retries_is_a_count_or_its_digits(
+        #[case] params: Value,
+        #[case] expected: Option<u32>,
+    ) {
+        let deployment = Deployment::from_spec(spec("primary", params, json!({}))).unwrap();
+
+        assert_eq!(deployment.num_retries(), expected);
+    }
+
+    #[rstest]
+    #[case::model_info_first(json!(5), json!({"cooldown_time": 9}), Some(9.0))]
+    #[case::then_litellm_params(json!(0.5), json!({}), Some(0.5))]
+    #[case::a_string_is_skipped(json!("5"), json!({}), None)]
+    #[case::a_bool_is_skipped(json!(true), json!({}), None)]
+    #[case::a_skipped_model_info_falls_through(json!(5), json!({"cooldown_time": "9"}), Some(5.0))]
+    fn a_deployments_own_cooldown_time_is_the_first_number_set(
+        #[case] params_cooldown: Value,
+        #[case] info: Value,
+        #[case] expected: Option<f64>,
+    ) {
+        let params = json!({"model": "a/b", "cooldown_time": params_cooldown});
+        let deployment = Deployment::from_spec(spec("primary", params, info)).unwrap();
+
+        assert_eq!(deployment.cooldown_time(), expected);
     }
 
     #[rstest]
@@ -1510,17 +1563,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::integral(2.0, "2.0")]
-    #[case::small(0.00001, "1e-05")]
-    #[case::large(1e16, "1e+16")]
-    #[case::fraction(0.1, "0.1")]
-    fn floats_print_as_python_repr(#[case] value: f64, #[case] expected: &str) {
-        let mut out = String::new();
-        python_float(value, &mut out);
-        assert_eq!(out, expected);
-    }
-
-    #[rstest]
     #[case::group("gpt-4", ResolveKind::Group, "gpt-4")]
     #[case::alias("smart", ResolveKind::Alias, "gpt-4")]
     #[case::id("dep-b", ResolveKind::Id, "gpt-4")]
@@ -1635,6 +1677,58 @@ mod tests {
         assert_eq!(
             (next.version(), ids),
             (1, vec!["2".to_owned(), "1".to_owned()])
+        );
+    }
+
+    #[rstest]
+    #[case::matches_before_lf("openai/*", "openai/gpt-4o\nfoo", true)]
+    #[case::cannot_cross_lf("*-mini", "a\nb-mini", false)]
+    #[case::allows_cr_without_lf("*-mini", "a\rb-mini", true)]
+    fn wildcard_resolve_respects_newline_boundaries(
+        #[case] pattern: &str,
+        #[case] request: &str,
+        #[case] expected_match: bool,
+    ) {
+        let registry = Registry::build(
+            vec![spec(
+                pattern,
+                json!({"model": "openai/*"}),
+                json!({"id": "w"}),
+            )],
+            BTreeMap::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            registry.resolve(request, ResolveScope::default()).is_some(),
+            expected_match
+        );
+    }
+
+    #[rstest]
+    fn wildcard_resolve_rejects_backtracking_inputs_without_stalling() {
+        let pattern = "p/*/*/*/*/*/*/*/*/*/*/mini";
+        let registry = Registry::build(
+            vec![spec(
+                pattern,
+                json!({"model": "openai/*"}),
+                json!({"id": "w"}),
+            )],
+            BTreeMap::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        let nonmatching = format!("p/{}x", "/".repeat(80));
+        assert!(
+            registry
+                .resolve(&nonmatching, ResolveScope::default())
+                .is_none()
+        );
+        let matching = format!("p/{}mini", "/".repeat(80));
+        assert!(
+            registry
+                .resolve(&matching, ResolveScope::default())
+                .is_some()
         );
     }
 }
