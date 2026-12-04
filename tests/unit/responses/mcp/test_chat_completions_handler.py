@@ -3135,7 +3135,7 @@ async def test_an_mcp_choice_forcing_a_gateway_server_answers_400_instead_of_rea
     call_tool.assert_not_awaited()
 
 
-def _chat_round_one_cut_off(finish_reason: str) -> Mapping[str, object]:
+def _chat_round_one_ending(finish_reason: str, arguments: str) -> Mapping[str, object]:
     return MappingProxyType(
         {
             **_CHAT_ROUND_ONE,
@@ -3154,7 +3154,7 @@ def _chat_round_one_cut_off(finish_reason: str) -> Mapping[str, object]:
                                             "id": "call_echo",
                                             "type": "function",
                                             "function": MappingProxyType(
-                                                {"name": "echo", "arguments": _ECHO_ARGUMENTS[:-4]}
+                                                {"name": "echo", "arguments": arguments}
                                             ),
                                         }
                                     ),
@@ -3176,9 +3176,8 @@ async def test_auto_execute_returns_a_tool_call_cut_off_mid_arguments_without_ru
 ):
     call_tool: Final = AsyncMock()
     _served_by_a_recording_mcp_server(monkeypatch, call_tool)
-    cut_round: Final = _chat_round_one_cut_off(finish_reason)
+    cut_round: Final = _chat_round_one_ending(finish_reason, _ECHO_ARGUMENTS[:-4])
     _serve_chat_rounds(respx_mock, monkeypatch, (_streamed(cut_round) if stream else _ok(cut_round),))
-
 
     response: Final = await litellm.acompletion(
         model="openai/gpt-5.6",
@@ -3208,3 +3207,29 @@ async def test_auto_execute_returns_a_tool_call_cut_off_mid_arguments_without_ru
     assert [call.function.arguments for call in choice.message.tool_calls or ()] == [_ECHO_ARGUMENTS[:-4]]
     assert len(respx_mock.calls) == 1
     call_tool.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish_reason", ("length", "content_filter"))
+@pytest.mark.parametrize("stream", (True, False), ids=("stream", "unary"))
+async def test_auto_execute_runs_a_tool_call_finished_before_the_cut(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream: bool, finish_reason: str
+):
+    call_tool: Final = AsyncMock(return_value=CallToolResult(content=[TextContent(type="text", text="PING")]))
+    _served_by_a_recording_mcp_server(monkeypatch, call_tool)
+    rounds: Final = (_chat_round_one_ending(finish_reason, _ECHO_ARGUMENTS), _CHAT_ROUND_TWO)
+    _serve_chat_rounds(respx_mock, monkeypatch, tuple(_streamed(body) if stream else _ok(body) for body in rounds))
+
+    response: Final = await litellm.acompletion(
+        model="openai/gpt-5.6",
+        messages=[{"role": "user", "content": "Call echo with PING"}],
+        tools=[{"type": "mcp", "server_url": "litellm_proxy/mcp/demo", "require_approval": "never"}],
+        api_key="sk-mcp-chat-rounds",
+        api_base="https://mcp-chat-rounds.example.com/v1",
+        stream=stream,
+    )
+    if stream:
+        await _read_all(response)
+
+    call_tool.assert_awaited_once()
+    assert len(respx_mock.calls) == 2
