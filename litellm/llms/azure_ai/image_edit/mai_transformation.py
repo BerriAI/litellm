@@ -38,7 +38,7 @@ class AzureFoundryMAIImageEditConfig(OpenAIImageEditConfig):
         image_edit_optional_params: ImageEditOptionalRequestParams,
         model: str,
         drop_params: bool,
-    ) -> dict[str, object]:
+    ) -> dict[str, object]:  # mutable-ok: must match the return type of BaseImageEditConfig.map_openai_params
         max_images: Final = AzureFoundryMAIImageGenerationConfig.MAX_IMAGES_PER_REQUEST
         n: Final = image_edit_optional_params.get("n")
         if n is not None and str(n).strip() != str(max_images) and not drop_params:
