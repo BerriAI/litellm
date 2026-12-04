@@ -129761,7 +129761,7 @@
         "use_openai_responses_path": true
     },
     "baseten/zai-org/GLM-5.4": {
-        "cache_read_input_token_cost": 1.4e-07,
+        "cache_read_input_token_cost": 1.8e-07,
         "input_cost_per_token": 1.4e-06,
         "litellm_provider": "baseten",
         "max_input_tokens": 1048576,
