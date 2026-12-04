@@ -1,4 +1,5 @@
 import io
+import re
 from unittest.mock import MagicMock
 from urllib.parse import parse_qs
 
@@ -78,8 +79,7 @@ class TestAzureMAIImageEdit:
             image_edit_optional_params={"size": "1024x1024", "n": 1},
             drop_params=True,
         )
-        assert "size" not in optional_params
-        assert optional_params["n"] == 1
+        assert optional_params == {}
 
     def test_get_optional_params_image_edit_without_size_forwards_nothing_extra(self, monkeypatch):
         monkeypatch.setattr(litellm, "drop_params", False)
@@ -129,26 +129,58 @@ class TestAzureMAIImageEdit:
             "prompt": ["Turn this into a studio product shot"],
         }
 
-    def test_transform_image_edit_request_uses_image_field(self):
-        config = AzureFoundryMAIImageEditConfig()
-        image_bytes = io.BytesIO(b"fake-image-bytes")
+    @pytest.mark.parametrize(
+        ("count_params", "drop_params"),
+        [({}, False), ({"n": 1}, False), ({"n": "1"}, False), ({"n": 2}, True)],
+    )
+    def test_image_edit_never_sends_a_count_field(self, count_params, drop_params, monkeypatch):
+        """regression (#55896): the MAI edit route rejects any `n` form field, and already returns one image without it."""
+        monkeypatch.setattr(litellm, "drop_params", False)
+        captured: list[httpx.Request] = []
 
-        data, files = config.transform_image_edit_request(
-            model="MAI-Image-2.5",
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured.append(request)
+            return httpx.Response(200, json={"created": 1712697600, "data": [{"b64_json": "aW1n"}]})
+
+        response = litellm.image_edit(
+            model="azure_ai/MAI-Image-2.5",
+            image=io.BytesIO(b"fake-image-bytes"),
             prompt="Turn this into a studio product shot",
-            image=image_bytes,
-            image_edit_optional_request_params={"n": 1},
-            litellm_params={},
-            headers={},
+            api_key="test-key",
+            api_base="https://my-resource.services.ai.azure.com",
+            client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(handler))),
+            drop_params=drop_params,
+            **count_params,
         )
 
-        assert data["model"] == "MAI-Image-2.5"
-        assert data["prompt"] == "Turn this into a studio product shot"
-        assert "size" not in data
-        assert data["n"] == 1
-        assert len(files) == 1
-        assert files[0][0] == "image"
-        assert files[0][0] != "image[]"
+        assert len(response.data) == 1
+        assert len(captured) == 1
+        assert captured[0].headers["content-type"].startswith("multipart/form-data")
+        form_field_names = re.findall(rb'Content-Disposition: form-data; name="([^"]+)"', captured[0].content)
+        assert sorted(form_field_names) == [b"image", b"model", b"prompt"]
+
+    @pytest.mark.parametrize("n", [0, 2, "2"])
+    def test_image_edit_count_other_than_one_surfaces_as_400(self, n, monkeypatch):
+        monkeypatch.setattr(litellm, "drop_params", False)
+        captured: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured.append(request)
+            return httpx.Response(200, json={"created": 1712697600, "data": [{"b64_json": "aW1n"}]})
+
+        with pytest.raises(litellm.BadRequestError, match="n=") as exc_info:
+            litellm.image_edit(
+                model="azure_ai/MAI-Image-2.5",
+                image=io.BytesIO(b"fake-image-bytes"),
+                prompt="Turn this into a studio product shot",
+                n=n,
+                api_key="test-key",
+                api_base="https://my-resource.services.ai.azure.com",
+                client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(handler))),
+            )
+
+        assert exc_info.value.status_code == 400
+        assert captured == []
 
     def test_normalize_mai_image_usage_maps_edit_response_fields(self):
         usage = AzureFoundryMAIImageGenerationConfig.normalize_mai_image_usage(
