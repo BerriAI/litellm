@@ -6515,6 +6515,44 @@ class ProxyConfig:
             llm_router.apply(ChangeSet(assign={"cache_responses": True}))
             verbose_proxy_logger.debug("Set router.cache_responses=True after initializing cache")
 
+    def switch_off_llm_response_caching(self) -> None:
+        """
+        Drop the in-process response cache and stop the router from caching every request.
+        """
+        global llm_router
+        import litellm
+
+        litellm.cache = None
+        if llm_router is None or llm_router.settings().cache_responses is not True:
+            return
+        llm_router.apply(ChangeSet(assign={"cache_responses": False}))
+        verbose_proxy_logger.debug("Set router.cache_responses=False after disabling the response cache")
+
+    def apply_db_response_cache(self, cache_params: Mapping[str, object]) -> None:
+        """Install the DB cache row, or turn response caching off when the row says so.
+
+        ``enabled: false``, a missing type, and type ``none`` clear the live cache.
+        ``enabled`` is not a Cache() argument, and ``redis_type`` is UI-only.
+        """
+        from litellm.proxy.management_endpoints.cache_settings_endpoints import CacheSettingsManager
+
+        params: Final[Mapping[str, object]] = {key: value for key, value in cache_params.items() if key != "redis_type"}
+        runtime_params: Final[Mapping[str, object]] = {key: value for key, value in params.items() if key != "enabled"}
+        cache_type: Final = params.get("type")
+        disabled_types: Final[frozenset[str]] = frozenset(("", "none"))
+        requested: Final = (
+            params.get("enabled") is not False
+            and isinstance(cache_type, str)
+            and cache_type.strip().lower() not in disabled_types
+        )
+        if not requested:
+            self.switch_off_llm_response_caching()
+            CacheSettingsManager.update_cache_params(params)
+            return
+        self.init_cache(cache_params=runtime_params)
+        CacheSettingsManager.update_cache_params(params)
+        self.switch_on_llm_response_caching()
+
     async def get_config(self, config_file_path: str | None = None) -> dict:
         """
         Load config file

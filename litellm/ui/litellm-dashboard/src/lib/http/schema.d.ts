@@ -2457,7 +2457,14 @@ export interface paths {
          *     3. Reinitializes cache with new settings
          */
         post: operations["update_cache_settings_cache_settings_post"];
-        delete?: never;
+        /**
+         * Delete Cache Settings
+         * @description Remove the stored cache configuration and turn response caching off.
+         *
+         *     Deletes the LiteLLM_CacheConfig row, clears the in-process cache, and sets
+         *     router cache_responses to false. A later startup with no row leaves caching off.
+         */
+        delete: operations["delete_cache_settings_cache_settings_delete"];
         options?: never;
         head?: never;
         patch?: never;
@@ -61315,6 +61322,38 @@ export interface operations {
                 "application/json": components["schemas"]["CacheSettingsUpdateRequest"];
             };
         };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_cache_settings_cache_settings_delete: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description The litellm-changed-by header enables tracking of actions performed by authorized users on behalf of other users, providing an audit trail for accountability */
+                "litellm-changed-by"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
         responses: {
             /** @description Successful Response */
             200: {

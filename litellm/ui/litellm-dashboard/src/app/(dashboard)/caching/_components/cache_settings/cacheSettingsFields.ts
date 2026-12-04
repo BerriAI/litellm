@@ -234,6 +234,28 @@ export const CACHE_FIELDS: readonly CacheField[] = [
     defaultValue: false,
   },
   {
+    name: "enabled",
+    label: "caching.settings.fields.enabled.label",
+    type: "boolean",
+    section: "cacheManagement",
+    helpText: "caching.settings.fields.enabled.helpText",
+    redisType: null,
+    defaultValue: true,
+  },
+  {
+    name: "mode",
+    label: "caching.settings.fields.mode.label",
+    type: "select",
+    section: "cacheManagement",
+    helpText: "caching.settings.fields.mode.helpText",
+    redisType: null,
+    defaultValue: "default_on",
+    options: [
+      { value: "default_on", label: "caching.settings.modeOptions.defaultOn" },
+      { value: "default_off", label: "caching.settings.modeOptions.defaultOff" },
+    ],
+  },
+  {
     name: "namespace",
     label: "caching.settings.fields.namespace.label",
     type: "string",

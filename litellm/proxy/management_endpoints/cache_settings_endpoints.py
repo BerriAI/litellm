@@ -6,6 +6,7 @@ Endpoints for managing cache configuration
 GET /cache/settings - Get cache configuration including available settings
 POST /cache/settings/test - Test cache connection with provided credentials
 POST /cache/settings - Save cache settings to database
+DELETE /cache/settings - Remove the stored cache configuration and turn caching off
 """
 
 import asyncio
@@ -57,6 +58,8 @@ class _CacheConfigTable(Protocol):
 
     async def upsert(self, where: Mapping[str, str], data: Mapping[str, Mapping[str, str]]) -> _CacheConfigRow: ...
 
+    async def delete(self, where: Mapping[str, str]) -> _CacheConfigRow | None: ...
+
 
 def _cache_config_table(prisma_client: "PrismaClient") -> _CacheConfigTable:
     return CacheConfigRepository(prisma_client).table
@@ -81,6 +84,11 @@ _CREDENTIAL_CLASSIFIER: Final = SensitiveDataMasker()
 
 
 _REDACTED_VALUE: Final = "***REDACTED***"
+
+# Kept when a save omits them, the same way a redacted credential is kept.
+# `mode` is not on every client payload, and `enabled` is how an admin turns
+# the cache off without the next save turning it back on.
+_FIELDS_KEPT_WHEN_OMITTED: Final[frozenset[str]] = frozenset({"mode", "enabled"})
 
 
 _URL_OVERRIDDEN_CONNECTION_FIELDS: Final[frozenset[str]] = frozenset({"host", "port", "db", "password", "username"})
@@ -224,6 +232,24 @@ def _saved_secret_is_reusable(incoming: Mapping[str, object], saved: Mapping[str
     return True
 
 
+def _field_kept_when_omitted(field: str, incoming: Mapping[str, object], saved: Mapping[str, object]) -> bool:
+    return field not in incoming and field in saved
+
+
+def _with_omitted_fields_kept(
+    incoming: Mapping[str, object],
+    saved: Mapping[str, object],
+    merged: Mapping[str, object],
+) -> Mapping[str, object]:
+    """Keep stored mode and enabled when this save did not mention them."""
+    kept: Final = {
+        field: saved[field] for field in _FIELDS_KEPT_WHEN_OMITTED if _field_kept_when_omitted(field, incoming, saved)
+    }
+    if not kept:
+        return dict(merged)
+    return {**merged, **kept}
+
+
 def _merge_over_saved(incoming: Mapping[str, object], saved: Mapping[str, object]) -> Mapping[str, object]:
     """Keep the stored secret behind any credential the caller echoed back redacted or omitted.
 
@@ -233,6 +259,12 @@ def _merge_over_saved(incoming: Mapping[str, object], saved: Mapping[str, object
     restored from the stored row, or dropped when there is no stored row (the
     value is env-sourced and the marker must never be persisted). Non-secret
     fields are taken from the incoming payload as-is, so clearing one still works.
+    ``mode`` and ``enabled`` are the exception: a client that omits them keeps
+    the stored values, so a Caching page save does not flip ``default_off`` to
+    ``default_on`` or turn a disabled cache back on.
+
+    ``{"enabled": false}`` keeps the rest of the stored config. It turns the
+    cache off without forgetting the connection it should use when turned on.
 
     ``url`` is the exception: it is credential-bearing (redacted) yet also a
     connection-mode selector that url-precedence resolves against host/port. If
@@ -241,17 +273,21 @@ def _merge_over_saved(incoming: Mapping[str, object], saved: Mapping[str, object
     than restored, otherwise url-precedence would resurrect it and discard the
     submitted host/port.
     """
+    disabling: Final = incoming.get("enabled") is False
+    effective_incoming: Final[Mapping[str, object]] = {**saved, **incoming} if disabling else incoming
     switching_to_discrete_target: Final = (
-        _has_connection_target(incoming.get("host"))
-        or _has_connection_target(incoming.get("redis_startup_nodes"))
-        or _has_connection_target(incoming.get("sentinel_nodes"))
+        _has_connection_target(effective_incoming.get("host"))
+        or _has_connection_target(effective_incoming.get("redis_startup_nodes"))
+        or _has_connection_target(effective_incoming.get("sentinel_nodes"))
     )
-    reuse_saved_secret: Final = _saved_secret_is_reusable(incoming, saved)
-    merged: Final = dict(incoming)
+    reuse_saved_secret: Final = _saved_secret_is_reusable(effective_incoming, saved)
+    merged: Final = dict(effective_incoming)
     for field in _CACHE_SENSITIVE_FIELDS:
         # A value the caller explicitly supplied is honored verbatim: a new
         # secret, or an empty string / null to clear the stored one. Only an
         # omitted field or the echoed-back marker triggers preserve-or-drop.
+        # This reads the original payload, not the disable overlay, so a stored
+        # secret copied forward is not treated as a new value the caller set.
         if field in incoming and incoming[field] != _REDACTED_VALUE:
             continue
         if field == "url" and switching_to_discrete_target:
@@ -263,7 +299,7 @@ def _merge_over_saved(incoming: Mapping[str, object], saved: Mapping[str, object
             # nothing stored to reuse, or the caller is pointing at a different
             # target: never persist/replay the marker or the stored secret
             merged.pop(field, None)
-    return merged
+    return _with_omitted_fields_kept(incoming, saved, merged)
 
 
 def _redact_settings(settings: Mapping[str, object] | None) -> dict[str, object]:
@@ -370,6 +406,11 @@ class CacheSettingsManager:
         return normalized1 == normalized2
 
     @staticmethod
+    def clear_last_cache_params() -> None:
+        """Forget the last applied params so the next startup reads the row again."""
+        CacheSettingsManager._last_cache_params = None
+
+    @staticmethod
     async def init_cache_settings_in_db(prisma_client: "PrismaClient", proxy_config):
         """
         Initialize cache settings from database into the router on startup.
@@ -404,14 +445,8 @@ class CacheSettingsManager:
                     verbose_proxy_logger.debug("Cache settings unchanged, skipping reinitialization")
                     return
 
-                # Initialize cache only if params changed or cache not initialized
-                proxy_config._init_cache(cache_params=cache_params)
-
-                # Store the params we just initialized
-                CacheSettingsManager._last_cache_params = cache_params.copy()
-
-                # Switch on LLM response caching
-                proxy_config.switch_on_llm_response_caching()
+                # An off row must not build Cache() and must not turn caching on.
+                proxy_config.apply_db_response_cache(cache_params)
 
                 verbose_proxy_logger.info("Cache settings initialized from database")
         except Exception as e:
@@ -421,12 +456,12 @@ class CacheSettingsManager:
             )
 
     @staticmethod
-    def update_cache_params(cache_params: dict[str, object]):
+    def update_cache_params(cache_params: Mapping[str, object]) -> None:
         """
         Update the last cache params after initialization.
         Called after cache settings are updated via the API.
         """
-        CacheSettingsManager._last_cache_params = cache_params.copy()
+        CacheSettingsManager._last_cache_params = dict(cache_params)
 
 
 class CacheSettingsResponse(LiteLLMBaseModel):
@@ -655,17 +690,11 @@ async def update_cache_settings(
         # Decrypt for initialization
         decrypted_settings: Final = proxy_config.decrypt_db_variables(variables_dict=encrypted_settings)
 
-        # Remove redis_type if present (UI-only field, not a Cache parameter)
+        # Remove redis_type if present (UI-only field, not a Cache parameter).
+        # enabled: false, a missing type, or type "none" drops the live cache
+        # instead of constructing Cache() with its in-memory default.
         cache_params: Final = {k: v for k, v in decrypted_settings.items() if k != "redis_type"}
-
-        # Initialize cache (frontend sends type="redis", not redis_type)
-        proxy_config.init_cache(cache_params=cache_params)
-
-        # Update the last cache params to avoid reinitializing unnecessarily
-        CacheSettingsManager.update_cache_params(cache_params)
-
-        # Switch on LLM response caching
-        proxy_config.switch_on_llm_response_caching()
+        proxy_config.apply_db_response_cache(cache_params)
 
         # Cache settings carry Redis credentials and connection strings that
         # control where LLM responses are cached.  An admin (or compromised
@@ -687,3 +716,66 @@ async def update_cache_settings(
     except Exception as e:
         verbose_proxy_logger.error("Error updating cache settings: %s", e)
         raise HTTPException(status_code=500, detail=f"Error updating cache settings: {e}")
+
+
+@router.delete(
+    "/cache/settings",
+    tags=["Cache Settings"],
+    dependencies=[Depends(user_api_key_auth)],
+)
+async def delete_cache_settings(
+    user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+    litellm_changed_by: str | None = Header(
+        None,
+        description="The litellm-changed-by header enables tracking of actions performed by authorized users on behalf of other users, providing an audit trail for accountability",
+    ),
+):
+    """
+    Remove the stored cache configuration and turn response caching off.
+
+    Deletes the LiteLLM_CacheConfig row, clears the in-process cache, and sets
+    router cache_responses to false. A later startup with no row leaves caching off.
+    """
+    from litellm.proxy.proxy_server import (
+        prisma_client,
+        proxy_config,
+        store_model_in_db,
+    )
+
+    if prisma_client is None:
+        raise HTTPException(
+            status_code=500,
+            detail={"error": "Database not connected. Please connect a database."},
+        )
+
+    if store_model_in_db is not True:
+        raise HTTPException(
+            status_code=500,
+            detail={"error": "Set `'STORE_MODEL_IN_DB='True'` in your env to enable this feature."},
+        )
+
+    try:
+        existing_row: Final = await _cache_config_table(prisma_client).find_unique(where={"id": "cache_config"})
+        before_settings: Final[Mapping[str, object] | None] = (
+            _parse_stored_settings(existing_row.cache_settings)
+            if existing_row is not None and existing_row.cache_settings
+            else None
+        )
+        if existing_row is not None:
+            await _cache_config_table(prisma_client).delete(where={"id": "cache_config"})
+
+        proxy_config.switch_off_llm_response_caching()
+        CacheSettingsManager.clear_last_cache_params()
+
+        await _emit_cache_settings_audit_log(
+            action="deleted",
+            before_settings=before_settings,
+            after_settings=None,
+            user_api_key_dict=user_api_key_dict,
+            litellm_changed_by=litellm_changed_by,
+        )
+
+        return {"message": "Cache settings deleted successfully", "status": "success"}
+    except Exception as e:
+        verbose_proxy_logger.error("Error deleting cache settings: %s", e)
+        raise HTTPException(status_code=500, detail=f"Error deleting cache settings: {e}")
