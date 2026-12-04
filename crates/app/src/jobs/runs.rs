@@ -48,8 +48,8 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use super::async_jobs::{
-    AsyncJobService, Awaiting, ChildOf, Continuation, Finalized, JobAdmission, JobCreate,
-    JobEndpoint, JobTarget, authorize_deployment, current_price_version, resolve_group,
+    AsyncJobService, Awaiting, ChildOf, Continuation, Finalized, JobAdmission, JobCharge,
+    JobCreate, JobEndpoint, JobTarget, authorize_deployment, current_price_version, resolve_group,
     sanitize_status,
 };
 use crate::auth::Principal;
@@ -750,7 +750,7 @@ impl JobEndpoint for AssistantsRunsEndpoint {
                             "stop_bound": stop_bound(target.metadata).map(|bound| bound.amount().to_string()),
                         })),
                         derived: Vec::new(),
-                        charge: stop_bound(target.metadata),
+                        charge: stop_bound(target.metadata).map(JobCharge::Amount),
                     });
                 }
                 (None, _) => {
