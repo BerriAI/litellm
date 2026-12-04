@@ -128,7 +128,8 @@ The grant can read its own identity. No other credential management routes accep
   model and input/messages, normal user-controlled model options, model tool schemas, and supported foreground
   streaming. Authorize the actual model or fallback and apply the pinned limits. Reject provider routing/auth
   and identity overrides, `store=true`, background mode, stored response operations, and caller-selected
-  previous-response/conversation IDs. Use explicit input and request `store=false` where supported.
+  previous-response/conversation IDs. Code interpreter tools require an auto container; existing container IDs
+  are not supported. Use explicit input and request `store=false` where supported.
 
 ## Current policy at dispatch
 

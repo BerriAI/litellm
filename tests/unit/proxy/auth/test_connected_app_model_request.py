@@ -65,6 +65,7 @@ async def test_connected_dispatch_requires_server_owned_delegated_policy():
         {"store": True},
         {"tools": [{"type": "mcp"}]},
         {"tools": [{"type": "file_search"}]},
+        {"tools": [{"type": "code_interpreter", "container": "cntr_existing"}]},
         {"input": [{"type": "item_reference", "id": "item_old"}]},
     ],
 )
@@ -86,6 +87,11 @@ def test_connected_responses_denies_routing_identity_and_stored_resource_overrid
             ConnectedRoute.COMPACT,
             {"input": "Hello", "instructions": "Shorten"},
             {"input": "Hello", "instructions": "Shorten"},
+        ),
+        (
+            ConnectedRoute.RESPONSES,
+            {"input": "Hello", "tools": [{"type": "code_interpreter", "container": {"type": "auto"}}]},
+            {"input": "Hello", "tools": [{"type": "code_interpreter", "container": {"type": "auto"}}], "store": False},
         ),
     ],
 )
