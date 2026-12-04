@@ -15,6 +15,7 @@ mod decisions_hosted_providers;
 mod google;
 mod media_gate;
 mod ollama;
+mod opencode_go;
 mod openai;
 mod openai_media;
 mod openai_resources;
