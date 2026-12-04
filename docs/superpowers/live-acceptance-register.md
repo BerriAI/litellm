@@ -478,7 +478,7 @@ P4 协议示例缺口（本表第 2.6 节补-e）中 images、audio、OCR 的请
 
 ## 25. P4 Task 28 登记
 
-本机有 `node` 26 与锁定的 SDK 包（`openai` 7.41.0、`@anthropic-ai/sdk` 1.1.0，`npm ci --ignore-scripts` 已装），`LITELLM_TEST_NETWORK=1` 时 SDK 契约用例在本机运行。下列用例需要真实上游或 G3 环境，缺变量时 skip 并写入 `skipped.tsv`，变量齐备时在写完之前故意失败。
+本机有 `node` 26 与锁定的 SDK 包（`openai` 7.41.0、`@anthropic-ai/sdk` 1.1.0，`npm ci --ignore-scripts` 已装），`LITELLM_TEST_NETWORK=1` 时 SDK 契约用例在本机运行。下列用例需要真实上游或 G3 环境，缺变量时 skip 并写入 `skipped.tsv`；变量齐备但本机用例尚未写成时，local 模式同样记为 skip（原因 `the live provider run (live register section 25)`），release 与 record 模式失败，因此 skip 不会被当作通过。
 
 | 用例 | 变量 | 状态 |
 |---|---|---|
@@ -490,7 +490,7 @@ P4 协议示例缺口（本表第 2.6 节补-e）中 images、audio、OCR 的请
 | `e2e::p4_exit::managed_files_three_deployments_partial_failure_and_delete` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_FILES_DEPLOYMENTS` | 三个 deployment 上的托管文件部分失败与删除 |
 | G3 完整混合负载（`xtask/bench/g3_hot_account.js`） | 本机 `k6`，adr_007 第 2 节环境，`P4_MODEL`、`REALTIME_MODEL`、`WS_URL` | 脚本已声明四个 P4 场景（Background Responses、资源、AsyncJob、并行 realtime，占混合负载 16.5%，每分钟速率保证份额精确），`bench_g3::g3_mix_scenarios_are_declared` 只检查声明。本机无 k6 且用户未提供 G3 环境，未运行，不出结论。运行方式：`k6 run xtask/bench/g3_hot_account.js`，环境变量见脚本头部，本机结果恒为 `non_conforming`，正式运行由用户在 adr_007 第 2 节环境执行 |
 
-计划 `p4_exit.rs` 的另六个名字未写：`responses_cache_returns_distinct_ids`、`responses_incomplete_and_failed_are_stored_and_readable`、`service_account_continues_after_rotation`、`non_creator_reads_same_team_response_404_team_admin_200`、`background_responses_poll_resume_cancel_and_kill_9`、`embeddings_2048_parts_use_two_plus_one_pg_transactions`。其中前五项需要 Responses 上游或多 key 夹具，已由应用层用例覆盖同名行为（`app::responses::read::legacy_response_id_is_404`、`service_account_continues_after_key_rotation` 等），进程级版本是验证欠账。
+计划 `p4_exit.rs` 的另六个名字已写成进程级用例（真实服务进程、PG、Redis；上游是 `p3_wiring` 的本机 OpenAI 兼容端点，Responses 经 chat 桥 B5 到达，不需要 Responses 字节桩）：`responses_cache_returns_distinct_ids`、`responses_incomplete_is_stored_readable_and_not_continuable`（原名 `responses_incomplete_and_failed_are_stored_and_readable`，按设计 §8.15 与条件加结果命名）、`service_account_continues_after_rotation`、`non_creator_reads_same_team_response_404_team_admin_200`、`background_responses_poll_resume_cancel_and_kill_9`、`embeddings_2048_parts_use_two_plus_one_pg_transactions`。仍是验证欠账的只有 failed 终态的进程级读取：chat 上游经桥不产生 `status = failed` 的 Responses 答案，需要 OpenAI Responses 的真实字节（`e2e::p4_responses_live::create_continue_openai` 与 `background_openai` 的跑通），应用层 `app::responses::create::incomplete_and_failed_terminals_are_stored_and_readable` 已覆盖。
 
 ## 26. P3 Task 41 至 43 登记（路由、流式、缓存、批次与 SDK 流式契约）
 

@@ -15,9 +15,12 @@ rows = [
 ]
 tests = [
   "api_http::responses_routes::reads_are_served_under_every_prefix",
+  "e2e::p4_exit::non_creator_reads_same_team_response_404_team_admin_200",
+  "e2e::p4_exit::responses_cache_returns_distinct_ids",
 ]
 kind = "local"
 fresh = "hours72"
+note = "the e2e cases request the [/v1] forms of GET and DELETE through the server process"
 
 [[evidence]]
 id = "g02-02"
@@ -3642,6 +3645,7 @@ rows = [
 tests = [
   "app::responses::create::cache_hit_returns_new_id_and_own_metadata",
   "app::responses::create::responses_cache_allows_only_stateless_text_output",
+  "e2e::p4_exit::responses_cache_returns_distinct_ids",
 ]
 kind = "local"
 fresh = "hours72"
@@ -3799,6 +3803,7 @@ rows = [
 tests = [
   "app::inference::embeddings::embeddings_max_batch_1_is_2_plus_1_txns",
   "e2e::recorded::embeddings::embeddings_max_batch_1_is_2_plus_1_txns",
+  "e2e::p4_exit::embeddings_2048_parts_use_two_plus_one_pg_transactions",
 ]
 kind = "local"
 fresh = "hours72"
@@ -4614,9 +4619,11 @@ rows = [
 ]
 tests = [
   "api_http::inference::embeddings_and_count_tokens_routes_answer",
+  "e2e::p4_exit::embeddings_2048_parts_use_two_plus_one_pg_transactions",
 ]
 kind = "local"
 fresh = "hours72"
+note = "the e2e case requests the [/v1] form through the server process"
 
 [[evidence]]
 id = "g01-04"
@@ -4688,9 +4695,13 @@ rows = [
 ]
 tests = [
   "api_http::responses_routes::create_is_served_under_every_prefix_and_authenticates_first",
+  "e2e::p4_exit::responses_cache_returns_distinct_ids",
+  "e2e::p4_exit::responses_incomplete_is_stored_readable_and_not_continuable",
+  "e2e::p4_exit::service_account_continues_after_rotation",
 ]
 kind = "local"
 fresh = "hours72"
+note = "the e2e cases request the [/v1] form through the server process"
 
 [[evidence]]
 id = "g02-11"
@@ -4712,9 +4723,11 @@ rows = [
 ]
 tests = [
   "api_http::responses_routes::background_controls_exist_under_every_prefix_with_the_read_visibility_rule",
+  "e2e::p4_exit::background_responses_poll_resume_cancel_and_kill_9",
 ]
 kind = "local"
 fresh = "hours72"
+note = "the e2e case requests the [/v1] form through the server process"
 
 [[evidence]]
 id = "g02-13"
@@ -4724,9 +4737,11 @@ rows = [
 ]
 tests = [
   "api_http::responses_routes::reads_are_served_under_every_prefix",
+  "e2e::p4_exit::non_creator_reads_same_team_response_404_team_admin_200",
 ]
 kind = "local"
 fresh = "hours72"
+note = "the e2e case requests the [/v1] form through the server process"
 
 [[evidence]]
 id = "g02-14"
