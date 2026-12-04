@@ -15,6 +15,7 @@ from packaging.version import Version
 import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import MAX_LANGFUSE_INITIALIZED_CLIENTS
+from litellm.cost_calculator import decisions_usage
 from litellm.integrations.langfuse.langfuse_mock_client import (
     create_mock_langfuse_client,
     should_use_langfuse_mock,
@@ -36,6 +37,7 @@ from litellm.litellm_core_utils.redact_messages import redact_user_api_key_info
 from litellm.llms.custom_httpx.http_handler import get_httpx_client
 from litellm.responses.utils import ResponseAPILoggingUtils
 from litellm.secret_managers.main import str_to_bool
+from litellm.types.decisions import DecisionsUsage, OpenAIDecisionUsage
 from litellm.types.integrations.langfuse import *
 from litellm.types.llms.openai import HttpxBinaryResponseContent, ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.utils import (
@@ -181,13 +183,16 @@ def _usage_object(usage: object) -> _UsageObject:
 def _chat_usage(raw_usage: _UsageObject | None) -> _UsageObject | None:
     """Chat-shaped view of a response's usage.
 
-    /v1/responses carries ResponseAPIUsage (input_tokens/output_tokens), and an
+    /v1/responses carries ResponseAPIUsage (input_tokens/output_tokens), /decisions
+    carries DecisionsUsage or OpenAIDecisionUsage, and an
     assembled /v1/responses stream carries a plain dict of chat usage fields.
     Any other usage object, or a dict whose token counts are not integers, is
     returned unchanged.
     """
     if isinstance(raw_usage, ResponseAPIUsage):
         return _usage_object(ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(raw_usage))
+    if isinstance(raw_usage, (DecisionsUsage, OpenAIDecisionUsage)):
+        return _usage_object(decisions_usage(raw_usage))
     usage_fields: Final = _object_mapping(raw_usage)
     if usage_fields is None or not (
         ResponseAPILoggingUtils.is_response_api_usage(usage_fields) or "prompt_tokens" in usage_fields

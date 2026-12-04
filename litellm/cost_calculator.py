@@ -1480,7 +1480,7 @@ def get_usage_object(
     )
 
     if isinstance(completion_response, (DecisionsResponse, OpenAIDecisionResponse)):
-        return None if completion_response.usage is None else _decisions_usage(completion_response.usage)
+        return None if completion_response.usage is None else decisions_usage(completion_response.usage)
     if isinstance(completion_response, ExtractionResponse):
         return _extraction_usage(completion_response.usage)
     if isinstance(completion_response, HttpxBinaryResponseContent):
@@ -1557,7 +1557,7 @@ def _decisions_prompt_tokens_details(usage: DecisionsUsage | OpenAIDecisionUsage
             assert_never(usage)
 
 
-def _decisions_usage(usage: DecisionsUsage | OpenAIDecisionUsage) -> Usage:
+def decisions_usage(usage: DecisionsUsage | OpenAIDecisionUsage) -> Usage:
     return Usage(
         prompt_tokens=usage.input_tokens,
         completion_tokens=usage.output_tokens,
@@ -2477,7 +2477,7 @@ def completion_cost(
                             _usage_from_model(_usage_for_dump),
                         )
                     if isinstance(usage_obj, (DecisionsUsage, OpenAIDecisionUsage)):
-                        _usage = _decisions_usage(usage_obj).model_dump()
+                        _usage = decisions_usage(usage_obj).model_dump()
                     elif isinstance(usage_obj, ExtractionUsage):
                         _usage = _extraction_usage(usage_obj).model_dump()
                     elif usage_obj is None:

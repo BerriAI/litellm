@@ -27,6 +27,7 @@ from litellm.litellm_core_utils.litellm_logging import DynamicLoggingCache as Le
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.thread_pool_executor import MAX_THREADS, executor
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
+from litellm.types.decisions import DecisionsUsage, OpenAIDecisionInputTokensDetails, OpenAIDecisionUsage
 
 _EXPORT_URL: Final = "https://langfuse.unit/api/public/otel/v1/traces"
 _VOLATILE_ATTRIBUTES: Final = frozenset(
@@ -504,3 +505,25 @@ def test_langfuse_chat_usage_keeps_cache_token_reads() -> None:
     converted: Final = _chat_usage({"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12})
     assert isinstance(converted, litellm.Usage)
     assert converted.get("cache_creation_input_tokens") in (None, 0)
+
+
+@pytest.mark.parametrize(
+    "decisions_usage",
+    [
+        DecisionsUsage(input_tokens=10, output_tokens=2, cached_tokens=4, cache_write_tokens=3),
+        OpenAIDecisionUsage(
+            input_tokens=10,
+            input_tokens_details=OpenAIDecisionInputTokensDetails(cached_tokens=4, cache_write_tokens=3),
+            output_tokens=2,
+            total_tokens=12,
+        ),
+    ],
+)
+def test_langfuse_chat_usage_reads_decisions_usage(decisions_usage: DecisionsUsage | OpenAIDecisionUsage) -> None:
+    converted: Final = _chat_usage(decisions_usage)
+    assert converted is not None
+    assert converted.get("cache_creation_input_tokens") in (None, 0)
+    assert converted.prompt_tokens == 10
+    assert converted.completion_tokens == 2
+    assert converted.total_tokens == 12
+    assert _extract_cache_read_input_tokens(converted) == 4
