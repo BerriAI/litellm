@@ -31,6 +31,9 @@ pub(crate) enum InternalClaim {
     CustomerMemberId,
     #[strum(serialize = "_litellm_customer_team_id")]
     CustomerTeamId,
+    /// The names of the claims OIDC UserInfo added, which the token itself does not carry.
+    #[strum(serialize = "_litellm_userinfo_claims")]
+    UserinfoClaims,
 }
 
 /// `get_nested_value(data, key_path)` with no default. Only objects are walked into.

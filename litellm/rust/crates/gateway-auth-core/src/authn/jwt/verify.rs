@@ -76,20 +76,26 @@ pub fn unverified_claims(token: &str) -> Option<Claims> {
     insecure_decode_claims(token).ok().map(Claims)
 }
 
-/// Whether `token` carries every claim of `verified` that the verifier did not write itself.
-/// A claim the token lacks reads as `null`, like `dict.get`.
+/// Whether `token` carries every claim of `verified` that the verifier did not write itself or
+/// take from OIDC UserInfo. A claim the token lacks reads as `null`, like `dict.get`.
 pub fn presents_claims(token: &str, verified: &Claims) -> bool {
     let Some(presented) = unverified_claims(token) else {
         return false;
     };
+    let from_userinfo: Vec<&str> = verified
+        .0
+        .get(<&str>::from(InternalClaim::UserinfoClaims))
+        .and_then(Value::as_array)
+        .map(|claims| claims.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
     verified
         .0
         .iter()
-        .filter(|(claim, _)| !is_internal_claim(claim))
+        .filter(|(claim, _)| !is_internal_claim(claim) && !from_userinfo.contains(&claim.as_str()))
         .all(|(claim, value)| presented.0.get(claim).unwrap_or(&Value::Null) == value)
 }
 
-fn is_internal_claim(claim: &str) -> bool {
+pub(super) fn is_internal_claim(claim: &str) -> bool {
     claim.parse::<InternalClaim>().is_ok()
 }
 
@@ -1998,6 +2004,16 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
     #[case::missing_claim(json!({}), json!({"sub": "u"}), false)]
     #[case::forged_internal_claim_not_enough(json!({"_litellm_user_id": "u"}), json!({"sub": "u"}), false)]
     #[case::null_matches_missing(json!({}), json!({"sub": null}), true)]
+    #[case::userinfo_claims_ignored(
+        json!({"sub": "u"}),
+        json!({"sub": "u", "groups": ["t1"], "_litellm_userinfo_claims": ["groups"]}),
+        true
+    )]
+    #[case::claim_not_named_as_userinfo_still_needed(
+        json!({"sub": "u"}),
+        json!({"sub": "u", "groups": ["t1"], "email": "u@x", "_litellm_userinfo_claims": ["groups"]}),
+        false
+    )]
     fn presented_token_carries_the_verified_claims(
         #[case] presented: Value,
         #[case] verified: Value,
