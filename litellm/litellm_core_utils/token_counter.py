@@ -2376,8 +2376,8 @@ def _function_definitions_for_tool(tool: Mapping[str, object]) -> Iterable[Mappi
     if isinstance(function, Mapping):
         yield function
         return
-    if "input_schema" not in tool and is_custom_tool_fields(tool.get("type"), function, tool.get("custom")):
-        custom: Final = as_str_mapping(tool.get("custom"))
+    custom: Final = as_str_mapping(tool.get("custom")) or None
+    if "input_schema" not in tool and is_custom_tool_fields(tool.get("type"), function, custom):
         yield _custom_tool_definition(custom if custom is not None else tool)
         return
     declarations: Final = tool.get("function_declarations") or tool.get("functionDeclarations")

@@ -376,16 +376,28 @@ def test_messages_to_responses_input_keeps_the_text_of_a_tool_call_payload(
     assert input_items[1:] == [expected_item]
 
 
-def test_transform_custom_tool_uses_the_flat_responses_shape():
-    tool: Final = {
-        "type": "custom",
-        "custom": {
+@pytest.mark.parametrize(
+    "tool",
+    (
+        {
+            "type": "custom",
+            "custom": {
+                "name": "code_exec",
+                "description": "Run python",
+                "format": {"type": "grammar", "grammar": {"syntax": "lark", "definition": "start: /.+/"}},
+            },
+        },
+        {
+            "type": "custom",
+            "custom": {},
             "name": "code_exec",
             "description": "Run python",
-            "format": {"type": "grammar", "grammar": {"syntax": "lark", "definition": "start: /.+/"}},
+            "format": {"type": "grammar", "syntax": "lark", "definition": "start: /.+/"},
         },
-    }
-
+    ),
+    ids=("chat-shape", "flat-with-empty-custom"),
+)
+def test_transform_custom_tool_uses_the_flat_responses_shape(tool):
     result: Final = OpenAICountTokensConfig().transform_request_to_count_tokens(
         model="gpt-4o", input="Run it", tools=[tool]
     )

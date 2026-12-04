@@ -302,7 +302,7 @@ class OpenAICountTokensConfig:
                     }
                 )
             elif tool.get("type") == "custom" and (custom := as_str_mapping(tool.get("custom"))) is not None:
-                transformed.append(dict(_responses_custom_tool(custom)))
+                transformed.append(dict(_responses_custom_tool(custom or tool)))
             else:
                 # Pass through non-function tools (e.g., web_search, file_search)
                 transformed.append(tool)

@@ -606,10 +606,11 @@ def test_token_counter_counts_custom_tool_definition_description_and_grammar():
     assert described - bare > 300, f"description and grammar must count, got {described} vs {bare} bare"
 
 
-def test_token_counter_counts_a_flat_function_tool_with_a_stray_custom_key_like_without_it():
+@pytest.mark.parametrize("type_field", ({"type": "function"}, {}), ids=("function-typed", "typeless"))
+def test_token_counter_counts_a_flat_function_tool_with_a_stray_custom_key_like_without_it(type_field):
     messages = [{"role": "user", "content": "run the code"}]
     flat_tool = {
-        "type": "function",
+        **type_field,
         "name": "code_exec",
         "description": "Runs one shell command",
         "parameters": {
@@ -641,9 +642,10 @@ def test_token_counter_counts_responses_shaped_custom_tool_like_the_chat_shape()
         "format": {"type": "grammar", "syntax": "lark", "definition": grammar},
     }
 
-    assert token_counter(model="gpt-4o", messages=messages, tools=[responses_tool]) == token_counter(
-        model="gpt-4o", messages=messages, tools=[chat_tool]
-    )
+    chat_count = token_counter(model="gpt-4o", messages=messages, tools=[chat_tool])
+
+    assert token_counter(model="gpt-4o", messages=messages, tools=[responses_tool]) == chat_count
+    assert token_counter(model="gpt-4o", messages=messages, tools=[{**responses_tool, "custom": {}}]) == chat_count
 
 
 @pytest.mark.parametrize(
