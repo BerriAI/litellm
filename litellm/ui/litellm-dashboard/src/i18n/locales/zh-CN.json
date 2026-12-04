@@ -8785,6 +8785,7 @@
         "agents": "智能体",
         "workflowRuns": "工作流运行记录",
         "memory": "记忆",
+        "sandboxes": "沙箱",
         "mcpServers": "MCP 服务器",
         "skills": "技能中心",
         "guardrails": "护栏",
@@ -8830,6 +8831,7 @@
       "workflows": "跟踪和查看持久化工作流的运行历史",
       "mcpServers": "配置 Model Context Protocol（MCP）服务器",
       "memory": "查看和管理 /v1/memory 中存储的智能体记忆",
+      "sandboxes": "连接沙箱提供商以通过网关执行代码",
       "guardrails": "配置内容审核和安全护栏",
       "policies": "制定访问控制和使用策略",
       "searchTools": "配置 RAG 搜索和检索工具",
@@ -22145,6 +22147,57 @@
       "infrastructure": "集中管理，运行于您的基础设施",
       "findProblems": "找到需要修复的问题",
       "nextRun": "为下次运行提供洞察"
+    }
+  },
+  "sandboxes": {
+    "title": "沙箱",
+    "subtitle": "连接沙箱提供商，让应用和智能体通过网关使用虚拟密钥运行代码，并支持花费跟踪和故障转移。",
+    "addButton": "添加沙箱提供商",
+    "empty": "尚未连接任何沙箱提供商。",
+    "table": {
+      "name": "名称",
+      "provider": "提供商",
+      "fallbacks": "故障转移",
+      "source": "来源",
+      "actions": "操作",
+      "noFallbacks": "无",
+      "fromConfig": "config.yaml",
+      "fromDb": "数据库",
+      "howToUse": "使用方法",
+      "edit": "编辑",
+      "delete": "删除"
+    },
+    "form": {
+      "createTitle": "添加沙箱提供商",
+      "editTitle": "编辑沙箱提供商",
+      "name": "名称",
+      "namePlaceholder": "应用作为 sandbox_tool_name 传入的名称，例如 prod-sandbox",
+      "provider": "提供商",
+      "providerPlaceholder": "选择沙箱提供商",
+      "apiKey": "API 密钥",
+      "apiKeyPlaceholder": "提供商 API 密钥",
+      "apiKeyKeep": "留空以保留已存储的密钥",
+      "apiBase": "API Base（可选）",
+      "apiBasePlaceholder": "仅用于自托管提供商",
+      "fallbacks": "故障转移",
+      "fallbacksHelp": "如果此提供商创建沙箱失败，将按您选择的顺序尝试这些提供商。",
+      "noFallbackCandidates": "连接另一个沙箱提供商即可将其用作故障转移。",
+      "test": "测试连接",
+      "testing": "测试中...",
+      "testSuccess": "已连接。沙箱运行了代码并返回：{{output}}",
+      "testFailed": "连接失败：{{error}}",
+      "create": "添加",
+      "save": "保存"
+    },
+    "usage": {
+      "title": "在您的应用中使用 {{name}}"
+    },
+    "toasts": {
+      "created": "已添加沙箱提供商",
+      "updated": "已更新沙箱提供商",
+      "deleted": "已删除沙箱提供商",
+      "saveFailed": "无法保存沙箱提供商",
+      "deleteFailed": "无法删除沙箱提供商"
     }
   }
 }

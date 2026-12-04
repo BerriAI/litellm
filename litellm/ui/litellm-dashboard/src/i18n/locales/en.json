@@ -8785,6 +8785,7 @@
         "agents": "Agents",
         "workflowRuns": "Workflow Runs",
         "memory": "Memory",
+        "sandboxes": "Sandboxes",
         "mcpServers": "MCP Servers",
         "skills": "Skills Hub",
         "guardrails": "Guardrails",
@@ -8830,6 +8831,7 @@
       "workflows": "Track and inspect durable workflow run history",
       "mcpServers": "Configure Model Context Protocol servers",
       "memory": "Inspect and manage agent memory entries stored under /v1/memory",
+      "sandboxes": "Connect sandbox providers for code execution through the gateway",
       "guardrails": "Set up content moderation and safety guardrails",
       "policies": "Define access control and usage policies",
       "searchTools": "Configure RAG search and retrieval tools",
@@ -22242,6 +22244,57 @@
       "infrastructure": "One place, your infrastructure",
       "findProblems": "Find what needs fixing",
       "nextRun": "Insights for the next run"
+    }
+  },
+  "sandboxes": {
+    "title": "Sandboxes",
+    "subtitle": "Connect sandbox providers so apps and agents can run code through the gateway with a virtual key, spend tracking and fallbacks.",
+    "addButton": "Add Sandbox Provider",
+    "empty": "No sandbox providers connected yet.",
+    "table": {
+      "name": "Name",
+      "provider": "Provider",
+      "fallbacks": "Fallbacks",
+      "source": "Source",
+      "actions": "Actions",
+      "noFallbacks": "None",
+      "fromConfig": "config.yaml",
+      "fromDb": "Database",
+      "howToUse": "How to use",
+      "edit": "Edit",
+      "delete": "Delete"
+    },
+    "form": {
+      "createTitle": "Add Sandbox Provider",
+      "editTitle": "Edit Sandbox Provider",
+      "name": "Name",
+      "namePlaceholder": "Name apps pass as sandbox_tool_name, such as prod-sandbox",
+      "provider": "Provider",
+      "providerPlaceholder": "Select a sandbox provider",
+      "apiKey": "API Key",
+      "apiKeyPlaceholder": "Provider API key",
+      "apiKeyKeep": "Leave empty to keep the stored key",
+      "apiBase": "API Base (optional)",
+      "apiBasePlaceholder": "Only for self-hosted providers",
+      "fallbacks": "Fallbacks",
+      "fallbacksHelp": "If this provider fails to create a sandbox, these are tried in the order you select them.",
+      "noFallbackCandidates": "Connect another sandbox provider to use it as a fallback.",
+      "test": "Test Connection",
+      "testing": "Testing...",
+      "testSuccess": "Connected. The sandbox ran code and returned: {{output}}",
+      "testFailed": "Connection failed: {{error}}",
+      "create": "Add",
+      "save": "Save"
+    },
+    "usage": {
+      "title": "Use {{name}} from your app"
+    },
+    "toasts": {
+      "created": "Sandbox provider added",
+      "updated": "Sandbox provider updated",
+      "deleted": "Sandbox provider deleted",
+      "saveFailed": "Could not save the sandbox provider",
+      "deleteFailed": "Could not delete the sandbox provider"
     }
   }
 }

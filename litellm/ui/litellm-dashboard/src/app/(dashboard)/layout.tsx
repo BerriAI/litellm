@@ -153,6 +153,7 @@ const FRAMED_SEGMENTS: ReadonlyMap<string, keyof typeof PAGE_FRAME_CLASS_NAMES> 
   ["projects", "default"],
   ["prompts", "default"],
   ["router-settings", "default"],
+  ["sandboxes", "default"],
   ["search-tools", "fill"],
   ["skills", "default"],
   ["tag-management", "fill"],
