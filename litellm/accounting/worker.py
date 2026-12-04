@@ -1,5 +1,7 @@
 import os
 import time
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from typing import (
     TYPE_CHECKING,
     Final,
@@ -12,6 +14,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.accounting.application import AppliedDeliveries, apply_deliveries
 from litellm.accounting.delivery_projection import entity_transactions, project_deliveries
 from litellm.accounting.metrics import record_backlog, record_deferred, record_storage
+from litellm.caching.redis_cache import RedisCache, RedisCircuitBreakerOpenError
 from litellm.proxy.db.db_spend_update_writer import charged_team_ids
 from litellm.proxy.spend_tracking.customer_budget_alerts import CustomerBudgetAlerting
 from litellm.repositories.accounting_delivery_repository import (
@@ -25,6 +28,7 @@ from litellm.types.integrations.slack_alerting import AlertType
 
 if TYPE_CHECKING:
     from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+    from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
     from litellm.proxy.utils import PrismaClient, ProxyLogging
 
 
@@ -32,6 +36,10 @@ class _AccountingAlerts(Protocol):
     async def alerting_handler(
         self, message: str, level: Literal["Low", "Medium", "High"], alert_type: AlertType
     ) -> None: ...
+
+
+class _RunBatch(Protocol):
+    async def __call__(self, *, retry_only: bool) -> DeliveryBatchResult[AppliedDeliveries]: ...
 
 
 _JOB: Final = "accounting_delivery"
@@ -47,6 +55,51 @@ def _progressed(result: DeliveryBatchResult[object]) -> bool:
 
 def _locked_teams(delivery: DeliveryProjection) -> tuple[str, ...]:
     return charged_team_ids(entity_transactions(project_deliveries((delivery,))))
+
+
+def _slot(index: int) -> str:
+    return f"{_JOB}_slot_{index}"
+
+
+async def _first_free_slot(locks: "PodLockManager", limit: int) -> str | None:
+    for slot in map(_slot, range(limit)):
+        if await locks.acquire_lock(cronjob_id=slot):
+            return slot
+    return None
+
+
+async def _slots_taken(locks: "PodLockManager", cache: RedisCache) -> bool:
+    try:
+        holder: Final = await cache.async_get_cache(locks.get_redis_lock_key(_slot(0)))
+    except RedisCircuitBreakerOpenError:
+        return False
+    return holder is not None
+
+
+@asynccontextmanager
+async def _delivery_slot(locks: "PodLockManager") -> AsyncGenerator[bool]:
+    limit: Final = int(os.environ.get("LITELLM_ACCOUNTING_DELIVERY_MAX_WORKERS", "0"))
+    cache: Final = locks.redis_cache
+    if limit <= 0 or cache is None:
+        yield True
+        return
+    slot: Final = await _first_free_slot(locks, limit)
+    try:
+        yield slot is not None or not await _slots_taken(locks, cache)
+    finally:
+        if slot is not None:
+            await locks.release_lock(cronjob_id=slot)
+
+
+async def _deliver(run_batch: _RunBatch, batch_size: int) -> None:
+    fresh_deadline: Final = time.monotonic() + 5
+    for _ in range(batch_size):
+        if not _filled(await run_batch(retry_only=False), batch_size) or time.monotonic() >= fresh_deadline:
+            break
+    retry_deadline: Final = time.monotonic() + 5
+    for _ in range(batch_size):
+        if time.monotonic() >= retry_deadline or not _progressed(await run_batch(retry_only=True)):
+            break
 
 
 async def flush_accounting_deliveries(
@@ -91,14 +144,9 @@ async def flush_accounting_deliveries(
             )
         return result
 
-    fresh_deadline: Final = time.monotonic() + 5
-    for _ in range(batch_size):
-        if not _filled(await run_batch(retry_only=False), batch_size) or time.monotonic() >= fresh_deadline:
-            break
-    retry_deadline: Final = time.monotonic() + 5
-    for _ in range(batch_size):
-        if time.monotonic() >= retry_deadline or not _progressed(await run_batch(retry_only=True)):
-            break
+    async with _delivery_slot(writer.pod_lock_manager) as may_deliver:
+        if may_deliver:
+            await _deliver(run_batch, batch_size)
     acquired: Final = await writer.pod_lock_manager.acquire_lock(cronjob_id=_JOB, allow_reentrant=False)
     if acquired is False:
         return

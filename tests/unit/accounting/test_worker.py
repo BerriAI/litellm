@@ -715,3 +715,77 @@ async def test_a_flush_applies_due_retries_together_up_to_the_configured_batch_s
     assert ledger.acknowledged == (("r1", "r2"), ("r3",)), "retries apply in batches of the configured size"
     assert ledger.pending == ()
     assert ledger.spend == 0.75
+
+
+class _HeldClaims:
+    def __init__(self) -> None:
+        self.claims = 0
+        self.release = asyncio.Event()
+
+    async def query(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
+        if query.startswith("SELECT delivery_id, attempts"):
+            self.claims += 1
+            await self.release.wait()
+            return ()
+        if "pending_count" in query:
+            return ({"pending_count": 0, "parked_count": 0, "oldest_pending_seconds": 0},)
+        return ({"batch_count": 0, "table_bytes": 0},)
+
+    async def execute(self, query: str, *args: object) -> int:
+        return 0
+
+    def update_key(self, *, where: object, data: object) -> None:
+        raise AssertionError("nothing is claimed, so nothing is charged")
+
+
+def _worker(cache: RedisCache | None) -> DBSpendUpdateWriter:
+    writer: Final = DBSpendUpdateWriter(accounting_clock=lambda: 0.0)
+    writer.pod_lock_manager.redis_cache = cache
+    return writer
+
+
+async def _until(ready: Callable[[], bool]) -> None:
+    while not ready():
+        await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+def _settled(ledger: _HeldClaims, flushes: tuple[asyncio.Task[None], ...], deliverers: int) -> Callable[[], bool]:
+    return lambda: ledger.claims == deliverers and sum(f.done() for f in flushes) == 3 - deliverers
+
+
+@pytest.mark.parametrize(
+    ("limit", "redis_state", "deliverers"),
+    [(None, "up", 3), ("2", "up", 2), ("2", "none", 3), ("2", "down", 3)],
+    ids=["every-worker-by-default", "capped", "capped-without-redis", "capped-while-redis-is-down"],
+)
+async def test_only_the_configured_number_of_workers_deliver_at_once_and_the_next_workers_get_their_slots(
+    monkeypatch: pytest.MonkeyPatch, limit: str | None, redis_state: Literal["up", "none", "down"], deliverers: int
+) -> None:
+    if limit is not None:
+        monkeypatch.setenv("LITELLM_ACCOUNTING_DELIVERY_MAX_WORKERS", limit)
+    server: Final = FakeServer()
+    server.connected = redis_state != "down"
+    redis: Final = FakeRedis(server=server)
+    sync_redis: Final = FakeSyncRedis(server=server)
+    cache: Final = RedisCache(host="accounting-cap.example", connection_pool=sync_redis.connection_pool)
+    cache_key: Final = cache._get_async_client_cache_key()
+    in_memory_llm_clients_cache.set_cache(key=cache_key, value=redis)
+    logger: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    try:
+        for _ in range(2):
+            ledger = _HeldClaims()
+            database = _database_over(ledger)
+            flushes = tuple(
+                asyncio.create_task(flush_accounting_deliveries(_worker(None if redis_state == "none" else cache), database, logger))
+                for _ in range(3)
+            )
+            await asyncio.wait_for(_until(_settled(ledger, flushes, deliverers)), 5)
+
+            assert ledger.claims == deliverers, "only workers holding a slot claim deliveries"
+            ledger.release.set()
+            await asyncio.gather(*flushes)
+    finally:
+        in_memory_llm_clients_cache.delete_cache(key=cache_key)
+        await redis.aclose()
+        sync_redis.close()
