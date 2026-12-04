@@ -143,6 +143,18 @@ impl<H: Host> Gateway<H> {
         }
     }
 
+    /// This gateway with every call priced as finishing at `clock()`, for tests.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn with_pricing_clock(self, clock: fn() -> jiff::Timestamp) -> Self {
+        let pricing = Arc::new(self.pricing.with_clock(clock));
+        Self {
+            messages: self.messages.with_pricing(pricing.clone()),
+            pricing,
+            ..self
+        }
+    }
+
     pub fn with_cache(self, cache: ResponseCaching) -> Self {
         Self {
             cache: Some(cache),

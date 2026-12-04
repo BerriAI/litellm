@@ -9444,7 +9444,11 @@ def test_register_model_warns_about_an_off_peak_block_it_cannot_read(
 
     warnings: Final = [record.getMessage() for record in caplog.records if "off_peak_pricing" in record.getMessage()]
     assert len(warnings) == (0 if named_field is None else 1)
-    assert all(key in warning and f"{named_field}" in warning for warning in warnings)
+    assert all(key in warning for warning in warnings)
+    assert all(
+        re.findall(r"pricing ignores them: (.*?)\.(?: An unknown|$)", warning) == [named_field] for warning in warnings
+    )
+    assert all(("unknown priced_at" in warning) == (named_field == "priced_at") for warning in warnings)
 
 
 @pytest.mark.parametrize(

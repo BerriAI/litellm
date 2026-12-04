@@ -89,6 +89,25 @@ pub fn app_with_settings(
     (mounted(gateway.clone()), gateway)
 }
 
+/// The app whose gateway prices every call as finishing at `clock()`.
+pub fn app_and_gateway_finishing_at(
+    model: &str,
+    api_base: &str,
+    clock: fn() -> jiff::Timestamp,
+) -> (Router, Arc<Gateway>) {
+    let gateway = Arc::new(
+        hosted_gateway(
+            public_model(test_params(model, api_base)),
+            MessagesSettings::default(),
+            None,
+            RustHost::default(),
+            &RouterSettings::default(),
+        )
+        .with_pricing_clock(clock),
+    );
+    (mounted(gateway.clone()), gateway)
+}
+
 /// The cost map whose document is `rows`.
 pub fn cost_map(rows: Value) -> CostMap {
     CostMap::read(

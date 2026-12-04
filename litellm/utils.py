@@ -4736,9 +4736,17 @@ def _warn_unreadable_off_peak_pricing(
     for key, registration in entries.items():
         if (problem := _off_peak_problem(registration)) is not None:
             verbose_logger.warning(
-                "register_model: model=%s has off_peak_pricing fields that are not valid, and pricing ignores them. An unknown priced_at prices the call at its completion time. %s",
+                "register_model: model=%s has off_peak_pricing fields LiteLLM cannot read, and pricing ignores them: %s.%s",
                 warning_display_name or key,
-                problem,
+                ", ".join(
+                    ".".join(str(part) for part in error["loc"] if part != "[key]") or "off_peak_pricing"
+                    for error in problem.errors()
+                ),
+                (
+                    " An unknown priced_at prices the call at its completion time."
+                    if any("priced_at" in error["loc"] for error in problem.errors())
+                    else ""
+                ),
             )
 
 
