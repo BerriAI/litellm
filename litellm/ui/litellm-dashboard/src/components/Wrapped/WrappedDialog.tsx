@@ -3,7 +3,7 @@
 import Image from "next/image";
 import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/cva.config";
@@ -254,11 +254,19 @@ export function WrappedDialog({
   gateway?: string;
   releaseUrl?: string;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const card = useRef<HTMLDivElement>(null);
   const [hideSpend, setHideSpend] = useState(true);
   const [saving, setSaving] = useState(false);
   const [exportFailed, setExportFailed] = useState(false);
+  const compact = new Intl.NumberFormat(i18n.language, { notation: "compact", maximumFractionDigits: 1 });
+  const shareText = t("usage.wrapped.share.text", {
+    year: String(summary.year),
+    requests: compact.format(summary.total_requests),
+    tokens: compact.format(summary.total_tokens),
+  });
+  const shareCaption = encodeURIComponent(`${shareText} https://www.litellm.ai/`);
+  const shareButton = cn(buttonVariants(), "bg-[#f3f1ea] text-[#0b0b0b] hover:bg-white");
 
   async function download() {
     if (!card.current) return;
@@ -295,8 +303,27 @@ export function WrappedDialog({
             {t("usage.wrapped.title", { year: String(summary.year) })}
           </DialogTitle>
           <DialogDescription className="text-[#c5c2b9]">{t("usage.wrapped.description")}</DialogDescription>
+          <div className="mt-3 grid w-full gap-2 md:grid-cols-2">
+            <a
+              className={shareButton}
+              href={`https://www.linkedin.com/feed/?shareActive=true&text=${shareCaption}`}
+              target="_blank"
+              rel="noreferrer"
+            >
+              {t("usage.wrapped.share.linkedIn")}
+            </a>
+            <a
+              className={shareButton}
+              href={`https://x.com/intent/post?text=${shareCaption}`}
+              target="_blank"
+              rel="noreferrer"
+            >
+              {t("usage.wrapped.share.x")}
+            </a>
+          </div>
           <Button
-            className="mt-3 w-full bg-[#f3f1ea] text-[#0b0b0b] hover:bg-white"
+            variant="outline"
+            className="w-full border-[#555] bg-transparent text-[#f3f1ea] hover:bg-[#262626] hover:text-white"
             disabled={saving}
             onClick={() => void download()}
           >

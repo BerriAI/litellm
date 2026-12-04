@@ -200,6 +200,28 @@ describe("LiteLLM Wrapped", () => {
     expect(within(dialog).queryByRole("button", { name: "Download PNG" })).not.toBeInTheDocument();
   });
 
+  it("opens LinkedIn and X drafts with usage totals and a public link, without sharing spend", async () => {
+    proxy();
+    const user = userEvent.setup();
+    renderWithProviders(dashboard());
+
+    await user.click(await homeCardButton());
+    const dialog = within(await screen.findByRole("dialog", { name: dialogName }));
+    await user.click(dialog.getByRole("switch", { name: "Hide spend $" }));
+
+    const linkedIn = dialog.getByRole("link", { name: "Share on LinkedIn" });
+    const x = dialog.getByRole("link", { name: "Share on X" });
+    const caption = "My 2026 LiteLLM Wrapped: 825 requests and 8.2K tokens. https://www.litellm.ai/";
+    expect(linkedIn).toHaveAttribute("target", "_blank");
+    expect(x).toHaveAttribute("target", "_blank");
+    expect(new URL(linkedIn.getAttribute("href") ?? "").href).toBe(
+      `https://www.linkedin.com/feed/?shareActive=true&text=${encodeURIComponent(caption)}`,
+    );
+    expect(new URL(x.getAttribute("href") ?? "").href).toBe(
+      `https://x.com/intent/post?text=${encodeURIComponent(caption)}`,
+    );
+  });
+
   it("tells the admin when the recap could not be built", async () => {
     proxy({ usage: { status: "partial" } });
     const user = userEvent.setup();

@@ -15904,7 +15904,12 @@
       "version": "v{{version}}",
       "cardTitle": "我的 {{year}}",
       "title": "你的网关 {{year}} 年度回顾",
-      "description": "查看团队今年通过此 LiteLLM 网关处理的用量，下载并分享回顾。",
+      "description": "查看团队今年通过此 LiteLLM 网关处理的用量。你可以分享统计数据或下载年度回顾。",
+      "share": {
+        "linkedIn": "分享到 LinkedIn",
+        "x": "分享到 X",
+        "text": "我的 {{year}} LiteLLM 年度回顾：{{requests}} 次请求，{{tokens}} 个令牌。"
+      },
       "releaseNotes": "阅读发行说明",
       "download": "下载 PNG",
       "downloading": "正在下载 PNG",
