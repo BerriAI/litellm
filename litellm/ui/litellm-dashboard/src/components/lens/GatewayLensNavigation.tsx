@@ -1,6 +1,6 @@
 "use client";
 
-import { createContext, useContext, useState, type ReactNode } from "react";
+import { createContext, Fragment, useContext, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import {
   Activity,
@@ -12,6 +12,7 @@ import {
   Database,
   FlaskConical,
   House,
+  Plug,
   Settings,
   Sparkles,
 } from "lucide-react";
@@ -31,9 +32,15 @@ import { cn } from "@/lib/cva.config";
 export const LENS_FRAME_CHANNEL = "litellm-lens:v1";
 
 const option = z.object({ value: z.string(), label: z.string() });
+const tabFields = {
+  status: z.string().optional(),
+  group: z.string().optional(),
+  badge: z.string().optional(),
+  badgeLabel: z.string().optional(),
+};
 const navigationFields = {
   activeTab: z.string(),
-  tabs: z.array(option.extend({ status: z.string().optional() })),
+  tabs: z.array(option.extend(tabFields)),
   currentAgent: z.string().nullable(),
   agents: z.array(option),
   agentLabel: z.string(),
@@ -80,6 +87,7 @@ const tabIcons = new Map([
   ["evals", FlaskConical],
   ["optimizations", ChartNoAxesColumn],
   ["settings", Settings],
+  ["connectors", Plug],
 ]);
 
 export function GatewayLensNavigation({ collapsed }: { collapsed: boolean }) {
@@ -129,23 +137,47 @@ export function GatewayLensNavigation({ collapsed }: { collapsed: boolean }) {
             </Combobox>
           </SidebarMenuItem>
         )}
-        {tabs.map(({ value, label, status }) => {
+        {tabs.map(({ value, label, status, group, badge, badgeLabel }, index) => {
           const Icon = tabIcons.get(value) ?? Activity;
+          const description = [badgeLabel, status].filter(Boolean).join(". ") || undefined;
           return (
-            <SidebarMenuItem key={value}>
-              <SidebarMenuButton
-                isActive={value === activeTab}
-                aria-current={value === activeTab ? "page" : undefined}
-                aria-description={status}
-                title={status}
-                tooltip={label}
-                className={buttonClassName}
-                onClick={() => select({ type: "tab", value })}
-              >
-                <Icon aria-hidden />
-                <span className={collapsed ? "sr-only" : undefined}>{label}</span>
-              </SidebarMenuButton>
-            </SidebarMenuItem>
+            <Fragment key={value}>
+              {group && group !== tabs[index - 1]?.group && (
+                <li
+                  className={cn(
+                    "px-2 pb-1 pt-3 text-xs font-medium text-muted-foreground",
+                    collapsed && "mx-2 my-2 border-t border-sidebar-border p-0",
+                  )}
+                >
+                  <span className={collapsed ? "sr-only" : undefined}>{group}</span>
+                </li>
+              )}
+              <SidebarMenuItem>
+                <SidebarMenuButton
+                  isActive={value === activeTab}
+                  aria-current={value === activeTab ? "page" : undefined}
+                  aria-description={description}
+                  title={description}
+                  tooltip={label}
+                  className={buttonClassName}
+                  onClick={() => select({ type: "tab", value })}
+                >
+                  <Icon aria-hidden />
+                  <span className={collapsed ? "sr-only" : undefined}>{label}</span>
+                  {badge && (
+                    <span
+                      aria-hidden
+                      className={cn(
+                        "inline-flex min-w-5 items-center justify-center rounded-full bg-primary/15 px-1 text-xs font-semibold tabular-nums text-primary",
+                        collapsed ? "absolute right-0 top-0 h-4" : "ml-auto h-5",
+                      )}
+                    >
+                      {badge}
+                    </span>
+                  )}
+                </SidebarMenuButton>
+              </SidebarMenuItem>
+            </Fragment>
           );
         })}
       </SidebarMenu>

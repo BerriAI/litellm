@@ -185,7 +185,12 @@ fn readd_display_updates(body: &mut Body, drops_unknown: bool) {
 
 /// Python's `strip_beta_gated_native_request` over the final body, whose `anthropic_beta` list
 /// is the only one this leg sends.
-fn strip_beta_gated_body(body: &mut Body, model: &str, betas: &[String]) -> Result<(), Error> {
+fn strip_beta_gated_body(
+    body: &mut Body,
+    model: &str,
+    betas: &[String],
+    supports_per_turn_effort: bool,
+) -> Result<(), Error> {
     let invalid =
         |error| Error::InvalidRequest(ErrorDetail::invalid("Bedrock invoke request", error));
     let thinking: Option<Recognized<ThinkingConfig>> = body
@@ -218,6 +223,7 @@ fn strip_beta_gated_body(body: &mut Body, model: &str, betas: &[String]) -> Resu
             })
             .collect(),
         true,
+        supports_per_turn_effort,
         BEDROCK_INVOKE_LOG_PROVIDER,
     );
     let failed = |error| {
@@ -598,7 +604,12 @@ pub(crate) fn transform_anthropic_messages_request(
     }
     drop_compaction_without_beta(&mut body, &betas);
     if context.drops_unsupported_params {
-        strip_beta_gated_body(&mut body, &model, &betas)?;
+        strip_beta_gated_body(
+            &mut body,
+            &model,
+            &betas,
+            capabilities.bedrock.supports_per_turn_effort,
+        )?;
     }
     tools_without_eager_input_streaming(&mut body);
     pop_output_config_under_global_drop(&mut body, context.global_drop_params, supports_effort);

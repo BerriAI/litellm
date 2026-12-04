@@ -132,7 +132,7 @@ from litellm.llms.custom_httpx.llm_http_handler import (
     _merge_messages_header_sources as _merged_headers,  # pyright: ignore[reportPrivateUsage]  # the handler's own header merge
 )
 from litellm.responses.mcp.tool_precheck import may_name_litellm_mcp_gateway
-from litellm.rust_bridge import _native, detectors, execution, failures
+from litellm.rust_bridge import _rust, detectors, execution, failures
 from litellm.rust_bridge.execution import AsyncStream
 from litellm.rust_bridge.host import cache, callbacks_legacy_python, http_transport
 from litellm.rust_bridge.messages.entrypoints import MessagesStreamHead
@@ -151,7 +151,7 @@ from litellm.utils import clamp_max_tokens, get_base_model_from_metadata
 
 _RaisedT = TypeVar("_RaisedT", bound=Exception)
 _METADATA: Final = TypeAdapter(dict[str, object])
-_BODY_FIELDS: Final = frozenset(_native.messages_optional_params())
+_BODY_FIELDS: Final = frozenset(_rust.messages_optional_params())
 
 WORKLOAD_IDENTITY_FIELDS: Final = anthropic_wif_litellm_params
 ANTHROPIC_AUTH_FIELDS: Final = (*WORKLOAD_IDENTITY_FIELDS, *provider_oauth_litellm_params)
@@ -643,7 +643,7 @@ def short_circuit(request: Mapping[str, object], stream: bool, hooked: bool) -> 
     )
 
 
-def answer(owner: MessagesInterceptor, request: Mapping[str, object], stream: bool, hooked: bool) -> Awaitable[object]:
+def respond(owner: MessagesInterceptor, request: Mapping[str, object], stream: bool, hooked: bool) -> Awaitable[object]:
     model: Final = str(request["model"])
     tools: Final = cast(_JsonBlocks | None, request.get("tools"))  # cast-ok: handed on unchecked, as the handler does
     kwargs: Final = {name: value for name, value in request.items() if name not in _ENTRY_PARAMS}
@@ -950,9 +950,6 @@ def _signing_failure(kind: str, profile: str | None) -> Exception | None:
     return None
 
 
-_STS_FAILURE: Final = TypeAdapter(tuple[str, str, str, str])
-
-
 def _sts_failure(failure: object) -> Exception | None:
     """The exception Python's AWS credential code lets through for an STS call that failed, which the
     Bedrock Mantle signer does not wrap: botocore's own class, or `AwsAuthError` for a refused web identity token."""
@@ -960,15 +957,13 @@ def _sts_failure(failure: object) -> Exception | None:
 
     from litellm.llms.bedrock.base_aws_llm import AwsAuthError
 
-    try:
-        kind, operation, code, message = _STS_FAILURE.validate_python(failure)
-    except ValidationError:
+    if not isinstance(failure, _rust.StsFailure):
         return None
-    if kind == "invalid_web_identity_token":
-        return AwsAuthError(status_code=401, message=f"AWS STS rejected the web identity token: {message}")
-    if kind == "rejected":
-        return ClientError({"Error": {"Code": code, "Message": message}}, operation)
-    return EndpointConnectionError(endpoint_url="AWS STS") if kind == "unreachable" else None
+    if failure.kind == "invalid_web_identity_token":
+        return AwsAuthError(status_code=401, message=f"AWS STS rejected the web identity token: {failure.message}")
+    if failure.kind == "rejected":
+        return ClientError({"Error": {"Code": failure.code, "Message": failure.message}}, failure.operation)
+    return EndpointConnectionError(endpoint_url="AWS STS") if failure.kind == "unreachable" else None
 
 
 def _python_signing_failure(request: Mapping[str, object]) -> Exception | None:
@@ -1555,7 +1550,7 @@ def _flag_messages_call(logger: object, asynchronous: bool) -> None:
 
 
 @dataclass(frozen=True, slots=True)
-class _Answered:
+class _Completed:
     value: object
 
     def send(self, _value: object) -> execution.Complete:
@@ -1568,7 +1563,7 @@ class _Answered:
         return None
 
 
-def sync_answer(request: Mapping[str, object]) -> _Answered | None:
+def sync_respond(request: Mapping[str, object]) -> _Completed | None:
     _ = cleaned_native_messages(
         optional_sequence(request.get("messages")) or (),
         request.get("drop_params"),
@@ -1585,9 +1580,9 @@ def sync_answer(request: Mapping[str, object]) -> _Answered | None:
     mock: Final = _mock(request, logger, asynchronous=False)
     if mock is not None:
         _flag_messages_call(logger, asynchronous=False)
-        return _Answered(response(mock))
+        return _Completed(response(mock))
     served: Final = gateway(request, asynchronous=False)
-    return None if served is None else _Answered(served)
+    return None if served is None else _Completed(served)
 
 
 def _handler_params(request: Mapping[str, object]) -> GenericLiteLLMParams:
@@ -1837,11 +1832,11 @@ def _gateway(
 
 
 def inject_stream_cost(frames: bytes, model: str, request: Mapping[str, object]) -> object:
-    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.litellm_core_utils.stream_cost_injection import process_chunk_with_cost_injection
 
     logger: Final = request.get("litellm_logging_obj")
     logging_obj: Final = logger if isinstance(logger, LiteLLMLoggingObj) else None
-    return ProxyBaseLLMRequestProcessing.process_chunk_with_cost_injection(
+    return process_chunk_with_cost_injection(
         frames,
         model,
         logging_obj,

@@ -18,7 +18,7 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.caching.caching import DualCache
 from litellm.constants import DEFAULT_MAX_RETRIES
-from litellm.litellm_core_utils.core_helpers import str_param
+from litellm.litellm_core_utils.core_helpers import SupportsGet, str_param
 from litellm.litellm_core_utils.single_flight import SingleFlight, single_flight_lru_cache
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.custom_httpx.http_handler import HTTPHandler, MaskedHTTPStatusError
@@ -339,6 +339,13 @@ def uses_azure_entra_id_auth(
             and _param_or_env_set(litellm_params, environ, "azure_password", "AZURE_PASSWORD")
         )
         or token_refresh_enabled
+    )
+
+
+def has_explicit_azure_entra_credentials(params: SupportsGet | None) -> bool:
+    return params is not None and (
+        bool(str_param(params, "azure_ad_token"))
+        or all(str_param(params, field) for field in ("tenant_id", "client_id", "client_secret"))
     )
 
 
@@ -1070,7 +1077,7 @@ class BaseAzureLLM(BaseOpenAILLM):
 
     @staticmethod
     def _base_validate_azure_environment(
-        headers: _AzureHeaders, litellm_params: GenericLiteLLMParams | None
+        headers: _AzureHeaders, litellm_params: GenericLiteLLMParams | None, *, prefer_deployment_entra: bool = False
     ) -> _AzureHeaders:
         litellm_params = litellm_params or GenericLiteLLMParams()
 
@@ -1078,12 +1085,15 @@ class BaseAzureLLM(BaseOpenAILLM):
         if "api-key" in headers:
             return headers
 
-        api_key: Final = (
-            litellm_params.api_key
-            or litellm.api_key
-            or litellm.azure_key
-            or get_secret_str("AZURE_OPENAI_API_KEY")
-            or get_secret_str("AZURE_API_KEY")
+        api_key: Final = litellm_params.api_key or (
+            None
+            if prefer_deployment_entra and has_explicit_azure_entra_credentials(litellm_params)
+            else (
+                litellm.api_key
+                or litellm.azure_key
+                or get_secret_str("AZURE_OPENAI_API_KEY")
+                or get_secret_str("AZURE_API_KEY")
+            )
         )
 
         if api_key:
@@ -1104,6 +1114,8 @@ class BaseAzureLLM(BaseOpenAILLM):
         cls,
         headers: dict[str, str],  # mutable-ok: mirrors override contract
         litellm_params: GenericLiteLLMParams | None,
+        *,
+        prefer_deployment_entra: bool = False,
     ) -> dict[str, str]: ...  # mutable-ok: mirrors override contract
 
     @overload
@@ -1112,6 +1124,8 @@ class BaseAzureLLM(BaseOpenAILLM):
         cls,
         headers: dict[str, object],  # mutable-ok: mirrors override contract
         litellm_params: GenericLiteLLMParams | None,
+        *,
+        prefer_deployment_entra: bool = False,
     ) -> dict[str, object]: ...  # mutable-ok: mirrors override contract
 
     @classmethod
@@ -1119,8 +1133,12 @@ class BaseAzureLLM(BaseOpenAILLM):
         cls,
         headers: _AzureHeaders,
         litellm_params: GenericLiteLLMParams | None,
+        *,
+        prefer_deployment_entra: bool = False,
     ) -> _AzureHeaders:
-        return cls._base_validate_azure_environment(headers, litellm_params)
+        return cls._base_validate_azure_environment(
+            headers, litellm_params, prefer_deployment_entra=prefer_deployment_entra
+        )
 
     @staticmethod
     def resolve_azure_api_base(api_base: str | None) -> str | None:

@@ -186,3 +186,47 @@ async def test_the_secret_behind_an_admin_oidc_env_api_key_reaches_the_provider(
 
     _, headers = sent(server)
     assert headers["x-api-key"] == "env-token"
+
+
+EFFORT_ONLY_SYSTEM_TURN: Final = {"role": "system", "content": [], "output_config": {"effort": "low"}}
+
+
+@pytest.mark.parametrize(
+    ("in_cost_map", "model_info", "sent_system"),
+    [
+        pytest.param(True, None, [EFFORT_ONLY_SYSTEM_TURN], id="cost_map_decides_without_a_deployment_flag"),
+        pytest.param(True, {"supports_per_turn_effort": False}, [], id="deployment_turns_it_off"),
+        pytest.param(False, {"supports_per_turn_effort": True}, [EFFORT_ONLY_SYSTEM_TURN], id="deployment_turns_it_on"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_deployment_model_info_decides_whether_message_output_config_is_sent(
+    in_cost_map: bool,
+    model_info: dict[str, object] | None,
+    sent_system: list[dict[str, object]],
+    server: RecordingServer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        CAPABILITY_MODEL,
+        {
+            "litellm_provider": "anthropic",
+            "mode": "chat",
+            "supports_mid_conversation_system": True,
+            "supports_per_turn_effort": in_cost_map,
+        },
+    )
+    turns: Final = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]
+
+    await call(
+        server,
+        model=f"anthropic/{CAPABILITY_MODEL}",
+        messages=[*turns, dict(EFFORT_ONLY_SYSTEM_TURN), {"role": "user", "content": "continue"}],
+        extra_headers={"anthropic-beta": "per-turn-control-2026-07-01"},
+        drop_params=True,
+        model_info=model_info,
+    )
+
+    body, _ = sent(server)
+    assert body["messages"] == [*turns, *sent_system, {"role": "user", "content": "continue"}]

@@ -6,7 +6,7 @@ config:
         model: anthropic/claude-haiku-5-5
         api_key: provider-key
   litellm_settings:
-    callbacks: [prometheus]
+    callbacks: [langfuse]
   general_settings:
     master_key: gateway-key
 

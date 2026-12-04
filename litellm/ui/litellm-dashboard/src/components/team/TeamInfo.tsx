@@ -752,6 +752,11 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
 
   const teamEditAccess = useMemo(() => parseTeamEditAccess(teamData?.team_info?.caller_edit_access), [teamData]);
   const canEditTeam = is_team_admin || is_proxy_admin || teamEditAccess.kind !== "none";
+  const canCreateMemberKeys =
+    is_team_admin ||
+    canEditAsProxyAdmin ||
+    teamEditAccess.kind === "team_admin" ||
+    teamEditAccess.kind === "team_admin_disabled";
   const visibleTabs = useMemo(() => getTeamInfoVisibleTabs(canEditTeam), [canEditTeam]);
   const defaultTabKey = useMemo(() => getTeamInfoDefaultTab(editTeam, canEditTeam), [editTeam, canEditTeam]);
   const [activeTab, setActiveTab] = useUrlTab(
@@ -1962,6 +1967,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
           teamAlias={info.team_alias}
           organization={organization}
           initialOwnerFilter={keyOwnerFilter}
+          canManageKeys={canCreateMemberKeys}
         />
       ),
     },
@@ -1972,9 +1978,12 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
         <TeamMembersComponent
           teamData={teamData}
           canEditTeam={canEditTeam}
+          canCreateMemberKeys={canCreateMemberKeys}
           handleMemberDelete={handleMemberDelete}
           onMemberSpendReset={refreshTeamData}
           onMemberBudgetReset={refreshTeamData}
+          onMemberKeysCreated={refreshTeamData}
+          onMembersAdded={refreshTeamData}
           setSelectedEditMember={setSelectedEditMember}
           setIsEditMemberModalVisible={setIsEditMemberModalVisible}
           setIsAddMemberModalVisible={setIsAddMemberModalVisible}
