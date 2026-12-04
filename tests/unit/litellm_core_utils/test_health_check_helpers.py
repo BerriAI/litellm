@@ -4,7 +4,7 @@ import json
 import socket
 import struct
 import zlib
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from types import MappingProxyType
 from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -13,6 +13,7 @@ import httpx
 import pytest
 import responses
 import respx
+from pydantic import TypeAdapter
 
 import litellm
 from litellm.constants import LITTELM_INTERNAL_HEALTH_SERVICE_ACCOUNT_NAME
@@ -2239,3 +2240,138 @@ async def test_calls_after_a_health_check_still_use_the_global_model_fallbacks(
     response: Final = await litellm.acompletion(**deployment, messages=[{"role": "user", "content": "hi"}])
 
     assert response.choices[0].message.content == "ok"
+
+
+_RESPONSES_HEALTH_CHECK_REPLY: Final = MappingProxyType(
+    {
+        "id": "resp_health",
+        "created_at": 1,
+        "model": "gpt-5",
+        "object": "response",
+        "output": [],
+        "status": "completed",
+        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+    }
+)
+
+
+@pytest.fixture
+def responses_probe_route(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch) -> respx.Route:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    return respx_mock.post("https://deployment.example/v1/responses").mock(
+        return_value=httpx.Response(200, json=dict(_RESPONSES_HEALTH_CHECK_REPLY))
+    )
+
+
+async def _responses_probe_body(route: respx.Route, model_params: Mapping[str, object]) -> Mapping[str, object]:
+    result: Final = await ahealth_check(dict(model_params), mode="responses", prompt="test from litellm")
+
+    assert "error" not in result, result
+    assert route.called
+    return TypeAdapter(dict[str, object]).validate_python(json.loads(route.calls.last.request.content))
+
+
+@pytest.mark.asyncio
+async def test_responses_health_check_sends_max_output_tokens_not_max_tokens(
+    responses_probe_route: respx.Route,
+) -> None:
+    sent: Final = await _responses_probe_body(
+        responses_probe_route,
+        {
+            "model": "openai/gpt-5",
+            "api_base": "https://deployment.example/v1",
+            "api_key": "<API_KEY>",
+            "max_tokens": 16,
+        },
+    )
+
+    assert sent["max_output_tokens"] == 16
+    assert "max_tokens" not in sent
+
+
+@pytest.mark.asyncio
+async def test_responses_health_check_forwards_configured_health_check_max_tokens(
+    responses_probe_route: respx.Route,
+) -> None:
+    sent: Final = await _responses_probe_body(
+        responses_probe_route,
+        {
+            "model": "openai/gpt-5",
+            "api_base": "https://deployment.example/v1",
+            "api_key": "<API_KEY>",
+            "max_tokens": 64,
+        },
+    )
+
+    assert sent["max_output_tokens"] == 64
+    assert "max_tokens" not in sent
+
+
+@pytest.mark.asyncio
+async def test_responses_health_check_raises_sub_minimum_probe_cap_to_provider_minimum(
+    responses_probe_route: respx.Route,
+) -> None:
+    from litellm.llms.openai.responses.transformation import OPENAI_RESPONSES_API_MIN_MAX_OUTPUT_TOKENS
+
+    sent: Final = await _responses_probe_body(
+        responses_probe_route,
+        {"model": "openai/gpt-5", "api_base": "https://deployment.example/v1", "api_key": "<API_KEY>", "max_tokens": 5},
+    )
+
+    assert sent["max_output_tokens"] == OPENAI_RESPONSES_API_MIN_MAX_OUTPUT_TOKENS
+    assert "max_tokens" not in sent
+
+
+@pytest.mark.asyncio
+async def test_responses_health_check_keeps_prompt_and_extra_probe_params(
+    responses_probe_route: respx.Route,
+) -> None:
+    sent: Final = await _responses_probe_body(
+        responses_probe_route,
+        {
+            "model": "openai/gpt-5",
+            "api_base": "https://deployment.example/v1",
+            "api_key": "<API_KEY>",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "ignored by the responses probe"}],
+            "store": False,
+        },
+    )
+
+    assert sent["input"] == "test from litellm"
+    assert sent["model"] == "gpt-5"
+    assert sent["max_output_tokens"] == 16
+    assert sent["store"] is False
+    assert "messages" not in sent
+
+
+@pytest.mark.asyncio
+async def test_responses_health_check_prefers_explicit_max_output_tokens(
+    responses_probe_route: respx.Route,
+) -> None:
+    sent: Final = await _responses_probe_body(
+        responses_probe_route,
+        {
+            "model": "openai/gpt-5",
+            "api_base": "https://deployment.example/v1",
+            "api_key": "<API_KEY>",
+            "max_tokens": 16,
+            "max_output_tokens": 128,
+        },
+    )
+
+    assert sent["max_output_tokens"] == 128
+    assert "max_tokens" not in sent
+
+
+@pytest.mark.asyncio
+async def test_responses_health_check_does_not_invent_an_output_cap(
+    responses_probe_route: respx.Route,
+) -> None:
+    sent: Final = await _responses_probe_body(
+        responses_probe_route,
+        {"model": "openai/gpt-5", "api_base": "https://deployment.example/v1", "api_key": "<API_KEY>"},
+    )
+
+    assert "max_output_tokens" not in sent
+    assert "max_tokens" not in sent

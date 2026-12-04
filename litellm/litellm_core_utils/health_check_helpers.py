@@ -163,6 +163,14 @@ def wildcard_health_check_models(wildcard: str, custom_llm_provider: str) -> tup
     return tuple(dict.fromkeys((*served_probes, *provider_probes)))
 
 
+def _responses_health_check_params(model_params: Mapping[str, object]) -> Mapping[str, object]:
+    params_without_max_tokens: Final = {key: value for key, value in model_params.items() if key != "max_tokens"}
+    max_tokens: Final = model_params.get("max_tokens")
+    if model_params.get("max_output_tokens") is not None or not isinstance(max_tokens, int):
+        return params_without_max_tokens
+    return {**params_without_max_tokens, "max_output_tokens": max_tokens}
+
+
 class HealthCheckHelpers:
     @staticmethod
     async def ahealth_check_wildcard_models(
@@ -398,7 +406,9 @@ class HealthCheckHelpers:
                 filtered_model_params=_filter_model_params(model_params=model_params),
             ),
             "responses": lambda: litellm.aresponses(
-                **_filter_model_params(model_params=model_params),
+                **_responses_health_check_params(
+                    model_params=_filter_model_params(model_params=model_params),
+                ),
                 input=prompt or "test",
             ),
             "anthropic_messages": lambda: litellm.anthropic_messages(
