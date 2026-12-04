@@ -25,7 +25,9 @@ use sqlx::PgPool;
 use ulid::Ulid;
 use uuid::Uuid;
 
-use super::support::{assert_pg_clients_match_the_server, chat, ledger_totals, require_binary};
+use super::support::{
+    assert_pg_clients_match_the_server, chat, ledger_totals, pg_tool, require_binary,
+};
 use crate::infra_postgres::billing::{Ledger, money, monthly, settle_item, settlement};
 use crate::server::p3_wiring::{DEFAULT_UPSTREAM_MODEL, Gateway, Upstream};
 use litellm_infra_postgres::revision::bump;
@@ -79,8 +81,8 @@ async fn schema_hashes(pool: &PgPool) -> Vec<String> {
 #[serial(pg_heavy)]
 async fn dump_restore_into_a_fresh_database_preserves_the_ledger() {
     let test = "e2e::drills::dump_restore_into_a_fresh_database_preserves_the_ledger";
-    if !require_binary(test, "pg_dump", "--version")
-        || !require_binary(test, "pg_restore", "--version")
+    if !require_binary(test, &pg_tool("pg_dump"), "--version")
+        || !require_binary(test, &pg_tool("pg_restore"), "--version")
     {
         return;
     }
@@ -97,7 +99,7 @@ async fn dump_restore_into_a_fresh_database_preserves_the_ledger() {
     let dump = dist_dir("e2e_drills_backup_files")
         .unwrap()
         .join("ledger.dump");
-    let out = Command::new("pg_dump")
+    let out = Command::new(pg_tool("pg_dump"))
         .args(["--format=custom", "--no-owner", "--file"])
         .arg(&dump)
         .arg(l.db.url())
@@ -110,7 +112,7 @@ async fn dump_restore_into_a_fresh_database_preserves_the_ledger() {
     );
 
     let target = TestDb::empty("e2e_drills_backup_target").unwrap();
-    let out = Command::new("pg_restore")
+    let out = Command::new(pg_tool("pg_restore"))
         .args(["--no-owner", "--exit-on-error", "--dbname"])
         .arg(target.url())
         .arg(&dump)
@@ -215,7 +217,7 @@ async fn kek_loss_without_backup_makes_the_instance_not_ready_and_leaves_the_led
 #[serial(pg_heavy)]
 async fn a_team_data_key_in_plaintext_is_in_no_table_and_no_log() {
     let test = "e2e::drills::a_team_data_key_in_plaintext_is_in_no_table_and_no_log";
-    if !require_binary(test, "pg_dump", "--version") {
+    if !require_binary(test, &pg_tool("pg_dump"), "--version") {
         return;
     }
     let upstream = Upstream::start(std::time::Duration::ZERO).await;
@@ -253,7 +255,7 @@ async fn a_team_data_key_in_plaintext_is_in_no_table_and_no_log() {
     let kek = base64::engine::general_purpose::STANDARD
         .decode(gateway.kek_material())
         .unwrap();
-    let dump = Command::new("pg_dump")
+    let dump = Command::new(pg_tool("pg_dump"))
         .args(["--data-only", "--format=plain"])
         .arg(gateway.db().url())
         .output()

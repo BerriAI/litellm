@@ -1,0 +1,6 @@
+# Machine settings of the test suite (see ENVIRONMENT.md). Every key is optional.
+
+[drills]
+# Directory of the PostgreSQL client programs (pg_dump, pg_restore) the dump and restore drills
+# run. They must be of the test server's major version. Unset: the programs are taken from PATH.
+pg_client_bin_dir = "/opt/homebrew/opt/postgresql@16/bin"

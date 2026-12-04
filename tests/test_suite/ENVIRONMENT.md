@@ -229,7 +229,10 @@ The live drills in `e2e::drills` (runbook: `docs/release/dr-drills.md`) skip in 
 | `LITELLM_TEST_REDIS_CLUSTER_URLS`, `LITELLM_TEST_REDIS_FAILOVER_CMD` | The Redis Cluster drill (disposable cluster only). |
 | `LITELLM_TEST_PREVIOUS_SERVER_BIN` | Absolute path of the `litellm-server` binary of the previous release, for the binary swap drill. |
 
-The local drills need `redis-server`, `pg_dump` and `pg_restore` on `PATH`. A missing binary is a recorded skip in
-`local` mode and a failure in `release` mode. `pg_dump` and `pg_restore` must be of the test server's major version
-(a newer client writes settings an older server refuses, for example `transaction_timeout`); the dump and restore
-drills check this first and fail naming both versions.
+The local drills need `redis-server`, `pg_dump` and `pg_restore`. A missing binary is a recorded skip in
+`local` mode and a failure in `release` mode. `redis-server` is taken from `PATH`. `pg_dump` and `pg_restore` are
+taken from `pg_client_bin_dir` in the `[drills]` table of `tests/test_suite/environment.toml` (the suite's machine
+settings file, not environment variables), or from `PATH` when that key or the file is absent. They must be of the
+test server's major version (a newer client writes settings an older server refuses, for example
+`transaction_timeout`); the dump and restore drills check this first and fail naming the program and both versions.
+On a Homebrew machine with a PostgreSQL 16 server, set it to `/opt/homebrew/opt/postgresql@16/bin`.
