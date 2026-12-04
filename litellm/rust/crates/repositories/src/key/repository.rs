@@ -56,7 +56,7 @@ impl KeyRepository {
         side: Side,
         now: SystemTime,
     ) -> Result<Option<FetchedKey>, litellm_db::Error> {
-        let mut session = self.database.session(side).await?;
+        let mut session = self.database.open_session(side).await?;
         if let Some(row) = queries::find_key_view(session.executor(), token).await? {
             return Ok(Some(FetchedKey::new(row, now)));
         }

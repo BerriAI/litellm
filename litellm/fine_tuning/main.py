@@ -164,7 +164,7 @@ def _resolve_fine_tuning_timeout(
 def create_fine_tuning_job(
     model: str,
     training_file: str,
-    hyperparameters: dict | None = {},
+    hyperparameters: dict[str, object] | None = {},
     suffix: str | None = None,
     validation_file: str | None = None,
     integrations: list[str] | None = None,
@@ -196,9 +196,7 @@ def create_fine_tuning_job(
                 if key in hyperparameters:
                     azure_specific_hyperparams[key] = hyperparameters.pop(key)
 
-        _oai_hyperparameters: Final[Hyperparameters] = Hyperparameters(
-            **hyperparameters
-        )  # Typed Hyperparameters for OpenAI Spec
+        _oai_hyperparameters: Final = Hyperparameters.model_validate(hyperparameters)
         timeout: Final = _resolve_fine_tuning_timeout(
             optional_params.timeout or kwargs.get("request_timeout", 600),
             custom_llm_provider,

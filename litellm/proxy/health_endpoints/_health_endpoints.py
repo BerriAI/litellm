@@ -103,7 +103,7 @@ from litellm.router_api import deployment_usable_by_team
 from litellm.secret_managers.main import get_secret_bool
 from litellm.types.proxy.litellm_pre_call_utils import RedactedDict, SecretFields
 from litellm.types.router import reject_server_owned_wif_fields
-from litellm.types.utils import AdminApiKeySecretReference, admin_api_key_secret_reference
+from litellm.types.utils import AdminApiKeySecretReference, CustomPricingLiteLLMParams, admin_api_key_secret_reference
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
@@ -163,7 +163,9 @@ _CONFIG_CONNECTION_FIELDS: Final[frozenset[str]] = frozenset(
 
 
 _BANNED_CONNECTION_PARAMS: Final[tuple[str, ...]] = tuple(
-    param for param in _BANNED_REQUEST_BODY_PARAMS if param not in VERTEX_TARGET_PARAMS
+    param
+    for param in _BANNED_REQUEST_BODY_PARAMS
+    if param not in VERTEX_TARGET_PARAMS and param not in CustomPricingLiteLLMParams.model_fields
 )
 
 
@@ -2716,7 +2718,9 @@ async def test_model_connection(
                 allow_client_side_credentials=general_settings.get("allow_client_side_credentials") is True,
                 selected_by_id=selected_by_id,
             ),
-            **request_litellm_params,
+            **CustomPricingLiteLLMParams.strip_custom_pricing_fields(
+                dict(_OBJECT_MAPPING.validate_python(request_litellm_params))
+            ),
         }
 
         resolved_model_info: Final = loaded_model_info if loaded_model_info is not None else model_info

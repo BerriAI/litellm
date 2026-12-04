@@ -3,7 +3,7 @@ use std::time::Duration;
 use litellm_http::{ClientVariant, HttpClientConfig};
 use litellm_model_catalog_refresh::{
     Access, Failed, Fetched, GcsAccess, Remote, RemoteSource, RetryPolicy, S3Access, Source,
-    redacted,
+    redact_url,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -12,12 +12,8 @@ use pyo3::types::PyBytes;
 /// A cost map URL and how to connect to it. An `s3://` URL reaches S3 as an AWS SDK finds it in the environment,
 /// with LiteLLM's `AWS_REGION_NAME` winning over the region it finds. A `gs://` URL reaches Cloud Storage with Google
 /// application default credentials
-#[pyclass(
-    frozen,
-    name = "NativeCostMapSource",
-    module = "litellm.rust_bridge._native"
-)]
-pub(crate) struct NativeCostMapSource(pub(super) Connection);
+#[pyclass(frozen, name = "CostMapSource", module = "litellm.rust_bridge._rust")]
+pub(crate) struct CostMapSource(pub(super) Connection);
 
 /// What a `RemoteSource` is built from. Plain data, so a caller can clone it and build the source off the GIL
 #[derive(Clone)]
@@ -32,34 +28,34 @@ impl Connection {
     }
 
     /// On the shared runtime's pooled client, for workers after the fork
-    pub(super) fn pooled(&self, policy: RetryPolicy) -> PyResult<RemoteSource> {
+    pub(super) fn pooled_source(&self, policy: RetryPolicy) -> PyResult<RemoteSource> {
         let client = crate::http::pool()
             .client(&self.http, ClientVariant::Provider)
             .map_err(crate::http::client_error)?;
         Ok(RemoteSource::new(
             self.url.clone(),
             client,
-            access(),
+            access_from_env(),
             policy,
         ))
     }
 
     /// With a client of its own, so an importing process can still fork
-    pub(super) fn unpooled(&self, policy: RetryPolicy) -> PyResult<RemoteSource> {
+    pub(super) fn unpooled_source(&self, policy: RetryPolicy) -> PyResult<RemoteSource> {
         let client = crate::http::pool()
-            .unpooled(&self.http, ClientVariant::Provider)
+            .build_unpooled(&self.http, ClientVariant::Provider)
             .map_err(crate::http::client_error)?;
         Ok(RemoteSource::new(
             self.url.clone(),
             client,
-            access(),
+            access_from_env(),
             policy,
         ))
     }
 }
 
 #[pymethods]
-impl NativeCostMapSource {
+impl CostMapSource {
     #[new]
     #[pyo3(signature = (url, *, use_http_settings))]
     fn new(py: Python<'_>, url: String, use_http_settings: bool) -> PyResult<Self> {
@@ -88,20 +84,20 @@ impl NativeCostMapSource {
     /// The URL as source info and logs show it, without the credentials a presigned URL carries
     #[getter]
     fn shown_url(&self) -> String {
-        redacted(&self.0.url).into_owned()
+        redact_url(&self.0.url).into_owned()
     }
 
     /// Fetches on a throwaway runtime with a client of its own
     fn fetch_blocking(
         &self,
         py: Python<'_>,
-        policy: PyRef<'_, NativeFetchPolicy>,
+        policy: PyRef<'_, FetchPolicy>,
     ) -> PyResult<Py<PyAny>> {
         let (remote, policy) = (self.0.clone(), policy.0);
         let logger = crate::logger::capture(py);
         let fetched = litellm_host_python::release_gil(py, move || {
             logger.scope(|| {
-                let source = remote.unpooled(policy)?;
+                let source = remote.unpooled_source(policy)?;
                 litellm_host_python::run_isolated(source.fetch()).map_err(PyErr::from)
             })
         })?;
@@ -109,7 +105,7 @@ impl NativeCostMapSource {
     }
 }
 
-fn access() -> Access {
+fn access_from_env() -> Access {
     Access {
         s3: S3Access::Environment {
             region: std::env::var("AWS_REGION_NAME").ok(),
@@ -118,15 +114,11 @@ fn access() -> Access {
     }
 }
 
-#[pyclass(
-    frozen,
-    name = "NativeFetchPolicy",
-    module = "litellm.rust_bridge._native"
-)]
-pub(crate) struct NativeFetchPolicy(pub(super) RetryPolicy);
+#[pyclass(frozen, name = "FetchPolicy", module = "litellm.rust_bridge._rust")]
+pub(crate) struct FetchPolicy(pub(super) RetryPolicy);
 
 #[pymethods]
-impl NativeFetchPolicy {
+impl FetchPolicy {
     #[new]
     /// Retries wait an exponential backoff with jitter from `min_delay_seconds` up to `max_wait_seconds`, or the
     /// server's `Retry-After` up to that cap. An argument left out takes its value from `RetryPolicy::DEFAULT`
@@ -170,8 +162,8 @@ impl NativeFetchPolicy {
     }
 }
 
-#[pyclass(frozen, name = "NativeFetched", module = "litellm.rust_bridge._native")]
-pub(crate) struct NativeFetched {
+#[pyclass(frozen, name = "RustFetched", module = "litellm.rust_bridge._rust")]
+pub(crate) struct RustFetched {
     #[pyo3(get)]
     body: Py<PyBytes>,
     #[pyo3(get)]
@@ -181,13 +173,13 @@ pub(crate) struct NativeFetched {
 #[pyclass(
     frozen,
     skip_from_py_object,
-    name = "NativeFetchFailed",
-    module = "litellm.rust_bridge._native"
+    name = "RustFetchFailed",
+    module = "litellm.rust_bridge._rust"
 )]
-pub(crate) struct NativeFetchFailed(pub(super) Failed);
+pub(crate) struct RustFetchFailed(pub(super) Failed);
 
 #[pymethods]
-impl NativeFetchFailed {
+impl RustFetchFailed {
     #[getter]
     fn reason(&self) -> &str {
         &self.0.reason
@@ -216,13 +208,13 @@ impl<'py> IntoPyObject<'py> for Outcome {
         match self.0 {
             Ok(fetched) => Bound::new(
                 py,
-                NativeFetched {
+                RustFetched {
                     body: PyBytes::new(py, &fetched.body).unbind(),
                     etag: fetched.etag,
                 },
             )
             .map(Bound::into_any),
-            Err(failed) => Bound::new(py, NativeFetchFailed(failed)).map(Bound::into_any),
+            Err(failed) => Bound::new(py, RustFetchFailed(failed)).map(Bound::into_any),
         }
     }
 }
@@ -246,7 +238,7 @@ mod tests {
         #[case] accepted: bool,
     ) {
         Python::initialize();
-        let policy = NativeFetchPolicy::new(
+        let policy = FetchPolicy::new(
             Some(3),
             Some(max_wait_seconds),
             Some(5.0),
@@ -272,11 +264,10 @@ mod tests {
         });
         Python::initialize();
         Python::attach(|py| {
-            let source = NativeCostMapSource::new(py, url, false).unwrap();
-            let policy =
-                Bound::new(py, NativeFetchPolicy::new(None, None, None, None).unwrap()).unwrap();
+            let source = CostMapSource::new(py, url, false).unwrap();
+            let policy = Bound::new(py, FetchPolicy::new(None, None, None, None).unwrap()).unwrap();
             let outcome = source.fetch_blocking(py, policy.borrow()).unwrap();
-            let fetched = outcome.bind(py).cast::<NativeFetched>().unwrap().get();
+            let fetched = outcome.bind(py).cast::<RustFetched>().unwrap().get();
             assert_eq!(fetched.body.bind(py).as_bytes(), b"{}");
             assert_eq!(fetched.etag.as_deref(), Some("\"v1\""));
         });

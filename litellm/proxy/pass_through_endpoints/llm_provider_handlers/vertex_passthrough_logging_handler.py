@@ -3,17 +3,17 @@ import re
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from itertools import chain
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias, cast
 from urllib.parse import parse_qs, urlparse
 
 import httpx
-from pydantic import ConfigDict, TypeAdapter
+from pydantic import ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import VERTEX_BATCH_PREDICTION_JOBS_ROUTE
 from litellm.litellm_core_utils.core_helpers import SupportsGet, as_object_list, iter_items, joined, require_get
-from litellm.litellm_core_utils.hidden_params import get_hidden_params
+from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_hidden_param
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.llm_cost_calc.usage_object_transformation import (
     InteractionsUsageObjectTransformation,
@@ -72,9 +72,13 @@ else:
     LiteLLMBatch = Any
 
 _VERTEX_INTERACTIONS_PATH: Final = re.compile(r"/projects/[^/]+/locations/[^/]+/interactions/?$")
+_INTERACTION_ITEM_PATH: Final = re.compile(r"/interactions/([^/]+)/?$")
+_PENDING_INTERACTION_STATUSES: Final = frozenset({"queued", "in_progress"})
 _INTERACTIONS_RESPONSE_BODY: Final = TypeAdapter(dict[str, object])
 _DECODED_JSON: Final = TypeAdapter(object)
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object], config=ConfigDict(hide_input_in_errors=True))
+
+_InteractionsLogging: TypeAlias = tuple[ModelResponse | None, dict[str, object]]
 
 
 def _interactions_model(
@@ -88,6 +92,39 @@ def _interactions_model(
     if isinstance(request_model, str) and request_model:
         return request_model
     return None
+
+
+def _interaction_of_event(chunk: str) -> Mapping[str, object] | None:
+    payload: Final = chunk.strip().removeprefix("data:").strip()
+    if not payload.startswith("{"):
+        return None
+    try:
+        return _JSON_OBJECT.validate_python(_JSON_OBJECT.validate_json(payload).get("interaction"))
+    except ValidationError:
+        return None
+
+
+def _interaction_with_usage(chunk: str) -> Mapping[str, object] | None:
+    interaction: Final = _interaction_of_event(chunk)
+    return interaction if interaction is not None and interaction.get("usage") else None
+
+
+def _last_interaction_with_usage(all_chunks: Sequence[str]) -> Mapping[str, object] | None:
+    return next(
+        (
+            interaction
+            for interaction in (_interaction_with_usage(chunk) for chunk in reversed(all_chunks))
+            if interaction is not None
+        ),
+        None,
+    )
+
+
+def _record_vertex_location(logging_obj: LiteLLMLoggingObj, url_route: str) -> str | None:
+    vertex_location: Final = get_vertex_location_from_url(url_route)
+    if vertex_location is not None:
+        logging_obj.optional_params["vertex_location"] = vertex_location
+    return vertex_location
 
 
 def _dict_getter(value: object) -> SupportsGet | None:
@@ -122,6 +159,55 @@ class VertexPassthroughLoggingHandler:
         return _VERTEX_INTERACTIONS_PATH.search(urlparse(url_route).path) is not None
 
     @staticmethod
+    def interactions_provider(url_route: str, custom_llm_provider: str | None) -> Literal["vertex_ai", "gemini"] | None:
+        if not VertexPassthroughLoggingHandler.is_interactions_route(url_route):
+            return None
+        if custom_llm_provider == "gemini":
+            return "gemini"
+        return "vertex_ai" if VertexPassthroughLoggingHandler.is_vertex_interactions_route(url_route) else None
+
+    @staticmethod
+    def interaction_id_of_item_route(url_route: str) -> str | None:
+        match: Final = _INTERACTION_ITEM_PATH.search(urlparse(url_route).path)
+        return None if match is None else match.group(1)
+
+    @staticmethod
+    def creates_pollable_background_interaction(
+        method: str,
+        url_route: str,
+        request_body: Mapping[str, object],
+        response_body: Mapping[str, object],
+    ) -> bool:
+        return (
+            method == "POST"
+            and VertexPassthroughLoggingHandler.is_interactions_route(url_route)
+            and request_body.get("background") is True
+            and response_body.get("status") in _PENDING_INTERACTION_STATUSES
+            and isinstance(response_body.get("id"), str)
+        )
+
+    @staticmethod
+    def background_interaction_left_unfinished_by_stream(all_chunks: Sequence[str]) -> Mapping[str, object] | None:
+        if _last_interaction_with_usage(all_chunks) is not None:
+            return None
+        return next(
+            (
+                interaction
+                for interaction in (_interaction_of_event(chunk) for chunk in all_chunks)
+                if interaction is not None and interaction.get("status") in _PENDING_INTERACTION_STATUSES
+            ),
+            None,
+        )
+
+    @staticmethod
+    def is_finished_interaction(response_body: Mapping[str, object]) -> bool:
+        return response_body.get(
+            "status"
+        ) not in _PENDING_INTERACTION_STATUSES and InteractionsUsageObjectTransformation.is_interactions_usage_object(
+            response_body.get("usage")
+        )
+
+    @staticmethod
     def interactions_passthrough_handler(
         httpx_response: httpx.Response,
         request_body: Mapping[str, object] | None,
@@ -132,11 +218,58 @@ class VertexPassthroughLoggingHandler:
         custom_llm_provider: Literal["vertex_ai", "gemini"],
         vertex_location: str | None,
     ) -> PassThroughEndpointLoggingTypedDict:
-        response_body: Final = _INTERACTIONS_RESPONSE_BODY.validate_python(httpx_response.json())
+        result, logging_kwargs = VertexPassthroughLoggingHandler._interactions_logging_result(
+            response_body=_INTERACTIONS_RESPONSE_BODY.validate_python(httpx_response.json()),
+            request_body=request_body,
+            logging_obj=logging_obj,
+            kwargs=kwargs,
+            start_time=start_time,
+            end_time=end_time,
+            custom_llm_provider=custom_llm_provider,
+            vertex_location=vertex_location,
+        )
+        return {"result": result, "kwargs": logging_kwargs}
+
+    @staticmethod
+    def interactions_stream_passthrough_handler(
+        all_chunks: Sequence[str],
+        request_body: Mapping[str, object] | None,
+        logging_obj: LiteLLMLoggingObj,
+        start_time: datetime,
+        end_time: datetime,
+        custom_llm_provider: Literal["vertex_ai", "gemini"],
+        url_route: str,
+    ) -> _InteractionsLogging:
+        vertex_location: Final = _record_vertex_location(logging_obj, url_route)
+        interaction: Final = _last_interaction_with_usage(all_chunks)
+        if interaction is None:
+            return None, {}
+        return VertexPassthroughLoggingHandler._interactions_logging_result(
+            response_body=interaction,
+            request_body=request_body,
+            logging_obj=logging_obj,
+            kwargs={},
+            start_time=start_time,
+            end_time=end_time,
+            custom_llm_provider=custom_llm_provider,
+            vertex_location=vertex_location,
+        )
+
+    @staticmethod
+    def _interactions_logging_result(
+        response_body: Mapping[str, object],
+        request_body: Mapping[str, object] | None,
+        logging_obj: LiteLLMLoggingObj,
+        kwargs: Mapping[str, object],
+        start_time: datetime,
+        end_time: datetime,
+        custom_llm_provider: Literal["vertex_ai", "gemini"],
+        vertex_location: str | None,
+    ) -> _InteractionsLogging:
         usage_object: Final = response_body.get("usage")
         model: Final = _interactions_model(response_body, request_body)
         if model is None or not InteractionsUsageObjectTransformation.is_interactions_usage_object(usage_object):
-            return {"result": None, "kwargs": kwargs}
+            return None, {**kwargs}
 
         litellm_model_response: Final = ModelResponse(
             model=model,
@@ -149,7 +282,7 @@ class VertexPassthroughLoggingHandler:
             VertexPassthroughLoggingHandler._create_vertex_response_logging_payload_for_generate_content(
                 litellm_model_response=litellm_model_response,
                 model=model,
-                kwargs=kwargs,
+                kwargs={**kwargs},
                 start_time=start_time,
                 end_time=end_time,
                 logging_obj=logging_obj,
@@ -157,10 +290,7 @@ class VertexPassthroughLoggingHandler:
                 vertex_location=vertex_location,
             )
         )
-        return {
-            "result": litellm_model_response,
-            "kwargs": {**logging_kwargs, "custom_llm_provider": custom_llm_provider},
-        }
+        return litellm_model_response, {**logging_kwargs, "custom_llm_provider": custom_llm_provider}
 
     @staticmethod
     def vertex_passthrough_handler(
@@ -174,9 +304,7 @@ class VertexPassthroughLoggingHandler:
         request_body: dict[str, object] | None = None,
         **kwargs: object,
     ) -> PassThroughEndpointLoggingTypedDict:
-        vertex_location: Final = get_vertex_location_from_url(url_route)
-        if vertex_location is not None:
-            logging_obj.optional_params["vertex_location"] = vertex_location
+        vertex_location: Final = _record_vertex_location(logging_obj, url_route)
         if VertexPassthroughLoggingHandler.is_interactions_route(url_route):
             return VertexPassthroughLoggingHandler.interactions_passthrough_handler(
                 httpx_response=httpx_response,
@@ -612,9 +740,7 @@ class VertexPassthroughLoggingHandler:
         - Logs in litellm callbacks
         """
         kwargs: dict[str, object] = {}
-        vertex_location: Final = get_vertex_location_from_url(url_route)
-        if vertex_location is not None:
-            litellm_logging_obj.optional_params["vertex_location"] = vertex_location
+        vertex_location: Final = _record_vertex_location(litellm_logging_obj, url_route)
         model = model or VertexPassthroughLoggingHandler.extract_model_from_url(url_route)
         complete_streaming_response: Final = VertexPassthroughLoggingHandler._build_complete_streaming_response(
             all_chunks=all_chunks,
@@ -847,6 +973,7 @@ class VertexPassthroughLoggingHandler:
         # pretty print standard logging object
         verbose_proxy_logger.debug("kwargs= %s", kwargs)
 
+        set_hidden_param(litellm_model_response, "provider_response_id", litellm_model_response.id)
         # set litellm_call_id to logging response object
         litellm_model_response.id = logging_obj.litellm_call_id
         logging_obj.model = litellm_model_response.model or model

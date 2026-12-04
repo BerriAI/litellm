@@ -4,7 +4,16 @@ from datetime import datetime
 from typing import Annotated, Any, Final, Literal, TypeAlias
 from urllib.parse import urlsplit
 
-from pydantic import AfterValidator, ConfigDict, Field, HttpUrl, TypeAdapter, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    ConfigDict,
+    Field,
+    HttpUrl,
+    TypeAdapter,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 from typing_extensions import Self
 
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -18,11 +27,15 @@ from litellm.types.mcp import (
     normalize_upstream_header_name,
     validate_mcp_protocol_transport,
 )
+from litellm.types.mcp_server.auth_profile import MCPAuthProfiles
 
 MAX_TOOLS_LIST_CACHE_TTL_SECONDS: Final = 365 * 24 * 60 * 60
 _TOOLS_LIST_CACHE_TTL_SECONDS: Final = TypeAdapter[int](
     Annotated[int, Field(ge=0, le=MAX_TOOLS_LIST_CACHE_TTL_SECONDS)]
 )
+
+
+MCPResourceURIMatch: TypeAlias = Literal["strict", "path_only"]
 
 
 # MCPInfo now allows arbitrary additional fields for custom metadata
@@ -31,6 +44,8 @@ def _validate_mcp_protocol_metadata(value: dict[str, object]) -> dict[str, objec
         TypeAdapter[MCPUpstreamProtocol](MCPUpstreamProtocol).validate_python(value["protocol_version"])
     if "skip_tool_output_validation" in value:
         TypeAdapter[bool](bool).validate_python(value["skip_tool_output_validation"], strict=True)
+    if "resource_uri_match" in value:
+        TypeAdapter[MCPResourceURIMatch](MCPResourceURIMatch).validate_python(value["resource_uri_match"])
     if "tools_list_cache_ttl_seconds" in value:
         _TOOLS_LIST_CACHE_TTL_SECONDS.validate_python(value["tools_list_cache_ttl_seconds"], strict=True)
     return value
@@ -128,6 +143,10 @@ _PINNED_TOOLS: Final[TypeAdapter[dict[str, PinnedMCPTool] | None]] = TypeAdapter
 def parse_pinned_tools(value: object) -> dict[str, PinnedMCPTool] | None:
     decoded: Final = json.loads(value) if isinstance(value, str) and value else value
     return _PINNED_TOOLS.validate_python(decoded or None)
+
+
+def _is_empty(value: object) -> bool:
+    return not value
 
 
 class MCPServer(LiteLLMBaseModel):
@@ -303,6 +322,8 @@ class MCPServer(LiteLLMBaseModel):
     allow_sampling: bool = False
     allow_elicitation: bool = False
     events: MCPServerEventsConfig | None = None
+    additional_auth: MCPAuthProfiles | None = Field(default=None, exclude_if=_is_empty)
+    auth_profiles_unreadable: bool = Field(default=False, exclude_if=_is_empty)
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     def __repr__(self) -> str:
@@ -343,6 +364,11 @@ class MCPServer(LiteLLMBaseModel):
         return (self.mcp_info or {}).get("skip_tool_output_validation") is True
 
     @property
+    def resource_uri_match(self) -> MCPResourceURIMatch:
+        configured: Final[object] = (self.mcp_info or {}).get("resource_uri_match")
+        return "path_only" if configured == "path_only" else "strict"
+
+    @property
     def tools_list_cache_ttl_seconds(self) -> int | None:
         configured: Final[object] = (self.mcp_info or {}).get("tools_list_cache_ttl_seconds")
         return configured if isinstance(configured, int) else None
@@ -355,6 +381,13 @@ class MCPServer(LiteLLMBaseModel):
             )
         validate_mcp_protocol_transport(self.protocol_version, self.transport)
         return self
+
+    @field_validator("auth_profiles_unreadable")
+    @classmethod
+    def reject_unreadable_marker_beside_profiles(cls, unreadable: bool, info: ValidationInfo) -> bool:
+        if unreadable and info.data.get("additional_auth"):
+            raise ValueError("a server cannot carry readable auth profiles and report its stored ones as unreadable")
+        return unreadable
 
     @model_validator(mode="after")
     def validate_identity_binding_mode(self) -> Self:

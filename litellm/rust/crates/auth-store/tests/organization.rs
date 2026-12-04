@@ -171,7 +171,7 @@ async fn an_organization_read_from_the_database_is_the_entry_python_caches(
         .unwrap();
     let read = organizations
         .database
-        .organization(organization_id, include_budget_table)
+        .find_organization(organization_id, include_budget_table)
         .await
         .unwrap()
         .unwrap();
@@ -190,7 +190,7 @@ async fn an_organization_read_from_the_database_is_the_entry_python_caches(
 async fn an_organization_no_row_has_is_not_found(#[future(awt)] organizations: Organizations) {
     let read = organizations
         .database
-        .organization("gone", true)
+        .find_organization("gone", true)
         .await
         .unwrap();
 
@@ -227,7 +227,7 @@ async fn an_organization_row_the_model_refuses_fails_the_read(
 ) {
     execute(organizations.postgres.pool(), corrupt).await;
 
-    let refused = organizations.database.organization("full", true).await;
+    let refused = organizations.database.find_organization("full", true).await;
 
     assert!(
         matches!(&refused, Err(Error::Row { column: named, within: under }) if *named == column && *under == within),

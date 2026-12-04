@@ -45,6 +45,7 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.auth_utils import get_model_from_request
+from litellm.proxy.auth.budget_refusal_alert import alert_budget_refusal
 from litellm.proxy.auth.budget_throttle import should_throttle_budget_exceeded
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.common_utils.timezone_utils import (
@@ -93,7 +94,7 @@ from litellm.redis.stores.spend_counters.types import customer_window_counter
 from litellm.responses.main import will_bridge_to_chat_completions
 from litellm.router import Router
 from litellm.router_api import RoutingContext
-from litellm.rust_bridge._native import BOUND_DEFAULT_MAX_OUTPUT_TOKENS
+from litellm.rust_bridge._rust import BOUND_DEFAULT_MAX_OUTPUT_TOKENS
 from litellm.types.proxy.auth.customer_hierarchy import (
     AppDurationLimit,
     CustomerScopeKey,
@@ -289,8 +290,12 @@ async def reserve_budget_for_request(
     model: Final = get_model_from_request(request_body, route, llm_router=llm_router, path_params=path_params)
     if model is None:
         return None
-    if isinstance(model, str) and await _forwards_subscription_oauth(
-        request, model, route, llm_router, valid_token, _WINDOW_OBJECT.validate_python(request_body)
+    if (
+        not litellm.price_subscriptions_at_api_rates
+        and isinstance(model, str)
+        and await _forwards_subscription_oauth(
+            request, model, route, llm_router, valid_token, _WINDOW_OBJECT.validate_python(request_body)
+        )
     ):
         return None
 
@@ -341,6 +346,7 @@ async def reserve_budget_for_request(
             hold.input_cost, key_customer_cost_margin(valid_token, valid_token.customer_hierarchy)
         ),
         fail_closed_budget_enforcement=fail_closed_budget_enforcement,
+        proxy_logging_obj=proxy_logging_obj,
     )
 
 
@@ -503,6 +509,7 @@ async def _native_budget_plan(
     input_token_counts: Mapping[str, int | None],
     input_cost: float | None,
     fail_closed_budget_enforcement: bool,
+    proxy_logging_obj: ProxyLogging,
 ) -> dict[str, object] | None:  # mutable-ok: settlement stamps finalized on the reservation it returns
     with _counters_batch_scope(frozenset(counter.counter_key for counter in counters)):
         reservable: Final = await _initialize_reservation_counters(
@@ -537,6 +544,12 @@ async def _native_budget_plan(
         },
         valid_token,
         {counter.counter_key: counter.reset_at.isoformat() for counter in reservable if counter.reset_at is not None},
+        on_refusal=partial(
+            alert_budget_refusal,
+            counters=reservable,
+            valid_token=valid_token,
+            proxy_logging_obj=proxy_logging_obj,
+        ),
     )
 
 
@@ -972,15 +985,23 @@ async def _get_team_member_budget_counter(
         team_member_budget = team_membership.effective_budget_with_rollover(now=now)
     else:
         default_budget_id: Final = (team_object.metadata or {}).get("team_member_budget_id")
-        if isinstance(default_budget_id, str):
-            default_budget: Final = _CACHED_VALUE.validate_python(
-                await user_api_key_cache.async_get_cache(key=AuthObject.team_member_default_budget(default_budget_id))
-            )
-            default_cap: Final = _to_float(_get_value(default_budget, "max_budget"))
-            if default_cap is not None and default_cap > 0:
-                team_member_budget = default_cap + (
-                    member_budget_row.active_temp_budget_increase(now=now) if member_budget_row is not None else 0.0
+        default_cap: Final = (
+            _to_float(
+                _get_value(
+                    _CACHED_VALUE.validate_python(
+                        await user_api_key_cache.async_get_cache(
+                            key=AuthObject.team_member_default_budget(default_budget_id)
+                        )
+                    ),
+                    "max_budget",
                 )
+            )
+            if isinstance(default_budget_id, str)
+            else None
+        )
+        team_member_budget = (default_cap if default_cap is not None and default_cap > 0 else 0.0) + (
+            member_budget_row.active_temp_budget_increase(now=now) if member_budget_row is not None else 0.0
+        )
 
     if team_member_budget is None or team_member_budget <= 0:
         return None

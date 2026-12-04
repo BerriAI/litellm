@@ -20,7 +20,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from itertools import chain, filterfalse, groupby, repeat
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Protocol, TypeVar, cast, overload, runtime_checkable
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeVar, cast, overload, runtime_checkable
 
 from pydantic import ConfigDict, TypeAdapter, ValidationError, with_config
 from typing_extensions import ReadOnly, TypedDict, assert_never
@@ -28,6 +28,7 @@ from typing_extensions import ReadOnly, TypedDict, assert_never
 from litellm._logging import verbose_proxy_logger
 from litellm.exceptions import GuardrailRaisedException
 from litellm.litellm_core_utils.core_helpers import (
+    SupportsGet,
     as_str_mapping,
     is_undecodable_json_object,
     iter_items,
@@ -60,6 +61,7 @@ from litellm.llms.base_llm.guardrail_translation.base_translation import (
     StreamTransformSink,
 )
 from litellm.llms.base_llm.guardrail_translation.utils import (
+    anthropic_inline_tool_definitions,
     anthropic_mcp_server_name,
     anthropic_tool_name,
     anthropic_tool_names,
@@ -209,6 +211,17 @@ class _WritableMessage(Protocol):
 
 def _as_writable(value: _WritableMessage) -> _WritableMessage:
     return value
+
+
+class _ContentBlock(Protocol):
+    @overload
+    def get(self, key: Literal["text"], /) -> str | None: ...
+
+    @overload
+    def get(self, key: str, /) -> object: ...
+
+    @overload
+    def get(self, key: str, default: object, /) -> object: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -1520,9 +1533,11 @@ class AnthropicMessagesHandler(BaseTranslation):
 
     def extract_request_tool_names(self, data: Mapping[str, object]) -> list[str]:
         """Extract every tool name in an Anthropic messages request: tools[].name,
-        tools[].function.name for OpenAI-format tools the bridge forwards verbatim, and
-        mcp_servers[].name, which the Responses bridge sends as the MCP tool's server_label."""
-        tool_names: Final = chain.from_iterable(map(anthropic_tool_names, list_field(data, "tools")))
+        tools[].function.name for OpenAI-format tools the bridge forwards verbatim, the same for tools a
+        tool_addition block defines inline, and mcp_servers[].name, which the Responses bridge sends as the MCP
+        tool's server_label."""
+        declared_tools: Final = chain(list_field(data, "tools"), anthropic_inline_tool_definitions(data))
+        tool_names: Final = chain.from_iterable(map(anthropic_tool_names, declared_tools))
         server_names: Final = (name for name in map(anthropic_mcp_server_name, list_field(data, "mcp_servers")) if name)
         return [*tool_names, *server_names]
 
@@ -1592,7 +1607,7 @@ class AnthropicMessagesHandler(BaseTranslation):
     @classmethod
     def _extract_content_block(
         cls,
-        content_item: Mapping[str, Any],
+        content_item: _ContentBlock,
         msg_idx: int,
         content_idx: int,
         skip_tool_message: bool,
@@ -1617,7 +1632,7 @@ class AnthropicMessagesHandler(BaseTranslation):
     @classmethod
     def _extract_tool_result(
         cls,
-        content_item: Mapping[str, object],
+        content_item: SupportsGet,
         msg_idx: int,
         content_idx: int,
     ) -> ExtractedInput:
@@ -1646,7 +1661,7 @@ class AnthropicMessagesHandler(BaseTranslation):
         )
 
     @staticmethod
-    def _image_sources(block: Mapping[str, object]) -> tuple[str, ...]:
+    def _image_sources(block: SupportsGet) -> tuple[str, ...]:
         """Normalize an Anthropic image block into strings a guardrail can read.
 
         base64 becomes a data URI so the format travels with the payload, which is what

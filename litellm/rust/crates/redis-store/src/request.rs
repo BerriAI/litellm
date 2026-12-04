@@ -101,7 +101,7 @@ impl RequestRedis {
     /// Python one that has no Tokio context. Work spawned for the request logs to the subscriber
     /// current here, since a declaring thread may have none.
     pub fn new(runtime: Handle, post_call_deadline: Duration) -> Self {
-        Self::hosted(
+        Self::for_host(
             runtime,
             post_call_deadline,
             Arc::new(|| None),
@@ -113,7 +113,7 @@ impl RequestRedis {
     /// runs inside the tag `deadline_tag` gives for the declaration that armed it, as an explicit
     /// `flush_post` runs inside its caller's, and `drain` sends the batch at shutdown if nothing
     /// else has.
-    pub fn hosted(
+    pub fn for_host(
         runtime: Handle,
         post_call_deadline: Duration,
         deadline_tag: DeadlineTag,
@@ -154,7 +154,7 @@ impl RequestRedis {
     pub fn spawn(&self, task: impl Future<Output = ()> + std::marker::Send + 'static) {
         let follow_up = litellm_call_scope::spawn_in_call_on(
             &self.0.runtime,
-            self.logged(within(current_tag(), task)),
+            self.instrument(within(current_tag(), task)),
         );
         self.0.follow_ups.lock().push(follow_up);
     }
@@ -164,7 +164,7 @@ impl RequestRedis {
     pub(crate) fn detach(&self, task: impl Future<Output = ()> + std::marker::Send + 'static) {
         drop(litellm_call_scope::spawn_in_call_on(
             &self.0.runtime,
-            self.logged(within(current_tag(), task)),
+            self.instrument(within(current_tag(), task)),
         ));
     }
 
@@ -192,7 +192,7 @@ impl RequestRedis {
                 .all(|settled| settled.load(Ordering::Acquire))
     }
 
-    fn logged<F: Future>(&self, task: F) -> impl Future<Output = F::Output> + use<F> {
+    fn instrument<F: Future>(&self, task: F) -> impl Future<Output = F::Output> + use<F> {
         task.in_current_span().with_subscriber(self.0.logs.clone())
     }
 
@@ -257,7 +257,7 @@ impl RequestRedis {
         *deadline = Some(disarm);
         self.0.drain.open(&self.0);
         let request = self.clone();
-        litellm_call_scope::spawn_in_call_on(&self.0.runtime, self.logged(async move {
+        litellm_call_scope::spawn_in_call_on(&self.0.runtime, self.instrument(async move {
             tokio::select! {
                 () = tokio::time::sleep(request.0.post_call_deadline) => within(tag, request.flush_post()).await,
                 _ = disarmed => {}
@@ -339,7 +339,7 @@ mod tests {
     async fn a_request_dropped_after_a_cancelled_flush_leaves_the_drain_when_the_next_one_joins() {
         let drain = PostCallDrain::default();
         let hosted = || {
-            RequestRedis::hosted(
+            RequestRedis::for_host(
                 Handle::current(),
                 Duration::from_secs(60),
                 Arc::new(|| None),

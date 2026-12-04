@@ -1,5 +1,5 @@
-# The proxy's route allowlist leaves the native route out. admit takes the request as sent without
-# reading its caller or body, and the native app refuses it with the proxy's 403 in both modes.
+# The proxy's route allowlist leaves the Rust route out. admit takes the request as sent without
+# reading its caller or body, and the Rust app refuses it with the proxy's 403 in both modes.
 config:
   model_list:
     - model_name: claude
@@ -21,7 +21,7 @@ requests:
     body: {model: claude, max_tokens: 16, messages: []}
     expect: rust
 
-  - name: listed route the native app does not serve
+  - name: listed route the Rust app does not serve
     path: /v1/chat/completions
     expect: python
     reason: route

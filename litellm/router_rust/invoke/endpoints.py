@@ -64,7 +64,7 @@ if TYPE_CHECKING:
     from litellm.router_api import RouterRegistry
     from litellm.router_rust.core import RustCore
     from litellm.router_rust.steps.selection import StrategySelectors
-    from litellm.rust_bridge._native import RouterCoreHandle
+    from litellm.rust_bridge._rust import RouterCoreHandle
     from litellm.types.router import Deployment
 
 
@@ -879,6 +879,17 @@ def clean_realtime_session_deployment(call: AttemptCall) -> str | None:
     return None if deployment_id is None else str(deployment_id)
 
 
+def realtime_session_refusal(call: AttemptCall) -> BaseException | None:
+    from litellm.constants import REALTIME_SESSION_REFUSAL_KEY
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
+
+    session_logging: Final = call.kwargs.get("litellm_logging_obj")
+    if not reports_own_success(call) or not isinstance(session_logging, LiteLLMLogging):
+        return None
+    refusal: Final = session_logging.model_call_details.get(REALTIME_SESSION_REFUSAL_KEY)
+    return refusal if isinstance(refusal, BaseException) else None
+
+
 # `_scheduler` once `del router.scheduler` ran (None is a scheduler not built yet).
 _NO_SCHEDULER: Final = object()
 
@@ -1221,7 +1232,7 @@ def _generic_attempt(
     return AttemptCall(plan.host_op, final, kwargs, model_name, group)
 
 
-_SEARCH_PROTECTED_PARAMS: Final = frozenset({"search_provider", "api_key", "api_base"})
+_SEARCH_PROTECTED_PARAMS: Final = frozenset({"search_provider", "api_key", "api_base", "search_tool_name"})
 
 
 def _search_attempt(
@@ -1251,6 +1262,7 @@ def _search_attempt(
         "search_provider": search_provider,
         "api_key": params.get("api_key"),
         "api_base": params.get("api_base"),
+        "search_tool_name": params.get("search_tool_name"),
         **search_params,
     }
     return AttemptCall(plan.host_op, final, kwargs, group, group)
@@ -2841,6 +2853,7 @@ __all__ = [
     "pinned_video_deployment",
     "plan_for",
     "prepare_request",
+    "realtime_session_refusal",
     "reports_own_success",
     "selection_endpoint",
     "stamp_error",
