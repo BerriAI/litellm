@@ -9,9 +9,9 @@ This module handles transforming between:
 from collections.abc import Mapping, Sequence
 from functools import reduce
 from types import MappingProxyType
-from typing import Final, Protocol, cast
+from typing import Final, Literal, Protocol, cast
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from litellm.litellm_core_utils.core_helpers import attribute_or_none, billed_usage_cost, has_attributes
 from litellm.types.interactions import (
@@ -29,6 +29,17 @@ _SYSTEM_INPUT_STEP: Final = "system_input"
 _STEP_TYPE_ROLES: Final = MappingProxyType(
     {"user_input": "user", "model_output": "assistant", _SYSTEM_INPUT_STEP: "system"}
 )
+_TOOLS: Final = TypeAdapter(tuple[object, ...])
+_TOOL_FIELDS: Final = TypeAdapter(Mapping[str, object])
+
+
+class _SystemInputStep(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    type: Literal["system_input"]
+    content: object = None
+    added_tools: tuple[Mapping[str, object], ...] = ()
+    removed_tools: tuple[Mapping[str, object], ...] = ()
 
 
 class _IsoFormattable(Protocol):
@@ -159,53 +170,50 @@ class LiteLLMResponsesInteractionsConfig:
         return isinstance(item, dict) and ("role" in item or item.get("type") in _STEP_TYPE_ROLES)
 
     @staticmethod
-    def _system_input_step(item: object) -> Mapping[str, object] | None:
-        step: Final = cast("Mapping[str, object]", item) if isinstance(item, Mapping) else None
-        return step if step is not None and step.get("type") == _SYSTEM_INPUT_STEP else None
+    def _system_input_step(item: object) -> _SystemInputStep | None:
+        try:
+            return _SystemInputStep.model_validate(item)
+        except ValidationError:
+            return None
 
     @staticmethod
     def _is_tool_only_system_input(item: object) -> bool:
         step: Final = LiteLLMResponsesInteractionsConfig._system_input_step(item)
-        return step is not None and not step.get("content")
+        return step is not None and not step.content
 
     @staticmethod
     def _apply_system_input_tool_changes(tools: object, input: InteractionInput | None) -> tuple[object, ...]:
         """Apply each system_input step's removed_tools and added_tools, in order, to the request-level tools."""
         steps: Final = (
-            LiteLLMResponsesInteractionsConfig._system_input_step(item)
-            for item in LiteLLMResponsesInteractionsConfig._items(input)
+            (LiteLLMResponsesInteractionsConfig._system_input_step(item) for item in input)
+            if isinstance(input, list)
+            else ()
         )
         return reduce(
             LiteLLMResponsesInteractionsConfig._apply_tool_change,
             (step for step in steps if step is not None),
-            LiteLLMResponsesInteractionsConfig._items(tools),
+            _TOOLS.validate_python(tools) if isinstance(tools, list) else (),
         )
 
     @staticmethod
-    def _apply_tool_change(tools: tuple[object, ...], system_input: Mapping[str, object]) -> tuple[object, ...]:
-        removed: Final = LiteLLMResponsesInteractionsConfig._items(system_input.get("removed_tools"))
-        added: Final = LiteLLMResponsesInteractionsConfig._items(system_input.get("added_tools"))
-        replaced: Final = (*removed, *added)
+    def _apply_tool_change(tools: tuple[object, ...], step: _SystemInputStep) -> tuple[object, ...]:
+        replaced: Final = (*step.removed_tools, *step.added_tools)
         kept: Final = tuple(
             tool
             for tool in tools
             if not any(LiteLLMResponsesInteractionsConfig._is_same_tool(tool, other) for other in replaced)
         )
-        return (*kept, *added)
+        return (*kept, *step.added_tools)
 
     @staticmethod
-    def _items(value: object) -> tuple[object, ...]:
-        return tuple(cast("list[object]", value)) if isinstance(value, list) else ()
-
-    @staticmethod
-    def _is_same_tool(tool: object, other: object) -> bool:
-        if not isinstance(tool, Mapping) or not isinstance(other, Mapping):
+    def _is_same_tool(tool: object, other: Mapping[str, object]) -> bool:
+        try:
+            fields: Final = _TOOL_FIELDS.validate_python(tool)
+        except ValidationError:
             return False
-        left: Final = cast("Mapping[str, object]", tool)
-        right: Final = cast("Mapping[str, object]", other)
-        if left.get("type") != right.get("type"):
+        if fields.get("type") != other.get("type"):
             return False
-        return right.get("name") is None or left.get("name") == right.get("name")
+        return other.get("name") is None or fields.get("name") == other.get("name")
 
     @staticmethod
     def _transform_history_item(item: object) -> Mapping[str, object]:
