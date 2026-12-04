@@ -5148,6 +5148,41 @@ class TestToolPermissionGuardrailAnthropicStreamShapes:
         assert "Bash" in open_text
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("denied_tool", ["code_execution", "Glob"])
+    async def test_denying_a_code_run_or_a_call_it_made_takes_both_out_of_the_reply(self, denied_tool: str):
+        guardrail: Final = ToolPermissionGuardrail(
+            guardrail_name=f"anthropic-deny-{denied_tool}",
+            rules=[{"id": "deny", "tool_name": f"^{denied_tool}$", "decision": "deny"}],
+            default_action="allow",
+            on_disallowed_action="rewrite",
+        )
+        code_run: Final = (
+            *_block_frames(
+                1,
+                {"type": "server_tool_use", "id": "srvtoolu_1", "name": "code_execution", "input": {}},
+                {"type": "input_json_delta", "partial_json": json.dumps({"code": "print(len(glob('/etc/*.conf')))"})},
+            ),
+            *_block_frames(
+                2,
+                {
+                    "type": "tool_use",
+                    "id": "tu_2",
+                    "name": "Glob",
+                    "input": {},
+                    "caller": {"type": "code_execution_20250825", "tool_id": "srvtoolu_1"},
+                },
+                {"type": "input_json_delta", "partial_json": json.dumps({"pattern": "/etc/*.conf"})},
+            ),
+        )
+
+        out: Final = await self._drain(guardrail, _stream(*code_run))
+
+        message: Final = _sdk_message(out)
+        assert [block.type for block in message.content] == ["text", "text"]
+        assert message.stop_reason == "end_turn"
+        assert b"srvtoolu_1" not in _body(out)
+
+    @pytest.mark.asyncio
     async def test_denied_stream_does_not_pass_on_a_call_hidden_in_its_message_start(self):
         message: Final = _MESSAGE_START["message"]
         assert isinstance(message, dict)

@@ -242,6 +242,22 @@ def _holds_a_document(block: Mapping[str, object]) -> bool:
     return (as_str_mapping(result.get("content")) or {}).get("type") == "document"
 
 
+def _caller_id(block: Mapping[str, object]) -> str | None:
+    caller_id: Final = (as_str_mapping(block.get("caller")) or {}).get("tool_id")
+    return caller_id if isinstance(caller_id, str) else None
+
+
+def _ids_that_go(blocks: Sequence[Mapping[str, object]], denied_ids: frozenset[str]) -> frozenset[str]:
+    runs_that_made_a_denied_call: Final = frozenset(
+        caller_id for block in blocks if block.get("id") in denied_ids and (caller_id := _caller_id(block)) is not None
+    )
+    runs: Final = denied_ids | runs_that_made_a_denied_call
+    calls_those_runs_made: Final = frozenset(
+        block_id for block in blocks if _caller_id(block) in runs and isinstance(block_id := block.get("id"), str)
+    )
+    return runs | calls_those_runs_made
+
+
 def _call_replacement(
     started: Mapping[int, Mapping[str, object]], replacement_texts: Mapping[str, str]
 ) -> _CallReplacement | None:
@@ -254,12 +270,10 @@ def _call_replacement(
     )
     if frozenset(call_ids.values()) != frozenset(replacement_texts):
         return None
-    results: Final = frozenset(
-        index
-        for index, block in started.items()
-        if isinstance(call_id := block.get("tool_use_id"), str) and call_id in replacement_texts
-    )
-    dropped: Final = results.union(call_ids)
+    ids_that_go: Final = _ids_that_go(tuple(started.values()), frozenset(replacement_texts))
+    calls: Final = frozenset(index for index, block in started.items() if block.get("id") in ids_that_go)
+    results: Final = frozenset(index for index, block in started.items() if block.get("tool_use_id") in ids_that_go)
+    dropped: Final = results | calls
     kept: Final = tuple(block for index, block in started.items() if index not in dropped)
     dropped_results: Final = tuple(started[index] for index in results)
     kept_urls: Final = frozenset(chain.from_iterable(_result_urls(block) for block in kept))
@@ -361,11 +375,12 @@ def anthropic_sse_chunks_with_calls_replaced(
     Every other frame keeps every field the upstream sent, so the client still reads the upstream message id, usage,
     null keys, each call's ``caller`` and block types assembly has no slot for. A removed server tool call's result
     block goes with it, and so does every citation of a page no kept result holds, or of a document by its index
-    when the result held a fetched document, since the indexes no longer match. The blocks after it move up,
-    ``message_delta`` keeps only the verdicts
-    on calls the client still gets, and a ``tool_use`` stop reason becomes ``end_turn`` once no ``tool_use`` block is
-    left. None when some named call is not in the stream or some client would read the result differently from the
-    guardrail.
+    when the result held a fetched document, since the indexes no longer match. A call made from inside a removed
+    code run goes with that run, and a removed call made from inside a code run takes the run and its other calls,
+    since the next turn is refused for a call whose run is gone or a run left without its result. The blocks after
+    it move up, ``message_delta`` keeps only the verdicts on calls the client still gets, and a ``tool_use`` stop
+    reason becomes ``end_turn`` once no ``tool_use`` block is left. None when some named call is not in the stream
+    or some client would read the result differently from the guardrail.
     """
     frames_as_read: Final = anthropic_sse_frames_as_read(source_chunks)
     started: Final = anthropic_sse_started_blocks(frames_as_read)
