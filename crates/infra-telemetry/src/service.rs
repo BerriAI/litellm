@@ -10,8 +10,8 @@ use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::GuardrailStatus;
 use litellm_ports::telemetry::{
     AttemptOutcome, DeliveryOutcome, DeploymentLabel, MEDIA_IMAGES_GENERATED, MEDIA_VIDEO_SECONDS,
-    PolicyResolutionOutcome, RequestLabels, ServiceMetrics, StatusClass, SubCallOutcome,
-    Suppressed,
+    PolicyResolutionOutcome, RequestLabels, ServiceMetrics, ShapeLabel, StatusClass,
+    SubCallOutcome, Suppressed,
 };
 use prometheus::{Counter, CounterVec, GaugeVec, HistogramOpts, HistogramVec, Opts, Registry};
 use rust_decimal::prelude::ToPrimitive;
@@ -259,8 +259,8 @@ impl ServiceFamilies {
             ratelimit_rejections: counter(
                 registry,
                 "litellm_ratelimit_rejections_total",
-                "Calls the rate limiter refused, by the kind of scope that refused.",
-                &["scope_type"],
+                "Calls the rate limiter refused, by refusing scope kind and admission shape.",
+                &["scope_type", "shape"],
             )?,
             dependency_latency: histogram(
                 registry,
@@ -494,10 +494,10 @@ impl ServiceMetrics for MetricsRegistry {
         self.service.zero_cost.with_label_values(&[provider]).inc();
     }
 
-    fn ratelimit_rejected(&self, scope_type: &'static str) {
+    fn ratelimit_rejected(&self, scope_type: &'static str, shape: ShapeLabel) {
         self.service
             .ratelimit_rejections
-            .with_label_values(&[scope_type])
+            .with_label_values(&[scope_type, shape.label()])
             .inc();
     }
 

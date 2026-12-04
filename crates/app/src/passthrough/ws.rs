@@ -32,6 +32,7 @@ use litellm_ports::passthrough::{
     UpstreamFault, UpstreamScope, UpstreamSocket,
 };
 use litellm_ports::tenancy::AuditActorKind;
+use litellm_ports::telemetry::ShapeLabel;
 use litellm_protocol::realtime::ServerEvent;
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -55,6 +56,7 @@ use crate::session::{SESSION_LIMIT_CODE, realtime_usage};
 
 const HANDSHAKE_STATUS: u16 = 101;
 const SESSION_SHAPE: AdmissionShape = AdmissionShape {
+    name: ShapeLabel::PassthroughSession,
     counts_rpm: true,
     counts_tpm: false,
     counts_concurrency: true,
@@ -62,6 +64,7 @@ const SESSION_SHAPE: AdmissionShape = AdmissionShape {
     checks_model_access: false,
 };
 const WINDOW_SHAPE: AdmissionShape = AdmissionShape {
+    name: ShapeLabel::PassthroughWindow,
     counts_rpm: false,
     counts_tpm: false,
     counts_concurrency: false,

@@ -75,7 +75,10 @@ where
             precheck_only,
             upstream_pressure: false,
         };
-        self.limit(&request).await.map(drop)
+        self.limit(&request)
+            .await
+            .map(drop)
+            .inspect_err(|failure| self.count_refusal(shape, failure))
     }
 
     /// Step 3: every scope of `r` on Redis. Redis unavailable: a permit is refused

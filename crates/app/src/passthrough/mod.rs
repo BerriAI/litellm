@@ -52,6 +52,7 @@ use litellm_ports::passthrough::{
     UpstreamFault, UpstreamRequest, UpstreamResponse, UpstreamScope,
 };
 use litellm_ports::provider::{ProviderJobRef, ResolvedCredentials, UpstreamError};
+use litellm_ports::telemetry::ShapeLabel;
 use litellm_util::secret::SecretValue;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
@@ -95,6 +96,7 @@ const UNBOUNDABLE: Unboundable = Unboundable {
 /// A passthrough is counted in the request rate and takes a concurrency permit; it is judged
 /// by the endpoint, not by a model group.
 pub const PASSTHROUGH_SHAPE: AdmissionShape = AdmissionShape {
+    name: ShapeLabel::Passthrough,
     counts_rpm: true,
     counts_tpm: false,
     counts_concurrency: true,

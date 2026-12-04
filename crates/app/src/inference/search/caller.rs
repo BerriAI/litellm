@@ -30,6 +30,7 @@ use litellm_ports::platform::{AgentScope, SearchToolRepo, StoredSearchTool};
 use litellm_ports::provider::{
     Call, ClientHeaders, DeploymentView, PriceLookup, ProviderId, ProviderRegistry, within_request,
 };
+use litellm_ports::telemetry::ShapeLabel;
 use litellm_protocol::search::{Request, Response};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -58,6 +59,7 @@ const PROSE_FIELDS: [&str; 2] = ["query", "search_domain_filter"];
 const API_BASE: &str = "api_base";
 
 pub const SEARCH_SHAPE: AdmissionShape = AdmissionShape {
+    name: ShapeLabel::Search,
     counts_rpm: true,
     counts_tpm: false,
     counts_concurrency: true,
