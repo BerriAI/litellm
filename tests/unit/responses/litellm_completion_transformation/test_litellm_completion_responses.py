@@ -8600,6 +8600,9 @@ def test_a_continued_chain_stores_the_replayed_turns_as_its_path_to_the_root(
 async def test_bridge_partial_response_on_disconnect_bills_the_relayed_chat_chunks(
     monkeypatch: pytest.MonkeyPatch, disable_counting: bool, buffered_usage: int | None
 ) -> None:
+    from unittest.mock import MagicMock
+
+    from litellm.responses.litellm_completion_transformation import streaming_iterator as bridge_module
     from litellm.responses.litellm_completion_transformation.streaming_iterator import (
         LiteLLMCompletionStreamingIterator,
     )
@@ -8635,11 +8638,15 @@ async def test_bridge_partial_response_on_disconnect_bills_the_relayed_chat_chun
             )
         )
 
+    builder_spy: Final = MagicMock(wraps=bridge_module.stream_chunk_builder)
+    monkeypatch.setattr(bridge_module, "stream_chunk_builder", builder_spy)
+
     incomplete_event: Final = iterator.partial_response_on_disconnect()
 
     assert incomplete_event is not None
     assert incomplete_event.type == "response.incomplete"
     assert incomplete_event.response.status == "incomplete"
+    assert builder_spy.call_count == (1 if disable_counting and buffered_usage is None else 2)
     expected: Final = (
         buffered_usage if disable_counting else litellm.token_counter(model="gpt-4o-mini", text=relayed_text)
     )
