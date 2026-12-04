@@ -304,6 +304,13 @@ impl McpServerRepo for Servers {
             .collect())
     }
 
+    async fn credential(
+        &self,
+        _: litellm_domain::ids::CredentialId,
+    ) -> Result<Option<litellm_ports::mcp::ReferencedCredential>, ServerRepoError> {
+        Ok(None)
+    }
+
     async fn team_org(
         &self,
         _: litellm_domain::ids::TeamId,
@@ -316,6 +323,7 @@ impl McpServerRepo for Servers {
         _: &AuditEntry,
         _: McpServerId,
         _: &McpServerDef,
+        _: Option<litellm_domain::ids::CredentialId>,
         _: UserId,
         _: Option<&litellm_ports::mcp_server_ops::PromotedOAuthClient>,
         _: Option<&litellm_ports::idempotency::IdempotencyKey>,
@@ -328,6 +336,7 @@ impl McpServerRepo for Servers {
         _: &AuditEntry,
         _: McpServerId,
         _: &McpServerDef,
+        _: Option<litellm_domain::ids::CredentialId>,
         _: &litellm_ports::config::ServerSettings,
         _: u64,
         _: UserId,
@@ -1964,6 +1973,7 @@ mod pg_adapters {
             },
             row.id,
             &row.def,
+            None,
             creator,
             None,
             None,

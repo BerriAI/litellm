@@ -139,7 +139,7 @@ pub enum CredentialEdit {
 }
 
 impl CredentialEdit {
-    fn apply(self, stored: Option<CredentialId>) -> Option<CredentialId> {
+    pub(crate) fn apply(self, stored: Option<CredentialId>) -> Option<CredentialId> {
         match self {
             CredentialEdit::Keep => stored,
             CredentialEdit::Clear => None,
