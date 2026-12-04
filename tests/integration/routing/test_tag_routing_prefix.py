@@ -233,7 +233,7 @@ def test_a_prefixed_caller_tag_cannot_route_around_a_team_requirement(
         key: Final = _team_key(scenario, ["&region:eu"])
         response, backends = _send(prefixed, upstream, endpoint, REGIONAL, ["route:region:us"], key=key)
 
-    assert response.status_code == 401, response.text
+    assert response.status_code == 403, response.text
     assert REFUSED in response.text, response.text
     assert backends == ()
 
@@ -275,8 +275,8 @@ def test_a_caller_cannot_make_an_unprefixed_tag_route_by_sending_inherited_tags(
         ([], 200, ("untagged-backend",)),
         (["user_id:234", "user_id:234"], 200, ("untagged-backend",)),
         ([f"user_id:{'x' * 5000}"], 200, ("untagged-backend",)),
-        (["route:"], 401, ()),
-        (["route:user_id:234"], 401, ()),
+        (["route:"], 403, ()),
+        (["route:user_id:234"], 403, ()),
     ],
     ids=["empty", "duplicate", "5kb", "bare-prefix", "prefixed-unknown-tag"],
 )
@@ -407,7 +407,7 @@ def test_without_a_prefix_an_unknown_caller_tag_still_refuses_an_untagged_group(
 ) -> None:
     response, backends = _send(unprefixed, upstream, endpoint, UNTAGGED, ["user_id:234"])
 
-    assert response.status_code == 401, response.text
+    assert response.status_code == 403, response.text
     assert REFUSED in response.text, response.text
     assert backends == ()
 
@@ -477,5 +477,5 @@ def test_a_proxy_run_batch_cannot_fall_open_past_a_team_exclusion(unprefixed: Ga
         {"completed": 0, "failed": 2, "total": 2},
     ), finished
     assert batch_backends == ()
-    assert response.status_code == 401, response.text
+    assert response.status_code == 403, response.text
     assert chat_backends == ()

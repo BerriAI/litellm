@@ -91,7 +91,7 @@ class NetworkError(BaseModel):
 
 class UnauthorizedError(BaseModel):
     kind: Literal["unauthorized"] = "unauthorized"
-    # litellm 401s for key auth, model access, and tag routing alike, so keep the body to tell them apart.
+    # litellm 401s for key auth and model access alike, so keep the body to tell them apart.
     body: str = ""
 
 

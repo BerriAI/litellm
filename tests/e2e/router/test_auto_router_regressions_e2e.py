@@ -50,7 +50,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from e2e_config import unique_marker
 from e2e_metadata import Domain, Mode, Provider, Route, Subject, meta
-from e2e_http import AnthropicHeaders, AuthHeaders, UnauthorizedError, unwrap
+from e2e_http import AnthropicHeaders, AuthHeaders, UnknownApiError, unwrap
 from lifecycle import ResourceManager
 from models import (
     AnthropicMessagesBody,
@@ -488,14 +488,14 @@ class TestUntaggedTierDeployments:
     ) -> None:
         """The tag-consumption fix must not loosen strict tag semantics: a
         tagged request aimed directly at an untagged deployment (no marker
-        involved) is still rejected with the 401 tags-configuration error."""
+        involved) is still rejected with the 403 tags-configuration error."""
         key: Final = _key_for(proxy, resources, [marker_first_split.tier], tag_filtering=True)
         result: Final = proxy.chat(key, _hello_chat_body(marker_first_split.tier, tags=[marker_first_split.tag]))
-        assert isinstance(result, UnauthorizedError), (
-            f"expected the tagged direct call to an untagged deployment to be denied with 401, got {result}"
+        assert isinstance(result, UnknownApiError) and result.status_code == 403, (
+            f"expected the tagged direct call to an untagged deployment to be denied with 403, got {result}"
         )
         assert TAG_DENIAL_MESSAGE in result.body, (
-            f"expected the denial to come from tag routing, got a 401 reading {result.body[:300]}"
+            f"expected the denial to come from tag routing, got a 403 reading {result.body[:300]}"
         )
 
 
