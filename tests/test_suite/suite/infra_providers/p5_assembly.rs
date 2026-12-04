@@ -175,6 +175,7 @@ fn the_family_crates_register_every_native_provider_and_every_compat_spec() {
         litellm_infra_providers_anthropic::PROVIDER_ID,
         litellm_infra_providers_openai::OPENAI_ID,
         litellm_infra_providers_openai::AZURE_ID,
+        litellm_infra_providers_openai::PG_VECTOR_ID,
         litellm_infra_providers_google::gemini::PROVIDER_ID,
         litellm_infra_providers_google::vertex::PROVIDER_ID,
         litellm_infra_providers_aws::PROVIDER_ID,

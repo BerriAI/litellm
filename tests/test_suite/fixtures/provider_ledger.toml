@@ -140,7 +140,7 @@ tier = "T1"
 status = "not_implemented"
 deferred_to = ""
 note = ""
-reason = "the wire is documented in the reference gateway (litellm/llms/anthropic/completion, anthropic_pt Human and Assistant rendering, completion and stop_reason fields) but the catalog prices no claude-2 or claude-instant-1 text model, so every call would be refused at admission and the route would be unreachable code; not implemented until a price source exists"
+reason = "the wire is the reference gateway litellm/llms/anthropic/completion/transformation.py (POST /v1/complete, Human and Assistant rendering of anthropic_pt, completion and stop_reason), but model_prices_and_context_window.json at the reference commit a713ed6bab prices no claude-2 or claude-instant-1 text model (its only claude-instant entries are the bedrock anthropic.claude-instant-v1 family, another provider and wire), so every call would be refused at admission as unpriced and the route would be unreachable; no price is invented, not implemented until a price source exists"
 
 [[row]]
 id = "anyscale"
@@ -356,7 +356,7 @@ tier = "T2"
 status = "not_implemented"
 deferred_to = ""
 note = ""
-reason = "an agent tool, no standalone search endpoint"
+reason = "the reference gateway (litellm/llms/azure/search/transformation.py) calls the Foundry Responses API (POST {project endpoint}/openai/v1/responses with a bing_grounding or web_search tool) through a model deployment named in BING_GROUNDING_MODEL: one call bills two units, the search (catalog bing_grounding/search, 0.014 per query) and the deployment tokens the answer reports in usage, which have no catalog price, and a metered unit with no price is refused at admission; it also needs a project endpoint, a connection id and an Entra token or Azure key per deployment, which no declared service carries"
 
 [[row]]
 id = "black_forest_labs"
@@ -731,15 +731,15 @@ live = "exception: live acceptance pending until credentials are provided (Task 
 
 [[row]]
 id = "duckduckgo"
-family = "媒体与工具类"
-crate = "infra-providers-search"
-mode = "media"
+family = "OpenAI 兼容·纯配置"
+crate = "infra-providers-compat"
+mode = "spec"
 task = "Task 41（G4）"
 tier = "T0"
-status = "not_implemented"
+status = "implemented"
 deferred_to = ""
 note = ""
-reason = "no official search API"
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "e2b"
@@ -910,15 +910,15 @@ live = "exception: live acceptance pending until credentials are provided (Task 
 
 [[row]]
 id = "gdc"
-family = "云鉴权"
-crate = "infra-providers-google"
-mode = "cloud"
+family = "OpenAI 兼容·纯配置"
+crate = "infra-providers-compat"
+mode = "spec"
 task = "Task 37（F2）"
 tier = "T2"
-status = "not_implemented"
+status = "implemented"
 deferred_to = ""
 note = ""
-reason = "prediction paths and JSON were not read"
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "gemini"
@@ -982,15 +982,15 @@ live = "exception: live acceptance pending until credentials are provided (Task 
 
 [[row]]
 id = "google_pse"
-family = "媒体与工具类"
-crate = "infra-providers-search"
-mode = "media"
+family = "OpenAI 兼容·纯配置"
+crate = "infra-providers-compat"
+mode = "spec"
 task = "Task 41（G4）"
 tier = "T1"
-status = "not_implemented"
+status = "implemented"
 deferred_to = ""
 note = ""
-reason = "closed to new customers and ends 2027-01-01, endpoint unconfirmed"
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "gradient_ai"
@@ -1398,7 +1398,7 @@ tier = "T0"
 status = "not_implemented"
 deferred_to = ""
 note = ""
-reason = "no HTTP or JSON route, the Data API is end of life"
+reason = "DESIGN-GAP: the reference (litellm/llms/mongodb/vector_stores/transformation.py) is search only over an existing collection through a sidecar, after the gateway embeds the query with litellm_embedding_model and posts the vector to {sidecar}/v1/vector_stores/{id}/search; VectorStoresProvider has no query-embedding seam (an infra provider cannot call the router and the embedding tokens are a second metered unit that the search Usage cannot carry) and no way to register an existing collection as a store (create_on and the file ports are the OpenAI resource API)"
 
 [[row]]
 id = "moonshot"
@@ -1697,7 +1697,7 @@ tier = "T0"
 status = "not_implemented"
 deferred_to = ""
 note = ""
-reason = "vendor pages returned navigation only"
+reason = "DESIGN-GAP: the reference (litellm/llms/opensearch/vector_stores/transformation.py) is search only over an existing index (SigV4 signed _search with a knn query) after the gateway embeds the query with litellm_embedding_model; VectorStoresProvider has no query-embedding seam (an infra provider cannot call the router and the embedding tokens are a second metered unit that the search Usage cannot carry) and no way to register an existing index as a store (create_on and the file ports are the OpenAI resource API)"
 
 [[row]]
 id = "ovhcloud"
@@ -1762,14 +1762,14 @@ live = "exception: live acceptance pending until credentials are provided (Task 
 [[row]]
 id = "pg_vector"
 family = "媒体与工具类"
-crate = "infra-providers-vector"
-mode = "media"
+crate = "infra-providers-openai"
+mode = "native"
 task = "Task 43（G6）"
 tier = "T0"
-status = "not_implemented"
+status = "implemented"
 deferred_to = ""
 note = ""
-reason = "SQL only"
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "pinstripes"
@@ -2355,7 +2355,7 @@ tier = "T0"
 status = "not_implemented"
 deferred_to = ""
 note = ""
-reason = "FT.SEARCH over the Redis protocol"
+reason = "DESIGN-GAP: the reference (litellm/llms/valkey/vector_stores/transformation.py) runs an FT.SEARCH KNN query over the Redis protocol with redis-py against an existing index after the gateway embeds the query with litellm_embedding_model, and the Redis protocol is not an HTTP route of the adapter family; VectorStoresProvider has no query-embedding seam (an infra provider cannot call the router and the embedding tokens are a second metered unit that the search Usage cannot carry) and no way to register an existing index as a store"
 
 [[row]]
 id = "venice"
@@ -2415,7 +2415,7 @@ tier = "T2"
 status = "not_implemented"
 deferred_to = ""
 note = ""
-reason = "agent protocol belongs to P9 and the response and stream shapes are unconfirmed"
+reason = "the reference (litellm/llms/vertex_ai/agent_engine/transformation.py) posts {class_method: stream_query, input: {message, user_id, session_id}} to {regional host}/v1beta1/projects/{project}/locations/{location}/reasoningEngines/{id}:streamQuery and rebuilds a chat answer from the agent event stream (sse_iterator.py), with a token-counter estimate as its only usage; an agent protocol belongs to the P9 bridges (crates/infra-a2a/src/bridges), which hold agentcore, databricks_agent, langflow, langgraph and watsonx_orchestrate and no vertex agent engine bridge, so it is a missing P9 bridge, not a P5 chat spec; not implemented here"
 
 [[row]]
 id = "vertex_ai_beta"

@@ -35,6 +35,7 @@ pub use families::{Flavor, OpenAiDeps, OpenAiFamilies};
 
 pub const OPENAI_ID: &str = "openai";
 pub const AZURE_ID: &str = "azure";
+pub const PG_VECTOR_ID: &str = "pg_vector";
 
 /// The request rewrites both providers share: the reasoning-model parameter rules of chat and the
 /// encrypted reasoning of Responses.
@@ -96,7 +97,8 @@ impl AzureOpenAiAdapter {
     }
 }
 
-/// OpenAI and Azure OpenAI: the chat shape of each and the endpoint families of each.
+/// OpenAI and Azure OpenAI: the chat shape of each and the endpoint families of each, and the
+/// vector stores of the pgvector sidecar.
 pub fn all(
     deps: &litellm_infra_providers_core::adapter::CompatDeps,
     families: OpenAiDeps,
@@ -107,6 +109,7 @@ pub fn all(
             .join(OpenAiFamilies::new(Flavor::OpenAi, families.clone()).ports()),
         AzureOpenAiAdapter::azure(deps)?
             .ports()
-            .join(OpenAiFamilies::new(Flavor::Azure, families).ports()),
+            .join(OpenAiFamilies::new(Flavor::Azure, families.clone()).ports()),
+        OpenAiFamilies::new(Flavor::PgVector, families).ports(),
     ])
 }

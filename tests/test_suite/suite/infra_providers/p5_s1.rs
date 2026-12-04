@@ -36,7 +36,7 @@ use serde_json::{Value, json};
 use super::p5_services::{adapter, adapter_priced, frozen};
 use super::wire::{SECRET, Target, call, price};
 
-const SERVICES: [(&str, &[&str]); 47] = [
+const SERVICES: [(&str, &[&str]); 49] = [
     ("deepseek", &["search"]),
     ("groq", &["audio_speech", "audio_transcription"]),
     ("nscale", &["images_generate"]),
@@ -98,6 +98,8 @@ const SERVICES: [(&str, &[&str]); 47] = [
     ("tinyfish", &["search"]),
     ("apiserpent", &["search"]),
     ("dataforseo", &["search"]),
+    ("google_pse", &["search"]),
+    ("duckduckgo", &["search"]),
     ("black_forest_labs", &["images_generate"]),
     ("fal_ai", &["images_generate"]),
     ("runwayml", &["images_generate"]),
