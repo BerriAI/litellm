@@ -90,6 +90,7 @@ const PROVIDER_DISPLAY_NAMES: Readonly<Record<string, string>> = {
 };
 
 const REGRESSION_DROP_THRESHOLD_PP = 20;
+const MIN_EST_MISSED_SAVINGS_USD = 1;
 const NEW_MODEL_MAX_ACTIVE_DAYS = 3;
 const NEW_MODEL_MIN_RANGE_DAYS = 6;
 
@@ -170,7 +171,10 @@ const addMetrics = (acc: ModelAccumulator, date: string, metrics: SpendMetrics):
   acc.daily.set(date, dayBucket);
 };
 
-const computeSplitDelta = (daily: readonly ModelDailyHitRate[], sortedDates: readonly string[]): number | null => {
+const computeSplitTrend = (
+  daily: readonly ModelDailyHitRate[],
+  sortedDates: readonly string[],
+): { deltaPct: number; recentRate: number } | null => {
   if (daily.length < 2 || sortedDates.length < 4) return null;
   const splitIndex = Math.floor(sortedDates.length / 2);
   const cutoffDate = sortedDates[splitIndex];
@@ -193,8 +197,14 @@ const computeSplitDelta = (daily: readonly ModelDailyHitRate[], sortedDates: rea
   if (earlyPrompt <= 0 || recentPrompt <= 0) return null;
   const earlyRate = cacheHitRatio(earlyPrompt, earlyRead) * 100;
   const recentRate = cacheHitRatio(recentPrompt, recentRead) * 100;
-  return Number((recentRate - earlyRate).toFixed(1));
+  return { deltaPct: Number((recentRate - earlyRate).toFixed(1)), recentRate };
 };
+
+const estimateMissedSavings = (uncachedTokens: number, netSavingsPerCachedToken: number | null): number | null =>
+  netSavingsPerCachedToken === null ? null : Number((uncachedTokens * netSavingsPerCachedToken).toFixed(2));
+
+const isMaterial = (estMissedSavings: number | null): boolean =>
+  estMissedSavings === null || estMissedSavings >= MIN_EST_MISSED_SAVINGS_USD;
 
 interface ModelRowContext {
   sortedDates: readonly string[];
@@ -223,12 +233,15 @@ const buildModelRow = (model: string, acc: ModelAccumulator, ctx: ModelRowContex
     sortedDates.length >= NEW_MODEL_MIN_RANGE_DAYS &&
     activeDays <= NEW_MODEL_MAX_ACTIVE_DAYS &&
     daily.every((d) => latestDates.has(d.date));
-  const deltaPct = isNew ? null : computeSplitDelta(daily, sortedDates);
-  const isRegression = deltaPct !== null && deltaPct <= -REGRESSION_DROP_THRESHOLD_PP;
-  const isLow = hitRate < thresholdPct;
+  const trend = isNew ? null : computeSplitTrend(daily, sortedDates);
+  const deltaPct = trend?.deltaPct ?? null;
+  const estMissedSavings = estimateMissedSavings(uncachedTokens, netSavingsPerCachedToken);
+  const material = isMaterial(estMissedSavings);
+  const dropped = trend !== null && trend.deltaPct <= -REGRESSION_DROP_THRESHOLD_PP;
+  const isRegression = material && dropped && trend.recentRate < thresholdPct;
+  const coveragePct = hitRatePct(acc.promptTokens, acc.cacheReadTokens + acc.cacheWriteTokens);
+  const isLow = material && coveragePct < thresholdPct;
   const isFlagged = isLow || isRegression;
-  const estMissedSavings =
-    netSavingsPerCachedToken !== null ? Number((uncachedTokens * netSavingsPerCachedToken).toFixed(2)) : null;
 
   const topKeys: ModelCacheKeyRow[] = [...acc.keys.entries()]
     .map(([apiKey, k]) => {
@@ -336,7 +349,7 @@ export function computePromptCachingAnalytics(
       hitRate: hitRatePct(p, cr),
     };
   });
-  const overallDeltaPct = computeSplitDelta(overallDaily, sortedDates);
+  const overallDeltaPct = computeSplitTrend(overallDaily, sortedDates)?.deltaPct ?? null;
 
   const trendFlagged = flaggedRows.slice(0, 3).map((r) => r.model);
   const trendHealthy = [...rows]
@@ -375,7 +388,9 @@ export function computePromptCachingAnalytics(
     for (const entry of Object.values(dayBreakdown)) {
       const mp = entry.metrics.prompt_tokens ?? 0;
       const mcr = entry.metrics.cache_read_input_tokens ?? 0;
-      if (mp > 0 && cacheHitRatio(mp, mcr) * 100 < thresholdPct) {
+      const mcw = entry.metrics.cache_creation_input_tokens ?? 0;
+      const missedSavings = estimateMissedSavings(uncachedPromptTokens(mp, mcr, mcw), netSavingsPerCachedToken);
+      if (mp > 0 && isMaterial(missedSavings) && hitRatePct(mp, mcr + mcw) < thresholdPct) {
         lowModels += 1;
       }
     }

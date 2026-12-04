@@ -1,15 +1,117 @@
 "use client";
 
 import React from "react";
+import Link from "next/link";
+import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 
+import { useModelCostMap } from "@/app/(dashboard)/hooks/models/useModelCostMap";
+import { apiClient, getGeneralSettingsCall } from "@/components/networking";
 import { ProviderLogo } from "@/components/molecules/models/ProviderLogo";
 import { Badge } from "@/components/ui/badge";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { cn } from "@/lib/cva.config";
+import { uiHref } from "@/utils/uiHref";
 import { formatCompact, formatCompactUsd } from "../overview/overviewData";
-import type { ModelPromptCachingRow } from "./promptCachingData";
+import type { ModelPromptCachingRow, PromptCachingDimension } from "./promptCachingData";
+
+interface CacheModelInfo {
+  litellm_provider?: string;
+  supports_prompt_caching?: boolean;
+}
+
+interface CacheDeployments {
+  data: { litellm_params?: { model?: string }; model_info?: CacheModelInfo }[];
+  total_count: number;
+}
+
+const claudeCacheProviders = new Map([
+  ["anthropic", "anthropic"],
+  ["bedrock", "bedrock"],
+  ["bedrock_converse", "bedrock"],
+  ["vertex_ai", "vertex_ai"],
+  ["vertex_ai-anthropic_models", "vertex_ai"],
+  ["azure_ai", "azure_ai"],
+]);
+
+const supportsClaudeCache = (model: string | undefined, info: CacheModelInfo | undefined): boolean => {
+  if (info?.supports_prompt_caching !== true || !info.litellm_provider) return false;
+  return Boolean(model?.toLowerCase().includes("claude") && claudeCacheProviders.has(info.litellm_provider));
+};
+
+const catalogSupportsClaudeCache = (model: string, catalog: Record<string, CacheModelInfo>): boolean => {
+  if (Object.hasOwn(catalog, model)) return supportsClaudeCache(model, catalog[model]);
+  const [prefix] = model.split("/");
+  const provider = claudeCacheProviders.get(prefix);
+  if (!provider || !model.includes("/")) return false;
+  const name = model.slice(model.lastIndexOf("/") + 1);
+  const info = Object.hasOwn(catalog, name) ? catalog[name] : undefined;
+  const catalogProvider = info?.litellm_provider && claudeCacheProviders.get(info.litellm_provider);
+  return provider === catalogProvider && supportsClaudeCache(name, info);
+};
+
+function ClaudeCachingSettings({
+  accessToken,
+  dimension,
+  model,
+}: {
+  accessToken: string;
+  dimension: PromptCachingDimension;
+  model: string;
+}) {
+  const { t } = useTranslation();
+  const deploymentQuery = {
+    queryKey: ["claude-caching-deployments", model],
+    queryFn: () =>
+      apiClient.get<CacheDeployments>("/v2/model/info", {
+        accessToken,
+        query: { model, include_team_models: true },
+      }),
+    enabled: dimension === "model_groups",
+    retry: false,
+  };
+  const deployments = useQuery(deploymentQuery);
+  const catalog = useModelCostMap(dimension === "models", true);
+  const rows = deployments.isSuccess ? deployments.data.data : [];
+  const hasAllRows = rows.length > 0 && rows.length === deployments.data?.total_count;
+  const eligible =
+    dimension === "models"
+      ? catalog.isSuccess && catalogSupportsClaudeCache(model, catalog.data)
+      : hasAllRows && rows.every((row) => supportsClaudeCache(row.litellm_params?.model, row.model_info));
+  const settingsQuery = {
+    queryKey: ["claude-caching-settings"],
+    queryFn: async (): Promise<{ field_name: string; field_value: unknown }[]> => getGeneralSettingsCall(accessToken),
+    enabled: eligible,
+    retry: false,
+  };
+  const settings = useQuery(settingsQuery);
+  if (!eligible) return null;
+  const flag =
+    settings.isSuccess && !settings.isFetching
+      ? settings.data.find((row) => row.field_name === "enable_anthropic_prompt_caching")?.field_value
+      : undefined;
+  const enabled = flag === true || flag === "true";
+  const disabled = flag === false || flag === "false";
+
+  return (
+    <div className="space-y-2">
+      <Link
+        href={uiHref("cost-optimization?tab=caching")}
+        className="text-sm font-medium text-primary underline underline-offset-4"
+      >
+        {t("usage.pageView.promptCaching.dialogClaudeSettingsLink")}
+      </Link>
+      {(enabled || disabled) && (
+        <p className="text-xs text-muted-foreground">
+          {enabled
+            ? t("usage.pageView.promptCaching.dialogClaudeAutoInjectionOn")
+            : t("usage.pageView.promptCaching.dialogClaudeAutoInjectionOff")}
+        </p>
+      )}
+    </div>
+  );
+}
 
 const getHitRateTone = (model: ModelPromptCachingRow): string => {
   if (model.isLow) return "text-destructive";
@@ -19,10 +121,14 @@ const getHitRateTone = (model: ModelPromptCachingRow): string => {
 
 export function ModelDiagnosticDialog({
   model,
+  dimension,
+  claudeSettingsAccessToken,
   thresholdPct,
   onClose,
 }: {
   model: ModelPromptCachingRow | null;
+  dimension: PromptCachingDimension;
+  claudeSettingsAccessToken?: string | null;
   thresholdPct: number;
   onClose: () => void;
 }) {
@@ -57,13 +163,14 @@ export function ModelDiagnosticDialog({
                         {t("usage.pageView.promptCaching.badgeNew")}
                       </Badge>
                     )}
-                    {model.isFlagged ? (
+                    {model.isFlagged && (
                       <Badge variant="destructive" className="font-sans text-xs">
                         {t("usage.pageView.promptCaching.badgeFlaggedWithRate", {
                           rate: `${model.hitRate.toFixed(1)}%`,
                         })}
                       </Badge>
-                    ) : (
+                    )}
+                    {!model.isFlagged && model.hitRate >= 60 && (
                       <Badge
                         variant="outline"
                         className="border-emerald-500/40 bg-emerald-500/10 font-sans text-xs text-emerald-700 dark:text-emerald-400"
@@ -179,6 +286,13 @@ export function ModelDiagnosticDialog({
                 <p className="text-xs leading-relaxed text-muted-foreground">
                   {t("usage.pageView.promptCaching.dialogSetupHint")}
                 </p>
+                {claudeSettingsAccessToken && (
+                  <ClaudeCachingSettings
+                    accessToken={claudeSettingsAccessToken}
+                    dimension={dimension}
+                    model={model.model}
+                  />
+                )}
                 <a
                   href="https://docs.litellm.ai/docs/completion/prompt_caching"
                   target="_blank"

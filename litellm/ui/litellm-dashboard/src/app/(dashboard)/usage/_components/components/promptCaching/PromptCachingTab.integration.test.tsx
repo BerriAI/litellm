@@ -1,7 +1,9 @@
 import React from "react";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { apiClient, getGeneralSettingsCall, modelCostMap } from "@/components/networking";
 import type { DailyData } from "@/components/UsagePage/types";
+import { renderWithProviders, testQueryClient } from "../../../../../../../tests/test-utils";
 import PromptCachingTab from "./PromptCachingTab";
 import { computePromptCachingAnalytics } from "./promptCachingData";
 
@@ -16,6 +18,12 @@ vi.mock("react-i18next", () => ({
 
 vi.mock("@/components/molecules/models/ProviderLogo", () => ({
   ProviderLogo: ({ provider }: { provider: string }) => <span data-testid={`provider-logo-${provider}`} />,
+}));
+
+vi.mock("@/components/networking", () => ({
+  apiClient: { get: vi.fn() },
+  getGeneralSettingsCall: vi.fn(),
+  modelCostMap: vi.fn(),
 }));
 
 const sampleResults: DailyData[] = [
@@ -94,7 +102,111 @@ const sampleResults: DailyData[] = [
 
 const analytics = computePromptCachingAnalytics(sampleResults);
 
+const settingsLabel = "usage.pageView.promptCaching.dialogClaudeSettingsLink";
+const docsLabel = "usage.pageView.promptCaching.dialogSetupLink";
+const claudeLabel = "claude-sonnet-5-5";
+const claudeDeployment = (provider: string) => ({
+  litellm_params: { model: `${provider}/claude-sonnet-5-5` },
+  model_info: { litellm_provider: provider, supports_prompt_caching: true },
+});
+
+function inspectClaude(accessToken: string | null = "test-token", view: "model_groups" | "models" = "model_groups") {
+  const model = view === "models" ? `anthropic/${claudeLabel}` : claudeLabel;
+  const deploymentView = sampleResults.map((day) => ({
+    ...day,
+    breakdown: { ...day.breakdown, models: { [model]: day.breakdown.model_groups[claudeLabel] } },
+  }));
+  renderWithProviders(
+    <PromptCachingTab
+      analytics={view === "models" ? computePromptCachingAnalytics(deploymentView, "models") : analytics}
+      loading={false}
+      thresholdPct={20}
+      onThresholdChange={vi.fn()}
+      claudeSettingsAccessToken={accessToken}
+      dimension={view}
+    />,
+  );
+  fireEvent.click(
+    within(screen.getByRole("row", { name: new RegExp(model) })).getByRole("button", {
+      name: "usage.pageView.promptCaching.inspect",
+    }),
+  );
+}
+
 describe("PromptCachingTab", () => {
+  beforeEach(() => {
+    testQueryClient.clear();
+    vi.resetAllMocks();
+  });
+
+  it.each([
+    ["anthropic", true, "dialogClaudeAutoInjectionOn"],
+    ["bedrock_converse", false, "dialogClaudeAutoInjectionOff"],
+    ["vertex_ai-anthropic_models", true, "dialogClaudeAutoInjectionOn"],
+    ["azure_ai", false, "dialogClaudeAutoInjectionOff"],
+  ])("links to settings and shows auto-injection state for a Claude deployment on %s", async (provider, flag, text) => {
+    vi.mocked(apiClient.get).mockResolvedValue({ data: [claudeDeployment(provider)], total_count: 1 });
+    vi.mocked(getGeneralSettingsCall).mockResolvedValue([
+      { field_name: "enable_anthropic_prompt_caching", field_value: flag },
+    ]);
+
+    inspectClaude();
+
+    expect(await screen.findByRole("link", { name: settingsLabel })).toHaveAttribute(
+      "href",
+      "/ui/cost-optimization?tab=caching",
+    );
+    expect(screen.getByRole("link", { name: docsLabel })).toBeInTheDocument();
+    expect(await screen.findByText(`usage.pageView.promptCaching.${text}`)).toBeInTheDocument();
+  });
+
+  it("resolves a provider-prefixed Anthropic model against the canonical catalog entry", async () => {
+    vi.mocked(modelCostMap).mockResolvedValue({ [claudeLabel]: claudeDeployment("anthropic").model_info });
+    vi.mocked(getGeneralSettingsCall).mockResolvedValue([]);
+
+    inspectClaude("test-token", "models");
+
+    expect(await screen.findByRole("link", { name: settingsLabel })).toBeInTheDocument();
+    expect(apiClient.get).not.toHaveBeenCalled();
+  });
+
+  it("keeps only docs for viewers who cannot review proxy-wide settings", () => {
+    inspectClaude(null);
+
+    expect(screen.getByRole("link", { name: docsLabel })).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: settingsLabel })).not.toBeInTheDocument();
+    expect(apiClient.get).not.toHaveBeenCalled();
+  });
+
+  it("does not offer Claude settings for a Claude-named alias backed by another model", async () => {
+    const get = vi.mocked(apiClient.get).mockResolvedValue({
+      data: [
+        {
+          litellm_params: { model: "openai/gpt-5.5" },
+          model_info: { litellm_provider: "openai", supports_prompt_caching: true },
+        },
+      ],
+      total_count: 1,
+    });
+    inspectClaude();
+    await act(async () => {
+      await get.mock.results[0].value;
+    });
+
+    expect(screen.getByRole("link", { name: docsLabel })).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: settingsLabel })).not.toBeInTheDocument();
+    expect(getGeneralSettingsCall).not.toHaveBeenCalled();
+  });
+
+  it("keeps the settings link without claiming a state when settings cannot be read", async () => {
+    vi.mocked(apiClient.get).mockResolvedValue({ data: [claudeDeployment("anthropic")], total_count: 1 });
+    vi.mocked(getGeneralSettingsCall).mockRejectedValue(new Error("Settings unavailable"));
+
+    inspectClaude();
+
+    expect(await screen.findByRole("link", { name: settingsLabel })).toBeInTheDocument();
+    expect(screen.queryByText(/dialogClaudeAutoInjection/)).not.toBeInTheDocument();
+  });
   it("should render the prompt caching overview and model breakdown", () => {
     render(<PromptCachingTab analytics={analytics} loading={false} thresholdPct={20} onThresholdChange={vi.fn()} />);
 
