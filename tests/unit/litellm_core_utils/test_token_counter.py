@@ -372,6 +372,36 @@ def test_token_counter_normal_plus_function_calling():
 # test_token_counter_normal_plus_function_calling()
 
 
+def _tool_turn(tool_call_id: str) -> list[AllMessageValues]:
+    return [
+        {"role": "user", "content": "What is the weather in Paris?"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": tool_call_id,
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": tool_call_id, "content": "18C and sunny"},
+    ]
+
+
+def test_token_counter_counts_a_gemini_signed_tool_call_id_like_its_unsigned_id():
+    signature: Final = base64.b64encode(bytes(range(256)) * 40).decode()
+    plain_id: Final = "call_abc123_" + "weather" * 20
+
+    unsigned: Final = token_counter_new(model="gpt-4o", messages=_tool_turn(plain_id))
+    signed: Final = token_counter_new(model="gpt-4o", messages=_tool_turn(f"{plain_id}__thought__{signature}"))
+    short_id: Final = token_counter_new(model="gpt-4o", messages=_tool_turn("call_abc123"))
+
+    assert signed == unsigned
+    assert unsigned > short_id
+
+
 def test_token_counter_legacy_function_call_counts_arguments():
     """
     Regression for VERIA-492 (Token-counter function_call bypass).
