@@ -4,7 +4,7 @@
 use litellm_ports::provider::{Call, UpstreamError, upstream_model_of};
 use litellm_protocol::messages as wire;
 
-use crate::{AnthropicAdapter, Attempt, JSON, MAX_RESPONSE_BYTES, malformed};
+use crate::{AnthropicAdapter, Attempt, MAX_RESPONSE_BYTES, malformed};
 
 pub(crate) const COUNT_TOKENS_PATH: &str = "/v1/messages/count_tokens";
 
@@ -21,7 +21,7 @@ impl AnthropicAdapter {
             model,
             ..call.request
         };
-        let out = self.post(&attempt, COUNT_TOKENS_PATH, &body, JSON)?;
+        let out = self.post(&attempt, COUNT_TOKENS_PATH, &body, false)?;
         let bytes = self.exchange(out, &attempt, MAX_RESPONSE_BYTES).await?;
         serde_json::from_slice(&bytes).map_err(|_| malformed())
     }
