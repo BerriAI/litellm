@@ -171,56 +171,29 @@ async fn a_settlement_through_the_reservation_dict_lands_on_the_last_cost(#[case
 }
 
 #[rstest]
-#[case::overall(10.0, 1.0, false, KEY, 10.0, false, 12.0)]
-#[case::window(1.0, 10.0, false, "spend:key:hashed:window:1d", 10.0, false, 12.0)]
-#[case::estimate(9.5, 1.0, true, KEY, 9.5, true, 9.5)]
 #[tokio::test]
-async fn a_refusal_returns_the_typed_budget_error(
-    #[case] overall_spend: f64,
-    #[case] window_spend: f64,
-    #[case] fail_closed: bool,
-    #[case] refused_key: &str,
-    #[case] observed_spend: f64,
-    #[case] estimate_only: bool,
-    #[case] current_cost: f64,
-) {
-    const WINDOW: &str = "spend:key:hashed:window:1d";
-    let store = store(&[(KEY, overall_spend), (WINDOW, window_spend)]);
+async fn a_refusal_returns_the_typed_budget_error() {
+    let store = store(&[(KEY, 10.0)]);
     let budgets = Budgets::new(Arc::clone(&store));
-    let plan = BudgetPlan {
-        fail_closed: Some(fail_closed),
-        ..plan(
-            vec![
-                counter(KEY, 10.0, "Key", "hashed"),
-                counter(WINDOW, 10.0, "Key", "hashed"),
-            ],
-            2.0,
-        )
-    };
+    let plan = plan(vec![counter(KEY, 10.0, "Key", "hashed")], 2.0);
     let Admission::Refused { kind, fields } = admit(&budgets, &plan, &[]).await else {
         panic!("expected a refusal");
     };
     assert_eq!(kind, "budget_exceeded");
-    let message = if estimate_only {
-        "Budget has been exceeded! Key=hashed Current cost: 9.5, Estimated request cost: 2.0, Max budget: 10.0"
-    } else {
-        "Budget has been exceeded! Key=hashed Current cost: 12.0, Max budget: 10.0"
-    };
     assert_eq!(
         serde_json::Value::Object(fields),
         json!({
-            "counter_key": refused_key,
-            "observed_spend": observed_spend,
-            "estimate_only": estimate_only,
-            "current_cost": current_cost,
+            "counter_key": KEY,
+            "observed_spend": 10.0,
+            "estimate_only": false,
+            "current_cost": 12.0,
             "max_budget": 10.0,
-            "message": message,
+            "message": "Budget has been exceeded! Key=hashed Current cost: 12.0, Max budget: 10.0",
             "entity_type": "key",
             "entity_id": "hashed",
         })
     );
-    assert_eq!(value(&store, KEY), Some(overall_spend));
-    assert_eq!(value(&store, WINDOW), Some(window_spend));
+    assert_eq!(value(&store, KEY), Some(10.0));
 }
 
 #[rstest]

@@ -785,35 +785,6 @@ async def test_budget_alerts_soft_budget_without_a_recipient_claims_no_send_slot
 
 
 @pytest.mark.asyncio
-async def test_project_soft_budget_email_claim_is_independent_of_calling_keys(
-    base_email_logger: BaseEmailLogger, mock_send_email: mock.AsyncMock
-) -> None:
-    project: Final = CallInfo(
-        project_id="project-a",
-        token="key-a",
-        user_id="owner",
-        user_email="owner@example.test",
-        spend=60.0,
-        soft_budget=50.0,
-        max_budget=100.0,
-        event_group=Litellm_EntityType.PROJECT,
-    )
-    for token in ("key-a", "key-b", None):
-        await base_email_logger.budget_alerts(type="soft_budget", user_info=project.model_copy(update={"token": token}))
-    assert mock_send_email.await_count == 1
-
-    await base_email_logger.budget_alerts(
-        type="soft_budget", user_info=project.model_copy(update={"project_id": "project-b"})
-    )
-    assert mock_send_email.await_count == 2
-
-    await base_email_logger.budget_alerts(
-        type="soft_budget", user_info=project.model_copy(update={"event_group": Litellm_EntityType.KEY, "project_id": None})
-    )
-    assert mock_send_email.await_count == 3
-
-
-@pytest.mark.asyncio
 async def test_budget_alerts_soft_budget_not_crossed(
     base_email_logger, mock_send_email
 ):
@@ -1449,6 +1420,10 @@ _BUDGET_ALERT_BRANCHES = [
         "send_soft_budget_alert_email",
         dict(soft_budget=50.0, spend=60.0),
     ),
+    (
+        "project_soft_budget", "soft_budget", "send_soft_budget_alert_email",
+        dict(soft_budget=50.0, spend=60.0, project_id="project-a"),
+    ),
 ]
 
 
@@ -1457,7 +1432,7 @@ def _budget_alert_user_info(extra: dict) -> CallInfo:
         token="hashed_key_1",
         user_id="test_user",
         user_email="owner@co.com",
-        event_group=Litellm_EntityType.KEY,
+        event_group=Litellm_EntityType.PROJECT if "project_id" in extra else Litellm_EntityType.KEY,
         **extra,
     )
 
@@ -1490,7 +1465,9 @@ async def test_budget_alert_no_duplicate_on_concurrent_crossing(
                     type=alert_type, user_info=_budget_alert_user_info(ci_kwargs)
                 ),
                 base_email_logger.budget_alerts(
-                    type=alert_type, user_info=_budget_alert_user_info(ci_kwargs)
+                    type=alert_type, user_info=_budget_alert_user_info(ci_kwargs).model_copy(
+                        update={"token": "other-key"} if "project_id" in ci_kwargs else {}
+                    )
                 ),
             )
 

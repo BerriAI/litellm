@@ -1,5 +1,3 @@
-from typing import Final
-
 import pytest
 
 from litellm.integrations.SlackAlerting.budget_alert_types import (
@@ -10,14 +8,13 @@ from litellm.integrations.SlackAlerting.budget_alert_types import (
 from litellm.proxy._types import CallInfo, Litellm_EntityType
 
 
-@pytest.mark.parametrize("alert", [ProjectBudgetAlert(), SoftBudgetAlert()])
-def test_project_alert_identity_is_shared_across_calling_keys(alert: ProjectBudgetAlert | SoftBudgetAlert) -> None:
-    first: Final = CallInfo(spend=10, token="key-a", project_id="project-a", event_group=Litellm_EntityType.PROJECT)
-    second: Final = first.model_copy(update={"token": "key-b"})
-    other: Final = first.model_copy(update={"project_id": "project-b"})
-    assert alert.get_id(first) == alert.get_id(second)
-    assert alert.get_id(first) != alert.get_id(other)
-    assert alert.get_id(first) != first.token
+@pytest.mark.parametrize("alert", (ProjectBudgetAlert(), SoftBudgetAlert()))
+@pytest.mark.parametrize("project", ("project-a", "project-b"))
+@pytest.mark.parametrize("token", ("key-a", "key-b", None))
+def test_project_alert_id(alert: ProjectBudgetAlert | SoftBudgetAlert, project: str, token: str | None) -> None:
+    assert alert.get_id(
+        CallInfo(spend=10, token=token, project_id=project, event_group=Litellm_EntityType.PROJECT)
+    ) == f"project:{project}"
 
 
 class TestSoftBudgetAlert:
