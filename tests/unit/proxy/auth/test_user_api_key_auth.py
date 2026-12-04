@@ -2341,6 +2341,10 @@ async def test_jwt_authentication_failure_is_marked_while_authorization_failure_
     [
         pytest.param("authorization", f"BEARER {MASTER_KEY}", MASTER_KEY, id="uppercase_bearer"),
         pytest.param("authorization", f"bEaReR {MASTER_KEY}", MASTER_KEY, id="mixed_case_bearer"),
+        pytest.param("authorization", f"Bearer  {MASTER_KEY}", f" {MASTER_KEY}", id="canonical_bearer_extra_space"),
+        pytest.param("authorization", f"bearer  {MASTER_KEY}", f" {MASTER_KEY}", id="lowercase_bearer_extra_space"),
+        pytest.param("authorization", f"BEARER  {MASTER_KEY}", f" {MASTER_KEY}", id="uppercase_bearer_extra_space"),
+        pytest.param("authorization", f"bEaReR  {MASTER_KEY}", f" {MASTER_KEY}", id="mixed_case_bearer_extra_space"),
         pytest.param("authorization", f"Bearer Bearer {MASTER_KEY}", MASTER_KEY, id="doubled_scheme"),
         pytest.param("authorization", f"bearer bearer {MASTER_KEY}", MASTER_KEY, id="doubled_lowercase_scheme"),
         pytest.param("authorization", "BEARER", "", id="scheme_without_credential"),
