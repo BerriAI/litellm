@@ -134,6 +134,11 @@ pub struct TurnObservation {
     pub usage: Option<Usage>,
     pub transcription: Option<Usage>,
     pub audio_in_seconds: u64,
+    /// The forwarded input audio as audio tokens, at the rate the window's bound reserved.
+    pub audio_in_tokens: u64,
+    /// The window bills its input audio by the second (transcription-only, or a gateway-metered
+    /// table); otherwise by the audio token, the meter its bound priced.
+    pub bills_audio_seconds: bool,
     pub text_messages: u64,
     /// The price table has a per-text-message price, which then bills the client's messages.
     pub bills_text_messages: bool,
@@ -186,7 +191,7 @@ pub trait SessionEndpoint: Send + Sync + 'static {
     }
 
     /// The usage a window settles: the upstream's own figures, or, when it reported none, the
-    /// seconds of input audio that were forwarded.
+    /// input audio that was forwarded, on the meter the window's bound priced.
     fn turn_meter(turn: &TurnObservation) -> MeterResult {
         meter(turn)
     }
@@ -200,7 +205,9 @@ fn meter(turn: &TurnObservation) -> MeterResult {
     }
     if !from_upstream {
         usage = Usage::estimated();
-        if turn.audio_in_seconds > 0 {
+        if !turn.bills_audio_seconds {
+            usage.audio_in = turn.audio_in_tokens;
+        } else if turn.audio_in_seconds > 0 {
             usage.service.insert(
                 ServiceUnit::AudioInSeconds,
                 litellm_domain::money::Quantity::from_u64(turn.audio_in_seconds),

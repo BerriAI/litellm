@@ -438,8 +438,9 @@ impl<S: SessionEndpoint, A: ApiAuthentication + 'static> SessionPipeline<S, A> {
     }
 
     /// The bound of a window: the endpoint's rule over the deployment's catalog entry. A window
-    /// with a meter the entry does not price is refused under every scope (`price_required`), one
-    /// that cannot be bounded otherwise by any hard-budget scope.
+    /// with a meter the entry does not price (`price_required`) or that cannot be bounded
+    /// (`bound_required`) is refused under every scope; a gateway-metered window that cannot be
+    /// bounded only by a hard-budget scope.
     fn bound_turn(&self, live: &mut Live) {
         let ctx = TurnCtx {
             prices: &live.prices,
@@ -684,15 +685,19 @@ impl<S: SessionEndpoint, A: ApiAuthentication + 'static> SessionPipeline<S, A> {
                 .get(&Price::online(meter, When::default()))
                 .is_some()
         };
+        let audio_in_seconds = w
+            .audio_in_bytes
+            .div_ceil(self.cfg.audio_bytes_per_second.max(1));
+        let metered = gateway_metered(&live.prices);
         TurnObservation {
             usage: w.usage.clone().or_else(|| w.observed.clone()),
             transcription: w.transcription.clone(),
-            audio_in_seconds: w
-                .audio_in_bytes
-                .div_ceil(self.cfg.audio_bytes_per_second.max(1)),
+            audio_in_seconds,
+            audio_in_tokens: audio_in_seconds.saturating_mul(self.cfg.audio_tokens_per_second),
+            bills_audio_seconds: live.overrides.transcription_only || metered,
             text_messages: w.text_messages,
             bills_text_messages: priced(Meter::Input(InputUnit::TextMessage)),
-            gateway_metered: gateway_metered(&live.prices),
+            gateway_metered: metered,
         }
     }
 

@@ -166,7 +166,7 @@ fn turn_bound_of_a_gateway_metered_table_keeps_a_missing_price_hard_budget_only(
 }
 
 #[test]
-fn turn_bound_unboundable_when_provider_cannot_cap_output_under_hard_budget() {
+fn turn_bound_without_an_output_cap_or_a_context_is_refused_under_every_scope() {
     let p = prices(&[(TEXT_IN, 1), (AUDIO_IN, 1), (AUDIO_OUT, 1), (TEXT_OUT, 1)]);
     let uncapped = Window {
         output_cap: None,
@@ -176,7 +176,7 @@ fn turn_bound_unboundable_when_provider_cannot_cap_output_under_hard_budget() {
         run(&p, &uncapped),
         Err(Unboundable {
             unit: "output_audio_tokens",
-            reason: "output_not_capped"
+            reason: "bound_required"
         })
     );
     let no_context = Window {
@@ -187,9 +187,11 @@ fn turn_bound_unboundable_when_provider_cannot_cap_output_under_hard_budget() {
         run(&p, &no_context),
         Err(Unboundable {
             unit: "input_text_tokens",
-            reason: "missing_input"
+            reason: "bound_required"
         })
     );
+    assert!(run(&p, &uncapped).unwrap_err().refused_under_every_scope());
+    assert!(run(&p, &no_context).unwrap_err().refused_under_every_scope());
 }
 
 #[test]
@@ -198,4 +200,32 @@ fn turn_bound_refuses_an_unpriced_audio_window_under_every_scope() {
     let refused = run(&no_audio_in, &window(100, 10)).unwrap_err();
     assert_eq!(refused.reason, "price_required");
     assert!(refused.refused_under_every_scope());
+}
+
+#[test]
+fn turn_bound_refuses_a_window_when_one_way_it_can_bill_is_unpriced() {
+    let no_audio_out = prices(&[(TEXT_IN, 1), (AUDIO_IN, 1), (TEXT_OUT, 1)]);
+    let refused = run(&no_audio_out, &window(100, 10)).unwrap_err();
+    assert_eq!(refused.reason, "price_required");
+    assert!(refused.refused_under_every_scope());
+    let no_text_in = prices(&[(AUDIO_IN, 1), (TEXT_OUT, 1), (AUDIO_OUT, 1)]);
+    assert_eq!(
+        run(&no_text_in, &window(100, 10)).unwrap_err().reason,
+        "price_required"
+    );
+}
+
+#[test]
+fn turn_bound_of_a_message_priced_table_without_a_second_price_is_refused_under_every_scope() {
+    let messages_only = prices(&[(Meter::Input(InputUnit::TextMessage), 1)]);
+    assert!(!gateway_metered(&messages_only));
+    let refused = run(&messages_only, &window(100, 10)).unwrap_err();
+    assert!(refused.refused_under_every_scope(), "{refused:?}");
+    let seconds_only = prices(&[(SECONDS_IN, 1)]);
+    assert!(!gateway_metered(&seconds_only));
+    assert!(
+        run(&seconds_only, &window(100, 10))
+            .unwrap_err()
+            .refused_under_every_scope()
+    );
 }

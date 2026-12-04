@@ -155,6 +155,17 @@ async fn rolling_restart_ends_a_realtime_session_and_settles_its_turn_once() {
         |_, _| {},
     )
     .await;
+    // A realtime window is bounded by the session's output cap, and a deployment without one is
+    // refused under every scope (user ruling 2026-12-04); the seed format has no deployment
+    // params, so the cap is written and published before the session opens.
+    let mut tx = gateway.pool().begin().await.unwrap();
+    sqlx::query!(
+        r#"UPDATE deployments SET params = params || '{"max_response_output_tokens": 4096}'::jsonb"#
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    publish_config_change(&gateway, tx, &ConfigScope::Global).await;
     let key = gateway.key().to_owned();
 
     let mut request = format!(

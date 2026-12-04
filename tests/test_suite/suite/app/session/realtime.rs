@@ -15,7 +15,8 @@ use futures_util::future::BoxFuture;
 use litellm_app::error::AppError;
 use litellm_app::session::{
     ClientFrameKind, GeminiLiveEndpoint, RealtimeEndpoint, SessionConfig, SessionEnd,
-    SessionEndpoint, SessionOverrides, TranscriptionCheck, TranscriptionCx, UpstreamEventKind,
+    SessionEndpoint, SessionOverrides, TranscriptionCheck, TranscriptionCx, TurnObservation,
+    UpstreamEventKind,
 };
 use litellm_domain::cost::apply::{PricingContext, apply};
 use litellm_domain::cost::catalog::parse_document;
@@ -1217,6 +1218,99 @@ async fn client_disconnect_settles_transcription_window_on_wall_clock_seconds() 
         );
         assert!(amount <= upper_bound(&w, run.request, 0).await);
         assert!(w.stub().closed.load(Ordering::SeqCst));
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn uncapped_conversation_window_is_refused_without_a_hard_budget() {
+    bounded(async {
+        let w = World::open("rt_uncapped_no_budget", Setup::default(), MODEL, None).await;
+        let mut run = w.start::<RealtimeEndpoint>(cfg(), &[]);
+        let error = run.client.next().await;
+        assert_eq!(error["error"]["code"], "cost_unbounded");
+        assert!(run.finished().await.is_err());
+        assert_eq!(
+            w.stub().connects.load(Ordering::SeqCst),
+            0,
+            "nothing was connected"
+        );
+        w.close().await;
+    })
+    .await;
+}
+
+#[test]
+fn conversation_window_without_usage_is_estimated_on_audio_tokens_not_seconds() {
+    let conversation = TurnObservation {
+        audio_in_seconds: 2,
+        audio_in_tokens: 40,
+        ..TurnObservation::default()
+    };
+    let metered = RealtimeEndpoint::turn_meter(&conversation);
+    assert_eq!(metered.usage.audio_in, 40);
+    assert!(
+        !metered
+            .usage
+            .service
+            .contains_key(&ServiceUnit::AudioInSeconds)
+    );
+    let by_the_second = TurnObservation {
+        bills_audio_seconds: true,
+        ..conversation
+    };
+    let metered = RealtimeEndpoint::turn_meter(&by_the_second);
+    assert_eq!(metered.usage.audio_in, 0);
+    assert_eq!(
+        metered
+            .usage
+            .service
+            .get(&ServiceUnit::AudioInSeconds)
+            .map(|seconds| seconds.value()),
+        Some(Decimal::from(2))
+    );
+}
+
+#[tokio::test]
+async fn expired_conversation_window_without_usage_settles_priced_on_audio_tokens() {
+    bounded(async {
+        let w = open("rt_window_audio_tokens").await;
+        let mut config = cfg();
+        config.limits.max_turn_window = Duration::from_millis(300);
+        let mut run = w.start::<RealtimeEndpoint>(config, &[]);
+        w.until(run.request, "window 0 armed", |r| r.len() == 1).await;
+        run.client.send(super::audio(1)).await;
+        let rows = w
+            .until(run.request, "window 0 expired and settled", |r| {
+                r.len() >= 2 && r[0].state == "settled"
+            })
+            .await;
+        assert!(rows[0].settled_as("contract_estimated"), "{rows:?}");
+        let seconds = 48_000_u64.div_ceil(config.audio_bytes_per_second);
+        let mut estimated = Usage::estimated();
+        estimated.audio_in = seconds * config.audio_tokens_per_second;
+        let doc = parse_document(EMBEDDED_PRICE_CATALOG).unwrap();
+        let entry = doc.entry(MODEL).unwrap();
+        let expected = apply(
+            &entry.lowered.prices,
+            &entry.lowered.adjustments,
+            &estimated,
+            &PricingContext {
+                at: jiff::Timestamp::now(),
+                explicit_cache: false,
+                price_version: PriceVersion {
+                    catalog: CatalogVersionId::new(Ulid::new()),
+                    overrides: OverridesRevision(0),
+                },
+            },
+        )
+        .unwrap();
+        assert!(expected.price_missing.is_empty(), "the estimate is fully priced");
+        assert!(expected.total > Money::ZERO);
+        assert_eq!(rows[0].amount, Some(expected.total.amount()));
+        run.client.disconnect();
+        run.finished().await.unwrap();
         w.close().await;
     })
     .await;
