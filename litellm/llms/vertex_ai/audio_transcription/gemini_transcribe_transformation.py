@@ -1,4 +1,5 @@
 import base64
+import itertools
 from collections.abc import Mapping, Sequence
 from typing import Final
 
@@ -192,22 +193,15 @@ class VertexGeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig, VertexB
                 message="Received non-JSON response from Vertex AI Gemini transcription",
             )
         parsed: Final = VertexGeminiTranscriptionResponse.model_validate(response_json)
-        texts: Final = tuple(
-            part.text
-            for candidate in parsed.candidates
-            if candidate.content is not None
-            for part in candidate.content.parts
-            if part.text
+        parts: Final = tuple(
+            itertools.chain.from_iterable(
+                candidate.content.parts for candidate in parsed.candidates if candidate.content is not None
+            )
         )
+        texts: Final = tuple(part.text for part in parts if part.text)
         response: Final = TranscriptionResponse(text=" ".join(texts))
         response["task"] = "transcribe"
-        words: Final = tuple(
-            word
-            for candidate in parsed.candidates
-            if candidate.content is not None
-            for part in candidate.content.parts
-            for word in _part_words(part)
-        )
+        words: Final = tuple(itertools.chain.from_iterable(_part_words(part) for part in parts))
         if words:
             response["words"] = list(words)
             last_word_end: Final = words[-1].get("end")
@@ -241,7 +235,12 @@ def _audio_transcription_config(
     )
     if not isinstance(timestamp_granularities, list) or "word" not in timestamp_granularities:
         return language_config
-    return VertexGeminiTranscriptionAudioConfig(**language_config, wordTimestamp=True, diarization=True)
+    word_timestamp_config: Final[VertexGeminiTranscriptionAudioConfig] = {
+        **language_config,
+        "wordTimestamp": True,
+        "diarization": True,
+    }
+    return word_timestamp_config
 
 
 def _part_words(part: VertexGeminiTranscriptionResponsePart) -> tuple[Mapping[str, str | float], ...]:

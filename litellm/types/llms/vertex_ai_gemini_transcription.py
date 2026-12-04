@@ -36,7 +36,7 @@ class VertexGeminiTranscriptionRequest(TypedDict):
 
 
 class VertexGeminiTranscriptionWord(LiteLLMBaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="ignore", frozen=True)
 
     word: str | None = None
     startOffset: str | None = None
@@ -44,7 +44,7 @@ class VertexGeminiTranscriptionWord(LiteLLMBaseModel):
 
 
 class VertexGeminiAudioTranscription(LiteLLMBaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="ignore", frozen=True)
 
     speakerLabel: str | None = None
     words: tuple[VertexGeminiTranscriptionWord, ...] = ()
