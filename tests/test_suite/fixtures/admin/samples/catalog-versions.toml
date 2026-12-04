@@ -1,6 +1,9 @@
 # Switching the active price catalog (design §8.11.4): the platform activates the second version
 # the runner seeded, then rolls the activation back, which restores the first. Each is one audit
-# row. `POST /catalog-versions:refresh` needs a remote catalog source, which the rig has none of.
+# row.
+# `POST /catalog-versions:refresh` fetches the price catalog the rig's remote source serves (the
+# embedded catalog with one other price), which is new, so it is activated and written as one audit
+# row naming the new version; rolling it back restores the embedded catalog for the later samples.
 
 [[step]]
 method = "POST"
@@ -13,6 +16,23 @@ audit_rows = 1
 [[step]]
 method = "POST"
 path = "/admin/v1/catalog-versions/${catalog_second}/rollback"
+caller = "platform"
+body = { doc_kind = "price_catalog" }
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/catalog-versions:refresh"
+caller = "platform"
+status = 200
+audit_rows = 1
+audit = { action = "catalog.refresh", target_kind = "catalog_version" }
+capture = { catalog_refreshed = "id" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/catalog-versions/${catalog_refreshed}/rollback"
 caller = "platform"
 body = { doc_kind = "price_catalog" }
 status = 200
