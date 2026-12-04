@@ -67,6 +67,7 @@ from litellm.proxy.utils import is_valid_api_key
 from litellm.responses.main import aresponses, responses
 from litellm.types.caching import CachingSupportedCallTypes
 from litellm.types.integrations.custom_logger import HEADROOM_CONVERTED_STREAM_KEY, STREAM_OPTIONS_STASH_KEYS
+from litellm.types.integrations.slack_alerting import CallInfo, Litellm_EntityType
 from litellm.types.llms.openai import HttpxBinaryResponseContent, ResponsesAPIResponse
 from litellm.types.router import CredentialLiteLLMParams, GenericLiteLLMParams, LiteLLM_Params
 from litellm.types.utils import (
@@ -1061,6 +1062,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "cache_read_input_audio_token_cost": {"type": "number"},
             "cache_read_input_audio_token_cost_batches": {"type": "number"},
             "cache_read_input_image_token_cost_batches": {"type": "number"},
+            "cache_read_input_image_token_cost_priority": {"type": "number"},
             "cache_read_input_audio_token_cost_flex": {"type": "number"},
             "cache_read_input_audio_token_cost_priority": {"type": "number"},
             "cache_read_input_image_token_cost": {"type": "number"},
@@ -1133,6 +1135,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "input_cost_per_token_above_128k_tokens": {"type": "number"},
             "input_cost_per_audio_token_batches": {"type": "number"},
             "input_cost_per_image_token_batches": {"type": "number"},
+            "input_cost_per_image_token_priority": {"type": "number"},
             "input_cost_per_token_batches": {"type": "number"},
             "input_cost_per_video_token_batches": {"type": "number"},
             "input_cost_per_token_cache_hit": {"type": "number"},
@@ -1193,6 +1196,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "output_cost_per_billable_unit": {"type": "number"},
             "output_cost_per_image_token": {"type": "number"},
             "output_cost_per_image_token_batches": {"type": "number"},
+            "output_cost_per_image_token_flex": {"type": "number"},
             "output_cost_per_image_token_priority": {"type": "number"},
             "output_cost_per_video_token": {"type": "number"},
             "output_cost_per_pixel": {"type": "number"},
@@ -1255,6 +1259,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "prompt_cache_min_tokens": {"type": "number"},
             "supports_prompt_cache_breakpoint": {"type": "boolean"},
             "supports_bedrock_converse_cache_point": {"type": "boolean"},
+            "supports_bedrock_tool_cache_point": {"type": "boolean"},
             "supports_openai_prompt_cache_breakpoint": {"type": "boolean"},
             "supports_thinking_cache_preservation": {"type": "boolean"},
             "supports_prompt_caching": {"type": "boolean"},
@@ -1264,6 +1269,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_tool_search": {"type": "boolean"},
             "supports_video_input": {"type": "boolean"},
             "supports_box_questions": {"type": "boolean"},
+            "supports_continuous_language_detection": {"type": "boolean"},
             "supports_vision": {"type": "boolean"},
             "supports_web_search": {"type": "boolean"},
             "token_count_framing": {"type": "integer"},
@@ -1302,11 +1308,13 @@ _COST_MAP_ROW_SCHEMA: Final = {
                 "enum": ["none", "minimal", "low", "medium", "high", "xhigh"],
             },
             "supports_adaptive_thinking": {"type": "boolean"},
+            "supports_between_tools_thinking": {"type": "boolean"},
             "supports_anthropic_thinking_payload": {"type": "boolean"},
             "supports_legacy_thinking": {"type": "boolean"},
             "thinking_always_on": {"type": "boolean"},
             "thinking_on_by_default": {"type": "boolean"},
             "supports_mid_conversation_system": {"type": "boolean"},
+            "supports_per_turn_effort": {"type": "boolean"},
             "supports_sampling_params": {"type": "boolean"},
             "supports_search_tools_with_functions": {"type": "boolean"},
             "supports_output_config": {"type": "boolean"},
@@ -1329,6 +1337,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             },
             "bedrock_converse_supports_strict_tools": {"type": "boolean"},
             "supports_regex_lookaround": {"type": "boolean"},
+            "supports_all_json_schema_keywords": {"type": "boolean"},
             "tpm": {"type": "number"},
             "supported_endpoints": {
                 "type": "array",
@@ -1511,6 +1520,12 @@ def test_aaamodel_prices_and_context_window_json_is_valid():
         raise AssertionError(error_message)
 
 
+@pytest.mark.parametrize("value, valid", [(True, True), (False, True), ("true", False), (None, False)])
+def test_cost_map_schema_requires_boolean_between_tools_capability(value: object, valid: bool) -> None:
+    row: Final = {"supports_between_tools_thinking": value}
+    assert Draft7Validator(_COST_MAP_ROW_SCHEMA).is_valid({"synthetic-thinking-model": row}) is valid
+
+
 def test_cost_map_schema_accepts_vertex_modality_and_context_tiers() -> None:
     row: Final = {
         "litellm_provider": "vertex_ai",
@@ -1527,6 +1542,7 @@ def test_cost_map_schema_accepts_vertex_modality_and_context_tiers() -> None:
         "input_cost_per_audio_token_above_200k_tokens_batches": 8e-6,
         "output_cost_per_image_token_priority": 9e-6,
         "output_cost_per_image_token_batches": 10e-6,
+        "output_cost_per_image_token_flex": 11e-6,
     }
 
     assert Draft7Validator(_COST_MAP_ROW_SCHEMA).is_valid({"synthetic-vertex-tier-model": row})
@@ -3277,7 +3293,7 @@ class TestProxyLoggingBudgetAlerts:
         await proxy_logging.budget_alerts(type="token_budget", user_info=user_info)
 
         proxy_logging.slack_alerting_instance.budget_alerts.assert_called_once_with(
-            type="token_budget", user_info=user_info
+            type="token_budget", user_info=user_info, owner_email_is_dedicated=False
         )
 
     async def test_budget_alerts_with_email_only(self):
@@ -3289,7 +3305,7 @@ class TestProxyLoggingBudgetAlerts:
         proxy_logging.alerting = ["email"]
         proxy_logging.email_logging_instance = AsyncMock()
 
-        user_info = MagicMock()
+        user_info: Final = CallInfo(spend=0.0, event_group=Litellm_EntityType.TEAM)
 
         await proxy_logging.budget_alerts(type="team_budget", user_info=user_info)
 
@@ -3321,12 +3337,12 @@ class TestProxyLoggingBudgetAlerts:
         proxy_logging.slack_alerting_instance = AsyncMock()
         proxy_logging.email_logging_instance = AsyncMock()
 
-        user_info = MagicMock()
+        user_info: Final = CallInfo(spend=0.0, event_group=Litellm_EntityType.PROXY)
 
         await proxy_logging.budget_alerts(type="proxy_budget", user_info=user_info)
 
         proxy_logging.slack_alerting_instance.budget_alerts.assert_called_once_with(
-            type="proxy_budget", user_info=user_info
+            type="proxy_budget", user_info=user_info, owner_email_is_dedicated=False
         )
         proxy_logging.email_logging_instance.budget_alerts.assert_called_once_with(
             type="proxy_budget", user_info=user_info
@@ -3354,12 +3370,12 @@ class TestProxyLoggingBudgetAlerts:
         proxy_logging.slack_alerting_instance = AsyncMock()
         proxy_logging.email_logging_instance = AsyncMock()
 
-        user_info = MagicMock()
+        user_info: Final = CallInfo(spend=0.0, event_group=Litellm_EntityType.USER)
 
         await proxy_logging.budget_alerts(type=alert_type, user_info=user_info)
 
         proxy_logging.slack_alerting_instance.budget_alerts.assert_called_once_with(
-            type=alert_type, user_info=user_info
+            type=alert_type, user_info=user_info, owner_email_is_dedicated=False
         )
         proxy_logging.email_logging_instance.budget_alerts.assert_called_once_with(type=alert_type, user_info=user_info)
 
@@ -9339,6 +9355,8 @@ def test_completion_finishes_response_metadata_before_handing_the_response_to_th
 def test_get_model_info_gemini(monkeypatch):
     """
     Check rate-limit metadata for supported non-video Gemini model families.
+    Gemini 4 Live and Live Translate list RPM as "Not set" in every tier:
+    https://ai.google.dev/gemini-api/docs/rate-limits#gemini-4-live
     """
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
     litellm.model_cost = litellm.get_model_cost_map(url="")
@@ -9360,7 +9378,8 @@ def test_get_model_info_gemini(monkeypatch):
             and "genie" not in model
         ):
             assert info.get("tpm") is not None, f"{model} does not have tpm"
-            assert info.get("rpm") is not None, f"{model} does not have rpm"
+            if model not in ("gemini/gemini-4-live", "gemini/gemini-4-live-translate"):
+                assert info.get("rpm") is not None, f"{model} does not have rpm"
 
 
 def test_register_model_without_a_provider_never_inherits_another_providers_entry(
@@ -9787,6 +9806,36 @@ def test_completion_message_without_role_is_a_400(messages: list[dict[str, str |
     assert exc_info.value.model == MODEL
     assert exc_info.value.llm_provider == "anthropic"
     assert exc_info.value.param == f"messages[{index}].role"
+    error_information: Final = StandardLoggingPayloadSetup.get_error_information(exc_info.value)
+    assert status_code_from_metadata({"error_information": error_information}) == 400
+
+
+@pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
+@pytest.mark.parametrize(
+    ("messages", "param", "sent_type"),
+    [
+        (
+            [{"role": "user", "content": [{"type": "text", "text": "hi"}, {"type": "future_block", "value": "x"}]}],
+            "messages[0].content[1].type",
+            "'future_block'",
+        ),
+        (
+            [{"role": "system", "content": "Be brief."}, {"role": "user", "content": [{"text": "hi"}]}],
+            "messages[1].content[0].type",
+            "None",
+        ),
+    ],
+)
+def test_completion_user_content_part_of_unknown_type_is_a_400(
+    messages: list[dict[str, object]], param: str, sent_type: str
+):
+    """An unknown user content part type is the caller's mistake, rejected with the field named, never a 500."""
+    with pytest.raises(litellm.MalformedRequestFieldError, match=re.escape(f"'{param}': {sent_type}")) as exc_info:
+        litellm.completion(model=MODEL, messages=messages, mock_response="Hello there!")
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.model == MODEL
+    assert exc_info.value.llm_provider == "anthropic"
+    assert exc_info.value.param == param
     error_information: Final = StandardLoggingPayloadSetup.get_error_information(exc_info.value)
     assert status_code_from_metadata({"error_information": error_information}) == 400
 
@@ -11801,6 +11850,19 @@ def test_add_openai_metadata():
     assert result == {
         "user_api_key_end_user_id": "123",
     }
+
+
+@pytest.mark.parametrize("customer_count", [0, 1, 16, 17])
+def test_affinity_bookkeeping_does_not_replace_provider_metadata(customer_count: int) -> None:
+    from litellm.constants import SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY
+    from litellm.utils import add_openai_metadata
+
+    customer_metadata: Final = {f"_customer_{index}": str(index) for index in range(customer_count)}
+    metadata: Final = {SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY: "deployment-A", **customer_metadata}
+    original: Final = dict(metadata)
+
+    assert add_openai_metadata(metadata) == add_openai_metadata(customer_metadata)
+    assert metadata == original
 
 
 def test_message_object():

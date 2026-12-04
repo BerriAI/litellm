@@ -4,6 +4,7 @@ import contextlib
 import json
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from types import MappingProxyType
 from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -22,7 +23,9 @@ from litellm.constants import (
     REALTIME_METERED_USAGE_KEY,
     REALTIME_SESSION_ENDED_ABNORMALLY_KEY,
     REALTIME_SESSION_FAILURE_LOGGED_KEY,
+    REALTIME_SESSION_REFUSAL_KEY,
     REALTIME_SESSION_SUCCESS_LOGGED_KEY,
+    REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY,
 )
 from litellm.exceptions import RateLimitError, ServiceUnavailableError
 from litellm.integrations.custom_guardrail import CustomGuardrail
@@ -35,11 +38,15 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.realtime_turn_limits import TURN_LIMIT_CHECK_FAILED_MESSAGE
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.llms.base_llm.realtime.transcription_protocol import RealtimeTranscriptionProtocolError
-from litellm.llms.base_llm.realtime.transformation import BaseRealtimeConfig
+from litellm.llms.base_llm.realtime.transformation import BaseRealtimeConfig, RealtimeBackend
+from litellm.llms.elevenlabs.common_utils import ElevenLabsException
+from litellm.llms.elevenlabs.realtime.transformation import ElevenLabsRealtimeConfig
+from litellm.types.llms.elevenlabs import ElevenLabsRealtimeOptions
 from litellm.llms.xai.realtime.transformation import XAIRealtimeNormalizer
 from litellm.llms.xai.realtime.usage_meter import XAIRealtimeUsageMeter
 
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.hooks.parallel_request_limiter import PROXY_MaxParallelRequestsHandler
 from litellm.proxy.hooks.parallel_request_limiter_v3 import TagRateLimit
 from litellm.proxy.utils import InternalUsageCache, hash_token
 from litellm.redis.stores.rate_limits import RateLimitScope
@@ -3741,6 +3748,29 @@ async def test_deferred_setup_sends_the_held_session_update_when_more_audio_arri
 
 
 @pytest.mark.asyncio
+async def test_deferred_transcription_update_configures_backend_after_early_audio():
+    client_ws: Final = MagicMock()
+    audio: Final = json.dumps({"type": "input_audio_buffer.append", "audio": "AAAA"})
+    update: Final = json.dumps({"type": "transcription_session.update", "session": {"type": "transcription"}})
+    client_ws.receive_text = AsyncMock(side_effect=[audio, update, ConnectionClosed(None, None)])
+    backend_ws: Final = MagicMock(spec=RealtimeBackend)
+    backend_ws.send = AsyncMock()
+    streaming: Final = RealTimeStreaming(
+        client_ws,
+        backend_ws,
+        _mock_logging(),
+        provider_config=ElevenLabsRealtimeConfig(),
+        model="scribe_v2_realtime",
+    )
+
+    await streaming.client_ack_messages()
+
+    sent: Final = [json.loads(call.args[0]) for call in backend_ws.send.await_args_list]
+    assert len(sent) == 1
+    assert sent[0]["kind"] == "configure"
+
+
+@pytest.mark.asyncio
 async def test_deferred_setup_flush_buffers_audio_received_during_flush():
     import asyncio
 
@@ -3922,6 +3952,7 @@ async def test_deferred_setup_caps_non_audio_buffered_bytes(monkeypatch):
 
     client_ws = MagicMock()
     client_ws.receive_text = AsyncMock(side_effect=[audio_msg, big_non_audio, ConnectionClosed(None, None)])
+    client_ws.send_text = AsyncMock()
     backend_ws = MagicMock()
     backend_ws.send = AsyncMock()
     logging_obj: Final = _mock_logging()
@@ -5126,6 +5157,105 @@ async def test_upstream_refusal_before_any_frame_logs_a_failure_not_a_success():
     assert session.logging.logged_sessions == ()
 
 
+_REJECTED_KEY_ERROR: Final = json.dumps(
+    {
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "code": "invalid_api_key",
+            "message": "Incorrect API key provided: sk-proj-****0000.",
+        },
+    }
+).encode()
+_SESSION_CREATED: Final = json.dumps({"type": "session.created", "session": {"id": "sess_held_open"}}).encode()
+
+
+def _backend_ws_sending_then_held_open(*frames: bytes) -> MagicMock:
+    remaining: Final = iter(frames)
+
+    async def recv(decode: bool = True) -> bytes:
+        frame: Final = next(remaining, None)
+        return frame if frame is not None else (await _wait_forever()).encode()
+
+    backend_ws: Final = MagicMock()
+    backend_ws.recv = recv
+    return backend_ws
+
+
+def _client_ws_leaving_once_it_gets(event_type: str) -> MagicMock:
+    got_event: Final = asyncio.Event()
+
+    def deliver(text: str) -> None:
+        if json.loads(text).get("type") == event_type:
+            got_event.set()
+
+    async def leave() -> str:
+        await got_event.wait()
+        raise ConnectionClosed(None, None)
+
+    client_ws: Final = _client_ws_that_never_sends()
+    client_ws.send_text = AsyncMock(side_effect=deliver)
+    client_ws.receive_text = AsyncMock(side_effect=leave)
+    return client_ws
+
+
+def _client_ws_already_gone() -> MagicMock:
+    client_ws: Final = _client_ws_that_never_sends()
+    client_ws.send_text = AsyncMock(side_effect=RuntimeError('Cannot call "send" once a close message has been sent.'))
+    return client_ws
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("client_ws", "backend_ws"),
+    (
+        pytest.param(
+            _client_ws_that_never_sends,
+            lambda: _backend_ws_closing_with(
+                _REJECTED_KEY_ERROR, ConnectionClosed(Close(3000, "invalid_request_error.invalid_api_key"), None)
+            ),
+            id="provider-closes-first",
+        ),
+        pytest.param(
+            lambda: _client_ws_leaving_once_it_gets("error"),
+            lambda: _backend_ws_sending_then_held_open(_REJECTED_KEY_ERROR),
+            id="client-leaves-before-the-provider-closes",
+        ),
+        pytest.param(
+            _client_ws_already_gone,
+            lambda: _backend_ws_sending_then_held_open(_REJECTED_KEY_ERROR),
+            id="client-gone-before-the-error-arrives",
+        ),
+    ),
+)
+async def test_a_session_upstream_refused_for_a_rejected_key_logs_an_authentication_failure_the_router_can_read(
+    client_ws: Callable[[], MagicMock], backend_ws: Callable[[], MagicMock]
+):
+    session: Final = _relay_session(client_ws(), backend_ws())
+
+    await session.run()
+
+    (failure,) = session.logging.logged_failures
+    assert isinstance(failure, litellm.AuthenticationError)
+    assert failure.status_code == 401
+    assert session.logging.model_call_details[REALTIME_SESSION_REFUSAL_KEY] is failure
+    assert session.logging.logged_sessions == ()
+
+
+@pytest.mark.asyncio
+async def test_a_client_leaving_after_the_session_started_logs_the_session_and_no_refusal():
+    session: Final = _relay_session(
+        _client_ws_leaving_once_it_gets("session.created"),
+        _backend_ws_sending_then_held_open(_REJECTED_KEY_ERROR, _SESSION_CREATED),
+    )
+
+    await session.run()
+
+    assert session.logging.logged_failures == ()
+    assert REALTIME_SESSION_REFUSAL_KEY not in session.logging.model_call_details
+    assert len(session.logging.logged_sessions) == 1
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("upstream_close", "billed"),
@@ -5199,6 +5329,54 @@ async def test_a_session_the_provider_refused_in_band_logs_a_failure_even_after_
 
     assert session.logging.logged_failures == (refusal,)
     assert session.logging.logged_sessions == ()
+
+
+@pytest.mark.asyncio
+async def test_an_elevenlabs_error_before_session_started_logs_a_failure_and_no_success():
+    provider_config: Final = ElevenLabsRealtimeConfig()
+    provider_config.transform_realtime_request(
+        json.dumps({"type": "transcription_session.update", "session": {"type": "transcription"}}),
+        "scribe_v2_realtime",
+    )
+    session: Final = _relay_session(
+        _client_ws_that_never_sends(),
+        _backend_ws_closing_with(
+            json.dumps({"message_type": "auth_error", "error": "Invalid API key"}).encode(),
+            ConnectionClosed(Close(1000, ""), None),
+        ),
+        provider_config,
+    )
+
+    await session.run()
+
+    (failure,) = session.logging.logged_failures
+    assert isinstance(failure, ElevenLabsException)
+    assert (failure.status_code, failure.message) == (401, "ElevenLabs realtime transcription failed: auth_error")
+    assert session.logging.logged_sessions == ()
+
+
+@pytest.mark.asyncio
+async def test_an_elevenlabs_keyterm_session_records_its_priced_addon_for_cost_tracking():
+    provider_config: Final = ElevenLabsRealtimeConfig(options=ElevenLabsRealtimeOptions(keyterms=("LiteLLM",)))
+    provider_config.transform_realtime_request(
+        json.dumps({"type": "transcription_session.update", "session": {"type": "transcription"}}),
+        "scribe_v2_realtime",
+    )
+    session: Final = _relay_session(
+        _client_ws_that_never_sends(),
+        _backend_ws_closing_with(
+            json.dumps({"message_type": "session_started", "session_id": "el_sess_1"}).encode(),
+            ConnectionClosed(Close(1000, ""), None),
+        ),
+        provider_config,
+    )
+
+    await session.run()
+
+    addons: Final = session.logging.model_call_details[REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY]
+    assert len(session.logging.logged_sessions) == 1
+    assert isinstance(addons, tuple) and len(addons) == 1
+    assert (litellm.get_model_info(addons[0])["input_cost_per_second"] or 0) > 0
 
 
 @pytest.mark.asyncio
@@ -5339,7 +5517,9 @@ async def test_upstream_error_before_any_session_logs_a_failure_not_a_success(cl
 
     await session.run()
 
-    assert session.logging.logged_failures == (upstream_close,)
+    (failure,) = session.logging.logged_failures
+    assert isinstance(failure, litellm.BadRequestError)
+    assert "gpt-realtime-translate-typo" in str(failure)
     assert session.logging.logged_sessions == ()
 
 
@@ -5517,6 +5697,49 @@ async def test_transformed_transcription_completion_never_sends_response_create(
 
     assert json.loads(client_ws.send_text.await_args.args[0]) == completed_event
     backend_ws.send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_client_disconnect_before_the_completed_event_still_logs_its_usage():
+    usage: Final = {"type": "duration", "seconds": 90.0}
+    batch: Final = [
+        {"type": "conversation.item.input_audio_transcription.delta", "item_id": "turn_1", "delta": "Hello"},
+        {"type": "input_audio_buffer.speech_stopped", "item_id": "turn_1"},
+        {
+            "type": "conversation.item.input_audio_transcription.completed",
+            "item_id": "turn_1",
+            "transcript": "Hello.",
+            "usage": usage,
+        },
+    ]
+    provider_config: Final = MagicMock()
+    provider_config.requires_session_configuration.return_value = True
+    provider_config.transform_realtime_response.return_value = {
+        "response": batch,
+        "current_output_item_id": None,
+        "current_response_id": None,
+        "current_delta_chunks": None,
+        "current_conversation_id": None,
+        "current_item_chunks": None,
+        "current_delta_type": None,
+        "session_configuration_request": None,
+    }
+    client_ws: Final = MagicMock()
+    client_ws.send_text = AsyncMock(side_effect=asyncio.CancelledError)
+    streaming: Final = RealTimeStreaming(
+        client_ws,
+        MagicMock(),
+        MagicMock(),
+        provider_config=provider_config,
+        model="scribe_v2_realtime",
+        force_transcription_model="scribe_v2_realtime",
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await streaming._handle_provider_config_message("{}")
+
+    logged: Final = [dict(message) for message in streaming.messages]
+    assert {"type": "conversation.item.input_audio_transcription.completed", "usage": usage} in logged
 
 
 @pytest.mark.asyncio
@@ -6998,6 +7221,130 @@ async def test_a_turn_over_deployment_capacity_is_refused_and_not_sent_upstream(
 
 
 @pytest.mark.asyncio
+async def test_a_realtime_turn_is_refused_once_the_legacy_limiter_sees_the_key_minute_at_its_tpm_limit() -> None:
+    opened_at: Final = datetime(2026, 1, 1, 12, 34, 56)
+    legacy_limiter: Final = PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()), clock=lambda: opened_at
+    )
+    bucket: Final = f"hashed-key::{opened_at.strftime('%Y-%m-%d-%H-%M')}::request_count"
+    minute_usage: Final = {"current_requests": 1, "current_tpm": 1000, "current_rpm": 1}
+    await legacy_limiter.internal_usage_cache.async_set_cache(
+        key=bucket, value=dict(minute_usage), litellm_parent_otel_span=None
+    )
+    streaming, client_ws, backend_ws = _scripted_session(
+        legacy_limiter,
+        client_frames=(_CLIENT_RESPONSE_CREATE,),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", tpm_limit=1000),
+    )
+
+    await streaming.client_ack_messages()
+
+    backend_ws.send.assert_not_awaited()
+    assert [json.loads(call.args[0])["error"]["type"] for call in client_ws.send_text.await_args_list] == [
+        "rate_limit_exceeded"
+    ]
+    assert await legacy_limiter.internal_usage_cache.async_get_cache(key=bucket, litellm_parent_otel_span=None) == (
+        minute_usage
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_finished_realtime_turn_counts_toward_the_legacy_limiter_so_the_next_turn_over_tpm_is_refused() -> None:
+    opened_at: Final = datetime(2026, 1, 1, 12, 34, 56)
+    legacy_limiter: Final = PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()), clock=lambda: opened_at
+    )
+    streaming, client_ws, backend_ws = _scripted_session(
+        legacy_limiter,
+        client_frames=(_CLIENT_RESPONSE_CREATE,),
+        backend_frames=(_response_done(1000),),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", tpm_limit=1000),
+    )
+
+    await streaming.backend_to_client_send_messages()
+    await streaming.client_ack_messages()
+
+    backend_ws.send.assert_not_awaited()
+    sent: Final = [json.loads(call.args[0]) for call in client_ws.send_text.await_args_list]
+    assert [event["error"]["type"] for event in sent if event["type"] == "error"] == ["rate_limit_exceeded"]
+    bucket: Final = f"hashed-key::{opened_at.strftime('%Y-%m-%d-%H-%M')}::request_count"
+    assert await legacy_limiter.internal_usage_cache.async_get_cache(key=bucket, litellm_parent_otel_span=None) == {
+        "current_requests": 0,
+        "current_tpm": 1000,
+        "current_rpm": 0,
+    }
+
+
+def _legacy_limiter_minute(clock_at: datetime) -> tuple[PROXY_MaxParallelRequestsHandler, str]:
+    limiter: Final = PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()), clock=lambda: clock_at
+    )
+    return limiter, f"hashed-key::{clock_at.strftime('%Y-%m-%d-%H-%M')}::request_count"
+
+
+@pytest.mark.asyncio
+async def test_a_turn_the_provider_started_over_the_legacy_limiters_tpm_limit_is_cancelled_upstream() -> None:
+    legacy_limiter, bucket = _legacy_limiter_minute(datetime(2026, 1, 1, 12, 34, 56))
+    streaming, client_ws, backend_ws = _scripted_session(
+        legacy_limiter,
+        backend_frames=(_response_done(1000, "resp_1"), _response_created("resp_vad")),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", tpm_limit=1000),
+    )
+
+    await streaming.backend_to_client_send_messages()
+
+    assert [(frame["type"], frame.get("response_id")) for frame in _frames_sent(backend_ws.send)] == [
+        ("response.cancel", "resp_vad")
+    ]
+    assert [
+        error["type"] for frame in _frames_sent(client_ws.send_text) if (error := frame.get("error")) is not None
+    ] == ["rate_limit_exceeded"]
+    backend_ws.close.assert_not_awaited()
+    assert await legacy_limiter.internal_usage_cache.async_get_cache(key=bucket, litellm_parent_otel_span=None) == {
+        "current_requests": 0,
+        "current_tpm": 1000,
+        "current_rpm": 0,
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_transcription_turn_over_the_legacy_limiters_tpm_limit_is_counted_and_ends_the_session() -> None:
+    legacy_limiter, bucket = _legacy_limiter_minute(datetime(2026, 1, 1, 12, 34, 56))
+    client_ws: Final = _ga_client_ws()
+    client_ws.close = AsyncMock()
+    backend_ws: Final = MagicMock(send=AsyncMock(), close=AsyncMock())
+    backend_ws.recv = AsyncMock(
+        side_effect=[_transcription_completed(_TRANSCRIPTION_TOKEN_USAGE), ConnectionClosed(None, None)]
+    )
+    streaming: Final = RealTimeStreaming(
+        client_ws,
+        backend_ws,
+        _mock_logging(),
+        model="gpt-4o-transcribe",
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", tpm_limit=100),
+        turn_limiters=lambda: (legacy_limiter,),
+        force_transcription_model="gpt-4o-transcribe",
+    )
+
+    await streaming.backend_to_client_send_messages()
+
+    assert [frame["type"] for frame in _frames_sent(client_ws.send_text)] == [
+        "conversation.item.input_audio_transcription.completed",
+        "error",
+    ]
+    backend_ws.close.assert_awaited_once()
+    assert await legacy_limiter.internal_usage_cache.async_get_cache(key=bucket, litellm_parent_otel_span=None) == {
+        "current_requests": 0,
+        "current_tpm": 120,
+        "current_rpm": 0,
+    }
+
+
+def _frames_sent(send: AsyncMock) -> list[_SentFrame]:
+    return [_SENT_FRAME.validate_json(call.args[0]) for call in send.await_args_list]
+
+
+@pytest.mark.asyncio
 async def test_a_response_the_provider_cannot_cancel_over_the_limit_ends_the_session_before_its_output(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -7590,6 +7937,79 @@ async def test_frames_buffered_when_the_session_ends_are_counted_and_never_reach
         "conversation.item.input_audio_transcription.completed",
         "error",
     ]
+
+
+class _BatchRealtimeConfig(_PassthroughRealtimeConfig):
+    def transform_realtime_response(
+        self,
+        message: str | bytes,
+        model: str,
+        logging_obj: LiteLLMLoggingObj,
+        realtime_response_transform_input: RealtimeResponseTransformInput,
+    ) -> RealtimeResponseTypedDict:
+        passthrough: Final = super().transform_realtime_response(
+            message, model, logging_obj, realtime_response_transform_input
+        )
+        return {**passthrough, "response": json.loads(message)}
+
+
+def _billed_transcriptions(streaming: RealTimeStreaming) -> tuple[object, ...]:
+    return tuple(
+        message
+        for message in streaming.messages
+        if isinstance(message, dict)
+        and message.get("type") == "conversation.item.input_audio_transcription.completed"
+        and "usage" in message
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_client_that_drops_mid_batch_still_has_the_batch_transcription_billed() -> None:
+    usage: Final = {"type": "duration", "seconds": 90.0}
+    batch: Final = json.dumps(
+        [
+            {"type": "input_audio_buffer.speech_stopped", "item_id": "item_1", "audio_end_ms": 0},
+            json.loads(_transcription_completed(usage)),
+        ]
+    )
+    client_ws: Final = _ga_client_ws()
+    client_ws.send_text = AsyncMock(side_effect=RuntimeError("client went away"))
+    backend_ws: Final = MagicMock(send=AsyncMock(), close=AsyncMock())
+    backend_ws.recv = AsyncMock(side_effect=[batch, ConnectionClosed(None, None)])
+    streaming: Final = RealTimeStreaming(
+        client_ws, backend_ws, _mock_logging(), provider_config=_BatchRealtimeConfig(), model="scribe_v2_realtime"
+    )
+
+    await streaming.backend_to_client_send_messages()
+
+    assert [message["usage"] for message in _billed_transcriptions(streaming)] == [usage]
+
+
+@pytest.mark.asyncio
+async def test_a_batch_that_crosses_the_limit_bills_each_transcription_once() -> None:
+    limiter: Final = _ScriptedTurnLimiter(
+        check_error=RateLimitError(message="tpm limit reached", llm_provider="litellm_proxy", model="m")
+    )
+    batch: Final = json.dumps([json.loads(_transcription_completed(_TRANSCRIPTION_TOKEN_USAGE)) for _ in range(2)])
+    client_ws: Final = _ga_client_ws()
+    client_ws.close = AsyncMock()
+    backend_ws: Final = MagicMock(send=AsyncMock(), close=AsyncMock())
+    backend_ws.recv = AsyncMock(side_effect=[batch, ConnectionClosed(None, None)])
+    streaming: Final = RealTimeStreaming(
+        client_ws,
+        backend_ws,
+        _mock_logging(),
+        provider_config=_BatchRealtimeConfig(),
+        model="gpt-4o-transcribe",
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        turn_limiters=lambda: (limiter,),
+        force_transcription_model="gpt-4o-transcribe",
+    )
+
+    await streaming.backend_to_client_send_messages()
+
+    assert [charge[1] for charge in limiter.charges] == [120, 120]
+    assert len(_billed_transcriptions(streaming)) == 2
 
 
 @pytest.mark.asyncio

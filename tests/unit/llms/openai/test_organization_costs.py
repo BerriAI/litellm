@@ -5,7 +5,7 @@ from typing import Final
 import httpx
 import pytest
 
-from litellm.constants import OPENAI_ORGANIZATION_COSTS_URL
+from litellm.constants import OPENAI_ADMIN_API_DEFAULT_BASE
 from litellm.llms.openai.organization_costs import OpenAICostsRequestFailed, fetch_openai_daily_costs
 
 _ADMIN_KEY: Final = "sk-admin-test"
@@ -59,7 +59,7 @@ async def test_openai_costs_are_summed_per_utc_day_across_pages_and_line_items()
 
     assert dict(billed) == {"2026-09-20": 12.5, "2026-09-21": 4.0, "2026-09-22": 1.0}
     first, second = api.calls
-    assert first[0] == OPENAI_ORGANIZATION_COSTS_URL
+    assert first[0] == f"{OPENAI_ADMIN_API_DEFAULT_BASE}/organization/costs"
     assert first[2] == {"Authorization": f"Bearer {_ADMIN_KEY}"}
     assert first[1]["start_time"] == _utc_midnight("2026-09-20")
     assert first[1]["end_time"] == _utc_midnight("2026-09-23")
@@ -110,3 +110,18 @@ async def test_a_failure_on_a_later_page_fails_the_whole_read():
 
     assert isinstance(billed, OpenAICostsRequestFailed)
     assert "HTTP 429" in billed.detail
+
+
+@pytest.mark.asyncio
+async def test_openai_costs_are_read_from_the_configured_admin_api_base():
+    api = _FakeCostsApi(_page(_bucket("2026-09-20", 1.0)))
+
+    await fetch_openai_daily_costs(
+        date(2026, 9, 20),
+        date(2026, 9, 20),
+        admin_key=_ADMIN_KEY,
+        admin_api_base="https://gov.example.test/v1/",
+        http_get=api,
+    )
+
+    assert [call[0] for call in api.calls] == ["https://gov.example.test/v1/organization/costs"]

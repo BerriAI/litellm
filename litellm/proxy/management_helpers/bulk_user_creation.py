@@ -102,6 +102,7 @@ class _PendingUser:
     request: BulkNewUserItem
     user_id: str
     teams: tuple[NewUserRequestTeam, ...]
+    teams_are_defaults: bool
 
 
 class _UserRow(LiteLLMBaseModel):
@@ -160,6 +161,7 @@ class _TeamAssignment:
     user_email: str | None
     role: TeamRole
     max_budget_in_team: float | None
+    from_default_teams: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -268,7 +270,9 @@ def _partition_rows(
         error: Final = _row_error(item, user_api_key_dict)
         if error is not None:
             return _RowFailure(index, user_id, item.user_email, error)
-        return _PendingUser(index, item, user_id, _requested_teams(item))
+        return _PendingUser(
+            index, item, user_id, _requested_teams(item), teams_are_defaults=item.team_id is None and item.teams is None
+        )
 
     outcomes: Final = tuple(classify(index, item) for index, item in enumerate(users))
     return (
@@ -496,7 +500,13 @@ def _assignments_by_team(created: Sequence[_PreparedUser]) -> Mapping[str, tuple
     return MappingProxyType(
         {
             team_id: tuple(
-                _TeamAssignment(user.pending.user_id, user.row.user_email, team.user_role, team.max_budget_in_team)
+                _TeamAssignment(
+                    user.pending.user_id,
+                    user.row.user_email,
+                    team.user_role,
+                    team.max_budget_in_team,
+                    from_default_teams=user.pending.teams_are_defaults,
+                )
                 for user in created
                 for team in user.pending.teams
                 if team.team_id == team_id
@@ -556,16 +566,21 @@ async def _write_team_roster(
                 raise ValueError(f"Team id={team.team_id} does not exist")
             already_present: Final = frozenset(member.user_id for member in roster if member.user_id)
             new_members: Final = tuple(member for member in members if member.user_id not in already_present)
+            default_budget_id: Final = _default_member_budget_id(team)
             budget_ids: Final = tuple(
                 [
                     await _resolve_member_budget_id(
                         prisma_client=prisma_client,
                         user_api_key_dict=user_api_key_dict,
                         litellm_proxy_admin_name=litellm_proxy_admin_name,
-                        max_budget_in_team=member.max_budget_in_team,
+                        max_budget_in_team=(
+                            None
+                            if member.from_default_teams and default_budget_id is not None
+                            else member.max_budget_in_team
+                        ),
                         allowed_models=team.default_team_member_models or None,
                         budget_duration=None,
-                        default_team_budget_id=_default_member_budget_id(team),
+                        default_team_budget_id=default_budget_id,
                         tx=tx,  # pyright: ignore[reportArgumentType]  # MemberWriteTx lags the generated Prisma signatures, same as /team/member_add
                     )
                     for member in new_members
