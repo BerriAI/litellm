@@ -34,7 +34,11 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import (
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, get_or_create_hidden_params
-from litellm.litellm_core_utils.llm_cost_calc.tool_call_cost_tracking import responses_web_search_requests
+from litellm.litellm_core_utils.llm_cost_calc.tool_call_cost_tracking import (
+    SENT_WEB_SEARCH_TOOLS,
+    responses_web_search_requests,
+    responses_web_search_tools,
+)
 from litellm.litellm_core_utils.llm_cost_calc.utils import get_web_search_requests_from_usage
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     is_unrendered_block_without_text,
@@ -1861,6 +1865,9 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                     model_response_hidden_params[key] = merged_headers
                 else:
                     model_response_hidden_params[key] = value
+        sent_web_search_tools: Final = responses_web_search_tools(raw_response)
+        if sent_web_search_tools:
+            get_or_create_hidden_params(model_response)[SENT_WEB_SEARCH_TOOLS] = sent_web_search_tools
 
         return model_response
 

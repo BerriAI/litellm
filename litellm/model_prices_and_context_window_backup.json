@@ -29582,9 +29582,9 @@
         "output_cost_per_token": 1.5e-05,
         "output_cost_per_token_batches": 1.25e-05,
         "search_context_cost_per_query": {
-            "search_context_size_high": 0.01,
-            "search_context_size_low": 0.01,
-            "search_context_size_medium": 0.01
+            "search_context_size_high": 0.025,
+            "search_context_size_low": 0.025,
+            "search_context_size_medium": 0.025
         },
         "source": "https://developers.openai.com/api/docs/pricing",
         "supports_function_calling": true,
@@ -29594,7 +29594,12 @@
         "supports_response_schema": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "web_search_tool_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        }
     },
     "ft:gpt-4o-2024-11-20": {
         "cache_creation_input_token_cost": 1.875e-06,
@@ -29607,9 +29612,9 @@
         "mode": "chat",
         "output_cost_per_token": 1.5e-05,
         "search_context_cost_per_query": {
-            "search_context_size_high": 0.01,
-            "search_context_size_low": 0.01,
-            "search_context_size_medium": 0.01
+            "search_context_size_high": 0.025,
+            "search_context_size_low": 0.025,
+            "search_context_size_medium": 0.025
         },
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
@@ -29617,7 +29622,12 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_system_messages": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "web_search_tool_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        }
     },
     "ft:gpt-4o-mini-2024-07-18": {
         "cache_read_input_token_cost": 1.5e-07,
@@ -29633,9 +29643,9 @@
         "output_cost_per_token": 1.2e-06,
         "output_cost_per_token_batches": 6e-07,
         "search_context_cost_per_query": {
-            "search_context_size_high": 0.01,
-            "search_context_size_low": 0.01,
-            "search_context_size_medium": 0.01
+            "search_context_size_high": 0.025,
+            "search_context_size_low": 0.025,
+            "search_context_size_medium": 0.025
         },
         "source": "https://developers.openai.com/api/docs/pricing",
         "supports_function_calling": true,
@@ -29644,7 +29654,12 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_system_messages": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "web_search_tool_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        }
     },
     "ft:gpt-4.1-2025-04-14": {
         "cache_read_input_token_cost": 7.5e-07,
@@ -29660,9 +29675,9 @@
         "output_cost_per_token": 1.2e-05,
         "output_cost_per_token_batches": 6e-06,
         "search_context_cost_per_query": {
-            "search_context_size_high": 0.01,
-            "search_context_size_low": 0.01,
-            "search_context_size_medium": 0.01
+            "search_context_size_high": 0.025,
+            "search_context_size_low": 0.025,
+            "search_context_size_medium": 0.025
         },
         "source": "https://developers.openai.com/api/docs/pricing",
         "supports_function_calling": true,
@@ -29670,7 +29685,12 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_system_messages": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "web_search_tool_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        }
     },
     "ft:gpt-4.1-mini-2025-04-14": {
         "cache_read_input_token_cost": 2e-07,
@@ -29686,9 +29706,9 @@
         "output_cost_per_token": 3.2e-06,
         "output_cost_per_token_batches": 1.6e-06,
         "search_context_cost_per_query": {
-            "search_context_size_high": 0.01,
-            "search_context_size_low": 0.01,
-            "search_context_size_medium": 0.01
+            "search_context_size_high": 0.025,
+            "search_context_size_low": 0.025,
+            "search_context_size_medium": 0.025
         },
         "source": "https://developers.openai.com/api/docs/pricing",
         "supports_function_calling": true,
@@ -29696,7 +29716,12 @@
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_system_messages": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "web_search_tool_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        }
     },
     "ft:gpt-4.1-nano-2025-04-14": {
         "cache_read_input_token_cost": 5e-08,
@@ -35957,9 +35982,9 @@
         "output_cost_per_token_batches": 4e-06,
         "output_cost_per_token_priority": 1.4e-05,
         "search_context_cost_per_query": {
-            "search_context_size_high": 0.01,
-            "search_context_size_low": 0.01,
-            "search_context_size_medium": 0.01
+            "search_context_size_high": 0.025,
+            "search_context_size_low": 0.025,
+            "search_context_size_medium": 0.025
         },
         "source": "https://developers.openai.com/api/docs/pricing",
         "supported_endpoints": [
@@ -35984,10 +36009,10 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_web_search": true,
-        "web_search_preview_cost_per_query": {
-            "search_context_size_high": 0.025,
-            "search_context_size_low": 0.025,
-            "search_context_size_medium": 0.025
+        "web_search_tool_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
         }
     },
     "gpt-4.1-2025-04-14": {
@@ -36006,9 +36031,9 @@
         "output_cost_per_token_priority": 1.4e-05,
         "output_cost_per_token_batches": 4e-06,
         "search_context_cost_per_query": {
-            "search_context_size_high": 0.01,
-            "search_context_size_low": 0.01,
-            "search_context_size_medium": 0.01
+            "search_context_size_high": 0.025,
+            "search_context_size_low": 0.025,
+            "search_context_size_medium": 0.025
         },
         "source": "https://developers.openai.com/api/docs/pricing",
         "supported_endpoints": [
@@ -36033,10 +36058,10 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_web_search": true,
-        "web_search_preview_cost_per_query": {
-            "search_context_size_high": 0.025,
-            "search_context_size_low": 0.025,
-            "search_context_size_medium": 0.025
+        "web_search_tool_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
         }
     },
     "gpt-4.1-mini": {
@@ -36054,9 +36079,9 @@
         "output_cost_per_token_batches": 8e-07,
         "output_cost_per_token_priority": 2.8e-06,
         "search_context_cost_per_query": {
-            "search_context_size_high": 0.01,
-            "search_context_size_low": 0.01,
-            "search_context_size_medium": 0.01
+            "search_context_size_high": 0.025,
+            "search_context_size_low": 0.025,
+            "search_context_size_medium": 0.025
         },
         "source": "https://developers.openai.com/api/docs/pricing",
         "supported_endpoints": [
@@ -36081,10 +36106,10 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_web_search": true,
-        "web_search_preview_cost_per_query": {
-            "search_context_size_high": 0.025,
-            "search_context_size_low": 0.025,
-            "search_context_size_medium": 0.025
+        "web_search_tool_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
         }
     },
     "gpt-4.1-mini-2025-04-14": {
@@ -36103,9 +36128,9 @@
         "output_cost_per_token_priority": 2.8e-06,
         "output_cost_per_token_batches": 8e-07,
         "search_context_cost_per_query": {
-            "search_context_size_high": 0.01,
-            "search_context_size_low": 0.01,
-            "search_context_size_medium": 0.01
+            "search_context_size_high": 0.025,
+            "search_context_size_low": 0.025,
+            "search_context_size_medium": 0.025
         },
         "source": "https://developers.openai.com/api/docs/pricing",
         "supported_endpoints": [
@@ -36130,10 +36155,10 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_web_search": true,
-        "web_search_preview_cost_per_query": {
-            "search_context_size_high": 0.025,
-            "search_context_size_low": 0.025,
-            "search_context_size_medium": 0.025
+        "web_search_tool_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
         }
     },
     "gpt-4.1-nano": {
@@ -36227,9 +36252,9 @@
         "output_cost_per_token_batches": 5e-06,
         "output_cost_per_token_priority": 1.7e-05,
         "search_context_cost_per_query": {
-            "search_context_size_high": 0.01,
-            "search_context_size_low": 0.01,
-            "search_context_size_medium": 0.01
+            "search_context_size_high": 0.025,
+            "search_context_size_low": 0.025,
+            "search_context_size_medium": 0.025
         },
         "source": "https://developers.openai.com/api/docs/pricing",
         "supports_function_calling": true,
@@ -36239,7 +36264,12 @@
         "supports_response_schema": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "web_search_tool_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        }
     },
     "gpt-4o-2024-05-13": {
         "deprecation_date": "2026-10-23",
@@ -36255,9 +36285,9 @@
         "output_cost_per_token_batches": 7.5e-06,
         "output_cost_per_token_priority": 2.625e-05,
         "search_context_cost_per_query": {
-            "search_context_size_high": 0.01,
-            "search_context_size_low": 0.01,
-            "search_context_size_medium": 0.01
+            "search_context_size_high": 0.025,
+            "search_context_size_low": 0.025,
+            "search_context_size_medium": 0.025
         },
         "source": "https://developers.openai.com/api/docs/pricing",
         "supports_function_calling": true,
@@ -36266,7 +36296,12 @@
         "supports_prompt_caching": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "web_search_tool_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        }
     },
     "gpt-4o-2024-08-06": {
         "cache_read_input_token_cost": 1.25e-06,
@@ -36284,9 +36319,9 @@
         "output_cost_per_token_priority": 1.7e-05,
         "output_cost_per_token_batches": 5e-06,
         "search_context_cost_per_query": {
-            "search_context_size_high": 0.01,
-            "search_context_size_low": 0.01,
-            "search_context_size_medium": 0.01
+            "search_context_size_high": 0.025,
+            "search_context_size_low": 0.025,
+            "search_context_size_medium": 0.025
         },
         "source": "https://developers.openai.com/api/docs/pricing",
         "supports_function_calling": true,
@@ -36296,7 +36331,12 @@
         "supports_response_schema": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "web_search_tool_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        }
     },
     "gpt-4o-2024-11-20": {
         "cache_read_input_token_cost": 1.25e-06,
@@ -36314,9 +36354,9 @@
         "output_cost_per_token_priority": 1.7e-05,
         "output_cost_per_token_batches": 5e-06,
         "search_context_cost_per_query": {
-            "search_context_size_high": 0.01,
-            "search_context_size_low": 0.01,
-            "search_context_size_medium": 0.01
+            "search_context_size_high": 0.025,
+            "search_context_size_low": 0.025,
+            "search_context_size_medium": 0.025
         },
         "source": "https://developers.openai.com/api/docs/pricing",
         "supports_function_calling": true,
@@ -36326,7 +36366,12 @@
         "supports_response_schema": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "web_search_tool_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        }
     },
     "gpt-4o-audio-preview-2024-12-17": {
         "deprecation_date": "2027-01-20",
@@ -36611,15 +36656,15 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "search_context_cost_per_query": {
-            "search_context_size_high": 0.01,
-            "search_context_size_low": 0.01,
-            "search_context_size_medium": 0.01
-        },
-        "source": "https://developers.openai.com/api/docs/pricing",
-        "web_search_preview_cost_per_query": {
             "search_context_size_high": 0.025,
             "search_context_size_low": 0.025,
             "search_context_size_medium": 0.025
+        },
+        "source": "https://developers.openai.com/api/docs/pricing",
+        "web_search_tool_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
         }
     },
     "gpt-4o-mini-2024-07-18": {
@@ -36638,9 +36683,9 @@
         "output_cost_per_token_priority": 1e-06,
         "output_cost_per_token_batches": 3e-07,
         "search_context_cost_per_query": {
-            "search_context_size_high": 0.01,
-            "search_context_size_low": 0.01,
-            "search_context_size_medium": 0.01
+            "search_context_size_high": 0.025,
+            "search_context_size_low": 0.025,
+            "search_context_size_medium": 0.025
         },
         "source": "https://developers.openai.com/api/docs/pricing",
         "supports_function_calling": true,
@@ -36651,10 +36696,10 @@
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "web_search_preview_cost_per_query": {
-            "search_context_size_high": 0.025,
-            "search_context_size_low": 0.025,
-            "search_context_size_medium": 0.025
+        "web_search_tool_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
         }
     },
     "gpt-4o-mini-audio-preview-2024-12-17": {

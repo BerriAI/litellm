@@ -866,6 +866,7 @@ def validate_model_cost_values(model_data, exceptions=None):
     # Also check nested cost fields
     nested_cost_fields = [
         "search_context_cost_per_query",
+        "web_search_tool_cost_per_query",
     ]
 
     for model_id, model_info in model_data.items():
@@ -1266,6 +1267,15 @@ def test_aaamodel_prices_and_context_window_json_is_valid():
                 "web_search_billing_unit": {
                     "type": "string",
                     "enum": ["per_prompt", "per_query"],
+                },
+                "web_search_tool_cost_per_query": {
+                    "type": "object",
+                    "properties": {
+                        "search_context_size_low": {"type": "number"},
+                        "search_context_size_medium": {"type": "number"},
+                        "search_context_size_high": {"type": "number"},
+                    },
+                    "additionalProperties": False,
                 },
                 "search_free_requests": {
                     "type": "object",

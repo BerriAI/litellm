@@ -35491,6 +35491,7 @@ export interface components {
             vertex_project?: string | null;
             /** Watsonx Region Name */
             watsonx_region_name?: string | null;
+            web_search_tool_cost_per_query?: components["schemas"]["SearchContextCostPerQuery"] | null;
         } & {
             [key: string]: unknown;
         };
@@ -44952,6 +44953,17 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /** SearchContextCostPerQuery */
+        SearchContextCostPerQuery: {
+            /** Search Context Size High */
+            search_context_size_high?: number;
+            /** Search Context Size Low */
+            search_context_size_low?: number;
+            /** Search Context Size Medium */
+            search_context_size_medium?: number;
+        } & {
+            [key: string]: unknown;
+        };
         /**
          * SearchTool
          * @description Search tool configuration.
@@ -50841,6 +50853,7 @@ export interface components {
             vertex_project?: string | null;
             /** Watsonx Region Name */
             watsonx_region_name?: string | null;
+            web_search_tool_cost_per_query?: components["schemas"]["SearchContextCostPerQuery"] | null;
         } & {
             [key: string]: unknown;
         };
