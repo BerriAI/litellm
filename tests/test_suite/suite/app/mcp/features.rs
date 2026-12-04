@@ -82,6 +82,7 @@ pub(crate) fn mcp_principal(tool_search: TriState) -> McpPrincipal {
         consumed: HashSet::new(),
         headers: HeaderMap::new(),
         client_ip: None,
+        agent: None,
     }
 }
 

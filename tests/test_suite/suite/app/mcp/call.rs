@@ -648,6 +648,7 @@ impl Rig {
             consumed: HashSet::new(),
             headers: HeaderMap::new(),
             client_ip: None,
+            agent: None,
         };
         let admission = Arc::new(stack.service_with(stack.cfg));
         let metrics = Arc::new(RecordingMetrics::default());

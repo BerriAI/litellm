@@ -1368,12 +1368,16 @@ pub trait UpstreamTokens: Send + Sync {
     ) -> impl Future<Output = Result<SecretValue, UpstreamTokenError>> + Send;
 
     /// A JWT the gateway signs for `server` (a `jwt_signer` server) with `key`, on behalf of the
-    /// caller `sub`. Everything else in the token comes from the server's configuration.
+    /// caller `sub`. `agent` is the agent the gateway resolved for the session the call runs in,
+    /// never a value the client sent; with one, the RFC 8693 `act` claim names the agent as the
+    /// current actor with the gateway nested under it. Everything else in the token comes from
+    /// the server's configuration.
     fn jwt_signer(
         &self,
         server: &McpServerDef,
         key: &ClientKey,
         sub: &str,
+        agent: Option<AgentId>,
     ) -> Result<SecretValue, UpstreamTokenError>;
 }
 
