@@ -1709,14 +1709,26 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         };
         let mut largest: Option<u64> = None;
         let mut refusal = None;
+        // A tier may set an output cap above the caller's (`max_tokens_from_tier_model`, a tier's
+        // own `max_tokens`): the router's bound is taken at the largest one, so the call it
+        // serves never settles past what was reserved.
+        let allowance = self
+            .svc
+            .smart
+            .output_allowance(snapshot, principal, &state.router);
         for candidate in &state.candidates {
             let own = group_deployments(snapshot, principal, *candidate);
-            match admission.max_output(
-                principal,
-                *candidate,
-                max_tokens,
-                context_capacity(snapshot, &own, None),
-            ) {
+            let capacity = context_capacity(snapshot, &own, None);
+            let raised = allowance.and_then(|allowed| {
+                let asked = max_tokens.map_or(allowed, |caller| caller.max(allowed));
+                admission
+                    .max_output(principal, *candidate, Some(asked), capacity)
+                    .ok()
+            });
+            match admission
+                .max_output(principal, *candidate, max_tokens, capacity)
+                .map(|cap| cap.max(raised.unwrap_or(0)))
+            {
                 Ok(cap) => largest = Some(largest.map_or(cap, |best| best.max(cap))),
                 Err(error) => refusal = refusal.or(Some(error)),
             }
@@ -1797,6 +1809,16 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                     .or(state.max_tokens),
                 context_capacity(&f.snapshot, &rows, requested.captured.as_deref()),
             )?;
+            if cap > f.max_output {
+                tracing::error!(
+                    event = "smart_output_cap_over_reservation",
+                    cap,
+                    reserved = f.max_output,
+                );
+                return Err(AppError::Internal(
+                    "the router's output cap is above the reserved bound",
+                ));
+            }
             let param = E::output_cap_param(&req);
             E::set_output_cap(&mut req, cap, param);
             cap

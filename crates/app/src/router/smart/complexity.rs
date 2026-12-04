@@ -31,22 +31,26 @@ use litellm_domain::smart_routing::complexity::post::{
 use litellm_domain::smart_routing::complexity::soft_floor::{self, SoftCandidate, SoftInput};
 use litellm_domain::smart_routing::decision::Cause;
 use litellm_domain::smart_routing::profile::{
-    ClassificationMode, ComplexityCfg, RouterProfileConfig,
+    ClassificationMode, ComplexityCfg, MaxTokensFromTier, RouterProfileConfig,
 };
 use litellm_domain::smart_routing::semantic::{DEFAULT_TOP_K, RouteVectors, decide};
 use litellm_domain::smart_routing::tiers::{TierParams, TierTarget};
 use litellm_ports::config::RouterProfileRow;
+
 use serde_json::Value;
 use ulid::Ulid;
 
+use crate::auth::Principal;
+use crate::config::Snapshot;
+
 use self::classification::{Classified, Conversation, classify};
 use self::classifier::Classifiers;
-use self::facts::{Facts, RouteEnv, count_tokens, group_facts, prompt_text};
+use self::facts::{Facts, RouteEnv, count_tokens, group_facts, output_ceiling, prompt_text};
 use self::session::{SessionScope, SessionState, SessionStates};
 use super::Embedder;
 use super::adaptive::{AdaptiveCellSource, MODEL_HEADER, prefs_of};
 use super::affinity::is_stand_in;
-use super::hook::{SmartCtx, SmartError, SmartStrategy, StrategyDecision};
+use super::hook::{SmartCtx, SmartError, SmartStrategy, StrategyDecision, resolve_target};
 
 pub mod classification;
 pub mod classifier;
@@ -429,6 +433,15 @@ fn params_of(cfg: &ComplexityCfg, tier: &str, group: &str) -> TierParams {
         .unwrap_or_default()
 }
 
+/// The output caps the tiers write beside their models, any of which may be above the caller's.
+fn explicit_output_caps(target: &TierTarget) -> Vec<u64> {
+    match target {
+        TierTarget::Model(_) => Vec::new(),
+        TierTarget::Object { params, .. } => params.max_tokens.map(u64::from).into_iter().collect(),
+        TierTarget::Pool(entries) => entries.iter().flat_map(explicit_output_caps).collect(),
+    }
+}
+
 /// The smallest positive output limit the caller sent under any of its three names.
 fn callers_output_cap(body: &Value) -> Option<u64> {
     ["max_tokens", "max_completion_tokens", "max_output_tokens"]
@@ -695,6 +708,29 @@ impl SmartStrategy for ComplexityStrategy {
                 .await
                 .is_some_and(|found| found.group.accepts_images)
         })
+    }
+
+    fn output_allowance(
+        &self,
+        snapshot: &Snapshot,
+        principal: &Principal,
+        profile: &RouterProfileRow,
+    ) -> Option<u64> {
+        let Some(RouterProfileConfig::Complexity(cfg)) = &profile.config else {
+            return None;
+        };
+        let written = cfg.tiers.values().flat_map(explicit_output_caps);
+        let from_tier = (cfg.max_tokens_from_tier_model != MaxTokensFromTier::Off)
+            .then(|| {
+                self.candidate_groups(profile)
+                    .iter()
+                    .filter_map(|name| resolve_target(snapshot, principal, name))
+                    .filter_map(|resolved| output_ceiling(snapshot, principal, &resolved))
+                    .collect::<Vec<u64>>()
+            })
+            .into_iter()
+            .flatten();
+        written.chain(from_tier).max()
     }
 
     fn tier_params(&self, config: &RouterProfileConfig, tier: &str) -> TierParams {

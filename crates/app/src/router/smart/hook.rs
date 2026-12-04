@@ -109,6 +109,17 @@ pub trait SmartRouting: Send + Sync {
         router: &ModelGroupRow,
     ) -> Result<Vec<ModelGroupId>, SmartFailure>;
 
+    /// [`SmartStrategy::output_allowance`] of the router's strategy; `None` for a router that
+    /// never raises the caller's cap.
+    fn output_allowance(
+        &self,
+        _snapshot: &Snapshot,
+        _principal: &Principal,
+        _router: &ModelGroupRow,
+    ) -> Option<u64> {
+        None
+    }
+
     fn route<'a>(
         &'a self,
         request: SmartRequest<'a>,
@@ -298,6 +309,19 @@ pub trait SmartStrategy: Send + Sync {
     fn tier_params(&self, _config: &RouterProfileConfig, _tier: &str) -> TierParams {
         TierParams::default()
     }
+
+    /// The largest output cap a tier of this router may set on a request, which can be above the
+    /// one the caller asked for. The router's admission reserves for it, so a call the router
+    /// serves with a raised cap never settles past what was reserved. `None` when the router never
+    /// raises the cap.
+    fn output_allowance(
+        &self,
+        _snapshot: &Snapshot,
+        _principal: &Principal,
+        _profile: &RouterProfileRow,
+    ) -> Option<u64> {
+        None
+    }
 }
 
 /// The group `name` names for `principal`, when the principal may use it (§6.3 resolution, then
@@ -415,6 +439,16 @@ impl SmartRouting for SmartRuntime {
             return Err(SmartFailure::TargetForbidden);
         }
         Ok(groups)
+    }
+
+    fn output_allowance(
+        &self,
+        snapshot: &Snapshot,
+        principal: &Principal,
+        router: &ModelGroupRow,
+    ) -> Option<u64> {
+        let (strategy, profile, _) = self.strategy_of(snapshot, router)?;
+        strategy.output_allowance(snapshot, principal, profile)
     }
 
     fn route<'a>(
