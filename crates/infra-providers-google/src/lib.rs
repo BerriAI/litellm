@@ -6,6 +6,7 @@
 //! location addressing, the Google access token, and Claude through its `rawPredict` publisher
 //! path (`vertex`).
 
+pub mod agent_engine;
 pub mod audio;
 mod batches;
 pub mod embeddings;
@@ -716,7 +717,7 @@ pub(crate) fn messages_params(req: &messages::Request) -> Vec<String> {
     .collect()
 }
 
-/// Gemini with its endpoint families, and Vertex AI.
+/// Gemini with its endpoint families, Vertex AI and the Vertex AI Agent Engine.
 pub fn all(
     deps: GoogleDeps,
     native: GoogleNativeDeps,
@@ -726,6 +727,7 @@ pub fn all(
         gemini::GeminiAdapter::new(deps.clone())
             .ports()
             .join(GoogleAdapter::new(native).ports()),
+        agent_engine::AgentEngineAdapter::new(vertex::VertexAdapter::new(deps.clone())).ports(),
         vertex::VertexAdapter::new(deps).with_betas(betas).ports(),
     ]
 }

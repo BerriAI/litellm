@@ -42,19 +42,25 @@ const CHAT: &str = "/v1/chat/completions";
 const GROUP: &str = "chat-main";
 pub(crate) const DEFAULT_UPSTREAM_MODEL: &str = "mistral-small-latest";
 pub(crate) const UPSTREAM_KEY: &str = "sk-upstream-test-credential";
-const NATIVE_PROVIDERS: [&str; 30] = [
+const NATIVE_PROVIDERS: [&str; 36] = [
     "a2a",
+    "langgraph",
+    "langflow",
+    "databricks_agent",
     "ollama",
     "anthropic",
     "openai",
     "azure",
     "gemini",
     "vertex_ai",
+    "vertex_ai_agent_engine",
     "bedrock",
     "aws_polly",
     "aws_textract",
     "strands_decider",
+    "agentcore",
     "azure_ai",
+    "azure_ai_agents",
     "cohere",
     "petals",
     "replicate",

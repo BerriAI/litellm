@@ -965,6 +965,10 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 
 **状态（2026-11-21，已回写设计"Task 36 至 43"段）**：只实现 bedrock_mantle 的 Bearer chat（compat 纯配置 spec，设计 A.1 与台账随之改动）。azure_speech（SSML 的 XML 体）、azure_ai/doc-intelligence（异步作业形态）、azure_text 与 sagemaker_chat、sagemaker_nova（变体，别名无装配）、sagemaker（调用体由容器决定，无证据）、azure_ai/agents（归 P9）不实现。
 
+**[实现期回写 2026-12-04，用户裁定 2026-12-04：裁定 28 要求实现 azure_ai/agents]**：本批（agent-platforms lane）未完成 azure_ai/agents，台账行仍为 `not_implemented`。参考（`litellm/llms/azure_ai/agents/`）是 threads、messages、runs 的轮询流程，Azure AD token 的 scope 是 `https://ai.azure.com/.default`，而 `AzureAdSource` 现在只取 Cognitive Services scope，需要按 provider 选 scope 的令牌源改动；计费按 `agent_chat`（不报 token，按次）。
+
+**[实现期回写 2026-12-04，按 Python 参考，用户裁定 2026-12-04：裁定 28，azure_ai/agents 已实现]**：取代上一段。`crates/infra-providers-azure-ai/src/agents.rs` 的 `AzureAiAgentsAdapter`（provider id `azure_ai_agents`，`builtin_aliases` 别名 `azure_ai/agents`）按参考走 threads → messages（user 与 system 消息）→ runs → 每秒轮询一次、最多 60 次 → messages 列表的流程，每次调用带 `api-version`（默认 `2025-05-01`，部署参数 `api_version`），每次新建线程，客户端 `thread_id`/`assistant_id`/`agent_id`/`instructions` 按 `unsupported_params` 拒绝或丢弃。令牌源改动：`litellm_infra_providers_azure_ai::ad_scope(provider)` 只对 `azure_ai_agents` 返回 `https://ai.azure.com/.default`，`azure`/`azure_ai` 保持 Cognitive Services scope；`azure::ad_credentials(auth, scope)` 带 scope 参数，`AzureAdSource` 放行三者。AD token 只发往 https 的 Azure AI 主机，组织部署从不借用主机身份；计费按 `agent_chat`（不报 token，按次，缺按次价格时 `price_required` 在任何 scope 下拒绝）。台账行改为 implemented（live 例外待凭证）。用例：`tests/test_suite/suite/infra_providers/azure_ai_agents.rs`；过滤 `cargo test --release --test test_suite azure_ai_agents`。
+
 **Files:**
 - Create: `crates/infra-providers-aws/src/{bedrock_mantle.rs, sagemaker.rs}`、`crates/infra-providers-azure-ai/src/{agents.rs, doc_intelligence.rs}`、`crates/infra-providers-openai/src/{azure_speech.rs, azure_text.rs}`
 - Modify: 各 crate `lib.rs`
@@ -983,6 +987,10 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 ### Task 37: F2 Google、OCI 与 IBM 批（6 个）
 
 **状态（2026-11-21，已回写设计"Task 36 至 43"段）**：未实现。oci 与 watsonx 记为推迟（原生适配器，部分证据未确认，oci 需要 HTTP 签名适配器，watsonx 的 IAM 交换未确认），gdc、vertex_ai/agent_engine、vertex_ai_beta 不实现。
+
+**[实现期回写 2026-12-04，用户裁定 2026-12-04：裁定 28 要求实现 vertex_ai/agent_engine]**：本批（agent-platforms lane）未完成 vertex_ai/agent_engine，台账行仍为 `not_implemented`。参考（`litellm/llms/vertex_ai/agent_engine/`）是 `POST {regional}/v1beta1/projects/{p}/locations/{l}/reasoningEngines/{id}:streamQuery`、换行分隔 JSON 应答（`content.parts[].text`、`usage_metadata`），需要新 provider id 在 `GcpSource` 放行并复用 Vertex 的 token 主机钉定与组织部署无宿主身份规则；计费按 `agent_chat`（可能报 token）。
+
+**[实现期回写 2026-12-04，按 Python 参考，用户裁定 2026-12-04：裁定 28，vertex_ai/agent_engine 已实现]**：取代上一段。`crates/infra-providers-google/src/agent_engine.rs` 的 `AgentEngineAdapter`（provider id `vertex_ai_agent_engine`，别名 `vertex_ai/agent_engine`）包一个 `VertexAdapter`：先 `pinned` 钉定 Google 端点，engine id 只允许字母、数字、`-`、`_`，`POST .../reasoningEngines/{engine}:streamQuery`，体 `{"class_method":"stream_query","input":{"message","user_id":"litellm-user-<ulid>"}}`，不发 `session_id`；换行分隔 JSON 取最后一个有文本的事件（`content.parts[].text`，否则 `state_delta` 字符串），`error` 事件即失败，非 JSON 行为 malformed，`usage_metadata` 求和（含 thoughts）。`GcpSource` 放行该 provider，主机身份经该 provider 的 `host_credentials` 取得，组织部署从不借用。计费按 `agent_chat`（`TokenReports::Sometimes`：按次价格必需，token 价格必需，价格齐全时只在硬预算下拒绝）。台账行改为 implemented（live 例外待凭证）。用例：`tests/test_suite/suite/infra_providers/google/agent_engine.rs`；过滤 `cargo test --release --test test_suite agent_engine`。
 
 **Files:**
 - Create: `crates/infra-providers-google/src/{gdc.rs, agent_engine.rs}`、`crates/infra-providers-native/src/{oci.rs, watsonx.rs}`
@@ -1051,6 +1059,10 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 
 **状态（2026-11-21，已回写设计"Task 36 至 43"段）**：未实现。langgraph 与 langflow 响应与 SSE 事件未确认，microsoft_365_copilot 仅委托权限（沿用推迟），databricks_agent 无用量字段文档，agentcore 是 SigV4 与 MCP 工具调用，a2a 已于 2026-11-30 裁定并实现 chat（线上方法名 `message/send` 与 `message/stream`，`SendMessage` 只作网关 A2A 路由的入站别名）；桥接 `custom_llm_provider` 与 `model=a2a/<agent>` 入口仍待接（P9 Task 30 顺延项）。
 
+**[实现期回写 2026-12-04，按 Python 参考，用户裁定 2026-12-04：裁定 28，agent 平台作为 chat provider 实现]**：langgraph、langflow、databricks_agent（`crates/infra-providers-agents/src/platforms.rs`，一个 `PlatformAdapter` 按 `Platform` 分派，`AgentDeps` 取代 `A2aDeps` 并带 `prices`）与 agentcore（`crates/infra-providers-aws/src/agentcore.rs`）已交付，台账四行为 `implemented`，live 登记待凭证；microsoft_365_copilot 归另一条 lane（agent-user-auth）。与本任务原计划的差异：① 上游不报用量时不再按 `ContractEstimated` 估算，而是按一次请求计费（`Usage.requests = 1`，目录 `input_cost_per_request`），缺按次价格、或可能报 token 的平台缺 token 价格时准入在任何 scope 下拒绝（`price_required`，`crates/infra-providers-core/src/agent_chat.rs`，`crates/app/src/admission/mod.rs`）；② 流式请求向平台要完整答案（langgraph 用 `runs/wait` 而非 `runs/stream`），作为一个 chunk 转发，结算覆盖客户端读到的全部内容；③ agentcore 实现的是参考 `bedrock/chat/agentcore` 的 chat，search 端点不在裁定 28 范围；④ langgraph、langflow、databricks 的应答解析与选址移入 `litellm_protocol::agent_platforms`，与 P9 的 A2A 桥共用。用例：`tests/test_suite/suite/infra_providers/agent_platforms.rs`、`tests/test_suite/suite/infra_providers/bedrock/agentcore.rs`、`app::admission::e2e::a_missing_required_price_is_refused_without_a_hard_budget`；过滤 `cargo test --release --test test_suite agent_platforms`、`bedrock::agentcore`、`a_missing_required_price`。
+
+**[实现期回写 2026-12-04，按 Python 参考，用户裁定 2026-12-04：裁定 28，agentcore search 已实现，取代上段 ③]**：agentcore 同时提供 search 族（`FamilyPorts.search`），按参考 `bedrock/search/transformation.py` 向工具 `api_base` 的网关 MCP 地址发一次 `tools/call`（工具 `web-search-tool___WebSearch`，头 `MCP-Protocol-Version: 2025-03-26`，SigV4 服务 `bedrock-agentcore` 或工具密钥 Bearer）；`transport::Host::AgentCoreGateway` 只承认 `<id>.gateway.bedrock-agentcore.<region>.amazonaws.com`。单查询 ≤ 200 字符、`max_results` 1 到 25（缺省 10），其他一律发送前拒绝；计费由搜索调用方按目录搜索价每次查询计。另：`AwsSource` 原放行表缺 `strands_decider`，已改为 `litellm_infra_providers_aws::SIGNED_PROVIDERS`（与 `all()` 注册集合一致，用例 `every_adapter_of_the_aws_crate_takes_a_stored_aws_credential`）。用例追加于 `bedrock/agentcore.rs`；过滤 `bedrock::agentcore`、`p5_assembly`。
+
 **Files:**
 - Create: `crates/infra-providers-agents/{Cargo.toml, src/{lib.rs, langgraph.rs, langflow.rs, microsoft_365_copilot.rs, databricks_agent.rs, a2a.rs}}`、`crates/infra-providers-aws/src/agentcore.rs`
 - Modify: 根 `Cargo.toml`、`crates/infra-providers-aws/src/lib.rs`
@@ -1069,6 +1081,8 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 ### Task 41: G4 搜索批一（9 个，创建 `infra-providers-search`）
 
 **状态（2026-12-04 按台账核对，取代 2026-11-21 的原段）**：本任务 8 行里 5 行为 `implemented`，都是 compat 纯配置 spec 加 `json_search` 表：firecrawl、linkup、fastcrw、searchapi、searxng（GET 型已由引擎支持，searxng 另见 `p5_s2c.rs`）。仍为 `not_implemented` 的 3 行：google_pse（对新客户关闭，2027-01-01 终止，端点未确认）、duckduckgo（没有官方搜索 API）、bing_grounding（agent 工具，没有独立搜索端点）。dataforseo 也已实现（台账归在 Task 42，响应体内状态码在 `p5_s2c.rs` 有用例）。
+
+**[实现期回写 2026-12-04，用户裁定 2026-12-04：裁定 28]**：搜索族另新增 agentcore（AgentCore Gateway web-search 目标，见 Task 40 回写），不属本任务 8 行，台账归 agentcore 行；沿用本任务的搜索计费规则（目录无搜索价即准入拒绝，多查询与超上限数量拒绝，不夹紧）。
 
 **Files:**
 - Create: `crates/infra-providers-search/{Cargo.toml, src/{lib.rs, duckduckgo.rs, searxng.rs, searchapi.rs, google_pse.rs, bing_grounding.rs, dataforseo.rs, fastcrw.rs, firecrawl.rs, linkup.rs}}`

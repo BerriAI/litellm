@@ -51,6 +51,7 @@ use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 use url::Url;
 
+mod agentcore;
 mod decider;
 mod nova_sonic;
 mod p5_aws_services;

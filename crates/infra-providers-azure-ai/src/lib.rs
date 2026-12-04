@@ -36,6 +36,7 @@ use litellm_protocol::{chat, embeddings, images, messages, ocr, rerank, response
 use litellm_util::secret::SecretValue;
 use url::Url;
 
+pub mod agents;
 mod doc_intelligence;
 
 pub const PROVIDER_ID: &str = "azure_ai";
@@ -714,11 +715,24 @@ impl OcrProvider for AzureAiAdapter {
     }
 }
 
+/// The Azure AD scope of a token minted for a deployment of `provider`: the Agent Service's for
+/// `azure_ai_agents`, the Cognitive Services scope for every other Azure provider.
+pub fn ad_scope(provider: &str) -> &'static str {
+    if provider == agents::PROVIDER_ID {
+        agents::AD_SCOPE
+    } else {
+        COGNITIVE_SERVICES_SCOPE
+    }
+}
+
 pub fn all(
     deps: &CompatDeps,
     betas: Arc<dyn BetaPlacements>,
 ) -> Result<Vec<ProviderPorts>, BuildError> {
-    Ok(vec![AzureAiAdapter::new(deps)?.with_betas(betas).ports()])
+    Ok(vec![
+        AzureAiAdapter::new(deps)?.with_betas(betas).ports(),
+        agents::AzureAiAgentsAdapter::new(deps).ports(),
+    ])
 }
 
 impl DecisionsProvider for AzureAiAdapter {
