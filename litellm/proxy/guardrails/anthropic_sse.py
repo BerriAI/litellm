@@ -226,6 +226,7 @@ class _CallReplacement:
     denial: str
     dropped: frozenset[int]
     dropped_urls: frozenset[str]
+    drops_a_document: bool
     kept_tool_use_ids: frozenset[str]
     tool_use_left: bool
 
@@ -234,6 +235,11 @@ def _result_urls(block: Mapping[str, object]) -> Iterator[str]:
     content: Final = block.get("content")
     items: Final = as_object_list(content) or (content,)
     return (url for item in items if isinstance(url := (as_str_mapping(item) or {}).get("url"), str))
+
+
+def _holds_a_document(block: Mapping[str, object]) -> bool:
+    result: Final = as_str_mapping(block.get("content")) or {}
+    return (as_str_mapping(result.get("content")) or {}).get("type") == "document"
 
 
 def _call_replacement(
@@ -255,10 +261,13 @@ def _call_replacement(
     )
     dropped: Final = results.union(call_ids)
     kept: Final = tuple(block for index, block in started.items() if index not in dropped)
+    dropped_results: Final = tuple(started[index] for index in results)
+    kept_urls: Final = frozenset(chain.from_iterable(_result_urls(block) for block in kept))
     return _CallReplacement(
         denial="\n".join(replacement_texts[call_id] for call_id in call_ids.values()),
         dropped=dropped,
-        dropped_urls=frozenset(chain.from_iterable(_result_urls(started[index]) for index in results)),
+        dropped_urls=frozenset(chain.from_iterable(_result_urls(block) for block in dropped_results)) - kept_urls,
+        drops_a_document=any(_holds_a_document(block) for block in dropped_results),
         kept_tool_use_ids=frozenset(kept_id for block in kept if isinstance(kept_id := block.get("id"), str)),
         tool_use_left=any(block.get("type") == "tool_use" for block in kept),
     )
@@ -276,16 +285,19 @@ def _moved_index(index: int, dropped: frozenset[int]) -> int:
     return index - sum(1 for dropped_index in dropped if dropped_index < index)
 
 
-def _cites_a_dropped_result(event: Mapping[str, object], dropped_urls: frozenset[str]) -> bool:
+def _cites_a_dropped_result(event: Mapping[str, object], replacement: _CallReplacement) -> bool:
     delta: Final = as_str_mapping(event.get("delta")) or {}
-    url: Final = (as_str_mapping(delta.get("citation")) or {}).get("url")
-    return isinstance(url, str) and url in dropped_urls
+    citation: Final = as_str_mapping(delta.get("citation")) or {}
+    url: Final = citation.get("url")
+    if isinstance(url, str):
+        return url in replacement.dropped_urls
+    return replacement.drops_a_document and "document_index" in citation
 
 
 def _block_frame_with_calls_replaced(
     frame: AnthropicSseFrame, index: int, replacement: _CallReplacement
 ) -> Iterator[str]:
-    if index in replacement.dropped or _cites_a_dropped_result(frame.event, replacement.dropped_urls):
+    if index in replacement.dropped or _cites_a_dropped_result(frame.event, replacement):
         return
     new_index: Final = _moved_index(index, replacement.dropped)
     yield frame.raw if new_index == index else _sse_event({**frame.event, "index": new_index})
@@ -314,15 +326,43 @@ def _denial_block(index: int, denial: str) -> tuple[str, ...]:
     )
 
 
+def _denial_frames(
+    frames_as_read: Sequence[object], started: Mapping[int, Mapping[str, object]], replacement: _CallReplacement
+) -> tuple[str, ...]:
+    text_left_open: Final = next(
+        (
+            index
+            for index, block in anthropic_sse_unfinished_blocks(frames_as_read).items()
+            if block.get("type") == "text"
+        ),
+        None,
+    )
+    if text_left_open is not None:
+        return (
+            _block_delta(
+                _moved_index(text_left_open, replacement.dropped),
+                {"type": "text_delta", "text": f"\n\n{replacement.denial}"},
+            ),
+        )
+    kept_indexes: Final = (
+        _moved_index(index, replacement.dropped) for index in started if index not in replacement.dropped
+    )
+    return _denial_block(max(kept_indexes, default=-1) + 1, replacement.denial)
+
+
 def anthropic_sse_chunks_with_calls_replaced(
     source_chunks: Sequence[object], replacement_texts: Mapping[str, str]
 ) -> tuple[bytes, ...] | None:
     """The stream as its guardrail read it, without the tool calls ``replacement_texts`` names by id and with one
-    text block joining their texts after the content, where a non-streamed reply puts it.
+    text block joining their texts after the content, where a non-streamed reply puts it. When an upstream error cut
+    off a text block, the texts go at the end of that block instead, which stays open, so a client that retries a
+    stream with no finished block still does.
 
     Every other frame keeps every field the upstream sent, so the client still reads the upstream message id, usage,
     null keys, each call's ``caller`` and block types assembly has no slot for. A removed server tool call's result
-    block and every citation of it go with it, the blocks after it move up, ``message_delta`` keeps only the verdicts
+    block goes with it, and so does every citation of a page no kept result holds, or of a document by its index
+    when the result held a fetched document, since the indexes no longer match. The blocks after it move up,
+    ``message_delta`` keeps only the verdicts
     on calls the client still gets, and a ``tool_use`` stop reason becomes ``end_turn`` once no ``tool_use`` block is
     left. None when some named call is not in the stream or some client would read the result differently from the
     guardrail.
@@ -336,13 +376,10 @@ def anthropic_sse_chunks_with_calls_replaced(
     content_end: Final = next(
         (position for position, frame in enumerate(frames) if _ends_the_content(frame)), len(frames)
     )
-    kept_indexes: Final = (
-        _moved_index(index, replacement.dropped) for index in started if index not in replacement.dropped
-    )
     replaced: Final = anthropic_sse_chunks_of_events(
         (
             *chain.from_iterable(_frame_with_calls_replaced(frame, replacement) for frame in frames[:content_end]),
-            *_denial_block(max(kept_indexes, default=-1) + 1, replacement.denial),
+            *_denial_frames(frames_as_read, started, replacement),
             *chain.from_iterable(_frame_with_calls_replaced(frame, replacement) for frame in frames[content_end:]),
         )
     )
