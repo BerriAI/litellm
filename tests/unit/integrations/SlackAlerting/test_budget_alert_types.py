@@ -5,6 +5,7 @@ import pytest
 from litellm.integrations.SlackAlerting.budget_alert_types import (
     ProjectBudgetAlert,
     SoftBudgetAlert,
+    TeamBudgetAlert,
     TokenBudgetAlert,
 )
 from litellm.proxy._types import CallInfo, Litellm_EntityType
@@ -75,6 +76,13 @@ class TestSoftBudgetAlert:
         team: Final = CallInfo(spend=1.0, team_id=team_id, event_group=Litellm_EntityType.TEAM)
 
         assert alert.get_id(team) != alert.get_id(colliding)
+
+    def test_team_over_max_budget_dedupes_soft_and_max_alerts_on_one_id(self) -> None:
+        team: Final = CallInfo(
+            spend=12.0, max_budget=10.0, soft_budget=5.0, team_id="team_456", event_group=Litellm_EntityType.TEAM
+        )
+
+        assert SoftBudgetAlert().get_id(team) == TeamBudgetAlert().get_id(team)
 
     def test_get_id_returns_default_id_for_team_event_group_without_team_id(self):
         alert = SoftBudgetAlert()
