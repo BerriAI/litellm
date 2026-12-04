@@ -1223,6 +1223,28 @@ async def test_update_project_copies_a_budget_row_that_something_else_uses(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stored_limits",
+    [[], [{"budget_duration": "1d", "max_budget": 5.0, "reset_at": "2026-01-02T00:00:00+00:00"}]],
+    ids=["no windows", "one window"],
+)
+async def test_update_project_copies_a_shared_budget_row_whose_budget_limits_is_a_list(
+    monkeypatch: pytest.MonkeyPatch, stored_limits: list[dict[str, object]]
+) -> None:
+    from prisma import Json
+
+    mock_prisma = _shared_budget_mocks(monkeypatch, other_holders=True, named_outside_relations=False)
+    mock_prisma.db.litellm_budgettable.find_unique.return_value["budget_limits"] = stored_limits
+
+    await _run_project_update("project-shared-budget", max_budget=9)
+
+    written: Final = mock_prisma.db.litellm_budgettable.create.await_args.kwargs["data"]["budget_limits"]
+    assert isinstance(written, Json)
+    assert written.data == stored_limits
+    assert _written_project_data(mock_prisma)["budget_id"] == "budget-own"
+
+
+@pytest.mark.asyncio
 async def test_update_project_keeps_the_shared_budget_row_when_the_edit_changes_nothing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
