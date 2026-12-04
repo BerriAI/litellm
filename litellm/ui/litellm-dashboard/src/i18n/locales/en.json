@@ -2565,8 +2565,8 @@
         "enablePromptCaching": "Enable Prompt Caching",
         "enablePromptCachingHint": "Automatically add prompt caching breakpoints (cache_control markers) to requests made with this key, cutting input cost on repeated prompts. Applies to Anthropic and Bedrock Claude models; requests that already set their own cache_control markers are left untouched.",
         "maxParallelRequests": "Max Parallel Requests",
-        "modelTpmLimit": "Model TPM Limit",
-        "modelRpmLimit": "Model RPM Limit",
+        "perModelRateLimits": "Per-Model Rate Limits",
+        "perModelRateLimitsHint": "Set TPM and RPM limits for individual models on this key. A model without a row here only has the key-level limits.",
         "estimatedOutputTokens": "Estimated Output Tokens",
         "estimatedOutputTokensPerModel": "Estimated Output Tokens Per Model",
         "perTagRateLimits": "Per-Tag Rate Limits",
@@ -3060,6 +3060,9 @@
       "ownership": "Key Ownership",
       "details": "Key Details",
       "optional": "Optional Settings",
+      "budget": "Budget Settings",
+      "rateLimit": "Rate Limit Settings",
+      "advancedBudget": "Advanced Budget Settings",
       "mcp": "MCP Settings",
       "agent": "Agent Settings",
       "skill": "Skill Settings",
@@ -3186,6 +3189,10 @@
       "tooltip": "Daily token budget for batch submissions (/v1/batches). When set, batch input files are charged against this 24h window instead of the key's TPM/RPM limits. Online requests keep using TPM/RPM.",
       "help": "TPD cannot exceed team TPD limit: {{limit}}",
       "ceiling": "TPD limit cannot exceed team TPD limit: {{limit}}"
+    },
+    "modelRateLimits": {
+      "label": "Per-Model Rate Limits",
+      "tooltip": "Set TPM and RPM limits for individual models on this key. A model without a row here only has the key-level limits."
     },
     "tagRateLimits": {
       "label": "Per-Tag Rate Limits",
@@ -3356,7 +3363,7 @@
         },
         "weekly": {
           "label": "Weekly",
-          "resetHint": "Resets every Sunday at midnight UTC"
+          "resetHint": "Resets every Monday at midnight UTC"
         },
         "monthly": {
           "label": "Monthly",
@@ -3380,6 +3387,16 @@
       "rpmPlaceholder": "RPM",
       "removeTagLimit": "Remove tag limit",
       "addTagLimit": "+ Add Tag Limit"
+    },
+    "modelRateLimitEditor": {
+      "model": "Model",
+      "modelPlaceholder": "Select model",
+      "tpmLimit": "Model TPM limit",
+      "tpmPlaceholder": "TPM",
+      "rpmLimit": "Model RPM limit",
+      "rpmPlaceholder": "RPM",
+      "removeModelLimit": "Remove model limit",
+      "addModelLimit": "Add Model Limit"
     }
   },
   "permissions": {
@@ -3805,7 +3822,7 @@
     },
     "panel": {
       "title": "Budgets",
-      "description": "Spend, TPM and RPM limits you can assign to customers.",
+      "description": "Spend, TPM and RPM limits you can assign to keys, customers, organizations, projects and tags.",
       "createButton": "Create Budget",
       "tabs": {
         "budgets": "Budgets",
@@ -3826,11 +3843,24 @@
         "tpd": "TPD (batch)"
       },
       "examples": {
-        "intro": "How to use budget id",
+        "intro": "How to assign a budget, using its budget id",
         "tabs": {
-          "assignBudget": "Assign Budget to Customer",
-          "curl": "Test it (Curl)",
-          "openaiSdk": "Test it (OpenAI SDK)"
+          "key": "Keys",
+          "customer": "Customers",
+          "organization": "Organizations",
+          "project": "Projects",
+          "tag": "Tags"
+        },
+        "existing": {
+          "key": "Assign the budget to an existing key",
+          "customer": "Assign the budget to an existing customer"
+        },
+        "create": {
+          "key": "Or assign it when you create a key",
+          "customer": "Or assign it when you create a customer",
+          "organization": "Assign the budget when you create an organization",
+          "project": "Assign the budget when you create a project",
+          "tag": "Assign the budget when you create a tag"
         }
       }
     },
@@ -3844,7 +3874,7 @@
       "searchPlaceholder": "Search by budget ID…",
       "emptyState": {
         "title": "No budgets yet",
-        "description": "Create a budget to set spend, TPM and RPM limits for customers.",
+        "description": "Create a budget to set spend, TPM and RPM limits for keys, customers, organizations, projects and tags.",
         "noMatchTitle": "No matching budgets",
         "noMatchDescription": "No budget matches your search or filters."
       },
@@ -16001,10 +16031,6 @@
       "view": "View user record"
     },
     "clientPanel": {
-      "allAITools": "All AI tools",
-      "toolMemberFilter": "Showing {{tool}} usage for {{member}} in {{team}}",
-      "toolTeamFilter": "Showing {{tool}} usage in {{team}}",
-      "clearFilters": "Clear filters",
       "tokenBreakdown": {
         "unavailable": "Unavailable",
         "cacheReads": "Cache reads",
@@ -16205,8 +16231,6 @@
         "claudeUnspecified": "Client not identified",
         "codex": "OpenAI's coding agent",
         "opencode": "Open-source terminal coding agent",
-        "antigravity": "Google's agentic development platform",
-        "geminiCli": "Google's terminal coding agent",
         "cursor": "AI code editor",
         "copilot": "GitHub's coding assistant",
         "hermes": "Open-source agent",
@@ -17739,48 +17763,6 @@
       },
       "empty": "No permissions available"
     },
-    "aiToolBudgets": {
-      "title": "Per AI tool limits",
-      "column": "AI tools",
-      "viewDetails": "View AI tool spend and limits",
-      "setLimits": "Set limits",
-      "addLimit": "Add limit",
-      "emptyDescription": "Limit spend per AI tool, like {{tool1}}, {{tool2}} or {{tool3}}.",
-      "description": "Set a spend limit and optional reset period for each tool.",
-      "teamDescription": "Set shared tool limits and default limits for team members.",
-      "resetPeriod": "Reset period",
-      "lifetime": "Never",
-      "period1d": "Daily",
-      "period7d": "Weekly",
-      "period30d": "Monthly",
-      "resetsAt": "Resets {{date}}",
-      "teamDefault": "Team default",
-      "override": "Member override",
-      "memberDefaultLimit": "Default per member (USD)",
-      "memberDefaultSummary": "{{limit}} default per member",
-      "balance": "{{spend}} of {{limit}}",
-      "withoutLimit": "{{spend}} spent · No limit",
-      "atLimit": "At limit",
-      "nearLimit": "Near limit",
-      "limit": "Limit (USD)",
-      "limitFor": "{{tool}} limit (USD)",
-      "unlimited": "No limit",
-      "set": "Set limit",
-      "setFor": "Set {{tool}} limit",
-      "edit": "Edit limit",
-      "editFor": "Edit {{tool}} limit",
-      "cancel": "Cancel",
-      "save": "Save",
-      "saveFor": "Save {{tool}} limit",
-      "saved": "AI tool budget saved",
-      "saveError": "Could not save the AI tool budget. Please try again.",
-      "moreTools": "Tools with no spend or limit",
-      "allToolsUsage": "View usage for all AI tools",
-      "viewUsage": "View usage",
-      "clientUsage": "View usage for {{tool}}",
-      "loadError": "Could not load AI tool budgets.",
-      "loading": "Loading AI tool budgets…"
-    },
     "memberTab": {
       "rolledOver": "${{amount}} carried over",
       "budgetSource": {
@@ -17883,6 +17865,61 @@
         "title": "Model Scope",
         "tooltip": "Models you can access within this team.",
         "allTeamModels": "All Team Models"
+      }
+    },
+    "bulkAddMembers": {
+      "open": "Bulk add members",
+      "title": "Add many members to this team",
+      "description": "Paste email addresses or upload a CSV. Everyone in the list gets the same role and budget, and anyone without an account gets one created. Long lists are added 50 at a time.",
+      "cancel": "Cancel",
+      "add_one": "Add {{count}} member",
+      "add_other": "Add {{count}} members",
+      "adding": "Adding members, {{processed}} of {{total}} done",
+      "preview_one": "{{count}} member will be added",
+      "preview_other": "{{count}} members will be added",
+      "overLimit": "At most {{limit}} members can be added at once. Split the list and add it in parts.",
+      "skippedTitle_one": "{{count}} entry will be skipped",
+      "skippedTitle_other": "{{count}} entries will be skipped",
+      "skipReason": {
+        "invalid": "not a valid email address",
+        "duplicate": "listed more than once",
+        "existing": "already a member of this team"
+      },
+      "roles": {
+        "user": "User",
+        "admin": "Admin"
+      },
+      "fields": {
+        "emails": {
+          "label": "Email addresses",
+          "description": "One per line, or separated by commas. A pasted CSV with an email column also works."
+        },
+        "file": {
+          "label": "Or upload a CSV file"
+        },
+        "role": {
+          "label": "Role for everyone in the list"
+        },
+        "budget": {
+          "label": "Member budget (USD)",
+          "description": "Leave empty to use the team's default member budget.",
+          "invalid": "Enter a number that is 0 or more."
+        }
+      },
+      "results": {
+        "summary": "{{added}} added, {{existing}} already a member",
+        "added": "Added",
+        "existing": "Already a member",
+        "failed": "Not added",
+        "failedTitle_one": "{{count}} member was not added",
+        "failedTitle_other": "{{count}} members were not added",
+        "failedDescription": "Go back to the list to try again. Members who were added are skipped the next time.",
+        "back": "Back to the list",
+        "done": "Done",
+        "columns": {
+          "email": "Email",
+          "result": "Result"
+        }
       }
     },
     "bulkGenerateKeys": {

@@ -83,8 +83,12 @@ fn without_stores(inference: Inference) -> AppState {
         gateway_requests: None,
         gateway_requests_flush: None,
         flushes: litellm_gateway::FlushSupervisor::default(),
-        metrics: litellm_gateway::Metrics::new(&|_: &str| None::<String>, &Environment::default())
-            .unwrap(),
+        metrics: litellm_gateway::Metrics::new(
+            &|_: &str| None::<String>,
+            &Environment::default(),
+            &Config::default(),
+        )
+        .unwrap(),
         mcp_servers: litellm_gateway::McpServers::default(),
     }
 }
@@ -345,6 +349,107 @@ fn routing_headers(response: &axum::response::Response) -> Vec<(&str, &str)> {
         .filter(|(name, _)| ROUTING_HEADERS.contains(&name.as_str()))
         .map(|(name, value)| (name.as_str(), value.to_str().unwrap()))
         .collect()
+}
+
+#[rstest]
+#[case::none_sent(vec![], None)]
+#[case::one_sent(vec!["client-call".into()], Some("client-call".into()))]
+#[case::one_too_long_to_keep(vec!["a".repeat(257)], Some("a".repeat(257)))]
+#[case::repeated(vec!["first".into(), "last".into()], Some("last".into()))]
+#[tokio::test]
+async fn a_forwarded_call_id_is_the_last_one_the_client_sent(
+    #[case] sent: Vec<String>,
+    #[case] forwarded: Option<String>,
+) {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(served_message())
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let config = format!(
+        "model_list:\n{}general_settings:\n  master_key: gateway-key\n  forward_client_headers_to_llm_api: true\n",
+        deployment("primary", "primary-1", &upstream),
+    );
+    let mut request = messages_request(
+        &json!({"model": "primary", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]}),
+    );
+    sent.iter().for_each(|call_id| {
+        request
+            .headers_mut()
+            .append("x-litellm-call-id", call_id.parse().unwrap());
+    });
+
+    let response = app(&config).await.oneshot(request).await.unwrap();
+
+    assert_eq!(response.status().as_u16(), 200);
+    let received = &upstream.received_requests().await.unwrap()[0];
+    assert_eq!(
+        received
+            .headers
+            .get_all("x-litellm-call-id")
+            .iter()
+            .map(|value| value.to_str().unwrap().to_owned())
+            .collect::<Vec<_>>(),
+        Vec::from_iter(forwarded)
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_fallback_sends_the_client_headers_beside_its_own_deployments_key() {
+    let (failing, healthy) = (MockServer::start().await, MockServer::start().await);
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(400).set_body_json(json!({"error": {"message": "refused"}})),
+        )
+        .expect(1)
+        .mount(&failing)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(served_message())
+        .expect(1)
+        .mount(&healthy)
+        .await;
+    let deployment = |name: &str, upstream: &MockServer| {
+        format!(
+            "  - model_name: {name}\n    litellm_params:\n      model: anthropic/claude-unlisted-9\n      api_base: {}\n      api_key: {name}-key\n",
+            upstream.uri()
+        )
+    };
+    let config = format!(
+        "model_list:\n{}{}router_settings:\n  fallbacks:\n    - primary: [backup]\ngeneral_settings:\n  master_key: gateway-key\n  forward_client_headers_to_llm_api: true\n",
+        deployment("primary", &failing),
+        deployment("backup", &healthy),
+    );
+    let mut request = messages_request(
+        &json!({"model": "primary", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]}),
+    );
+    request
+        .headers_mut()
+        .insert("x-app", "cli".parse().unwrap());
+
+    let response = app(&config).await.oneshot(request).await.unwrap();
+
+    assert_eq!(response.status().as_u16(), 200);
+    let (failed, served) = (
+        &failing.received_requests().await.unwrap()[0],
+        &healthy.received_requests().await.unwrap()[0],
+    );
+    let keys_and_app = |sent: &wiremock::Request| {
+        ["x-api-key", "x-app"].map(|name| {
+            sent.headers
+                .get(name)
+                .map(|value| value.to_str().unwrap().to_owned())
+        })
+    };
+    assert_eq!(
+        [keys_and_app(failed), keys_and_app(served)],
+        [
+            [Some("primary-key".to_owned()), Some("cli".to_owned())],
+            [Some("backup-key".to_owned()), Some("cli".to_owned())],
+        ]
+    );
 }
 
 #[rstest]

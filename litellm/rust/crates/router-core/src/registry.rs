@@ -340,17 +340,28 @@ impl Deployment {
     /// the model catalog knows, which the host decides by): `tpm` or `rpm`, `itpm` or `otpm`, on
     /// the entry itself, in `litellm_params` or in `model_info`.
     pub fn tracks_usage(&self) -> bool {
-        let declared = |section: &Map<String, Value>| {
-            ["tpm", "rpm", "itpm", "otpm"]
-                .iter()
-                .any(|key| section.get(*key).is_some_and(|limit| !limit.is_null()))
-        };
         self.params.tpm.is_some()
             || self.params.rpm.is_some()
-            || self.params.itpm.is_some()
+            || self.declares_any_key(&["tpm", "rpm"])
+            || self.has_io_token_limits()
+    }
+
+    /// `deployment_has_io_token_limits`: `itpm` or `otpm` on the entry itself, in `litellm_params`
+    /// or in `model_info`.
+    pub fn has_io_token_limits(&self) -> bool {
+        self.params.itpm.is_some()
             || self.params.otpm.is_some()
-            || declared(&self.extra)
-            || declared(&self.model_info.raw)
+            || self.declares_any_key(&["itpm", "otpm"])
+    }
+
+    /// Whether the entry itself or its `model_info` sets one of `keys` to a value.
+    fn declares_any_key(&self, keys: &[&str]) -> bool {
+        [&self.extra, &self.model_info.raw]
+            .into_iter()
+            .any(|section| {
+                keys.iter()
+                    .any(|key| section.get(*key).is_some_and(|limit| !limit.is_null()))
+            })
     }
 }
 
@@ -1217,20 +1228,25 @@ fn pattern_specificity(pattern: &str) -> (usize, usize) {
     (regex.chars().count(), complexity)
 }
 
-/// `*` matches any run of characters, as the pattern router's `(.*)` does under `re.match`:
-/// anchored at the start only, so the name may run on past the pattern's last literal.
+/// `*` matches any run of characters before `\n`, as the pattern router's `(.*)` does under
+/// `re.match`: anchored at the start only, so the name may run on past the pattern's last literal.
+/// Each `*` can be matched greedily at its earliest valid occurrence because any later start that
+/// also reaches a suffix would allow the earlier occurrence to bridge into the same suffix without
+/// crossing `\n`, so existence requires no backtracking.
 fn wildcard_matches(pattern: &str, name: &str) -> bool {
     let mut parts = pattern.split('*');
     let first = parts.next().unwrap_or_default();
     let Some(mut rest) = name.strip_prefix(first) else {
         return false;
     };
-    let parts: Vec<&str> = parts.collect();
     for part in parts {
-        match rest.find(part) {
-            Some(at) => rest = &rest[at + part.len()..],
-            None => return false,
+        let Some(at) = rest.find(part) else {
+            return false;
+        };
+        if rest[..at].contains('\n') {
+            return false;
         }
+        rest = &rest[at + part.len()..];
     }
     true
 }
@@ -1661,6 +1677,58 @@ mod tests {
         assert_eq!(
             (next.version(), ids),
             (1, vec!["2".to_owned(), "1".to_owned()])
+        );
+    }
+
+    #[rstest]
+    #[case::matches_before_lf("openai/*", "openai/gpt-4o\nfoo", true)]
+    #[case::cannot_cross_lf("*-mini", "a\nb-mini", false)]
+    #[case::allows_cr_without_lf("*-mini", "a\rb-mini", true)]
+    fn wildcard_resolve_respects_newline_boundaries(
+        #[case] pattern: &str,
+        #[case] request: &str,
+        #[case] expected_match: bool,
+    ) {
+        let registry = Registry::build(
+            vec![spec(
+                pattern,
+                json!({"model": "openai/*"}),
+                json!({"id": "w"}),
+            )],
+            BTreeMap::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            registry.resolve(request, ResolveScope::default()).is_some(),
+            expected_match
+        );
+    }
+
+    #[rstest]
+    fn wildcard_resolve_rejects_backtracking_inputs_without_stalling() {
+        let pattern = "p/*/*/*/*/*/*/*/*/*/*/mini";
+        let registry = Registry::build(
+            vec![spec(
+                pattern,
+                json!({"model": "openai/*"}),
+                json!({"id": "w"}),
+            )],
+            BTreeMap::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        let nonmatching = format!("p/{}x", "/".repeat(80));
+        assert!(
+            registry
+                .resolve(&nonmatching, ResolveScope::default())
+                .is_none()
+        );
+        let matching = format!("p/{}mini", "/".repeat(80));
+        assert!(
+            registry
+                .resolve(&matching, ResolveScope::default())
+                .is_some()
         );
     }
 }

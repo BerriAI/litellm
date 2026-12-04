@@ -1299,9 +1299,9 @@ async def test_async_data_generator_yields_sse_chunks_and_done(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("provider_chunks", "released"), [(0, True), (1, False)], ids=["before_output", "after_output"])
-async def test_async_data_generator_refunds_the_reservation_only_when_the_client_leaves_before_provider_output(
-    monkeypatch: pytest.MonkeyPatch, provider_chunks: int, released: bool
+@pytest.mark.parametrize("provider_chunks", [0, 1], ids=["before_output", "after_output"])
+async def test_async_data_generator_refunds_the_reservation_when_the_client_leaves_and_nothing_bills_the_stream(
+    monkeypatch: pytest.MonkeyPatch, provider_chunks: int
 ) -> None:
     _patch_logging_flags(monkeypatch)
     waiting_on_provider: Final = asyncio.Event()
@@ -1326,7 +1326,7 @@ async def test_async_data_generator_refunds_the_reservation_only_when_the_client
         await next_frame
 
     assert auth.budget_reservation is not None
-    assert (auth.budget_reservation.get("finalized") is True) is released
+    assert auth.budget_reservation.get("finalized") is True
 
 
 class _PartialBillingRecorder(CustomLogger):
