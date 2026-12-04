@@ -52,6 +52,7 @@ from litellm.litellm_core_utils.core_helpers import (
     drops_unsupported_params,
     qualify_provider_stripped_model,
 )
+from litellm.litellm_core_utils.fallback_utils import uses_fallbacks
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.litellm_core_utils.model_param_helper import peek_reasoning_summary_aliases
 from litellm.litellm_core_utils.reasoning_effort_capability import (
@@ -427,14 +428,10 @@ def _web_search_options_pass_the_param_check(
     return "web_search_options" in supported
 
 
-def _hands_each_fallback_attempt_its_own_hook_run(kwargs: Mapping[str, object]) -> bool:
-    return kwargs.get("fallbacks") is not None
-
-
 def _searches_through_web_search_options_on_the_responses_api(
     kwargs: Mapping[str, object], tools: Sequence[Mapping[str, object]], custom_llm_provider: str
 ) -> bool:
-    if _hands_each_fallback_attempt_its_own_hook_run(kwargs):
+    if uses_fallbacks(kwargs):
         return False
     model: Final = _optional_str(kwargs.get("model"))
     if (

@@ -1889,7 +1889,9 @@ _ASKS_FOR_A_WEB_SEARCH: Final = pytest.mark.parametrize(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("loops_allowed", [1, 2])
 @pytest.mark.parametrize(
-    "sdk_fallbacks", [{}, {"fallbacks": [ANTHROPIC_FALLBACK]}], ids=["no fallbacks", "sdk fallbacks"]
+    "sdk_fallbacks",
+    [{}, {"fallbacks": []}, {"fallbacks": [ANTHROPIC_FALLBACK]}],
+    ids=["no fallbacks", "empty sdk fallbacks", "sdk fallbacks"],
 )
 @_ASKS_FOR_A_WEB_SEARCH
 async def test_responses_pinned_openai_chat_completion_bills_every_search_round_it_served(
@@ -2428,12 +2430,17 @@ async def test_responses_pinned_openai_chat_completion_runs_the_search_its_web_s
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("set_globally", [False, True], ids=["per-call fallbacks", "litellm.model_fallbacks"])
 async def test_sdk_fallback_to_a_provider_without_interception_is_never_offered_the_internal_search_tool(
+    set_globally: bool,
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
     fresh_http_clients: None,
 ):
     monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])])
+    if set_globally:
+        monkeypatch.setattr(litellm, "model_fallbacks", [ANTHROPIC_FALLBACK])
+    per_call_fallbacks: Final = {} if set_globally else {"fallbacks": [ANTHROPIC_FALLBACK]}
     respx_mock.post(f"{OPENAI_COMPATIBLE_API_BASE}/responses").mock(
         return_value=httpx.Response(401, json={"error": {"message": "Incorrect API key", "code": "invalid_api_key"}})
     )
@@ -2460,7 +2467,7 @@ async def test_sdk_fallback_to_a_provider_without_interception_is_never_offered_
         allowed_openai_params=["web_search_options"],
         api_key="sk-test",
         api_base=OPENAI_COMPATIBLE_API_BASE,
-        fallbacks=[ANTHROPIC_FALLBACK],
+        **per_call_fallbacks,
     )
 
     assert INTERNAL_TOOL_NAME not in offered_tool_names(json.loads(fallback_route.calls[0].request.content))
