@@ -187,6 +187,17 @@ mod tests {
     }
 
     #[test]
+    fn empty_options_are_not_sent_at_startup() {
+        let options = Endpoint {
+            options: vec![],
+            ..endpoint()
+        }
+        .connect_options();
+
+        assert_eq!(options.get_options(), None);
+    }
+
+    #[test]
     fn connects_through_a_unix_socket_directory() {
         let options = Endpoint {
             socket: Some(PathBuf::from("/cloudsql/project:region:instance")),
