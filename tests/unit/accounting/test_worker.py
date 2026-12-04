@@ -465,6 +465,21 @@ async def test_a_split_that_runs_out_of_time_leaves_the_untried_teams_due_at_the
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("retried", [0, 8], ids=["new", "retried"])
+async def test_a_held_team_tried_first_does_not_use_up_the_split_time_of_the_teams_after_it(retried: int) -> None:
+    ledger: Final = _TeamLedger("held", _lock_timeout(), "held-1", "free-1", retried=retried)
+    ticks: Final = chain((0.0, 0.0), repeat(10.0))
+    repository: Final = AccountingDeliveryRepository(_database_over(ledger), clock=lambda: next(ticks))
+
+    result: Final = await repository.apply_pending(_lock_teams, retry_batch_size=2, lock_group=_team_of)
+
+    assert (result.applied, result.deferred, result.failed) == (1, 1, 0)
+    assert ledger.pending == {"held-1"}
+    assert ledger.deferred == {"held-1"}
+    assert ledger.attempts == {}
+
+
+@pytest.mark.asyncio
 async def test_a_connection_lost_partway_through_a_split_keeps_the_teams_that_already_committed() -> None:
     ledger: Final = _TeamLedger("held", _lock_timeout(), "free-1", "held-1", lost_team="held")
     repository: Final = AccountingDeliveryRepository(_database_over(ledger))

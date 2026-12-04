@@ -338,14 +338,18 @@ class AccountingDeliveryRepository:
     async def _apply_groups(
         self, groups: tuple[tuple[_Claim, ...], ...], apply: _Apply[_Applied], max_attempts: int
     ) -> AsyncIterator[DeliveryBatchResult[_Applied]]:
-        deadline: Final = self._clock() + _SPLIT_SECONDS
+        started: Final = self._clock()
         contended = 0  # rebind-ok: a lock wider than one group would cost every remaining group another lock wait
+        waited = 0.0  # rebind-ok: a held team's lock wait must not use up the time the free teams get
         for group in groups:
-            if contended >= _CONTENDED_GROUP_LIMIT or self._clock() >= deadline:
+            now = self._clock()
+            if contended >= _CONTENDED_GROUP_LIMIT or now - started - waited >= _SPLIT_SECONDS:
                 yield DeliveryBatchResult(deferred=len(group), error=_SPLIT_LIMIT_REACHED)
                 continue
             result = await self._apply_group(group, apply, max_attempts)
-            contended += int(result.deferred > 0)
+            if result.deferred:
+                contended += 1
+                waited += self._clock() - now
             yield result
 
     async def _apply_group(
