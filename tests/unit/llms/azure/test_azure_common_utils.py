@@ -3510,6 +3510,28 @@ async def test_azure_streamed_chat_with_an_empty_max_retries_streams_the_answer(
     assert route.call_count == 1
 
 
+@pytest.mark.parametrize("max_retries", ["abc", "2.5", "3.0", "²"], ids=["word", "fraction", "decimal", "superscript"])
+def test_azure_image_generation_with_an_unreadable_max_retries_still_draws_the_image(
+    max_retries: str, no_azure_api_key, respx_mock
+):
+    api_base: Final = "https://unreadable-retries.openai.azure.com"
+    route: Final = respx_mock.post(url__startswith=api_base).respond(
+        200, json={"created": 1, "data": [{"b64_json": "aGk="}]}
+    )
+
+    response: Final = litellm.image_generation(
+        model="azure/gpt-image-1",
+        prompt="a red dot",
+        api_base=api_base,
+        api_version=_SHARED_KEY_FILES_API_VERSION,
+        api_key="image-key",
+        max_retries=max_retries,
+    )
+
+    assert response.data[0].b64_json == "aGk="
+    assert route.call_count == 1
+
+
 @pytest.mark.parametrize("max_retries", ["", "  ", "3", -1], ids=["empty", "blank", "string", "negative"])
 def test_azure_assistants_list_with_any_max_retries_returns_the_assistants(
     max_retries: str | int, no_azure_api_key, respx_mock
