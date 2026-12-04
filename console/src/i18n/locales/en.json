@@ -662,5 +662,13 @@
   "widgets.column_provider": "Provider",
   "widgets.column_connected": "Connected",
   "widgets.column_github_login": "GitHub login",
-  "widgets.column_connected_at": "Connected at"
+  "widgets.column_connected_at": "Connected at",
+  "widgets.evaluation_settings": "Guardrail evaluation settings",
+  "widgets.evaluation_settings_hint": "Kept in this browser only. Nothing here is sent to the gateway.",
+  "widgets.evaluation_settings_prompt": "Evaluation prompt",
+  "widgets.evaluation_settings_reset_prompt": "Reset the prompt",
+  "widgets.evaluation_settings_schema": "Response schema (response_format: json_schema)",
+  "widgets.evaluation_settings_model": "Judge model",
+  "widgets.evaluation_settings_saved": "Saved in this browser.",
+  "widgets.evaluation_settings_refused": "The browser refused to keep the settings. They last for this page only."
 }
