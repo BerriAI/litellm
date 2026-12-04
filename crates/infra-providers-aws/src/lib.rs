@@ -30,6 +30,7 @@ mod s3;
 mod sagemaker_chat;
 pub mod sigv4;
 mod textract;
+mod transcription;
 mod transport;
 
 use std::collections::BTreeSet;
@@ -45,13 +46,14 @@ pub use litellm_infra_providers_core::adapter::BuildError;
 use litellm_infra_providers_core::adapter::CompatAdapter;
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::provider::{
-    BatchesProvider, BetaPlacements, Call, CallResult, Capabilities, ChatProvider,
+    AudioProvider, BatchesProvider, BetaPlacements, Call, CallResult, Capabilities, ChatProvider,
     CountTokensProvider, DeploymentView, FamilyPorts, FilesProvider, ImagesProvider,
     MessagesProvider, NoBetaPlacements, ParamMatrix, PriceLookup, Protocol, ProtocolSet, Provider,
     ProviderId, ProviderPorts, RerankProvider, ResolvedCredentials, ResponsesProvider,
-    UpstreamError, signature_family, upstream_model_of,
+    UnaryResult, Upload, UpstreamError, signature_family, upstream_model_of,
 };
-use litellm_protocol::{chat, messages};
+use litellm_ports::provider::Outcome;
+use litellm_protocol::{audio, chat, messages};
 use litellm_util::secret::SecretValue;
 
 use crate::sigv4::SigV4Signer;
@@ -143,6 +145,7 @@ impl BedrockAdapter {
                 files: Some(Arc::clone(&adapter) as Arc<dyn FilesProvider>),
                 batches: Some(Arc::clone(&adapter) as Arc<dyn BatchesProvider>),
                 rerank: Some(Arc::clone(&adapter) as Arc<dyn RerankProvider>),
+                audio: Some(Arc::clone(&adapter) as Arc<dyn AudioProvider>),
                 ..FamilyPorts::default()
             },
             bound: adapter,
@@ -299,6 +302,8 @@ pub fn family_protocols(model: &str) -> ProtocolSet {
             .collect()
     } else if responses::serves(model) {
         ProtocolSet::EMPTY.with(Protocol::Responses)
+    } else if transcription::serves(model) {
+        ProtocolSet::EMPTY.with(Protocol::Transcription)
     } else {
         ProtocolSet::EMPTY
     }
@@ -306,7 +311,10 @@ pub fn family_protocols(model: &str) -> ProtocolSet {
 
 fn family_usage_source(protocol: Protocol) -> UsageSource {
     match protocol {
-        Protocol::Rerank | Protocol::ImageGeneration | Protocol::ImageEdit => {
+        Protocol::Rerank
+        | Protocol::ImageGeneration
+        | Protocol::ImageEdit
+        | Protocol::Transcription => {
             UsageSource::Estimated
         }
         _ => UsageSource::Upstream,
@@ -394,6 +402,32 @@ impl MessagesProvider for BedrockAdapter {
         call: Call<'a, messages::Request>,
     ) -> CallResult<'a, messages::Response, messages::StreamEvent> {
         Box::pin(self.messages_call(call))
+    }
+}
+
+impl AudioProvider for BedrockAdapter {
+    fn transcribe<'a>(
+        &'a self,
+        call: Call<'a, Upload<audio::TranscriptionRequest>>,
+    ) -> CallResult<'a, audio::TranscriptionResponse, audio::TranscriptEvent> {
+        Box::pin(async move {
+            let (response, usage) = self.transcribe_call(call).await?;
+            Ok(Outcome::Complete(response, usage))
+        })
+    }
+
+    fn translate<'a>(
+        &'a self,
+        _: Call<'a, Upload<audio::TranslationRequest>>,
+    ) -> UnaryResult<'a, audio::TranscriptionResponse> {
+        Box::pin(std::future::ready(Err(refused(UpstreamErrorClass::BadRequest))))
+    }
+
+    fn speech<'a>(
+        &'a self,
+        _: Call<'a, audio::SpeechRequest>,
+    ) -> CallResult<'a, bytes::Bytes, bytes::Bytes> {
+        Box::pin(std::future::ready(Err(refused(UpstreamErrorClass::BadRequest))))
     }
 }
 
