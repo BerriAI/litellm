@@ -27,6 +27,9 @@ if TYPE_CHECKING:
 _REFUSAL_CATEGORIES_BILLED_BEFORE_OUTPUT: Final = frozenset({"bio", "frontier_llm", "reasoning_extraction"})
 
 
+ANTHROPIC_API_HOST: Final = "api.anthropic.com"
+
+
 class _RefusalStopDetails(TypedDict, total=False):
     category: ReadOnly[object]
 

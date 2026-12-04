@@ -2534,7 +2534,7 @@ export const keyUpdateCall = async (
   formValues: Record<string, any>, // Assuming formValues is an object
 ) => {
   try {
-    if (formValues.model_tpm_limit) {
+    if (typeof formValues.model_tpm_limit === "string" && formValues.model_tpm_limit) {
       // if there's an exception JSON.parse, show it in the message
       try {
         formValues.model_tpm_limit = JSON.parse(formValues.model_tpm_limit);
@@ -2543,7 +2543,7 @@ export const keyUpdateCall = async (
       }
     }
 
-    if (formValues.model_rpm_limit) {
+    if (typeof formValues.model_rpm_limit === "string" && formValues.model_rpm_limit) {
       // if there's an exception JSON.parse, show it in the message
       try {
         formValues.model_rpm_limit = JSON.parse(formValues.model_rpm_limit);

@@ -23,7 +23,12 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     parse_allowed_tools_tool_choice,
     tool_calls_the_choice_excludes,
 )
-from litellm.litellm_core_utils.core_helpers import as_object_list, qualify_agentic_followup_model
+from litellm.litellm_core_utils.core_helpers import (
+    UPSTREAM_USAGE_COST,
+    as_object_list,
+    qualify_agentic_followup_model,
+    stamp_litellm_bill_on_usage,
+)
 from litellm.litellm_core_utils.get_litellm_params import AGENTIC_LOOP_TOOL_CHOICE_KEY
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, served_from_cache, set_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObject
@@ -43,6 +48,7 @@ from litellm.types.integrations.custom_logger import (
     is_interception_internal_key,
     stashed_stream_options,
 )
+from litellm.types.llms.openai import ResponsesAPIResponse
 from litellm.types.utils import (
     ChatCompletionMessageCustomToolCall,
     ChatCompletionMessageToolCall,
@@ -51,6 +57,8 @@ from litellm.types.utils import (
 from litellm.utils import CustomStreamWrapper
 
 _DispatchResult = TypeVar("_DispatchResult")
+_Round = TypeVar("_Round", ModelResponse, ResponsesAPIResponse)
+_Replay = TypeVar("_Replay")
 
 _FOLLOWUP_INTERNAL_PARAMS: Final = frozenset(
     (
@@ -381,16 +389,31 @@ def _followup_billing_scope(logging_obj: object, request_kwargs: Mapping[str, ob
     return internal_sub_call(logging_obj.litellm_call_id if isinstance(logging_obj, LiteLLMLoggingObject) else None)
 
 
-def _billed_with_the_round_it_follows(round_served: object, follow_up: object, logging_obj: object) -> object:
+def _billed_with_the_round_it_follows(
+    round_served: object, follow_up: object, logging_obj: object, plan: AgenticLoopPlan
+) -> object:
     if not (
         isinstance(round_served, ModelResponse)
         and isinstance(follow_up, ModelResponse)
         and isinstance(logging_obj, LiteLLMLoggingObject)
-        and logging_obj.bridged_chat_request is not None
     ):
         return follow_up
+    if logging_obj.bridged_chat_request is None:
+        return _billed_as_one_request(round_served, follow_up, logging_obj) if plan.bills_every_round else follow_up
     if not (is_internal_call.get() or logging_obj.unpark_success_log()):
         return follow_up
+    return _billed_with_every_round(round_served, follow_up, logging_obj)
+
+
+def _billed_as_one_request(round_served: _Round, follow_up: _Round, logging_obj: LiteLLMLoggingObject) -> _Round:
+    billed: Final = _billed_with_every_round(round_served, follow_up, logging_obj)
+    if served_from_cache(round_served) or not served_from_cache(follow_up):
+        return billed
+    set_hidden_params(billed, {**(get_hidden_params(billed) or {}), "cache_hit": False})
+    return billed
+
+
+def _billed_with_every_round(round_served: _Round, follow_up: _Round, logging_obj: LiteLLMLoggingObject) -> _Round:
     first_price: Final = _price_of_round(round_served, logging_obj)
     final_price: Final = _price_of_round(follow_up, logging_obj)
     first: Final = _priced(round_served, first_price)
@@ -412,19 +435,58 @@ def _billed_with_the_round_it_follows(round_served: object, follow_up: object, l
     return billed
 
 
-def _price_of_every_round(response: ModelResponse) -> UncachedPrice | None:
+def billed_responses_follow_up(
+    first_round: object, follow_up: object, logging_obj: object, plan: AgenticLoopPlan
+) -> object:
+    if not (
+        plan.bills_every_round
+        and isinstance(first_round, ResponsesAPIResponse)
+        and isinstance(follow_up, ResponsesAPIResponse)
+        and isinstance(logging_obj, LiteLLMLoggingObject)
+    ):
+        return follow_up
+    return _billed_as_one_request(
+        _without_litellm_bill_on_usage(first_round), _without_litellm_bill_on_usage(follow_up), logging_obj
+    )
+
+
+def replay_billed_for_every_round(replay: _Replay, billed: object, logging_obj: object) -> _Replay:
+    every_round: Final = _price_of_every_round(billed) if isinstance(billed, ResponsesAPIResponse) else None
+    if every_round is None or every_round.cost is None or not isinstance(logging_obj, LiteLLMLoggingObject):
+        return replay
+    terminal: Final[object] = getattr(getattr(replay, "completed_response", None), "response", None)
+    if not isinstance(terminal, ResponsesAPIResponse) or terminal.usage is None:
+        return replay
+    stamp_litellm_bill_on_usage(terminal, terminal.usage, every_round.cost)
+    logging_obj.record_every_round_breakdown(every_round.cost_breakdown)
+    return replay
+
+
+def _without_litellm_bill_on_usage(response: ResponsesAPIResponse) -> ResponsesAPIResponse:
+    hidden_params: Final = get_hidden_params(response) or {}
+    if UPSTREAM_USAGE_COST not in hidden_params or response.usage is None:
+        return response
+    upstream_usage: Final = response.usage.model_copy(
+        update=MappingProxyType({"cost": hidden_params[UPSTREAM_USAGE_COST]})
+    )
+    unstamped: Final = response.model_copy(update=MappingProxyType({"usage": upstream_usage}))
+    set_hidden_params(unstamped, {key: value for key, value in hidden_params.items() if key != UPSTREAM_USAGE_COST})
+    return unstamped
+
+
+def _price_of_every_round(response: ModelResponse | ResponsesAPIResponse) -> UncachedPrice | None:
     every_round: Final = (get_hidden_params(response) or {}).get(_PRICE_OF_EVERY_ROUND)
     return every_round if isinstance(every_round, UncachedPrice) else None
 
 
-def _price_of_round(round_response: ModelResponse, logging_obj: LiteLLMLoggingObject) -> UncachedPrice:
+def _price_of_round(round_response: _Round, logging_obj: LiteLLMLoggingObject) -> UncachedPrice:
     every_round: Final = _price_of_every_round(round_response)
     if every_round is not None:
         return every_round
     return SERVED_FROM_CACHE if served_from_cache(round_response) else logging_obj.uncached_price(round_response)
 
 
-def _priced(round_response: ModelResponse, price: UncachedPrice) -> ModelResponse:
+def _priced(round_response: _Round, price: UncachedPrice) -> _Round:
     priced: Final = round_response.model_copy()
     set_hidden_params(priced, {**(get_hidden_params(round_response) or {}), "response_cost": price.cost})
     return priced
@@ -502,7 +564,7 @@ async def _execute_chat_completion_agentic_plan(
                     str(e),
                 )
         _leave_pricing_to_the_request(response_followup)
-        billed: Final = _billed_with_the_round_it_follows(response, response_followup, logging_obj)
+        billed: Final = _billed_with_the_round_it_follows(response, response_followup, logging_obj, plan)
         replay: Final = _converted_stream_replay(
             billed,
             kwargs=kwargs,
