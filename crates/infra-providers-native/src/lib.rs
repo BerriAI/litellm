@@ -1,10 +1,11 @@
 #![deny(warnings)]
 #![forbid(unsafe_code)]
 //! Providers with native, non-OpenAI-shaped APIs: ollama, cohere and the prompt-only REST providers
-//! petals, reducto, replicate, triton, nlp_cloud, predibase, gigachat, oci, sagemaker, sap, scaledown, watsonx and watsonx_text (design §7.3.8).
+//! petals, reducto, replicate, triton, nlp_cloud, predibase, gigachat, oci, sagemaker, sap, scaledown, watsonx and watsonx_text (design §7.3.8), and the manus agent tasks (§7.3.5).
 
 pub mod cohere;
 pub mod gigachat;
+pub mod manus;
 pub mod nlp_cloud;
 pub mod oci;
 pub mod ollama;
@@ -20,7 +21,7 @@ pub mod scaledown;
 pub mod triton;
 pub mod watsonx;
 
-/// Every native provider: ollama, cohere, petals, reducto, replicate, triton, nlp_cloud, predibase, gigachat, oci, sagemaker, sap, scaledown, watsonx and watsonx_text.
+/// Every native provider: ollama, cohere, manus, petals, reducto, replicate, triton, nlp_cloud, predibase, gigachat, oci, sagemaker, sap, scaledown, watsonx and watsonx_text.
 pub fn all(
     ollama: ollama::OllamaDeps,
     cohere: cohere::CohereDeps,
@@ -30,6 +31,7 @@ pub fn all(
         ollama::OllamaAdapter::new(ollama).ports(),
         cohere::CohereAdapter::new(cohere).ports(),
         gigachat::adapter(rest.clone()).ports(),
+        manus::adapter(rest.clone()).ports(),
         petals::adapter(rest.clone()).ports(),
         reducto::adapter(rest.clone()).ports(),
         replicate::adapter(rest.clone()).ports(),

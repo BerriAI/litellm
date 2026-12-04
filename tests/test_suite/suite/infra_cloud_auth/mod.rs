@@ -6,6 +6,7 @@ mod identity;
 mod p5_device_flow;
 mod p5_oci;
 mod p5_token_providers;
+mod personal_origins;
 mod rds;
 
 use std::time::SystemTime;

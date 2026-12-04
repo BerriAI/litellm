@@ -49,6 +49,8 @@ pub enum InputUnit {
     TextMessage,
     AudioSecond,
     VideoSecond { over_seconds: Option<NonZeroU64> },
+    /// `input_cost_per_task`: one agent task a call starts (manus, [用户裁定 2026-12-04：ruling 28]).
+    Task,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

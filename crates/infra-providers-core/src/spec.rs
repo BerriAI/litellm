@@ -470,6 +470,10 @@ pub struct AuthSpec {
     pub format: Option<String>,
     #[serde(default)]
     pub optional: bool,
+    /// The key is the calling user's own personal connection token, never a credential of the
+    /// deployment (design §7.3.5, user ruling 28 of 2026-12-04). Built-in header specs only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub personal_connection: bool,
     #[serde(default)]
     pub static_headers: BTreeMap<String, String>,
     /// A protocol whose endpoint takes the key under another header (deepseek `/anthropic`).
@@ -1539,6 +1543,10 @@ pub enum SpecError {
     AuthWithoutProtocol(SpecProtocol),
     #[error("auth.{0} needs auth.kind = header")]
     ProtocolAuthNotHeader(SpecProtocol),
+    #[error(
+        "auth.personal_connection is only for built-in specs with a required header key and no base url override"
+    )]
+    PersonalConnectionNotAllowed,
     // Rule 4: parameters.
     #[error("`{name}` is not a {protocol} parameter")]
     UnknownParam {

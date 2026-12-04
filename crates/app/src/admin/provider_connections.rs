@@ -15,8 +15,9 @@ use litellm_domain::ids::{CredentialId, EventId, TeamId, UserId};
 use litellm_ports::blob::{ChunkSealer, SealFailure};
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::provider_connections::{
-    ConnectionRepoError, FlowError, FlowPoll, FlowResume, PersonalConnectionRepo,
-    PersonalCredential, PersonalFlows, PersonalTokenCache,
+    CallConnection, ConnectionRepoError, ExchangeError, FlowError, FlowPoll, FlowResume,
+    PersonalConnectionRepo, PersonalCredential, PersonalFlows, PersonalTokenCache,
+    PersonalTokenExchange,
 };
 use litellm_ports::tenancy::Actor;
 use litellm_util::secret::SecretValue;
@@ -86,10 +87,29 @@ struct HandlePayload {
     expires_in_s: u64,
 }
 
+/// A connection's sealed content: the long-lived token, the account login, and the provider and
+/// provider host the connection was made with ([用户裁定 2026-12-04：ruling 28]). A connection
+/// sealed without them, or whose credential has since changed provider or host, is never
+/// exchanged: the user connects again.
 #[derive(Serialize, Deserialize)]
 struct TokenPayload {
     token: String,
     login: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    host: Option<String>,
+}
+
+impl TokenPayload {
+    fn bound(token: &SecretValue, login: Option<String>, provider: &str, host: &str) -> Self {
+        TokenPayload {
+            token: token.expose().to_owned(),
+            login,
+            provider: Some(provider.to_owned()),
+            host: Some(host.to_owned()),
+        }
+    }
 }
 
 pub trait ProviderConnectionFlows: Send + Sync + 'static {
@@ -411,29 +431,25 @@ where
             FlowPoll::Denied => Ok(PollState::Denied),
             FlowPoll::NoCopilotSeat => Ok(PollState::NoCopilotSeat),
             FlowPoll::Granted { token, login } => {
-                self.store(actor, user, &credential, team, token, login, now)
+                let payload =
+                    TokenPayload::bound(&token, login, &credential.provider, flow.host());
+                self.store(actor, user, &credential, team, &payload, now)
                     .await?;
                 Ok(PollState::Connected)
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn store(
         &self,
         actor: &Actor,
         user: UserId,
         credential: &PersonalCredential,
         team: TeamId,
-        token: SecretValue,
-        login: Option<String>,
+        payload: &TokenPayload,
         at: Timestamp,
     ) -> Result<(), AdminFailure> {
-        let plain = serde_json::to_vec(&TokenPayload {
-            token: token.expose().to_owned(),
-            login,
-        })
-        .map_err(|error| {
+        let plain = serde_json::to_vec(payload).map_err(|error| {
             tracing::error!(%error, "a connection could not be encoded");
             AdminFailure::Persistence
         })?;
@@ -516,4 +532,250 @@ where
     async fn delete(&self, actor: &Actor, credential_name: &str) -> Result<(), AdminFailure> {
         ProviderConnections::delete(self, actor, credential_name).await
     }
+}
+
+const ACCESS_AAD: &str = "litellm-provider-access-v1";
+/// A cached access token is dropped this long before the provider's own expiry, so a call never
+/// starts with a token that runs out on the way.
+const ACCESS_MARGIN: SignedDuration = SignedDuration::from_secs(60);
+
+fn access_aad(user: UserId, credential: CredentialId, version: u64) -> Vec<u8> {
+    format!("{ACCESS_AAD}|{user}|{credential}|{version}").into_bytes()
+}
+
+/// Why a call made through a personal credential has no token: each one refuses the call, none
+/// falls back to another user's token or to a token of the platform.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PersonalTokenError {
+    /// The caller has no connected connection to the credential, may not use it, or the credential
+    /// is not a personal one.
+    #[error("the caller has not connected this provider")]
+    NotConnected,
+    /// The provider refused the caller's token; the connection is marked for a new device flow.
+    #[error("the caller's provider connection must be authorized again")]
+    ReauthRequired,
+    /// The provider, the store or the key ring could not be used.
+    #[error("the caller's provider token is unavailable")]
+    Unavailable,
+}
+
+/// The access token of a call its user makes through a deployment whose credential is a personal
+/// one (design §7.3.5, user ruling 28 of 2026-12-04): only the user's own connection is read, its
+/// long-lived token is exchanged for the access token the provider takes, and that token is cached
+/// sealed under the same team key, bound to the user, the credential and the row version.
+pub struct PersonalTokens<R, S, K, X, C> {
+    repo: R,
+    sealer: S,
+    cache: K,
+    exchange: X,
+    clock: C,
+}
+
+impl<R, S, K, X, C> PersonalTokens<R, S, K, X, C>
+where
+    R: PersonalConnectionRepo,
+    S: ChunkSealer,
+    K: PersonalTokenCache,
+    X: PersonalTokenExchange,
+    C: Clock,
+{
+    pub fn new(repo: R, sealer: S, cache: K, exchange: X, clock: C) -> Self {
+        PersonalTokens {
+            repo,
+            sealer,
+            cache,
+            exchange,
+            clock,
+        }
+    }
+
+    pub async fn token(
+        &self,
+        user: UserId,
+        credential: CredentialId,
+    ) -> Result<SecretValue, PersonalTokenError> {
+        let connection = self
+            .repo
+            .connection(user, credential)
+            .await
+            .map_err(token_store_failure)?
+            .ok_or(PersonalTokenError::NotConnected)?;
+        let plain = self
+            .sealer
+            .open(
+                connection.team,
+                &token_aad(user, credential),
+                &connection.ciphertext,
+            )
+            .await
+            .map_err(|_| {
+                tracing::error!(%credential, "a personal connection could not be opened");
+                PersonalTokenError::Unavailable
+            })?;
+        let payload: TokenPayload = serde_json::from_slice(&plain).map_err(|_| {
+            tracing::error!(%credential, "a personal connection is not readable");
+            PersonalTokenError::Unavailable
+        })?;
+        // Bound to the provider it was made for; the host is checked against the credential's
+        // current endpoint by the exchange. A cached access token only ever goes to the provider's
+        // pinned API host.
+        let provider = connection.credential.provider.as_str();
+        let Some(host) = payload
+            .host
+            .clone()
+            .filter(|_| payload.provider.as_deref() == Some(provider))
+        else {
+            tracing::warn!(%credential, "a personal connection is not bound to its credential's provider");
+            return Err(self.revoked(user, &connection).await);
+        };
+        if let Some(token) = self.cached(user, &connection).await {
+            return Ok(token);
+        }
+        let held = SecretValue::new(payload.token);
+        let grant = match self
+            .exchange
+            .exchange(&connection.credential, &host, &held)
+            .await
+        {
+            Ok(grant) => grant,
+            Err(ExchangeError::Revoked) => return Err(self.revoked(user, &connection).await),
+            Err(ExchangeError::Rebound) => {
+                tracing::warn!(%credential, "a personal credential moved off the host its connection was made with");
+                return Err(self.revoked(user, &connection).await);
+            }
+            Err(ExchangeError::NotConfigured) => {
+                tracing::error!(%credential, "a personal credential's token exchange is not configured");
+                return Err(PersonalTokenError::Unavailable);
+            }
+            Err(ExchangeError::Unavailable(reason)) => {
+                tracing::warn!(%credential, %reason, "a personal token exchange failed");
+                return Err(PersonalTokenError::Unavailable);
+            }
+        };
+        let version = match grant.rotated {
+            Some(rotated) => {
+                let bound = TokenPayload::bound(
+                    &rotated,
+                    payload.login,
+                    &connection.credential.provider,
+                    &host,
+                );
+                self.rotate(user, &connection, &bound).await?
+            }
+            None => Some(connection.version),
+        };
+        if let (Some(version), Some(expires_at)) = (version, grant.expires_at) {
+            self.remember(user, &connection, version, &grant.access_token, expires_at)
+                .await;
+        }
+        Ok(grant.access_token)
+    }
+
+    /// The cached access token, when one is there and opens under the row as read; a cache that
+    /// cannot be read is only a miss.
+    async fn cached(&self, user: UserId, connection: &CallConnection) -> Option<SecretValue> {
+        let credential = connection.credential.id;
+        let sealed = match self.cache.load(user, credential).await {
+            Ok(sealed) => sealed?,
+            Err(error) => {
+                tracing::warn!(%error, %credential, "the personal token cache could not be read");
+                return None;
+            }
+        };
+        let plain = self
+            .sealer
+            .open(
+                connection.team,
+                &access_aad(user, credential, connection.version),
+                &sealed,
+            )
+            .await
+            .ok()?;
+        String::from_utf8(plain).ok().map(SecretValue::new)
+    }
+
+    async fn remember(
+        &self,
+        user: UserId,
+        connection: &CallConnection,
+        version: u64,
+        token: &SecretValue,
+        expires_at: Timestamp,
+    ) {
+        let credential = connection.credential.id;
+        let left = expires_at.duration_since(self.clock.now()) - ACCESS_MARGIN;
+        let Ok(ttl) = std::time::Duration::try_from(left) else {
+            return;
+        };
+        if ttl.is_zero() {
+            return;
+        }
+        let sealed = match self
+            .sealer
+            .seal(
+                connection.team,
+                &access_aad(user, credential, version),
+                token.expose().as_bytes(),
+            )
+            .await
+        {
+            Ok(sealed) => sealed,
+            Err(_) => {
+                tracing::warn!(%credential, "a personal access token could not be sealed for the cache");
+                return;
+            }
+        };
+        if let Err(error) = self.cache.store(user, credential, &sealed, ttl).await {
+            tracing::warn!(%error, %credential, "a personal access token could not be cached");
+        }
+    }
+
+    /// Stores the long-lived token the provider rotated to; the version the row now has, or `None`
+    /// when another write came first (the access token still serves this call, uncached).
+    async fn rotate(
+        &self,
+        user: UserId,
+        connection: &CallConnection,
+        rotated: &TokenPayload,
+    ) -> Result<Option<u64>, PersonalTokenError> {
+        let credential = connection.credential.id;
+        let plain = serde_json::to_vec(rotated).map_err(|_| PersonalTokenError::Unavailable)?;
+        let sealed = self
+            .sealer
+            .seal(connection.team, &token_aad(user, credential), &plain)
+            .await
+            .map_err(|_| {
+                tracing::error!(%credential, "a rotated personal token could not be sealed");
+                PersonalTokenError::Unavailable
+            })?;
+        let stored = self
+            .repo
+            .rotate(user, credential, connection.version, &sealed)
+            .await
+            .map_err(token_store_failure)?;
+        Ok(stored.then(|| connection.version.saturating_add(1)))
+    }
+
+    /// The provider refused the user's token: the connection asks for a new device flow and its
+    /// cached access token goes.
+    async fn revoked(&self, user: UserId, connection: &CallConnection) -> PersonalTokenError {
+        let credential = connection.credential.id;
+        tracing::warn!(%credential, "the provider refused a personal connection's token");
+        if let Err(error) = self
+            .repo
+            .mark_reauth(user, credential, connection.version)
+            .await
+        {
+            tracing::error!(%error, %credential, "a personal connection could not be marked for reauthorization");
+        }
+        if let Err(error) = self.cache.invalidate(user, credential).await {
+            tracing::warn!(%error, %credential, "a personal access token could not be evicted");
+        }
+        PersonalTokenError::ReauthRequired
+    }
+}
+
+fn token_store_failure(error: ConnectionRepoError) -> PersonalTokenError {
+    tracing::error!(%error, "a personal connection read or write failed");
+    PersonalTokenError::Unavailable
 }

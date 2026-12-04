@@ -45,6 +45,8 @@ pub const BUILTIN_SPECS: &[(&str, &str)] = &[
     ("empower", include_str!("../specs/empower.toml")),
     ("galadriel", include_str!("../specs/galadriel.toml")),
     ("github", include_str!("../specs/github.toml")),
+    ("github_copilot", include_str!("../specs/github_copilot.toml")),
+    ("chatgpt", include_str!("../specs/chatgpt.toml")),
     ("gmi", include_str!("../specs/gmi.toml")),
     ("gradient_ai", include_str!("../specs/gradient_ai.toml")),
     ("helicone", include_str!("../specs/helicone.toml")),

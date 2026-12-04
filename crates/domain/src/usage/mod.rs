@@ -148,6 +148,8 @@ pub enum ServiceUnit {
     TextCharsIn,
     ImageInCount,
     ImageOutPixels,
+    /// Agent tasks a call starts, priced `input_cost_per_task` ([用户裁定 2026-12-04：ruling 28]).
+    Tasks,
 }
 
 /// Disjoint metering fields: any token is counted in exactly one field.

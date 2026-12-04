@@ -173,7 +173,9 @@ fn the_family_crates_register_every_native_provider_and_every_compat_spec() {
         litellm_infra_providers_agents::platforms::LANGGRAPH_ID,
         litellm_infra_providers_agents::platforms::LANGFLOW_ID,
         litellm_infra_providers_agents::platforms::DATABRICKS_AGENT_ID,
+        litellm_infra_providers_agents::microsoft_365_copilot::PROVIDER_ID,
         litellm_infra_providers_native::ollama::PROVIDER_ID,
+        litellm_infra_providers_native::manus::PROVIDER_ID,
         litellm_infra_providers_native::cohere::PROVIDER_ID,
         litellm_infra_providers_native::petals::PROVIDER_ID,
         litellm_infra_providers_native::reducto::PROVIDER_ID,
@@ -323,6 +325,7 @@ fn a_second_native_adapter_registers_without_touching_server_providers() {
         BTreeSet::from([
             litellm_infra_providers_native::ollama::PROVIDER_ID.to_owned(),
             litellm_infra_providers_native::cohere::PROVIDER_ID.to_owned(),
+            litellm_infra_providers_native::manus::PROVIDER_ID.to_owned(),
             litellm_infra_providers_native::petals::PROVIDER_ID.to_owned(),
             litellm_infra_providers_native::replicate::PROVIDER_ID.to_owned(),
             litellm_infra_providers_native::triton::PROVIDER_ID.to_owned(),

@@ -646,7 +646,7 @@ fn credentials_are_a_bearer_header_and_the_adapter_serves_chat_only() {
     assert_eq!(name.as_str(), "authorization");
     assert_eq!(value.expose(), "Bearer k");
     let ports = litellm_infra_providers_agents::all(deps(loopback()));
-    assert_eq!(ports.len(), 1);
+    assert_eq!(ports.len(), 2);
     let ports = &ports[0];
     assert!(ports.chat.is_some());
     assert!(ports.messages.is_none() && ports.responses.is_none() && ports.completions.is_none());

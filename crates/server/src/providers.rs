@@ -255,6 +255,7 @@ impl Providers {
         snapshot: SnapshotHandle,
         service: Arc<CredentialService<PgCredentialRepo, Arc<KeyRing>>>,
         secrets: Arc<Resolver>,
+        callers: Arc<dyn litellm_app::providers::CallerTokens>,
     ) -> ProductionCredentials {
         let store = Arc::new(StoredCredentials {
             snapshot: snapshot.clone(),
@@ -328,7 +329,7 @@ impl Providers {
         ]);
         ProductionCredentials {
             snapshot,
-            creds: ProviderCredentials::new(self.registry, store, sources),
+            creds: ProviderCredentials::new(self.registry, store, sources).with_callers(callers),
             databricks,
         }
     }
@@ -883,6 +884,15 @@ impl CredentialResolver for ProductionCredentials {
     ) -> BoxFuture<'a, Result<ResolvedCredentials, AppError>> {
         CredentialResolver::resolve(&self.creds, deployment, request_key)
     }
+
+    fn resolve_for<'a>(
+        &'a self,
+        deployment: &'a DeploymentRow,
+        request_key: Option<&'a SecretValue>,
+        user: Option<UserId>,
+    ) -> BoxFuture<'a, Result<ResolvedCredentials, AppError>> {
+        CredentialResolver::resolve_for(&self.creds, deployment, request_key, user)
+    }
 }
 
 impl PassthroughCredentials for ProductionCredentials {
@@ -989,5 +999,109 @@ async fn reload_once(specs: &AppendedSpecs, attestations: &PgSpecAttestationRepo
             unavailable = ?report.unavailable,
             "the adapter of a loaded spec is rebuilt at the next start"
         );
+    }
+}
+
+/// The personal-connection token service of the call path.
+pub(crate) type PersonalCallTokens = litellm_app::admin::provider_connections::PersonalTokens<
+    litellm_infra_postgres::provider_connections::PgPersonalConnections,
+    crate::ops_wiring::SharedSealer,
+    litellm_infra_redis::RedisPersonalTokens,
+    crate::ops_wiring::ConnectionFlows,
+    litellm_app::SystemClock,
+>;
+
+/// The delegated-token source the MCP gateway fills once its per-user credential service exists;
+/// until then (or on an instance without the MCP gateway) a delegated call is refused.
+#[derive(Clone, Default)]
+pub(crate) struct LateDelegated(
+    pub(crate) Arc<std::sync::OnceLock<Arc<dyn litellm_app::mcp::credentials::DelegatedTokens>>>,
+);
+
+/// The calling user's own tokens of the call path (design §7.3.5, user ruling 28 of 2026-12-04):
+/// personal connections for `per_user_oauth` credentials, the MCP per-user credential store for
+/// delegated OAuth. Every miss refuses the call.
+pub(crate) struct ServerCallerTokens {
+    pub(crate) personal: PersonalCallTokens,
+    pub(crate) delegated: LateDelegated,
+}
+
+/// The deployment parameter (`params.provider`) naming the MCP server whose per-user delegated
+/// OAuth token a call carries.
+pub(crate) const MCP_SERVER_PARAM: &str = "mcp_server";
+
+fn not_connected(provider: &str) -> AppError {
+    AppError::InvalidRequest {
+        reason: format!("connect your own {provider} account before calling this model"),
+    }
+}
+
+impl ServerCallerTokens {
+    async fn personal(
+        &self,
+        user: litellm_domain::ids::UserId,
+        d: &DeploymentRow,
+        row: Option<&CredentialRow>,
+    ) -> Result<SecretValue, AppError> {
+        use litellm_app::admin::provider_connections::PersonalTokenError;
+        let row = row.ok_or(AppError::Internal(
+            "the deployment's credential is not a personal credential of its provider",
+        ))?;
+        match self.personal.token(user, row.id).await {
+            Ok(token) => Ok(token),
+            Err(PersonalTokenError::NotConnected | PersonalTokenError::ReauthRequired) => {
+                Err(not_connected(&d.provider))
+            }
+            Err(PersonalTokenError::Unavailable) => Err(AppError::Internal(
+                "the caller's provider token is unavailable",
+            )),
+        }
+    }
+
+    async fn delegated(
+        &self,
+        user: litellm_domain::ids::UserId,
+        d: &DeploymentRow,
+    ) -> Result<SecretValue, AppError> {
+        let server = d
+            .params
+            .provider
+            .get(MCP_SERVER_PARAM)
+            .and_then(|id| id.parse::<litellm_domain::ids::McpServerId>().ok())
+            .ok_or(AppError::Internal(
+                "the deployment names no mcp server for its delegated token",
+            ))?;
+        let source = self.delegated.0.get().ok_or(AppError::Internal(
+            "no source of delegated tokens is configured",
+        ))?;
+        match source.delegated(user, server).await {
+            Ok(Some(token)) => Ok(token),
+            Ok(None) => Err(not_connected(&d.provider)),
+            Err(error) => {
+                tracing::warn!(%error, provider = %d.provider, "a delegated token could not be read");
+                Err(AppError::Internal("the caller's delegated token is unavailable"))
+            }
+        }
+    }
+}
+
+impl litellm_app::providers::CallerTokens for ServerCallerTokens {
+    fn token<'a>(
+        &'a self,
+        kind: litellm_ports::provider::CallerCredential,
+        user: litellm_domain::ids::UserId,
+        d: &'a DeploymentRow,
+        row: Option<&'a CredentialRow>,
+    ) -> BoxFuture<'a, Result<SecretValue, AppError>> {
+        use litellm_ports::provider::CallerCredential;
+        Box::pin(async move {
+            match kind {
+                CallerCredential::PersonalConnection => self.personal(user, d, row).await,
+                CallerCredential::DelegatedOauth => self.delegated(user, d).await,
+                CallerCredential::Deployment => Err(AppError::Internal(
+                    "a deployment credential is not a caller's own token",
+                )),
+            }
+        })
     }
 }
