@@ -20,6 +20,7 @@ from pydantic import TypeAdapter
 if TYPE_CHECKING:
     from litellm.types.utils import LiteLLMBatch
 
+from litellm.constants import UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY
 from litellm_enterprise.proxy.hooks.managed_files import (
     PROXY_LiteLLMManagedFiles,
     _provider_file_retrieve_credentials,
@@ -5573,7 +5574,7 @@ def _owned_record(created_by, team_id):
     return record
 
 
-def _batch_response(batch_id, output_file_id=None, is_create=False):
+def _batch_response(batch_id, output_file_id=None, is_create=False, status="completed"):
     from litellm.types.utils import LiteLLMBatch
 
     batch = LiteLLMBatch(
@@ -5583,7 +5584,7 @@ def _batch_response(batch_id, output_file_id=None, is_create=False):
         endpoint="/v1/chat/completions",
         input_file_id="file-input789",
         object="batch",
-        status="completed",
+        status=status,
         output_file_id=output_file_id,
     )
     if is_create:
@@ -6025,6 +6026,54 @@ async def test_post_call_batch_sync_updates_existing_row():
     assert update_call.kwargs["where"] == {"unified_object_id": MODEL_ENCODED_BATCH_ID}
     assert update_call.kwargs["data"]["status"] == "completed"
     prisma_client.db.litellm_managedobjecttable.upsert.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("billed_by_cost_poller", "reported_status", "stored_statuses"),
+    (
+        (True, "cancelled", []),
+        (True, "expired", []),
+        (True, "failed", []),
+        (True, "completed", ["completed"]),
+        (False, "cancelled", ["cancelled"]),
+    ),
+    ids=(
+        "cancelled_stays_for_the_poller",
+        "expired_stays_for_the_poller",
+        "failed_stays_for_the_poller",
+        "completed_is_stored",
+        "cancelled_is_stored_when_the_retrieve_bills_it",
+    ),
+)
+async def test_a_retrieve_never_hides_an_unmanaged_batch_from_the_cost_poller_that_bills_it(
+    billed_by_cost_poller: bool, reported_status: str, stored_statuses: list[str]
+):
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    prisma_client = AsyncMock()
+    prisma_client.db.litellm_managedobjecttable.update_many.return_value = 1
+    prisma_client.db.litellm_managedobjecttable.find_first.return_value = _owned_record(
+        created_by="user_a", team_id="team_a"
+    )
+    proxy_managed_files = PROXY_LiteLLMManagedFiles(MagicMock(async_set_cache=AsyncMock()), prisma_client=prisma_client)
+
+    await proxy_managed_files.async_post_call_success_hook(
+        data={
+            "batch_id": RAW_PROVIDER_BATCH_ID,
+            "litellm_metadata": {UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY: billed_by_cost_poller},
+        },
+        user_api_key_dict=UserAPIKeyAuth(user_id="user_b", team_id="team_a", parent_otel_span=MagicMock()),
+        response=_batch_response(RAW_PROVIDER_BATCH_ID, status=reported_status),
+    )
+
+    row_writes: Final = [
+        call.kwargs["data"]
+        for call in prisma_client.db.litellm_managedobjecttable.update_many.await_args_list
+        if "file_object" in call.kwargs["data"]
+    ]
+    assert [write["status"] for write in row_writes if "status" in write] == stored_statuses
+    assert [json.loads(write["file_object"])["status"] for write in row_writes] == [reported_status]
 
 
 @pytest.mark.asyncio
@@ -7079,6 +7128,37 @@ async def test_enforce_provider_file_access_ignores_an_upload_named_to_collide_w
 
     assert denied.value.status_code == 403
     assert await managed_files.enforce_provider_file_access("file-victim", victim) is None
+
+
+@pytest.mark.asyncio
+async def test_batch_create_from_another_keys_provider_file_id_is_denied():
+    managed_files, _ = _managed_files_with_fake_prisma(_managed_file_row("file-victim", "file-victim", "victim"))
+    attacker: Final = UserAPIKeyAuth(user_id="attacker", team_id="team-attacker", parent_otel_span=MagicMock())
+
+    with pytest.raises(HTTPException) as denied:
+        await managed_files.async_pre_call_hook(
+            attacker, DualCache(), {"input_file_id": "file-victim", "endpoint": "/v1/chat/completions"}, "acreate_batch"
+        )
+
+    assert denied.value.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("caller", "input_file_id"),
+    [
+        pytest.param("victim", "file-victim", id="owner"),
+        pytest.param("attacker", "file-nobody-registered", id="file-with-no-ownership-row"),
+    ],
+)
+async def test_batch_create_from_a_provider_file_id_the_caller_may_use_is_allowed(caller: str, input_file_id: str):
+    managed_files, _ = _managed_files_with_fake_prisma(_managed_file_row("file-victim", "file-victim", "victim"))
+    user: Final = UserAPIKeyAuth(user_id=caller, team_id=f"team-{caller}", parent_otel_span=MagicMock())
+    request: Final = {"input_file_id": input_file_id, "endpoint": "/v1/chat/completions"}
+
+    result: Final = await managed_files.async_pre_call_hook(user, DualCache(), request, "acreate_batch")
+
+    assert isinstance(result, dict) and result["input_file_id"] == input_file_id
 
 
 @pytest.mark.asyncio

@@ -5,6 +5,7 @@ import pytest
 
 from litellm.litellm_core_utils.llm_cost_calc.zero_cost_diagnostic import (
     ZERO_COST_COUNTER_NAME,
+    diagnose_unpriced_bedrock_arn,
     diagnose_zero_cost,
     is_explicitly_free_usage,
     used_pricing_keys,
@@ -117,6 +118,17 @@ def test_only_the_absent_rate_is_reported() -> None:
 
     assert diagnostic is not None
     assert diagnostic["missing_pricing_keys"] == ("output_cost_per_token",)
+
+
+def test_a_call_with_no_tokens_to_an_unpriced_bedrock_arn_stays_silent() -> None:
+    usage: Final = Usage(prompt_tokens=0, completion_tokens=0, total_tokens=0)
+
+    assert (
+        diagnose_unpriced_bedrock_arn(
+            usage, {}, "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/a5md7k8bk571"
+        )
+        is None
+    )
 
 
 def test_free_model_stays_silent() -> None:

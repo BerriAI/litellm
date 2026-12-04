@@ -4513,10 +4513,14 @@ class LiteLLMCompletionResponsesConfig:
                 total_tokens=0,
             )
 
-        response_usage: Final = ResponseAPIUsage(
-            input_tokens=usage.prompt_tokens,
-            output_tokens=usage.completion_tokens,
-            total_tokens=usage.total_tokens,
+        speed: Final[object] = getattr(usage, "speed", None)
+        response_usage: Final = ResponseAPIUsage.model_validate(
+            {
+                "input_tokens": usage.prompt_tokens,
+                "output_tokens": usage.completion_tokens,
+                "total_tokens": usage.total_tokens,
+                **({} if speed is None else {"speed": speed}),
+            }
         )
 
         # Preserve cost field if it exists (for streaming usage with cost calculation)

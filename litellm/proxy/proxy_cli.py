@@ -1058,7 +1058,20 @@ class ProxyInitializationHelpers:
             if configured_dir:
                 wipe_directory(configured_dir)
             return None
-        return prepare_shared_directory(os.environ)
+        directory: Final = prepare_shared_directory(os.environ)
+        if directory is not None:
+            return directory
+        if prometheus_metrics_port is not None:
+            raise click.ClickException(
+                "--prometheus_metrics_port needs a directory the workers and the metrics process share, and this "
+                "host has no usable temp directory. Set PROMETHEUS_MULTIPROC_DIR to a writable directory."
+            )
+        print_startup_warning(
+            "\033[1;33mLiteLLM: No usable temp directory for PROMETHEUS_MULTIPROC_DIR, so each worker reports only "
+            "its own Prometheus metrics. Set PROMETHEUS_MULTIPROC_DIR to a writable directory to aggregate them "
+            "across workers.\033[0m"
+        )
+        return None
 
     _maybe_setup_prometheus_multiproc_dir = maybe_setup_prometheus_multiproc_dir
 

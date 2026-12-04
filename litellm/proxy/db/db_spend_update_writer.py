@@ -22,7 +22,7 @@ from types import MappingProxyType, TracebackType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias, TypeVar, cast, overload
 from urllib.parse import quote, unquote
 
-from pydantic import ConfigDict, TypeAdapter, ValidationError
+from pydantic import ConfigDict, TypeAdapter
 from typing_extensions import LiteralString, ReadOnly, TypedDict
 
 import litellm
@@ -85,17 +85,6 @@ from litellm.proxy.db.model_usage_rollup import build_model_usage_transaction, u
 from litellm.proxy.db.request_error_tracking import request_error_accumulator
 from litellm.proxy.db.rollup_lock_timeout import apply_rollup_lock_timeout
 from litellm.proxy.route_llm_request import spend_endpoint
-from litellm.proxy.spend_tracking.ai_tool_budget import (
-    AI_TOOL_SPEND_KEY,
-    AI_TOOL_WINDOW_KEY,
-    AIToolBudgetStore,
-    ai_tool_counter,
-    ai_tool_spend_key,
-    ai_tool_window_counter,
-    ai_tool_window_key,
-    alert_ai_tool_budget,
-    spend_ai_tool_id,
-)
 from litellm.proxy.spend_tracking.compression_savings import (
     extract_compression_saved_tokens,
 )
@@ -112,7 +101,6 @@ from litellm.proxy.spend_tracking.session_spend_total import SessionSpendTotals
 from litellm.proxy.spend_tracking.spend_log_error_logger import spend_log_error
 from litellm.proxy.spend_tracking.spend_logs_ledger_setting import spend_logs_ledger_enabled
 from litellm.redis.stores.auth_cache import AuthObject
-from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.prisma_protocols import BatchTable
 from litellm.responses.streaming_iterator import spawn_logging_task
 from litellm.types.proxy.auth.customer_hierarchy import (
@@ -124,14 +112,11 @@ from litellm.types.utils import CallTypes
 from litellm.types.videos.utils import VIDEO_COST_REQUEST_ID_SUFFIX, VIDEO_STATUS_CALL_TYPES
 
 if TYPE_CHECKING:
-    from prisma.models import LiteLLM_TeamMembership, LiteLLM_TeamTable
-
     from litellm.accounting.projection import Contribution
     from litellm.proxy.db.autorouter_session_rollup import AutoRouterTurnTransaction
     from litellm.proxy.db.baseline_accounting import DailyBaselineAttribution
     from litellm.proxy.spend_tracking.budget_reservation import BudgetCounter
     from litellm.proxy.utils import PrismaClient, ProxyLogging
-    from litellm.repositories.prisma_protocols import TableActions
     from litellm.router import Router
 else:
     PrismaClient = Any
@@ -389,28 +374,6 @@ class SpendBatchManager(Protocol):
     ) -> bool | None: ...
 
 
-class _AIToolSpendDatabase(Protocol):
-    @property
-    def litellm_teamtable(self) -> "TableActions[LiteLLM_TeamTable]": ...
-
-    @property
-    def litellm_teammembership(self) -> "TableActions[LiteLLM_TeamMembership]": ...
-
-    @property
-    def litellm_teamaitoolspend(self) -> "TableActions[object]": ...
-
-    @property
-    def litellm_teammemberaitoolspend(self) -> "TableActions[object]": ...
-
-
-class _AIToolSpendBatch(Protocol):
-    @property
-    def litellm_teamaitoolspend(self) -> BatchTable: ...
-
-    @property
-    def litellm_teammemberaitoolspend(self) -> BatchTable: ...
-
-
 class _SpendTransaction(Protocol):
     def batch_(self) -> SpendBatchManager: ...
 
@@ -454,7 +417,6 @@ _SpendTableName = Literal[
     "key_list_transactions",
     "team_list_transactions",
     "team_member_list_transactions",
-    "ai_tool_list_transactions",
     "org_list_transactions",
     "org_member_list_transactions",
     "project_list_transactions",
@@ -472,7 +434,6 @@ _SPEND_TABLE_COMMIT_ORDER: Final[tuple[_SpendTableName, ...]] = (
     "user_list_transactions",
     "end_user_list_transactions",
     "team_member_list_transactions",
-    "ai_tool_list_transactions",
     "key_list_transactions",
     "project_list_transactions",
     "tag_list_transactions",
@@ -790,96 +751,6 @@ SET spend = "LiteLLM_TeamMembership".spend + EXCLUDED.spend,
 """
 
 
-async def _write_ai_tool_spend(transaction: _SpendTransaction, updates: Mapping[str, float]) -> None:
-    database: Final = require_attributes(
-        transaction,
-        _AIToolSpendDatabase,
-        "litellm_teamtable",
-        "litellm_teammembership",
-        "litellm_teamaitoolspend",
-        "litellm_teammemberaitoolspend",
-    )
-    charges: Final = tuple(
-        (AI_TOOL_SPEND_KEY.validate_json(key), updates[key]) for key in sorted(updates) if _is_lifetime_ai_tool_key(key)
-    )
-    team_ids: Final = (team_id for (team_id, _, _), _ in charges)
-    teams: Final = await find_many_in(database.litellm_teamtable, "team_id", team_ids)
-    member_keys: Final = tuple(
-        {"team_id": team_id, "user_id": user_id} for (team_id, user_id, _), _ in charges if user_id is not None
-    )
-    members: Final = await database.litellm_teammembership.find_many(where={"OR": member_keys}) if member_keys else ()
-    existing_teams: Final = frozenset(team.team_id for team in teams)
-    existing_members: Final = frozenset((member.team_id, member.user_id) for member in members)
-    team_rows: Final = tuple(
-        {"team_id": team_id, "tool_id": tool_id}
-        for (team_id, user_id, tool_id), _ in charges
-        if user_id is None and team_id in existing_teams
-    )
-    member_rows: Final = tuple(
-        {"team_id": team_id, "user_id": user_id, "tool_id": tool_id}
-        for (team_id, user_id, tool_id), _ in charges
-        if user_id is not None and (team_id, user_id) in existing_members
-    )
-    if team_rows:
-        _ = await database.litellm_teamaitoolspend.create_many(data=team_rows, skip_duplicates=True)
-    if member_rows:
-        _ = await database.litellm_teammemberaitoolspend.create_many(data=member_rows, skip_duplicates=True)
-    async with transaction.batch_() as batcher:
-        tool_batch: Final = require_attributes(
-            batcher, _AIToolSpendBatch, "litellm_teamaitoolspend", "litellm_teammemberaitoolspend"
-        )
-        for identity, cost in charges:
-            _queue_ai_tool_lifetime_spend(tool_batch, identity, cost)
-        for key in sorted(updates):
-            if not _is_lifetime_ai_tool_key(key):
-                _queue_ai_tool_window_spend(tool_batch, key, updates[key])
-
-
-def _queue_ai_tool_lifetime_spend(
-    batcher: _AIToolSpendBatch, identity: tuple[str, str | None, str], cost: float
-) -> None:
-    team_id, user_id, tool_id = identity
-    table: Final = batcher.litellm_teamaitoolspend if user_id is None else batcher.litellm_teammemberaitoolspend
-    where: Final = {"team_id": team_id, "tool_id": tool_id, **({"user_id": user_id} if user_id is not None else {})}
-    table.update_many(where=where, data={"spend": {"increment": cost}})
-
-
-def _queue_ai_tool_window_spend(batcher: _AIToolSpendBatch, key: str, cost: float) -> None:
-    team_id, user_id, tool_id, duration, reset_at = AI_TOOL_WINDOW_KEY.validate_json(key)
-    table: Final = batcher.litellm_teamaitoolspend if user_id is None else batcher.litellm_teammemberaitoolspend
-    where: Final = {
-        "team_id": team_id,
-        "tool_id": tool_id,
-        "budget_duration": duration,
-        **({"user_id": user_id} if user_id is not None else {}),
-    }
-    table.update_many(where={**where, "window_end": reset_at}, data={"window_spend": {"increment": cost}})
-    table.update_many(
-        where={**where, "OR": ({"window_end": None}, {"window_end": {"lt": reset_at}})},
-        data={"window_end": reset_at, "window_spend": cost},
-    )
-
-
-def _is_lifetime_ai_tool_key(key: str) -> bool:
-    try:
-        AI_TOOL_SPEND_KEY.validate_json(key)
-    except ValidationError:
-        return False
-    return True
-
-
-async def _increment_ai_tool_counter(prisma_client: PrismaClient, counter_key: str, spend: float) -> float | None:
-    from litellm.proxy.db.spend_counter_reseed import SpendCounterReseed
-    from litellm.proxy.proxy_server import increment_spend_counter, spend_counter_store
-
-    try:
-        await SpendCounterReseed.coalesced(prisma_client, spend_counter_store, counter_key, require_cache_warm=True)
-        return await increment_spend_counter(counter_key, spend)
-    except Exception:  # noqa: BLE001  # a counter outage must not prevent the durable spend update
-        verbose_proxy_logger.exception("Failed to increment AI tool spend counter")
-        return None
-
-
 def _org_members_in_key_order(spend_by_member_key: Mapping[str, float]) -> tuple[tuple[tuple[str, str], float], ...]:
     """Sorted by the decoded (organization_id, user_id), the order every other writer locks these rows in, since
     the percent-encoded key does not sort the same way."""
@@ -889,7 +760,7 @@ def _org_members_in_key_order(spend_by_member_key: Mapping[str, float]) -> tuple
     return tuple(sorted(decoded))
 
 
-def _charged_team_ids(updates: DBSpendUpdateTransactions) -> tuple[str, ...]:
+def charged_team_ids(updates: DBSpendUpdateTransactions) -> tuple[str, ...]:
     members: Final = updates.get("team_member_list_transactions") or {}
     return tuple(
         sorted(
@@ -1158,8 +1029,6 @@ class DBSpendUpdateWriter:
             ):
                 return False
 
-            await self.record_ai_tool_spend(prisma_client, team_id, user_id, billable_cost, request_fields)
-
             # The auto-router router-day rollup is an aggregate like the daily spend tables, so it is
             # written whether or not per-request spend logs are kept; per-session rows are not.
             await self._enqueue_autorouter_turn_transaction(
@@ -1253,80 +1122,6 @@ class DBSpendUpdateWriter:
         self._enqueue_tool_registry_upsert(  # pyright: ignore[reportUnknownMemberType]  # the step takes the untyped kwargs dict
             kwargs=dict(kwargs), completion_response=completion_response, hashed_token=hashed_token, team_id=team_id
         )
-
-    async def record_ai_tool_spend(
-        self,
-        prisma_client: PrismaClient | None,
-        team_id: str | None,
-        user_id: str | None,
-        spend: float | None,
-        kwargs: Mapping[str, object],
-    ) -> None:
-        if prisma_client is None or not team_id:
-            return
-        if spend is None or spend <= 0:
-            return
-        tool_id: Final = spend_ai_tool_id(kwargs)
-        if tool_id is None:
-            return
-        store: Final = AIToolBudgetStore(prisma_client)
-        default_limit: Final = await self._record_ai_tool_scope(store, team_id, None, tool_id, spend)
-        if user_id:
-            await self._record_ai_tool_scope(store, team_id, user_id, tool_id, spend, default_limit)
-
-    async def _record_ai_tool_scope(
-        self,
-        store: AIToolBudgetStore,
-        team_id: str,
-        user_id: str | None,
-        tool_id: str,
-        spend: float,
-        default_limit: float | None = None,
-    ) -> float | None:
-        from litellm.proxy.proxy_server import proxy_logging_obj
-
-        key: Final = ai_tool_spend_key(team_id, user_id, tool_id)
-        lifetime: Final = await _increment_ai_tool_counter(
-            store.prisma, ai_tool_counter(team_id, user_id, tool_id), spend
-        )
-        await self._enqueue_ai_tool_cost(key, spend)
-        try:
-            row: Final = await store.get(team_id, user_id, tool_id)
-        except Exception:  # noqa: BLE001  # optional periodic accounting cannot interrupt the next scope
-            verbose_proxy_logger.exception("Failed to load AI tool budget duration")
-            return None
-        if row is None:
-            return None
-        now: Final = datetime.now(timezone.utc)
-        budget: Final = row.for_period(now)
-        key_for_period: Final = (
-            ai_tool_window_key(team_id, user_id, tool_id, budget.budget_duration, budget.budget_reset_at)
-            if budget.budget_duration is not None and budget.budget_reset_at is not None
-            else None
-        )
-        total: Final = (
-            await _increment_ai_tool_counter(store.prisma, ai_tool_window_counter(user_id, key_for_period), spend)
-            if key_for_period is not None
-            else lifetime
-        )
-        if key_for_period is not None:
-            await self._enqueue_ai_tool_cost(key_for_period, spend)
-        limit: Final = budget.max_budget if budget.max_budget is not None else default_limit
-        if total is not None and limit is not None:
-            await alert_ai_tool_budget(
-                proxy_logging_obj, team_id, user_id, budget.model_copy(update={"max_budget": limit}), total, now
-            )
-        return row.default_member_max_budget
-
-    async def _enqueue_ai_tool_cost(self, key: str, spend: float) -> None:
-        try:
-            await self.spend_update_queue.add_update(
-                SpendUpdateQueueItem(
-                    entity_type=Litellm_EntityType.TEAM_MEMBER_AI_TOOL, entity_id=key, response_cost=spend
-                )
-            )
-        except Exception:  # noqa: BLE001  # tool attribution must not interrupt request accounting or alerts
-            verbose_proxy_logger.exception("Failed to enqueue AI tool spend")
 
     async def _record_session_spend(
         self, api_key: str | None, spend: float, request_fields: Mapping[str, object]
@@ -2565,24 +2360,12 @@ class DBSpendUpdateWriter:
         db_spend_update_transactions: Final = (
             await self.spend_update_queue.flush_and_get_aggregated_db_spend_update_transactions()
         )
-        committed: Final[list[_SpendTableName]] = []  # mutable-ok: the commit callback appends completed tables
-        try:
-            await self._commit_spend_updates_to_db(
-                prisma_client=prisma_client,
-                n_retry_times=n_retry_times,
-                proxy_logging_obj=proxy_logging_obj,
-                db_spend_update_transactions=db_spend_update_transactions,
-                on_table_committed=committed.append,
-            )
-        except Exception as error:  # noqa: BLE001  # requeue only tool spend known not to have committed
-            remaining: Final = _spend_tables_left_to_send(db_spend_update_transactions, committed, error)
-            for key, spend in ((remaining or {}).get("ai_tool_list_transactions") or {}).items():
-                await self.spend_update_queue.add_update(
-                    SpendUpdateQueueItem(
-                        entity_type=Litellm_EntityType.TEAM_MEMBER_AI_TOOL, entity_id=key, response_cost=spend
-                    )
-                )
-            raise
+        await self._commit_spend_updates_to_db(
+            prisma_client=prisma_client,
+            n_retry_times=n_retry_times,
+            proxy_logging_obj=proxy_logging_obj,
+            db_spend_update_transactions=db_spend_update_transactions,
+        )
 
         ################## Daily Spend Update Transactions ##################
         # Aggregate all in memory daily spend transactions and commit to db
@@ -2879,7 +2662,7 @@ class DBSpendUpdateWriter:
     ) -> None:
         """Every team advisory lock is taken before the first row lock, the order the team roster writers use, so
         applying a batch of charges cannot deadlock with a concurrent roster change."""
-        for team_id in _charged_team_ids(updates):
+        for team_id in charged_team_ids(updates):
             _ = await transaction.execute_raw(_TEAM_ADVISORY_LOCK_SQL, team_id)
         await self._commit_spend_updates_to_db(
             prisma_client, 0, proxy_logging_obj, updates, outer_transaction=transaction
@@ -3094,23 +2877,6 @@ class DBSpendUpdateWriter:
                             )
         elif on_table_committed is not None:
             on_table_committed("team_member_list_transactions")
-
-        ai_tools: Final = db_spend_update_transactions.get("ai_tool_list_transactions")
-        if ai_tools:
-            for attempt in range(n_retry_times + 1):
-                started = time.time()
-                try:
-                    async with _spend_update_tx(
-                        prisma_client, "LiteLLM_TeamMemberAIToolSpend", outer_transaction=outer_transaction
-                    ) as transaction:
-                        await _write_ai_tool_spend(transaction, ai_tools)
-                    break
-                except Exception as error:
-                    if outer_transaction is not None:
-                        raise
-                    await self.handle_spend_update_failure(error, attempt, n_retry_times, started, proxy_logging_obj)
-        if on_table_committed is not None:
-            on_table_committed("ai_tool_list_transactions")
 
         ### UPDATE KEY TABLE ###
         key_list_transactions: Final = db_spend_update_transactions["key_list_transactions"]

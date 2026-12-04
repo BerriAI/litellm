@@ -174,14 +174,15 @@ pub(super) async fn execute(
     )
     .boxed()
     .await?;
-    let cache = CallCache::<Messages>::from_wire(
-        route
-            .cache
-            .as_ref()
-            .filter(|_| caller_keyed || request.cacheable()),
+    let cache = CallCache::<Messages>::new(
+        route.cache.as_ref(),
         context.cache,
-        &request.identity,
-        &request.wire,
+        CacheRequest::from_wire(request.identity.clone(), Some(&request.wire)).signed_as(
+            request
+                .signer
+                .as_ref()
+                .map(litellm_auth_aws::SigV4Signer::access_key_id),
+        ),
     );
     let identity = request.identity.clone();
     let pricing = route

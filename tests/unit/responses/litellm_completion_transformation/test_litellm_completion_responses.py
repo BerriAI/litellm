@@ -4327,6 +4327,55 @@ class TestUsageTransformation:
         assert getattr(response_usage.input_tokens_details, "cache_write_tokens", None) == 800
         assert response_usage.input_tokens_details.model_dump()["cache_write_tokens"] == 800
 
+    @pytest.mark.parametrize("as_dict", [True, False])
+    def test_transform_usage_keeps_fast_speed_pricing_through_the_responses_roundtrip(
+        self, monkeypatch: pytest.MonkeyPatch, as_dict: bool
+    ):
+        """Regression for #53540: the Responses bridge dropped usage.speed, so fast mode priced at the standard rate."""
+        from litellm.responses.utils import ResponseAPILoggingUtils
+
+        monkeypatch.setitem(
+            litellm.model_cost,
+            "fast-speed-roundtrip-model",
+            {
+                "input_cost_per_token": 1e-6,
+                "output_cost_per_token": 2e-6,
+                "litellm_provider": "anthropic",
+                "mode": "chat",
+                "provider_specific_entry": {"fast": 3.0},
+            },
+        )
+        response_usage: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_usage_to_responses_usage(
+            chat_completion_response=Usage(prompt_tokens=1000, completion_tokens=500, total_tokens=1500, speed="fast")
+        )
+
+        back: Final = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(
+            response_usage.model_dump() if as_dict else response_usage
+        )
+        prompt_cost, completion_cost = litellm.cost_per_token(
+            model="fast-speed-roundtrip-model", custom_llm_provider="anthropic", usage_object=back
+        )
+
+        assert response_usage.model_dump()["speed"] == "fast"
+        assert prompt_cost == pytest.approx(3.0 * 1000 * 1e-6)
+        assert completion_cost == pytest.approx(3.0 * 500 * 2e-6)
+
+    @pytest.mark.parametrize("speed", ["standard", 2.0])
+    def test_transform_usage_passes_other_speed_values_through_unchanged(self, speed: str | float):
+        response_usage: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_usage_to_responses_usage(
+            chat_completion_response=Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15, speed=speed)
+        )
+
+        assert response_usage.model_dump()["speed"] == speed
+
+    @pytest.mark.parametrize("speed_field", [{}, {"speed": None}], ids=["absent", "none"])
+    def test_transform_usage_without_speed_adds_no_speed_key(self, speed_field: dict[str, None]):
+        response_usage: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_usage_to_responses_usage(
+            chat_completion_response=Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15, **speed_field)
+        )
+
+        assert "speed" not in response_usage.model_dump()
+
     def test_transform_usage_preserves_input_modality_tokens(self):
         """Regression: the bridge dropped image and video input tokens.
 

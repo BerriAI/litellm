@@ -424,6 +424,14 @@ class PrismaDBExceptionHandler:
         return _LOCK_TIMEOUT_PHRASE in str(e).lower()
 
     @staticmethod
+    def is_transaction_expired_error(e: Exception) -> bool:
+        """True iff Prisma rolled back an interactive transaction that outlived its timeout, so nothing it wrote
+        was committed."""
+        import prisma
+
+        return isinstance(e, _exception_types(prisma.errors.TransactionExpiredError))
+
+    @staticmethod
     def is_statement_timeout_error(e: Exception) -> bool:
         """True iff Postgres cancelled a statement for exceeding ``statement_timeout`` (SQLSTATE 57014)."""
         import prisma
