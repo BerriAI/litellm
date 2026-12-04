@@ -33,6 +33,7 @@ if TYPE_CHECKING:
 
 _PAID_SEARCH_TOOLS: Final = frozenset({"web_search", "web_search_image", "image_search"})
 _PAYLOAD_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+_ITEMS_ADAPTER: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
 _TOOL_USAGE_ADAPTER: Final[TypeAdapter[Mapping[str, int]]] = TypeAdapter(Mapping[str, int])
 _PARAM_NAMES_ADAPTER: Final[TypeAdapter[tuple[str, ...]]] = TypeAdapter(tuple[str, ...])
 
@@ -81,6 +82,18 @@ def _with_declared_reasoning_effort(
     return MappingProxyType({**params, "reasoning_effort": accepted})
 
 
+def _as_items(value: object) -> tuple[object, ...] | None:
+    try:
+        return _ITEMS_ADAPTER.validate_python(value)
+    except ValidationError:
+        return None
+
+
+def _is_accepted(value: object, accepted: tuple[AcceptedValue, ...]) -> bool:
+    items: Final = _as_items(value)
+    return value in accepted if items is None else all(item in accepted for item in items)
+
+
 def _values_outside_accepted(
     params: Mapping[str, object], accepted_values: Mapping[str, tuple[AcceptedValue, ...]]
 ) -> Mapping[str, object]:
@@ -88,7 +101,7 @@ def _values_outside_accepted(
         {
             param: value
             for param, value in params.items()
-            if param in accepted_values and value not in accepted_values[param]
+            if param in accepted_values and not _is_accepted(value, accepted_values[param])
         }
     )
 
@@ -203,7 +216,12 @@ class MapsAllowedResponsesParams(ABC):
 
 
 def _with_model_api_path(api_base: str, api_path: str | None) -> str:
-    return api_base if api_path is None else ensure_api_route(api_base, api_path)
+    if api_path is None:
+        return api_base
+    base: Final = api_base.rstrip("/")
+    if base.endswith("/chat/completions"):
+        return base.removesuffix("/chat/completions")
+    return ensure_api_route(api_base, api_path)
 
 
 def create_config_class(provider: SimpleProviderConfig):
