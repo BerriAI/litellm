@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, owner_org, name, kind, enabled, mode, config, credential_id, aux_credential_id,\n                max_role, role_sync, jit_enabled, created_by_role, version\n           FROM identity_providers\n          WHERE deleted_at IS NULL\n            AND ($1::uuid IS NULL OR id = $1)\n            AND ($2::uuid IS NULL OR owner_org = $2)\n            AND (NOT $3::boolean OR enabled)\n          ORDER BY id",
+  "query": "SELECT id, owner_org, name, kind, enabled, mode, config, credential_id, aux_credential_id,\n                max_role, role_sync, jit_enabled, created_by_role, version,\n                (extract(epoch FROM jwks_refreshed_at) * 1000000)::bigint AS \"jwks_refreshed_us?\"\n           FROM identity_providers\n          WHERE deleted_at IS NULL\n            AND ($1::uuid IS NULL OR id = $1)\n            AND ($2::uuid IS NULL OR owner_org = $2)\n            AND (NOT $3::boolean OR enabled)\n          ORDER BY id",
   "describe": {
     "columns": [
       {
@@ -72,6 +72,11 @@
         "ordinal": 13,
         "name": "version",
         "type_info": "Int8"
+      },
+      {
+        "ordinal": 14,
+        "name": "jwks_refreshed_us?",
+        "type_info": "Int8"
       }
     ],
     "parameters": {
@@ -95,8 +100,9 @@
       false,
       false,
       true,
-      false
+      false,
+      null
     ]
   },
-  "hash": "67f37cd22b7a58a7fb5bf4925101823875bd43feb78e3e1387eadc764d54cfe7"
+  "hash": "04593b91b7a40f4cadb32ef4762665fcb3c4b5849f3a68bc51028bfc08f16472"
 }

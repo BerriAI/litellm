@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO api_keys (id, lineage_root_id, org_id, team_id, state, owner_user_id, owner_service_account_id, bound_role, predecessor_key_id, key_hash, key_prefix, issued_at) VALUES ($1::uuid, COALESCE($2::uuid, $1::uuid), $3, $4, 'active', $5, $6, CASE WHEN $6::uuid IS NULL THEN NULL ELSE 'member' END, $2, $7, $8, now())",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Bytea",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8f9c284f5306a63385199996c369e62a30cf19edd02cdbb1f5480f60b25254df"
+}

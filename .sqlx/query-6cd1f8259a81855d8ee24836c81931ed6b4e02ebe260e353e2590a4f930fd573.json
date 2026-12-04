@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE mcp_servers\n              SET variables = '[{\"name\":\"region\",\"scope\":\"user\",\"secret\":false,\"description\":\"the upstream region\"}]'::jsonb\n            WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6cd1f8259a81855d8ee24836c81931ed6b4e02ebe260e353e2590a4f930fd573"
+}

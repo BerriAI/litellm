@@ -24888,6 +24888,160 @@
         }
       }
     },
+    "/admin/v1/vector-stores/{id}/ingest": {
+      "post": {
+        "tags": [
+          "vector-stores"
+        ],
+        "operationId": "vector_stores_ingest",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VectorStoreIngestBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The document was stored and attached to the store; the work was admitted and billed to the store's owner",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VectorStoreIngestReply"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller may not write the store, or the owner's admission refused the call",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/vector-stores/{id}/search": {
+      "post": {
+        "tags": [
+          "vector-stores"
+        ],
+        "operationId": "vector_stores_search",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VectorStoreSearchBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The files and scores the store finds; the search was admitted and billed to the store's owner",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VectorStoreSearchReply"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller may not write the store, or the owner's admission refused the call",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/admin/v1/workflows/runs": {
       "get": {
         "tags": [
@@ -43059,6 +43213,142 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "VectorStoreIngestBody": {
+        "type": "object",
+        "properties": {
+          "chunking_strategy": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "file": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "`{filename, content (base64), content_type}`; exactly one of `file`, `file_url` and\n`file_id` names the document."
+          },
+          "file_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "file_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ocr_model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The OCR model that reads a PDF into text."
+          }
+        },
+        "additionalProperties": false
+      },
+      "VectorStoreIngestReply": {
+        "type": "object",
+        "description": "What an ingest stored and attached.",
+        "required": [
+          "vector_store_id",
+          "file_id"
+        ],
+        "properties": {
+          "file_id": {
+            "type": "string"
+          },
+          "vector_store_id": {
+            "type": "string"
+          }
+        }
+      },
+      "VectorStoreSearchBody": {
+        "type": "object",
+        "required": [
+          "query"
+        ],
+        "properties": {
+          "filters": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "max_num_results": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "query": {
+            "type": "object",
+            "description": "A string or an array of strings."
+          },
+          "ranking_options": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "rewrite_query": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "VectorStoreSearchHit": {
+        "type": "object",
+        "description": "One hit of a search: the file and its score; the chunk text stays with the owner.",
+        "properties": {
+          "file_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "filename": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "score": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          }
+        }
+      },
+      "VectorStoreSearchReply": {
+        "type": "object",
+        "required": [
+          "hits",
+          "has_more"
+        ],
+        "properties": {
+          "has_more": {
+            "type": "boolean"
+          },
+          "hits": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VectorStoreSearchHit"
+            }
           }
         }
       },

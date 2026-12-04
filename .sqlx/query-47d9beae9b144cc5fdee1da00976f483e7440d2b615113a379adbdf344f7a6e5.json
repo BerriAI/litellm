@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO managed_resources\n           (id, internal_id, kind, team_id, owner_user_id, key_id, state)\n         VALUES ($1, gen_random_uuid(), 'vector_store', $2, $3, $4, 'active')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "47d9beae9b144cc5fdee1da00976f483e7440d2b615113a379adbdf344f7a6e5"
+}

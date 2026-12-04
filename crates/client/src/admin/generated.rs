@@ -5957,6 +5957,61 @@ pub struct UserViewPage {
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub next_cursor: ::std::option::Option<::std::string::String>,
 }
+#[doc = "`VectorStoreIngestBody`"]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug, Default)]
+pub struct VectorStoreIngestBody {
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub chunking_strategy:
+        ::std::option::Option<::serde_json::Map<::std::string::String, ::serde_json::Value>>,
+    #[doc = "`{filename, content (base64), content_type}`; exactly one of `file`, `file_url` and\n`file_id` names the document."]
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub file: ::std::option::Option<::serde_json::Map<::std::string::String, ::serde_json::Value>>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub file_id: ::std::option::Option<::std::string::String>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub file_url: ::std::option::Option<::std::string::String>,
+    #[doc = "The OCR model that reads a PDF into text."]
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub ocr_model: ::std::option::Option<::std::string::String>,
+}
+#[doc = "What an ingest stored and attached."]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct VectorStoreIngestReply {
+    pub file_id: ::std::string::String,
+    pub vector_store_id: ::std::string::String,
+}
+#[doc = "`VectorStoreSearchBody`"]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct VectorStoreSearchBody {
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub filters:
+        ::std::option::Option<::serde_json::Map<::std::string::String, ::serde_json::Value>>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub max_num_results: ::std::option::Option<i32>,
+    #[doc = "A string or an array of strings."]
+    pub query: ::serde_json::Map<::std::string::String, ::serde_json::Value>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub ranking_options:
+        ::std::option::Option<::serde_json::Map<::std::string::String, ::serde_json::Value>>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub rewrite_query: ::std::option::Option<bool>,
+}
+#[doc = "One hit of a search: the file and its score; the chunk text stays with the owner."]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug, Default)]
+pub struct VectorStoreSearchHit {
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub file_id: ::std::option::Option<::std::string::String>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub filename: ::std::option::Option<::std::string::String>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub score: ::std::option::Option<f64>,
+}
+#[doc = "`VectorStoreSearchReply`"]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct VectorStoreSearchReply {
+    pub has_more: bool,
+    pub hits: ::std::vec::Vec<VectorStoreSearchHit>,
+}
 #[doc = "A managed vector store as the management API shows it."]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
 pub struct VectorStoreView {
