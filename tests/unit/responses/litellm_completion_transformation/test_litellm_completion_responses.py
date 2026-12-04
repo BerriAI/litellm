@@ -35,6 +35,7 @@ from litellm.responses.litellm_completion_transformation.transformation import (
     ChatCompletionSession,
     LiteLLMCompletionResponsesConfig,
     _tool_call_status,
+    without_repeated_tool_call_turns,
 )
 from litellm.types.llms.base import HiddenParams
 from litellm.types.llms.openai import ResponsesAPIOptionalRequestParams, ResponsesAPIResponse
@@ -9626,3 +9627,34 @@ def test_an_unpaired_tool_output_on_a_stored_follow_up_reaches_the_model_after_t
         for message in request["messages"]
         if message_field(message, "role") == "assistant"
     ][0] == ["a"]
+
+
+def _call_turn(*call_ids: str | None, content: str | None = None) -> dict[str, object]:
+    return {
+        "role": "assistant",
+        "content": content,
+        "tool_calls": [
+            {"id": call_id, "type": "function", "function": {"name": "shell", "arguments": "{}"}} for call_id in call_ids
+        ],
+    }
+
+
+@pytest.mark.parametrize(
+    ("later_turn", "kept"),
+    (
+        pytest.param(_call_turn("a"), False, id="repeats_an_earlier_call"),
+        pytest.param(_call_turn("a", "b"), True, id="adds_a_new_call"),
+        pytest.param(_call_turn("a", content="Checking again."), True, id="carries_text"),
+        pytest.param(_call_turn(None), True, id="call_without_an_id"),
+    ),
+)
+def test_only_an_assistant_turn_that_repeats_earlier_tool_calls_and_nothing_else_is_dropped(
+    later_turn: dict[str, object], kept: bool
+) -> None:
+    history: Final = (
+        {"role": "user", "content": "list the files"},
+        _call_turn("a", None),
+        {"role": "tool", "tool_call_id": "a", "content": "output of a"},
+        later_turn,
+    )
+    assert without_repeated_tool_call_turns(history) == (history if kept else history[:-1])
