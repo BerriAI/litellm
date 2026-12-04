@@ -57,6 +57,7 @@ from typing import (
     get_args,
     get_origin,
     get_type_hints,
+    overload,
 )
 from urllib.parse import urlparse
 
@@ -129,7 +130,7 @@ from litellm.litellm_core_utils.routing_common_utils import (
 )
 from litellm.litellm_core_utils.routing_groups import parse_routing_groups
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
-from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
+from litellm.litellm_core_utils.safe_json_loads import safe_json_loads_value
 from litellm.litellm_core_utils.token_counter import (
     UnsupportedContentTypeError,
     deployment_openai_model,
@@ -498,6 +499,7 @@ from litellm.proxy.auth.auth_utils import (
     is_request_body_safe,
     log_model_access_denial,
     log_once_if_budget_reservation_disabled,
+    model_name_holds_a_newline,
     warn_once_if_custom_auth_skips_common_checks,
 )
 from litellm.proxy.auth.fallback_budget import RouterFallbackBudgetCheck, router_fallback_budget_check
@@ -1015,6 +1017,7 @@ from litellm.proxy.middleware.per_request_root_path_middleware import (
     get_server_root_paths,
 )
 from litellm.proxy.middleware.prometheus_auth_middleware import PrometheusAuthMiddleware
+from litellm.proxy.middleware.relative_slash_redirect_middleware import RelativeSlashRedirectMiddleware
 from litellm.proxy.middleware.request_body_decompression_middleware import RequestBodyDecompressionMiddleware
 from litellm.proxy.middleware.request_size_limit_middleware import (
     RequestSizeLimitMiddleware,
@@ -1101,6 +1104,9 @@ from litellm.proxy.ui_crud_endpoints.reference_rates_endpoints import (
 )
 from litellm.proxy.ui_crud_endpoints.user_banner_endpoints import (
     router as user_banner_endpoints_router,
+)
+from litellm.proxy.ui_crud_endpoints.wrapped_endpoints import (
+    router as wrapped_endpoints_router,
 )
 from litellm.proxy.utils import (  # noqa: F401, RUF100  # legacy module exports
     PrismaClient,
@@ -1353,8 +1359,8 @@ def _redact_worker_config_for_logging(worker_config: str | dict[str, JsonValue] 
         return None
     if isinstance(worker_config, dict):
         return _redact_secret_values_in_obj(worker_config)
-    parsed: Final[JsonValue] = safe_json_loads(worker_config, default=None)
-    if isinstance(parsed, dict):
+    parsed: Final = as_str_mapping(safe_json_loads_value(worker_config))
+    if parsed is not None:
         return safe_dumps(_redact_secret_values_in_obj(parsed))
     return worker_config
 
@@ -2087,6 +2093,9 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
         redis_usage_cache=redis_usage_cache,
     )
     register_prompt_cache_alerts(general_settings_view(), prisma_client, resources)
+    from litellm.proxy.common_utils.latest_alias_startup_warning import warn_of_settings_on_latest_aliases
+
+    await warn_of_settings_on_latest_aliases(llm_router, attribute_or_none(prisma_client, "db"))
 
     from litellm.proxy.common_utils.ldap_sync import ldap_sync_settings
 
@@ -2115,7 +2124,9 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
         await install_background_interaction_settlement(
             prisma_client, router=lambda: llm_router, spend_logs_kept=lambda: disable_spend_logs is False
         )
+        from litellm.llms.fal_ai.cost_calculator import fal_ai_queue_base
         from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
+            fal_ai_passthrough_poll_headers,
             openai_passthrough_base_url,
             openai_passthrough_poll_headers,
         )
@@ -2125,6 +2136,13 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
             database_runtime.background_task(
                 pass_through_endpoint_logging.sweep_background_response_polls_periodically(
                     api_base=openai_passthrough_base_url(), poll_headers=openai_passthrough_poll_headers
+                )
+            )
+        )
+        await resources.enter_async_context(
+            database_runtime.background_task(
+                pass_through_endpoint_logging.sweep_fal_ai_jobs_periodically(
+                    api_base=fal_ai_queue_base(), poll_headers=fal_ai_passthrough_poll_headers
                 )
             )
         )
@@ -3284,6 +3302,7 @@ app.add_middleware(RedisRequestBatchMiddleware)
 app.add_middleware(InFlightRequestsMiddleware)
 app.add_middleware(SecurityHeadersMiddleware)
 app.add_middleware(GZipBufferedResponseMiddleware)
+app.add_middleware(RelativeSlashRedirectMiddleware)
 
 
 root_redirect_url: Final[str | None] = os.getenv("ROOT_REDIRECT_URL")
@@ -3704,7 +3723,7 @@ async def get_current_spend(
             if authoritative > current:
                 await _repair_stale_spend_counter(counter_key=counter_key, db_spend=authoritative)
                 return authoritative
-        elif fallback_spend > current:
+        elif fallback_spend > current and (verified or not _fail_closed_budget_enforcement()):
             # nothing to read (tag counters, an end user without a row or a DB client, a
             # failed read); fallback_spend is the authoritative recorded value loaded in auth.
             return fallback_spend
@@ -4381,24 +4400,6 @@ _CachedSpendObjectT = TypeVar(
 )
 
 
-def _add_spend_to_locally_cached_object(
-    cache: UserApiKeyCache, key: AuthObject, model_type: type[_CachedSpendObjectT], response_cost: float
-) -> None:
-    if model_type is LiteLLM_TeamTableCachedObj:
-        cache.add_local_team_spend(key, response_cost)
-        return
-    current: Final = cache.get_cache(key=key, local_only=True, model_type=model_type)
-    if current is None:
-        return
-    cache.set_cache(
-        key=key,
-        value=current.model_copy(update={"spend": (current.spend or 0.0) + response_cost}),
-        local_only=True,
-        model_type=model_type,
-        ttl=get_management_object_ttl(cache),
-    )
-
-
 async def _add_spend_to_shared_global_proxy_spend(cache: UserApiKeyCache, response_cost: float) -> float | None:
     try:
         return await cache.increment_if_present(AuthObject.global_proxy_spend(), response_cost)
@@ -4504,7 +4505,7 @@ async def update_cache(
 
     def _add_spend(key: AuthObject, model_type: type[_CachedSpendObjectT], cost: float) -> None:
         try:
-            _add_spend_to_locally_cached_object(target, key, model_type, cost)
+            target.add_local_spend(key, cost)
         except Exception as e:
             verbose_proxy_logger.warning(
                 "Spend tracking - failed to update %s spend in cache. "
@@ -6994,7 +6995,7 @@ class ProxyConfig:
                     litellm.success_callback = []
 
                     # initialize success callbacks
-                    for callback in value:
+                    for callback in value if isinstance(value, list) else [value]:
                         # user passed custom_callbacks.async_on_succes_logger. They need us to import a function
                         if "." in callback:
                             litellm.logging_callback_manager.add_litellm_success_callback(
@@ -7023,7 +7024,7 @@ class ProxyConfig:
                     litellm.failure_callback = []
 
                     # initialize success callbacks
-                    for callback in value:
+                    for callback in value if isinstance(value, list) else [value]:
                         # user passed custom_callbacks.async_on_succes_logger. They need us to import a function
                         if "." in callback:
                             litellm.logging_callback_manager.add_litellm_failure_callback(
@@ -7049,7 +7050,7 @@ class ProxyConfig:
                     reset_audit_log_callback_cache()
                     litellm.audit_log_callbacks = []
 
-                    for callback in value:
+                    for callback in value if isinstance(value, list) else [value]:
                         if "." in callback:
                             litellm.audit_log_callbacks.append(
                                 _UNTYPED_VALUE.validate_python(
@@ -7558,6 +7559,7 @@ class ProxyConfig:
                     fallback_budget_check=RouterFallbackBudgetCheck(
                         is_enforced=router_fallback_budget_check.is_enforced,
                         team_member_model_budget_limiter=model_max_budget_limiter,
+                        scope_model_budget_limiter=model_max_budget_limiter,
                     ),
                     fallback_rate_limit_check=RouterFallbackRateLimitCheck(
                         limiter=lambda: proxy_logging_obj.get_proxy_hook("parallel_request_limiter"),
@@ -8073,6 +8075,7 @@ class ProxyConfig:
                                 fallback_budget_check=RouterFallbackBudgetCheck(
                                     is_enforced=router_fallback_budget_check.is_enforced,
                                     team_member_model_budget_limiter=model_max_budget_limiter,
+                                    scope_model_budget_limiter=model_max_budget_limiter,
                                 ),
                                 fallback_rate_limit_check=RouterFallbackRateLimitCheck(
                                     limiter=lambda: proxy_logging_obj.get_proxy_hook("parallel_request_limiter"),
@@ -10791,7 +10794,6 @@ async def async_data_generator(
     )
     stream_source: AsyncIterator[object] | None = None  # rebind-ok: bound once the keepalive policy resolves
     stream_started: bool = False  # rebind-ok: set once a ping or a hook-cleared chunk is sent, then errors go in-band
-    provider_output_started: bool = False  # rebind-ok: set on the first provider chunk, which partial billing settles
     try:
         error_message: str | None = None
         requested_model_from_client: Final = _get_client_requested_model_for_streaming(request_data=request_data)
@@ -10855,7 +10857,6 @@ async def async_data_generator(
                 yield ": ping\n\n"
                 continue
             chunk = item
-            provider_output_started = True
             chunk_received_at = time.perf_counter()
             if needs_per_chunk_hook:
                 ### CALL HOOKS ### - modify outgoing data
@@ -11050,7 +11051,6 @@ async def async_data_generator(
             user_api_key_dict=user_api_key_dict,
             proxy_logging_obj=proxy_logging_obj,
             release_reservation_if_unbilled=client_disconnected
-            and not provider_output_started
             and not withheld_provider_output(_UNTYPED_VALUE.validate_python(response)),
         )
 
@@ -15754,9 +15754,9 @@ class _LocalTokenEstimate:
 
 
 def _is_fork_guard_error(error: BaseException) -> bool:
-    from litellm.rust_bridge.fork_guard import ForkedAfterNativeRuntimeStarted, ProcessReservedForForking
+    from litellm.rust_bridge.fork_guard import ForkedAfterRustRuntimeStarted, ProcessReservedForForking
 
-    return isinstance(error, (ForkedAfterNativeRuntimeStarted, ProcessReservedForForking))
+    return isinstance(error, (ForkedAfterRustRuntimeStarted, ProcessReservedForForking))
 
 
 def _is_tokenizer_panic(error: BaseException) -> bool:
@@ -16557,7 +16557,7 @@ async def _with_content_errors(
 
 
 def _routable_count_deployments(served: str, select_request: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
-    if llm_router is None:
+    if llm_router is None or model_name_holds_a_newline(served):
         return ()
     return tuple(llm_router.registry().deployments(served, source="routable", request=select_request))
 
@@ -21792,7 +21792,15 @@ def _is_secret_general_setting_field(field_name: str) -> bool:
 _REDACT_SECRET_MAX_DEPTH: Final = 10
 
 
-def _redact_secret_values_in_obj(value: JsonValue, depth: int = 0) -> JsonValue:
+@overload
+def _redact_secret_values_in_obj(value: JsonValue, depth: int = 0) -> JsonValue: ...
+
+
+@overload
+def _redact_secret_values_in_obj(value: object, depth: int = 0) -> object: ...
+
+
+def _redact_secret_values_in_obj(value: object, depth: int = 0) -> object:
     """Recursively redact secret leaves inside a structured field so a nested
     credential (e.g. aws_web_identity_token under database_args) is never
     returned to a non-admin, while non-secret siblings stay visible. At
@@ -21800,13 +21808,15 @@ def _redact_secret_values_in_obj(value: JsonValue, depth: int = 0) -> JsonValue:
     so depth-overrun fails closed."""
     if depth >= _REDACT_SECRET_MAX_DEPTH:
         return "REDACTED"
-    if isinstance(value, dict):
+    fields: Final = as_str_mapping(value)
+    if isinstance(fields, dict):
         return {
             key: ("REDACTED" if _is_secret_general_setting_field(key) else _redact_secret_values_in_obj(sub, depth + 1))
-            for key, sub in value.items()
+            for key, sub in fields.items()
         }
-    if isinstance(value, list):
-        return [_redact_secret_values_in_obj(item, depth + 1) for item in value]
+    items: Final = as_object_list(value)
+    if items is not None:
+        return [_redact_secret_values_in_obj(item, depth + 1) for item in items]
     return value
 
 
@@ -23457,6 +23467,7 @@ app.include_router(ui_crud_endpoints_router)
 app.include_router(moyai_router)
 app.include_router(user_banner_endpoints_router)
 app.include_router(latest_release_endpoints_router)
+app.include_router(wrapped_endpoints_router)
 app.include_router(reference_rates_endpoints_router)
 app.include_router(team_callback_router)
 app.include_router(budget_management_router)

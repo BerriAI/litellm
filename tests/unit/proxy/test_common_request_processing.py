@@ -38,7 +38,7 @@ from litellm.constants import (
     STREAM_SSE_KEEPALIVE_PING_BYTES,
 )
 from litellm.exceptions import APIError, InternalServerError, MidStreamFallbackError
-from litellm.integrations.custom_guardrail import ModifyResponseException
+from litellm.integrations.custom_guardrail import CustomGuardrail, ModifyResponseException
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.opentelemetry import UserAPIKeyAuth
 from litellm.litellm_core_utils.add_retry_fallback_headers import prepare_response_for_header_attachment
@@ -2653,6 +2653,12 @@ class TestProxyBaseLLMRequestProcessing:
                 "llm_provider-x-amzn-requestid": "req-1",
                 "llm_provider-x-provider-region": "東京リージョン",
                 "llm_provider-x-provider-city": "Zürich",
+                "llm_provider-x-provider-note": "a\tb",
+                "x-litellm-model-group": "openai/gpt-5.4-mini\nfoo",
+                "llm_provider-x-provider-split": "a\r\nX-Injected: 1",
+                "llm_provider-x-provider-nul": "a\x00b",
+                "llm_provider-x-provider-del": "a\x7fb",
+                "llm_provider-x-provider-padded": " a b\t",
             },
         )
         response: Final = Response()
@@ -2660,7 +2666,16 @@ class TestProxyBaseLLMRequestProcessing:
 
         assert response.headers["llm_provider-x-amzn-requestid"] == "req-1"
         assert response.headers["llm_provider-x-provider-city"] == "Zürich"
-        assert "llm_provider-x-provider-region" not in response.headers
+        assert response.headers["llm_provider-x-provider-note"] == "a\tb"
+        assert response.headers["llm_provider-x-provider-del"] == "a\x7fb"
+        assert response.headers["llm_provider-x-provider-padded"] == "a b"
+        assert {
+            "llm_provider-x-provider-region",
+            "x-litellm-model-group",
+            "llm_provider-x-provider-split",
+            "x-injected",
+            "llm_provider-x-provider-nul",
+        }.isdisjoint(response.headers.keys())
 
     def test_get_cost_breakdown_from_logging_obj_prefers_finalized_cost_on_cache_hit(self):
         from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -4596,6 +4611,34 @@ class TestOverrideOpenAIResponseModel:
         assert stamped.model == "invoice-reader"
         assert stamped.answers == response_obj.answers
         assert stamped.hidden_params["response_cost"] == 0.0000052
+
+    def test_frozen_decisions_response_comes_back_with_the_requested_model(self):
+        from litellm.types.decisions import DecisionsResponse
+
+        response_obj: Final = DecisionsResponse(model="Cloudflare/clef-backend-name", answers={})
+        response_obj.set_hidden_params({"response_cost": 0.0000031})
+
+        stamped: Final = _override_openai_response_model(
+            response_obj=response_obj,
+            requested_model="clef",
+            log_context="test_context",
+        )
+
+        assert isinstance(stamped, DecisionsResponse)
+        assert stamped.model == "clef"
+        assert stamped.hidden_params["response_cost"] == 0.0000031
+
+    def test_mutable_model_response_is_restamped_in_place(self):
+        response_obj: Final = litellm.ModelResponse(model="hosted_vllm/backend-name")
+
+        stamped: Final = _override_openai_response_model(
+            response_obj=response_obj,
+            requested_model="my-model",
+            log_context="test_context",
+        )
+
+        assert stamped is response_obj
+        assert response_obj.model == "my-model"
 
 
 class TestIsAzureModelRouterRequest:
@@ -10705,6 +10748,103 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
         assert processor.data["litellm_logging_obj"].model == primary_model
         assert processor.data["litellm_call_id"]
 
+    @pytest.mark.parametrize(
+        ("scope", "descriptor"),
+        [("metadata", "model_per_key"), ("team_metadata", "model_per_team")],
+        ids=["key", "shared-team"],
+    )
+    @pytest.mark.asyncio
+    async def test_same_model_dict_fallback_preserves_local_tpm_refusal(
+        self, scope: str, descriptor: str, monkeypatch: pytest.MonkeyPatch
+    ):
+        model: Final = "gpt-4.1"
+        shared_team: Final = scope == "team_metadata"
+        key: Final = self._otel_key().model_copy(
+            update={
+                scope: {"model_tpm_limit": {model: 35 if shared_team else 1}},
+                "team_id": "team-1" if shared_team else None,
+                "router_settings": {"fallbacks": [{model: [{"model": model, "service_tier": "default"}]}]},
+            }
+        )
+        rig: Final = self._v3_limiter_rig(monkeypatch, key, [{model: [model]}])
+        payload: Final = {
+            "model": model,
+            "input": "A request that costs more than one token.",
+            "max_output_tokens": 16,
+            "service_tier": "flex",
+        }
+
+        async def prepare(processor: ProxyBaseLLMRequestProcessing, auth: ProxyUserAPIKeyAuth) -> None:
+            await processor._pre_call_with_fallbacks(
+                request=Request({"type": "http", "method": "POST", "path": "/v1/responses", "headers": []}),
+                general_settings={},
+                proxy_logging_obj=rig[0],
+                user_api_key_dict=auth,
+                version=None,
+                proxy_config=rig[2],
+                user_model=None,
+                user_temperature=None,
+                user_request_timeout=None,
+                user_max_tokens=None,
+                user_api_base=None,
+                model=None,
+                route_type="aresponses",
+                llm_router=rig[1],
+            )
+
+        if shared_team:
+            await prepare(
+                ProxyBaseLLMRequestProcessing(data=dict(payload)), key.model_copy(update={"api_key": "other-key"})
+            )
+
+        processor: Final = ProxyBaseLLMRequestProcessing(data=dict(payload))
+        with pytest.raises(ProxyRateLimitError) as exc_info:
+            await prepare(processor, key)
+
+        assert exc_info.value.status_code == 429
+        assert exc_info.value.descriptor_key == descriptor
+        assert exc_info.value.headers["retry-after"]
+        assert processor.data["service_tier"] == "flex"
+        assert rig[3] == ([model, model] if shared_team else [model])
+
+    @pytest.mark.parametrize("allowed", [True, False], ids=["request-override", "proxy-owned-field"])
+    @pytest.mark.asyncio
+    async def test_distinct_model_dict_fallback_validates_overrides(
+        self, allowed: bool, monkeypatch: pytest.MonkeyPatch
+    ):
+        primary: Final = "gpt-4.1"
+        fallback: Final = "gpt-4.1-mini"
+        target: Final = {
+            "model": fallback,
+            "service_tier": "default",
+            **({} if allowed else {"model_list": []}),
+        }
+        key: Final = self._otel_key().model_copy(
+            update={
+                "metadata": {"model_tpm_limit": {primary: 1}},
+                "router_settings": {"fallbacks": [{primary: [target]}]},
+            }
+        )
+        rig: Final = self._v3_limiter_rig(monkeypatch, key, [{primary: [fallback]}])
+        request: Final = {
+            "model": primary,
+            "messages": [{"role": "user", "content": "A request that costs more than one token."}],
+            "service_tier": "flex",
+        }
+        processor: Final = ProxyBaseLLMRequestProcessing(data=request)
+
+        if not allowed:
+            with pytest.raises(ProxyRateLimitError) as exc_info:
+                await self._run(processor, key, rig)
+            assert exc_info.value.descriptor_key == "model_per_key"
+            assert rig[3] == [primary]
+            return
+
+        data, _ = await self._run(processor, key, rig)
+        assert data["model"] == fallback
+        assert data["service_tier"] == "default"
+        assert rig[3] == [primary, fallback]
+
     HARD_PER_MODEL_LIMITS: Final = MappingProxyType({"disable_fallbacks_on_per_model_rate_limits": True})
 
     @pytest.mark.parametrize("cap_owner", ["key", "team"])
@@ -12753,7 +12893,7 @@ class TestStreamingDisconnectDrainsProviderUsage:
         logged: Final = recorder.success_events[0]["kwargs"]["standard_logging_object"]
         assert (logged["prompt_tokens"], logged["completion_tokens"]) == (50, 2000)
         if router is not None:
-            assert await router.get_model_group_usage("m") == (2050, 1)
+            assert await _usage_counted_within_the_last_minute(monkeypatch, router) == (2050, 1)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("client_read_the_usage_chunk", [False, True])
@@ -12775,7 +12915,7 @@ class TestStreamingDisconnectDrainsProviderUsage:
         )
 
         assert router is not None
-        assert await router.get_model_group_usage("m") == (2050, 1)
+        assert await _usage_counted_within_the_last_minute(monkeypatch, router) == (2050, 1)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("drain_cap", [0, 1])
@@ -12834,7 +12974,7 @@ class TestStreamingDisconnectDrainsProviderUsage:
         logged: Final = recorder.success_events[0]["kwargs"]["standard_logging_object"]
         assert 0 < logged["completion_tokens"] < 2000
         if router is not None:
-            assert await router.get_model_group_usage("m") == (logged["total_tokens"], 1)
+            assert await _usage_counted_within_the_last_minute(monkeypatch, router) == (logged["total_tokens"], 1)
         assert provider.tail_streamed is False
         assert provider.stream_closed is True, "the stalled provider read was left running past the drain limit"
         assert common_request_processing._DETACHED_STREAM_DRAINS == set()
@@ -12863,7 +13003,7 @@ class TestStreamingDisconnectDrainsProviderUsage:
         logged: Final = recorder.success_events[0]["kwargs"]["standard_logging_object"]
         assert 0 < logged["completion_tokens"] < 2000
         if router is not None:
-            assert await router.get_model_group_usage("m") == (logged["total_tokens"], 1)
+            assert await _usage_counted_within_the_last_minute(monkeypatch, router) == (logged["total_tokens"], 1)
         assert provider.tail_streamed is False
         assert provider.stream_closed is True
         assert common_request_processing._DETACHED_STREAM_DRAINS == set()
@@ -12880,6 +13020,20 @@ class TestStreamingDisconnectDrainsProviderUsage:
         assert recorder.success_events == []
         assert len(recorder.failure_events) == 1
         assert recorder.failure_events[0]["standard_logging_object"]["status"] == "failure"
+
+
+async def _usage_counted_within_the_last_minute(monkeypatch: pytest.MonkeyPatch, router: Router) -> tuple[int, int]:
+    """The router keys usage by wall-clock minute and counts the request when it starts and its tokens when it
+    settles, so a call that runs across the turn of a minute leaves each half in a different minute."""
+    from litellm.router_rust.surface import model_info
+
+    now: Final = model_info.get_utc_datetime()
+    with monkeypatch.context() as patched:
+        patched.setattr(model_info, "get_utc_datetime", lambda: now)
+        this_minute: Final = await router.get_model_group_usage("m")
+        patched.setattr(model_info, "get_utc_datetime", lambda: now - datetime.timedelta(minutes=1))
+        last_minute: Final = await router.get_model_group_usage("m")
+    return (this_minute[0] or 0) + (last_minute[0] or 0), (this_minute[1] or 0) + (last_minute[1] or 0)
 
 
 def _apply_stream_usage_tracking(
@@ -17916,3 +18070,108 @@ def test_get_custom_headers_leave_a_plain_request_without_a_fallback_reason() ->
 
     assert headers["x-litellm-attempted-fallbacks"] == "0"
     assert "x-litellm-fallback-reason" not in headers
+
+
+_RESPONSES_TOOL_TURN_INPUT: Final = (
+    {"role": "user", "content": "What is the weather in Bogota?"},
+    {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": '{"city": "Bogota"}'},
+    {"type": "function_call_output", "call_id": "call_1", "output": '{"temp_c": 14}'},
+)
+_STRAY_MESSAGES: Final = ({"role": "user", "content": "stray messages field"},)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route_type", "path", "body", "logged"),
+    [
+        pytest.param(
+            "aresponses",
+            "/v1/responses",
+            {"model": "gpt-4o", "input": list(_RESPONSES_TOOL_TURN_INPUT), "messages": list(_STRAY_MESSAGES)},
+            list(_RESPONSES_TOOL_TURN_INPUT),
+            id="responses-input-wins-over-a-messages-field",
+        ),
+        pytest.param(
+            "aresponses",
+            "/v1/responses",
+            {"model": "gpt-4o", "messages": list(_STRAY_MESSAGES)},
+            list(_STRAY_MESSAGES),
+            id="responses-messages-only-body-still-logs-messages",
+        ),
+        pytest.param(
+            "aresponses",
+            "/v1/responses",
+            {"model": "gpt-4o", "input": "hello there"},
+            [{"role": "user", "content": "hello there"}],
+            id="responses-string-input-logs-a-user-message",
+        ),
+        pytest.param(
+            "acompletion",
+            "/v1/chat/completions",
+            {"model": "gpt-4o", "messages": list(_STRAY_MESSAGES)},
+            list(_STRAY_MESSAGES),
+            id="chat-completions-logs-messages",
+        ),
+    ],
+)
+async def test_pre_call_logged_input_keeps_every_responses_input_item(
+    route_type: Literal["aresponses", "acompletion"], path: str, body: dict[str, object], logged: list[dict[str, str]]
+) -> None:
+    from litellm.proxy.proxy_server import ProxyConfig as RealProxyConfig
+
+    _, logging_obj = await ProxyBaseLLMRequestProcessing(data=copy.deepcopy(body)).common_processing_pre_call_logic(
+        request=Request({"type": "http", "method": "POST", "path": path, "query_string": b"", "headers": []}),
+        general_settings={},
+        user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-test", user_role=LitellmUserRoles.INTERNAL_USER),
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+        proxy_config=RealProxyConfig(),
+        route_type=route_type,
+    )
+
+    assert logging_obj.model_call_details["messages"] == logged
+
+
+class _MessagesOnlyMasker(CustomGuardrail):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: object, cache: object, data: dict[str, object], call_type: str
+    ) -> dict[str, object]:
+        return {**data, "messages": [{"role": "user", "content": "contact <EMAIL>"}]}
+
+
+class _InputOnlyMasker(CustomGuardrail):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: object, cache: object, data: dict[str, object], call_type: str
+    ) -> dict[str, object]:
+        return {**data, "input": [{"role": "user", "content": "contact <EMAIL>"}]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "masker",
+    [
+        pytest.param(_MessagesOnlyMasker, id="guardrail-masks-messages-only"),
+        pytest.param(_InputOnlyMasker, id="guardrail-masks-input-only"),
+    ],
+)
+async def test_pre_call_logged_input_on_responses_is_the_copy_a_guardrail_masked(
+    masker: type[CustomGuardrail], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.proxy_server import ProxyConfig as RealProxyConfig
+
+    monkeypatch.setattr(litellm, "callbacks", [masker(guardrail_name="mask", event_hook="pre_call", default_on=True)])
+    raw: Final = [{"role": "user", "content": "contact jane.doe@example.com"}]
+
+    _, logging_obj = await ProxyBaseLLMRequestProcessing(
+        data={"model": "gpt-4o", "input": copy.deepcopy(raw), "messages": copy.deepcopy(raw)}
+    ).common_processing_pre_call_logic(
+        request=Request(
+            {"type": "http", "method": "POST", "path": "/v1/responses", "query_string": b"", "headers": []}
+        ),
+        general_settings={},
+        user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-test", user_role=LitellmUserRoles.INTERNAL_USER),
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+        proxy_config=RealProxyConfig(),
+        route_type="aresponses",
+    )
+
+    assert logging_obj.model_call_details["messages"] == [{"role": "user", "content": "contact <EMAIL>"}]

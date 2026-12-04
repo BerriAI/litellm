@@ -1328,26 +1328,26 @@ def test_anthropic_speed_and_geo_survive_stream_assembly():
         return ModelResponseStream(
             id="chatcmpl-1",
             created=1745513206,
-            model="claude-opus-4-8",
+            model="claude-opus-5-5",
             choices=[StreamingChoices(finish_reason="stop", index=0, delta=Delta(content="Hi"))],
             usage=usage,
         )
 
     fast_chunk = _chunk(_usage(speed="fast", inference_geo="global"))
     fast_usage = ChunkProcessor(chunks=[fast_chunk]).calculate_usage(
-        chunks=[fast_chunk], model="claude-opus-4-8", completion_output="Hi"
+        chunks=[fast_chunk], model="claude-opus-5-5", completion_output="Hi"
     )
     standard_chunk = _chunk(_usage(inference_geo="global"))
     standard_usage = ChunkProcessor(chunks=[standard_chunk]).calculate_usage(
-        chunks=[standard_chunk], model="claude-opus-4-8", completion_output="Hi"
+        chunks=[standard_chunk], model="claude-opus-5-5", completion_output="Hi"
     )
 
     assert fast_usage.speed == "fast"
     assert fast_usage.inference_geo == "global"
     assert getattr(standard_usage, "speed", None) is None
 
-    fast_cost = sum(cost_per_token(model="claude-opus-4-8", usage=fast_usage))
-    standard_cost = sum(cost_per_token(model="claude-opus-4-8", usage=standard_usage))
+    fast_cost = sum(cost_per_token(model="claude-opus-5-5", usage=fast_usage))
+    standard_cost = sum(cost_per_token(model="claude-opus-5-5", usage=standard_usage))
     assert fast_cost == pytest.approx(standard_cost * 2.0)
 
 

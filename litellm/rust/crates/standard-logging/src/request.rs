@@ -71,7 +71,7 @@ pub fn user_agent_tags(headers: &[(String, String)]) -> Vec<String> {
 
 /// The `x-` headers the proxy keeps in `proxy_server_request["headers"]`, as `clean_headers`,
 /// `upstream_credential_headers` and `redact_credential_headers` leave them.
-fn logged(name: &str) -> bool {
+fn is_logged_header(name: &str) -> bool {
     name.starts_with("x-")
         && !SPECIAL_HEADERS.contains(&name)
         && !name.starts_with(MCP_SERVER_AUTH_HEADER_PREFIX)
@@ -93,7 +93,7 @@ pub fn requester_custom_headers(headers: &[(String, String)]) -> Option<BTreeMap
     Some(
         headers
             .iter()
-            .filter(|(name, _)| logged(name))
+            .filter(|(name, _)| is_logged_header(name))
             .map(|(name, value)| {
                 let value = if is_credential_header(name) {
                     REDACTED_HEADER_VALUE

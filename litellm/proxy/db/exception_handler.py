@@ -15,7 +15,7 @@ from litellm.proxy._types import (
     ProxyException,
 )
 from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
-from litellm.rust_bridge._native import NativeDatabaseFailure
+from litellm.rust_bridge._rust import RustDatabaseFailure
 from litellm.secret_managers.main import str_to_bool
 
 # Bounds the __cause__/__context__ walk in find_database_service_unavailable_error_in_chain.
@@ -201,7 +201,7 @@ class PrismaDBExceptionHandler:
         """
         import prisma.engine.errors
 
-        if isinstance(e, NativeDatabaseFailure):
+        if isinstance(e, RustDatabaseFailure):
             return e.unavailable
         if isinstance(e, (*DB_CONNECTION_ERROR_TYPES, DBLookupDeadlineExceeded)):
             return True
@@ -422,6 +422,14 @@ class PrismaDBExceptionHandler:
         if PrismaDBExceptionHandler.postgres_sqlstate(e) == _LOCK_TIMEOUT_SQLSTATE:
             return True
         return _LOCK_TIMEOUT_PHRASE in str(e).lower()
+
+    @staticmethod
+    def is_transaction_expired_error(e: Exception) -> bool:
+        """True iff Prisma rolled back an interactive transaction that outlived its timeout, so nothing it wrote
+        was committed."""
+        import prisma
+
+        return isinstance(e, _exception_types(prisma.errors.TransactionExpiredError))
 
     @staticmethod
     def is_statement_timeout_error(e: Exception) -> bool:
@@ -803,7 +811,7 @@ async def call_with_db_reconnect_retry(
 
 def db_write_failure_is_requeue_safe(e: Exception) -> bool:
     """Whether a failed write provably never applied, so its rows can be sent again without double counting."""
-    if isinstance(e, NativeDatabaseFailure):
+    if isinstance(e, RustDatabaseFailure):
         return e.requeue_safe
     if isinstance(e, DB_CONNECTION_ERROR_TYPES):
         return isinstance(e, DB_RETRY_SAFE_ERROR_TYPES)

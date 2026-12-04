@@ -22,7 +22,7 @@ impl TryFrom<&EntryWire> for Prices {
     type Error = Vec<Error>;
 
     fn try_from(wire: &EntryWire) -> Result<Self, Self::Error> {
-        let (prices, problems) = lowered(wire, &wire.prices, Tiers::Priced);
+        let (prices, problems) = lower_prices(wire, &wire.prices, Tiers::Priced);
         if problems.is_empty() {
             Ok(prices)
         } else {
@@ -70,7 +70,7 @@ pub fn billed_prices(wire: &EntryWire) -> BilledPrices {
         .cloned()
         .chain(unparsable_modality_prices(wire))
         .collect();
-    let empty_prompt = lowered(wire, &flat, Tiers::Unread).0;
+    let empty_prompt = lower_prices(wire, &flat, Tiers::Unread).0;
     if !tiers_price(wire, &TEXT_INPUT) {
         return BilledPrices::Flat(empty_prompt);
     }
@@ -79,7 +79,7 @@ pub fn billed_prices(wire: &EntryWire) -> BilledPrices {
         .filter(|flat| !replaced_by_tiers(wire, &flat.flat))
         .collect();
     BilledPrices::Tiered {
-        tiers: lowered(wire, &beside_tiers, Tiers::WholeCall).0,
+        tiers: lower_prices(wire, &beside_tiers, Tiers::WholeCall).0,
         empty_prompt,
     }
 }
@@ -151,7 +151,7 @@ enum Tiers {
     Unread,
 }
 
-fn lowered(wire: &EntryWire, flat: &[FlatPrice], tiers: Tiers) -> (Prices, Vec<Error>) {
+fn lower_prices(wire: &EntryWire, flat: &[FlatPrice], tiers: Tiers) -> (Prices, Vec<Error>) {
     let mut problems = Vec::new();
     let tiered = match tiers {
         Tiers::Priced => tier_prices(wire, &mut problems),

@@ -1,6 +1,6 @@
 """Shared helpers for the integration presets."""
 
-from collections.abc import Iterable
+from collections.abc import Hashable, Iterable, Mapping
 from typing import Final
 
 from litellm.integrations.otel.model.config import ExporterOwner, ExporterSpec, is_unconfigured_placeholder
@@ -17,6 +17,28 @@ def ensure_mappers(mapper_names: Iterable[str], *names: str) -> list[str]:
         if name not in result:
             result.append(name)
     return result
+
+
+class UnhashableDynamicParamError(TypeError):
+    pass
+
+
+def dynamic_param_text(params: Mapping[str, object], key: str) -> str | None:
+    value: Final = params.get(key)
+    if not value:
+        return None
+    if isinstance(value, Hashable):
+        return str(value)
+    raise UnhashableDynamicParamError(f"{key} must be a hashable value, got {type(value).__name__}")
+
+
+def dynamic_param_str_or_raise(params: Mapping[str, object], key: str) -> str | None:
+    value: Final = params.get(key)
+    if not value:
+        return None
+    if isinstance(value, str):
+        return value
+    raise TypeError(f"{key} must be a string, got {type(value).__name__}")
 
 
 def credential_gated_exporters(

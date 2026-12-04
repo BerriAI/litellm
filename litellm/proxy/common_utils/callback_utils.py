@@ -458,17 +458,13 @@ def initialize_callbacks_on_proxy(
 
             PrometheusLogger._mount_metrics_endpoint()
     else:
-        litellm.callbacks = [
-            _loaded_callback_or_raise(
-                entry=str(value),
-                loaded=_LOADED_CALLBACK.validate_python(
-                    get_instance_fn(
-                        value=value,  # pyright: ignore[reportArgumentType]  # non-str fails as on main
-                        config_file_path=config_file_path,
-                    )
-                ),
-            )
-        ]
+        initialize_callbacks_on_proxy(
+            value=[value],
+            premium_user=premium_user,
+            config_file_path=config_file_path,
+            litellm_settings=litellm_settings,
+            callback_specific_params=callback_specific_params,
+        )
     verbose_proxy_logger.debug("%s Initialized Callbacks - %s %s", blue_color_code, litellm.callbacks, reset_color_code)
 
 

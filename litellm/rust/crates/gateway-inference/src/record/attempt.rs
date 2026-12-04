@@ -103,7 +103,7 @@ impl AttemptRecord {
 
     /// An attempt served from the cached response `key`.
     #[cfg(test)]
-    pub(crate) fn cached(key: &str) -> Self {
+    pub(crate) fn from_cache(key: &str) -> Self {
         Self {
             source: Some(ResultSource::Cache {
                 key: key.to_owned(),
@@ -149,7 +149,11 @@ impl<E> Interceptors<E> for Recorder {
         context: RequestContext,
     ) -> Result<WireRequest, E> {
         super::note(|record| record.record_sent(Some(wire.url.clone())));
-        super::write(|entries| entries.logged_request.gated(&context.optional_params));
+        super::write(|entries| {
+            entries
+                .logged_request
+                .drop_gated_params(&context.optional_params)
+        });
         Ok(wire)
     }
 
@@ -348,7 +352,11 @@ mod tests {
             ..context()
         };
         let logged = super::super::scope(super::super::CallRecord::new(), async {
-            super::super::write(|entries| entries.logged_request.attempted(&body, &[], false, 64));
+            super::super::write(|entries| {
+                entries
+                    .logged_request
+                    .record_attempt_body(&body, &[], false, 64)
+            });
             let _ = super::super::attempt(&test_deployment("d1"), async {
                 Interceptors::<()>::before_provider_request(&Recorder, wire(), sent)
                     .await

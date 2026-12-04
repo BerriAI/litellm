@@ -718,9 +718,9 @@ def _converse_stream_logging_obj() -> Logging:
     return _stream_logging_obj(CONVERSE_STREAM_ENDPOINT)
 
 
-def _stream_collector(endpoint: str) -> PassthroughStreamCollector:
+def _stream_collector(endpoint: str, model: str = CONVERSE_MODEL) -> PassthroughStreamCollector:
     return BedrockPassthroughConfig().create_stream_collector(
-        model=CONVERSE_MODEL, custom_llm_provider="bedrock", endpoint=endpoint
+        model=model, custom_llm_provider="bedrock", endpoint=endpoint
     )
 
 
@@ -760,11 +760,13 @@ def _converse_text_stream(texts: list[str]) -> bytes:
     )
 
 
-def _retained_growth(build_stream: Callable[[list[str]], bytes], endpoint: str) -> tuple[int, int, list[str]]:
+def _retained_growth(
+    build_stream: Callable[[list[str]], bytes], endpoint: str, model: str = CONVERSE_MODEL
+) -> tuple[int, int, list[str]]:
     small_texts: Final = [f"tok{i} " for i in range(_SMALL_TOKENS)]
     large_texts: Final = [f"tok{i} " for i in range(_LARGE_TOKENS)]
     small_stream, large_stream = build_stream(small_texts), build_stream(large_texts)
-    small, large = _stream_collector(endpoint), _stream_collector(endpoint)
+    small, large = _stream_collector(endpoint, model), _stream_collector(endpoint, model)
     _feed(small, small_stream)
     _feed(large, large_stream)
     growth: Final = _bytes_reachable_from(large) - _bytes_reachable_from(small)
@@ -1000,6 +1002,134 @@ def test_stream_collector_logs_nothing_for_an_unrecognized_endpoint():
     collector.add(_event_frame("messageStart", {"role": "assistant"}))
 
     assert collector.build_logged_response(_converse_stream_logging_obj()) is None
+
+
+def _llama_stream_endpoint() -> str:
+    return f"/model/{LLAMA_INVOKE_MODEL}/invoke-with-response-stream"
+
+
+def _logged_llama_wire(stream: bytes, chunk_size: int = 16384) -> ModelResponse:
+    collector: Final = _stream_collector(_llama_stream_endpoint(), LLAMA_INVOKE_MODEL)
+    _feed(collector, stream, chunk_size=chunk_size)
+    logging_obj: Final = _stream_logging_obj(_llama_stream_endpoint(), model=LLAMA_INVOKE_MODEL)
+    logging_obj.model_call_details["input"] = {"prompt": "Say OK", "max_gen_len": 10}
+    response: Final = collector.build_logged_response(logging_obj)
+    assert isinstance(response, ModelResponse), response
+    return response
+
+
+def _logged_llama_stream(events: tuple[Mapping[str, object], ...], chunk_size: int = 16384) -> ModelResponse:
+    return _logged_llama_wire(b"".join(_invoke_chunk(dict(event)) for event in events), chunk_size=chunk_size)
+
+
+def _llama_text_events(texts: list[str]) -> bytes:
+    return _invoke_chunk(
+        {"generation": "", "prompt_token_count": 25, "generation_token_count": 0, "stop_reason": None}
+    ) + b"".join(
+        _invoke_chunk(
+            {"generation": text, "prompt_token_count": None, "generation_token_count": count, "stop_reason": None}
+        )
+        for count, text in enumerate(texts, start=1)
+    )
+
+
+def _llama_text_stream(texts: list[str]) -> bytes:
+    return _llama_text_events(texts) + _invoke_chunk(
+        {"generation": "", "prompt_token_count": None, "generation_token_count": len(texts), "stop_reason": "length"}
+    )
+
+
+def test_llama_stream_collector_keeps_running_counts_without_retaining_the_stream() -> None:
+    growth, extra_stream_bytes, texts = _retained_growth(
+        _llama_text_stream, _llama_stream_endpoint(), LLAMA_INVOKE_MODEL
+    )
+    extra_text_bytes: Final = sum(len(text) for text in texts[_SMALL_TOKENS:])
+
+    assert extra_text_bytes <= growth < extra_stream_bytes // 4, (growth, extra_text_bytes, extra_stream_bytes)
+
+    response: Final = _logged_llama_wire(_llama_text_stream(texts))
+    assert (
+        response.choices[0].message.content,
+        response.choices[0].finish_reason,
+        response.usage.prompt_tokens,
+        response.usage.completion_tokens,
+    ) == ("".join(texts), "length", 25, _LARGE_TOKENS)
+
+
+def test_llama_stream_cut_before_its_last_event_logs_the_latest_running_counts() -> None:
+    texts: Final = [f"tok{i} " for i in range(10)]
+    final_event: Final = _invoke_chunk(
+        {"generation": "", "prompt_token_count": None, "generation_token_count": 10, "stop_reason": "stop"}
+    )
+
+    response: Final = _logged_llama_wire(_llama_text_events(texts) + final_event[: len(final_event) // 2])
+
+    assert (
+        response.choices[0].message.content,
+        response.usage.prompt_tokens,
+        response.usage.completion_tokens,
+        response.usage.total_tokens,
+    ) == ("".join(texts), 25, 10, 35)
+
+
+def _llama_events(stop_reason: str) -> tuple[Mapping[str, object], ...]:
+    return (
+        {"generation": "", "prompt_token_count": 25, "generation_token_count": 0, "stop_reason": None},
+        {"generation": "OK", "prompt_token_count": None, "generation_token_count": 1, "stop_reason": None},
+        {
+            "generation": "",
+            "prompt_token_count": None,
+            "generation_token_count": 2,
+            "stop_reason": stop_reason,
+            "amazon-bedrock-invocationMetrics": {"inputTokenCount": 25, "outputTokenCount": 2},
+        },
+    )
+
+
+@pytest.mark.parametrize("chunk_size", [1, 65536])
+def test_llama_stream_collector_logs_the_provider_running_counts(chunk_size: int) -> None:
+    response: Final = _logged_llama_stream(_llama_events("stop"), chunk_size=chunk_size)
+
+    assert (
+        response.choices[0].message.content,
+        response.usage.prompt_tokens,
+        response.usage.completion_tokens,
+        response.usage.total_tokens,
+    ) == ("OK", 25, 2, 27)
+
+
+@pytest.mark.parametrize("stop_reason", ["stop", "length"])
+def test_llama_stream_collector_logs_the_provider_stop_reason(stop_reason: str) -> None:
+    assert _logged_llama_stream(_llama_events(stop_reason)).choices[0].finish_reason == stop_reason
+
+
+@pytest.mark.parametrize(
+    "unreported_counts",
+    [
+        pytest.param({}, id="omitted"),
+        pytest.param({"prompt_token_count": None, "generation_token_count": None}, id="null"),
+    ],
+)
+def test_llama_stream_collector_without_provider_counts_estimates_the_output(
+    unreported_counts: Mapping[str, object],
+) -> None:
+    response: Final = _logged_llama_stream(
+        ({"generation": "OK", **unreported_counts}, {"generation": "", "stop_reason": "stop", **unreported_counts})
+    )
+
+    assert response.choices[0].message.content == "OK"
+    assert response.usage.completion_tokens > 0, response.usage
+
+
+def test_llama_stream_collector_keeps_reported_zero_counts() -> None:
+    response: Final = _logged_llama_stream(
+        (
+            {"generation": "OK", "prompt_token_count": 0, "generation_token_count": 0, "stop_reason": None},
+            {"generation": "", "prompt_token_count": None, "generation_token_count": 0, "stop_reason": "stop"},
+        )
+    )
+
+    assert (response.usage.prompt_tokens, response.usage.completion_tokens) == (0, 0)
 
 
 TIERED_MODEL: Final = "amazon.nova-pro-v1:0"

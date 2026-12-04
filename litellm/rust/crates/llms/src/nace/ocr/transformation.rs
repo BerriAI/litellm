@@ -2750,12 +2750,12 @@ mod tests {
                         .next()
                         .unwrap_or_default()
                         .to_owned();
-                    let answer = {
+                    let outcome = {
                         let mut seen = recorder.lock().unwrap();
                         seen.push(line);
                         bodies.get(seen.len() - 1)
                     };
-                    let response = match answer {
+                    let response = match outcome {
                         Some(body) => format!(
                             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
@@ -2861,10 +2861,10 @@ mod tests {
         #[case::poll(&[RUNNING, FAILED_WITH_KEY], 2)]
         #[tokio::test]
         async fn the_response_hook_gets_job_errors_with_the_api_key_masked(
-            #[case] answers: &'static [&'static str],
+            #[case] replies: &'static [&'static str],
             #[case] hook_calls: usize,
         ) {
-            let (base, _) = local_nace(answers).await;
+            let (base, _) = local_nace(replies).await;
             let client = OcrClient::for_test();
             let created = client
                 .polling_http()

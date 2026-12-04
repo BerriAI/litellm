@@ -1,10 +1,9 @@
-"""Python's side of the Rust pricing core (``NativeModelCostMap.price``, ``bound``, ``rates`` and ``adjust``).
+"""Python's side of the Rust pricing core (``ModelCostMap.price``, ``bound``, ``rates`` and ``adjust``).
 
 Each helper reads the facts Python holds into the document the bridge reads, and hands back what the old Python
 API returned. ``None`` from ``price`` means Rust left the call to Python, which then prices it the old way."""
 
 from collections.abc import Mapping
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Final, Literal
@@ -18,7 +17,7 @@ from litellm.litellm_core_utils.llm_cost_calc.utils import (
     BilledUsage,
     billed_usage,
 )
-from litellm.rust_bridge._native import NativeRateCard, NativeReceipt
+from litellm.rust_bridge._rust import AdjustedCost, RateCard, RustReceipt
 from litellm.types.utils import Usage
 
 SearchContextSize = Literal["low", "medium", "high"]
@@ -77,16 +76,6 @@ class _PriceDocument(TypedDict):
     adjust: ReadOnly[AdjustFacts | None]
 
 
-@dataclass(frozen=True, slots=True)
-class AdjustedCost:
-    cost: float
-    discount_percent: float
-    discount_amount: float
-    margin_percent: float
-    margin_fixed_amount: float
-    margin_total_amount: float
-
-
 def web_search_use(requests: int | None, search_context_size: str | None = None) -> WebSearchUse | None:
     """The web searches a call reports, at the context size it asked for, ``None`` when it reports no count."""
     if requests is None:
@@ -133,7 +122,7 @@ def price(
     adjust: AdjustFacts | None = None,
     row: Mapping[str, object] | None = None,
     current_time: datetime | None = None,
-) -> NativeReceipt | None:
+) -> RustReceipt | None:
     document: Final = _PriceDocument(
         named=named,
         usage=usage,
@@ -166,7 +155,7 @@ def price_model(
     return None if receipt is None else (receipt.prompt_cost, receipt.completion_cost)
 
 
-def billed_token_rates(receipt: NativeReceipt) -> BilledTokenRates | None:
+def billed_token_rates(receipt: RustReceipt) -> BilledTokenRates | None:
     rates: Final = receipt.rates
     if rates is None:
         return None
@@ -188,24 +177,9 @@ def adjusted_cost(
     cost: float, provider: str | None, model: str | None = None, region: str | None = None
 ) -> AdjustedCost:
     """``cost`` after the provider-keyed ``cost_discount_config`` and then ``cost_margin_config``."""
-    (
-        final_cost,
-        discount_percent,
-        discount_amount,
-        margin_percent,
-        margin_fixed_amount,
-        margin_total_amount,
-    ) = model_cost_inputs.adjust(cost, provider, model, region)
-    return AdjustedCost(
-        cost=final_cost,
-        discount_percent=discount_percent,
-        discount_amount=discount_amount,
-        margin_percent=margin_percent,
-        margin_fixed_amount=margin_fixed_amount,
-        margin_total_amount=margin_total_amount,
-    )
+    return model_cost_inputs.adjust(cost, provider, model, region)
 
 
-def rate_card(key: str) -> NativeRateCard | None:
+def rate_card(key: str) -> RateCard | None:
     """The rates and raw key facts of the ``litellm.model_cost`` row under exactly ``key``."""
     return model_cost_inputs.rates(key)
