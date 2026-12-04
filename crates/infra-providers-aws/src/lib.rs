@@ -15,6 +15,7 @@
 //! `message_delta` events; a stream that ends without it is an error, never an estimate.
 
 mod batches;
+mod bidi;
 mod bound;
 mod converse;
 mod count_tokens;
@@ -24,6 +25,7 @@ mod files;
 mod images;
 mod invoke;
 mod knowledge_base;
+mod nova_sonic;
 mod polly;
 mod rerank;
 mod responses;
@@ -32,6 +34,7 @@ mod s3_vectors;
 mod sagemaker_chat;
 pub mod sigv4;
 mod textract;
+mod transcription;
 mod transport;
 
 use std::collections::BTreeSet;
@@ -48,17 +51,21 @@ use litellm_infra_providers_core::adapter::CompatAdapter;
 use litellm_infra_providers_core::vector_search::ports_of;
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::provider::{
-    BatchesProvider, BetaPlacements, Call, CallResult, Capabilities, ChatProvider,
+    AudioProvider, BatchesProvider, BetaPlacements, Call, CallResult, Capabilities, ChatProvider,
     CountTokensProvider, DeploymentView, FamilyPorts, FilesProvider, ImagesProvider,
     MessagesProvider, NoBetaPlacements, ParamMatrix, PriceLookup, Protocol, ProtocolSet, Provider,
     ProviderId, ProviderPorts, RerankProvider, ResolvedCredentials, ResponsesProvider,
-    UpstreamError, VectorStoresProvider, signature_family, upstream_model_of,
+    UnaryResult, Upload, UpstreamError, VectorStoresProvider, signature_family,
+    upstream_model_of,
 };
-use litellm_protocol::{chat, messages};
+use litellm_ports::provider::Outcome;
+use litellm_ports::session::RealtimeProvider;
+use litellm_protocol::{audio, chat, messages};
 use litellm_util::secret::SecretValue;
 
 use crate::sigv4::SigV4Signer;
 
+pub use crate::bidi::{BidiEvents, BidiTarget, BidiTransport, SdkBidiTransport};
 pub use crate::batches::PARAM_ROLE_ARN;
 pub use crate::batches::control_url as control_url_of;
 pub use crate::decider::{
@@ -110,6 +117,8 @@ pub struct BedrockAdapter {
     /// no beta is sent.
     pub(crate) betas: Arc<dyn BetaPlacements>,
     pub(crate) sender: Arc<litellm_infra_providers_core::send::Sender>,
+    /// Opens the bidirectional streams of Nova Sonic sessions.
+    pub(crate) bidi: Arc<dyn BidiTransport>,
 }
 
 impl BedrockAdapter {
@@ -121,12 +130,19 @@ impl BedrockAdapter {
             responses,
             betas: Arc::new(NoBetaPlacements),
             sender,
+            bidi: Arc::new(SdkBidiTransport),
         })
     }
 
     /// This adapter placing the betas of Claude calls by `betas`.
     pub fn with_betas(mut self, betas: Arc<dyn BetaPlacements>) -> BedrockAdapter {
         self.betas = betas;
+        self
+    }
+
+    /// This adapter opening Nova Sonic streams through `bidi` (a recorded upstream in tests).
+    pub fn with_bidi(mut self, bidi: Arc<dyn BidiTransport>) -> BedrockAdapter {
+        self.bidi = bidi;
         self
     }
 
@@ -148,6 +164,8 @@ impl BedrockAdapter {
                 batches: Some(Arc::clone(&adapter) as Arc<dyn BatchesProvider>),
                 rerank: Some(Arc::clone(&adapter) as Arc<dyn RerankProvider>),
                 vector_stores: Some(Arc::clone(&adapter) as Arc<dyn VectorStoresProvider>),
+                audio: Some(Arc::clone(&adapter) as Arc<dyn AudioProvider>),
+                realtime: Some(Arc::clone(&adapter) as Arc<dyn RealtimeProvider>),
                 ..FamilyPorts::default()
             },
             bound: adapter,
@@ -304,6 +322,8 @@ pub fn family_protocols(model: &str) -> ProtocolSet {
             .collect()
     } else if responses::serves(model) {
         ProtocolSet::EMPTY.with(Protocol::Responses)
+    } else if transcription::serves(model) {
+        ProtocolSet::EMPTY.with(Protocol::Transcription)
     } else {
         ProtocolSet::EMPTY
     }
@@ -311,7 +331,10 @@ pub fn family_protocols(model: &str) -> ProtocolSet {
 
 fn family_usage_source(protocol: Protocol) -> UsageSource {
     match protocol {
-        Protocol::Rerank | Protocol::ImageGeneration | Protocol::ImageEdit => {
+        Protocol::Rerank
+        | Protocol::ImageGeneration
+        | Protocol::ImageEdit
+        | Protocol::Transcription => {
             UsageSource::Estimated
         }
         _ => UsageSource::Upstream,
@@ -399,6 +422,32 @@ impl MessagesProvider for BedrockAdapter {
         call: Call<'a, messages::Request>,
     ) -> CallResult<'a, messages::Response, messages::StreamEvent> {
         Box::pin(self.messages_call(call))
+    }
+}
+
+impl AudioProvider for BedrockAdapter {
+    fn transcribe<'a>(
+        &'a self,
+        call: Call<'a, Upload<audio::TranscriptionRequest>>,
+    ) -> CallResult<'a, audio::TranscriptionResponse, audio::TranscriptEvent> {
+        Box::pin(async move {
+            let (response, usage) = self.transcribe_call(call).await?;
+            Ok(Outcome::Complete(response, usage))
+        })
+    }
+
+    fn translate<'a>(
+        &'a self,
+        _: Call<'a, Upload<audio::TranslationRequest>>,
+    ) -> UnaryResult<'a, audio::TranscriptionResponse> {
+        Box::pin(std::future::ready(Err(refused(UpstreamErrorClass::BadRequest))))
+    }
+
+    fn speech<'a>(
+        &'a self,
+        _: Call<'a, audio::SpeechRequest>,
+    ) -> CallResult<'a, bytes::Bytes, bytes::Bytes> {
+        Box::pin(std::future::ready(Err(refused(UpstreamErrorClass::BadRequest))))
     }
 }
 

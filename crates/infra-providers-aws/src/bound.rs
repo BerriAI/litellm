@@ -18,7 +18,9 @@ use litellm_ports::provider::{
 };
 use litellm_protocol::messages;
 
-use crate::{BedrockAdapter, default_max_tokens, images, is_claude, rerank, responses, smaller};
+use crate::{
+    BedrockAdapter, default_max_tokens, images, is_claude, rerank, responses, smaller, transcription,
+};
 
 pub(crate) const fn fail(unit: &'static str, reason: &'static str) -> Unboundable {
     Unboundable { unit, reason }
@@ -178,6 +180,19 @@ impl BedrockAdapter {
                 usage
                     .service
                     .insert(unit, unit_upper_bound(BoundUnit::ImageCount, &inputs)?);
+                usage
+            }
+            // Billed by the seconds of the audio sent; a catalog row without a per-second price
+            // leaves the unit unpriced and the bound refuses it.
+            MediaBody::Transcription(_) if transcription::serves(&model) => {
+                let mut usage = Usage {
+                    requests: 1,
+                    ..Usage::estimated()
+                };
+                usage.service.insert(
+                    ServiceUnit::AudioInSeconds,
+                    unit_upper_bound(BoundUnit::AudioInSeconds, &bound_inputs(body))?,
+                );
                 usage
             }
             _ => return Err(fail("media", "protocol_not_served")),
