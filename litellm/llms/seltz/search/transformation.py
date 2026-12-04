@@ -10,10 +10,10 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Annotated, Final
 
 import httpx
-from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
+from pydantic import AfterValidator, BaseModel, ConfigDict, JsonValue, StrictInt, TypeAdapter, ValidationError
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.url_utils import ensure_api_route
@@ -32,7 +32,7 @@ _DROP_PARAMS: Final = "drop_params"
 _DOCUMENT_FIELDS: Final = frozenset({"url", "content", "published_date", "snippets", "properties"})
 _RESPONSE_FIELDS: Final = frozenset({"documents", "request_id", "results", "object"})
 _DEFAULT_TOKENS_PER_PAGE: Final = 1024
-_TOKENS_PER_PAGE: Final = TypeAdapter(int)
+_TOKENS_PER_PAGE: Final[TypeAdapter[int]] = TypeAdapter(StrictInt | Annotated[str, AfterValidator(int)])
 _CHARACTERS_PER_TOKEN: Final = 4
 _MIN_CONTENT_CHARACTERS: Final = 100
 _MAX_CONTENT_CHARACTERS: Final = 1_000_000
@@ -81,8 +81,8 @@ def _content_characters(params: Mapping[str, object]) -> int:
 
 
 def _bounded_fields(fields: object, characters: int) -> tuple[tuple[str, object], ...]:
-    """Seltz returns page text when ``fields`` is absent, names neither ``content`` nor ``snippets``, or sets
-    ``content`` to true or to options, so the ceiling goes into ``content`` in exactly those cases."""
+    """Seltz returns page text when ``fields`` is absent, sets neither ``content`` nor ``snippets`` (null counts as
+    unset), or sets ``content`` to true or to options, so the ceiling goes into ``content`` in exactly those cases."""
     ceiling: Final = {"max_characters_per_result": characters}
     if fields is None:
         return (("fields", {"content": ceiling}),)
@@ -90,7 +90,7 @@ def _bounded_fields(fields: object, characters: int) -> tuple[tuple[str, object]
     if selected is None:
         return ()
     content: Final = selected.get("content")
-    if content is True or ("content" not in selected and "snippets" not in selected):
+    if content is True or (content is None and selected.get("snippets") is None):
         return (("fields", {**selected, "content": ceiling}),)
     options: Final = as_str_mapping(content)
     if options is None:

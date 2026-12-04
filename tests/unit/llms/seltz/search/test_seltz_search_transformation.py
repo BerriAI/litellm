@@ -147,7 +147,10 @@ def test_max_tokens_per_page_caps_the_content_of_each_result(
         ({"content": True}, {"content": {"max_characters_per_result": 2048}}),
         ({"content": {}}, {"content": {"max_characters_per_result": 2048}}),
         ({"content": {"max_characters_per_result": 500}}, {"content": {"max_characters_per_result": 500}}),
+        ({"content": None, "properties": False}, {"properties": False, "content": {"max_characters_per_result": 2048}}),
+        ({"snippets": None}, {"snippets": None, "content": {"max_characters_per_result": 2048}}),
         ({"snippets": True}, {"snippets": True}),
+        ({"content": None, "snippets": True}, {"content": None, "snippets": True}),
         ({"content": False, "properties": ["company.name"]}, {"content": False, "properties": ["company.name"]}),
     ],
 )
@@ -174,10 +177,13 @@ def test_country_is_rejected_unless_drop_params_drops_it(respx_mock: respx.MockR
     }
 
 
-def test_max_tokens_per_page_that_is_not_a_number_is_rejected(respx_mock: respx.MockRouter) -> None:
+@pytest.mark.parametrize("max_tokens_per_page", ["lots", True, 512.5])
+def test_max_tokens_per_page_that_is_not_a_number_is_rejected(
+    respx_mock: respx.MockRouter, max_tokens_per_page: object
+) -> None:
     route: Final = respx_mock.post(SELTZ_SEARCH_URL).respond(json={"documents": []})
     with pytest.raises(openai.BadRequestError, match="max_tokens_per_page"):
-        litellm.search(query="q", search_provider="seltz", api_key="key", max_tokens_per_page="lots")
+        litellm.search(query="q", search_provider="seltz", api_key="key", max_tokens_per_page=max_tokens_per_page)
     assert not route.called
 
 
