@@ -5940,3 +5940,112 @@ def test_a_routers_cached_deployment_price_follows_a_scheduled_switch_of_its_bac
         after = shown()
 
     assert (before, after) == ((1.0, 1.0), (2.0, 2.0))
+
+
+@pytest.mark.parametrize("base_model_location", ["model_info", "litellm_params"])
+def test_custom_priced_deployment_inherits_cache_rates_from_cross_provider_base_model(
+    base_model_location: str,
+) -> None:
+    """When a custom-priced deployment sets base_model to another provider's catalog entry and spells out
+    custom_llm_provider, cache rates still inherit from that base_model rather than dropping to None."""
+    dep_id: Final = f"bedrock-cross-provider-base-{base_model_location}"
+    backend_key: Final = "bedrock/my-claude-profile"
+    base_model: Final = "claude-sonnet-4-5"
+    catalog_row: Final = litellm.model_cost[base_model]
+    model_cost_entries: Final = {key: copy.deepcopy(litellm.model_cost.get(key)) for key in (dep_id, backend_key)}
+    litellm_params: Final = {
+        "model": backend_key,
+        "custom_llm_provider": "bedrock",
+        **({"base_model": base_model} if base_model_location == "litellm_params" else {}),
+    }
+    model_info: Final = {
+        "id": dep_id,
+        "input_cost_per_token": 3e-6,
+        "output_cost_per_token": 15e-6,
+        **({"base_model": base_model} if base_model_location == "model_info" else {}),
+    }
+    try:
+        Router(
+            model_list=[
+                {
+                    "model_name": "my-claude",
+                    "litellm_params": litellm_params,
+                    "model_info": model_info,
+                }
+            ]
+        )
+
+        registered: Final = litellm.model_cost[dep_id]
+        assert registered["cache_read_input_token_cost"] == catalog_row["cache_read_input_token_cost"]
+        assert registered["cache_creation_input_token_cost"] == catalog_row["cache_creation_input_token_cost"]
+
+        response: Final = litellm.ModelResponse(
+            model="x",
+            choices=[{"message": {"role": "assistant", "content": "hi"}}],
+            usage={
+                "prompt_tokens": 1000,
+                "completion_tokens": 0,
+                "total_tokens": 1000,
+                "prompt_tokens_details": {"cached_tokens": 1000},
+            },
+        )
+        cost: Final = litellm.completion_cost(completion_response=response, model=dep_id, custom_llm_provider="bedrock")
+        assert cost == pytest.approx(1000 * catalog_row["cache_read_input_token_cost"])
+    finally:
+        _restore_model_cost_entries(model_cost_entries)
+        litellm.get_model_info.cache_clear()
+
+
+def test_explicit_pricing_provider_does_not_fall_back_across_providers_for_base_model() -> None:
+    """When pricing_provider is explicitly set, inheritance stays scoped to that provider."""
+    dep_id: Final = "bedrock-explicit-pricing-provider-miss"
+    backend_key: Final = "bedrock/my-claude-profile-explicit"
+    model_cost_entries: Final = {key: copy.deepcopy(litellm.model_cost.get(key)) for key in (dep_id, backend_key)}
+    try:
+        Router(
+            model_list=[
+                {
+                    "model_name": "my-claude-explicit",
+                    "litellm_params": {"model": backend_key, "custom_llm_provider": "bedrock"},
+                    "model_info": {
+                        "id": dep_id,
+                        "base_model": "claude-sonnet-4-5",
+                        "pricing_provider": "bedrock",
+                        "input_cost_per_token": 3e-6,
+                        "output_cost_per_token": 15e-6,
+                    },
+                }
+            ]
+        )
+
+        registered: Final = litellm.model_cost[dep_id]
+        assert registered.get("cache_read_input_token_cost") is None
+        assert registered.get("cache_creation_input_token_cost") is None
+    finally:
+        _restore_model_cost_entries(model_cost_entries)
+        litellm.get_model_info.cache_clear()
+
+
+def test_unpriced_cache_warning_reports_input_rate_fallback(caplog: pytest.LogCaptureFixture) -> None:
+    model_key: Final = "unmapped-custom-cache-warning-model"
+    model_cost_entries: Final = {model_key: copy.deepcopy(litellm.model_cost.get(model_key))}
+    try:
+        with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+            litellm.register_model(
+                {
+                    model_key: {
+                        "input_cost_per_token": 3e-6,
+                        "output_cost_per_token": 15e-6,
+                        "litellm_provider": "openai",
+                    }
+                },
+                persist_across_reloads=False,
+            )
+
+        assert any(
+            "fall back to input_cost_per_token" in record.getMessage() and "default to 0" not in record.getMessage()
+            for record in caplog.records
+        )
+    finally:
+        _restore_model_cost_entries(model_cost_entries)
+        litellm.get_model_info.cache_clear()
