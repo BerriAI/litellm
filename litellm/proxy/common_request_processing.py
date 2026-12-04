@@ -222,6 +222,7 @@ from litellm.proxy.openai_files_endpoints.common_utils import (
 )
 from litellm.proxy.route_llm_request import (
     endpoint_unsupported_by_model,
+    raise_if_body_param_mistyped,
     route_request,
 )
 from litellm.proxy.spend_tracking.budget_reservation import release_budget_reservation_on_cancel
@@ -3572,6 +3573,7 @@ class ProxyBaseLLMRequestProcessing:
                 param="model",
                 code=status.HTTP_400_BAD_REQUEST,
             )
+        raise_if_body_param_mistyped(route_type, raw_request_fields)
         if route_type != "call_mcp_tool":
             await refuse_s3_media_the_key_may_not_read(
                 raw_request_fields,
