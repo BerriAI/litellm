@@ -12,6 +12,48 @@ use sqlx::types::Uuid;
 
 use crate::SupportError;
 
+/// The reservation a legacy price-missing call is admitted at: settled at it (ruling 39), every
+/// amount the ledger writes for the call is zero, as a settlement before ruling 39 wrote.
+pub const LEGACY_PRICE_MISSING_BOUND: &str = "0";
+
+/// Turns the settled `price_missing` operations `ops`, each admitted at
+/// [`LEGACY_PRICE_MISSING_BOUND`], into legacy events: each settled at zero before ruling 39, the
+/// only kind the price backfill handles (ruling 41). The settlement already wrote zero to the
+/// operation, its spend event, the accounts and the rollups; what is left is the `settled_by`
+/// evidence ruling 39 adds, which a legacy settlement never wrote. One statement per table, so a
+/// mass fixture stays one transaction; refuses when any operation is not a zero reserved
+/// settlement.
+pub async fn as_legacy_zero_settled(
+    pool: &PgPool,
+    ops: &[OperationId],
+) -> Result<(), SupportError> {
+    let ids: Vec<Uuid> = ops.iter().map(|op| to_uuid(op.ulid())).collect();
+    let mut tx = pool.begin().await?;
+    let events = sqlx::query!(
+        "UPDATE spend_events SET evidence = NULL
+          WHERE operation_id = ANY($1) AND kind = 'usage' AND price_missing AND cost = 0
+            AND evidence ->> 'settled_by' = 'price_missing_reserved'",
+        &ids
+    )
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if usize::try_from(events).ok() != Some(ids.len()) {
+        return Err(SupportError::Fixture(format!(
+            "{events} of {} operations have a zero price_missing_reserved usage event",
+            ids.len()
+        )));
+    }
+    sqlx::query!(
+        "UPDATE billing_operations SET evidence = NULL WHERE id = ANY($1)",
+        &ids
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 /// Moves an admitted operation to the period containing `to`: its `period_anchor` and
 /// `event_at` become `to`, and each of its reservations moves from its account to the same
 /// scope's account of the period containing `to` (created with the source account's limit

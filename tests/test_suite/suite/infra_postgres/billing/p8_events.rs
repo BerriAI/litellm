@@ -32,6 +32,7 @@ use litellm_ports::billing::{
     Lease, PricingError, PricingRepo, SettleItem, SettleOutcome, SettlementBatch,
 };
 use litellm_ports::jobs::{JobName, LeaderEpoch, LeaderLease};
+use litellm_test_suite::billing::{LEGACY_PRICE_MISSING_BOUND, as_legacy_zero_settled};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use ulid::Ulid;
@@ -508,15 +509,16 @@ async fn wildcard_deployment(l: &Ledger) -> DeploymentId {
 }
 
 /// `count` operations of one request admitted without budgets on `deployment`, dispatched, and
-/// settled with no prices (every meter `price_missing`), in three ledger transactions.
+/// settled with no prices (every meter `price_missing`) in three ledger transactions, then made
+/// legacy zero-settled events (`as_legacy_zero_settled`), the only kind the backfill prices.
 async fn settle_unpriced_calls(l: &Ledger, deployment: DeploymentId, count: u32) {
     let request = litellm_domain::ids::RequestId::from_ulid(Ulid::new());
-    let mut batch = l.batch(Vec::new(), "1");
+    let mut batch = l.batch(Vec::new(), LEGACY_PRICE_MISSING_BOUND);
     batch.request_id = request;
     let template = l.op(
         request,
         0,
-        "1",
+        LEGACY_PRICE_MISSING_BOUND,
         litellm_domain::billing::ChargePolicy::Billable,
     );
     batch.ops = (0..count)
@@ -551,6 +553,7 @@ async fn settle_unpriced_calls(l: &Ledger, deployment: DeploymentId, count: u32)
         .await
         .unwrap();
     assert_eq!(settled.items.len(), ids.len());
+    as_legacy_zero_settled(&l.pool, &ids).await.unwrap();
 }
 
 #[tokio::test]
