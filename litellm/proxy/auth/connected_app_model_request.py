@@ -60,6 +60,13 @@ def _invalid_metadata_key(key: object) -> bool:
     )
 
 
+def _invalid_code_interpreter_container(tool: object) -> bool:
+    if not is_str_keyed_dict(tool) or tool.get("type") != "code_interpreter":
+        return False
+    container: Final = tool.get("container")
+    return not is_str_keyed_dict(container) or container.get("type") != "auto"
+
+
 def validate_connected_model_request(route: ConnectedRoute, body: Mapping[str, object]) -> Mapping[str, object]:
     if body.keys() - _WIRE_FIELDS[route] or body.keys() & _FORBIDDEN_FIELDS:
         raise InvalidConnectedModelRequest("Connected requests cannot override Gateway routing, auth or identity")
@@ -76,11 +83,8 @@ def validate_connected_model_request(route: ConnectedRoute, body: Mapping[str, o
         for tool in as_object_list(body.get("tools")) or ()
     ):
         raise InvalidConnectedModelRequest("Model scope does not authorize MCP or stored vector stores")
-    for tool in as_object_list(body.get("tools")) or ():
-        if is_str_keyed_dict(tool) and tool.get("type") == "code_interpreter":
-            container: Final = tool.get("container")
-            if not is_str_keyed_dict(container) or container.get("type") != "auto":
-                raise InvalidConnectedModelRequest("Connected code interpreter tools require an auto container")
+    if any(map(_invalid_code_interpreter_container, as_object_list(body.get("tools")) or ())):
+        raise InvalidConnectedModelRequest("Connected code interpreter tools require an auto container")
     if route is ConnectedRoute.CHAT:
         if not isinstance(body.get("messages"), list):
             raise InvalidConnectedModelRequest("Connected chat requires explicit messages")
