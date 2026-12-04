@@ -583,24 +583,29 @@ fn seat_failure(error: AuthError) -> AdminFailure {
 /// The body of the data plane's `POST /v1/rag/ingest` that ingests `document` into `store`; the
 /// ingest checks it, so the management route has no rule of its own.
 fn ingest_request(store: &str, document: &IngestDocument) -> Value {
-    let mut options = json!({ "vector_store": { "vector_store_id": store } });
+    let mut options = Map::new();
+    options.insert(
+        "vector_store".to_owned(),
+        json!({ "vector_store_id": store }),
+    );
     if let Some(model) = &document.ocr_model {
-        options["ocr"] = json!({ "model": model });
+        options.insert("ocr".to_owned(), json!({ "model": model }));
     }
     if let Some(strategy) = &document.chunking_strategy {
-        options["chunking_strategy"] = strategy.clone();
+        options.insert("chunking_strategy".to_owned(), strategy.clone());
     }
-    let mut request = json!({ "ingest_options": options });
+    let mut request = Map::new();
+    request.insert("ingest_options".to_owned(), Value::Object(options));
     if let Some(file) = &document.file {
-        request["file"] = file.clone();
+        request.insert("file".to_owned(), file.clone());
     }
     if let Some(url) = &document.file_url {
-        request["file_url"] = json!(url);
+        request.insert("file_url".to_owned(), json!(url));
     }
     if let Some(id) = &document.file_id {
-        request["file_id"] = json!(id);
+        request.insert("file_id".to_owned(), json!(id));
     }
-    request
+    Value::Object(request)
 }
 
 /// The files and scores of a search answer; the chunk text and the attributes are dropped here.

@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 
 use super::view::tool_name_of;
 use crate::inference::CallScope;
-use crate::platform::compression::OriginalsVault;
+use crate::platform::compression::{OriginalsUnreadable, OriginalsVault};
 use crate::plugins::rerun::{RerunFailure, RerunModel, Shape};
 
 /// How many times the model may ask for compressed content within one request: the reference
@@ -171,7 +171,7 @@ impl Retrieval {
             if originals.is_none() {
                 match self.backend.vault.get(&self.who, team, &call).await {
                     Ok(loaded) => originals = Some(loaded),
-                    Err(()) => {
+                    Err(OriginalsUnreadable) => {
                         return PluginOutcome::reject(
                             503,
                             "guardrail_retrieval_unavailable".to_owned(),

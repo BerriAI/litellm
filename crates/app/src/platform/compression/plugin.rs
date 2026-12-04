@@ -21,7 +21,7 @@ use litellm_ports::tokenizer::Tokenizer;
 use serde_json::{Value, json};
 
 use super::messages::{self, content_to_text};
-use super::vault::OriginalsVault;
+use super::vault::{OriginalsUnreadable, OriginalsVault};
 use super::{
     CompressionConfig, SavingsSink, ScoreEmbedder, is_retrieval_tool, retrieval_call,
     retrieval_tool,
@@ -224,7 +224,7 @@ impl CompressionPlugin {
             if originals.is_none() {
                 match self.vault.get(&ctx.principal, team, &call).await {
                     Ok(loaded) => originals = Some(loaded),
-                    Err(()) => {
+                    Err(OriginalsUnreadable) => {
                         return PluginOutcome::reject(
                             503,
                             "compression_unavailable".to_owned(),

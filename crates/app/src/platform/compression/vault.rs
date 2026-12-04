@@ -11,6 +11,12 @@ use litellm_ports::compression::OriginalsStore;
 use litellm_ports::plugin::PrincipalSummary;
 use serde_json::{Value, json};
 
+/// Originals that exist for a call but cannot be read back: the store failed or the record is
+/// malformed. The callers fail closed on it.
+#[derive(Debug, thiserror::Error)]
+#[error("the originals of the call cannot be read")]
+pub struct OriginalsUnreadable;
+
 /// Seals originals under the team's key and keeps them in an [`OriginalsStore`]. The associated
 /// data of the seal names the purpose, the team, the key and the call, so an original sealed for
 /// one call, key or purpose opens for no other: for another caller it is as good as gone.
@@ -78,13 +84,13 @@ impl OriginalsVault {
         who: &PrincipalSummary,
         team: TeamId,
         call: &str,
-    ) -> Result<Option<BTreeMap<String, String>>, ()> {
+    ) -> Result<Option<BTreeMap<String, String>>, OriginalsUnreadable> {
         let sealed = match self.store.get(team, call).await {
             Ok(Some(sealed)) => sealed,
             Ok(None) => return Ok(None),
             Err(error) => {
                 tracing::warn!(event = "originals_store_failed", purpose = self.purpose, %error);
-                return Err(());
+                return Err(OriginalsUnreadable);
             }
         };
         let plain = match self
@@ -96,11 +102,11 @@ impl OriginalsVault {
             // Sealed under another key or call: for this caller it is as good as gone.
             Err(_) => return Ok(None),
         };
-        let parsed: Value = serde_json::from_slice(&plain).map_err(|_| ())?;
+        let parsed: Value = serde_json::from_slice(&plain).map_err(|_| OriginalsUnreadable)?;
         let map = parsed
             .get("originals")
             .and_then(Value::as_object)
-            .ok_or(())?
+            .ok_or(OriginalsUnreadable)?
             .iter()
             .filter_map(|(key, text)| Some((key.clone(), text.as_str()?.to_owned())))
             .collect();

@@ -537,23 +537,21 @@ pub(crate) fn routes<Au: litellm_api_http::admin::extract::AdminAuthority>(
     ))
 }
 
+/// The draft OAuth relay of the relay tests.
+type DraftRelay = litellm_app::mcp::draft_oauth::DraftOAuth<
+    litellm_app::mcp::draft_oauth::OpsDrafts<Ops>,
+    crate::app::mcp::draft_oauth::Upstream,
+    crate::app::oauth::support::MemFlows,
+    crate::app::mcp::draft_oauth::Lock,
+    crate::app::mcp::draft_oauth::Users,
+    crate::app::mcp::draft_oauth::Actors,
+    litellm_app::oauth::SharedKeys,
+>;
+
 /// The draft OAuth relay over the server operations `ops` and its drafts: the real use case over
 /// the fake upstream authorization server, flow store, lock and users of the relay tests, every
 /// user a member of `org`.
-fn draft_relay(
-    ops: Arc<Ops>,
-    org: OrgId,
-) -> Arc<
-    litellm_app::mcp::draft_oauth::DraftOAuth<
-        litellm_app::mcp::draft_oauth::OpsDrafts<Ops>,
-        crate::app::mcp::draft_oauth::Upstream,
-        crate::app::oauth::support::MemFlows,
-        crate::app::mcp::draft_oauth::Lock,
-        crate::app::mcp::draft_oauth::Users,
-        crate::app::mcp::draft_oauth::Actors,
-        litellm_app::oauth::SharedKeys,
-    >,
-> {
+fn draft_relay(ops: Arc<Ops>, org: OrgId) -> Arc<DraftRelay> {
     let base = url::Url::parse("https://gw.example.com").unwrap();
     Arc::new(litellm_app::mcp::draft_oauth::DraftOAuth::new(
         litellm_app::mcp::draft_oauth::OpsDrafts(ops),
