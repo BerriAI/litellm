@@ -39,9 +39,7 @@ from litellm.litellm_core_utils.logging_utils import (
 )
 from litellm.litellm_core_utils.thinking_text_layout import (
     THINKING_TEXT_LAYOUT_KEY,
-    ThinkingRun,
-    ThinkingTextLayout,
-    read_thinking_text_layout,
+    merged_replay_keeps_order,
 )
 from litellm.types.caching import CACHED_STREAM_EVENTS_KEY, EMBEDDING_CACHE_FORMAT_VERSION, CachedEmbedding
 from litellm.types.integrations.custom_logger import converted_stream_requested
@@ -177,17 +175,9 @@ def _cached_completion_fields(cached_result: Mapping[str, object]) -> dict[str, 
     return {key: value for key, value in cached_result.items() if key != THINKING_TEXT_LAYOUT_KEY}
 
 
-def _has_thinking(layout: ThinkingTextLayout | None) -> bool:
-    return layout is not None and any(isinstance(run, ThinkingRun) for run in layout)
-
-
-def _stream_replay_loses_thinking_order(cached_result: object, kwargs: Mapping[str, object]) -> bool:
+def _stream_replay_loses_order(cached_result: object, kwargs: Mapping[str, object]) -> bool:
     bridged: Final = kwargs.get("_skip_responses_api_bridge") is True
-    return (
-        bridged
-        and _stream_replay_requested(kwargs)
-        and _has_thinking(read_thinking_text_layout(as_str_mapping(cached_result)))
-    )
+    return bridged and _stream_replay_requested(kwargs) and not merged_replay_keeps_order(as_str_mapping(cached_result))
 
 
 def _choice_carries_output(choice: Choices | TextChoices) -> bool:
@@ -510,7 +500,7 @@ class LLMCachingHandler:
             if is_response_without_output(cached_result):
                 verbose_logger.debug("LiteLLM Cache: cached response has no output, treating it as a miss")
                 return CachingHandlerResponse(cached_result=None)
-            if _stream_replay_loses_thinking_order(cached_result, new_kwargs):
+            if _stream_replay_loses_order(cached_result, new_kwargs):
                 return CachingHandlerResponse(cached_result=None)
             if cached_result is not None:
                 if "detail" in cached_result:
@@ -967,7 +957,7 @@ class LLMCachingHandler:
             verbose_logger.debug("LiteLLM Cache: cached response has no output, treating it as a miss")
             self._forget_worker_copy()
             return None
-        if _stream_replay_loses_thinking_order(cached_result, kwargs):
+        if _stream_replay_loses_order(cached_result, kwargs):
             return None
         return cached_result
 

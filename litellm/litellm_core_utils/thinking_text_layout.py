@@ -108,6 +108,30 @@ def interleaved_layout(runs: Iterable[LayoutRun]) -> ThinkingTextLayout | None:
     return layout
 
 
+def _merged_replay_position(run: LayoutRun, web_search_ids: frozenset[str]) -> int:
+    match run:
+        case SearchRun(call_id=call_id) if call_id in web_search_ids:
+            return 0
+        case TextRun():
+            return 1
+        case _:
+            return 2
+
+
+def merged_replay_keeps_order(fields: Mapping[str, object] | None) -> bool:
+    layout: Final = read_thinking_text_layout(fields)
+    if layout is None:
+        return True
+    if any(isinstance(run, ThinkingRun) for run in layout):
+        return False
+    choices: Final = as_object_list(_field(fields, "choices")) or ()
+    web_search_ids: Final = frozenset(
+        chain.from_iterable(_web_search_call_ids(_field(choice, "message")) for choice in choices)
+    )
+    positions: Final = tuple(_merged_replay_position(run, web_search_ids) for run in layout)
+    return all(before <= after for before, after in pairwise(positions))
+
+
 def _run_json(run: LayoutRun) -> Mapping[str, str | int]:
     match run:
         case ThinkingRun(blocks=blocks, chars=chars):
