@@ -8056,15 +8056,12 @@ class MCPServerManager:
         health_check_error = None
 
         needs_caller: Final = isinstance(server, BuiltinLensServer) or server.requires_per_user_auth
-        if (
-            needs_caller
-            or (
-                server.auth_type
-                and server.auth_type not in (MCPAuth.none, MCPAuth.aws_sigv4)
-                and not server.authentication_token
-            )
-            or self._references_per_user_env_var(server)
-        ):
+        missing_credentials: Final = (
+            server.auth_type is not None
+            and server.auth_type not in (MCPAuth.none, MCPAuth.aws_sigv4)
+            and not server.authentication_token
+        )
+        if needs_caller or missing_credentials or self._references_per_user_env_var(server):
             status, health_check_error = await _mcp_server_reachability(server, timeout=MCP_HEALTH_CHECK_TIMEOUT)
         else:
             try:
