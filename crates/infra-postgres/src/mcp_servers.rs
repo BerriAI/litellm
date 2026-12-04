@@ -7,7 +7,7 @@ use litellm_domain::mcp::server::{ApprovalStatus, McpServerDef, ProtocolPin};
 use litellm_ports::config::{ConfigScope, McpServerRow, ServerSettings};
 use litellm_ports::credentials::CredentialRepoError;
 use litellm_ports::idempotency::IdempotencyKey;
-use litellm_ports::mcp::{McpServerRepo, ServerRepoError};
+use litellm_ports::mcp::{McpServerRepo, ReferencedCredential, ServerRepoError};
 use litellm_ports::mcp_server_ops::{
     HealthErrorClass, HealthStatus, ImportEntry, ImportFailure, PromotedCredential,
     PromotedOAuthClient, ServerHealth, ServerOpsRepo,
@@ -133,6 +133,31 @@ impl McpServerRepo for PgMcpServerRepo {
         fetch_server(&mut conn, id).await.map_err(db)
     }
 
+    async fn credential(
+        &self,
+        id: CredentialId,
+    ) -> Result<Option<ReferencedCredential>, ServerRepoError> {
+        let row = sqlx::query!(
+            "SELECT credential_kind, owner_org, owner_user_id FROM credentials WHERE id = $1",
+            to_uuid(id.ulid())
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?;
+        row.map(|row| {
+            Ok(ReferencedCredential {
+                kind: row.credential_kind.parse().map_err(db)?,
+                owner_org: row
+                    .owner_org
+                    .map(|org| OrgId::new(crate::ids::from_uuid(org))),
+                owner_user: row
+                    .owner_user_id
+                    .map(|user| UserId::new(crate::ids::from_uuid(user))),
+            })
+        })
+        .transpose()
+    }
+
     async fn team_org(
         &self,
         team: litellm_domain::ids::TeamId,
@@ -157,6 +182,7 @@ impl McpServerRepo for PgMcpServerRepo {
         entry: &AuditEntry,
         id: McpServerId,
         def: &McpServerDef,
+        credential: Option<CredentialId>,
         created_by: UserId,
         client: Option<&PromotedOAuthClient>,
         idempotency: Option<&IdempotencyKey>,
@@ -168,6 +194,16 @@ impl McpServerRepo for PgMcpServerRepo {
         }
         let mut tx = self.pool.begin().await.map_err(db)?;
         insert_row(&mut tx, id, def, Some(created_by)).await?;
+        if let Some(credential) = credential {
+            sqlx::query!(
+                "UPDATE mcp_servers SET credential_id = $2 WHERE id = $1",
+                to_uuid(id.ulid()),
+                to_uuid(credential.ulid())
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        }
         if def.approval_status == ApprovalStatus::PendingReview {
             sqlx::query!(
                 "UPDATE mcp_servers SET submitted_by_user_id = $2, submitted_at = now() WHERE id = $1",
@@ -195,7 +231,12 @@ impl McpServerRepo for PgMcpServerRepo {
             action,
             id,
             def.owner_org,
-            json!({"name": def.name, "transport": def.transport.name(), "oauth_client_migrated": client.is_some()}),
+            json!({
+                "name": def.name,
+                "transport": def.transport.name(),
+                "oauth_client_migrated": client.is_some(),
+                "credential_id": credential.map(|id| id.to_string()),
+            }),
         )
         .await?;
         if let Some(key) = idempotency {
@@ -230,6 +271,7 @@ impl McpServerRepo for PgMcpServerRepo {
         entry: &AuditEntry,
         id: McpServerId,
         def: &McpServerDef,
+        credential: Option<CredentialId>,
         settings: &ServerSettings,
         expected_version: u64,
         updated_by: UserId,
@@ -290,7 +332,7 @@ impl McpServerRepo for PgMcpServerRepo {
                     network_exposure = $11, timeout_ms = $13, rpm = $14,
                     max_concurrent_requests = $15, allow_sampling = $16,
                     allow_elicitation = $17, sampling_default_model_group_id = $18,
-                    retry_read_only = $19, version = version + 1,
+                    retry_read_only = $19, credential_id = $20, version = version + 1,
                     config_version = config_version + 1, updated_by_user_id = $12,
                     updated_at = now()
               WHERE id = $1 AND deleted_at IS NULL AND version = $2",
@@ -312,7 +354,8 @@ impl McpServerRepo for PgMcpServerRepo {
             settings.features.allow_sampling,
             settings.features.allow_elicitation,
             default_group,
-            settings.features.retry_read_only
+            settings.features.retry_read_only,
+            credential.map(|id| to_uuid(id.ulid()))
         )
         .execute(&mut *tx)
         .await
@@ -332,7 +375,7 @@ impl McpServerRepo for PgMcpServerRepo {
             "mcp_server.update",
             id,
             def.owner_org,
-            json!({"name": def.name}),
+            json!({"name": def.name, "credential_id": credential.map(|id| id.to_string())}),
         )
         .await?;
         let row = fetch_server(&mut tx, id)

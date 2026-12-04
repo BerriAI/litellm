@@ -673,10 +673,48 @@ impl World {
             .unwrap()
     }
 
+    /// A credential row of `kind` owned by `org`, or by `user` inside it. The write path of a
+    /// server reads only the kind and the owners, so the sealed bytes are placeholders.
+    async fn credential_row(&self, kind: &str, org: Option<OrgId>, user: Option<UserId>) -> String {
+        let id = CredentialId::new(Ulid::new());
+        sqlx::query!(
+            "INSERT INTO credentials
+               (id, owner_org, owner_user_id, name, credential_kind, ciphertext, wrapped_dek,
+                kek_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+            litellm_infra_postgres::ids::to_uuid(id.ulid()),
+            org.map(|org| litellm_infra_postgres::ids::to_uuid(org.ulid())),
+            user.map(|user| litellm_infra_postgres::ids::to_uuid(user.ulid())),
+            format!("{kind}-{id}"),
+            kind,
+            b"sealed".as_slice(),
+            b"wrapped".as_slice(),
+            "kek-1"
+        )
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        id.to_string()
+    }
+
+    async fn server_total(&self) -> i64 {
+        sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM mcp_servers"#)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+
     async fn close(self) {
         self.pool.close().await;
         self.pools.close().await.unwrap();
     }
+}
+
+fn static_server(name: &str, org: Option<OrgId>, credential: &str) -> Value {
+    let mut body = server(name, org, "https://mcp.example.com/mcp");
+    body["auth"] = json!({"kind": "static", "scheme": "bearer", "header_name": null});
+    body["credential_id"] = json!(credential);
+    body
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1359,6 +1397,7 @@ async fn a_client_credential_is_refused_when_the_key_that_sealed_it_is_no_longer
         },
         server_id,
         &parse_def(&body),
+        None,
         w.admin,
         Some(&litellm_ports::mcp_server_ops::PromotedOAuthClient {
             issuer: "https://issuer.example.org".to_owned(),
@@ -2218,6 +2257,256 @@ async fn all_writes_are_audited_and_idempotent_by_key() {
             "{expected}: {actions:?}"
         );
     }
+    w.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_credential_must_be_usable_by_the_caller_and_match_the_owner_and_auth_kind() {
+    let w = world("http_mcp_server_credential_rules").await;
+    let own = w.credential_row("api_key", Some(w.org_a), None).await;
+    let other_org = w.credential_row("api_key", Some(w.org_b), None).await;
+    let platform = w.credential_row("api_key", None, None).await;
+    let wrong_kind = w.credential_row("aws", Some(w.org_a), None).await;
+    let personal = w
+        .credential_row("api_key", Some(w.org_a), Some(w.admin))
+        .await;
+    let org_admin = w.org_admin(w.org_a);
+    let create = |actor: String, body: Value| {
+        let w = &w;
+        async move {
+            w.call("POST", "/admin/v1/mcp-servers", &actor, Some(body))
+                .await
+        }
+    };
+
+    let (status, reply) = create(
+        org_admin.clone(),
+        static_server("own_key", Some(w.org_a), &own),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    assert_eq!(reply["credential_id"], own.as_str());
+    let details = sqlx::query_scalar!(
+        "SELECT details FROM audit_log WHERE action = 'mcp_server.create' AND target_id = $1",
+        reply["id"].as_str().unwrap()
+    )
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(details["credential_id"], own.as_str());
+
+    // Another organization's credential, a user's credential and an unknown id read the same.
+    let unknown = CredentialId::new(Ulid::new()).to_string();
+    for (name, credential) in [
+        ("other_org_key", &other_org),
+        ("personal_key", &personal),
+        ("unknown_key", &unknown),
+    ] {
+        let (status, reply) = create(
+            org_admin.clone(),
+            static_server(name, Some(w.org_a), credential),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{name}: {reply}");
+        assert_eq!(reply["error"]["code"], "credential_unavailable", "{name}");
+    }
+    let (status, reply) = create(
+        "platform".to_owned(),
+        static_server("personal_by_platform", Some(w.org_a), &personal),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["error"]["code"], "credential_unavailable");
+
+    // The platform may use a platform credential, but not on an organization's server; an
+    // organization's credential does not serve a global server either.
+    for (name, org, credential) in [
+        ("platform_key_on_org", Some(w.org_a), &platform),
+        ("org_key_on_global", None, &own),
+    ] {
+        let (status, reply) =
+            create("platform".to_owned(), static_server(name, org, credential)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{name}: {reply}");
+        assert_eq!(reply["error"]["code"], "invalid_server", "{name}");
+        assert!(
+            reply["error"]["details"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("own organization"),
+            "{name}: {reply}"
+        );
+    }
+    let (status, reply) = create(
+        org_admin.clone(),
+        static_server("aws_for_static", Some(w.org_a), &wrong_kind),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert!(
+        reply["error"]["details"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("does not match the auth variant"),
+        "{reply}"
+    );
+    // An auth variant that takes no credential refuses one.
+    let mut keyless = server("keyless", Some(w.org_a), "https://mcp.example.com/mcp");
+    keyless["credential_id"] = json!(own);
+    let (status, reply) = create(org_admin.clone(), keyless).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["error"]["code"], "invalid_server");
+    assert_eq!(
+        w.server_total().await,
+        1,
+        "no refused write stored a server"
+    );
+    w.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_submitter_who_can_see_but_not_write_a_credential_cannot_put_it_on_a_server() {
+    let w = world("http_mcp_server_credential_submit").await;
+    let own = w.credential_row("api_key", Some(w.org_a), None).await;
+    let submitter = format!("team-admin:{}", w.team_a);
+    let (status, reply) = w
+        .call(
+            "POST",
+            "/admin/v1/mcp-server-submissions",
+            &submitter,
+            Some(static_server("proposed", Some(w.org_a), &own)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["error"]["code"], "credential_unavailable");
+    assert_eq!(w.server_total().await, 0);
+    // The same submission without a credential is accepted: the refusal is about the credential.
+    let (status, reply) = w
+        .call(
+            "POST",
+            "/admin/v1/mcp-server-submissions",
+            &submitter,
+            Some(server(
+                "proposed",
+                Some(w.org_a),
+                "https://mcp.example.com/mcp",
+            )),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    w.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_that_carries_a_credential_reference_is_refused_and_writes_nothing() {
+    let w = world("http_mcp_server_credential_import").await;
+    let platform = w.credential_row("api_key", None, None).await;
+    let batch = json!({"servers": [static_server("imported", None, &platform)]});
+    let (status, reply) = w
+        .call(
+            "POST",
+            "/admin/v1/mcp-servers:import",
+            "platform",
+            Some(batch),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+    assert_eq!(w.server_total().await, 0);
+    w.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_keeps_sets_or_clears_the_credential_but_a_signing_key_only_rotates() {
+    let w = world("http_mcp_server_credential_update").await;
+    let first = w.credential_row("api_key", None, None).await;
+    let second = w.credential_row("api_key", None, None).await;
+    let put = |id: String, version: Value, body: Value| {
+        let w = &w;
+        async move {
+            w.call_as(
+                "PUT",
+                &format!("/admin/v1/mcp-servers/{id}"),
+                "platform",
+                w.admin,
+                &[("if-match", version.to_string())],
+                Some(body),
+            )
+            .await
+        }
+    };
+    let (status, created) = w
+        .call(
+            "POST",
+            "/admin/v1/mcp-servers",
+            "platform",
+            Some(static_server("keyed", None, &first)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+    let mut kept = static_server("keyed", None, &first);
+    kept.as_object_mut().unwrap().remove("credential_id");
+    kept["alias"] = json!("keyed_alias");
+    let (status, row) = put(id.clone(), created["version"].clone(), kept).await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    assert_eq!(
+        row["credential_id"],
+        first.as_str(),
+        "an absent field keeps"
+    );
+    let (status, row) = put(
+        id.clone(),
+        row["version"].clone(),
+        static_server("keyed", None, &second),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    assert_eq!(row["credential_id"], second.as_str());
+    let details = sqlx::query_scalar!(
+        "SELECT details FROM audit_log WHERE action = 'mcp_server.update' AND target_id = $1
+          ORDER BY at DESC LIMIT 1",
+        id
+    )
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(details["credential_id"], second.as_str());
+    let mut cleared = static_server("keyed", None, &second);
+    cleared["credential_id"] = Value::Null;
+    let (status, reply) = put(id.clone(), row["version"].clone(), cleared).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["error"]["code"], "invalid_server", "static needs one");
+
+    let key = w.credential_row("oauth_private_key", None, None).await;
+    let next_key = w.credential_row("oauth_private_key", None, None).await;
+    let signer = |credential: Option<&str>| {
+        let mut body = server("signed", None, "https://mcp.example.com/mcp");
+        body["auth"] = json!({"kind": "jwt_signer", "issuer": "https://gw.example.com",
+                              "audience": "upstream", "ttl_secs": 60});
+        if let Some(credential) = credential {
+            body["credential_id"] = json!(credential);
+        }
+        body
+    };
+    let (status, created) = w
+        .call(
+            "POST",
+            "/admin/v1/mcp-servers",
+            "platform",
+            Some(signer(Some(&key))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let signed = created["id"].as_str().unwrap().to_owned();
+    let mut swap_to_null = signer(None);
+    swap_to_null["credential_id"] = Value::Null;
+    for body in [signer(Some(&next_key)), swap_to_null] {
+        let (status, reply) = put(signed.clone(), created["version"].clone(), body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+        assert_eq!(reply["error"]["code"], "signing_key_rotation_required");
+    }
+    let (status, row) = put(signed.clone(), created["version"].clone(), signer(None)).await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    assert_eq!(row["credential_id"], key.as_str(), "the signing key stays");
     w.close().await;
 }
 
