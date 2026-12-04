@@ -14,7 +14,9 @@ use serde::Deserialize;
 use url::Url;
 
 use crate::CloudAuthError;
-use crate::token_http::{TokenEgress, form_body, form_request, granted_lifetime, token_error};
+use crate::token_http::{
+    TokenEgress, form_body, form_request, granted_lifetime, json_request, token_error,
+};
 
 pub const COPILOT_TOKEN_URL: &str = "https://api.github.com/copilot_internal/v2/token";
 
@@ -618,6 +620,255 @@ impl litellm_ports::provider_connections::PersonalFlow for GithubPersonalFlow {
                     }
                 }
             }
+        })
+    }
+}
+
+const CHATGPT_USER_CODE_PATH: &str = "/api/accounts/deviceauth/usercode";
+const CHATGPT_DEVICE_TOKEN_PATH: &str = "/api/accounts/deviceauth/token";
+const CHATGPT_VERIFY_PATH: &str = "/codex/device";
+const CHATGPT_CALLBACK_PATH: &str = "/deviceauth/callback";
+/// The token path a ChatGPT credential's `token_endpoint` must have; the device endpoints are
+/// on the same origin.
+pub const CHATGPT_TOKEN_PATH: &str = "/oauth/token";
+
+#[derive(Deserialize)]
+struct ChatgptUserCode {
+    device_auth_id: String,
+    #[serde(alias = "usercode")]
+    user_code: String,
+    interval: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct ChatgptAuthorization {
+    authorization_code: String,
+    code_verifier: String,
+}
+
+#[derive(Deserialize)]
+struct ChatgptTokens {
+    refresh_token: Option<String>,
+}
+
+/// What a ChatGPT poll needs besides the user's approval, carried as the flow's opaque device
+/// code inside the sealed flow handle.
+#[derive(serde::Serialize, Deserialize)]
+struct ChatgptDeviceCode {
+    device_auth_id: String,
+    user_code: String,
+}
+
+/// The ChatGPT subscription connection of a user (design §7.3.5, user ruling 28 of 2026-12-04):
+/// OpenAI's device authorization (user code, then an authorization code with a PKCE verifier the
+/// device endpoint hands back), exchanged at the token endpoint for the refresh token that is
+/// stored. Built from a `per_user_oauth` credential's settings; every endpoint is on the token
+/// endpoint's origin.
+pub struct ChatgptPersonalFlow {
+    egress: TokenEgress,
+    token_endpoint: Url,
+    client_id: String,
+    host: String,
+}
+
+impl std::fmt::Debug for ChatgptPersonalFlow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatgptPersonalFlow")
+            .field("host", &self.host)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ChatgptPersonalFlow {
+    pub fn new(
+        egress: TokenEgress,
+        token_endpoint: Url,
+        client_id: String,
+    ) -> Result<ChatgptPersonalFlow, CloudAuthError> {
+        if token_endpoint.path() != CHATGPT_TOKEN_PATH || client_id.is_empty() {
+            return Err(token_error("the ChatGPT device flow is not configured"));
+        }
+        egress.check_endpoint(&token_endpoint)?;
+        let host = token_endpoint
+            .host_str()
+            .ok_or_else(|| token_error("the token endpoint has no host"))?
+            .to_owned();
+        Ok(ChatgptPersonalFlow {
+            egress,
+            token_endpoint,
+            client_id,
+            host,
+        })
+    }
+
+    fn on_origin(&self, path: &str) -> Url {
+        let mut url = self.token_endpoint.clone();
+        url.set_path(path);
+        url.set_query(None);
+        url
+    }
+
+    async fn user_code(&self) -> Result<(ChatgptDeviceCode, Duration), CloudAuthError> {
+        let request = json_request(
+            &self.on_origin(CHATGPT_USER_CODE_PATH),
+            &serde_json::json!({ "client_id": self.client_id }),
+        )?;
+        let reply = self.egress.send("chatgpt", request).await?;
+        if !reply.status.is_success() {
+            return Err(token_error(&format!(
+                "the device endpoint answered {}",
+                reply.status.as_u16()
+            )));
+        }
+        let raw: ChatgptUserCode = serde_json::from_slice(&reply.body)
+            .map_err(|_| token_error("the device endpoint did not answer with a user code"))?;
+        if raw.device_auth_id.is_empty() || raw.user_code.is_empty() {
+            return Err(token_error(
+                "the device endpoint answered with an empty code",
+            ));
+        }
+        let interval = match raw.interval {
+            Some(serde_json::Value::Number(n)) => n.as_u64(),
+            Some(serde_json::Value::String(s)) => s.parse().ok(),
+            _ => None,
+        }
+        .map_or(DEFAULT_INTERVAL, Duration::from_secs)
+        .clamp(MIN_INTERVAL, MAX_INTERVAL);
+        Ok((
+            ChatgptDeviceCode {
+                device_auth_id: raw.device_auth_id,
+                user_code: raw.user_code,
+            },
+            interval,
+        ))
+    }
+
+    /// The device endpoint's answer: `None` while the user has not approved (403 and 404).
+    async fn authorization(
+        &self,
+        code: &ChatgptDeviceCode,
+    ) -> Result<Option<ChatgptAuthorization>, CloudAuthError> {
+        let request = json_request(
+            &self.on_origin(CHATGPT_DEVICE_TOKEN_PATH),
+            &serde_json::json!({
+                "device_auth_id": code.device_auth_id,
+                "user_code": code.user_code,
+            }),
+        )?;
+        let reply = self.egress.send("chatgpt", request).await?;
+        if matches!(reply.status.as_u16(), 403 | 404) {
+            return Ok(None);
+        }
+        if !reply.status.is_success() {
+            return Err(token_error(&format!(
+                "the device endpoint answered {}",
+                reply.status.as_u16()
+            )));
+        }
+        let granted: ChatgptAuthorization = serde_json::from_slice(&reply.body).map_err(|_| {
+            token_error("the device endpoint did not answer with an authorization code")
+        })?;
+        if granted.authorization_code.is_empty() || granted.code_verifier.is_empty() {
+            return Err(token_error(
+                "the device endpoint answered with an empty authorization code",
+            ));
+        }
+        Ok(Some(granted))
+    }
+
+    async fn refresh_token(
+        &self,
+        granted: &ChatgptAuthorization,
+    ) -> Result<SecretValue, CloudAuthError> {
+        let redirect = self.on_origin(CHATGPT_CALLBACK_PATH);
+        let request = form_request(
+            &self.token_endpoint,
+            None,
+            form_body(&[
+                ("grant_type", "authorization_code"),
+                ("code", granted.authorization_code.as_str()),
+                ("redirect_uri", redirect.as_str()),
+                ("client_id", self.client_id.as_str()),
+                ("code_verifier", granted.code_verifier.as_str()),
+            ]),
+        )?;
+        let reply = self.egress.send("chatgpt", request).await?;
+        if !reply.status.is_success() {
+            return Err(token_error(&format!(
+                "the token endpoint answered {}",
+                reply.status.as_u16()
+            )));
+        }
+        let tokens: ChatgptTokens = serde_json::from_slice(&reply.body)
+            .map_err(|_| token_error("the token endpoint did not answer with tokens"))?;
+        tokens
+            .refresh_token
+            .filter(|token| !token.is_empty())
+            .map(SecretValue::new)
+            .ok_or_else(|| token_error("the token endpoint answered without a refresh token"))
+    }
+}
+
+impl litellm_ports::provider_connections::PersonalFlow for ChatgptPersonalFlow {
+    fn host(&self) -> &str {
+        &self.host
+    }
+
+    fn start(
+        &self,
+    ) -> futures_util::future::BoxFuture<
+        '_,
+        Result<
+            litellm_ports::provider_connections::FlowStart,
+            litellm_ports::provider_connections::FlowError,
+        >,
+    > {
+        use litellm_ports::provider_connections::{FlowError, FlowStart};
+        Box::pin(async move {
+            let (code, interval) = self
+                .user_code()
+                .await
+                .map_err(|error| FlowError::Provider(error.to_string()))?;
+            let user_code = code.user_code.clone();
+            let device_code = serde_json::to_string(&code)
+                .map_err(|_| FlowError::Provider("the device code cannot be kept".to_owned()))?;
+            Ok(FlowStart {
+                user_code,
+                verification_uri: self.on_origin(CHATGPT_VERIFY_PATH).to_string(),
+                interval_s: interval.as_secs(),
+                expires_in_s: DEFAULT_DEVICE_LIFETIME.as_secs(),
+                host: self.host.clone(),
+                device_code: SecretValue::new(device_code),
+            })
+        })
+    }
+
+    fn poll<'a>(
+        &'a self,
+        resume: &'a litellm_ports::provider_connections::FlowResume,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<
+            litellm_ports::provider_connections::FlowPoll,
+            litellm_ports::provider_connections::FlowError,
+        >,
+    > {
+        use litellm_ports::provider_connections::{FlowError, FlowPoll};
+        Box::pin(async move {
+            let code: ChatgptDeviceCode = serde_json::from_str(resume.device_code.expose())
+                .map_err(|_| FlowError::Provider("the flow handle is unusable".to_owned()))?;
+            let Some(granted) = self
+                .authorization(&code)
+                .await
+                .map_err(|error| FlowError::Provider(error.to_string()))?
+            else {
+                return Ok(FlowPoll::Pending);
+            };
+            let token = self
+                .refresh_token(&granted)
+                .await
+                .map_err(|error| FlowError::Provider(error.to_string()))?;
+            Ok(FlowPoll::Granted { token, login: None })
         })
     }
 }

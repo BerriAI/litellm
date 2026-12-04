@@ -24,6 +24,7 @@ mod openai_resources;
 mod openai_responses_realtime;
 mod opencode_go;
 mod p4_native;
+mod personal_connection_specs;
 mod p5_assembly;
 mod p5_c1;
 mod p5_e1;

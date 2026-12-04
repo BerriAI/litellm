@@ -180,7 +180,9 @@ pub trait OauthCredentialRepo: Send + Sync {
         lease: &LeaderLease,
     ) -> impl Future<Output = Result<(), OauthRepoError>> + Send;
 
-    /// The `oauth_device` credentials that are not waiting for re-authorization.
+    /// The `oauth_device` credentials that are not waiting for re-authorization and are not
+    /// `per_user_oauth` (those hold no platform token: each user connects their own, user ruling
+    /// 28 of 2026-12-04).
     fn refreshable(
         &self,
     ) -> impl Future<Output = Result<Vec<CredentialRow>, OauthRepoError>> + Send;

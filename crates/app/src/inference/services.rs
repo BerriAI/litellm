@@ -10,7 +10,7 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use litellm_domain::controls::rules::Capability;
 use litellm_domain::cost::bound::UpperBound;
-use litellm_domain::ids::{ModelGroupId, OperationId};
+use litellm_domain::ids::{ModelGroupId, OperationId, UserId};
 use litellm_domain::managed::ManagedId;
 use litellm_ports::async_jobs::{NewAsyncJob, StreamedRun};
 use litellm_ports::billing::{BillingRepo, OperationKey, SettleItem, SettleOutcome, Settled};
@@ -68,6 +68,18 @@ pub trait CredentialResolver: Send + Sync {
         deployment: &'a DeploymentRow,
         request_key: Option<&'a SecretValue>,
     ) -> BoxFuture<'a, Result<ResolvedCredentials, AppError>>;
+
+    /// The credentials of a call its principal makes, `user` being the principal's user (`None`
+    /// for a ServiceAccount). An adapter whose calls carry the caller's own token (design §7.3.5,
+    /// user ruling 28 of 2026-12-04) is served only here; `resolve` refuses it.
+    fn resolve_for<'a>(
+        &'a self,
+        deployment: &'a DeploymentRow,
+        request_key: Option<&'a SecretValue>,
+        _user: Option<UserId>,
+    ) -> BoxFuture<'a, Result<ResolvedCredentials, AppError>> {
+        self.resolve(deployment, request_key)
+    }
 }
 
 /// The admission service as the pipeline uses it (`AdmissionService`'s methods).

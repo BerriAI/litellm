@@ -24,11 +24,12 @@ use litellm_app::license::LicenseHandle;
 use litellm_app::ops::ReadinessHandle;
 use litellm_app::secrets::CredentialService;
 use litellm_app::{SystemClock, UlidGen};
-use litellm_domain::credential::CredentialPayload;
+use litellm_domain::credential::{CredentialPayload, OauthDevicePayload};
 use litellm_domain::ids::{DeploymentId, InstanceId};
 use litellm_domain::router::policy::K8sEndpoint;
 use litellm_infra_cloud_auth::device_flow::{
-    COPILOT_TOKEN_URL, CopilotTokenExchange, DeviceFlow, GithubIdentity, GithubPersonalFlow,
+    CHATGPT_TOKEN_PATH, COPILOT_TOKEN_URL, ChatgptPersonalFlow, CopilotTokenExchange, DeviceFlow,
+    GithubIdentity, GithubPersonalFlow, OauthTokenExchange,
 };
 use litellm_infra_cloud_auth::token_http::TokenEgress;
 use litellm_infra_http::{Egress, HttpClients};
@@ -48,13 +49,18 @@ use litellm_infra_redis::{KeySpace, RedisCacheAdmin, RedisClient, RedisManualChe
 use litellm_infra_secrets::{KeyRing, Resolver};
 use litellm_ports::health::HealthStore;
 use litellm_ports::provider::ProviderRegistry;
+use litellm_ports::credentials::{
+    OauthExchangeError, OauthExchangeRequest, OauthExchanger, OauthFlow,
+};
 use litellm_ports::provider_connections::{
-    FlowError, PersonalCredential, PersonalFlow, PersonalFlows,
+    AccessGrant, ExchangeError, FlowError, PersonalCredential, PersonalFlow, PersonalFlows,
+    PersonalTokenExchange,
 };
 use litellm_ports::secrets::KekId;
 use litellm_ports::system_admin::{DependencyStatus, SystemProbe};
 use litellm_ports::telemetry::ServiceMetrics;
 use litellm_util::redaction::{DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH, SecretRedactor};
+use litellm_util::secret::SecretValue;
 
 use crate::config::BootstrapConfig;
 use crate::identity_wiring::Identity;
@@ -339,7 +345,7 @@ pub(crate) fn routes(parts: OpsParts<'_>) -> Result<Router, StartupError> {
         identity.admin_auth(),
         Arc::new(ProviderConnections::new(
             PgPersonalConnections::new(pools),
-            GithubFlows {
+            ConnectionFlows {
                 snapshot: connection_snapshot,
                 credentials: credential_service,
                 egress: TokenEgress::new(
@@ -388,73 +394,143 @@ impl litellm_ports::blob::ChunkSealer for SharedSealer {
     }
 }
 
-/// The GitHub device flow of a `per_user_oauth` credential, built from its sealed settings
-/// (client id, token endpoint, scopes). The device endpoint is the token endpoint's origin with
-/// GitHub's device path, so a settings change of the token endpoint moves both.
-struct GithubFlows {
-    snapshot: SnapshotHandle,
-    credentials: Arc<CredentialService<PgCredentialRepo, Arc<KeyRing>>>,
-    egress: TokenEgress,
-    copilot_url: url::Url,
+/// The device flow and the call-time token exchange of a `per_user_oauth` credential, built from
+/// its sealed settings (client id, token endpoint, scopes) by the credential's provider (design
+/// §7.3.5, user ruling 28 of 2026-12-04). GitHub's device endpoint is the token endpoint's origin
+/// with GitHub's device path; ChatGPT's device endpoints are on the token endpoint's origin too,
+/// so a settings change of the token endpoint moves them all.
+pub(crate) struct ConnectionFlows {
+    pub(crate) snapshot: SnapshotHandle,
+    pub(crate) credentials: Arc<CredentialService<PgCredentialRepo, Arc<KeyRing>>>,
+    pub(crate) egress: TokenEgress,
+    pub(crate) copilot_url: url::Url,
 }
 
 const GITHUB_TOKEN_PATH: &str = "/login/oauth/access_token";
 const GITHUB_DEVICE_PATH: &str = "/login/device/code";
 const GITHUB_HOST: &str = "github.com";
+const GITHUB_COPILOT: &str = "github_copilot";
+const CHATGPT: &str = "chatgpt";
 
-impl PersonalFlows for GithubFlows {
+impl ConnectionFlows {
+    /// The sealed settings of a personal credential still in the configuration snapshot.
+    async fn settings(&self, credential: &PersonalCredential) -> Option<OauthDevicePayload> {
+        let snapshot = self.snapshot.load();
+        let row = snapshot
+            .global
+            .credentials
+            .iter()
+            .chain(snapshot.orgs.values().flat_map(|org| &org.credentials))
+            .find(|row| row.id == credential.id)?;
+        match self.credentials.open(row).await.ok()? {
+            CredentialPayload::OauthDevice(settings) => Some(settings),
+            _ => None,
+        }
+    }
+
+    fn github(&self, settings: &OauthDevicePayload) -> Result<Arc<dyn PersonalFlow>, FlowError> {
+        if settings.token_endpoint.path() != GITHUB_TOKEN_PATH {
+            return Err(FlowError::NotConfigured);
+        }
+        let mut device_endpoint = settings.token_endpoint.clone();
+        device_endpoint.set_path(GITHUB_DEVICE_PATH);
+        let host = settings
+            .token_endpoint
+            .host_str()
+            .ok_or(FlowError::NotConfigured)?
+            .to_owned();
+        let device = DeviceFlow::new(
+            self.egress.clone(),
+            device_endpoint,
+            settings.token_endpoint.clone(),
+            settings.client_id.clone(),
+            settings.scopes.clone(),
+        )
+        .map_err(|_| FlowError::NotConfigured)?;
+        let seat = CopilotTokenExchange::new(self.egress.clone(), self.copilot_url.clone())
+            .map_err(|_| FlowError::NotConfigured)?;
+        let identity = if host == GITHUB_HOST {
+            GithubIdentity::github_url()
+                .and_then(|url| GithubIdentity::new(self.egress.clone(), url))
+                .ok()
+        } else {
+            None
+        };
+        Ok(
+            Arc::new(GithubPersonalFlow::new(device, seat, identity, host))
+                as Arc<dyn PersonalFlow>,
+        )
+    }
+}
+
+impl PersonalFlows for ConnectionFlows {
     fn flow<'a>(
         &'a self,
         credential: &'a PersonalCredential,
     ) -> BoxFuture<'a, Result<Arc<dyn PersonalFlow>, FlowError>> {
         Box::pin(async move {
-            let snapshot = self.snapshot.load();
-            let row = snapshot
-                .global
-                .credentials
-                .iter()
-                .chain(snapshot.orgs.values().flat_map(|org| &org.credentials))
-                .find(|row| row.id == credential.id)
-                .ok_or(FlowError::NotConfigured)?;
-            let CredentialPayload::OauthDevice(settings) = self
-                .credentials
-                .open(row)
+            let settings = self
+                .settings(credential)
                 .await
-                .map_err(|_| FlowError::NotConfigured)?
-            else {
-                return Err(FlowError::NotConfigured);
-            };
-            if settings.token_endpoint.path() != GITHUB_TOKEN_PATH {
-                return Err(FlowError::NotConfigured);
+                .ok_or(FlowError::NotConfigured)?;
+            match credential.provider.as_str() {
+                GITHUB_COPILOT => self.github(&settings),
+                CHATGPT => ChatgptPersonalFlow::new(
+                    self.egress.clone(),
+                    settings.token_endpoint.clone(),
+                    settings.client_id.clone(),
+                )
+                .map(|flow| Arc::new(flow) as Arc<dyn PersonalFlow>)
+                .map_err(|_| FlowError::NotConfigured),
+                _ => Err(FlowError::NotConfigured),
             }
-            let mut device_endpoint = settings.token_endpoint.clone();
-            device_endpoint.set_path(GITHUB_DEVICE_PATH);
-            let host = settings
-                .token_endpoint
-                .host_str()
-                .ok_or(FlowError::NotConfigured)?
-                .to_owned();
-            let device = DeviceFlow::new(
-                self.egress.clone(),
-                device_endpoint,
-                settings.token_endpoint.clone(),
-                settings.client_id.clone(),
-                settings.scopes.clone(),
-            )
-            .map_err(|_| FlowError::NotConfigured)?;
-            let seat = CopilotTokenExchange::new(self.egress.clone(), self.copilot_url.clone())
-                .map_err(|_| FlowError::NotConfigured)?;
-            let identity = if host == GITHUB_HOST {
-                GithubIdentity::github_url()
-                    .and_then(|url| GithubIdentity::new(self.egress.clone(), url))
-                    .ok()
-            } else {
-                None
+        })
+    }
+}
+
+impl PersonalTokenExchange for ConnectionFlows {
+    /// GitHub Copilot: the stored GitHub token for a Copilot token; ChatGPT: the stored refresh
+    /// token through the refresh grant at the credential's token endpoint.
+    fn exchange<'a>(
+        &'a self,
+        credential: &'a PersonalCredential,
+        token: &'a SecretValue,
+    ) -> BoxFuture<'a, Result<AccessGrant, ExchangeError>> {
+        Box::pin(async move {
+            let settings = self
+                .settings(credential)
+                .await
+                .ok_or(ExchangeError::NotConfigured)?;
+            let flow = match credential.provider.as_str() {
+                GITHUB_COPILOT => OauthFlow::GithubCopilot,
+                CHATGPT if settings.token_endpoint.path() == CHATGPT_TOKEN_PATH => {
+                    OauthFlow::Standard
+                }
+                _ => return Err(ExchangeError::NotConfigured),
             };
-            Ok(
-                Arc::new(GithubPersonalFlow::new(device, seat, identity, host))
-                    as Arc<dyn PersonalFlow>,
-            )
+            let copilot = CopilotTokenExchange::new(self.egress.clone(), self.copilot_url.clone())
+                .map_err(|_| ExchangeError::NotConfigured)?;
+            let request = OauthExchangeRequest {
+                flow,
+                token_endpoint: settings.token_endpoint,
+                client_id: settings.client_id,
+                scopes: settings.scopes,
+                refresh_token: token.clone(),
+            };
+            match OauthTokenExchange::new(self.egress.clone(), copilot)
+                .exchange(&request)
+                .await
+            {
+                Ok(granted) => Ok(AccessGrant {
+                    access_token: granted.access_token,
+                    expires_at: granted.expires_at,
+                    rotated: granted.rotated_refresh_token,
+                }),
+                Err(OauthExchangeError::InvalidGrant) => Err(ExchangeError::Revoked),
+                Err(OauthExchangeError::Unavailable(reason)) => {
+                    Err(ExchangeError::Unavailable(reason))
+                }
+            }
         })
     }
 }
