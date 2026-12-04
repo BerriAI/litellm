@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
 
 use super::calibration::{Attestation, Calibration, Primitive};
@@ -640,4 +642,118 @@ pub fn evaluate(inputs: &VerdictInputs) -> Result<Verdict, XtaskError> {
         calibration,
         gates,
     })
+}
+
+const META_FILE: &str = "meta.toml";
+const ATTESTATION_FILE: &str = "attestation.toml";
+
+#[derive(Deserialize)]
+struct Meta {
+    source_tip: String,
+    k6_version: String,
+}
+
+/// The run number of a `run-<n>.toml` file name.
+fn run_number(file_name: &str) -> Option<usize> {
+    file_name
+        .strip_prefix("run-")?
+        .strip_suffix(".toml")?
+        .parse()
+        .ok()
+}
+
+fn read_toml<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, XtaskError> {
+    toml::from_str(&std::fs::read_to_string(path)?)
+        .map_err(|err| XtaskError::Bench(format!("{}: {err}", path.display())))
+}
+
+/// Reads a results directory: `meta.toml` (source tip and k6 version recorded when the runs were
+/// measured), `attestation.toml` (absent means no attestation) and `run-1.toml`, `run-2.toml`, ...
+/// one [`RunInput`] each. The run numbers must be one contiguous sequence from 1, so a run cannot
+/// be left out of the evaluation.
+pub fn load_inputs(dir: &Path) -> Result<VerdictInputs, XtaskError> {
+    let meta: Meta = read_toml(&dir.join(META_FILE))?;
+    let attestation_path = dir.join(ATTESTATION_FILE);
+    let attestation = if attestation_path.exists() {
+        Some(Attestation::load(&attestation_path)?)
+    } else {
+        None
+    };
+    let mut numbers = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        if let Some(number) = entry?.file_name().to_str().and_then(run_number) {
+            numbers.push(number);
+        }
+    }
+    numbers.sort_unstable();
+    if numbers.is_empty() || numbers.iter().enumerate().any(|(i, n)| *n != i + 1) {
+        return Err(XtaskError::Bench(format!(
+            "{} must hold run-1.toml to run-N.toml without gaps, found {numbers:?}",
+            dir.display()
+        )));
+    }
+    let runs = numbers
+        .iter()
+        .map(|n| read_toml(&dir.join(format!("run-{n}.toml"))))
+        .collect::<Result<Vec<RunInput>, XtaskError>>()?;
+    Ok(VerdictInputs {
+        source_tip: meta.source_tip,
+        k6_version: meta.k6_version,
+        attestation,
+        runs,
+    })
+}
+
+impl Conclusion {
+    pub fn name(self) -> &'static str {
+        match self {
+            Conclusion::Pass => "pass",
+            Conclusion::Fail => "fail",
+            Conclusion::NoVerdict => "no_verdict",
+        }
+    }
+}
+
+impl Verdict {
+    /// One line per gate: `<gate> <environment> <conclusion>`, the G3 advice when there is one,
+    /// then one line per failing metric.
+    pub fn summary_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        for gate in &self.gates {
+            let environment = match gate.environment {
+                Environment::Conforming => "conforming",
+                Environment::NonConforming => "non_conforming",
+            };
+            lines.push(format!(
+                "{} {environment} {}",
+                gate.gate,
+                gate.conclusion.name()
+            ));
+            match gate.advice {
+                Some(Advice::FixImplementation) => {
+                    lines.push(format!(
+                        "{} advice: fix the implementation first",
+                        gate.gate
+                    ));
+                }
+                Some(Advice::ShardingReview) => lines.push(format!(
+                    "{} advice: trigger the section 15 sharding review and stop",
+                    gate.gate
+                )),
+                None => {}
+            }
+            for run in gate.runs.iter().filter(|run| !run.passed) {
+                for problem in &run.problems {
+                    lines.push(format!("{} run {}: {problem}", gate.gate, run.run));
+                }
+                for metric in run.metrics.iter().filter(|metric| !metric.passes()) {
+                    lines.push(format!(
+                        "{} run {}: {} observed {} against bound {}",
+                        gate.gate, run.run, metric.name, metric.observed, metric.bound
+                    ));
+                }
+            }
+        }
+        lines
+    }
 }

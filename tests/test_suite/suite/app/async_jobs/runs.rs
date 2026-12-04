@@ -6,13 +6,15 @@
 //! admission, the poller, settlement, ownership, id rewriting and the views run for real.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures_util::StreamExt;
+use futures_util::future::BoxFuture;
 use litellm_app::UlidGen;
 use litellm_app::admission::AdmissionFailure;
 use litellm_app::auth::Principal;
+use litellm_app::config::Snapshot;
 use litellm_app::error::AppError;
 use litellm_app::inference::{AssistantsRunCreate, CallResponse, ResponseBody, RunShown};
 use litellm_app::jobs::async_jobs::{JobDrivers, JobsConfig, decode_body};
@@ -21,7 +23,9 @@ use litellm_app::jobs::runs::{
     AssistantsRunsEndpoint, AssistantsRunsService, EvalRunsEndpoint, EvalRunsService,
     InteractionsBackground, InteractionsService,
 };
+use litellm_app::pricing::versions::{PriceBook, PriceBookError, StoredPriceBook};
 use litellm_domain::admission::models::ModelGroupKind;
+use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::ids::{InstanceId, OperationId, RequestId};
 use litellm_domain::limits::{Budget, BudgetPeriod};
 use litellm_domain::managed::ManagedId;
@@ -30,6 +34,8 @@ use litellm_domain::router::{Timeouts, UpstreamErrorClass};
 use litellm_domain::state::async_job::AsyncJobState;
 use litellm_domain::state::managed_resource::{BindingState, MinBindings, ResourceState};
 use litellm_domain::usage::Usage;
+use litellm_infra_postgres::admin_pricing::PgPricingAdminRepo;
+use litellm_infra_postgres::catalog::PgCatalogStore;
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_ports::async_jobs::{AsyncJobRepo, AsyncJobRow, JobMetrics};
 use litellm_ports::provider::{StreamItem, UpstreamError};
@@ -45,10 +51,18 @@ use super::stub_runs::{
 };
 use super::{LEAK, MODEL, Recorder, StubJobs, World, money};
 use crate::app::admission::e2e::{Setup, policy};
-use crate::app::inference::rig::{Rig, closed_base};
+use crate::app::inference::rig::{Rig, closed_base, offset_from_now, price_content};
 use crate::support::bounded;
 
 const UPSTREAM: &str = "gpt-4o";
+
+/// The output cap of every assistants run: a phase is bounded by it, and the usage the stub settles
+/// over two phases (up to 1200 in, 700 out) stays within the operation's bound, so no settlement
+/// is a contract overage that pauses the deployment for hard budgets.
+const RUN_COMPLETION_CAP: u64 = 1_000;
+
+/// The input size of a background interaction, which bounds the usage the stub settles.
+const INTERACTION_INPUT_BYTES: usize = 100;
 
 fn dec(text: &str) -> Decimal {
     text.parse().unwrap()
@@ -74,8 +88,30 @@ fn rid() -> RequestId {
     RequestId::from_ulid(Ulid::new())
 }
 
+/// The stored price book with a switch that makes a recorded version unloadable.
+struct SwitchBook {
+    inner: StoredPriceBook<PgCatalogStore, PgPricingAdminRepo>,
+    broken: AtomicBool,
+}
+
+impl PriceBook for SwitchBook {
+    fn at<'a>(
+        &'a self,
+        current: &'a Snapshot,
+        version: PriceVersion,
+    ) -> BoxFuture<'a, Result<Snapshot, PriceBookError>> {
+        if self.broken.load(Ordering::SeqCst) {
+            return Box::pin(async move { Err(PriceBookError::Missing(version)) });
+        }
+        self.inner.at(current, version)
+    }
+}
+
 struct Runs {
     w: World,
+    /// The price versions the assistants service reads; `broken` makes every stored version
+    /// unloadable.
+    book: Arc<SwitchBook>,
     /// The deployments of the group besides `w.deployment`; every resource is bound to them too.
     extra: Vec<litellm_domain::ids::DeploymentId>,
     stub: Arc<StubRuns>,
@@ -146,11 +182,19 @@ async fn runs_world_with(
         rig.svc.snapshot.clone(),
         Arc::clone(&rig.svc.clock),
     );
+    let book = Arc::new(SwitchBook {
+        inner: StoredPriceBook::new(
+            PgCatalogStore::new(rig.pools(), Arc::new(UlidGen)),
+            PgPricingAdminRepo::new(rig.pools()),
+        ),
+        broken: AtomicBool::new(false),
+    });
     let assistants = Arc::new(AssistantsRunsService::new(
         Arc::clone(&rig.svc.jobs),
         Arc::clone(&run_endpoint),
         Arc::clone(&rig.svc.resources),
         rig.svc.snapshot.clone(),
+        Arc::clone(&book) as Arc<dyn PriceBook>,
         Arc::clone(&rig.svc.clock),
     ));
     let interactions = InteractionsService::new(
@@ -170,6 +214,7 @@ async fn runs_world_with(
                 .with(run_endpoint)
                 .with(interaction_endpoint),
             snapshot: rig.svc.snapshot.clone(),
+            prices: Arc::clone(&book) as Arc<dyn PriceBook>,
             credentials: Arc::clone(&rig.svc.credentials),
             sealer: Arc::clone(&rig.bindings_sealer),
             instance: InstanceId::new(Ulid::new()),
@@ -182,6 +227,7 @@ async fn runs_world_with(
         JobsConfig::default(),
     );
     Runs {
+        book,
         extra,
         w: World {
             rig,
@@ -221,8 +267,12 @@ fn outputs() -> assistants::SubmitToolOutputsRequest {
     .unwrap()
 }
 
+/// A background interaction whose admitted bound (one token per input byte) covers the stub's settled
+/// usage: usage settled beyond the bound is a contract overage that pauses the deployment for hard
+/// budgets, which would make every later admission of the world depend on the pause refresh.
 fn background(extra: Value) -> interactions::CreateRequest {
-    let mut body = json!({ "model": MODEL, "input": "hello", "background": true });
+    let mut body =
+        json!({ "model": MODEL, "input": "x".repeat(INTERACTION_INPUT_BYTES), "background": true });
     body.as_object_mut()
         .unwrap()
         .extend(extra.as_object().unwrap().clone());
@@ -447,7 +497,6 @@ fn not_found(error: &AppError) -> bool {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn eval_run_bound_unboundable_under_hard_budget_when_rows_unknown() {
     bounded(async {
         let r = runs_world("eval_rows_hard", hard("100"), None).await;
@@ -485,7 +534,6 @@ async fn eval_run_bound_unboundable_under_hard_budget_when_rows_unknown() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn eval_run_canceled_and_cancelled_literals_both_settle_authoritative() {
     bounded(async {
         let r = runs_world("eval_literals", hard("100"), None).await;
@@ -536,7 +584,6 @@ async fn eval_run_canceled_and_cancelled_literals_both_settle_authoritative() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn eval_run_failed_settles_zero_only_without_usage_and_completed_never_does() {
     bounded(async {
         let r = runs_world("eval_failed", hard("100"), None).await;
@@ -568,7 +615,6 @@ async fn eval_run_failed_settles_zero_only_without_usage_and_completed_never_doe
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn eval_run_is_a_child_of_its_eval_and_no_provider_id_reaches_the_client() {
     bounded(async {
         let r = runs_world("eval_child", soft("100"), None).await;
@@ -616,7 +662,6 @@ async fn eval_run_is_a_child_of_its_eval_and_no_provider_id_reaches_the_client()
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn eval_run_entry_points_enforce_ownership_with_one_answer() {
     bounded(async {
         let mut r = runs_world("eval_owner", hard("100"), None).await;
@@ -666,7 +711,6 @@ async fn eval_run_entry_points_enforce_ownership_with_one_answer() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn assistants_run_without_max_completion_tokens_is_refused_under_hard_budget() {
     bounded(async {
         let r = runs_world("run_cap_hard", hard("100"), None).await;
@@ -688,7 +732,7 @@ async fn assistants_run_without_max_completion_tokens_is_refused_under_hard_budg
                 &owner,
                 rid(),
                 thread.as_str(),
-                run_body(&assistant, Some(100)),
+                run_body(&assistant, Some(RUN_COMPLETION_CAP)),
             )
             .await
             .unwrap();
@@ -698,7 +742,7 @@ async fn assistants_run_without_max_completion_tokens_is_refused_under_hard_budg
         assert_eq!(sent.assistant_id, "prov-assistant");
         assert_eq!(
             sent.max_completion_tokens,
-            Some(100),
+            Some(RUN_COMPLETION_CAP),
             "the cap goes upstream"
         );
         no_provider_id(&made);
@@ -720,15 +764,14 @@ async fn assistants_run_without_max_completion_tokens_is_refused_under_hard_budg
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn assistants_run_stream_true_is_refused_before_anything_is_reserved() {
     bounded(async {
         let r = runs_world("run_stream", hard("100"), None).await;
         let owner = r.w.owner().await;
         let (thread, assistant) = r.thread_and_assistant(&owner).await;
-        let mut streaming = run_body(&assistant, Some(100));
+        let mut streaming = run_body(&assistant, Some(RUN_COMPLETION_CAP));
         streaming.stream = Some(true);
-        let mut inline = run_body(&assistant, Some(100));
+        let mut inline = run_body(&assistant, Some(RUN_COMPLETION_CAP));
         inline.thread = Some(json!({ "messages": [] }));
         for (name, body) in [("stream", streaming), ("thread", inline)] {
             let error = r
@@ -760,7 +803,7 @@ async fn parked_run(
             owner,
             rid(),
             thread.as_str(),
-            run_body(&assistant, Some(100)),
+            run_body(&assistant, Some(RUN_COMPLETION_CAP)),
         )
         .await
         .unwrap();
@@ -787,7 +830,6 @@ fn stub_usage(r: &Runs, input: u64, output: u64) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn requires_action_parks_the_run_and_keeps_its_operation_open() {
     bounded(async {
         let r = runs_world("run_parks", hard("100"), None).await;
@@ -799,7 +841,7 @@ async fn requires_action_parks_the_run_and_keeps_its_operation_open() {
                 &owner,
                 rid(),
                 thread.as_str(),
-                run_body(&assistant, Some(100)),
+                run_body(&assistant, Some(RUN_COMPLETION_CAP)),
             )
             .await
             .unwrap();
@@ -858,7 +900,6 @@ async fn requires_action_parks_the_run_and_keeps_its_operation_open() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn tool_outputs_go_on_under_one_operation_that_settles_the_cumulative_usage_once() {
     bounded(async {
         let r = runs_world("run_continues", hard("100"), None).await;
@@ -913,7 +954,6 @@ async fn tool_outputs_go_on_under_one_operation_that_settles_the_cumulative_usag
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn tool_outputs_a_hard_budget_cannot_hold_send_nothing_and_leave_the_run_waiting() {
     bounded(async {
         let r = runs_world("run_continue_budget", hard("100"), None).await;
@@ -955,7 +995,6 @@ async fn tool_outputs_a_hard_budget_cannot_hold_send_nothing_and_leave_the_run_w
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_run_nobody_goes_on_with_is_cancelled_and_charged_its_stop_bound_once() {
     bounded(async {
         let r = runs_world("run_abandoned", hard("100"), None).await;
@@ -993,7 +1032,6 @@ async fn a_run_nobody_goes_on_with_is_cancelled_and_charged_its_stop_bound_once(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_wait_ends_at_the_smaller_of_the_ttl_and_the_providers_expiry() {
     bounded(async {
         let r = runs_world("run_wait_min", hard("100"), None).await;
@@ -1019,7 +1057,7 @@ async fn the_wait_ends_at_the_smaller_of_the_ttl_and_the_providers_expiry() {
                     &owner,
                     rid(),
                     thread.as_str(),
-                    run_body(&assistant, Some(100)),
+                    run_body(&assistant, Some(RUN_COMPLETION_CAP)),
                 )
                 .await
                 .unwrap();
@@ -1036,7 +1074,6 @@ async fn the_wait_ends_at_the_smaller_of_the_ttl_and_the_providers_expiry() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_run_the_provider_ended_before_the_wait_does_is_settled_on_its_usage_not_charged() {
     bounded(async {
         let r = runs_world("run_ended_while_waiting", hard("100"), None).await;
@@ -1062,7 +1099,6 @@ async fn a_run_the_provider_ended_before_the_wait_does_is_settled_on_its_usage_n
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_refused_continuation_leaves_the_run_waiting_and_an_abandoned_one_is_charged_the_stop_bound()
  {
     bounded(async {
@@ -1101,7 +1137,6 @@ async fn a_refused_continuation_leaves_the_run_waiting_and_an_abandoned_one_is_c
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_run_that_waits_for_input_can_be_cancelled_and_settles_on_its_usage() {
     bounded(async {
         let r = runs_world("run_cancel_waiting", hard("100"), None).await;
@@ -1128,7 +1163,6 @@ async fn a_run_that_waits_for_input_can_be_cancelled_and_settles_on_its_usage() 
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_end_that_contradicts_the_usage_shown_at_the_stop_still_settles_and_is_reported() {
     bounded(async {
         let r = runs_world("run_usage_anomaly", hard("100"), None).await;
@@ -1173,7 +1207,6 @@ async fn an_end_that_contradicts_the_usage_shown_at_the_stop_still_settles_and_i
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn tool_outputs_take_exactly_call_ids_and_text() {
     bounded(async {
         let r = runs_world("run_outputs_shape", hard("100"), None).await;
@@ -1185,7 +1218,7 @@ async fn tool_outputs_take_exactly_call_ids_and_text() {
                 &owner,
                 rid(),
                 thread.as_str(),
-                run_body(&assistant, Some(100)),
+                run_body(&assistant, Some(RUN_COMPLETION_CAP)),
             )
             .await
             .unwrap();
@@ -1217,7 +1250,6 @@ async fn tool_outputs_take_exactly_call_ids_and_text() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn assistants_run_entry_points_enforce_ownership_with_one_answer() {
     bounded(async {
         let mut r = runs_world("run_owner", hard("100"), None).await;
@@ -1231,7 +1263,7 @@ async fn assistants_run_entry_points_enforce_ownership_with_one_answer() {
                 &owner,
                 rid(),
                 thread.as_str(),
-                run_body(&assistant, Some(100)),
+                run_body(&assistant, Some(RUN_COMPLETION_CAP)),
             )
             .await
             .unwrap();
@@ -1242,7 +1274,12 @@ async fn assistants_run_entry_points_enforce_ownership_with_one_answer() {
         for (who, name) in [(&peer, "peer"), (&other, "other team")] {
             let errors = [
                 r.assistants
-                    .create(who, rid(), thread.as_str(), run_body(&assistant, Some(100)))
+                    .create(
+                        who,
+                        rid(),
+                        thread.as_str(),
+                        run_body(&assistant, Some(RUN_COMPLETION_CAP)),
+                    )
                     .await
                     .unwrap_err(),
                 r.assistants
@@ -1293,7 +1330,6 @@ async fn assistants_run_entry_points_enforce_ownership_with_one_answer() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_failed_run_shows_no_provider_text_and_settles_on_its_usage() {
     bounded(async {
         let r = runs_world("run_failed_view", hard("100"), None).await;
@@ -1305,7 +1341,7 @@ async fn a_failed_run_shows_no_provider_text_and_settles_on_its_usage() {
                 &owner,
                 rid(),
                 thread.as_str(),
-                run_body(&assistant, Some(100)),
+                run_body(&assistant, Some(RUN_COMPLETION_CAP)),
             )
             .await
             .unwrap();
@@ -1331,7 +1367,7 @@ async fn a_failed_run_shows_no_provider_text_and_settles_on_its_usage() {
                 &owner,
                 rid(),
                 thread.as_str(),
-                run_body(&assistant, Some(100)),
+                run_body(&assistant, Some(RUN_COMPLETION_CAP)),
             )
             .await
             .unwrap();
@@ -1348,7 +1384,6 @@ async fn a_failed_run_shows_no_provider_text_and_settles_on_its_usage() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn interactions_background_agent_uses_declared_max_cost_bound() {
     bounded(async {
         let r = runs_world("int_agent", hard("100"), Some(dec("3.5"))).await;
@@ -1393,7 +1428,6 @@ async fn interactions_background_agent_uses_declared_max_cost_bound() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn interactions_background_requires_action_is_terminal_with_usage() {
     bounded(async {
         let r = runs_world("int_requires_action", hard("100"), None).await;
@@ -1407,7 +1441,11 @@ async fn interactions_background_requires_action_is_terminal_with_usage() {
         for status in ["requires_action", "completed"] {
             let made = r
                 .interactions
-                .create(&owner, rid(), background(json!({})))
+                .create(
+                    &owner,
+                    rid(),
+                    background(json!({ "input": "x".repeat(1000) })),
+                )
                 .await
                 .unwrap();
             locked(&r.stub.interaction_polls).push_back(interaction(status, Some(&usage)));
@@ -1425,7 +1463,11 @@ async fn interactions_background_requires_action_is_terminal_with_usage() {
 
         let silent = r
             .interactions
-            .create(&owner, rid(), background(json!({})))
+            .create(
+                &owner,
+                rid(),
+                background(json!({ "input": "x".repeat(1000) })),
+            )
             .await
             .unwrap();
         locked(&r.stub.interaction_polls).push_back(interaction("completed", None));
@@ -1441,7 +1483,6 @@ async fn interactions_background_requires_action_is_terminal_with_usage() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn interactions_get_and_delete_are_not_billed() {
     bounded(async {
         let r = runs_world("int_reads", hard("100"), None).await;
@@ -1510,7 +1551,6 @@ async fn interactions_get_and_delete_are_not_billed() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn interactions_entry_points_enforce_ownership_with_one_answer() {
     bounded(async {
         let mut r = runs_world("int_owner", hard("100"), None).await;
@@ -1576,7 +1616,6 @@ async fn interactions_entry_points_enforce_ownership_with_one_answer() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn background_interactions_refuse_what_would_reach_the_upstream_with_the_gateways_account() {
     bounded(async {
         let r = runs_world("int_bg_gate", hard("100"), None).await;
@@ -1617,7 +1656,6 @@ async fn background_interactions_refuse_what_would_reach_the_upstream_with_the_g
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn derived_jobs_are_judged_against_the_deployment_as_it_is_now() {
     bounded(async {
         let mut r = runs_world("runs_reauthorize", hard("100"), None).await;
@@ -1629,7 +1667,7 @@ async fn derived_jobs_are_judged_against_the_deployment_as_it_is_now() {
                 &owner,
                 rid(),
                 thread.as_str(),
-                run_body(&assistant, Some(100)),
+                run_body(&assistant, Some(RUN_COMPLETION_CAP)),
             )
             .await
             .unwrap();
@@ -1720,7 +1758,6 @@ fn usage_of(detail: &Value) -> Option<&Value> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_run_cancelled_while_waiting_that_reports_no_usage_is_charged_its_stop_bound() {
     bounded(async {
         let r = runs_world("run_cancel_no_usage", hard("100"), None).await;
@@ -1752,7 +1789,6 @@ async fn a_run_cancelled_while_waiting_that_reports_no_usage_is_charged_its_stop
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_run_the_provider_expired_while_waiting_without_usage_is_charged_its_stop_bound() {
     bounded(async {
         let r = runs_world("run_expired_no_usage", hard("100"), None).await;
@@ -1773,7 +1809,6 @@ async fn a_run_the_provider_expired_while_waiting_without_usage_is_charged_its_s
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_run_cancelled_before_it_waited_and_ended_without_usage_stays_unsettled() {
     bounded(async {
         let r = runs_world("run_cancel_unparked", hard("100"), None).await;
@@ -1785,7 +1820,7 @@ async fn a_run_cancelled_before_it_waited_and_ended_without_usage_stays_unsettle
                 &owner,
                 rid(),
                 thread.as_str(),
-                run_body(&assistant, Some(100)),
+                run_body(&assistant, Some(RUN_COMPLETION_CAP)),
             )
             .await
             .unwrap();
@@ -1809,7 +1844,6 @@ async fn a_run_cancelled_before_it_waited_and_ended_without_usage_stays_unsettle
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn charging_an_abandoned_run_again_after_a_crash_charges_and_reports_nothing_twice() {
     bounded(async {
         let r = runs_world("run_abandon_replay", hard("100"), None).await;
@@ -1841,7 +1875,6 @@ async fn charging_an_abandoned_run_again_after_a_crash_charges_and_reports_nothi
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_continued_run_that_ends_without_usage_is_not_charged_the_stale_stop_bound() {
     bounded(async {
         let r = runs_world("run_stale_stop_bound", hard("100"), None).await;
@@ -1946,7 +1979,11 @@ async fn streamed(
 ) -> Result<CallResponse<AssistantsRunCreate>, AppError> {
     let start = r
         .assistants
-        .stream_start(owner, thread.as_str(), stream_body(assistant, 100))
+        .stream_start(
+            owner,
+            thread.as_str(),
+            stream_body(assistant, RUN_COMPLETION_CAP),
+        )
         .await?;
     r.w.rig
         .pipeline::<AssistantsRunCreate>()
@@ -1980,7 +2017,6 @@ fn stream_of(response: CallResponse<AssistantsRunCreate>) -> litellm_app::infere
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn streamed_run_settles_once_on_the_terminal_usage_and_is_recorded_as_a_finished_job() {
     bounded(async {
         let r = runs_world("run_stream_done", hard("100"), None).await;
@@ -2022,7 +2058,6 @@ async fn streamed_run_settles_once_on_the_terminal_usage_and_is_recorded_as_a_fi
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn streamed_run_that_stops_for_tool_outputs_is_handed_over_not_settled_at_zero() {
     bounded(async {
         let r = runs_world("run_stream_stop", hard("100"), None).await;
@@ -2091,7 +2126,6 @@ async fn streamed_run_that_stops_for_tool_outputs_is_handed_over_not_settled_at_
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn streamed_run_is_never_tried_twice() {
     bounded(async {
         let r = runs_world("run_stream_once", hard("100"), None).await;
@@ -2121,7 +2155,6 @@ async fn streamed_run_is_never_tried_twice() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn streamed_run_is_never_hedged() {
     bounded(async {
         let mut routing = RoutingPolicy::default();
@@ -2168,7 +2201,6 @@ async fn cut_run_row(r: &Runs, id: &str) -> AsyncJobRow {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn streamed_run_whose_client_leaves_stays_open_and_settles_from_the_providers_final_usage() {
     bounded(async {
         let r = runs_world("run_stream_cut", hard("100"), None).await;
@@ -2223,7 +2255,6 @@ async fn streamed_run_whose_client_leaves_stays_open_and_settles_from_the_provid
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn streamed_run_whose_cancel_fails_stays_open_and_the_next_poll_retries_it() {
     bounded(async {
         let r = runs_world("run_stream_cancel_fails", hard("100"), None).await;
@@ -2387,4 +2418,216 @@ fn streamed_run_events_show_only_gateway_ids_and_allowlisted_fields() {
     };
     shown.restamp(&mut unknown);
     assert_eq!(unknown.data, json!({ "object": "thread.surprise" }));
+}
+
+/// Publishes a margin of 100% that ended an hour ago and records it as the run's price version with
+/// a pricing instant inside its window (the run was admitted under that version), then publishes a
+/// later revision without any margin: the current prices are not the run's recorded ones.
+async fn priced_under_an_ended_margin(r: &Runs, id: &str) {
+    r.w.rig
+        .publish_price_content(price_content(
+            Some((
+                STUB_RUNS,
+                "1",
+                (offset_from_now(3 * 3600), Some(offset_from_now(3600))),
+            )),
+            None,
+        ))
+        .await;
+    let operation = r.row(id).await.operation;
+    let revision =
+        sqlx::query_scalar!(r#"SELECT max(revision) AS "revision!" FROM price_override_versions"#)
+            .fetch_one(&r.w.rig.stack.fx.h.pool)
+            .await
+            .unwrap();
+    sqlx::query!(
+        "UPDATE billing_operations
+            SET priced_at = timestamptz 'epoch' + $2::bigint * interval '1 microsecond',
+                overrides_revision = $3,
+                bound_units = jsonb_set(bound_units, '{price_version,overrides}', to_jsonb($3::bigint))
+          WHERE id = $1",
+        to_uuid(operation.ulid()),
+        offset_from_now(2 * 3600).as_microsecond(),
+        revision
+    )
+    .execute(&r.w.rig.stack.fx.h.pool)
+    .await
+    .unwrap();
+    r.w.rig
+        .publish_price_content(price_content(None, None))
+        .await;
+}
+
+#[tokio::test]
+async fn a_later_run_phase_is_bounded_and_settled_under_the_recorded_pricing_instant() {
+    bounded(async {
+        let r = runs_world("run_phase_anchor", hard("100"), None).await;
+        let owner = r.w.owner().await;
+        let (thread, id) = parked_run(&r, &owner, None).await;
+        let id = id.to_string();
+        let held = r.reserved(&id).await;
+        priced_under_an_ended_margin(&r, &id).await;
+
+        r.assistants
+            .submit_tool_outputs(&owner, thread.as_str(), &id, outputs())
+            .await
+            .unwrap();
+        let reserved = r.reserved(&id).await;
+        assert_eq!(
+            reserved,
+            held * Decimal::from(3),
+            "the second phase is bounded with the margin of the recorded instant (twice the first), \
+             not with the plain price of the time of the call"
+        );
+        stub_usage(&r, 1200, 600);
+        locked(&r.stub.run_polls).push_back(run("completed", Some((1200, 600))));
+        r.drive(&id).await;
+        let operation = r.row(&id).await.operation;
+        let settled = r.w.settled_amount(operation).await.unwrap();
+        assert!(settled > Decimal::ZERO);
+        assert!(settled <= reserved, "the settlement never exceeds the bound");
+        assert_eq!(
+            settled,
+            plain_price_of(&r, 1200, 600) * Decimal::TWO,
+            "the run settles under the margin of the recorded instant"
+        );
+        r.w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_streamed_later_run_phase_is_bounded_under_the_recorded_pricing_instant() {
+    bounded(async {
+        let r = runs_world("run_stream_phase_anchor", hard("100"), None).await;
+        let owner = r.w.owner().await;
+        let (thread, assistant) = r.thread_and_assistant(&owner).await;
+        locked(&r.stub.run_streams).push_back(script("requires_action", None));
+        let response = streamed(&r, &owner, (&thread, &assistant)).await.unwrap();
+        let id = run_id_in(&text_of(stream_of(response)).await);
+        let held = r.reserved(&id).await;
+        priced_under_an_ended_margin(&r, &id).await;
+
+        let body = assistants::SubmitToolOutputsRequest {
+            stream: Some(true),
+            ..outputs()
+        };
+        locked(&r.stub.tool_streams).push_back(script("completed", Some((30, 9))));
+        let continued = r
+            .assistants
+            .submit_tool_outputs_stream(&owner, thread.as_str(), &id, body)
+            .await
+            .unwrap();
+        text_of(r.assistants.serve_continued(
+            &r.w.rig.svc.tasks,
+            Arc::clone(&owner),
+            (thread.to_string(), id.clone()),
+            continued,
+        ))
+        .await;
+        assert_eq!(
+            r.reserved(&id).await,
+            held * Decimal::from(3),
+            "the streamed phase is bounded with the margin of the recorded instant"
+        );
+        r.w.close().await;
+    })
+    .await;
+}
+
+/// What `input` and `output` tokens cost on the run's model under the catalog, without any margin.
+fn plain_price_of(r: &Runs, input: u64, output: u64) -> Decimal {
+    let snapshot = r.w.rig.svc.snapshot.load();
+    let entry = litellm_app::catalog::lookup(
+        snapshot.catalog.as_deref().expect("a catalog"),
+        STUB_RUNS,
+        UPSTREAM,
+    )
+    .expect("the model is priced");
+    let ctx = litellm_domain::cost::apply::PricingContext {
+        at: r.w.now(),
+        explicit_cache: false,
+        price_version: r.w.price(),
+    };
+    let usage = Usage {
+        input_uncached: input,
+        output_text: output,
+        requests: 1,
+        ..Usage::default()
+    };
+    litellm_domain::cost::apply::apply(
+        &entry.lowered.prices,
+        &entry.lowered.adjustments,
+        &usage,
+        &ctx,
+    )
+    .unwrap()
+    .total
+    .amount()
+}
+
+#[tokio::test]
+async fn a_run_whose_recorded_price_version_cannot_be_loaded_refuses_the_next_phase_and_stays_open()
+{
+    bounded(async {
+        let r = runs_world("run_phase_version_lost", hard("100"), None).await;
+        let owner = r.w.owner().await;
+        let (thread, id) = parked_run(&r, &owner, None).await;
+        let id = id.to_string();
+        let held = r.reserved(&id).await;
+        // The current version is no longer the recorded one, and the recorded one is gone: the
+        // current prices are never a way out.
+        priced_under_an_ended_margin(&r, &id).await;
+        r.book.broken.store(true, Ordering::SeqCst);
+        let refused = r
+            .assistants
+            .submit_tool_outputs(&owner, thread.as_str(), &id, outputs())
+            .await;
+        assert!(
+            matches!(
+                &refused,
+                Err(AppError::Admission(AdmissionFailure::Unboundable(failure)))
+                    if failure.reason == "price_version_unavailable"
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(
+            r.reserved(&id).await,
+            held,
+            "the refused phase reserved nothing"
+        );
+        assert_eq!(
+            r.row(&id).await.state,
+            AsyncJobState::AwaitingInput,
+            "the run stays open for its poller"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_finished_run_whose_recorded_price_version_cannot_be_loaded_settles_nothing_and_stays_open()
+ {
+    bounded(async {
+        let r = runs_world("settle_version_lost", hard("100"), None).await;
+        let owner = r.w.owner().await;
+        let eval = r.eval(&owner).await;
+        let made = r.eval_run(&owner, &eval, inline_source(1)).await.unwrap();
+        // The recorded version is gone: the current prices are never a way out of settling.
+        r.book.broken.store(true, Ordering::SeqCst);
+        locked(&r.stub.eval_polls).push_back(eval_run("completed", Some((1000, 500))));
+        r.drive(&made.id).await;
+        assert_eq!(
+            r.settled(&made.id).await,
+            None,
+            "nothing is settled under a version other than the recorded one"
+        );
+        assert_ne!(
+            r.row(&made.id).await.state,
+            AsyncJobState::Finished,
+            "the job stays open for a retry"
+        );
+        r.w.close().await;
+    })
+    .await;
 }

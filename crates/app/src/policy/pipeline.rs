@@ -25,6 +25,7 @@ use litellm_ports::plugin::{
 use litellm_ports::telemetry::ServiceMetrics;
 use tokio::time::error::Elapsed;
 
+use super::preview::DryRun;
 use crate::guardrails::plugin::{BLOCKED_CODE, GuardrailPlugin};
 use crate::plugins::{DuringScope, FailureMode, PluginBinding, PluginMode};
 
@@ -273,6 +274,25 @@ impl StepRunner<ResponseView> for PostRunner<'_> {
     }
 }
 
+/// Runs the steps of a pipeline over a text with no protocol body: the complete text of a stream,
+/// or the text of a dry run. The steps check in the mode of the pipeline.
+struct TextRunner<'a>(Steps<'a>, Mode);
+
+impl StepRunner<String> for TextRunner<'_> {
+    fn run<'b>(&'b self, step: &'b Step, data: &'b String) -> BoxFuture<'b, StepRun<String>> {
+        Box::pin(async move {
+            let plugin = match self.0.plugin(step, self.1) {
+                Ok(plugin) => plugin,
+                Err(outcome) => return StepRun::of(outcome),
+            };
+            let mut working = data.clone();
+            let limit = plugin.binding(PluginMode::Blocking).timeout;
+            let result = tokio::time::timeout(limit, plugin.text_in(self.1, &mut working)).await;
+            classify(result, working)
+        })
+    }
+}
+
 /// One policy's pipeline as a plugin of the chain: a `pre_call` pipeline runs in the `pre_call`
 /// phase and a `post_call` one in the `post_call` phase. The guardrails its steps name are run by
 /// it and by nothing else.
@@ -320,6 +340,69 @@ impl PipelinePlugin {
             full_buffer_limit: None,
             during: DuringScope::PerAttempt,
         }
+    }
+
+    /// Whether the pipeline checks the response, which a stream only has whole once it has ended.
+    pub fn checks_response(&self) -> bool {
+        self.pipeline.mode == PipelineMode::PostCall
+    }
+
+    pub fn policy(&self) -> &str {
+        &self.policy
+    }
+
+    /// The guardrail of the first step that has one, which names the pipeline in a refusal no
+    /// single guardrail gave.
+    pub fn first_guardrail(&self) -> GuardrailId {
+        (0..self.pipeline.steps.len())
+            .find_map(|step| self.guardrail_of(step))
+            .unwrap_or_else(|| GuardrailId::new(ulid::Ulid::nil()))
+    }
+
+    /// Runs the `post_call` pipeline over the complete text of a stream. The text to send, which a
+    /// step that forwards its edit may have rewritten, or the refusal that ends the stream. A
+    /// failure of the pipeline itself is a refusal too, never a pass.
+    pub async fn check_text(&self, text: &str) -> Result<String, PluginOutcome> {
+        let owned = text.to_owned();
+        let run = self.run_text(&owned).await;
+        Ok(self.conclude(run)?.unwrap_or(owned))
+    }
+
+    /// Runs the pipeline over `text` and reports how it ended, step by step, without refusing
+    /// anything: the dry run of the policy preview.
+    pub async fn dry_run(&self, text: &str) -> DryRun {
+        let owned = text.to_owned();
+        let run = self.run_text(&owned).await;
+        let (terminal, message) = match run.verdict {
+            PipelineVerdict::Allow => ("allow", None),
+            PipelineVerdict::Block { refusal } => (
+                "block",
+                Some(refusal_message(refusal.as_ref()).unwrap_or_else(|| {
+                    format!("Content blocked by guardrail pipeline '{}'", self.policy)
+                })),
+            ),
+            PipelineVerdict::ModifyResponse { message, .. } => (
+                "modify_response",
+                Some(message.unwrap_or_else(|| REPLACED_MESSAGE.to_owned())),
+            ),
+        };
+        DryRun {
+            terminal,
+            message,
+            steps: run.steps,
+        }
+    }
+
+    async fn run_text(&self, text: &String) -> PipelineRun<String> {
+        let runner = TextRunner(
+            Steps {
+                plugins: &self.steps,
+            },
+            self.mode(),
+        );
+        self.executor
+            .run(&self.policy, &self.pipeline, text, &runner)
+            .await
     }
 
     fn guardrail_of(&self, step: usize) -> Option<GuardrailId> {

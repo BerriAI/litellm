@@ -17,11 +17,11 @@ use litellm_domain::cost::free_quota::FreeQuotaClaim;
 use litellm_domain::cost::meter::Meter;
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::ids::{
-    ApiKeyId, DeploymentId, EndUserId, EventId, InstanceId, McpServerId, MembershipId, OperationId,
-    OrgId, ProjectId, RequestId, ResponseId, TagId, TeamId, UserId,
+    ApiKeyId, DeploymentId, EndUserId, EventId, InstanceId, McpServerId, MembershipId,
+    ModelGroupId, OperationId, OrgId, ProjectId, RequestId, ResponseId, TagId, TeamId, UserId,
 };
 use litellm_domain::limits::account::AccountKey;
-use litellm_domain::limits::{Budget, LimitScope};
+use litellm_domain::limits::{Budget, LimitPolicy, LimitScope};
 use litellm_domain::managed::ManagedId;
 use litellm_domain::money::Money;
 use litellm_domain::resource::ResourceRef;
@@ -94,6 +94,10 @@ pub struct OperationSpec {
     pub contract: SettlementContract,
     pub charge: ChargePolicy,
     pub bound: UpperBound,
+    /// The instant the bound was priced at, persisted as `billing_operations.priced_at`: the
+    /// settlement, the recovery and the price backfill resolve the cost adjustment at it, so a
+    /// window that opens or closes in between never makes the settled cost exceed the bound (§8.8).
+    pub priced_at: jiff::Timestamp,
 }
 
 /// A write the admission transaction makes together with the operations (design §8.15, §8.18.1).
@@ -266,8 +270,19 @@ pub struct AdmittedOp {
     pub key: OperationKey,
     pub id: OperationId,
     pub event_at: jiff::Timestamp,
+    /// The instant the operation was priced at; `None` for an operation admitted before it was
+    /// recorded, which settles at its `event_at`.
+    pub priced_at: Option<jiff::Timestamp>,
     /// The operation already existed: nothing was reserved again.
     pub replayed: bool,
+}
+
+impl AdmittedOp {
+    /// The instant the operation's cost adjustment is resolved at: the one recorded at
+    /// admission, else (an operation admitted before it was recorded) its `event_at`.
+    pub fn pricing_instant(&self) -> jiff::Timestamp {
+        self.priced_at.unwrap_or(self.event_at)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -805,6 +820,22 @@ pub trait BillingRepo: Send + Sync {
     ) -> impl Future<Output = Result<u64, BillingError>> + Send;
 }
 
+/// The close of the budget accounts of agent sessions that went idle (design §8.23.7, D-S1): the
+/// account of a session lives for the session, and nothing else removes it.
+pub trait SessionBudgetReclaim: Send + Sync {
+    /// Deletes up to `limit` `agent_session` accounts that were not touched for `idle` (no
+    /// reservation, settlement or adjustment) and hold no reservation, together with their
+    /// settled and released reservation rows and their adjustments. An account with a held
+    /// reservation, or locked by a concurrent admission or settlement, is left for a later run.
+    /// One transaction fenced by `lease` (`Fenced`); returns how many accounts were deleted.
+    fn reclaim_idle_session_accounts(
+        &self,
+        lease: &LeaderLease,
+        idle: std::time::Duration,
+        limit: u32,
+    ) -> impl Future<Output = Result<u64, BillingError>> + Send;
+}
+
 /// The organization and team a system charge is attributed to (D30), with the limit policies
 /// and versions its budget scopes are built from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -914,6 +945,14 @@ pub struct BackfillCandidate {
     pub upstream_model: Option<String>,
     /// The model a wildcard deployment captured for the call, when the event records it.
     pub captured_model: Option<String>,
+    /// The organization a private deployment belongs to, whose own price overrides price the
+    /// event; `None` for a gateway-wide deployment or without one.
+    pub owner_org: Option<OrgId>,
+    /// The model group of the event's deployment, which selects the cost adjustment.
+    pub model_group: Option<ModelGroupId>,
+    /// The instant the event's operation was priced at, where settlement resolved the cost
+    /// adjustment; `None` once the operation is archived (the event's own time then stands in).
+    pub priced_at: Option<jiff::Timestamp>,
     /// What earlier adjustments of the event added.
     pub adjusted: Money,
 }
@@ -992,4 +1031,42 @@ pub trait PricingRepo: Send + Sync {
         lease: &LeaderLease,
         revision: u64,
     ) -> impl Future<Output = Result<(), PricingError>> + Send;
+}
+
+/// The limits of the key a request was billed to: the policy and version of its lineage root, which
+/// hold the key's budgets and rate limits (a template's policy when the root has none of its own).
+/// No secret and no key hash is part of it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyLimits {
+    pub lineage_root: ApiKeyId,
+    pub policy: Option<LimitPolicy>,
+    pub version: u64,
+}
+
+/// Who a request was billed to, as its main operation recorded it in the ledger. `key` is the
+/// key the operation was attributed to, and `key_limits` the limits of its lineage root; a request
+/// attributed to a key has both or is not a scope at all.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BillingScope {
+    pub key_limits: Option<KeyLimits>,
+    pub org: OrgId,
+    pub team: TeamId,
+    pub project: Option<ProjectId>,
+    pub key: Option<ApiKeyId>,
+    pub user: Option<UserId>,
+    pub end_user: Option<EndUserId>,
+    /// The external id of `end_user`, which is what an admission resolves an end user by. An
+    /// attribution to an end user whose row cannot be read is not a scope at all.
+    pub end_user_external: Option<String>,
+}
+
+/// Reads the billing scope of a request from its main operation. This reads stored billing facts
+/// only: it never looks a key up or authenticates anything.
+pub trait BillingScopes: Send + Sync {
+    /// `None` when the request has no main operation in the ledger (it was archived, or never
+    /// admitted).
+    fn scope_of<'a>(
+        &'a self,
+        request: RequestId,
+    ) -> futures_util::future::BoxFuture<'a, Result<Option<BillingScope>, BillingError>>;
 }

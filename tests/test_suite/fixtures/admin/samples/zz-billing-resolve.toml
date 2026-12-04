@@ -1,0 +1,19 @@
+# Manual resolution of an uncertain billing operation (design §8.7.1, §8.11.8). Only a platform
+# role resolves, the call carries `Idempotency-Key`, and the operation is taken over only once the
+# worker that held its lease has stopped. The step names its seed `uncertain_billing_operation`,
+# which admits a metered operation of the fixture team against a team budget, dispatches it to an
+# instance that has no heartbeat, and ends it without evidence, so the ledger holds it `uncertain`
+# (defines `${billing_op}`). The settlement, the audit row and the idempotency record commit
+# together: one audit row naming the operation. The file sorts after the ledger import and before
+# the file that replaces the active catalog.
+
+[[step]]
+method = "POST"
+path = "/admin/v1/billing-operations/${billing_op}/resolve"
+caller = "platform"
+headers = { idempotency-key = "samples-billing-resolve" }
+seed = "uncertain_billing_operation"
+body = { verified_amount = "0.20", evidence = { ticket = "BILL-1" } }
+status = 200
+audit_rows = 1
+audit = { action = "billing.resolve", target_kind = "billing_operation", target_id = "${billing_op}", actor_kind = "user", actor_id = "${platform_user}" }

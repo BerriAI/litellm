@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE shadow_eval_jobs SET stopped_at = now(), stopped_by_user_id = $2\n             WHERE group_id = $1 AND stopped_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c260c5265807f8f5c9fb3913d69329cbc2fe2f3092b6dec123bac1d8878bd000"
+}

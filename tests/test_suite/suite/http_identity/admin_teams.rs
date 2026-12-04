@@ -58,6 +58,8 @@ async fn foreign_joinable_team(rig: &AdminRig) -> (OrgId, TeamId) {
             NewTeam {
                 org,
                 name: "foreign-open".into(),
+                limit_policy: None,
+                allowed_models: None,
             },
         )
         .await
@@ -77,6 +79,8 @@ async fn joinable_lists_and_joins_only_teams_of_organizations_the_caller_belongs
             NewTeam {
                 org: base.org,
                 name: "open-team".into(),
+                limit_policy: None,
+                allowed_models: None,
             },
         )
         .await
@@ -88,6 +92,8 @@ async fn joinable_lists_and_joins_only_teams_of_organizations_the_caller_belongs
             NewTeam {
                 org: base.org,
                 name: "closed-team".into(),
+                limit_policy: None,
+                allowed_models: None,
             },
         )
         .await
@@ -187,6 +193,8 @@ async fn blocked_and_system_teams_are_not_joinable_and_the_list_rejects_odd_quer
             NewTeam {
                 org: base.org,
                 name: "blocked-open".into(),
+                limit_policy: None,
+                allowed_models: None,
             },
         )
         .await

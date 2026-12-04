@@ -247,3 +247,14 @@ fn every_credential_header_the_edge_accepts_stays_at_the_gateway() {
     );
     assert_eq!(names(&goog), vec!["x-goog-user-project"]);
 }
+
+#[test]
+fn gateway_response_headers_never_cross_the_passthrough() {
+    let upstream = h(&[
+        ("X-LiteLLM-Deployment", "01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+        ("x-litellm-response-cost", "0.000001"),
+        ("x-litellm-fallback", "true"),
+        ("x-other", "kept"),
+    ]);
+    assert_eq!(response_headers(&upstream), h(&[("x-other", "kept")]));
+}

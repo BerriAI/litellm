@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (SELECT 1 FROM shadow_eval_attempts\n                              WHERE job_id = $1 AND request_id = $2 AND router_group_id = $3) AS \"recorded!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "recorded!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "6bbdd7e2e34eab4d7565f57c0b24e57283b34d77abb75bad4496a23ea49e9fe2"
+}

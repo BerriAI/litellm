@@ -1,0 +1,19 @@
+# A standing warning of the deployment is snoozed (design §8.11.8): the platform reads the list
+# and acknowledges the first warning until `${in_one_day}`, an RFC 3339 instant a day ahead that
+# the runner defines (the limit is 30 days). One audit row.
+
+[[step]]
+method = "GET"
+path = "/admin/v1/system/warnings"
+caller = "platform"
+status = 200
+audit_rows = 0
+capture = { sys_warning = "items.0.id" }
+
+[[step]]
+method = "PATCH"
+path = "/admin/v1/system/warnings/${sys_warning}"
+caller = "platform"
+body = { action = "snooze", until = "${in_one_day}" }
+status = 204
+audit_rows = 1

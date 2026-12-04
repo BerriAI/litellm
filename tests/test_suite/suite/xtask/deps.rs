@@ -191,3 +191,49 @@ fn self_dependency_is_reported_once_and_not_as_a_cycle() {
     );
     assert_eq!(found[0].to_string(), "self dependency: litellm-domain");
 }
+
+#[test]
+fn client_depends_only_on_util_and_protocol() {
+    let metadata = ::xtask::deps::cargo_metadata(&litellm_test_suite::workspace_root()).unwrap();
+    let graph = CrateGraph::from_metadata(&metadata).unwrap();
+    assert_eq!(check(&graph), vec![]);
+    let client = metadata["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "litellm-client")
+        .expect("litellm-client is a workspace member");
+    let internal: Vec<&str> = client["dependencies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|d| d["name"].as_str())
+        .filter(|name| name.starts_with("litellm-"))
+        .collect();
+    for name in &internal {
+        assert!(
+            ["litellm-util", "litellm-protocol"].contains(name),
+            "litellm-client depends on {name}"
+        );
+    }
+}
+
+#[test]
+fn cli_depends_only_on_util_and_client() {
+    let metadata = ::xtask::deps::cargo_metadata(&litellm_test_suite::workspace_root()).unwrap();
+    let cli = metadata["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "litellm-cli")
+        .expect("litellm-cli is a workspace member");
+    for dep in cli["dependencies"].as_array().unwrap() {
+        let name = dep["name"].as_str().unwrap();
+        if name.starts_with("litellm-") {
+            assert!(
+                ["litellm-util", "litellm-client"].contains(&name),
+                "litellm-cli depends on {name}"
+            );
+        }
+    }
+}

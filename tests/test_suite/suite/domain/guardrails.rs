@@ -9,8 +9,8 @@ use litellm_domain::guardrails::failure::{
     GuardrailUnavailable, OnFail, fold_failure,
 };
 use litellm_domain::guardrails::input::{
-    Direction, GuardrailInput, Message, OnOversize, OversizeOutcome, ScanScope, TextPath, TextRef,
-    Role, apply_oversize,
+    Direction, GuardrailInput, Message, OnOversize, OversizeOutcome, Role, ScanScope, TextPath,
+    TextRef, apply_oversize,
 };
 use litellm_domain::guardrails::mounts::{
     MountCandidate, MountCandidates, MountSource, RequestGuardrailFields, ResolveOptions,
@@ -858,6 +858,13 @@ fn request_guardrail_fields_are_taken_out_of_the_body_and_flag_the_modification_
 
     let (taken, rest) = take(serde_json::json!({
         "model": "m",
+        "guardrail_config": { "g": { "threshold": 0 } },
+    }));
+    assert_eq!(rest.keys().collect::<Vec<_>>(), ["model"]);
+    assert_eq!(taken.unwrap(), RequestGuardrails::default());
+
+    let (taken, rest) = take(serde_json::json!({
+        "model": "m",
         "guardrails": ["plain", { "named": { "extra_body": { "k": 1 } } }, { "bare": null }],
         "policies": ["p"],
         "disable_global_guardrails": true,
@@ -912,4 +919,50 @@ fn request_guardrail_fields_are_taken_out_of_the_body_and_flag_the_modification_
     ] {
         assert_eq!(take(body.clone()).0, Err(MalformedGuardrails), "{body}");
     }
+}
+
+#[test]
+fn price_override_is_an_object_of_non_negative_numbers() {
+    use litellm_domain::guardrails::{PriceOverrideError, driver_params, price_override};
+    use litellm_domain::usage::GuardrailUnitName;
+    use serde_json::json;
+
+    assert!(price_override(&json!({})).unwrap().is_empty());
+    let prices = price_override(&json!({
+        "price_override": { "contentPolicyUnits": 0.00015, "wordPolicyUnits": 0, "tiny": 1e-6 }
+    }))
+    .unwrap();
+    assert_eq!(
+        prices[&GuardrailUnitName::new("contentPolicyUnits")]
+            .per_unit()
+            .to_string(),
+        "0.00015"
+    );
+    assert!(
+        prices[&GuardrailUnitName::new("wordPolicyUnits")]
+            .per_unit()
+            .is_zero()
+    );
+    assert_eq!(prices.len(), 3);
+    for (bad, error) in [
+        (
+            json!({"price_override": {"u": -0.1}}),
+            PriceOverrideError::Negative,
+        ),
+        (
+            json!({"price_override": {"u": "1"}}),
+            PriceOverrideError::NotANumber,
+        ),
+        (
+            json!({"price_override": [1]}),
+            PriceOverrideError::NotAnObject,
+        ),
+    ] {
+        assert_eq!(price_override(&bad), Err(error), "{bad}");
+    }
+    assert_eq!(
+        driver_params(&json!({"price_override": {"u": 1}, "keep": true})),
+        json!({"keep": true}),
+        "a driver never sees the price"
+    );
 }

@@ -16,7 +16,7 @@ use futures_util::future::BoxFuture;
 use litellm_domain::authz::{
     Action, AdminResource, Decision, DenyReason, RoleScope, Target, authorize,
 };
-use litellm_domain::guardrails::Mode;
+use litellm_domain::guardrails::cel_cost::{CelLimits, check_program};
 use litellm_domain::guardrails::driver_kind::DriverKind;
 use litellm_domain::guardrails::failure::{FailurePolicy, GuardrailStatus, OnFail};
 use litellm_domain::guardrails::input::{GuardrailInput, RequestFacts, ScanScope};
@@ -25,15 +25,19 @@ use litellm_domain::guardrails::mounts::{
 };
 use litellm_domain::guardrails::stream::StreamPolicy;
 use litellm_domain::guardrails::verdict::{Detection, Verdict};
+use litellm_domain::guardrails::{Mode, driver_params, price_override, retired_driver};
 use litellm_domain::ids::{CredentialId, EventId, GuardrailId, IntegrationId, ModelGroupId, OrgId};
 use litellm_domain::integrations::binding::ENDPOINT_KEY;
 use litellm_domain::integrations::policy::ContentMode;
 use litellm_domain::integrations::{IntegrationKind, IntegrationScope};
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::license::gate::{GatedConfig, WriteClass};
+use litellm_domain::usage::GuardrailUnitName;
 use litellm_ports::clock::IdGen;
 use litellm_ports::egress::GuardrailRegistry;
-use litellm_ports::guardrail::{GuardrailCreateOutcome, PiiVault, ResolvedGuardrail};
+use litellm_ports::guardrail::{
+    GuardrailCreateOutcome, GuardrailDriver, PiiVault, ResolvedGuardrail,
+};
 use litellm_ports::idempotency::IdempotencyKey;
 use litellm_ports::integration::{IntegrationRecord, RepoError, Visibility};
 use serde_json::{Value, json};
@@ -83,6 +87,15 @@ pub(super) fn invalid(field: &str, code: &'static str) -> GuardrailAdminError {
         field: field.chars().take(FIELD_MAX_CHARS).collect(),
         code,
     }
+}
+
+/// A retired legacy name is refused with a code that says so (and names its replacement), any
+/// other unregistered name with `unknown_driver`.
+fn unknown_driver(name: &str) -> GuardrailAdminError {
+    invalid(
+        "driver",
+        retired_driver(name).map_or("unknown_driver", |retired| retired.code),
+    )
 }
 
 pub(super) fn store_failure(error: RepoError) -> GuardrailAdminError {
@@ -167,6 +180,8 @@ fn request_digest(req: &NewGuardrail) -> [u8; 32] {
         "on_error": req.on_error,
         "timeout_ms": req.timeout_ms,
         "num_retries": req.num_retries,
+        "in_spend": req.in_spend,
+        "logging_only": req.logging_only,
     }));
     Sha256::digest(body.to_string().as_bytes()).into()
 }
@@ -210,6 +225,8 @@ pub struct NewGuardrail {
     pub on_error: Option<String>,
     pub timeout_ms: Option<u32>,
     pub num_retries: Option<u8>,
+    pub in_spend: Option<bool>,
+    pub logging_only: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -231,6 +248,8 @@ pub struct GuardrailPatch {
     pub on_error: Option<Option<String>>,
     pub timeout_ms: Option<Option<u32>>,
     pub num_retries: Option<Option<u8>>,
+    pub in_spend: Option<Option<bool>>,
+    pub logging_only: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -247,6 +266,9 @@ pub struct TrialOutcome {
     pub texts: Vec<String>,
     pub detection: Option<Detection>,
     pub took: Duration,
+    /// The compile-time cost estimate of a CEL rule draft, against its `max_cost`; `None` for any
+    /// other driver.
+    pub cel_cost: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -448,10 +470,42 @@ impl<S: GuardrailAdminRepo> GuardrailAdmin<S> {
             on_error: on_fail("on_error", req.on_error)?,
             timeout_ms: req.timeout_ms,
             num_retries: req.num_retries,
+            in_spend: req.in_spend,
+            logging_only: req.logging_only,
             owner_org: req.owner,
             status,
             version: 1,
         })
+    }
+
+    /// `price_override` is a non-negative price for units the driver meters, nothing for a driver
+    /// that costs nothing.
+    fn check_price_override(
+        &self,
+        driver: &dyn GuardrailDriver,
+        row: &GuardrailConfigRow,
+    ) -> Result<(), GuardrailAdminError> {
+        let prices = price_override(&row.params)
+            .map_err(|_| invalid("params.price_override", "price_override"))?;
+        if prices.is_empty() {
+            return Ok(());
+        }
+        let metering = driver.metering(&ResolvedGuardrail {
+            id: row.id,
+            driver: row.driver.clone(),
+            config: driver_params(&row.params),
+            secrets: Default::default(),
+        });
+        let metered = |unit: &GuardrailUnitName| {
+            metering
+                .as_ref()
+                .is_some_and(|m| m.units.iter().any(|rule| rule.unit == *unit))
+        };
+        if prices.keys().all(metered) {
+            Ok(())
+        } else {
+            Err(invalid("params.price_override", "price_override_unit"))
+        }
     }
 
     /// Everything a stored instance must satisfy; the same check serves a trial run.
@@ -465,12 +519,12 @@ impl<S: GuardrailAdminRepo> GuardrailAdmin<S> {
             .svc
             .registry
             .driver(&row.driver)
-            .ok_or_else(|| invalid("driver", "unknown_driver"))?;
+            .ok_or_else(|| unknown_driver(&row.driver))?;
         let rule = self
             .svc
             .drivers
             .rule(&row.driver)
-            .ok_or_else(|| invalid("driver", "unknown_driver"))?;
+            .ok_or_else(|| unknown_driver(&row.driver))?;
         if row.modes.is_empty() {
             return Err(invalid("modes", "mode"));
         }
@@ -481,9 +535,13 @@ impl<S: GuardrailAdminRepo> GuardrailAdmin<S> {
         {
             return Err(invalid("modes", "mode_unsupported"));
         }
+        if row.logging_only && !driver.supported_modes().contains(Mode::LoggingOnly) {
+            return Err(invalid("logging_only", "mode_unsupported"));
+        }
         if !row.params.is_object() {
             return Err(invalid("params", "params"));
         }
+        self.check_price_override(driver.as_ref(), row)?;
         FailurePolicy::new(
             row.on_unreachable.unwrap_or(OnFail::Closed),
             row.on_error.unwrap_or(OnFail::Closed),
@@ -509,7 +567,7 @@ impl<S: GuardrailAdminRepo> GuardrailAdmin<S> {
             .validate(&ResolvedGuardrail {
                 id: row.id,
                 driver: row.driver.clone(),
-                config: row.params.clone(),
+                config: driver_params(&row.params),
                 secrets: Default::default(),
             })
             .await
@@ -661,6 +719,8 @@ impl<S: GuardrailAdminRepo> GuardrailAdmin<S> {
             },
             timeout_ms: patch.timeout_ms.unwrap_or(old.timeout_ms),
             num_retries: patch.num_retries.unwrap_or(old.num_retries),
+            in_spend: patch.in_spend.unwrap_or(old.in_spend),
+            logging_only: patch.logging_only.unwrap_or(old.logging_only),
             ..old.clone()
         };
         if !platform_wide(actor) && security_fields_changed(&old, &new) {
@@ -803,6 +863,7 @@ impl<S: GuardrailAdminRepo> GuardrailAdmin<S> {
             return Err(invalid("mode", "mode_unsupported"));
         }
         self.check(actor, &row, None).await?;
+        let cel_cost = cel_cost_estimate(&row)?;
         let input = trial_input(&texts, mode, row.id);
         let instance = self.trial_instance(&row);
         let set = FrozenGuardrailSet::single(FrozenMember {
@@ -859,6 +920,7 @@ impl<S: GuardrailAdminRepo> GuardrailAdmin<S> {
             texts,
             detection,
             took,
+            cel_cost,
         })
     }
 
@@ -867,7 +929,7 @@ impl<S: GuardrailAdminRepo> GuardrailAdmin<S> {
             cfg: ResolvedGuardrail {
                 id: row.id,
                 driver: row.driver.clone(),
-                config: row.params.clone(),
+                config: driver_params(&row.params),
                 secrets: Default::default(),
             },
             scope: row
@@ -941,7 +1003,44 @@ fn scoped(scopes: &[MountScope]) -> BTreeSet<String> {
         .collect()
 }
 
-fn trial_input(texts: &[String], mode: Mode, id: GuardrailId) -> GuardrailInput {
+/// The static cost of a CEL rule draft: the program, or every `when` of its rules added up (the
+/// worst case of one evaluation), measured by the same check the driver applies when it compiles
+/// the draft, against the draft's own `max_cost` (at most the platform limit). A draft the check
+/// refuses is `Invalid` on the field that holds the source.
+fn cel_cost_estimate(row: &GuardrailConfigRow) -> Result<Option<u64>, GuardrailAdminError> {
+    if DriverKind::from_name(&row.driver) != Some(DriverKind::CelRule) {
+        return Ok(None);
+    }
+    let mut limits = CelLimits::default();
+    if let Some(max_cost) = row.params.get("max_cost").and_then(Value::as_u64) {
+        if max_cost == 0 || max_cost > limits.max_cost {
+            return Err(invalid("max_cost", "cel_max_cost"));
+        }
+        limits.max_cost = max_cost;
+    }
+    let (field, sources): (&str, Vec<&str>) = match (
+        row.params.get("program").and_then(Value::as_str),
+        row.params.get("rules").and_then(Value::as_array),
+    ) {
+        (Some(program), None) => ("program", vec![program]),
+        (None, Some(rules)) => (
+            "rules",
+            rules
+                .iter()
+                .map(|rule| rule.get("when").and_then(Value::as_str).unwrap_or_default())
+                .collect(),
+        ),
+        _ => return Err(invalid("program", "cel_program")),
+    };
+    let mut total: u64 = 0;
+    for source in sources {
+        let info = check_program(source, &limits).map_err(|_| invalid(field, "cel_program"))?;
+        total = total.saturating_add(info.cost);
+    }
+    Ok(Some(total))
+}
+
+pub(crate) fn trial_input(texts: &[String], mode: Mode, id: GuardrailId) -> GuardrailInput {
     use litellm_domain::guardrails::input::{Direction, TextPath, TextRef};
     GuardrailInput {
         direction: if matches!(mode, Mode::PostCall | Mode::PostMcpCall) {

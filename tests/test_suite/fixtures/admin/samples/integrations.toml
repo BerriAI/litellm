@@ -1,0 +1,144 @@
+# Outbound integrations (design §8.19, §8.22.6). The platform administrator registers a global
+# generic API destination (only a global destination may be plain HTTP, and the rig's webhook
+# receiver is on loopback), renames it, pauses and resumes it, rewinds its cursor, sends a test
+# event and deletes it. `${webhook}` is the endpoint of the rig's webhook receiver, which the runner
+# sets before the first step. Each write is one audit row (`integration.create`, `.update`,
+# `.pause`, `.resume`, `.rewind`, `.test`, `.delete`); the delete is the last step of the file. A
+# new destination starts its cursor at the event log watermark, which is 0 while nothing has been
+# sequenced, so the rewind is to 0. The dead letter replay and discard, and the export run, follow the test.
+
+[[step]]
+method = "POST"
+path = "/admin/v1/integrations"
+caller = "platform"
+body = { scope = { type = "global" }, kind = "generic_api", name = "closure-hook", config = { endpoint = "${webhook}" } }
+status = 201
+audit_rows = 1
+capture = { integrations_hook = "id" }
+
+[[step]]
+method = "PATCH"
+path = "/admin/v1/integrations/${integrations_hook}"
+caller = "platform"
+headers = { if-match = "1" }
+body = { name = "closure-hook-renamed" }
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/integrations/${integrations_hook}/pause"
+caller = "platform"
+body = {}
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/integrations/${integrations_hook}/resume"
+caller = "platform"
+body = {}
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/integrations/${integrations_hook}/rewind"
+caller = "platform"
+body = { to_seq = 0 }
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/integrations/${integrations_hook}/test"
+caller = "platform"
+body = {}
+status = 200
+audit_rows = 1
+
+# A parked event (the runner puts one in the dead letter queue of the destination, as a failed
+# delivery would): the platform administrator replays it (the rig's replay port accepts it) and
+# discards it, then starts an export run (the rig's export port accepts it). Each is one audit row
+# naming the destination.
+[[step]]
+method = "POST"
+path = "/admin/v1/integrations/${integrations_hook}/dlq/7/replay"
+caller = "platform"
+seed = "dead_letter"
+body = {}
+status = 200
+audit_rows = 1
+audit = { action = "integration.dlq_replay", target_kind = "integration", target_id = "${integrations_hook}", actor_kind = "user", actor_id = "${platform_user}" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/integrations/${integrations_hook}/dlq/7/discard"
+caller = "platform"
+body = {}
+status = 204
+audit_rows = 1
+audit = { action = "integration.dlq_discard", target_kind = "integration", target_id = "${integrations_hook}", actor_kind = "user", actor_id = "${platform_user}" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/exports/${integrations_hook}/run"
+caller = "platform"
+body = {}
+status = 202
+audit_rows = 1
+audit = { action = "integration.export_run", target_kind = "integration", target_id = "${integrations_hook}", actor_kind = "user", actor_id = "${platform_user}" }
+
+# Logging policies of an organization, a team and a key (design §8.19.4), and the consent of the
+# organization to the global destination above (a consent names a platform-level destination).
+# Each is one audit row (`logging_policy.update`, `plugin_consent.put` and `.delete`).
+
+[[step]]
+method = "PUT"
+path = "/admin/v1/orgs/${org}/logging-policy"
+body = { content = "redacted", retention_days = 7 }
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "PUT"
+path = "/admin/v1/teams/${team}/logging-policy"
+body = { content = "redacted", retention_days = 7 }
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/keys"
+headers = { idempotency-key = "integrations-key" }
+body = { team_id = "${team}", name = "integrations-key", scopes = ["inference"] }
+status = 201
+audit_rows = 1
+capture = { integrations_key = "key_id" }
+
+[[step]]
+method = "PUT"
+path = "/admin/v1/keys/${integrations_key}/logging-policy"
+body = { content = "redacted", retention_days = 7 }
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "PUT"
+path = "/admin/v1/plugin-consents"
+body = { org_id = "${org}", target_kind = "integration", target_id = "${integrations_hook}", data_categories = ["content"] }
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/plugin-consents/${org}/${kind_integration}/${integrations_hook}"
+status = 204
+audit_rows = 1
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/integrations/${integrations_hook}"
+caller = "platform"
+status = 204
+audit_rows = 1

@@ -79,6 +79,14 @@ pub const WRITTEN_HERE: &[(AlertType, &str)] = &[
         "alert router mapping of the P6 outbox rows",
     ),
     (
+        AlertType::LicenseFeatureSkipped,
+        "alert router mapping of the P6 outbox rows",
+    ),
+    (
+        AlertType::LicenseUsageDrift,
+        "alert router mapping of the P6 outbox rows",
+    ),
+    (
         AlertType::ScimChangeGuardTripped,
         "alert router mapping of the P6 outbox rows",
     ),

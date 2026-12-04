@@ -202,6 +202,7 @@ impl Rig {
             RedisSessionStore::new(connect(&redis).await, KeySpace::new(redis.prefix())),
             directory.clone(),
             fx.clock.clone(),
+            Arc::new(litellm_infra_postgres::audit::PgAuditSink::new(&fx.h.pools)),
         );
         let admin = ProviderAdmin::new(
             identity.clone(),
@@ -565,7 +566,6 @@ impl Rig {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn okta_and_entra_doc_requests_round_trip() {
     bounded(async {
         let rig = Rig::new("scim_vendor_docs").await;
@@ -631,8 +631,86 @@ async fn okta_and_entra_doc_requests_round_trip() {
     .await;
 }
 
+/// Inserts a live authorization server grant of `user` and returns its id.
+async fn insert_grant(rig: &Rig, user: UserId, client: &str, refresh: u8) -> uuid::Uuid {
+    sqlx::query!(
+        "INSERT INTO oauth_clients (client_id, redirect_uris) VALUES ($1, ARRAY['http://127.0.0.1:7777/cb'])
+         ON CONFLICT (client_id) DO NOTHING",
+        client
+    )
+    .execute(&rig.fx.h.pool)
+    .await
+    .unwrap();
+    let id = uuid::Uuid::new_v4();
+    sqlx::query!(
+        "INSERT INTO oauth_grants (id, family_id, client_id, user_id, kind, scopes, resource,
+                                   refresh_token_sha256, expires_at)
+         VALUES ($1, $1, $2, $3, 'mcp', ARRAY['mcp'], 'https://gw.example.test/mcp', $4,
+                 now() + interval '14 days')",
+        id,
+        client,
+        to_uuid(user.ulid()),
+        vec![refresh; 32],
+    )
+    .execute(&rig.fx.h.pool)
+    .await
+    .unwrap();
+    id
+}
+
+async fn grant_revoked(rig: &Rig, id: uuid::Uuid) -> bool {
+    sqlx::query_scalar!(
+        r#"SELECT revoked_at IS NOT NULL AS "revoked!" FROM oauth_grants WHERE id = $1"#,
+        id
+    )
+    .fetch_one(&rig.fx.h.pool)
+    .await
+    .unwrap()
+}
+
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
+async fn delete_user_without_a_prior_disable_revokes_the_users_oauth_grants() {
+    bounded(async {
+        let rig = Rig::new("scim_delete_user_grants").await;
+        rig.grant(&FEATURES, json!({})).await;
+        let provider = rig.org_provider().await;
+        let caller = rig.caller(provider).await;
+        let user = rig.user(&caller, "kim@example.test").await;
+        let other = rig.user(&caller, "lee@example.test").await;
+        let kims = insert_grant(&rig, user, "client-kim", 1).await;
+        let lees = insert_grant(&rig, other, "client-lee", 2).await;
+        assert!(!grant_revoked(&rig, kims).await);
+
+        let reply = rig
+            .scim
+            .delete_user(&caller, &user.to_string())
+            .await
+            .unwrap();
+        assert_eq!(reply.status, 204);
+
+        assert!(
+            grant_revoked(&rig, kims).await,
+            "the refresh token of a deleted user stops working with the delete"
+        );
+        assert!(
+            !grant_revoked(&rig, lees).await,
+            "only the deleted user's grants"
+        );
+
+        // A deactivation by the provisioning patch ends the grants the same way.
+        let third = rig.user(&caller, "max@example.test").await;
+        let maxs = insert_grant(&rig, third, "client-max", 3).await;
+        let patched = rig
+            .scim
+            .patch_user(&caller, &third.to_string(), &set_active(false))
+            .await;
+        assert!(patched.is_ok());
+        assert!(grant_revoked(&rig, maxs).await);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn delete_user_deactivates_without_deleting() {
     bounded(async {
         let rig = Rig::new("scim_delete_user").await;
@@ -731,7 +809,6 @@ async fn delete_user_deactivates_without_deleting() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn scim_never_reactivates_a_disabled_user() {
     bounded(async {
         let rig = Rig::new("scim_disabled_user").await;
@@ -852,7 +929,6 @@ async fn scim_never_reactivates_a_disabled_user() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn merged_in_foreign_accounts_are_beyond_scim_reach() {
     bounded(async {
         let rig = Rig::new("scim_merge_foreign").await;
@@ -964,7 +1040,6 @@ async fn merged_in_foreign_accounts_are_beyond_scim_reach() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn providers_and_organizations_are_isolated() {
     bounded(async {
         let rig = Rig::new("scim_isolation").await;
@@ -1045,7 +1120,6 @@ async fn providers_and_organizations_are_isolated() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn placeholder_and_existing_addresses_are_never_taken_over() {
     bounded(async {
         let rig = Rig::new("scim_email_rules").await;
@@ -1120,7 +1194,6 @@ async fn placeholder_and_existing_addresses_are_never_taken_over() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn external_ids_are_idempotent() {
     bounded(async {
         let rig = Rig::new("scim_external_ids").await;
@@ -1194,7 +1267,6 @@ async fn external_ids_are_idempotent() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn fifty_concurrent_provisions_take_exactly_one_last_seat() {
     bounded(async {
         let rig = Rig::new("scim_last_seat").await;
@@ -1287,7 +1359,6 @@ async fn fifty_concurrent_provisions_take_exactly_one_last_seat() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unlicensed_scim_returns_403_and_changes_nothing() {
     bounded(async {
         let rig = Rig::new("scim_unlicensed").await;
@@ -1330,7 +1401,6 @@ async fn unlicensed_scim_returns_403_and_changes_nothing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn org_scim_also_needs_org_idp() {
     bounded(async {
         let rig = Rig::new("scim_org_idp").await;
@@ -1350,7 +1420,6 @@ async fn org_scim_also_needs_org_idp() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn token_rules() {
     bounded(async {
         let rig = Rig::new("scim_tokens").await;
@@ -1434,7 +1503,6 @@ async fn token_rules() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn token_allowlist_layers_intersect_with_platform_and_org_layers() {
     bounded(async {
         let rig = Rig::new("scim_token_cidrs").await;
@@ -1491,7 +1559,7 @@ async fn token_allowlist_layers_intersect_with_platform_and_org_layers() {
             "10.0.0.0/8".parse().unwrap(),
         ]);
         rig.identity
-            .update_auth_settings(&audit(), version, &settings)
+            .update_auth_settings(&audit(), version, &settings, false)
             .await
             .unwrap();
         rig.directory.reload().await.unwrap();
@@ -1562,7 +1630,6 @@ async fn token_allowlist_layers_intersect_with_platform_and_org_layers() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn destructive_burst_trips_guard_with_503_and_alert() {
     bounded(async {
         let rig = Rig::new("scim_guard_burst").await;
@@ -1708,7 +1775,6 @@ async fn destructive_burst_trips_guard_with_503_and_alert() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn empty_member_replace_counts_every_removed_member() {
     bounded(async {
         let rig = Rig::new("scim_member_replace").await;
@@ -1777,7 +1843,6 @@ async fn empty_member_replace_counts_every_removed_member() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn shadow_provider_computes_differences_and_writes_no_entities() {
     bounded(async {
         let rig = Rig::new("scim_shadow").await;
@@ -1861,7 +1926,6 @@ async fn shadow_provider_computes_differences_and_writes_no_entities() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn delete_group_detaches_without_deleting_team_or_keys() {
     bounded(async {
         let rig = Rig::new("scim_delete_group").await;
@@ -1975,7 +2039,6 @@ async fn delete_group_detaches_without_deleting_team_or_keys() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn platform_groups_reach_teams_only_through_links_or_auto_create() {
     bounded(async {
         let rig = Rig::new("scim_platform_groups").await;
@@ -2038,7 +2101,6 @@ async fn platform_groups_reach_teams_only_through_links_or_auto_create() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn scim_created_teams_hit_the_team_limit() {
     bounded(async {
         let rig = Rig::new("scim_team_limit").await;
@@ -2067,7 +2129,6 @@ async fn scim_created_teams_hit_the_team_limit() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn admin_group_promotion_only_via_confirmed_platform_mapping() {
     bounded(async {
         let rig = Rig::new("scim_admin_promotion").await;
@@ -2188,7 +2249,6 @@ async fn admin_group_promotion_only_via_confirmed_platform_mapping() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn error_bodies_name_no_internals() {
     bounded(async {
         let leaked = ScimHttpError::from(ScimRepoError::Persistence(
@@ -2329,19 +2389,16 @@ async fn replay(vendor: &str, domain: &str, test: &str) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn recorded_okta_requests_replay() {
     bounded(replay("okta", "example.com", "rec_okta")).await;
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn recorded_entra_requests_replay() {
     bounded(replay("entra", "testuser.com", "rec_entra")).await;
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn merge_drops_provider_grants_and_scopes_scim_links() {
     bounded(async {
         let rig = Rig::new("scim_merge_scope").await;
@@ -2428,7 +2485,6 @@ async fn merge_drops_provider_grants_and_scopes_scim_links() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn reactivation_keeps_other_key_blocks() {
     bounded(async {
         let rig = Rig::new("scim_key_blocks").await;
@@ -2471,7 +2527,6 @@ async fn reactivation_keeps_other_key_blocks() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn concurrent_reactivations_take_exactly_one_seat() {
     bounded(async {
         let rig = Rig::new("scim_reactivation_seat").await;
@@ -2520,7 +2575,6 @@ async fn concurrent_reactivations_take_exactly_one_seat() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn put_without_active_keeps_the_current_state() {
     bounded(async {
         let rig = Rig::new("scim_put_active").await;
@@ -2576,7 +2630,6 @@ async fn put_without_active_keeps_the_current_state() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn shadow_group_delete_noop_replace_and_group_filter_rules() {
     bounded(async {
         let rig = Rig::new("scim_shadow_group_delete").await;
@@ -2653,7 +2706,6 @@ async fn shadow_group_delete_noop_replace_and_group_filter_rules() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_token_request_with_an_unusable_idempotency_key_issues_nothing() {
     bounded(async {
         let rig = Rig::new("scim_token_bad_idem").await;

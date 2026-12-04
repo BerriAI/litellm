@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (provider, tenant_id, client_id) IS DISTINCT FROM ($2::text, $3::text, $4::text) AS \"replaced!\"\n                 FROM agent_identities WHERE agent_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "replaced!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "03381330b15685fe52c1932b5959337c6e225dfe18c50a0403450effa8b4a1f2"
+}

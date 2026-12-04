@@ -98,6 +98,7 @@ pub const RESERVED_CODES: &[&str] = &[
     "request_timeout",
     "rate_limiter_unavailable",
     "shutting_down",
+    "maintenance",
     "previous_response_not_found",
     "previous_response_not_completed",
     "batch_input_changed",
@@ -116,6 +117,22 @@ pub const RESERVED_CODES: &[&str] = &[
     "background_capacity",
     "unsupported_file_type",
     "conversation_not_supported",
+    "cache_control_forbidden",
+    "pdf_too_large_for_inline_extraction",
+    "prompt_render_error",
+    "prompt_source_unavailable",
+    "policy_unresolvable",
+    "smart_route_target_forbidden",
+    "session_state_lost",
+    "sandbox_unavailable",
+    "harness_install_failed",
+    "turn_in_progress",
+    "sandbox_budget_exceeded",
+    "streaming_not_supported",
+    "queue_full",
+    "no_deployments_with_tag_routing",
+    "no_deployments_with_provider_budget_routing",
+    "invalid_priority",
 ];
 
 /// The error dialect of the endpoint that was called.
@@ -216,6 +233,9 @@ impl Kind {
 pub fn status_and_code(error: &AppError) -> (StatusCode, &'static str) {
     match error {
         AppError::Auth(e) => auth_status_and_code(e),
+        AppError::Control(ControlError::CacheControlForbidden { .. }) => {
+            (StatusCode::FORBIDDEN, "cache_control_forbidden")
+        }
         AppError::Control(_) => (StatusCode::BAD_REQUEST, "invalid_control"),
         AppError::InvalidRequest { .. } => (StatusCode::BAD_REQUEST, "invalid_request"),
         AppError::Admission(failure) => (admission_status(failure), failure.code()),
@@ -250,6 +270,10 @@ pub fn status_and_code(error: &AppError) -> (StatusCode, &'static str) {
         AppError::Bridge(e) => (StatusCode::BAD_REQUEST, bridge_code(e)),
         AppError::BridgeUnavailable { .. } => (StatusCode::NOT_IMPLEMENTED, "bridge_unavailable"),
         AppError::PayloadTooLarge { .. } => (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large"),
+        AppError::PdfTooLargeForInlineExtraction { .. } => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "pdf_too_large_for_inline_extraction",
+        ),
         AppError::BodyTimeout => (StatusCode::REQUEST_TIMEOUT, "request_timeout"),
         AppError::EdgeRateLimited { .. } => (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
         AppError::LimiterUnavailable => {
@@ -328,6 +352,7 @@ fn admission_status(failure: &AdmissionFailure) -> StatusCode {
         | AdmissionFailure::RateLimiterUnavailable
         | AdmissionFailure::PersistenceUnavailable
         | AdmissionFailure::NotReady
+        | AdmissionFailure::Maintenance
         | AdmissionFailure::LeaseLost => StatusCode::SERVICE_UNAVAILABLE,
         AdmissionFailure::InvalidPlan(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
@@ -341,6 +366,15 @@ fn routing(error: &RouterError) -> (StatusCode, &'static str) {
         RouterError::Unavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "no_deployment_available"),
         RouterError::PinnedTargetUnavailable => (StatusCode::CONFLICT, "pinned_target_unavailable"),
         RouterError::NoAuthorizedCandidate => (StatusCode::FORBIDDEN, "no_authorized_deployment"),
+        RouterError::NoDeploymentsWithTagRouting => {
+            (StatusCode::BAD_REQUEST, "no_deployments_with_tag_routing")
+        }
+        RouterError::NoDeploymentsWithProviderBudgetRouting => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no_deployments_with_provider_budget_routing",
+        ),
+        RouterError::QueueFull { .. } => (StatusCode::TOO_MANY_REQUESTS, "queue_full"),
+        RouterError::InvalidPriority => (StatusCode::BAD_REQUEST, "invalid_priority"),
     }
 }
 
@@ -396,6 +430,7 @@ fn control_name(error: &ControlError) -> &str {
         | ControlError::Widening { name }
         | ControlError::NotPermitted { name, .. }
         | ControlError::Rejected { name }
+        | ControlError::CacheControlForbidden { name }
         | ControlError::TooLarge { name, .. }
         | ControlError::Invalid { name } => name,
     }
@@ -581,7 +616,7 @@ fn retry_headers(headers: &mut HeaderMap, wait: Duration) {
 
 /// The wait a response asks for: the error's own when it knows one, otherwise the default. A
 /// limit configured as 0 never recovers by waiting, so it asks for none.
-fn retry_wait(error: &AppError, status: StatusCode) -> Option<Duration> {
+pub(crate) fn retry_wait(error: &AppError, status: StatusCode) -> Option<Duration> {
     if !matches!(
         status,
         StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
@@ -600,6 +635,9 @@ fn retry_wait(error: &AppError, status: StatusCode) -> Option<Duration> {
         }
         AppError::Routing(RouterError::Unavailable(u)) => {
             Some(Duration::from_secs(u.retry_after_s)).filter(|d| !d.is_zero())
+        }
+        AppError::Routing(RouterError::QueueFull { retry_after_s }) => {
+            Some(Duration::from_secs(*retry_after_s))
         }
         AppError::Upstream(u) => u.retry_after,
         AppError::GuardrailUnavailable { retry_after, .. } => *retry_after,
@@ -629,7 +667,7 @@ pub fn ratelimit_headers(source: &RateLimitHeaders) -> HeaderMap {
     headers
 }
 
-fn log_internal(error: &AppError) {
+pub(crate) fn log_internal(error: &AppError) {
     match error {
         AppError::Admission(AdmissionFailure::InvalidPlan(detail)) => {
             tracing::error!(code = "invalid_plan", detail = %detail, "the call plan contradicts what was admitted");

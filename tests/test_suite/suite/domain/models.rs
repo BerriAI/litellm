@@ -372,3 +372,23 @@ fn resolution_names_its_group() {
     assert_eq!(Resolution::Unavailable(mg(8)).group(), Some(mg(8)));
     assert_eq!(Resolution::NotFound.group(), None);
 }
+
+#[test]
+fn agent_model_prefix_is_removed_once_and_only_at_the_start() {
+    use litellm_domain::admission::models::strip_agent_model_prefix;
+    assert_eq!(strip_agent_model_prefix("litellm_agent/gpt-4o"), "gpt-4o");
+    assert_eq!(strip_agent_model_prefix("gpt-4o"), "gpt-4o");
+    assert_eq!(
+        strip_agent_model_prefix("litellm_agent/litellm_agent/gpt-4o"),
+        "litellm_agent/gpt-4o",
+        "one prefix goes, never two"
+    );
+    for untouched in [
+        "x/litellm_agent/gpt-4o",
+        "litellm_agent",
+        "LITELLM_AGENT/gpt-4o",
+    ] {
+        assert_eq!(strip_agent_model_prefix(untouched), untouched);
+    }
+    assert_eq!(strip_agent_model_prefix("litellm_agent/"), "");
+}

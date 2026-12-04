@@ -129,7 +129,8 @@ impl PgGuardrailAdmin {
             InstanceRecord,
             "SELECT id, name, driver, group_name, modes, params, credential_id, default_on, \
              enforced, priority, weight, run_in_parallel, scan_raw_request, stream_policy, \
-             on_unreachable, on_error, timeout_ms, num_retries, owner_org, status, version \
+             on_unreachable, on_error, timeout_ms, num_retries, in_spend, logging_only, \
+             owner_org, status, version \
              FROM guardrail_configs WHERE id = $1",
             uuid(id)
         )
@@ -151,7 +152,8 @@ impl PgGuardrailAdmin {
             InstanceRecord,
             "SELECT id, name, driver, group_name, modes, params, credential_id, default_on, \
              enforced, priority, weight, run_in_parallel, scan_raw_request, stream_policy, \
-             on_unreachable, on_error, timeout_ms, num_retries, owner_org, status, version \
+             on_unreachable, on_error, timeout_ms, num_retries, in_spend, logging_only, \
+             owner_org, status, version \
              FROM guardrail_configs \
              WHERE ((owner_org IS NULL AND $1::boolean) OR owner_org = ANY($2)) \
                AND ($3::uuid IS NULL OR id > $3) ORDER BY id LIMIT $4",
@@ -184,9 +186,9 @@ impl PgGuardrailAdmin {
             "INSERT INTO guardrail_configs (id, name, driver, group_name, modes, params, \
              credential_id, default_on, enforced, priority, weight, run_in_parallel, \
              scan_raw_request, stream_policy, on_unreachable, on_error, timeout_ms, num_retries, \
-             owner_org, status, version) \
+             in_spend, logging_only, owner_org, status, version) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, \
-                     $18, $19, $20, 1)",
+                     $18, $19, $20, $21, $22, 1)",
             uuid(row.id),
             row.name,
             row.driver,
@@ -205,6 +207,8 @@ impl PgGuardrailAdmin {
             row.on_error.map(|f| f.as_str()),
             signed(row.timeout_ms)?,
             count(row.num_retries),
+            row.in_spend,
+            row.logging_only,
             row.owner_org.map(|o| to_uuid(o.ulid())),
             row.status.as_str(),
         )
@@ -229,7 +233,8 @@ impl PgGuardrailAdmin {
              params = $6, credential_id = $7, default_on = $8, enforced = $9, priority = $10, \
              weight = $11, run_in_parallel = $12, scan_raw_request = $13, stream_policy = $14, \
              on_unreachable = $15, on_error = $16, timeout_ms = $17, num_retries = $18, \
-             status = $19, version = version + 1 WHERE id = $1 AND version = $20",
+             in_spend = $19, logging_only = $20, \
+             status = $21, version = version + 1 WHERE id = $1 AND version = $22",
             uuid(row.id),
             row.name,
             row.driver,
@@ -248,6 +253,8 @@ impl PgGuardrailAdmin {
             row.on_error.map(|f| f.as_str()),
             signed(row.timeout_ms)?,
             count(row.num_retries),
+            row.in_spend,
+            row.logging_only,
             row.status.as_str(),
             i64::try_from(row.version).map_err(repo_db)?,
         )

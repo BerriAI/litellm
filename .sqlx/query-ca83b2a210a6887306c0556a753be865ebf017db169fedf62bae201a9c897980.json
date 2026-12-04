@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT g.name AS \"name!\"\n                 FROM spend_events e\n                 JOIN model_groups g ON g.id = e.requested_group_id\n                WHERE e.request_id = $1 AND e.org_id = $2\n                ORDER BY e.event_at, e.event_id\n                LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name!",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "ca83b2a210a6887306c0556a753be865ebf017db169fedf62bae201a9c897980"
+}

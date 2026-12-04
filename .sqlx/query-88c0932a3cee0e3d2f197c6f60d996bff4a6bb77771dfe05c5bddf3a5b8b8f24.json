@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO smart_router_session_rollups\n           (router_group_id, principal_kind, principal_id, session_hash, org_id, router_type,\n            first_turn_at, last_turn_at, last_group, turns)\n         VALUES ($1, 'api_key', $2, 'session-1', $3, 'complexity', now(), now(), 'strong', 3)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "88c0932a3cee0e3d2f197c6f60d996bff4a6bb77771dfe05c5bddf3a5b8b8f24"
+}

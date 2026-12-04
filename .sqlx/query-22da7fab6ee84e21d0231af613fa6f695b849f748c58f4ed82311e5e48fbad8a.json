@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT table_name::text AS \"table_name!\" FROM information_schema.tables\n           WHERE table_schema = 'public' AND table_type = 'BASE TABLE' ORDER BY 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "table_name!",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "22da7fab6ee84e21d0231af613fa6f695b849f748c58f4ed82311e5e48fbad8a"
+}

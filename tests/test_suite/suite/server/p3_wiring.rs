@@ -15,8 +15,9 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, header};
 use axum::routing::post;
-use litellm_domain::ids::OrgId;
+use litellm_domain::ids::{DeploymentId, OrgId};
 use litellm_domain::limits::{LimitPolicy, RateLimits};
+use litellm_infra_http::record::{ExchangeRecord, REDACTED, decode_frames};
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::revision::bump;
 use litellm_ports::config::ConfigScope;
@@ -39,9 +40,9 @@ use super::{Fixture, STARTUP, is_step, set, str_field};
 
 const CHAT: &str = "/v1/chat/completions";
 const GROUP: &str = "chat-main";
-const DEFAULT_UPSTREAM_MODEL: &str = "mistral-small-latest";
+pub(crate) const DEFAULT_UPSTREAM_MODEL: &str = "mistral-small-latest";
 pub(crate) const UPSTREAM_KEY: &str = "sk-upstream-test-credential";
-const NATIVE_PROVIDERS: [&str; 23] = [
+const NATIVE_PROVIDERS: [&str; 29] = [
     "a2a",
     "ollama",
     "anthropic",
@@ -52,6 +53,7 @@ const NATIVE_PROVIDERS: [&str; 23] = [
     "bedrock",
     "aws_polly",
     "aws_textract",
+    "strands_decider",
     "azure_ai",
     "cohere",
     "petals",
@@ -65,6 +67,11 @@ const NATIVE_PROVIDERS: [&str; 23] = [
     "watsonx",
     "watsonx_text",
     "gigachat",
+    "reducto",
+    "sagemaker_chat",
+    "sagemaker_nova",
+    "pg_vector",
+    "nvidia_riva",
 ];
 const COMPLETION: &str = r#"{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"mistral-small-latest","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}"#;
 const REQUEST_BODY: &str =
@@ -90,12 +97,15 @@ pub(crate) fn test_key() -> String {
 struct Answering {
     seen: Mutex<Vec<HeaderMap>>,
     pub(crate) delay: Duration,
+    completion: &'static str,
 }
 
 /// A local OpenAI-compatible endpoint: it records the headers of every call, then answers after
-/// `delay`.
+/// `delay`: a chat completion at `/v1/chat/completions`, and at `/v1/embeddings` one one-float
+/// vector and one token for each input of the call (the cases that use it count inputs and parts,
+/// not vector values).
 pub(crate) struct Upstream {
-    base: String,
+    pub(crate) base: String,
     answering: Arc<Answering>,
     task: JoinHandle<()>,
 }
@@ -107,17 +117,51 @@ async fn answer(State(state): State<Arc<Answering>>, headers: HeaderMap, _body: 
         .unwrap_or_else(PoisonError::into_inner)
         .push(headers);
     tokio::time::sleep(state.delay).await;
-    COMPLETION.to_owned()
+    state.completion.to_owned()
+}
+
+async fn embed(State(state): State<Arc<Answering>>, headers: HeaderMap, body: Bytes) -> String {
+    state
+        .seen
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(headers);
+    tokio::time::sleep(state.delay).await;
+    let inputs = match serde_json::from_slice::<serde_json::Value>(&body) {
+        Ok(serde_json::Value::Object(request)) => match request.get("input") {
+            Some(serde_json::Value::Array(items)) => items.len(),
+            Some(serde_json::Value::String(_)) => 1,
+            _ => 0,
+        },
+        _ => 0,
+    };
+    let data: Vec<serde_json::Value> = (0..inputs)
+        .map(|index| serde_json::json!({"object": "embedding", "index": index, "embedding": [0.5]}))
+        .collect();
+    serde_json::json!({
+        "object": "list",
+        "data": data,
+        "model": "mistral-embed",
+        "usage": {"prompt_tokens": inputs, "total_tokens": inputs},
+    })
+    .to_string()
 }
 
 impl Upstream {
-    async fn start(delay: Duration) -> Upstream {
+    pub(crate) async fn start(delay: Duration) -> Upstream {
+        Upstream::start_answering(delay, COMPLETION).await
+    }
+
+    /// As [`Upstream::start`], answering chat calls with `completion`.
+    pub(crate) async fn start_answering(delay: Duration, completion: &'static str) -> Upstream {
         let answering = Arc::new(Answering {
             seen: Mutex::new(Vec::new()),
             delay,
+            completion,
         });
         let app = Router::new()
             .route("/v1/chat/completions", post(answer))
+            .route("/v1/embeddings", post(embed))
             .with_state(Arc::clone(&answering));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -137,6 +181,11 @@ impl Upstream {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// How many calls reached the endpoint so far.
+    pub(crate) fn calls(&self) -> usize {
+        self.headers().len()
     }
 
     pub(crate) async fn wait_for_calls(&self, calls: usize) {
@@ -429,6 +478,39 @@ impl Gateway {
         self.server.port()
     }
 
+    /// Starts another server over the same database and Redis namespace (a second instance of the
+    /// deployment) with `configure` applied to the configuration. The grant is in the database, so
+    /// it serves the same group once `wait_for_group` sees it.
+    pub(crate) fn spawn_peer(
+        &self,
+        case: &str,
+        configure: impl FnOnce(&mut toml::Table),
+    ) -> ServerProcess {
+        self.fx.spawn(case, &self.peer_config(configure), &[])
+    }
+
+    fn peer_config(&self, configure: impl FnOnce(&mut toml::Table)) -> toml::Table {
+        let mut config = self.fx.config();
+        set(
+            &mut config,
+            "http.egress.allow_private_cidrs",
+            toml::Value::Array(vec![text("127.0.0.0/8")]),
+        );
+        configure(&mut config);
+        config
+    }
+
+    /// As [`Gateway::spawn_peer`], with the given server binary (a previous release).
+    pub(crate) fn spawn_peer_binary(
+        &self,
+        binary: &std::path::Path,
+        case: &str,
+        configure: impl FnOnce(&mut toml::Table),
+    ) -> ServerProcess {
+        self.fx
+            .spawn_binary(binary, case, &self.peer_config(configure), &[])
+    }
+
     pub(crate) fn key(&self) -> &str {
         &self.key
     }
@@ -441,8 +523,48 @@ impl Gateway {
         &self.pool
     }
 
+    /// The configuration the gateway's servers start with, edited by `configure`, and the
+    /// environment they get: what a command line run against the same database needs.
+    pub(crate) fn config_with(&self, configure: impl FnOnce(&mut toml::Table)) -> toml::Table {
+        self.peer_config(configure)
+    }
+
+    pub(crate) fn env(&self) -> Vec<(&'static str, String)> {
+        self.fx.env()
+    }
+
+    /// The base64 key material of the KEK `k1` of this gateway (test only).
+    pub(crate) fn kek_material(&self) -> &str {
+        self.fx.kek_material()
+    }
+
+    /// The per-case database the server runs on.
+    pub(crate) fn db(&self) -> &litellm_test_suite::pg::TestDb {
+        &self.fx.db
+    }
+
     pub(crate) fn server(&self) -> &ServerProcess {
         &self.server
+    }
+
+    /// Stops the server and starts another over the same database with `tune` applied to the
+    /// configuration; the seed is not read again.
+    pub(crate) async fn restart(&mut self, case: &str, tune: fn(&mut toml::Table)) {
+        self.server.sigterm().unwrap();
+        let status = self.server.wait_exit(STARTUP).await.unwrap();
+        assert_eq!(status.code(), Some(0), "{}", self.server.output_text());
+        let mut config = self.fx.config();
+        set(
+            &mut config,
+            "http.egress.allow_private_cidrs",
+            toml::Value::Array(vec![text("127.0.0.0/8")]),
+        );
+        tune(&mut config);
+        self.server = self.fx.spawn(case, &config, &[]);
+        self.server
+            .wait_for_log(|line| is_step(line, "ready"), STARTUP)
+            .await
+            .unwrap();
     }
 
     /// Publishes the organization-scope configuration change just written to the database and
@@ -454,6 +576,14 @@ impl Gateway {
             .unwrap();
         tx.commit().await.unwrap();
         self.wait_for_model(group).await;
+    }
+
+    /// Publishes the global-scope configuration change just written to the database; the servers
+    /// reload on the notification.
+    pub(crate) async fn publish_global_config(&self) {
+        let mut tx = self.pool.begin().await.unwrap();
+        bump(&mut tx, &ConfigScope::Global).await.unwrap();
+        tx.commit().await.unwrap();
     }
 
     /// A chat call to `model`.
@@ -515,7 +645,7 @@ impl Gateway {
         }
     }
 
-    async fn wait_for_group(&self, server: &ServerProcess) {
+    pub(crate) async fn wait_for_group(&self, server: &ServerProcess) {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let reply = send(
@@ -558,7 +688,7 @@ impl Gateway {
     }
 
     /// Operations of the ledger by state.
-    async fn operations(&self, states: &[&str]) -> i64 {
+    pub(crate) async fn operations(&self, states: &[&str]) -> i64 {
         let states: Vec<String> = states.iter().map(|state| (*state).to_owned()).collect();
         sqlx::query_scalar!(
             r#"SELECT count(*) AS "n!" FROM billing_operations WHERE state = ANY($1)"#,
@@ -580,7 +710,7 @@ impl Gateway {
 
     /// Waits until the ledger has an operation and none of them is open: nothing waits for lease
     /// recovery (`lease_ttl` is ten minutes).
-    async fn wait_until_settled(&self, within: Duration) {
+    pub(crate) async fn wait_until_settled(&self, within: Duration) {
         let deadline = Instant::now() + within;
         loop {
             let total = self
@@ -763,6 +893,86 @@ async fn the_upstream_receives_only_headers_the_adapter_sets() {
         format!("http://{host}/v1"),
         live.upstream.base,
         "the Host header is the upstream's own"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn a_configured_record_dir_receives_the_tagged_exchange_without_credentials() {
+    let dir = dist_dir("server_p3_record").unwrap();
+    let upstream = Upstream::start(Duration::ZERO).await;
+    let gateway = Gateway::open_configured(
+        "server_p3_record_gateway",
+        &upstream.base,
+        DEFAULT_UPSTREAM_MODEL,
+        None,
+        |_, config| set(config, "http.record.dir", text(dir.to_str().unwrap())),
+    )
+    .await;
+    let notice = gateway
+        .server
+        .wait_for_log(
+            |line| str_field(line, "event") == Some("exchange_recording_on"),
+            STARTUP,
+        )
+        .await
+        .unwrap();
+    assert_eq!(notice["level"], "WARN", "{notice}");
+
+    let reply = gateway.chat().await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let request_id = reply.header("x-request-id").unwrap();
+
+    let record: ExchangeRecord = serde_json::from_str(
+        &std::fs::read_to_string(dir.join(format!("exchange-{request_id}-0-000000.json"))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(record.request_id, request_id);
+    assert_eq!(record.attempt_index, 0);
+    assert!(record.deployment.parse::<DeploymentId>().is_ok());
+    assert_eq!(record.response.map(|response| response.status), Some(200));
+    let authorization = record
+        .request
+        .headers
+        .iter()
+        .find(|(name, _)| name == "authorization")
+        .map(|(_, value)| value.as_str());
+    assert_eq!(authorization, Some(REDACTED));
+
+    let frames = decode_frames(
+        &std::fs::read(dir.join(format!("exchange-{request_id}-0-000000.frames"))).unwrap(),
+    )
+    .unwrap();
+    let body: Vec<u8> = frames
+        .iter()
+        .flat_map(|frame| frame.bytes.to_vec())
+        .collect();
+    assert!(String::from_utf8_lossy(&body).contains("\"content\":\"ok\""));
+
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            !text.contains(UPSTREAM_KEY),
+            "the upstream credential was recorded"
+        );
+        assert!(!text.contains(gateway.key()), "the client key was recorded");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn recording_is_off_by_default_and_the_server_says_nothing_about_it() {
+    let live = Live::open("server_p3_record_off", Setup::default()).await;
+    let reply = live.chat().await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert!(
+        live.server
+            .log_lines()
+            .iter()
+            .all(|line| str_field(line, "event") != Some("exchange_recording_on")),
+        "{}",
+        live.server.output_text()
     );
 }
 
@@ -1236,7 +1446,8 @@ async fn inference_sections_reject_unknown_and_out_of_range_values() {
             toml::Value::Boolean(true),
             "unknown",
         ),
-        ("http.record.dir", text("/tmp/recordings"), "not wired"),
+        ("http.record.dir", text(""), "must not be empty"),
+        ("http.record.bogus", toml::Value::Boolean(true), "bogus"),
         (
             "http.egress.allow_private_cidrs",
             cidrs(&["169.254.0.0/16"]),
@@ -1388,6 +1599,11 @@ async fn inference_sections_reject_unknown_and_out_of_range_values() {
             config,
             "http.egress.allow_private_cidrs",
             cidrs(&["127.0.0.0/8", "10.0.0.0/8"]),
+        );
+        set(
+            config,
+            "http.record.dir",
+            text("dist/test_suite/recordings"),
         );
     });
     assert_eq!(code, Some(0), "{stderr}");
@@ -1563,5 +1779,66 @@ async fn an_event_logging_body_dripped_byte_by_byte_hits_its_own_limit() {
     assert!(
         took >= Duration::from_secs(1) && took < Duration::from_secs(5),
         "{took:?}"
+    );
+}
+
+fn redis_down_with_mcp_host(config: &mut toml::Table) {
+    redis_down(config);
+    set(config, "mcp.allowed_hosts", vec!["127.0.0.1"].into());
+}
+
+/// The MCP session store lives in Redis. With it away, a well-formed `initialize` of an
+/// authenticated caller on an allowed host is refused as unavailable and opens no session: the
+/// gateway fails closed, it never serves a session without its store.
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn mcp_session_operations_are_refused_while_redis_is_down() {
+    let live = Live::open(
+        "server_p3_mcp_redis_down",
+        Setup {
+            tune: redis_down_with_mcp_host,
+            ..Setup::default()
+        },
+    )
+    .await;
+    // A key that may use MCP at all: without the scope the gateway refuses it as forbidden, which
+    // says nothing about the session store. `Live::open` already authenticated the key (it waits
+    // until the group is served), so the gateway holds the principal with its old scopes; the
+    // change is published as the product does, an organization invalidation committed with the
+    // write, and the first request that matters waits until the gateway has applied it.
+    let mut tx = live.pool.begin().await.unwrap();
+    sqlx::query!(
+        "UPDATE api_keys SET scopes = $2 WHERE id = $1",
+        litellm_infra_postgres::ids::to_uuid(live.ids.key),
+        &["inference".to_owned(), "mcp".to_owned()]
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    bump(&mut tx, &ConfigScope::Org(OrgId::new(live.ids.org)))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let initialize = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"suite","version":"1"}}}"#;
+    let request = post_request(
+        "/mcp",
+        Some(live.key()),
+        &[("Accept", "application/json, text/event-stream")],
+        initialize,
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut reply = send(live.port(), &request).await;
+    while reply.status == 403 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        reply = send(live.port(), &request).await;
+    }
+    assert_eq!(reply.status, 503, "{}", reply.body);
+    assert!(
+        !reply
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("mcp-session-id")),
+        "a session id was issued: {:?}",
+        reply.headers
     );
 }

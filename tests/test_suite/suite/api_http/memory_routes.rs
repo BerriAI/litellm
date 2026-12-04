@@ -90,7 +90,6 @@ async fn call(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn memory_is_created_read_listed_changed_and_deleted_over_http() {
     bounded(async {
         let site = Site::open("http_memory_crud", Setup::default(), 100).await;
@@ -249,7 +248,6 @@ async fn memory_is_created_read_listed_changed_and_deleted_over_http() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn malformed_and_oversized_requests_are_refused_without_echoing_them() {
     bounded(async {
         let site = Site::open("http_memory_bad", Setup::default(), 100).await;

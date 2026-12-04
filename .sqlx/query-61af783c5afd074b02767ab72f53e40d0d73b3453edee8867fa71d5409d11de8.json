@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n                     SELECT 1 FROM audit_log v\n                      WHERE v.action = 'restore_gate.verified'\n                        AND v.at > COALESCE((SELECT max(at) FROM audit_log WHERE action = 'maintenance.entered'), '-infinity')\n                   ) AS \"verified!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "verified!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "61af783c5afd074b02767ab72f53e40d0d73b3453edee8867fa71d5409d11de8"
+}

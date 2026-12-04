@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (COALESCE(platform_role = 'platform_admin', false) AND status = 'active') AS \"admin!\"\n             FROM users WHERE id = $1 AND deleted_at IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "admin!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "c6dcdfae04b5776e1132c9c6d22faea160a9ccc9f8fd5f133dee3912a2f151ad"
+}

@@ -82,7 +82,7 @@ fn window_seconds(fresh: Freshness) -> i64 {
     }
 }
 
-fn passed_in(run: &Run, test: &str) -> bool {
+pub fn passed_in(run: &Run, test: &str) -> bool {
     run.listed.contains(test)
         && run.outcomes.get(test) == Some(&TestOutcome::Ok)
         && !run.skipped.iter().any(|skip| skip.test == test)

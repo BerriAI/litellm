@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE billing_operations\n            SET state = 'uncertain', dispatched_at = clock_timestamp(), lease_owner = NULL, lease_until = NULL\n          WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3464746a198d03fa6224d431b44809a7118a8a4464761c2eb9004284fb627220"
+}

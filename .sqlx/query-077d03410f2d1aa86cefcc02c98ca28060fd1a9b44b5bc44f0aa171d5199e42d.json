@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO request_log_erasures (id, requested_by, org_id, user_id, state) VALUES ($1, 'tester', $2, $3, 'pending')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "077d03410f2d1aa86cefcc02c98ca28060fd1a9b44b5bc44f0aa171d5199e42d"
+}

@@ -1,0 +1,70 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, owner_org, name, credential_kind, allowed_provider, allowed_origins, version,\n                      (extract(epoch from created_at) * 1000000)::bigint AS \"created_us!\",\n                      (extract(epoch from updated_at) * 1000000)::bigint AS \"updated_us!\"\n                 FROM credentials WHERE id = $1 AND owner_user_id IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "owner_org",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "credential_kind",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "allowed_provider",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "allowed_origins",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 6,
+        "name": "version",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 7,
+        "name": "created_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 8,
+        "name": "updated_us!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false,
+      true,
+      false,
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "a512ac1bd8bb10d5d1382dbd457c51401b9633f5ef6e1bdc4d3321f1555c30f4"
+}

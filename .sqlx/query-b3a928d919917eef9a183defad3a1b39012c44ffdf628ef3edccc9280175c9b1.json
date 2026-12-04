@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (s.oauth_client_id = c.id) AS \"linked!\"\n                 FROM mcp_oauth_clients c JOIN mcp_servers s ON s.id = c.server_id\n                WHERE c.server_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "linked!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "b3a928d919917eef9a183defad3a1b39012c44ffdf628ef3edccc9280175c9b1"
+}

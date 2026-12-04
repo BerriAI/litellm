@@ -28,6 +28,7 @@ use litellm_domain::sandbox::harness::{Harness, Permission};
 use litellm_domain::sandbox::harness_wire::{HarnessEventWire, StopReason};
 use litellm_domain::sandbox::session::HarnessSessionState;
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use ulid::Ulid;
 
@@ -235,6 +236,7 @@ fn app(site: &Site, stub: &Arc<Stub>, max_body: usize) -> Router {
         webhook_header_names: Vec::new(),
         max_body_bytes: max_body,
         tasks: TaskTracker::new(),
+        shutdown: CancellationToken::new(),
     });
     site.app.clone().merge(harness)
 }
@@ -244,7 +246,6 @@ fn sessions(id: HarnessSessionId, tail: &str) -> String {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn session_key_works_on_harness_v1_inference_routes_and_nowhere_else() {
     bounded(async {
         let mut site = Site::open("http_harness_acl", Setup::default(), 100).await;
@@ -400,7 +401,6 @@ fn frames(text: &str) -> Vec<(String, Value)> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn turns_stream_emits_events_in_order_and_ends_with_a_stop_reason() {
     bounded(async {
         let site = Site::open("http_harness_turns", Setup::default(), 100).await;
@@ -456,7 +456,6 @@ async fn turns_stream_emits_events_in_order_and_ends_with_a_stop_reason() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_client_that_drops_the_event_stream_drops_the_runner_stream() {
     bounded(async {
         let site = Site::open("http_harness_disconnect", Setup::default(), 100).await;
@@ -499,7 +498,6 @@ async fn a_client_that_drops_the_event_stream_drops_the_runner_stream() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn every_refusal_of_the_session_service_has_its_own_status_and_code() {
     bounded(async {
         let site = Site::open("http_harness_errors", Setup::default(), 100).await;
@@ -550,7 +548,6 @@ async fn every_refusal_of_the_session_service_has_its_own_status_and_code() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_session_shows_its_state_and_none_of_its_credentials() {
     bounded(async {
         let site = Site::open("http_harness_state", Setup::default(), 100).await;
@@ -580,7 +577,6 @@ async fn a_session_shows_its_state_and_none_of_its_credentials() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn creating_a_session_reads_a_strict_body_and_a_turn_prompt_is_bounded_by_the_inbound_limit()
 {
     bounded(async {
@@ -637,7 +633,6 @@ async fn creating_a_session_reads_a_strict_body_and_a_turn_prompt_is_bounded_by_
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_file_path_reaches_the_service_decoded_so_that_it_is_judged_as_the_runner_will_read_it() {
     bounded(async {
         let site = Site::open("http_harness_files", Setup::default(), 100).await;

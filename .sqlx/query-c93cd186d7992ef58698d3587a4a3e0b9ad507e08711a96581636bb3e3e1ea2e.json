@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE api_keys SET allowed_passthrough_routes = '{/a,/b}'::text[] WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c93cd186d7992ef58698d3587a4a3e0b9ad507e08711a96581636bb3e3e1ea2e"
+}

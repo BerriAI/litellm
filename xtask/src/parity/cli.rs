@@ -12,7 +12,7 @@ use crate::parity::ratchet::{
     compare, compare_waivers, is_ancestor, load_at, load_rc_report, waiver_findings,
 };
 use crate::parity::results::load as load_run;
-use crate::parity::rows::extract_a1_a2;
+use crate::parity::rows::{extract_all, extract_base_rows};
 use crate::repo::{git_text, tip_valid};
 
 pub const USAGE: &str = "usage: xtask parity --profile rc|cutover --design <path> --ledger <path> --runs <dir>... [--against <rev>] [--rc-report <file>] [--out <file>]";
@@ -90,7 +90,7 @@ fn rel(root: &Path, path: &Path) -> String {
         .into_owned()
 }
 
-fn load_run_artifact(root: &Path, dir: &Path, head: &str) -> Result<RunArtifact, XtaskError> {
+pub fn load_run_artifact(root: &Path, dir: &Path, head: &str) -> Result<RunArtifact, XtaskError> {
     let report: RunReport =
         serde_json::from_str(&std::fs::read_to_string(dir.join("report.json"))?)
             .map_err(|err| XtaskError::Parity(format!("{}: {err}", dir.display())))?;
@@ -98,17 +98,29 @@ fn load_run_artifact(root: &Path, dir: &Path, head: &str) -> Result<RunArtifact,
         .started_at
         .parse()
         .map_err(|err| XtaskError::Parity(format!("{}: started_at: {err}", dir.display())))?;
+    build_run_artifact(root, dir, head, started_at, report.source_tip)
+}
+
+/// A run artifact from the libtest files of `dir`, with the start time and source tip given by the
+/// caller: the run in progress has no `report.json` before the report stage writes it.
+pub fn build_run_artifact(
+    root: &Path,
+    dir: &Path,
+    head: &str,
+    started_at: Timestamp,
+    source_tip: String,
+) -> Result<RunArtifact, XtaskError> {
     let skipped = dir.join("skipped.tsv");
     let run = load_run(
         &dir.join("list.txt"),
         &dir.join("run.txt"),
         skipped.exists().then_some(skipped.as_path()),
     )?;
-    let tip_valid = tip_valid(root, &report.source_tip, head)?;
+    let tip_valid = tip_valid(root, &source_tip, head)?;
     Ok(RunArtifact {
         run,
         started_at,
-        source_tip: report.source_tip,
+        source_tip,
         tip_valid,
     })
 }
@@ -139,7 +151,7 @@ fn ratchet_findings(
     let waivers_rel = rel(root, &args.ledger.with_file_name("waivers.toml"));
     let design_rel = rel(root, &args.design);
     let base_ledger = Ledger::parse(&load_at(root, &base_rev, &ledger_rel)?)?;
-    let base_rows = extract_a1_a2(&load_at(root, &base_rev, &design_rel)?)?.rows;
+    let base_rows = extract_base_rows(&load_at(root, &base_rev, &design_rel)?)?;
     let base_waivers = parse_waivers(&load_at(root, &base_rev, &waivers_rel)?)?;
     let mut findings = compare(&base_ledger, ledger, &base_rows, head_rows);
     findings.extend(compare_waivers(&base_waivers, waivers));
@@ -147,18 +159,29 @@ fn ratchet_findings(
 }
 
 pub fn run(root: &Path, args: &Args, as_of: Timestamp) -> Result<Report, XtaskError> {
+    run_with_current(root, args, as_of, None)
+}
+
+/// As [`run`], with the artifact of the run in progress added to the runs read from `args.runs`.
+pub fn run_with_current(
+    root: &Path,
+    args: &Args,
+    as_of: Timestamp,
+    current: Option<RunArtifact>,
+) -> Result<Report, XtaskError> {
     let strict = args.profile == Profile::Cutover;
-    let inventory = extract_a1_a2(&std::fs::read_to_string(&args.design)?)?;
+    let inventory = extract_all(&std::fs::read_to_string(&args.design)?)?;
     let ledger = Ledger::load(&args.ledger)?;
     let waivers = load_waivers(&args.ledger.with_file_name("waivers.toml"))?;
     let approvers_path = args.ledger.with_file_name("approvers.toml");
     let approvers = load_approvers(&approvers_path, strict)?;
     let head = git_text(root, &["rev-parse", "HEAD"])?.trim().to_owned();
-    let runs = args
+    let mut runs = args
         .runs
         .iter()
         .map(|dir| load_run_artifact(root, dir, &head))
         .collect::<Result<Vec<_>, _>>()?;
+    runs.extend(current);
     let artifact_ok = |artifact: &str| root.join(artifact).exists();
     let mut report = evaluate(
         &inventory.rows,

@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"n!\" FROM billing_operations\n                WHERE state = 'settled' AND settlement_basis = 'partial_evidence'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "e1233cf2054def99cdacad02d3cda4a8a41c34cdc6f42a980d2c18453e4d2b81"
+}

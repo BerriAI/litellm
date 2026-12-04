@@ -33,7 +33,8 @@ use litellm_ports::provider::{
 use litellm_ports::resources::{Finish, ResourceRow};
 use litellm_ports::tokenizer::Tokenizer;
 use litellm_ports::upload::{
-    BodyStream, FileBody, FileSink, TEXT_FIELDS_BYTES, TextFields, UploadError, UploadParser,
+    BodyStream, FileBody, FilePart, FileSink, TEXT_FIELDS_BYTES, TextFields, UploadError,
+    UploadParser,
 };
 use litellm_protocol::{Extra, Nullable, files};
 use serde_json::{Value, json};
@@ -482,6 +483,34 @@ pub struct FileUpload<'a> {
     pub team_cap: Option<u64>,
 }
 
+/// A file the gateway holds as a stream of bytes rather than as a multipart body.
+pub struct ByteUpload {
+    pub principal: Arc<Principal>,
+    pub filename: String,
+    pub content_type: Option<String>,
+    pub body: BodyStream,
+    pub purpose: String,
+    /// The groups whose deployments hold the file.
+    pub groups: Vec<ModelGroupId>,
+    /// The length the source announces, when it does.
+    pub declared_length: Option<u64>,
+    pub team_cap: Option<u64>,
+}
+
+/// What the two upload entries differ in when they store a part.
+struct StoreOpts<'a> {
+    declared: Option<u64>,
+    team_cap: Option<u64>,
+    provider: Option<&'a str>,
+}
+
+/// A stored file and the batch lines its tap kept.
+struct Stored {
+    record: ResourceRow,
+    lines: LinesSlot,
+    keeps_lines: bool,
+}
+
 struct Plan {
     purpose: String,
     route: UploadRoute,
@@ -521,14 +550,17 @@ impl FilesService {
         }
     }
 
+    fn upload_slot(&self) -> Result<tokio::sync::OwnedSemaphorePermit, AppError> {
+        Arc::clone(&self.slots)
+            .try_acquire_owned()
+            .map_err(|_| AppError::EdgeRateLimited {
+                retry_after: Some(Duration::from_secs(1)),
+            })
+    }
+
     /// Stores the uploaded file on every target of its placement.
     pub async fn upload(&self, up: FileUpload<'_>) -> Result<files::File, AppError> {
-        let _slot =
-            Arc::clone(&self.slots)
-                .try_acquire_owned()
-                .map_err(|_| AppError::EdgeRateLimited {
-                    retry_after: Some(Duration::from_secs(1)),
-                })?;
+        let _slot = self.upload_slot()?;
         let limits = self
             .cfg
             .limits
@@ -540,6 +572,98 @@ impl FilesService {
             .next_file_part()
             .await?
             .ok_or_else(|| invalid("the file part is missing"))?;
+        let stored = self
+            .store(
+                &up.principal,
+                plan,
+                part,
+                StoreOpts {
+                    declared: declared_length(up.headers),
+                    team_cap: up.team_cap,
+                    provider: up.provider,
+                },
+            )
+            .await?;
+        let trailing = match source.next_file_part().await {
+            Ok(None) => None,
+            Ok(Some(_)) => Some(UploadError::TooManyFiles { limit: 1 }),
+            Err(error) => Some(error),
+        };
+        if let Some(error) = trailing {
+            self.resources
+                .delete(stored.record.id.as_str(), &up.principal)
+                .await?;
+            return Err(error.into());
+        }
+        if stored.keeps_lines {
+            self.keep_lines(&stored.record, &stored.lines, &up.principal)
+                .await?;
+        }
+        Ok(file_object(&stored.record))
+    }
+
+    /// Stores a file the gateway already holds as a stream of bytes, on every target of the
+    /// groups named, under the same checks, limits, quota and placement as a multipart upload:
+    /// both entries share [`FilesService::store`].
+    pub async fn upload_bytes(&self, up: ByteUpload) -> Result<files::File, AppError> {
+        let _slot = self.upload_slot()?;
+        if !PURPOSES.contains(&up.purpose.as_str()) || up.purpose == "batch" {
+            return Err(invalid("purpose is not supported for a byte upload"));
+        }
+        if up.groups.is_empty() {
+            return Err(invalid("a byte upload needs at least one target group"));
+        }
+        let plan = Plan {
+            request: files::CreateRequest {
+                purpose: up.purpose.clone(),
+                expires_after: None,
+                extra: Extra::default(),
+            },
+            purpose: up.purpose,
+            route: UploadRoute::FilesCreate,
+            groups: up.groups,
+            expires_at: None,
+        };
+        let (sink, body) = FileBody::channel();
+        let mut source = up.body;
+        tokio::spawn(async move {
+            while let Some(item) = source.next().await {
+                let item = item.map_err(|_| UploadError::Read);
+                if !sink.send(item).await {
+                    break;
+                }
+            }
+        });
+        let part = FilePart {
+            name: "file".to_owned(),
+            filename: Some(up.filename),
+            content_type: up.content_type,
+            body,
+        };
+        let stored = self
+            .store(
+                &up.principal,
+                plan,
+                part,
+                StoreOpts {
+                    declared: up.declared_length,
+                    team_cap: up.team_cap,
+                    provider: None,
+                },
+            )
+            .await?;
+        Ok(file_object(&stored.record))
+    }
+
+    /// The one implementation of storing a file part: the checks while it arrives, the quota, the
+    /// fan-out to every target and the managed record. Both upload entries call it.
+    async fn store(
+        &self,
+        principal: &Arc<Principal>,
+        plan: Plan,
+        part: FilePart,
+        opts: StoreOpts<'_>,
+    ) -> Result<Stored, AppError> {
         let check = FileCheck::of(
             plan.route,
             part.filename.as_deref(),
@@ -548,21 +672,22 @@ impl FilesService {
         if JSONL_PURPOSES.contains(&plan.purpose.as_str()) && check.extension() != "jsonl" {
             return Err(AppError::UnsupportedMediaType);
         }
-        let limit = self.cfg.limits.resolve(plan.route, up.team_cap);
-        let reserved = declared_length(up.headers)
+        let limit = self.cfg.limits.resolve(plan.route, opts.team_cap);
+        let reserved = opts
+            .declared
             .map_or(limit.file_bytes, |declared| declared.min(limit.file_bytes))
             .max(1);
         let bounds = BoundsSlot::default();
         let lines = LinesSlot::default();
         let stored_line_groups = if plan.purpose == "batch" {
-            self.stored_line_groups(&up.principal, &plan.groups)
+            self.stored_line_groups(principal, &plan.groups)
         } else {
             Vec::new()
         };
         let keeps_lines = !stored_line_groups.is_empty();
         let tap = (plan.purpose == "batch").then(|| {
             self.jsonl_tap(
-                &up.principal,
+                principal,
                 limit.max_lines,
                 &bounds,
                 keeps_lines.then_some(&lines),
@@ -582,7 +707,7 @@ impl FilesService {
             fanout: Arc::clone(&fanout),
             filename: check.filename.clone(),
             content_type: check.content_type.clone(),
-            provider: up.provider.map(str::to_owned),
+            provider: opts.provider.map(str::to_owned),
             quota: self.cfg.owner_quota_bytes,
             bounds,
         };
@@ -601,28 +726,16 @@ impl FilesService {
         };
         let created = self
             .resources
-            .create(&*self.endpoint, &up.principal, spec, &create)
+            .create(&*self.endpoint, principal, spec, &create)
             .await;
-        let provisioned = match created {
-            Ok(provisioned) => provisioned,
-            Err(error) => return Err(rejection(&fanout).unwrap_or(error)),
-        };
-        let trailing = match source.next_file_part().await {
-            Ok(None) => None,
-            Ok(Some(_)) => Some(UploadError::TooManyFiles { limit: 1 }),
-            Err(error) => Some(error),
-        };
-        if let Some(error) = trailing {
-            self.resources
-                .delete(provisioned.record.id.as_str(), &up.principal)
-                .await?;
-            return Err(error.into());
+        match created {
+            Ok(provisioned) => Ok(Stored {
+                record: provisioned.record,
+                lines,
+                keeps_lines,
+            }),
+            Err(error) => Err(rejection(&fanout).unwrap_or(error)),
         }
-        if keeps_lines {
-            self.keep_lines(&provisioned.record, &lines, &up.principal)
-                .await?;
-        }
-        Ok(file_object(&provisioned.record))
     }
 
     fn stored_line_groups(
@@ -974,12 +1087,11 @@ impl JsonlTap {
         };
         group_row(&self.snapshot, &self.principal, resolved.group)?;
         let rows = group_deployments(&self.snapshot, &self.principal, resolved.group);
-        let catalog = self.snapshot.catalog.as_deref();
         let max_output = rows
             .iter()
             .filter_map(|row| {
                 let entry = lookup(
-                    catalog?,
+                    self.snapshot.catalog_for(row.owner_org)?,
                     &row.provider,
                     &upstream_model_of(row, resolved.captured.as_deref()),
                 )?;

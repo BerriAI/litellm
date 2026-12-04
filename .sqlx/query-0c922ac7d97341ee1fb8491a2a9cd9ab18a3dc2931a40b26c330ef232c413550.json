@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE limit_policy_templates SET deleted_at = now(), updated_at = now(),\n                    version = version + 1\n              WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0c922ac7d97341ee1fb8491a2a9cd9ab18a3dc2931a40b26c330ef232c413550"
+}

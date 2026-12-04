@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use super::period::BudgetPeriod;
 use crate::money::Money;
 use crate::resource::ResourceRef;
+use crate::router::budget_window::RoutingBudget;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum LimitPolicyError {
@@ -16,6 +17,10 @@ pub enum LimitPolicyError {
     SoftAboveHard,
     #[error("{field} exceeds the supported maximum")]
     RateTooLarge { field: &'static str },
+    #[error("routing_budget must be greater than zero")]
+    RoutingBudget,
+    #[error("routing_budget is only a setting of a tag")]
+    RoutingBudgetNotForThisScope,
 }
 
 /// `hard_limit = 0` means calls are forbidden; `None` means unlimited.
@@ -67,6 +72,17 @@ impl Budget {
         match (self.soft_limit, self.hard_limit) {
             (Some(soft), Some(hard)) if soft > hard => Err(LimitPolicyError::SoftAboveHard),
             _ => Ok(()),
+        }
+    }
+
+    /// At least as tight as `parent`: when `parent` has a hard limit, this budget has one in the
+    /// same period and it is no larger (a different period is never within: fail closed).
+    pub fn within(&self, parent: &Budget) -> bool {
+        match parent.hard_limit {
+            None => true,
+            Some(limit) => {
+                self.period == parent.period && self.hard_limit.is_some_and(|own| own <= limit)
+            }
         }
     }
 }
@@ -181,6 +197,20 @@ impl RateLimits {
         }
         Ok(())
     }
+
+    /// At least as tight as `parent` on every limit `parent` sets (a limit that is unset here
+    /// while `parent` sets it is wider), and the same basis for token limits.
+    pub fn within(&self, parent: &RateLimits) -> bool {
+        fn tight<T: PartialOrd>(own: Option<T>, parent: Option<T>) -> bool {
+            parent.is_none_or(|limit| own.is_some_and(|own| own <= limit))
+        }
+        tight(self.rpm, parent.rpm)
+            && tight(self.tpm, parent.tpm)
+            && tight(self.tpd, parent.tpd)
+            && tight(self.max_concurrency, parent.max_concurrency)
+            && tight(self.enqueued_tokens, parent.enqueued_tokens)
+            && (parent.tpm.is_none() || self.tpm_basis == parent.tpm_basis)
+    }
 }
 
 /// Every invariant of a policy is a budget invariant, and each `Budget` validates while it
@@ -198,12 +228,36 @@ pub struct LimitPolicy {
     /// Per-resource (model-level) rate limits, same pair shape as `resource_budgets`.
     #[serde(default, with = "crate::serde_pairs")]
     pub resource_rates: BTreeMap<ResourceRef, RateLimits>,
+    /// The routing budget of a tag (§8.24.8): above it the deployments carrying the tag are left
+    /// out of routing for the rest of the window. Only a tag may set it; it is a routing
+    /// preference, not a hard budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_budget: Option<RoutingBudget>,
 }
 
 impl LimitPolicy {
     /// Checks every budget and rate limit of a policy built in memory (a deserialized policy
     /// is already valid); the management write paths call it before storing (§6.1).
     pub fn validate(&self) -> Result<(), LimitPolicyError> {
+        if self.routing_budget.is_some() {
+            return Err(LimitPolicyError::RoutingBudgetNotForThisScope);
+        }
+        self.validate_limits()
+    }
+
+    /// [`LimitPolicy::validate`] for the policy of a tag, which may carry a routing budget.
+    pub fn validate_for_tag(&self) -> Result<(), LimitPolicyError> {
+        if self
+            .routing_budget
+            .as_ref()
+            .is_some_and(|budget| !budget.is_valid())
+        {
+            return Err(LimitPolicyError::RoutingBudget);
+        }
+        self.validate_limits()
+    }
+
+    fn validate_limits(&self) -> Result<(), LimitPolicyError> {
         let budgets = self.budget.iter().chain(self.resource_budgets.values());
         for budget in budgets {
             budget.validate()?;
@@ -213,5 +267,29 @@ impl LimitPolicy {
             rate.validate()?;
         }
         Ok(())
+    }
+
+    /// Whether this policy binds at least as tightly as `parent` on everything `parent` limits:
+    /// a hard budget of the same period and no larger, every rate limit set and no larger, and
+    /// the same for each per-resource entry. What `parent` leaves unlimited is free.
+    pub fn within(&self, parent: &LimitPolicy) -> bool {
+        let budget_ok = parent
+            .budget
+            .is_none_or(|p| self.budget.is_some_and(|c| c.within(&p)));
+        let rate_ok = parent
+            .rate
+            .is_none_or(|p| self.rate.is_some_and(|c| c.within(&p)));
+        budget_ok
+            && rate_ok
+            && parent.resource_budgets.iter().all(|(resource, p)| {
+                self.resource_budgets
+                    .get(resource)
+                    .is_some_and(|c| c.within(p))
+            })
+            && parent.resource_rates.iter().all(|(resource, p)| {
+                self.resource_rates
+                    .get(resource)
+                    .is_some_and(|c| c.within(p))
+            })
     }
 }

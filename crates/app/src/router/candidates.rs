@@ -177,8 +177,7 @@ fn candidate<'a>(
     let captured = req.group.captured.as_deref();
     let model = upstream_model_of(row, captured);
     let entry = snapshot
-        .catalog
-        .as_deref()
+        .catalog_for(row.owner_org)
         .and_then(|catalog| catalog.entry(&model));
     let (target, family) = match service_url(row) {
         Some(url) => reachable(providers, row, captured, &url, req.protocol),
@@ -209,6 +208,7 @@ fn candidate<'a>(
         remaining_rpm: None,
         remaining_tpm: None,
         unit_cost: entry.and_then(unit_cost),
+        lar1_type: row.lar1_type.clone(),
     };
     Candidate {
         facts,

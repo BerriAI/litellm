@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO deployments (id, model_group_id, owner_org, provider, endpoint, credential_id, admin_state, rpm, tpm, ptu_count, cost_per_ptu_per_hour, upstream_model, protocol, weight, region, tags, params, lar1_type) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Jsonb",
+        "Uuid",
+        "Text",
+        "Int8",
+        "Int8",
+        "Int4",
+        "Numeric",
+        "Text",
+        "Text",
+        "Int4",
+        "Text",
+        "TextArray",
+        "Jsonb",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5765e2de8f8caec9e31d478af8c51a9f1976975bbf0d13d501dcef6e8645b7c3"
+}

@@ -203,17 +203,37 @@ impl K8sDiscovery {
         deployment: DeploymentId,
         ep: &K8sEndpoint,
     ) -> Result<Vec<IpAddr>, HttpError> {
+        self.lookup(deployment, ep, false).await
+    }
+
+    /// [`K8sDiscovery::pods`] that looks up again whatever the age of the set (an operator's
+    /// question, `GET /deployments/{id}/k8s-pods`); the answer is kept for the router like any
+    /// other lookup.
+    pub async fn fresh_pods(
+        &self,
+        deployment: DeploymentId,
+        ep: &K8sEndpoint,
+    ) -> Result<Vec<IpAddr>, HttpError> {
+        self.lookup(deployment, ep, true).await
+    }
+
+    async fn lookup(
+        &self,
+        deployment: DeploymentId,
+        ep: &K8sEndpoint,
+        force: bool,
+    ) -> Result<Vec<IpAddr>, HttpError> {
         let entry = self.entry(ep);
         let refresh = Duration::from_secs(u64::from(ep.refresh_secs.get()));
-        if let Some(ips) = entry.fresh(refresh, Instant::now()) {
+        if !force && let Some(ips) = entry.fresh(refresh, Instant::now()) {
             return Ok(ips);
         }
-        let _refreshing = match (entry.cached(), entry.refresh.try_lock()) {
-            (_, Ok(guard)) => guard,
-            (Some(stale), Err(_)) => return Ok(stale),
-            (None, Err(_)) => entry.refresh.lock().await,
+        let _refreshing = match (entry.cached(), entry.refresh.try_lock(), force) {
+            (_, Ok(guard), _) => guard,
+            (Some(stale), Err(_), false) => return Ok(stale),
+            (_, Err(_), _) => entry.refresh.lock().await,
         };
-        if let Some(ips) = entry.fresh(refresh, Instant::now()) {
+        if !force && let Some(ips) = entry.fresh(refresh, Instant::now()) {
             return Ok(ips);
         }
         let timeout = Duration::from_millis(u64::from(ep.dns_timeout_ms.get()));

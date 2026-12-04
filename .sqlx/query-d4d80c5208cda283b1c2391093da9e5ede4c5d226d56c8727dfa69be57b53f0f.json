@@ -1,0 +1,41 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT served_group_id, sum(requests)::bigint AS \"requests!\",\n                      COALESCE(sum(requests) FILTER (WHERE cache_hit), 0)::bigint AS \"hits!\"\n                 FROM request_rollups\n                WHERE day >= $1::text::date AND day < $2::text::date\n                  AND ($3 OR org_id = ANY($4) OR team_id = ANY($5) OR project_id = ANY($6)\n                       OR (user_id = $7 AND team_id = ANY($8)))\n                GROUP BY served_group_id ORDER BY 2 DESC, 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "served_group_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "requests!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "hits!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Bool",
+        "UuidArray",
+        "UuidArray",
+        "UuidArray",
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      true,
+      null,
+      null
+    ]
+  },
+  "hash": "d4d80c5208cda283b1c2391093da9e5ede4c5d226d56c8727dfa69be57b53f0f"
+}

@@ -6,13 +6,14 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use litellm_app::UlidGen;
+use litellm_app::admin::Actor;
 use litellm_app::auth::Principal;
 use litellm_app::identity::api_auth::ApiAuthentication;
 use litellm_app::platform::workflows::{
-    NewEventRequest, NewMessageRequest, NewRunRequest, RunListQuery, RunPatch, WorkflowError,
-    WorkflowFlows, WorkflowService,
+    NewEventRequest, NewMessageRequest, NewRunRequest, RunListQuery, RunPatch, WorkflowAdminFlows,
+    WorkflowError, WorkflowFlows, WorkflowService,
 };
-use litellm_domain::authz::{KeyScope, Role, RoleGrant, RoleScope};
+use litellm_domain::authz::{Caller, KeyScope, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::ids::{ApiKeyId, OrgId, ServiceAccountId, TeamId, UserId, WorkflowRunId};
 use litellm_domain::platform::workflow::RunStatus;
 use litellm_infra_postgres::ids::to_uuid;
@@ -200,7 +201,6 @@ async fn visible_runs(env: &Env, caller: &Principal) -> BTreeSet<WorkflowRunId> 
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_run_records_its_owner_team_and_payload() {
     bounded(async {
         let env = env("workflow_create").await;
@@ -274,7 +274,6 @@ async fn a_run_records_its_owner_team_and_payload() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn concurrent_event_inserts_get_dense_monotonic_sequences_without_409() {
     bounded(async {
         let env = env("workflow_sequences").await;
@@ -327,7 +326,6 @@ async fn concurrent_event_inserts_get_dense_monotonic_sequences_without_409() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn event_kinds_drive_status_as_mapped_and_completed_is_patch_only() {
     bounded(async {
         let env = env("workflow_status").await;
@@ -391,7 +389,6 @@ async fn event_kinds_drive_status_as_mapped_and_completed_is_patch_only() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn event_insert_and_status_update_are_one_transaction() {
     bounded(async {
         let env = env("workflow_atomic").await;
@@ -442,7 +439,6 @@ async fn event_insert_and_status_update_are_one_transaction() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn writing_needs_the_workflows_write_scope_and_an_administrator_or_service_account() {
     bounded(async {
         let env = env("workflow_write_gate").await;
@@ -535,7 +531,6 @@ async fn writing_needs_the_workflows_write_scope_and_an_administrator_or_service
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn reads_are_scoped_to_principal_then_team_admin_then_platform_viewer() {
     bounded(async {
         let env = env("workflow_reads").await;
@@ -672,7 +667,6 @@ async fn reads_are_scoped_to_principal_then_team_admin_then_platform_viewer() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn foreign_run_is_404() {
     bounded(async {
         let env = env("workflow_foreign").await;
@@ -731,7 +725,6 @@ async fn foreign_run_is_404() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn key_rotation_keeps_run_access() {
     bounded(async {
         let env = env("workflow_rotation").await;
@@ -772,7 +765,6 @@ async fn key_rotation_keeps_run_access() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn limits_are_enforced_and_runs_filter_by_type_and_status_newest_first() {
     bounded(async {
         let env = env("workflow_limits").await;
@@ -881,7 +873,6 @@ async fn limits_are_enforced_and_runs_filter_by_type_and_status_newest_first() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn names_and_payload_sizes_are_bounded_and_nothing_is_stored_when_refused() {
     bounded(async {
         let env = env("workflow_bounds").await;
@@ -966,6 +957,392 @@ async fn names_and_payload_sizes_are_bounded_and_nothing_is_stored_when_refused(
         assert_eq!(
             (reply.sequence, reply.session_id, reply.role),
             (2, Some("s-1".to_owned()), "assistant".to_owned())
+        );
+        env.rig.close().await;
+    })
+    .await;
+}
+
+fn actor(caller: Caller, grants: Vec<RoleGrant>) -> Actor {
+    Actor {
+        subject: Subject { caller, grants },
+        audit_id: "workflows-test".to_owned(),
+    }
+}
+
+fn session(user: UserId, grants: Vec<RoleGrant>) -> Actor {
+    actor(Caller::Session { user }, grants)
+}
+
+async fn admin_visible(
+    env: &Env,
+    reader: &Actor,
+) -> Result<BTreeSet<WorkflowRunId>, WorkflowError> {
+    let runs = env.svc.read_runs(reader, runs_query()).await?;
+    Ok(runs.into_iter().map(|run| run.id).collect())
+}
+
+#[tokio::test]
+async fn management_reads_cover_exactly_the_visible_scope_of_the_workflows_resource() {
+    bounded(async {
+        let env = env("workflow_admin_scope").await;
+        let org_a = env.owner.org;
+        let team_a = env.owner.team;
+        let team_b = add_team(&env, org_a, "workflow-team-b").await;
+        let org_c = add_org(&env, "workflow-org-c").await;
+        let team_c = add_team(&env, org_c, "workflow-team-c").await;
+
+        let writer = org_admin(&env);
+        let writer_user = writer.user.unwrap();
+        let run_a1 = new_run(&env, &writer, "triage").await;
+        let run_a2 = new_run(&env, &writer, "other").await;
+        let account = service_account(&env, team_b);
+        let run_b = new_run(&env, &account, "triage").await;
+        let foreign = in_org(&account, org_c, team_c);
+        let run_c = new_run(&env, &foreign, "triage").await;
+        env.svc
+            .append_event(&writer, run_a1, event("step.started"))
+            .await
+            .unwrap();
+        env.svc
+            .append_message(&writer, run_a1, message("user", "hello"))
+            .await
+            .unwrap();
+
+        let everyone = BTreeSet::from([run_a1, run_a2, run_b, run_c]);
+        for (role, scope) in [
+            (Role::PlatformViewer, RoleScope::Platform),
+            (Role::PlatformAdmin, RoleScope::Platform),
+        ] {
+            let reader = session(UserId::new(Ulid::new()), vec![grant(role, scope)]);
+            assert_eq!(
+                admin_visible(&env, &reader).await,
+                Ok(everyone.clone()),
+                "{role:?}"
+            );
+        }
+
+        let org_reader = session(
+            UserId::new(Ulid::new()),
+            vec![grant(Role::OrgAdmin, RoleScope::Org(org_a))],
+        );
+        assert_eq!(
+            admin_visible(&env, &org_reader).await,
+            Ok(BTreeSet::from([run_a1, run_a2, run_b]))
+        );
+
+        let team_reader = session(
+            UserId::new(Ulid::new()),
+            vec![grant(Role::TeamAdmin, RoleScope::Team(team_b))],
+        );
+        assert_eq!(
+            admin_visible(&env, &team_reader).await,
+            Ok(BTreeSet::from([run_b]))
+        );
+        let team_and_own = session(
+            writer_user,
+            vec![grant(Role::TeamAdmin, RoleScope::Team(team_b))],
+        );
+        assert_eq!(
+            admin_visible(&env, &team_and_own).await,
+            Ok(BTreeSet::from([run_b])),
+            "a team administrator reads its team's runs, not the runs it owns in another team"
+        );
+
+        let owner_member = session(
+            writer_user,
+            vec![grant(Role::Member, RoleScope::Team(team_a))],
+        );
+        assert_eq!(
+            admin_visible(&env, &owner_member).await,
+            Ok(BTreeSet::from([run_a1, run_a2]))
+        );
+        let other_member = session(
+            UserId::new(Ulid::new()),
+            vec![grant(Role::Member, RoleScope::Team(team_a))],
+        );
+        assert_eq!(
+            admin_visible(&env, &other_member).await,
+            Ok(BTreeSet::new())
+        );
+
+        for (role, scope) in [
+            (Role::Viewer, RoleScope::Team(team_a)),
+            (Role::BillingAdmin, RoleScope::Platform),
+        ] {
+            let reader = session(UserId::new(Ulid::new()), vec![grant(role, scope)]);
+            assert_eq!(
+                admin_visible(&env, &reader).await,
+                Err(WorkflowError::Forbidden),
+                "{role:?}"
+            );
+            assert_eq!(
+                env.svc.read_run(&reader, run_a1).await.map(|d| d.run.id),
+                Err(WorkflowError::Forbidden),
+                "{role:?} gets 403, not a 404 that tells it nothing"
+            );
+        }
+        let roleless = session(UserId::new(Ulid::new()), Vec::new());
+        assert_eq!(
+            admin_visible(&env, &roleless).await,
+            Err(WorkflowError::Forbidden)
+        );
+        env.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn management_reads_of_an_invisible_run_are_not_found_and_keys_need_the_read_scope() {
+    bounded(async {
+        let env = env("workflow_admin_hidden").await;
+        let org_a = env.owner.org;
+        let org_c = add_org(&env, "workflow-org-hidden").await;
+        let team_c = add_team(&env, org_c, "workflow-team-hidden").await;
+        let writer = org_admin(&env);
+        let run_a = new_run(&env, &writer, "triage").await;
+        let foreign_account = in_org(&service_account(&env, env.owner.team), org_c, team_c);
+        let run_c = new_run(&env, &foreign_account, "triage").await;
+        env.svc
+            .append_event(&foreign_account, run_c, event("step.started"))
+            .await
+            .unwrap();
+
+        let org_reader = session(
+            UserId::new(Ulid::new()),
+            vec![grant(Role::OrgAdmin, RoleScope::Org(org_a))],
+        );
+        assert_eq!(
+            env.svc.read_run(&org_reader, run_c).await.map(|d| d.run.id),
+            Err(WorkflowError::NotFound)
+        );
+        assert_eq!(
+            env.svc
+                .read_events(&org_reader, run_c, 10)
+                .await
+                .map(|e| e.len()),
+            Err(WorkflowError::NotFound)
+        );
+        assert_eq!(
+            env.svc
+                .read_messages(&org_reader, run_c, 10)
+                .await
+                .map(|m| m.len()),
+            Err(WorkflowError::NotFound)
+        );
+        let detail = env.svc.read_run(&org_reader, run_a).await.unwrap();
+        assert_eq!(detail.run.id, run_a);
+
+        let grants = vec![grant(Role::PlatformAdmin, RoleScope::Platform)];
+        let key = |scopes: &[KeyScope]| {
+            actor(
+                Caller::Key {
+                    key: ApiKeyId::new(Ulid::new()),
+                    scopes: scopes.iter().copied().collect(),
+                    owner_user: None,
+                },
+                grants.clone(),
+            )
+        };
+        assert_eq!(
+            admin_visible(&env, &key(&[KeyScope::Inference, KeyScope::WorkflowsWrite])).await,
+            Ok(BTreeSet::new()),
+            "a key without admin:read reads only the runs recorded under itself, whatever roles it carries"
+        );
+        assert_eq!(
+            admin_visible(&env, &key(&[KeyScope::AdminRead])).await,
+            Ok(BTreeSet::from([run_a, run_c]))
+        );
+        env.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn management_reads_filter_by_type_and_status_and_bound_every_limit() {
+    bounded(async {
+        let env = env("workflow_admin_filters").await;
+        let writer = org_admin(&env);
+        let triage = new_run(&env, &writer, "triage").await;
+        let other = new_run(&env, &writer, "other").await;
+        env.svc
+            .append_event(&writer, other, event("step.failed"))
+            .await
+            .unwrap();
+        let reader = session(
+            UserId::new(Ulid::new()),
+            vec![grant(Role::PlatformViewer, RoleScope::Platform)],
+        );
+        let ask = |workflow_type: Option<&str>, statuses: &[&str], limit: u64| RunListQuery {
+            workflow_type: workflow_type.map(str::to_owned),
+            statuses: statuses.iter().map(|status| (*status).to_owned()).collect(),
+            limit,
+        };
+        let ids = |runs: Vec<litellm_app::platform::workflows::WorkflowRun>| {
+            runs.into_iter().map(|run| run.id).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(env
+                .svc
+                .read_runs(&reader, ask(Some("triage"), &[], 50))
+                .await
+                .unwrap()),
+            [triage]
+        );
+        assert_eq!(
+            ids(env
+                .svc
+                .read_runs(&reader, ask(None, &["failed", "nonsense"], 50))
+                .await
+                .unwrap()),
+            [other]
+        );
+        assert_eq!(
+            ids(env.svc.read_runs(&reader, ask(None, &[], 1)).await.unwrap()),
+            [other],
+            "newest first"
+        );
+        for limit in [0, 251] {
+            assert_eq!(
+                env.svc
+                    .read_runs(&reader, ask(None, &[], limit))
+                    .await
+                    .map(|r| r.len()),
+                Err(WorkflowError::InvalidLimit)
+            );
+        }
+        assert_eq!(
+            env.svc
+                .read_events(&reader, triage, 501)
+                .await
+                .map(|e| e.len()),
+            Err(WorkflowError::InvalidLimit)
+        );
+        assert_eq!(
+            env.svc
+                .read_messages(&reader, triage, 0)
+                .await
+                .map(|m| m.len()),
+            Err(WorkflowError::InvalidLimit)
+        );
+        assert_eq!(
+            env.svc
+                .read_events(&reader, other, 500)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        env.rig.close().await;
+    })
+    .await;
+}
+
+/// A run row written directly, so that a caller that cannot write through the service can own one.
+async fn raw_run(env: &Env, team: TeamId, owner: &str) -> WorkflowRunId {
+    let id = WorkflowRunId::new(Ulid::new());
+    sqlx::query!(
+        "INSERT INTO workflow_runs (id, org_id, team_id, owner_principal, session_id, workflow_type)
+         VALUES ($1, $2, $3, $4, $5, 'raw')",
+        to_uuid(id.ulid()),
+        to_uuid(env.owner.org.ulid()),
+        to_uuid(team.ulid()),
+        owner,
+        format!("wfs_{}", Ulid::new())
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    id
+}
+
+#[tokio::test]
+async fn own_object_reads_are_limited_to_the_teams_whose_grants_allow_them() {
+    bounded(async {
+        let env = env("workflow_admin_own_teams").await;
+        let team_a = env.owner.team;
+        let team_b = add_team(&env, env.owner.org, "workflow-own-b").await;
+        let me = UserId::new(Ulid::new());
+        let mine = format!("user:{me}");
+        let own_a = raw_run(&env, team_a, &mine).await;
+        let own_b = raw_run(&env, team_b, &mine).await;
+        let other_a = raw_run(&env, team_a, "user:someone-else").await;
+        let other_b = raw_run(&env, team_b, "user:someone-else").await;
+
+        // A member of team A: its own run in team A, not its own run in team B, no one else's.
+        let member = session(me, vec![grant(Role::Member, RoleScope::Team(team_a))]);
+        assert_eq!(
+            admin_visible(&env, &member).await,
+            Ok(BTreeSet::from([own_a]))
+        );
+        for hidden in [own_b, other_a, other_b] {
+            assert_eq!(
+                env.svc.read_run(&member, hidden).await.map(|d| d.run.id),
+                Err(WorkflowError::NotFound)
+            );
+            assert_eq!(
+                env.svc
+                    .read_events(&member, hidden, 10)
+                    .await
+                    .map(|e| e.len()),
+                Err(WorkflowError::NotFound)
+            );
+        }
+        assert_eq!(
+            env.svc.read_run(&member, own_a).await.unwrap().run.id,
+            own_a
+        );
+
+        // A team admin of team B: all runs of team B, not its own run in team A.
+        let admin = session(me, vec![grant(Role::TeamAdmin, RoleScope::Team(team_b))]);
+        assert_eq!(
+            admin_visible(&env, &admin).await,
+            Ok(BTreeSet::from([own_b, other_b]))
+        );
+        assert_eq!(
+            env.svc.read_run(&admin, own_a).await.map(|d| d.run.id),
+            Err(WorkflowError::NotFound)
+        );
+
+        // Member of A and team admin of B together: A's own runs and all of B's.
+        let both = session(
+            me,
+            vec![
+                grant(Role::Member, RoleScope::Team(team_a)),
+                grant(Role::TeamAdmin, RoleScope::Team(team_b)),
+            ],
+        );
+        assert_eq!(
+            admin_visible(&env, &both).await,
+            Ok(BTreeSet::from([own_a, own_b, other_b]))
+        );
+
+        // A viewer holds no read of workflows: nothing, and not a derived own-object read.
+        let viewer = session(me, vec![grant(Role::Viewer, RoleScope::Team(team_a))]);
+        assert_eq!(
+            admin_visible(&env, &viewer).await,
+            Err(WorkflowError::Forbidden)
+        );
+        assert_eq!(
+            env.svc.read_run(&viewer, own_a).await.map(|d| d.run.id),
+            Err(WorkflowError::Forbidden)
+        );
+
+        // A key without admin:read sees only runs recorded under that key's own principal.
+        let key = ApiKeyId::new(Ulid::new());
+        let keyed = raw_run(&env, team_a, &format!("key:{key}")).await;
+        let key_actor = actor(
+            Caller::Key {
+                key,
+                scopes: BTreeSet::from([KeyScope::Inference]),
+                owner_user: Some(me),
+            },
+            vec![grant(Role::Member, RoleScope::Team(team_a))],
+        );
+        assert_eq!(
+            admin_visible(&env, &key_actor).await,
+            Ok(BTreeSet::from([keyed])),
+            "not the owner's own runs, only the key's"
         );
         env.rig.close().await;
     })

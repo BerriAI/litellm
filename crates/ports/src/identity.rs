@@ -84,6 +84,9 @@ pub struct ProviderRow {
     pub jit_enabled: bool,
     pub created_by_role: Option<Role>,
     pub version: u64,
+    /// When an administrator last forced a refresh of the provider's JWK Set: a copy fetched
+    /// before it is not used, on any instance.
+    pub jwks_refreshed_at: Option<Timestamp>,
 }
 
 impl ProviderRow {
@@ -188,6 +191,9 @@ pub struct CredentialRef {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MappedKey {
     pub org: OrgId,
+    pub team: TeamId,
+    /// The key can be used now: active or rotating, and not past its expiry.
+    pub active: bool,
     pub owner_user: Option<UserId>,
     pub held: Vec<(RoleGrant, Option<OrgId>)>,
 }
@@ -232,6 +238,16 @@ pub trait IdentityRepo: Send + Sync {
         &self,
         audit: &AuditEntry,
         id: IdentityProviderId,
+    ) -> impl Future<Output = Result<(), IdentityRepoError>> + Send;
+
+    /// Records that an administrator refreshed the JWK Set of the provider at `at` and bumps the
+    /// configuration revision of its scope, so every instance reloads the provider and drops the
+    /// copies of its JWK Set fetched before `at`.
+    fn mark_jwks_refreshed(
+        &self,
+        audit: &AuditEntry,
+        id: IdentityProviderId,
+        at: Timestamp,
     ) -> impl Future<Output = Result<(), IdentityRepoError>> + Send;
 
     /// The providers of `owner`, or of every scope for `None`.
@@ -304,11 +320,14 @@ pub trait IdentityRepo: Send + Sync {
         &self,
     ) -> impl Future<Output = Result<(AuthSettings, u64), IdentityRepoError>> + Send;
 
+    /// `confirmed_lockout`: the change took the caller's own address out of an allowlist and the
+    /// caller confirmed it; it is recorded in the audit details as `confirmed_lockout`.
     fn update_auth_settings(
         &self,
         audit: &AuditEntry,
         expected_version: u64,
         settings: &AuthSettings,
+        confirmed_lockout: bool,
     ) -> impl Future<Output = Result<u64, IdentityRepoError>> + Send;
 
     fn get_auth_policy(
@@ -684,6 +703,9 @@ pub trait IdentityAlerts: Send + Sync {
     ) -> impl Future<Output = Result<(), IdentityRepoError>> + Send;
 }
 
+/// A user's role grants, each with the organization of its membership (`None` for a platform role).
+pub type HeldRoles = Vec<(RoleGrant, Option<OrgId>)>;
+
 pub trait LoginRepo: Send + Sync {
     /// The stored PHC string of a live user; `None` for an unknown user or one without a local
     /// password.
@@ -722,6 +744,14 @@ pub trait LoginRepo: Send + Sync {
         &self,
         user: UserId,
     ) -> impl Future<Output = Result<Option<SessionSubject>, IdentityRepoError>> + Send;
+
+    /// Every role row of a live user with the organization of its membership (`None` for a
+    /// platform role), as `authz::owner_reach` takes them; `None` when the user does not exist or
+    /// was deleted.
+    fn held_roles(
+        &self,
+        user: UserId,
+    ) -> impl Future<Output = Result<Option<HeldRoles>, IdentityRepoError>> + Send;
 
     /// The facts `decide_login` needs: the user `(provider, subject)` is linked to, the
     /// organization that verified the e-mail's domain, and what the provider granted so far. Never matches a user by e-mail.
@@ -766,6 +796,9 @@ pub enum DomainError {
     Invalid,
     #[error("not found")]
     NotFound,
+    /// The claim is no longer in the status an action was authorized against.
+    #[error("the claim changed status")]
+    StatusChanged,
     #[error(transparent)]
     Fenced(JobError),
     #[error("persistence failed: {0}")]
@@ -874,11 +907,14 @@ pub trait DomainRepo: Send + Sync {
         id: EmailDomainClaimId,
     ) -> impl Future<Output = Result<bool, DomainError>> + Send;
 
-    /// `NotFound` for a claim that is already revoked.
+    /// Revokes a claim only while it is still in `judged`, the status the caller's right to revoke
+    /// was decided on; a claim that has moved on (a verification committed in between) is
+    /// `StatusChanged` and stays as it is.
     fn revoke(
         &self,
         audit: &AuditEntry,
         id: EmailDomainClaimId,
+        judged: ClaimStatus,
     ) -> impl Future<Output = Result<(), DomainError>> + Send;
 }
 
@@ -1439,8 +1475,63 @@ pub enum ClaimError {
     Persistence(String),
 }
 
+/// An existing account accepting an invitation addressed to it (plan P10 Task 15).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExistingAcceptance {
+    pub invitation: InvitationId,
+    pub user: UserId,
+    pub membership: MembershipId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AcceptError {
+    /// Missing, accepted, revoked or expired, or its organization or team is gone: one answer
+    /// for all of them, so the caller learns nothing about which.
+    #[error("the invitation cannot be accepted")]
+    NotAcceptable,
+    /// The account already holds this membership; the invitation stays pending.
+    #[error("the account is already a member")]
+    AlreadyMember,
+    #[error("persistence failed: {0}")]
+    Persistence(String),
+}
+
+/// Why a link token is replaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenRotation {
+    /// An administrator re-sent the invitation.
+    Resend,
+    /// The new link could not be delivered: the previous token is put back.
+    UndoResend,
+}
+
 /// Invitations (design §8.23.23): every write is one transaction with its audit row.
 pub trait InvitationRepo: Send + Sync {
+    /// One transaction: while the invitation is neither accepted, revoked nor expired at `now`
+    /// and its organization and team are live, and `a.user` is not yet a member there, marks it
+    /// accepted, grants the invited membership, bumps the organization's revision and audits
+    /// `invitation.accept_existing`. No user is created or changed. Of any number of concurrent
+    /// acceptances of one invitation exactly one succeeds.
+    fn accept_existing(
+        &self,
+        audit: &AuditEntry,
+        now: Timestamp,
+        a: &ExistingAcceptance,
+    ) -> impl Future<Output = Result<(), AcceptError>> + Send;
+
+    /// Replaces the link token hash of a pending invitation by `new`, so the old link stops
+    /// working at once, and returns the hash it replaced. With `expect`, only a pending invitation
+    /// whose current hash is `expect` is changed (`NotFound` otherwise), so an undo never
+    /// overwrites a later rotation.
+    fn rotate_token(
+        &self,
+        audit: &AuditEntry,
+        id: InvitationId,
+        expect: Option<&[u8; 32]>,
+        new: &[u8; 32],
+        why: TokenRotation,
+    ) -> impl Future<Output = Result<[u8; 32], IdentityRepoError>> + Send;
+
     /// Creates the invitation. Neither the address nor any account is looked at.
     fn create(
         &self,

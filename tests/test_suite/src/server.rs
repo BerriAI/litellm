@@ -114,9 +114,19 @@ impl ServerProcess {
         args: &[&str],
         env: &[(&str, &str)],
     ) -> Result<ServerProcess, SupportError> {
-        let binary = binary_path()?;
+        ServerProcess::spawn_binary(&binary_path()?, case, config_toml, args, env)
+    }
+
+    /// As [`ServerProcess::spawn`], with a given server binary (a previous release for rollback
+    /// drills; no freshness check is made).
+    pub fn spawn_binary(
+        binary: &Path,
+        case: &str,
+        config_toml: &str,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> Result<ServerProcess, SupportError> {
         let config_path = dist_dir(case)?.join(CONFIG_FILE);
-        let port = free_port()?;
         let mut config: toml::Table = toml::from_str(config_toml)
             .map_err(|e| SupportError::Fixture(format!("server config: {e}")))?;
         let server = config
@@ -124,6 +134,17 @@ impl ServerProcess {
             .or_insert_with(|| toml::Value::Table(toml::Table::new()));
         let toml::Value::Table(server) = server else {
             return Err(SupportError::Fixture("`server` is not a table".to_owned()));
+        };
+        // A test whose config names the server's own address (`server.public_base_url` of an
+        // authorization server) fixes the port itself; any other gets a free one.
+        let port = match server
+            .get("listen")
+            .and_then(toml::Value::as_str)
+            .and_then(|listen| listen.rsplit(':').next())
+            .and_then(|port| port.parse().ok())
+        {
+            Some(port) => port,
+            None => free_port()?,
         };
         server.insert(
             "listen".to_owned(),
@@ -268,6 +289,14 @@ impl ServerProcess {
         get_on(self.port, path, &[]).await
     }
 
+    /// `GET <path>` over a fresh connection: status code, the response head (status line and
+    /// header lines, one per line) and body.
+    pub async fn get_with_head(&self, path: &str) -> Result<(u16, String, String), SupportError> {
+        tokio::time::timeout(REQUEST_TIMEOUT, http_get_head(self.port, path, &[]))
+            .await
+            .map_err(|_| SupportError::Timeout(format!("GET {path} timed out")))?
+    }
+
     /// `GET <path>` on the metrics port, with the given request headers.
     pub async fn get_metrics(
         &self,
@@ -289,6 +318,18 @@ impl ServerProcess {
                 "kill -TERM failed: {status}"
             )))
         }
+    }
+
+    /// Sends `SIGKILL` to this child only and reaps it: the process dies without running any
+    /// shutdown step, as in a crash or an OOM kill.
+    pub fn sigkill(&mut self) -> Result<ExitStatus, SupportError> {
+        self.child.kill()?;
+        Ok(self.child.wait()?)
+    }
+
+    /// The process id of this child.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
     }
 
     /// Waits up to `timeout` for the child to exit.
@@ -360,6 +401,17 @@ async fn http_get(
     path: &str,
     headers: &[(&str, &str)],
 ) -> Result<(u16, String), SupportError> {
+    http_get_head(port, path, headers)
+        .await
+        .map(|(status, _, body)| (status, body))
+}
+
+/// Like [`http_get`], with the response head (status line and header lines) as well.
+async fn http_get_head(
+    port: u16,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> Result<(u16, String, String), SupportError> {
     let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
     let extra: String = headers
         .iter()
@@ -379,7 +431,7 @@ async fn http_get(
         .nth(1)
         .and_then(|code| code.parse::<u16>().ok())
         .ok_or_else(|| SupportError::Command(format!("malformed status line for GET {path}")))?;
-    Ok((status, body.to_owned()))
+    Ok((status, head.to_owned(), body.to_owned()))
 }
 
 /// Writes `text` to `path` through a temporary file and a rename, so a polling reader never
@@ -391,4 +443,100 @@ pub fn replace_file(path: &Path, text: &str) -> Result<(), SupportError> {
     file.sync_all()?;
     std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+/// Several `litellm-server` children that share one configuration, environment, database and
+/// Redis namespace, each started in a directory of its own (`<case>_<n>`). A member is only ever
+/// signalled through its own [`ServerProcess`], so a test kills nothing but the children it
+/// started. Declare the group after the `TestDb` it uses.
+#[derive(Debug)]
+pub struct ServerGroup {
+    case: String,
+    config_toml: String,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+    members: Vec<ServerProcess>,
+}
+
+impl ServerGroup {
+    /// Starts `count` members with the same `config_toml`, `args` and exactly `env`.
+    pub fn start(
+        case: &str,
+        count: usize,
+        config_toml: &str,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> Result<ServerGroup, SupportError> {
+        let mut group = ServerGroup {
+            case: case.to_owned(),
+            config_toml: config_toml.to_owned(),
+            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            env: env
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect(),
+            members: Vec::with_capacity(count),
+        };
+        for _ in 0..count {
+            group.add_member()?;
+        }
+        Ok(group)
+    }
+
+    /// Starts one more member (for example the replacement of a restarted one) and returns its
+    /// index.
+    pub fn add_member(&mut self) -> Result<usize, SupportError> {
+        let index = self.members.len();
+        let args: Vec<&str> = self.args.iter().map(String::as_str).collect();
+        let env: Vec<(&str, &str)> = self
+            .env
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect();
+        let member = ServerProcess::spawn(
+            &format!("{}_{index}", self.case),
+            &self.config_toml,
+            &args,
+            &env,
+        )?;
+        self.members.push(member);
+        Ok(index)
+    }
+
+    /// The number of members started so far, killed ones included.
+    pub fn len(&self) -> usize {
+        self.members.len()
+    }
+
+    /// Whether no member was started.
+    pub fn is_empty(&self) -> bool {
+        self.members.is_empty()
+    }
+
+    /// The member at `index`.
+    pub fn member(&self, index: usize) -> Result<&ServerProcess, SupportError> {
+        self.members
+            .get(index)
+            .ok_or_else(|| SupportError::Fixture(format!("no server member {index}")))
+    }
+
+    /// The member at `index`, for the calls that need `&mut` (`sigkill`, `wait_exit`).
+    pub fn member_mut(&mut self, index: usize) -> Result<&mut ServerProcess, SupportError> {
+        self.members
+            .get_mut(index)
+            .ok_or_else(|| SupportError::Fixture(format!("no server member {index}")))
+    }
+
+    /// Waits until the member at `index` answers `/health/ready`.
+    pub async fn wait_ready(&self, index: usize, timeout: Duration) -> Result<(), SupportError> {
+        self.member(index)?.wait_ready(timeout).await
+    }
+
+    /// Waits until every member answers `/health/ready`.
+    pub async fn wait_all_ready(&self, timeout: Duration) -> Result<(), SupportError> {
+        for member in &self.members {
+            member.wait_ready(timeout).await?;
+        }
+        Ok(())
+    }
 }

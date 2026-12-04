@@ -1,0 +1,46 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT decision, verified_amount, evidence, actor_user_id,\n                      to_char(created_at AT TIME ZONE 'UTC',\n                              'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS \"created_at!\"\n                 FROM billing_resolutions WHERE operation_id = $1\n                ORDER BY created_at DESC, id DESC LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "decision",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "verified_amount",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 2,
+        "name": "evidence",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 3,
+        "name": "actor_user_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 4,
+        "name": "created_at!",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "ed05acf34f5602f098bbfb06b2362d5a19513aabf53359c5a437220452cf0f11"
+}

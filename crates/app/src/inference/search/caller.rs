@@ -2,6 +2,7 @@
 //! the admission of the billed queries and the call to the provider that serves the tool. The
 //! call is judged by the tool, not by a model group, so it never enters the model pipeline.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::sync::Arc;
@@ -19,7 +20,9 @@ use litellm_domain::ids::{DeploymentId, ModelGroupId, RequestId};
 use litellm_domain::money::Quantity;
 use litellm_domain::ratelimit::InputTokens;
 use litellm_domain::resource::{ResourceRef, TargetRef};
+use litellm_domain::router::error_class::UpstreamErrorClass;
 use litellm_domain::router::policy::{DeploymentParams, Endpoint};
+use litellm_domain::router::retry::{RetryPolicy, next_delay};
 use litellm_domain::router::timeouts::Timeouts;
 use litellm_domain::usage::detail::{EndpointFamily, UsageDetail};
 use litellm_domain::usage::{ServiceUnit, Usage, UsageSource};
@@ -29,7 +32,10 @@ use litellm_ports::config::DeploymentRow;
 use litellm_ports::platform::{AgentScope, SearchToolRepo, StoredSearchTool};
 use litellm_ports::provider::{
     Call, ClientHeaders, DeploymentView, PriceLookup, ProviderId, ProviderRegistry,
+    ResolvedCredentials, UpstreamError, within_request,
 };
+use litellm_ports::search::SearchProvider;
+use litellm_ports::telemetry::ShapeLabel;
 use litellm_protocol::search::{Request, Response};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -57,7 +63,11 @@ const OVERRIDE_FIELDS: [&str; 3] = ["search_provider", "api_key", "api_base"];
 const PROSE_FIELDS: [&str; 2] = ["query", "search_domain_filter"];
 const API_BASE: &str = "api_base";
 
+/// The jitter factor of a retry delay (1.0): the backoff as the policy states it.
+const NO_JITTER_PERMILLE: u16 = 1000;
+
 pub const SEARCH_SHAPE: AdmissionShape = AdmissionShape {
+    name: ShapeLabel::Search,
     counts_rpm: true,
     counts_tpm: false,
     counts_concurrency: true,
@@ -90,6 +100,8 @@ pub struct SearchCallParts<R, G> {
     pub clock: Arc<dyn Clock>,
     pub tasks: TaskTracker,
     pub cfg: SearchCallConfig,
+    /// The retry counts and backoff the router uses; a search retries within them (§8.23.9).
+    pub retry: RetryPolicy,
 }
 
 pub struct SearchRequest {
@@ -107,6 +119,22 @@ pub struct SearchReply {
 impl std::fmt::Debug for SearchReply {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SearchReply").finish_non_exhaustive()
+    }
+}
+
+/// How one tool's attempt failed: the error the caller gets if no fallback follows, and whether
+/// the failure was an upstream one the provider provably did not bill.
+struct Failed {
+    error: AppError,
+    unbilled_upstream: bool,
+}
+
+impl From<AppError> for Failed {
+    fn from(error: AppError) -> Failed {
+        Failed {
+            error,
+            unbilled_upstream: false,
+        }
     }
 }
 
@@ -212,10 +240,11 @@ pub(super) fn priced(
         ))
     };
     let entry = prices
-        .model(
+        .model_at(
             version,
             &ProviderId(tool.provider.clone()),
             SEARCH_PRICE_MODEL,
+            at,
         )
         .ok_or_else(|| unpriced("price_missing"))?;
     let ctx = PricingContext {
@@ -262,6 +291,9 @@ pub(super) fn deployment_of(tool: &StoredSearchTool, base_url: Url) -> Deploymen
         tpm: None,
         ptu_count: None,
         cost_per_ptu_per_hour: None,
+        subscription_account: None,
+
+        lar1_type: None,
     }
 }
 
@@ -308,7 +340,12 @@ impl<R: SearchToolRepo + 'static, G: IdGen + 'static> SearchCaller<R, G> {
             .map_err(tool_error)
     }
 
-    fn plan(&self, tool: &StoredSearchTool, key: OperationKey, bound: UpperBound) -> CallPlan {
+    fn plan(
+        &self,
+        tool: &StoredSearchTool,
+        key: OperationKey,
+        (bound, priced_at): (UpperBound, jiff::Timestamp),
+    ) -> CallPlan {
         CallPlan {
             captured_model: None,
             admit_effects: Vec::new(),
@@ -339,6 +376,7 @@ impl<R: SearchToolRepo + 'static, G: IdGen + 'static> SearchCaller<R, G> {
                 contract: SettlementContract::Metered,
                 charge: ChargePolicy::Billable,
                 bound,
+                priced_at,
             }],
         }
     }
@@ -366,40 +404,126 @@ impl<R: SearchToolRepo + 'static, G: IdGen + 'static> SearchCaller<R, G> {
             }
         };
         check(&request)?;
-        let tool = self.tool_for(principal, &name).await?;
+        let primary = self.tool_for(principal, &name).await?;
+        let mut tried = vec![primary.id];
+        let mut fallbacks = self.fallbacks_of(&primary).iter();
+        let mut tool = primary.clone();
+        let mut attempt_index = 0_u16;
+        loop {
+            let failed = match self
+                .serve(
+                    principal,
+                    &tool,
+                    (request.clone(), request_id, attempt_index),
+                    cancel.clone(),
+                )
+                .await
+            {
+                Ok(reply) => return Ok(reply),
+                Err(failed) => failed,
+            };
+            if !failed.unbilled_upstream || cancel.is_cancelled() {
+                return Err(failed.error);
+            }
+            let Some(next) = self
+                .next_fallback(principal, &primary, &mut fallbacks, &tried)
+                .await?
+            else {
+                return Err(failed.error);
+            };
+            tracing::warn!(
+                event = "search_tool_fallback",
+                from = %tool.id,
+                to = %next.id,
+                attempt = attempt_index,
+            );
+            tried.push(next.id);
+            tool = next;
+            attempt_index = attempt_index.saturating_add(1);
+        }
+    }
+
+    /// The fallback names of `primary` when the list is within `[search] max_fallbacks`. A stored
+    /// list over the limit (the limit was lowered after the write) is not followed at all, so a
+    /// search never makes more upstream calls than the configuration allows.
+    fn fallbacks_of<'t>(&self, primary: &'t StoredSearchTool) -> &'t [String] {
+        if primary.fallbacks.len() > self.p.tools.max_fallbacks() {
+            tracing::error!(
+                event = "search_tool_fallbacks_over_limit",
+                tool = %primary.id,
+                listed = primary.fallbacks.len(),
+            );
+            return &[];
+        }
+        &primary.fallbacks
+    }
+
+    /// The next fallback the caller may use: a name the caller cannot see or is not allowed to
+    /// use, a tool of another owner than `primary` and a tool already tried are skipped, so the
+    /// caller learns nothing it would not learn by naming the tool itself.
+    async fn next_fallback(
+        &self,
+        principal: &Principal,
+        primary: &StoredSearchTool,
+        names: &mut std::slice::Iter<'_, String>,
+        tried: &[litellm_domain::ids::SearchToolId],
+    ) -> Result<Option<StoredSearchTool>, AppError> {
+        for name in names.by_ref() {
+            let found = match self.tool_for(principal, name).await {
+                Ok(found) => found,
+                Err(AppError::NotFound) => continue,
+                Err(error) => return Err(error),
+            };
+            if found.owner_org == primary.owner_org && !tried.contains(&found.id) {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
+    /// One tool's attempt: admitted, called and settled on its own. A failure says whether the
+    /// upstream provably did not bill it (the request never left, or the provider's contract
+    /// declares the status unbilled), the only failure after which a fallback is tried.
+    async fn serve(
+        &self,
+        principal: &Principal,
+        tool: &StoredSearchTool,
+        (request, request_id, attempt_index): (Request, RequestId, u16),
+        cancel: CancellationToken,
+    ) -> Result<SearchReply, Failed> {
         let port = self
             .p
             .providers
             .get(&ProviderId(tool.provider.clone()))
             .and_then(|ports| ports.families.search.clone())
             .ok_or_else(|| unavailable("search_tool_provider_not_serving"))?;
-        let Some(base_url) = api_base(&tool).or_else(|| port.default_base_url()) else {
-            return Err(unavailable("search_tool_without_base_url"));
+        let Some(base_url) = api_base(tool).or_else(|| port.default_base_url()) else {
+            return Err(unavailable("search_tool_without_base_url").into());
         };
-        let row = deployment_of(&tool, base_url.clone());
+        let row = deployment_of(tool, base_url.clone());
         if row.endpoint.validate(tool.owner_org.is_none()).is_err() {
-            return Err(unavailable("search_tool_base_refused"));
+            return Err(unavailable("search_tool_base_refused").into());
         }
         let version = price_version(&self.p.snapshot)?;
         let queries = request.query_count();
-        let (bound, pricing) = priced(
-            &*self.p.prices,
-            &tool,
-            &version,
-            queries,
-            self.p.clock.now(),
-        )?;
+        let priced_at = self.p.clock.now();
+        let (bound, pricing) = priced(&*self.p.prices, tool, &version, queries, priced_at)?;
         let key = OperationKey {
             request_id,
-            attempt_index: 0,
+            attempt_index,
             part_index: 0,
             slot: Slot::PRIMARY,
         };
         let mut ticket = self
             .p
             .admission
-            .admit(principal, SEARCH_SHAPE, self.plan(&tool, key, bound))
-            .await?;
+            .admit(
+                principal,
+                SEARCH_SHAPE,
+                self.plan(tool, key, (bound, priced_at)),
+            )
+            .await
+            .map_err(AppError::from)?;
         let op = ticket
             .operations()
             .iter()
@@ -408,18 +532,18 @@ impl<R: SearchToolRepo + 'static, G: IdGen + 'static> SearchCaller<R, G> {
             .ok_or(AppError::Internal("the search operation was not admitted"))?;
         if cancel.is_cancelled() {
             self.p.admission.abandon(ticket).await;
-            return Err(AppError::Cancelled);
+            return Err(AppError::Cancelled.into());
         }
         if let Err(error) = self.p.admission.dispatch(&mut ticket, &[key]).await {
             self.p.admission.abandon(ticket).await;
-            return Err(error.into());
+            return Err(AppError::from(error).into());
         }
         let headers = ticket.headers().clone();
         let credentials = match self.p.credentials.resolve(&row, None).await {
             Ok(credentials) => credentials,
             Err(error) => {
-                self.settle_unsent(ticket, &tool, op.id, &pricing).await;
-                return Err(error);
+                self.settle_unsent(ticket, tool, op.id, &pricing).await;
+                return Err(error.into());
             }
         };
         let p = Arc::clone(&self.p);
@@ -436,22 +560,22 @@ impl<R: SearchToolRepo + 'static, G: IdGen + 'static> SearchCaller<R, G> {
             let proven_zero: BTreeSet<u16> = port.proven_zero_statuses(&view);
             let span = tracing::Span::current();
             let started = std::time::Instant::now();
-            let attempt = Call {
-                request,
-                deployment: &view,
-                credentials: &credentials,
-                timeouts: Timeouts {
-                    total_non_stream: p.cfg.timeout,
-                    ..Timeouts::default()
+            let answer = search_with_retries(
+                &*port,
+                &*p,
+                SearchAttempt {
+                    request,
+                    request_id,
+                    view: &view,
+                    credentials: &credentials,
+                    span: &span,
+                    cancel: &cancel,
+                    started,
+                    proven_zero: &proven_zero,
+                    attempt_index,
                 },
-                request_budget: started + p.cfg.timeout,
-                cancel,
-                span: &span,
-                attempt_index: 0,
-                session_id: None,
-                client_headers: ClientHeaders::default(),
-            };
-            let answer = port.search(attempt).await;
+            )
+            .await;
             let detail = |usage: Usage| UsageDetail::Service {
                 family: EndpointFamily::Search,
                 target: TargetRef::SearchTool(tool_id),
@@ -482,7 +606,17 @@ impl<R: SearchToolRepo + 'static, G: IdGen + 'static> SearchCaller<R, G> {
                         detail(units_of(queries)),
                         &pricing.view(),
                     );
-                    (item, Err(AppError::Upstream(error)))
+                    let unbilled = !error.sent
+                        || error
+                            .status
+                            .is_some_and(|status| proven_zero.contains(&status));
+                    (
+                        item,
+                        Err(Failed {
+                            error: AppError::Upstream(error),
+                            unbilled_upstream: unbilled,
+                        }),
+                    )
                 }
             };
             let settle = match item {
@@ -543,6 +677,88 @@ impl<R: SearchToolRepo + 'static, G: IdGen + 'static> SearchCaller<R, G> {
                 self.p.admission.abandon(ticket).await;
             }
         }
+    }
+}
+
+/// What one search call needs besides the provider and the policy.
+struct SearchAttempt<'a> {
+    request: Request,
+    request_id: RequestId,
+    view: &'a DeploymentView<'a>,
+    credentials: &'a ResolvedCredentials,
+    span: &'a tracing::Span,
+    cancel: &'a CancellationToken,
+    started: std::time::Instant,
+    proven_zero: &'a BTreeSet<u16>,
+    /// The index of the first call: the fallback's own, so its retries follow it.
+    attempt_index: u16,
+}
+
+/// Calls the search provider, and calls it again after a failure that cost nothing: the request
+/// never left (`sent = false`) or the status is one the provider's contract declares as not
+/// billed. The class must have a retry left in the policy and the backoff must fit the call's
+/// timeout; `Auth` is not retried because the same tool and credential would fail again (the
+/// router retries it on another deployment, and a tool name has one). A failure that may have been
+/// charged ends the call, so one operation never pays for two upstream calls.
+async fn search_with_retries<R, G>(
+    port: &dyn SearchProvider,
+    p: &SearchCallParts<R, G>,
+    attempt: SearchAttempt<'_>,
+) -> Result<(Response, Usage), UpstreamError> {
+    let mut used: BTreeMap<UpstreamErrorClass, u32> = BTreeMap::new();
+    let mut attempt_index = attempt.attempt_index;
+    loop {
+        let call = Call {
+            request: attempt.request.clone(),
+            deployment: attempt.view,
+            credentials: attempt.credentials,
+            timeouts: Timeouts {
+                total_non_stream: p.cfg.timeout,
+                ..Timeouts::default()
+            },
+            request_budget: attempt.started + p.cfg.timeout,
+            cancel: attempt.cancel.clone(),
+            span: attempt.span,
+            attempt_index,
+            session_id: None,
+            client_headers: ClientHeaders::default(),
+        };
+        let error = match within_request(attempt.request_id, port.search(call)).await {
+            Ok(answer) => return Ok(answer),
+            Err(error) => error,
+        };
+        let free = !error.sent
+            || error
+                .status
+                .is_some_and(|s| attempt.proven_zero.contains(&s));
+        let delay = (free && error.class != UpstreamErrorClass::Auth)
+            .then(|| {
+                let class_used = used.entry(error.class).or_default();
+                next_delay(
+                    &p.retry,
+                    error.class,
+                    *class_used,
+                    error.retry_after,
+                    NO_JITTER_PERMILLE,
+                )
+                .inspect(|_| *class_used += 1)
+            })
+            .flatten()
+            .filter(|delay| attempt.started.elapsed() + *delay < p.cfg.timeout);
+        let Some(delay) = delay else {
+            return Err(error);
+        };
+        tracing::warn!(
+            event = "search_retry",
+            class = error.class.name(),
+            attempt = attempt_index,
+            delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX)
+        );
+        tokio::select! {
+            () = tokio::time::sleep(delay) => {}
+            () = attempt.cancel.cancelled() => return Err(error),
+        }
+        attempt_index = attempt_index.saturating_add(1);
     }
 }
 

@@ -61,7 +61,6 @@ fn body_of(request: &[u8]) -> Value {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn affinity_read_concurrent_with_admission() {
     bounded(async {
         let mut rig = Rig::open("inf_affinity", Setup::default()).await;
@@ -108,7 +107,6 @@ async fn affinity_read_concurrent_with_admission() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn wildcard_group_resolves_through_auth() {
     bounded(async {
         let mut rig = Rig::open("inf_wildcard", Setup::default()).await;
@@ -143,7 +141,6 @@ async fn wildcard_group_resolves_through_auth() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn litellm_object_never_reaches_upstream() {
     bounded(async {
         let mut rig = Rig::open("inf_litellm", Setup::default()).await;
@@ -187,7 +184,6 @@ async fn litellm_object_never_reaches_upstream() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn connection_refused_retries_then_falls_back() {
     bounded(async {
         let mut rig = Rig::open("inf_fallback", Setup::default()).await;
@@ -249,7 +245,6 @@ async fn connection_refused_retries_then_falls_back() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn budget_402_never_dispatches() {
     bounded(async {
         let mut rig = Rig::open(
@@ -291,7 +286,6 @@ async fn budget_402_never_dispatches() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn rate_limit_429_before_routing() {
     bounded(async {
         let mut rig = Rig::open(
@@ -342,7 +336,6 @@ async fn rate_limit_429_before_routing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn model_not_found_404() {
     bounded(async {
         let rig = Rig::open("inf_404", Setup::default()).await;
@@ -358,7 +351,6 @@ async fn model_not_found_404() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn wildcard_unpriced_hard_budget_rejected() {
     bounded(async {
         let mut rig = Rig::open(
@@ -402,7 +394,6 @@ async fn wildcard_unpriced_hard_budget_rejected() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn chat_max_tokens_above_capacity_is_tightened() {
     bounded(async {
         let mut rig = Rig::open("inf_tighten", Setup::default()).await;
@@ -464,7 +455,6 @@ async fn chat_max_tokens_above_capacity_is_tightened() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn priority_header_lowers_class_only() {
     bounded(async {
         let mut rig = Rig::open("inf_priority", Setup::default()).await;
@@ -522,7 +512,6 @@ async fn priority_header_lowers_class_only() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn client_disconnect_does_not_cancel_non_stream() {
     bounded(async {
         let mut rig = Rig::open("inf_disconnect", Setup::default()).await;
@@ -581,7 +570,6 @@ async fn client_disconnect_does_not_cancel_non_stream() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn cancelled_before_dispatch_abandons_the_call() {
     bounded(async {
         let mut rig = Rig::open("inf_cancel", Setup::default()).await;
@@ -609,7 +597,6 @@ async fn cancelled_before_dispatch_abandons_the_call() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn messages_and_completions_endpoints_reach_their_ports() {
     bounded(async {
         use litellm_app::inference::{CompletionsEndpoint, MessagesEndpoint};
@@ -706,7 +693,6 @@ async fn messages_and_completions_endpoints_reach_their_ports() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn wrapped_signature_is_unwrapped_and_pins_the_family() {
     bounded(async {
         use litellm_app::router::provenance::wrap;
@@ -764,7 +750,6 @@ async fn wrapped_signature_is_unwrapped_and_pins_the_family() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn pre_call_plugins_edit_and_reject_before_admission() {
     bounded(async {
         use super::rig::{Edit, binding};
@@ -815,7 +800,6 @@ async fn pre_call_plugins_edit_and_reject_before_admission() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn malformed_requests_fail_before_admission() {
     bounded(async {
         let mut rig = Rig::open("inf_malformed", Setup::default()).await;
@@ -856,7 +840,6 @@ async fn malformed_requests_fail_before_admission() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unknown_control_names_fold_into_one_metric_label() {
     bounded(async {
         let mut rig = Rig::open("inf_label", Setup::default()).await;
@@ -880,7 +863,6 @@ async fn unknown_control_names_fold_into_one_metric_label() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unboundable_calls_are_refused_by_a_tag_hard_budget() {
     bounded(async {
         let mut rig = Rig::open(
@@ -938,8 +920,7 @@ async fn unboundable_calls_are_refused_by_a_tag_hard_budget() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
-async fn a_smart_router_group_has_no_deployments_to_bound_so_the_call_is_refused() {
+async fn a_smart_router_group_is_unavailable_while_no_smart_routing_is_installed() {
     bounded(async {
         let mut rig = Rig::open("inf_smart_router_refused", Setup::default()).await;
         let router = rig.smart_router_group("auto").await;

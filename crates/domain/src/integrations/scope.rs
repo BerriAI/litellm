@@ -2,6 +2,7 @@
 
 use crate::ids::{ApiKeyId, OrgId, TeamId};
 use crate::integrations::event::IntegrationEvent;
+use crate::integrations::kind_gen::{IntegrationKind, ScopeLevel};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IntegrationScope {
@@ -36,5 +37,23 @@ pub fn delivers_to(
         (IntegrationScope::Key { org: want, key, .. }, Some(org)) => {
             *want == org && ev.key == Some(*key)
         }
+    }
+}
+
+impl IntegrationScope {
+    pub fn level(&self) -> ScopeLevel {
+        match self {
+            IntegrationScope::Global => ScopeLevel::Global,
+            IntegrationScope::Org(_) => ScopeLevel::Org,
+            IntegrationScope::Team { .. } => ScopeLevel::Team,
+            IntegrationScope::Key { .. } => ScopeLevel::Key,
+        }
+    }
+}
+
+impl IntegrationKind {
+    /// Whether the manifest lets a destination of this kind live at `scope`'s level.
+    pub fn allows_scope(self, scope: &IntegrationScope) -> bool {
+        self.scopes().contains(&scope.level())
     }
 }

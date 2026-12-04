@@ -142,12 +142,7 @@ pub fn unified_diff(path: &str, old: Option<&str>, new: Option<&str>) -> String 
     out
 }
 
-fn diff_for(
-    root: &Path,
-    path: &str,
-    kind: FileChangeKind,
-    before: &Contents,
-) -> Option<String> {
+fn diff_for(root: &Path, path: &str, kind: FileChangeKind, before: &Contents) -> Option<String> {
     let old_bytes = before.get(path);
     let old = old_bytes.and_then(|b| as_text(b));
     if kind == FileChangeKind::Deleted {

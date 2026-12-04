@@ -1,0 +1,18 @@
+# The routes the legacy gateway registers at runtime (design appendix A.2 "运行时注册路由（不计入总数）",
+# 11 rows; P0-R R1-c) and where they went. The documentation and root rows belong to P10 (plan
+# Task 7, ruling of 2026-12-03); the mounts, the metrics port and the configured passthrough
+# endpoints stay with the phase that owns them. Rows are `method`, `path` as the design table
+# spells them (the text before the first parenthesis), `disposition` and `detail`.
+rows = [
+  ["MOUNT", "/admin", "other_phase", "P7: the admin MCP mount; the design defines no route, semantics or authorization for it (plan P7 OD-8)"],
+  ["MOUNT", "/metrics", "other_phase", "P8: the Prometheus endpoint of the main port (api-http::ops)"],
+  ["MOUNT", "/metrics", "other_phase", "P1 and P8: the Prometheus endpoint of the separate metrics port (api-http::ops)"],
+  ["GET", "/health", "other_phase", "P1 and P8: the health route of the separate metrics port (api-http::ops)"],
+  ["GET", "/openapi.json", "route", "GET /admin/v1/openapi.json"],
+  ["GET", "/redoc", "route", "GET /redoc"],
+  ["GET", "/", "route", "GET / (302 to /ui)"],
+  ["GET", "/docs/oauth2-redirect", "not_applicable", "FastAPI framework behaviour of its Swagger UI; the Rust gateway has no Swagger UI and no such route"],
+  ["GET", "/", "route", "GET / (302 to the configured root redirect)"],
+  ["GET/POST/PUT/DELETE/PATCH", "<配置的 path>", "other_phase", "P4: configured passthrough endpoints are matched by one catch-all dispatcher of the configuration snapshot (design 8.18.9)"],
+  ["GET/POST/PUT/DELETE/PATCH", "<配置的 path>/{subpath:path}", "other_phase", "P4: the sub-path form of a configured passthrough endpoint, same dispatcher (design 8.18.9)"],
+]

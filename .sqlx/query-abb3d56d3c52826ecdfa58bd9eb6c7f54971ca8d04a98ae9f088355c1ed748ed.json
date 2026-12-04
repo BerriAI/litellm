@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT job_name FROM job_runs WHERE job_name = ANY($1) AND leader_instance_id IS NOT NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "job_name",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "abb3d56d3c52826ecdfa58bd9eb6c7f54971ca8d04a98ae9f088355c1ed748ed"
+}

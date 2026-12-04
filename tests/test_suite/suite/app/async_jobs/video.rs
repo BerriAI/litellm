@@ -14,6 +14,7 @@ use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use http::{HeaderMap, HeaderValue, header};
 use litellm_app::UlidGen;
+use litellm_app::admission::AdmissionFailure;
 use litellm_app::auth::Principal;
 use litellm_app::error::AppError;
 use litellm_app::jobs::async_jobs::{JobDrivers, JobsConfig};
@@ -51,6 +52,7 @@ use crate::app::inference::rig::{Rig, STUB_RESPONSES, closed_base};
 use crate::support::bounded;
 
 const PROVIDER_JOB: &str = "video_PROVIDER_REF";
+const PROVIDER_CHARACTER: &str = "char_PROVIDER_REF";
 const MODEL: &str = "video-model";
 const UPSTREAM: &str = "sora-2";
 
@@ -79,6 +81,7 @@ struct StubVideo {
     polls: Mutex<VecDeque<JobTerminal>>,
     usage: Mutex<Usage>,
     finalizes: AtomicUsize,
+    character_reads: AtomicUsize,
 }
 
 impl StubVideo {
@@ -88,6 +91,7 @@ impl StubVideo {
             polls: Mutex::new(VecDeque::new()),
             usage: Mutex::new(seconds_usage(2)),
             finalizes: AtomicUsize::new(0),
+            character_reads: AtomicUsize::new(0),
         })
     }
 
@@ -205,6 +209,22 @@ impl VideoProvider for StubVideo {
         ])
         .boxed())))
     }
+
+    fn character_on<'a>(
+        &'a self,
+        _: &'a DeploymentView<'a>,
+        _: &'a ResolvedCredentials,
+        _: &'a ProviderJobRef,
+    ) -> ProviderFuture<'a, video::Character> {
+        self.character_reads.fetch_add(1, Ordering::SeqCst);
+        Box::pin(std::future::ready(Ok(video::Character {
+            id: PROVIDER_CHARACTER.to_owned(),
+            object: Some("character".to_owned()),
+            created_at: 1,
+            name: "hero".to_owned(),
+            extra: Default::default(),
+        })))
+    }
 }
 
 struct Clips {
@@ -264,6 +284,7 @@ async fn clips_world(case: &str, declared: Option<FailedJobBilling>) -> Clips {
             ledger: Arc::new(rig.stack.repo.clone()),
             drivers: JobDrivers::default().with(endpoint),
             snapshot: rig.svc.snapshot.clone(),
+            prices: super::prices_of(&rig),
             credentials: Arc::clone(&rig.svc.credentials),
             sealer: Arc::clone(&rig.bindings_sealer),
             instance: InstanceId::new(Ulid::new()),
@@ -303,7 +324,7 @@ impl Clips {
         req: video::CreateRequest,
     ) -> Result<video::Video, AppError> {
         self.service
-            .create(p, RequestId::from_ulid(Ulid::new()), req)
+            .create(p, RequestId::from_ulid(Ulid::new()), req, None)
             .await
     }
 
@@ -350,7 +371,6 @@ impl Clips {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn video_failed_charged_settles_authoritative_at_creation_price() {
     bounded(async {
         let c = clips_world("video_charged", Some(FailedJobBilling::Charged)).await;
@@ -375,7 +395,6 @@ async fn video_failed_charged_settles_authoritative_at_creation_price() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn video_failed_free_settles_proven_zero() {
     bounded(async {
         let c = clips_world("video_free", Some(FailedJobBilling::Free)).await;
@@ -392,7 +411,6 @@ async fn video_failed_free_settles_proven_zero() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn video_deployment_without_declaration_is_a_config_error() {
     bounded(async {
         let c = clips_world("video_undeclared", None).await;
@@ -414,7 +432,6 @@ async fn video_deployment_without_declaration_is_a_config_error() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_declaration_removed_after_creation_leaves_a_failed_job_unsettled() {
     bounded(async {
         let mut c = clips_world("video_undeclared_later", Some(FailedJobBilling::Free)).await;
@@ -439,7 +456,6 @@ async fn a_declaration_removed_after_creation_leaves_a_failed_job_unsettled() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn video_bound_uses_the_configured_maximum_when_seconds_are_absent() {
     bounded(async {
         let c = clips_world("video_bound", Some(FailedJobBilling::Charged)).await;
@@ -469,7 +485,6 @@ async fn video_bound_uses_the_configured_maximum_when_seconds_are_absent() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn video_completed_settles_the_seconds_the_provider_reports() {
     bounded(async {
         let c = clips_world("video_completed", Some(FailedJobBilling::Charged)).await;
@@ -488,7 +503,6 @@ async fn video_completed_settles_the_seconds_the_provider_reports() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_completed_clip_without_reported_seconds_is_never_settled_at_zero() {
     bounded(async {
         let c = clips_world("video_no_seconds", Some(FailedJobBilling::Free)).await;
@@ -511,7 +525,6 @@ async fn a_completed_clip_without_reported_seconds_is_never_settled_at_zero() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn video_request_allow_list_refuses_everything_else() {
     bounded(async {
         let c = clips_world("video_allow_list", Some(FailedJobBilling::Charged)).await;
@@ -551,7 +564,6 @@ async fn video_request_allow_list_refuses_everything_else() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn remix_edit_and_extension_run_where_the_source_lives_with_its_own_id() {
     bounded(async {
         let mut c = clips_world("video_derived", Some(FailedJobBilling::Charged)).await;
@@ -624,7 +636,9 @@ async fn remix_edit_and_extension_run_where_the_source_lives_with_its_own_id() {
                 VideoRequest::Remix { source, .. }
                 | VideoRequest::Edit { source, .. }
                 | VideoRequest::Extend { source, .. } => source.expose().to_owned(),
-                VideoRequest::Create(_) => panic!("a derived job is not a create"),
+                VideoRequest::Create(_)
+                | VideoRequest::CreateFromReference { .. }
+                | VideoRequest::Character { .. } => panic!("a derived job is not a create"),
             };
             assert_eq!(source_ref, PROVIDER_JOB, "the provider is sent its own id");
         }
@@ -656,7 +670,6 @@ async fn remix_of(c: &Clips, p: &Principal, id: &str) -> Result<video::Video, Ap
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_source_must_be_finished_and_completed() {
     bounded(async {
         let c = clips_world("video_source_state", Some(FailedJobBilling::Free)).await;
@@ -682,7 +695,6 @@ async fn a_source_must_be_finished_and_completed() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn every_video_entry_point_enforces_ownership() {
     bounded(async {
         let mut c = clips_world("video_ownership", Some(FailedJobBilling::Charged)).await;
@@ -785,7 +797,6 @@ async fn every_video_entry_point_enforces_ownership() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn content_streams_only_for_a_completed_clip_and_delete_hides_the_job() {
     bounded(async {
         let c = clips_world("video_content", Some(FailedJobBilling::Charged)).await;
@@ -841,9 +852,57 @@ fn multipart(parts: &[(&str, Option<&str>, &str)]) -> (HeaderMap, BodyStream) {
     (headers, stream::iter(items).boxed())
 }
 
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\nIHDR-and-the-rest";
+
+fn boxed(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut bytes = u32::try_from(payload.len() + 8)
+        .unwrap()
+        .to_be_bytes()
+        .to_vec();
+    bytes.extend_from_slice(kind);
+    bytes.extend_from_slice(payload);
+    bytes
+}
+
+/// An ISO base media file whose `mvhd` header declares `seconds`.
+fn mp4_of(seconds: u32) -> Vec<u8> {
+    let mut mvhd = vec![0u8; 100];
+    mvhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
+    mvhd[16..20].copy_from_slice(&(seconds * 1000).to_be_bytes());
+    let moov = boxed(b"moov", &boxed(b"mvhd", &mvhd));
+    [boxed(b"ftyp", b"isom\0\0\0\0isom"), moov].concat()
+}
+
+fn upload(texts: &[(&str, &str)], files: &[(&str, &str, &str, &[u8])]) -> (HeaderMap, BodyStream) {
+    let mut raw = Vec::new();
+    for (name, value) in texts {
+        raw.extend_from_slice(
+            format!("--XB\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n")
+                .as_bytes(),
+        );
+    }
+    for (name, file, content_type, data) in files {
+        raw.extend_from_slice(
+            format!(
+                "--XB\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{file}\"\r\nContent-Type: {content_type}\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        raw.extend_from_slice(data);
+        raw.extend_from_slice(b"\r\n");
+    }
+    raw.extend_from_slice(b"--XB--\r\n");
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("multipart/form-data; boundary=XB"),
+    );
+    let items: Vec<Result<Bytes, BodyError>> = vec![Ok(Bytes::from(raw))];
+    (headers, stream::iter(items).boxed())
+}
+
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
-async fn a_multipart_create_takes_text_fields_and_refuses_a_reference_file() {
+async fn a_multipart_create_takes_text_fields_and_one_reference_file() {
     bounded(async {
         let c = clips_world("video_form", Some(FailedJobBilling::Charged)).await;
         let (headers, body) = multipart(&[
@@ -851,20 +910,56 @@ async fn a_multipart_create_takes_text_fields_and_refuses_a_reference_file() {
             ("prompt", None, "a cat"),
             ("seconds", None, "8"),
         ]);
-        let req = c.service.form(&headers, body).await.unwrap();
+        let (req, reference) = c.service.form(&headers, body).await.unwrap();
         assert_eq!(req.prompt, "a cat");
         assert_eq!(req.model.as_deref(), Some(MODEL));
         assert_eq!(req.seconds.as_deref(), Some("8"));
-        let (headers, body) = multipart(&[
-            ("model", None, MODEL),
-            ("prompt", None, "a cat"),
-            ("input_reference", Some("a.png"), "PNGDATA"),
-        ]);
-        let refused = c.service.form(&headers, body).await.unwrap_err();
-        assert!(
-            matches!(refused, AppError::InvalidRequest { .. }),
-            "{refused:?}"
+        assert!(reference.is_none());
+        let (headers, body) = upload(
+            &[("model", MODEL), ("prompt", "a cat")],
+            &[("input_reference", "a.png", "image/png", PNG)],
         );
+        let (_, reference) = c.service.form(&headers, body).await.unwrap();
+        let reference = reference.expect("the reference file is staged");
+        assert_eq!(reference.field, "input_reference");
+        assert_eq!(reference.filename.as_deref(), Some("a.png"));
+        assert_eq!(reference.data.as_ref(), PNG);
+        let refusals = [
+            (
+                "a second reference",
+                upload(
+                    &[("model", MODEL), ("prompt", "a")],
+                    &[
+                        ("input_reference", "a.png", "image/png", PNG),
+                        ("input_reference", "b.png", "image/png", PNG),
+                    ],
+                ),
+            ),
+            (
+                "the character's file name",
+                upload(
+                    &[("model", MODEL), ("prompt", "a")],
+                    &[("video", "a.mp4", "video/mp4", &mp4_of(2))],
+                ),
+            ),
+            (
+                "a field the call does not take",
+                upload(&[("model", MODEL), ("prompt", "a"), ("name", "hero")], &[]),
+            ),
+            (
+                "bytes that are not the declared type",
+                upload(
+                    &[("model", MODEL), ("prompt", "a")],
+                    &[("input_reference", "a.png", "image/png", b"not a png")],
+                ),
+            ),
+        ];
+        for (what, (headers, body)) in refusals {
+            assert!(
+                c.service.form(&headers, body).await.is_err(),
+                "{what} was accepted"
+            );
+        }
         let (headers, body) = multipart(&[
             ("model", None, MODEL),
             ("prompt", None, "a"),
@@ -881,6 +976,230 @@ async fn a_multipart_create_takes_text_fields_and_refuses_a_reference_file() {
             matches!(no_prompt, AppError::InvalidRequest { .. }),
             "{no_prompt:?}"
         );
+        c.w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_reference_upload_reaches_the_provider_and_is_bounded_like_a_plain_create() {
+    bounded(async {
+        let c = clips_world("video_reference", Some(FailedJobBilling::Charged)).await;
+        let owner = c.w.owner().await;
+        let (headers, body) = upload(
+            &[
+                ("model", MODEL),
+                ("prompt", "a cat"),
+                ("seconds", "4"),
+                ("size", "1280x720"),
+            ],
+            &[("input_reference", "ref.png", "image/png", PNG)],
+        );
+        let (req, reference) = c.service.form(&headers, body).await.unwrap();
+        let made = c
+            .service
+            .create(&owner, RequestId::from_ulid(Ulid::new()), req, reference)
+            .await
+            .unwrap();
+        assert_eq!(c.reserved(&made.id).await, dec("0.4"));
+        let sent = locked(&c.stub.submitted).clone();
+        let [(VideoRequest::CreateFromReference { request, reference }, _)] = sent.as_slice()
+        else {
+            panic!("one create with a reference was sent: {sent:?}");
+        };
+        assert_eq!(request.model.as_deref(), Some(UPSTREAM));
+        assert_eq!(reference.data.as_ref(), PNG);
+        c.w.close().await;
+    })
+    .await;
+}
+
+async fn made_character(
+    c: &Clips,
+    p: &Principal,
+    clip: (&str, &str, &str, &[u8]),
+) -> Result<video::Character, AppError> {
+    let (headers, body) = upload(&[("model", MODEL), ("name", "hero")], &[clip]);
+    let form = c.service.character_form(&headers, body).await?;
+    c.service
+        .create_character(p, RequestId::from_ulid(Ulid::new()), form)
+        .await
+}
+
+async fn priced_for_input(c: &Clips) {
+    c.w.rig
+        .publish_price_override(UPSTREAM, "input_cost_per_video_per_second", json!(0.05))
+        .await;
+}
+
+#[tokio::test]
+async fn a_character_is_metered_by_the_seconds_of_its_clip_and_settles_on_them() {
+    bounded(async {
+        let c = clips_world("video_character", Some(FailedJobBilling::Charged)).await;
+        priced_for_input(&c).await;
+        let owner = c.w.owner().await;
+        let mp4 = mp4_of(3);
+        let character = made_character(&c, &owner, ("video", "hero.mp4", "video/mp4", &mp4))
+            .await
+            .unwrap();
+        assert_eq!(character.object.as_deref(), Some("character"));
+        assert_eq!(character.name, "hero");
+        assert_eq!(
+            c.reserved(&character.id).await,
+            dec("0.15"),
+            "3 seconds at 0.05"
+        );
+        let sent = locked(&c.stub.submitted).clone();
+        let [(VideoRequest::Character { name, clip }, _)] = sent.as_slice() else {
+            panic!("one character was sent: {sent:?}");
+        };
+        assert_eq!(name, "hero");
+        assert_eq!(clip.data.as_ref(), mp4.as_slice());
+        let op = c.row(&character.id).await.operation;
+        c.end(&character.id, JobTerminal::Completed).await;
+        assert_eq!(c.w.settled_amount(op).await, Some(dec("0.15")));
+        assert_eq!(
+            c.stub.finalizes.load(Ordering::SeqCst),
+            0,
+            "a character is charged what its creation recorded"
+        );
+        let read = c.service.character(&owner, &character.id).await.unwrap();
+        assert_eq!(
+            read.id, character.id,
+            "the client is never shown the provider's id"
+        );
+        c.w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_character_without_an_input_price_is_refused_at_admission() {
+    bounded(async {
+        let c = clips_world("video_character_unpriced", Some(FailedJobBilling::Charged)).await;
+        let owner = c.w.owner().await;
+        let mp4 = mp4_of(3);
+        let error = made_character(&c, &owner, ("video", "hero.mp4", "video/mp4", &mp4))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, AppError::Admission(AdmissionFailure::Unboundable(_))),
+            "{error:?}"
+        );
+        assert_eq!(c.submits(), 0, "nothing reached the provider");
+        c.w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_character_needs_a_named_video_whose_length_its_header_declares() {
+    bounded(async {
+        let c = clips_world("video_character_input", Some(FailedJobBilling::Charged)).await;
+        priced_for_input(&c).await;
+        let owner = c.w.owner().await;
+        let no_header = boxed(b"ftyp", b"isom\0\0\0\0isom");
+        let zero = mp4_of(0);
+        let good = mp4_of(2);
+        for (what, clip) in [
+            ("an image", ("video", "a.png", "image/png", PNG)),
+            (
+                "no length",
+                ("video", "a.mp4", "video/mp4", no_header.as_slice()),
+            ),
+            (
+                "zero length",
+                ("video", "a.mp4", "video/mp4", zero.as_slice()),
+            ),
+            (
+                "the wrong part name",
+                ("input_reference", "a.mp4", "video/mp4", good.as_slice()),
+            ),
+        ] {
+            let error = made_character(&c, &owner, clip).await.unwrap_err();
+            assert!(
+                matches!(error, AppError::InvalidRequest { .. }),
+                "{what}: {error:?}"
+            );
+        }
+        for texts in [
+            vec![("model", MODEL)],
+            vec![("model", MODEL), ("name", "")],
+            vec![("name", "hero")],
+        ] {
+            let (headers, body) =
+                upload(&texts, &[("video", "a.mp4", "video/mp4", good.as_slice())]);
+            let refused = match c.service.character_form(&headers, body).await {
+                Ok(form) => c
+                    .service
+                    .create_character(&owner, RequestId::from_ulid(Ulid::new()), form)
+                    .await
+                    .unwrap_err(),
+                Err(error) => error,
+            };
+            assert!(
+                matches!(refused, AppError::InvalidRequest { .. }),
+                "{texts:?}: {refused:?}"
+            );
+        }
+        assert_eq!(c.submits(), 0);
+        c.w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_character_is_private_to_its_owner_and_is_never_taken_for_a_video() {
+    bounded(async {
+        let mut c = clips_world("video_character_scope", Some(FailedJobBilling::Charged)).await;
+        priced_for_input(&c).await;
+        let owner = c.w.owner().await;
+        let peer = c.w.peer().await;
+        let other = c.w.other_team().await;
+        let mp4 = mp4_of(2);
+        let character = made_character(&c, &owner, ("video", "hero.mp4", "video/mp4", &mp4))
+            .await
+            .unwrap()
+            .id;
+        let clip = c.made(&owner).await;
+        c.end(&character, JobTerminal::Completed).await;
+        c.end(&clip, JobTerminal::Completed).await;
+        let before = c.submits();
+        assert!(c.service.character(&owner, &character).await.is_ok());
+        for (who, name) in [(&peer, "peer"), (&other, "other team")] {
+            let error = c.service.character(who, &character).await.unwrap_err();
+            assert!(matches!(error, AppError::NotFound), "{name}: {error:?}");
+        }
+        let video_as_character = c.service.character(&owner, &clip).await.unwrap_err();
+        assert!(
+            matches!(video_as_character, AppError::NotFound),
+            "{video_as_character:?}"
+        );
+        let character_as_video = [
+            ("get", c.service.get(&owner, &character).await.unwrap_err()),
+            (
+                "content",
+                match c.service.content(&owner, &character).await {
+                    Ok(_) => panic!("a character has no content"),
+                    Err(error) => error,
+                },
+            ),
+            ("remix", remix_of(&c, &owner, &character).await.unwrap_err()),
+        ];
+        for (entry, error) in character_as_video {
+            assert!(matches!(error, AppError::NotFound), "{entry}: {error:?}");
+        }
+        let listed = c.service.list(&owner, None, None).await.unwrap();
+        assert_eq!(
+            listed
+                .data
+                .iter()
+                .map(|v| v.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![clip.as_str()],
+            "the list holds videos only"
+        );
+        assert_eq!(c.submits(), before, "no refusal reached the provider");
         c.w.close().await;
     })
     .await;
@@ -918,7 +1237,6 @@ async fn derive_all(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_derived_job_is_judged_against_what_the_caller_may_use_now() {
     bounded(async {
         let c = clips_world("video_reauthorize", Some(FailedJobBilling::Charged)).await;

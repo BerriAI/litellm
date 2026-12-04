@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO event_log (seq, event_day, event_id, kind, metadata, sequenced_at, enqueued_at)\n               SELECT $3::bigint + i, (timestamptz 'epoch' + $1::bigint * interval '1 microsecond')::date,\n                      gen_random_uuid(), 'ops', '{}'::jsonb,\n                      timestamptz 'epoch' + $1::bigint * interval '1 microsecond',\n                      timestamptz 'epoch' + $1::bigint * interval '1 microsecond' - i * interval '1 millisecond'\n                 FROM generate_series(1, $2::int) AS i",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int4",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "dae3622c178c9215d399bee83cbba63340c9524521f2ecacdbb94959e4bc3557"
+}

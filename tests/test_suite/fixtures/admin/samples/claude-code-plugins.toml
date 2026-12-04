@@ -1,0 +1,45 @@
+# A Claude Code marketplace plugin of the fixture organization: replaced, disabled and enabled
+# each under the version the previous reply carried, then deleted.
+
+[[step]]
+method = "POST"
+path = "/admin/v1/claude-code-plugins"
+caller = "platform"
+body = { owner_org_id = "${org}", name = "ccp-plugin", plugin_version = "1.0.0", manifest = { source = { source = "github", repo = "example/ccp-plugin" } } }
+status = 201
+audit_rows = 1
+capture = { ccp_plugin = "id", ccp_version = "version" }
+
+[[step]]
+method = "PUT"
+path = "/admin/v1/claude-code-plugins/${ccp_plugin}"
+caller = "platform"
+headers = { if-match = "${ccp_version}" }
+body = { plugin_version = "1.1.0", description = "closure plugin", manifest = { source = { source = "github", repo = "example/ccp-plugin" } } }
+status = 200
+audit_rows = 1
+capture = { ccp_version_replaced = "version" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/claude-code-plugins/${ccp_plugin}/disable"
+caller = "platform"
+headers = { if-match = "${ccp_version_replaced}" }
+status = 200
+audit_rows = 1
+capture = { ccp_version_disabled = "version" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/claude-code-plugins/${ccp_plugin}/enable"
+caller = "platform"
+headers = { if-match = "${ccp_version_disabled}" }
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/claude-code-plugins/${ccp_plugin}"
+caller = "platform"
+status = 204
+audit_rows = 1

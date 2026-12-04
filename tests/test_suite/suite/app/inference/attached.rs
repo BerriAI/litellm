@@ -199,6 +199,7 @@ fn guardrail() -> ResourceRef {
 
 fn main_op(price: PriceVersion) -> PlannedOp {
     PlannedOp {
+        priced_at: jiff::Timestamp::UNIX_EPOCH,
         key: OperationKey {
             request_id: RequestId::from_ulid(Ulid::new()),
             attempt_index: 3,
@@ -541,9 +542,12 @@ fn embedding_run(group: ModelGroupId, deployment: DeploymentId, tokens: u64) -> 
         priced_as: Some(PricedAs {
             provider: STUB_EMBED.to_owned(),
             model: EMBED_MODEL.to_owned(),
+            unit_prices: Default::default(),
         }),
         rewrite: None,
         reject: None,
+        response_headers: Vec::new(),
+        carry: None,
     }
 }
 
@@ -591,7 +595,6 @@ fn txns(cap: &SpanCapture) -> (usize, usize, usize) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn primary_and_attached_admitted_in_one_transaction() {
     bounded(async {
         let mut rig = Rig::open("att_admit", Setup::default()).await;
@@ -656,7 +659,6 @@ async fn primary_and_attached_admitted_in_one_transaction() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn empty_attached_plan_leaves_p3_transaction_counts_unchanged() {
     bounded(async {
         let mut rig = Rig::open("att_empty", Setup::default()).await;
@@ -674,7 +676,6 @@ async fn empty_attached_plan_leaves_p3_transaction_counts_unchanged() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn pre_phase_dispatch_adds_exactly_one_commit() {
     bounded(async {
         let mut rig = Rig::open("att_pre_commit", Setup::default()).await;
@@ -722,7 +723,6 @@ async fn pre_phase_dispatch_adds_exactly_one_commit() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn during_and_post_dispatch_with_primary_in_same_transaction() {
     bounded(async {
         let mut rig = Rig::open("att_during_post", Setup::default()).await;
@@ -771,7 +771,6 @@ async fn during_and_post_dispatch_with_primary_in_same_transaction() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unused_dispatched_attached_settles_not_invoked_with_in_process_evidence() {
     bounded(async {
         let mut rig = Rig::open("att_not_invoked", Setup::default()).await;
@@ -831,7 +830,6 @@ async fn unused_dispatched_attached_settles_not_invoked_with_in_process_evidence
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn later_attempts_admit_their_own_post_operations_but_not_the_pre_ones() {
     bounded(async {
         let mut rig = Rig::open("att_attempts", Setup::default()).await;
@@ -909,7 +907,6 @@ async fn later_attempts_admit_their_own_post_operations_but_not_the_pre_ones() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn crash_leaves_attached_and_primary_uncertain_together() {
     bounded(async {
         let lease = Duration::from_secs(3);
@@ -955,6 +952,7 @@ async fn crash_leaves_attached_and_primary_uncertain_together() {
                 interval: Duration::from_millis(200),
                 batch: 100,
                 lease_ttl: lease,
+                paused: false,
             },
             Arc::from(Vec::new()),
             stop.clone(),
@@ -997,7 +995,6 @@ fn zero_run(rig: &Rig, role: AttachedRole) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn rewrite_growing_bound_triggers_rebound() {
     bounded(async {
         let setup = Setup {
@@ -1035,7 +1032,6 @@ async fn rewrite_growing_bound_triggers_rebound() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn rewrite_refused_by_budget_is_402_and_keeps_executed_attached_settled() {
     bounded(async {
         let setup = Setup {
@@ -1090,7 +1086,6 @@ async fn rewrite_refused_by_budget_is_402_and_keeps_executed_attached_settled() 
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn metered_only_attached_is_recorded_but_not_added_to_budget_account() {
     bounded(async {
         let setup = Setup {
@@ -1136,7 +1131,6 @@ async fn metered_only_attached_is_recorded_but_not_added_to_budget_account() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn attached_embedding_bills_to_embedding_group_not_primary_group() {
     bounded(async {
         let setup = Setup {
@@ -1203,7 +1197,6 @@ async fn attached_embedding_bills_to_embedding_group_not_primary_group() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn cache_hit_settles_primary_zero_but_cache_embedding_attached_still_settles() {
     bounded(async {
         let mut rig = Rig::open("att_cache", Setup::default()).await;
@@ -1274,7 +1267,6 @@ async fn cache_hit_settles_primary_zero_but_cache_embedding_attached_still_settl
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn request_level_aggregate_total_equals_sum_of_events() {
     bounded(async {
         let mut rig = Rig::open("att_total", Setup::default()).await;

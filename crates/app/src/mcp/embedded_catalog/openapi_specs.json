@@ -1,0 +1,5 @@
+[
+  {"id": "petstore", "title": "Swagger Petstore", "description": "The OpenAPI 3 sample Pet Store, for trying OpenAPI to MCP conversion.", "category": "sample", "spec_url": "https://petstore3.swagger.io/api/v3/openapi.json", "homepage": "https://petstore3.swagger.io"},
+  {"id": "github_rest", "title": "GitHub REST API", "description": "The GitHub REST API description.", "category": "developer", "spec_url": "https://raw.githubusercontent.com/github/rest-api-description/main/descriptions/api.github.com/api.github.com.json", "homepage": "https://github.com/github/rest-api-description"},
+  {"id": "stripe", "title": "Stripe API", "description": "The Stripe API description.", "category": "payments", "spec_url": "https://raw.githubusercontent.com/stripe/openapi/master/openapi/spec3.json", "homepage": "https://github.com/stripe/openapi"}
+]

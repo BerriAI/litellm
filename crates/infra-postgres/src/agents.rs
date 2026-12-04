@@ -4,17 +4,20 @@
 
 use std::collections::BTreeMap;
 
-use litellm_domain::ids::{AgentId, CredentialId, GrantId, OrgId, ProjectId, TeamId, UserId};
+use litellm_domain::ids::{
+    AgentId, ApiKeyId, CredentialId, GrantId, OrgId, ProjectId, TeamId, UserId,
+};
 use litellm_domain::platform::agent::kill_switch::KillSwitchConfig;
 use litellm_domain::platform::agent::price::AgentPrice;
 use litellm_domain::platform::agent::record::{
     Agent, AgentSpec, CardVersion, ExecutionMode, Publicity,
 };
+use litellm_ports::blob::SealFailure;
 use litellm_ports::config::{ConfigScope, Grantee};
 use litellm_ports::idempotency::IdempotencyKey;
 use litellm_ports::platform::{
-    AgentGrant, AgentRepo, AgentRepoError, AgentScope, AgentSealer, Created, SearchModelError,
-    SearchModelSource,
+    AgentGrant, AgentGrantError, AgentGrantFacts, AgentGrants, AgentRepo, AgentRepoError,
+    AgentScope, AgentSealer, Created, SearchModelError, SearchModelSource,
 };
 use litellm_ports::tenancy::AuditEntry;
 use serde::{Deserialize, Serialize};
@@ -141,6 +144,7 @@ struct AgentDbRow {
     require_trace_id: bool,
     guardrails: Vec<String>,
     limit_policy: Option<Value>,
+    bridge_config: Option<Value>,
     visibility: String,
     identity_managed: bool,
     created_by_user_id: Option<Uuid>,
@@ -213,6 +217,7 @@ impl AgentDbRow {
                 require_trace_id: self.require_trace_id,
                 guardrails: self.guardrails,
                 limit_policy: self.limit_policy,
+                bridge_config: self.bridge_config,
             },
             visibility: parsed::<Publicity>("visibility", &self.visibility)?,
             identity_managed: self.identity_managed,
@@ -228,6 +233,14 @@ struct Encoded {
     secrets: Option<Vec<u8>>,
     secrets_team: Option<Uuid>,
     price: Option<Value>,
+}
+
+/// A key that is not wrapped by the active KEK is retryable; every other cause is one failure.
+fn seal_failure(error: SealFailure) -> AgentRepoError {
+    match error {
+        SealFailure::StaleKek => AgentRepoError::KekRotating,
+        SealFailure::Failed => AgentRepoError::Secrets,
+    }
 }
 
 async fn encode<S: AgentSealer>(
@@ -246,7 +259,7 @@ async fn encode<S: AgentSealer>(
         let (team, sealed) = sealer
             .seal(spec.owner_org, &secrets_aad(id), &plain)
             .await
-            .map_err(|_| AgentRepoError::Secrets)?;
+            .map_err(seal_failure)?;
         (Some(sealed), Some(to_uuid(team.ulid())))
     };
     Ok(Encoded {
@@ -274,7 +287,8 @@ async fn fetch_agent<S: AgentSealer>(
         AgentDbRow,
         r#"SELECT id, owner_org, name, card, card_version, backend_kind, backend_url, credential_id,
                   passthrough_headers, secrets, secrets_team, enabled, execution_mode, price,
-                  require_trace_id, guardrails, limit_policy, visibility, identity_managed,
+                  require_trace_id, guardrails, limit_policy, bridge_config, visibility,
+                  identity_managed,
                   created_by_user_id,
                   (extract(epoch from created_at) * 1000000)::bigint AS "created_us!",
                   (extract(epoch from updated_at) * 1000000)::bigint AS "updated_us!",
@@ -341,8 +355,8 @@ impl<S: AgentSealer> AgentRepo for PgAgentRepo<S> {
             "INSERT INTO agents (id, owner_org, name, card, card_version, backend_kind, backend_url,
                                  credential_id, secrets, passthrough_headers, secrets_team,
                                  enabled, execution_mode, price, require_trace_id, guardrails,
-                                 limit_policy, created_by_user_id)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)",
+                                 limit_policy, bridge_config, created_by_user_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)",
             to_uuid(id.ulid()),
             org_uuid(spec.owner_org),
             spec.name,
@@ -360,6 +374,7 @@ impl<S: AgentSealer> AgentRepo for PgAgentRepo<S> {
             spec.require_trace_id,
             &spec.guardrails,
             spec.limit_policy,
+            spec.bridge_config,
             created_by.map(|u| to_uuid(u.ulid()))
         )
         .execute(&mut *tx)
@@ -418,7 +433,7 @@ impl<S: AgentSealer> AgentRepo for PgAgentRepo<S> {
             AgentDbRow,
             r#"SELECT id, owner_org, name, card, card_version, backend_kind, backend_url,
                       credential_id, passthrough_headers, secrets, secrets_team, enabled,
-                      execution_mode, price, require_trace_id, guardrails, limit_policy,
+                      execution_mode, price, require_trace_id, guardrails, limit_policy, bridge_config,
                       visibility, identity_managed, created_by_user_id,
                       (extract(epoch from created_at) * 1000000)::bigint AS "created_us!",
                       (extract(epoch from updated_at) * 1000000)::bigint AS "updated_us!",
@@ -441,7 +456,7 @@ impl<S: AgentSealer> AgentRepo for PgAgentRepo<S> {
             r#"SELECT a.id, a.owner_org, a.name, a.card, a.card_version, a.backend_kind,
                       a.backend_url, a.credential_id, a.passthrough_headers, a.secrets,
                       a.secrets_team, a.enabled, a.execution_mode, a.price, a.require_trace_id,
-                      a.guardrails, a.limit_policy, a.visibility, a.identity_managed,
+                      a.guardrails, a.limit_policy, a.bridge_config, a.visibility, a.identity_managed,
                       a.created_by_user_id,
                       (extract(epoch from a.created_at) * 1000000)::bigint AS "created_us!",
                       (extract(epoch from a.updated_at) * 1000000)::bigint AS "updated_us!",
@@ -488,7 +503,7 @@ impl<S: AgentSealer> AgentRepo for PgAgentRepo<S> {
                     backend_url = $8, credential_id = $9, secrets = $10,
                     passthrough_headers = $11, secrets_team = $12, enabled = $13,
                     execution_mode = $14, price = $15, require_trace_id = $16, guardrails = $17,
-                    limit_policy = $18, version = version + 1, updated_at = now()
+                    limit_policy = $18, bridge_config = $19, version = version + 1, updated_at = now()
               WHERE id = $1 AND version = $2 AND deleted_at IS NULL
                 AND owner_org IS NOT DISTINCT FROM $3
           RETURNING version",
@@ -509,7 +524,8 @@ impl<S: AgentSealer> AgentRepo for PgAgentRepo<S> {
             encoded.price,
             spec.require_trace_id,
             &spec.guardrails,
-            spec.limit_policy
+            spec.limit_policy,
+            spec.bridge_config
         )
         .fetch_optional(&mut *tx)
         .await
@@ -629,6 +645,26 @@ impl<S: AgentSealer> AgentRepo for PgAgentRepo<S> {
         )
         .await?;
         tx.commit().await.map_err(db)
+    }
+
+    async fn record_discovery(
+        &self,
+        entry: &AuditEntry,
+        org: Option<OrgId>,
+        origin: &str,
+        details: &Value,
+    ) -> Result<(), AgentRepoError> {
+        let mut conn = self.pool.acquire().await.map_err(db)?;
+        let what = Audited {
+            action: "agent.discover",
+            target_kind: "agent_card",
+            target_id: origin.to_owned(),
+            org,
+            team: None,
+        };
+        write_audit_details(&mut conn, entry, what, details)
+            .await
+            .map_err(db)
     }
 
     async fn grant(
@@ -769,5 +805,74 @@ impl SearchModelSource for PgSearchModels {
         .await
         .map_err(|error| SearchModelError(error.to_string()))?;
         Ok(row.flatten())
+    }
+}
+
+/// The agent grants of keys and teams (`allowed_agents`), read at call time so a change takes
+/// effect on the next call. A grant that cannot be read is an error, which the caller turns into a
+/// refusal.
+#[derive(Clone)]
+pub struct PgAgentGrants {
+    pool: PgPool,
+}
+
+impl PgAgentGrants {
+    pub fn new(pools: &PgPools) -> PgAgentGrants {
+        PgAgentGrants {
+            pool: pools.admin().clone(),
+        }
+    }
+
+    async fn read(
+        &self,
+        key: Option<ApiKeyId>,
+        team: TeamId,
+    ) -> Result<AgentGrantFacts, AgentGrantError> {
+        let db = |error: sqlx::Error| AgentGrantError::Db(error.to_string());
+        let ids = |list: Vec<Uuid>| -> Vec<AgentId> {
+            list.into_iter()
+                .map(|id| AgentId::new(from_uuid(id)))
+                .collect()
+        };
+        let team_row = sqlx::query!(
+            "SELECT allowed_agents FROM teams WHERE id = $1 AND deleted_at IS NULL",
+            to_uuid(team.ulid())
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?
+        .ok_or(AgentGrantError::Unknown)?;
+        let (key_list, actor) = match key {
+            None => (None, None),
+            Some(key) => {
+                let row = sqlx::query!(
+                    "SELECT allowed_agents, agent_id FROM api_keys WHERE id = $1",
+                    to_uuid(key.ulid())
+                )
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db)?
+                .ok_or(AgentGrantError::Unknown)?;
+                (
+                    row.allowed_agents.map(ids),
+                    row.agent_id.map(|id| AgentId::new(from_uuid(id))),
+                )
+            }
+        };
+        Ok(AgentGrantFacts {
+            key: key_list,
+            team: team_row.allowed_agents.map(ids),
+            actor,
+        })
+    }
+}
+
+impl AgentGrants for PgAgentGrants {
+    fn facts(
+        &self,
+        key: Option<ApiKeyId>,
+        team: TeamId,
+    ) -> futures_util::future::BoxFuture<'_, Result<AgentGrantFacts, AgentGrantError>> {
+        Box::pin(self.read(key, team))
     }
 }

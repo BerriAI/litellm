@@ -338,6 +338,30 @@ impl CatalogStore for OneCatalog {
         Err(CatalogStoreError::Db("read-only test catalog".to_owned()))
     }
 
+    async fn load_raw(&self, _: CatalogVersionId, _: usize) -> Result<Vec<u8>, CatalogStoreError> {
+        Err(CatalogStoreError::Db("read-only test catalog".to_owned()))
+    }
+
+    async fn upsert_embedded_raw(
+        &self,
+        _: DocKind,
+        _: &[u8],
+        _: &litellm_ports::catalog::DocumentSummary,
+    ) -> Result<UpsertOutcome, CatalogStoreError> {
+        Err(CatalogStoreError::Db("read-only test catalog".to_owned()))
+    }
+
+    async fn insert_and_activate_raw(
+        &self,
+        _: &litellm_ports::jobs::LeaderLease,
+        _: DocKind,
+        _: &[u8],
+        _: &litellm_ports::catalog::DocumentSummary,
+        _: &str,
+    ) -> Result<CatalogVersionId, CatalogStoreError> {
+        Err(CatalogStoreError::Db("read-only test catalog".to_owned()))
+    }
+
     async fn specs_of(&self, _: CatalogVersionId) -> Result<Vec<StoredSpec>, CatalogStoreError> {
         Ok(Vec::new())
     }
@@ -364,6 +388,7 @@ pub(crate) struct World {
     pub(crate) kek: Option<KekState>,
     pub(crate) mcp_global: McpConfig,
     pub(crate) mcp_org: McpConfig,
+    pub(crate) org_tags: Vec<litellm_ports::config::TagRow>,
 }
 
 impl World {
@@ -392,6 +417,7 @@ impl World {
             kek: None,
             mcp_global: McpConfig::default(),
             mcp_org: McpConfig::default(),
+            org_tags: Vec::new(),
         }
     }
 
@@ -409,6 +435,7 @@ impl World {
             aliases: Vec::new(),
             kind,
             router_profile_id: None,
+            routing_preferences: None,
             settings,
         }
     }
@@ -518,6 +545,9 @@ impl World {
             tpm: None,
             ptu_count: None,
             cost_per_ptu_per_hour: None,
+            subscription_account: None,
+
+            lar1_type: None,
         };
         edit(&mut row);
         let id = row.id;
@@ -621,7 +651,7 @@ impl World {
             deployments: self.org_deployments.clone(),
             credentials: self.org_credentials.clone(),
             projects: Vec::new(),
-            tags: Vec::new(),
+            tags: self.org_tags.clone(),
             grants: self.grants.clone(),
             mcp: self.mcp_org.clone(),
             guardrails: Default::default(),
@@ -635,6 +665,7 @@ impl World {
                 deployments: self.deployments.clone(),
                 credentials: self.credentials.clone(),
                 active_catalog,
+                active_beta_headers: None,
                 kek: self.kek.clone(),
                 overrides_revision: 0,
                 price_overrides: None,
@@ -667,6 +698,7 @@ impl World {
         };
         Principal {
             key: None,
+            agent: None,
             via: AuthMethod::VirtualKey,
             org: self.org,
             team: self.team,
@@ -721,9 +753,11 @@ pub(crate) struct Ask {
     pub(crate) estimated_tokens: u64,
     pub(crate) budget: RequestBudget,
     pub(crate) tags: Vec<String>,
+    pub(crate) user_agent: Option<String>,
     pub(crate) region: Option<String>,
     pub(crate) excluded: BTreeSet<DeploymentId>,
     pub(crate) resources: litellm_app::resources::ResourceRefSet,
+    pub(crate) lar1: Option<litellm_domain::router::lar1::Lar1Meta>,
 }
 
 pub(crate) fn ask(group: ModelGroupId) -> Ask {
@@ -741,9 +775,11 @@ pub(crate) fn ask(group: ModelGroupId) -> Ask {
             deadline_ms: u64::MAX,
         },
         tags: Vec::new(),
+        user_agent: None,
         region: None,
         excluded: BTreeSet::new(),
         resources: litellm_app::resources::ResourceRefSet::default(),
+        lar1: None,
     }
 }
 
@@ -763,9 +799,11 @@ impl Fx {
                 estimated_tokens: ask.estimated_tokens,
                 budget: ask.budget,
                 tags: ask.tags.clone(),
+                user_agent: ask.user_agent.clone(),
                 region: ask.region.clone(),
                 excluded: &ask.excluded,
                 resources: &ask.resources,
+                lar1: ask.lar1.clone(),
             })
             .await
     }

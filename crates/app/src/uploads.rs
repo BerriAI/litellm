@@ -83,7 +83,8 @@ impl UploadRoute {
                 max_files: 17,
                 max_lines: None,
             },
-            UploadRoute::Ocr | UploadRoute::RagIngest => RouteLimit::one(50 * MIB),
+            UploadRoute::Ocr => RouteLimit::one(50 * MIB),
+            UploadRoute::RagIngest => RouteLimit::one(512 * MIB),
             UploadRoute::Videos => RouteLimit {
                 file_bytes: 100 * MIB,
                 total_file_bytes: 100 * MIB,
@@ -132,10 +133,11 @@ impl UploadRoute {
                 ],
                 &["image", "image[]", "mask"],
             ),
-            UploadRoute::Ocr | UploadRoute::RagIngest => (&["model", "purpose"], &["file"]),
+            UploadRoute::Ocr => (&["model", "purpose"], &["file"]),
+            UploadRoute::RagIngest => (&["request"], &["file"]),
             UploadRoute::Videos => (
-                &["model", "prompt", "seconds", "size"],
-                &["input_reference"],
+                &["model", "prompt", "seconds", "size", "name"],
+                &["input_reference", "video"],
             ),
             UploadRoute::ContainerFiles => (&["purpose"], &["file"]),
             UploadRoute::VectorStoreFiles => (&["purpose", "chunking_strategy"], &["file"]),
@@ -677,6 +679,10 @@ impl FileCheck {
 
     pub fn extension(&self) -> &'static str {
         self.rule.ext
+    }
+
+    pub fn kind(&self) -> FileKind {
+        self.rule.kind
     }
 
     /// Whether the first bytes of the file are what its extension says.

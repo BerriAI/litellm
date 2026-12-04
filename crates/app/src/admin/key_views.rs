@@ -12,7 +12,7 @@ use litellm_domain::ids::{ApiKeyId, EventId};
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::license::gate::GatedConfig;
 use litellm_domain::platform::limits::{
-    MAX_ALLOWED_SEARCH_TOOLS, MAX_BOUND_POLICIES, MAX_BOUND_PROMPTS,
+    MAX_ALLOWED_AGENTS, MAX_ALLOWED_SEARCH_TOOLS, MAX_BOUND_POLICIES, MAX_BOUND_PROMPTS,
 };
 use litellm_domain::platform::policy::wire::valid_policy_name;
 use litellm_domain::platform::prompt::template::valid_name as valid_prompt_name;
@@ -184,6 +184,23 @@ where
         self.check_owner(actor, &stored.owner, &stored.target)
             .await?;
         let team = stored.target.team.ok_or(KeyError::Forbidden)?;
+        if patch.disable_global_guardrails.is_some() {
+            // Opting a key out of the global guardrails is guardrail governance, not key upkeep:
+            // it needs the right to write teams of the key's organization, which the key's own
+            // owner and a team admin do not hold.
+            let org_level = litellm_domain::authz::Target {
+                org: stored.target.org,
+                ..litellm_domain::authz::Target::default()
+            };
+            if authorize(
+                &actor.subject,
+                &Action::Write(AdminResource::Teams),
+                &org_level,
+            ) != Decision::Allow
+            {
+                return Err(KeyError::Forbidden);
+            }
+        }
         let tags_changed = patch.allowed_tags.is_some() || patch.default_tags.is_some();
         if tags_changed {
             let current = self.admin.get_key(id).await?;
@@ -223,6 +240,8 @@ where
                     other => KeyError::Persistence(other.to_string()),
                 })?;
         }
+        self.gate_route_acl(actor, id, stored.target.org, &patch)
+            .await?;
         let write = KeyWrite {
             audit: audit_entry(actor, EventId::new(self.ids.ulid())),
             event: EventId::new(self.ids.ulid()),
@@ -231,6 +250,54 @@ where
         self.admin
             .update_key(&write, id, expected_version, &patch)
             .await
+    }
+
+    /// The passthrough route ACL is the `passthrough_route_acl` feature: without the license a
+    /// first or changed list is refused, narrowing a list and clearing it back to the default pass.
+    async fn gate_route_acl(
+        &self,
+        actor: &Actor,
+        id: ApiKeyId,
+        org: Option<litellm_domain::ids::OrgId>,
+        patch: &KeyPatch,
+    ) -> Result<(), KeyError> {
+        if patch.allowed_passthrough_routes.is_none() && patch.denied_passthrough_routes.is_none() {
+            return Ok(());
+        }
+        let (allowed, denied) = self.admin.passthrough_acl(id).await?;
+        let object = GatedObject {
+            kind: "api_key",
+            id: id.to_string(),
+            org,
+        };
+        let routes = |list: &Option<Vec<String>>| {
+            list.as_ref()
+                .map(|names| GatedConfig::Routes(names.iter().cloned().collect()))
+        };
+        for (change, before) in [
+            (&patch.allowed_passthrough_routes, allowed),
+            (&patch.denied_passthrough_routes, denied),
+        ] {
+            let Some(after) = change else {
+                continue;
+            };
+            self.gate
+                .check_write(
+                    actor,
+                    FeatureId::PassthroughRouteAcl,
+                    routes(&before).as_ref(),
+                    routes(after).as_ref(),
+                    &object,
+                )
+                .await
+                .map_err(|e| match e {
+                    LicenseError::LicenseRequired { feature } => {
+                        KeyError::LicenseRequired { feature }
+                    }
+                    other => KeyError::Persistence(other.to_string()),
+                })?;
+        }
+        Ok(())
     }
 
     /// The actor edits a key that acts with its owner's roles: it must be that user or outrank
@@ -307,6 +374,14 @@ fn validate(patch: &KeyPatch) -> Result<(), KeyError> {
         return Err(invalid(
             "`allowed_search_tools` holds too many or invalid search tool names",
         ));
+    }
+    if patch
+        .allowed_agents
+        .iter()
+        .flatten()
+        .any(|agents| agents.len() > MAX_ALLOWED_AGENTS)
+    {
+        return Err(invalid("`allowed_agents` holds too many agents"));
     }
     if patch
         .policies

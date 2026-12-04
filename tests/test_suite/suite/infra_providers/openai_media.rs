@@ -624,6 +624,7 @@ async fn video_poll_content_finalize_and_cancel() {
 
 fn frozen(body: MediaBody) -> FrozenRequest {
     FrozenRequest {
+        priced_at: jiff::Timestamp::UNIX_EPOCH,
         body: FrozenBody::Media(body),
         raw: Bytes::new(),
         input_tokens: None,
@@ -707,6 +708,7 @@ async fn a_free_moderation_has_a_zero_bound_and_other_bodies_are_not_served() {
         Decimal::ZERO
     );
     let chat = FrozenRequest {
+        priced_at: jiff::Timestamp::UNIX_EPOCH,
         body: FrozenBody::Chat(
             serde_json::from_value(json!({"model": "m", "messages": []})).unwrap(),
         ),
@@ -749,4 +751,148 @@ async fn a_call_without_credentials_sends_nothing_and_the_secret_never_reaches_a
     assert!(!refused.sent);
     assert!(rig.server.requests().is_empty());
     assert!(!format!("{refused:?}").contains(SECRET));
+}
+
+fn staged(
+    field: &str,
+    name: &str,
+    content_type: &str,
+    data: &'static [u8],
+) -> litellm_ports::media::StagedFile {
+    litellm_ports::media::StagedFile {
+        field: field.to_owned(),
+        filename: Some(name.to_owned()),
+        content_type: Some(content_type.to_owned()),
+        data: Bytes::from_static(data),
+        duration_seconds: None,
+        dimensions: None,
+    }
+}
+
+#[tokio::test]
+async fn video_character_upload_sends_the_name_and_the_clip_under_the_endpoints_field_names() {
+    let rig = Rig::new("sora-2").await;
+    rig.server.queue(Reply::json(
+        200,
+        &json!({"id": "char_1", "object": "character", "created_at": 1, "name": "hero"}),
+    ));
+    rig.server.queue(Reply::json(
+        200,
+        &json!({"id": "char_1", "object": "character", "created_at": 1, "name": "hero"}),
+    ));
+    let view = rig.target.view();
+    let span = tracing::Span::none();
+    // The staged file carries the field name the client wrote; the adapter names the part.
+    let clip = staged(
+        "whatever-the-client-wrote",
+        "hero.mp4",
+        "video/mp4",
+        b"CLIPBYTES\x00\x01\xff",
+    );
+    let job = rig
+        .adapter
+        .submit(call(
+            VideoRequest::Character {
+                name: "hero".to_owned(),
+                clip,
+            },
+            &view,
+            &rig.creds,
+            &span,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(job.expose(), "char_1");
+    let read = VideoProvider::character_on(&rig.adapter, &view, &rig.creds, &job)
+        .await
+        .unwrap();
+    assert_eq!(read.name, "hero");
+    let requests = rig.server.requests();
+    assert_eq!(requests[0].path, "/v1/videos/characters");
+    let body = requests[0].text();
+    assert!(body.contains("name=\"name\"\r\n\r\nhero\r\n"), "{body}");
+    assert!(
+        body.contains(
+            "name=\"video\"; filename=\"hero.mp4\"\r\nContent-Type: video/mp4\r\n\r\nCLIPBYTES"
+        ),
+        "{body}"
+    );
+    assert!(!body.contains("whatever-the-client-wrote"));
+    assert_eq!(body.matches("Content-Disposition").count(), 2, "{body}");
+    assert_eq!(requests[1].path, "/v1/videos/characters/char_1");
+}
+
+#[tokio::test]
+async fn video_input_reference_upload_keeps_field_content_type_and_bytes() {
+    let rig = Rig::new("sora-2").await;
+    video_id(&rig, "video_1", "queued");
+    let view = rig.target.view();
+    let span = tracing::Span::none();
+    let create: video::CreateRequest = serde_json::from_value(json!({
+        "model": "the-clients-group", "prompt": "waves", "seconds": "8", "size": "1280x720"
+    }))
+    .unwrap();
+    rig.adapter
+        .submit(call(
+            VideoRequest::CreateFromReference {
+                request: create,
+                reference: staged(
+                    "input_reference",
+                    "ref.png",
+                    "image/png",
+                    b"\x89PNG\r\n\x1a\nDATA",
+                ),
+            },
+            &view,
+            &rig.creds,
+            &span,
+        ))
+        .await
+        .unwrap();
+    let sent = &rig.server.requests()[0];
+    assert_eq!(sent.path, "/v1/videos");
+    let body = sent.text();
+    for expected in [
+        "name=\"model\"\r\n\r\nsora-2\r\n",
+        "name=\"prompt\"\r\n\r\nwaves\r\n",
+        "name=\"seconds\"\r\n\r\n8\r\n",
+        "name=\"size\"\r\n\r\n1280x720\r\n",
+        "name=\"input_reference\"; filename=\"ref.png\"\r\nContent-Type: image/png\r\n\r\n",
+    ] {
+        assert!(body.contains(expected), "{expected}");
+    }
+    let png: &[u8] = b"\x89PNG\r\n\x1a\nDATA";
+    assert!(
+        sent.body.windows(png.len()).any(|window| window == png),
+        "the bytes arrive intact"
+    );
+    assert!(!body.contains("the-clients-group"));
+    assert_eq!(body.matches("Content-Disposition").count(), 5, "{body}");
+}
+
+#[tokio::test]
+async fn video_input_reference_refuses_a_field_beyond_the_allowlist_before_sending() {
+    let rig = Rig::new("sora-2").await;
+    let view = rig.target.view();
+    let span = tracing::Span::none();
+    let create: video::CreateRequest = serde_json::from_value(json!({
+        "model": "m", "prompt": "waves", "x_injected": "1"
+    }))
+    .unwrap();
+    let refused = rig
+        .adapter
+        .submit(call(
+            VideoRequest::CreateFromReference {
+                request: create,
+                reference: staged("input_reference", "ref.png", "image/png", b"x"),
+            },
+            &view,
+            &rig.creds,
+            &span,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.class, UpstreamErrorClass::BadRequest);
+    assert!(!refused.sent);
+    assert!(rig.server.requests().is_empty(), "nothing was sent");
 }

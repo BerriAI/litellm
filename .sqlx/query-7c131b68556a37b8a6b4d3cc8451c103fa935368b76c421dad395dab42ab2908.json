@@ -1,0 +1,200 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT mg.id AS \"group_id!\", mg.name AS router, rp.kind AS router_type,\n                      d.turns AS \"turns!\", d.tokens AS \"tokens!\", d.token_turns AS \"token_turns!\",\n                      d.cost AS \"cost!\", d.saved AS \"saved!\", d.est_turns AS \"est_turns!\",\n                      d.est_actual AS \"est_actual!\", d.est_saved AS \"est_saved!\",\n                      d.classifier AS \"classifier!\", d.classifier_turns AS \"classifier_turns!\",\n                      s.sessions AS \"sessions!\", s.session_turns AS \"session_turns!\",\n                      s.seconds AS \"seconds!\", s.session_tokens AS \"session_tokens!\",\n                      s.unordered AS \"unordered!\", s.covered AS \"covered!\", s.hits AS \"hits!\",\n                      s.same_turns AS \"same_turns!\", s.same_hits AS \"same_hits!\",\n                      s.first_turns AS \"first_turns!\", s.first_hits AS \"first_hits!\",\n                      s.return_turns AS \"return_turns!\", s.return_hits AS \"return_hits!\",\n                      s.expired AS \"expired!\", s.within_ttl AS \"within_ttl!\",\n                      s.ttl_5m AS \"ttl_5m!\", s.ttl_1h AS \"ttl_1h!\"\n               FROM model_groups mg\n               JOIN router_profiles rp ON rp.id = mg.router_profile_id\n               CROSS JOIN LATERAL (\n                 SELECT COALESCE(sum(r.turns), 0)::bigint AS turns,\n                        COALESCE(sum(r.total_tokens), 0)::bigint AS tokens,\n                        COALESCE(sum(r.token_recorded_turns), 0)::bigint AS token_turns,\n                        COALESCE(sum(r.cost), 0) AS cost, COALESCE(sum(r.saved_cost), 0) AS saved,\n                        COALESCE(sum(r.estimated_turns), 0)::bigint AS est_turns,\n                        COALESCE(sum(r.estimated_actual_cost), 0) AS est_actual,\n                        COALESCE(sum(r.estimated_saved_cost), 0) AS est_saved,\n                        COALESCE(sum(r.classifier_cost), 0) AS classifier,\n                        COALESCE(sum(r.classifier_cost_recorded_turns), 0)::bigint AS classifier_turns\n                 FROM smart_router_daily_rollups r\n                 WHERE r.router_group_id = mg.id\n                   AND r.day BETWEEN $2::text::date AND $3::text::date\n                   AND ($4::uuid IS NULL OR r.principal_id = $4)\n                   AND ($5::uuid IS NULL OR r.user_id = $5)) d\n               CROSS JOIN LATERAL (\n                 SELECT count(*)::bigint AS sessions,\n                        COALESCE(sum(r.turns), 0)::bigint AS session_turns,\n                        COALESCE(sum(extract(epoch from r.last_turn_at - r.first_turn_at)), 0)::float8 AS seconds,\n                        COALESCE(sum(r.total_tokens), 0)::bigint AS session_tokens,\n                        COALESCE(sum(r.unordered_turns), 0)::bigint AS unordered,\n                        COALESCE(sum(r.covered_turns), 0)::bigint AS covered,\n                        COALESCE(sum(r.cache_hits), 0)::bigint AS hits,\n                        COALESCE(sum(r.same_turns), 0)::bigint AS same_turns,\n                        COALESCE(sum(r.same_hits), 0)::bigint AS same_hits,\n                        COALESCE(sum(r.first_visit_turns), 0)::bigint AS first_turns,\n                        COALESCE(sum(r.first_visit_hits), 0)::bigint AS first_hits,\n                        COALESCE(sum(r.return_turns), 0)::bigint AS return_turns,\n                        COALESCE(sum(r.return_hits), 0)::bigint AS return_hits,\n                        COALESCE(sum(r.return_expired_misses), 0)::bigint AS expired,\n                        COALESCE(sum(r.return_within_ttl_misses), 0)::bigint AS within_ttl,\n                        COALESCE(sum(r.ttl_5m_turns), 0)::bigint AS ttl_5m,\n                        COALESCE(sum(r.ttl_1h_turns), 0)::bigint AS ttl_1h\n                 FROM smart_router_session_rollups r\n                 WHERE r.router_group_id = mg.id\n                   AND r.first_turn_at < ($3::text::date + 1)\n                   AND r.last_turn_at >= $2::text::date\n                   AND r.principal_kind = CASE WHEN $4::uuid IS NULL AND $5::uuid IS NOT NULL\n                                               THEN 'user' ELSE 'api_key' END\n                   AND r.principal_id = COALESCE($4::uuid, $5::uuid, r.principal_id)) s\n               WHERE mg.router_profile_id = $1 AND mg.deleted_at IS NULL\n               ORDER BY mg.name",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "group_id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "router",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "router_type",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "turns!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 4,
+        "name": "tokens!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 5,
+        "name": "token_turns!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 6,
+        "name": "cost!",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 7,
+        "name": "saved!",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 8,
+        "name": "est_turns!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 9,
+        "name": "est_actual!",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 10,
+        "name": "est_saved!",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 11,
+        "name": "classifier!",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 12,
+        "name": "classifier_turns!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 13,
+        "name": "sessions!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 14,
+        "name": "session_turns!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 15,
+        "name": "seconds!",
+        "type_info": "Float8"
+      },
+      {
+        "ordinal": 16,
+        "name": "session_tokens!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 17,
+        "name": "unordered!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 18,
+        "name": "covered!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 19,
+        "name": "hits!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 20,
+        "name": "same_turns!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 21,
+        "name": "same_hits!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 22,
+        "name": "first_turns!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 23,
+        "name": "first_hits!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 24,
+        "name": "return_turns!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 25,
+        "name": "return_hits!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 26,
+        "name": "expired!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 27,
+        "name": "within_ttl!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 28,
+        "name": "ttl_5m!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 29,
+        "name": "ttl_1h!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "7c131b68556a37b8a6b4d3cc8451c103fa935368b76c421dad395dab42ab2908"
+}

@@ -23,6 +23,7 @@ use prometheus::{
 use rust_decimal::prelude::ToPrimitive;
 
 use crate::mapping::{MappingError, PrometheusConfig, RESERVED_FAMILY_PREFIXES, TenantCounter};
+use crate::mcp::McpFamilies;
 use crate::platform::PlatformFamilies;
 use crate::service::ServiceFamilies;
 use crate::sources::{ScrapeSources, exposition};
@@ -39,8 +40,22 @@ const LATENCY_BUCKETS: [f64; 14] = [
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0,
 ];
 
-const REQUEST_LABELS: [&str; 5] = ["org", "model_group", "provider", "protocol", "status_class"];
+const REQUEST_LABELS: [&str; 6] = [
+    "org",
+    "model_group",
+    "provider",
+    "protocol",
+    "endpoint_family",
+    "status_class",
+];
 const GROUP_LABELS: [&str; 3] = ["model_group", "provider", "protocol"];
+/// The labels of the end-to-end request latency: the group labels and the endpoint family.
+const REQUEST_DURATION_LABELS: [&str; 4] = [
+    "model_group",
+    "provider",
+    "protocol",
+    "endpoint_family",
+];
 const POLL_LABELS: [&str; 2] = ["kind", "outcome"];
 const POLL_OUTCOMES: [PollOutcome; 4] = [
     PollOutcome::Running,
@@ -78,6 +93,7 @@ pub struct MetricsRegistry {
     families: Mutex<BTreeMap<&'static str, (&'static [&'static str], CounterVec)>>,
     pub(crate) service: ServiceFamilies,
     pub(crate) platform: PlatformFamilies,
+    pub(crate) mcp: McpFamilies,
     job_polls: CounterVec,
     loop_last_success: GaugeVec,
     loop_failures: CounterVec,
@@ -126,10 +142,11 @@ fn histogram(
     registry: &Registry,
     name: &str,
     help: &str,
+    labels: &[&str],
 ) -> Result<HistogramVec, prometheus::Error> {
     let histogram = HistogramVec::new(
         HistogramOpts::new(name, help).buckets(LATENCY_BUCKETS.to_vec()),
-        &GROUP_LABELS,
+        labels,
     )?;
     registry.register(Box::new(histogram.clone()))?;
     Ok(histogram)
@@ -160,6 +177,33 @@ fn protocol_label(protocol: Protocol) -> &'static str {
     }
 }
 
+/// The endpoint family a request surface belongs to, named as `EndpointFamily` serializes it
+/// (design section 8.9): a closed set, so no tenant or client text becomes a label value. A
+/// surface that is no endpoint family of its own (token counting) is folded to [`FOLDED_LABEL`].
+pub fn endpoint_family_label(surface: Surface) -> &'static str {
+    let Surface::Call(protocol) = surface else {
+        return FOLDED_LABEL;
+    };
+    match protocol {
+        Protocol::Chat => "chat",
+        Protocol::Messages => "messages",
+        Protocol::Responses => "responses",
+        Protocol::TextCompletion => "text_completion",
+        Protocol::GenerateContent => "generate_content",
+        Protocol::Interactions => "interactions",
+        Protocol::A2a => "a2a",
+        Protocol::Embeddings => "embeddings",
+        Protocol::ImageGeneration | Protocol::ImageEdit | Protocol::ImageVariation => "images",
+        Protocol::Transcription | Protocol::Translation | Protocol::Speech => "audio",
+        Protocol::Moderations => "moderations",
+        Protocol::Rerank => "rerank",
+        Protocol::Ocr => "ocr",
+        Protocol::Decisions => "decisions",
+        Protocol::Extraction => "extraction",
+        Protocol::AssistantsRuns => "assistant_runs",
+    }
+}
+
 fn surface_label(surface: Surface) -> &'static str {
     match surface {
         Surface::Call(protocol) => protocol_label(protocol),
@@ -174,21 +218,25 @@ impl Durations {
                 registry,
                 "litellm_request_duration_seconds",
                 "End-to-end request time.",
+                &REQUEST_DURATION_LABELS,
             )?,
             upstream: histogram(
                 registry,
                 "litellm_upstream_duration_seconds",
                 "Time spent in the upstream call of the serving attempt.",
+                &GROUP_LABELS,
             )?,
             ttft: histogram(
                 registry,
                 "litellm_ttft_seconds",
                 "Time to the first streamed token.",
+                &GROUP_LABELS,
             )?,
             overhead: histogram(
                 registry,
                 "litellm_gateway_overhead_seconds",
                 "Request time outside the upstream call.",
+                &GROUP_LABELS,
             )?,
         })
     }
@@ -304,6 +352,7 @@ impl MetricsRegistry {
             families: Mutex::new(BTreeMap::new()),
             service: ServiceFamilies::new(&registry)?,
             platform: PlatformFamilies::new(&registry)?,
+            mcp: McpFamilies::new(&registry)?,
             job_polls: counter(
                 &registry,
                 "litellm_async_job_poll_total",
@@ -403,6 +452,48 @@ impl MetricsRegistry {
         [group, provider, surface_label(l.surface)]
     }
 
+    /// Counts the tokens and spend of served work, and returns the metrics whose series folded.
+    fn served(&self, l: &RequestLabels, outcome: &RequestOutcome) -> Vec<Option<&'static str>> {
+        let [group, provider, surface] = self.group_labels(l);
+        let listed = l
+            .tenant
+            .org
+            .filter(|caller| self.org_whitelist.contains(caller));
+        let series = [group, provider, surface];
+        let mut folded = Vec::new();
+        let directions = [("input", outcome.tokens_in), ("output", outcome.tokens_out)]
+            .into_iter()
+            .chain(
+                outcome
+                    .extra_tokens
+                    .labelled()
+                    .into_iter()
+                    .filter(|(_, tokens)| *tokens > 0),
+            );
+        for (direction, tokens) in directions {
+            folded.push(
+                self.tokens
+                    .add(
+                        &[group, provider, surface, direction],
+                        &l.tenant,
+                        listed,
+                        tokens.to_f64().unwrap_or(0.0),
+                    )
+                    .then_some("litellm_tokens_total"),
+            );
+        }
+        let cost = outcome.cost.to_f64().unwrap_or(0.0);
+        if cost < 0.0 {
+            self.warn_negative_cost();
+        }
+        folded.push(
+            self.spend
+                .add(&series, &l.tenant, listed, cost.max(0.0))
+                .then_some("litellm_spend_total"),
+        );
+        folded
+    }
+
     fn org_label(&self, l: &RequestLabels) -> String {
         match l.org {
             None => GLOBAL_ORG.to_owned(),
@@ -426,7 +517,7 @@ impl MetricsRegistry {
         }
     }
 
-    fn observe(histogram: &HistogramVec, labels: &[&str; 3], seconds: Duration) {
+    fn observe(histogram: &HistogramVec, labels: &[&str], seconds: Duration) {
         histogram
             .with_label_values(labels)
             .observe(seconds.as_secs_f64());
@@ -462,6 +553,7 @@ impl JobMetrics for MetricsRegistry {
 impl Metrics for MetricsRegistry {
     fn request(&self, l: &RequestLabels, outcome: &RequestOutcome) {
         let [group, provider, surface] = self.group_labels(l);
+        let family = endpoint_family_label(l.surface);
         let org = self.org_label(l);
         let listed = l
             .tenant
@@ -472,6 +564,7 @@ impl Metrics for MetricsRegistry {
             group,
             provider,
             surface,
+            family,
             outcome.status_class.label(),
         ];
         let mut folded = vec![
@@ -490,7 +583,11 @@ impl Metrics for MetricsRegistry {
             );
         }
         let series = [group, provider, surface];
-        Self::observe(&self.durations.request, &series, outcome.e2e);
+        Self::observe(
+            &self.durations.request,
+            &[group, provider, surface, family],
+            outcome.e2e,
+        );
         Self::observe(&self.durations.overhead, &series, outcome.overhead);
         if let Some(upstream) = outcome.upstream {
             Self::observe(&self.durations.upstream, &series, upstream);
@@ -498,37 +595,15 @@ impl Metrics for MetricsRegistry {
         if let Some(ttft) = outcome.ttft {
             Self::observe(&self.durations.ttft, &series, ttft);
         }
-        let directions = [("input", outcome.tokens_in), ("output", outcome.tokens_out)]
-            .into_iter()
-            .chain(
-                outcome
-                    .extra_tokens
-                    .labelled()
-                    .into_iter()
-                    .filter(|(_, tokens)| *tokens > 0),
-            );
-        for (direction, tokens) in directions {
-            folded.push(
-                self.tokens
-                    .add(
-                        &[group, provider, surface, direction],
-                        &l.tenant,
-                        listed,
-                        tokens.to_f64().unwrap_or(0.0),
-                    )
-                    .then_some("litellm_tokens_total"),
-            );
-        }
-        let cost = outcome.cost.to_f64().unwrap_or(0.0);
-        if cost < 0.0 {
-            self.warn_negative_cost();
-        }
-        folded.push(
-            self.spend
-                .add(&series, &l.tenant, listed, cost.max(0.0))
-                .then_some("litellm_spend_total"),
-        );
+        folded.extend(self.served(l, outcome));
         folded
+            .into_iter()
+            .flatten()
+            .for_each(|metric| self.metric_series_folded(metric));
+    }
+
+    fn loop_round(&self, l: &RequestLabels, outcome: &RequestOutcome) {
+        self.served(l, outcome)
             .into_iter()
             .flatten()
             .for_each(|metric| self.metric_series_folded(metric));

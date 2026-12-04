@@ -17,12 +17,14 @@ use futures_util::future::BoxFuture;
 use litellm_app::admission::AdmissionFailure;
 use litellm_app::agents::{
     AgentBody, AgentCallConfig, AgentCallParts, AgentCaller, AgentChatBody, AgentChatRequest,
-    AgentChatResponse, AgentRequest, AgentResponse,
+    AgentChatResponse, AgentGuardrails, AgentRequest, AgentResponse, GuardrailAnswer,
 };
 use litellm_app::auth::Principal;
 use litellm_app::error::AppError;
 use litellm_domain::billing::{BillingEvent, SettlementBasis};
-use litellm_domain::ids::{AgentId, CredentialId, GrantId, OrgId, RequestId, UserId};
+use litellm_domain::ids::{
+    AgentId, ApiKeyId, CredentialId, GrantId, OrgId, RequestId, TeamId, UserId,
+};
 use litellm_domain::limits::{Budget, BudgetPeriod};
 use litellm_domain::money::{Money, UnitPrice};
 use litellm_domain::platform::agent::price::AgentPrice;
@@ -36,7 +38,10 @@ use litellm_ports::billing::SettleItem;
 use litellm_ports::config::Grantee;
 use litellm_ports::idempotency::IdempotencyKey;
 use litellm_ports::passthrough::{CredentialRefusal, PassthroughCredentials};
-use litellm_ports::platform::{AgentGrant, AgentRepo, AgentRepoError, AgentScope, Created};
+use litellm_ports::platform::{
+    AgentGrant, AgentGrantError, AgentGrantFacts, AgentGrants, AgentRepo, AgentRepoError,
+    AgentScope, Created,
+};
 use litellm_ports::provider::ResolvedCredentials;
 use litellm_ports::tenancy::AuditEntry;
 use litellm_test_suite::recording_server::{RecordingServer, Reply};
@@ -52,12 +57,89 @@ use super::service::{
 use crate::app::admission::e2e::{Setup, policy};
 use crate::support::bounded;
 
-const AGENT_SECRET: &str = "agent-held-credential-91c4";
+pub(super) const AGENT_SECRET: &str = "agent-held-credential-91c4";
 const CLIENT_SECRET: &str = "client-presented-token-5d20";
 const GATEWAY: &str = "https://gw.example.com/a2a/planner";
 
 pub(super) fn dec(text: &str) -> Decimal {
     text.parse().unwrap()
+}
+
+/// The grants of the caller's key and team, as a test states them.
+struct Grants(Result<AgentGrantFacts, AgentGrantError>);
+
+impl AgentGrants for Grants {
+    fn facts(
+        &self,
+        _key: Option<ApiKeyId>,
+        _team: TeamId,
+    ) -> BoxFuture<'_, Result<AgentGrantFacts, AgentGrantError>> {
+        Box::pin(std::future::ready(self.0.clone()))
+    }
+}
+
+/// What the guardrails of an agent answer, and the texts they were asked about.
+struct Guards {
+    answer: GuardrailAnswer,
+    /// What the output check answers; none means no guardrail checks the answer.
+    output: Option<GuardrailAnswer>,
+    seen: Mutex<Vec<(Vec<String>, String)>>,
+    seen_output: Mutex<Vec<String>>,
+}
+
+impl Guards {
+    fn answering(answer: GuardrailAnswer) -> Arc<Guards> {
+        Arc::new(Guards {
+            answer,
+            output: None,
+            seen: Mutex::new(Vec::new()),
+            seen_output: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Guardrails that allow every message and answer `output` about every answer.
+    fn checking_output(output: GuardrailAnswer) -> Arc<Guards> {
+        Arc::new(Guards {
+            answer: GuardrailAnswer::Allow,
+            output: Some(output),
+            seen: Mutex::new(Vec::new()),
+            seen_output: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+impl AgentGuardrails for Guards {
+    fn check_input<'a>(
+        &'a self,
+        _principal: &'a Principal,
+        names: &'a [String],
+        text: &'a str,
+    ) -> BoxFuture<'a, GuardrailAnswer> {
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((names.to_vec(), text.to_owned()));
+        Box::pin(std::future::ready(self.answer.clone()))
+    }
+
+    fn check_output<'a>(
+        &'a self,
+        _principal: &'a Principal,
+        _names: &'a [String],
+        text: &'a str,
+    ) -> BoxFuture<'a, GuardrailAnswer> {
+        self.seen_output
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(text.to_owned());
+        Box::pin(std::future::ready(
+            self.output.clone().unwrap_or(GuardrailAnswer::Allow),
+        ))
+    }
+
+    fn checks_output(&self, _principal: &Principal, _names: &[String]) -> bool {
+        self.output.is_some()
+    }
 }
 
 struct Creds {
@@ -90,7 +172,7 @@ pub(super) struct World {
     creds: Arc<Creds>,
 }
 
-fn client(limits: A2aLimits) -> Arc<HttpA2aClient> {
+pub(super) fn client(limits: A2aLimits) -> Arc<HttpA2aClient> {
     let clients = Arc::new(HttpClients::new(HttpConfig::default()).unwrap());
     Arc::new(HttpA2aClient::new(
         clients,
@@ -111,7 +193,10 @@ fn parts_of(
     let parts = AgentCallParts {
         repo: Arc::new(env.repo.clone()),
         client: client(limits),
+        bridges: Vec::new(),
         credentials: Arc::clone(&creds) as Arc<dyn PassthroughCredentials>,
+        grants: Arc::new(Grants(Ok(AgentGrantFacts::default()))),
+        guardrails: Guards::answering(GuardrailAnswer::Unavailable),
         admission: Arc::clone(&services.admission),
         snapshot: services.snapshot.clone(),
         tasks: services.tasks.clone(),
@@ -121,6 +206,26 @@ fn parts_of(
         },
     };
     (parts, creds)
+}
+
+/// A world whose caller has `bridges`, over the same registry, ledger and recording server.
+pub(super) async fn world_with_bridges(
+    case: &str,
+    bridges: Vec<Arc<dyn litellm_ports::a2a::AgentBridge>>,
+) -> World {
+    let env = env_with(case, Setup::default()).await;
+    let server = RecordingServer::start().await.unwrap();
+    let (mut parts, creds) = parts_of(&env, A2aLimits::default(), Duration::from_secs(60));
+    parts.bridges = bridges;
+    let caller = AgentCaller::new(parts);
+    let principal = principal(&env).await;
+    World {
+        env,
+        server,
+        caller,
+        principal,
+        creds,
+    }
 }
 
 async fn world(case: &str) -> World {
@@ -199,6 +304,15 @@ impl World {
             .await
     }
 
+    /// The owners the credential store was asked for, one per credential resolution.
+    pub(super) fn credential_owners(&self) -> Vec<Option<OrgId>> {
+        self.creds
+            .owners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     pub(super) fn settled(&self) -> Vec<SettleItem> {
         self.env
             .rig
@@ -271,7 +385,7 @@ pub(super) fn json_body(response: AgentResponse) -> (u16, Value) {
     }
 }
 
-async fn frames(response: AgentResponse) -> Vec<Value> {
+pub(super) async fn frames(response: AgentResponse) -> Vec<Value> {
     let AgentBody::Sse(mut stream) = response.body else {
         panic!("a JSON answer where an event stream was expected");
     };
@@ -292,7 +406,6 @@ pub(super) fn basis(item: &SettleItem) -> Option<SettlementBasis> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn message_send_goes_to_the_agent_and_is_billed_at_its_flat_price_as_contract_estimated() {
     bounded(async {
         let w = world("a2a_send").await;
@@ -346,7 +459,6 @@ async fn message_send_goes_to_the_agent_and_is_billed_at_its_flat_price_as_contr
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_error_answer_from_the_agent_is_returned_and_bills_nothing() {
     bounded(async {
         let w = world("a2a_error_answer").await;
@@ -372,7 +484,6 @@ async fn an_error_answer_from_the_agent_is_returned_and_bills_nothing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_agent_the_caller_cannot_reach_is_not_found_and_never_called() {
     bounded(async {
         let w = world("a2a_reach").await;
@@ -463,6 +574,15 @@ impl AgentRepo for Down {
     ) -> Result<(), AgentRepoError> {
         Err(down())
     }
+    async fn record_discovery(
+        &self,
+        _: &AuditEntry,
+        _: Option<OrgId>,
+        _: &str,
+        _: &Value,
+    ) -> Result<(), AgentRepoError> {
+        Err(down())
+    }
     async fn grant(
         &self,
         _: &AuditEntry,
@@ -487,7 +607,6 @@ impl AgentRepo for Down {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_registry_that_cannot_answer_is_a_503_and_nothing_is_sent() {
     bounded(async {
         let w = world("a2a_registry_down").await;
@@ -496,7 +615,10 @@ async fn a_registry_that_cannot_answer_is_a_503_and_nothing_is_sent() {
         let blind = AgentCaller::new(AgentCallParts {
             repo: Arc::new(Down),
             client: parts.client,
+            bridges: parts.bridges,
             credentials: parts.credentials,
+            grants: parts.grants,
+            guardrails: parts.guardrails,
             admission: parts.admission,
             snapshot: parts.snapshot,
             tasks: parts.tasks,
@@ -527,7 +649,6 @@ async fn a_registry_that_cannot_answer_is_a_503_and_nothing_is_sent() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_hard_budget_denies_before_dispatch_and_an_unbounded_token_price_is_refused() {
     bounded(async {
         let budget = Budget {
@@ -604,7 +725,6 @@ fn metered_price() -> Option<AgentPrice> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn client_headers_never_reach_the_agent_and_its_own_credential_wins() {
     bounded(async {
         let w = world("a2a_headers").await;
@@ -661,7 +781,6 @@ async fn client_headers_never_reach_the_agent_and_its_own_credential_wins() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn message_stream_relays_events_and_settles_when_the_stream_has_ended() {
     bounded(async {
         let w = world("a2a_stream").await;
@@ -691,7 +810,6 @@ async fn message_stream_relays_events_and_settles_when_the_stream_has_ended() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_error_after_the_first_event_ends_the_stream_with_an_error_event_and_partial_evidence() {
     bounded(async {
         let limits = A2aLimits {
@@ -729,7 +847,6 @@ async fn an_error_after_the_first_event_ends_the_stream_with_an_error_event_and_
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_stream_that_fails_before_its_first_event_is_an_error_response_and_bills_nothing() {
     bounded(async {
         let w = world("a2a_stream_refused").await;
@@ -753,7 +870,6 @@ async fn a_stream_that_fails_before_its_first_event_is_an_error_response_and_bil
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_client_that_leaves_mid_stream_settles_partial_evidence() {
     bounded(async {
         let w = world("a2a_stream_gone").await;
@@ -780,7 +896,6 @@ async fn a_client_that_leaves_mid_stream_settles_partial_evidence() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn forwarded_methods_are_not_billed_and_push_urls_must_be_https_and_public() {
     bounded(async {
         let w = world("a2a_push").await;
@@ -832,7 +947,6 @@ async fn forwarded_methods_are_not_billed_and_push_urls_must_be_https_and_public
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_forwarded_method_that_outlasts_the_forward_timeout_is_a_504() {
     bounded(async {
         assert_eq!(
@@ -878,7 +992,6 @@ async fn a_forwarded_method_that_outlasts_the_forward_timeout_is_a_504() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_extended_card_is_served_with_the_gateway_address_and_no_backend_address() {
     bounded(async {
         let w = world("a2a_extended_card").await;
@@ -905,7 +1018,6 @@ async fn the_extended_card_is_served_with_the_gateway_address_and_no_backend_add
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn agents_the_gateway_cannot_serve_faithfully_are_refused_before_any_call() {
     bounded(async {
         let w = world("a2a_refused").await;
@@ -947,7 +1059,6 @@ async fn agents_the_gateway_cannot_serve_faithfully_are_refused_before_any_call(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn malformed_json_rpc_requests_are_refused_with_the_rpc_error_codes() {
     bounded(async {
         let w = world("a2a_malformed").await;
@@ -1014,7 +1125,6 @@ async fn slow_agent(w: &World, name: &str) -> tokio::task::JoinHandle<()> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_client_that_leaves_while_the_stream_opens_settles_partial_evidence_not_unsent() {
     bounded(async {
         let w = world("a2a_stream_open_cancel").await;
@@ -1042,7 +1152,6 @@ async fn a_client_that_leaves_while_the_stream_opens_settles_partial_evidence_no
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_relayed_resubscribe_stream_holds_a_concurrency_permit_until_it_ends() {
     bounded(async {
         let rate = litellm_domain::limits::RateLimits {
@@ -1092,7 +1201,10 @@ async fn a_relayed_resubscribe_stream_holds_a_concurrency_permit_until_it_ends()
     .await;
 }
 
-fn chat_to(w: &World, extra: Value) -> impl Future<Output = Result<AgentChatResponse, AppError>> {
+pub(super) fn chat_to(
+    w: &World,
+    extra: Value,
+) -> impl Future<Output = Result<AgentChatResponse, AppError>> {
     let mut body = json!({
         "model": "a2a/planner",
         "messages": [{"role": "user", "content": "hello agent"}],
@@ -1112,7 +1224,7 @@ fn chat_to(w: &World, extra: Value) -> impl Future<Output = Result<AgentChatResp
     )
 }
 
-fn completion_text(response: AgentChatResponse) -> String {
+pub(super) fn completion_text(response: AgentChatResponse) -> String {
     match response.body {
         AgentChatBody::Complete(value) => value["choices"][0]["message"]["content"]
             .as_str()
@@ -1123,7 +1235,6 @@ fn completion_text(response: AgentChatResponse) -> String {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn model_a2a_route_enters_the_same_agent_path() {
     bounded(async {
         let w = world("a2a_chat_entry").await;
@@ -1204,7 +1315,6 @@ async fn model_a2a_route_enters_the_same_agent_path() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn settlement_total_equals_the_sum_of_events_for_a_bridged_agent() {
     bounded(async {
         let w = world("a2a_chat_settlement").await;
@@ -1244,6 +1354,303 @@ async fn settlement_total_equals_the_sum_of_events_for_a_bridged_agent() {
             Money::ZERO,
             "an agent error bills nothing"
         );
+        w.close().await;
+    })
+    .await;
+}
+
+/// A world whose caller reads `grants` and asks `guards` about the messages agents receive.
+async fn world_with_policy(
+    case: &str,
+    grants: Result<AgentGrantFacts, AgentGrantError>,
+    guards: Arc<Guards>,
+) -> World {
+    let mut w = world(case).await;
+    let (mut parts, _) = parts_of(&w.env, A2aLimits::default(), Duration::from_secs(60));
+    parts.grants = Arc::new(Grants(grants));
+    parts.guardrails = guards;
+    w.caller = AgentCaller::new(parts);
+    w
+}
+
+#[tokio::test]
+async fn message_send_is_denied_for_an_agent_outside_the_key_and_team_intersection() {
+    bounded(async {
+        let w = world("a2a_grants").await;
+        let allowed = w.add(w.spec_of("allowed")).await;
+        let key_only = w.add(w.spec_of("key-only")).await;
+        let team_only = w.add(w.spec_of("team-only")).await;
+        let neither = w.add(w.spec_of("neither")).await;
+        let facts = AgentGrantFacts {
+            key: Some(vec![allowed, key_only]),
+            team: Some(vec![allowed, team_only]),
+            actor: None,
+        };
+        let mut w = w;
+        let (mut parts, _) = parts_of(&w.env, A2aLimits::default(), Duration::from_secs(60));
+        parts.grants = Arc::new(Grants(Ok(facts)));
+        w.caller = AgentCaller::new(parts);
+
+        for name in ["key-only", "team-only", "neither"] {
+            let result = w.call(name, &message("message/send"), &[]).await;
+            assert!(
+                matches!(result, Err(AppError::NotFound)),
+                "{name}: {result:?}"
+            );
+            let card = w.caller.card(&w.principal, name, GATEWAY, &[]).await;
+            assert!(matches!(card, Err(AppError::NotFound)), "{name}");
+        }
+        assert!(w.server.requests().is_empty(), "nothing reached an agent");
+        w.server.queue(Reply::json(200, &answer()));
+        let (status, _) = json_body(
+            w.call("allowed", &message("message/send"), &[])
+                .await
+                .unwrap(),
+        );
+        assert_eq!(status, 200);
+        let _ = (key_only, team_only, neither);
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn grants_that_cannot_be_read_or_are_empty_deny_every_agent() {
+    bounded(async {
+        let blind = world_with_policy(
+            "a2a_grants_unreadable",
+            Err(AgentGrantError::Db("down".to_owned())),
+            Guards::answering(GuardrailAnswer::Allow),
+        )
+        .await;
+        blind.add(blind.spec_of("planner")).await;
+        let result = blind.call("planner", &message("message/send"), &[]).await;
+        assert!(
+            matches!(
+                result,
+                Err(AppError::Admission(
+                    AdmissionFailure::PersistenceUnavailable
+                ))
+            ),
+            "{result:?}"
+        );
+        assert!(blind.server.requests().is_empty());
+        blind.close().await;
+
+        let empty = world_with_policy(
+            "a2a_grants_empty",
+            Ok(AgentGrantFacts {
+                key: Some(Vec::new()),
+                ..AgentGrantFacts::default()
+            }),
+            Guards::answering(GuardrailAnswer::Allow),
+        )
+        .await;
+        empty.add(empty.spec_of("planner")).await;
+        let result = empty.call("planner", &message("message/send"), &[]).await;
+        assert!(matches!(result, Err(AppError::NotFound)), "{result:?}");
+        empty.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn agent_guardrails_check_the_message_and_refuse_when_they_block_or_cannot_run() {
+    bounded(async {
+        for (answer, status) in [
+            (GuardrailAnswer::Blocked("pii".to_owned()), 400),
+            (GuardrailAnswer::Unavailable, 503),
+        ] {
+            let guards = Guards::answering(answer);
+            let w = world_with_policy(
+                "a2a_guardrails_refuse",
+                Ok(AgentGrantFacts::default()),
+                Arc::clone(&guards),
+            )
+            .await;
+            let mut guarded = w.spec_of("guarded");
+            guarded.guardrails = vec!["pii".to_owned()];
+            w.add(guarded).await;
+            let (got, value) = json_body(
+                w.call("guarded", &message("message/send"), &[])
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(got, status);
+            assert!(value["error"]["code"].is_i64());
+            assert!(
+                w.server.requests().is_empty(),
+                "a refused message is never sent"
+            );
+            let seen = guards
+                .seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            assert_eq!(seen, [(vec!["pii".to_owned()], "hello agent".to_owned())]);
+            w.close().await;
+        }
+
+        let guards = Guards::answering(GuardrailAnswer::Allow);
+        let w = world_with_policy(
+            "a2a_guardrails_allow",
+            Ok(AgentGrantFacts::default()),
+            Arc::clone(&guards),
+        )
+        .await;
+        let mut guarded = w.spec_of("guarded");
+        guarded.guardrails = vec!["pii".to_owned()];
+        w.add(guarded).await;
+        w.add(w.spec_of("plain")).await;
+        w.server.queue(Reply::json(200, &answer()));
+        let (status, _) = json_body(
+            w.call("guarded", &message("message/send"), &[])
+                .await
+                .unwrap(),
+        );
+        assert_eq!(status, 200);
+        w.server.queue(Reply::json(200, &answer()));
+        w.call("plain", &message("message/send"), &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            guards
+                .seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len(),
+            1,
+            "an agent that names no guardrail is not checked"
+        );
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_agent_a_key_acts_as_is_the_actor_of_the_settlement() {
+    bounded(async {
+        let w = world("a2a_actor").await;
+        let target = w.add(w.spec_of("planner")).await;
+        let actor = AgentId::new(Ulid::new());
+        let mut w = w;
+        let (mut parts, _) = parts_of(&w.env, A2aLimits::default(), Duration::from_secs(60));
+        parts.grants = Arc::new(Grants(Ok(AgentGrantFacts {
+            actor: Some(actor),
+            ..AgentGrantFacts::default()
+        })));
+        w.caller = AgentCaller::new(parts);
+        w.server.queue(Reply::json(200, &answer()));
+        w.call("planner", &message("message/send"), &[])
+            .await
+            .unwrap();
+        let items = w.settled_count(1).await;
+        let attribution = items[0].meta.agent.as_ref().unwrap();
+        assert_eq!(attribution.actor, Some(actor));
+        assert_eq!(attribution.target, Some(target));
+        w.close().await;
+    })
+    .await;
+}
+
+async fn guarded_world(case: &str, guards: Arc<Guards>) -> World {
+    let w = world_with_policy(case, Ok(AgentGrantFacts::default()), guards).await;
+    let mut guarded = w.spec_of("guarded");
+    guarded.guardrails = vec!["pii".to_owned()];
+    w.add(guarded).await;
+    w
+}
+
+#[tokio::test]
+async fn an_answer_a_guardrail_refuses_or_cannot_check_is_never_returned() {
+    bounded(async {
+        for (answer, status) in [
+            (GuardrailAnswer::Blocked("secret".to_owned()), 400),
+            (GuardrailAnswer::Unavailable, 503),
+        ] {
+            let guards = Guards::checking_output(answer);
+            let w = guarded_world("a2a_output_refused", Arc::clone(&guards)).await;
+            w.server.queue(Reply::json(200, &self::answer()));
+            let (got, value) = json_body(
+                w.call("guarded", &message("message/send"), &[])
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(got, status);
+            assert!(
+                !value.to_string().contains("hello caller"),
+                "the refused answer is not in the reply: {value}"
+            );
+            let seen = guards
+                .seen_output
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            assert_eq!(seen, ["hello caller"]);
+            let items = w.settled_count(1).await;
+            assert_eq!(
+                items.len(),
+                1,
+                "the call the agent answered is still settled"
+            );
+            w.close().await;
+        }
+
+        let guards = Guards::checking_output(GuardrailAnswer::Allow);
+        let w = guarded_world("a2a_output_allowed", guards).await;
+        w.server.queue(Reply::json(200, &answer()));
+        let (status, value) = json_body(
+            w.call("guarded", &message("message/send"), &[])
+                .await
+                .unwrap(),
+        );
+        assert_eq!((status, &value), (200, &answer()));
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_stream_of_an_agent_with_an_output_check_is_held_whole_and_sent_only_when_allowed() {
+    bounded(async {
+        let event = |text: &str| {
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"kind": "message", "messageId": "a",
+                "role": "agent", "parts": [{"kind": "text", "text": text}]}})
+            .to_string()
+        };
+        let (one, two) = (event("first"), event("second"));
+
+        let refusing = Guards::checking_output(GuardrailAnswer::Blocked("secret".to_owned()));
+        let w = guarded_world("a2a_stream_refused", Arc::clone(&refusing)).await;
+        w.server.queue(Reply::sse(&[&one, &two]));
+        let response = w
+            .call("guarded", &message("message/stream"), &[])
+            .await
+            .unwrap();
+        let (status, value) = json_body(response);
+        assert_eq!(status, 400, "nothing of a refused stream is sent");
+        assert!(!value.to_string().contains("first"));
+        assert_eq!(
+            refusing
+                .seen_output
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+            ["first\nsecond\n"],
+            "the guardrail sees the whole answer"
+        );
+        w.close().await;
+
+        let allowing = Guards::checking_output(GuardrailAnswer::Allow);
+        let w = guarded_world("a2a_stream_allowed", allowing).await;
+        w.server.queue(Reply::sse(&[&one, &two]));
+        let response = w
+            .call("guarded", &message("message/stream"), &[])
+            .await
+            .unwrap();
+        let events = frames(response).await;
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1]["result"]["parts"][0]["text"], "second");
         w.close().await;
     })
     .await;

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO spend_exports (id, requested_by, format, range_from, range_to, state) VALUES ($1, 'u', 'csv', now() - interval '1 day', now(), 'queued')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "beaa73fe824d9935bdc3b2b7c3f475c302b28096ec2e5a5e56d156f8c5434ffd"
+}

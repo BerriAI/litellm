@@ -1,0 +1,81 @@
+# Guardrail instances (design §8.20, §8.22.6) with the real local driver `block_code_execution`
+# (no license feature). An instance written by an organization administrator starts in
+# `pending_review`; the platform administrator approves or rejects it (a review is an update, so it
+# raises the version, and the later `If-Match` uses the version the review answered). Every write is
+# one audit row: `guardrail.create`, `.approve`, `.reject`, `.update`, `.mounts`, `.delete`. The
+# trial of a draft runs the guardrail once and stores nothing, so it writes none. The mounts are on
+# the organization itself, which needs no `scoped_guardrails` license.
+
+[[step]]
+method = "POST"
+path = "/admin/v1/guardrails"
+body = { owner_org = "${org}", name = "closure-code-block", driver = "block_code_execution", modes = ["pre_call"], params = {} }
+status = 201
+audit_rows = 1
+capture = { guardrails_active = "id" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/guardrails/${guardrails_active}/approve"
+caller = "platform"
+body = {}
+status = 200
+audit_rows = 1
+capture = { guardrails_active_version = "version" }
+
+[[step]]
+method = "PATCH"
+path = "/admin/v1/guardrails/${guardrails_active}"
+headers = { if-match = "${guardrails_active_version}" }
+body = { priority = 5 }
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "PUT"
+path = "/admin/v1/guardrails/${guardrails_active}/mounts"
+body = { scopes = [{ type = "org", id = "${org}" }] }
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/guardrails/test"
+body = { draft = { owner_org = "${org}", name = "closure-code-draft", driver = "block_code_execution", modes = ["pre_call"], params = {} }, mode = "pre_call", texts = ["hello"] }
+status = 200
+audit_rows = 0
+
+[[step]]
+method = "POST"
+path = "/admin/v1/guardrails"
+body = { owner_org = "${org}", name = "closure-code-rejected", driver = "block_code_execution", modes = ["pre_call"], params = {} }
+status = 201
+audit_rows = 1
+capture = { guardrails_rejected = "id" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/guardrails/${guardrails_rejected}/reject"
+caller = "platform"
+body = {}
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/guardrails/${guardrails_rejected}"
+status = 204
+audit_rows = 1
+
+[[step]]
+method = "PUT"
+path = "/admin/v1/guardrails/${guardrails_active}/mounts"
+body = { scopes = [] }
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/guardrails/${guardrails_active}"
+status = 204
+audit_rows = 1

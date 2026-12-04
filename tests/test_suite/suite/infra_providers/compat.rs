@@ -44,7 +44,7 @@ use ulid::Ulid;
 use url::Url;
 
 const KEY: &str = "test-key";
-const PART_D_QUIRKS: [&str; 13] = [
+const PART_D_QUIRKS: [&str; 14] = [
     "bigmodel",
     "deepinfra",
     "docker_model_runner",
@@ -57,6 +57,7 @@ const PART_D_QUIRKS: [&str; 13] = [
     "perplexity",
     "sambanova",
     "tencent",
+    "text-completion-codestral",
     "zai",
 ];
 
@@ -157,6 +158,9 @@ fn row(provider: &str, base_url: &str, model: &str, params: DeploymentParams) ->
         tpm: None,
         ptu_count: None,
         cost_per_ptu_per_hour: None,
+        subscription_account: None,
+
+        lar1_type: None,
     }
 }
 
@@ -431,6 +435,7 @@ fn price_version() -> PriceVersion {
 
 fn frozen(body: FrozenBody) -> FrozenRequest {
     FrozenRequest {
+        priced_at: jiff::Timestamp::UNIX_EPOCH,
         body,
         raw: Bytes::new(),
         input_tokens: None,

@@ -13,7 +13,6 @@ fn is_not_found(error: &AppError) -> bool {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn foreign_resource_reference_is_404() {
     bounded(async {
         let mut w = world("res_foreign_ref", 2).await;
@@ -56,7 +55,6 @@ async fn foreign_resource_reference_is_404() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn forged_gateway_id_is_404() {
     bounded(async {
         let w = world("res_forged_id", 1).await;
@@ -87,7 +85,6 @@ async fn forged_gateway_id_is_404() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn creating_or_deleting_resource_reference_is_409_resource_not_ready() {
     bounded(async {
         let mut w = world("res_not_ready", 2).await;
@@ -146,7 +143,6 @@ async fn creating_or_deleting_resource_reference_is_409_resource_not_ready() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn partial_upload_below_min_bindings_compensates() {
     bounded(async {
         let w = world("res_partial_upload", 3).await;
@@ -188,7 +184,6 @@ async fn partial_upload_below_min_bindings_compensates() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn min_bindings_any_succeeds_with_one_active() {
     bounded(async {
         let w = world("res_min_any", 3).await;
@@ -211,7 +206,6 @@ async fn min_bindings_any_succeeds_with_one_active() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn delete_hides_immediately_and_retries_failed_bindings() {
     bounded(async {
         let w = world("res_delete_retry", 3).await;
@@ -247,7 +241,6 @@ async fn delete_hides_immediately_and_retries_failed_bindings() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn binding_404_counts_as_deleted() {
     bounded(async {
         let w = world("res_binding_404", 2).await;
@@ -272,7 +265,6 @@ async fn binding_404_counts_as_deleted() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn derived_resources_inherit_owner_and_parent() {
     bounded(async {
         let mut w = world("res_derived", 1).await;
@@ -300,7 +292,6 @@ async fn derived_resources_inherit_owner_and_parent() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn billing_resource_id_uses_internal_uuid_not_the_text_id() {
     bounded(async {
         let w = world("res_internal_id", 1).await;
@@ -328,7 +319,6 @@ async fn billing_resource_id_uses_internal_uuid_not_the_text_id() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn resource_debug_and_logs_hide_provider_resource_id() {
     bounded(async {
         let w = world("res_secret_hygiene", 2).await;
@@ -362,7 +352,6 @@ async fn resource_debug_and_logs_hide_provider_resource_id() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn resource_cache_evicts_on_state_change() {
     bounded(async {
         let w = world("res_cache", 1).await;
@@ -397,7 +386,6 @@ async fn resource_cache_evicts_on_state_change() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_service_state_change_evicts_the_cached_reference() {
     bounded(async {
         let w = world("res_cache_local", 1).await;
@@ -417,7 +405,6 @@ async fn a_service_state_change_evicts_the_cached_reference() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn list_and_update_apply_the_ownership_rule() {
     bounded(async {
         let mut w = world("res_list_update", 2).await;
@@ -497,7 +484,6 @@ async fn list_and_update_apply_the_ownership_rule() {
 /// Every way into a managed resource, driven with callers that must not reach it: each answers
 /// the same `NotFound`, and no failure text a client could read carries the upstream detail.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn every_entry_point_enforces_ownership_and_redaction() {
     bounded(async {
         let mut w = world("res_entry_points", 2).await;
@@ -643,7 +629,6 @@ async fn set_state(w: &World, id: &ManagedId, state: &str) {
 /// write lost (a trigger skips every update, as a lost version race does), none of them may
 /// report the change as made.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_lost_write_is_never_reported_as_made() {
     bounded(async {
         let w = world("res_lost_write", 1).await;

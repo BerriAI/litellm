@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT COALESCE(string_agg(COALESCE(route_family, '-') || ':' || n, ','), '') AS \"held!\"\n                   FROM (SELECT route_family, count(*) AS n FROM request_logs GROUP BY route_family) t",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "held!",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "fc11127456e30411302dec2b5d46a276d4a0c167d32ee57223140404afdfbeac"
+}

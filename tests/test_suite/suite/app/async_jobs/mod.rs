@@ -31,12 +31,13 @@ use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::billing::SettlementBasis;
 use litellm_domain::cost::bound::UpperBound;
+use litellm_domain::cost::meter::{Meter, OutputUnit, TokenKind};
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::ids::{DeploymentId, InstanceId, ModelGroupId, OperationId, RequestId};
 use litellm_domain::jobs::{JobKind, JobTerminal};
 use litellm_domain::limits::{Budget, BudgetPeriod};
 use litellm_domain::managed::ManagedId;
-use litellm_domain::money::Money;
+use litellm_domain::money::{Money, Quantity};
 use litellm_domain::ratelimit::InputTokens;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::usage::Usage;
@@ -54,6 +55,13 @@ use super::inference::rig::{Rig, STUB_RESPONSES, closed_base};
 
 pub(super) const MODEL: &str = "job-model";
 const PRICED_MODEL: &str = "gpt-4o";
+/// The usage the stub settles a job at unless a case scripts another: the bound of `World::admission`
+/// covers it, because usage settled beyond the admitted bound is a contract overage that pauses the
+/// deployment for hard budgets, which would make every later admission of the world depend on the
+/// pause refresh.
+const SETTLED_INPUT_TOKENS: u64 = 1000;
+const SETTLED_OUTPUT_TOKENS: u64 = 500;
+
 pub(super) const LEAK: &str = "internal-db-host-10.0.0.7";
 pub(super) const PROVIDER_REF: &str = "batch_PROVIDER_SECRET_REF";
 
@@ -108,7 +116,10 @@ impl StubJobs {
             submit: Mutex::new(Ok(PROVIDER_REF.to_owned())),
             polls: Mutex::new(VecDeque::new()),
             cancel: Mutex::new(Ok(CancelAck::Accepted)),
-            finalize: Mutex::new(Ok(completed_usage(1000, 500))),
+            finalize: Mutex::new(Ok(completed_usage(
+                SETTLED_INPUT_TOKENS,
+                SETTLED_OUTPUT_TOKENS,
+            ))),
             no_charge: Mutex::new(std::collections::BTreeSet::new()),
             submits: AtomicUsize::new(0),
             cancels: AtomicUsize::new(0),
@@ -279,6 +290,7 @@ pub(super) async fn world_limited(
             ledger: Arc::new(rig.stack.repo.clone()),
             drivers: JobDrivers::default().with(Arc::clone(&stub)),
             snapshot: rig.svc.snapshot.clone(),
+            prices: prices_of(&rig),
             credentials: Arc::clone(&rig.svc.credentials),
             sealer: Arc::clone(&rig.bindings_sealer),
             instance: InstanceId::new(Ulid::new()),
@@ -333,9 +345,16 @@ impl World {
 
     pub(super) fn admission(&self, bound: &str) -> JobAdmission {
         JobAdmission {
+            priced_at: jiff::Timestamp::UNIX_EPOCH,
             bound: UpperBound {
                 amount: money(bound),
-                units: BTreeMap::new(),
+                units: BTreeMap::from([
+                    (Meter::TEXT_INPUT, Quantity::from_u64(SETTLED_INPUT_TOKENS)),
+                    (
+                        Meter::Output(OutputUnit::Token(TokenKind::Text)),
+                        Quantity::from_u64(SETTLED_OUTPUT_TOKENS),
+                    ),
+                ]),
                 price_version: self.price(),
             },
             unboundable: None,
@@ -364,6 +383,15 @@ impl World {
         &self,
         p: &Principal,
     ) -> Result<AsyncJobRow, litellm_app::error::AppError> {
+        self.create_with(p, self.admission("5")).await
+    }
+
+    /// Creates a job as `p` admitted under `admission`.
+    pub(super) async fn create_with(
+        &self,
+        p: &Principal,
+        admission: JobAdmission,
+    ) -> Result<AsyncJobRow, litellm_app::error::AppError> {
         let deployment = self.deployment_row(p);
         self.rig
             .svc
@@ -376,7 +404,7 @@ impl World {
                     group: self.group,
                     deployment: &deployment,
                     req: &(),
-                    admission: self.admission("5"),
+                    admission,
                 },
             )
             .await
@@ -523,5 +551,15 @@ pub(super) fn ops_of(rig: &Rig) -> Arc<dyn litellm_ports::alerting::OpsAlertWrit
     Arc::new(litellm_infra_postgres::integrations::PgOpsAlertWriter::new(
         rig.pools(),
         Arc::clone(&rig.svc.clock),
+    ))
+}
+
+pub(super) fn prices_of(rig: &Rig) -> Arc<dyn litellm_app::pricing::versions::PriceBook> {
+    Arc::new(litellm_app::pricing::versions::StoredPriceBook::new(
+        litellm_infra_postgres::catalog::PgCatalogStore::new(
+            rig.pools(),
+            Arc::new(litellm_app::UlidGen),
+        ),
+        litellm_infra_postgres::admin_pricing::PgPricingAdminRepo::new(rig.pools()),
     ))
 }

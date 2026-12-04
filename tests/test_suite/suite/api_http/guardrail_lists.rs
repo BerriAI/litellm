@@ -12,7 +12,6 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode, header};
-use litellm_api_http::client_ip::TrustedProxies;
 use litellm_api_http::guardrail_lists::{GuardrailListsApi, router};
 use litellm_app::SystemClock;
 use litellm_app::UlidGen;
@@ -95,6 +94,23 @@ fn actor(grant: Role, scope: RoleScope) -> Actor {
     }
 }
 
+/// The content filter list routes over the real use cases and store of `pools`, behind the
+/// management authentication of the caller (the admin sample rig).
+pub(crate) fn routes<Au: litellm_api_http::admin::extract::AdminAuthority>(
+    pools: &PgPools,
+    auth: Au,
+) -> Router {
+    router(GuardrailListsApi {
+        auth,
+        lists: Arc::new(ContentFilterLists::new(
+            PgContentFilterLists::new(pools),
+            Arc::new(BuiltinCatalog),
+            Arc::new(UlidGen),
+        )),
+        usage: Arc::new(GuardrailUsage::new(PgGuardrailUsage::new(pools))),
+    })
+}
+
 struct Site {
     _db: TestDb,
     pool: PgPool,
@@ -117,6 +133,7 @@ impl Site {
                 admin: 8,
                 jobs: 8,
                 analytics: 4,
+                logging: 1,
             },
             acquire_timeout: Duration::from_secs(10),
             analytics_statement_timeout: Duration::from_secs(30),
@@ -129,6 +146,7 @@ impl Site {
         let a = TenantFixture::insert_org_team_key(&pool).await.unwrap();
         let b = TenantFixture::insert_org_team_key(&pool).await.unwrap();
         let tokens = BTreeMap::from([
+            (super::NOBODY.to_owned(), super::nobody()),
             (
                 PLATFORM.to_owned(),
                 actor(Role::PlatformAdmin, RoleScope::Platform),
@@ -151,19 +169,13 @@ impl Site {
             ),
         ]);
         let app = router(GuardrailListsApi {
-            auth: Arc::new(TokenAuth(tokens)),
+            auth: super::admin_auth(TokenAuth(tokens.clone()), &tokens),
             lists: Arc::new(ContentFilterLists::new(
                 PgContentFilterLists::new(&pools),
                 Arc::new(BuiltinCatalog),
                 Arc::new(UlidGen),
             )),
             usage: Arc::new(GuardrailUsage::new(PgGuardrailUsage::new(&pools))),
-            trusted_proxies: TrustedProxies {
-                cidrs: Vec::new(),
-                xff_hops: 1,
-            },
-            identity_header_names: Vec::new(),
-            webhook_header_names: Vec::new(),
         });
         Site {
             _db: db,
@@ -273,7 +285,6 @@ fn id_of(body: &Value) -> String {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn uploaded_files_are_visible_only_to_their_organization() {
     bounded(async {
         let site = Site::open("cfl_visibility").await;
@@ -358,7 +369,6 @@ async fn uploaded_files_are_visible_only_to_their_organization() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn invalid_files_are_refused_and_validation_names_each_bad_entry() {
     bounded(async {
         let site = Site::open("cfl_validation").await;
@@ -434,7 +444,6 @@ async fn invalid_files_are_refused_and_validation_names_each_bad_entry() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn shipped_files_are_readable_and_a_shipped_category_passes_validation() {
     bounded(async {
         let site = Site::open("cfl_builtin").await;
@@ -499,7 +508,6 @@ async fn shipped_files_are_readable_and_a_shipped_category_passes_validation() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn usage_is_scoped_to_the_organizations_the_caller_reads() {
     bounded(async {
         let site = Site::open("cfl_usage").await;
@@ -585,7 +593,6 @@ async fn usage_is_scoped_to_the_organizations_the_caller_reads() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn result_log_pages_cover_every_row_once_and_respect_organizations() {
     bounded(async {
         let site = Site::open("cfl_logs").await;
@@ -697,7 +704,6 @@ async fn logged_events(site: &Site) -> Vec<IntegrationEvent> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn recorded_verdicts_reach_the_usage_api_through_the_consumer() {
     bounded(async {
         let site = Site::open("cfl_verdict_flow").await;
@@ -760,6 +766,110 @@ async fn recorded_verdicts_reach_the_usage_api_through_the_consumer() {
         .unwrap();
         assert_eq!(stored.sources, vec!["org".to_owned(), "key".to_owned()]);
         assert_eq!(stored.units, json!({ "text_units": 3 }));
+        site.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn management_authentication_takes_keys_and_sessions_with_the_csrf_rule() {
+    bounded(async {
+        let site = Site::open("cfl_session_rules").await;
+        super::assert_session_rules(
+            &site.app,
+            super::SessionRules {
+                read: "/admin/v1/content-filter-lists",
+                write: "/admin/v1/content-filter-lists",
+                body: json!({ "owner_org": null, "kind": "blocked_words",
+                              "name": "by-session", "content": WORDS }),
+                reader: PLATFORM,
+                writer: PLATFORM,
+                nobody: super::NOBODY,
+                accepted: &[StatusCode::CREATED],
+                refused: StatusCode::NOT_FOUND,
+            },
+        )
+        .await;
+        site.close().await;
+    })
+    .await;
+}
+
+/// One settled usage event of an attached guardrail operation, as the ledger keeps it.
+async fn settled_guardrail_cost(
+    site: &Site,
+    request: RequestId,
+    resource: Ulid,
+    (attached_role, cost): (&str, &str),
+) {
+    sqlx::query!(
+        "INSERT INTO spend_events
+           (event_at, event_id, operation_id, request_id, attempt_index, part_index, slot, role,
+            attached_role, origin, org_id, team_id, resource_kind, resource_id, charge_policy,
+            status, catalog_version_id, overrides_revision, cost, price_missing, detail,
+            cost_breakdown)
+         VALUES (now(), $1, $2, $3, 0, 0, 1, 'attached', $4, 'user', $5, $6, 'guardrail', $7,
+                 'billable', 'settled', $8, 0, $9::text::numeric, false, '{}', '{}')",
+        Uuid::from(Ulid::new()),
+        Uuid::from(Ulid::new()),
+        Uuid::from(request.ulid()),
+        attached_role,
+        Uuid::from(site.a.org),
+        Uuid::from(site.a.team),
+        Uuid::from(resource),
+        Uuid::from(Ulid::new()),
+        cost,
+    )
+    .execute(&site.pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn result_rows_carry_what_the_ledger_settled_for_the_check() {
+    bounded(async {
+        let site = Site::open("cfl_verdict_cost").await;
+        let guardrail = Ulid::new();
+        let writer = PgGuardrailVerdictWriter::new(&site.pools, Arc::new(SystemClock));
+        let billed = verdict(&site, guardrail, GuardrailStatus::Success, 7);
+        let unbilled = verdict(&site, guardrail, GuardrailStatus::Success, 9);
+        for v in [&billed, &unbilled] {
+            writer.write(v).await.unwrap();
+        }
+        settled_guardrail_cost(
+            &site,
+            billed.request,
+            guardrail,
+            ("guardrail_pre", "0.0123"),
+        )
+        .await;
+        settled_guardrail_cost(&site, billed.request, guardrail, ("guardrail_post", "5")).await;
+        settled_guardrail_cost(&site, billed.request, Ulid::new(), ("guardrail_pre", "9")).await;
+
+        let events = logged_events(&site).await;
+        GuardrailLogging::new(Arc::new(PgGuardrailResults::new(&site.pools)))
+            .handle(&events)
+            .await
+            .unwrap();
+        let cost = |request: RequestId| {
+            let pool = site.pool.clone();
+            async move {
+                sqlx::query_scalar!(
+                    r#"SELECT cost AS "cost!: rust_decimal::Decimal" FROM guardrail_results WHERE request_id = $1"#,
+                    Uuid::from(request.ulid()),
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+                .to_string()
+            }
+        };
+        assert_eq!(
+            cost(billed.request).await,
+            "0.0123",
+            "the check's own operation, not another mode's or another guardrail's"
+        );
+        assert_eq!(cost(unbilled.request).await, "0");
         site.close().await;
     })
     .await;

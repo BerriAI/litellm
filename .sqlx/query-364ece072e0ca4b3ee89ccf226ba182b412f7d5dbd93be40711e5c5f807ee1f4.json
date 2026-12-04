@@ -1,0 +1,41 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH lags AS (\n             SELECT (extract(epoch FROM sequenced_at - enqueued_at) * 1000000)::bigint AS us\n               FROM event_log\n              WHERE sequenced_at >= timestamptz 'epoch' + $1::bigint * interval '1 microsecond'\n                AND sequenced_at <  timestamptz 'epoch' + $2::bigint * interval '1 microsecond')\n           SELECT count(*) AS \"events!\",\n                  count(*) FILTER (WHERE us < 0) AS \"negative!\",\n                  percentile_disc(0.5) WITHIN GROUP (ORDER BY us) AS p50_us,\n                  percentile_disc(0.99) WITHIN GROUP (ORDER BY us) AS p99_us\n             FROM lags",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "events!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "negative!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "p50_us",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "p99_us",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "364ece072e0ca4b3ee89ccf226ba182b412f7d5dbd93be40711e5c5f807ee1f4"
+}

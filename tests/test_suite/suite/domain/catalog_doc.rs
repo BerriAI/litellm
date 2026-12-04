@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
 use litellm_domain::cost::catalog::{
-    CatalogDocument, CatalogError, IntegrityError, IntegrityLimits, MAX_CATALOG_BYTES,
+    CatalogDocument, CatalogError, IntegrityError, IntegrityLimits, MAX_CATALOG_BYTES, Support,
     check_integrity, content_sha256, parse_document,
 };
 use litellm_util::compress::{CompressError, gunzip_limited, gzip};
@@ -306,4 +306,32 @@ fn content_sha256_is_the_digest_parse_document_records() {
     assert_eq!(content_sha256(bytes), hex::encode(Sha256::digest(bytes)));
     assert_eq!(content_sha256(bytes), real_doc().content_sha256);
     assert_ne!(content_sha256(b"{}"), content_sha256(bytes));
+}
+
+#[test]
+fn a_flag_set_to_false_is_unsupported_and_an_absent_one_is_unknown() {
+    let mut map = Map::new();
+    map.insert(
+        "m".into(),
+        json!({"supports_vision": false, "supports_tool_choice": true,
+               "supports_pdf_input": "yes", "thinking_always_on": false}),
+    );
+    let doc = parse_map(map);
+    let caps = &doc.entry("m").unwrap().capabilities;
+    assert_eq!(caps.support("vision"), Support::Unsupported);
+    assert_eq!(caps.support("tool_choice"), Support::Supported);
+    assert_eq!(
+        caps.support("pdf_input"),
+        Support::Unknown,
+        "a value that is not a boolean states nothing"
+    );
+    assert_eq!(caps.support("reasoning"), Support::Unknown);
+    assert_eq!(caps.support("thinking_always_on"), Support::Unsupported);
+    assert_eq!(
+        caps.unsupported
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["thinking_always_on", "vision"]
+    );
 }

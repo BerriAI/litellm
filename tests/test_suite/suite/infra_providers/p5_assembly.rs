@@ -20,8 +20,8 @@ use litellm_infra_providers_openai::OpenAiDeps;
 use litellm_infra_tokenizer::builtin_names;
 use litellm_ports::passthrough::{FaultKind, UpstreamFault};
 use litellm_ports::provider::{
-    Capabilities, CostBoundProvider, DeploymentView, FrozenRequest, Provider, ProviderId,
-    ProviderPorts, ProviderRegistry,
+    Capabilities, CostBoundProvider, DeploymentView, FrozenRequest, NoBetaPlacements, Provider,
+    ProviderId, ProviderPorts, ProviderRegistry,
 };
 
 use super::wire::{FixedClock, RealCatalog, ScriptedDialer, Ulids, http, loopback};
@@ -52,6 +52,16 @@ fn cohere_deps() -> CohereDeps {
     CohereDeps {
         http: http(),
         global_policy: loopback(),
+        prices: Arc::new(RealCatalog),
+        clock: Arc::new(FixedClock),
+    }
+}
+
+fn riva_deps() -> litellm_infra_providers_media::riva::RivaDeps {
+    litellm_infra_providers_media::riva::RivaDeps {
+        resolver: Arc::new(litellm_infra_http::SystemResolver),
+        global_policy: loopback(),
+        proxy_required: false,
         prices: Arc::new(RealCatalog),
         clock: Arc::new(FixedClock),
     }
@@ -133,12 +143,13 @@ fn every_family(specs: &SpecSet) -> Vec<ProviderPorts> {
     };
     [
         litellm_infra_providers_native::all(ollama_deps(), cohere_deps(), rest_deps()),
+        litellm_infra_providers_media::all(riva_deps()),
         litellm_infra_providers_agents::all(agents_deps()),
         litellm_infra_providers_anthropic::all(anthropic, skills),
         litellm_infra_providers_openai::all(&deps, openai).unwrap(),
-        litellm_infra_providers_google::all(google, google_native),
-        litellm_infra_providers_aws::all(bedrock).unwrap(),
-        litellm_infra_providers_azure_ai::all(&deps).unwrap(),
+        litellm_infra_providers_google::all(google, google_native, Arc::new(NoBetaPlacements)),
+        litellm_infra_providers_aws::all(bedrock, Arc::new(NoBetaPlacements)).unwrap(),
+        litellm_infra_providers_azure_ai::all(&deps, Arc::new(NoBetaPlacements)).unwrap(),
         litellm_infra_providers_compat::all(&deps, specs).unwrap(),
     ]
     .concat()
@@ -161,6 +172,7 @@ fn the_family_crates_register_every_native_provider_and_every_compat_spec() {
         litellm_infra_providers_native::ollama::PROVIDER_ID,
         litellm_infra_providers_native::cohere::PROVIDER_ID,
         litellm_infra_providers_native::petals::PROVIDER_ID,
+        litellm_infra_providers_native::reducto::PROVIDER_ID,
         litellm_infra_providers_native::replicate::PROVIDER_ID,
         litellm_infra_providers_native::triton::PROVIDER_ID,
         litellm_infra_providers_native::nlp_cloud::PROVIDER_ID,
@@ -171,15 +183,19 @@ fn the_family_crates_register_every_native_provider_and_every_compat_spec() {
         litellm_infra_providers_native::watsonx::PROVIDER_ID,
         litellm_infra_providers_native::watsonx::TEXT_PROVIDER_ID,
         litellm_infra_providers_native::gigachat::PROVIDER_ID,
+        litellm_infra_providers_media::riva::PROVIDER_ID,
         litellm_infra_providers_anthropic::PROVIDER_ID,
         litellm_infra_providers_openai::OPENAI_ID,
         litellm_infra_providers_openai::AZURE_ID,
+        litellm_infra_providers_openai::PG_VECTOR_ID,
         litellm_infra_providers_google::gemini::PROVIDER_ID,
         litellm_infra_providers_google::vertex::PROVIDER_ID,
         litellm_infra_providers_aws::PROVIDER_ID,
         litellm_infra_providers_aws::POLLY_ID,
         litellm_infra_providers_aws::DECIDER_ID,
         litellm_infra_providers_aws::TEXTRACT_ID,
+        litellm_infra_providers_aws::SAGEMAKER_CHAT_ID,
+        litellm_infra_providers_aws::SAGEMAKER_NOVA_ID,
         litellm_infra_providers_azure_ai::PROVIDER_ID,
     ];
     let compat = specs.iter().map(|spec| spec.spec().id.as_str());
@@ -284,6 +300,7 @@ fn a_second_native_adapter_registers_without_touching_server_providers() {
             litellm_infra_providers_native::watsonx::PROVIDER_ID.to_owned(),
             litellm_infra_providers_native::watsonx::TEXT_PROVIDER_ID.to_owned(),
             litellm_infra_providers_native::gigachat::PROVIDER_ID.to_owned(),
+            litellm_infra_providers_native::reducto::PROVIDER_ID.to_owned(),
             "another_native".to_owned(),
         ])
     );

@@ -15,12 +15,26 @@ use litellm_api_http::onboarding::{self, OnboardingState};
 use litellm_api_http::scim::{self, ScimState};
 use litellm_api_http::session::PublicEdge;
 use litellm_api_http::ui_config::{FnUiConfig, LoginProviderView, UiConfigView};
+use litellm_app::admin::audit::AuditAdmin;
+use litellm_app::admin::billing_import::BillingImport;
+use litellm_app::admin::billing_ops::BillingOpsAdmin;
 use litellm_app::admin::budgets::BudgetAdmin;
+use litellm_app::admin::end_user_admin::EndUserAdmin;
+use litellm_app::admin::exports::ExportAdmin;
+use litellm_app::admin::grants::GrantAdmin;
 use litellm_app::admin::key_views::KeyViews;
 use litellm_app::admin::keys::{KeyStores, Keys};
+use litellm_app::admin::limits::LimitTemplateAdmin;
+use litellm_app::admin::me::MeService;
 use litellm_app::admin::settings::SettingsAdmin;
+use litellm_app::admin::spend::SpendAdmin;
 use litellm_app::admin::tenancy::{Tenancy, TenancyAdmin};
+use litellm_app::admin::throttle::{AdminRateGate, AdminThrottle, AdminThrottleConfig};
+use litellm_app::admin::users::UserAdmin;
+use litellm_app::agents::identity::ManagedIdentityVerifier;
+use litellm_app::agents::managed_auth::ManagedAuth;
 use litellm_app::auth::bootstrap::Bootstrapper;
+use litellm_app::billing::{HeartbeatWorkerCheck, ManualResolution};
 use litellm_app::config::SnapshotHandle;
 use litellm_app::identity::api_auth::{ApiAuthenticator, IdentityAuth, ProviderSecrets};
 use litellm_app::identity::bearer::TokenAuth;
@@ -39,9 +53,12 @@ use litellm_app::license::{
     Gate, GateCounters, LicenseApi, LicenseClockTick, LicenseEvaluator, LicenseHandle,
     LicenseService, LicenseStateRecord, LicenseUsageReconcile, LicenseWriter,
 };
+use litellm_app::oauth::authorize::UserTeams;
+use litellm_app::oauth::exchange::IdentityAssertions;
 use litellm_app::secrets::CredentialService;
 use litellm_app::{OsSecretRng, SystemClock, UlidGen};
 use litellm_domain::admin::settings::{HubSettings, UiSettings};
+use litellm_domain::ids::InstanceId;
 use litellm_infra_http::{HttpClients, TxtResolver, UrlPolicy};
 use litellm_infra_identity::saml::BergshamraSamlVerifier;
 use litellm_infra_identity::{
@@ -49,14 +66,24 @@ use litellm_infra_identity::{
     JwtSettings, JwtVerifier, OidcSettings, OpenIdClient,
 };
 use litellm_infra_license::{Ed25519Verifier, TrustedKeys};
+use litellm_infra_postgres::admin_audit::PgAuditReadRepo;
+use litellm_infra_postgres::admin_grants::PgGrantAdminRepo;
 use litellm_infra_postgres::admin_keys::PgKeyAdminRepo;
+use litellm_infra_postgres::admin_limits::PgLimitTemplateRepo;
 use litellm_infra_postgres::admin_tenancy::PgTenancyAdminRepo;
+use litellm_infra_postgres::admin_users::{
+    PgEndUserAdminRepo, PgServiceAccountTagRepo, PgUserAdminRepo,
+};
+use litellm_infra_postgres::agent_identities::PgAgentIdentityRepo;
 use litellm_infra_postgres::auth::PgPrincipalRepo;
 use litellm_infra_postgres::billing::PgBillingRepo;
+use litellm_infra_postgres::billing_ops::PgBillingOpsRepo;
 use litellm_infra_postgres::budgets::PgBudgetReadRepo;
 use litellm_infra_postgres::credentials::PgCredentialRepo;
+use litellm_infra_postgres::end_users::PgEndUserRepo;
 use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
 use litellm_infra_postgres::identity::{PgDomainRepo, PgIdentityRepo, PgUserIdentityRepo};
+use litellm_infra_postgres::instances::PgInstanceRegistry;
 use litellm_infra_postgres::invitations::PgInvitationRepo;
 use litellm_infra_postgres::kek::PgKekStore;
 use litellm_infra_postgres::keys::PgKeyRepo;
@@ -65,6 +92,8 @@ use litellm_infra_postgres::logins::PgLoginRepo;
 use litellm_infra_postgres::pools::PgPools;
 use litellm_infra_postgres::scim::PgScimRepo;
 use litellm_infra_postgres::settings::PgSettingsRepo;
+use litellm_infra_postgres::spend_admin::PgSpendReadRepo;
+use litellm_infra_postgres::spend_exports::PgSpendExports;
 use litellm_infra_postgres::tenancy::PgTenancyRepo;
 use litellm_infra_redis::{
     KeySpace, RedisClient, RedisFlowStore, RedisLimiter, RedisLoginThrottle, RedisSessionStore,
@@ -75,6 +104,7 @@ use litellm_ports::identity::SamlVerifier;
 use litellm_ports::license::LicenseRepo;
 use litellm_ports::secrets::{KekStore, SecretResolver};
 use litellm_ports::settings::{AssetKind, SettingsRepo};
+use litellm_util::redaction::{DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH, SecretRedactor};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -85,7 +115,7 @@ use crate::startup::{Exit, LICENSE_EVALUATION, PgAuthenticator, StartupError, Ta
 pub(crate) type PgGate = Gate<PgLicenseRepo, UlidGen>;
 type Secrets = ProviderSecrets<PgCredentialRepo, Arc<KeyRing>, Arc<Resolver>>;
 type Webhooks = HttpWebhookClient<Secrets>;
-type PgSessions = Sessions<PgLoginRepo, RedisSessionStore, SystemClock, PgIdentityRepo>;
+pub(crate) type PgSessions = Sessions<PgLoginRepo, RedisSessionStore, SystemClock, PgIdentityRepo>;
 
 pub(crate) type PgAdminAuth = AdminAuth<Api, PgSessions>;
 type Orchestrator = LoginOrchestrator<
@@ -109,8 +139,12 @@ type External = IdentityAuth<PgIdentityRepo, Webhooks, PgIdentityRepo, SystemClo
 
 /// The authentication chain of every API request (§8.21.8): virtual keys, trusted proxy headers,
 /// JWT, OAuth2 introspection and the custom webhook, in the fixed order.
-pub(crate) type Api =
-    ApiAuthenticator<PgPrincipalRepo, RedisLimiter, SystemClock, UlidGen, External, Tokens>;
+pub(crate) type Api = ManagedAuth<
+    ApiAuthenticator<PgPrincipalRepo, RedisLimiter, SystemClock, UlidGen, External, Tokens>,
+    IdentityDirectory<PgIdentityRepo>,
+    JwtVerifier,
+    PgAgentIdentityRepo,
+>;
 
 /// The headers the authentication methods read, as the identity directory configures them now.
 pub(crate) struct DirectoryHeaders(IdentityDirectory<PgIdentityRepo>);
@@ -139,6 +173,11 @@ pub(crate) struct IdentityParts<'a> {
     pub(crate) authenticator: &'a Arc<PgAuthenticator>,
     pub(crate) license: LicenseHandle,
     pub(crate) counters: Arc<GateCounters>,
+    /// Told about every completed OIDC login, so a login assertion can be kept for ID-JAG servers.
+    pub(crate) login_capture: Option<Arc<dyn litellm_ports::mcp::LoginCaptureSink>>,
+    pub(crate) instance: InstanceId,
+    /// Told whenever a login session ends by logout, so the grants of that user end with it.
+    pub(crate) logout_hook: Arc<dyn litellm_app::identity::sessions::LogoutHook>,
 }
 
 /// Everything the identity side contributes to the running gateway.
@@ -147,14 +186,19 @@ pub(crate) struct Identity {
     pub(crate) gate: PgGate,
     surfaces: Router,
     admin_auth: PgAdminAuth,
+    sessions: Arc<PgSessions>,
     edge: PublicEdge,
-    directory: IdentityDirectory<PgIdentityRepo>,
+    /// The one per client address window of every route of the public catalog.
+    public_limiter: Arc<litellm_api_http::mcp::public::IpLimiter>,
+    pub(crate) directory: IdentityDirectory<PgIdentityRepo>,
     evaluator: Arc<LicenseEvaluator<PgLicenseRepo, Ed25519Verifier>>,
     service: Arc<LicenseService<PgLicenseRepo, Ed25519Verifier, UlidGen>>,
     license_repo: PgLicenseRepo,
     license: LicenseHandle,
     subkeys: Arc<KeyRingSubkeys>,
     kek: PgKekStore,
+    jwt: JwtVerifier,
+    resolver: Arc<Orchestrator>,
 }
 
 fn secrets(parts: &IdentityParts<'_>) -> Secrets {
@@ -169,7 +213,7 @@ fn webhooks(parts: &IdentityParts<'_>, policy: &UrlPolicy) -> Webhooks {
     HttpWebhookClient::with_policy(parts.http, policy.clone(), secrets(parts))
 }
 
-fn public_base_url(cfg: &BootstrapConfig) -> Result<Url, StartupError> {
+pub(crate) fn public_base_url(cfg: &BootstrapConfig) -> Result<Url, StartupError> {
     match cfg.server.public_base_url() {
         Some(url) => Ok(url.clone()),
         None => {
@@ -224,12 +268,16 @@ pub(crate) async fn build(
         cookies: cfg.session.cookies(),
     };
     let base_url = public_base_url(cfg)?;
-    let sessions = Arc::new(Sessions::new(
-        Arc::new(PgLoginRepo::new(parts.pools)),
-        RedisSessionStore::new(parts.redis.clone(), parts.keys.clone()),
-        directory.clone(),
-        SystemClock,
-    ));
+    let sessions = Arc::new(
+        Sessions::new(
+            Arc::new(PgLoginRepo::new(parts.pools)),
+            RedisSessionStore::new(parts.redis.clone(), parts.keys.clone()),
+            directory.clone(),
+            SystemClock,
+            Arc::new(litellm_infra_postgres::audit::PgAuditSink::new(parts.pools)),
+        )
+        .with_logout_hook(Arc::clone(&parts.logout_hook)),
+    );
     let orchestrator = |sessions: &Arc<PgSessions>| {
         LoginOrchestrator::new(
             Arc::clone(sessions),
@@ -259,27 +307,36 @@ pub(crate) async fn build(
             ..IntrospectionSettings::default()
         },
     );
-    let api = Arc::new(
-        ApiAuthenticator::with_external(
-            Arc::clone(parts.authenticator),
-            IdentityAuth::new(
-                directory.clone(),
-                webhooks(&parts, &policy),
-                identity_repo.clone(),
-                SystemClock,
-                UlidGen,
-            ),
-        )
-        .with_bearer(TokenAuth::new(
+    let chain = ApiAuthenticator::with_external(
+        Arc::clone(parts.authenticator),
+        IdentityAuth::new(
+            directory.clone(),
+            webhooks(&parts, &policy),
+            identity_repo.clone(),
+            SystemClock,
+            UlidGen,
+        ),
+    )
+    .with_bearer(TokenAuth::new(
+        directory.clone(),
+        jwt.clone(),
+        introspector.clone(),
+        orchestrator(&sessions),
+        secrets(&parts),
+        gate.clone(),
+        SystemClock,
+    ));
+    // A token whose application is bound to an agent is that agent's identity, never a user's
+    // and never an administrator's (§8.23.7).
+    let api = Arc::new(ManagedAuth::new(
+        chain,
+        Arc::new(ManagedIdentityVerifier::new(
             directory.clone(),
             jwt.clone(),
-            introspector.clone(),
-            orchestrator(&sessions),
-            secrets(&parts),
-            gate.clone(),
-            SystemClock,
+            PgAgentIdentityRepo::new(parts.pools),
         )),
-    );
+        parts.snapshot.clone(),
+    ));
     let saml: Arc<dyn SamlVerifier> = Arc::new(BergshamraSamlVerifier::new());
     let providers = Arc::new(ProviderAdmin::new(
         identity_repo.clone(),
@@ -302,6 +359,11 @@ pub(crate) async fn build(
     )
     .and_then(|sso| sso.with_default_return_to(&cfg.identity.login_return_default))
     .map_err(fail(LICENSE_EVALUATION, Exit::Config, "sso_config_invalid"))?;
+    let sso = match &parts.login_capture {
+        Some(sink) => sso.with_login_capture(Arc::clone(sink)),
+        None => sso,
+    }
+    .with_verified_subjects(Arc::new(PgAgentIdentityRepo::admin(parts.pools)));
     let local = Arc::new(LocalLogin::new(
         Argon2Hasher::new(),
         HibpClient::new(parts.http),
@@ -316,6 +378,22 @@ pub(crate) async fn build(
             .await
             .map_err(fail(LICENSE_EVALUATION, Exit::Dependency, "postgres_error"))?;
     let subkeys = Arc::new(KeyRingSubkeys::new(Arc::clone(parts.keyring), &state));
+    // The management throttle only counts windowed calls; the permit lifetime of this limiter is
+    // never used.
+    let admin_limiter = Arc::new(RedisLimiter::new(
+        parts.redis.clone(),
+        parts.keys.clone(),
+        std::time::Duration::from_secs(30),
+    ));
+    let admin_throttle = Arc::new(AdminThrottle::new(
+        admin_limiter,
+        AdminThrottleConfig {
+            read_per_min: cfg.admin.rate_limit.read_per_min,
+            write_per_min: cfg.admin.rate_limit.write_per_min,
+            expensive_per_min: cfg.admin.rate_limit.expensive_per_min,
+            invitation_per_min: cfg.admin.rate_limit.invitation_per_min,
+        },
+    ));
     let invitations = Arc::new(Onboarding {
         invitations: PgInvitationRepo::new(parts.pools),
         delivery,
@@ -327,6 +405,7 @@ pub(crate) async fn build(
         clock: SystemClock,
         ids: UlidGen,
         license: parts.license.clone(),
+        invite_throttle: Arc::clone(&admin_throttle) as Arc<dyn AdminRateGate>,
         public_base_url: base_url.clone(),
     });
     let scim = Arc::new(Scim::new(
@@ -351,17 +430,28 @@ pub(crate) async fn build(
         Exit::Other,
         "dns_resolver_invalid",
     ))?;
-    let admin_auth = AdminAuth::new(Arc::clone(&api), Arc::clone(&sessions), edge.clone());
+    let admin_auth = AdminAuth::new(Arc::clone(&api), Arc::clone(&sessions), edge.clone())
+        .with_throttle(admin_throttle)
+        .with_header_names(Arc::new(DirectoryHeaders(directory.clone())));
+    let license_api = Arc::new(LicenseApi::new(
+        Arc::clone(&service),
+        Arc::clone(&providers),
+    ));
+    let me_routes = admin::me::profile_router(
+        admin_auth.clone(),
+        Arc::new(MeService::new(
+            PgTenancyRepo::new(parts.pools),
+            Arc::clone(&license_api),
+        )),
+        edge.clone(),
+    );
     let admin = AdminState {
         auth: admin_auth.clone(),
         bootstrap: Arc::new(Bootstrapper::new(
             Arc::clone(parts.authenticator),
             Argon2Hasher::new(),
         )),
-        license: Arc::new(LicenseApi::new(
-            Arc::clone(&service),
-            Arc::clone(&providers),
-        )),
+        license: Arc::clone(&license_api),
         providers,
         scim: Arc::clone(&scim),
         domains: Arc::new(EmailDomains::new(
@@ -381,7 +471,7 @@ pub(crate) async fn build(
             ProviderDiagnostics::new(
                 directory.clone(),
                 oidc,
-                jwt,
+                jwt.clone(),
                 secrets(&parts),
                 introspector,
                 webhooks(&parts, &policy),
@@ -395,18 +485,22 @@ pub(crate) async fn build(
         invitation_creation: InvitationCreation::Mounted,
         edge: edge.clone(),
     };
-    let playground = Arc::new(Keys::new(
-        KeyStores {
-            repo: PgKeyRepo::new(parts.pools),
-            idempotency: PgIdempotencyRepo::new(parts.pools),
-            tenancy: PgTenancyRepo::new(parts.pools),
-        },
-        OsSecretRng,
-        SystemClock,
-        UlidGen,
-        cfg.keys.rotation_policy(),
-        gate.clone(),
-    ));
+    let playground = Arc::new(
+        Keys::new(
+            KeyStores {
+                repo: PgKeyRepo::new(parts.pools),
+                idempotency: PgIdempotencyRepo::new(parts.pools),
+                tenancy: PgTenancyRepo::new(parts.pools),
+            },
+            OsSecretRng,
+            SystemClock,
+            UlidGen,
+            cfg.keys.rotation_policy(),
+            gate.clone(),
+        )
+        .with_cli_login_ttl(cfg.keys.cli_login_ttl)
+        .map_err(fail(LICENSE_EVALUATION, Exit::Config, "config_invalid"))?,
+    );
     let key_views = Arc::new(KeyViews::new(
         PgKeyAdminRepo::new(parts.pools),
         PgIdempotencyRepo::new(parts.pools),
@@ -424,19 +518,68 @@ pub(crate) async fn build(
                 playground,
                 edge.clone(),
             ));
-    let team_routes = admin::teams::router(
-        admin_auth.clone(),
-        Arc::new(TenancyAdmin::new(
-            Tenancy::new(
-                PgTenancyRepo::new(parts.pools),
-                UlidGen,
-                parts.license.clone(),
-            ),
-            PgTenancyAdminRepo::new(parts.pools),
-            gate.clone(),
-        )),
-        edge.clone(),
-    );
+    let tenancy_admin = Arc::new(TenancyAdmin::new(
+        Tenancy::new(
+            PgTenancyRepo::new(parts.pools),
+            UlidGen,
+            parts.license.clone(),
+        ),
+        PgTenancyAdminRepo::new(parts.pools),
+        gate.clone(),
+    ));
+    let tenancy_a_routes =
+        admin::teams::router(admin_auth.clone(), Arc::clone(&tenancy_admin), edge.clone())
+            .merge(admin::organizations::router(
+                admin_auth.clone(),
+                Arc::clone(&tenancy_admin),
+                edge.clone(),
+            ))
+            .merge(admin::projects::router(
+                admin_auth.clone(),
+                Arc::clone(&tenancy_admin),
+                edge.clone(),
+            ))
+            .merge(admin::members::router(
+                admin_auth.clone(),
+                tenancy_admin,
+                edge.clone(),
+            ));
+    let tenancy_of = || {
+        Tenancy::new(
+            PgTenancyRepo::new(parts.pools),
+            UlidGen,
+            parts.license.clone(),
+        )
+    };
+    let user_admin = Arc::new(UserAdmin::new(
+        tenancy_of(),
+        PgUserAdminRepo::new(parts.pools),
+        PgServiceAccountTagRepo::new(parts.pools),
+        cfg.admin.limits.bulk_max_items,
+    ));
+    let end_user_admin = Arc::new(EndUserAdmin::new(
+        tenancy_of(),
+        PgEndUserAdminRepo::new(parts.pools),
+        PgEndUserRepo::new(parts.pools, Arc::new(UlidGen)),
+    ));
+    let tenancy_b_routes =
+        admin::users::router(admin_auth.clone(), user_admin, end_user_admin, edge.clone())
+            .merge(admin::tenant_objects::router(
+                admin_auth.clone(),
+                Arc::new(LimitTemplateAdmin::new(
+                    tenancy_of(),
+                    PgLimitTemplateRepo::new(parts.pools),
+                )),
+                Arc::new(GrantAdmin::new(
+                    tenancy_of(),
+                    PgGrantAdminRepo::new(parts.pools),
+                )),
+                edge.clone(),
+            ))
+            .merge(admin::tenant_objects::roles_router(
+                admin_auth.clone(),
+                edge.clone(),
+            ));
     let budgets = Arc::new(BudgetAdmin::new(
         PgBillingRepo::new(parts.pools, cfg.billing.billing_config(), Arc::new(UlidGen)),
         PgBudgetReadRepo::new(parts.pools),
@@ -444,12 +587,61 @@ pub(crate) async fn build(
         SystemClock,
     ));
     let budget_routes = admin::budgets::router(admin_auth.clone(), budgets, edge.clone());
-    let settings = Arc::new(SettingsAdmin::new(
-        PgSettingsRepo::new(parts.pools),
-        UlidGen,
-        gate.clone(),
-        cfg.retention.body_retention_cap_days,
+    let spend_routes = admin::spend::router(
+        admin_auth.clone(),
+        Arc::new(SpendAdmin::new(
+            PgSpendReadRepo::new(parts.pools),
+            PgTenancyRepo::new(parts.pools),
+        )),
+        edge.clone(),
+    )
+    .merge(admin::exports::router(
+        admin_auth.clone(),
+        Arc::new(ExportAdmin::new(PgSpendExports::new(parts.pools), UlidGen)),
+        edge.clone(),
     ));
+    let billing_ops = Arc::new(BillingOpsAdmin::new(
+        PgBillingOpsRepo::new(parts.pools),
+        ManualResolution::new(
+            PgBillingRepo::new(parts.pools, cfg.billing.billing_config(), Arc::new(UlidGen)),
+            parts.instance,
+        ),
+        PgIdempotencyRepo::new(parts.pools),
+        UlidGen,
+        SecretRedactor::new(DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH).map_err(fail(
+            LICENSE_EVALUATION,
+            Exit::Config,
+            "redactor_invalid",
+        ))?,
+        Arc::new(HeartbeatWorkerCheck::new(
+            PgInstanceRegistry::new(parts.pools),
+            SystemClock,
+            cfg.heartbeat.ttl,
+        )),
+    ));
+    let billing_ops_routes =
+        admin::billing_ops::router(admin_auth.clone(), billing_ops, edge.clone());
+    let billing_imports = Arc::new(BillingImport::new(
+        PgBillingRepo::new(parts.pools, cfg.billing.billing_config(), Arc::new(UlidGen)),
+        PgIdempotencyRepo::new(parts.pools),
+        UlidGen,
+        cfg.billing.maintenance,
+        cfg.admin.limits.bulk_max_items,
+    ));
+    let billing_import_routes =
+        admin::billing_import::router(admin_auth.clone(), billing_imports, edge.clone());
+    let settings = Arc::new(
+        SettingsAdmin::new(
+            PgSettingsRepo::new(parts.pools),
+            UlidGen,
+            gate.clone(),
+            cfg.retention.body_retention_cap_days,
+            cfg.request_log.pattern_limits(),
+        )
+        .with_global_groups(Arc::new(
+            litellm_infra_postgres::admin_models::PgModelAdminRepo::new(parts.pools),
+        )),
+    );
     let settings_routes =
         admin::settings::router(admin_auth.clone(), Arc::clone(&settings), edge.clone())
             .merge(admin::settings::public_router(settings));
@@ -508,11 +700,28 @@ pub(crate) async fn build(
         }))
     };
     let ui_config_routes = litellm_api_http::ui_config::router(ui_config);
+    let audit_routes = admin::audit::router(
+        admin_auth.clone(),
+        Arc::new(AuditAdmin::new(PgAuditReadRepo::new(parts.pools))),
+        edge.clone(),
+    );
+    let public_limiter = Arc::new(cfg.public_catalog.limiter());
+    let model_hub_routes = litellm_api_http::model_hub::router(
+        Arc::new(litellm_app::admin::model_hub::PublicModelHub::new(
+            litellm_infra_postgres::admin_models::PgPublicModelGroups::new(parts.pools),
+            litellm_infra_postgres::admin_models::PgPublicAgents::new(parts.pools),
+            PgSettingsRepo::new(parts.pools),
+            Arc::new(crate::models_wiring::catalog_info(parts.snapshot.clone())),
+            public_base_url(cfg)?,
+        )),
+        Arc::clone(&public_limiter),
+        edge.clone(),
+    );
     let public_edge = edge.clone();
     let surfaces = auth_v1::router(AuthV1State {
         sso,
         local,
-        sessions,
+        sessions: Arc::clone(&sessions),
         edge: edge.clone(),
     })
     .merge(onboarding::router(OnboardingState {
@@ -526,18 +735,41 @@ pub(crate) async fn build(
         edge,
     }))
     .merge(admin::router(admin))
+    .merge(me_routes)
     .merge(playground_routes)
     .merge(settings_routes)
     .merge(budget_routes)
+    .merge(spend_routes)
+    .merge(billing_ops_routes)
+    .merge(billing_import_routes)
     .merge(key_view_routes)
-    .merge(team_routes)
-    .merge(ui_config_routes);
+    .merge(tenancy_a_routes)
+    .merge(tenancy_b_routes)
+    .merge(audit_routes)
+    .merge(crate::pricing_wiring::routes(
+        &parts,
+        &admin_auth,
+        &public_edge,
+        &gate,
+        &*subkeys,
+    ))
+    .merge(crate::passthrough_wiring::routes(
+        &parts,
+        &admin_auth,
+        &public_edge,
+        &gate,
+        (&subkeys, &api),
+    ))
+    .merge(ui_config_routes)
+    .merge(model_hub_routes);
     Ok(Identity {
         api,
         gate,
         surfaces,
         admin_auth,
+        sessions: Arc::clone(&sessions),
         edge: public_edge,
+        public_limiter,
         directory,
         evaluator,
         service,
@@ -545,10 +777,38 @@ pub(crate) async fn build(
         license: parts.license.clone(),
         subkeys,
         kek,
+        jwt,
+        resolver: Arc::new(orchestrator(&sessions)),
     })
 }
 
+/// The identity provider side of the OAuth exchange grants: assertions are judged by the JWT
+/// authentication of the API chain, and the users and teams they stand for are the ones its
+/// requests resolve.
+pub(crate) type PgAssertions<T> = IdentityAssertions<PgIdentityRepo, JwtVerifier, Orchestrator, T>;
+
 impl Identity {
+    /// The exchange grants' view of the identity providers; `teams` lists the teams of a user.
+    pub(crate) fn assertions<T: UserTeams + 'static>(&self, teams: T) -> Arc<PgAssertions<T>> {
+        Arc::new(IdentityAssertions::new(
+            self.directory.clone(),
+            self.jwt.clone(),
+            Arc::clone(&self.resolver),
+            teams,
+            Arc::new(self.gate.clone()),
+        ))
+    }
+
+    /// The identity provider directory, which the MCP assertion renewal reads providers from.
+    pub(crate) fn directory(&self) -> IdentityDirectory<PgIdentityRepo> {
+        self.directory.clone()
+    }
+
+    /// The subkeys of the active KEK, for the MCP sealed state.
+    pub(crate) fn subkeys(&self) -> Arc<KeyRingSubkeys> {
+        Arc::clone(&self.subkeys)
+    }
+
     /// The header names the HTTP edge collects for the authentication chain.
     pub(crate) fn auth_headers(&self) -> Arc<dyn AuthHeaderNames> {
         Arc::new(DirectoryHeaders(self.directory.clone()))
@@ -559,6 +819,16 @@ impl Identity {
         self.surfaces.clone()
     }
 
+    /// The license handle, for the groups other phases mount and the system warnings.
+    pub(crate) fn license(&self) -> LicenseHandle {
+        self.license.clone()
+    }
+
+    /// The login sessions, which the authorization server authenticates its browser steps with.
+    pub(crate) fn sessions(&self) -> Arc<PgSessions> {
+        Arc::clone(&self.sessions)
+    }
+
     /// The authentication of the management routes, for the groups other phases mount.
     pub(crate) fn admin_auth(&self) -> PgAdminAuth {
         self.admin_auth.clone()
@@ -566,6 +836,12 @@ impl Identity {
 
     pub(crate) fn edge(&self) -> PublicEdge {
         self.edge.clone()
+    }
+
+    /// The window the public catalog routes (the hubs and the reference documents) share per
+    /// client address.
+    pub(crate) fn public_limiter(&self) -> Arc<litellm_api_http::mcp::public::IpLimiter> {
+        Arc::clone(&self.public_limiter)
     }
 
     /// The leader-elected jobs of the license and the identity domain claims (§8.16, D35), on

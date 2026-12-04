@@ -17,6 +17,7 @@ mod arm;
 mod async_jobs;
 mod effects;
 mod enqueued;
+mod import;
 mod lease;
 mod ptu;
 mod settle;
@@ -40,10 +41,9 @@ use litellm_domain::money::Money;
 use litellm_domain::usage::detail::UsageDetail;
 use litellm_ports::async_jobs::{NewAsyncJob, StreamedRun};
 use litellm_ports::billing::{
-    AdjustOutcome,
-    Accrual, AdmissionAlert, AdmissionBatch, AdmitError, Admitted, ArmedTurn, BacklogSnapshot,
-    BillingError, BillingRepo, Dispatched, ExpireOutcome, ExpiredOp, Lease, OperationScope,
-    SettleEffect, SettleOutcome, Settled, SettlementBatch, Suspension,
+    Accrual, AdjustOutcome, AdmissionAlert, AdmissionBatch, AdmitError, Admitted, ArmedTurn,
+    BacklogSnapshot, BillingError, BillingRepo, Dispatched, ExpireOutcome, ExpiredOp, Lease,
+    OperationScope, SettleEffect, SettleOutcome, Settled, SettlementBatch, Suspension,
 };
 use litellm_ports::clock::IdGen;
 use litellm_ports::idempotency::{IdemOutcome, IdempotencyKey};
@@ -186,6 +186,42 @@ impl Statements {
     }
 }
 
+impl litellm_ports::billing_ops::AuditedResolver for PgBillingRepo {
+    async fn resolve_audited(
+        &self,
+        op: OperationId,
+        lease: Lease,
+        verified: Option<Money>,
+        evidence: serde_json::Value,
+        actor: UserId,
+        record: &litellm_ports::billing_ops::ResolveRecord<'_>,
+    ) -> Result<litellm_ports::billing_ops::ResolveOutcome, BillingError> {
+        let event = if verified.is_some() {
+            BillingEvent::Resolve
+        } else {
+            BillingEvent::ResolveNotExecuted
+        };
+        let item = Item {
+            op,
+            event,
+            claim: None,
+            payload: Payload::Resolution(Resolution {
+                verified,
+                evidence,
+                actor,
+            }),
+        };
+        let span = txn_span!("billing.resolve_txn");
+        let mut n = Statements::default();
+        let result =
+            settle::transact_resolution(&self.jobs, &*self.ids, lease, item, record, &mut n)
+                .instrument(span.clone())
+                .await;
+        n.record(&span);
+        result
+    }
+}
+
 impl BillingRepo for PgBillingRepo {
     fn lease_ttl(&self) -> Duration {
         self.cfg.lease_ttl
@@ -226,7 +262,7 @@ impl BillingRepo for PgBillingRepo {
         next: AdmissionBatch,
         owner: InstanceId,
     ) -> Result<ArmedTurn, AdmitError> {
-        let span = txn_span!("billing.settle_and_arm_txn");
+        let span = txn_span!("billing.session_turn_txn");
         let mut n = Statements::default();
         let result = arm::settle_and_arm(
             &self.pool, &*self.ids, self.cfg, settlement, &next, owner, &mut n,
@@ -744,6 +780,23 @@ impl BillingRepo for PgBillingRepo {
     }
 }
 
+impl litellm_ports::billing::SessionBudgetReclaim for PgBillingRepo {
+    async fn reclaim_idle_session_accounts(
+        &self,
+        lease: &LeaderLease,
+        idle: Duration,
+        limit: u32,
+    ) -> Result<u64, BillingError> {
+        let span = txn_span!("billing.reclaim_session_accounts_txn");
+        let mut n = Statements::default();
+        let result = archive::reclaim_idle_sessions(&self.jobs, lease, idle, limit, &mut n)
+            .instrument(span.clone())
+            .await;
+        n.record(&span);
+        result
+    }
+}
+
 impl PgBillingRepo {
     /// One transition transaction of the settlement engine under `span`.
     async fn transact(
@@ -937,7 +990,9 @@ pub(super) async fn bump_lease(
     let generation = sqlx::query_scalar!(
         "UPDATE billing_operations
             SET lease_owner = $2, lease_generation = lease_generation + 1,
-                lease_until = clock_timestamp() + $3::bigint * interval '1 microsecond'
+                lease_until = clock_timestamp() + $3::bigint * interval '1 microsecond',
+                taken_over_from = COALESCE(taken_over_from, lease_owner),
+                taken_over_at = COALESCE(taken_over_at, clock_timestamp())
           WHERE id = $1
          RETURNING lease_generation",
         id,
@@ -1137,4 +1192,74 @@ fn parse_state(state: &str) -> Result<BillingOpState, DbError> {
 
 fn persistence(e: impl std::fmt::Display) -> BillingError {
     BillingError::Persistence(e.to_string())
+}
+
+impl litellm_ports::billing::BillingScopes for PgBillingRepo {
+    fn scope_of<'a>(
+        &'a self,
+        request: litellm_domain::ids::RequestId,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<Option<litellm_ports::billing::BillingScope>, BillingError>,
+    > {
+        Box::pin(async move {
+            let row = sqlx::query!(
+                r#"SELECT o.org_id, o.team_id, o.project_id, o.key_id, o.user_id, o.end_user_id,
+                          r.id AS "root_id?", COALESCE(r.limit_policy, rt.policy) AS "limit_policy?",
+                          r.limit_version AS "limit_version?", e.external_id AS "end_user_external?"
+                     FROM (SELECT org_id, team_id, project_id, key_id, user_id, end_user_id
+                             FROM billing_operations
+                            WHERE request_id = $1 AND role = 'primary'
+                            ORDER BY attempt_index, part_index, slot LIMIT 1) o
+                     LEFT JOIN api_keys k ON k.id = o.key_id
+                     LEFT JOIN api_keys r ON r.id = k.lineage_root_id
+                     LEFT JOIN limit_policy_templates rt
+                            ON rt.id = r.limit_template_id AND rt.deleted_at IS NULL
+                     LEFT JOIN end_users e ON e.id = o.end_user_id"#,
+                crate::ids::to_uuid(request.ulid())
+            )
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(persistence)?;
+            let Some(r) = row else {
+                return Ok(None);
+            };
+            // A request attributed to a key whose limits cannot be read has no scope: its
+            // budget could not be applied, so nothing is billed to it.
+            if r.end_user_id.is_some() && r.end_user_external.is_none() {
+                return Ok(None);
+            }
+            let key_limits = match (r.key_id, r.root_id, r.limit_version) {
+                (None, _, _) => None,
+                (Some(_), Some(root), Some(version)) => Some(litellm_ports::billing::KeyLimits {
+                    lineage_root: litellm_domain::ids::ApiKeyId::new(crate::ids::from_uuid(root)),
+                    policy: r
+                        .limit_policy
+                        .map(serde_json::from_value::<litellm_domain::limits::LimitPolicy>)
+                        .transpose()
+                        .map_err(persistence)?,
+                    version: u64::try_from(version).map_err(persistence)?,
+                }),
+                (Some(_), _, _) => return Ok(None),
+            };
+            Ok(Some(litellm_ports::billing::BillingScope {
+                key_limits,
+                end_user_external: r.end_user_external,
+                org: litellm_domain::ids::OrgId::new(crate::ids::from_uuid(r.org_id)),
+                team: litellm_domain::ids::TeamId::new(crate::ids::from_uuid(r.team_id)),
+                project: r
+                    .project_id
+                    .map(|id| litellm_domain::ids::ProjectId::new(crate::ids::from_uuid(id))),
+                key: r
+                    .key_id
+                    .map(|id| litellm_domain::ids::ApiKeyId::new(crate::ids::from_uuid(id))),
+                user: r
+                    .user_id
+                    .map(|id| litellm_domain::ids::UserId::new(crate::ids::from_uuid(id))),
+                end_user: r
+                    .end_user_id
+                    .map(|id| litellm_domain::ids::EndUserId::new(crate::ids::from_uuid(id))),
+            }))
+        })
+    }
 }

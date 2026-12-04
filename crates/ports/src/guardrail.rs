@@ -10,8 +10,9 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::{DriverFailure, GuardrailStatus};
-use litellm_domain::guardrails::input::{GuardrailInput, RequestFacts};
+use litellm_domain::guardrails::input::{GuardrailInput, InlineImage, RequestFacts};
 use litellm_domain::guardrails::mounts::{MountCandidate, MountSource};
+use litellm_domain::guardrails::retrieve::RetrieveTool;
 use litellm_domain::guardrails::verdict::Verdict;
 use litellm_domain::ids::{
     ApiKeyId, ContentFilterListId, GuardrailId, ModelGroupId, OrgId, ProjectId, RequestId, TeamId,
@@ -62,6 +63,9 @@ pub struct Capabilities {
     pub flag: bool,
     pub reversible_mask: bool,
     pub stream_incremental: bool,
+    /// Asks the gateway to offer the model a retrieve tool for the texts it shortens
+    /// (`GuardrailEdits::retrieval`).
+    pub adds_tools: bool,
 }
 
 /// A guardrail instance with its secrets opened. `Debug` prints secret names only.
@@ -88,6 +92,15 @@ impl fmt::Debug for ResolvedGuardrail {
 pub struct ModelCallRequest {
     pub system: Option<String>,
     pub user: String,
+    pub max_output_tokens: Option<u32>,
+}
+
+/// A model call whose user turn is images only: the model answers about what it sees under
+/// `system`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageCallRequest {
+    pub system: Option<String>,
+    pub images: Vec<InlineImage>,
     pub max_output_tokens: Option<u32>,
 }
 
@@ -139,6 +152,16 @@ pub trait ModelCaller: Send + Sync {
         req: ModelCallRequest,
     ) -> BoxFuture<'a, Result<ModelCallReply, ModelCallError>>;
 
+    /// A chat call whose user turn is the images of `req`, answered in text. A caller that has
+    /// no multimodal route refuses.
+    fn call_with_images<'a>(
+        &'a self,
+        _group: &'a str,
+        _req: ImageCallRequest,
+    ) -> BoxFuture<'a, Result<ModelCallReply, ModelCallError>> {
+        Box::pin(async { Err(ModelCallError::Unavailable) })
+    }
+
     /// One embedding per input, in order. A caller that has no embedding route refuses.
     fn embed<'a>(
         &'a self,
@@ -185,6 +208,10 @@ pub struct Metering {
     pub units: Vec<UnitRule>,
     pub in_spend: bool,
     pub free_on_failure: bool,
+    /// The instance's own price per unit, from its config `price_override` (design §8.20.5);
+    /// drivers leave it empty and the runner fills it. A unit named here is priced at this rate
+    /// instead of the catalog's, everywhere the check is priced.
+    pub unit_prices: BTreeMap<GuardrailUnitName, litellm_domain::money::UnitPrice>,
 }
 
 /// The units one check was billed, reported by the driver from the vendor's answer, and whether
@@ -240,6 +267,7 @@ pub struct VaultSpan {
 struct VaultState {
     by_token: BTreeMap<String, String>,
     by_entity: BTreeMap<String, BTreeMap<String, String>>,
+    session: Option<String>,
 }
 
 /// What a request was masked with, so its response can be restored: token to the original text.
@@ -291,6 +319,22 @@ impl PiiVault {
 
     pub fn is_empty(&self) -> bool {
         self.state().by_token.is_empty()
+    }
+
+    /// The id under which a vendor that keeps the token mapping itself holds this request's
+    /// values: minted at the first call, unguessable, never taken from the caller, and the same
+    /// for the pre call, post call and stream checks of the request.
+    pub fn session_id(&self) -> String {
+        self.state()
+            .session
+            .get_or_insert_with(|| format!("litellm-{}-{}", ulid::Ulid::new(), ulid::Ulid::new()))
+            .clone()
+    }
+
+    /// The id [`PiiVault::session_id`] minted, or `None` while no check of this request has
+    /// stored anything at a vendor.
+    pub fn minted_session_id(&self) -> Option<String> {
+        self.state().session.clone()
     }
 
     /// The tokens in `window`, leftmost first and the longest where several start together;
@@ -372,6 +416,12 @@ pub trait GuardrailDriver: Send + Sync {
     /// back in the response, instead of checking the response.
     fn restores(&self, _cfg: &ResolvedGuardrail) -> bool {
         false
+    }
+
+    /// The retrieve tool the instance asks the gateway to offer for the texts it shortens, when it
+    /// is configured to and its driver declares `adds_tools`.
+    fn retrieve_tool(&self, _cfg: &ResolvedGuardrail) -> Option<RetrieveTool> {
+        None
     }
 
     fn check<'a>(

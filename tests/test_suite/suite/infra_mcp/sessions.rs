@@ -443,6 +443,7 @@ struct Faults {
     replay_open: AtomicBool,
     replay_mid: AtomicBool,
     publish_down: AtomicBool,
+    epoch_check_stalled: AtomicBool,
 }
 
 struct FaultSessions {
@@ -483,6 +484,13 @@ impl McpSessionStore for FaultSessions {
         self.inner.enforce_cap(owner, caps).await
     }
 
+    async fn stream_epoch(&self, sid: &SessionId) -> Result<Option<u64>, McpStoreError> {
+        if self.faults.epoch_check_stalled.load(Ordering::SeqCst) {
+            tokio::time::sleep(EPOCH_CHECK_STALL).await;
+        }
+        self.inner.stream_epoch(sid).await
+    }
+
     forward_store! {
         load(sid: &SessionId) -> Option<litellm_domain::mcp::session::McpSessionRecord>;
         load_init(sid: &SessionId) -> Option<Vec<u8>>;
@@ -493,8 +501,8 @@ impl McpSessionStore for FaultSessions {
         terminate(sid: &SessionId) -> ();
         owner_sessions(owner: &litellm_domain::mcp::session::OwnerFp, limit: usize) -> Vec<litellm_domain::mcp::session::OwnedSession>;
         list_by_org(org: litellm_domain::ids::OrgId, cursor: Option<&str>, limit: usize) -> litellm_ports::mcp::Page<litellm_ports::mcp::SessionSummary>;
+        list_identified_by_org(org: litellm_domain::ids::OrgId, cursor: Option<&str>, limit: usize) -> litellm_ports::mcp::Page<litellm_ports::mcp::IdentifiedSession>;
         claim_stream(sid: &SessionId, instance: &InstanceId) -> litellm_ports::mcp::StreamClaim;
-        stream_epoch(sid: &SessionId) -> Option<u64>;
         record_upstream(sid: &SessionId, server: litellm_domain::ids::McpServerId, upstream: &litellm_domain::mcp::session::UpstreamRef) -> ();
         register_pending(sid: &SessionId, rpc_id: &str, instance: &InstanceId, ttl: Duration) -> ();
         pending_owner(sid: &SessionId, rpc_id: &str) -> Option<InstanceId>;
@@ -1663,6 +1671,65 @@ async fn priming_event_id_resumes_as_a_plain_standalone_stream() {
     let mut stream = Events::new(again);
     assert_eq!(stream.next().await.unwrap().id.as_deref(), Some("0"));
     let ids = emit_three(&a, &sid, &mut stream).await;
+    assert_eq!(ids.len(), 3);
+}
+
+/// How long a stalled epoch check of a stream pump takes to answer.
+const EPOCH_CHECK_STALL: Duration = Duration::from_millis(800);
+
+#[tokio::test]
+async fn taking_over_the_stream_waits_for_the_previous_pump_to_release_the_session() {
+    let m = mesh("mcp_mesh_takeover_wait").await;
+    let a = m
+        .node(
+            "A",
+            NodeCfg {
+                epoch_check_interval: Duration::from_millis(50),
+                ..NodeCfg::default()
+            },
+        )
+        .await;
+    let sid = open_session(&a).await;
+    let mut first = Events::new(get(&a, &sid, "alice", None).await);
+    assert_eq!(first.next().await.unwrap().id.as_deref(), Some("0"));
+    m.faults.epoch_check_stalled.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let mut taken = Events::new(get(&a, &sid, "alice", None).await);
+    m.faults.epoch_check_stalled.store(false, Ordering::SeqCst);
+    let primed = taken
+        .within(Duration::from_secs(5))
+        .await
+        .expect("the new stream is primed, not a shadow without events");
+    assert!(primed.is_some());
+    let ids = emit_three(&a, &sid, &mut taken).await;
+    assert_eq!(ids.len(), 3);
+}
+
+#[tokio::test]
+async fn taking_the_stream_back_after_a_revoke_waits_for_the_revoked_pump() {
+    let m = mesh("mcp_mesh_takeback_wait").await;
+    let cfg = NodeCfg {
+        epoch_check_interval: Duration::from_millis(50),
+        ..NodeCfg::default()
+    };
+    let a = m.node("A", cfg.clone()).await;
+    let b = m.node("B", cfg).await;
+    let sid = open_session(&a).await;
+    let mut on_a = Events::new(get(&a, &sid, "alice", None).await);
+    assert_eq!(on_a.next().await.unwrap().id.as_deref(), Some("0"));
+    m.faults.epoch_check_stalled.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let on_b = Events::new(get(&b, &sid, "alice", None).await);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    m.faults.epoch_check_stalled.store(false, Ordering::SeqCst);
+    drop(on_b);
+    let mut back = Events::new(get(&a, &sid, "alice", None).await);
+    let primed = back
+        .within(Duration::from_secs(5))
+        .await
+        .expect("the retaken stream is primed, not a shadow without events");
+    assert!(primed.is_some());
+    let ids = emit_three(&a, &sid, &mut back).await;
     assert_eq!(ids.len(), 3);
 }
 

@@ -1,0 +1,88 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT check_id, deployment_id, model_group_id,\n                      (extract(epoch from checked_at) * 1000000)::bigint AS \"checked_us!\",\n                      source, status, latency_ms, error_class, error_message, checked_by, instance_id\n                 FROM deployment_health_checks\n                WHERE deployment_id = $1\n                  AND ($2::text IS NULL OR source = $2)\n                  AND ($3::bigint IS NULL OR checked_at >= timestamptz 'epoch' + $3::bigint * interval '1 microsecond')\n                  AND ($4::bigint IS NULL OR checked_at <= timestamptz 'epoch' + $4::bigint * interval '1 microsecond')\n                  AND ($5::bigint IS NULL OR (checked_at, check_id) <\n                        (timestamptz 'epoch' + $5::bigint * interval '1 microsecond', $6::uuid))\n                ORDER BY checked_at DESC, check_id DESC\n                LIMIT $7",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "check_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "deployment_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "model_group_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 3,
+        "name": "checked_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 4,
+        "name": "source",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "status",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "latency_ms",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 7,
+        "name": "error_class",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 8,
+        "name": "error_message",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 9,
+        "name": "checked_by",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 10,
+        "name": "instance_id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      null,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "0ded3da1b210f519acd9be80b519b2ce1ba7743e44c7d270391df1d7125a4c0c"
+}

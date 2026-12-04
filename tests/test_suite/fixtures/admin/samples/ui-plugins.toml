@@ -1,0 +1,26 @@
+# Console UI plugins (design §8.23.21): gateway-wide, so the platform administrator writes them.
+
+[[step]]
+method = "POST"
+path = "/admin/v1/ui-plugins"
+caller = "platform"
+body = { name = "closure-plugin", url = "https://plugin.example.test/app" }
+status = 201
+audit_rows = 1
+capture = { up_plugin = "id", up_etag = "@etag" }
+
+[[step]]
+method = "PATCH"
+path = "/admin/v1/ui-plugins/${up_plugin}"
+caller = "platform"
+if_match = "${up_etag}"
+body = { display_name = "Closure plugin" }
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/ui-plugins/${up_plugin}"
+caller = "platform"
+status = 204
+audit_rows = 1

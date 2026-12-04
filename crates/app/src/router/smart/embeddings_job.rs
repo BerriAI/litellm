@@ -115,8 +115,10 @@ impl<S: RouterEmbeddingStore, E: Embedder> Job for RouterEmbeddingsJob<S, E> {
         Schedule::Every(EMBEDDINGS_PERIOD)
     }
 
+    /// Runs on every role that serves the inference pipeline it embeds through (the `admin` role
+    /// has none), so the roles that register it are the roles that may lead it.
     fn admin_only(&self) -> bool {
-        true
+        false
     }
 
     async fn run_once(&self, lease: &LeaderLease) -> Result<(), JobError> {

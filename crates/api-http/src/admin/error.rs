@@ -7,6 +7,7 @@ use axum::response::{IntoResponse, Response};
 use http::header::{CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
 use http::{HeaderValue, StatusCode};
 use litellm_app::auth::AuthError;
+use litellm_app::error::AppError;
 use litellm_app::identity::domains::DomainsError;
 use litellm_app::identity::local::LoginError;
 use litellm_app::identity::onboarding::OnboardingError;
@@ -59,6 +60,15 @@ impl AdminError {
         AdminError::new(StatusCode::FORBIDDEN, "forbidden", "not permitted")
     }
 
+    /// 503 `kek_rotating`: a write that seals under the KEK met a rotation; a retry succeeds.
+    pub(crate) fn kek_rotating() -> AdminError {
+        AdminError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "kek_rotating",
+            "a key rotation is in progress, retry shortly",
+        )
+    }
+
     pub(crate) fn unavailable() -> AdminError {
         AdminError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -74,6 +84,18 @@ impl AdminError {
             "internal_error",
             "internal error",
         )
+    }
+
+    /// A refusal of a data-plane use case run by a management call: the status and code the
+    /// protocol surface gives it, with the text a client may read.
+    pub(crate) fn from_call(error: &AppError) -> AdminError {
+        crate::error::log_internal(error);
+        let (status, code) = crate::error::status_and_code(error);
+        let refusal = AdminError::new(status, code, &error.client_message());
+        match crate::error::retry_wait(error, status) {
+            Some(wait) => refusal.with_retry_after(wait.as_secs().max(1)),
+            None => refusal,
+        }
     }
 
     pub(crate) fn license_required(feature: FeatureId) -> AdminError {
@@ -99,6 +121,15 @@ impl AdminError {
             "idempotency_mismatch",
             "the idempotency key was used with a different request",
         )
+    }
+
+    pub(crate) fn lockout(client_ip: &str, allowlist: &[String]) -> AdminError {
+        AdminError::new(
+            StatusCode::CONFLICT,
+            "lockout_warning",
+            "the change would lock the caller out",
+        )
+        .with_details(json!({"client_ip": client_ip, "allowlist": allowlist}))
     }
 
     pub(crate) fn secret_already_issued(details: Value) -> AdminError {
@@ -185,6 +216,10 @@ impl From<IdentityError> for AdminError {
                 "a resource with the same identity exists",
             ),
             IdentityError::IdempotencyMismatch => AdminError::idempotency_mismatch(),
+            IdentityError::Lockout {
+                client_ip,
+                allowlist,
+            } => AdminError::lockout(&client_ip, &allowlist),
             IdentityError::LicenseRequired { feature } => AdminError::license_required(feature),
             IdentityError::Config(error) => AdminError::bad_request(&error.to_string()),
             IdentityError::Mapping(error) => AdminError::bad_request(&error.to_string()),
@@ -317,6 +352,12 @@ impl From<OnboardingError> for AdminError {
                 "password_breached",
                 "the password appears in a known breach",
             ),
+            OnboardingError::RateLimited { retry_after } => AdminError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "too many invitations",
+            )
+            .with_retry_after(retry_after),
             OnboardingError::DeliveryFailed | OnboardingError::Unavailable => {
                 AdminError::unavailable()
             }
@@ -407,6 +448,16 @@ impl From<LoginError> for AdminError {
     }
 }
 
+impl From<litellm_app::resources::vector_store_admin::OwnerCallFailure> for AdminError {
+    fn from(failure: litellm_app::resources::vector_store_admin::OwnerCallFailure) -> AdminError {
+        use litellm_app::resources::vector_store_admin::OwnerCallFailure as F;
+        match failure {
+            F::Admin(failure) => failure.into(),
+            F::Call(error) => AdminError::from_call(&error),
+        }
+    }
+}
+
 impl From<litellm_app::admin::failure::AdminFailure> for AdminError {
     fn from(failure: litellm_app::admin::failure::AdminFailure) -> AdminError {
         use litellm_app::admin::failure::AdminFailure as F;
@@ -414,6 +465,21 @@ impl From<litellm_app::admin::failure::AdminFailure> for AdminError {
             F::NotFound => AdminError::not_found(),
             F::Forbidden => AdminError::forbidden(),
             F::VersionConflict => AdminError::version_conflict(),
+            F::LicenseLimit {
+                counter,
+                value,
+                limit,
+            } => AdminError::new(
+                StatusCode::FORBIDDEN,
+                "license_limit",
+                "the license limit is reached",
+            )
+            .with_details(json!({"counter": counter, "value": value, "limit": limit})),
+            F::Conflict => AdminError::new(
+                StatusCode::CONFLICT,
+                "conflict",
+                "the change conflicts with an existing resource",
+            ),
             F::PreconditionRequired => AdminError::new(
                 StatusCode::PRECONDITION_REQUIRED,
                 "precondition_required",
@@ -473,16 +539,29 @@ impl From<litellm_app::admin::failure::AdminFailure> for AdminError {
                 "too many requests",
             )
             .with_retry_after(retry_after),
-            F::Lockout => AdminError::new(
-                StatusCode::CONFLICT,
-                "lockout_warning",
-                "the change would lock the caller out",
-            ),
+            F::Lockout {
+                client_ip,
+                allowlist,
+            } => AdminError::lockout(&client_ip, &allowlist),
             F::Persistence => AdminError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "persistence_unavailable",
                 "persistence is unavailable",
             ),
+            F::StateConflict { reason } => {
+                AdminError::new(StatusCode::CONFLICT, "state_conflict", reason)
+            }
+            F::QueryTimeout => AdminError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "query_timeout",
+                "the query took too long; narrow the window or add a filter",
+            ),
+            F::UpstreamUnavailable => AdminError::new(
+                StatusCode::BAD_GATEWAY,
+                "upstream_unavailable",
+                "the upstream source is unavailable",
+            ),
+            F::KekRotating => AdminError::kek_rotating(),
         }
     }
 }

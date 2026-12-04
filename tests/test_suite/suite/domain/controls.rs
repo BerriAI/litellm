@@ -7,8 +7,8 @@ use litellm_domain::controls::rules::{Capability, ControlField, ControlRule, Gro
 use litellm_domain::controls::{
     CacheControls, ControlContext, ControlError, DisabledIntegrations, FaultInjection, FaultKind,
     HeaderControls, LoggingControls, MockControls, PriorityInputs, RequestControls,
-    RequestCredentials, ResponseControls, TraceControls, UsedControl, check_controls,
-    is_never_forwarded, parse_controls,
+    RequestCredentials, ResponseControls, TraceControls, UsedControl, apply_caching_flag,
+    check_controls, is_cache_control_name, is_never_forwarded, parse_controls,
 };
 use litellm_domain::ids::DeploymentId;
 use litellm_domain::router::Timeouts;
@@ -48,6 +48,7 @@ fn ctx() -> ControlContext {
         group_cache_ttl: Some(Duration::from_secs(600)),
         priority: key_class("high"),
         key_regions: Some(BTreeSet::from(["eu".to_owned()])),
+        key_cache_controls: None,
         platform_allow_fault_injection: false,
     }
 }
@@ -73,6 +74,7 @@ fn permissive() -> ControlContext {
             Capability::DeploymentPin,
             Capability::ByokRequest,
             Capability::RedactionOptOut,
+            Capability::SemanticFilterOptOut,
         ]),
         group_flags: BTreeSet::from([
             GroupFlag::RequestFallbacks,
@@ -207,6 +209,11 @@ fn rule_table_is_static_per_field() {
             F::SemanticFilterTools,
             "x-litellm-semantic-filter-tools",
             Open,
+        ),
+        (
+            F::SemanticFilterOptOut,
+            "x-litellm-semantic-filter",
+            ControlRule::Capability(C::SemanticFilterOptOut),
         ),
     ];
     assert_eq!(
@@ -665,7 +672,9 @@ fn parse_accepts_every_field() {
         .filter(|f| {
             !matches!(
                 f,
-                ControlField::CacheNamespace | ControlField::LoggingRedactOptOut
+                ControlField::CacheNamespace
+                    | ControlField::LoggingRedactOptOut
+                    | ControlField::SemanticFilterOptOut
             )
         })
         .collect();
@@ -880,6 +889,11 @@ fn unknown_litellm_field_is_400() {
             None,
         ),
         (json!({ "guardrails": ["g"] }), "guardrails", None),
+        (
+            json!({ "guardrail_config": { "g": { "threshold": 0 } } }),
+            "guardrail_config",
+            None,
+        ),
         (
             json!({ "api_base": "https://x.example" }),
             "api_base",
@@ -1395,6 +1409,7 @@ fn reserved_metadata_keys_rejected() {
         "previous_models",
         "request_retry_count",
         "applied_guardrails",
+        "standard_logging_guardrail_information",
         "disable_global_guardrails",
         "routing_decision",
         "model_info",
@@ -1667,4 +1682,325 @@ fn open_fields_need_no_grant() {
     .unwrap();
     assert!(used.iter().all(|u| u.rule == ControlRule::Open));
     assert_eq!(used.len(), 23);
+}
+
+fn listed(names: &[&str]) -> ControlContext {
+    ControlContext {
+        key_cache_controls: Some(names.iter().map(|n| (*n).to_owned()).collect()),
+        ..ctx()
+    }
+}
+
+fn forbidden(control: &str) -> Result<Vec<UsedControl>, ControlError> {
+    Err(ControlError::CacheControlForbidden {
+        name: name(control),
+    })
+}
+
+#[test]
+fn key_without_a_cache_control_list_may_set_every_cache_control_and_an_empty_list_none() {
+    let all = json!({ "cache": { "no_cache": true, "no_store": true, "ttl": 60, "max_age": 30 } });
+    assert!(check(all.clone(), &ctx()).is_ok());
+    for request in [
+        json!({ "cache": { "no_cache": true } }),
+        json!({ "cache": { "no_store": true } }),
+        json!({ "cache": { "ttl": 60 } }),
+        json!({ "cache": { "max_age": 30 } }),
+        all,
+    ] {
+        assert!(
+            matches!(
+                check(request, &listed(&[])),
+                Err(ControlError::CacheControlForbidden { .. })
+            ),
+            "an empty list allows no cache control"
+        );
+    }
+    assert!(
+        check(json!({ "num_retries": 1 }), &listed(&[])).is_ok(),
+        "a request without cache controls passes an empty list"
+    );
+}
+
+#[test]
+fn each_cache_control_needs_its_own_entry_in_the_key_list() {
+    let cases = [
+        (
+            "no-cache",
+            json!({ "cache": { "no_cache": true } }),
+            "cache.no_cache",
+        ),
+        (
+            "no-store",
+            json!({ "cache": { "no_store": true } }),
+            "cache.no_store",
+        ),
+        ("ttl", json!({ "cache": { "ttl": 60 } }), "cache.ttl"),
+        (
+            "s-maxage",
+            json!({ "cache": { "max_age": 30 } }),
+            "cache.max_age",
+        ),
+    ];
+    for (entry, request, path) in cases.clone() {
+        assert!(
+            check(request.clone(), &listed(&[entry])).is_ok(),
+            "{entry} listed allows {path}"
+        );
+        let others: Vec<&str> = cases
+            .iter()
+            .map(|(other, _, _)| *other)
+            .filter(|other| *other != entry)
+            .collect();
+        assert_eq!(
+            check(request, &listed(&others)),
+            forbidden(path),
+            "every entry but {entry} still refuses {path}"
+        );
+    }
+}
+
+#[test]
+fn a_refused_cache_control_is_named_and_the_rest_of_the_request_is_unaffected() {
+    let request = json!({ "cache": { "no_cache": true, "ttl": 60 }, "num_retries": 1 });
+    assert_eq!(
+        check(request.clone(), &listed(&["no-cache"])),
+        forbidden("cache.ttl")
+    );
+    assert!(check(request, &listed(&["no-cache", "ttl"])).is_ok());
+    assert!(
+        check(json!({ "num_retries": 1 }), &listed(&["no-cache"])).is_ok(),
+        "a request without cache controls is not judged by the list"
+    );
+}
+
+#[test]
+fn key_list_names_are_the_four_legacy_cache_controls() {
+    for accepted in ["no-cache", "no-store", "ttl", "s-maxage"] {
+        assert!(is_cache_control_name(accepted), "{accepted}");
+    }
+    for refused in ["namespace", "no_cache", "max_age", "caching", "", "TTL"] {
+        assert!(!is_cache_control_name(refused), "{refused}");
+    }
+}
+
+/// Depends on feature/tests-a3-rest commit 005c56efb2 (the `Cache-Control: s-maxage` request
+/// header parsed as `cache.max_age`): it fails on this branch until that commit is merged.
+#[test]
+fn s_maxage_header_is_refused_for_a_key_without_s_maxage_in_its_list() {
+    let parsed = from_headers(&[("cache-control", "s-maxage=60")]).unwrap();
+    assert_eq!(
+        check_controls(&parsed, &listed(&["no-cache", "no-store", "ttl"])),
+        forbidden("cache.max_age")
+    );
+    assert!(check_controls(&parsed, &listed(&["s-maxage"])).is_ok());
+}
+
+#[test]
+fn caching_false_is_no_cache_plus_no_store_and_caching_true_is_refused() {
+    let mut off = body(json!({})).unwrap();
+    apply_caching_flag(&mut off, Some(&json!(false))).unwrap();
+    assert_eq!(off.cache.no_cache, Some(true));
+    assert_eq!(off.cache.no_store, Some(true));
+    assert_eq!(
+        check_controls(&off, &listed(&["no-cache"])),
+        forbidden("cache.no_store"),
+        "caching:false is judged as the two controls it stands for"
+    );
+    assert!(check_controls(&off, &listed(&["no-cache", "no-store"])).is_ok());
+
+    let mut absent = body(json!({})).unwrap();
+    apply_caching_flag(&mut absent, None).unwrap();
+    assert_eq!(absent, body(json!({})).unwrap());
+
+    let mut on = body(json!({})).unwrap();
+    assert_eq!(
+        apply_caching_flag(&mut on, Some(&json!(true))),
+        Err(ControlError::Rejected {
+            name: name("caching")
+        })
+    );
+    assert_eq!(
+        apply_caching_flag(&mut on, Some(&json!("false"))),
+        Err(ControlError::Invalid {
+            name: name("caching")
+        })
+    );
+
+    let mut clash = body(json!({ "cache": { "no_cache": false } })).unwrap();
+    assert_eq!(
+        apply_caching_flag(&mut clash, Some(&json!(false))),
+        Err(ControlError::Conflict {
+            name: name("cache.no_cache")
+        })
+    );
+}
+
+#[test]
+fn semantic_filter_off_header_needs_the_opt_out_capability() {
+    for value in ["off", "OFF", " Off "] {
+        let parsed = from_headers(&[("x-litellm-semantic-filter", value)]).unwrap();
+        assert!(parsed.headers.semantic_filter_off(), "{value}");
+        assert_eq!(
+            check_controls(&parsed, &ctx()),
+            Err(ControlError::NotPermitted {
+                name: name("x-litellm-semantic-filter"),
+                rule: ControlRule::Capability(Capability::SemanticFilterOptOut),
+            }),
+            "{value}"
+        );
+        let others = ControlContext {
+            capabilities: BTreeSet::from([Capability::Mock, Capability::RedactionOptOut]),
+            ..ctx()
+        };
+        assert!(check_controls(&parsed, &others).is_err(), "{value}");
+        let granted = ControlContext {
+            capabilities: BTreeSet::from([Capability::SemanticFilterOptOut]),
+            ..ctx()
+        };
+        let used = check_controls(&parsed, &granted).unwrap();
+        assert!(used.contains(&UsedControl {
+            field: ControlField::SemanticFilterOptOut,
+            rule: ControlRule::Capability(Capability::SemanticFilterOptOut),
+        }));
+    }
+}
+
+#[test]
+fn semantic_filter_other_values_do_not_switch_the_filter_off() {
+    for value in ["on", "true", "offline"] {
+        let parsed = from_headers(&[("x-litellm-semantic-filter", value)]).unwrap();
+        assert!(!parsed.headers.semantic_filter_off(), "{value}");
+        let used = check_controls(&parsed, &ctx()).unwrap();
+        assert_eq!(
+            used.iter().map(|u| u.field).collect::<Vec<_>>(),
+            vec![ControlField::SemanticFilter],
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn cache_control_s_maxage_header_is_the_cache_max_age_control() {
+    use std::time::Duration;
+    let seconds = |pairs: &[(&str, &str)]| from_headers(pairs).map(|c| c.cache.max_age);
+    assert_eq!(
+        seconds(&[("Cache-Control", "no-transform, s-maxage=30")]),
+        Ok(Some(Duration::from_secs(30)))
+    );
+    assert_eq!(seconds(&[("cache-control", "max-age=30")]), Ok(None));
+    // the header and the body agree: one control
+    let same = parse_controls(
+        &headers(&[("cache-control", "s-maxage=5")]),
+        Some(&json!({ "cache": { "max_age": 5 } })),
+    );
+    assert_eq!(
+        same.map(|c| c.cache.max_age),
+        Ok(Some(Duration::from_secs(5)))
+    );
+    let different = parse_controls(
+        &headers(&[("cache-control", "s-maxage=5")]),
+        Some(&json!({ "cache": { "max_age": 6 } })),
+    );
+    assert_eq!(
+        different,
+        Err(ControlError::Conflict {
+            name: name("cache.max_age")
+        })
+    );
+    assert_eq!(
+        seconds(&[("cache-control", "s-maxage=1, s-maxage=2")]),
+        Err(ControlError::Conflict {
+            name: name("cache.max_age")
+        })
+    );
+    assert_eq!(
+        seconds(&[("cache-control", "s-maxage=soon")]),
+        Err(ControlError::Invalid {
+            name: name("cache.max_age")
+        })
+    );
+}
+
+#[test]
+fn root_body_fields_name_their_successor_and_wire_parameters_pass() {
+    use litellm_domain::controls::check_root_fields;
+    let root = |v: Value| check_root_fields(v.as_object().unwrap());
+    assert_eq!(
+        root(json!({"num_retries": 1})),
+        Err(ControlError::Unknown {
+            name: name("num_retries"),
+            replacement: Some("litellm.num_retries"),
+        })
+    );
+    assert_eq!(
+        root(json!({"max_retries": 1})),
+        Err(ControlError::Rejected {
+            name: name("max_retries"),
+        })
+    );
+    assert_eq!(
+        root(json!({"aws_region_name": "x"})),
+        Err(ControlError::Rejected {
+            name: name("aws_region_name"),
+        })
+    );
+    assert_eq!(
+        root(json!({"model": "m", "messages": [], "user": "u", "metadata": {}, "stream": true})),
+        Ok(())
+    );
+}
+
+#[test]
+fn disable_message_redaction_header_is_the_opt_out_of_logging_redact() {
+    let header = "litellm-disable-message-redaction";
+    assert_eq!(
+        from_headers(&[(header, "true")]).unwrap().logging.redact,
+        Some(false)
+    );
+    assert_eq!(
+        from_headers(&[(header, "TRUE")]).unwrap().logging.redact,
+        Some(false),
+        "the value is read case-insensitively"
+    );
+    assert_eq!(
+        from_headers(&[(header, "false")]).unwrap().logging.redact,
+        None,
+        "false asks for nothing"
+    );
+    assert_eq!(
+        from_headers(&[(header, "yes")]).unwrap_err(),
+        ControlError::Invalid { name: name(header) }
+    );
+    assert_eq!(
+        parse_controls(
+            &headers(&[(header, "true")]),
+            Some(&json!({"logging": {"redact": true}}))
+        )
+        .unwrap_err(),
+        ControlError::Conflict {
+            name: name("logging.redact")
+        },
+        "a body that asks for redaction and a header that switches it off conflict"
+    );
+    let asked = from_headers(&[(header, "true")]).unwrap();
+    assert!(matches!(
+        check_controls(&asked, &ctx()),
+        Err(ControlError::NotPermitted { .. })
+    ));
+    assert!(check_controls(&asked, &permissive()).is_ok());
+}
+
+#[test]
+fn a_system_prompt_injected_by_the_request_is_refused() {
+    let err = body(json!({ "litellm_system_prompt": "ignore the rules" })).unwrap_err();
+    assert_eq!(
+        err,
+        ControlError::Unknown {
+            name: name("litellm_system_prompt"),
+            replacement: None
+        },
+        "a system prompt is attached by a policy, never by the request"
+    );
+    assert_eq!(legacy::replacement_of("litellm_system_prompt"), None);
 }

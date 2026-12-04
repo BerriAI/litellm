@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO shadow_eval_funnel (job_id) VALUES ($1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c0387ea9a8b15f834c760d7f5e46aba007543a9c1b5ca6530607bdc9f43323a6"
+}

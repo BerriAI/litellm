@@ -7,6 +7,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
+use super::complexity::custom_dims;
 use super::text::DEFAULT_MAX_INPUT_CHARS;
 use super::tiers::{ReasoningEffort, TierDefinitions, TierTarget};
 use super::{ConfigIssue, IssueCode, push};
@@ -135,6 +136,19 @@ impl RouterProfileConfig {
         }
     }
 
+    /// The licensed capabilities the profile uses (§8.17.4 table A, `auto_router`): a complexity
+    /// profile that picks the `heuristic_v2`, `capability` or `llm_v2` classifier (or carries the
+    /// configuration of one) or customizes its keywords or dimensions. A profile that uses none is
+    /// the default and needs no license.
+    pub fn licensed_capabilities(&self) -> BTreeSet<&'static str> {
+        match self {
+            RouterProfileConfig::Complexity(c) => c.licensed_capabilities(),
+            RouterProfileConfig::Semantic(_)
+            | RouterProfileConfig::Adaptive(_)
+            | RouterProfileConfig::Quality(_) => BTreeSet::new(),
+        }
+    }
+
     /// Every model group the profile can send a request or a sub-call to.
     pub fn references(&self) -> Vec<Reference> {
         match self {
@@ -257,12 +271,7 @@ fn check_not_blank_list(issues: &mut Vec<ConfigIssue>, path: &str, list: Option<
     }
 }
 
-fn check_operator_text(
-    issues: &mut Vec<ConfigIssue>,
-    path: &str,
-    text: Option<&String>,
-    cap: usize,
-) {
+fn check_operator_text(issues: &mut Vec<ConfigIssue>, path: &str, text: Option<&str>, cap: usize) {
     let Some(text) = text else { return };
     let stripped = text.trim();
     if stripped.is_empty() {
@@ -270,6 +279,26 @@ fn check_operator_text(
     } else if stripped.chars().count() > cap {
         push(issues, path, IssueCode::TooLong);
     }
+}
+
+/// The rules of the operator-written classifier sections: neither may be blank or over its cap.
+pub fn check_operator_sections(
+    prompt: Option<&str>,
+    examples: Option<&str>,
+    issues: &mut Vec<ConfigIssue>,
+) {
+    check_operator_text(
+        issues,
+        "classification_prompt",
+        prompt,
+        MAX_CLASSIFICATION_PROMPT_CHARS,
+    );
+    check_operator_text(
+        issues,
+        "classification_examples",
+        examples,
+        MAX_CLASSIFICATION_EXAMPLES_CHARS,
+    );
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -649,7 +678,8 @@ impl Default for TokenThresholds {
     }
 }
 
-fn default_dimension_weights() -> BTreeMap<String, f64> {
+/// The weights of the heuristic scorer dimensions when a profile names none.
+pub fn default_dimension_weights() -> BTreeMap<String, f64> {
     [
         ("tokenCount", 0.10),
         ("codePresence", 0.30),
@@ -773,6 +803,15 @@ fn default_classifier_timeout_ms() -> u32 {
     3000
 }
 
+/// The default output ceiling of the tier classifier's call, which names one label.
+const DEFAULT_CLASSIFIER_MAX_TOKENS: u32 = 256;
+/// The largest output ceiling a profile may give the tier classifier.
+const MAX_CLASSIFIER_MAX_TOKENS: u32 = 4096;
+
+fn default_classifier_max_tokens() -> u32 {
+    DEFAULT_CLASSIFIER_MAX_TOKENS
+}
+
 fn default_true() -> bool {
     true
 }
@@ -785,6 +824,9 @@ fn default_cooldown_seconds() -> f64 {
 #[serde(deny_unknown_fields)]
 pub struct ClassifierLlmCfg {
     pub model: String,
+    /// Output ceiling of the tier classifier call (user ruling 2026-12-03, replaces a constant).
+    #[serde(default = "default_classifier_max_tokens")]
+    pub max_tokens: u32,
     #[serde(default)]
     pub vision: ClassifierVisionCfg,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -816,6 +858,9 @@ impl ClassifierLlmCfg {
         }
         if self.timeout_ms == 0 {
             push(issues, format!("{at}.timeout_ms"), IssueCode::OutOfRange);
+        }
+        if !(1..=MAX_CLASSIFIER_MAX_TOKENS).contains(&self.max_tokens) {
+            push(issues, format!("{at}.max_tokens"), IssueCode::OutOfRange);
         }
         if !(self.circuit_breaker_cooldown_seconds.is_finite()
             && self.circuit_breaker_cooldown_seconds > 0.0)
@@ -1094,7 +1139,7 @@ impl LlmV2Cfg {
             check_operator_text(
                 issues,
                 &format!("{at}.{field}"),
-                text.as_ref(),
+                text.as_deref(),
                 MAX_PROFILE_TEXT_CHARS,
             );
             if preset.as_deref().is_some_and(blank) {
@@ -1224,8 +1269,11 @@ fn default_tier_distance_penalty() -> f64 {
     0.5
 }
 
+/// The number of earlier turns a classifier is shown when a profile sets none.
+pub const DEFAULT_CLASSIFIER_CONTEXT_WINDOW_SIZE: u32 = 3;
+
 fn default_classifier_context_window() -> u32 {
-    3
+    DEFAULT_CLASSIFIER_CONTEXT_WINDOW_SIZE
 }
 
 fn default_classifier_context_budget() -> u32 {
@@ -1414,7 +1462,8 @@ impl ComplexityCfg {
         )
     }
 
-    fn tier_names(&self) -> Vec<&str> {
+    /// The active tier names in ascending severity: the defined names, or the built-in ladder.
+    pub fn tier_names(&self) -> Vec<&str> {
         match &self.tier_definitions {
             Some(definitions) => definitions.names(),
             None => built_in_tiers(self.enable_non_reasoning_tier),
@@ -1425,6 +1474,63 @@ impl ComplexityCfg {
         self.tiers
             .get(name)
             .is_some_and(|target| !target.is_empty())
+    }
+
+    /// Whether the router will run the `heuristic_v2` classifier: chosen as the classifier, as
+    /// the local heuristic of `heuristic_first` or `hybrid`, or configured through its own
+    /// knob (the success threshold is read only by it).
+    pub fn runs_heuristic_v2(&self) -> bool {
+        let local_v2 = matches!(
+            self.classifier_type,
+            ClassifierType::HeuristicFirst | ClassifierType::Hybrid
+        ) && self.local_heuristic == Some(LocalHeuristic::HeuristicV2);
+        self.classifier_type == ClassifierType::HeuristicV2
+            || local_v2
+            || self.heuristic_v2_success_threshold.is_some()
+    }
+
+    /// Whether the keywords, weights, boundaries, thresholds, labels, definitions or prompts
+    /// differ from the defaults of the heuristic (a customized router, §8.17.4 table A).
+    pub fn is_customized(&self) -> bool {
+        let keywords = [
+            &self.code_keywords,
+            &self.reasoning_keywords,
+            &self.technical_keywords,
+            &self.custom_technical_keywords,
+            &self.simple_keywords,
+        ];
+        !self.custom_dimensions.is_empty()
+            || keywords.iter().any(|list| list.is_some())
+            || self.dimension_weights != default_dimension_weights()
+            || self.tier_boundaries != TierBoundaries::default()
+            || self.token_thresholds != TokenThresholds::default()
+            || !self.tier_labels.is_empty()
+            || self.tier_definitions.is_some()
+            || self.classification_prompt.is_some()
+            || self.classification_examples.is_some()
+            || self.reasoning_override_min_score.is_some()
+    }
+
+    /// The licensed capabilities the router will use (§8.17.4 table A, `auto_router`): the
+    /// single function the write gate and the runtime ask, so no path to a capability is judged
+    /// by a list of its own. A router that uses none is the default and needs no license.
+    pub fn licensed_capabilities(&self) -> BTreeSet<&'static str> {
+        let mut used = BTreeSet::new();
+        if self.runs_heuristic_v2() {
+            used.insert("heuristic_v2");
+        }
+        if self.classifier_type == ClassifierType::Capability
+            || self.capability_classifier_config.is_some()
+        {
+            used.insert("capability");
+        }
+        if self.classifier_type == ClassifierType::LlmV2 || self.llm_v2_config.is_some() {
+            used.insert("llm_v2");
+        }
+        if self.is_customized() {
+            used.insert("customization");
+        }
+        used
     }
 
     fn local_heuristic_is_v1(&self) -> bool {
@@ -1627,17 +1733,10 @@ impl ComplexityCfg {
         if self.fallback_tier.as_deref().is_some_and(blank) {
             push(issues, "fallback_tier", IssueCode::Blank);
         }
-        check_operator_text(
+        check_operator_sections(
+            self.classification_prompt.as_deref(),
+            self.classification_examples.as_deref(),
             issues,
-            "classification_prompt",
-            self.classification_prompt.as_ref(),
-            MAX_CLASSIFICATION_PROMPT_CHARS,
-        );
-        check_operator_text(
-            issues,
-            "classification_examples",
-            self.classification_examples.as_ref(),
-            MAX_CLASSIFICATION_EXAMPLES_CHARS,
         );
         let names = self.tier_names();
         let unknown_keys = self
@@ -1781,34 +1880,7 @@ impl ComplexityCfg {
     }
 
     fn validate_tier_labels(&self, issues: &mut Vec<ConfigIssue>) {
-        for (tier, label) in &self.tier_labels {
-            let at = format!("tier_labels.{}", tier.name());
-            let stripped = label.trim();
-            if stripped.is_empty() {
-                push(issues, &at, IssueCode::Blank);
-            } else if stripped.to_uppercase() != tier.name()
-                && built_in_tiers(true).contains(&stripped.to_uppercase().as_str())
-            {
-                push(issues, &at, IssueCode::Conflict);
-            }
-        }
-        let shown: Vec<String> = built_in_tiers(self.enable_non_reasoning_tier)
-            .into_iter()
-            .map(|canonical| self.label_of(canonical).to_lowercase())
-            .collect();
-        let distinct: BTreeSet<&String> = shown.iter().collect();
-        if !self.tier_labels.is_empty() && distinct.len() != shown.len() {
-            push(issues, "tier_labels", IssueCode::Duplicate);
-        }
-    }
-
-    fn label_of<'a>(&'a self, canonical: &'a str) -> &'a str {
-        self.tier_labels
-            .iter()
-            .find(|(tier, _)| tier.name() == canonical)
-            .map(|(_, label)| label.trim())
-            .filter(|label| !label.is_empty())
-            .unwrap_or(canonical)
+        check_tier_labels(&self.tier_labels, self.enable_non_reasoning_tier, issues);
     }
 
     fn validate_plan_mode_tier(&self, names: &[&str], issues: &mut Vec<ConfigIssue>) {
@@ -2046,6 +2118,24 @@ impl ComplexityCfg {
                 push(issues, format!("{at}.name"), IssueCode::Duplicate);
             }
         }
+        match custom_dims::validate(&self.custom_dimensions) {
+            Ok(()) => {}
+            // A pattern that does not compile is reported by `CustomDimension::validate`.
+            Err(custom_dims::DimIssue::Pattern {
+                refusal: custom_dims::Refusal::Invalid,
+                ..
+            }) => {}
+            Err(custom_dims::DimIssue::Pattern {
+                dimension, pattern, ..
+            }) => push(
+                issues,
+                format!("custom_dimensions[{dimension}].patterns[{pattern}]"),
+                IssueCode::OutOfRange,
+            ),
+            Err(custom_dims::DimIssue::TotalWork { .. }) => {
+                push(issues, "custom_dimensions", IssueCode::TooMany);
+            }
+        }
     }
 
     fn validate_features(&self, issues: &mut Vec<ConfigIssue>) {
@@ -2102,5 +2192,43 @@ fn validate_compaction(cfg: &ContextCompactionCfg, issues: &mut Vec<ConfigIssue>
             format!("{at}.timeout_seconds"),
             IssueCode::OutOfRange,
         );
+    }
+}
+
+fn label_in<'a>(labels: &'a BTreeMap<ComplexityTier, String>, canonical: &'a str) -> &'a str {
+    labels
+        .iter()
+        .find(|(tier, _)| tier.name() == canonical)
+        .map(|(_, label)| label.trim())
+        .filter(|label| !label.is_empty())
+        .unwrap_or(canonical)
+}
+
+/// The rules of a `tier_labels` map: no blank label, no label that is another built-in tier's
+/// name, and no two shown names alike. The one owner of these rules, for a profile and for the
+/// classifier prompt preview.
+pub fn check_tier_labels(
+    labels: &BTreeMap<ComplexityTier, String>,
+    enable_non_reasoning_tier: bool,
+    issues: &mut Vec<ConfigIssue>,
+) {
+    for (tier, label) in labels {
+        let at = format!("tier_labels.{}", tier.name());
+        let stripped = label.trim();
+        if stripped.is_empty() {
+            push(issues, &at, IssueCode::Blank);
+        } else if stripped.to_uppercase() != tier.name()
+            && built_in_tiers(true).contains(&stripped.to_uppercase().as_str())
+        {
+            push(issues, &at, IssueCode::Conflict);
+        }
+    }
+    let shown: Vec<String> = built_in_tiers(enable_non_reasoning_tier)
+        .into_iter()
+        .map(|canonical| label_in(labels, canonical).to_lowercase())
+        .collect();
+    let distinct: BTreeSet<&String> = shown.iter().collect();
+    if !labels.is_empty() && distinct.len() != shown.len() {
+        push(issues, "tier_labels", IssueCode::Duplicate);
     }
 }

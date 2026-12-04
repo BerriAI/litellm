@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::cost::backfill::ModelPrices;
 use crate::cost::lower::{LoweredEntry, lower_entry};
+use crate::cost::price::Markup;
 
 /// Upper bound of a decompressed catalog document.
 pub const MAX_CATALOG_BYTES: usize = 64 * 1024 * 1024;
@@ -22,15 +23,49 @@ pub struct Capabilities {
     pub supported_endpoints: Vec<String>,
     pub max_input_tokens: Option<u64>,
     pub max_output_tokens: Option<u64>,
+    /// The flags the catalog sets to true (`supports_vision: true` is `vision`).
     pub supports: BTreeSet<String>,
+    /// The flags the catalog sets to false: the model is stated not to have them, which is not the
+    /// same as the catalog saying nothing (a flag in neither set is unknown).
+    pub unsupported: BTreeSet<String>,
     /// The day the provider retires the model, when the catalog lists one.
     pub deprecation_date: Option<jiff::civil::Date>,
+}
+
+/// What the catalog says of one capability flag, following the `supports_*` fields of the price
+/// document: `true`, `false`, or absent (or not a boolean).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Support {
+    Supported,
+    Unsupported,
+    Unknown,
+}
+
+impl Capabilities {
+    /// The catalog's statement on `flag` (`vision`, `reasoning`, ...).
+    pub fn support(&self, flag: &str) -> Support {
+        if self.supports.contains(flag) {
+            Support::Supported
+        } else if self.unsupported.contains(flag) {
+            Support::Unsupported
+        } else {
+            Support::Unknown
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogEntry {
     pub lowered: LoweredEntry,
     pub capabilities: Capabilities,
+}
+
+impl CatalogEntry {
+    /// The entry whose every rate carries the cost adjustment `markup` (§8.8).
+    pub fn with_markup(mut self, markup: Markup) -> CatalogEntry {
+        self.lowered.adjustments = self.lowered.adjustments.with_markup(markup);
+        self
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -176,18 +211,24 @@ fn capabilities(entry: &Map<String, Value>) -> (Capabilities, Vec<String>) {
             .unwrap_or_default(),
         max_input_tokens,
         max_output_tokens,
-        supports: entry
-            .iter()
-            .filter(|(_, value)| value.as_bool() == Some(true))
-            .filter_map(|(key, _)| {
-                key.strip_prefix(SUPPORTS_PREFIX)
-                    .or((key == THINKING_ALWAYS_ON).then_some(THINKING_ALWAYS_ON))
-            })
-            .map(str::to_owned)
-            .collect(),
+        supports: flags_set_to(entry, true),
+        unsupported: flags_set_to(entry, false),
         deprecation_date: text("deprecation_date").and_then(|date| date.parse().ok()),
     };
     (capabilities, malformed)
+}
+
+/// The capability flags of `entry` whose boolean is `state`, without the `supports_` prefix.
+fn flags_set_to(entry: &Map<String, Value>, state: bool) -> BTreeSet<String> {
+    entry
+        .iter()
+        .filter(|(_, value)| value.as_bool() == Some(state))
+        .filter_map(|(key, _)| {
+            key.strip_prefix(SUPPORTS_PREFIX)
+                .or((key == THINKING_ALWAYS_ON).then_some(THINKING_ALWAYS_ON))
+        })
+        .map(str::to_owned)
+        .collect()
 }
 
 fn load_entry(value: &Value) -> Result<(CatalogEntry, Vec<String>), String> {

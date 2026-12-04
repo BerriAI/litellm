@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE billing_operations\n            SET taken_over_from = $2, taken_over_at = now() - $3::int * interval '1 minute'\n          WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6dfe8f844493ba7e7508d691d409f9ae5a4a41f80e306d7d2cf73eeaef89b786"
+}

@@ -1,6 +1,7 @@
 //! The plaintext credentials of a call (plan P5 Task 8, design §7.2, §8.13): which source a
 //! deployment's credentials come from, decided without naming any provider. A client key and a
-//! stored api key are formatted by the adapter the registry holds, any other stored kind by the
+//! stored api key are formatted by the adapter the registry holds (an adapter that takes no stored
+//! api key, such as Vertex AI, refuses one before it is opened), any other stored kind by the
 //! `TokenSource` registered for it, and a gateway-wide deployment with neither falls back to the
 //! adapter's host identity. No value reaches a log.
 
@@ -88,16 +89,22 @@ impl ProviderCredentials {
             .map(|ports| ports.provider())
     }
 
-    /// `key` as the provider's adapter sends it.
+    /// A stored api `key` as the provider's adapter sends it. An adapter that takes no stored api
+    /// key refuses it.
     pub fn format(
         &self,
         provider: &str,
         key: &SecretValue,
     ) -> Result<ResolvedCredentials, AppError> {
-        self.provider(provider)
-            .ok_or(NO_ADAPTER)?
-            .credentials_for(key)
-            .ok_or(INVALID_FORMAT)
+        let adapter = self.provider(provider).ok_or(NO_ADAPTER)?;
+        if !adapter.takes_stored_api_key() {
+            tracing::error!(
+                provider,
+                "the provider takes no stored api key; configure a credential kind it serves"
+            );
+            return Err(KIND_REFUSED);
+        }
+        adapter.credentials_for(key).ok_or(INVALID_FORMAT)
     }
 
     /// The api key a stored credential holds.
@@ -137,6 +144,15 @@ impl ProviderCredentials {
                 tracing::error!(credential = %row.id, %error, "a credential source failed");
                 AppError::Internal(error.0)
             });
+        }
+        if !provider.takes_stored_api_key() {
+            tracing::error!(
+                credential = %row.id,
+                kind = row.kind.name(),
+                provider = %d.provider,
+                "the provider takes no stored api key; configure a credential kind it serves"
+            );
+            return Err(KIND_REFUSED);
         }
         let payload = self.store.open(&row).await?;
         let key = self.api_key(&row, payload).await?;

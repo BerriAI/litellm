@@ -258,6 +258,39 @@ async fn quota_exceeded_is_429_with_retry_after_per_org_and_per_user() {
     user_rig.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn platform_quota_is_429_with_retry_after_whatever_the_org_and_user_allowances_are() {
+    let rig = RunnerRig::start(
+        "sbx_quota_platform",
+        RigOptions {
+            platform: 1,
+            ..RigOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    let existing = instance_key("shared", 1, 11);
+    let first = rig.ensure(&shared_spec(), &existing).await;
+    assert_eq!(first.status(), 200);
+    let second = rig
+        .ensure(&shared_spec(), &instance_key("shared", 1, 12))
+        .await;
+    assert_eq!(
+        second.status(),
+        429,
+        "the organization allowance of 50 does not lift the platform's"
+    );
+    assert_eq!(second.headers()["retry-after"], "7");
+    assert_eq!(live_instances(&rig).await, 1);
+    let again = rig.ensure(&shared_spec(), &existing).await;
+    assert_eq!(
+        again.status(),
+        200,
+        "an instance that exists is not a new one against the quota"
+    );
+    rig.stop().await;
+}
+
 fn secret_spec() -> litellm_domain::mcp::stdio::StdioSpec {
     let mut spec = fixture_spec(Isolation::PerUser, &[], Vec::new());
     spec.env = vec![EnvItem::Variable {

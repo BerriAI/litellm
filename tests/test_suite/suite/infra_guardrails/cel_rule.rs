@@ -483,6 +483,7 @@ async fn variables_expose_the_input_and_the_direction() {
         path: TextPath::new("/images/0"),
         media_type: Some("image/png".to_owned()),
         size_bytes: Some(7),
+        content: None,
     }];
     source.mcp = Some(McpCall {
         server: "srv".to_owned(),

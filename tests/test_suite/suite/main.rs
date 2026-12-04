@@ -19,9 +19,15 @@ mod xtask;
 
 mod util;
 
+mod p10_closure;
+
+mod not_applicable_features;
+
 mod domain;
 
 mod deploy;
+
+mod cli;
 
 mod client;
 
@@ -32,12 +38,15 @@ mod infra_postgres;
 mod api_http;
 mod app;
 mod http_identity;
+mod http_mcp;
 mod infra_guardrails;
 mod infra_http;
-mod infra_integrations;
 mod infra_identity;
+mod infra_integrations;
 mod infra_mcp;
+
 mod infra_providers;
+mod mcp_interop;
 
 mod infra_cloud_auth;
 
@@ -59,11 +68,19 @@ mod infra_alerting;
 
 mod infra_cache;
 
+mod infra_cache_object;
+
+mod infra_cache_semantic;
+
 mod infra_license;
 
 mod e2e;
 
-mod server;
+mod release;
+
+pub(crate) mod server;
+
+mod p9_regression;
 
 mod protocol;
 

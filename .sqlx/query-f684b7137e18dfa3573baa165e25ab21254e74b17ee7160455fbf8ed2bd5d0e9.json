@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT charge_policy FROM billing_operations\n               WHERE request_id = $1 AND state = 'dispatched' LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "charge_policy",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "f684b7137e18dfa3573baa165e25ab21254e74b17ee7160455fbf8ed2bd5d0e9"
+}

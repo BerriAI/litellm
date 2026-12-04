@@ -1,0 +1,16 @@
+# Legacy FinOps export routes (appendix A.2 g36) and where they went (design 8.19, the logging-and-alerts page table of 8.25).
+# disposition: route (the served route that replaces the legacy one). Only routes that the management or data-plane document lists are mapped; a legacy route with no served equivalent has no row and is on the P12 gap list.
+rows = [
+  ["POST", "/cloudzero/init", "route", "POST /admin/v1/integrations"],
+  ["GET", "/cloudzero/settings", "route", "GET /admin/v1/integrations/{id}"],
+  ["PUT", "/cloudzero/settings", "route", "PATCH /admin/v1/integrations/{id}"],
+  ["DELETE", "/cloudzero/delete", "route", "DELETE /admin/v1/integrations/{id}"],
+  ["POST", "/cloudzero/dry-run", "route", "POST /admin/v1/integrations/{id}/test"],
+  ["POST", "/cloudzero/export", "route", "POST /admin/v1/exports/{integration_id}/run"],
+  ["POST", "/vantage/init", "route", "POST /admin/v1/integrations"],
+  ["GET", "/vantage/settings", "route", "GET /admin/v1/integrations/{id}"],
+  ["PUT", "/vantage/settings", "route", "PATCH /admin/v1/integrations/{id}"],
+  ["DELETE", "/vantage/delete", "route", "DELETE /admin/v1/integrations/{id}"],
+  ["POST", "/vantage/dry-run", "route", "POST /admin/v1/integrations/{id}/test"],
+  ["POST", "/vantage/export", "route", "POST /admin/v1/exports/{integration_id}/run"],
+]

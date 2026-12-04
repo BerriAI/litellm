@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT d.id FROM deployments d JOIN model_groups g ON g.id = d.model_group_id\n               WHERE g.name = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "a3c5245fa1ca92d756c375eb5418bcef0b9d63533f21a8c692a5d1d33b5a6c8f"
+}

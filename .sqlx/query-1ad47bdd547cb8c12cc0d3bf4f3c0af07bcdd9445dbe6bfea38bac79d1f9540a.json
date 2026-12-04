@@ -1,0 +1,44 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT actor_kind AS \"actor_kind!\", actor_id AS \"actor_id!\", target_kind AS \"target_kind!\",\n                  target_id AS \"target_id!\", details AS \"details!\"\n             FROM audit_log WHERE action = 'session.revoke'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "actor_kind!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "actor_id!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "target_kind!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "target_id!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "details!",
+        "type_info": "Jsonb"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "1ad47bdd547cb8c12cc0d3bf4f3c0af07bcdd9445dbe6bfea38bac79d1f9540a"
+}

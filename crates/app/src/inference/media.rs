@@ -284,13 +284,13 @@ const SNIFF_WINDOW: usize = 4096;
 
 /// One file read whole under the route's limits and judged by its name, declared type and first
 /// bytes.
-struct Received {
-    name: String,
-    check: FileCheck,
-    data: Bytes,
+pub(crate) struct Received {
+    pub(crate) name: String,
+    pub(crate) check: FileCheck,
+    pub(crate) data: Bytes,
 }
 
-async fn read_whole(
+pub(crate) async fn read_whole(
     part: FilePart,
     check: FileCheck,
     file_limit: u64,

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM autorouter_baseline_comparisons c\n             WHERE c.updated_at < timestamptz 'epoch' + $1::bigint * interval '1 microsecond'\n               AND NOT EXISTS (SELECT 1 FROM autorouter_baseline_observations o WHERE o.scope = c.scope)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8000c1c6c7468c029817883250aed4573c59bd460c3e10986e5b1a89dfe4748b"
+}

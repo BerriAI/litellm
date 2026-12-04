@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE deployments SET deleted_at = now(), updated_at = now(), version = version + 1, credential_id = NULL WHERE id = $1 AND version = $2 AND deleted_at IS NULL RETURNING owner_org",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "owner_org",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "bec9fe48fb5a91aba89b00cdbffadcb9c20147678ed234605e68f65cfdb880ca"
+}

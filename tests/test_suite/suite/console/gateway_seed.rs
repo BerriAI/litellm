@@ -8,7 +8,7 @@ use litellm_app::license::LicenseHandle;
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::ids::{EventId, OrgId, TeamId, UserId};
 use litellm_infra_identity::Argon2Hasher;
-use litellm_infra_postgres::ids::from_uuid;
+use litellm_infra_postgres::ids::{from_uuid, to_uuid};
 use litellm_infra_postgres::logins::PgLoginRepo;
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
 use litellm_infra_postgres::tenancy::PgTenancyRepo;
@@ -122,12 +122,16 @@ pub(crate) async fn seed(fx: &Fixture, server: &ServerProcess) -> String {
             NewTeam {
                 org,
                 name: "console-team".to_owned(),
+                limit_policy: None,
+                allowed_models: None,
             },
         )
         .await
         .unwrap();
     let member = user(&tenancy, &logins, &root, "console-member@example.test").await;
     let org_admin = user(&tenancy, &logins, &root, "console-org-admin@example.test").await;
+    // A user with no membership and so no grant: holds no permission at all.
+    user(&tenancy, &logins, &root, "console-bare@example.test").await;
     let membership = |user: UserId, team: Option<TeamId>, role: Role| NewMembership {
         user,
         org,
@@ -142,17 +146,31 @@ pub(crate) async fn seed(fx: &Fixture, server: &ServerProcess) -> String {
     ] {
         tenancy.add_membership(&root, new).await.unwrap();
     }
+    // A user's own MCP credentials belong to the organization they call home; an invitation or a
+    // sign-in sets it, so the seed sets it for the two users who hold a membership.
+    for user in [member, org_admin] {
+        sqlx::query!(
+            "UPDATE users SET home_org_id = $2 WHERE id = $1",
+            to_uuid(user.ulid()),
+            to_uuid(org.ulid())
+        )
+        .execute(pools.admin())
+        .await
+        .unwrap();
+    }
     let seed: Value = json!({
         "base_url": server.base_url(),
         "admin": {"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD},
         "member": {
             "email": "console-member@example.test", "password": USER_PASSWORD,
-            "team_id": team.to_string(),
+            "team_id": team.to_string(), "user_id": member.to_string(),
         },
         "org_admin": {
             "email": "console-org-admin@example.test", "password": USER_PASSWORD,
             "team_id": team.to_string(), "org_id": org.to_string(),
+            "user_id": org_admin.to_string(),
         },
+        "bare": {"email": "console-bare@example.test", "password": USER_PASSWORD},
     });
     seed.to_string()
 }

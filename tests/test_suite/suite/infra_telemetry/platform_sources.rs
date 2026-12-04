@@ -747,7 +747,6 @@ async fn until(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[serial_test::serial(pg_heavy)]
 async fn job_gauges_follow_job_runs_and_leadership() {
     bounded(async {
         let db = TestDb::fresh("platform_sources_job_runs").unwrap();
@@ -937,7 +936,6 @@ async fn snapshot_gauges(source: &ConfigSnapshotSource) -> (f64, f64) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[serial_test::serial(pg_heavy)]
 async fn snapshot_age_grows_while_stale_and_resets_on_reload() {
     bounded(async {
         let db = TestDb::fresh("platform_sources_snapshot_age").unwrap();
@@ -1045,7 +1043,6 @@ impl Recorder {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[serial_test::serial(pg_heavy)]
 async fn listen_reconnects_count_only_resubscriptions() {
     bounded(async {
         let db = TestDb::fresh("platform_sources_reconnects").unwrap();
@@ -1091,7 +1088,6 @@ async fn listen_reconnects_count_only_resubscriptions() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[serial_test::serial(pg_heavy)]
 async fn notify_latency_is_measured_against_the_database_clock() {
     bounded(async {
         let db = TestDb::fresh("platform_sources_notify_latency").unwrap();

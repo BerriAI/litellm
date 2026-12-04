@@ -541,7 +541,7 @@ async fn directory_rows_hold_enabled_providers_mappings_settings_and_org_state()
             ..AuthSettings::default()
         };
         h.repo
-            .update_auth_settings(&audit(), 1, &settings)
+            .update_auth_settings(&audit(), 1, &settings, false)
             .await
             .unwrap();
 
@@ -571,7 +571,9 @@ async fn directory_rows_hold_enabled_providers_mappings_settings_and_org_state()
             json!({"sso_enforced": true, "allowed_providers": [enabled.to_string()]})
         );
         assert_eq!(
-            h.repo.update_auth_settings(&audit(), 1, &settings).await,
+            h.repo
+                .update_auth_settings(&audit(), 1, &settings, false)
+                .await,
             Err(IdentityRepoError::VersionConflict)
         );
         h.close().await;

@@ -36,7 +36,7 @@ use serde_json::{Value, json};
 use super::p5_services::{adapter, adapter_priced, frozen};
 use super::wire::{SECRET, Target, call, price};
 
-const SERVICES: [(&str, &[&str]); 43] = [
+const SERVICES: [(&str, &[&str]); 55] = [
     ("deepseek", &["search"]),
     ("groq", &["audio_speech", "audio_transcription"]),
     ("nscale", &["images_generate"]),
@@ -71,7 +71,17 @@ const SERVICES: [(&str, &[&str]); 43] = [
     ("cloudflare", &["decisions", "extraction"]),
     ("typesafe", &["decisions"]),
     ("ovhcloud", &["audio_transcription"]),
-    ("hosted_vllm", &["audio_transcription", "rerank"]),
+    (
+        "hosted_vllm",
+        &["audio_transcription", "decisions", "rerank"],
+    ),
+    ("databricks", &["decisions"]),
+    ("lm_studio", &["decisions"]),
+    (
+        "openrouter",
+        &["decisions", "images_edit", "images_generate"],
+    ),
+    ("perplexity", &["decisions"]),
     ("jina_ai", &["rerank"]),
     ("tavily", &["search"]),
     ("exa_ai", &["search"]),
@@ -91,14 +101,31 @@ const SERVICES: [(&str, &[&str]); 43] = [
     ("tinyfish", &["search"]),
     ("apiserpent", &["search"]),
     ("dataforseo", &["search"]),
+    ("google_pse", &["search"]),
+    ("duckduckgo", &["search"]),
     ("black_forest_labs", &["images_generate"]),
     ("fal_ai", &["images_generate"]),
     ("runwayml", &["images_generate"]),
     ("deepgram", &["audio_transcription"]),
+    ("soniox", &["audio_transcription"]),
     ("elevenlabs", &["audio_speech", "audio_transcription"]),
     ("azure_speech", &["audio_speech"]),
     ("topaz", &["images_variation"]),
     ("stability", &["images_generate"]),
+    (
+        "dashscope",
+        &[
+            "audio_speech",
+            "images_edit",
+            "images_generate",
+            "rerank",
+            "video_create",
+        ],
+    ),
+    ("deepinfra", &["rerank"]),
+    ("huggingface", &["rerank"]),
+    ("minimax", &["audio_speech", "video_create"]),
+    ("tencent", &["images_edit", "images_generate"]),
 ];
 
 fn spec_text(id: &str) -> &'static str {

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO access_group_members (id, access_group_id, mcp_server_id)\n                 VALUES (gen_random_uuid(), $1, $2)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7ed2352cb9d3933ebdc18a86f76d343355a94a2178d733b58fc9a65dc2bde74b"
+}

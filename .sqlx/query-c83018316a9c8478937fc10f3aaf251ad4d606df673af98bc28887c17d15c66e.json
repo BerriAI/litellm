@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE mcp_permissions\n                        SET servers = $4, toolsets = $5, tool_allow = $6, tool_block = $7,\n                            tool_search_enabled = $8, version = version + 1, updated_at = now()\n                      WHERE subject_kind = $1 AND subject_id = $2 AND version = $3\n                      RETURNING version",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid",
+        "Int8",
+        "UuidArray",
+        "UuidArray",
+        "Jsonb",
+        "Jsonb",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "c83018316a9c8478937fc10f3aaf251ad4d606df673af98bc28887c17d15c66e"
+}

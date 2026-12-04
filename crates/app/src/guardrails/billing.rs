@@ -6,16 +6,13 @@
 //! blocked request still pays for the checks that ran. A guardrail that does not cost money is an
 //! ordinary plugin.
 
-use std::sync::Arc;
-
 use futures_util::future::BoxFuture;
-use litellm_domain::billing::{AttachedRole, CallEnd, ChargePolicy};
 use jiff::Timestamp;
+use litellm_domain::billing::{AttachedRole, CallEnd, ChargePolicy};
 use litellm_domain::cost::apply::PricingContext;
 use litellm_domain::cost::bound::{
     BoundInputs, BoundUnit, Unboundable, UpperBound, price_upper_bound, unit_upper_bound,
 };
-use litellm_domain::cost::catalog::CatalogDocument;
 use litellm_domain::cost::meter::Meter;
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::guardrails::Mode;
@@ -23,7 +20,6 @@ use litellm_domain::money::{Money, Quantity};
 use litellm_domain::resource::{ResourceRef, TargetRef};
 use litellm_domain::usage::detail::{EndpointFamily, UsageDetail};
 use litellm_domain::usage::{GuardrailUnitName, ServiceUnit, Usage};
-use litellm_ports::clock::Clock;
 use litellm_ports::guardrail::{Metering, UnitBasis, UnitRule};
 use litellm_ports::plugin::{PluginSettlement, VendorCall};
 
@@ -32,7 +28,7 @@ use crate::plugins::{Hook, SettlementLog};
 use super::binder::MeteredGuardrail;
 use super::plugin::plugin_id;
 use crate::admission::AdmissionFailure;
-use crate::catalog::lookup;
+use crate::config::Snapshot;
 use crate::error::AppError;
 use crate::inference::{
     AttachedCall, AttachedDraft, AttachedItem, AttachedPlan, AttachedRun, AttachedRuntime, Phase,
@@ -45,16 +41,14 @@ const UNPRICED: Unboundable = Unboundable {
 };
 
 pub struct GuardrailAttached {
-    clock: Arc<dyn Clock>,
     output_chars_per_token: u64,
 }
 
 impl GuardrailAttached {
     /// `output_chars_per_token` is the most characters one output token of a response is assumed to
     /// carry when a check of the response is bounded from the output token cap.
-    pub fn new(clock: Arc<dyn Clock>, output_chars_per_token: u64) -> GuardrailAttached {
+    pub fn new(output_chars_per_token: u64) -> GuardrailAttached {
         GuardrailAttached {
-            clock,
             output_chars_per_token,
         }
     }
@@ -67,8 +61,8 @@ impl GuardrailAttached {
         images: u64,
     ) -> Result<UpperBound, Unboundable> {
         priced_bound(
-            call.snapshot.catalog.as_deref(),
-            (call.price, self.clock.now()),
+            call.snapshot,
+            (call.price, call.priced_at),
             metering,
             (chars, images),
         )
@@ -114,7 +108,7 @@ impl GuardrailAttached {
 /// The most a check of `chars` characters and `images` images can cost under the catalog
 /// (`at` is when it is priced), or why that cannot be bounded.
 pub(super) fn priced_bound(
-    catalog: Option<&CatalogDocument>,
+    snapshot: &Snapshot,
     (price, at): (PriceVersion, Timestamp),
     metering: &Metering,
     (chars, images): (u64, u64),
@@ -134,12 +128,10 @@ pub(super) fn priced_bound(
             .collect::<Result<_, Unboundable>>()?,
         ..Usage::default()
     };
-    let entry = catalog
-        .and_then(|catalog| lookup(catalog, &metering.provider, &metering.model))
-        .ok_or(UNPRICED)?;
+    let (prices, adjustments) = priced_as(metering).rates(snapshot, at).ok_or(UNPRICED)?;
     price_upper_bound(
-        &entry.lowered.prices,
-        &entry.lowered.adjustments,
+        &prices,
+        &adjustments,
         &usage,
         &PricingContext {
             at,
@@ -147,6 +139,15 @@ pub(super) fn priced_bound(
             price_version: price,
         },
     )
+}
+
+/// The catalog entry, and the instance's own unit prices over it, a check is priced by.
+pub(super) fn priced_as(metering: &Metering) -> PricedAs {
+    PricedAs {
+        provider: metering.provider.clone(),
+        model: metering.model.clone(),
+        unit_prices: metering.unit_prices.clone(),
+    }
 }
 
 fn service_unit(unit: &GuardrailUnitName) -> ServiceUnit {
@@ -225,12 +226,11 @@ pub(super) fn settled(
             provider: metering.provider.clone(),
             usage,
         },
-        priced_as: Some(PricedAs {
-            provider: metering.provider.clone(),
-            model: metering.model.clone(),
-        }),
+        priced_as: Some(priced_as(metering)),
         rewrite: None,
         reject: None,
+        response_headers: Vec::new(),
+        carry: None,
     }
 }
 
@@ -309,4 +309,57 @@ impl AttachedRuntime for GuardrailAttached {
             None => AttachedRun::not_invoked(item.resource),
         }
     }
+}
+
+/// The reserved operation of a check that is settled outside a call's own settlement (the apply
+/// endpoint, a `logging_only` check): its key, the bound it was reserved at, how its driver is
+/// metered and the price version it was priced under.
+pub(super) struct Reserved<'a> {
+    pub id: litellm_domain::ids::GuardrailId,
+    pub key: &'a litellm_ports::billing::OperationKey,
+    pub bound: &'a UpperBound,
+    pub metering: &'a Metering,
+    pub price: PriceVersion,
+}
+
+/// The settlement of a reserved check from what its runs reported. A check whose cost cannot be
+/// priced is settled with no evidence instead of being left reserved.
+pub(super) fn settle_reserved(
+    snapshot: &Snapshot,
+    ticket: &crate::admission::Ticket,
+    reserved: &Reserved<'_>,
+    results: &[super::runner::GuardrailResult],
+) -> Option<litellm_ports::billing::SettleItem> {
+    use crate::billing::{Pricing, settle_item_for_end};
+    let op = ticket.operation(reserved.key)?;
+    let admitted = ticket
+        .operations()
+        .iter()
+        .find(|admitted| admitted.key == *reserved.key)?;
+    let run = settled(
+        (ResourceRef::Guardrail(reserved.id), reserved.bound),
+        reserved.id,
+        reserved.metering,
+        &super::plugin::settlement_of(results),
+    );
+    let (prices, adjustments) = run
+        .priced_as
+        .as_ref()
+        .and_then(|priced| priced.rates(snapshot, admitted.pricing_instant()))
+        .unwrap_or_default();
+    let pricing = Pricing {
+        prices: &prices,
+        adjustments: &adjustments,
+        ctx: PricingContext {
+            at: admitted.event_at,
+            explicit_cache: false,
+            price_version: reserved.price,
+        },
+    };
+    settle_item_for_end(op, run.end, run.detail.clone(), &pricing)
+        .or_else(|_| settle_item_for_end(op, CallEnd::NoEvidence, run.detail, &pricing))
+        .map_err(|error| {
+            tracing::error!(event = "guardrail_check_unpriceable", %error);
+        })
+        .ok()
 }

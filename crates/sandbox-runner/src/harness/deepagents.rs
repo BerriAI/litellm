@@ -27,7 +27,8 @@ pub fn checkpoint_file(private_dir: &Path, thread_id: &str) -> std::path::PathBu
 }
 
 pub fn has_checkpoint(private_dir: &Path, thread_id: &str) -> bool {
-    std::fs::metadata(checkpoint_file(private_dir, thread_id)).is_ok_and(|m| m.is_file() && m.len() > 0)
+    std::fs::metadata(checkpoint_file(private_dir, thread_id))
+        .is_ok_and(|m| m.is_file() && m.len() > 0)
 }
 
 #[derive(Default)]

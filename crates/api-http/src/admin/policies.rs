@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 
 use super::error::AdminError;
 use super::extract::{AdminAuthority, AdminCaller, Group, IfMatch, Page, json_body};
-use super::{created, no_content, ok, path_id};
+use super::{created, no_content, ok, path_id, shape};
 use crate::session::PublicEdge;
 
 fn unprocessable(code: &'static str, message: &str) -> AdminError {
@@ -89,48 +89,55 @@ fn license_required(feature: FeatureId) -> AdminError {
     AdminError::license_required(feature)
 }
 
-fn policy_json(record: &PolicyRecord) -> Value {
+fn policy_view(record: &PolicyRecord) -> PolicyView {
     let row = &record.row;
-    json!({
-        "id": row.id,
-        "owner_org_id": row.owner_org,
-        "name": row.name,
-        "version_no": row.version_no,
-        "status": row.status.as_str(),
-        "parent_version_id": record.parent_version,
-        "inherit": row.inherit,
-        "description": record.description,
-        "guardrails_add": row.add,
-        "guardrails_remove": row.remove,
-        "condition": record.condition,
-        "pipeline": record.pipeline,
-        "created_at": record.created_at.to_string(),
-        "updated_at": record.updated_at.to_string(),
-        "version": row.version,
-    })
+    PolicyView {
+        id: row.id.to_string(),
+        owner_org_id: row.owner_org.map(|org| org.to_string()),
+        name: row.name.clone(),
+        version_no: row.version_no,
+        status: row.status.as_str().to_owned(),
+        parent_version_id: record.parent_version.map(|parent| parent.to_string()),
+        inherit: row.inherit.clone(),
+        description: record.description.clone(),
+        guardrails_add: row.add.clone(),
+        guardrails_remove: row.remove.clone(),
+        condition: record.condition.clone(),
+        pipeline: record.pipeline.clone(),
+        created_at: record.created_at.to_string(),
+        updated_at: record.updated_at.to_string(),
+        version: row.version,
+    }
+}
+
+fn policy_json(record: &PolicyRecord) -> Value {
+    shape(&policy_view(record))
 }
 
 fn saved_json(saved: &Saved) -> Value {
-    json!({"policy": policy_json(&saved.record), "warnings": saved.warnings})
+    shape(&PolicySavedReply {
+        policy: policy_view(&saved.record),
+        warnings: saved.warnings.clone(),
+    })
 }
 
 fn attachment_json(record: &AttachmentRecord) -> Value {
     let row = &record.row;
-    json!({
-        "id": record.id,
-        "owner_org_id": row.owner_org,
-        "policy": row.policy,
-        "scope": row.global.then_some("*"),
-        "teams": row.teams,
-        "keys": row.keys,
-        "models": row.models,
-        "tags": row.tags,
-        "priority": row.priority,
-        "is_default": row.is_default,
-        "scope_org_ids": row.scope_orgs,
-        "created_at": record.created_at.to_string(),
-        "updated_at": record.updated_at.to_string(),
-        "version": record.version,
+    shape(&PolicyAttachmentView {
+        id: record.id.to_string(),
+        owner_org_id: row.owner_org.map(|org| org.to_string()),
+        policy: row.policy.clone(),
+        scope: row.global.then_some("*".to_owned()),
+        teams: row.teams.clone(),
+        keys: row.keys.clone(),
+        models: row.models.clone(),
+        tags: row.tags.clone(),
+        priority: row.priority,
+        is_default: row.is_default,
+        scope_org_ids: row.scope_orgs.iter().map(ToString::to_string).collect(),
+        created_at: record.created_at.to_string(),
+        updated_at: record.updated_at.to_string(),
+        version: record.version,
     })
 }
 
@@ -142,10 +149,12 @@ where
     Option::<T>::deserialize(deserializer).map(Some)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct CreateBody {
+#[schema(as = PolicyCreateBody)]
+pub(crate) struct CreateBody {
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     owner_org_id: Option<OrgId>,
     name: String,
     #[serde(default)]
@@ -157,31 +166,39 @@ struct CreateBody {
     #[serde(default)]
     guardrails_remove: Vec<String>,
     #[serde(default)]
+    #[schema(value_type = Option<Object>)]
     condition: Option<Value>,
     #[serde(default)]
+    #[schema(value_type = Option<Object>)]
     pipeline: Option<Value>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct PatchBody {
+#[schema(as = PolicyPatchBody)]
+pub(crate) struct PatchBody {
     #[serde(default, deserialize_with = "double")]
+    #[schema(value_type = Option<String>)]
     inherit: Option<Option<String>>,
     #[serde(default, deserialize_with = "double")]
+    #[schema(value_type = Option<String>)]
     description: Option<Option<String>>,
     #[serde(default)]
     guardrails_add: Option<Vec<String>>,
     #[serde(default)]
     guardrails_remove: Option<Vec<String>>,
     #[serde(default, deserialize_with = "double")]
+    #[schema(value_type = Option<Object>)]
     condition: Option<Option<Value>>,
     #[serde(default, deserialize_with = "double")]
+    #[schema(value_type = Option<Object>)]
     pipeline: Option<Option<Value>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct StatusBody {
+#[schema(as = PolicyStatusBody)]
+pub(crate) struct StatusBody {
     status: String,
 }
 
@@ -377,10 +394,12 @@ where
     Ok(no_content())
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct AttachmentBody {
+#[schema(as = PolicyAttachmentBody)]
+pub(crate) struct AttachmentBody {
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     owner_org_id: Option<OrgId>,
     policy: String,
     #[serde(default)]
@@ -398,6 +417,7 @@ struct AttachmentBody {
     #[serde(default)]
     is_default: bool,
     #[serde(default)]
+    #[schema(value_type = Vec<String>)]
     scope_org_ids: Vec<OrgId>,
     #[serde(default)]
     days: Option<u32>,
@@ -524,16 +544,17 @@ where
             body.days.unwrap_or(7),
         )
         .await?;
-    Ok(ok(&json!({
-        "affected_requests": impact.requests,
-        "affected_shapes": impact.shapes,
-        "truncated": impact.truncated,
+    Ok(ok(&shape(&AttachmentImpactReply {
+        affected_requests: impact.requests,
+        affected_shapes: impact.shapes,
+        truncated: impact.truncated,
     })))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct BindingBody {
+#[schema(as = PolicyBindingBody)]
+pub(crate) struct BindingBody {
     policies: Vec<String>,
 }
 
@@ -599,7 +620,7 @@ where
 {
     let id: H = path_id(&id)?;
     let names = st.service.get(&caller.actor, id.holder()).await?;
-    Ok(ok(&json!({"policies": names})))
+    Ok(ok(&shape(&PolicyBindingReply { policies: names })))
 }
 
 async fn set_binding<Au, B, H>(
@@ -646,10 +667,14 @@ where
 }
 
 fn comparison_json(comparison: &Comparison) -> Value {
-    json!({
-        "a": policy_json(&comparison.left),
-        "b": policy_json(&comparison.right),
-        "changed_fields": comparison.changed,
+    shape(&PolicyComparisonReply {
+        a: policy_view(&comparison.left),
+        b: policy_view(&comparison.right),
+        changed_fields: comparison
+            .changed
+            .iter()
+            .map(|field| (*field).to_owned())
+            .collect(),
     })
 }
 
@@ -668,9 +693,9 @@ where
 }
 
 fn resolved_json(resolved: &ResolvedVersion) -> Value {
-    json!({
-        "resolved_guardrails": resolved.guardrails,
-        "inheritance_chain": resolved.chain,
+    shape(&PolicyResolvedReply {
+        resolved_guardrails: resolved.guardrails.clone(),
+        inheritance_chain: resolved.chain.clone(),
     })
 }
 
@@ -687,27 +712,29 @@ where
 }
 
 fn overview_json(overview: &Overview) -> Value {
-    json!({
-        "versions": {
-            "draft": overview.versions.draft,
-            "published": overview.versions.published,
-            "production": overview.versions.production,
+    shape(&PolicyOverviewReply {
+        versions: PolicyStatusCounts {
+            draft: overview.versions.draft,
+            published: overview.versions.published,
+            production: overview.versions.production,
         },
-        "attachments": overview.attachments,
-        "global_attachments": overview.global_attachments,
-        "direct_attachments": {
-            "keys": overview.direct.keys,
-            "teams": overview.direct.teams,
-            "projects": overview.direct.projects,
-            "users": overview.direct.users,
+        attachments: overview.attachments,
+        global_attachments: overview.global_attachments,
+        direct_attachments: PolicyDirectAttachments {
+            keys: overview.direct.keys,
+            teams: overview.direct.teams,
+            projects: overview.direct.projects,
+            users: overview.direct.users,
         },
     })
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct ResolveBody {
+#[schema(as = PolicyResolveBody)]
+pub(crate) struct ResolveBody {
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     org_id: Option<OrgId>,
     #[serde(default)]
     team_alias: Option<String>,
@@ -718,14 +745,18 @@ struct ResolveBody {
     #[serde(default)]
     tags: Vec<String>,
     #[serde(default)]
+    #[schema(value_type = Object)]
     metadata: serde_json::Map<String, Value>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct PipelineBody {
+#[schema(as = PolicyPipelineBody)]
+pub(crate) struct PipelineBody {
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     org_id: Option<OrgId>,
+    #[schema(value_type = Object)]
     pipeline: Value,
     text: String,
 }
@@ -751,17 +782,17 @@ where
 }
 
 fn preview_json(preview: &Preview) -> Value {
-    json!({
-        "matching_policies": preview
+    shape(&PolicyPreviewReply {
+        matching_policies: preview
             .policies
             .iter()
-            .map(|policy| json!({
-                "policy": policy.name,
-                "matched_via": policy.via,
-                "guardrails": policy.guardrails,
-            }))
-            .collect::<Vec<_>>(),
-        "resolved_guardrails": preview.guardrails,
+            .map(|policy| MatchingPolicyView {
+                policy: policy.name.clone(),
+                matched_via: policy.via.clone(),
+                guardrails: policy.guardrails.clone(),
+            })
+            .collect(),
+        resolved_guardrails: preview.guardrails.clone(),
     })
 }
 
@@ -790,14 +821,17 @@ async fn resolve<Au: AdminAuthority, S: PolicyPreviewFlows>(
 }
 
 fn dry_run_json(run: &DryRun) -> Value {
-    json!({
-        "terminal_action": run.terminal,
-        "message": run.message,
-        "step_results": run
+    shape(&PipelineDryRunReply {
+        terminal_action: run.terminal.to_owned(),
+        message: run.message.clone(),
+        step_results: run
             .steps
             .iter()
-            .map(|step| json!({"step": step.step, "result": step.result.name()}))
-            .collect::<Vec<_>>(),
+            .map(|step| PipelineStepView {
+                step: step.step.clone(),
+                result: step.result.name().to_owned(),
+            })
+            .collect(),
     })
 }
 
@@ -813,4 +847,130 @@ async fn test_pipeline<Au: AdminAuthority, S: PolicyPreviewFlows>(
         .test_pipeline(&caller.actor, body.org_id, &body.pipeline, &body.text)
         .await?;
     Ok(ok(&dry_run_json(&run)))
+}
+
+/// One version of a policy as listed and shown; `status` is `draft`, `published` or
+/// `production`. The condition and the pipeline are the policy's own JSON documents.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct PolicyView {
+    pub id: String,
+    pub owner_org_id: Option<String>,
+    pub name: String,
+    pub version_no: u32,
+    pub status: String,
+    pub parent_version_id: Option<String>,
+    pub inherit: Option<String>,
+    pub description: Option<String>,
+    pub guardrails_add: Vec<String>,
+    pub guardrails_remove: Vec<String>,
+    #[schema(value_type = Option<Object>)]
+    pub condition: Option<Value>,
+    #[schema(value_type = Option<Object>)]
+    pub pipeline: Option<Value>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub version: u64,
+}
+
+/// A saved version and the warnings its validation raised.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct PolicySavedReply {
+    pub policy: PolicyView,
+    pub warnings: Vec<String>,
+}
+
+/// `scope` is `*` for a gateway-wide attachment and null otherwise.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct PolicyAttachmentView {
+    pub id: String,
+    pub owner_org_id: Option<String>,
+    pub policy: String,
+    pub scope: Option<String>,
+    pub teams: Vec<String>,
+    pub keys: Vec<String>,
+    pub models: Vec<String>,
+    pub tags: Vec<String>,
+    pub priority: Option<i32>,
+    pub is_default: bool,
+    pub scope_org_ids: Vec<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub version: u64,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct AttachmentImpactReply {
+    pub affected_requests: u64,
+    pub affected_shapes: u64,
+    pub truncated: bool,
+}
+
+/// The policy names attached directly to a team, a project or a user.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct PolicyBindingReply {
+    pub policies: Vec<String>,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct PolicyComparisonReply {
+    pub a: PolicyView,
+    pub b: PolicyView,
+    pub changed_fields: Vec<String>,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct PolicyResolvedReply {
+    pub resolved_guardrails: Vec<String>,
+    pub inheritance_chain: Vec<String>,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct PolicyStatusCounts {
+    pub draft: u64,
+    pub published: u64,
+    pub production: u64,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct PolicyDirectAttachments {
+    pub keys: u64,
+    pub teams: u64,
+    pub projects: u64,
+    pub users: u64,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct PolicyOverviewReply {
+    pub versions: PolicyStatusCounts,
+    pub attachments: u64,
+    pub global_attachments: u64,
+    pub direct_attachments: PolicyDirectAttachments,
+}
+
+/// A policy that applies to a described request and why (`matched_via`).
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct MatchingPolicyView {
+    pub policy: String,
+    pub matched_via: String,
+    pub guardrails: Vec<String>,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct PolicyPreviewReply {
+    pub matching_policies: Vec<MatchingPolicyView>,
+    pub resolved_guardrails: Vec<String>,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct PipelineStepView {
+    pub step: String,
+    pub result: String,
+}
+
+/// How a dry run of a pipeline ended.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct PipelineDryRunReply {
+    pub terminal_action: String,
+    pub message: Option<String>,
+    pub step_results: Vec<PipelineStepView>,
 }

@@ -296,8 +296,10 @@ fn requested_entry(
 }
 
 impl RequestGuardrails {
-    /// Removes `guardrails`, `policies`, `disable_global_guardrails` and
-    /// `opted_out_global_guardrails` from a request body. The policy names are kept for the
+    /// Removes `guardrails`, `policies`, `guardrail_config`, `disable_global_guardrails` and
+    /// `opted_out_global_guardrails` from a request body. `guardrail_config` (the legacy
+    /// per-request guardrail configuration) carries no meaning from a request and never reaches
+    /// the upstream (A.3.13.5). The policy names are kept for the
     /// policy engine (§8.23), and the two opt-out fields carry no meaning from a request
     /// (§8.20.3), so only their presence is kept for the modification permission.
     pub fn take_from(
@@ -305,6 +307,7 @@ impl RequestGuardrails {
     ) -> Result<RequestGuardrails, MalformedGuardrails> {
         let policies = policy_entries(body.remove("policies"))?;
         let named = body.remove("guardrails");
+        body.remove("guardrail_config");
         let mut requested = Vec::new();
         match named {
             None | Some(Value::Null) => {}

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO tool_policies (tool_id, policy) VALUES ($1, 'deny')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "55ed5a18097401624dcaae10edf5f1a10f7715028f2fe0d3a454a55db9ab873e"
+}

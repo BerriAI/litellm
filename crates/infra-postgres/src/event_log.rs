@@ -17,7 +17,9 @@ use litellm_domain::alerting::outbox_dedup_window;
 use litellm_domain::ids::{ApiKeyId, EventId, IntegrationId, OrgId, TeamId};
 use litellm_domain::integrations::{EventBody, EventKind, IntegrationEvent, IntegrationScope};
 use litellm_ports::clock::Clock;
-use litellm_ports::event_payloads::{PayloadRef, PayloadRepo, PayloadRepoError, StoredPayload};
+use litellm_ports::event_payloads::{
+    PayloadRef, PayloadRefs, PayloadRepo, PayloadRepoError, StoredPayload,
+};
 use litellm_ports::integration::{
     DEFAULT_EVENT_LOG_RETENTION, EVENT_NOTIFY_CHANNEL, EventLogError, EventLogRepo,
     EventLogRetentionRepo, RangeQuery, RetentionOutcome, SequenceOutcome, StalledDestination,
@@ -268,9 +270,9 @@ async fn set_watermark(
     Ok(())
 }
 
-/// The key of a usage event; other kinds carry none.
+/// The key of a usage or request-end event; other kinds carry none.
 fn key_of(row: &OutboxRow) -> Uuid {
-    if row.kind != EventKind::Usage {
+    if !matches!(row.kind, EventKind::Usage | EventKind::RequestEnd) {
         return NO_KEY;
     }
     row.metadata
@@ -285,7 +287,8 @@ fn seq_of(high: u64, index: usize) -> Result<i64, EventLogError> {
 }
 
 /// Writes the survivors as `high + 1 ..` in outbox order; `sequenced_at` and `event_day` (its
-/// UTC date) come from the batch's single clock reading.
+/// UTC date) come from the batch's single clock reading, `enqueued_at` is the outbox row's own
+/// `created_at`.
 async fn insert_log(
     tx: &mut sqlx::PgConnection,
     survivors: &[&OutboxRow],
@@ -302,10 +305,10 @@ async fn insert_log(
     }
     sqlx::query!(
         r#"INSERT INTO event_log (seq, event_day, event_id, kind, org_id, team_id, key_id,
-                                  metadata, payload_ref, sequenced_at)
+                                  metadata, payload_ref, sequenced_at, enqueued_at)
            SELECT u.seq, (t.at AT TIME ZONE 'UTC')::date, o.event_id, o.kind, o.org_id, o.team_id,
                   NULLIF(u.key_id, '00000000-0000-0000-0000-000000000000'::uuid),
-                  o.metadata, o.payload_ref, t.at
+                  o.metadata, o.payload_ref, t.at, o.created_at
              FROM unnest($1::bigint[], $2::bigint[], $3::uuid[]) AS u(created_seq, seq, key_id)
              JOIN event_outbox o ON o.created_seq = u.created_seq
             CROSS JOIN (SELECT timestamptz 'epoch' + $4::bigint * interval '1 microsecond' AS at) t"#,
@@ -784,6 +787,28 @@ impl PayloadRepo for PgEventPayloads {
                 })
             })
             .transpose()
+        })
+    }
+}
+
+impl PayloadRefs for PgEventPayloads {
+    fn payload_ref<'a>(
+        &'a self,
+        seq: u64,
+    ) -> Boxed<'a, Result<Option<PayloadRef>, PayloadRepoError>> {
+        Box::pin(async move {
+            let seq = i64::try_from(seq).map_err(|_| PayloadRepoError("seq"))?;
+            let row = sqlx::query_scalar!(
+                "SELECT payload_ref FROM event_log WHERE seq = $1 AND payload_ref IS NOT NULL",
+                seq
+            )
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| {
+                tracing::error!(event = "event_payload_ref_read_failed", error = %e);
+                PayloadRepoError("read_ref")
+            })?;
+            Ok(row.flatten().map(|id| PayloadRef::new(from_uuid(id))))
         })
     }
 }

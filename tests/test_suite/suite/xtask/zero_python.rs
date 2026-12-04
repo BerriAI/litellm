@@ -291,3 +291,296 @@ fn repository_has_no_python() {
     assert!(!files.is_empty());
     assert_eq!(scan(&root, &files).unwrap(), vec![]);
 }
+
+mod image_scan {
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+
+    use ::xtask::zero_python::{HitRule, scan_image};
+    use litellm_test_suite::dist_dir;
+    use serde_json::json;
+
+    const FILE: u8 = b'0';
+    const DIR: u8 = b'5';
+    const SYMLINK: u8 = b'2';
+    const PAX: u8 = b'x';
+
+    /// One ustar header (POSIX.1-1988 field layout, checksum over the header with the checksum
+    /// field read as spaces).
+    fn header(name: &str, typeflag: u8, size: usize, mode: u32) -> [u8; 512] {
+        let mut block = [0u8; 512];
+        block[..name.len()].copy_from_slice(name.as_bytes());
+        block[100..108].copy_from_slice(format!("{mode:07o}\0").as_bytes());
+        block[108..116].copy_from_slice(b"0000000\0");
+        block[116..124].copy_from_slice(b"0000000\0");
+        block[124..136].copy_from_slice(format!("{size:011o}\0").as_bytes());
+        block[136..148].copy_from_slice(b"00000000000\0");
+        block[148..156].copy_from_slice(b"        ");
+        block[156] = typeflag;
+        block[257..263].copy_from_slice(b"ustar\0");
+        block[263..265].copy_from_slice(b"00");
+        let sum: u32 = block.iter().map(|b| u32::from(*b)).sum();
+        block[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        block
+    }
+
+    fn tar(entries: &[(&str, u8, u32, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (name, typeflag, mode, data) in entries {
+            out.extend_from_slice(&header(name, *typeflag, data.len(), *mode));
+            out.extend_from_slice(data);
+            out.resize(out.len().div_ceil(512) * 512, 0);
+        }
+        out.extend_from_slice(&[0u8; 1024]);
+        out
+    }
+
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    /// A `docker save` archive: layers named `l<N>/layer.tar`, `manifest.json` last.
+    fn docker_image(case: &str, layers: &[Vec<u8>]) -> PathBuf {
+        let names: Vec<String> = (0..layers.len())
+            .map(|i| format!("l{i}/layer.tar"))
+            .collect();
+        let manifest = json!([{"Config": "c.json", "Layers": names}]).to_string();
+        let mut entries: Vec<(&str, u8, u32, &[u8])> = names
+            .iter()
+            .zip(layers)
+            .map(|(name, bytes)| (name.as_str(), FILE, 0o644, bytes.as_slice()))
+            .collect();
+        entries.push(("manifest.json", FILE, 0o644, manifest.as_bytes()));
+        let path = dist_dir(case).unwrap().join("image.tar");
+        std::fs::write(&path, tar(&entries)).unwrap();
+        path
+    }
+
+    fn reasons(path: &Path) -> Vec<(String, HitRule)> {
+        scan_image(path)
+            .unwrap()
+            .into_iter()
+            .map(|hit| (hit.path, hit.reason))
+            .collect()
+    }
+
+    const ELF: &[u8] = b"\x7fELF\x02\x01\x01 not python";
+
+    #[test]
+    fn image_with_python_is_rejected() {
+        let layer = tar(&[
+            ("usr/bin/litellm-server", FILE, 0o755, ELF),
+            ("./usr/bin/python3.12", FILE, 0o755, ELF),
+            ("usr/bin/pip", SYMLINK, 0o777, b""),
+            ("app/tool.py", FILE, 0o644, b"print()"),
+        ]);
+        let found = reasons(&docker_image("zero_python_image_python", &[layer]));
+        assert_eq!(
+            found,
+            [
+                (
+                    "app/tool.py".to_owned(),
+                    HitRule::Extension("py".to_owned())
+                ),
+                (
+                    "usr/bin/pip".to_owned(),
+                    HitRule::Interpreter("pip".to_owned())
+                ),
+                (
+                    "usr/bin/python3.12".to_owned(),
+                    HitRule::Interpreter("python3.12".to_owned())
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn image_with_python_shebang_script_is_rejected() {
+        let layer = tar(&[
+            (
+                "usr/local/bin/tool",
+                FILE,
+                0o755,
+                b"#!/usr/bin/env python3\nprint()\n",
+            ),
+            (
+                "usr/local/bin/not-executable",
+                FILE,
+                0o644,
+                b"#!/usr/bin/env python3\n",
+            ),
+            (
+                "usr/local/bin/shell",
+                FILE,
+                0o755,
+                b"#!/bin/sh\necho python\n",
+            ),
+        ]);
+        let found = reasons(&docker_image("zero_python_image_shebang", &[layer]));
+        assert_eq!(found, [("usr/local/bin/tool".to_owned(), HitRule::Shebang)]);
+    }
+
+    #[test]
+    fn image_with_site_packages_dir_is_rejected() {
+        let layer = tar(&[("opt/venv/lib/site-packages/", DIR, 0o755, b"")]);
+        let found = reasons(&docker_image("zero_python_image_site_packages", &[layer]));
+        assert_eq!(
+            found,
+            [(
+                "opt/venv/lib/site-packages".to_owned(),
+                HitRule::PackageDir("site-packages".to_owned())
+            )]
+        );
+    }
+
+    #[test]
+    fn clean_distroless_like_image_passes() {
+        let base = gzip(&tar(&[
+            ("etc/ssl/certs/ca-certificates.crt", FILE, 0o644, b"certs"),
+            ("usr/lib/", DIR, 0o755, b""),
+        ]));
+        let app = tar(&[("app/litellm-server", FILE, 0o755, ELF)]);
+        let path = docker_image("zero_python_image_clean", &[base, app]);
+        assert!(scan_image(&path).unwrap().is_empty());
+    }
+
+    #[test]
+    fn whiteout_files_remove_earlier_layer_hits() {
+        let first = tar(&[
+            ("usr/bin/python3", FILE, 0o755, ELF),
+            ("opt/venv/site-packages/x.py", FILE, 0o644, b""),
+            ("srv/keep/a.py", FILE, 0o644, b""),
+            ("srv/drop/b.py", FILE, 0o644, b""),
+        ]);
+        let second = tar(&[
+            ("usr/bin/.wh.python3", FILE, 0o644, b""),
+            ("opt/.wh.venv", FILE, 0o644, b""),
+            ("srv/drop/.wh..wh..opq", FILE, 0o644, b""),
+        ]);
+        let found = reasons(&docker_image(
+            "zero_python_image_whiteout",
+            &[first, second],
+        ));
+        assert_eq!(
+            found,
+            [(
+                "srv/keep/a.py".to_owned(),
+                HitRule::Extension("py".to_owned())
+            )]
+        );
+        let readded = tar(&[("usr/bin/python3", FILE, 0o755, ELF)]);
+        let first = tar(&[("usr/bin/python3", FILE, 0o755, ELF)]);
+        let second = tar(&[("usr/bin/.wh.python3", FILE, 0o644, b"")]);
+        let found = reasons(&docker_image(
+            "zero_python_image_whiteout_readded",
+            &[first, second, readded],
+        ));
+        assert_eq!(
+            found.len(),
+            1,
+            "a file added again after the whiteout counts"
+        );
+    }
+
+    #[test]
+    fn a_pax_path_names_the_entry() {
+        let record = "27 path=app/secret/long.py\n";
+        let layer = tar(&[
+            ("PaxHeaders/x", PAX, 0o644, record.as_bytes()),
+            ("short", FILE, 0o644, b""),
+        ]);
+        let found = reasons(&docker_image("zero_python_image_pax", &[layer]));
+        assert_eq!(found[0].0, "app/secret/long.py");
+    }
+
+    #[test]
+    fn an_oci_layout_archive_is_followed_from_index_to_layers() {
+        let layer = gzip(&tar(&[("usr/bin/python3", FILE, 0o755, ELF)]));
+        let manifest = json!({"layers": [{"digest": "sha256:aaaa"}]}).to_string();
+        let index = json!({"manifests": [{"digest": "sha256:bbbb"}]}).to_string();
+        let archive = tar(&[
+            ("index.json", FILE, 0o644, index.as_bytes()),
+            ("blobs/sha256/bbbb", FILE, 0o644, manifest.as_bytes()),
+            ("blobs/sha256/aaaa", FILE, 0o644, &layer),
+        ]);
+        let path = dist_dir("zero_python_image_oci").unwrap().join("image.tar");
+        std::fs::write(&path, archive).unwrap();
+        let found = scan_image(&path).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].layer, "blobs/sha256/aaaa");
+    }
+
+    fn corrupt(case: &str, mutate: impl FnOnce(&mut Vec<u8>)) -> PathBuf {
+        let mut layer = tar(&[("app/a", FILE, 0o644, b"data")]);
+        mutate(&mut layer);
+        docker_image(case, &[layer])
+    }
+
+    #[test]
+    fn malformed_tar_is_an_error_not_a_pass() {
+        let cases: Vec<(&str, PathBuf)> = vec![
+            (
+                "checksum",
+                corrupt("zero_python_bad_checksum", |l| l[0] ^= 0xff),
+            ),
+            (
+                "truncated",
+                corrupt("zero_python_truncated", |l| l.truncate(600)),
+            ),
+            (
+                "no end blocks",
+                corrupt("zero_python_no_end", |l| {
+                    l.truncate(1024);
+                }),
+            ),
+            (
+                "size beyond the layer",
+                corrupt("zero_python_huge_size", |l| {
+                    let mut forged = header("app/a", FILE, 1 << 30, 0o644);
+                    forged[..].swap_with_slice(&mut l[..512]);
+                }),
+            ),
+            (
+                "parent path",
+                docker_image(
+                    "zero_python_parent_path",
+                    &[tar(&[("../etc/passwd", FILE, 0o644, b"x")])],
+                ),
+            ),
+            (
+                "absolute path",
+                docker_image(
+                    "zero_python_absolute_path",
+                    &[tar(&[("/etc/passwd", FILE, 0o644, b"x")])],
+                ),
+            ),
+            (
+                "not a tar",
+                docker_image("zero_python_not_a_tar", &[b"just text".to_vec()]),
+            ),
+        ];
+        for (label, path) in cases {
+            assert!(scan_image(&path).is_err(), "{label} was accepted");
+        }
+        let missing = dist_dir("zero_python_missing_layer")
+            .unwrap()
+            .join("image.tar");
+        let manifest = json!([{"Layers": ["gone/layer.tar"]}]).to_string();
+        std::fs::write(
+            &missing,
+            tar(&[("manifest.json", FILE, 0o644, manifest.as_bytes())]),
+        )
+        .unwrap();
+        assert!(
+            scan_image(&missing).is_err(),
+            "a missing layer was accepted"
+        );
+        let neither = dist_dir("zero_python_no_manifest")
+            .unwrap()
+            .join("image.tar");
+        std::fs::write(&neither, tar(&[("a", FILE, 0o644, b"x")])).unwrap();
+        assert!(scan_image(&neither).is_err());
+    }
+}

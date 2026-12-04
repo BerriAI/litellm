@@ -10,6 +10,7 @@ use axum::body::Body;
 use axum::http::{StatusCode, header};
 use litellm_api_http::passthrough::attach;
 use litellm_ports::passthrough::{EndpointAuth, PassthroughRepo};
+use serde_json::json;
 
 use super::inference::{Site, request, with_headers};
 use super::send;
@@ -38,7 +39,6 @@ async fn open(case: &str, anonymous_per_minute: u64) -> Fixture {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn registered_path_is_served_before_the_router_and_other_paths_still_route() {
     bounded(async {
         let s = open("http_pt_serve", 100).await;
@@ -129,7 +129,6 @@ async fn registered_path_is_served_before_the_router_and_other_paths_still_route
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn open_endpoint_needs_no_key_and_is_limited_per_address() {
     bounded(async {
         let s = open("http_pt_open", 2).await;
@@ -152,7 +151,6 @@ async fn open_endpoint_needs_no_key_and_is_limited_per_address() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn body_over_the_endpoint_limit_is_413() {
     bounded(async {
         let s = open("http_pt_413", 100).await;
@@ -179,7 +177,6 @@ async fn body_over_the_endpoint_limit_is_413() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn organization_routes_never_answer_an_unauthenticated_request() {
     bounded(async {
         let s = open("http_pt_org_routes", 100).await;
@@ -247,7 +244,6 @@ async fn organization_routes_never_answer_an_unauthenticated_request() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn provider_route_needs_a_key_and_never_takes_a_path_the_router_serves() {
     bounded(async {
         let mut s = open("http_pt_provider", 100).await;
@@ -348,6 +344,498 @@ async fn provider_route_needs_a_key_and_never_takes_a_path_the_router_serves() {
             "the router serves its own pattern, the model is the path's"
         );
         assert_eq!(s.capture.seen().len(), 1);
+        s.site.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn forged_gateway_headers_from_an_upstream_change_nothing_in_the_log_and_never_reach_the_client()
+ {
+    use std::sync::{Arc, Mutex};
+
+    use litellm_app::request_log::{PolicyCache, RequestLogHook};
+    use litellm_domain::request_log::{AuthFailureDetailLimiter, RequestLogRecord};
+    use litellm_ports::request_log::{BodyPayload, RequestLogSink};
+
+    #[derive(Default)]
+    struct Recorder(Mutex<Vec<RequestLogRecord>>);
+    impl RequestLogSink for Recorder {
+        fn try_record(&self, record: RequestLogRecord, _: Option<BodyPayload>) {
+            self.0.lock().unwrap().push(record);
+        }
+    }
+    struct Now;
+    impl litellm_ports::clock::Clock for Now {
+        fn now(&self) -> jiff::Timestamp {
+            jiff::Timestamp::now()
+        }
+    }
+    struct Draw;
+    impl litellm_ports::clock::RandomDraw for Draw {
+        fn draw(&self) -> u64 {
+            0
+        }
+    }
+    bounded(async {
+        let sink = Arc::new(Recorder::default());
+        let hook = RequestLogHook::new(
+            sink.clone(),
+            Arc::new(PolicyCache::new()),
+            litellm_util::redaction::SecretRedactor::new(16).unwrap(),
+            AuthFailureDetailLimiter::new(50, 20),
+            Arc::new(Draw),
+            Arc::new(Now),
+            uuid::Uuid::nil(),
+        );
+        let site = Site::open("http_pt_forged_headers", Setup::default(), 100).await;
+        let wiring = wire(&site.rig, 100);
+        let capture = Capture::start().await;
+        capture.reply_with(Reply {
+            headers: vec![
+                ("content-type", "application/json".to_owned()),
+                (
+                    "x-litellm-deployment",
+                    "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned(),
+                ),
+                ("x-litellm-response-cost", "123456".to_owned()),
+                ("x-litellm-fallback", "true".to_owned()),
+            ],
+            ..Reply::default()
+        });
+        wiring
+            .repo
+            .write(
+                litellm_domain::ids::PassthroughEndpointId::new(ulid::Ulid::new()),
+                None,
+                &draft("/pt/forged", &capture.url()),
+            )
+            .await
+            .unwrap();
+        wiring.config.reload().await.unwrap();
+        let app = attach(site.app_with_request_log(hook), Arc::clone(&wiring.service));
+        let key = site.key().to_owned();
+        let (status, headers, _) = send(
+            &app,
+            request("GET", "/pt/forged/x", Some(&key), Body::empty()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            headers
+                .keys()
+                .all(|name| !name.as_str().starts_with("x-litellm-")),
+            "no forged x-litellm header reaches the client: {headers:?}"
+        );
+        for _ in 0..100 {
+            if !sink.0.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let seen = sink.0.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        let record = &seen[0];
+        assert!(
+            record.cost_display.is_none(),
+            "the forged cost is not logged"
+        );
+        assert!(
+            record.deployment_id.is_none(),
+            "the forged deployment is not logged"
+        );
+        assert!(
+            !record.fallback_used,
+            "the forged fallback flag is not logged"
+        );
+        site.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn switching_passthrough_off_refuses_registered_and_provider_routes_before_any_upstream_call()
+{
+    bounded(async {
+        let mut s = open("http_pt_switch_off", 100).await;
+        for path in ["/pt/echo", "/engines/custom"] {
+            s.wiring
+                .repo
+                .write(
+                    litellm_domain::ids::PassthroughEndpointId::new(ulid::Ulid::new()),
+                    None,
+                    &draft(path, &s.capture.url()),
+                )
+                .await
+                .unwrap();
+        }
+        let mut open_endpoint = draft("/pt/open", &s.capture.url());
+        open_endpoint.auth = EndpointAuth::None;
+        s.wiring
+            .config
+            .upsert(true, None, open_endpoint)
+            .await
+            .unwrap();
+        s.wiring.config.reload().await.unwrap();
+        let group = s
+            .site
+            .rig
+            .group(
+                "ptp-claude-off",
+                litellm_domain::admission::models::ModelGroupKind::Exact,
+                litellm_test_suite::tenant::GroupPolicy::default(),
+            )
+            .await;
+        let cred = credential(&s.site.rig, None).await;
+        let dep = s
+            .site
+            .rig
+            .deployment(
+                group,
+                "anthropic",
+                url::Url::parse(&s.capture.url()).unwrap(),
+                "claude-x",
+            )
+            .await;
+        equip(&s.site.rig, dep, Some(cred), 1).await;
+        s.site.rig.publish().await;
+        let key = s.site.key().to_owned();
+        for (path, status, _) in sweep(&s.app, &key).await {
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{path} is served while the switch is on"
+            );
+        }
+        let before = s.capture.seen().len();
+        assert_eq!(before, 4);
+
+        let off = std::sync::Arc::new(std::collections::BTreeSet::from([
+            litellm_api_http::capability_switch::EndpointFamily::Passthrough,
+        ]));
+        s.app = s.app.clone().layer(axum::middleware::from_fn_with_state(
+            off,
+            litellm_api_http::capability_switch::gate,
+        ));
+        for (path, status, reply) in sweep(&s.app, &key).await {
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+            let parsed: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+            assert_eq!(parsed["error"]["code"], "capability_disabled", "{path}");
+        }
+        assert_eq!(
+            s.capture.seen().len(),
+            before,
+            "no upstream call after the switch"
+        );
+
+        let (status, _, _) = send(
+            &s.app,
+            request("GET", "/v1/models", Some(&key), Body::empty()),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the router's own routes stay served"
+        );
+        s.site.close().await;
+    })
+    .await;
+}
+
+/// A built-in provider route (design §8.18.9, UD-28): the prefix it is served under, the provider
+/// the deployments that serve it carry, the request it is called with and the path the upstream
+/// must receive (the request path below the prefix).
+struct Builtin {
+    provider: &'static str,
+    method: &'static str,
+    path: &'static str,
+    upstream: &'static str,
+}
+
+/// The routes whose request names a model: the body's `model` (anthropic, openai, cohere and the
+/// three `systemone` decision routes) or the `/models/{model}:` path segment (gemini, vertex).
+const NAMED: [Builtin; 10] = [
+    Builtin {
+        provider: "anthropic",
+        method: "POST",
+        path: "/anthropic/v1/messages",
+        upstream: "/v1/messages",
+    },
+    Builtin {
+        provider: "openai",
+        method: "POST",
+        path: "/openai/v1/chat/completions",
+        upstream: "/v1/chat/completions",
+    },
+    Builtin {
+        provider: "cohere",
+        method: "POST",
+        path: "/cohere/v2/chat",
+        upstream: "/v2/chat",
+    },
+    Builtin {
+        provider: "bespoke",
+        method: "POST",
+        path: "/bespoke/v1/systemone",
+        upstream: "/v1/systemone",
+    },
+    Builtin {
+        provider: "eu_jev",
+        method: "POST",
+        path: "/eu_jev/v1/systemone",
+        upstream: "/v1/systemone",
+    },
+    Builtin {
+        provider: "laya",
+        method: "POST",
+        path: "/laya/v1/systemone",
+        upstream: "/v1/systemone",
+    },
+    Builtin {
+        provider: "gemini",
+        method: "POST",
+        path: "/gemini/v1beta/models/GROUP:generateContent",
+        upstream: "/v1beta/models/GROUP:generateContent",
+    },
+    Builtin {
+        provider: "vertex_ai",
+        method: "POST",
+        path: "/vertex_ai/v1/projects/p/locations/l/publishers/google/models/GROUP:generateContent",
+        upstream: "/v1/projects/p/locations/l/publishers/google/models/GROUP:generateContent",
+    },
+    Builtin {
+        provider: "vertex_ai",
+        method: "POST",
+        path: "/vertex-ai/v1/projects/p/locations/l/publishers/google/models/GROUP:generateContent",
+        upstream: "/v1/projects/p/locations/l/publishers/google/models/GROUP:generateContent",
+    },
+    Builtin {
+        provider: "vertex_ai",
+        method: "GET",
+        path: "/vertex_ai/discovery/v1/projects/p/locations/l/publishers/google/models/GROUP",
+        upstream: "/discovery/v1/projects/p/locations/l/publishers/google/models/GROUP",
+    },
+];
+
+/// The routes whose request carries no model the gateway can read; each is refused with a 400
+/// before anything is sent (UD-28 clause 1).
+const UNNAMED: [(&str, &str); 14] = [
+    ("POST", "/assemblyai/v2/transcript"),
+    ("GET", "/assemblyai/v2/transcript/abc"),
+    ("POST", "/eu.assemblyai/v2/transcript"),
+    ("POST", "/azure_speech/cognitiveservices/v1"),
+    ("POST", "/comprehendmedical/DetectEntitiesV2"),
+    ("POST", "/cursor/chat/completions"),
+    ("GET", "/cursor/models"),
+    ("GET", "/cursor/v1/models"),
+    ("POST", "/fal_ai/fal-ai/flux/dev"),
+    ("GET", "/tinyfish/v1/runs"),
+    ("POST", "/tinyfish/v1/run"),
+    ("POST", "/transcribe/StartTranscriptionJob"),
+    ("PUT", "/cursor/v1/files/abc"),
+    ("DELETE", "/fal_ai/requests/abc"),
+];
+
+#[tokio::test]
+async fn builtin_provider_routes_serve_the_group_the_request_names_after_authentication() {
+    bounded(async {
+        let mut s = open("http_pt_builtin_named", 100).await;
+        for provider in [
+            "anthropic",
+            "openai",
+            "cohere",
+            "bespoke",
+            "eu_jev",
+            "laya",
+            "gemini",
+            "vertex_ai",
+        ] {
+            let group = s
+                .site
+                .rig
+                .group(
+                    &format!("ptb-{provider}"),
+                    litellm_domain::admission::models::ModelGroupKind::Exact,
+                    litellm_test_suite::tenant::GroupPolicy::default(),
+                )
+                .await;
+            let cred = credential(&s.site.rig, None).await;
+            let dep = s
+                .site
+                .rig
+                .deployment(
+                    group,
+                    provider,
+                    url::Url::parse(&s.capture.url()).unwrap(),
+                    "upstream-model",
+                )
+                .await;
+            equip(&s.site.rig, dep, Some(cred), 1).await;
+        }
+        s.site.rig.publish().await;
+        let key = s.site.key().to_owned();
+        let json = [("content-type", "application/json")];
+
+        let mut expected = 0;
+        for route in &NAMED {
+            let group = format!("ptb-{}", route.provider);
+            let path = route.path.replace("GROUP", &group);
+            let body = json!({"model": group, "messages": [{"role": "user", "content": "hi"}]})
+                .to_string();
+            let call = |key: Option<&str>| {
+                let body = if route.method == "GET" {
+                    Body::empty()
+                } else {
+                    Body::from(body.clone())
+                };
+                with_headers(request(route.method, &path, key, body), &json)
+            };
+            for presented in [None, Some("sk-not-a-key")] {
+                let (status, _, _) = send(&s.app, call(presented)).await;
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "{path} {presented:?}");
+            }
+            assert_eq!(
+                s.capture.seen().len(),
+                expected,
+                "{path}: refused before the upstream"
+            );
+
+            let (status, _, answer) = send(&s.app, call(Some(&key))).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{path}: {}",
+                String::from_utf8_lossy(&answer)
+            );
+            expected += 1;
+            let seen = s.capture.seen();
+            assert_eq!(seen.len(), expected, "{path}");
+            let last = &seen[expected - 1];
+            assert_eq!(
+                last.target,
+                route.upstream.replace("GROUP", &group),
+                "{path}"
+            );
+            assert!(
+                !last.headers.iter().any(|(_, value)| value.contains(&key)),
+                "{path}: the caller's key reached the provider"
+            );
+        }
+
+        for (method, path) in [
+            ("PUT", "/tinyfish/v1/run"),
+            ("DELETE", "/tinyfish/v1/run"),
+            ("GET", "/bespoke/v1/systemone"),
+        ] {
+            let (status, _, _) =
+                send(&s.app, request(method, path, Some(&key), Body::empty())).await;
+            assert!(
+                [StatusCode::NOT_FOUND, StatusCode::METHOD_NOT_ALLOWED].contains(&status),
+                "{method} {path}: a method the provider route does not serve answered {status}"
+            );
+        }
+        assert_eq!(s.capture.seen().len(), expected);
+        s.site.close().await;
+    })
+    .await;
+}
+
+/// One request to each kind of passthrough route: a registered endpoint with a key, an open
+/// registered endpoint without one, a registered path inside a router pattern, and a built-in
+/// provider route.
+async fn sweep(app: &axum::Router, key: &str) -> Vec<(&'static str, StatusCode, bytes::Bytes)> {
+    let messages =
+        r#"{"model":"ptp-claude-off","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#;
+    let headers = [
+        ("content-type", "application/json"),
+        ("anthropic-version", "2023-06-01"),
+    ];
+    let mut replies = Vec::new();
+    for (method, path, key, body) in [
+        ("GET", "/pt/echo/hello", Some(key), ""),
+        ("GET", "/pt/open/x", None, ""),
+        ("POST", "/engines/custom/chat/completions", Some(key), "{}"),
+        ("POST", "/anthropic/v1/messages", Some(key), messages),
+    ] {
+        let (status, _, reply) = send(
+            app,
+            with_headers(request(method, path, key, Body::from(body)), &headers),
+        )
+        .await;
+        replies.push((path, status, reply));
+    }
+    replies
+}
+
+#[tokio::test]
+async fn builtin_provider_routes_without_a_readable_model_are_refused_before_any_upstream_call() {
+    bounded(async {
+        let mut s = open("http_pt_builtin_unnamed", 100).await;
+        for provider in [
+            "assemblyai",
+            "azure_speech",
+            "comprehendmedical",
+            "cursor",
+            "fal_ai",
+            "tinyfish",
+            "transcribe",
+        ] {
+            let group = s
+                .site
+                .rig
+                .group(
+                    &format!("ptb-{provider}"),
+                    litellm_domain::admission::models::ModelGroupKind::Exact,
+                    litellm_test_suite::tenant::GroupPolicy::default(),
+                )
+                .await;
+            let cred = credential(&s.site.rig, None).await;
+            let dep = s
+                .site
+                .rig
+                .deployment(
+                    group,
+                    provider,
+                    url::Url::parse(&s.capture.url()).unwrap(),
+                    "upstream-model",
+                )
+                .await;
+            equip(&s.site.rig, dep, Some(cred), 1).await;
+        }
+        s.site.rig.publish().await;
+        let key = s.site.key().to_owned();
+        let json = [("content-type", "application/json")];
+        let body = r#"{"model":"ptb-cursor","messages":[]}"#;
+        for (method, path) in UNNAMED {
+            let call = |key: Option<&str>| {
+                with_headers(request(method, path, key, Body::from(body)), &json)
+            };
+            let (status, _, _) = send(&s.app, call(None)).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
+            let (status, _, answer) = send(&s.app, call(Some(&key))).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{method} {path}: {}",
+                String::from_utf8_lossy(&answer)
+            );
+        }
+        for path in ["/transcribe", "/comprehendmedical"] {
+            let (status, _, _) = send(
+                &s.app,
+                with_headers(request("POST", path, Some(&key), Body::from(body)), &json),
+            )
+            .await;
+            assert!(
+                [StatusCode::BAD_REQUEST, StatusCode::NOT_FOUND].contains(&status),
+                "{path}: the bare prefix answered {status}"
+            );
+        }
+        assert!(
+            s.capture.seen().is_empty(),
+            "a route that names no model reached the upstream"
+        );
         s.site.close().await;
     })
     .await;

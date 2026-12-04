@@ -238,6 +238,10 @@ fn valid_boundary(raw: &str) -> Option<String> {
     ok.then(|| raw.to_owned())
 }
 
+/// The gateway's own response headers (`x-litellm-*`) are set by the gateway alone: an upstream
+/// cannot forge them, so none crosses the passthrough.
+const GATEWAY_RESPONSE_PREFIX: &str = "x-litellm-";
+
 /// The headers of the client response: the upstream's, without cookies, hop-by-hop headers (and
 /// those the upstream's `Connection` names), the server's identity and the length, which the
 /// forwarded stream sets itself.
@@ -251,6 +255,7 @@ pub fn response_headers(upstream: &[(String, String)]) -> Vec<(String, String)> 
                 && is_field_value(value)
                 && !HOP_BY_HOP.contains(&name.as_str())
                 && !RESPONSE_STRIPPED.contains(&name.as_str())
+                && !name.starts_with(GATEWAY_RESPONSE_PREFIX)
                 && !listed.contains(name)
         })
         .map(|(name, value)| (name, value.clone()))

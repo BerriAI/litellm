@@ -32,7 +32,6 @@ async fn run(rig: &Rig, body: Value) -> CallResponse<CompletionsEndpoint> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn array_prompt_makes_one_chat_call_per_prompt_and_merges_the_answers_in_order() {
     bounded(async {
         let mut rig = Rig::open("cmp_fan_whole", Setup::default()).await;
@@ -63,7 +62,6 @@ async fn array_prompt_makes_one_chat_call_per_prompt_and_merges_the_answers_in_o
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn streamed_array_prompt_reaches_the_client_in_prompt_order_with_one_done() {
     bounded(async {
         let mut rig = Rig::open("cmp_fan_stream", Setup::default()).await;
@@ -104,7 +102,6 @@ async fn streamed_array_prompt_reaches_the_client_in_prompt_order_with_one_done(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn streamed_array_prompt_beyond_the_part_limit_is_refused_before_anything_is_reserved() {
     bounded(async {
         let mut rig = Rig::open("cmp_fan_limit", Setup::default()).await;
@@ -125,7 +122,6 @@ async fn streamed_array_prompt_beyond_the_part_limit_is_refused_before_anything_
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn streamed_part_failing_before_the_commit_after_another_part_finished_is_not_retried() {
     use std::time::Duration;
 

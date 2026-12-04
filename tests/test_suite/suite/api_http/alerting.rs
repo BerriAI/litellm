@@ -14,7 +14,6 @@ use axum::http::{Request, StatusCode, header};
 use futures_util::future::BoxFuture;
 use jiff::{SignedDuration, Timestamp};
 use litellm_api_http::alerting::{AlertingApi, router};
-use litellm_api_http::client_ip::TrustedProxies;
 use litellm_app::UlidGen;
 use litellm_app::alerting::{AlertAdmin, AlertAdminParts, ChannelTester};
 use litellm_app::auth::{ApiCredentials, AuthError, Credentials, Principal, RequestContext};
@@ -111,6 +110,34 @@ impl ChannelTester for Delivery {
     }
 }
 
+/// The alerting routes over the real use cases and store of `pools`, behind the management
+/// authentication of the caller (the admin sample rig). The channel test goes through a stand-in
+/// for the vendor delivery that always succeeds; the license decisions are `gate`'s.
+pub(crate) fn routes<Au: litellm_api_http::admin::extract::AdminAuthority>(
+    pools: &litellm_infra_postgres::pools::PgPools,
+    gate: Arc<dyn RuntimeGate>,
+    auth: Au,
+) -> Router {
+    let repo = Arc::new(litellm_infra_postgres::alerting::PgAlerts::new(pools));
+    let admin = AlertAdmin::new(AlertAdminParts {
+        repo: repo.clone(),
+        extra: repo.clone(),
+        alerts: repo,
+        filter: Arc::new(CelAlertFilter::new()),
+        gate,
+        tester: Arc::new(Delivery {
+            fail: AtomicBool::new(false),
+            sent: Mutex::new(0),
+        }),
+        clock: Arc::new(litellm_app::SystemClock),
+        ids: Arc::new(UlidGen),
+    });
+    router(AlertingApi {
+        auth,
+        admin: Arc::new(admin),
+    })
+}
+
 struct Site {
     w: World,
     app: Router,
@@ -146,6 +173,7 @@ impl Site {
             ids: Arc::new(UlidGen),
         });
         let tokens = BTreeMap::from([
+            (super::NOBODY.to_owned(), super::nobody()),
             (
                 PLATFORM.to_owned(),
                 actor(Role::PlatformAdmin, RoleScope::Platform),
@@ -154,14 +182,8 @@ impl Site {
             (ORG_B.to_owned(), actor(Role::OrgAdmin, RoleScope::Org(b))),
         ]);
         let app = router(AlertingApi {
-            auth: Arc::new(TokenAuth(tokens)),
+            auth: super::admin_auth(TokenAuth(tokens.clone()), &tokens),
             admin: Arc::new(admin),
-            trusted_proxies: TrustedProxies {
-                cidrs: Vec::new(),
-                xff_hops: 1,
-            },
-            identity_header_names: Vec::new(),
-            webhook_header_names: Vec::new(),
         });
         Site {
             w,
@@ -242,7 +264,6 @@ fn code(body: &Value) -> &str {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn platform_channel_is_platform_admin_only() {
     bounded(async {
         let s = Site::open("alerting_api_channels").await;
@@ -293,7 +314,6 @@ async fn platform_channel_is_platform_admin_only() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn org_admin_routes_only_own_scope_and_cannot_touch_platform_types() {
     bounded(async {
         let s = Site::open("alerting_api_routes").await;
@@ -345,7 +365,6 @@ async fn org_admin_routes_only_own_scope_and_cannot_touch_platform_types() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn silence_roundtrip_and_expiry() {
     bounded(async {
         let s = Site::open("alerting_api_silences").await;
@@ -397,7 +416,6 @@ async fn silence_roundtrip_and_expiry() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn alert_history_joins_state_and_deliveries_without_bodies() {
     bounded(async {
         let s = Site::open("alerting_api_history").await;
@@ -442,7 +460,6 @@ async fn alert_history_joins_state_and_deliveries_without_bodies() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn detector_patch_validates_ranges_and_scopes_org_budget_thresholds() {
     bounded(async {
         let s = Site::open("alerting_api_detectors").await;
@@ -531,7 +548,6 @@ async fn detector_patch_validates_ranges_and_scopes_org_budget_thresholds() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn channel_test_endpoint_is_redacted_and_rate_limited() {
     bounded(async {
         let s = Site::open("alerting_api_test_channel").await;
@@ -570,7 +586,6 @@ async fn channel_test_endpoint_is_redacted_and_rate_limited() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn secrets_never_appear_in_responses_or_audit_rows() {
     bounded(async {
         let s = Site::open("alerting_api_no_secrets").await;
@@ -613,7 +628,6 @@ async fn secrets_never_appear_in_responses_or_audit_rows() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn gated_channels_return_license_required_for_new_config() {
     bounded(async {
         let s = Site::open("alerting_api_license").await;
@@ -654,7 +668,6 @@ async fn gated_channels_return_license_required_for_new_config() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn event_email_settings_reset_restores_defaults() {
     bounded(async {
         let s = Site::open("alerting_api_email_events").await;
@@ -703,7 +716,6 @@ async fn event_email_settings_reset_restores_defaults() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn channel_patch_revalidates_and_stays_in_its_owner_scope() {
     bounded(async {
         let s = Site::open("alerting_api_patch").await;
@@ -753,3 +765,154 @@ async fn channel_patch_revalidates_and_stays_in_its_owner_scope() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn management_authentication_takes_keys_and_sessions_with_the_csrf_rule() {
+    bounded(async {
+        let s = Site::open("alerting_api_session_rules").await;
+        super::assert_session_rules(
+            &s.app,
+            super::SessionRules {
+                read: "/admin/v1/alert-channels",
+                write: "/admin/v1/alert-channels",
+                body: json!({ "kind": "slack", "owner_org": null,
+                              "config": { "webhook": "credential" } }),
+                reader: PLATFORM,
+                writer: PLATFORM,
+                nobody: super::NOBODY,
+                accepted: &[StatusCode::CREATED],
+                refused: StatusCode::FORBIDDEN,
+            },
+        )
+        .await;
+        s.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn channel_listing_and_removal_stay_available_when_the_license_lapses() {
+    bounded(async {
+        let s = Site::open("alerting_api_lapsed_listing").await;
+        let (status, created) = s
+            .post(
+                ORG_A,
+                "/admin/v1/alert-channels",
+                json!({ "kind": "pagerduty", "owner_org": s.a.to_string() }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let id = created["id"].as_str().unwrap().to_owned();
+        let slack = s.channel(ORG_A, Some(s.a)).await;
+        *s.licence.0.lock().unwrap_or_else(PoisonError::into_inner) = RuntimeDecision::Block;
+        let (status, listed) = s.get(ORG_A, "/admin/v1/alert-channels").await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "reading the settings is never gated"
+        );
+        let kinds: Vec<&str> = listed["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds.len(), 2, "{listed}");
+        assert!(kinds.contains(&"pagerduty") && kinds.contains(&"slack"));
+        assert_eq!(
+            s.get(ORG_A, &format!("/admin/v1/alert-channels/{id}"))
+                .await
+                .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            s.delete(ORG_A, &format!("/admin/v1/alert-channels/{id}"))
+                .await,
+            StatusCode::NO_CONTENT,
+            "a lapsed license never traps a channel the organization wants gone"
+        );
+        assert_eq!(
+            s.delete(ORG_A, &format!("/admin/v1/alert-channels/{slack}"))
+                .await,
+            StatusCode::NO_CONTENT
+        );
+        s.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn email_event_template_needs_the_branding_license_and_switching_does_not() {
+    bounded(async {
+        let s = Site::open("alerting_api_email_branding").await;
+        let org = s.a.to_string();
+        let patch = |body: Value| {
+            let org = org.clone();
+            let s = &s;
+            async move {
+                let mut body = body;
+                body["org_id"] = Value::String(org);
+                s.patch(ORG_A, "/admin/v1/email-event-settings", body).await
+            }
+        };
+        let (status, row) =
+            patch(json!({ "event": "key_created", "enabled": true, "template": "branded-1" }))
+                .await;
+        assert_eq!(status, StatusCode::OK, "licensed: {row}");
+        assert_eq!(row["template"], "branded-1");
+        let (_, listed) = s
+            .get(
+                ORG_A,
+                &format!("/admin/v1/email-event-settings?org_id={org}"),
+            )
+            .await;
+        assert_eq!(listed["data"][0]["template"], "branded-1");
+        for bad in ["", "Upper", "has space", "dot.name", &"a".repeat(65)] {
+            let (status, answer) =
+                patch(json!({ "event": "key_created", "enabled": true, "template": bad })).await;
+            assert_eq!(
+                (status, code(&answer)),
+                (StatusCode::UNPROCESSABLE_ENTITY, "invalid_template"),
+                "template {bad:?}"
+            );
+        }
+        *s.licence.0.lock().unwrap_or_else(PoisonError::into_inner) = RuntimeDecision::Block;
+        let (status, row) = patch(json!({ "event": "user_invited", "enabled": false })).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "an on/off switch is not branding: {row}"
+        );
+        assert_eq!(row["enabled"], false);
+        let (status, answer) =
+            patch(json!({ "event": "user_invited", "enabled": true, "template": "other" })).await;
+        assert_eq!(
+            (status, code(&answer)),
+            (StatusCode::FORBIDDEN, "license_required")
+        );
+        let (status, listed) = s
+            .get(
+                ORG_A,
+                &format!("/admin/v1/email-event-settings?org_id={org}"),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "reading is never gated");
+        let stored: Vec<&Value> = listed["data"].as_array().unwrap().iter().collect();
+        assert!(
+            stored
+                .iter()
+                .any(|row| row["event"] == "key_created" && row["template"] == "branded-1"),
+            "a lapsed license keeps the stored template: {listed}"
+        );
+        assert!(
+            stored
+                .iter()
+                .all(|row| !(row["event"] == "user_invited" && row["template"] == "other")),
+            "the refused template was not stored: {listed}"
+        );
+        s.close().await;
+    })
+    .await;
+}
+
+mod settings_read;

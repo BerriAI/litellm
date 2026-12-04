@@ -109,6 +109,33 @@ pub async fn default_rows(conn: &mut PgConnection, t: PartitionedTable) -> Resul
                 .fetch_one(conn)
                 .await?
         }
+        PartitionedTable::RequestLogs => {
+            sqlx::query_scalar!(r#"SELECT count(*) AS "rows!" FROM request_logs_default"#)
+                .fetch_one(conn)
+                .await?
+        }
+        PartitionedTable::RequestLogBodies => {
+            sqlx::query_scalar!(r#"SELECT count(*) AS "rows!" FROM request_log_bodies_default"#)
+                .fetch_one(conn)
+                .await?
+        }
+        PartitionedTable::RequestRollups => {
+            sqlx::query_scalar!(r#"SELECT count(*) AS "rows!" FROM request_rollups_default"#)
+                .fetch_one(conn)
+                .await?
+        }
+        PartitionedTable::ToolCallRollups => {
+            sqlx::query_scalar!(r#"SELECT count(*) AS "rows!" FROM tool_call_rollups_default"#)
+                .fetch_one(conn)
+                .await?
+        }
+        PartitionedTable::DeploymentHealthChecks => {
+            sqlx::query_scalar!(
+                r#"SELECT count(*) AS "rows!" FROM deployment_health_checks_default"#
+            )
+            .fetch_one(conn)
+            .await?
+        }
     };
     Ok(rows)
 }

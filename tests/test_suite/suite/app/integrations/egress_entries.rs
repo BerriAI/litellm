@@ -155,7 +155,6 @@ async fn call_vendor(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn every_outbound_entry_point_refuses_a_tenant_destination_on_the_platform_network() {
     bounded(async {
         let env = setup("egress_entries").await;
@@ -235,7 +234,6 @@ async fn every_outbound_entry_point_refuses_a_tenant_destination_on_the_platform
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn guardrail_retries_never_share_a_connection() {
     bounded(async {
         let env = setup("egress_guardrail_retries").await;

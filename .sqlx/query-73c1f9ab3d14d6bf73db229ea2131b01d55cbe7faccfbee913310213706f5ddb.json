@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE schema_meta SET schema_sha256 = repeat('0', 64) WHERE id = 1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "73c1f9ab3d14d6bf73db229ea2131b01d55cbe7faccfbee913310213706f5ddb"
+}

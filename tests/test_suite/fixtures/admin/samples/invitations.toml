@@ -1,0 +1,31 @@
+# Invitations (design §8.11.1, §8.23.23): the administrator of the fixture organization invites,
+# changes, resends and revokes. The rig delivers through a recording port, so the link reaches no
+# response. A role other than a platform role, an expiry in the future.
+
+[[step]]
+method = "POST"
+path = "/admin/v1/invitations"
+body = { org_id = "${org}", team_id = "${team}", email = "invitations-new@example.test", role = "member" }
+status = 201
+audit_rows = 1
+capture = { invitations_one = "id" }
+
+[[step]]
+method = "PATCH"
+path = "/admin/v1/invitations/${invitations_one}"
+body = { expires_at = "2099-01-01T00:00:00Z", role = "viewer" }
+status = 204
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/invitations/${invitations_one}/resend"
+body = {}
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/invitations/${invitations_one}"
+status = 204
+audit_rows = 1

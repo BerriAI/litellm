@@ -3,23 +3,19 @@
 //! ends the stream), usage is merged from `message_start` and the cumulative `message_delta` and
 //! is yielded once after `message_stop`, and nothing after `message_stop` is read.
 
-use std::time::Instant;
-
 use futures_util::stream::{self, BoxStream};
 use futures_util::{Stream, StreamExt};
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::usage::normalize::AnthropicUsage;
 use litellm_domain::usage::{SearchTier, ServerToolKind, Usage};
-use litellm_infra_providers_core::deadline::{attempt_deadline, complete_by, stream_by};
+use litellm_infra_providers_core::deadline::stream_by;
+use litellm_infra_providers_core::send::Outbound;
 use litellm_infra_providers_core::stream::{Frame, sse_frames};
 use litellm_ports::provider::{Call, Outcome, StreamItem, UpstreamError, upstream_model_of};
 use litellm_protocol::messages as wire;
 use serde_json::{Map, Value};
 
-use crate::{
-    AnthropicAdapter, Attempt, EVENT_STREAM, JSON, MAX_RESPONSE_BYTES, Outbound, malformed,
-    sent_failure, truncated,
-};
+use crate::{AnthropicAdapter, Attempt, MAX_RESPONSE_BYTES, malformed, sent_failure, truncated};
 
 pub(crate) const MESSAGES_PATH: &str = "/v1/messages";
 const MESSAGE_OBJECT: &str = "message";
@@ -38,12 +34,7 @@ impl AnthropicAdapter {
             model,
             ..call.request
         };
-        let out = self.post(
-            &attempt,
-            MESSAGES_PATH,
-            &body,
-            if streaming { EVENT_STREAM } else { JSON },
-        )?;
+        let out = self.post(&attempt, MESSAGES_PATH, &body, streaming)?;
         if !streaming {
             let (response, usage) = self.unary(&attempt, out).await?;
             return Ok(Outcome::Complete(response, usage));
@@ -80,17 +71,11 @@ impl AnthropicAdapter {
         BoxStream<'static, Result<StreamItem<wire::StreamEvent>, UpstreamError>>,
         UpstreamError,
     > {
-        let first_by = attempt_deadline(
-            Instant::now(),
-            attempt.timeouts.ttft,
-            attempt.request_budget,
-        );
         let timeouts = attempt.timeouts;
-        let opened = async {
-            let sent = out.transport.send(out.request, &timeouts).await?;
-            self.success(sent.response).await
-        };
-        let response = complete_by(opened, first_by).await?;
+        let (response, first_by) = self
+            .sender
+            .open(out, &timeouts, attempt.request_budget)
+            .await?;
         let frames = sse_frames(response.into_stream()).boxed();
         Ok(stream_by(
             events(frames),

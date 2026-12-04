@@ -19,7 +19,6 @@ fn config(edit: impl FnOnce(&mut SessionLimits)) -> SessionConfig {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn limit_hit_sends_error_event_then_settles_as_disconnect() {
     bounded(async {
         let w = World::open("rt_limits", Setup::default(), MODEL, Some(512)).await;
@@ -75,7 +74,6 @@ async fn limit_hit_sends_error_event_then_settles_as_disconnect() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn window_over_max_turn_window_settles_estimated_and_rearms() {
     bounded(async {
         let w = World::open("rt_window", Setup::default(), MODEL, Some(512)).await;
@@ -103,7 +101,6 @@ async fn window_over_max_turn_window_settles_estimated_and_rearms() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_turn_in_flight_is_not_cut_by_the_window_limit() {
     bounded(async {
         let w = World::open("rt_window_flight", Setup::default(), MODEL, Some(512)).await;
@@ -129,7 +126,6 @@ async fn a_turn_in_flight_is_not_cut_by_the_window_limit() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn concurrency_permit_renewed_every_ttl_third_and_released_on_all_exits() {
     bounded(async {
         let setup = Setup {

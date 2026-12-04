@@ -10,7 +10,7 @@ mod config;
 mod core;
 mod provider;
 mod usage;
-mod ws;
+pub(crate) mod ws;
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -78,6 +78,8 @@ pub(crate) struct Reply {
     pub(crate) status: u16,
     pub(crate) headers: Vec<(&'static str, String)>,
     pub(crate) body: Vec<u8>,
+    /// How long the upstream takes before it answers.
+    pub(crate) delay: Duration,
 }
 
 impl Default for Reply {
@@ -86,6 +88,7 @@ impl Default for Reply {
             status: 200,
             headers: vec![("content-type", "application/json".to_owned())],
             body: br#"{"ok":true}"#.to_vec(),
+            delay: Duration::ZERO,
         }
     }
 }
@@ -131,6 +134,7 @@ async fn record(State(state): State<Arc<CaptureState>>, req: Request) -> Respons
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
+    tokio::time::sleep(reply.delay).await;
     let mut response = Response::new(Body::from(reply.body));
     *response.status_mut() = StatusCode::from_u16(reply.status).unwrap();
     for (name, value) in reply.headers {

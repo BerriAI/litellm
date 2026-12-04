@@ -204,7 +204,6 @@ fn entry_in(content: &Value, id: SandboxProfileId) -> Option<Value> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn org_admin_cannot_register_an_image() {
     bounded(async {
         let env = env("sandbox_register_rights").await;
@@ -254,7 +253,6 @@ async fn org_admin_cannot_register_an_image() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn global_profile_is_usable_by_an_org_only_with_a_grant() {
     bounded(async {
         let env = env("sandbox_grant_visibility").await;
@@ -320,7 +318,6 @@ async fn global_profile_is_usable_by_an_org_only_with_a_grant() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_derived_profile_tightens_and_keeps_tightening_when_the_parent_changes() {
     bounded(async {
         let env = env("sandbox_derive_service").await;
@@ -418,7 +415,6 @@ async fn a_derived_profile_tightens_and_keeps_tightening_when_the_parent_changes
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn price_change_publishes_a_new_override_revision_in_the_same_transaction() {
     bounded(async {
         let env = env("sandbox_price_revision").await;
@@ -499,7 +495,6 @@ async fn price_change_publishes_a_new_override_revision_in_the_same_transaction(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn admitted_session_keeps_the_price_it_was_admitted_with() {
     bounded(async {
         let env = env("sandbox_admitted_price").await;
@@ -537,7 +532,6 @@ async fn admitted_session_keeps_the_price_it_was_admitted_with() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unpriced_profile_is_published_at_zero_so_usage_is_metered_not_missing() {
     bounded(async {
         let env = env("sandbox_unpriced").await;
@@ -576,7 +570,6 @@ fn tool_request(owner: Option<OrgId>, name: &str, profile: SandboxProfileId) -> 
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn sandbox_tool_backend_credentials_are_never_returned_by_the_api() {
     bounded(async {
         let env = env("sandbox_tool_credentials").await;
@@ -633,7 +626,6 @@ async fn sandbox_tool_backend_credentials_are_never_returned_by_the_api() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn tools_follow_the_profile_they_run_on() {
     bounded(async {
         let env = env("sandbox_tool_rules").await;
@@ -732,7 +724,6 @@ async fn tools_follow_the_profile_they_run_on() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_profile_with_derived_profiles_cannot_be_deleted_and_its_grants_go_with_it() {
     bounded(async {
         let env = env("sandbox_delete_rules").await;
@@ -766,7 +757,6 @@ async fn a_profile_with_derived_profiles_cannot_be_deleted_and_its_grants_go_wit
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_profile_with_a_live_session_cannot_be_deleted_until_it_ended() {
     bounded(async {
         let env = env("sandbox_delete_live_session").await;
@@ -798,7 +788,6 @@ async fn a_profile_with_a_live_session_cannot_be_deleted_until_it_ended() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_new_parent_image_reaches_every_derived_profile_and_a_child_cannot_pick_its_own() {
     bounded(async {
         let env = env("sandbox_image_rotation").await;

@@ -1,0 +1,27 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO spend_rollups\n             (scope_type, scope_id, period_type, period_start, resource_kind, resource_id,\n              provider, cost, metered_only_cost, input_tokens, output_tokens,\n              cache_read_tokens, cache_write_tokens, requests)\n           SELECT k.scope_type, k.scope_id, k.period_type, k.period_start::date, k.resource_kind,\n                  k.resource_id, k.provider, k.cost, k.metered_only_cost, k.input_tokens,\n                  k.output_tokens, k.cache_read_tokens, k.cache_write_tokens, k.requests\n             FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[],\n                         $6::uuid[], $7::text[], $8::numeric[], $9::numeric[], $10::int8[],\n                         $11::int8[], $12::int8[], $13::int8[], $14::int8[])\n                  AS k(scope_type, scope_id, period_type, period_start, resource_kind,\n                       resource_id, provider, cost, metered_only_cost, input_tokens,\n                       output_tokens, cache_read_tokens, cache_write_tokens, requests)\n            ORDER BY k.scope_type, k.scope_id, k.period_type, k.period_start::date,\n                     k.resource_kind, k.resource_id, k.provider\n           ON CONFLICT (scope_type, scope_id, period_type, period_start, resource_kind,\n                        resource_id, provider)\n           DO UPDATE SET cost = spend_rollups.cost + EXCLUDED.cost,\n                         metered_only_cost = spend_rollups.metered_only_cost\n                                             + EXCLUDED.metered_only_cost,\n                         input_tokens = spend_rollups.input_tokens + EXCLUDED.input_tokens,\n                         output_tokens = spend_rollups.output_tokens + EXCLUDED.output_tokens,\n                         cache_read_tokens = spend_rollups.cache_read_tokens\n                                             + EXCLUDED.cache_read_tokens,\n                         cache_write_tokens = spend_rollups.cache_write_tokens\n                                              + EXCLUDED.cache_write_tokens,\n                         requests = spend_rollups.requests + EXCLUDED.requests",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "UuidArray",
+        "TextArray",
+        "NumericArray",
+        "NumericArray",
+        "Int8Array",
+        "Int8Array",
+        "Int8Array",
+        "Int8Array",
+        "Int8Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "27218cc43dad914cd4dd57c30b71e16d12c5c9b8be35ce4d18001e7056c1cffb"
+}

@@ -7,6 +7,7 @@ mod attached;
 mod attempt;
 pub mod audio;
 mod bridged;
+mod call_scope;
 mod chat;
 mod compact;
 mod completions;
@@ -29,6 +30,8 @@ pub mod moderations;
 pub mod ocr;
 mod pipeline;
 pub mod prompt;
+mod prompt_cache;
+pub mod rag;
 pub mod rerank;
 mod responses;
 pub mod search;
@@ -46,6 +49,7 @@ use futures_util::stream::BoxStream;
 use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::admission::headers::RateLimitHeaders;
 use litellm_domain::billing::PartialEvidence;
+use litellm_domain::cache::{BreakpointDialect, CachePolicy};
 use litellm_domain::controls::MockControls;
 use litellm_domain::cost::bound::Unboundable;
 use litellm_domain::cost::bound::UpperBound;
@@ -79,10 +83,12 @@ use crate::resources::ResourceRefSet;
 
 pub use assistants_runs::{AssistantsRunCreate, DONE_FRAME, RunMeta, RunShown, RunStart};
 pub use attached::{
-    AttachedCall, AttachedDraft, AttachedError, AttachedItem, AttachedPlan, AttachedReject,
-    AttachedRun, AttachedRuntime, NoAttached, Phase, PricedAs, expand,
+    AttachedCall, AttachedCarry, AttachedDraft, AttachedError, AttachedFailure, AttachedItem,
+    AttachedPlan, AttachedReject, AttachedRun, AttachedRuntime, NoAttached, Phase, PricedAs,
+    RequestEdge, expand,
 };
 pub use audio::{SpeechAudio, SpeechEndpoint, TranscriptionEndpoint, TranslationEndpoint};
+pub use call_scope::CallScope;
 pub use chat::ChatEndpoint;
 pub use compact::CompactEndpoint;
 pub use completions::CompletionsEndpoint;
@@ -102,14 +108,15 @@ pub use moderations::ModerationsEndpoint;
 pub use ocr::{OcrDocuments, OcrEndpoint};
 pub use pipeline::{CallPipeline, InternalCall};
 pub use prompt::{ExpandedPrompt, NoPrompts, PromptExpander};
+pub use prompt_cache::PromptCacheObservations;
 pub use rerank::RerankEndpoint;
 pub use responses::{
-    ConversationUse, Echo, ParentLink, Prepared, PreparedMeta, ResponsesEndpoint, StoreTarget,
-    Terminal,
+    ConversationUse, Echo, LoopAnswer, ParentLink, Prepared, PreparedMeta, ResponsesEndpoint,
+    StoreTarget, Terminal,
 };
 pub use services::{
     BoundedCache, CallAdmission, CallCache, CapabilitySource, CredentialResolver, PipelineServices,
-    PlatformCapabilities, Tokenizers, within_lookup_timeout,
+    RbacCapabilities, Tokenizers, within_lookup_timeout,
 };
 pub use stream::{
     ClientStream, Committer, InputStop, ParkedRun, Parking, Release, StreamOutcome,
@@ -118,7 +125,7 @@ pub use stream::{
 
 pub(crate) use interactions::reject_foreign_pointers as reject_interaction_pointers;
 pub(crate) use media_gate::unique_keys;
-pub(crate) use pipeline::{check_wildcard, deployment_url, price_version, zero_bound};
+pub(crate) use pipeline::{charge_of, check_wildcard, deployment_url, price_version, zero_bound};
 pub(crate) use settle::{OwnedPricing, completed, failed, settle_with_retries};
 
 /// Settings of the call pipeline.
@@ -217,6 +224,22 @@ pub trait CallEndpoint: Send + Sync + 'static {
         Ok(req.clone())
     }
 
+    /// The group's prompt-cache breakpoints placed on the request of an attempt whose provider
+    /// takes them; how many were added. An endpoint with no messages leaves the request as it is.
+    fn inject_cache_control(
+        _req: &mut Self::Req,
+        _policy: &CachePolicy,
+        _dialect: BreakpointDialect,
+    ) -> Result<usize, AppError> {
+        Ok(0)
+    }
+
+    /// The request as the upstream receives it, as JSON, for an endpoint whose upstream keeps a
+    /// prompt cache whose use is observed (§8.23); `None` for every other endpoint.
+    fn prompt_cache_body(_req: &Self::Req) -> Option<serde_json::Value> {
+        None
+    }
+
     /// The upper bound of one call to `row` for an endpoint whose bound is not an adapter's: the
     /// frozen request is read by the endpoint itself. `None` leaves the bound to the adapter.
     fn own_bound(
@@ -290,7 +313,8 @@ pub trait CallEndpoint: Send + Sync + 'static {
     }
 
     /// Whether the router's choice of `bridge` is one this endpoint serves: its request goes to a
-    /// chat deployment as a chat request and the chat response comes back as its own.
+    /// deployment as a request of the bridge's target protocol (`to_chat`, `to_messages` or
+    /// `to_responses`) and the answer comes back as its own.
     fn serves_bridge(_bridge: Bridge) -> bool {
         false
     }
@@ -316,6 +340,50 @@ pub trait CallEndpoint: Send + Sync + 'static {
     /// A chat stream as this endpoint's events.
     fn from_chat_stream(
         _stream: BoxStream<'static, Result<litellm_protocol::chat::Chunk, StreamFault>>,
+        _cx: &ReplyCx<'_>,
+    ) -> Option<BoxStream<'static, Result<Streamed<Self::Chunk>, StreamFault>>> {
+        None
+    }
+
+    /// The request as a messages request; `None` for an endpoint that has no such bridge.
+    fn to_messages(
+        _req: &Self::Req,
+        _cx: &BridgeCx<'_>,
+    ) -> Option<Result<(litellm_protocol::messages::Request, LossyReport), BridgeError>> {
+        None
+    }
+    /// A messages response as this endpoint's response.
+    fn from_messages_response(
+        _resp: litellm_protocol::messages::Response,
+        _cx: &ReplyCx<'_>,
+    ) -> Option<Result<(Self::Resp, LossyReport), ResponseError>> {
+        None
+    }
+    /// A messages stream as this endpoint's events.
+    fn from_messages_stream(
+        _stream: BoxStream<'static, Result<litellm_protocol::messages::StreamEvent, StreamFault>>,
+        _cx: &ReplyCx<'_>,
+    ) -> Option<BoxStream<'static, Result<Streamed<Self::Chunk>, StreamFault>>> {
+        None
+    }
+
+    /// The request as a responses request; `None` for an endpoint that has no such bridge.
+    fn to_responses(
+        _req: &Self::Req,
+        _cx: &BridgeCx<'_>,
+    ) -> Option<Result<(litellm_protocol::responses::Request, LossyReport), BridgeError>> {
+        None
+    }
+    /// A responses response as this endpoint's response.
+    fn from_responses_response(
+        _resp: litellm_protocol::responses::Response,
+        _cx: &ReplyCx<'_>,
+    ) -> Option<Result<(Self::Resp, LossyReport), ResponseError>> {
+        None
+    }
+    /// A responses stream as this endpoint's events.
+    fn from_responses_stream(
+        _stream: BoxStream<'static, Result<litellm_protocol::responses::StreamEvent, StreamFault>>,
         _cx: &ReplyCx<'_>,
     ) -> Option<BoxStream<'static, Result<Streamed<Self::Chunk>, StreamFault>>> {
         None
@@ -569,11 +637,15 @@ pub struct ResponseHeaders {
     pub deployment: Option<DeploymentId>,
     pub fallback: bool,
     pub dropped_params: Vec<String>,
+    /// The call waited in the group's priority queue (`x-litellm-request-prioritization-used`).
+    pub prioritized: bool,
     /// The policies that applied to the request, in application order.
     pub policies: Vec<AppliedPolicy>,
     /// The spend of the call; absent for a stream, whose cost is only known at its end.
     pub response_cost: Option<Money>,
     pub ratelimit: RateLimitHeaders,
+    /// Headers the attached operations of the call added.
+    pub extra: Vec<(String, String)>,
 }
 
 pub enum ResponseBody<E: CallEndpoint> {
@@ -609,4 +681,20 @@ impl<E: CallEndpoint> std::fmt::Debug for CallResponse<E> {
             .field("headers", &self.headers)
             .finish_non_exhaustive()
     }
+}
+
+/// The JSON values of `items`, for code that places provider markers on the wire shape.
+fn encode_values<T: Serialize>(items: &[T]) -> Result<Vec<serde_json::Value>, AppError> {
+    items
+        .iter()
+        .map(serde_json::to_value)
+        .collect::<Result<_, _>>()
+        .map_err(|_| AppError::Internal("request encoding"))
+}
+
+/// Typed items from JSON values; through text, because a raw-value field is read from text only.
+fn decode_values<T: DeserializeOwned>(values: &[serde_json::Value]) -> Result<Vec<T>, AppError> {
+    serde_json::to_string(values)
+        .and_then(|text| serde_json::from_str(&text))
+        .map_err(|_| AppError::Internal("request encoding"))
 }

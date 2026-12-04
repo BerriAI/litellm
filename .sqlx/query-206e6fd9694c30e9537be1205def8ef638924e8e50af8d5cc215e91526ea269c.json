@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE cost_adjustments\n                  SET margin = $3, discount = $4,\n                      effective_from = timestamptz 'epoch' + $5::bigint * interval '1 microsecond',\n                      effective_to = timestamptz 'epoch' + $6::bigint * interval '1 microsecond',\n                      overrides_revision = $7, version = version + 1\n                WHERE id = $1 AND version = $2 AND deleted_at IS NULL\n            RETURNING id AS \"id!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Numeric",
+        "Numeric",
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "206e6fd9694c30e9537be1205def8ef638924e8e50af8d5cc215e91526ea269c"
+}

@@ -1,0 +1,45 @@
+# Google Programmable Search Engine (plan P5 gap batch). Evidence: litellm/llms/google_pse/search/transformation.py (reference gateway, read 2026-12-04, not recorded) and https://developers.google.com/custom-search/v1/reference/rest/v1/cse/list as the reference cites it. The vendor closed the API to new customers and ends it on 2027-01-01, so the row is built against the reference and carries no live acceptance. GET /customsearch/v1 with q, cx (the engine id, a field of the call, required) and key as the query string, results in items (absent when there are none). The key is the deployment's and rides the query string under auth.kind = "query": the gateway never logs the URL and refuses a call that carries a key of its own. One query is one flat billed unit (catalog google_pse/search, per query), so the count is refused above ten, never clamped, several queries are refused, and the unified country and single search_domain_filter map to gl and siteSearch as the reference maps them. A status that proves the request did not run is not documented, so nothing settles at zero on a status alone.
+schema_version = 1
+id = "google_pse"
+display_name = "Google Programmable Search Engine"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://www.googleapis.com"
+base_url_override = "deployment"
+
+[endpoint.paths]
+search = "/customsearch/v1"
+
+[auth]
+kind = "query"
+header = "key"
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+unreadable = "estimated"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[services.search]
+units = "queries"
+native = "google_pse_search"
+
+[capabilities]
+tools = false

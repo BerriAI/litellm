@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::future::BoxFuture;
 use litellm_domain::admission::scopes::PrincipalFacts;
 use litellm_domain::authz::{KeyScope, Role, RoleScope};
 use litellm_domain::ids::{
@@ -24,10 +25,11 @@ use litellm_ports::clock::{Clock, IdGen, SecretRng};
 use litellm_ports::jobs::{JobError, JobName, LeaderLease};
 use litellm_ports::keys::{KeyKind, KeyOrigin, KeyOwner, KeyWrite, NewKey};
 use litellm_ports::platform::{
-    AgentScope, HarnessRepoError, HarnessSessionRepo, NewHarnessSession, SandboxProfileRepo,
-    StoredHarnessSession,
+    AgentScope, HarnessRepoError, HarnessSessionRepo, HarnessSessionStats, NewHarnessSession,
+    SandboxProfileRepo, StoredHarnessSession,
 };
 use litellm_ports::sandbox::{HarnessCreate, HarnessRunner, RunnerError};
+use litellm_ports::telemetry::{GaugeSample, ScrapeSource};
 use litellm_ports::tenancy::{AuditActorKind, AuditEntry};
 use litellm_util::secret::SecretValue;
 use rust_decimal::Decimal;
@@ -397,6 +399,8 @@ where
             rotation_interval: None,
             allowed_cidrs: None,
             allowed_routes: Some(vec![SESSION_ROUTES.to_owned()]),
+            agent: None,
+            allowed_cache_controls: None,
             kind: KeyKind::SandboxSession,
             origin: KeyOrigin::Manual,
         };
@@ -983,5 +987,43 @@ where
             .await
             .map(|_| ())
             .map_err(|error| JobError::Job(format!("harness_reaper_failed: {error}")))
+    }
+}
+
+/// `litellm_harness_sessions{state}`: the sessions in each lifecycle state, read at scrape time.
+/// Every state is reported, so a state that empties reads zero; no session, team or organization
+/// identifier reaches a label.
+pub struct HarnessSessionSource<S> {
+    stats: S,
+}
+
+impl<S> HarnessSessionSource<S> {
+    pub fn new(stats: S) -> HarnessSessionSource<S> {
+        HarnessSessionSource { stats }
+    }
+}
+
+impl<S: HarnessSessionStats + 'static> ScrapeSource for HarnessSessionSource<S> {
+    fn collect(&self) -> BoxFuture<'_, Vec<GaugeSample>> {
+        Box::pin(async move {
+            let counts = match self.stats.state_counts().await {
+                Ok(counts) => counts,
+                Err(error) => {
+                    tracing::warn!(event = "harness_sessions_scrape_failed", %error);
+                    return Vec::new();
+                }
+            };
+            HarnessSessionState::ALL
+                .iter()
+                .map(|state| GaugeSample {
+                    name: "litellm_harness_sessions",
+                    labels: vec![("state", state.name().to_owned())],
+                    value: counts
+                        .iter()
+                        .find(|(counted, _)| counted == state)
+                        .map_or(0.0, |(_, sessions)| *sessions as f64),
+                })
+                .collect()
+        })
     }
 }

@@ -98,6 +98,14 @@ impl RecordedTokenRequest {
     }
 }
 
+/// How the RFC 7591 registration endpoint answers: by default `201` with the configured client id
+/// and the metadata echoed, plus a registration access token the caller must never keep.
+#[derive(Debug, Clone)]
+pub struct RegistrationBehavior {
+    pub status: u16,
+    pub reply: Option<Value>,
+}
+
 struct CodeGrant {
     challenge: String,
     redirect_uri: String,
@@ -113,6 +121,8 @@ struct Shared {
     codes: Mutex<HashMap<String, CodeGrant>>,
     refresh_tokens: Mutex<HashSet<String>>,
     authorizations: Mutex<Vec<Vec<(String, String)>>>,
+    registration: Mutex<RegistrationBehavior>,
+    registrations: Mutex<Vec<Value>>,
     id_key: ed25519_dalek::SigningKey,
     metadata_hits: AtomicUsize,
     issued: AtomicUsize,
@@ -155,6 +165,11 @@ impl FakeOAuthServer {
             codes: Mutex::new(HashMap::new()),
             refresh_tokens: Mutex::new(HashSet::new()),
             authorizations: Mutex::new(Vec::new()),
+            registration: Mutex::new(RegistrationBehavior {
+                status: 201,
+                reply: None,
+            }),
+            registrations: Mutex::new(Vec::new()),
             id_key: ed25519_dalek::SigningKey::from_bytes(&[5; 32]),
             metadata_hits: AtomicUsize::new(0),
             issued: AtomicUsize::new(0),
@@ -180,6 +195,7 @@ impl FakeOAuthServer {
             .route("/authorize", get(authorize))
             .route("/jwks", get(jwks))
             .route("/token", post(token))
+            .route("/register", post(register))
             .with_state(Arc::clone(&shared));
         let task = tokio::spawn(async move {
             if let Err(err) = axum::serve(listener, router).await {
@@ -223,6 +239,16 @@ impl FakeOAuthServer {
 
     pub fn jwks(&self) -> String {
         jwks_document(&self.shared)
+    }
+
+    /// Changes how the registration endpoint answers.
+    pub fn configure_registration(&self, change: impl FnOnce(&mut RegistrationBehavior)) {
+        change(&mut locked(&self.shared.registration));
+    }
+
+    /// The metadata documents registrations carried, in order.
+    pub fn registrations(&self) -> Vec<Value> {
+        locked(&self.shared.registrations).clone()
     }
 
     pub fn authorizations(&self) -> Vec<Vec<(String, String)>> {
@@ -397,6 +423,29 @@ async fn token(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Byte
         Some(JWT_BEARER_GRANT) => jwt_bearer_grant(&shared, &config, &field),
         _ => error_response(StatusCode::BAD_REQUEST, "unsupported_grant_type"),
     }
+}
+
+async fn register(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
+    let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    locked(&shared.registrations).push(request.clone());
+    let behavior = locked(&shared.registration).clone();
+    let status = StatusCode::from_u16(behavior.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    if let Some(reply) = behavior.reply {
+        return json_response(status, &reply);
+    }
+    let config = locked(&shared.config).clone();
+    let echoed = |name: &str| request.get(name).cloned().unwrap_or(Value::Null);
+    json_response(
+        status,
+        &json!({
+            "client_id": config.client_id,
+            "client_id_issued_at": 1_700_000_000,
+            "redirect_uris": echoed("redirect_uris"),
+            "token_endpoint_auth_method": echoed("token_endpoint_auth_method"),
+            "registration_access_token": "registration-access-secret",
+            "registration_client_uri": format!("{}/register/1", shared.base),
+        }),
+    )
 }
 
 fn query_pairs(raw: Option<String>) -> Vec<(String, String)> {

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO tool_policy_overrides (id, tool_id, key_id, policy)\n                 VALUES (gen_random_uuid(), $1, $2, $3)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "147b52816850e57a1a25250d16727ef1a7dd77de5be97e26ac8d2a3c6afb5e4e"
+}

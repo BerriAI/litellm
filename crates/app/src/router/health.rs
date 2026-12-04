@@ -20,6 +20,7 @@ use litellm_ports::health::{
     BreakerScope, CooldownOpened, FailureSample, HealthError, HealthKey, HealthReport, HealthStore,
     MinuteUsage, ProbeResult,
 };
+use litellm_ports::health_log::{CheckSource, HealthCheckEntry, HealthCheckLog};
 use litellm_ports::telemetry::ServiceMetrics;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
@@ -125,6 +126,7 @@ pub struct HealthView {
     notify_recovery: bool,
     feed: Option<AlertFeed>,
     window_counts: Mutex<WindowCounts>,
+    history: Option<(Arc<dyn HealthCheckLog>, litellm_domain::ids::InstanceId)>,
 }
 
 impl HealthView {
@@ -141,6 +143,45 @@ impl HealthView {
             notify_recovery: false,
             feed: None,
             window_counts: Mutex::new(HashMap::new()),
+            history: None,
+        }
+    }
+
+    /// Writes a `circuit` health check row for each breaker transition this instance performs
+    /// (`open` when a report opens a cooldown, `closed` when a probe it ran succeeded). Best
+    /// effort: a failed write is a WARN and never changes the breaker.
+    pub fn with_health_history(
+        mut self,
+        log: Arc<dyn HealthCheckLog>,
+        instance: litellm_domain::ids::InstanceId,
+    ) -> HealthView {
+        self.history = Some((log, instance));
+        self
+    }
+
+    /// Writes the `half_open` circuit row of a deployment whose probe right this instance took.
+    pub async fn record_half_open(&self, key: &HealthKey) {
+        self.record_circuit(key, "half_open").await;
+    }
+
+    async fn record_circuit(&self, key: &HealthKey, status: &str) {
+        let Some((log, instance)) = &self.history else {
+            return;
+        };
+        let entry = HealthCheckEntry {
+            deployment_id: key.deployment,
+            model_group_id: None,
+            checked_at: self.clock.now(),
+            source: CheckSource::Circuit,
+            status: status.to_owned(),
+            latency_ms: None,
+            error_class: None,
+            error_message: None,
+            checked_by: None,
+            instance_id: Some(*instance),
+        };
+        if let Err(error) = log.record(entry).await {
+            tracing::warn!(%error, deployment = %key.deployment, "a circuit transition row was not written");
         }
     }
 
@@ -455,11 +496,21 @@ impl HealthView {
         let span = tracing::info_span!("health.report", items = batch.len());
         match self.store.report(&batch).instrument(span).await {
             Ok(opened) => {
+                self.forget_changed(&batch);
                 if self.report_down.swap(false, Ordering::Relaxed) {
                     tracing::info!("health reports reach the store again");
                 }
                 if let Some(cooldowns) = &self.cooldowns {
                     opened.iter().for_each(|opened| cooldowns.opened(opened));
+                }
+                for opened in &opened {
+                    self.record_circuit(&opened.key, "open").await;
+                }
+                for report in batch
+                    .iter()
+                    .filter(|r| r.probe == Some(ProbeResult::Succeeded))
+                {
+                    self.record_circuit(&report.key, "closed").await;
                 }
                 if let Some(alerts) = &self.alerts {
                     for opened in &opened {
@@ -484,6 +535,21 @@ impl HealthView {
                     );
                 }
             }
+        }
+    }
+
+    /// Drops the cached state of every deployment this batch reported a failure or a probe
+    /// result for, so the instance that tripped or closed a breaker sees it on its next read
+    /// instead of after the 1 s refresh.
+    fn forget_changed(&self, batch: &[HealthReport]) {
+        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        for report in batch
+            .iter()
+            .filter(|r| !r.failures.is_empty() || r.probe.is_some())
+        {
+            cache.retain(|key, _| {
+                key.deployment != report.key.deployment || key.captured != report.key.captured
+            });
         }
     }
 

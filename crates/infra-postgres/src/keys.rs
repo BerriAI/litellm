@@ -11,7 +11,7 @@ use ipnet::IpNet;
 use jiff::Timestamp;
 use litellm_domain::authz::Role;
 use litellm_domain::authz::Target;
-use litellm_domain::ids::{ApiKeyId, EventId, OrgId, ServiceAccountId, TeamId, UserId};
+use litellm_domain::ids::{AgentId, ApiKeyId, EventId, OrgId, ServiceAccountId, TeamId, UserId};
 use litellm_domain::keys::{KeyTimes, lifecycle_due};
 use litellm_domain::state::api_key::{
     ApiKeyEvent, ApiKeyState, BlockReason, KeyCascade, transition,
@@ -20,7 +20,7 @@ use litellm_ports::idempotency::{IdemOutcome, IdempotencyKey};
 use litellm_ports::jobs::LeaderLease;
 use litellm_ports::keys::{
     DueKey, IssuedSecret, KeyError, KeyNetworkUse, KeyOwner, KeyRepo, KeyWrite, NewKey,
-    ServiceAccountInfo, StoredKey, TeamTags,
+    ReplaceScope, ServiceAccountInfo, StoredKey, TeamTags,
 };
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
@@ -447,7 +447,7 @@ async fn insert_successor(
                                end_user_sources, priority_class, kind,
                                origin, expires_at, predecessor_key_id, claim_expires_at,
                                rotation_interval_s, next_rotation_at, allowed_cidrs,
-                               allowed_routes)
+                               allowed_routes, agent_id, allowed_cache_controls)
          SELECT $1, lineage_root_id, org_id, team_id, project_id,
                 CASE WHEN $4::bigint IS NULL THEN 'pending_claim' ELSE 'active' END,
                 owner_user_id, owner_service_account_id, bound_role, name, $2, $3,
@@ -457,7 +457,7 @@ async fn insert_successor(
                 timestamptz 'epoch' + $5::bigint * interval '1 microsecond', rotation_interval_s,
                 timestamptz 'epoch' + $4::bigint * interval '1 microsecond'
                   + rotation_interval_s * interval '1 second',
-                allowed_cidrs, allowed_routes
+                allowed_cidrs, allowed_routes, agent_id, allowed_cache_controls
            FROM api_keys WHERE id = $6
          ON CONFLICT (predecessor_key_id) WHERE state = 'pending_claim' DO NOTHING
          RETURNING id",
@@ -547,6 +547,18 @@ impl KeyRepo for PgKeyRepo {
             allowed: r.allowed_tags.into_iter().collect(),
             registered: r.registered.into_iter().collect(),
         })
+    }
+
+    async fn agent_owner(&self, agent: AgentId) -> Result<Option<OrgId>, KeyError> {
+        let r = sqlx::query!(
+            "SELECT owner_org FROM agents WHERE id = $1 AND deleted_at IS NULL",
+            to_uuid(agent.ulid())
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(persistence)?
+        .ok_or(KeyError::NotFound)?;
+        Ok(r.owner_org.map(|o| OrgId::new(from_uuid(o))))
     }
 
     async fn service_account(&self, id: ServiceAccountId) -> Result<ServiceAccountInfo, KeyError> {
@@ -676,23 +688,29 @@ impl KeyRepo for PgKeyRepo {
         commit(tx).await
     }
 
-    async fn replace_playground(
+    async fn replace_session_key(
         &self,
         w: &KeyWrite,
         k: &NewKey,
         s: &IssuedSecret,
+        scope: ReplaceScope,
         next_write: &(dyn Fn() -> KeyWrite + Send + Sync),
     ) -> Result<Vec<ApiKeyId>, KeyError> {
         let KeyOwner::User(owner) = k.owner else {
             return Err(KeyError::Validation(
-                "a playground key belongs to a user".to_owned(),
+                "a session-issued key belongs to a user".to_owned(),
             ));
         };
         let mut tx = begin(&self.pool).await?;
-        // One issue per owner and team at a time: the second waits and then revokes the first's key.
+        // One issue per owner and name (and team, for `SameTeam`) at a time: the second waits and
+        // then revokes the first's key.
+        let lock = match scope {
+            ReplaceScope::SameTeam => format!("{}:{owner}:{}:{}", k.origin.name(), k.name, k.team),
+            ReplaceScope::AnyTeam => format!("{}:{owner}:{}", k.origin.name(), k.name),
+        };
         sqlx::query!(
             r#"SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0)) AS "locked""#,
-            format!("playground:{owner}:{}", k.team)
+            lock
         )
         .execute(&mut *tx)
         .await
@@ -701,13 +719,16 @@ impl KeyRepo for PgKeyRepo {
         insert_key(&mut tx, w, k, s).await?;
         let others = sqlx::query_scalar!(
             "SELECT id FROM api_keys
-              WHERE owner_user_id = $1 AND team_id = $2 AND origin = 'playground'
+              WHERE owner_user_id = $1 AND ($6 OR team_id = $2) AND origin = $4 AND name = $5
                 AND deleted_at IS NULL AND id <> $3
                 AND state IN ('active', 'rotating', 'blocked', 'pending_claim')
               ORDER BY id",
             to_uuid(owner.ulid()),
             to_uuid(k.team.ulid()),
-            to_uuid(k.id.ulid())
+            to_uuid(k.id.ulid()),
+            k.origin.name(),
+            k.name,
+            matches!(scope, ReplaceScope::AnyTeam)
         )
         .fetch_all(&mut *tx)
         .await
@@ -1067,14 +1088,15 @@ pub(crate) async fn insert_key(
                                    allowed_prompts, allowed_search_tools, policies, allowed_tags,
                                    default_tags,
                                    limit_policy, expires_at, rotation_interval_s,
-                                   next_rotation_at, allowed_cidrs, allowed_routes, kind, origin)
+                                   next_rotation_at, allowed_cidrs, allowed_routes, kind, origin, agent_id,
+                                   allowed_cache_controls)
              VALUES ($1, $1, $2, $3, $4, 'active', $5, $6, $7, $8, $9, $10,
                      timestamptz 'epoch' + $11::bigint * interval '1 microsecond',
                      $12, $13, $14, $23, $15, $16, $17, $18,
                      timestamptz 'epoch' + $19::bigint * interval '1 microsecond', $20,
                      timestamptz 'epoch' + $11::bigint * interval '1 microsecond'
                        + $20::bigint * interval '1 second',
-                     $21::text[]::cidr[], $22, $24, $25)",
+                     $21::text[]::cidr[], $22, $24, $25, $26, $27)",
         to_uuid(k.id.ulid()),
         p.org,
         p.team,
@@ -1099,7 +1121,9 @@ pub(crate) async fn insert_key(
         k.allowed_routes.as_deref(),
         &k.allowed_search_tools,
         k.kind.name(),
-        k.origin.name()
+        k.origin.name(),
+        k.agent.map(|a| to_uuid(a.ulid())),
+        k.allowed_cache_controls.as_deref()
     )
     .execute(&mut *tx)
     .await

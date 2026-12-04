@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO tool_call_rollups (day, mcp_server_id, tool_name, org_id, team_id, calls, errors, duration_ms_sum)\n               SELECT t.day::date, t.server::uuid, t.tool, NULLIF(t.org, '')::uuid, NULLIF(t.team, '')::uuid,\n                      t.calls, t.errors, t.duration\n                 FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::bigint[],\n                             $7::bigint[], $8::bigint[])\n                      AS t(day, server, tool, org, team, calls, errors, duration)\n               ON CONFLICT (day, mcp_server_id, tool_name, org_id, team_id)\n               DO UPDATE SET calls = tool_call_rollups.calls + EXCLUDED.calls,\n                             errors = tool_call_rollups.errors + EXCLUDED.errors,\n                             duration_ms_sum = tool_call_rollups.duration_ms_sum + EXCLUDED.duration_ms_sum",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "Int8Array",
+        "Int8Array",
+        "Int8Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "166ba00775ca6238eaa1f6db3735ec2b358ed3960fbea5009f7a3b82228d62c7"
+}

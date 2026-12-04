@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT allowed_passthrough_routes, denied_passthrough_routes FROM api_keys\n              WHERE id = $1 AND deleted_at IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "allowed_passthrough_routes",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 1,
+        "name": "denied_passthrough_routes",
+        "type_info": "TextArray"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true,
+      true
+    ]
+  },
+  "hash": "22dbbfe32a768b13ba355c91f0be3b15b748e4dd00e2b9bbefb96013f27f4d10"
+}

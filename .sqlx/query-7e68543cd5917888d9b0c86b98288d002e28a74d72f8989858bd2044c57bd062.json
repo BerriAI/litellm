@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT owner_org, allowed_provider, allowed_origins FROM credentials WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "owner_org",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "allowed_provider",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "allowed_origins",
+        "type_info": "TextArray"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "7e68543cd5917888d9b0c86b98288d002e28a74d72f8989858bd2044c57bd062"
+}

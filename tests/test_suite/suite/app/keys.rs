@@ -156,6 +156,7 @@ pub(super) fn request(team: TeamId, owner: OwnerRef) -> KeyRequest {
         rotation_interval: None,
         allowed_cidrs: None,
         allowed_routes: None,
+        allowed_cache_controls: None,
     }
 }
 
@@ -371,7 +372,7 @@ async fn create_returns_plaintext_once_and_persists_only_hash() {
         assert_eq!(row.scopes, vec!["inference".to_owned()]);
 
         let idem = sqlx::query!(
-            "SELECT principal_id, completed, resource_id, response IS NULL AS \"empty!\"
+            "SELECT principal_id, completed, resource_id, COALESCE(response->'body' = 'null'::jsonb, true) AS \"empty!\"
                FROM idempotency_keys"
         )
         .fetch_one(&fx.h.pool)
@@ -380,7 +381,7 @@ async fn create_returns_plaintext_once_and_persists_only_hash() {
         assert_eq!(idem.principal_id, format!("user:{}", fx.owner));
         assert!(idem.completed);
         assert_eq!(idem.resource_id, Some(issued.key.to_string()));
-        assert!(idem.empty);
+        assert!(idem.empty, "the record keeps the status only: the plaintext key is in no stored body");
 
         let kinds = sqlx::query_scalar!(
             "SELECT kind FROM event_outbox
@@ -733,7 +734,6 @@ async fn pending_claim_survives_restart_and_has_no_secret() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn claim_is_issued_at_most_once_and_never_persists_plaintext() {
     bounded(async {
         let fx = fixture("keys_claim_once").await;
@@ -1182,7 +1182,6 @@ async fn lifecycle_transitions_apply_only_when_due() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn issuing_racing_a_team_deletion_never_leaves_a_live_key() {
     bounded(async {
         let fx = fixture("keys_race_team_delete").await;
@@ -1747,6 +1746,104 @@ async fn lineage_limit_writes_serialize_on_the_root() {
         assert_eq!(
             (copy.hard_limit, copy.policy_version),
             (Some(Decimal::new(40, 2)), 3)
+        );
+    })
+    .await;
+}
+
+async fn stored_cache_controls(pool: &PgPool, key: ApiKeyId) -> Option<Vec<String>> {
+    sqlx::query_scalar!(
+        r#"SELECT allowed_cache_controls AS "controls?" FROM api_keys WHERE id = $1"#,
+        to_uuid(key.ulid())
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn cache_control_list_is_stored_with_the_key_and_kept_by_its_successor() {
+    bounded(async {
+        let fx = fixture("keys_cache_controls").await;
+        let listed = fx
+            .keys
+            .create(
+                &fx.member,
+                KeyRequest {
+                    allowed_cache_controls: Some(vec!["no-cache".to_owned(), "ttl".to_owned()]),
+                    ..fx.user_key(fx.owner)
+                },
+                "cc-1",
+                &body("cc"),
+            )
+            .await
+            .unwrap();
+        let plain = fx.issue("cc-2").await;
+        let expected = Some(vec!["no-cache".to_owned(), "ttl".to_owned()]);
+        assert_eq!(
+            stored_cache_controls(&fx.h.pool, listed.key).await,
+            expected
+        );
+        assert_eq!(stored_cache_controls(&fx.h.pool, plain.key).await, None);
+        let none_allowed = fx
+            .keys
+            .create(
+                &fx.member,
+                KeyRequest {
+                    allowed_cache_controls: Some(Vec::new()),
+                    ..fx.user_key(fx.owner)
+                },
+                "cc-3",
+                &body("cc3"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            stored_cache_controls(&fx.h.pool, none_allowed.key).await,
+            Some(Vec::new()),
+            "an empty list is kept as an empty list, not as no list"
+        );
+
+        let next = fx
+            .keys
+            .rotate(&fx.admin, listed.key, "cc-r", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(
+            stored_cache_controls(&fx.h.pool, next.key).await,
+            expected,
+            "a rotated key may not set controls its predecessor could not"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn cache_control_list_names_only_known_cache_controls() {
+    bounded(async {
+        let fx = fixture("keys_cache_controls_invalid").await;
+        for bad in ["namespace", "no_cache", "TTL", ""] {
+            let refused = fx
+                .keys
+                .create(
+                    &fx.member,
+                    KeyRequest {
+                        allowed_cache_controls: Some(vec!["ttl".to_owned(), bad.to_owned()]),
+                        ..fx.user_key(fx.owner)
+                    },
+                    "cc-bad",
+                    &body("cc"),
+                )
+                .await;
+            assert!(
+                matches!(refused, Err(KeyError::Validation(_))),
+                "`{bad}` is not a cache control: {refused:?}"
+            );
+        }
+        assert_eq!(
+            idempotency_rows(&fx.h.pool).await,
+            0,
+            "nothing was recorded"
         );
     })
     .await;

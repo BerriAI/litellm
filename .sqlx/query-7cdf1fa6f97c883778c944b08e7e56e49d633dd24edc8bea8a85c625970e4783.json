@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE credentials SET name = $3, version = version + 1, updated_at = now() WHERE id = $1 AND version = $2 AND owner_user_id IS NULL RETURNING owner_org, version",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "owner_org",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": [
+      true,
+      false
+    ]
+  },
+  "hash": "7cdf1fa6f97c883778c944b08e7e56e49d633dd24edc8bea8a85c625970e4783"
+}

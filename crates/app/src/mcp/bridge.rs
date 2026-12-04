@@ -94,7 +94,15 @@ fn scope_of(server_url: &str, gateway_base: &str) -> Option<RouteScope> {
     }
 }
 
-fn function_name_of(tool_name: &str) -> String {
+/// The route scope a request `tools` entry names, when it is an MCP entry for this gateway.
+pub fn gateway_scope(spec: &Value, gateway_base: &str) -> Option<RouteScope> {
+    (spec.get("type").and_then(Value::as_str) == Some("mcp"))
+        .then(|| spec.get("server_url").and_then(Value::as_str))
+        .flatten()
+        .and_then(|url| scope_of(url, gateway_base))
+}
+
+pub(crate) fn function_name_of(tool_name: &str) -> String {
     tool_name
         .chars()
         .map(|c| {
@@ -140,11 +148,7 @@ pub async fn expand<C: ToolCatalog>(
     let mut expanded = Expanded::default();
     let mut names: BTreeMap<String, (McpServerId, String)> = BTreeMap::new();
     for spec in request_tools {
-        let scope = (spec.get("type").and_then(Value::as_str) == Some("mcp"))
-            .then(|| spec.get("server_url").and_then(Value::as_str))
-            .flatten()
-            .and_then(|url| scope_of(url, gateway_base));
-        let Some(scope) = scope else {
+        let Some(scope) = gateway_scope(spec, gateway_base) else {
             expanded.passthrough.push(spec.clone());
             continue;
         };
@@ -332,12 +336,15 @@ fn failure_text(error: &McpCallError) -> String {
         McpCallError::Cancelled => "error: cancelled".to_owned(),
         McpCallError::InvalidParams(_) => "error: the arguments are not allowed".to_owned(),
         McpCallError::Admission(_) => "error: the call was not admitted".to_owned(),
+        McpCallError::PolicyDenied | McpCallError::ApprovalRequired => {
+            "error: the tool is not allowed".to_owned()
+        }
         McpCallError::Unauthorized { .. } | McpCallError::SetupRequired { .. } => {
             "error: the tool needs authorization".to_owned()
         }
-        McpCallError::ServerUnavailable(_) | McpCallError::Internal => {
-            "error: the tool is unavailable".to_owned()
-        }
+        McpCallError::ServerUnavailable(_)
+        | McpCallError::PolicyUnavailable
+        | McpCallError::Internal => "error: the tool is unavailable".to_owned(),
     }
 }
 
@@ -372,6 +379,7 @@ async fn run_call<I: ToolInvoker>(
         meta: None,
         source: CallSource::Bridge,
         tags: Vec::new(),
+        resume: None,
         end_user: no_identities(),
     };
     match invoker
@@ -391,9 +399,87 @@ pub async fn run_loop<M: RoundModel, I: ToolInvoker>(
     invoker: &I,
     principal: &McpPrincipal,
     expanded: &Expanded,
+    messages: Vec<Value>,
+    config: LoopConfig,
+    cancel: &CancellationToken,
+) -> LoopOutcome {
+    run_loop_observed(
+        model,
+        invoker,
+        principal,
+        expanded,
+        messages,
+        config,
+        cancel,
+        &mut |_| {},
+    )
+    .await
+}
+
+/// What the loop did between two model rounds, for a client that is streamed the loop.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LoopEvent {
+    ToolCall {
+        round: u32,
+        call_id: String,
+        name: String,
+        arguments: String,
+        /// The arguments were left out: the request's guardrails cannot judge them.
+        withheld: bool,
+    },
+    ToolResult {
+        round: u32,
+        call_id: String,
+        name: String,
+        content: String,
+        /// The content was left out: the request's guardrails cannot judge it.
+        withheld: bool,
+    },
+}
+
+impl LoopEvent {
+    /// The event with what the model wrote or a tool returned taken out.
+    pub fn withheld(self) -> LoopEvent {
+        match self {
+            LoopEvent::ToolCall {
+                round,
+                call_id,
+                name,
+                ..
+            } => LoopEvent::ToolCall {
+                round,
+                call_id,
+                name,
+                arguments: String::new(),
+                withheld: true,
+            },
+            LoopEvent::ToolResult {
+                round,
+                call_id,
+                name,
+                ..
+            } => LoopEvent::ToolResult {
+                round,
+                call_id,
+                name,
+                content: String::new(),
+                withheld: true,
+            },
+        }
+    }
+}
+
+/// [`run_loop`] that reports every tool call and its result as it happens.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_loop_observed<M: RoundModel, I: ToolInvoker>(
+    model: &M,
+    invoker: &I,
+    principal: &McpPrincipal,
+    expanded: &Expanded,
     mut messages: Vec<Value>,
     config: LoopConfig,
     cancel: &CancellationToken,
+    observe: &mut (dyn FnMut(LoopEvent) + Send),
 ) -> LoopOutcome {
     let tools = expanded.model_tools();
     let mut rounds: Vec<RoundRecord> = Vec::new();
@@ -442,10 +528,24 @@ pub async fn run_loop<M: RoundModel, I: ToolInvoker>(
             return finished(messages, rounds, usage, StopReason::ClientAction);
         }
         for (call, tool) in calls.iter().zip(&executable) {
+            observe(LoopEvent::ToolCall {
+                round,
+                call_id: call.id.clone(),
+                name: call.name.clone(),
+                arguments: call.arguments.clone(),
+                withheld: false,
+            });
             let (content, cancelled) = match tool {
                 Some(tool) => run_call(invoker, principal, tool, call, cancel).await,
                 None => ("error: unknown tool".to_owned(), false),
             };
+            observe(LoopEvent::ToolResult {
+                round,
+                call_id: call.id.clone(),
+                name: call.name.clone(),
+                content: content.clone(),
+                withheld: false,
+            });
             messages.push(tool_message(&call.id, content));
             if cancelled {
                 return finished(messages, rounds, usage, StopReason::Cancelled);

@@ -377,3 +377,252 @@ async fn bulk_update_applies_each_item_alone_and_a_retry_cannot_apply_twice() {
         .await;
     assert_eq!(mismatch.status(), StatusCode::UNPROCESSABLE_ENTITY);
 }
+
+/// The passthrough route ACL is a licensed feature: without the license a first or wider list is
+/// refused, narrowing it and clearing it back to the default pass, and each write is audited.
+#[tokio::test]
+async fn key_route_acl_write_is_gated_narrowing_allowed() {
+    let rig = AdminRig::new("keys_route_acl").await;
+    let alice = member(&rig, "alice@example.test").await;
+    let (_, made) = create(&rig, &alice, "acl-1", &create_body(rig.base.team)).await;
+    let id = made["key_id"].as_str().unwrap().to_owned();
+    let patch = |version: u64, body: Value| {
+        alice
+            .browser
+            .write(Method::PATCH, &format!("/admin/v1/keys/{id}"))
+            .header("if-match", &format!("\"{version}\""))
+            .json(&body)
+    };
+    // No license: a first list is refused and nothing is stored.
+    let (status, body) = send(
+        &rig,
+        patch(1, json!({"allowed_passthrough_routes": ["/a", "/b"]})),
+    )
+    .await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::FORBIDDEN, "license_required")
+    );
+    let (status, _) = send(&rig, patch(1, json!({"denied_passthrough_routes": ["/x"]}))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let stored = sqlx::query_scalar!(
+        "SELECT allowed_passthrough_routes FROM api_keys WHERE id = $1",
+        to_uuid(id.parse::<litellm_domain::ids::ApiKeyId>().unwrap().ulid())
+    )
+    .fetch_one(&rig.base.pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, None);
+    // A list stored while a license was in force: widening is refused, narrowing and clearing pass.
+    sqlx::query!(
+        "UPDATE api_keys SET allowed_passthrough_routes = '{/a,/b}'::text[] WHERE id = $1",
+        to_uuid(id.parse::<litellm_domain::ids::ApiKeyId>().unwrap().ulid())
+    )
+    .execute(&rig.base.pool)
+    .await
+    .unwrap();
+    let (status, _) = send(
+        &rig,
+        patch(1, json!({"allowed_passthrough_routes": ["/a", "/b", "/c"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, narrowed) = send(
+        &rig,
+        patch(1, json!({"allowed_passthrough_routes": ["/a"]})),
+    )
+    .await;
+    assert_eq!(
+        (status, narrowed["version"].clone()),
+        (StatusCode::OK, json!(2))
+    );
+    let (status, cleared) = send(&rig, patch(2, json!({"allowed_passthrough_routes": null}))).await;
+    assert_eq!(
+        (status, cleared["version"].clone()),
+        (StatusCode::OK, json!(3))
+    );
+    let stored = sqlx::query_scalar!(
+        "SELECT allowed_passthrough_routes FROM api_keys WHERE id = $1",
+        to_uuid(id.parse::<litellm_domain::ids::ApiKeyId>().unwrap().ulid())
+    )
+    .fetch_one(&rig.base.pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, None, "cleared back to the default");
+    // With the license a first list is accepted.
+    rig.base.grant(&["passthrough_route_acl"]).await;
+    let (status, set) = send(
+        &rig,
+        patch(3, json!({"allowed_passthrough_routes": ["/a", "/b"]})),
+    )
+    .await;
+    assert_eq!((status, set["version"].clone()), (StatusCode::OK, json!(4)));
+}
+
+async fn send(rig: &AdminRig, req: super::Req) -> (StatusCode, Value) {
+    let resp = req.send(&rig.app).await;
+    let status = resp.status();
+    (status, body_json(resp).await)
+}
+
+#[tokio::test]
+async fn team_filter_narrows_the_key_list_and_never_widens_the_visible_scope() {
+    let rig = AdminRig::new("keys_list_team_filter").await;
+    let alice = member(&rig, "alice@example.test").await;
+    create(&rig, &alice, "a-1", &create_body(rig.base.team)).await;
+    let team = rig.base.team;
+    let (status, of_team) = get_json(
+        &rig,
+        &alice.browser,
+        &format!("/admin/v1/keys?team_id={team}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(of_team["items"].as_array().unwrap().len(), 1, "{of_team}");
+    let other = litellm_domain::ids::TeamId::new(ulid::Ulid::new());
+    let (_, elsewhere) = get_json(
+        &rig,
+        &alice.browser,
+        &format!("/admin/v1/keys?team_id={other}"),
+    )
+    .await;
+    assert!(
+        elsewhere["items"].as_array().unwrap().is_empty(),
+        "{elsewhere}"
+    );
+    let (status, bad) = get_json(&rig, &alice.browser, "/admin/v1/keys?team_id=nope").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+}
+
+#[tokio::test]
+async fn opting_a_key_out_of_global_guardrails_needs_an_organization_admin() {
+    let rig = AdminRig::new("keys_guardrail_opt_out").await;
+    let alice = member(&rig, "alice@example.test").await;
+    let (_, made) = create(&rig, &alice, "a-1", &create_body(rig.base.team)).await;
+    let id = made["key_id"].as_str().unwrap().to_owned();
+    let uuid = to_uuid(id.parse::<litellm_domain::ids::ApiKeyId>().unwrap().ulid());
+    let flag = || async {
+        sqlx::query_scalar!(
+            r#"SELECT disable_global_guardrails AS "d!" FROM api_keys WHERE id = $1"#,
+            uuid
+        )
+        .fetch_one(&rig.base.pool)
+        .await
+        .unwrap()
+    };
+    assert!(!flag().await, "a new key opts out of nothing");
+    let owner = alice
+        .browser
+        .write(Method::PATCH, &format!("/admin/v1/keys/{id}"))
+        .header("if-match", "\"1\"")
+        .json(&json!({"disable_global_guardrails": true}))
+        .send(&rig.app)
+        .await;
+    assert_eq!(
+        owner.status(),
+        StatusCode::FORBIDDEN,
+        "the key's owner may not remove the global guardrails from it"
+    );
+    assert!(!flag().await);
+    let admin = rig.browser_with("org-admin@example.test", None, true).await;
+    let done = admin
+        .write(Method::PATCH, &format!("/admin/v1/keys/{id}"))
+        .header("if-match", "\"1\"")
+        .json(&json!({"disable_global_guardrails": true}))
+        .send(&rig.app)
+        .await;
+    assert_eq!(done.status(), StatusCode::OK);
+    assert!(flag().await);
+    let shown = admin
+        .get(&format!("/admin/v1/keys/{id}"))
+        .send(&rig.app)
+        .await;
+    assert_eq!(body_json(shown).await["disable_global_guardrails"], true);
+}
+
+#[tokio::test]
+async fn allowed_agents_are_written_read_back_cleared_and_refuse_another_organizations_agent() {
+    let rig = AdminRig::new("keys_allowed_agents").await;
+    let alice = member(&rig, "alice@example.test").await;
+    let (_, made) = create(&rig, &alice, "a-1", &create_body(rig.base.team)).await;
+    let id = made["key_id"].as_str().unwrap().to_owned();
+    let other_org = rig
+        .base
+        .tenancy
+        .create_org(
+            &rig.base.root,
+            litellm_ports::tenancy::NewOrg {
+                name: "other-org".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let agent = |owner: Option<litellm_domain::ids::OrgId>, name: &'static str| {
+        let pool = rig.base.pool.clone();
+        async move {
+            let agent = ulid::Ulid::new();
+            sqlx::query!(
+                "INSERT INTO agents (id, owner_org, name, card, card_version, backend_kind)
+                 VALUES ($1, $2, $3, '{}'::jsonb, '0.3', 'a2a')",
+                to_uuid(agent),
+                owner.map(|org| to_uuid(org.ulid())),
+                name
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            agent.to_string()
+        }
+    };
+    let own = agent(Some(rig.base.org), "own").await;
+    let foreign = agent(Some(other_org), "foreign").await;
+    let patch = |version: &str, body: Value| {
+        alice
+            .browser
+            .write(Method::PATCH, &format!("/admin/v1/keys/{id}"))
+            .header("if-match", version)
+            .json(&body)
+    };
+    let read = || async {
+        let (status, got) = get_json(&rig, &alice.browser, &format!("/admin/v1/keys/{id}")).await;
+        assert_eq!(status, StatusCode::OK);
+        got
+    };
+    assert_eq!(read().await["allowed_agents"], Value::Null);
+
+    let refused = patch("\"1\"", json!({"allowed_agents": [foreign]}))
+        .send(&rig.app)
+        .await;
+    // A well-formed id of an agent the key may not reach is a validation failure (422); only an
+    // unparseable id is a bad request.
+    assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let malformed = patch("\"1\"", json!({"allowed_agents": ["not-an-agent"]}))
+        .send(&rig.app)
+        .await;
+    assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        read().await["version"],
+        1,
+        "a refused write changes nothing"
+    );
+
+    let set = patch("\"1\"", json!({"allowed_agents": [own]}))
+        .send(&rig.app)
+        .await;
+    assert_eq!(set.status(), StatusCode::OK);
+    assert_eq!(read().await["allowed_agents"], json!([own]));
+
+    let cleared = patch("\"2\"", json!({"allowed_agents": null}))
+        .send(&rig.app)
+        .await;
+    assert_eq!(cleared.status(), StatusCode::OK);
+    assert_eq!(read().await["allowed_agents"], Value::Null);
+
+    let audited = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM audit_log WHERE action = 'key.update'"#
+    )
+    .fetch_one(&rig.base.pool)
+    .await
+    .unwrap();
+    assert_eq!(audited, 2);
+}

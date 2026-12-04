@@ -3,24 +3,65 @@
 //! and Redis, driven in process through `tower::ServiceExt::oneshot`.
 
 mod admin_agents;
+mod admin_audit;
+mod admin_billing_import;
+mod admin_billing_ops;
+mod admin_branch_dependent_routes;
 mod admin_budgets;
+mod admin_claude_code_plugin_read;
+mod admin_cli_login_keys;
+mod admin_collab;
+mod admin_collab_accounts;
+mod admin_collab_agents;
+mod admin_collab_mcp;
+mod admin_collab_remote;
+mod admin_collab_resources;
+mod admin_conventions;
 mod admin_diagnostics;
+mod admin_gateway_tokens;
+mod admin_health;
 mod admin_identity;
 mod admin_invitations;
 mod admin_keys;
-mod admin_mcp_stdio;
-mod admin_playground;
+mod admin_legacy_login_license;
+mod admin_legacy_management_routes;
 pub(crate) mod admin_license;
+mod admin_mcp_stdio;
+mod admin_me;
+mod admin_models;
+mod admin_ops;
+mod admin_parity;
+mod admin_passthrough;
+mod admin_platform_resources;
+mod admin_playground;
 mod admin_policies;
-mod admin_settings;
+mod admin_policy_templates;
+mod admin_pricing;
 mod admin_prompts;
+mod admin_provider_budget_routes;
+mod admin_request_logs;
+mod admin_routing_subscriptions;
+mod admin_samples;
 mod admin_sandbox;
-mod admin_search_tools;
 mod admin_scim;
+mod admin_search_tools;
+mod admin_settings;
+mod admin_settings_legacy_equivalents;
+mod admin_spend;
+mod admin_spend_exports;
+mod admin_spend_legacy_routes;
+mod admin_system_dependencies;
 mod admin_teams;
+mod admin_tenancy;
+mod admin_tenancy_objects;
+mod admin_throttle;
+mod admin_ui_plugins;
+mod admin_workflows_compliance;
 mod auth_v1;
 mod extract;
 mod onboarding;
+mod public_catalog;
+mod public_model_hub;
 mod scim;
 
 use std::net::SocketAddr;
@@ -215,6 +256,8 @@ impl Base {
                 NewTeam {
                     org,
                     name: "core".to_owned(),
+                    limit_policy: None,
+                    allowed_models: None,
                 },
             )
             .await
@@ -229,6 +272,7 @@ impl Base {
             RedisSessionStore::new(client.clone(), KeySpace::new(redis.prefix())),
             directory.clone(),
             SystemClock,
+            Arc::new(litellm_infra_postgres::audit::PgAuditSink::new(&pools)),
         ));
         Base {
             _db: db,
@@ -270,7 +314,7 @@ impl Base {
         let (mut settings, version) = self.identity.get_auth_settings().await.unwrap();
         settings.login_throttle.max_failures = max_failures;
         self.identity
-            .update_auth_settings(&audit(), version, &settings)
+            .update_auth_settings(&audit(), version, &settings, false)
             .await
             .unwrap();
         self.directory.reload().await.unwrap();
@@ -609,6 +653,16 @@ pub(super) async fn body_bytes(resp: Response) -> Vec<u8> {
 
 pub(super) async fn body_json(resp: Response) -> Value {
     serde_json::from_slice(&body_bytes(resp).await).unwrap()
+}
+
+/// The JSON of a reply, `null` when the reply has no body (a 204, a 405).
+pub(super) async fn body_json_or_null(resp: Response) -> Value {
+    let bytes = body_bytes(resp).await;
+    if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    }
 }
 
 pub(super) fn ctx() -> litellm_app::auth::RequestContext {

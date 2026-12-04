@@ -15,13 +15,16 @@ use litellm_domain::mcp::session::UpstreamRef;
 use litellm_domain::sandbox::spec::{InstanceKey, env_fingerprint};
 use litellm_ports::mcp::{
     CallContext, ConnectError, ItemPage, ResolvedCredential, SessionEndHook, StdioInputError,
-    StdioInputs, StdioLaunch, ToolPage, UpstreamClient, UpstreamConnector, UpstreamError,
+    StdioInputs, StdioLaunch, ToolPage, ToolResume, UpstreamClient, UpstreamConnector,
+    UpstreamError,
 };
 use litellm_ports::sandbox::{
     BridgeTransport, EnsureRequest, EnvelopeSealer, Purpose, RunnerError, SandboxRunner,
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
+
+use crate::connector::with_resume;
 
 const CLIENT_NAME: &str = "litellm-gateway";
 const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -241,17 +244,29 @@ where
 pub struct RoutedConnector<H> {
     remote: H,
     stdio: Option<Arc<dyn UpstreamConnector>>,
+    openapi: Option<Arc<dyn UpstreamConnector>>,
 }
 
 impl<H: UpstreamConnector> RoutedConnector<H> {
     pub fn new(remote: H, stdio: Option<Arc<dyn UpstreamConnector>>) -> RoutedConnector<H> {
-        RoutedConnector { remote, stdio }
+        RoutedConnector {
+            remote,
+            stdio,
+            openapi: None,
+        }
+    }
+
+    /// Serves spec-backed servers with `openapi`; without it they are unavailable.
+    pub fn with_openapi(mut self, openapi: Arc<dyn UpstreamConnector>) -> RoutedConnector<H> {
+        self.openapi = Some(openapi);
+        self
     }
 
     pub fn transport_available(&self, server: &McpServerDef) -> bool {
         match server.transport {
             UpstreamTransport::Stdio => self.stdio.is_some(),
-            UpstreamTransport::Http | UpstreamTransport::Sse | UpstreamTransport::Openapi => true,
+            UpstreamTransport::Openapi => self.openapi.is_some(),
+            UpstreamTransport::Http | UpstreamTransport::Sse => true,
         }
     }
 }
@@ -264,10 +279,16 @@ impl<H: UpstreamConnector> UpstreamConnector for RoutedConnector<H> {
         session: Option<&'a UpstreamRef>,
         ctx: &'a CallContext,
     ) -> BoxFuture<'a, Result<Arc<dyn UpstreamClient>, ConnectError>> {
-        match (server.transport, &self.stdio) {
-            (UpstreamTransport::Stdio, Some(stdio)) => stdio.connect(server, cred, session, ctx),
-            (UpstreamTransport::Stdio, None) => {
+        match (server.transport, &self.stdio, &self.openapi) {
+            (UpstreamTransport::Stdio, Some(stdio), _) => stdio.connect(server, cred, session, ctx),
+            (UpstreamTransport::Stdio, None, _) => {
                 Box::pin(async { Err(ConnectError::RunnerUnavailable) })
+            }
+            (UpstreamTransport::Openapi, _, Some(openapi)) => {
+                openapi.connect(server, cred, session, ctx)
+            }
+            (UpstreamTransport::Openapi, _, None) => {
+                Box::pin(async { Err(ConnectError::Unavailable) })
             }
             _ => self.remote.connect(server, cred, session, ctx),
         }
@@ -396,17 +417,6 @@ fn named(name: &str, arguments: Option<Value>) -> Value {
     }
 }
 
-fn tool_of(value: &Value) -> Option<ToolDef> {
-    Some(ToolDef {
-        name: value.get("name")?.as_str()?.to_owned(),
-        description: value
-            .get("description")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        input_schema: value.get("inputSchema").cloned().unwrap_or(Value::Null),
-    })
-}
-
 fn arguments_object(arguments: Option<Value>) -> Result<Option<Value>, UpstreamError> {
     match arguments {
         None => Ok(None),
@@ -434,7 +444,7 @@ impl<R: BridgeTransport + 'static> UpstreamClient for StdioClient<R> {
             Ok(ToolPage {
                 tools: items_of(&value, "tools")
                     .iter()
-                    .filter_map(tool_of)
+                    .filter_map(ToolDef::from_wire)
                     .collect(),
                 next_cursor: next_cursor(&value),
             })
@@ -445,10 +455,11 @@ impl<R: BridgeTransport + 'static> UpstreamClient for StdioClient<R> {
         &'a self,
         name: &'a str,
         arguments: Option<Value>,
+        resume: Option<&'a ToolResume>,
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<Value, UpstreamError>> {
         Box::pin(async move {
-            let params = named(name, arguments_object(arguments)?);
+            let params = with_resume(named(name, arguments_object(arguments)?), resume);
             self.rpc("tools/call", params, cancel).await
         })
     }

@@ -55,6 +55,17 @@ fn rebased(base: &Url, suffix: &str) -> Url {
     url
 }
 
+/// The base of a deployment for a provider that serves one fixed path (`exact`, `/v1/systemone`): the
+/// deployment base without a trailing `/v1` (read as the server root) followed by that path, so the
+/// request reaches `{base}/v1/systemone` however the base is written.
+fn rooted(base: &Url, exact: &str) -> Url {
+    let mut url = base.clone();
+    let held = base.path().trim_end_matches('/');
+    let root = held.strip_suffix("/v1").unwrap_or(held);
+    url.set_path(&format!("{root}{exact}"));
+    url
+}
+
 impl PassthroughService {
     /// The largest request body a provider passthrough reads.
     pub fn provider_body_limit(&self) -> usize {
@@ -137,7 +148,10 @@ impl PassthroughService {
                 None => PassthroughRoute::configured(prefix, methods(handler), true),
             }
             .map_err(|_| AppError::Internal("the provider route is not valid"))?,
-            base: rebased(base, suffix),
+            base: match exact_path(handler) {
+                Some(exact) => rooted(base, exact),
+                None => rebased(base, suffix),
+            },
             credential: Some(credential),
             auth: super::EndpointAuth::Required,
             cost: FlatCost {

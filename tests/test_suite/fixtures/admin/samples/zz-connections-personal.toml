@@ -1,0 +1,34 @@
+# Personal provider connections (design §8.11.4, §8.23): a user connects its own account of a
+# per-user OAuth credential through a device flow, and disconnects it. The runner's default caller
+# is the user; the step that starts the flow names its seed `personal_connection`, which makes the
+# credential the rig's device flow grants and the team membership that seals the token, and
+# defines `${pc_credential_id}` and `${pc_user}`. Starting a flow stores nothing durable (the flow
+# handle is the sealed state) and writes one audit row naming the credential (user ruling
+# 2026-12-04); connecting and disconnecting each write one row naming the credential, in the
+# transaction that changes the connection. The file sorts
+# before the key-encryption-key rotation, which stays requested for the rest of the run.
+
+[[step]]
+method = "POST"
+path = "/admin/v1/me/provider-connections/github-copilot/start"
+seed = "personal_connection"
+body = {}
+status = 200
+audit_rows = 1
+audit = { action = "provider_connection.start", target_kind = "provider_connection", target_id = "${pc_credential_id}", actor_kind = "user", actor_id = "${pc_user}" }
+capture = { pc_flow_handle = "flow_handle" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/me/provider-connections/github-copilot/poll"
+body = { flow_handle = "${pc_flow_handle}" }
+status = 200
+audit_rows = 1
+audit = { action = "provider_connection.connected", target_kind = "provider_connection", target_id = "${pc_credential_id}", actor_kind = "user", actor_id = "${pc_user}" }
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/me/provider-connections/github-copilot"
+status = 204
+audit_rows = 1
+audit = { action = "provider_connection.disconnected", target_kind = "provider_connection", target_id = "${pc_credential_id}", actor_kind = "user", actor_id = "${pc_user}" }

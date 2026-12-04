@@ -3,6 +3,7 @@
 //! retry, fallback, deadline, all-unavailable and streaming commit-point rules.
 
 pub mod affinity;
+pub mod budget_window;
 pub mod commit;
 pub mod continuation;
 pub mod continuity;
@@ -10,10 +11,13 @@ pub mod cooldown;
 pub mod error_class;
 pub mod fallback;
 pub mod health;
+pub mod lar1;
 pub mod policy;
+pub mod priority_queue;
 pub mod retry;
 pub mod select;
 pub mod strategy;
+pub mod tag_filter;
 pub mod timeouts;
 pub mod unavailable;
 

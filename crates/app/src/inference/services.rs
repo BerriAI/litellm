@@ -31,8 +31,8 @@ use super::InferenceConfig;
 use super::attached::AttachedRuntime;
 use super::prompt::PromptExpander;
 use crate::admission::{
-    AdmissionFailure, AdmissionService, AdmissionShape, CallPlan, NotArmed, SessionLimits,
-    SettleError, Ticket,
+    AdmissionFailure, AdmissionService, AdmissionShape, CallPlan, JobBudget, NotArmed,
+    SessionLimits, SettleError, Ticket,
 };
 use crate::auth::Principal;
 use crate::cache::{
@@ -49,6 +49,7 @@ use crate::resources::ManagedResourceService;
 use crate::responses::ResponsesService;
 use crate::router::Router;
 use crate::session_summary::SessionSummaries;
+use litellm_ports::integration::RequestEndWriter;
 
 /// Public tokenizers by `Capabilities::tokenizer` name.
 pub type Tokenizers = BTreeMap<&'static str, Arc<dyn Tokenizer>>;
@@ -104,6 +105,14 @@ pub trait CallAdmission: Send + Sync {
         shape: AdmissionShape,
         plan: CallPlan,
         session: &'a SessionLimits,
+    ) -> BoxFuture<'a, Result<Ticket, AdmissionFailure>>;
+
+    fn admit_job<'a>(
+        &'a self,
+        p: &'a Principal,
+        shape: AdmissionShape,
+        plan: CallPlan,
+        job: &'a JobBudget,
     ) -> BoxFuture<'a, Result<Ticket, AdmissionFailure>>;
 
     fn dispatch<'a>(
@@ -228,6 +237,16 @@ where
         Box::pin(AdmissionService::admit_session(
             self, p, shape, plan, session,
         ))
+    }
+
+    fn admit_job<'a>(
+        &'a self,
+        p: &'a Principal,
+        shape: AdmissionShape,
+        plan: CallPlan,
+        job: &'a JobBudget,
+    ) -> BoxFuture<'a, Result<Ticket, AdmissionFailure>> {
+        Box::pin(AdmissionService::admit_job(self, p, shape, plan, job))
     }
 
     fn dispatch<'a>(
@@ -399,6 +418,8 @@ pub struct PipelineServices<A: ApiAuthentication> {
     pub admission: Arc<dyn CallAdmission>,
     pub router: Arc<Router>,
     pub cache: Arc<dyn CallCache>,
+    /// The semantic layer behind the exact cache (§8.5): what answers a near-identical question.
+    pub semantic: Arc<dyn crate::cache::semantic::SemanticLayer>,
     pub plugins: Arc<[PluginBinding]>,
     /// The guardrails of each request, appended to `plugins` when the request is frozen (D8).
     pub guardrails: Arc<dyn GuardrailBinder>,
@@ -414,6 +435,8 @@ pub struct PipelineServices<A: ApiAuthentication> {
     pub sealer: Arc<dyn ProvenanceSealer>,
     pub metrics: Arc<dyn Metrics>,
     pub service_metrics: Arc<dyn ServiceMetrics>,
+    /// Records the end of a request whose attempts all failed upstream (design §8.19.4).
+    pub request_end: Arc<dyn RequestEndWriter>,
     pub clock: Arc<dyn Clock>,
     pub ids: Arc<dyn IdGen>,
     pub rng: Arc<dyn RandomDraw>,
@@ -435,6 +458,13 @@ pub struct PipelineServices<A: ApiAuthentication> {
     /// left), so that shutdown can wait for them.
     pub tasks: TaskTracker,
     pub sessions: Arc<SessionSummaries>,
+    /// Records the prompt-cache prefix a completed Anthropic call proved (§8.23); `None` without
+    /// a key for the fingerprints.
+    pub prompt_cache: Option<Arc<super::PromptCacheObservations>>,
+    /// Step 0: picks the group a smart router group routes to (§8.24.1).
+    pub smart: Arc<dyn crate::router::smart::hook::SmartRouting>,
+    /// Stages the replay body of a call of a shadowed target (§8.24.7).
+    pub shadow: Arc<dyn crate::router::smart::shadow_stage::ShadowStaging>,
 }
 
 /// A cache whose lookup ends after `lookup_timeout`: a slow store is a miss (`StoreUnavailable`),
@@ -498,20 +528,22 @@ impl<C: CallCache> CallCache for BoundedCache<C> {
     }
 }
 
-/// The capabilities every principal holds, from the platform's table until RBAC supplies them
-/// per key and team (§6.2): a capability the table lacks is refused (fail closed).
+/// The capabilities of a principal (§6.2, design §8.12): the platform table (`[inference]
+/// capabilities`) is the base every principal holds. Capabilities per key and per team enter through
+/// `domain::permissions::effective_capabilities` once their storage is decided (plan OD-17); until
+/// then a capability the table lacks is refused (fail closed).
 #[derive(Debug, Clone, Default)]
-pub struct PlatformCapabilities {
+pub struct RbacCapabilities {
     granted: BTreeSet<Capability>,
 }
 
-impl PlatformCapabilities {
-    pub fn new(granted: BTreeSet<Capability>) -> PlatformCapabilities {
-        PlatformCapabilities { granted }
+impl RbacCapabilities {
+    pub fn new(granted: BTreeSet<Capability>) -> RbacCapabilities {
+        RbacCapabilities { granted }
     }
 }
 
-impl CapabilitySource for PlatformCapabilities {
+impl CapabilitySource for RbacCapabilities {
     fn capabilities(&self, _: &Principal) -> BTreeSet<Capability> {
         self.granted.clone()
     }

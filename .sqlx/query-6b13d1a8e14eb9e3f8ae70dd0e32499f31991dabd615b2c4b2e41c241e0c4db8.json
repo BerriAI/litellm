@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO mcp_oauth_clients\n           (id, server_id, issuer, client_id, credential_id, redirect_uris, expires_at,\n            token_endpoint_auth_method)\n         VALUES ($1, $2, $3, $4, $5, $6, to_timestamp($7::bigint::double precision / 1000000.0), $8)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Uuid",
+        "TextArray",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6b13d1a8e14eb9e3f8ae70dd0e32499f31991dabd615b2c4b2e41c241e0c4db8"
+}

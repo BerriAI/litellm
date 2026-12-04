@@ -37,8 +37,15 @@ pub enum BlobError {
 
 /// Why bytes could not be sealed or opened. Carries nothing about the data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("the sealing failed")]
-pub struct SealFailure;
+pub enum SealFailure {
+    /// The team's data key is not wrapped by the active KEK (a rotation is in progress, or the
+    /// snapshot knows no active KEK yet); nothing was written and a retry after the snapshot
+    /// reloads succeeds.
+    #[error("the data key is not wrapped by the active kek")]
+    StaleKek,
+    #[error("the sealing failed")]
+    Failed,
+}
 
 /// Seals and opens bytes under a team's data key; `aad` is authenticated, not stored.
 pub trait ChunkSealer: Send + Sync {

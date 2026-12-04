@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO audit_log (id, actor_kind, actor_id, action, target_kind, target_id, details)\n                 VALUES ($1, 'user', $2, 'restore_gate.response_deleted', 'response', $3, '{}')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "71ceed5048d79d078c31f37628b7df011c04af2a97e1981127ea5f6ef7bf77fb"
+}

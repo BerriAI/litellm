@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE api_keys SET allowed_models = ARRAY['router-a'] WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d3cc6a254a40afaba78c0c94bf9cdbfe89d03d82ea3c67b11eb7076a8ad120d2"
+}

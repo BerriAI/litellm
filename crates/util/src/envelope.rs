@@ -12,10 +12,10 @@ use rsa::{Oaep, RsaPrivateKey, RsaPublicKey};
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
+use crate::jws::MIN_RSA_BITS;
 use crate::secret::SecretValue;
 
 pub const MAX_ENVELOPE_BYTES: usize = 256 * 1024;
-const MIN_RSA_BITS: usize = 2048;
 const NONCE_LEN: usize = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]

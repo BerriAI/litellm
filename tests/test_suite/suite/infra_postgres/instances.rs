@@ -100,7 +100,6 @@ fn heartbeat() -> InstanceHeartbeat {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn heartbeat_round_trips_timestamps_and_revisions() {
     bounded(async {
         let h = harness("instances_round_trip").await;
@@ -167,7 +166,6 @@ async fn heartbeat_round_trips_timestamps_and_revisions() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn heartbeat_cleanup_deletes_only_expired() {
     bounded(async {
         let h = harness("instances_cleanup").await;
@@ -221,7 +219,6 @@ async fn heartbeat_cleanup_deletes_only_expired() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn register_requires_kek_state() {
     bounded(async {
         let h = harness("instances_no_kek_state").await;

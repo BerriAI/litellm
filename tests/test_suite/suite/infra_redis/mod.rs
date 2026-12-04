@@ -13,5 +13,14 @@ mod limiter_diff;
 mod limiter_equivalence;
 pub(crate) mod mcp;
 mod p5_oauth_tokens;
+mod sandbox_cache;
 mod session_summary;
 mod sessions;
+mod shadow_stage;
+mod smart_adaptive_session;
+mod smart_affinity;
+mod smart_breaker;
+
+mod budget_window;
+mod priority_queue;
+mod prompt_cache;

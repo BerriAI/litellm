@@ -13,7 +13,8 @@ use crate::cost::meter::{
     CacheReadMode, CacheTtl, Feature, InputUnit, Meter, OutputUnit, TokenKind,
 };
 use crate::cost::price::{
-    Adjustments, Band, Channel, ChannelRate, Prices, RateTier, Residency, Uplift, WebSearchUnit,
+    Adjustments, Band, Channel, ChannelRate, Markup, Prices, RateTier, Residency, Uplift,
+    WebSearchUnit,
 };
 use crate::cost::version::PriceVersion;
 use crate::money::{Money, MoneyError, Quantity, UnitPrice};
@@ -295,6 +296,7 @@ fn price_usage(
     let (channel, tier): (Channel, RateTier) = usage.service_tier.into();
     let band = prices.band(tier, usage.prompt_total()?);
     let factor = uplift(adjustments, usage.region_class);
+    let markup = adjustments.markup().map(Markup::factor).transpose()?;
     let per_query = prices.billing().web_search == WebSearchUnit::PerQuery;
     let mut breakdown = CostBreakdown {
         total: Money::ZERO,
@@ -328,6 +330,10 @@ fn price_usage(
         let unit_price = match factor {
             Some(factor) => rate.price.scaled(factor)?,
             None => rate.price,
+        };
+        let unit_price = match markup {
+            Some(factor) => unit_price.scaled(factor)?,
+            None => unit_price,
         };
         let amount = unit_price.times(quantity)?;
         breakdown.total = breakdown.total.checked_add(amount)?;

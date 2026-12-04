@@ -1,0 +1,17 @@
+# The connectivity tests of the system pages (design §8.11.8) take no body: their targets are the
+# bootstrap configuration's. A test reads and probes and changes nothing, so it writes no audit
+# row.
+
+[[step]]
+method = "POST"
+path = "/admin/v1/system/dependencies:test"
+caller = "platform"
+status = 200
+audit_rows = 0
+
+[[step]]
+method = "POST"
+path = "/admin/v1/system/secret-backends:test"
+caller = "platform"
+status = 200
+audit_rows = 0

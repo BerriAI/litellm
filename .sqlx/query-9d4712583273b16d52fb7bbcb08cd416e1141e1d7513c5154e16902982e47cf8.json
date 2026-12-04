@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT public_listing FROM mcp_servers",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "public_listing",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "9d4712583273b16d52fb7bbcb08cd416e1141e1d7513c5154e16902982e47cf8"
+}

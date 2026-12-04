@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use axum::Router;
@@ -27,6 +27,7 @@ use crate::inference::{Http, fail, traced};
 
 pub(crate) const LIVE_PATH: &str = "/health/live";
 pub(crate) const READY_PATH: &str = "/health/ready";
+const OPENAPI_PATH: &str = "/v1/openapi.json";
 const BACKLOG_PATH: &str = "/health/backlog";
 const DRAIN_PATH: &str = "/health/drain";
 const SHARED_STATUS_PATH: &str = "/health/shared-status";
@@ -40,6 +41,38 @@ pub fn router(readiness: ReadinessHandle) -> Router {
         .route(LIVE_PATH, get(live).options(options))
         .route(READY_PATH, get(ready).options(options))
         .with_state(readiness)
+}
+
+/// `GET /v1/openapi.json` (design §8.25.1, the `api-reference` page): the document the server's
+/// `openapi` subcommand prints for the data plane. Any valid gateway credential may read it, an
+/// anonymous call is refused (401, fail closed) by the same authentication as the inference
+/// routes; mounted by the inference router.
+async fn data_plane_document<A: ApiAuthentication + 'static>(
+    State(http): State<Arc<Http<A>>>,
+    req: Request,
+) -> Response {
+    static DOCUMENT: OnceLock<Result<String, String>> = OnceLock::new();
+    let (parts, _) = req.into_parts();
+    traced(&http, &parts.headers, OPENAPI_PATH, |_| async {
+        if let Err(error) = http.authenticate(&parts, OPENAPI_PATH).await {
+            return fail(&error, ErrorProtocol::OpenAi);
+        }
+        match DOCUMENT.get_or_init(|| {
+            crate::data_plane_openapi::data_plane_document().map_err(|error| error.to_string())
+        }) {
+            Ok(text) => {
+                ([(header::CONTENT_TYPE, "application/json")], text.clone()).into_response()
+            }
+            Err(error) => {
+                tracing::error!(%error, "data plane openapi document failed to build");
+                json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &json!({"error": "openapi document unavailable"}),
+                )
+            }
+        }
+    })
+    .await
 }
 
 pub(crate) fn json_response(status: StatusCode, body: &Value) -> Response {
@@ -473,10 +506,12 @@ async fn drain<A: ApiAuthentication + 'static>(
 }
 
 /// `GET /health/backlog`, `/health/drain` and `/health/shared-status` (D34), mounted by the
-/// inference router. `backlog` and `shared-status` need the drain token or administrative scope.
+/// inference router, with `GET /v1/openapi.json`. `backlog` and `shared-status` need the drain
+/// token or administrative scope; the document needs any valid gateway credential.
 pub(crate) fn inference_health<A: ApiAuthentication + 'static>() -> Router<Arc<Http<A>>> {
     Router::new()
         .route(BACKLOG_PATH, get(backlog::<A>))
         .route(DRAIN_PATH, get(drain::<A>))
         .route(SHARED_STATUS_PATH, get(shared_status::<A>))
+        .route(OPENAPI_PATH, get(data_plane_document::<A>))
 }

@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, card, card_version FROM agents\n              WHERE owner_org IS NULL AND public AND enabled AND NOT identity_managed\n                AND deleted_at IS NULL\n              ORDER BY name, id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "card",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 2,
+        "name": "card_version",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "243174bf9d7c4c8f192074cf2e13c8db79de9b54095313c05a21313494a5799a"
+}

@@ -1,0 +1,91 @@
+# Key issue and lifecycle (design §8.11.3) by the administrator of the fixture organization. Issue,
+# rotate and bulk update carry `Idempotency-Key`; a lifecycle write is one audit row. The key of the
+# administrator is owned by the administrator, which may not lift its own administrative block
+# (`Keys::unblock`), so block and unblock run on a key owned by `accounts_sa_keep` (accounts.toml).
+# A fresh key is at version 1.
+
+[[step]]
+method = "POST"
+path = "/admin/v1/keys"
+headers = { idempotency-key = "keys-create-user" }
+body = { team_id = "${team}", name = "keys-user", scopes = ["inference"] }
+status = 201
+audit_rows = 1
+capture = { keys_user_key = "key_id" }
+
+[[step]]
+method = "PATCH"
+path = "/admin/v1/keys/${keys_user_key}"
+headers = { if-match = "1" }
+body = { name = "keys-user-renamed" }
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/keys/bulk-update"
+headers = { idempotency-key = "keys-bulk-update" }
+body = { items = [{ id = "${keys_user_key}", version = 2, name = "keys-user-bulk" }] }
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/keys/${keys_user_key}/rotate"
+headers = { idempotency-key = "keys-rotate" }
+body = {}
+status = 201
+audit_rows = 1
+capture = { keys_successor = "key_id" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/keys/${keys_successor}/revoke"
+body = {}
+status = 204
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/keys"
+headers = { idempotency-key = "keys-create-service-account" }
+body = { team_id = "${team}", name = "keys-service-account", scopes = ["inference"], owner = { service_account_id = "${accounts_sa_keep}" } }
+status = 201
+audit_rows = 1
+capture = { keys_sa_key = "key_id" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/keys/${keys_sa_key}/block"
+body = {}
+status = 204
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/keys/${keys_sa_key}/unblock"
+body = {}
+status = 204
+audit_rows = 1
+
+# A successor that waits for its claim (a rotation that the leader job started: the runner puts the
+# pending row beside the predecessor, as that job would). Its owner claims it with a new secret,
+# which puts the predecessor into its grace period. One audit row names the claimed key.
+[[step]]
+method = "POST"
+path = "/admin/v1/keys"
+headers = { idempotency-key = "keys-create-claim-predecessor" }
+body = { team_id = "${team}", name = "keys-claim-predecessor", scopes = ["inference"] }
+status = 201
+audit_rows = 1
+capture = { keys_claim_pred = "key_id" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/keys/${keys_pending}/claim"
+headers = { idempotency-key = "keys-claim" }
+seed = "pending_claim"
+body = {}
+status = 201
+audit_rows = 1
+audit = { action = "key.claim", target_kind = "key", target_id = "${keys_pending}", actor_kind = "user" }

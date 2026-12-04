@@ -104,8 +104,8 @@ async fn data_plane_runs_delivery_loops_but_not_admin_jobs() {
             .unwrap();
     assert_eq!(
         consumers,
-        Some(2),
-        "the alert router and guardrail_logging consumers are registered"
+        Some(5),
+        "the alert router, guardrail logging, logging-only checks, smart router rollup and shadow evaluation consumers are registered"
     );
     pool.close().await;
 }
@@ -216,9 +216,18 @@ async fn internal_consumers_are_upserted_idempotently_across_two_instances() {
             .fetch_all(&pool)
             .await
             .unwrap();
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 5);
     assert_eq!(rows[0].config, json!({"consumer": "alert_router"}));
     assert_eq!(rows[1].config, json!({"consumer": "guardrail_logging"}));
+    assert_eq!(
+        rows[2].config,
+        json!({"consumer": "guardrail_logging_only"})
+    );
+    assert_eq!(rows[3].config, json!({"consumer": "smart_router_rollup"}));
+    assert_eq!(
+        rows[4].config,
+        json!({"consumer": "smart_router_shadow_eval"})
+    );
     pool.close().await;
 }
 
@@ -251,7 +260,6 @@ async fn every_p8_job_reports_last_success_metric() {
     assert_eq!(status, 200);
     for job in P8_JOBS.into_iter().chain([
         "event_log_retention",
-        "spend_capture_check",
         "finops_export",
         "alert_detector_user_spend",
     ]) {

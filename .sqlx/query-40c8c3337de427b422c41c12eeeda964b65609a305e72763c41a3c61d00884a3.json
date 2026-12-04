@@ -1,0 +1,136 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT event_id, to_char(event_at AT TIME ZONE 'UTC',\n                                        'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS \"event_at!\",\n                      operation_id, request_id, attempt_index, role, origin, kind, status,\n                      org_id, team_id, project_id, key_id, user_id, resource_kind, resource_id,\n                      provider, cost, price_missing, tags\n                 FROM spend_events\n                WHERE request_id = $1\n                ORDER BY event_at, event_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "event_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "event_at!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "operation_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 3,
+        "name": "request_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 4,
+        "name": "attempt_index",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 5,
+        "name": "role",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "origin",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 7,
+        "name": "kind",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 8,
+        "name": "status",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 9,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 10,
+        "name": "team_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 11,
+        "name": "project_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 12,
+        "name": "key_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 13,
+        "name": "user_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 14,
+        "name": "resource_kind",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 15,
+        "name": "resource_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 16,
+        "name": "provider",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 17,
+        "name": "cost",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 18,
+        "name": "price_missing",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 19,
+        "name": "tags",
+        "type_info": "TextArray"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "40c8c3337de427b422c41c12eeeda964b65609a305e72763c41a3c61d00884a3"
+}

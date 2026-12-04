@@ -1,5 +1,20 @@
-# Public catalog UI config routes (appendix A.2 g43).
+# Public catalog routes (appendix A.2 g43): the UI config and the public model and agent hubs.
+# `/public/skill_hub` belongs to the skills lane; `/public/mcp_hub` is a data-plane route.
 rows = [
   ["GET", "/.well-known/litellm-ui-config", "route", "GET /ui/v1/config"],
   ["GET", "/litellm/.well-known/litellm-ui-config", "route", "GET /ui/v1/config"],
+  ["GET", "/public/model_hub", "route", "GET /public/model_hub"],
+  ["GET", "/public/model_hub/info", "route", "GET /public/model_hub/info"],
+  ["GET", "/public/v1/model_hub", "route", "GET /public/v1/model_hub"],
+  ["GET", "/public/v1/model_hub/{facet}", "route", "GET /public/v1/model_hub/{facet}"],
+  ["GET", "/public/agent_hub", "route", "GET /public/agent_hub"],
+  ["GET", "/public/providers", "route", "GET /public/providers"],
+  ["GET", "/public/providers/fields", "route", "GET /public/providers/fields"],
+  ["GET", "/public/endpoints", "route", "GET /public/endpoints"],
+  ["GET", "/public/agents/fields", "route", "GET /public/agents/fields"],
+  ["GET", "/public/litellm_model_cost_map", "route", "GET /public/litellm_model_cost_map"],
+  ["GET", "/public/litellm_blog_posts", "route", "GET /public/litellm_blog_posts"],
+  ["GET", "/public/autorouter_presets", "route", "GET /public/autorouter_presets"],
+  ["GET", "/public/complexity_router/scorer_defaults", "route", "GET /public/complexity_router/scorer_defaults"],
+  ["GET", "/public/complexity_router/fuse_presets", "route", "GET /public/complexity_router/fuse_presets"],
 ]

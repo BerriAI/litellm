@@ -22,6 +22,7 @@ use litellm_ports::mcp::{
     CapOutcome, InstanceMsg, Lease, McpEventBus, McpSessionStore, McpStoreError, ReplayError,
     SessionEndHook,
 };
+use litellm_ports::telemetry::{McpMetrics, NoopMcpMetrics};
 use rmcp::model::{
     ClientJsonRpcMessage, ClientRequest, GetExtensions, InitializeRequestParams,
     ServerJsonRpcMessage,
@@ -38,7 +39,7 @@ use rmcp::transport::streamable_http_server::session::{
 };
 use serde_json::Value;
 use tokio::sync::RwLock;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::events::{EventStoreFault, GatewayEventStore, SessionScope};
 use crate::handoff::{ClientResponseSink, InstanceChannel};
@@ -99,6 +100,8 @@ pub enum ResponseRoute {
 struct Held {
     token: CancellationToken,
     epoch: u64,
+    /// Cancels the hold's `ended` token when the hold is dropped, which a takeover waits for.
+    _ended: DropGuard,
 }
 
 struct ForwardPlan<S> {
@@ -118,6 +121,7 @@ pub struct GatewaySessionManager<S, B> {
     config: GatewaySessionConfig,
     locals: RwLock<HashMap<RmcpSessionId, Arc<LocalSessionManager>>>,
     on_end: Option<Arc<dyn SessionEndHook>>,
+    metrics: Arc<dyn McpMetrics>,
 }
 
 impl<S, B> GatewaySessionManager<S, B> {
@@ -152,7 +156,14 @@ where
             config,
             locals: RwLock::new(HashMap::new()),
             on_end: None,
+            metrics: Arc::new(NoopMcpMetrics),
         }
+    }
+
+    /// Counts the sessions this instance holds and the streams that moved to it.
+    pub fn with_metrics(mut self, metrics: Arc<dyn McpMetrics>) -> GatewaySessionManager<S, B> {
+        self.metrics = metrics;
+        self
     }
 
     pub fn with_session_end(
@@ -199,7 +210,12 @@ where
     pub async fn close_local(&self, sid: &SessionId) {
         let removed = self.locals.write().await.remove(sid.as_str());
         self.channel.release_session(sid);
-        if let Some(hook) = &self.on_end {
+        if removed.is_some() {
+            self.metrics.session_closed();
+        }
+        if removed.is_some()
+            && let Some(hook) = &self.on_end
+        {
             hook.session_ended(sid.as_str()).await;
         }
         if let Some(local) = removed {
@@ -223,6 +239,7 @@ where
             .previous_owner
             .filter(|p| p != self.channel.instance())
         {
+            self.metrics.stream_handoff();
             let revoke = InstanceMsg::Revoke {
                 sid: sid.clone(),
                 epoch: claim.epoch,
@@ -231,10 +248,18 @@ where
                 tracing::warn!(%error, sid = %short(sid), "revoke of the previous stream owner was not sent");
             }
         }
-        Ok(Held {
-            token: self.channel.hold(sid, claim.epoch),
+        let taken = self.channel.hold(sid, claim.epoch);
+        let held = Held {
+            token: taken.token,
             epoch: claim.epoch,
-        })
+            _ended: taken.ended.drop_guard(),
+        };
+        if let Some(previous_ended) = taken.previous_ended {
+            // The previous pump still owns the local stream until it is gone: a stream opened
+            // before that would be a shadow without notifications.
+            previous_ended.cancelled().await;
+        }
+        Ok(held)
     }
 
     fn plan(&self, sid: &SessionId, lease: Option<Lease>, held: Option<Held>) -> ForwardPlan<S> {
@@ -422,13 +447,20 @@ fn forward<S: McpSessionStore + 'static>(
                 }
                 next = inner.next() => {
                     let Some(message) = next else { break };
-                    register_pending(&plan, &message).await;
-                    if tx.send(message).await.is_err() {
+                    let delivered = tokio::select! {
+                        () = cancelled(plan.held.as_ref()) => break,
+                        delivered = async {
+                            register_pending(&plan, &message).await;
+                            tx.send(message).await
+                        } => delivered,
+                    };
+                    if delivered.is_err() {
                         break;
                     }
                 }
             }
         }
+        drop(inner);
         if let Some(held) = &plan.held {
             plan.channel.release(&plan.sid, held.epoch);
         }
@@ -459,6 +491,7 @@ where
         };
         scope.bind(sid);
         self.locals.write().await.insert(id.clone(), local);
+        self.metrics.session_opened();
         Ok((id, transport))
     }
 
@@ -574,6 +607,7 @@ where
         let local = self.new_local(SessionScope::bound(sid));
         let outcome = local.restore_session(id.clone()).await?;
         locals.insert(id, local);
+        self.metrics.session_opened();
         Ok(outcome)
     }
 }

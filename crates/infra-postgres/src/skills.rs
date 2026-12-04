@@ -1,7 +1,9 @@
 //! Skills in PostgreSQL (design §8.23.4): rows, the per-organization cap and the public index.
 
 use litellm_domain::ids::{BlobId, OrgId, SkillId, TeamId};
-use litellm_ports::platform::{NewSkill, Skill, SkillArchive, SkillRepo, SkillRepoError};
+use litellm_ports::platform::{
+    AdminReach, NewSkill, Skill, SkillAdminRepo, SkillArchive, SkillRepo, SkillRepoError,
+};
 use litellm_ports::tenancy::AuditEntry;
 use serde_json::json;
 use sqlx::PgPool;
@@ -304,5 +306,31 @@ impl SkillRepo for PgSkillRepo {
         .await
         .map_err(db)?;
         row.map(SkillDbRow::into_skill).transpose()
+    }
+}
+
+impl SkillAdminRepo for PgSkillRepo {
+    async fn list_in(&self, reach: &AdminReach) -> Result<Vec<Skill>, SkillRepoError> {
+        let (all, orgs): (bool, Vec<Uuid>) = match reach {
+            AdminReach::All => (true, Vec::new()),
+            AdminReach::Orgs(orgs) => (false, orgs.iter().map(|org| to_uuid(org.ulid())).collect()),
+        };
+        let rows = sqlx::query_as!(
+            SkillDbRow,
+            r#"SELECT id, owner_org, name, team_id, owner_principal, display_title, description,
+                      instructions, visibility, archive_blob_id, archive_sha256, archive_size,
+                      embedding, embedding_model,
+                      (extract(epoch from created_at) * 1000000)::bigint AS "created_us!",
+                      version
+                 FROM skills
+                WHERE deleted_at IS NULL AND ($1::bool OR owner_org = ANY($2::uuid[]))
+                ORDER BY id"#,
+            all,
+            &orgs
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?;
+        rows.into_iter().map(SkillDbRow::into_skill).collect()
     }
 }

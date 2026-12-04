@@ -14,12 +14,13 @@ use litellm_api_http::guardrails::{self as guardrails_http, GuardrailsApi};
 use litellm_api_http::integrations::{self as integrations_http, IntegrationsApi};
 use litellm_app::alerting::{
     AlertAdmin, AlertAdminParts, AlertPipelineWatchdog, AlertRouter, AlertSidecar, ChannelEnv,
-    ChannelSender, DeprecationDetector, DetectorSettings, EgressChannelEnv,
+    ChannelSender, DailyReport, DeprecationDetector, DetectorSettings, EgressChannelEnv,
     EmailInvitationDelivery, FallbackReport, HangingDetector, JobFailureWatch, OutageDetector,
     ProjectedLimitDetector, ProviderBill, ROUTER_NAME, RetryPolicy, SettlementFailureCounter,
     SidecarTargets, SlowDetector, SpendCaptureCheck, SpendReports, SpendSettings,
     StateAlertSweeper, TrackingDetector, UserSpendDetector,
 };
+use litellm_app::cache::retention::{RetentionDefaults, SnapshotRetention};
 use litellm_app::config::SnapshotHandle;
 use litellm_app::guardrails::admin::{
     AdminServices as GuardrailAdminServices, GuardrailAdmin, GuardrailWriteGate,
@@ -28,8 +29,12 @@ use litellm_app::guardrails::apply::{ApplyParts, GuardrailApplier};
 use litellm_app::guardrails::binder::RefusingModels;
 use litellm_app::guardrails::binder::{RequestModelsFactory, SnapshotGuardrailBinder};
 use litellm_app::guardrails::content_lists::ContentFilterLists;
+use litellm_app::guardrails::logging::{
+    LedgerPrincipals, LoggedContent, LoggingBilling, LoggingOnlyChecks, LoggingOnlyServices,
+};
 use litellm_app::guardrails::model_caller::PipelineModels;
-use litellm_app::guardrails::resolver::{GuardrailResolver, ManifestDrivers, NoPolicySource};
+use litellm_app::guardrails::resolver::{GuardrailResolver, ManifestDrivers};
+use litellm_app::guardrails::retrieval::RetrievalBackend;
 use litellm_app::guardrails::runner::RequestModels;
 use litellm_app::guardrails::runner::{BoundInstanceSecrets, GuardrailRunner};
 use litellm_app::guardrails::stream::StreamLimits;
@@ -43,6 +48,10 @@ use litellm_app::integrations::{
 };
 use litellm_app::jobs::{DynJob, Job, Schedule};
 use litellm_app::license::{RuntimeDecision, RuntimeGate};
+use litellm_app::plugins::rerun::RerunModel;
+use litellm_app::plugins::runtime::Late;
+use litellm_app::policy::{PolicyResolver, SnapshotPolicySource};
+use litellm_app::router::smart::rollup::SmartRollupConsumer;
 use litellm_app::secrets::CredentialService;
 use litellm_app::{OsRandom, SystemClock, UlidGen};
 use litellm_domain::ids::InstanceId;
@@ -52,6 +61,7 @@ use litellm_infra_alerting::{
     OpenAiCosts, PagerDutyChannel, ResendChannel, SendGridChannel, SlackChannel, SmtpChannel,
     SmtpSender, SmtpSettings, TeamsChannel, WebhookChannel, smtp::SmtpConfig,
 };
+use litellm_infra_guardrails_local::cel::PolicyCelRunner;
 use litellm_infra_guardrails_local::content_filter::data::BuiltinCatalog;
 use litellm_infra_http::HttpClients;
 use litellm_infra_integrations_core::schema::ManifestSchemas;
@@ -67,10 +77,12 @@ use litellm_infra_postgres::guardrails_admin::PgGuardrailAdmin;
 use litellm_infra_postgres::integrations::{
     PgDeferredBacklog, PgIntegrations, PgOpsAlertWriter, PgSidecarLedger,
 };
+use litellm_infra_postgres::policies::PgPolicyRepo;
 use litellm_infra_postgres::pools::PgPools;
+use litellm_infra_postgres::smart_rollups::PgSmartRollupStore;
 use litellm_infra_postgres::spend_alerts::PgSpendAlerts;
 use litellm_infra_redis::{
-    KeySpace, RedisAlertWindows, RedisClient, RedisRoutePins, RedisSidecarClaims,
+    KeySpace, RedisAlertWindows, RedisClient, RedisOriginals, RedisRoutePins, RedisSidecarClaims,
 };
 use litellm_infra_secrets::{KeyRing, Resolver};
 use litellm_infra_telemetry::metrics::MetricsRegistry;
@@ -80,6 +92,7 @@ use litellm_ports::alerting::{
     FailedJobs, Mail, OpsAlertWriter, ProblemCursors, RecipientRepo, SettlementObserver,
     SpendAlertSource,
 };
+use litellm_ports::blob::ChunkSealer;
 use litellm_ports::clock::{Clock, IdGen, RandomDraw};
 use litellm_ports::egress::{DriverRegistry, EgressProvider, EndpointPolicy, GuardrailRegistry};
 use litellm_ports::guardrail::RoutePins;
@@ -98,7 +111,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::BootstrapConfig;
 use crate::guardrail_registry_gen::guardrail_registry;
-use crate::identity_wiring::{Api, PgGate};
+use crate::identity_wiring::{Api, PgAdminAuth, PgGate};
 use crate::registry_gen::{build_driver, build_export_driver};
 use crate::startup::{Exit, StartupError, Tasks, fail};
 
@@ -294,18 +307,23 @@ impl Core {
 }
 
 pub(crate) struct P8Parts<'a> {
+    pub(crate) logged_content: Arc<dyn LoggedContent>,
     pub(crate) cfg: &'a BootstrapConfig,
     pub(crate) pools: &'a PgPools,
     pub(crate) redis: &'a RedisClient,
     pub(crate) keys: &'a KeySpace,
     pub(crate) snapshot: &'a SnapshotHandle,
     pub(crate) gate: PgGate,
-    pub(crate) api: Arc<Api>,
+    pub(crate) admin_auth: PgAdminAuth,
     pub(crate) metrics: Arc<MetricsRegistry>,
     pub(crate) instance: InstanceId,
-    pub(crate) identity_headers: Vec<String>,
-    pub(crate) webhook_headers: Vec<String>,
     pub(crate) openai_bill_key: Option<SecretValue>,
+    /// Samples the settled user turns for shadow evaluations; `None` without smart routing.
+    pub(crate) shadow_consumer: Option<Arc<dyn InternalConsumer>>,
+    /// Seals the originals behind the retrieve tool a guardrail adds.
+    pub(crate) sealer: Arc<dyn ChunkSealer>,
+    /// The model the retrieve tool is answered through, bound once the pipeline services exist.
+    pub(crate) rerun: Late<dyn RerunModel>,
 }
 
 /// The P8 services of one instance.
@@ -326,6 +344,9 @@ pub(crate) struct P8 {
     channels: Vec<Arc<dyn AlertChannel>>,
     router: Arc<AlertRouter>,
     guardrail_logging: Arc<GuardrailLogging>,
+    logging_only: Arc<LoggingOnlyChecks>,
+    smart_rollup: Arc<SmartRollupConsumer<PgSmartRollupStore>>,
+    shadow_consumer: Option<Arc<dyn InternalConsumer>>,
     worker: Arc<PgDelivery>,
     integrations: PgIntegrations,
     sidecar: Arc<AlertSidecar>,
@@ -368,6 +389,21 @@ fn detector_settings(rows: &[litellm_ports::alerting::DetectorSetting]) -> Detec
         settings.hanging_after = after;
     }
     settings
+}
+
+/// The policy resolver of the request path and of the previews: production versions from the
+/// snapshot, drafts by id from the repository, conditions decided by the CEL runner.
+pub(crate) fn policy_resolver(
+    cfg: &BootstrapConfig,
+    pools: &PgPools,
+    gate: Arc<dyn RuntimeGate>,
+) -> PolicyResolver<PgPolicyRepo> {
+    PolicyResolver::new(
+        PgPolicyRepo::new(pools),
+        Arc::new(PolicyCelRunner::new(cfg.policy.cel())),
+        gate,
+        cfg.policy.draft_cache(),
+    )
 }
 
 fn startup_failure<E: std::fmt::Display>(kind: &'static str) -> impl FnOnce(E) -> StartupError {
@@ -442,9 +478,56 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
         ids: Arc::clone(&ids),
     }));
 
+    let registry: Arc<dyn GuardrailRegistry> =
+        Arc::new(guardrail_registry().map_err(startup_failure("guardrail_registry_invalid"))?);
+    let runner = Arc::new(
+        GuardrailRunner::new(
+            Arc::clone(&registry),
+            Arc::clone(&egress_provider),
+            Arc::clone(&ops),
+            Arc::clone(&metrics),
+            Arc::clone(&clock),
+        )
+        .with_secrets(Arc::new(BoundInstanceSecrets::new(Arc::clone(
+            &core.secrets,
+        )))),
+    );
+    let models = Arc::new(PipelineModels::default());
+    let draw: Arc<dyn RandomDraw> = Arc::new(OsRandom);
+    let resolver = Arc::new(GuardrailResolver::new(
+        parts.snapshot.clone(),
+        Arc::clone(&gate),
+        Arc::new(
+            SnapshotPolicySource::new(
+                parts.snapshot.clone(),
+                policy_resolver(cfg, parts.pools, Arc::clone(&gate)),
+            )
+            .with_metrics(Arc::clone(&metrics)),
+        ),
+        Arc::new(ManifestDrivers),
+        draw,
+    ));
     let guardrail_logging = Arc::new(GuardrailLogging::new(Arc::new(PgGuardrailResults::new(
         parts.pools,
     ))));
+    let logging_only = Arc::new(LoggingOnlyChecks::new(LoggingOnlyServices {
+        resolver: Arc::clone(&resolver),
+        runner: Arc::clone(&runner),
+        drivers: Arc::new(ManifestDrivers),
+        content: Arc::clone(&parts.logged_content),
+        writer: Arc::new(PgGuardrailVerdictWriter::new(
+            parts.pools,
+            Arc::clone(&clock),
+        )),
+        routes: Arc::new(litellm_infra_postgres::request_log::PgRequestLogQuery::new(
+            parts.pools,
+            cfg.guardrails.default_timeout,
+        )),
+        default_timeout: cfg.guardrails.default_timeout,
+    }));
+    let smart_rollup = Arc::new(SmartRollupConsumer::new(PgSmartRollupStore::new(
+        parts.pools,
+    )));
     let worker = Arc::new(DeliveryWorker::new(
         PgEventLog::new(parts.pools, Arc::clone(&clock))
             .with_retention(cfg.integrations.event_log_retention),
@@ -456,7 +539,12 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
             internal: vec![
                 Arc::clone(&router) as Arc<dyn InternalConsumer>,
                 Arc::clone(&guardrail_logging) as Arc<dyn InternalConsumer>,
-            ],
+                Arc::clone(&logging_only) as Arc<dyn InternalConsumer>,
+                Arc::clone(&smart_rollup) as Arc<dyn InternalConsumer>,
+            ]
+            .into_iter()
+            .chain(parts.shadow_consumer.clone())
+            .collect(),
             egress: Arc::clone(&egress_provider),
             secrets: Arc::clone(&core.secrets),
             entitlement: Arc::clone(&entitlement),
@@ -509,18 +597,12 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
         },
     ));
     let surfaces = integrations_http::router(IntegrationsApi {
-        auth: Arc::clone(&parts.api),
+        auth: parts.admin_auth.clone(),
         admin,
-        trusted_proxies: cfg.server.trusted_proxies(),
-        identity_header_names: parts.identity_headers.clone(),
-        webhook_header_names: parts.webhook_headers.clone(),
     })
     .merge(alerting_http::router(AlertingApi {
-        auth: Arc::clone(&parts.api),
+        auth: parts.admin_auth.clone(),
         admin: alert_admin,
-        trusted_proxies: cfg.server.trusted_proxies(),
-        identity_header_names: parts.identity_headers.clone(),
-        webhook_header_names: parts.webhook_headers.clone(),
     }));
 
     let targets = Arc::new(SidecarTargets::new());
@@ -539,29 +621,6 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
         SettlementFailureCounter::new(Arc::clone(&sidecar), Arc::clone(&clock)),
     )));
 
-    let registry: Arc<dyn GuardrailRegistry> =
-        Arc::new(guardrail_registry().map_err(startup_failure("guardrail_registry_invalid"))?);
-    let runner = Arc::new(
-        GuardrailRunner::new(
-            Arc::clone(&registry),
-            Arc::clone(&egress_provider),
-            Arc::clone(&ops),
-            Arc::clone(&metrics),
-            Arc::clone(&clock),
-        )
-        .with_secrets(Arc::new(BoundInstanceSecrets::new(Arc::clone(
-            &core.secrets,
-        )))),
-    );
-    let models = Arc::new(PipelineModels::default());
-    let draw: Arc<dyn RandomDraw> = Arc::new(OsRandom);
-    let resolver = Arc::new(GuardrailResolver::new(
-        parts.snapshot.clone(),
-        Arc::clone(&gate),
-        Arc::new(NoPolicySource),
-        Arc::new(ManifestDrivers),
-        draw,
-    ));
     let binder = Arc::new(
         SnapshotGuardrailBinder::new(
             Arc::clone(&resolver),
@@ -575,6 +634,21 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
             },
         )
         .with_default_timeout(cfg.guardrails.default_timeout)
+        .with_retrieval(Arc::new(RetrievalBackend::new(
+            (
+                Arc::new(RedisOriginals::new(parts.redis.clone(), parts.keys.clone())),
+                Arc::clone(&parts.sealer),
+            ),
+            Arc::new(SnapshotRetention::new(
+                parts.snapshot.clone(),
+                RetentionDefaults {
+                    request_log_days: cfg.retention.request_log_days,
+                    body_days: cfg.retention.body_days,
+                },
+            )),
+            (Arc::clone(&ids), Arc::new(parts.rerun.clone())),
+            cfg.guardrails.retrieval_settings(),
+        )))
         .with_verdict_sink(VerdictSink {
             writer: Arc::new(PgGuardrailVerdictWriter::new(
                 parts.pools,
@@ -584,7 +658,7 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
         }),
     );
     let surfaces = surfaces.merge(guardrails_http::router(GuardrailsApi {
-        auth: Arc::clone(&parts.api),
+        auth: parts.admin_auth.clone(),
         admin: Arc::new(GuardrailAdmin::new(
             PgGuardrailAdmin::new(parts.pools),
             GuardrailAdminServices {
@@ -598,21 +672,15 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
                 default_timeout: cfg.guardrails.default_timeout,
             },
         )),
-        trusted_proxies: cfg.server.trusted_proxies(),
-        identity_header_names: parts.identity_headers.clone(),
-        webhook_header_names: parts.webhook_headers.clone(),
     }));
     let surfaces = surfaces.merge(guardrail_lists_http::router(GuardrailListsApi {
-        auth: Arc::clone(&parts.api),
+        auth: parts.admin_auth.clone(),
         lists: Arc::new(ContentFilterLists::new(
             PgContentFilterLists::new(parts.pools),
             Arc::new(BuiltinCatalog),
             Arc::clone(&ids),
         )),
         usage: Arc::new(GuardrailUsage::new(PgGuardrailUsage::new(parts.pools))),
-        trusted_proxies: cfg.server.trusted_proxies(),
-        identity_header_names: parts.identity_headers.clone(),
-        webhook_header_names: parts.webhook_headers,
     }));
 
     let detectors = match alerts.detector_settings().await {
@@ -657,6 +725,9 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
         channels,
         router,
         guardrail_logging,
+        logging_only,
+        smart_rollup,
+        shadow_consumer: parts.shadow_consumer,
         worker,
         integrations,
         sidecar,
@@ -682,6 +753,15 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
 }
 
 impl P8 {
+    /// The runner the request path runs guardrails with.
+    pub(crate) fn runner(&self) -> Arc<GuardrailRunner> {
+        Arc::clone(&self.runner)
+    }
+
+    pub(crate) fn default_timeout(&self) -> Duration {
+        self.default_timeout
+    }
+
     pub(crate) fn guardrails(&self) -> Arc<SnapshotGuardrailBinder> {
         Arc::clone(&self.binder)
     }
@@ -704,6 +784,24 @@ impl P8 {
             default_timeout: self.default_timeout,
             settle_retries,
         }))
+    }
+
+    /// Bills the checks of `logging_only` guardrails that cost money to the scope their request's
+    /// main operation recorded in the ledger, through the same admission as every call.
+    pub(crate) fn bill_logging_checks(
+        &self,
+        admission: Arc<dyn litellm_app::inference::CallAdmission>,
+        scopes: Arc<dyn litellm_ports::billing::BillingScopes>,
+        settle_retries: u32,
+    ) {
+        self.logging_only.enable_billing(LoggingBilling {
+            admission,
+            principals: Arc::new(LedgerPrincipals::new(scopes, self.snapshot.clone())),
+            snapshot: self.snapshot.clone(),
+            clock: Arc::clone(&self.clock),
+            ops: self.ops() as Arc<dyn OpsAlertWriter>,
+            settle_retries,
+        });
     }
 
     pub(crate) fn models(&self) -> Arc<PipelineModels<Arc<Api>>> {
@@ -744,7 +842,7 @@ impl P8 {
         let exports = Arc::new(PgExports::new(&self.pools));
         let detectors = &self.detectors;
         let spend_settings = &self.spend;
-        vec![
+        let mut jobs: Vec<Box<dyn DynJob>> = vec![
             Box::new(OutboxSequencer::new(
                 PgEventLog::new(&self.pools, clock()).with_retention(self.event_log_retention),
                 Arc::clone(&self.metrics),
@@ -794,6 +892,7 @@ impl P8 {
                 clock(),
                 spend_settings.clone(),
             )),
+            Box::new(DailyReport::new(spend(), ops(), clock(), spend_settings)),
             Box::new(FallbackReport::new(spend(), ops(), clock(), spend_settings)),
             Box::new(DeprecationDetector::new(
                 self.snapshot.clone(),
@@ -812,20 +911,6 @@ impl P8 {
                 ops(),
                 clock(),
                 spend_settings,
-            )),
-            Box::new(SpendCaptureCheck::new(
-                spend(),
-                self.openai_bill
-                    .iter()
-                    .map(|source| ProviderBill {
-                        provider: OPENAI_PROVIDER.to_owned(),
-                        source: Some(Arc::clone(source)),
-                    })
-                    .collect(),
-                ops(),
-                Arc::clone(&self.metrics),
-                clock(),
-                SPEND_CAPTURE_THRESHOLD,
             )),
             Box::new(
                 ExportJob::new(
@@ -856,7 +941,22 @@ impl P8 {
                 clock(),
                 ROUTER_NAME,
             ))),
-        ]
+        ];
+        // Only a configured provider bill gives the capture check something to compare.
+        if let Some(source) = &self.openai_bill {
+            jobs.push(Box::new(SpendCaptureCheck::new(
+                spend(),
+                vec![ProviderBill {
+                    provider: OPENAI_PROVIDER.to_owned(),
+                    source: Some(Arc::clone(source)),
+                }],
+                ops(),
+                Arc::clone(&self.metrics),
+                clock(),
+                SPEND_CAPTURE_THRESHOLD,
+            )));
+        }
+        jobs
     }
 
     /// Starts the per-instance loops: the sidecar's snapshot refresh and flush on every role, the
@@ -868,7 +968,15 @@ impl P8 {
         if !matches!(role, Role::All | Role::DataPlane) {
             return;
         }
-        let consumers: [&dyn InternalConsumer; 2] = [&*self.router, &*self.guardrail_logging];
+        let consumers: Vec<&dyn InternalConsumer> = [
+            &*self.router as &dyn InternalConsumer,
+            &*self.guardrail_logging,
+            &*self.logging_only,
+            &*self.smart_rollup,
+        ]
+        .into_iter()
+        .chain(self.shadow_consumer.as_deref())
+        .collect();
         for consumer in consumers {
             if let Err(error) = ensure_internal_consumer(&self.integrations, consumer).await {
                 tracing::error!(%error, "internal_consumer_not_registered");

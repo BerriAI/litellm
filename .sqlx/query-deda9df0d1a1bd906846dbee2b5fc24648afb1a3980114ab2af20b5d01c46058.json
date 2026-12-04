@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO grants (id, mcp_server_id, mcp_toolset_id, access_group_id,\n                                 org_id, team_id, project_id, created_by_user_id)\n             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "deda9df0d1a1bd906846dbee2b5fc24648afb1a3980114ab2af20b5d01c46058"
+}

@@ -14,9 +14,11 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
+use futures_util::future::BoxFuture;
 use http::HeaderName;
 use ipnet::IpNet;
 use jiff::Timestamp;
@@ -87,14 +89,54 @@ pub trait ApiAuthentication: Send + Sync {
         creds: &ApiCredentials,
         ctx: &RequestContext,
     ) -> impl Future<Output = Result<McpAuthenticated, AuthError>> + Send;
+
+    /// The principal of an MCP request whose gateway credential a grant already proved (a gateway
+    /// access token or a bridge envelope): the entity is loaded again, the key or the user must
+    /// still be usable, and the network controls and limits of that entity apply as they do to
+    /// its own credential. An implementation that serves no such credential refuses.
+    fn authenticate_granted_mcp(
+        &self,
+        _granted: GrantedMcp,
+        _ctx: &RequestContext,
+    ) -> impl Future<Output = Result<McpAuthenticated, AuthError>> + Send {
+        async { Err(AuthError::Unauthenticated) }
+    }
+
+    /// `Throttled` while the source IP is marked by the failure throttle. An implementation
+    /// without a failure throttle never refuses.
+    fn check_ip_refused(&self, _ip: IpAddr) -> impl Future<Output = Result<(), AuthError>> + Send {
+        async { Ok(()) }
+    }
+
+    /// Counts one refused credential against the source IP; the same counter a refused bearer
+    /// token feeds.
+    fn count_ip_failure(
+        &self,
+        _ip: IpAddr,
+        _reason: &'static str,
+    ) -> impl Future<Output = ()> + Send {
+        async {}
+    }
 }
 
 /// An authenticated MCP caller: who it is, the credential the caller meant for the upstream
 /// (OAuth delegation only) and the header names the authentication layer consumed as gateway
-/// credentials, the only source of what is never forwarded upstream.
+/// credentials, the only source of what is never forwarded upstream. `client_id` is the OAuth
+/// client of a gateway access token, the identity the client allowlist judges.
 #[derive(Debug, Clone)]
 pub struct McpAuthenticated {
     pub principal: Arc<Principal>,
+    pub upstream_credential: Option<SecretValue>,
+    pub consumed: HashSet<HeaderName>,
+    pub client_id: Option<String>,
+}
+
+/// An MCP caller a grant stands for: the selection the grant decides, the OAuth client it was
+/// issued to and what the request presented besides the gateway credential.
+#[derive(Debug, Clone)]
+pub struct GrantedMcp {
+    pub selection: Selection,
+    pub client_id: Option<String>,
     pub upstream_credential: Option<SecretValue>,
     pub consumed: HashSet<HeaderName>,
 }
@@ -139,6 +181,19 @@ pub trait BearerAuthentication: Send + Sync {
         &self,
         creds: &Credentials,
     ) -> impl Future<Output = Result<Selection, AuthError>> + Send;
+}
+
+/// Gateway access tokens at the management API (design §8.21.8): a bearer the gateway's own
+/// authorization server issued to the CLI login flow. Only the management routes ask it, so such a
+/// token never reaches inference or MCP through this chain.
+pub trait AdminTokens: Send + Sync {
+    /// Whether the credential is a token of this gateway (a verified signature and issuer, even if
+    /// expired or for another audience). A recognized token is never passed on, whatever the verdict.
+    fn recognizes(&self, creds: &Credentials) -> bool;
+
+    /// The entity the token stands for and the admin scopes it carries. A token that is expired,
+    /// for another resource, of a revoked grant or not an admin grant is refused.
+    fn select<'a>(&'a self, creds: &'a Credentials) -> BoxFuture<'a, Result<Selection, AuthError>>;
 }
 
 /// No bearer method: virtual keys and the external methods only.
@@ -196,6 +251,7 @@ pub struct ApiAuthenticator<
     keys: Arc<Authenticator<P, L, C, G>>,
     external: X,
     bearer: B,
+    admin_tokens: OnceLock<Arc<dyn AdminTokens>>,
 }
 
 impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> ApiAuthenticator<P, L, C, G> {
@@ -205,6 +261,7 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> ApiAuthenticator<P, L
             keys,
             external: NoExternalAuth,
             bearer: NoBearerAuth,
+            admin_tokens: OnceLock::new(),
         }
     }
 }
@@ -221,6 +278,7 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen, X: ExternalAuthentica
             keys,
             external,
             bearer: NoBearerAuth,
+            admin_tokens: OnceLock::new(),
         }
     }
 }
@@ -244,7 +302,15 @@ impl<
             keys: self.keys,
             external: self.external,
             bearer,
+            admin_tokens: self.admin_tokens,
         }
+    }
+
+    /// Admits gateway access tokens at the management API (not at inference or MCP): `tokens` is
+    /// asked after the key check, before a JWT, an introspected token or the webhook. Set once
+    /// at startup, after the authorization server's keys are known; false when already set.
+    pub fn attach_admin_tokens(&self, tokens: Arc<dyn AdminTokens>) -> bool {
+        self.admin_tokens.set(tokens).is_ok()
     }
 
     /// The fixed order of §8.21.8: trusted proxy headers, then a virtual key, then a JWT or an
@@ -268,6 +334,15 @@ impl<
         if key_shaped {
             return Ok(Route::Keys(creds));
         }
+        if admin
+            && let Some(tokens) = self.admin_tokens.get()
+            && tokens.recognizes(creds)
+        {
+            return self
+                .ask_admin_tokens(tokens.as_ref(), creds, ctx)
+                .await
+                .map(Route::Selected);
+        }
         if self.bearer.recognizes(creds) {
             return self.ask_bearer(creds, ctx).await.map(Route::Selected);
         }
@@ -289,6 +364,24 @@ impl<
         if matches!(answer, Err(AuthError::Unauthenticated)) {
             self.keys
                 .count_ip_failure(ctx.client_ip, "webhook_denied")
+                .await;
+        }
+        answer
+    }
+
+    /// The gateway token verdict behind the source IP's failure throttle, like the bearer's: a
+    /// banned IP is refused first and a refused token counts as one failure of the IP.
+    async fn ask_admin_tokens(
+        &self,
+        tokens: &dyn AdminTokens,
+        creds: &Credentials,
+        ctx: &RequestContext,
+    ) -> Result<Selection, AuthError> {
+        self.keys.check_ip_refused(ctx.client_ip).await?;
+        let answer = tokens.select(creds).await;
+        if matches!(answer, Err(AuthError::Unauthenticated)) {
+            self.keys
+                .count_ip_failure(ctx.client_ip, "gateway_token_denied")
                 .await;
         }
         answer
@@ -449,6 +542,7 @@ impl<
         ctx: &RequestContext,
     ) -> Result<Actor, AuthError> {
         let caller = self.admin_caller(creds, ctx).await?;
+        gateway_token_scope_gate(&caller.actor.subject.caller, &ctx.method)?;
         self.admit(
             ctx,
             caller.org,
@@ -478,7 +572,40 @@ impl<
             principal,
             upstream_credential: creds.upstream.clone(),
             consumed: creds.consumed.clone(),
+            client_id: None,
         })
+    }
+
+    async fn authenticate_granted_mcp(
+        &self,
+        granted: GrantedMcp,
+        ctx: &RequestContext,
+    ) -> Result<McpAuthenticated, AuthError> {
+        let principal = self
+            .keys
+            .select_for(&granted.selection, KeyScope::Mcp)
+            .await?;
+        self.admit(
+            ctx,
+            Some(principal.org),
+            &principal.network,
+            &principal.subject.caller,
+        )
+        .await?;
+        Ok(McpAuthenticated {
+            principal,
+            upstream_credential: granted.upstream_credential,
+            consumed: granted.consumed,
+            client_id: granted.client_id,
+        })
+    }
+
+    async fn check_ip_refused(&self, ip: IpAddr) -> Result<(), AuthError> {
+        self.keys.check_ip_refused(ip).await
+    }
+
+    async fn count_ip_failure(&self, ip: IpAddr, reason: &'static str) {
+        self.keys.count_ip_failure(ip, reason).await;
     }
 }
 
@@ -506,6 +633,26 @@ impl<A: ApiAuthentication> ApiAuthentication for Arc<A> {
         ctx: &RequestContext,
     ) -> impl Future<Output = Result<McpAuthenticated, AuthError>> + Send {
         (**self).authenticate_mcp(creds, ctx)
+    }
+
+    fn authenticate_granted_mcp(
+        &self,
+        granted: GrantedMcp,
+        ctx: &RequestContext,
+    ) -> impl Future<Output = Result<McpAuthenticated, AuthError>> + Send {
+        (**self).authenticate_granted_mcp(granted, ctx)
+    }
+
+    fn check_ip_refused(&self, ip: IpAddr) -> impl Future<Output = Result<(), AuthError>> + Send {
+        (**self).check_ip_refused(ip)
+    }
+
+    fn count_ip_failure(
+        &self,
+        ip: IpAddr,
+        reason: &'static str,
+    ) -> impl Future<Output = ()> + Send {
+        (**self).count_ip_failure(ip, reason)
     }
 }
 
@@ -536,6 +683,26 @@ fn holds_admin_scope(caller: &Caller) -> bool {
         }
         Caller::Session { .. } => false,
     }
+}
+
+/// A gateway access token passes the scope gate before its user's roles are asked (design §8.21.8):
+/// a read (`GET`, `HEAD`, `OPTIONS`) needs `admin:read`, so a token that carries only `admin:write`
+/// reads no management data. Writes are judged per action by `authorize` (`admin:write`).
+fn gateway_token_scope_gate(caller: &Caller, method: &str) -> Result<(), AuthError> {
+    let Caller::External {
+        method: AuthMethod::GatewayOAuth { grant },
+        scopes,
+        ..
+    } = caller
+    else {
+        return Ok(());
+    };
+    let read = matches!(method, "GET" | "HEAD" | "OPTIONS");
+    if read && !scopes.contains(&KeyScope::AdminRead) {
+        tracing::info!(event = "admin_token_refused", reason = "no_admin_read_scope", %grant);
+        return Err(AuthError::Forbidden);
+    }
+    Ok(())
 }
 
 /// What the webhook decided, kept per credential digest.

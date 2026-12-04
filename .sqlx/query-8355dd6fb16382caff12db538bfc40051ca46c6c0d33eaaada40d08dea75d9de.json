@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT final_state, settled_amount FROM billing_operation_tombstones\n          WHERE operation_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "final_state",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "settled_amount",
+        "type_info": "Numeric"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "8355dd6fb16382caff12db538bfc40051ca46c6c0d33eaaada40d08dea75d9de"
+}

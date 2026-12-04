@@ -15,6 +15,7 @@ use http::HeaderName;
 use http::header::AUTHORIZATION;
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
 use litellm_domain::cost::version::PriceVersion;
+use litellm_domain::decisions::ir::IrResponse;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::usage::Usage;
 use litellm_infra_cloud_auth::CloudAuthError;
@@ -23,16 +24,19 @@ pub use litellm_infra_providers_core::adapter::BuildError;
 use litellm_infra_providers_core::adapter::{CompatAdapter, CompatDeps, build_builtin};
 use litellm_infra_providers_core::azure_hosts::{COGNITIVE_SERVICES_SCOPE, ad_host_allowed};
 use litellm_infra_providers_core::quirks::QuirkRegistry;
+use litellm_ports::decisions::{DecisionsCall, DecisionsCaps, DecisionsProvider};
 use litellm_ports::provider::{
-    Call, CallResult, Capabilities, ChatProvider, CostBoundProvider, CountTokensProvider,
-    DeploymentView, EmbeddingsProvider, FamilyPorts, FrozenRequest, ImageStreamEvent,
-    ImagesProvider, MessagesProvider, OcrProvider, Protocol, ProtocolSet, Provider, ProviderId,
-    ProviderPorts, RerankProvider, ResolvedCredentials, ResponsesProvider, UnaryResult, Upload,
-    UpstreamError, upstream_model_of,
+    BetaPlacements, Call, CallResult, Capabilities, ChatProvider, CostBoundProvider,
+    CountTokensProvider, DeploymentView, EmbeddingsProvider, FamilyPorts, FrozenRequest,
+    ImageStreamEvent, ImagesProvider, MessagesProvider, OcrProvider, Protocol, ProtocolSet,
+    Provider, ProviderId, ProviderPorts, RerankProvider, ResolvedCredentials, ResponsesProvider,
+    UnaryResult, Upload, UpstreamError, upstream_model_of,
 };
 use litellm_protocol::{chat, embeddings, images, messages, ocr, rerank, responses};
 use litellm_util::secret::SecretValue;
 use url::Url;
+
+mod doc_intelligence;
 
 pub const PROVIDER_ID: &str = "azure_ai";
 pub const DEFAULT_API_VERSION: &str = "2024-05-01-preview";
@@ -49,6 +53,10 @@ const RESPONSES_VERSION_KEY: &str = "responses_api_version";
 const GPT_IMAGE_PREFIX: &str = "gpt-image";
 const COHERE_RERANK_PREFIX: &str = "cohere-rerank";
 const MISTRAL_OCR_PREFIX: &str = "mistral-document-ai";
+const MICROSOFT_DECISION_PREFIX: &str = "microsoft-decision";
+/// The routes a Foundry base URL may end in; decisions are called at the resource root.
+const DECISIONS_ROUTES: [&str; 4] = ["/openai/v1", "/openai", "/models", "/v1"];
+const PROJECT_ROUTE: &str = "/api/projects/";
 const VERSION_KEY: &str = "api_version";
 const API_VERSION_PARAM: &str = "api-version";
 const API_KEY_HEADER: &str = "api-key";
@@ -130,13 +138,19 @@ pub fn family_protocols(model: &str) -> ProtocolSet {
             .collect()
     } else if model.starts_with(COHERE_RERANK_PREFIX) {
         ProtocolSet::EMPTY.with(Protocol::Rerank)
-    } else if model.starts_with(MISTRAL_OCR_PREFIX) {
+    } else if model.starts_with(MISTRAL_OCR_PREFIX) || doc_intelligence::serves(&model) {
         ProtocolSet::EMPTY.with(Protocol::Ocr)
+    } else if model.starts_with(MICROSOFT_DECISION_PREFIX) {
+        ProtocolSet::EMPTY.with(Protocol::Decisions)
     } else if sold_by_azure(&model) {
         ProtocolSet::EMPTY.with(Protocol::Responses)
     } else {
         ProtocolSet::EMPTY
     }
+}
+
+fn is_doc_intelligence(d: &DeploymentView<'_>) -> bool {
+    doc_intelligence::serves(&upstream_model_of(d.row, d.captured_model).to_ascii_lowercase())
 }
 
 fn family_of_deployment(d: &DeploymentView<'_>) -> ProtocolSet {
@@ -268,6 +282,26 @@ pub fn resource_base(d: &DeploymentView<'_>) -> Url {
     url
 }
 
+/// The base URL of decisions: the resource root, without a trailing `/api/projects/{project}` and
+/// without one of the Foundry routes `/openai/v1`, `/openai`, `/models` or `/v1` before it, and
+/// without a query; the spec adds `/providers/microsoft/v1/systemone`.
+pub fn decisions_base(d: &DeploymentView<'_>) -> Url {
+    let mut url = d.base_url.clone();
+    let path = url.path().trim_end_matches('/');
+    let route_free = DECISIONS_ROUTES
+        .iter()
+        .find_map(|route| path.strip_suffix(route))
+        .unwrap_or(path);
+    let root = match route_free.rsplit_once(PROJECT_ROUTE) {
+        Some((resource, project)) if !project.is_empty() && !project.contains('/') => resource,
+        _ => route_free,
+    }
+    .to_owned();
+    url.set_path(&root);
+    url.set_query(None);
+    url
+}
+
 fn versioned(mut url: Url, path: &str, version: &str) -> Url {
     let root = url.path().trim_end_matches('/').to_owned();
     url.set_path(&format!("{root}{path}"));
@@ -361,8 +395,9 @@ macro_rules! guard_family {
 pub struct AzureAiAdapter {
     chat: Arc<CompatAdapter>,
     chat_completion_tokens: Arc<CompatAdapter>,
-    claude: Arc<CompatAdapter>,
+    claude: CompatAdapter,
     services: Arc<CompatAdapter>,
+    doc_intelligence: doc_intelligence::DocIntelligence,
     host: OnceLock<Arc<AzureAuth>>,
 }
 
@@ -376,8 +411,9 @@ impl AzureAiAdapter {
                 deps,
                 &NO_QUIRKS,
             )?),
-            claude: Arc::new(build_builtin(CLAUDE_SPEC, &[], deps, &NO_QUIRKS)?),
+            claude: build_builtin(CLAUDE_SPEC, &[], deps, &NO_QUIRKS)?,
             services: Arc::new(build_builtin(SERVICES_SPEC, &[], deps, &NO_QUIRKS)?),
+            doc_intelligence: doc_intelligence::DocIntelligence::new(deps),
             host: OnceLock::new(),
         })
     }
@@ -409,6 +445,13 @@ impl AzureAiAdapter {
             .map(ResolvedCredentials::AzureAd)
     }
 
+    /// This adapter sending the `anthropic-beta` header of Claude calls as `betas` places the
+    /// requested betas for `azure_ai` (design §8.23.19); without a catalog no beta is sent.
+    pub fn with_betas(mut self, betas: Arc<dyn BetaPlacements>) -> AzureAiAdapter {
+        self.claude = self.claude.with_betas(PROVIDER_ID, betas);
+        self
+    }
+
     pub fn ports(self) -> ProviderPorts {
         let adapter = Arc::new(self);
         ProviderPorts {
@@ -423,6 +466,7 @@ impl AzureAiAdapter {
                 images: Some(Arc::clone(&adapter) as Arc<dyn ImagesProvider>),
                 rerank: Some(Arc::clone(&adapter) as Arc<dyn RerankProvider>),
                 ocr: Some(Arc::clone(&adapter) as Arc<dyn OcrProvider>),
+                decisions: Some(Arc::clone(&adapter) as Arc<dyn DecisionsProvider>),
                 ..FamilyPorts::default()
             },
             bound: adapter,
@@ -588,6 +632,9 @@ impl CostBoundProvider for AzureAiAdapter {
         req: &FrozenRequest,
         price: &PriceVersion,
     ) -> Result<UpperBound, Unboundable> {
+        if req.protocol() == Protocol::Ocr && is_doc_intelligence(d) {
+            return self.doc_intelligence.bound(d, req, price);
+        }
         if family_of_deployment(d).contains(req.protocol()) {
             return self.services.bound(d, req, price);
         }
@@ -657,6 +704,9 @@ impl OcrProvider for AzureAiAdapter {
     fn ocr<'a>(&'a self, call: Call<'a, ocr::Request>) -> UnaryResult<'a, ocr::Response> {
         Box::pin(async move {
             guard_family!(call, Protocol::Ocr);
+            if is_doc_intelligence(call.deployment) {
+                return self.doc_intelligence.ocr(call).await;
+            }
             let base = resource_base(call.deployment);
             let mapped = chat_credentials(&base, call.credentials);
             retarget!(call, base, mapped, self.services, ocr)
@@ -664,6 +714,24 @@ impl OcrProvider for AzureAiAdapter {
     }
 }
 
-pub fn all(deps: &CompatDeps) -> Result<Vec<ProviderPorts>, BuildError> {
-    Ok(vec![AzureAiAdapter::new(deps)?.ports()])
+pub fn all(
+    deps: &CompatDeps,
+    betas: Arc<dyn BetaPlacements>,
+) -> Result<Vec<ProviderPorts>, BuildError> {
+    Ok(vec![AzureAiAdapter::new(deps)?.with_betas(betas).ports()])
+}
+
+impl DecisionsProvider for AzureAiAdapter {
+    fn caps(&self, d: &DeploymentView<'_>) -> DecisionsCaps {
+        self.services.caps(d)
+    }
+
+    fn decide<'a>(&'a self, call: Call<'a, DecisionsCall>) -> UnaryResult<'a, IrResponse> {
+        Box::pin(async move {
+            guard_family!(call, Protocol::Decisions);
+            let base = decisions_base(call.deployment);
+            let mapped = chat_credentials(&base, call.credentials);
+            retarget!(call, base, mapped, self.services, decide)
+        })
+    }
 }

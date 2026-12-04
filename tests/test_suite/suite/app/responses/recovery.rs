@@ -60,7 +60,6 @@ async fn generating_with_output(w: &World, status: &str) -> ResponseId {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn executor_loss_marks_uncertain_and_failed() {
     bounded(async {
         let w = world("bg_recovery_lost").await;
@@ -103,8 +102,41 @@ async fn executor_loss_marks_uncertain_and_failed() {
     .await;
 }
 
+/// User ruling 2026-12-04 (design §8.18.4.1): the item a lost executor left open is kept from its
+/// persisted deltas, marked `incomplete`, after the finished ones.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
+async fn executor_loss_keeps_the_open_item_as_incomplete() {
+    bounded(async {
+        let w = world("bg_recovery_lost_open").await;
+        let id = queued(&w, "in_progress").await;
+        let mut events = vec![
+            super::background::event(0, "response.created", json!({})),
+            super::background::item_done(1, "partial"),
+        ];
+        events.extend(super::background::open_message(2, 1, &["ke", "pt"]));
+        append(&w, &id, &events, true).await;
+        hook(&w)
+            .on_expired(&op_of(Some(id)), ExpireOutcome::Uncertain)
+            .await
+            .unwrap();
+        let ended = current(&w, &id).await;
+        assert_eq!(ended.status, ResponseState::Failed);
+        let cut = super::background::folded_message(1, "kept", "incomplete");
+        let read = super::reader(&w.rig)
+            .get(
+                &*super::principal(&w.rig, &w.rig.stack.key.secret).await,
+                &id.to_string(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read.body["error"]["code"], "gateway_execution_lost");
+        assert_eq!(read.body["output"], json!([message("partial"), cut]));
+        w.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_lost_executor_with_a_cancel_request_ends_cancelled_unconfirmed() {
     bounded(async {
         let w = world("bg_recovery_lost_cancel").await;
@@ -128,7 +160,6 @@ async fn a_lost_executor_with_a_cancel_request_ends_cancelled_unconfirmed() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn recovery_hook_leaves_already_terminal_response_untouched() {
     bounded(async {
         let w = world("bg_recovery_terminal").await;
@@ -146,7 +177,6 @@ async fn recovery_hook_leaves_already_terminal_response_untouched() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_hook_ignores_operations_without_a_background_resource() {
     bounded(async {
         let w = world("bg_recovery_foreground").await;
@@ -184,7 +214,6 @@ async fn request_cancel_at(w: &World, id: &ResponseId, seconds_ago: i64) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn cancel_without_executor_response_in_10s_marks_cancelled_unconfirmed() {
     bounded(async {
         let w = world("bg_sweeper").await;
@@ -227,7 +256,6 @@ async fn cancel_without_executor_response_in_10s_marks_cancelled_unconfirmed() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_sweeper_leaves_a_response_the_executor_ended_first() {
     bounded(async {
         let w = world("bg_sweeper_race").await;
@@ -274,7 +302,6 @@ async fn persisted(w: &World, id: &ResponseId) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn late_settlement_after_delete_does_not_resurrect() {
     bounded(async {
         let w = world("bg_late_settle_deleted").await;
@@ -331,7 +358,6 @@ async fn late_settlement_after_delete_does_not_resurrect() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn executor_loss_through_a_real_expired_ledger_operation() {
     bounded(async {
         let w = world("bg_recovery_real_ledger").await;
@@ -367,6 +393,7 @@ async fn executor_loss_through_a_real_expired_ledger_operation() {
                 interval: Duration::from_millis(100),
                 batch: 100,
                 lease_ttl: Duration::from_millis(200),
+                paused: false,
             },
             Arc::from(vec![Arc::new(hook(&w)) as Arc<dyn ExpiredOpHook>]),
             stop.clone(),

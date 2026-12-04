@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO agent_identities\n                 (agent_id, active, provider, issuer, tenant_id, client_id, service_principal_id,\n                  required_roles, required_scopes)\n               VALUES ($1, true, $2, $3, $4, $5, $6, $7, $8)\n               ON CONFLICT (agent_id) DO UPDATE SET\n                 active = true, provider = EXCLUDED.provider, issuer = EXCLUDED.issuer,\n                 tenant_id = EXCLUDED.tenant_id, client_id = EXCLUDED.client_id,\n                 service_principal_id = EXCLUDED.service_principal_id,\n                 required_roles = EXCLUDED.required_roles,\n                 required_scopes = EXCLUDED.required_scopes,\n                 revision = agent_identities.revision + 1, last_authenticated_at = NULL\n               RETURNING revision",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "revision",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "08c4acc175fc63f1b2810e0da0d0a0ab53c2cc6ea5fba77caf2b43667cac856c"
+}

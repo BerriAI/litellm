@@ -1230,6 +1230,7 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 
 - **E-T48-1**：内容过滤与参考实现的四处偏差（均为用户裁定，已回写设计 §8.20.10 末尾）：类别例外短语按类别生效；类别关键词 MASK 遮蔽全部命中的关键词；条件与短语命中逐个评估、任一 BLOCK 即拦截；无法编译的配置在保存时拒绝而不是跳过。`FRAMEWORK_PARAMS` 增加 `stream_holdback_chars` 与 `sampling_rate`（框架自己读取这两个参数，驱动的配置解析必须放行）。
 - **E-T48-2**：预设机制（回写设计 §8.20.10 末尾）：manifest 新增可选 `preset_of`，预设有自己的注册名与 `license_feature`，不连带被指向的驱动；`banned_keywords` 是 `litellm_content_filter` 的预设（`BannedKeywordsDriver`，400 "Keyword banned"，`ent_guardrail.banned_keywords` 为 BlockRequest）。`image_model` 在 validate 阶段以 `ConfigError::Rejected` 拒绝（多模态契约不存在，延后）。工具调用参数的键与数字、MCP 载荷在驱动里扫描，命中 BLOCK 或需要 MASK 都拦截。`logging_only`、`request_overridable`、竞争对手 `escalate` 设计未覆盖，不做。
+- **E-T48-3（2026-12-04，按 Python 参考，[用户裁定 2026-12-04：按实现接受]）**：`image_model` 不再拒绝。`ModelCaller::call_with_images`（默认失败关闭）与 `ImageRef.content`（内联 base64 图片字节）落地，内容过滤器对每张图一次描述调用（`ModelCallError` 映射同 judge），描述再过过滤器，BLOCK 与 MASK 命中都阻断，读不到字节、调用失败、空描述、超过 `max_images` 均失败关闭；声明 `metering`（无单位）使检查在准入之后运行。已回写设计 §8.20.10 预设与授权一节。Task 50 的 bedrock 图片块同批落地（实例须声明 `images` 数据类别，png 与 jpeg，每次调用至多 20 张，任一干预阻断），已回写设计 §8.20.5。
 
 
 ### Task 49: `prompt_injection_heuristic` 与 `sensitive_data_routing`（附录 A.3.3 proxy hooks 映射、§8.20.10 新增驱动）
@@ -1978,7 +1979,7 @@ P11 的 `litellm statusline` 依赖 `GET /v1/sessions/{id}/summary`，此前所�
 | 项 | 状态 | 依赖 | 影响 |
 |---|---|---|---|
 | `decision_model` 驱动 | done（E-T58-2） | 已落地：`ModelCaller::decide` 与 `RequestCaller` 经 `DecisionsEndpoint` 的子操作 | 已知限制见 E-T58-2 |
-| retrieve 工具注入（headroom `ccr` 与 `/v1/retrieve`、compresr `compresr_retrieve`） | deferred | `GuardrailEdits` 的受限 tool-append、manifest 的 `adds_tools` 声明、冻结前改写阶段与 `rebound` | Task 57 的压缩有损且不可取回，作为已知限制记录 |
+| retrieve 工具注入（headroom `ccr` 与 `/v1/retrieve`、compresr `compresr_retrieve`） | **已落地 2026-12-04**（见设计 §8.20 末尾回写与本计划账本 2026-12-04 一节，待编译与测试） | `GuardrailEdits` 的受限 tool-append、manifest 的 `adds_tools` 声明、冻结前改写阶段与 `rebound` | Task 57 的压缩有损且不可取回，作为已知限制记录 |
 | `GuardrailTranscriptionCheck` | done（E-T61-2） | 已落地：引擎在转写完成后才发 `response.create` | 已知限制：会话必须开启 `input_audio_transcription`，无 `on_violation` 与 `end_session_after_n_fails`，编辑请求与计量型驱动拒绝 |
 | `GuardrailMcpHooks` | done（E-T61-3），服务端装配 deferred | 钩子与三模式已落地，本分支的 `startup.rs` 没有 MCP 网关装配（`CatalogService`、`ToolCallPipeline` 只在测试里构造），所以没有 `NoMcpHooks` 可替换 | 装配随 P7 的服务端接线做；MCP 三模式端到端验收保持"实现中" |
 | presidio 可逆脱敏（`output_parse_pii`） | done（E-T56-2） | 已落地：请求级 `PiiVault`，post_call 还原与流式还原阶段 | 工具调用参数不还原，无截断 token 回退 |

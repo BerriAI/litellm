@@ -1,0 +1,38 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT principal_id, completed, resource_id, COALESCE(response->'body' = 'null'::jsonb, true) AS \"empty!\"\n               FROM idempotency_keys",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "principal_id",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "completed",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 2,
+        "name": "resource_id",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "empty!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      null
+    ]
+  },
+  "hash": "744abcd10ae8dbe8c00f079890bd9af93e2bb3e3b9de5a7290d2c19a4b70f0e7"
+}

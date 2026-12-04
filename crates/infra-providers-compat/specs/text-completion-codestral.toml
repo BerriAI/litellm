@@ -1,0 +1,51 @@
+# Codestral FIM text completion (plan P5 follow-up to Task 32). Evidence is the reference gateway (litellm/llms/codestral/completion/handler.py and transformation.py, pre-rewrite gateway, read 2026-12-02, not recorded) and the vendor reference it cites, https://docs.mistral.ai/api/#operation/createFIMCompletion: POST https://codestral.mistral.ai/v1/fim/completions with model, prompt, suffix, temperature, top_p, max_tokens, stop, stream and random_seed (the seed field), Bearer auth. The endpoint answers a chat-shaped body, choices[].message.content (streamed: choices[].delta.content), which the hook reads as the completion text. min_tokens, a Codestral own parameter the reference forwards, is not declared. The chat part of the same host is the `codestral` spec.
+schema_version = 1
+id = "text-completion-codestral"
+display_name = "Codestral FIM"
+family = "compat_quirks"
+quirks = "text-completion-codestral"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://codestral.mistral.ai/v1"
+base_url_override = "deployment"
+
+[endpoint.paths]
+text_completion = "/fim/completions"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+# Streamed usage is not documented: estimated until recorded.
+[protocols.text_completion]
+stream = true
+stream_usage = "none"
+
+[params.text_completion]
+output_cap = "max_tokens"
+supported = ["suffix", "max_tokens", "temperature", "top_p", "stop", "stream", "seed"]
+renames = { seed = "random_seed" }
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+# No documented status proves the request did not run: nothing settles at zero on a status alone.
+[settlement]
+proven_zero = []
+
+# The output cap is not documented as enforced: a hard budget refuses the request until it is recorded.
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"

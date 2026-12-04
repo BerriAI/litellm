@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT job_name, leader_instance_id FROM job_runs WHERE job_name = ANY($1)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "job_name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "leader_instance_id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "b282d4708db31417bc8b60327ff5f8e58d747342aa342ca66053ecf866c722cd"
+}

@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH hit AS (\n                 SELECT started_at, request_id FROM request_logs\n                  WHERE (($1::uuid IS NOT NULL AND (user_id = $1\n                          OR key_id IN (SELECT id FROM api_keys WHERE owner_user_id = $1)))\n                         OR ($2::uuid IS NOT NULL AND end_user_id = $2))\n                    AND ($3::uuid IS NULL OR org_id = $3)\n                  LIMIT $4),\n               upd AS (\n                 UPDATE request_logs r\n                    SET user_id = NULL, end_user_id = NULL, client_ip = NULL, user_agent = NULL,\n                        session_id = NULL, trace_id = NULL, tags = NULL, error_message = NULL,\n                        key_id = CASE WHEN r.key_id IN (SELECT id FROM api_keys WHERE owner_user_id = $1)\n                                      THEN NULL ELSE r.key_id END,\n                        body_stored = false\n                   FROM hit WHERE r.started_at = hit.started_at AND r.request_id = hit.request_id\n                 RETURNING r.started_at, r.request_id),\n               del AS (\n                 DELETE FROM request_log_bodies b USING upd\n                  WHERE b.started_at = upd.started_at AND b.request_id = upd.request_id RETURNING 1)\n               SELECT (SELECT count(*) FROM upd) AS \"rows!\", (SELECT count(*) FROM del) AS \"bodies!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "rows!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "bodies!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "47cc3de0ea735f1acb358da02f09b67a843eb583bbbb9afbe7e8d4a1c424c82b"
+}

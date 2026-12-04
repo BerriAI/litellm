@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE request_logs SET session_id = 'sess-1' WHERE request_id = ANY($1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8fa8c1d7922235c4a9e66b0b4158ad14fcdc8cd3cd3f9b155b3da072122d53d0"
+}

@@ -28,6 +28,10 @@ header_read_timeout = "10s"
 # drain_token = "secret://env/LITELLM_DRAIN_TOKEN"
 # Longest /health/drain waits for the work in flight.
 drain_timeout = "30s"
+# TEST HOOK, operators must not set it: ends one background loop at start (scheduler, heartbeat,
+# readiness_probe, readiness_publisher, config_watcher, config_reloader) so that the supervisor
+# turns /health/ready off. It can only make an instance fail closed.
+# fault_end_task = "config_watcher"
 # Requests per minute and client address that the unauthenticated event_logging route admits
 # (1 to 100000); beyond it 429. Without a readable counter the route answers 503.
 event_logging_per_minute = 600
@@ -104,6 +108,8 @@ admission = 32
 admin = 8
 jobs = 4
 analytics = 4
+# The request log writer.
+logging = 4
 # Longest wait for a pooled connection.
 acquire_timeout = "5s"
 # statement_timeout of analytics sessions.
@@ -209,6 +215,20 @@ refresh_interval = "6h"
 # Internal networks the source may resolve to (public addresses only by default).
 allow_private_cidrs = []
 
+[catalog.beta_headers]
+# The Anthropic beta header catalog (design §8.23.19) starts from the document embedded in the
+# binary. With a refresh_url it can be reloaded on demand and refreshed on a schedule set through
+# PUT /admin/v1/catalogs/anthropic-beta-headers/schedule. local_only = true (offline mode) uses the
+# embedded document only and ignores refresh_url.
+local_only = false
+# refresh_url = "https://raw.githubusercontent.com/BerriAI/litellm/main/litellm/anthropic_beta_headers_config.json"
+# How often the leader looks at the schedule; the interval itself is the scheduled hours.
+poll_interval = "1m"
+# A fetched document listing fewer than this share (per mille) of the active version's entries
+# is refused.
+min_retained_permille = 500
+allow_private_cidrs = []
+
 [seed]
 # Declarative seed (design §8.12): gateway-wide credentials, model groups and deployments, imported
 # once under an advisory lock when the database has not imported a seed yet; afterwards the
@@ -246,6 +266,10 @@ pg_failover_rto = "120s"
 # many operations one statement claims.
 recovery_interval = "60s"
 recovery_batch = 100
+# Maintenance mode for an out-of-band point-in-time restore: new billable calls get 503
+# `maintenance`, recovery is paused and /health/ready reports `maintenance`; in-flight settlements
+# finish and the management plane keeps serving. Billing imports run only in this mode.
+maintenance = false
 # UTC days a fixed-cost (PTU) accrual reaches back, for the daily job's retries and the ledger's
 # accrual window alike. One more day than this must stay shorter than the archive fence age,
 # 2 × lease_ttl + retention.reconciliation_sla.
@@ -277,6 +301,9 @@ month_margin = "1h"
 # A rotated key keeps working this long; a pending key must be claimed within claim_window.
 rotation_grace = "24h"
 claim_window = "7d"
+# How long a key issued by the CLI login (litellm login, configure, up) lives. Positive and at
+# most 365d; such a key never has an unlimited lifetime.
+cli_login_ttl = "30d"
 
 [http]
 # Outbound HTTP (secret backends, catalog refresh).
@@ -285,6 +312,11 @@ request_timeout = "600s"
 # Outbound proxy; credentials must not be embedded in the URL. Optional.
 # proxy = "http://proxy.example.com:3128"
 # user_agent = "litellm-rust/0.1.0"                    # optional; defaults to the binary version
+# Provider exchange recording (off by default). Every provider attempt of a request writes
+# exchange-<request_id>-<attempt_index>.json and .frames here, credentials redacted at capture.
+# The server logs a WARN at start and every hour while this is set.
+# [http.record]
+# dir = "dist/recordings"
 
 [http.egress]
 # Internal networks that gateway-wide deployments may reach (an Ollama on the LAN); every other
@@ -314,8 +346,12 @@ settle_retries = 3
 stream_write_timeout = "30s"
 # Platform switch of the fault_injection control.
 allow_fault_injection = false
+# Most body bytes a Claude Code gateway telemetry post (/claude_code_gateway/v1/traces, logs, metrics)
+# is read before the answer is 413; the body is discarded, never kept.
+claude_code_telemetry_max_bytes = 4194304
 # Capabilities every principal holds until RBAC supplies them per key and team (mock,
-# deployment_pin, byok_request, redaction_opt_out). None by default: those controls are refused.
+# deployment_pin, byok_request, redaction_opt_out, transform_debug). None by default: those controls
+# and the `POST /v1/utils/transform_request` preview are refused.
 capabilities = []
 
 [cost_bound]
@@ -333,6 +369,99 @@ lookup_timeout = "200ms"
 request_log_days = 30
 # Days request and response bodies are kept for a team that sets no retention. 0 keeps nothing.
 body_days = 7
+# Days the autorouter baseline observations are kept; at least 1.
+autorouter_baseline_days = 30
+# Days the folded-event markers of the smart router rollups are kept; at least 1 and not shorter
+# than integrations.event_log_retention, or a replayed event would be folded twice.
+smart_rollup_event_days = 30
+
+[admin.rate_limit]
+# Management API calls per minute per principal: reads, writes, and the expensive operations
+# (bulk, export, erasure, manual health checks). invitation_per_min
+# counts the invitations one actor creates (each sends an e-mail).
+read_per_min = 600
+write_per_min = 120
+expensive_per_min = 10
+invitation_per_min = 30
+
+[admin.limits]
+# The most items one bulk request of the management API may carry.
+bulk_max_items = 100
+# The most rollup rows one spend export may hold; more ends the export as failed (row_cap_exceeded).
+export_max_rows = 5000000
+
+[public_catalog]
+# The limit per client address of the unauthenticated catalog routes (/public/model_hub*,
+# /public/agent_hub, /registry.json and /public/mcp_hub): at most this many requests per window.
+rate_limit_per_window = 60
+rate_limit_window = "60s"
+# How many addresses one limiter tracks; a new address is refused while the table is full.
+tracked_addresses = 10000
+# true serves the bundled blog posts and auto-router presets only and never fetches anything.
+offline = false
+# The docs RSS feed of /public/litellm_blog_posts, read at most once an hour; empty (or a feed that
+# fails) serves the bundled posts. https only, public addresses only.
+blog_posts_url = "https://docs.litellm.ai/blog/rss.xml"
+# The auto-router preset catalog of /public/autorouter_presets, fetched once per process; empty (or a
+# fetch that fails or is not a preset catalog) serves the bundled one.
+autorouter_presets_url = "https://raw.githubusercontent.com/BerriAI/litellm/main/litellm/proxy/public_endpoints/autorouter_presets.json"
+# The longest one remote fetch may take, and the largest answer accepted.
+remote_timeout = "5s"
+remote_max_bytes = 4194304
+# The largest /public/litellm_model_cost_map may be, serialized; a larger table is answered 503, never
+# cut. The table is built once per catalog and override version and kept in memory.
+cost_map_max_bytes = 16777216
+
+[console]
+# false serves no console routes (/ui, /, /swagger, /redoc, /robots.txt); the management API stays.
+enabled = true
+# The directory `xtask console-build` produced (console/dist); empty serves the build embedded in
+# the binary, and /ui answers 503 `console_not_built` when neither exists.
+dist_dir = ""
+# Where `GET /` goes: a path on this host.
+root_redirect = "/ui"
+# The data plane's base URL when it is served from another origin; empty is the same origin.
+data_plane_url = ""
+# Origins of the UI plugins the console may frame.
+frame_origins = []
+
+[request_log]
+# Master switch; off, no request is logged and no log job runs.
+enabled = true
+# Records the queue holds; a full queue drops records (counted), never blocks a request.
+queue_capacity = 50000
+# A batch is written when it holds this many records or this long after its first record.
+batch_rows = 2000
+batch_interval = "500ms"
+# How often the rollup tally is flushed.
+rollup_interval = "10s"
+statement_timeout = "5s"
+# Retries of a failed batch before it is dropped (counted), and the first backoff.
+write_retries = 3
+retry_backoff = "200ms"
+# Writes failing for this long raise the `request_log_write_failing` alert.
+alert_after = "60s"
+# How long after SIGTERM the writer may keep flushing.
+shutdown_grace = "10s"
+# Failed-authentication detail rows per instance per second, and per client IP per minute.
+auth_failure_per_second = 50
+auth_failure_per_ip_per_minute = 20
+# How often the stored request log policy is read again.
+policy_refresh = "30s"
+# Most extra redaction patterns a policy may carry, and the longest one in characters.
+max_redaction_patterns = 50
+max_redaction_pattern_chars = 500
+# statement_timeout of the management reads (list, detail, analytics).
+query_statement_timeout = "10s"
+# Days the rollup tables and the deployment health checks are kept.
+rollup_days = 400
+health_check_days = 90
+# The system warning "request logs are being dropped" fires when more than drop_warning_threshold
+# records were dropped within the last drop_warning_window.
+drop_warning_window = "5m"
+drop_warning_threshold = 0
+# Most spans one GET /v1/traces/{trace_id} returns.
+trace_max_spans = 1000
 
 [telemetry.metrics]
 # The dedicated metrics port: GET /metrics, plus /health/live and /health/ready over the same
@@ -402,6 +531,27 @@ ws_session_limit_seconds = 3600
 background_event_batch_ms = 250
 background_event_batch_size = 64
 
+[router]
+# Request priority queue: a request that finds every deployment cooling down or at capacity waits
+# here, lower priority first, until its request budget ends (then 429 with Retry-After).
+# Waiting requests one model group queue holds, and one principal may hold in it (1 to 100000);
+# a request over either bound is refused with 429 at once.
+queue_max_len = 1000
+queue_max_per_principal = 100
+# How long a waiting entry lives if its instance crashed before removing it (1 to 86400).
+queue_member_ttl_seconds = 900
+# The poll that backs up the wake-up notifications, in milliseconds (1 to 60000).
+queue_poll_ms = 50
+# The priority (0 to 255, lower first) of a request that names none.
+queue_default_priority = 0
+# How often provider budget window counters are read from Redis, in milliseconds (1 to 600000).
+budget_window_refresh_ms = 1000
+# Tag routing: switch it on for every request, match any common tag (false: every requested tag
+# must be carried), and restrict routing to tags that start with a prefix.
+tag_routing_enabled = false
+tag_filtering_match_any = true
+# tag_routing_prefix = "route:"
+
 [realtime]
 # The limits of one realtime session, in minutes (1 to 1440 each).
 max_session_minutes = 60
@@ -417,7 +567,7 @@ cache_ttl_seconds = 30
 reconcile_interval_minutes = 5
 # How long a resource whose kind has no deleter on this instance waits in `deleting` before it is
 # orphaned with an alert, in minutes (1 to 1440).
-no_deleter_timeout_minutes = 60
+no_deleter_timeout_minutes = 15
 # The price of one GB of vector store storage for one day, as a decimal string. Without it the
 # storage meter has no rate and charges nothing.
 # vector_store_gb_day_price = "0.10"
@@ -499,10 +649,21 @@ notify_recovery = false
 [guardrails]
 # The bound on one vendor call of a guardrail that sets no timeout of its own.
 default_timeout = "10s"
+# The retrieve tool of a compressing guardrail (headroom or compresr with `enable_retrieval`):
+# how long the sealed originals are kept at most, how many times the model may ask for compressed
+# content within one request, and how long the guardrail may hold a call to answer those requests.
+retrieval_originals_ttl = "15m"
+retrieval_max_reruns = 8
+retrieval_timeout = "10m"
 [providers]
 # Refresh, every 300 seconds on each serving instance, the model lists of the deployments whose
 # provider spec declares `[model_listing] remote_model_info = true`. The lists stay in memory.
 # model_info_refresh = true
+# Directories of `*.toml` provider specs appended to the built-in ones (design 7.4.6). An appended
+# spec is `unverified` or `attested`, cannot take a built-in id or alias, and cannot name a hook.
+# The directories are read at startup and every 10 seconds; a spec whose file is removed disables
+# the deployments that use it, and a changed or new spec gets its adapter at the next start.
+# spec_dirs = ["/etc/litellm/provider-specs"]
 
 [oauth]
 # Renew, on the elected leader once a minute, the access tokens of provider OAuth credentials
@@ -532,8 +693,113 @@ default_timeout = "10s"
 # pdf_worker_memory_mib = 1024
 # pdf_worker_cpu_seconds = 30
 
+[compression]
+# The `compression_interception` plugin: an over-long /v1/messages request is shortened by
+# relevance and the dropped messages are kept sealed in Redis for the model to read back.
+# Streamed requests are left alone.
+# enabled = false
+# Input tokens above which a /v1/messages request is compressed.
+# trigger_tokens = 200000
+# Tokens to keep; seven tenths of the trigger when unset.
+# target_tokens = 140000
+# How long the sealed originals are kept at most.
+# originals_ttl = "15m"
+# How many times the model may ask for dropped content within one request.
+# max_reruns = 5
+# The model group that embeds messages for relevance next to BM25 (booked as a sub call of the
+# request, origin compaction). Unset scores by BM25 only.
+# embedding_model = "text-embedding"
+# embed_timeout = "10s"
+# How long the plugin may hold one call, reruns included.
+# timeout = "10m"
+
+[code_exec]
+# Code the model writes runs in the sandbox runner of [sandbox_client], never in the gateway.
+# `skills` turns on the litellm_skills plugin (container.skills of /v1/messages and chat requests),
+# `code_interpreter` the interception of the Responses code_interpreter tool. Streamed requests
+# that use either are refused with 400. Each needs [sandbox_client] and a sandbox profile that
+# carries the price per second.
+# skills = false
+# code_interpreter = false
+# The runner's code execution backend: local, e2b or opensandbox.
+# backend = "local"
+# The sandbox profile (id) executions are priced and budgeted under.
+# profile = "01J00000000000000000000000"
+# Model rounds that may answer a call to the code tool, and the time one execution may take.
+# max_rounds = 10
+# round_timeout = "120s"
+# Whether the code may reach the network.
+# allow_network = false
+# What one execution may hand back: a file over the size, or beyond the count, is refused by name.
+# max_files = 64
+# max_file_bytes = 10485760
+
 [prompts]
 # The bounds of one prompt template render. A render that needs more instructions (1000 to
 # 10000000) or writes more bytes (1024 to 16 MiB) than these is refused.
 # max_instructions = 100000
 # max_output_bytes = 262144
+# How often the leader reads the tracked refs of prompts whose text lives in an external source
+# (30 seconds to 24 hours).
+# sync_interval = "5m"
+
+[smart_routing]
+# How long the semantic router waits for the one embedding of a question before it routes to the
+# profile's default target (1 to 60 seconds).
+# semantic_query_timeout = "3s"
+# How long a profile whose utterance vectors are not computed yet is left alone before the store
+# is asked again (1 second to 1 hour).
+# embeddings_pending_recheck = "15s"
+# How long the adaptive router keeps the cells it read for a profile before it reads them again
+# (1 second to 1 hour; instances flush their updates every 10 seconds).
+# adaptive_cells_refresh = "10s"
+# How long the session state of the adaptive and complexity routers is kept after its last use
+# (1 minute to 30 days).
+# session_state_ttl = "24h"
+# How long one routing test (`POST /admin/v1/router-profiles/test-routing`) lets the router take,
+# its classifier and embedding calls included (1 to 120 seconds).
+# test_routing_timeout = "30s"
+# How many shadow evaluation replays one instance runs at once; the rest are counted as shed
+# (1 to 256).
+# shadow_eval_concurrency = 16
+# How long one call of a shadow evaluation replay (an arm or the judge) may take (1 to 600
+# seconds).
+# shadow_eval_call_timeout = "60s"
+
+[a2a]
+# How long the budget account of an agent session may go untouched before it is closed; the next
+# call of that session id starts a fresh budget (1 minute to 30 days).
+# session_ttl = "1h"
+
+[search]
+# The most fallbacks one search tool may list (0 to 10). A fallback is another tool of the same
+# owner, tried in order only after a failure the provider provably did not bill; each one is
+# admitted and billed on its own. A tool write that lists more is refused.
+max_fallbacks = 3
+# How a search call is repeated after a failure that cost nothing (the request never left, or the
+# provider declares the status unbilled). Counts are per error class, 0 to 10; a class left out
+# is not retried and `auth` is never retried. The backoff doubles from base_ms up to max_ms (1 to
+# 60000). The values below are the defaults.
+# [search.retry]
+# base_ms = 500
+# max_ms = 8000
+# [search.retry.per_class]
+# rate_limited = 2
+# timeout = 2
+# server = 2
+# overloaded = 2
+# connection = 2
+
+# Facts about this deployment that the console shows (`GET /admin/v1/system/egress-ips`).
+[system]
+# The addresses outbound traffic leaves from, for customers who allow-list them.
+egress_ips = []
+
+[ui_plugins]
+# How long an identity claim of `GET /api/plugins/auth-token` is good (5s to 5m).
+# claim_lifetime = "30s"
+# The most one request or answer of the plugin proxy may carry (1KiB to 100MiB).
+# max_body_bytes = "10MiB"
+# Headers that carry keys in this deployment besides the gateway's own, in lowercase. The plugin
+# proxy never sends them on to a plugin.
+# custom_key_headers = []

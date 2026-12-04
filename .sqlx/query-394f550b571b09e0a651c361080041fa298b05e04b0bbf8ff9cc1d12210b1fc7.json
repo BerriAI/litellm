@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE request_logs SET key_id = $2 WHERE request_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "394f550b571b09e0a651c361080041fa298b05e04b0bbf8ff9cc1d12210b1fc7"
+}

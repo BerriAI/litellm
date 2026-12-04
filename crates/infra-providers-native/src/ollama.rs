@@ -28,13 +28,12 @@ use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::decisions::ir::IrResponse;
 use litellm_domain::router::{Timeouts, UpstreamErrorClass};
 use litellm_domain::usage::{Usage, UsageSource};
-use litellm_infra_http::{HttpClients, OutboundResponse, UrlPolicy};
-use litellm_infra_providers_core::deadline::{attempt_deadline, complete_by, stream_by};
+use litellm_infra_http::{HttpClients, UrlPolicy};
+use litellm_infra_providers_core::deadline::stream_by;
 use litellm_infra_providers_core::decisions::{Wire, answer, request_body};
-use litellm_infra_providers_core::error::{classify, transport_error};
-use litellm_infra_providers_core::retry_after::retry_after;
+use litellm_infra_providers_core::send::{Outbound, Sender};
 use litellm_infra_providers_core::stream::{Frame as Line, ndjson_frames};
-use litellm_infra_providers_core::transport::{PodRoute, Transport};
+use litellm_infra_providers_core::transport::PodRoute;
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::decisions::{DecisionsCall, DecisionsCaps, DecisionsProvider};
 use litellm_ports::media::MediaBody;
@@ -59,8 +58,6 @@ pub const PROVIDER_ID: &str = "ollama";
 pub const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 /// Largest `/api/tags` body read: a model list is small, so a tight bound.
 pub const MAX_TAGS_BYTES: usize = 1024 * 1024;
-/// Largest error body read for classification.
-pub const MAX_ERROR_BYTES: usize = 64 * 1024;
 /// The public tokenizer that estimates this provider's input (D33).
 pub const TOKENIZER: &str = "cl100k_base";
 /// Deployment parameter: the output cap used when a call carries none.
@@ -114,11 +111,24 @@ pub struct OllamaDeps {
 #[derive(Clone)]
 pub struct OllamaAdapter {
     deps: OllamaDeps,
+    sender: Arc<Sender>,
+}
+
+/// The `provider_code` of an error answer: `model_not_found` for a 404, none otherwise.
+fn provider_code(status: u16, _headers: &HeaderMap, _body: &[u8]) -> Option<String> {
+    (status == 404).then(|| "model_not_found".to_owned())
 }
 
 impl OllamaAdapter {
     pub fn new(deps: OllamaDeps) -> OllamaAdapter {
-        OllamaAdapter { deps }
+        let sender = Arc::new(Sender::new(
+            deps.http.clone(),
+            deps.global_policy.clone(),
+            Arc::clone(&deps.clock),
+            Vec::new(),
+            provider_code,
+        ));
+        OllamaAdapter { deps, sender }
     }
 
     /// Every port the adapter serves natively: chat, text completion, embeddings, model listing.
@@ -177,13 +187,6 @@ fn malformed() -> UpstreamError {
 /// The upstream closed the connection cleanly before the frame that ends a stream.
 fn truncated() -> UpstreamError {
     sent_failure(UpstreamErrorClass::Connection)
-}
-
-fn after_send(err: &litellm_infra_http::HttpError) -> UpstreamError {
-    UpstreamError {
-        sent: true,
-        ..transport_error(err)
-    }
 }
 
 /// A request the gateway cannot express to Ollama; the tenant's `BadRequest`.
@@ -1153,11 +1156,6 @@ impl<'a> Attempt<'a> {
     }
 }
 
-struct Outbound {
-    transport: Transport,
-    request: http::Request<Bytes>,
-}
-
 fn endpoint(base: &Url, path: &str) -> Url {
     let mut url = base.clone();
     url.set_path(&format!("{}{path}", base.path().trim_end_matches('/')));
@@ -1197,19 +1195,14 @@ impl OllamaAdapter {
             headers.insert(CONTENT_TYPE, HeaderValue::from_static(JSON));
         }
         authorize(&mut headers, attempt.credentials)?;
-        let mut request = http::Request::builder()
-            .method(method)
-            .uri(url.as_str())
-            .body(body)
-            .map_err(|_| refused(UpstreamErrorClass::Server))?;
-        *request.headers_mut() = headers;
-        let transport = Transport::new(
-            self.deps.http.clone(),
-            self.deps.global_policy.clone(),
+        self.sender.request(
             attempt.deployment,
             attempt.route,
-        )?;
-        Ok(Outbound { transport, request })
+            method,
+            &url,
+            headers,
+            body,
+        )
     }
 
     fn post<B: Serialize>(
@@ -1223,48 +1216,6 @@ impl OllamaAdapter {
         self.outbound(attempt, Method::POST, path, Bytes::from(bytes), accept)
     }
 
-    /// The response when its status is 2xx, else its classified failure.
-    async fn success(&self, response: OutboundResponse) -> Result<OutboundResponse, UpstreamError> {
-        if response.status.is_success() {
-            return Ok(response);
-        }
-        let status = response.status.as_u16();
-        let headers = response.headers.clone();
-        let body = response
-            .bytes_limited(MAX_ERROR_BYTES)
-            .await
-            .unwrap_or_default();
-        let class = classify(status, &body, &[]);
-        tracing::debug!(status, class = class.name(), "ollama_upstream_error");
-        Err(UpstreamError {
-            class,
-            status: Some(status),
-            provider_code: (status == 404).then(|| "model_not_found".to_owned()),
-            retry_after: retry_after(&headers, &["retry-after"], self.deps.clock.now()),
-            sent: true,
-        })
-    }
-
-    /// One non-streaming exchange within `total_non_stream`: the body of a 2xx response.
-    async fn exchange(
-        &self,
-        out: Outbound,
-        timeouts: &Timeouts,
-        budget: Instant,
-        max_bytes: usize,
-    ) -> Result<Bytes, UpstreamError> {
-        let deadline = attempt_deadline(Instant::now(), timeouts.total_non_stream, budget);
-        let attempt = async {
-            let sent = out.transport.send(out.request, timeouts).await?;
-            let response = self.success(sent.response).await?;
-            response
-                .bytes_limited(max_bytes)
-                .await
-                .map_err(|err| after_send(&err))
-        };
-        complete_by(attempt, deadline).await
-    }
-
     /// A generative call: one reply, or the chunks of an NDJSON stream.
     async fn generate<D: Dialect>(
         &self,
@@ -1276,6 +1227,7 @@ impl OllamaAdapter {
         let meta = Meta::new(&self.deps, model);
         if !streaming {
             let bytes = self
+                .sender
                 .exchange(
                     out,
                     &attempt.timeouts,
@@ -1288,17 +1240,11 @@ impl OllamaAdapter {
             let (response, usage) = D::complete(reply, &meta)?;
             return Ok(Outcome::Complete(response, usage));
         }
-        let first_by = attempt_deadline(
-            Instant::now(),
-            attempt.timeouts.ttft,
-            attempt.request_budget,
-        );
         let timeouts = attempt.timeouts;
-        let opened = async {
-            let sent = out.transport.send(out.request, &timeouts).await?;
-            self.success(sent.response).await
-        };
-        let response = complete_by(opened, first_by).await?;
+        let (response, first_by) = self
+            .sender
+            .open(out, &timeouts, attempt.request_budget)
+            .await?;
         let lines = ndjson_frames(response.into_stream()).boxed();
         Ok(Outcome::Stream(
             stream_by(
@@ -1357,6 +1303,7 @@ impl OllamaAdapter {
         let base64 = call.request.encoding_format == Some(embeddings::EncodingFormat::Base64);
         let out = self.post(&attempt, "/api/embed", &body, JSON)?;
         let bytes = self
+            .sender
             .exchange(
                 out,
                 &attempt.timeouts,
@@ -1377,6 +1324,7 @@ impl OllamaAdapter {
         let body = request_body(Wire::SystemOne, &model, &request)?;
         let out = self.post(&attempt, DECISIONS_PATH, &body, JSON)?;
         let bytes = self
+            .sender
             .exchange(
                 out,
                 &attempt.timeouts,
@@ -1408,6 +1356,7 @@ impl OllamaAdapter {
         };
         let out = self.outbound(&attempt, Method::GET, "/api/tags", Bytes::new(), JSON)?;
         let bytes = self
+            .sender
             .exchange(out, &timeouts, attempt.request_budget, MAX_TAGS_BYTES)
             .await?;
         let tags: Tags = serde_json::from_slice(&bytes).map_err(|_| malformed())?;
@@ -1607,7 +1556,7 @@ impl CostBoundProvider for OllamaAdapter {
         let entry = self
             .deps
             .prices
-            .model(price, &self.id(), &model)
+            .model_for(price, d.row, &self.id(), &model, req.priced_at)
             .ok_or(fail("cost", "price_missing"))?;
         let caps = &entry.capabilities;
         if req.has_images {

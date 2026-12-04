@@ -6,10 +6,13 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use litellm_domain::ids::{
-    AgentId, CredentialId, EventId, GrantId, MemoryId, OrgId, ProjectId, SandboxProfileId,
-    SandboxToolId, SearchToolId, TeamId, UserId, WorkflowRunId,
+    AgentId, ApiKeyId, CredentialId, EventId, GrantId, MemoryId, OrgId, ProjectId, RequestId,
+    SandboxProfileId, SandboxToolId, SearchToolId, TeamId, UserId, WorkflowRunId,
 };
 use litellm_domain::platform::agent::record::{Agent, AgentSpec};
+use litellm_domain::platform::traces::{
+    AgentTraceSummary, SpanSummary, TraceCursor, TraceScope, TraceSummary, Window,
+};
 use litellm_domain::platform::workflow::RunStatus;
 use litellm_util::secret::SecretValue;
 use url::Url;
@@ -31,6 +34,9 @@ pub enum AgentRepoError {
     IdempotencyMismatch,
     #[error("the agent's secrets could not be sealed or opened")]
     Secrets,
+    /// The secrets could not be sealed because the data key is not wrapped by the active KEK.
+    #[error("a key rotation is in progress")]
+    KekRotating,
     #[error("database error: {0}")]
     Db(String),
 }
@@ -140,6 +146,16 @@ pub trait AgentRepo: Send + Sync {
         disable: bool,
     ) -> impl Future<Output = Result<(), AgentRepoError>> + Send;
 
+    /// Records a successful agent card discovery in the audit log: `origin` is the origin that
+    /// served the card (never a path, query or user info), `org` the organization it was made for.
+    fn record_discovery(
+        &self,
+        audit: &AuditEntry,
+        org: Option<OrgId>,
+        origin: &str,
+        details: &serde_json::Value,
+    ) -> impl Future<Output = Result<(), AgentRepoError>> + Send;
+
     fn grant(
         &self,
         audit: &AuditEntry,
@@ -169,6 +185,32 @@ pub trait AgentRepo: Send + Sync {
 pub enum NetworkScope {
     PublicOnly,
     PrivateAllowed,
+}
+
+/// What the grants on agents say about one caller: the lists of its key and of its team (`None` is
+/// the column NULL, unrestricted), and the agent a key of an agent identity acts as.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AgentGrantFacts {
+    pub key: Option<Vec<AgentId>>,
+    pub team: Option<Vec<AgentId>>,
+    pub actor: Option<AgentId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AgentGrantError {
+    #[error("the key or the team of the caller does not exist")]
+    Unknown,
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+/// Reads the agent grants of a caller's key and team.
+pub trait AgentGrants: Send + Sync {
+    fn facts(
+        &self,
+        key: Option<ApiKeyId>,
+        team: TeamId,
+    ) -> BoxFuture<'_, Result<AgentGrantFacts, AgentGrantError>>;
 }
 
 /// One request to a tenant-supplied address. It has no `Debug`: the url may carry a query
@@ -822,6 +864,52 @@ pub trait PromptSourceRepo: Send + Sync {
     ) -> impl Future<Output = Result<SourcedWrite, PromptRepoError>> + Send;
 }
 
+/// The result of one sync of an external-source prompt: its tracked refs as a whole. `cause` is a
+/// word of a fixed vocabulary (never the text a source answered with) and is `Some` exactly when
+/// `failed_refs` is not zero.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptSyncRun {
+    pub prompt: litellm_domain::ids::PromptId,
+    pub started_at: jiff::Timestamp,
+    pub finished_at: jiff::Timestamp,
+    pub refs: u32,
+    pub failed_refs: u32,
+    pub cause: Option<&'static str>,
+}
+
+/// What the last sync of a prompt did, with the time of the last one that fully succeeded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptSyncState {
+    pub started_at: jiff::Timestamp,
+    pub finished_at: jiff::Timestamp,
+    pub refs: u32,
+    pub failed_refs: u32,
+    pub error_summary: Option<String>,
+    pub last_success_at: Option<jiff::Timestamp>,
+}
+
+/// The last sync of one external-source prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptSyncStanding {
+    pub prompt: litellm_domain::ids::PromptId,
+    pub state: PromptSyncState,
+}
+
+pub trait PromptSyncRepo: Send + Sync {
+    /// Keeps `run` as the last sync of its prompt, fenced by the lease of the sync job.
+    fn record_run(
+        &self,
+        lease: &crate::jobs::LeaderLease,
+        run: &PromptSyncRun,
+    ) -> impl Future<Output = Result<(), crate::jobs::JobError>> + Send;
+
+    /// The last sync of each of `prompts` that has run, in no particular order.
+    fn standings(
+        &self,
+        prompts: &[litellm_domain::ids::PromptId],
+    ) -> impl Future<Output = Result<Vec<PromptSyncStanding>, PromptRepoError>> + Send;
+}
+
 /// Where a fetched version goes and how it got there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SourcedPlacement<'a> {
@@ -1084,6 +1172,21 @@ pub enum WorkflowReach {
     Own { owner: String, teams: Vec<TeamId> },
 }
 
+/// The runs a management caller may read, from its visible scope: every run, the runs of these
+/// organizations or teams, the runs this owner (`user:<id>`) holds in these teams only (own-object
+/// access is limited to the teams whose grants allow it, like the request log), and the runs held
+/// by this principal text whatever the team (a key that reads no administrative scope sees what
+/// it started itself). A row is visible when any part covers it; a value with no part covers
+/// nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkflowVisible {
+    pub platform: bool,
+    pub orgs: Vec<OrgId>,
+    pub teams: Vec<TeamId>,
+    pub own: Option<(String, Vec<TeamId>)>,
+    pub principal: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoredWorkflowRun {
     pub id: WorkflowRunId,
@@ -1201,6 +1304,22 @@ pub trait WorkflowRepo: Send + Sync {
         &self,
         org: OrgId,
         query: &WorkflowRunQuery,
+    ) -> impl Future<Output = Result<Vec<StoredWorkflowRun>, WorkflowRepoError>> + Send;
+
+    /// The run, in any organization, only when `visible` covers it.
+    fn find_visible_run(
+        &self,
+        id: WorkflowRunId,
+        visible: &WorkflowVisible,
+    ) -> impl Future<Output = Result<Option<StoredWorkflowRun>, WorkflowRepoError>> + Send;
+
+    /// The newest runs `visible` covers first; `statuses` empty matches every status.
+    fn list_visible_runs(
+        &self,
+        visible: &WorkflowVisible,
+        workflow_type: Option<&str>,
+        statuses: &[String],
+        limit: u64,
     ) -> impl Future<Output = Result<Vec<StoredWorkflowRun>, WorkflowRepoError>> + Send;
 
     fn update_run(
@@ -1459,6 +1578,8 @@ pub enum SearchRepoError {
     DanglingReference,
     #[error("the credential cannot be used by this tool")]
     CredentialNotUsable,
+    #[error(transparent)]
+    Fallbacks(litellm_domain::platform::search::FallbacksInvalid),
     #[error("database error: {0}")]
     Db(String),
 }
@@ -1472,6 +1593,8 @@ pub struct StoredSearchTool {
     pub credential: Option<CredentialId>,
     pub params: serde_json::Map<String, serde_json::Value>,
     pub info: serde_json::Map<String, serde_json::Value>,
+    /// Names of tools of the same owner tried in order after a failure proven unbilled.
+    pub fallbacks: Vec<String>,
     pub created_at: jiff::Timestamp,
     pub updated_at: jiff::Timestamp,
     pub version: u64,
@@ -1486,6 +1609,7 @@ pub struct NewSearchTool {
     pub credential: Option<CredentialId>,
     pub params: serde_json::Map<String, serde_json::Value>,
     pub info: serde_json::Map<String, serde_json::Value>,
+    pub fallbacks: Vec<String>,
 }
 
 /// The mutable settings of a search tool; its name and owner never change.
@@ -1495,6 +1619,7 @@ pub struct SearchToolSettings {
     pub credential: Option<CredentialId>,
     pub params: serde_json::Map<String, serde_json::Value>,
     pub info: serde_json::Map<String, serde_json::Value>,
+    pub fallbacks: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1507,7 +1632,9 @@ pub struct SearchToolGrant {
 /// Search tools and their grants. A write is one transaction that writes the row, bumps the
 /// configuration revision of its scope and records the audit entry with its outbox event. A tool
 /// of an organization may use only a credential of that organization, a global tool only a
-/// platform credential, and the credential must allow the tool's provider.
+/// platform credential, and the credential must allow the tool's provider. A create or update
+/// locks the owner's live tools and refuses fallbacks that name none of them or close a cycle
+/// (`Fallbacks`); the list checks that need no rows (length, self, duplicates) are the caller's.
 pub trait SearchToolRepo: Send + Sync {
     fn create(
         &self,
@@ -1643,6 +1770,8 @@ pub struct NewHarnessSession {
 pub struct SessionBillingState {
     pub op: litellm_domain::ids::OperationId,
     pub event_at: jiff::Timestamp,
+    /// The instant the operation was priced at; `None` for one admitted before it was recorded.
+    pub priced_at: Option<jiff::Timestamp>,
     pub price_version: litellm_domain::cost::version::PriceVersion,
 }
 
@@ -1685,6 +1814,19 @@ pub struct ParentGrants {
 pub struct DueSession {
     pub id: litellm_domain::ids::HarnessSessionId,
     pub event: litellm_domain::sandbox::session::SessionEvent,
+}
+
+/// How many harness sessions are in each state, for the scrape-time gauge.
+pub trait HarnessSessionStats: Send + Sync {
+    /// Every state with at least one session, with its count.
+    fn state_counts(
+        &self,
+    ) -> impl Future<
+        Output = Result<
+            Vec<(litellm_domain::sandbox::session::HarnessSessionState, u64)>,
+            HarnessRepoError,
+        >,
+    > + Send;
 }
 
 /// Harness sessions and their callback keys. A session and the key it runs under are written in
@@ -1793,4 +1935,272 @@ pub trait HarnessSessionRepo: Send + Sync {
             HarnessRepoError,
         >,
     > + Send;
+}
+
+/// Why a trace read failed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TraceReadError {
+    /// No request log is configured behind the routes.
+    #[error("traces are not configured")]
+    NotConfigured,
+    /// The statement ran past its timeout.
+    #[error("the trace query timed out")]
+    Timeout,
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+/// Reads agent traces out of the request log (design §8.23.13, §8.26): a trace is the rows that
+/// share a `trace_id`, a span one row. Every read applies `scope` in the query itself and returns
+/// metadata only, never a body.
+pub trait TraceReadRepo: Send + Sync {
+    /// Traces that began inside `window`, newest first, after `after` when given.
+    fn traces<'a>(
+        &'a self,
+        scope: &'a TraceScope,
+        window: Window,
+        after: Option<&'a TraceCursor>,
+        limit: u32,
+    ) -> BoxFuture<'a, Result<Vec<TraceSummary>, TraceReadError>>;
+
+    /// The spans of each agent inside `window`.
+    fn agents<'a>(
+        &'a self,
+        scope: &'a TraceScope,
+        window: Window,
+    ) -> BoxFuture<'a, Result<Vec<AgentTraceSummary>, TraceReadError>>;
+
+    /// At most `limit` spans of one trace, oldest first.
+    fn spans<'a>(
+        &'a self,
+        scope: &'a TraceScope,
+        window: Window,
+        trace_id: &'a str,
+        limit: u32,
+    ) -> BoxFuture<'a, Result<Vec<SpanSummary>, TraceReadError>>;
+
+    /// One span of one trace.
+    fn span<'a>(
+        &'a self,
+        scope: &'a TraceScope,
+        window: Window,
+        trace_id: &'a str,
+        span_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<SpanSummary>, TraceReadError>>;
+}
+
+/// Which organizations' rows an administrator's listing may include: every row (global ones too),
+/// or only those of these organizations. It is the part of a `VisibleScope` the platform
+/// resources can honour; the app layer refuses every other scope before it reaches a repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdminReach {
+    All,
+    Orgs(Vec<OrgId>),
+}
+
+/// How the administrator's listing of memories narrows. `key_prefix` is a literal prefix.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MemoryAdminFilter {
+    pub org: Option<OrgId>,
+    pub user: Option<UserId>,
+    pub team: Option<TeamId>,
+    pub key_prefix: Option<String>,
+}
+
+/// The administrator's view of memories (design §8.23.5, the `memories` resource of §8.23.26).
+pub trait MemoryAdminRepo: Send + Sync {
+    /// The rows `reach` covers that match `filter`, ordered by id, those after `after`, at most
+    /// `limit`.
+    fn list_in(
+        &self,
+        reach: &AdminReach,
+        filter: &MemoryAdminFilter,
+        after: Option<MemoryId>,
+        limit: u64,
+    ) -> impl Future<Output = Result<Vec<StoredMemory>, MemoryRepoError>> + Send;
+
+    fn get_by_id(
+        &self,
+        id: MemoryId,
+    ) -> impl Future<Output = Result<Option<StoredMemory>, MemoryRepoError>> + Send;
+
+    /// Applies `change` only while the row is at `expected`; `None` when the row is gone or has
+    /// changed since.
+    fn update_at_version(
+        &self,
+        audit: &AuditEntry,
+        id: MemoryId,
+        expected: u64,
+        change: &MemoryChange<'_>,
+    ) -> impl Future<Output = Result<Option<StoredMemory>, MemoryRepoError>> + Send;
+
+    fn delete_row(
+        &self,
+        audit: &AuditEntry,
+        org: OrgId,
+        id: MemoryId,
+    ) -> impl Future<Output = Result<(), MemoryRepoError>> + Send;
+}
+
+/// The administrator's listing of skills.
+pub trait SkillAdminRepo: Send + Sync {
+    /// The live skills `reach` covers, ordered by id.
+    fn list_in(
+        &self,
+        reach: &AdminReach,
+    ) -> impl Future<Output = Result<Vec<Skill>, SkillRepoError>> + Send;
+}
+
+/// A Claude Code plugin of the marketplace (§8.23.16): metadata and a source reference only.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClaudeCodePlugin {
+    pub id: litellm_domain::ids::ClaudeCodePluginId,
+    pub owner_org: Option<OrgId>,
+    pub name: String,
+    pub plugin_version: Option<String>,
+    pub description: Option<String>,
+    pub manifest: serde_json::Value,
+    pub enabled: bool,
+    pub created_at: jiff::Timestamp,
+    pub updated_at: jiff::Timestamp,
+    pub version: u64,
+}
+
+/// What a plugin is made of; the owner and the name are fixed at creation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClaudeCodePluginSpec {
+    pub plugin_version: Option<String>,
+    pub description: Option<String>,
+    pub manifest: serde_json::Value,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ClaudeCodePluginRepoError {
+    #[error("not found")]
+    NotFound,
+    #[error("a plugin of this owner already uses the name")]
+    DuplicateName,
+    #[error("the plugin changed since it was read")]
+    VersionConflict,
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+/// One guardrail run of a request as the gateway's log stores it: the mode it ran in and the
+/// status word of `guardrail_results`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredGuardrailRun {
+    pub mode: String,
+    pub status: String,
+}
+
+/// What the stored records of one request add to its spend events for a compliance check
+/// (design §8.23.22): the model group the caller asked for and every guardrail run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RequestEvidence {
+    pub model: Option<String>,
+    pub guardrails: Vec<StoredGuardrailRun>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ComplianceRepoError {
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+pub trait ClaudeCodePluginRepo: Send + Sync {
+    fn create(
+        &self,
+        audit: &AuditEntry,
+        id: litellm_domain::ids::ClaudeCodePluginId,
+        owner_org: Option<OrgId>,
+        name: &str,
+        spec: &ClaudeCodePluginSpec,
+    ) -> impl Future<Output = Result<ClaudeCodePlugin, ClaudeCodePluginRepoError>> + Send;
+
+    fn get(
+        &self,
+        id: litellm_domain::ids::ClaudeCodePluginId,
+    ) -> impl Future<Output = Result<Option<ClaudeCodePlugin>, ClaudeCodePluginRepoError>> + Send;
+
+    /// The live plugins `reach` covers, ordered by id.
+    fn list_in(
+        &self,
+        reach: &AdminReach,
+    ) -> impl Future<Output = Result<Vec<ClaudeCodePlugin>, ClaudeCodePluginRepoError>> + Send;
+
+    /// Replaces the mutable fields while the row is at `expected`.
+    fn replace(
+        &self,
+        audit: &AuditEntry,
+        id: litellm_domain::ids::ClaudeCodePluginId,
+        expected: u64,
+        spec: &ClaudeCodePluginSpec,
+    ) -> impl Future<Output = Result<ClaudeCodePlugin, ClaudeCodePluginRepoError>> + Send;
+
+    fn set_enabled(
+        &self,
+        audit: &AuditEntry,
+        id: litellm_domain::ids::ClaudeCodePluginId,
+        expected: u64,
+        enabled: bool,
+    ) -> impl Future<Output = Result<ClaudeCodePlugin, ClaudeCodePluginRepoError>> + Send;
+
+    fn delete(
+        &self,
+        audit: &AuditEntry,
+        id: litellm_domain::ids::ClaudeCodePluginId,
+    ) -> impl Future<Output = Result<(), ClaudeCodePluginRepoError>> + Send;
+
+    /// The enabled plugins that belong to no organization: what an unauthenticated reader may see.
+    fn enabled_global(
+        &self,
+    ) -> impl Future<Output = Result<Vec<ClaudeCodePlugin>, ClaudeCodePluginRepoError>> + Send;
+}
+
+/// Who reads the marketplace with a key: the organization, team and project of the key and the
+/// key itself, which together decide the plugins it may see.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MarketplaceReader {
+    pub org: OrgId,
+    pub team: TeamId,
+    pub project: Option<ProjectId>,
+    pub key: Option<litellm_domain::ids::ApiKeyId>,
+}
+
+/// The `allowed_plugins` lists of a reader's layers; an empty list does not restrict.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AllowedPluginLists {
+    pub key: Vec<String>,
+    pub project: Vec<String>,
+    pub team: Vec<String>,
+}
+
+/// What a keyed marketplace read loads (design §8.23.16).
+pub trait MarketplaceRepo: Send + Sync {
+    /// The live plugins the reader's organization may see: enabled global ones, its own enabled
+    /// private ones, and a disabled one of those two owners that a grant names for the reader's
+    /// organization, team or project. Another organization's plugin is never in it.
+    fn candidates(
+        &self,
+        reader: &MarketplaceReader,
+    ) -> impl Future<Output = Result<Vec<ClaudeCodePlugin>, ClaudeCodePluginRepoError>> + Send;
+
+    /// The lists of the reader's layers; `None` when a layer the reader names cannot be found,
+    /// which the caller treats as no plugins at all.
+    fn allowed_lists(
+        &self,
+        reader: &MarketplaceReader,
+    ) -> impl Future<Output = Result<Option<AllowedPluginLists>, ClaudeCodePluginRepoError>> + Send;
+}
+
+/// Reads the evidence of a request of `org`. The caller has already decided that the request is
+/// visible to it; the organization only keeps one request's records from another's.
+pub trait ComplianceRepo: Send + Sync {
+    fn evidence(
+        &self,
+        org: OrgId,
+        request: RequestId,
+    ) -> impl Future<Output = Result<RequestEvidence, ComplianceRepoError>> + Send;
 }

@@ -5,6 +5,7 @@ pub mod expander;
 pub mod flows;
 pub mod service;
 pub mod sources;
+pub mod sync;
 
 pub use bindings::{BindingError, PromptBindings};
 pub use expander::{ExternalVersions, RepoPromptExpander};
@@ -14,4 +15,8 @@ pub use service::{
     AllowedPrompts, CreatePrompt, CreateSourcedPrompt, IdempotencyRequest, PromptError,
     PromptService, PromptVersions, TestPrompt, TestRequest,
 };
-pub use sources::{ON_DEMAND_LIMITS, PromptSourceError, PromptSources, SyncReport};
+pub use sources::{ON_DEMAND_LIMITS, PromptSourceError, PromptSources, PromptSync, SyncReport};
+pub use sync::{
+    PROMPT_EXTERNAL_SYNC, PromptSyncJob, PromptSyncSource, PromptSyncStatusFlows,
+    PromptSyncStatusService,
+};

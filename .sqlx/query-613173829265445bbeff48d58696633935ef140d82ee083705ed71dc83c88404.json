@@ -1,0 +1,81 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, (extract(epoch from at) * 1000000)::bigint AS \"at_us!\", actor_kind, actor_id,\n                      action, target_kind, target_id, org_id, details\n                 FROM audit_log\n                WHERE ($1 OR org_id = ANY($2))\n                  AND at >= timestamptz 'epoch' + $3::bigint * interval '1 microsecond'\n                  AND at <= timestamptz 'epoch' + $4::bigint * interval '1 microsecond'\n                  AND ($5::uuid IS NULL OR org_id = $5)\n                  AND ($6::text IS NULL OR actor_id = $6)\n                  AND ($7::text IS NULL OR target_kind = $7)\n                  AND ($8::text IS NULL OR target_id = $8)\n                  AND ($9::text IS NULL OR action = $9)\n                  AND ($10::bigint IS NULL\n                       OR (at, id) < (timestamptz 'epoch' + $10::bigint * interval '1 microsecond', $11::uuid))\n                ORDER BY at DESC, id DESC\n                LIMIT $12",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "at_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "actor_kind",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "actor_id",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "action",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "target_kind",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "target_id",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 7,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 8,
+        "name": "details",
+        "type_info": "Jsonb"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bool",
+        "UuidArray",
+        "Int8",
+        "Int8",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "613173829265445bbeff48d58696633935ef140d82ee083705ed71dc83c88404"
+}

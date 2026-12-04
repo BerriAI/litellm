@@ -14,6 +14,7 @@ use litellm_api_http::error::status_and_code;
 use litellm_api_http::ops::router as ops_router;
 use litellm_app::admin::keys::OwnerRef;
 use litellm_app::admin::tenancy::Tenancy;
+use litellm_app::admin::users::UserAdmin;
 use litellm_app::admission::{AdmissionFailure, AdmissionShape};
 use litellm_app::auth::AuthError;
 use litellm_app::config::{InvalidationScope, ReloadConfig, Reloader};
@@ -42,6 +43,7 @@ use litellm_domain::license::select::CandidateStatus;
 use litellm_domain::secret_ref::SecretField;
 use litellm_domain::state::license::LicenseState;
 use litellm_infra_license::Ed25519Verifier;
+use litellm_infra_postgres::admin_users::{PgServiceAccountTagRepo, PgUserAdminRepo};
 use litellm_infra_postgres::auth::PgPrincipalRepo;
 use litellm_infra_postgres::catalog::PgCatalogStore;
 use litellm_infra_postgres::credentials::PgCredentialRepo;
@@ -1570,6 +1572,8 @@ impl Env {
         let t = NewTeam {
             org,
             name: name.to_owned(),
+            limit_policy: None,
+            allowed_models: None,
         };
         self.tenancy.create_team(&self.root, t).await.unwrap()
     }
@@ -1626,6 +1630,51 @@ async fn admin_create_over_limit_succeeds_and_enters_grace() {
             json!({"counter": "users", "value": 3, "limit": 2, "point": "AdminCreateUser"})
         );
         assert_eq!(audits[1].details["value"], 4);
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn bulk_create_users_over_max_users_succeeds_and_enters_grace() {
+    bounded(async {
+        let env = setup("license_limit_admin_bulk").await;
+        env.count_root_user().await;
+        env.install_limits(json!({"max_users": 2})).await;
+        env.user("a@example.test").await;
+        assert_eq!(env.usage("users").await, 2);
+        assert_eq!(env.over_limit_since().await, None);
+
+        let admin = UserAdmin::new(
+            Tenancy::new(PgTenancyRepo::new(&env.pools), UlidGen, env.handle.clone()),
+            PgUserAdminRepo::new(&env.pools),
+            PgServiceAccountTagRepo::new(&env.pools),
+            3,
+        );
+        let item = |email: &str| NewUser {
+            email: email.to_owned(),
+            platform_role: None,
+        };
+        let created = admin
+            .bulk_create_users(
+                &env.root,
+                vec![item("b@example.test"), item("c@example.test")],
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(created.len(), 2);
+        assert_eq!(env.usage("users").await, 4);
+        assert!(env.over_limit_since().await.is_some());
+        // Design §8.17.9: the alert is `license_over_limit:<counter>:<UTC date of t_eval>`, one
+        // per counter per day however many creations cross or stay over the limit.
+        let alerts = env.over_limit_alerts("users").await;
+        assert_eq!(alerts.len(), 1, "{alerts:?}");
+        assert_eq!(alerts[0].1["counter"], "users");
+        assert_eq!(alerts[0].1["limit"], 2);
+        assert_eq!(env.active_users().await, 4);
+        let evaluation = env.evaluator.evaluate_once().await.unwrap();
+        assert_eq!(evaluation.state, LicenseState::OverLimitGrace);
         env.close().await;
     })
     .await;
@@ -2086,7 +2135,6 @@ async fn audit_rows(pool: &PgPool, action: &str) -> i64 {
 /// succeed and are audited. A key allowlist and route ACL can only be written when a key is
 /// created, so for those two only the create class has a write point.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn gate_matrix_p6_owned_features() {
     let enable = ProviderPatch {
         enabled: Some(true),
@@ -2479,7 +2527,6 @@ async fn core_survives(condition: Condition) {
 /// whose signature no longer verifies. The platform OIDC sign-in is the Keycloak case
 /// `app::identity::sso` (live, skipped without Keycloak).
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn l1_core_capabilities_survive_every_license_state() {
     for condition in Condition::UNLICENSED {
         bounded(core_survives(condition)).await;
@@ -2508,7 +2555,6 @@ async fn content_digest(pool: &PgPool) -> String {
 
 /// L-2: losing the license changes no stored identity data.
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn license_loss_never_mutates_data() {
     bounded(async {
         let env = providers::setup("license_loss_data").await;
@@ -3110,6 +3156,107 @@ async fn only_a_global_invalidation_triggers_an_evaluation() {
         shutdown.cancel();
         reload.await.unwrap();
         run.await.unwrap();
+        env.close().await;
+    })
+    .await;
+}
+
+/// The `[ENT]` rows of A.3.12 that have a licensed feature: projects and project quotas, key
+/// management enhancements, route checks, the email event destinations and UI customization.
+/// Deny-new-config features refuse a create without a license and allow it with one; skip
+/// features are skipped (with an alert) without a license and run with one.
+#[tokio::test]
+async fn enterprise_capability_rows_are_refused_or_skipped_unlicensed_and_served_licensed() {
+    bounded(async {
+        let env = setup("license_enterprise_rows").await;
+        let deny: [(&str, FeatureId, GatedConfig); 5] = [
+            (
+                "projects and project model quota",
+                FeatureId::Projects,
+                GatedConfig::Count(5),
+            ),
+            (
+                "internal user / key enhancement: enforced params",
+                FeatureId::EnforcedParams,
+                GatedConfig::Mounts(["chat".to_owned()].into()),
+            ),
+            (
+                "internal user / key enhancement: key duration",
+                FeatureId::KeyDurationPolicy,
+                GatedConfig::DurationCap(Some(3600)),
+            ),
+            (
+                "route checks: key route acl",
+                FeatureId::KeyRouteAcl,
+                GatedConfig::Routes(["/v1/chat/completions".to_owned()].into()),
+            ),
+            (
+                "route checks: passthrough route acl",
+                FeatureId::PassthroughRouteAcl,
+                GatedConfig::Routes(["/anthropic".to_owned()].into()),
+            ),
+        ];
+        let skip: [(&str, FeatureId); 5] = [
+            ("email event settings: branding", FeatureId::EmailBranding),
+            (
+                "email event settings: sendgrid",
+                FeatureId::AlertEmailSendgrid,
+            ),
+            ("email event settings: resend", FeatureId::AlertEmailResend),
+            ("UI CRUD: ui customization", FeatureId::UiCustomization),
+            (
+                "route checks: custom public routes",
+                FeatureId::CustomPublicRoutes,
+            ),
+        ];
+        for (row, feature, config) in &deny {
+            let refused = env
+                .gate
+                .check_write(&env.root, *feature, None, Some(config), &object("ent"))
+                .await;
+            assert_eq!(
+                refused,
+                Err(LicenseError::LicenseRequired { feature: *feature }),
+                "{row}"
+            );
+        }
+        for (row, feature) in &skip {
+            assert_eq!(
+                env.gate.runtime(*feature, row),
+                RuntimeDecision::Skip,
+                "{row}"
+            );
+        }
+
+        let mut spec = env.spec(env.pg_now().await + DAY * 100).await;
+        spec.features = vec![
+            "projects",
+            "enforced_params",
+            "key_duration_policy",
+            "key_route_acl",
+            "passthrough_route_acl",
+            "email_branding",
+            "alert.email_sendgrid",
+            "alert.email_resend",
+            "ui_customization",
+            "custom_public_routes",
+        ];
+        env.import(env.license(&spec)).await;
+        env.evaluator.evaluate_once().await.unwrap();
+        for (row, feature, config) in &deny {
+            let created = env
+                .gate
+                .check_write(&env.root, *feature, None, Some(config), &object("ent"))
+                .await;
+            assert_eq!(created, Ok(WriteClass::Create), "{row}");
+        }
+        for (row, feature) in &skip {
+            assert_eq!(
+                env.gate.runtime(*feature, row),
+                RuntimeDecision::Allowed,
+                "{row}"
+            );
+        }
         env.close().await;
     })
     .await;

@@ -1,13 +1,15 @@
 //! Harness and sandbox features of the gateway (design §8.23.6).
 
 pub mod billing;
+pub mod code_exec;
+pub mod interception;
 pub mod profiles;
 pub mod session;
 pub mod turns;
 
 pub use billing::{
-    BillingScope, PriceVersionSource, SandboxBilling, SandboxBillingError, SandboxTerms,
-    SessionBilling, SessionEnd, TurnReport, TurnSettlement,
+    BillingScope, ExecutionCharge, ExecutionScope, PriceVersionSource, SandboxBilling,
+    SandboxBillingError, SandboxTerms, SessionBilling, SessionEnd, TurnReport, TurnSettlement,
 };
 pub use litellm_ports::config::Grantee;
 pub use litellm_ports::platform::{
@@ -19,7 +21,7 @@ pub use profiles::{
     SandboxProfileService,
 };
 pub use session::{
-    CreateSession, HarnessReaper, SessionCaller, SessionConfig, SessionError, SessionParts,
-    SessionService,
+    CreateSession, HarnessReaper, HarnessSessionSource, SessionCaller, SessionConfig, SessionError,
+    SessionParts, SessionService,
 };
 pub use turns::{HarnessFlows, HarnessTurns, TurnEvents, TurnInput};

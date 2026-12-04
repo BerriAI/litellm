@@ -8,7 +8,52 @@ import { textSummary } from 'https://jslib.k6.io/k6-summary/0.1.0/index.js';
 const GATEWAY_URL = __ENV.GATEWAY_URL;
 const DIRECT_URL = __ENV.DIRECT_URL;
 const HOT_API_KEYS = (__ENV.HOT_API_KEYS || '').split(',').filter((key) => key !== '');
-const BACKGROUND_API_KEYS = (__ENV.BACKGROUND_API_KEYS || '').split(',').filter((key) => key !== '');
+// The background keys of the other organizations with their cumulative adr_007 section 4 Zipf
+// weights, one `<key><TAB><cumulative weight>` line per key as written by bench_seed. A file
+// replaces an environment string, whose size the operating system limits.
+const BACKGROUND_KEYS_FILE = __ENV.BACKGROUND_KEYS_FILE || '';
+
+function loadWeighted(path) {
+  if (path === '') {
+    throw new Error('BACKGROUND_KEYS_FILE (written by bench_seed) is required');
+  }
+  const keys = [];
+  const cumulative = [];
+  for (const line of open(path).split('\n')) {
+    if (line === '') {
+      continue;
+    }
+    const [key, weight] = line.split('\t');
+    keys.push(key);
+    cumulative.push(Number(weight));
+  }
+  if (keys.length === 0) {
+    throw new Error(`${path} holds no key`);
+  }
+  return { keys, cumulative };
+}
+
+const BACKGROUND = loadWeighted(BACKGROUND_KEYS_FILE);
+
+// The key whose cumulative weight first exceeds u, u in [0, 1).
+function pickBackgroundAt(u) {
+  let low = 0;
+  let high = BACKGROUND.keys.length - 1;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (BACKGROUND.cumulative[mid] > u) {
+      high = mid;
+    } else {
+      low = mid + 1;
+    }
+  }
+  return BACKGROUND.keys[low];
+}
+
+// A low-discrepancy sequence over the iteration number keeps the shares exact without a random
+// number per request.
+const GOLDEN_RATIO_CONJUGATE = 0.6180339887498949;
+const pickBackground = (iteration) => pickBackgroundAt((iteration * GOLDEN_RATIO_CONJUGATE) % 1);
 const MODEL = __ENV.MODEL || 'bench';
 const RATE = Number(__ENV.RATE || 150);
 const GATEWAY_INSTANCES = Number(__ENV.GATEWAY_INSTANCES || 2);
@@ -30,9 +75,9 @@ const REALTIME_MODEL = __ENV.REALTIME_MODEL || P4_MODEL;
 const FAILURE_MS = 3600000;
 const NON_STREAM_SHARE = 38 / (38 + 42);
 
-if (!GATEWAY_URL || !DIRECT_URL || HOT_API_KEYS.length === 0 || BACKGROUND_API_KEYS.length === 0) {
+if (!GATEWAY_URL || !DIRECT_URL || HOT_API_KEYS.length === 0) {
   throw new Error(
-    'GATEWAY_URL, DIRECT_URL, HOT_API_KEYS and BACKGROUND_API_KEYS (Zipf-weighted keys of the other organizations) are required',
+    'GATEWAY_URL, DIRECT_URL, HOT_API_KEYS and BACKGROUND_KEYS_FILE (Zipf-weighted keys of the other organizations) are required',
   );
 }
 
@@ -160,20 +205,19 @@ export function directStream() {
 export function background() {
   const iteration = exec.scenario.iterationInTest;
   const stream = Math.random() >= NON_STREAM_SHARE;
-  const key = BACKGROUND_API_KEYS[iteration % BACKGROUND_API_KEYS.length];
+  const key = pickBackground(iteration);
   const { ok } = post(GATEWAY_URL, key, stream);
   benchErrors.add(!ok);
 }
 
-function p4Get(path, scenarioKeys) {
-  const iteration = exec.scenario.iterationInTest;
-  const key = scenarioKeys[iteration % scenarioKeys.length];
+function p4Get(path) {
+  const key = pickBackground(exec.scenario.iterationInTest);
   return http.get(`${GATEWAY_URL}${path}`, { headers: { Authorization: `Bearer ${key}` } });
 }
 
 export function responsesBackground() {
   const iteration = exec.scenario.iterationInTest;
-  const key = BACKGROUND_API_KEYS[iteration % BACKGROUND_API_KEYS.length];
+  const key = pickBackground(iteration);
   const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` };
   const created = http.post(
     `${GATEWAY_URL}/v1/responses`,
@@ -189,18 +233,18 @@ export function responsesBackground() {
 }
 
 export function resource() {
-  const res = p4Get('/v1/files?limit=1', BACKGROUND_API_KEYS);
+  const res = p4Get('/v1/files?limit=1');
   p4Errors.add(!check(res, { 'file list is 200': (r) => r.status === 200 }));
 }
 
 export function asyncJob() {
-  const res = p4Get('/v1/batches?limit=1', BACKGROUND_API_KEYS);
+  const res = p4Get('/v1/batches?limit=1');
   p4Errors.add(!check(res, { 'batch list is 200': (r) => r.status === 200 }));
 }
 
 export function realtimeSession() {
   const iteration = exec.scenario.iterationInTest;
-  const key = BACKGROUND_API_KEYS[iteration % BACKGROUND_API_KEYS.length];
+  const key = pickBackground(iteration);
   const res = ws.connect(
     `${WS_URL}/v1/realtime?model=${REALTIME_MODEL}`,
     { headers: { Authorization: `Bearer ${key}` } },

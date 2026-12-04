@@ -34,6 +34,10 @@ entry point: `cargo test --profile release-fast --test test_suite`.
 | `LITELLM_TEST_KEYCLOAK_URL` | P6 live (Task 1, 20, 21, 23, 28, 30): base URL of a locally running Keycloak 26.x (JDK 21), for example `http://127.0.0.1:8180`. Used by `keycloak::KeycloakAdmin`. |
 | `LITELLM_TEST_KEYCLOAK_ADMIN_USER` | P6 live: administrator of the `master` realm (admin REST, `admin-cli` password grant). |
 | `LITELLM_TEST_KEYCLOAK_ADMIN_PASSWORD` | P6 live: password of that administrator. Never printed or logged. |
+| `LITELLM_TEST_MCP_PUBLIC_URL` | P7 live (Task 10): URL of a public streamable HTTP MCP server that needs no authentication. Used by `infra_mcp::upstream::live_public_server_roundtrip` through `UrlPolicy::public_only`. |
+| `LITELLM_TEST_IDP_EXCHANGE_URL`, `LITELLM_TEST_IDP_CLIENT_ID`, `LITELLM_TEST_IDP_CLIENT_SECRET`, `LITELLM_TEST_IDP_SUBJECT_TOKEN` | P7 live (Task 14): RFC 8693 token exchange endpoint of an Okta or Entra tenant, the client credentials of the gateway's registration there and a subject token to exchange. All four are needed by `infra_mcp::oauth::live_okta_or_entra_token_exchange`. Optional: `LITELLM_TEST_IDP_AUDIENCE`, and `LITELLM_TEST_IDP_PROFILE=entra_obo` to run the on-behalf-of profile instead of RFC 8693. Never printed or logged. |
+| `LITELLM_TEST_DOCKER` | P7 live (Task 35, register G18): `1` when a Docker daemon is reachable and the container back-end cases may run. No case reads it yet (the Docker back-end is not implemented, ADR 048). |
+| `LITELLM_TEST_K8S_KUBECONFIG` | P7 live (Task 35, register G19): path of a kubeconfig for a disposable namespace. No case reads it yet (the Kubernetes back-end is not implemented, ADR 048). |
 
 Missing PG or Redis variables fail the test. Missing live (cloud credential) variables skip the
 test in `local` mode and fail it in `release`/`record` mode.
@@ -48,10 +52,14 @@ test in `local` mode and fail it in `release`/`record` mode.
   the tag is the first 8 hex digits of the SHA-256 of the canonical workspace path).
   `xtask::db::assert_owned_name` refuses every other name; no other database is ever read,
   modified or dropped.
-- Each `TestDb` is dropped (`dropdb --if-exists --force`) when it goes out of scope.
-- `TestDb::fresh(case)` clones a database from the template (`..._tpl`) that holds
-  `scripts/schema.sql`; the first call in a process rebuilds the template. `TestDb::empty(case)`
-  creates an empty database. `TestDb::pool()` returns a pool of at most two connections.
+- Each `TestDb` is handed to a background drop queue when it goes out of scope (four workers end
+  the role's own sessions, then `dropdb --if-exists`), so a test never waits for the checkpoint
+  `DROP DATABASE` forces. The queue does not outlive the process: the first `TestDb` of a process
+  queues every case database of its workspace whose ULID is more than one hour old.
+- `TestDb::fresh(case)` takes a clone of the template (`..._tpl`) that holds `scripts/schema.sql`
+  from up to four clones two background workers keep ready, or clones on the test thread when none
+  is ready; the first call in a process rebuilds the template. `TestDb::empty(case)` creates an
+  empty database. `TestDb::pool()` returns a pool of at most two connections.
 - The template rebuild lock is a `Mutex` inside one process. Run the suite as a single process
   (`cargo test`, not nextest, which starts one process per test and races on the template).
 - `cargo run --profile release-fast -p xtask -- db-reset <dev|tpl>` drops and recreates the dev or
@@ -72,7 +80,8 @@ not a pass.
 
 ## PostgreSQL connection budget
 
-The shared server has the default `max_connections = 100` and other projects use it. Rules:
+The shared server needs `max_connections = 300` (Homebrew `postgresql.conf`, restart required);
+other projects use it too. Rules:
 
 - `TestDb::pool()` uses `max_connections = 2`.
 - Test `PgPools` always use `litellm_test_suite::pg::test_pool_sizes()`, which returns a
@@ -81,7 +90,12 @@ The shared server has the default `max_connections = 100` and other projects use
   `[postgres.pools]` values.
 - These groups run mutually exclusive via `#[serial_test::serial(pg_heavy)]`: `server::*`,
   `app::config_reload::*`, `app::scheduler::*`, `app::kek_rotation::*`, `app::dek_shred::*`,
-  `app::catalog_refresh::*`, `infra_postgres::jobs::*`. All other PG tests run in parallel.
+  `app::catalog_refresh::*`, `infra_postgres::jobs::*`, `infra_postgres::billing::concurrency::*`,
+  `app::billing::{recovery,crash}::*`, `app::jobs_p2::*`, `app::admission::e2e::*`, `bench*`, and
+  every case that starts child processes (a `litellm-server`, a drill probe, the sandbox runner
+  harness, `node`/`npm` or vitest). All other PG tests run in parallel. Measured at 11 threads
+  (2026-12-03): one test database holds up to 22 connections and `api_http::*` alone peaks at 175,
+  so the budget is threads × 22 plus headroom, which 300 covers on an 11-CPU machine.
 - On `too many clients`, rerun with `RUST_TEST_THREADS=4`.
 
 ## Server subprocess tests
@@ -130,6 +144,44 @@ test's Redis key prefix and a free loopback port; it is killed and reaped when i
 - License test keys (`fixtures/license/test_keys.toml`) are test-only and public. They are never
   referenced from `crates/` or `xtask/` and `TrustedKeys::embedded()` must not contain them
   (`harness::test_keys_sign_and_verify`, `xtask license-keys --check`).
+## MCP gateway and sandbox-runner (plan P7)
+
+The environment has no external MCP server, no IdP credentials, no Docker daemon and no Kubernetes
+cluster, so the protocol peers below are local, written by the tests, and sit in `tests/test_suite/`
+only (plan decision D2, a narrow exception: they speak a protocol, they never return a provider's
+business response, and they claim nothing about the bytes a real peer sends):
+
+- `mcp_fixture::FakeMcpUpstream`: an rmcp streamable HTTP server with the tools `echo`, `whoami`,
+  `emit`, `slow`, `elicit`, `sample`, `readonly`; protocol version, transport, authentication
+  requirement and session behavior are configurable. `bin/stdio_mcp_fixture.rs` is the rmcp stdio
+  server used by the runner cases.
+- `oauth_fixture::FakeOAuthServer`: RFC 8414, 9728, 7591, 6749, 7523 and 8693 metadata and
+  endpoints for upstream-OAuth and authorization-server cases; it can serve hostile metadata and a
+  signed id_token. Cases that can run on Keycloak run on it too when it is configured.
+- `runner_harness`: a sandbox-runner started inside the test process over a real PostgreSQL
+  schema `sandbox`, a private CA and real mutual TLS. The `local` back-end is real; `docker` and
+  `kubernetes` are tested only as manifest generators (register G18, G19).
+
+Rules for these cases:
+
+- Multi-instance session cases (`infra_mcp::sessions`, `http_mcp::sessions`) run several
+  `GatewaySessionManager` instances in one process on separate loopback ports over the real Redis,
+  each case under its own `lgwtest:<wstag>:...` key prefix. They cannot show process death or a
+  real SIGTERM; `fault_injection` cases (plan Task 42, in `tests/test_suite/suite/infra_mcp/fault_injection.rs`, merged in the tree at 989c3bd317, not yet run there) start `litellm-server`
+  processes through `ServerProcess` and kill only processes the case started.
+- Redis Cluster cases (`infra_redis::mcp::cluster_*`, `infra_mcp::sessions::s1_to_s8_on_redis_cluster`)
+  need `LITELLM_TEST_REDIS_CLUSTER_URLS`; without it they skip in `local` mode and fail in
+  `release`/`record` mode.
+- Keycloak cases of the upstream OAuth client (`infra_mcp::oauth::keycloak_*`) use the Keycloak
+  realm rules of the previous section. The OAuth server in the gateway is covered against
+  `FakeOAuthServer` and a local fake IdP only; Okta and Entra cases are the `LITELLM_TEST_IDP_*` row
+  above.
+- The `sandbox` schema privilege case needs a test account with `CREATEROLE`; without it the case
+  skips and is recorded in `skipped.tsv`.
+- `sandbox_runner` resource limits (rlimit through the `exec-limited` helper) are enforced on Linux
+  only. On macOS the case must record a skip with the reason; it is never counted as passed (the
+  case named `resource_limits_are_enforced_on_linux` in the plan does not exist yet).
+
 ## Ollama (plan Task 32, E-LIVE-1)
 
 The `*_live` cases of `infra_providers::ollama` and `e2e::ollama` run against a real Ollama named
@@ -160,3 +212,20 @@ process that serves `console/dist`. They need `LITELLM_TEST_BROWSER=1`, `LITELLM
 into `~/Library/Caches/ms-playwright`). Without them `LITELLM_TEST_MODE=local` skips the cases
 and records `missing: LITELLM_TEST_BROWSER,playwright_browsers` in `skipped.tsv`; `release` and
 `record` fail them.
+
+## Disaster recovery drill variables
+
+The live drills in `e2e::drills` (runbook: `docs/release/dr-drills.md`) skip in `local` mode and fail in
+`release` mode when their variables are missing. Files hold the secrets, never the variables.
+
+| Variable | Meaning |
+|---|---|
+| `LITELLM_TEST_DRILL_GATEWAY_URL`, `LITELLM_TEST_DRILL_CANARY_BODY`, `LITELLM_TEST_DRILL_CANARY_KEY_FILE` | The drill gateway and its billed canary request (key read from a file). |
+| `LITELLM_TEST_DRILL_DB_URL`, `LITELLM_TEST_DRILL_ATTESTATION`, `LITELLM_TEST_DRILL_CONFIRM` | The drill database (`litellm_drill_<suffix>`), the attestation file and the database name again. |
+| `LITELLM_TEST_DRILL_GATEWAY_CONFIG` | Bootstrap configuration of the drill gateway, checked with `check-config`. |
+| `LITELLM_TEST_DRILL_LOAD_CMD`, `LITELLM_TEST_DRILL_RTO_SECS`, `LITELLM_TEST_DRILL_SETTLE_SECS` | Optional: background load command (must `exec`), frozen RTO in seconds, settle window in seconds. |
+| `LITELLM_TEST_REDIS_CLUSTER_URLS`, `LITELLM_TEST_REDIS_FAILOVER_CMD` | The Redis Cluster drill (disposable cluster only). |
+| `LITELLM_TEST_PREVIOUS_SERVER_BIN` | Absolute path of the `litellm-server` binary of the previous release, for the binary swap drill. |
+
+The local drills need `redis-server`, `pg_dump` and `pg_restore` on `PATH`. A missing binary is a recorded skip in
+`local` mode and a failure in `release` mode.

@@ -14,7 +14,6 @@ use axum::body::{Body, to_bytes};
 use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, Request, StatusCode, header};
 use futures_util::future::BoxFuture;
-use litellm_api_http::client_ip::TrustedProxies;
 use litellm_api_http::guardrails::{GuardrailsApi, router};
 use litellm_app::auth::{ApiCredentials, AuthError, Credentials, Principal, RequestContext};
 use litellm_app::guardrails::admin::{AdminServices, GuardrailAdmin, GuardrailWriteGate};
@@ -214,6 +213,53 @@ impl GuardrailWriteGate for Licence {
     }
 }
 
+/// The guardrail management routes over the real use cases and store of `pools`, behind the
+/// management authentication of the caller (the admin sample rig). The registry holds the real
+/// local driver `block_code_execution`; credentials are not used, so the secret store is a probe,
+/// and the license decisions of a write are `gate`'s.
+pub(crate) fn routes<Au, G>(pools: &PgPools, gate: G, auth: Au) -> Router
+where
+    Au: litellm_api_http::admin::extract::AdminAuthority,
+    G: GuardrailWriteGate + 'static,
+{
+    let registry = Arc::new(
+        StaticGuardrailRegistry::new()
+            .register(
+                &["block_code_execution"],
+                Arc::new(
+                    litellm_infra_guardrails_local::block_code::BlockCodeExecutionDriver::new(),
+                ),
+            )
+            .unwrap(),
+    );
+    let runner = Arc::new(GuardrailRunner::new(
+        Arc::clone(&registry) as Arc<dyn GuardrailRegistry>,
+        Arc::new(LoopbackEgressProvider::new()),
+        Arc::new(NoAlerts),
+        Arc::new(NoopServiceMetrics),
+        Arc::new(SystemClock),
+    ));
+    let admin = GuardrailAdmin::new(
+        PgGuardrailAdmin::new(pools),
+        AdminServices {
+            registry: registry as Arc<dyn GuardrailRegistry>,
+            drivers: Arc::new(ManifestDrivers),
+            secrets: Arc::new(Secrets {
+                refuse: AtomicBool::new(false),
+            }),
+            gate: Arc::new(gate),
+            runner,
+            models: RequestModels(Arc::new(RefusingModels)),
+            ids: Arc::new(UlidGen),
+            default_timeout: Duration::from_secs(5),
+        },
+    );
+    router(GuardrailsApi {
+        auth,
+        admin: Arc::new(admin),
+    })
+}
+
 struct Site {
     _db: TestDb,
     pool: PgPool,
@@ -238,6 +284,7 @@ impl Site {
                 admin: 8,
                 jobs: 8,
                 analytics: 4,
+                logging: 1,
             },
             acquire_timeout: Duration::from_secs(10),
             analytics_statement_timeout: Duration::from_secs(30),
@@ -283,6 +330,7 @@ impl Site {
             },
         );
         let tokens = BTreeMap::from([
+            (super::NOBODY.to_owned(), super::nobody()),
             (
                 PLATFORM.to_owned(),
                 actor(Role::PlatformAdmin, RoleScope::Platform),
@@ -305,14 +353,8 @@ impl Site {
             ),
         ]);
         let app = router(GuardrailsApi {
-            auth: Arc::new(TokenAuth(tokens)),
+            auth: super::admin_auth(TokenAuth(tokens.clone()), &tokens),
             admin: Arc::new(admin),
-            trusted_proxies: TrustedProxies {
-                cidrs: Vec::new(),
-                xff_hops: 1,
-            },
-            identity_header_names: Vec::new(),
-            webhook_header_names: Vec::new(),
         });
         Site {
             _db: db,
@@ -434,7 +476,6 @@ fn id_of(body: &Value) -> String {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn org_admin_instance_goes_pending_and_global_approval_flips_it() {
     bounded(async {
         let site = Site::open("gr_admin_review").await;
@@ -555,7 +596,6 @@ async fn org_admin_instance_goes_pending_and_global_approval_flips_it() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn writes_are_validated_audited_and_published() {
     bounded(async {
         let site = Site::open("gr_admin_write").await;
@@ -623,7 +663,6 @@ async fn writes_are_validated_audited_and_published() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn create_with_an_idempotency_key_replays_the_same_request_and_refuses_another() {
     bounded(async {
         let site = Site::open("gr_admin_idem").await;
@@ -683,7 +722,6 @@ async fn create_with_an_idempotency_key_replays_the_same_request_and_refuses_ano
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn test_endpoint_does_not_bill_and_runs_the_draft_once() {
     bounded(async {
         let site = Site::open("gr_admin_trial").await;
@@ -706,6 +744,7 @@ async fn test_endpoint_does_not_bill_and_runs_the_draft_once() {
             )
             .await;
         assert_eq!(body["verdict"], "allow");
+        assert!(body["cel_cost"].is_null(), "only a CEL draft has a cost estimate");
         let (status, _) = site
             .post(
                 ORG_B,
@@ -739,7 +778,6 @@ async fn test_endpoint_does_not_bill_and_runs_the_draft_once() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn driver_listing_matches_the_manifest_and_marks_p7_owned_entries() {
     bounded(async {
         let site = Site::open("gr_admin_drivers").await;
@@ -790,7 +828,6 @@ async fn driver_listing_matches_the_manifest_and_marks_p7_owned_entries() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unlicensed_scoped_mount_writes_follow_check_write_create_expand_denied_narrow_delete_allowed()
  {
     bounded(async {
@@ -882,7 +919,6 @@ async fn unlicensed_scoped_mount_writes_follow_check_write_create_expand_denied_
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_licensed_driver_cannot_be_created_without_its_license() {
     bounded(async {
         let site = Site::open("gr_admin_license").await;
@@ -902,7 +938,6 @@ async fn a_licensed_driver_cannot_be_created_without_its_license() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn test_endpoint_refuses_a_cel_draft_over_the_cost_limit_and_runs_a_cheap_one() {
     bounded(async {
         let site = Site::open("gr_admin_trial_cel_cost").await;
@@ -925,6 +960,10 @@ async fn test_endpoint_refuses_a_cel_draft_over_the_cost_limit_and_runs_a_cheap_
             .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["verdict"], "block");
+        assert!(
+            body["cel_cost"].as_u64().is_some_and(|cost| cost > 0 && cost <= 1_000_000),
+            "a CEL draft reports its compile-time cost estimate: {body}"
+        );
         let heavy = r#"{"action": input.texts.all(a, input.texts.all(b, re.match("x+", a + b))) ? "block" : "allow"}"#;
         let (status, body) = site
             .post(ORG_A, "/admin/v1/guardrails/test", trial(heavy, 10_000_000))
@@ -935,6 +974,133 @@ async fn test_endpoint_refuses_a_cel_draft_over_the_cost_limit_and_runs_a_cheap_
             .post(ORG_A, "/admin/v1/guardrails/test", trial(cheap, 1))
             .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        site.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_retired_legacy_driver_is_refused_with_a_code_that_names_the_replacement() {
+    bounded(async {
+        let site = Site::open("gr_admin_retired").await;
+        for (driver, code) in [
+            ("lakera", "driver_retired_use_lakera_v2"),
+            ("noma", "driver_retired_use_noma_v2"),
+            ("agent_365", "unknown_driver"),
+            ("no_such_driver", "unknown_driver"),
+        ] {
+            let (status, body) = site
+                .create_with(PLATFORM, None, "retired", driver, json!({}))
+                .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{driver} {body}");
+            assert_eq!(body["error"]["code"], code, "{driver} {body}");
+            assert_eq!(body["error"]["field"], "driver", "{driver}");
+        }
+        site.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn management_authentication_takes_keys_and_sessions_with_the_csrf_rule() {
+    bounded(async {
+        let site = Site::open("guardrails_api_session_rules").await;
+        super::assert_session_rules(
+            &site.app,
+            super::SessionRules {
+                read: "/admin/v1/guardrails",
+                write: "/admin/v1/guardrails",
+                body: json!({ "owner_org": null, "name": "by-session", "driver": PLAIN,
+                              "modes": ["pre_call"], "params": {} }),
+                reader: VIEWER,
+                writer: PLATFORM,
+                nobody: super::NOBODY,
+                accepted: &[StatusCode::CREATED],
+                refused: StatusCode::NOT_FOUND,
+            },
+        )
+        .await;
+        site.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_price_override_must_be_a_non_negative_price_for_a_metered_unit() {
+    bounded(async {
+        let site = Site::open("gr_admin_price_override").await;
+        for (params, code) in [
+            (
+                json!({ "price_override": { "units": -0.01 } }),
+                "price_override",
+            ),
+            (
+                json!({ "price_override": { "units": "free" } }),
+                "price_override",
+            ),
+            (json!({ "price_override": 1 }), "price_override"),
+            (
+                json!({ "price_override": { "units": 0.01 } }),
+                "price_override_unit",
+            ),
+        ] {
+            let (status, body) = site
+                .create_with(PLATFORM, None, "priced", PLAIN, params.clone())
+                .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{params} {body}");
+            assert_eq!(body["error"]["code"], code, "{params} {body}");
+            assert_eq!(body["error"]["field"], "params.price_override", "{params}");
+        }
+        site.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn delete_removes_the_guardrail_only_for_its_owner_and_audits_and_publishes() {
+    bounded(async {
+        let site = Site::open("gr_admin_delete").await;
+        let (status, body) = site.create(ORG_A, Some(site.a.org), "doomed").await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let id = id_of(&body);
+        let path = format!("/admin/v1/guardrails/{id}");
+
+        let (status, _, _) = site.call(None, "DELETE", &path, None, &[]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "no token deletes nothing");
+        let (status, _, _) = site.call(Some(VIEWER), "DELETE", &path, None, &[]).await;
+        assert_ne!(status, StatusCode::NO_CONTENT, "a viewer only reads");
+        let (status, _, _) = site.call(Some(ORG_B), "DELETE", &path, None, &[]).await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "another organization cannot tell the row exists"
+        );
+        let (status, _) = site.get(ORG_A, &path).await;
+        assert_eq!(status, StatusCode::OK, "the refused deletes left the row");
+
+        let revision = site.global_revision().await;
+        let (status, _, _) = site.call(Some(ORG_A), "DELETE", &path, None, &[]).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = site.get(ORG_A, &path).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "the row is gone");
+        let (status, _, _) = site.call(Some(ORG_A), "DELETE", &path, None, &[]).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "a second delete finds nothing");
+        assert!(
+            site.global_revision().await >= revision,
+            "the revision never goes backwards"
+        );
+        let audited = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM audit_log WHERE target_kind = 'guardrail' AND action = 'guardrail.delete'"#
+        )
+        .fetch_one(&site.pool)
+        .await
+        .unwrap();
+        assert_eq!(audited, 1, "one audit row for the one delete");
+
+        let (status, _, _) = site
+            .call(Some(ORG_A), "DELETE", "/admin/v1/guardrails/not-an-id", None, &[])
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "a malformed id is refused");
         site.close().await;
     })
     .await;

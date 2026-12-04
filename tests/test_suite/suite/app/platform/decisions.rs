@@ -122,7 +122,6 @@ fn streaming_refused<T: std::fmt::Debug>(result: Result<T, AppError>) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn extraction_is_open_to_any_key_with_a_valid_key() {
     bounded(async {
         let rig = world("dec_extraction_open").await;
@@ -150,7 +149,6 @@ async fn extraction_is_open_to_any_key_with_a_valid_key() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn stream_true_is_400_streaming_not_supported() {
     bounded(async {
         let rig = world("dec_stream").await;
@@ -202,7 +200,6 @@ async fn stream_true_is_400_streaming_not_supported() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn systemone_request_is_bridged_when_the_target_speaks_decisions() {
     bounded(async {
         let rig = world("dec_bridge").await;
@@ -230,7 +227,6 @@ async fn systemone_request_is_bridged_when_the_target_speaks_decisions() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn answers_keep_caller_key_names_and_order_through_the_pipeline() {
     bounded(async {
         let rig = world("dec_answers").await;
@@ -671,7 +667,6 @@ async fn remote_image_limits_are_enforced_before_the_next_fetch() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_address_that_reaches_the_pipeline_is_never_forwarded() {
     bounded(async {
         let rig = world("dec_remote_direct").await;
@@ -726,7 +721,6 @@ async fn an_address_that_reaches_the_pipeline_is_never_forwarded() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn fields_that_name_a_resource_do_not_go_upstream() {
     bounded(async {
         let rig = world("dec_pointers").await;
@@ -770,7 +764,6 @@ async fn fields_that_name_a_resource_do_not_go_upstream() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn gateway_keys_are_stripped_before_extraction_is_judged() {
     bounded(async {
         let rig = world("dec_extraction_keys").await;
@@ -859,7 +852,6 @@ async fn gateway_keys_are_stripped_before_extraction_is_judged() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn billing_counts_llm_tokens_and_images() {
     bounded(async {
         let rig = world("dec_billing").await;
@@ -913,7 +905,6 @@ async fn billing_counts_llm_tokens_and_images() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unreported_usage_settles_at_the_admission_bound() {
     bounded(async {
         let rig = world("dec_unreported").await;
@@ -938,7 +929,6 @@ async fn unreported_usage_settles_at_the_admission_bound() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn hard_budget_denies_before_any_upstream_call() {
     bounded(async {
         let mut rig = Rig::open(
@@ -987,7 +977,6 @@ fn caps(edit: impl FnOnce(&mut DecisionsCaps)) -> DecisionsCaps {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_deployment_that_cannot_take_the_request_refuses_it_with_the_reason() {
     bounded(async {
         let rig = world("dec_caps").await;
@@ -1118,7 +1107,6 @@ async fn a_deployment_that_cannot_take_the_request_refuses_it_with_the_reason() 
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_group_without_a_decisions_deployment_does_not_serve_the_endpoint() {
     bounded(async {
         let mut rig = Rig::open("dec_not_served", Setup::default()).await;
@@ -1150,7 +1138,6 @@ async fn a_group_without_a_decisions_deployment_does_not_serve_the_endpoint() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn decision_body_content_is_not_logged_when_content_policy_is_none() {
     bounded(async {
         let (logs, _guard) = capture_traces();
@@ -1210,7 +1197,6 @@ async fn principal(rig: &Rig) -> Arc<litellm_app::auth::Principal> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn model_listing_exposes_mode_decisions_and_alias_evaluation_with_supported_endpoints() {
     bounded(async {
         let mut rig = Rig::open("dec_listing", Setup::default()).await;

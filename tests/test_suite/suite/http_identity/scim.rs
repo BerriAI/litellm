@@ -127,7 +127,6 @@ fn assert_scim_error(body: &Value, status: &str) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn content_type_errors_and_retry_after() {
     bounded(async {
         let rig = Rig::new("http_scim_errors", json!({"guard": {"threshold_min": 2}})).await;
@@ -212,7 +211,6 @@ async fn content_type_errors_and_retry_after() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn all_legacy_routes_answer() {
     bounded(async {
         let rig = Rig::new("http_scim_routes", json!({})).await;
@@ -309,7 +307,6 @@ async fn all_legacy_routes_answer() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn scim_body_over_one_mebibyte_is_refused_after_authentication() {
     bounded(async {
         let rig = Rig::new("http_scim_body", json!({})).await;
@@ -334,7 +331,6 @@ async fn scim_body_over_one_mebibyte_is_refused_after_authentication() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn tokens_that_do_not_work_throttle_their_source() {
     bounded(async {
         let rig = Rig::new("http_scim_throttle", json!({})).await;
@@ -384,7 +380,6 @@ async fn tokens_that_do_not_work_throttle_their_source() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn token_failures_are_counted_with_the_configured_login_throttle() {
     bounded(async {
         let rig = Rig::new("http_scim_configured_throttle", json!({})).await;
@@ -445,13 +440,11 @@ async fn replay_over_http(vendor: &str, case: &str) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn recorded_okta_requests_replay() {
     bounded(replay_over_http("okta", "http_rec_okta")).await;
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn recorded_entra_requests_replay() {
     bounded(replay_over_http("entra", "http_rec_entra")).await;
 }

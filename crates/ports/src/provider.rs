@@ -14,9 +14,11 @@ use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
 use http::HeaderName;
+use litellm_domain::catalog::beta_headers::{Placed, Placement};
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
 use litellm_domain::cost::catalog::CatalogEntry;
 use litellm_domain::cost::version::PriceVersion;
+use litellm_domain::ids::RequestId;
 pub use litellm_domain::jobs::JobTerminal;
 use litellm_domain::router::policy::UnsupportedPolicy;
 use litellm_domain::router::{Timeouts, UpstreamErrorClass};
@@ -32,7 +34,7 @@ use url::Url;
 
 use crate::config::{CredentialRow, DeploymentRow};
 use crate::decisions::{DecisionsProvider, ExtractionProvider};
-use crate::media::MediaBody;
+use crate::media::{MediaBody, StagedFile};
 use crate::search::SearchProvider;
 use crate::session::RealtimeProvider;
 
@@ -343,6 +345,9 @@ pub struct FrozenRequest {
     pub image_count: u32,
     pub tool_schema_bytes: u64,
     pub streaming: bool,
+    /// The instant the call is priced at: its cost adjustment is resolved there for the bound and
+    /// for the settlement alike (persisted on the operation at admission, §8.8).
+    pub priced_at: jiff::Timestamp,
 }
 
 impl FrozenRequest {
@@ -363,6 +368,7 @@ impl fmt::Debug for FrozenRequest {
             .field("image_count", &self.image_count)
             .field("tool_schema_bytes", &self.tool_schema_bytes)
             .field("streaming", &self.streaming)
+            .field("priced_at", &self.priced_at)
             .finish_non_exhaustive()
     }
 }
@@ -476,6 +482,29 @@ pub struct Call<'a, Req> {
     pub client_headers: ClientHeaders,
 }
 
+tokio::task_local! {
+    static CALL_REQUEST: RequestId;
+}
+
+/// Runs the provider call `work` as part of the gateway request `request_id`, so an exchange
+/// recorder inside the outbound path can tag what it writes. A call outside this scope is
+/// recorded under a fresh id ([`recording_request`]).
+pub async fn within_request<F: std::future::Future>(request_id: RequestId, work: F) -> F::Output {
+    CALL_REQUEST.scope(request_id, work).await
+}
+
+/// The gateway request the running provider call belongs to; `None` outside [`within_request`].
+pub fn request_in_scope() -> Option<RequestId> {
+    CALL_REQUEST.try_with(|request_id| *request_id).ok()
+}
+
+/// The id an exchange is recorded under: the request of [`within_request`], or a fresh id for a
+/// call that belongs to no gateway request (a background poll, a probe), so its exchange still
+/// gets a name of its own.
+pub fn recording_request() -> RequestId {
+    request_in_scope().unwrap_or_else(|| RequestId::from_ulid(ulid::Ulid::new()))
+}
+
 pub type CallResult<'a, R, C> = BoxFuture<'a, Result<Outcome<R, C>, UpstreamError>>;
 
 pub trait Provider: Send + Sync {
@@ -486,6 +515,14 @@ pub trait Provider: Send + Sync {
     /// the key is malformed.
     fn credentials_for(&self, _key: &SecretValue) -> Option<ResolvedCredentials> {
         None
+    }
+
+    /// Whether a stored api key credential is a credential of this adapter. `false` for an
+    /// adapter whose stored credentials are cloud identities only (Vertex AI, design §8.13): a
+    /// stored api key is then refused as a configuration error before it is opened, while a
+    /// client key still goes through [`Provider::credentials_for`].
+    fn takes_stored_api_key(&self) -> bool {
+        true
     }
 
     /// The host's own cloud identity for a deployment that carries no credential. `None` when the
@@ -570,6 +607,31 @@ pub trait CostBoundProvider: Provider {
     ) -> Result<UpperBound, Unboundable>;
 }
 
+/// How the active Anthropic beta header catalog places a beta for a provider (design §8.23.19).
+/// A gateway without a catalog loaded answers [`Placement::Strip`] for everything.
+pub trait BetaPlacements: Send + Sync + fmt::Debug {
+    fn placement(&self, provider: &str, beta: &str) -> Placement;
+
+    /// Where `beta` may travel for `provider` and under which name: the `anthropic-beta` header
+    /// and the `anthropic_beta` body field of a hosted Claude, which differ for a header-only beta.
+    /// A beta the catalog does not name for the provider travels nowhere.
+    fn placed(&self, provider: &str, beta: &str) -> Placed;
+}
+
+/// The placements of a gateway whose adapter has no catalog attached: nothing travels.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoBetaPlacements;
+
+impl BetaPlacements for NoBetaPlacements {
+    fn placement(&self, _provider: &str, _beta: &str) -> Placement {
+        Placement::Strip
+    }
+
+    fn placed(&self, _provider: &str, _beta: &str) -> Placed {
+        Placed::default()
+    }
+}
+
 /// The catalog entry a cost bound prices a model with: the version's catalog row with that
 /// version's price overrides applied (§8.8). `None` when the version does not price the model.
 pub trait PriceLookup: Send + Sync {
@@ -579,6 +641,35 @@ pub trait PriceLookup: Send + Sync {
         provider: &ProviderId,
         model: &str,
     ) -> Option<Arc<CatalogEntry>>;
+
+    /// [`model`](PriceLookup::model) with the cost adjustment that applies at the provider's level
+    /// at `at` laid over its rates (§8.8). `at` is the instant the call is priced at, persisted on
+    /// its operation, so the bound and the settlement carry one adjustment. The default knows no
+    /// adjustment, which only a lookup without adjustment data may keep.
+    fn model_at(
+        &self,
+        version: &PriceVersion,
+        provider: &ProviderId,
+        model: &str,
+        _at: jiff::Timestamp,
+    ) -> Option<Arc<CatalogEntry>> {
+        self.model(version, provider, model)
+    }
+
+    /// [`model_at`](PriceLookup::model_at) for a call of the deployment `row`: an organization's
+    /// private deployment is priced under that organization's own price overrides and every
+    /// deployment under the cost adjustment that applies to it (§8.8). The default knows neither,
+    /// which only a lookup without organization or adjustment data may keep.
+    fn model_for(
+        &self,
+        version: &PriceVersion,
+        _row: &DeploymentRow,
+        provider: &ProviderId,
+        model: &str,
+        at: jiff::Timestamp,
+    ) -> Option<Arc<CatalogEntry>> {
+        self.model_at(version, provider, model, at)
+    }
 }
 
 pub type ProviderFuture<'a, T> = BoxFuture<'a, Result<T, UpstreamError>>;
@@ -689,10 +780,21 @@ pub enum ImageStreamEvent {
 }
 
 /// The request that creates a video job: a new clip, a remix, an edit or an extension of an
-/// existing one. `source` is the upstream's own id of that video, never one the client wrote.
+/// existing one, or a character made from a clip. `source` is the upstream's own id of that
+/// video, never one the client wrote.
 #[derive(Debug, Clone)]
 pub enum VideoRequest {
     Create(video::CreateRequest),
+    /// A new clip that starts from an uploaded image or clip (`input_reference`).
+    CreateFromReference {
+        request: video::CreateRequest,
+        reference: StagedFile,
+    },
+    /// A character made from an uploaded clip.
+    Character {
+        name: String,
+        clip: StagedFile,
+    },
     Remix {
         source: ProviderResourceRef,
         request: video::RemixRequest,
@@ -969,6 +1071,23 @@ pub trait VideoProvider: Provider {
         c: &'a ResolvedCredentials,
         job: &'a ProviderJobRef,
     ) -> ProviderFuture<'a, BoxStream<'static, Result<Bytes, UpstreamError>>>;
+
+    /// A character the upstream made from an uploaded clip. An adapter whose upstream has no
+    /// characters keeps this refusal, so a character request never reaches it as another call.
+    fn character_on<'a>(
+        &'a self,
+        _d: &'a DeploymentView<'a>,
+        _c: &'a ResolvedCredentials,
+        _character: &'a ProviderJobRef,
+    ) -> ProviderFuture<'a, video::Character> {
+        Box::pin(std::future::ready(Err(UpstreamError {
+            class: UpstreamErrorClass::BadRequest,
+            status: Some(501),
+            provider_code: None,
+            retry_after: None,
+            sent: false,
+        })))
+    }
 }
 
 pub trait AssistantsProvider: Provider {
@@ -1430,6 +1549,10 @@ impl Provider for JoinedProvider {
 
     fn credentials_for(&self, key: &SecretValue) -> Option<ResolvedCredentials> {
         self.base.credentials_for(key)
+    }
+
+    fn takes_stored_api_key(&self) -> bool {
+        self.base.takes_stored_api_key()
     }
 
     fn host_credentials<'a>(

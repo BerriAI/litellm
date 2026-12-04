@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO oauth_grants\n                        (id, family_id, client_id, user_id, team_id, api_key_id, kind, scopes, resource,\n                         refresh_token_sha256, expires_at, created_at)\n                     SELECT $2, family_id, client_id, user_id, team_id, api_key_id, kind, scopes, resource, $3,\n                            timestamptz 'epoch' + $4::bigint * interval '1 microsecond', now()\n                       FROM oauth_grants WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Bytea",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c5e21597a4827709ea31dc0716ea196134f36427e42412d54dae773fd0fadff3"
+}

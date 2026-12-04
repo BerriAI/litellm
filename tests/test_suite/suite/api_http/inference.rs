@@ -22,19 +22,28 @@ use futures_util::StreamExt;
 use litellm_api_http::client_ip::TrustedProxies;
 use litellm_api_http::inbound::{InboundConfig, Plane, apply};
 use litellm_api_http::inference::{
-    AgentChatEntry, AuthHeaderNames, EVENT_LOGGING_MAX_BYTES, Edge, router,
+    AgentChatEntry, AuthHeaderNames, EVENT_LOGGING_MAX_BYTES, Edge, ToolLoopSlot, router,
 };
+use litellm_api_http::jobs::attach_runs;
 use litellm_api_http::ops::DrainState;
 use litellm_api_http::realtime::RealtimeEdge;
-use litellm_app::SystemClock;
 use litellm_app::inference::models::Models;
+use litellm_app::jobs::runs::{
+    AssistantsRunsEndpoint, AssistantsRunsService, EvalRunsEndpoint, EvalRunsService,
+    InteractionsBackground, InteractionsService,
+};
+use litellm_app::mcp::round::ToolLoopEntry;
 use litellm_app::ops::edge::{EventLogGate, EventLogThrottle, SharedStatus};
 use litellm_app::ops::{Readiness, ReadinessConfig, ReadinessHandle, ReadinessWriter};
+use litellm_app::pricing::versions::{PriceBook, StoredPriceBook};
+use litellm_app::{SystemClock, UlidGen};
 use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::ids::{DeploymentId, RequestId};
 use litellm_domain::ratelimit::LimitCheck;
-use litellm_domain::router::UpstreamErrorClass;
+use litellm_domain::router::{Timeouts, UpstreamErrorClass};
+use litellm_infra_postgres::admin_pricing::PgPricingAdminRepo;
 use litellm_infra_postgres::audit::PgAuditSink;
+use litellm_infra_postgres::catalog::PgCatalogStore;
 use litellm_infra_postgres::models::PgDiscoveryRepo;
 use litellm_infra_redis::{KeySpace, RedisClient, RedisConfig, RedisLimiter, RedisMode};
 use litellm_ports::limits::{AuthFailureScope, RateLimiter};
@@ -112,6 +121,9 @@ pub(super) fn edge(
         shutdown: CancellationToken::new(),
         realtime: RealtimeEdge::new(Arc::new(PgAuditSink::new(rig.pools()))),
         agents: None,
+        tool_loop: Default::default(),
+        request_log: None,
+        rag_limits: litellm_app::inference::rag::RagQueryLimits::default(),
     }
 }
 
@@ -124,6 +136,58 @@ fn throttle(redis: &TestRedis, client: RedisClient, per_minute: u64) -> Arc<dyn 
         )),
         per_minute,
     ))
+}
+
+/// `app` with the eval run, assistants run and interactions services its job routes read, built
+/// over the services of `rig` as the server builds them.
+fn with_runs(rig: &Rig, app: Router) -> Router {
+    let svc = rig.services();
+    let registry = Arc::clone(&svc.providers);
+    let budget = Duration::from_secs(60);
+    let eval_endpoint = Arc::new(EvalRunsEndpoint::new(
+        Arc::clone(&registry),
+        Timeouts::default(),
+        budget,
+    ));
+    let run_endpoint = Arc::new(AssistantsRunsEndpoint::new(
+        Arc::clone(&registry),
+        Timeouts::default(),
+        budget,
+    ));
+    let interaction_endpoint = Arc::new(InteractionsBackground::new(
+        registry,
+        Timeouts::default(),
+        budget,
+    ));
+    let book: Arc<dyn PriceBook> = Arc::new(StoredPriceBook::new(
+        PgCatalogStore::new(rig.pools(), Arc::new(UlidGen)),
+        PgPricingAdminRepo::new(rig.pools()),
+    ));
+    attach_runs(
+        app,
+        Arc::new(EvalRunsService::new(
+            Arc::clone(&svc.jobs),
+            eval_endpoint,
+            Arc::clone(&svc.resources),
+            svc.snapshot.clone(),
+            Arc::clone(&svc.clock),
+        )),
+        Arc::new(AssistantsRunsService::new(
+            Arc::clone(&svc.jobs),
+            run_endpoint,
+            Arc::clone(&svc.resources),
+            svc.snapshot.clone(),
+            book,
+            Arc::clone(&svc.clock),
+        )),
+        Arc::new(InteractionsService::new(
+            Arc::clone(&svc.jobs),
+            interaction_endpoint,
+            Arc::clone(&svc.resources),
+            svc.snapshot.clone(),
+            Arc::clone(&svc.clock),
+        )),
+    )
 }
 
 impl Site {
@@ -147,15 +211,18 @@ impl Site {
             true,
         ));
         let drain = DrainState::new();
-        let app = router(
-            rig.services(),
-            edge(
-                &rig,
-                Arc::clone(&gate),
-                Arc::clone(&shared),
-                Arc::clone(&drain),
-                None,
-                Duration::from_secs(1),
+        let app = with_runs(
+            &rig,
+            router(
+                rig.services(),
+                edge(
+                    &rig,
+                    Arc::clone(&gate),
+                    Arc::clone(&shared),
+                    Arc::clone(&drain),
+                    None,
+                    Duration::from_secs(1),
+                ),
             ),
         );
         Site {
@@ -169,12 +236,39 @@ impl Site {
         }
     }
 
-    /// A router over the same services with `realtime` as the realtime edge.
-    pub(super) fn app_with_realtime(&self, realtime: RealtimeEdge) -> Router {
+    /// A router over the same services whose request log hook is `hook`.
+    pub(super) fn app_with_request_log(
+        &self,
+        hook: Arc<litellm_app::request_log::RequestLogHook>,
+    ) -> Router {
+        router(
+            self.rig.services(),
+            Edge {
+                request_log: Some(hook),
+                ..edge(
+                    &self.rig,
+                    Arc::clone(&self.gate),
+                    Arc::clone(&self.shared),
+                    DrainState::new(),
+                    None,
+                    Duration::from_secs(1),
+                )
+            },
+        )
+    }
+
+    /// A router over the same services with `realtime` as the realtime edge, writing the request
+    /// log through `request_log` when there is one.
+    pub(super) fn app_with_realtime(
+        &self,
+        realtime: RealtimeEdge,
+        request_log: Option<Arc<litellm_app::request_log::RequestLogHook>>,
+    ) -> Router {
         router(
             self.rig.services(),
             Edge {
                 realtime,
+                request_log,
                 ..edge(
                     &self.rig,
                     Arc::clone(&self.gate),
@@ -193,6 +287,52 @@ impl Site {
             self.rig.services(),
             Edge {
                 agents: Some(agents),
+                request_log: None,
+                ..edge(
+                    &self.rig,
+                    Arc::clone(&self.gate),
+                    Arc::clone(&self.shared),
+                    DrainState::new(),
+                    None,
+                    Duration::from_secs(1),
+                )
+            },
+        )
+    }
+
+    /// A router over the same services whose chat and Responses routes hand requests that name
+    /// MCP tools of the gateway to `entry`.
+    pub(super) fn app_with_tool_loop(&self, entry: Arc<dyn ToolLoopEntry>) -> Router {
+        let tool_loop = ToolLoopSlot::default();
+        tool_loop.set(entry);
+        router(
+            self.rig.services(),
+            Edge {
+                tool_loop,
+                request_log: None,
+                ..edge(
+                    &self.rig,
+                    Arc::clone(&self.gate),
+                    Arc::clone(&self.shared),
+                    DrainState::new(),
+                    None,
+                    Duration::from_secs(1),
+                )
+            },
+        )
+    }
+
+    /// [`Site::app_with_agents`] with `hook` as the request log.
+    pub(super) fn app_with_agents_logged(
+        &self,
+        agents: Arc<dyn AgentChatEntry>,
+        hook: Arc<litellm_app::request_log::RequestLogHook>,
+    ) -> Router {
+        router(
+            self.rig.services(),
+            Edge {
+                agents: Some(agents),
+                request_log: Some(hook),
                 ..edge(
                     &self.rig,
                     Arc::clone(&self.gate),
@@ -294,7 +434,6 @@ fn endless(chunk: usize, pulled: &Arc<AtomicUsize>) -> Body {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn request_id_generated_and_client_id_recorded() {
     bounded(async {
         let spans = SpanCapture::install();
@@ -362,7 +501,6 @@ async fn request_id_generated_and_client_id_recorded() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn invalid_trace_context_is_ignored() {
     bounded(async {
         let spans = SpanCapture::install();
@@ -406,7 +544,6 @@ async fn invalid_trace_context_is_ignored() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn alias_model_from_path_conflict_400() {
     bounded(async {
         let mut site = Site::open("http_alias", Setup::default(), 100).await;
@@ -458,7 +595,6 @@ async fn alias_model_from_path_conflict_400() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn errors_follow_the_request_protocol() {
     bounded(async {
         let site = Site::open("http_error_dialect", Setup::default(), 100).await;
@@ -492,7 +628,6 @@ async fn errors_follow_the_request_protocol() {
 const EVENT_LOGGING: &str = "/api/event_logging/batch";
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn event_logging_is_unauthenticated_and_bounded() {
     bounded(async {
         let site = Site::open("http_event_logging", Setup::default(), 100).await;
@@ -539,7 +674,6 @@ async fn event_logging_is_unauthenticated_and_bounded() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn event_logging_is_limited_per_ip() {
     bounded(async {
         let site = Site::open("http_event_limit", Setup::default(), 3).await;
@@ -565,7 +699,6 @@ async fn event_logging_is_limited_per_ip() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn event_logging_saturation_does_not_throttle_authentication() {
     bounded(async {
         let site = Site::open("http_event_auth", Setup::default(), 25).await;
@@ -605,7 +738,6 @@ async fn event_logging_saturation_does_not_throttle_authentication() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn event_logging_fails_closed_when_the_throttle_is_down() {
     bounded(async {
         let site = Site::open("http_event_closed", Setup::default(), 100).await;
@@ -646,7 +778,6 @@ async fn event_logging_fails_closed_when_the_throttle_is_down() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn payload_over_32mib_is_413() {
     bounded(async {
         let mut site = Site::open("http_payload", Setup::default(), 100).await;
@@ -680,7 +811,6 @@ async fn payload_over_32mib_is_413() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn payload_limit_holds_behind_the_outer_body_limit() {
     bounded(async {
         let mut site = Site::open("http_payload_outer", Setup::default(), 100).await;
@@ -713,7 +843,6 @@ async fn payload_limit_holds_behind_the_outer_body_limit() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn stream_return_does_not_cancel_the_call() {
     bounded(async {
         let mut site = Site::open("http_stream_cancel", Setup::default(), 100).await;
@@ -807,7 +936,6 @@ pub(super) async fn trip(site: &Site, deployment: DeploymentId, cooldown_ms: u64
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn retry_after_is_earliest_recovery() {
     bounded(async {
         let mut site = Site::open("http_retry_after", Setup::default(), 100).await;
@@ -849,7 +977,6 @@ async fn retry_after_is_earliest_recovery() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn models_list_only_accessible_and_get_hides_existence() {
     bounded(async {
         let mut site = Site::open(
@@ -955,7 +1082,51 @@ async fn models_list_only_accessible_and_get_hides_existence() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
+async fn openapi_document_needs_a_gateway_credential_and_is_the_subcommand_document() {
+    bounded(async {
+        let site = Site::open("http_openapi_auth", Setup::default(), 100).await;
+        let key = site.key();
+
+        let (status, _, _) = send(
+            &site.app,
+            request("GET", "/v1/openapi.json", None, Body::empty()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "no credential is refused");
+        let (status, _, _) = send(
+            &site.app,
+            request(
+                "GET",
+                "/v1/openapi.json",
+                Some("sk-not-a-key"),
+                Body::empty(),
+            ),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "an unknown credential is refused"
+        );
+
+        let (status, headers, body) = send(
+            &site.app,
+            request("GET", "/v1/openapi.json", Some(key), Body::empty()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(header_of(&headers, "content-type"), "application/json");
+        let built = litellm_api_http::data_plane_openapi::data_plane_document().unwrap();
+        assert_eq!(
+            json_of(&body),
+            serde_json::from_str::<Value>(&built).unwrap()
+        );
+        site.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn embeddings_and_count_tokens_routes_answer() {
     bounded(async {
         let mut site = Site::open("http_embeddings", Setup::default(), 100).await;
@@ -1080,7 +1251,6 @@ async fn embeddings_and_count_tokens_routes_answer() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_shutdown_token_cancels_a_stream_in_flight() {
     bounded(async {
         let mut site = Site::open("http_shutdown_token", Setup::default(), 100).await;
@@ -1130,7 +1300,6 @@ async fn the_shutdown_token_cancels_a_stream_in_flight() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_api_version_query_and_the_beta_header_reach_the_provider_call() {
     bounded(async {
         let mut site = Site::open("http_client_headers", Setup::default(), 100).await;
@@ -1170,6 +1339,120 @@ async fn the_api_version_query_and_the_beta_header_reach_the_provider_call() {
                 },
                 litellm_ports::provider::ClientHeaders::default(),
             ]
+        );
+        site.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn completions_are_served_on_every_path_and_the_alias_path_names_the_model() {
+    bounded(async {
+        let mut site = Site::open("http_completions_paths", Setup::default(), 100).await;
+        site.stub_group("alpha").await;
+        let key = site.key();
+        let paths = [
+            "/v1/completions",
+            "/engines/alpha/completions",
+            "/openai/deployments/alpha/completions",
+        ];
+        for path in paths {
+            let anonymous = post_json(path, None, &json!({"model": "alpha", "prompt": "hi"}));
+            let (status, _, body) = send(&site.app, anonymous).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+            assert_eq!(json_of(&body)["error"]["code"], "unauthenticated", "{path}");
+        }
+        assert_eq!(site.rig.stub.calls.load(Ordering::SeqCst), 0);
+
+        for path in paths {
+            let body = json!({"model": "alpha", "prompt": "hi", "max_tokens": 5});
+            let (status, _, answer) = send(&site.app, post_json(path, Some(key), &body)).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{path}: {}",
+                String::from_utf8_lossy(&answer)
+            );
+            assert!(json_of(&answer)["choices"].is_array(), "{path}");
+        }
+        let absent = post_json(
+            "/engines/alpha/completions",
+            Some(key),
+            &json!({"prompt": "hi", "max_tokens": 5}),
+        );
+        assert_eq!(send(&site.app, absent).await.0, StatusCode::OK);
+        assert_eq!(site.rig.stub.calls.load(Ordering::SeqCst), 4);
+
+        for path in &paths[1..] {
+            let conflict = post_json(
+                path,
+                Some(key),
+                &json!({"model": "beta", "prompt": "hi", "max_tokens": 5}),
+            );
+            let (status, _, body) = send(&site.app, conflict).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+            assert_eq!(json_of(&body)["error"]["code"], "invalid_request", "{path}");
+        }
+        assert_eq!(
+            site.rig.stub.calls.load(Ordering::SeqCst),
+            4,
+            "a model that disagrees with the path never reaches the upstream"
+        );
+        site.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn messages_route_answers_in_the_anthropic_shape_and_refuses_in_it() {
+    bounded(async {
+        let mut site = Site::open("http_messages_route", Setup::default(), 100).await;
+        site.stub_group("alpha").await;
+        let key = site.key();
+        let body = json!({
+            "model": "alpha",
+            "max_tokens": 8,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+
+        let (status, _, answer) = send(&site.app, post_json("/v1/messages", None, &body)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(json_of(&answer)["error"]["type"], "authentication_error");
+        assert_eq!(site.rig.stub.calls.load(Ordering::SeqCst), 0);
+
+        let (status, headers, answer) =
+            send(&site.app, post_json("/v1/messages", Some(key), &body)).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&answer)
+        );
+        assert!(header_of(&headers, "x-request-id").starts_with("req_"));
+        let message = json_of(&answer);
+        assert_eq!(message["type"], "message");
+        assert_eq!(message["role"], "assistant");
+        assert!(message["content"].is_array());
+        assert!(message["usage"]["output_tokens"].is_number());
+        assert_eq!(site.rig.stub.calls.load(Ordering::SeqCst), 1);
+
+        let unknown = json!({"model": "nobody", "max_tokens": 8, "messages": body["messages"]});
+        let (status, _, answer) =
+            send(&site.app, post_json("/v1/messages", Some(key), &unknown)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let refusal = json_of(&answer);
+        assert_eq!(refusal["type"], "error");
+        assert_eq!(refusal["error"]["type"], "not_found_error");
+
+        let invalid = json!({"model": "alpha", "messages": []});
+        let (status, _, answer) =
+            send(&site.app, post_json("/v1/messages", Some(key), &invalid)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json_of(&answer)["error"]["type"], "invalid_request_error");
+        assert_eq!(
+            site.rig.stub.calls.load(Ordering::SeqCst),
+            1,
+            "a refused call never reaches the upstream"
         );
         site.close().await;
     })

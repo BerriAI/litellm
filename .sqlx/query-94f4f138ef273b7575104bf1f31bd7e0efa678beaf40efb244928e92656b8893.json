@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO tool_policy_overrides (id, tool_id, key_id, team_id, policy)\n             VALUES (gen_random_uuid(), $1, $2, $3, $4)\n             ON CONFLICT (tool_id, key_id, team_id)\n             DO UPDATE SET policy = EXCLUDED.policy, version = tool_policy_overrides.version + 1\n             RETURNING id, version",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "94f4f138ef273b7575104bf1f31bd7e0efa678beaf40efb244928e92656b8893"
+}

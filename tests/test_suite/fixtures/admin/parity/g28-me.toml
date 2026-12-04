@@ -1,0 +1,7 @@
+# Legacy personal provider connection routes (appendix A.2 g28) and where they went (plan P10 Task 14).
+rows = [
+  ["GET", "/credentials/user_connections", "route", "GET /admin/v1/me/provider-connections"],
+  ["POST", "/credentials/{credential_name:path}/user_connection/start", "route", "POST /admin/v1/me/provider-connections/{credential_name}/start"],
+  ["POST", "/credentials/{credential_name:path}/user_connection/poll", "route", "POST /admin/v1/me/provider-connections/{credential_name}/poll"],
+  ["DELETE", "/credentials/{credential_name:path}/user_connection", "route", "DELETE /admin/v1/me/provider-connections/{credential_name}"],
+]

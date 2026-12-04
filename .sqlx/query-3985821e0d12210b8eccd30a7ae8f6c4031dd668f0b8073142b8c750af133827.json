@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO spend_capture_checks (day, provider, captured, billed, ratio)\n         VALUES (DATE '2026-03-10', 'openai', 9.50, 10.00, 0.95),\n                (DATE '2026-03-11', 'openai', 5.00, 0, NULL),\n                (DATE '2026-05-01', 'openai', 1.00, 1.00, 1.00)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "3985821e0d12210b8eccd30a7ae8f6c4031dd668f0b8073142b8c750af133827"
+}

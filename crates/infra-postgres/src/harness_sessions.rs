@@ -14,8 +14,8 @@ use litellm_domain::sandbox::session::{HarnessSessionState, SessionEvent, transi
 use litellm_domain::state::api_key::ApiKeyEvent;
 use litellm_ports::keys::{IssuedSecret, KeyError, KeyWrite, NewKey};
 use litellm_ports::platform::{
-    DueSession, HarnessRepoError, HarnessSessionRepo, NewHarnessSession, ParentGrants,
-    SessionBillingState, StoredHarnessSession,
+    DueSession, HarnessRepoError, HarnessSessionRepo, HarnessSessionStats, NewHarnessSession,
+    ParentGrants, SessionBillingState, StoredHarnessSession,
 };
 use litellm_ports::tenancy::AuditEntry;
 use sqlx::{PgConnection, PgPool};
@@ -72,6 +72,7 @@ struct Row {
     billed_seconds: i64,
     billing_op: Option<Uuid>,
     billing_event_us: Option<i64>,
+    billing_priced_us: Option<i64>,
     billing_catalog: Option<Uuid>,
     billing_overrides: Option<i64>,
 }
@@ -119,6 +120,11 @@ fn billing_of(row: &Row) -> Result<Option<SessionBillingState>, HarnessRepoError
     Ok(Some(SessionBillingState {
         op: OperationId::new(from_uuid(op)),
         event_at: ts_from_micros(event_us).map_err(db)?,
+        priced_at: row
+            .billing_priced_us
+            .map(ts_from_micros)
+            .transpose()
+            .map_err(db)?,
         price_version: PriceVersion {
             catalog: CatalogVersionId::new(from_uuid(catalog)),
             overrides: OverridesRevision(u64::try_from(overrides).map_err(db)?),
@@ -144,6 +150,9 @@ async fn load(
                       (extract(epoch from turn_started_at) * 1000000)::bigint AS turn_started_us,
                       billed_turns, billed_seconds, billing_op,
                       (extract(epoch from billing_event_at) * 1000000)::bigint AS billing_event_us,
+                      (SELECT (extract(epoch from o.priced_at) * 1000000)::bigint
+                         FROM billing_operations o WHERE o.id = harness_sessions.billing_op)
+                        AS billing_priced_us,
                       billing_catalog, billing_overrides
                  FROM harness_sessions WHERE id = $1 FOR UPDATE"#,
             id
@@ -162,6 +171,9 @@ async fn load(
                       (extract(epoch from turn_started_at) * 1000000)::bigint AS turn_started_us,
                       billed_turns, billed_seconds, billing_op,
                       (extract(epoch from billing_event_at) * 1000000)::bigint AS billing_event_us,
+                      (SELECT (extract(epoch from o.priced_at) * 1000000)::bigint
+                         FROM billing_operations o WHERE o.id = harness_sessions.billing_op)
+                        AS billing_priced_us,
                       billing_catalog, billing_overrides
                  FROM harness_sessions WHERE id = $1"#,
             id
@@ -540,5 +552,23 @@ impl HarnessSessionRepo for PgHarnessSessionRepo {
                 )
             })
             .collect())
+    }
+}
+
+impl HarnessSessionStats for PgHarnessSessionRepo {
+    async fn state_counts(&self) -> Result<Vec<(HarnessSessionState, u64)>, HarnessRepoError> {
+        sqlx::query!(
+            r#"SELECT status AS "status!", count(*) AS "sessions!" FROM harness_sessions GROUP BY status"#
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?
+        .into_iter()
+        .map(|row| {
+            let state = HarnessSessionState::from_str(&row.status)
+                .map_err(|()| db(format!("unknown harness session state `{}`", row.status)))?;
+            Ok((state, u64::try_from(row.sessions).map_err(db)?))
+        })
+        .collect()
     }
 }

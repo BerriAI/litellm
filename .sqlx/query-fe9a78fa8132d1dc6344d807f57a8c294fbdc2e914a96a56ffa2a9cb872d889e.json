@@ -1,0 +1,70 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT mg.name AS model, count(*) AS \"sessions!\",\n                      COALESCE(sum(s.misalignment_count), 0)::bigint AS \"misalignment!\",\n                      COALESCE(sum(s.stagnation_count), 0)::bigint AS \"stagnation!\",\n                      COALESCE(sum(s.disengagement_count), 0)::bigint AS \"disengagement!\",\n                      COALESCE(sum(s.satisfaction_count), 0)::bigint AS \"satisfaction!\",\n                      COALESCE(sum(s.failure_count), 0)::bigint AS \"failure!\",\n                      COALESCE(sum(s.loop_count), 0)::bigint AS \"loops!\",\n                      COALESCE(sum(s.exhaustion_count), 0)::bigint AS \"exhaustion!\"\n               FROM adaptive_router_sessions s JOIN model_groups mg ON mg.id = s.model_group_id\n               WHERE s.router_profile_id = $1\n               GROUP BY mg.name\n               ORDER BY mg.name",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "model",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "sessions!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "misalignment!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "stagnation!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 4,
+        "name": "disengagement!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 5,
+        "name": "satisfaction!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 6,
+        "name": "failure!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 7,
+        "name": "loops!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 8,
+        "name": "exhaustion!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "fe9a78fa8132d1dc6344d807f57a8c294fbdc2e914a96a56ffa2a9cb872d889e"
+}

@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT a.id AS \"id!\" FROM budget_accounts a\n            WHERE a.scope_kind = 'agent_session'\n              AND a.updated_at < clock_timestamp() - $1::bigint * interval '1 microsecond'\n              AND a.reserved = 0\n              AND a.adjustments = 0\n              AND NOT EXISTS (SELECT 1 FROM budget_reservations r\n                               WHERE r.account_id = a.id AND r.state = 'held')\n              AND NOT EXISTS (SELECT 1 FROM budget_adjustments j WHERE j.account_id = a.id)\n            ORDER BY a.updated_at\n            LIMIT $2\n              FOR UPDATE OF a SKIP LOCKED",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "d6385e3af9d54240df186c52d1d68d937d19159d3b89c0ee3556c878e212dce5"
+}

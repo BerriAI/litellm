@@ -156,6 +156,7 @@ impl GuardrailDriver for LlamaGuardDriver {
             units: Vec::new(),
             in_spend: true,
             free_on_failure: false,
+            unit_prices: Default::default(),
         })
     }
 

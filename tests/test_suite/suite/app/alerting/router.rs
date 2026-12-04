@@ -15,7 +15,8 @@ use litellm_app::alerting::{
 };
 use litellm_app::integrations::InternalConsumer;
 use litellm_domain::alerting::{
-    AlertPattern, AlertRoute, AlertType, Level, RouteActor, RouteForbidden, RouteScope, may_route,
+    AlertPattern, AlertRoute, AlertType, Level, RouteActor, RouteForbidden, RouteScope,
+    TokenBucket, may_route,
 };
 use litellm_domain::ids::{ChannelId, EventId, OrgId};
 use litellm_domain::integrations::{DeliveryError, EventBody, EventKind, IntegrationEvent};
@@ -186,6 +187,7 @@ impl World {
                 admin: 4,
                 jobs: 4,
                 analytics: 2,
+                logging: 1,
             },
             acquire_timeout: Duration::from_secs(10),
             analytics_statement_timeout: Duration::from_secs(30),
@@ -333,7 +335,6 @@ impl World {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn burst_of_identical_alerts_yields_one_delivery_with_count() {
     bounded(async {
         let w = World::open("alert_burst").await;
@@ -350,7 +351,6 @@ async fn burst_of_identical_alerts_yields_one_delivery_with_count() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn silence_suppresses_delivery_but_keeps_state() {
     bounded(async {
         let w = World::open("alert_silence").await;
@@ -382,7 +382,6 @@ async fn silence_suppresses_delivery_but_keeps_state() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn digest_window_emits_one_summary_with_first_message_and_span() {
     bounded(async {
         let w = World::open("alert_digest").await;
@@ -412,7 +411,6 @@ async fn digest_window_emits_one_summary_with_first_message_and_span() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn open_channel_breaker_reroutes_and_raises_channel_down() {
     bounded(async {
         let w = World::open("alert_breaker").await;
@@ -453,7 +451,6 @@ async fn open_channel_breaker_reroutes_and_raises_channel_down() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn dedup_survives_the_sequencer_pass_for_budget_hour_and_day_windows() {
     bounded(async {
         let w = World::open("alert_windows").await;
@@ -508,7 +505,6 @@ async fn dedup_survives_the_sequencer_pass_for_budget_hour_and_day_windows() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn org_scoped_route_receives_only_its_org_alerts() {
     bounded(async {
         let w = World::open("alert_org_scope").await;
@@ -593,7 +589,6 @@ fn org_admin_cannot_route_platform_alerts() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn two_routes_to_one_channel_deliver_once() {
     bounded(async {
         let w = World::open("alert_two_routes").await;
@@ -610,7 +605,6 @@ async fn two_routes_to_one_channel_deliver_once() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn alert_payload_references_request_id_only() {
     bounded(async {
         let w = World::open("alert_payload").await;
@@ -644,7 +638,6 @@ async fn alert_payload_references_request_id_only() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_route_with_a_cel_filter_matches_only_the_alerts_the_filter_names() {
     bounded(async {
         let w = World::open("alert_cel_route").await;
@@ -690,7 +683,6 @@ async fn a_route_with_a_cel_filter_matches_only_the_alerts_the_filter_names() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_ops_alert_that_says_it_resolved_is_delivered_as_resolved() {
     bounded(async {
         let w = World::open("alert_resolved").await;
@@ -714,6 +706,153 @@ async fn an_ops_alert_that_says_it_resolved_is_delivered_as_resolved() {
         assert_eq!(sent.len(), 2);
         let resolved: Vec<bool> = sent.iter().map(|alert| alert.resolved).collect();
         assert_eq!(resolved, [false, true]);
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn each_of_the_45_types_is_delivered_once_at_its_default_level_and_a_repeat_inside_the_window_is_not()
+ {
+    bounded(async {
+        let w = World::open("alert_every_type").await;
+        let channel = w.add_channel(None).await;
+        w.add_route("*", ("global", None), channel, None).await;
+        let router = w.router_with_filter(None).with_bucket(TokenBucket {
+            capacity: 100,
+            refill_per_s: 1.0,
+        });
+        let batch: Vec<IntegrationEvent> = AlertType::ALL
+            .iter()
+            .map(|t| {
+                w.alert(
+                    EventKind::Alert,
+                    Some(w.org()),
+                    json!({ "alert_type": t.name(), "dedup_key": format!("every:{}", t.name()) }),
+                )
+            })
+            .collect();
+        router.handle(&batch).await.unwrap();
+        router.handle(&batch).await.unwrap();
+        let sent = w.channel.to(channel);
+        assert_eq!(sent.len(), 45, "one delivery per type, none for the repeat");
+        for t in AlertType::ALL {
+            let mine: Vec<&RenderedAlert> = sent.iter().filter(|m| m.alert_type == t).collect();
+            assert_eq!(mine.len(), 1, "{}", t.name());
+            assert_eq!(mine[0].level, t.default_level(), "{}", t.name());
+            assert!(mine[0].title.contains(t.name()), "{}", mine[0].title);
+            assert_eq!(
+                w.state_count(t.name(), &format!("every:{}", t.name()))
+                    .await,
+                2
+            );
+        }
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn key_team_user_model_and_break_glass_rows_are_delivered_as_their_alerts_and_other_audit_rows_are_not()
+ {
+    bounded(async {
+        let w = World::open("alert_lifecycle_rows").await;
+        let channel = w.add_channel(None).await;
+        w.add_route("*", ("global", None), channel, None).await;
+        let router = w.router_with_filter(None);
+        let mut batch: Vec<IntegrationEvent> = ["create", "rotate", "revoke"]
+            .iter()
+            .map(|event| {
+                w.alert(
+                    EventKind::KeyLifecycle,
+                    Some(w.org()),
+                    json!({ "event": event, "secret": "sk-leak", "key_hash": "abc123" }),
+                )
+            })
+            .collect();
+        batch.extend(
+            [
+                "team.create",
+                "team.update",
+                "team.delete",
+                "user.create",
+                "user.update",
+                "user.delete",
+                "deployment.create",
+                "master_key.break_glass",
+                "team.member_add",
+            ]
+            .iter()
+            .map(|action| {
+                w.alert(
+                    EventKind::AdminAudit,
+                    Some(w.org()),
+                    json!({ "action": action, "secret": "sk-leak" }),
+                )
+            }),
+        );
+        router.handle(&batch).await.unwrap();
+        let sent = w.channel.to(channel);
+        let mut got: Vec<&str> = sent.iter().map(|m| m.alert_type.name()).collect();
+        got.sort_unstable();
+        let mut want = vec![
+            "new_virtual_key_created",
+            "virtual_key_updated",
+            "virtual_key_deleted",
+            "new_team_created",
+            "team_updated",
+            "team_deleted",
+            "new_internal_user_created",
+            "internal_user_updated",
+            "internal_user_deleted",
+            "new_model_added",
+            "break_glass_used",
+        ];
+        want.sort_unstable();
+        assert_eq!(got, want);
+        for m in &sent {
+            let text = format!("{} {}", m.title, m.body);
+            assert!(
+                !text.contains("sk-leak") && !text.contains("abc123"),
+                "{text}"
+            );
+        }
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_org_route_receives_the_org_owned_types_of_its_org_and_a_silence_by_type_mutes_only_that_type()
+ {
+    bounded(async {
+        let w = World::open("alert_org_types").await;
+        let channel = w.add_channel(Some(w.ids.org)).await;
+        w.add_route("*", ("org", Some(w.ids.org)), channel, None).await;
+        sqlx::query!(
+            "INSERT INTO alert_silences (id, matcher, starts_at, ends_at, created_by)
+             VALUES (gen_random_uuid(), $1, now() - interval '1 hour', now() + interval '1 hour', 'tests')",
+            json!({ "alert_type": "team_updated" })
+        )
+        .execute(&w.pool)
+        .await
+        .unwrap();
+        let router = w.router_with_filter(None);
+        let events: Vec<IntegrationEvent> = ["team_updated", "team_deleted"]
+            .iter()
+            .map(|t| {
+                w.alert(
+                    EventKind::Alert,
+                    Some(w.org()),
+                    json!({ "alert_type": t, "dedup_key": format!("silence:{t}") }),
+                )
+            })
+            .collect();
+        router.handle(&events).await.unwrap();
+        let sent = w.channel.to(channel);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].alert_type, AlertType::TeamDeleted);
+        assert_eq!(w.state_count("team_updated", "silence:team_updated").await, 1);
         w.close().await;
     })
     .await;

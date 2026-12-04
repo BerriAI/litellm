@@ -2,11 +2,13 @@
 //! fixed candidate pipeline, lists the fallback groups a failure may move to, and feeds what
 //! the attempts observed back into health and load.
 
+pub mod budget_window;
 mod candidates;
 pub mod deployment_metrics;
 pub mod health;
 mod load;
 pub mod provenance;
+pub mod queue;
 pub mod smart;
 
 use std::collections::BTreeSet;
@@ -16,6 +18,7 @@ use std::time::Duration;
 
 use futures_util::future::join_all;
 use litellm_domain::admission::models::{ModelGroupKind, ResolvedModel};
+use litellm_domain::cache::CachePolicy;
 use litellm_domain::ids::{DeploymentId, ModelGroupId, OrgId};
 use litellm_domain::router::ContinuityDomain;
 use litellm_domain::router::UpstreamErrorClass;
@@ -24,10 +27,12 @@ use litellm_domain::router::continuity::{ContinuityOutcome, ContinuityPolicy, co
 use litellm_domain::router::cooldown::AllowedFails;
 use litellm_domain::router::fallback::{FallbackPolicy, fallback_chain};
 use litellm_domain::router::health::{Admission, admission};
+use litellm_domain::router::lar1::{Lar1Meta, Thresholds, target_type};
 use litellm_domain::router::policy::{AffinityPolicy, RoutingPolicy};
 use litellm_domain::router::select::{
     CandidateFacts, FilterReason, Selection, SelectionInput, select,
 };
+use litellm_domain::router::strategy::Strategy;
 use litellm_domain::router::timeouts::RequestBudget;
 use litellm_domain::router::unavailable::{Unavailable, all_unavailable};
 use litellm_ports::clock::{Clock, RandomDraw};
@@ -39,11 +44,14 @@ use crate::auth::Principal;
 use crate::bridge::Bridge;
 use crate::config::{Snapshot, SnapshotHandle};
 use crate::resources::ResourceRefSet;
+use budget_window::BudgetWindows;
 use candidates::{Candidate, authorized, build, credential_owner_allows, find_group};
 use health::{Failure, HealthView, Outcome};
+use litellm_domain::router::tag_filter::{self, TagCfg, TagFacts, TagRequest};
 use litellm_domain::usage::detail::EndpointFamily;
 pub use load::InFlight;
 use load::Load;
+use queue::{QueueRuntime, Turn};
 
 /// The shortest sleep of a continuity wait, so that a deployment whose probe right another
 /// caller holds (recovery "now") is polled instead of spun on (E-T6-1).
@@ -88,6 +96,10 @@ pub struct RouteRequest<'a> {
     pub region: Option<String>,
     /// Deployments this request already failed on.
     pub excluded: &'a BTreeSet<DeploymentId>,
+    /// The `User-Agent` the client sent, matched by the tag regex fallback (§8.24.8).
+    pub user_agent: Option<String>,
+    /// The request's `metadata.lar1` (§8.24.6), read by the `lar1` strategy only.
+    pub lar1: Option<Lar1Meta>,
     /// The managed resources the request references: only a deployment with an active binding
     /// of each of them is a candidate (§8.18.7.3).
     pub resources: &'a ResourceRefSet,
@@ -104,6 +116,8 @@ pub struct RouteDecision {
     pub affinity_hit: bool,
     pub probe: bool,
     pub continuity_stripped: bool,
+    /// The request waited in the priority queue before this decision (§8.24.8).
+    pub prioritized: bool,
     /// The attempt in flight; pass it to [`Router::observe`] when the attempt ends. Dropping it
     /// releases the count.
     pub in_flight: InFlight,
@@ -117,6 +131,14 @@ pub enum RouterError {
     PinnedTargetUnavailable,
     #[error("no deployment of the group is authorized for the caller")]
     NoAuthorizedCandidate,
+    #[error("no deployment matches the tags of the request")]
+    NoDeploymentsWithTagRouting,
+    #[error("every deployment of the group is over its provider budget")]
+    NoDeploymentsWithProviderBudgetRouting,
+    #[error("the request queue of the group is full")]
+    QueueFull { retry_after_s: u64 },
+    #[error("the request priority is not an integer from 0 to 255")]
+    InvalidPriority,
 }
 
 /// Why an attempt failed, as the provider reported it.
@@ -176,6 +198,9 @@ pub struct Router {
     clock: Arc<dyn Clock>,
     rng: Arc<dyn RandomDraw>,
     load: Load,
+    tag_cfg: TagCfg,
+    windows: Option<BudgetWindows>,
+    queue: Option<QueueRuntime>,
 }
 
 impl Router {
@@ -195,7 +220,28 @@ impl Router {
             clock,
             rng,
             load: Load::default(),
+            tag_cfg: TagCfg::default(),
+            windows: None,
+            queue: None,
         }
+    }
+
+    /// The router-level tag routing settings (§8.24.8).
+    pub fn with_tag_routing(mut self, cfg: TagCfg) -> Router {
+        self.tag_cfg = cfg;
+        self
+    }
+
+    /// Leaves deployments over their budget window out of routing (§8.24.8).
+    pub fn with_budget_windows(mut self, windows: BudgetWindows) -> Router {
+        self.windows = Some(windows);
+        self
+    }
+
+    /// Queues a request that finds no usable deployment (§8.24.8).
+    pub fn with_priority_queue(mut self, queue: QueueRuntime) -> Router {
+        self.queue = Some(queue);
+        self
     }
 
     /// The attempts of this instance in flight on `deployment`.
@@ -238,6 +284,7 @@ impl Router {
         let candidates = build(&snapshot, req, &group, &self.providers, |deployment| {
             self.load.stats(deployment)
         });
+        let candidates = self.apply_controls(&snapshot, req, candidates)?;
         let ctx = Context {
             req,
             settings,
@@ -325,11 +372,11 @@ impl Router {
         SelectionInput {
             candidates,
             continuity: attempt.continuity.clone(),
-            request_tags: ctx.req.tags.clone(),
             region: ctx.req.region.clone(),
             estimated_tokens: ctx.req.estimated_tokens,
             affinity_target: ctx.affinity_target,
             strategy: ctx.settings.routing.strategy,
+            lar1_target: lar1_target(ctx),
         }
     }
 
@@ -383,6 +430,7 @@ impl Router {
             affinity_hit,
             probe,
             continuity_stripped: attempt.stripped,
+            prioritized: false,
             in_flight: self.load.begin(deployment),
         }))
     }
@@ -391,7 +439,14 @@ impl Router {
     async fn take_probe(&self, candidate: &Candidate<'_>, settings: &GroupSettings) -> bool {
         let ttl = settings.routing.timeouts.timeouts.total_non_stream;
         match self.store.try_probe(&candidate.key, ttl).await {
-            Ok(won) => won,
+            Ok(won) => {
+                if won {
+                    let health = Arc::clone(&self.health);
+                    let key = candidate.key.clone();
+                    tokio::spawn(async move { health.record_half_open(&key).await });
+                }
+                won
+            }
             Err(error) => {
                 tracing::warn!(%error, deployment = %candidate.key.deployment, "probe right unavailable, the deployment stays cooling down");
                 false
@@ -492,6 +547,11 @@ impl Router {
             .is_none()
             .then(|| u64::try_from(outcome.latency.as_millis()).unwrap_or(u64::MAX));
         in_flight.settle(latency_ms);
+        if let Some(runtime) = &self.queue {
+            let runtime = runtime.clone();
+            let group = outcome.group;
+            tokio::spawn(async move { runtime.wake(group).await });
+        }
         let health = match outcome.failure {
             None => Outcome::Success {
                 probe: outcome.probe,
@@ -534,6 +594,18 @@ impl Router {
     }
 }
 
+/// The cache settings of `group` for `p`; `None` when `p` may not use the group or its settings
+/// are unavailable.
+pub fn group_cache_policy<'a>(
+    snapshot: &'a Snapshot,
+    p: &Principal,
+    group: ModelGroupId,
+) -> Option<&'a CachePolicy> {
+    find_group(snapshot, p.org, group)
+        .filter(|view| authorized(snapshot, p, view.row))
+        .and_then(|view| Some(&view.row.settings.as_ref()?.cache))
+}
+
 /// The response-cache lifetime of `group` for `p`; `None` when `p` may not use the group, its
 /// settings are unavailable, or the group does not cache (§8.5).
 pub fn group_cache_ttl(
@@ -541,9 +613,26 @@ pub fn group_cache_ttl(
     p: &Principal,
     group: ModelGroupId,
 ) -> Option<NonZeroU32> {
+    group_cache_policy(snapshot, p, group)?.ttl()
+}
+
+/// The semantic cache policy of `group` for `p`; `None` when `p` may not use the group, its
+/// settings are unavailable, or the group has no semantic layer (§8.5).
+pub fn group_semantic_policy(
+    snapshot: &Snapshot,
+    p: &Principal,
+    group: ModelGroupId,
+) -> Option<litellm_domain::cache::SemanticPolicy> {
     find_group(snapshot, p.org, group)
         .filter(|view| authorized(snapshot, p, view.row))
-        .and_then(|view| view.row.settings.as_ref()?.cache.ttl())
+        .and_then(|view| view.row.settings.as_ref()?.cache.semantic())
+}
+
+/// The name of `group` when `p` may use it: what a request names to reach the group.
+pub fn group_name(snapshot: &Snapshot, p: &Principal, group: ModelGroupId) -> Option<String> {
+    find_group(snapshot, p.org, group)
+        .filter(|view| authorized(snapshot, p, view.row))
+        .map(|view| view.row.name.clone())
 }
 
 /// Where a cached result came from: the groups its path needed, the group that served it and
@@ -748,4 +837,235 @@ pub fn deployment_row(snapshot: &Snapshot, org: OrgId, id: DeploymentId) -> Opti
                 .iter()
                 .find(|row| row.id == id)
         })
+}
+
+/// The deployment type the `lar1` strategy looks for: the request's `metadata.lar1` against the
+/// group's thresholds (invalid thresholds are refused when the group is written, so the defaults
+/// here only cover a group stored before that rule).
+fn lar1_target(ctx: &Context<'_>) -> Option<&'static str> {
+    let routing = &ctx.settings.routing;
+    (routing.strategy == Strategy::Lar1).then(|| {
+        let thresholds = Thresholds::from_args(&routing.strategy_args).unwrap_or_default();
+        let meta = ctx.req.lar1.clone().unwrap_or_default();
+        target_type(&meta, &thresholds)
+    })
+}
+
+/// What the router adds to selection beyond the fixed pipeline of the domain: tag routing and
+/// the budget window (§8.24.8), and the priority queue.
+impl Router {
+    /// Narrows the candidates by the request's tags and then by the budget windows. Candidates
+    /// the caller is not authorized for stay in the list (step ① rejects them with its own
+    /// reason); only the authorized ones take part in either filter.
+    fn apply_controls<'a>(
+        &self,
+        snapshot: &Snapshot,
+        req: &RouteRequest<'_>,
+        candidates: Vec<Candidate<'a>>,
+    ) -> Result<Vec<Candidate<'a>>, RouterError> {
+        let pool: Vec<usize> = candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.facts.authorized)
+            .map(|(index, _)| index)
+            .collect();
+        if pool.is_empty() {
+            return Ok(candidates);
+        }
+        let facts: Vec<TagFacts> = pool
+            .iter()
+            .filter_map(|index| candidates.get(*index))
+            .map(|c| {
+                let routing = &c.row.params.tag_routing;
+                TagFacts {
+                    tags: c.row.tags.clone(),
+                    enable_tag_filtering: routing.enable_tag_filtering,
+                    tag_regex: routing.tag_regex.clone(),
+                    allow_fail_open: routing.allow_fail_open,
+                }
+            })
+            .collect();
+        let request = TagRequest {
+            requested: req.tags.clone(),
+            inherited: inherited_tags(snapshot, req.principal),
+            // A request that names tags asks for tag filtering; it has no separate flag.
+            enable_tag_filtering: (!req.tags.is_empty()).then_some(true),
+            user_agent: req.user_agent.clone(),
+        };
+        let by_tag = tag_filter::select(&facts, &request, &self.tag_cfg)
+            .map_err(|_| RouterError::NoDeploymentsWithTagRouting)?;
+        let tagged: BTreeSet<usize> = by_tag
+            .into_iter()
+            .filter_map(|position| pool.get(position).copied())
+            .collect();
+        let mut kept = Vec::new();
+        let mut budget_dropped = false;
+        let mut authorized_kept = false;
+        for (index, candidate) in candidates.into_iter().enumerate() {
+            if !candidate.facts.authorized {
+                kept.push(candidate);
+            } else if !tagged.contains(&index) {
+                continue;
+            } else if !self
+                .windows
+                .as_ref()
+                .is_some_and(|windows| windows.excludes(candidate.row))
+            {
+                authorized_kept = true;
+                kept.push(candidate);
+            } else {
+                budget_dropped = true;
+            }
+        }
+        if budget_dropped && !authorized_kept {
+            return Err(RouterError::NoDeploymentsWithProviderBudgetRouting);
+        }
+        Ok(kept)
+    }
+}
+
+/// The tags the key, team and project always bring (§6.1 `default_tags`).
+fn inherited_tags(snapshot: &Snapshot, principal: &Principal) -> Vec<String> {
+    let team = snapshot
+        .orgs
+        .get(&principal.org)
+        .and_then(|config| config.teams.iter().find(|team| team.id == principal.team));
+    principal
+        .key_admission
+        .default_tags
+        .iter()
+        .chain(team.iter().flat_map(|team| team.default_tags.iter()))
+        .cloned()
+        .collect()
+}
+
+impl Router {
+    /// [`Router::route_with_affinity`], and when every deployment is cooling down or at capacity
+    /// and a queue is configured, the wait in the group's priority queue (§8.24.8). The wait
+    /// counts against `req.budget`; when it ends the failure is the 429 of the original
+    /// refusal. `priority` is the request's raw priority.
+    pub async fn route_queued(
+        &self,
+        req: &RouteRequest<'_>,
+        affinity_target: Option<DeploymentId>,
+        priority: Option<&str>,
+        drop_params: bool,
+    ) -> Result<RouteDecision, RouterError> {
+        let refusal = match self.route_with_affinity(req, affinity_target).await {
+            Err(RouterError::Unavailable(refusal)) if refusal.status == 429 => refusal,
+            other => return other,
+        };
+        let Some(runtime) = &self.queue else {
+            return Err(RouterError::Unavailable(refusal));
+        };
+        let priority = runtime
+            .parse(priority, drop_params)
+            .map_err(|_| RouterError::InvalidPriority)?;
+        let now_ms = self.now_ms();
+        let group = req.group.group;
+        let member = runtime.next_member(now_ms);
+        let entered = runtime
+            .enter(group, principal_id(req.principal), member, priority, now_ms)
+            .await;
+        let place = match entered {
+            Ok(Some(place)) => place,
+            Ok(None) => return Err(RouterError::Unavailable(refusal)),
+            Err(_) => {
+                return Err(RouterError::QueueFull {
+                    retry_after_s: refusal.retry_after_s.max(1),
+                });
+            }
+        };
+        let mut wakes = runtime.subscribe(group).await;
+        loop {
+            let left = Duration::from_millis(req.budget.deadline_ms.saturating_sub(self.now_ms()));
+            match runtime.head(&place, &mut wakes, left).await {
+                Turn::Head => match self.route_with_affinity(req, affinity_target).await {
+                    Ok(mut decision) => {
+                        decision.prioritized = true;
+                        drop(place);
+                        runtime.wake(group).await;
+                        return Ok(decision);
+                    }
+                    Err(RouterError::Unavailable(again)) if again.status == 429 => {
+                        // A head that only its own constraints (tags, region, pin, resources)
+                        // keep without a deployment must not hold the places behind it while
+                        // the group has an open deployment: it leaves with its 429.
+                        if self.open_for_others(req).await {
+                            drop(place);
+                            runtime.wake(group).await;
+                            return Err(RouterError::Unavailable(again));
+                        }
+                        let left = Duration::from_millis(
+                            req.budget.deadline_ms.saturating_sub(self.now_ms()),
+                        );
+                        if left.is_zero() {
+                            return Err(RouterError::Unavailable(again));
+                        }
+                        runtime.idle(&mut wakes, left).await;
+                    }
+                    Err(other) => return Err(other),
+                },
+                Turn::TimedOut => return Err(RouterError::Unavailable(refusal)),
+                Turn::Unavailable => return Err(RouterError::Unavailable(refusal)),
+            }
+        }
+    }
+}
+
+/// An opaque id of the caller for the per-principal queue cap: its key, else its user, else its
+/// organization.
+fn principal_id(principal: &Principal) -> String {
+    principal
+        .key
+        .map(|key| key.to_string())
+        .or_else(|| principal.user.map(|user| user.to_string()))
+        .unwrap_or_else(|| principal.org.to_string())
+}
+
+impl Router {
+    /// Whether the request's group has a deployment that selection would take for a request
+    /// without constraints of its own (no tags, region, pinned deployment, referenced resources
+    /// or excluded deployments). Nothing is taken: no probe right, no in-flight count.
+    async fn open_for_others(&self, req: &RouteRequest<'_>) -> bool {
+        let snapshot = self.snapshot.load();
+        let controls = RoutingControls::default();
+        let excluded = BTreeSet::new();
+        let resources = ResourceRefSet::default();
+        let mut neutral: RouteRequest<'_> = req.clone();
+        neutral.tags = Vec::new();
+        neutral.region = None;
+        neutral.continuity = None;
+        neutral.affinity = None;
+        neutral.controls = &controls;
+        neutral.excluded = &excluded;
+        neutral.resources = &resources;
+        let Some(group) = find_group(&snapshot, req.principal.org, req.group.group)
+            .filter(|group| authorized(&snapshot, req.principal, group.row))
+        else {
+            return false;
+        };
+        let Some(settings) = group.row.settings.as_ref() else {
+            return false;
+        };
+        let built = build(&snapshot, &neutral, &group, &self.providers, |deployment| {
+            self.load.stats(deployment)
+        });
+        let Ok(candidates) = self.apply_controls(&snapshot, &neutral, built) else {
+            return false;
+        };
+        let ctx = Context {
+            req: &neutral,
+            settings,
+            candidates: &candidates,
+            affinity_target: None,
+        };
+        let attempt = Attempt {
+            continuity: None,
+            stripped: false,
+            lost_probe: BTreeSet::new(),
+        };
+        let input = self.selection_input(&ctx, &attempt, self.now_ms()).await;
+        matches!(select(&input, self.rng.draw()), Selection::Chosen { .. })
+    }
 }

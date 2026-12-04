@@ -45,7 +45,6 @@ fn with(model: &str, litellm: Value) -> Value {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn mock_response_settles_zero_without_upstream() {
     bounded(async {
         let mut rig = Rig::open("inf_mock", Setup::default()).await;
@@ -95,7 +94,6 @@ async fn mock_response_settles_zero_without_upstream() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn fault_injection_rate_limit_triggers_fallback() {
     bounded(async {
         let mut rig = Rig::open_with("inf_fault", Setup::default(), true).await;
@@ -129,7 +127,6 @@ async fn fault_injection_rate_limit_triggers_fallback() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn fault_injection_needs_the_platform_switch() {
     bounded(async {
         let mut rig = Rig::open("inf_fault_off", Setup::default()).await;
@@ -165,7 +162,6 @@ async fn fault_injection_needs_the_platform_switch() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn byok_requires_capability_and_deployment_opt_in() {
     bounded(async {
         let mut rig = Rig::open("inf_byok", Setup::default()).await;
@@ -238,7 +234,6 @@ async fn byok_requires_capability_and_deployment_opt_in() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn byok_api_base_without_key_400() {
     bounded(async {
         let mut rig = Rig::open("inf_byok_base", Setup::default()).await;
@@ -277,7 +272,6 @@ async fn byok_api_base_without_key_400() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn num_retries_narrowed() {
     bounded(async {
         let mut rig = Rig::open("inf_retries", Setup::default()).await;
@@ -337,7 +331,6 @@ async fn num_retries_narrowed() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn deployment_pin_still_authorized() {
     bounded(async {
         let mut rig = Rig::open("inf_pin", Setup::default()).await;
@@ -381,7 +374,6 @@ async fn deployment_pin_still_authorized() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn legacy_root_fields_are_refused_with_their_replacement() {
     bounded(async {
         let mut rig = Rig::open("inf_legacy", Setup::default()).await;
@@ -402,8 +394,16 @@ async fn legacy_root_fields_are_refused_with_their_replacement() {
         assert!(
             matches!(
                 &outcome,
-                Err(AppError::InvalidRequest { .. }) | Err(AppError::Upstream(_))
+                Err(AppError::Control(ControlError::Unknown { name, replacement: Some("litellm.num_retries") }))
+                    if name == "num_retries"
             ),
+            "{outcome:?}"
+        );
+        let mut rejected = chat("legacy");
+        rejected["max_retries"] = json!(1);
+        let outcome = rig.call(rejected, &[]).await;
+        assert!(
+            matches!(&outcome, Err(AppError::Control(ControlError::Rejected { name })) if name == "max_retries"),
             "{outcome:?}"
         );
         let conflict = rig
@@ -425,7 +425,6 @@ async fn legacy_root_fields_are_refused_with_their_replacement() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn mock_responses_have_each_endpoints_shape() {
     bounded(async {
         use litellm_app::inference::{CompletionsEndpoint, MessagesEndpoint};
@@ -490,6 +489,50 @@ async fn mock_responses_have_each_endpoints_shape() {
             "{shown}"
         );
         assert_eq!(rig.stack.in_state("settled").await, 2);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn rbac_capabilities_replace_the_platform_table() {
+    use litellm_app::identity::api_auth::ApiAuthentication;
+    use litellm_app::inference::{CapabilitySource, RbacCapabilities};
+    bounded(async {
+        let mut rig = Rig::open("inf_rbac_caps", Setup::default()).await;
+        rig.publish().await;
+        let inbound = rig.inbound(json!({}), &[]);
+        let principal = rig
+            .services()
+            .auth
+            .authenticate_inference(inbound.creds.as_ref(), &inbound.ctx)
+            .await
+            .unwrap();
+        let none = RbacCapabilities::default();
+        assert!(
+            none.capabilities(&principal).is_empty(),
+            "the empty table refuses every capability"
+        );
+        let table = RbacCapabilities::new(std::collections::BTreeSet::from([
+            Capability::DeploymentPin,
+            Capability::Mock,
+        ]));
+        let granted = table.capabilities(&principal);
+        assert_eq!(
+            granted,
+            std::collections::BTreeSet::from([Capability::DeploymentPin, Capability::Mock])
+        );
+        assert!(
+            !granted.contains(&Capability::ByokRequest),
+            "a capability the table lacks is refused"
+        );
+        let mut other = (*principal).clone();
+        other.team = litellm_domain::ids::TeamId::new(ulid::Ulid::new());
+        assert_eq!(
+            table.capabilities(&other),
+            granted,
+            "the platform table is the base of every principal"
+        );
         rig.close().await;
     })
     .await;

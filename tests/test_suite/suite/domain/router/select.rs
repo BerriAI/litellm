@@ -32,6 +32,7 @@ pub(super) fn cand(n: u128) -> CandidateFacts {
         remaining_rpm: None,
         remaining_tpm: None,
         unit_cost: None,
+        lar1_type: None,
     }
 }
 
@@ -39,11 +40,11 @@ pub(super) fn input(candidates: Vec<CandidateFacts>, strategy: Strategy) -> Sele
     SelectionInput {
         candidates,
         continuity: None,
-        request_tags: Vec::new(),
         region: None,
         estimated_tokens: 0,
         affinity_target: None,
         strategy,
+        lar1_target: None,
     }
 }
 
@@ -193,49 +194,6 @@ fn authorization_precedes_continuity() {
             deployment: dep(2),
             affinity_hit: false,
             filtered: vec![(dep(1), FilterReason::Unauthorized)],
-        }
-    );
-}
-
-#[test]
-fn tag_filter_after_authorization() {
-    let tagged = |n: u128, authorized: bool| CandidateFacts {
-        authorized,
-        tags: vec!["restricted".to_owned()],
-        ..cand(n)
-    };
-    let tagged_request = SelectionInput {
-        request_tags: vec!["restricted".to_owned(), "other".to_owned()],
-        ..input(
-            vec![tagged(1, false), cand(2), tagged(3, true)],
-            Strategy::LeastBusy,
-        )
-    };
-    assert_eq!(
-        select(&tagged_request, 0),
-        Selection::Chosen {
-            deployment: dep(3),
-            affinity_hit: false,
-            filtered: vec![
-                (dep(1), FilterReason::Unauthorized),
-                (dep(2), FilterReason::TagMismatch),
-            ],
-        }
-    );
-
-    let only_unauthorized_match = SelectionInput {
-        request_tags: vec!["restricted".to_owned()],
-        ..input(vec![tagged(1, false)], Strategy::LeastBusy)
-    };
-    assert_eq!(chosen(&select(&only_unauthorized_match, 0)), None);
-
-    let untagged_request = input(vec![tagged(1, true), cand(2)], Strategy::LeastBusy);
-    assert_eq!(
-        select(&untagged_request, 0),
-        Selection::Chosen {
-            deployment: dep(1),
-            affinity_hit: false,
-            filtered: Vec::new(),
         }
     );
 }

@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use litellm_domain::alerting::{AlertType, Level};
+use litellm_domain::billing::UsageOrigin;
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::GuardrailStatus;
 use litellm_domain::ids::OrgId;
@@ -44,6 +45,80 @@ pub struct RequestLabels {
     pub provider: String,
     pub surface: Surface,
     pub tenant: TenantDims,
+}
+
+/// The request shape an admission counted (app `AdmissionShape`), as the `shape` label of
+/// `litellm_ratelimit_rejections_total`: a closed set, so no tenant or client text becomes a label
+/// value (user ruling 2026-12-04).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ShapeLabel {
+    CountTokens,
+    BatchLines,
+    Call,
+    Session,
+    Turn,
+    WebrtcCall,
+    VectorStoreSearch,
+    GuardrailApply,
+    LoggingCheck,
+    ToolCall,
+    ToolCallBilled,
+    OwnedRead,
+    Agent,
+    AgentStream,
+    AgentForward,
+    Search,
+    Passthrough,
+    PassthroughSession,
+    PassthroughWindow,
+}
+
+impl ShapeLabel {
+    pub const ALL: [ShapeLabel; 19] = [
+        ShapeLabel::CountTokens,
+        ShapeLabel::BatchLines,
+        ShapeLabel::Call,
+        ShapeLabel::Session,
+        ShapeLabel::Turn,
+        ShapeLabel::WebrtcCall,
+        ShapeLabel::VectorStoreSearch,
+        ShapeLabel::GuardrailApply,
+        ShapeLabel::LoggingCheck,
+        ShapeLabel::ToolCall,
+        ShapeLabel::ToolCallBilled,
+        ShapeLabel::OwnedRead,
+        ShapeLabel::Agent,
+        ShapeLabel::AgentStream,
+        ShapeLabel::AgentForward,
+        ShapeLabel::Search,
+        ShapeLabel::Passthrough,
+        ShapeLabel::PassthroughSession,
+        ShapeLabel::PassthroughWindow,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ShapeLabel::CountTokens => "count_tokens",
+            ShapeLabel::BatchLines => "batch_lines",
+            ShapeLabel::Call => "call",
+            ShapeLabel::Session => "session",
+            ShapeLabel::Turn => "turn",
+            ShapeLabel::WebrtcCall => "webrtc_call",
+            ShapeLabel::VectorStoreSearch => "vector_store_search",
+            ShapeLabel::GuardrailApply => "guardrail_apply",
+            ShapeLabel::LoggingCheck => "logging_check",
+            ShapeLabel::ToolCall => "tool_call",
+            ShapeLabel::ToolCallBilled => "tool_call_billed",
+            ShapeLabel::OwnedRead => "owned_read",
+            ShapeLabel::Agent => "agent",
+            ShapeLabel::AgentStream => "agent_stream",
+            ShapeLabel::AgentForward => "agent_forward",
+            ShapeLabel::Search => "search",
+            ShapeLabel::Passthrough => "passthrough",
+            ShapeLabel::PassthroughSession => "passthrough_session",
+            ShapeLabel::PassthroughWindow => "passthrough_window",
+        }
+    }
 }
 
 /// The class of an HTTP status, as the `status_class` label.
@@ -134,6 +209,10 @@ pub enum RoutingEvent {
 pub trait Metrics: Send + Sync {
     fn request(&self, l: &RequestLabels, outcome: &RequestOutcome);
 
+    /// A round after the first of a tool loop: its tokens and spend join the loop's request, which
+    /// the first round counted, so no request and no duration is counted.
+    fn loop_round(&self, l: &RequestLabels, outcome: &RequestOutcome);
+
     fn routing(&self, l: &RequestLabels, ev: RoutingEvent);
 
     fn bridge_lossy(&self, bridge: &str, field: &str);
@@ -211,6 +290,74 @@ pub const MEDIA_IMAGES_GENERATED: &str = "images_generated";
 /// The `kind` of [`ServiceMetrics::media_units`] for generated video seconds.
 pub const MEDIA_VIDEO_SECONDS: &str = "video_seconds";
 
+/// How a booked subcall ended, as `litellm_subcall_total` labels it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubCallOutcome {
+    Ok,
+    /// Admission refused it (budget, rate limit, ...).
+    Denied,
+    Timeout,
+    Upstream,
+    Cancelled,
+    Failed,
+}
+
+impl SubCallOutcome {
+    pub const ALL: [SubCallOutcome; 6] = [
+        SubCallOutcome::Ok,
+        SubCallOutcome::Denied,
+        SubCallOutcome::Timeout,
+        SubCallOutcome::Upstream,
+        SubCallOutcome::Cancelled,
+        SubCallOutcome::Failed,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Denied => "denied",
+            Self::Timeout => "timeout",
+            Self::Upstream => "upstream",
+            Self::Cancelled => "cancelled",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// What collecting the policies of a request came to, as `litellm_policy_resolution_total` labels
+/// it: at least one policy applies, none does, or why none could be decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicyResolutionOutcome {
+    Applied,
+    NoPolicy,
+    Unresolvable,
+    UnknownPolicy,
+    TestForbidden,
+    LicenseRequired,
+}
+
+impl PolicyResolutionOutcome {
+    pub const ALL: [PolicyResolutionOutcome; 6] = [
+        PolicyResolutionOutcome::Applied,
+        PolicyResolutionOutcome::NoPolicy,
+        PolicyResolutionOutcome::Unresolvable,
+        PolicyResolutionOutcome::UnknownPolicy,
+        PolicyResolutionOutcome::TestForbidden,
+        PolicyResolutionOutcome::LicenseRequired,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Applied => "applied",
+            Self::NoPolicy => "no_policy",
+            Self::Unresolvable => "unresolvable",
+            Self::UnknownPolicy => "unknown_policy",
+            Self::TestForbidden => "test_forbidden",
+            Self::LicenseRequired => "license_required",
+        }
+    }
+}
+
 /// Integration, guardrail, alert and routing-health metrics (plan D1). Kept apart from
 /// [`Metrics`] so the request hot path and its implementers do not change. Every `kind` and
 /// `driver` comes from a closed set (a generated enum's `name()`), never free text.
@@ -251,7 +398,7 @@ pub trait ServiceMetrics: Send + Sync {
 
     fn zero_cost_request(&self, deployment: &DeploymentLabel);
 
-    fn ratelimit_rejected(&self, scope_type: &'static str);
+    fn ratelimit_rejected(&self, scope_type: &'static str, shape: ShapeLabel);
 
     fn dependency_latency(&self, dependency: &'static str, took: Duration);
 
@@ -265,6 +412,33 @@ pub trait ServiceMetrics: Send + Sync {
 
     /// A session summary write that failed or was dropped (§8.26.3); the call it followed is not affected.
     fn session_summary_write_failed(&self);
+
+    /// Request log records that were dropped (`litellm_request_log_dropped_total{reason}`, §8.26.3).
+    fn request_log_dropped(&self, _reason: &'static str, _records: u64) {}
+
+    /// Records dropped since start, over every reason, read back from the same counter; `0` for a
+    /// sink that keeps none (the system warning of §8.26.6 reads it).
+    fn request_log_dropped_total(&self) -> u64 {
+        0
+    }
+
+    /// Request log rows the writer stored.
+    fn request_log_written(&self, _rows: u64) {}
+
+    /// A streamed response whose body was not kept because it outgrew the policy's bound
+    /// (`litellm_request_log_stream_body_over_bound_total`).
+    fn request_log_stream_body_over_bound(&self) {}
+
+    /// A booked subcall finished (`litellm_subcall_total{origin,outcome}`); both labels come from
+    /// closed sets, never from tenant text.
+    fn subcall(&self, _origin: UsageOrigin, _outcome: SubCallOutcome) {}
+
+    /// The policies of a request were collected (`litellm_policy_resolution_total{outcome}`).
+    fn policy_resolution(&self, _outcome: PolicyResolutionOutcome) {}
+
+    /// A smart router decided (`litellm_smart_route_total{router_type,cause}`); both labels come
+    /// from closed sets (`RouterKind::name`, `Cause::name`), never from tenant text.
+    fn smart_route(&self, _router_type: &'static str, _cause: &'static str) {}
 }
 
 /// Discards every sample: the [`ServiceMetrics`] of a process whose registry does not yet
@@ -312,7 +486,7 @@ impl ServiceMetrics for NoopServiceMetrics {
 
     fn zero_cost_request(&self, _deployment: &DeploymentLabel) {}
 
-    fn ratelimit_rejected(&self, _scope_type: &'static str) {}
+    fn ratelimit_rejected(&self, _scope_type: &'static str, _shape: ShapeLabel) {}
 
     fn dependency_latency(&self, _dependency: &'static str, _took: Duration) {}
 
@@ -456,4 +630,53 @@ impl PlatformMetrics for NoopPlatformMetrics {
     fn config_notify_latency(&self, _took: Duration) {}
 
     fn config_listen_reconnect(&self) {}
+}
+
+/// The `server` label value of every MCP series of an organization's private server: the name of
+/// a private server is tenant text and never becomes a label (design §8.9, §8.10.18).
+pub const MCP_ORG_PRIVATE: &str = "org_private";
+
+/// MCP gateway and sandbox metrics (design §8.10.18). `server` is a global server's name or
+/// [`MCP_ORG_PRIVATE`]; `outcome`, `result` and `state` come from closed sets.
+pub trait McpMetrics: Send + Sync {
+    /// One finished tool call, by the outcome the model sees.
+    fn tool_call(&self, server: &str, outcome: &'static str);
+
+    /// The time one tool call spent with its upstream, connect included.
+    fn upstream_latency(&self, server: &str, took: Duration);
+
+    /// A downstream session was opened.
+    fn session_opened(&self);
+
+    /// A downstream session ended, for whatever reason.
+    fn session_closed(&self);
+
+    /// The server-to-client stream of a session moved to another instance.
+    fn stream_handoff(&self);
+
+    /// A replay could not return events the client missed.
+    fn replay_gap(&self);
+
+    /// An upstream OAuth token refresh finished with `result` (`ok`, `failed`, `rejected`).
+    fn oauth_refresh(&self, result: &'static str);
+}
+
+/// Discards every measurement.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoopMcpMetrics;
+
+impl McpMetrics for NoopMcpMetrics {
+    fn tool_call(&self, _server: &str, _outcome: &'static str) {}
+
+    fn upstream_latency(&self, _server: &str, _took: Duration) {}
+
+    fn session_opened(&self) {}
+
+    fn session_closed(&self) {}
+
+    fn stream_handoff(&self) {}
+
+    fn replay_gap(&self) {}
+
+    fn oauth_refresh(&self, _result: &'static str) {}
 }

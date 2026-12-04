@@ -298,6 +298,7 @@ impl GuardrailDriver for DecisionModelDriver {
             units: Vec::new(),
             in_spend: true,
             free_on_failure: false,
+            unit_prices: Default::default(),
         })
     }
 

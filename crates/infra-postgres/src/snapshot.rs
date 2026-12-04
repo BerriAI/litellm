@@ -16,8 +16,8 @@ use litellm_domain::admission::tags::validate_tag_name;
 use litellm_domain::cache::CachePolicy;
 use litellm_domain::credential::CredentialKind;
 use litellm_domain::ids::{
-    CredentialId, DeploymentId, GrantId, ModelGroupId, OrgId, ProjectId, RouterProfileId, TagId,
-    TeamId, UserId,
+    CredentialId, DeploymentId, GrantId, GuardrailId, ModelGroupId, OrgId, ProjectId,
+    RouterProfileId, SubscriptionAccountId, TagId, TeamId, UserId,
 };
 use litellm_domain::integrations::policy::LoggingPolicy;
 use litellm_domain::limits::LimitPolicy;
@@ -27,6 +27,7 @@ use litellm_domain::router::policy::{
 use litellm_domain::smart_routing::profile::{
     RouterKind, RouterProfileConfig, ValidateCtx, validate as validate_profile,
 };
+use litellm_domain::smart_routing::quality::GroupPreferences;
 use litellm_ports::catalog::DocKind;
 use litellm_ports::config::{
     ConfigScope, ConfigSnapshotData, CredentialRow, DeploymentRow, GlobalConfig, GrantRow, Grantee,
@@ -309,6 +310,7 @@ async fn load_entities(
             deployments: g_deps,
             credentials: g_creds,
             active_catalog: fetch_active_meta(conn, DocKind::PriceCatalog).await?,
+            active_beta_headers: fetch_active_meta(conn, DocKind::BetaHeaders).await?,
             kek: fetch_kek(conn).await?,
             overrides_revision,
             price_overrides,
@@ -444,9 +446,9 @@ async fn fetch_teams(
     org_ids: &[Uuid],
 ) -> Result<BTreeMap<OrgId, Vec<TeamRow>>, SnapshotError> {
     let rows = sqlx::query!(
-        "SELECT id, org_id, name, limit_policy, version, allowed_models, allowed_prompts, allowed_search_tools, policies, \
+        "SELECT id, org_id, name, COALESCE(limit_policy, (SELECT p.policy FROM limit_policy_templates p WHERE p.id = teams.limit_template_id AND p.deleted_at IS NULL)) AS limit_policy, version, allowed_models, allowed_prompts, allowed_search_tools, policies, \
          model_aliases, blocked, allowed_tags, default_tags, end_user_sources, priority_class, ptu_share, logging_policy, \
-         store_policy, body_retention_days, is_system FROM teams WHERE org_id = ANY($1) AND deleted_at IS NULL ORDER BY id",
+         store_policy, body_retention_days, is_system, allow_request_modification, disable_global_guardrails, opted_out_global_guardrails FROM teams WHERE org_id = ANY($1) AND deleted_at IS NULL ORDER BY id",
         org_ids
     )
     .fetch_all(conn)
@@ -483,6 +485,13 @@ async fn fetch_teams(
                 .map(|days| unsigned("teams", r.id, "body_retention_days", days))
                 .transpose()?,
             is_system: r.is_system,
+            allow_request_modification: r.allow_request_modification,
+            disable_global_guardrails: r.disable_global_guardrails,
+            opted_out_global_guardrails: r
+                .opted_out_global_guardrails
+                .into_iter()
+                .map(|id| GuardrailId::new(from_uuid(id)))
+                .collect(),
         });
     }
     Ok(out)
@@ -599,7 +608,7 @@ async fn fetch_groups(
     let rows = sqlx::query_as!(
         GroupRecord,
         "SELECT id, owner_org, name, version, aliases, admission, kind, router_profile_id, \
-         routing_policy, cache_policy, wildcard FROM model_groups \
+         routing_policy, cache_policy, wildcard, routing_preferences FROM model_groups \
          WHERE deleted_at IS NULL AND ((owner_org IS NULL AND $1::boolean) OR owner_org = ANY($2)) \
          ORDER BY id",
         want_global,
@@ -623,6 +632,7 @@ struct GroupRecord {
     routing_policy: serde_json::Value,
     cache_policy: serde_json::Value,
     wildcard: Option<serde_json::Value>,
+    routing_preferences: Option<serde_json::Value>,
 }
 
 const GROUPS: &str = "model_groups";
@@ -631,6 +641,12 @@ const GROUPS: &str = "model_groups";
 /// (E-T9-1); the table's CHECK keeps `kind` valid, the name decides it otherwise.
 fn group_row(r: GroupRecord) -> Result<ModelGroupRow, SnapshotError> {
     let settings = isolate_failed("model_group", group_settings(&r));
+    let routing_preferences = r.routing_preferences.clone().and_then(|raw| {
+        isolate_failed(
+            "model_group_preferences",
+            json::<GroupPreferences>(GROUPS, r.id, "routing_preferences", raw),
+        )
+    });
     let kind = r.kind.parse::<ModelGroupKind>().unwrap_or_else(|_| {
         if names_wildcard_group(&r.name) {
             ModelGroupKind::Wildcard
@@ -648,6 +664,7 @@ fn group_row(r: GroupRecord) -> Result<ModelGroupRow, SnapshotError> {
         router_profile_id: r
             .router_profile_id
             .map(|id| RouterProfileId::new(from_uuid(id))),
+        routing_preferences,
         settings,
     })
 }
@@ -775,7 +792,8 @@ async fn fetch_deployments(
         DeploymentRecord,
         "SELECT d.id, d.model_group_id, d.owner_org, d.provider, d.endpoint, d.credential_id, \
          d.admin_state, d.version, d.rpm, d.tpm, d.ptu_count, d.cost_per_ptu_per_hour, \
-         d.upstream_model, d.protocol, d.weight, d.region, d.tags, d.params, \
+         d.subscription_account_id, d.upstream_model, d.protocol, d.weight, d.region, d.tags, d.params, \
+         d.lar1_type, \
          mg.kind AS group_kind \
          FROM deployments d \
          JOIN model_groups mg ON mg.id = d.model_group_id AND mg.deleted_at IS NULL \
@@ -794,29 +812,32 @@ async fn fetch_deployments(
         .collect())
 }
 
-struct DeploymentRecord {
-    id: Uuid,
-    model_group_id: Uuid,
-    owner_org: Option<Uuid>,
-    provider: String,
-    endpoint: serde_json::Value,
-    credential_id: Option<Uuid>,
-    admin_state: String,
-    version: i64,
-    rpm: Option<i64>,
-    tpm: Option<i64>,
-    ptu_count: Option<i32>,
-    cost_per_ptu_per_hour: Option<Decimal>,
-    upstream_model: String,
-    protocol: Option<String>,
-    weight: i32,
-    region: Option<String>,
-    tags: Vec<String>,
-    params: serde_json::Value,
-    group_kind: String,
+pub(crate) struct DeploymentRecord {
+    pub(crate) id: Uuid,
+    pub(crate) model_group_id: Uuid,
+    pub(crate) owner_org: Option<Uuid>,
+    pub(crate) provider: String,
+    pub(crate) endpoint: serde_json::Value,
+    pub(crate) credential_id: Option<Uuid>,
+    pub(crate) admin_state: String,
+    pub(crate) version: i64,
+    pub(crate) rpm: Option<i64>,
+    pub(crate) tpm: Option<i64>,
+    pub(crate) ptu_count: Option<i32>,
+    pub(crate) cost_per_ptu_per_hour: Option<Decimal>,
+    pub(crate) subscription_account_id: Option<Uuid>,
+
+    pub(crate) lar1_type: Option<String>,
+    pub(crate) upstream_model: String,
+    pub(crate) protocol: Option<String>,
+    pub(crate) weight: i32,
+    pub(crate) region: Option<String>,
+    pub(crate) tags: Vec<String>,
+    pub(crate) params: serde_json::Value,
+    pub(crate) group_kind: String,
 }
 
-fn deployment_row(r: DeploymentRecord) -> Result<DeploymentRow, SnapshotError> {
+pub(crate) fn deployment_row(r: DeploymentRecord) -> Result<DeploymentRow, SnapshotError> {
     const TABLE: &str = "deployments";
     let invalid =
         |field: &str, e: &dyn Display| decode(TABLE, from_uuid(r.id), format!("{field}: {e}"));
@@ -853,6 +874,11 @@ fn deployment_row(r: DeploymentRecord) -> Result<DeploymentRow, SnapshotError> {
         tpm: unsigned_opt(TABLE, r.id, "tpm", r.tpm)?,
         ptu_count: unsigned_opt(TABLE, r.id, "ptu_count", r.ptu_count)?,
         cost_per_ptu_per_hour: r.cost_per_ptu_per_hour,
+        subscription_account: r
+            .subscription_account_id
+            .map(|a| SubscriptionAccountId::new(from_uuid(a))),
+
+        lar1_type: r.lar1_type,
     })
 }
 
@@ -926,5 +952,5 @@ async fn fetch_overrides(
     };
     let revision = u64::try_from(row.revision)
         .map_err(|_| decode("price_override_versions", 0, "negative revision".to_owned()))?;
-    Ok((revision, (revision > 0).then_some(row.content)))
+    Ok((revision, Some(row.content)))
 }

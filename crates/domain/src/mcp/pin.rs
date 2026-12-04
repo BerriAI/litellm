@@ -10,6 +10,28 @@ pub struct ToolDef {
     pub name: String,
     pub description: Option<String>,
     pub input_schema: Value,
+    /// The upstream's `annotations.readOnlyHint`. A hint never grants anything by itself: it only
+    /// lets a server that opted in retry a failed connect once (design §8.10.8). A pinned
+    /// definition carries none.
+    pub read_only: bool,
+}
+
+impl ToolDef {
+    /// A tool as an upstream's `tools/list` result states it; `None` without a name.
+    pub fn from_wire(value: &Value) -> Option<ToolDef> {
+        Some(ToolDef {
+            name: value.get("name")?.as_str()?.to_owned(),
+            description: value
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            input_schema: value.get("inputSchema").cloned().unwrap_or(Value::Null),
+            read_only: value
+                .pointer("/annotations/readOnlyHint")
+                .and_then(Value::as_bool)
+                == Some(true),
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

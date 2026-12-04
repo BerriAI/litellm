@@ -121,7 +121,11 @@ async fn execute(
             headers: headers_of(&headers),
             body: parsed.clone(),
         });
-    let code = parsed.get("code").and_then(serde_json::Value::as_str).unwrap_or_default().to_owned();
+    let code = parsed
+        .get("code")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
     if let Some(text) = code.strip_prefix("print:") {
         let lines = [
             json!({"type": "stdout", "text": text}),

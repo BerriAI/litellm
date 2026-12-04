@@ -1,0 +1,6 @@
+# Legacy audit routes (appendix A.2 g33) and where they went (design 8.9, 8.11.8; plan P10 Task 5b).
+# The audit trail is core: reading and writing it does not depend on a license (design 8.17.2).
+rows = [
+  ["GET", "/audit", "route", "GET /admin/v1/audit-logs"],
+  ["GET", "/audit/{id}", "route", "GET /admin/v1/audit-logs/{id}"],
+]

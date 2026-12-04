@@ -2,6 +2,7 @@
 //! credential an endpoint injects and the egress that carries the request.
 
 use std::fmt;
+use std::future::Future;
 
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
@@ -16,6 +17,7 @@ use serde_json::Value;
 use url::Url;
 
 use crate::provider::ResolvedCredentials;
+use crate::tenancy::AuditEntry;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PassthroughStoreError {
@@ -295,4 +297,63 @@ pub trait PassthroughSocketUpstream: Send + Sync {
         &self,
         request: SocketRequest,
     ) -> BoxFuture<'_, Result<UpstreamSocket, UpstreamFault>>;
+}
+
+/// Which endpoints a listing may return: every one, or only those of these organizations (a
+/// gateway-wide endpoint is then out of reach).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EndpointVisibility {
+    All,
+    Orgs(Vec<OrgId>),
+}
+
+/// Management reads and writes of the registry. Every write records its `audit_log` row and bumps
+/// the owner scope's configuration revision in the same transaction. The route table of every
+/// instance rereads the registry on its own interval, so a write needs no push.
+pub trait PassthroughAdminRepo: Send + Sync {
+    /// The live endpoint `id`; `NotFound` for a missing or deleted one.
+    fn get(
+        &self,
+        id: PassthroughEndpointId,
+    ) -> impl Future<Output = Result<EndpointRow, PassthroughStoreError>> + Send;
+
+    /// The live endpoints `visible` allows, ordered by id after `after`; the visibility is part
+    /// of the query.
+    fn list(
+        &self,
+        visible: &EndpointVisibility,
+        after: Option<PassthroughEndpointId>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<EndpointRow>, PassthroughStoreError>> + Send;
+
+    fn create(
+        &self,
+        audit: &AuditEntry,
+        id: PassthroughEndpointId,
+        draft: &EndpointDraft,
+    ) -> impl Future<Output = Result<EndpointRow, PassthroughStoreError>> + Send;
+
+    /// Replaces the endpoint while it is at `expected_version`; the owner never changes.
+    fn update(
+        &self,
+        audit: &AuditEntry,
+        id: PassthroughEndpointId,
+        expected_version: u64,
+        draft: &EndpointDraft,
+    ) -> impl Future<Output = Result<EndpointRow, PassthroughStoreError>> + Send;
+
+    fn delete(
+        &self,
+        audit: &AuditEntry,
+        id: PassthroughEndpointId,
+        scope: Option<OrgId>,
+        expected_version: u64,
+    ) -> impl Future<Output = Result<(), PassthroughStoreError>> + Send;
+
+    /// The owner of a credential: `None` when there is no such credential, `Some(None)` for a
+    /// gateway-wide one.
+    fn credential_owner(
+        &self,
+        id: CredentialId,
+    ) -> impl Future<Output = Result<Option<Option<OrgId>>, PassthroughStoreError>> + Send;
 }

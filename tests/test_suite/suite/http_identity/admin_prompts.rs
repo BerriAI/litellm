@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use ulid::Ulid;
 
-use super::{Req, body_json, ctx, edge};
+use super::{Base, Req, body_json, ctx, edge};
 use crate::app::prompts::peer::{Creds, SharedCreds};
 use crate::support::bounded;
 
@@ -47,6 +47,21 @@ struct Env {
     ids: FixtureIds,
     admin: axum::Router,
     platform: axum::Router,
+}
+
+/// The prompt routes over the services of `base`.
+pub(super) fn routes<Au: AdminAuthority>(
+    base: &Base,
+    auth: Au,
+    edge: litellm_api_http::session::PublicEdge,
+) -> axum::Router {
+    let service = PromptService::new(
+        PgPromptRepo::new(&base.pools),
+        MiniJinjaEngine::new(EngineLimits::default()),
+        SharedCreds(Arc::new(Creds::default())),
+        UlidGen,
+    );
+    prompts::router(auth, Arc::new(service), edge)
 }
 
 fn router(user: Ulid, grant: RoleGrant, pools: &PgPools) -> axum::Router {
@@ -133,7 +148,6 @@ async fn code_of(reply: axum::response::Response) -> String {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn create_read_list_and_versions_show_what_was_written() {
     bounded(async {
         let env = env("prompt_http_basic").await;
@@ -181,7 +195,6 @@ async fn create_read_list_and_versions_show_what_was_written() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn put_and_patch_need_if_match_and_a_stale_one_is_a_conflict() {
     bounded(async {
         let env = env("prompt_http_preconditions").await;
@@ -251,7 +264,6 @@ async fn put_and_patch_need_if_match_and_a_stale_one_is_a_conflict() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn writes_are_mapped_to_their_statuses() {
     bounded(async {
         let env = env("prompt_http_errors").await;
@@ -320,7 +332,6 @@ async fn writes_are_mapped_to_their_statuses() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_seed_managed_prompt_answers_409_and_a_delete_answers_204() {
     bounded(async {
         let env = env("prompt_http_seed_delete").await;
@@ -380,7 +391,6 @@ async fn a_seed_managed_prompt_answers_409_and_a_delete_answers_204() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_create_with_an_idempotency_key_replays_with_200_and_a_changed_body_is_refused() {
     bounded(async {
         let env = env("prompt_http_idempotency").await;
@@ -409,7 +419,6 @@ async fn a_create_with_an_idempotency_key_replays_with_200_and_a_changed_body_is
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn test_and_convert_answer_without_storing_anything() {
     bounded(async {
         let env = env("prompt_http_test_convert").await;
@@ -460,7 +469,6 @@ async fn test_and_convert_answer_without_storing_anything() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_prompt_with_an_external_source_is_created_without_a_template() {
     bounded(async {
         let env = env("prompt_http_sourced").await;
@@ -529,7 +537,6 @@ async fn a_prompt_with_an_external_source_is_created_without_a_template() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_member_reads_the_templates_and_a_viewer_reads_only_the_metadata() {
     bounded(async {
         let env = env("prompt_http_member_viewer").await;
@@ -591,6 +598,183 @@ async fn a_member_reads_the_templates_and_a_viewer_reads_only_the_metadata() {
                 .await;
             assert_eq!(denied.status(), StatusCode::FORBIDDEN);
         }
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn prompts_test_route_refuses_a_caller_who_cannot_write_the_org_and_bad_input() {
+    bounded(async {
+        let env = env("prompt_http_test_refusals").await;
+        let org = OrgId::new(env.ids.org);
+        let source = "---\nmodel: gpt-4o\ninput:\n  schema:\n    count: integer\n---\nUser: {{count}} items";
+        let ok = Req::post("/admin/v1/prompts/test")
+            .json(&json!({"org_id": org, "dotprompt": source, "prompt_variables": {"count": 3}}))
+            .send(&env.admin)
+            .await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        let ok = body_json(ok).await;
+        assert_eq!(ok["params"]["stream"], true);
+        assert_eq!(ok["messages"][0]["content"], "3 items");
+
+        let member = router(
+            env.ids.user,
+            RoleGrant {
+                role: Role::Member,
+                scope: RoleScope::Team(TeamId::new(env.ids.team)),
+            },
+            &env.pools,
+        );
+        let denied = Req::post("/admin/v1/prompts/test")
+            .json(&json!({"org_id": org, "dotprompt": source, "prompt_variables": {"count": 3}}))
+            .send(&member)
+            .await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        let foreign = Req::post("/admin/v1/prompts/test")
+            .json(&json!({"org_id": OrgId::new(Ulid::new()), "dotprompt": source, "prompt_variables": {"count": 3}}))
+            .send(&env.admin)
+            .await;
+        assert_eq!(foreign.status(), StatusCode::FORBIDDEN);
+
+        let wrong_type = Req::post("/admin/v1/prompts/test")
+            .json(&json!({"org_id": org, "dotprompt": source, "prompt_variables": {"count": "three"}}))
+            .send(&env.admin)
+            .await;
+        assert_eq!(wrong_type.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(code_of(wrong_type).await, "prompt_render_error");
+        let no_model = Req::post("/admin/v1/prompts/test")
+            .json(&json!({"org_id": org, "dotprompt": "---\ntemperature: 0.1\n---\nUser: hi"}))
+            .send(&env.admin)
+            .await;
+        assert_eq!(no_model.status(), StatusCode::BAD_REQUEST);
+        let unknown_field = Req::post("/admin/v1/prompts/test")
+            .json(&json!({"org_id": org, "dotprompt": source, "stream": false}))
+            .send(&env.admin)
+            .await;
+        assert_eq!(unknown_field.status(), StatusCode::BAD_REQUEST);
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn deleting_a_prompt_removes_it_and_its_versions_and_only_a_writer_may() {
+    bounded(async {
+        let env = env("prompt_http_delete").await;
+        let created = body_json(
+            Req::post("/admin/v1/prompts")
+                .json(&env.body("doomed"))
+                .send(&env.admin)
+                .await,
+        )
+        .await;
+        let id = created["prompt"]["id"].as_str().unwrap().to_owned();
+        let global = body_json(
+            Req::post("/admin/v1/prompts")
+                .json(&json!({"name": "shared", "template": {"content": "x"}}))
+                .send(&env.platform)
+                .await,
+        )
+        .await;
+        let global_id = global["prompt"]["id"].as_str().unwrap().to_owned();
+
+        let member = router(
+            env.ids.user,
+            RoleGrant {
+                role: Role::Member,
+                scope: RoleScope::Team(TeamId::new(env.ids.team)),
+            },
+            &env.pools,
+        );
+        let denied = Req::new(Method::DELETE, &format!("/admin/v1/prompts/{id}"))
+            .send(&member)
+            .await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        let global_denied = Req::new(Method::DELETE, &format!("/admin/v1/prompts/{global_id}"))
+            .send(&env.admin)
+            .await;
+        assert!(matches!(
+            global_denied.status(),
+            StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+        ));
+        for survivor in [&id, &global_id] {
+            assert_eq!(
+                Req::get(&format!("/admin/v1/prompts/{survivor}"))
+                    .send(&env.platform)
+                    .await
+                    .status(),
+                StatusCode::OK
+            );
+        }
+
+        let removed = Req::new(Method::DELETE, &format!("/admin/v1/prompts/{id}"))
+            .send(&env.admin)
+            .await;
+        assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+        for uri in [
+            format!("/admin/v1/prompts/{id}"),
+            format!("/admin/v1/prompts/{id}/versions"),
+        ] {
+            assert_eq!(
+                Req::get(&uri).send(&env.admin).await.status(),
+                StatusCode::NOT_FOUND,
+                "{uri}"
+            );
+        }
+        let again = Req::new(Method::DELETE, &format!("/admin/v1/prompts/{id}"))
+            .send(&env.admin)
+            .await;
+        assert_eq!(again.status(), StatusCode::NOT_FOUND);
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn convert_dotprompt_splits_front_matter_and_rejects_bad_yaml_and_alias_bombs() {
+    bounded(async {
+        let env = env("prompt_http_convert").await;
+        let convert = |source: &str| {
+            Req::post("/admin/v1/prompts/convert-dotprompt").json(&json!({"dotprompt": source}))
+        };
+        let plain = convert("User: no front matter").send(&env.admin).await;
+        assert_eq!(plain.status(), StatusCode::OK);
+        let plain = body_json(plain).await;
+        assert_eq!(plain["template"]["content"], "User: no front matter");
+        assert_eq!(plain["template"]["metadata"], json!({}));
+
+        let split = body_json(
+            convert("---\nmodel: m\ninput:\n  schema:\n    who: string\n---\nUser: {{who}}")
+                .send(&env.admin)
+                .await,
+        )
+        .await;
+        assert_eq!(
+            split["template"]["metadata"]["input"]["schema"]["who"],
+            "string"
+        );
+        assert_eq!(split["template"]["content"], "User: {{who}}");
+
+        let broken = convert("---\nmodel: [unclosed\n---\nbody")
+            .send(&env.admin)
+            .await;
+        assert_eq!(broken.status(), StatusCode::BAD_REQUEST);
+        let not_a_map = convert("---\n- a\n- b\n---\nbody").send(&env.admin).await;
+        assert_eq!(not_a_map.status(), StatusCode::BAD_REQUEST);
+
+        let ten = "[*l0, *l0, *l0, *l0, *l0, *l0, *l0, *l0, *l0, *l0]";
+        let mut bomb = String::from("---\nl0: &l0 [x, x, x, x, x, x, x, x, x, x]\n");
+        for level in 1..=5 {
+            let refs = ten.replace("l0", &format!("l{}", level - 1));
+            bomb.push_str(&format!("l{level}: &l{level} {refs}\n"));
+        }
+        bomb.push_str("---\nbody");
+        let bombed = convert(&bomb).send(&env.admin).await;
+        assert_eq!(bombed.status(), StatusCode::BAD_REQUEST);
+
+        let listed = body_json(Req::get("/admin/v1/prompts").send(&env.platform).await).await;
+        assert!(listed["items"].as_array().unwrap().is_empty());
         env.close().await;
     })
     .await;

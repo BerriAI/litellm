@@ -1,5 +1,5 @@
 # DashScope (plan P5 Task 33a, batch D4). Evidence: https://www.alibabacloud.com/help/en/model-studio/compatibility-of-openai-with-dashscope (checked 2026-11-15, doc, not recorded) for POST {base}/chat/completions, Bearer auth, the parameters and the enable_thinking, thinking_budget and preserve_thinking switches, completion_tokens_details.reasoning_tokens and the final usage chunk of stream_options.include_usage.
-# The page names the hosts dashscope.aliyuncs.com (Beijing), dashscope-intl.aliyuncs.com (Singapore), cn-hongkong.dashscope.aliyuncs.com and the per-workspace form https://{WorkspaceId}.{region}.maas.aliyuncs.com/compatible-mode/v1. A key is bound to the region it was created in, so the deployment writes the host of its key's region. The default is the reference's (litellm/llms/dashscope/common_utils.py). NOT implemented: the async task header X-DashScope-Async (the page does not show it for chat), the Anthropic-shaped /apps/anthropic endpoint and embeddings (no page read), the page's older tools-without-stream rule (not confirmed as current). The page does not say whether the output cap is enforced or counts thinking tokens.
+# The page names the hosts dashscope.aliyuncs.com (Beijing), dashscope-intl.aliyuncs.com (Singapore), cn-hongkong.dashscope.aliyuncs.com and the per-workspace form https://{WorkspaceId}.{region}.maas.aliyuncs.com/compatible-mode/v1. A key is bound to the region it was created in, so the deployment writes the host of its key's region. The default is the reference's (litellm/llms/dashscope/common_utils.py). NOT implemented: the Anthropic-shaped /apps/anthropic endpoint and embeddings (no page read), the page's older tools-without-stream rule (not confirmed as current). The page does not say whether the output cap is enforced or counts thinking tokens.
 schema_version = 1
 id = "dashscope"
 display_name = "DashScope"
@@ -12,6 +12,11 @@ base_url_override = "deployment"
 
 [endpoint.paths]
 chat = "/chat/completions"
+videos = "/api/v1/services/aigc/video-generation/video-synthesis"
+image_generations = "/api/v1/services/aigc/multimodal-generation/generation"
+image_edits = "/api/v1/services/aigc/multimodal-generation/generation"
+rerank = "/compatible-api/v1/reranks"
+audio_speech = "/api/v1/services/aigc/multimodal-generation/generation"
 
 [auth]
 kind = "header"
@@ -65,3 +70,46 @@ file_input = "unbounded"
 
 [capabilities]
 tools = true
+
+# Video (write-back 2026-12-04 from litellm/llms/dashscope/videos/transformation.py): a task is created at
+# /api/v1/services/aigc/video-generation/video-synthesis with the X-DashScope-Async header and polled at
+# /api/v1/tasks/{task_id}, both on the root of the deployment's host (not below the compatible-mode base).
+# PENDING, RUNNING and SUSPENDED are running, UNKNOWN is a task the vendor does not know. Only a SUCCEEDED
+# task carries the billed seconds (usage.duration) and the tier (usage.SR, usage.ratio); a failed or cancelled
+# one is not billed. A reference video, which the vendor bills on top of the output, is refused.
+[services.video_create]
+units = "seconds"
+native = "dashscope_video"
+status_map = { SUCCEEDED = "completed", FAILED = "failed", CANCELED = "cancelled" }
+
+# Image generation and rerank (write-back 2026-12-04 from litellm/llms/dashscope/image_generation and
+# litellm/llms/dashscope/rerank): both live on the root of the deployment's host, not below the compatible-mode
+# base. An image is called as multimodal-generation with `size` written WIDTH*HEIGHT and answers image URLs the
+# client fetches itself; rerank answers results and usage.total_tokens, billed as input tokens. Text-to-speech is declared
+# below. An edit sends the uploaded images as data URLs, buffered whole within a fixed cap (see its section).
+# The catalog prices images per image (qwen-image-3.0-pro has no price, so admission refuses it) and has no
+# DashScope rerank price, so rerank is refused at admission until one is recorded.
+[services.images_generate]
+units = "count"
+native = "dashscope_images"
+
+[services.rerank]
+units = "tokens"
+native = "dashscope_rerank"
+
+# Image edit (write-back 2026-12-04 from litellm/llms/dashscope/image_edit): the same endpoint with at most three
+# uploaded images, read whole (at most 32 MiB in all, a byte more is refused, never cut) as data URLs before the prompt;
+# only n, size, negative_prompt, prompt_extend, watermark and seed are carried, the rest is refused.
+[services.images_edit]
+units = "count"
+native = "dashscope_image_edit"
+
+# Text-to-speech (write-back 2026-12-04 from litellm/llms/dashscope/text_to_speech): the vendor answers the address
+# of the audio. The engine fetches it with no credential, through the outbound URL policy (an organization's is
+# public-only, no redirect is followed, at most 64 MiB), and only from an https address on aliyuncs.com; any other
+# address is refused as a sent failure. The path is chosen by the model (qwen-audio-* is SpeechSynthesizer, the rest
+# multimodal-generation); the path declared above is the latter. Billed per input character as the catalog prices it,
+# so a model without a price is refused at admission.
+[services.audio_speech]
+units = "characters"
+native = "dashscope_tts"

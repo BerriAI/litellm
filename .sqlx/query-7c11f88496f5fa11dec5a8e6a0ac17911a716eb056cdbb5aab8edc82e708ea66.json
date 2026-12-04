@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO workflow_messages (id, run_id, role, content, sequence_number)\n         VALUES ($1, $2, 'user', $3, $4)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7c11f88496f5fa11dec5a8e6a0ac17911a716eb056cdbb5aab8edc82e708ea66"
+}

@@ -14,6 +14,7 @@ mod anthropic;
 mod azure;
 mod azure_ai;
 mod bedrock;
+mod bridges;
 mod cache;
 mod cohere;
 mod compat;
@@ -50,7 +51,9 @@ use litellm_ports::provider::{
 };
 use litellm_protocol::{chat, completions, embeddings, responses};
 use litellm_test_suite::live;
-use litellm_test_suite::replay::{Observed, ReplayUpstream, Sample, StreamEvent, compare};
+use litellm_test_suite::replay::{Expect, Observed, ReplayUpstream, Sample, StreamEvent, compare};
+
+use super::replay_all::{self, Replayed, Scenario};
 use litellm_test_suite::workspace_root;
 use litellm_util::secret::SecretValue;
 use serde::de::DeserializeOwned;
@@ -220,10 +223,98 @@ pub(crate) fn cells_recorded(test: &str, cells: &[&str]) -> bool {
     .unwrap()
 }
 
-/// A gateway-level case whose recordings exist: the replay driver that serves several recorded
-/// exchanges to a running gateway is not built yet, so the case fails instead of passing blind.
-pub(crate) fn driver_pending(test: &str) -> ! {
-    panic!("{test}: recordings are present but the gateway-level replay driver is not built")
+/// Records a case as skipped (`local`) or fails it (`release`, `record`) because the cells it
+/// names are recorded but no sample has the shape it needs (E-LIVE-1): an opportunistic sample
+/// such as an overloaded attempt, or a continuation exchange.
+pub(crate) fn shape_missing(test: &str, what: &str) {
+    let missing = format!("recorded samples: {what}");
+    live::evaluate(
+        live::mode().unwrap(),
+        test,
+        &[&missing],
+        live::skip_log().unwrap(),
+    )
+    .unwrap();
+}
+
+/// Runs every sample of `cell` that `scenarios` gives scenarios for through the gateway, each
+/// under each of its scenarios, and fails with every sample's reason when a replay or its
+/// `check` fails. A sample that yields no scenario has not the shape the case needs; when none
+/// of the cell has it the case is recorded as skipped for `what`, never passed.
+pub(crate) async fn per_sample(
+    test: &str,
+    cell: &str,
+    what: &str,
+    scenarios: impl Fn(&Sample) -> Vec<Scenario>,
+    check: impl Fn(&Replayed) -> Result<(), String>,
+) {
+    let mut failures = Vec::new();
+    let mut ran = false;
+    for dir in replay_all::cell_samples(cell) {
+        let sample = match replay_all::load_sample(&dir) {
+            Ok(sample) => sample,
+            Err(err) => {
+                failures.push(err);
+                continue;
+            }
+        };
+        for scenario in scenarios(&sample) {
+            ran = true;
+            let outcome = match replay_all::replay_scenario(test, &dir, &scenario).await {
+                Ok(replayed) => check(&replayed),
+                Err(err) => Err(err),
+            };
+            if let Err(err) = outcome {
+                failures.push(format!("{}: {err}", dir.display()));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{test}: {failures:#?}");
+    if !ran {
+        shape_missing(test, what);
+    }
+}
+
+/// The comparison of adr_010 §4 between the sample's approved expectation and what the gateway
+/// produced, for a case that changes nothing the expectation covers.
+pub(crate) fn matches_expectation(replayed: &Replayed) -> Result<(), String> {
+    expectation_diff(&replayed.sample.expect, &replayed.observed)
+}
+
+/// The same comparison against `expect`, which a case relaxes for the fields its scenario
+/// changes on purpose (the attempts of a retry, the cost of a cut attempt).
+pub(crate) fn expectation_diff(expect: &Expect, observed: &Observed) -> Result<(), String> {
+    let mismatches: Vec<String> = compare(expect, observed)
+        .into_iter()
+        .map(|m| format!("{}: {}", m.field, m.detail))
+        .collect();
+    if mismatches.is_empty() {
+        Ok(())
+    } else {
+        Err(mismatches.join("; "))
+    }
+}
+
+/// The chunks of the sample's first recorded exchange, which a cut counts in.
+pub(crate) fn recorded_chunks(sample: &Sample) -> usize {
+    sample.exchanges.first().map_or(0, |e| e.frames.len())
+}
+
+/// The text of the delta events of a response body that is a server-sent event stream.
+pub(crate) fn streamed_text(body: &str) -> String {
+    replay_all::sse_events(body)
+        .into_iter()
+        .filter_map(|event| event.delta)
+        .collect()
+}
+
+/// The last reply the client got.
+pub(crate) fn last_body(replayed: &Replayed) -> Result<&str, String> {
+    replayed
+        .replies
+        .last()
+        .map(|reply| reply.body.as_str())
+        .ok_or_else(|| "the client got no reply".to_owned())
 }
 
 /// Replays every sample of a recorded cell and compares it with its expectation.
@@ -262,6 +353,9 @@ fn deployment_row(provider: Provider, base_url: &str, model: &str) -> Deployment
         tpm: None,
         ptu_count: None,
         cost_per_ptu_per_hour: None,
+        subscription_account: None,
+
+        lar1_type: None,
     }
 }
 

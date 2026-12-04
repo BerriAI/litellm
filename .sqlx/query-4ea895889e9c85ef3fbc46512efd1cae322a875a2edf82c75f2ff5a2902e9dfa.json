@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n                 SELECT 1 FROM model_groups\n                  WHERE deleted_at IS NULL AND owner_org IS NOT DISTINCT FROM $1\n                    AND ($3::uuid IS NULL OR id <> $3)\n                    AND (name = ANY($2) OR aliases && $2)) AS \"taken!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "taken!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "4ea895889e9c85ef3fbc46512efd1cae322a875a2edf82c75f2ff5a2902e9dfa"
+}

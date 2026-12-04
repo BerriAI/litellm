@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::time::Duration;
 
+use crate::mcp_catalog::ToolPolicy;
 use litellm_domain::admission::end_user::EndUserSource;
 use litellm_domain::admission::models::{ModelGroupKind, WildcardPolicy};
 use litellm_domain::admission::priority::{DeploymentCapacity, GroupAdmission};
@@ -14,7 +15,8 @@ use litellm_domain::guardrails::failure::OnFail;
 use litellm_domain::guardrails::mounts::InstanceStatus;
 use litellm_domain::ids::{
     ApiKeyId, CredentialId, DeploymentId, GrantId, GuardrailId, InstanceId, McpServerId,
-    McpToolsetId, ModelGroupId, OrgId, PolicyId, ProjectId, RouterProfileId, TagId, TeamId, UserId,
+    McpToolsetId, ModelGroupId, OrgId, PolicyId, ProjectId, RouterProfileId, SubscriptionAccountId,
+    TagId, TeamId, UserId,
 };
 use litellm_domain::integrations::consent::DataCategory;
 use litellm_domain::integrations::policy::LoggingPolicy;
@@ -195,6 +197,13 @@ pub struct TeamRow {
     pub body_retention_days: Option<u32>,
     /// The organization's `org-system` team (D30).
     pub is_system: bool,
+    /// A request of this team may carry `guardrails`, `policies` and the opt-out fields (§8.20.3);
+    /// `false` refuses them.
+    pub allow_request_modification: bool,
+    /// The team opts out of every `default_on` global guardrail (license `guardrail_opt_out`).
+    pub disable_global_guardrails: bool,
+    /// The global guardrails the team opts out of by id (license `guardrail_opt_out`).
+    pub opted_out_global_guardrails: BTreeSet<GuardrailId>,
 }
 
 /// A stored, non-deleted model group; `owner_org = None` means gateway-wide.
@@ -209,6 +218,9 @@ pub struct ModelGroupRow {
     pub kind: ModelGroupKind,
     /// Set exactly for a smart router group (§8.24.1).
     pub router_profile_id: Option<RouterProfileId>,
+    /// What the group declares for the quality and adaptive routers; `None` when it declares
+    /// nothing or the stored document does not decode.
+    pub routing_preferences: Option<litellm_domain::smart_routing::quality::GroupPreferences>,
     /// `None`: the stored settings do not decode, and the group is an unavailable placeholder
     /// that still owns its name, so resolution answers 503 instead of falling through (E-T9-1).
     pub settings: Option<GroupSettings>,
@@ -264,6 +276,12 @@ pub struct DeploymentRow {
     /// Provisioned throughput units of a fixed-cost deployment (D30).
     pub ptu_count: Option<u32>,
     pub cost_per_ptu_per_hour: Option<Decimal>,
+    /// The subscription account whose flat fee covers the calls this deployment serves
+    /// (§8.23.20): they settle as `MeteredOnly`.
+    pub subscription_account: Option<SubscriptionAccountId>,
+
+    /// The deployment type the `lar1` strategy matches (§8.24.6).
+    pub lar1_type: Option<String>,
 }
 
 impl DeploymentRow {
@@ -336,6 +354,26 @@ pub struct GrantRow {
     pub grantee: Grantee,
 }
 
+/// What a server may ask of the gateway beyond tool calls (design 8.10.10) and whether a read only
+/// tool may retry a failed connect (8.10.8). Everything is off unless an administrator turned it on.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ServerFeatures {
+    pub allow_sampling: bool,
+    pub allow_elicitation: bool,
+    pub sampling_default_model_group: Option<ModelGroupId>,
+    pub retry_read_only: bool,
+}
+
+/// What an administrator may tune on a server beyond its definition: the features, the call timeout
+/// and the server's own limits. A write replaces all of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerSettings {
+    pub features: ServerFeatures,
+    pub timeout: Duration,
+    pub rpm: Option<u64>,
+    pub max_concurrent_requests: Option<u32>,
+}
+
 /// A live MCP server as the snapshot carries it. Secrets never live in this table, so the row
 /// holds no credential material.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -351,7 +389,19 @@ pub struct McpServerRow {
     pub timeout: Duration,
     pub rpm: Option<u64>,
     pub max_concurrent_requests: Option<u32>,
+    pub features: ServerFeatures,
     pub version: u64,
+}
+
+impl McpServerRow {
+    pub fn settings(&self) -> ServerSettings {
+        ServerSettings {
+            features: self.features.clone(),
+            timeout: self.timeout,
+            rpm: self.rpm,
+            max_concurrent_requests: self.max_concurrent_requests,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -386,6 +436,14 @@ pub struct McpPermissionRow {
     pub version: u64,
 }
 
+/// The key and team overrides of one tool's policy. They sit in the scope of the key's or team's
+/// organization, so a write bumps the revision of the scope that carries them.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct McpToolOverrides {
+    pub keys: BTreeMap<ApiKeyId, ToolPolicy>,
+    pub teams: BTreeMap<TeamId, ToolPolicy>,
+}
+
 /// The MCP part of one scope: servers and toolsets the scope owns, prices of those servers, and
 /// (organization scopes only) the grants and permission layers of the organization's grantees.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -393,6 +451,11 @@ pub struct McpConfig {
     pub servers: Vec<McpServerRow>,
     pub toolsets: Vec<McpToolsetRow>,
     pub prices: Vec<ToolPrice>,
+    /// The policy of each tool of a server this scope owns, by (server, original tool name); a tool
+    /// with no row has no policy.
+    pub tool_policies: BTreeMap<(McpServerId, String), ToolPolicy>,
+    /// (Organization scopes only) the overrides of the organization's keys and teams.
+    pub tool_overrides: BTreeMap<(McpServerId, String), McpToolOverrides>,
     pub grants: Vec<McpGrantRow>,
     pub permissions: Vec<McpPermissionRow>,
 }
@@ -418,6 +481,11 @@ pub struct GuardrailConfigRow {
     pub on_error: Option<OnFail>,
     pub timeout_ms: Option<u32>,
     pub num_retries: Option<u8>,
+    /// Whether the instance's fees count toward spend. `None` takes the driver's own default.
+    pub in_spend: Option<bool>,
+    /// The instance runs only after the request, on its logged content, and never in the request
+    /// path (§8.20.2 `logging_only`).
+    pub logging_only: bool,
     /// `None`: a gateway-wide instance, which applies only to consenting organizations.
     pub owner_org: Option<OrgId>,
     pub status: InstanceStatus,
@@ -507,10 +575,12 @@ pub struct GlobalConfig {
     pub deployments: Vec<DeploymentRow>,
     pub credentials: Vec<CredentialRow>,
     pub active_catalog: Option<CatalogVersionMeta>,
+    /// The active Anthropic beta header catalog version (design §8.23.19).
+    pub active_beta_headers: Option<CatalogVersionMeta>,
     pub kek: Option<KekState>,
     /// The newest price-override revision; an operation is priced under it (§8.8).
     pub overrides_revision: u64,
-    /// The content of that revision (`None` for revision 0), read in the same snapshot, which the
+    /// The content of that revision (`None` only when the table is empty), read in the same snapshot, which the
     /// reloader lays over the catalog so that admission prices under the overrides too (§8.8).
     pub price_overrides: Option<serde_json::Value>,
     pub mcp: McpConfig,

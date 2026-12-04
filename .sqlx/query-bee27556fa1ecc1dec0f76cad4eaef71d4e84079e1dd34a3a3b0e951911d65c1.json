@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE guardrail_configs SET logging_only = $1, in_spend = $2 WHERE id = $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Bool",
+        "Bool",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "bee27556fa1ecc1dec0f76cad4eaef71d4e84079e1dd34a3a3b0e951911d65c1"
+}

@@ -136,6 +136,7 @@ const NEW_TABLES: &[(&str, &[ColumnSpec])] = &[
             ("last_error", true),
             ("created_at", false),
             ("finalized_at", true),
+            ("state_changed_at", false),
         ],
     ),
     (

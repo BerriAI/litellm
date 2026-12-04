@@ -10,11 +10,13 @@ pub mod console;
 pub mod coverage_gate;
 pub mod db;
 pub mod deps;
+pub mod drill;
 pub mod gates;
 pub mod gen_integrations;
 pub mod host_probe;
 pub mod k6_quantiles;
 pub mod license_keys;
+pub mod openapi_client;
 pub mod p8_guards;
 pub mod parity;
 pub mod release;
@@ -86,4 +88,10 @@ pub enum XtaskError {
     Release(String),
     #[error("parity error: {0}")]
     Parity(String),
+    /// A container image archive could not be read.
+    #[error("image scan: {0}")]
+    Image(String),
+    /// A drill target, attestation or timeline was refused or malformed.
+    #[error("drill error: {0}")]
+    Drill(String),
 }

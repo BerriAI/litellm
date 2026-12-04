@@ -12,6 +12,9 @@ base_url_override = "deployment"
 
 [endpoint.paths]
 chat = "/chat/completions"
+decisions = "/alpha/decisions"
+image_generations = "/chat/completions"
+image_edits = "/chat/completions"
 
 [auth]
 kind = "header"
@@ -54,3 +57,21 @@ file_input = "unbounded"
 
 [capabilities]
 tools = true
+
+# Decisions (plan P9 Task 15b, design §8.23.3) on the SystemOne wire at POST {server root}/alpha/decisions (a base ending in /v1 is read as the server root). Evidence: reference litellm/llms/openrouter/decisions/transformation.py. The reference settles on the `cost` the upstream reports in usage when there is one; here, as for chat (OD-15), that quote is never read and the amount is priced from the counts by the catalog. Images are not taken.
+[services.decisions]
+units = "tokens"
+
+# Image generation (write-back 2026-12-04 from litellm/llms/openrouter/image_generation/transformation.py): an image
+# model is a chat completion at {base}/chat/completions whose answer carries the images in
+# choices[].message.images[]; size becomes image_config.aspect_ratio and quality image_config.image_size. The
+# usage is the prompt tokens in and the image tokens out (the vendor's own cost quote is never read; an answer
+# without image tokens is billed per image). The catalog has no OpenRouter image model price yet, so admission
+# refuses the call until one is recorded. Image edit (write-back 2026-12-04 from litellm/llms/openrouter/image_edit) is the same chat call with the uploaded images read whole (at most 32 MiB in all, a byte more is refused, never cut) as image_url data URLs and modalities [image, text]; it has the same units and price rule.
+[services.images_generate]
+units = "count"
+native = "openrouter_images"
+
+[services.images_edit]
+units = "count"
+native = "openrouter_image_edit"

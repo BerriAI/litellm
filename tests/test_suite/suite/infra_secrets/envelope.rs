@@ -246,6 +246,7 @@ fn subkeys_are_deterministic_and_purpose_separated() {
         SubkeyPurpose::Onboarding,
         SubkeyPurpose::McpContinuation,
         SubkeyPurpose::McpProxyToolId,
+        SubkeyPurpose::McpDraft,
     ];
     let derived: BTreeSet<[u8; 32]> = purposes
         .iter()

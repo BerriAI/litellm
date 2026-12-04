@@ -1,0 +1,38 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO request_rollups (day, org_id, team_id, project_id, key_id, user_id, end_user_id, agent_id,\n                 served_group_id, provider, deployment_id, route_family, http_status, cache_hit, client_kind,\n                 requests, errors, sampled_logs, duration_ms_sum, ttft_ms_sum, ttft_count, input_tokens,\n                 output_tokens, cache_read_tokens, cache_write_tokens)\n               SELECT t.day::date, NULLIF(t.org, '')::uuid, NULLIF(t.team, '')::uuid, NULLIF(t.project, '')::uuid,\n                      NULLIF(t.key_id, '')::uuid, NULLIF(t.usr, '')::uuid, NULLIF(t.end_user, '')::uuid,\n                      NULLIF(t.agent, '')::uuid, NULLIF(t.grp, '')::uuid, NULLIF(t.provider, ''),\n                      NULLIF(t.deployment, '')::uuid, t.family, t.status::smallint, t.cache_hit, t.kind,\n                      t.requests, t.errors, t.sampled, t.duration, t.ttft_sum, t.ttft_count, t.input, t.output,\n                      t.cache_read, t.cache_write\n                 FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[],\n                             $8::text[], $9::text[], $10::text[], $11::text[], $12::text[], $13::int[], $14::bool[],\n                             $15::text[], $16::bigint[], $17::bigint[], $18::bigint[], $19::bigint[], $20::bigint[],\n                             $21::bigint[], $22::bigint[], $23::bigint[], $24::bigint[], $25::bigint[])\n                      AS t(day, org, team, project, key_id, usr, end_user, agent, grp, provider, deployment, family,\n                           status, cache_hit, kind, requests, errors, sampled, duration, ttft_sum, ttft_count, input,\n                           output, cache_read, cache_write)\n               ON CONFLICT (day, org_id, team_id, project_id, key_id, user_id, end_user_id, agent_id, served_group_id,\n                            provider, deployment_id, route_family, http_status, cache_hit, client_kind)\n               DO UPDATE SET requests = request_rollups.requests + EXCLUDED.requests,\n                             errors = request_rollups.errors + EXCLUDED.errors,\n                             sampled_logs = request_rollups.sampled_logs + EXCLUDED.sampled_logs,\n                             duration_ms_sum = request_rollups.duration_ms_sum + EXCLUDED.duration_ms_sum,\n                             ttft_ms_sum = request_rollups.ttft_ms_sum + EXCLUDED.ttft_ms_sum,\n                             ttft_count = request_rollups.ttft_count + EXCLUDED.ttft_count,\n                             input_tokens = request_rollups.input_tokens + EXCLUDED.input_tokens,\n                             output_tokens = request_rollups.output_tokens + EXCLUDED.output_tokens,\n                             cache_read_tokens = request_rollups.cache_read_tokens + EXCLUDED.cache_read_tokens,\n                             cache_write_tokens = request_rollups.cache_write_tokens + EXCLUDED.cache_write_tokens",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "Int4Array",
+        "BoolArray",
+        "TextArray",
+        "Int8Array",
+        "Int8Array",
+        "Int8Array",
+        "Int8Array",
+        "Int8Array",
+        "Int8Array",
+        "Int8Array",
+        "Int8Array",
+        "Int8Array",
+        "Int8Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b252843359bddc0b55ca3d69cb0129f0c6f4e44f89c6a987722bf4a4efb49a48"
+}

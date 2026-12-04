@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO price_override_versions (revision, content) VALUES (2, $1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2f317218da1abb8a41868e03c55dbf1b70308c094fe00235757e0d90e84f5a5e"
+}

@@ -28,7 +28,7 @@ fn tag() -> AttemptTag {
 
 fn exchange_path(dir: &Path, tag: &AttemptTag, ext: &str) -> std::path::PathBuf {
     dir.join(format!(
-        "exchange-{}-{}.{ext}",
+        "exchange-{}-{}-000000.{ext}",
         tag.request_id, tag.attempt_index
     ))
 }
@@ -121,6 +121,68 @@ async fn frames_recorded_with_offsets() {
     assert!(span >= 100_000, "offsets span only {span} us");
 }
 
+fn exchange_path_at(dir: &Path, tag: &AttemptTag, sequence: u32, ext: &str) -> std::path::PathBuf {
+    dir.join(format!(
+        "exchange-{}-{}-{sequence:06}.{ext}",
+        tag.request_id, tag.attempt_index
+    ))
+}
+
+async fn record_poll(
+    fixture: &HttpFixture,
+    recorder: &ExchangeRecorder,
+    tag: &AttemptTag,
+    query: &str,
+) {
+    let req = http::Request::get(format!("http://127.0.0.1:{}/{query}", fixture.port()))
+        .body(Bytes::new())
+        .unwrap();
+    let (status, _) = record_call(&loopback_client().unwrap(), recorder, tag.clone(), req)
+        .await
+        .unwrap();
+    assert_eq!(status, 200);
+}
+
+#[tokio::test]
+async fn repeated_sends_of_one_attempt_keep_every_exchange_in_send_order() {
+    let dir = dist_dir("record_polls_ordered").unwrap();
+    let fixture = HttpFixture::start(None).await.unwrap();
+    let recorder = ExchangeRecorder::new(RecordConfig { dir: dir.clone() });
+    let tag = tag();
+    for poll in 0..3 {
+        record_poll(&fixture, &recorder, &tag, &format!("?model=poll{poll}")).await;
+    }
+
+    for poll in 0..3u32 {
+        let text = std::fs::read_to_string(exchange_path_at(&dir, &tag, poll, "json")).unwrap();
+        let record: ExchangeRecord = serde_json::from_str(&text).unwrap();
+        assert_eq!(record.sequence, poll);
+        assert_eq!(
+            record.request.query,
+            [("model".to_owned(), format!("poll{poll}"))]
+        );
+        assert!(exchange_path_at(&dir, &tag, poll, "frames").exists());
+    }
+    assert!(!exchange_path_at(&dir, &tag, 3, "json").exists());
+}
+
+#[tokio::test]
+async fn an_exchange_already_on_disk_is_never_overwritten() {
+    let dir = dist_dir("record_existing_kept").unwrap();
+    let fixture = HttpFixture::start(None).await.unwrap();
+    let recorder = ExchangeRecorder::new(RecordConfig { dir: dir.clone() });
+    let tag = tag();
+    let earlier = exchange_path_at(&dir, &tag, 0, "json");
+    std::fs::write(&earlier, "earlier run").unwrap();
+    record_poll(&fixture, &recorder, &tag, "").await;
+
+    assert_eq!(std::fs::read_to_string(&earlier).unwrap(), "earlier run");
+    let record: ExchangeRecord =
+        serde_json::from_slice(&std::fs::read(exchange_path_at(&dir, &tag, 1, "json")).unwrap())
+            .unwrap();
+    assert_eq!(record.sequence, 1);
+}
+
 const SENSITIVE_REQUEST_HEADERS: [&str; 12] = [
     "authorization",
     "proxy-authorization",
@@ -195,14 +257,14 @@ async fn sensitive_response_headers_are_redacted() {
 #[tokio::test]
 async fn query_names_are_redacted_case_insensitively() {
     let (text, record) =
-        record_get("/?KEY=upper-secret-1&Api_Key=mixed-secret-2&keep=v", &[]).await;
+        record_get("/?KEY=upper-secret-1&Api_Key=mixed-secret-2&Model=v", &[]).await;
     assert!(!text.contains("upper-secret-1") && !text.contains("mixed-secret-2"));
     assert_eq!(
         record.request.query,
         vec![
             ("KEY".to_owned(), REDACTED.to_owned()),
             ("Api_Key".to_owned(), REDACTED.to_owned()),
-            ("keep".to_owned(), "v".to_owned()),
+            ("Model".to_owned(), "v".to_owned()),
         ]
     );
 }
@@ -383,4 +445,22 @@ async fn multipart_epilogue_after_the_closing_delimiter_is_redacted() {
     let (text, _) = record_post("multipart/form-data; boundary=BOUND", body).await;
     assert!(!text.contains("epilogue-secret-e8"));
     assert!(text.contains("fine-tune"));
+}
+
+#[tokio::test]
+async fn a_query_credential_under_a_custom_name_is_redacted() {
+    let (text, record) = record_get(
+        "/?x-tenant-auth=custom-secret-fff666&model=m1&api-version=2024-02-01",
+        &[],
+    )
+    .await;
+    assert!(!text.contains("custom-secret-fff666"));
+    assert_eq!(
+        record.request.query,
+        vec![
+            ("x-tenant-auth".to_owned(), REDACTED.to_owned()),
+            ("model".to_owned(), "m1".to_owned()),
+            ("api-version".to_owned(), "2024-02-01".to_owned()),
+        ]
+    );
 }

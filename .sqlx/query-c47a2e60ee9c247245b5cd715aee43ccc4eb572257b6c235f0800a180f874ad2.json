@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"n!\" FROM (\n               SELECT c::text AS t FROM mcp_oauth_clients c\n               UNION ALL SELECT a::text FROM audit_log a\n           ) held WHERE t LIKE '%' || $1 || '%'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "c47a2e60ee9c247245b5cd715aee43ccc4eb572257b6c235f0800a180f874ad2"
+}

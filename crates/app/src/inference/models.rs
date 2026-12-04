@@ -43,6 +43,10 @@ pub struct XLitellm {
     pub input_cost_per_mtok: Option<Decimal>,
     pub output_cost_per_mtok: Option<Decimal>,
     pub capabilities: Vec<String>,
+    /// The capabilities the catalog states the model does not have; one the catalog does not mention
+    /// is in neither list.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unsupported_capabilities: Vec<String>,
 }
 
 /// One base-tier online rate of the catalog entry.
@@ -60,6 +64,8 @@ pub struct ModelInfo {
     pub max_input_tokens: Option<u64>,
     pub max_output_tokens: Option<u64>,
     pub capabilities: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unsupported_capabilities: Vec<String>,
     pub prices: Vec<PriceRow>,
 }
 
@@ -283,6 +289,7 @@ fn unpriced() -> XLitellm {
         input_cost_per_mtok: None,
         output_cost_per_mtok: None,
         capabilities: Vec::new(),
+        unsupported_capabilities: Vec::new(),
     }
 }
 
@@ -291,13 +298,15 @@ fn catalog_entry<'a>(
     deployment: &DeploymentRow,
     captured: Option<&str>,
 ) -> Option<&'a CatalogEntry> {
-    snapshot.catalog.as_deref().and_then(|catalog| {
-        lookup(
-            catalog,
-            &deployment.provider,
-            &upstream_model_of(deployment, captured),
-        )
-    })
+    snapshot
+        .catalog_for(deployment.owner_org)
+        .and_then(|catalog| {
+            lookup(
+                catalog,
+                &deployment.provider,
+                &upstream_model_of(deployment, captured),
+            )
+        })
 }
 
 fn per_mtok(entry: &CatalogEntry, meter: Meter) -> Option<Decimal> {
@@ -319,6 +328,7 @@ fn x_litellm(entry: &CatalogEntry) -> XLitellm {
         input_cost_per_mtok: per_mtok(entry, Meter::Input(InputUnit::Token(TokenKind::Text))),
         output_cost_per_mtok: per_mtok(entry, Meter::Output(OutputUnit::Token(TokenKind::Text))),
         capabilities: facts.supports.iter().cloned().collect(),
+        unsupported_capabilities: facts.unsupported.iter().cloned().collect(),
     }
 }
 
@@ -330,6 +340,7 @@ fn model_info(entry: &CatalogEntry) -> ModelInfo {
         max_input_tokens: facts.max_input_tokens,
         max_output_tokens: facts.max_output_tokens,
         capabilities: facts.supports.iter().cloned().collect(),
+        unsupported_capabilities: facts.unsupported.iter().cloned().collect(),
         prices: entry
             .lowered
             .prices
@@ -351,9 +362,13 @@ fn servable(
     model: &str,
 ) -> bool {
     policy.unknown_model_policy == UnknownModelPolicy::AllowUnpriced
-        || deployments
-            .iter()
-            .any(|deployment| prices_capture(snapshot.catalog.as_deref(), deployment, model))
+        || deployments.iter().any(|deployment| {
+            prices_capture(
+                snapshot.catalog_for(deployment.owner_org),
+                deployment,
+                model,
+            )
+        })
 }
 
 /// The `{capture}` of `template` that yields `upstream`; `None` when it does not fit or the
@@ -403,8 +418,7 @@ fn expand_wildcard(
         .flat_map(|deployment| {
             let listed = view
                 .snapshot
-                .catalog
-                .as_deref()
+                .catalog_for(deployment.owner_org)
                 .filter(|_| from_catalog)
                 .map(|catalog| catalog_captures(catalog, deployment))
                 .unwrap_or_default();
@@ -415,7 +429,11 @@ fn expand_wildcard(
                 .flatten()
                 .filter(|model| {
                     policy.unknown_model_policy == UnknownModelPolicy::AllowUnpriced
-                        || prices_capture(view.snapshot.catalog.as_deref(), deployment, model)
+                        || prices_capture(
+                            view.snapshot.catalog_for(deployment.owner_org),
+                            deployment,
+                            model,
+                        )
                 })
                 .cloned();
             listed

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE model_groups SET cache_policy = $2 WHERE name = $1 AND owner_org IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "eb7515e9094706ca8e1f0d0a98e8d3353ee0dc9a7c7c5b719c48aace9b9f781b"
+}

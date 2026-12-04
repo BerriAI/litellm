@@ -100,6 +100,8 @@ async fn rig(case: &str) -> Rig {
             NewTeam {
                 org: org_a,
                 name: "team-a".into(),
+                limit_policy: None,
+                allowed_models: None,
             },
         )
         .await
@@ -110,6 +112,8 @@ async fn rig(case: &str) -> Rig {
             NewTeam {
                 org: org_b,
                 name: "team-b".into(),
+                limit_policy: None,
+                allowed_models: None,
             },
         )
         .await
@@ -495,6 +499,8 @@ async fn list_is_keyset_ordered_and_filtered_in_sql() {
                 NewTeam {
                     org: rig.org_a,
                     name: format!("extra-{n}"),
+                    limit_policy: None,
+                    allowed_models: None,
                 },
             )
             .await
@@ -506,7 +512,7 @@ async fn list_is_keyset_ordered_and_filtered_in_sql() {
     loop {
         let page = rig
             .admin
-            .list_teams(&boss, false, after.clone(), 2)
+            .list_teams(&boss, false, None, None, after.clone(), 2)
             .await
             .unwrap();
         if page.is_empty() {
@@ -540,6 +546,8 @@ async fn list_teams_state_deleted_shows_only_soft_deleted_in_scope() {
             NewTeam {
                 org: rig.org_a,
                 name: "doomed".into(),
+                limit_policy: None,
+                allowed_models: None,
             },
         )
         .await
@@ -553,12 +561,20 @@ async fn list_teams_state_deleted_shows_only_soft_deleted_in_scope() {
         .await
         .unwrap();
     let boss = org_admin(user(&rig, "a@example.test").await, rig.org_a);
-    let deleted = rig.admin.list_teams(&boss, true, None, 50).await.unwrap();
+    let deleted = rig
+        .admin
+        .list_teams(&boss, true, None, None, None, 50)
+        .await
+        .unwrap();
     assert_eq!(
         deleted.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
         ["doomed"]
     );
-    let live = rig.admin.list_teams(&boss, false, None, 50).await.unwrap();
+    let live = rig
+        .admin
+        .list_teams(&boss, false, None, None, None, 50)
+        .await
+        .unwrap();
     assert!(live.iter().all(|r| r.name != "doomed"));
     let none = rig
         .admin
@@ -570,11 +586,43 @@ async fn list_teams_state_deleted_shows_only_soft_deleted_in_scope() {
             ),
             false,
             None,
+            None,
+            None,
             50,
         )
         .await
         .unwrap();
     assert!(none.is_empty(), "a member lists no teams");
+}
+
+#[tokio::test]
+async fn list_teams_org_filter_narrows_within_the_visible_scope() {
+    let rig = rig("tenancy_teams_org_filter").await;
+    let all = rig
+        .admin
+        .list_teams(&rig.root, false, None, None, None, 50)
+        .await
+        .unwrap();
+    let of_a = rig
+        .admin
+        .list_teams(&rig.root, false, None, Some(rig.org_a), None, 50)
+        .await
+        .unwrap();
+    assert!(
+        !of_a.is_empty() && of_a.len() < all.len(),
+        "the filter narrows the platform view"
+    );
+    assert!(of_a.iter().all(|t| t.org == rig.org_a));
+    let boss = org_admin(user(&rig, "a@example.test").await, rig.org_a);
+    let foreign = rig
+        .admin
+        .list_teams(&boss, false, None, Some(rig.org_b), None, 50)
+        .await
+        .unwrap();
+    assert!(
+        foreign.is_empty(),
+        "an organization filter never widens the caller's scope"
+    );
 }
 
 #[tokio::test]
@@ -663,7 +711,11 @@ async fn project_and_member_lists_are_scoped_in_sql() {
             .await
             .unwrap();
     }
-    let members = rig.admin.list_members(&boss, None, None, 50).await.unwrap();
+    let members = rig
+        .admin
+        .list_members(&boss, None, None, None, 50)
+        .await
+        .unwrap();
     assert_eq!(members.iter().map(|m| m.user).collect::<Vec<_>>(), [a]);
     let plain = actor(
         user(&rig, "plain@example.test").await,
@@ -672,14 +724,14 @@ async fn project_and_member_lists_are_scoped_in_sql() {
     );
     assert!(
         rig.admin
-            .list_members(&plain, None, None, 50)
+            .list_members(&plain, None, None, None, 50)
             .await
             .unwrap()
             .is_empty()
     );
     let one_team = rig
         .admin
-        .list_members(&rig.root, Some(rig.team_b), None, 50)
+        .list_members(&rig.root, None, Some(rig.team_b), None, 50)
         .await
         .unwrap();
     assert_eq!(one_team.iter().map(|m| m.user).collect::<Vec<_>>(), [b]);
@@ -823,7 +875,7 @@ async fn a_project_admin_lists_its_project_and_not_the_teams_other_projects() {
     );
     assert!(
         rig.admin
-            .list_teams(&lead, false, None, 50)
+            .list_teams(&lead, false, None, None, None, 50)
             .await
             .unwrap()
             .is_empty()
@@ -843,4 +895,297 @@ async fn a_project_admin_lists_its_project_and_not_the_teams_other_projects() {
         Err(TenancyError::Forbidden),
         "a project admin reads its project but does not edit it"
     );
+}
+
+#[tokio::test]
+async fn team_list_filters_by_name_substring_inside_the_visible_scope() {
+    let rig = rig("tenancy_admin_team_q").await;
+    for name in ["Alpha Ops", "beta-ops", "gamma"] {
+        rig.tenancy
+            .create_team(
+                &rig.root,
+                NewTeam {
+                    org: rig.org_a,
+                    name: name.into(),
+                    limit_policy: None,
+                    allowed_models: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let names = |rows: Vec<litellm_ports::tenancy::TeamRow>| {
+        rows.into_iter().map(|r| r.name).collect::<Vec<_>>()
+    };
+    let ops = rig
+        .admin
+        .list_teams(&rig.root, false, Some("OPS".into()), None, None, 50)
+        .await
+        .unwrap();
+    assert_eq!(
+        names(ops),
+        ["Alpha Ops", "beta-ops"],
+        "case-insensitive substring"
+    );
+    let none = rig
+        .admin
+        .list_teams(&rig.root, false, Some("zzz".into()), None, None, 50)
+        .await
+        .unwrap();
+    assert!(none.is_empty());
+}
+
+#[tokio::test]
+async fn guardrail_governance_flags_are_stored_read_and_org_level_only() {
+    let rig = rig("tenancy_admin_guardrail_flags").await;
+    let (g1, g2) = (
+        litellm_domain::ids::GuardrailId::new(Ulid::new()),
+        litellm_domain::ids::GuardrailId::new(Ulid::new()),
+    );
+    let flags = || TeamPatch {
+        allow_request_modification: Some(true),
+        disable_global_guardrails: Some(true),
+        opted_out_global_guardrails: Some(vec![g1, g2]),
+        ..TeamPatch::default()
+    };
+    let closed = rig.admin.get_team(&rig.root, rig.team_a).await.unwrap();
+    assert!(
+        !closed.allow_request_modification
+            && !closed.disable_global_guardrails
+            && closed.opted_out_global_guardrails.is_empty(),
+        "a new team modifies nothing and opts out of nothing"
+    );
+
+    let lead = actor(
+        UserId::new(Ulid::new()),
+        Role::TeamAdmin,
+        RoleScope::Team(rig.team_a),
+    );
+    let v = team_version(&rig, rig.team_a).await;
+    assert!(
+        rig.admin
+            .update_team(&lead, rig.team_a, v, flags())
+            .await
+            .is_err(),
+        "a team admin does not write teams"
+    );
+    let foreign = org_admin(UserId::new(Ulid::new()), rig.org_b);
+    assert!(
+        rig.admin
+            .update_team(&foreign, rig.team_a, v, flags())
+            .await
+            .is_err(),
+        "another organization's admin does not reach the team"
+    );
+    let unchanged = rig.admin.get_team(&rig.root, rig.team_a).await.unwrap();
+    assert!(
+        !unchanged.allow_request_modification && unchanged.opted_out_global_guardrails.is_empty()
+    );
+
+    let own = org_admin(UserId::new(Ulid::new()), rig.org_a);
+    let before = org_revision(&rig, rig.org_a).await;
+    rig.admin
+        .update_team(&own, rig.team_a, v, flags())
+        .await
+        .unwrap();
+    let open = rig.admin.get_team(&rig.root, rig.team_a).await.unwrap();
+    assert!(open.allow_request_modification && open.disable_global_guardrails);
+    assert_eq!(
+        open.opted_out_global_guardrails
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>(),
+        [g1, g2].into_iter().collect()
+    );
+    assert_eq!(
+        org_revision(&rig, rig.org_a).await,
+        before + 1,
+        "the change reaches the configuration snapshot"
+    );
+
+    let too_many = TeamPatch {
+        opted_out_global_guardrails: Some(
+            (0..300)
+                .map(|_| litellm_domain::ids::GuardrailId::new(Ulid::new()))
+                .collect(),
+        ),
+        ..TeamPatch::default()
+    };
+    let v = team_version(&rig, rig.team_a).await;
+    assert!(matches!(
+        rig.admin.update_team(&own, rig.team_a, v, too_many).await,
+        Err(TenancyError::Validation(_))
+    ));
+}
+
+#[tokio::test]
+async fn blocked_end_users_are_a_platform_setting_that_reaches_the_snapshot() {
+    let rig = rig("tenancy_admin_blocked_end_users").await;
+    let blocked = || OrgPatch {
+        blocked_end_users: Some(vec!["mallory".into(), "eve".into()]),
+        ..OrgPatch::default()
+    };
+    let before = org_revision(&rig, rig.org_a).await;
+    let lead = org_admin(UserId::new(Ulid::new()), rig.org_a);
+    assert_eq!(
+        rig.admin.update_org(&lead, rig.org_a, 1, blocked()).await,
+        Err(TenancyError::Forbidden),
+        "an organization administrator edits the profile, not the end-user switches"
+    );
+    assert!(
+        rig.admin
+            .get_org(&rig.root, rig.org_a)
+            .await
+            .unwrap()
+            .blocked_end_users
+            .is_empty()
+    );
+    let v = rig
+        .admin
+        .update_org(&rig.root, rig.org_a, 1, blocked())
+        .await
+        .unwrap();
+    let row = rig.admin.get_org(&rig.root, rig.org_a).await.unwrap();
+    assert_eq!(row.blocked_end_users, ["mallory", "eve"]);
+    assert_eq!(org_revision(&rig, rig.org_a).await, before + 1);
+    for bad in [
+        vec![String::new()],
+        vec!["x".repeat(257)],
+        (0..5_001).map(|n| format!("user-{n}")).collect(),
+    ] {
+        let patch = OrgPatch {
+            blocked_end_users: Some(bad),
+            ..OrgPatch::default()
+        };
+        assert!(matches!(
+            rig.admin.update_org(&rig.root, rig.org_a, v, patch).await,
+            Err(TenancyError::Validation(_))
+        ));
+    }
+    let cleared = OrgPatch {
+        blocked_end_users: Some(Vec::new()),
+        ..OrgPatch::default()
+    };
+    rig.admin
+        .update_org(&rig.root, rig.org_a, v, cleared)
+        .await
+        .unwrap();
+    assert!(
+        rig.admin
+            .get_org(&rig.root, rig.org_a)
+            .await
+            .unwrap()
+            .blocked_end_users
+            .is_empty()
+    );
+}
+
+async fn insert_agent(
+    pool: &PgPool,
+    owner: Option<OrgId>,
+    name: &str,
+) -> litellm_domain::ids::AgentId {
+    let id = litellm_domain::ids::AgentId::new(Ulid::new());
+    sqlx::query!(
+        "INSERT INTO agents (id, owner_org, name, card, card_version, backend_kind)
+         VALUES ($1, $2, $3, '{}'::jsonb, '0.3', 'a2a')",
+        to_uuid(id.ulid()),
+        owner.map(|org| to_uuid(org.ulid())),
+        name
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
+#[tokio::test]
+async fn team_allowed_agents_round_trip_and_refuse_agents_of_another_organization() {
+    let rig = rig("tenancy_admin_allowed_agents").await;
+    let own = insert_agent(&rig.pool, Some(rig.org_a), "own").await;
+    let global = insert_agent(&rig.pool, None, "global").await;
+    let foreign = insert_agent(&rig.pool, Some(rig.org_b), "foreign").await;
+    let unknown = litellm_domain::ids::AgentId::new(Ulid::new());
+    let with = |list: Option<Option<Vec<litellm_domain::ids::AgentId>>>| TeamPatch {
+        allowed_agents: list,
+        ..TeamPatch::default()
+    };
+
+    let detail = rig.admin.get_team(&rig.root, rig.team_a).await.unwrap();
+    assert_eq!(detail.allowed_agents, None, "a new team is unrestricted");
+
+    let v = team_version(&rig, rig.team_a).await;
+    for bad in [vec![own, foreign], vec![unknown], vec![foreign]] {
+        assert!(
+            matches!(
+                rig.admin
+                    .update_team(&rig.root, rig.team_a, v, with(Some(Some(bad))))
+                    .await,
+                Err(TenancyError::Validation(_))
+            ),
+            "an agent that is another organization's or unknown is refused"
+        );
+    }
+    assert_eq!(
+        team_version(&rig, rig.team_a).await,
+        v,
+        "a refused write changes nothing"
+    );
+
+    rig.admin
+        .update_team(
+            &rig.root,
+            rig.team_a,
+            v,
+            with(Some(Some(vec![own, global]))),
+        )
+        .await
+        .unwrap();
+    let mut got = rig
+        .admin
+        .get_team(&rig.root, rig.team_a)
+        .await
+        .unwrap()
+        .allowed_agents
+        .unwrap();
+    got.sort();
+    let mut want = vec![own, global];
+    want.sort();
+    assert_eq!(got, want);
+
+    let v = team_version(&rig, rig.team_a).await;
+    rig.admin
+        .update_team(&rig.root, rig.team_a, v, with(Some(Some(Vec::new()))))
+        .await
+        .unwrap();
+    assert_eq!(
+        rig.admin
+            .get_team(&rig.root, rig.team_a)
+            .await
+            .unwrap()
+            .allowed_agents,
+        Some(Vec::new()),
+        "an empty list reaches no agent"
+    );
+
+    let v = team_version(&rig, rig.team_a).await;
+    rig.admin
+        .update_team(&rig.root, rig.team_a, v, with(Some(None)))
+        .await
+        .unwrap();
+    assert_eq!(
+        rig.admin
+            .get_team(&rig.root, rig.team_a)
+            .await
+            .unwrap()
+            .allowed_agents,
+        None
+    );
+    let audited = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM audit_log WHERE action = 'team.update'"#
+    )
+    .fetch_one(&rig.pool)
+    .await
+    .unwrap();
+    assert_eq!(audited, 3, "every accepted write is audited");
 }

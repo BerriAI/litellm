@@ -142,7 +142,13 @@ impl Rig {
         let logins = PgLoginRepo::new(&fx.h.pools);
         let directory = IdentityDirectory::load(identity).await.unwrap();
         let store = RedisSessionStore::new(connect(&redis).await, KeySpace::new(redis.prefix()));
-        let sessions = Sessions::new(Arc::new(logins.clone()), store, directory, fx.clock.clone());
+        let sessions = Sessions::new(
+            Arc::new(logins.clone()),
+            store,
+            directory,
+            fx.clock.clone(),
+            Arc::new(litellm_infra_postgres::audit::PgAuditSink::new(&fx.h.pools)),
+        );
         let dns = FakeDns::default();
         let domain_repo = PgDomainRepo::new(&fx.h.pools, Arc::new(UlidGen));
         Rig {
@@ -488,7 +494,6 @@ fn domain_normalization_table() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn domain_is_claimable_by_only_one_org() {
     bounded(async {
         let rig = Rig::new("domains_unique").await;
@@ -571,7 +576,64 @@ async fn domain_is_claimable_by_only_one_org() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
+async fn an_org_admin_withdraws_its_own_pending_claim_and_nothing_else() {
+    bounded(async {
+        let rig = Rig::new("domains_withdraw").await;
+        let (a, b) = (rig.fx.org, rig.org("beta").await);
+        let (_, admin_a) = rig.org_admin(a).await;
+        let (_, admin_b) = rig.org_admin(b).await;
+
+        let own = rig
+            .domains
+            .claim(&admin_a, a, "withdraw.example")
+            .await
+            .unwrap();
+        assert_eq!(
+            rig.domains.revoke(&admin_b, own.id).await.unwrap_err(),
+            DomainsError::Forbidden,
+            "another organization's admin cannot withdraw the claim"
+        );
+        assert_eq!(rig.claim_state(own.id).await.0, "pending");
+        assert_eq!(rig.audits("email_domain.revoke").await, 0);
+
+        rig.domains.revoke(&admin_a, own.id).await.unwrap();
+        assert_eq!(rig.claim_state(own.id).await.0, "revoked");
+        assert_eq!(rig.audits("email_domain.revoke").await, 1);
+        assert_eq!(
+            rig.domains.revoke(&admin_a, own.id).await.unwrap_err(),
+            DomainsError::Forbidden,
+            "a revoked claim is nobody's to withdraw but the platform's"
+        );
+        rig.domains
+            .claim(&admin_b, b, "withdraw.example")
+            .await
+            .expect("the withdrawn claim freed the domain");
+
+        let verified = rig
+            .domains
+            .claim(&admin_a, a, "verified.example")
+            .await
+            .unwrap();
+        rig.domains.approve(rig.root(), verified.id).await.unwrap();
+        assert_eq!(
+            rig.domains.revoke(&admin_a, verified.id).await.unwrap_err(),
+            DomainsError::Forbidden,
+            "a verified claim is revoked by the platform only"
+        );
+        assert_eq!(rig.claim_state(verified.id).await.0, "verified");
+
+        let pending = rig
+            .domains
+            .claim(&admin_a, a, "platform-withdraws.example")
+            .await
+            .unwrap();
+        rig.domains.revoke(rig.root(), pending.id).await.unwrap();
+        assert_eq!(rig.claim_state(pending.id).await.0, "revoked");
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn concurrent_claims_have_one_winner() {
     bounded(async {
         let rig = Rig::new("domains_race").await;
@@ -603,7 +665,6 @@ async fn concurrent_claims_have_one_winner() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn manual_approval_by_platform_admin_only() {
     bounded(async {
         let rig = Rig::new("domains_approve").await;
@@ -656,7 +717,6 @@ async fn manual_approval_by_platform_admin_only() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn claim_list_shows_the_challenge_to_its_owner_only() {
     bounded(async {
         let rig = Rig::new("domains_list").await;
@@ -690,7 +750,6 @@ async fn claim_list_shows_the_challenge_to_its_owner_only() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn verify_job_decides_on_the_exact_txt_value() {
     bounded(async {
         let rig = Rig::new("domains_job").await;
@@ -774,7 +833,6 @@ async fn verify_job_decides_on_the_exact_txt_value() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn verify_job_treats_a_hanging_resolver_as_unverified() {
     bounded(async {
         let rig = Rig::new("domains_job_hang").await;
@@ -798,7 +856,6 @@ async fn verify_job_treats_a_hanging_resolver_as_unverified() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn verify_job_of_a_deposed_leader_changes_nothing() {
     bounded(async {
         let rig = Rig::new("domains_job_fenced").await;
@@ -819,7 +876,6 @@ async fn verify_job_of_a_deposed_leader_changes_nothing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn verify_now_checks_dns_for_the_claims_own_org() {
     bounded(async {
         let rig = Rig::new("domains_verify_now").await;
@@ -863,7 +919,6 @@ async fn verify_now_checks_dns_for_the_claims_own_org() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn jit_domain_lookup_uses_the_claim_normalization() {
     bounded(async {
         let rig = Rig::new("domains_jit_lookup").await;
@@ -897,7 +952,6 @@ async fn jit_domain_lookup_uses_the_claim_normalization() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn verify_job_marks_verified_on_matching_txt() {
     bounded(async {
         let Some(env) = litellm_test_suite::live::require(
@@ -939,7 +993,6 @@ async fn verify_job_marks_verified_on_matching_txt() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn verify_job_leaves_pending_without_txt() {
     bounded(async {
         let Some(_) = litellm_test_suite::live::require(
@@ -995,7 +1048,6 @@ impl Rig {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn merge_moves_links_memberships_and_keys_in_one_step() {
     bounded(async {
         let rig = Rig::new("domains_merge_move").await;
@@ -1092,7 +1144,6 @@ async fn merge_moves_links_memberships_and_keys_in_one_step() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn merge_rules() {
     bounded(async {
         let rig = Rig::new("domains_merge_rules").await;
@@ -1243,7 +1294,6 @@ async fn merge_rules() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn merge_releases_only_the_license_units_that_became_redundant() {
     bounded(async {
         let rig = Rig::new("domains_merge_units").await;
@@ -1293,7 +1343,6 @@ async fn merge_releases_only_the_license_units_that_became_redundant() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unlink_invalidates_sessions() {
     bounded(async {
         let rig = Rig::new("domains_unlink").await;
@@ -1350,7 +1399,6 @@ async fn unlink_invalidates_sessions() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unlink_counts_idp_users_without_underflow() {
     bounded(async {
         let rig = Rig::new("domains_unlink_units").await;
@@ -1398,7 +1446,6 @@ async fn unlink_counts_idp_users_without_underflow() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unlink_of_a_user_with_roles_elsewhere_needs_a_platform_admin() {
     bounded(async {
         let rig = Rig::new("domains_unlink_reach").await;
@@ -1428,7 +1475,6 @@ async fn unlink_of_a_user_with_roles_elsewhere_needs_a_platform_admin() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn identity_list_is_judged_per_row() {
     bounded(async {
         let rig = Rig::new("domains_link_list").await;
@@ -1701,7 +1747,6 @@ fn claim_limits_table() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn pending_claims_are_capped_per_org() {
     bounded(async {
         let rig = Rig::new("domains_cap").await;
@@ -1748,7 +1793,6 @@ async fn pending_claims_are_capped_per_org() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn stale_pending_claims_expire_in_the_verify_task() {
     bounded(async {
         let rig = Rig::new("domains_expiry").await;
@@ -1796,7 +1840,6 @@ async fn stale_pending_claims_expire_in_the_verify_task() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn verify_now_has_a_minimum_interval() {
     bounded(async {
         let rig = Rig::new("domains_interval").await;
@@ -1836,7 +1879,6 @@ async fn verify_now_has_a_minimum_interval() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn verify_now_reports_verified_when_a_concurrent_check_won() {
     bounded(async {
         let rig = Rig::new("domains_verify_race").await;
@@ -1869,7 +1911,6 @@ async fn verify_now_reports_verified_when_a_concurrent_check_won() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn unlinking_the_only_login_method_keeps_the_account_but_blocks_jit() {
     bounded(async {
         let rig = Rig::new("domains_only_link").await;
@@ -1916,7 +1957,6 @@ async fn unlinking_the_only_login_method_keeps_the_account_but_blocks_jit() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn merge_moves_foreign_idp_links_only_for_a_platform_admin() {
     bounded(async {
         let rig = Rig::new("domains_merge_foreign").await;
@@ -1976,7 +2016,6 @@ async fn merge_moves_foreign_idp_links_only_for_a_platform_admin() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn verifying_a_verified_claim_answers_verified_and_a_revoked_one_is_gone() {
     bounded(async {
         let rig = Rig::new("domains_verify_settled_claims").await;
@@ -2011,7 +2050,6 @@ async fn verifying_a_verified_claim_answers_verified_and_a_revoked_one_is_gone()
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_domain_verify_task_declares_its_name_period_and_role() {
     bounded(async {
         let rig = Rig::new("domains_job_declaration").await;
@@ -2027,7 +2065,6 @@ async fn the_domain_verify_task_declares_its_name_period_and_role() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn repository_failures_are_persistence_errors_and_leave_claims_unverified() {
     bounded(async {
         let rig = Rig::new("domains_repo_faults").await;
@@ -2114,6 +2151,36 @@ async fn repository_failures_are_persistence_errors_and_leave_claims_unverified(
 
         job.run_once(&lease).await.unwrap();
         assert_eq!(rig.claim_state(unmet).await.0, "pending");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_org_admin_cannot_withdraw_a_claim_that_was_verified_after_it_was_judged_pending() {
+    bounded(async {
+        let rig = Rig::new("domains_withdraw_race").await;
+        let org = rig.fx.org;
+        let (_, admin) = rig.org_admin(org).await;
+        let switches = Arc::new(DomainSwitches::default());
+        let domains = EmailDomains::new(
+            FlakyDomain::new(
+                PgDomainRepo::new(&rig.fx.h.pools, Arc::new(UlidGen)),
+                Arc::clone(&switches),
+            ),
+            rig.dns.clone(),
+            UlidGen,
+        );
+        let claim = domains.claim(&admin, org, "raced.example").await.unwrap();
+
+        // The verification commits after the claim was read as pending and before the revoke.
+        switches.verify_before_revoke.store(true, Ordering::SeqCst);
+        assert_eq!(
+            domains.revoke(&admin, claim.id).await.unwrap_err(),
+            DomainsError::Forbidden,
+            "the org admin's right was judged on a pending claim"
+        );
+        assert_eq!(rig.claim_state(claim.id).await.0, "verified");
+        assert_eq!(rig.audits("email_domain.revoke").await, 0);
     })
     .await;
 }

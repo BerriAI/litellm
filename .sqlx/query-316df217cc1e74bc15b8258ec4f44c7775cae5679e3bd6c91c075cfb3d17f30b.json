@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT job_name AS \"job_name!\", leader_instance_id, leader_epoch AS \"leader_epoch!\"\n                 FROM job_runs",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "job_name!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "leader_instance_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "leader_epoch!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "316df217cc1e74bc15b8258ec4f44c7775cae5679e3bd6c91c075cfb3d17f30b"
+}

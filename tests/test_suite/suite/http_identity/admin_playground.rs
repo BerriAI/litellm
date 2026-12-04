@@ -214,6 +214,8 @@ async fn a_team_the_caller_is_not_a_member_of_is_forbidden_and_writes_nothing() 
             NewTeam {
                 org: base.org,
                 name: "other".to_owned(),
+                limit_policy: None,
+                allowed_models: None,
             },
         )
         .await

@@ -45,7 +45,7 @@ describe('shell', () => {
   it('nav_hides_items_without_permission_but_the_server_still_returns_403', async () => {
     const gateway = connectGateway();
     await signIn(gateway.member);
-    renderApp('/chat');
+    renderApp('/change-password');
     await screen.findByRole('navigation');
     expect(screen.queryByRole('link', { name: 'Home' })).toBeNull();
     const refused = await request('GET', '/admin/v1/license').catch((error: unknown) => error);
@@ -56,7 +56,7 @@ describe('shell', () => {
   it('license_required_403_shows_the_banner_and_only_narrowing_actions', async () => {
     const gateway = connectGateway();
     await signIn(gateway.member);
-    renderApp('/chat');
+    renderApp('/change-password');
     await screen.findByRole('navigation');
     const live = runtime.fetch;
     runtime.fetch = (input, init) =>
@@ -181,7 +181,7 @@ describe('shell', () => {
   it('axe_has_no_serious_or_critical_violations_on_the_shell', async () => {
     const gateway = connectGateway();
     await signIn(gateway.member);
-    const { container } = renderApp('/chat');
+    const { container } = renderApp('/change-password');
     await screen.findByRole('navigation');
     const result = await axe.run(container, { rules: { 'color-contrast': { enabled: false } } });
     const blocking = result.violations.filter((v) => v.impact === 'serious' || v.impact === 'critical');
@@ -191,7 +191,7 @@ describe('shell', () => {
   it('keyboard_navigation_reaches_the_skip_link_nav_and_main', async () => {
     const gateway = connectGateway();
     await signIn(gateway.member);
-    renderApp('/chat');
+    renderApp('/change-password');
     await screen.findByRole('navigation');
     const user = userEvent.setup();
     await user.tab();

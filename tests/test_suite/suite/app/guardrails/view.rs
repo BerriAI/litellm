@@ -475,6 +475,56 @@ fn images_expose_metadata_never_bytes() {
 }
 
 #[test]
+fn inline_images_carry_their_bytes_and_everything_else_carries_none() {
+    let chat = request(Protocol::Chat, &chat_conversation());
+    let inline = chat.images[0]
+        .content
+        .as_ref()
+        .expect("a base64 data URL is inline");
+    assert_eq!(inline.data_url(), "data:image/png;base64,QUJDRA==");
+
+    let messages = json!({"messages": [{"role": "user", "content": [
+        {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "QUJDRA=="}},
+        {"type": "image", "source": {"type": "url", "url": "https://example.invalid/a.png"}}
+    ]}]});
+    let input = request(Protocol::Messages, &messages);
+    assert_eq!(
+        input.images[0]
+            .content
+            .as_ref()
+            .map(|image| (image.media_type(), image.base64())),
+        Some(("image/jpeg", "QUJDRA=="))
+    );
+    assert!(
+        input.images[1].content.is_none(),
+        "a URL is not bytes the gateway holds"
+    );
+
+    let gemini = json!({"contents": [{"role": "user", "parts": [
+        {"inlineData": {"mimeType": "image/png", "data": "QUJD"}},
+        {"inlineData": {"mimeType": "application/pdf", "data": "QUJD"}},
+        {"fileData": {"mimeType": "image/png", "fileUri": "gs://bucket/a.png"}}
+    ]}]});
+    let input = request(Protocol::GenerateContent, &gemini);
+    assert!(input.images[0].content.is_some());
+    assert!(
+        input.images[1].content.is_none(),
+        "a document is not an image"
+    );
+    assert!(
+        input.images[2].content.is_none(),
+        "a file reference is not bytes"
+    );
+
+    let remote = json!({"messages": [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": "https://example.invalid/a.png"}},
+        {"type": "image_url", "image_url": {"url": "data:image/png,%89PNG"}}
+    ]}]});
+    let input = request(Protocol::Chat, &remote);
+    assert!(input.images.iter().all(|image| image.content.is_none()));
+}
+
+#[test]
 fn embeddings_input_is_extracted_only_when_enabled() {
     let body = json!({"model": "e", "input": ["e1", "e2"]});
     let off = request(Protocol::Embeddings, &body);

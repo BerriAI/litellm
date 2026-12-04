@@ -173,7 +173,6 @@ async fn test_checks(rig: &AdminRig, id: IdentityProviderId) -> Vec<(String, Str
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn test_route_reports_each_check_per_kind() {
     bounded(async {
         let rig = AdminRig::new("admin_diag_test").await;
@@ -277,7 +276,6 @@ async fn viewer(rig: &AdminRig) -> Browser {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn jwks_refresh_forces_a_fetch_and_needs_write() {
     bounded(async {
         let rig = AdminRig::new("admin_diag_refresh").await;
@@ -338,7 +336,6 @@ async fn jwks_refresh_forces_a_fetch_and_needs_write() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn debug_login_is_platform_admin_only_and_redacts_claims() {
     bounded(async {
         let rig = AdminRig::new("admin_diag_debug").await;
@@ -402,7 +399,6 @@ async fn debug_login_is_platform_admin_only_and_redacts_claims() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn org_admin_cannot_debug_login() {
     bounded(async {
         let rig = AdminRig::new("admin_diag_org_admin").await;
@@ -421,7 +417,6 @@ async fn org_admin_cannot_debug_login() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn debug_callback_is_one_shot_and_binding_bound() {
     bounded(async {
         let rig = AdminRig::new("admin_diag_callback").await;
@@ -524,7 +519,6 @@ fn webhook_check(result: Result<(), &'static str>) -> Vec<Check> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn webhook_checks_without_signing_secrets_report_unavailable() {
     bounded(async {
         let rig = AdminRig::new("admin_diag_webhook_nosecret").await;
@@ -541,7 +535,6 @@ async fn webhook_checks_without_signing_secrets_report_unavailable() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn webhook_checks_call_the_peer_signed_and_name_each_failure() {
     bounded(async {
         let rig = AdminRig::new("admin_diag_webhook_peer").await;
@@ -603,7 +596,6 @@ async fn webhook_checks_call_the_peer_signed_and_name_each_failure() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn jwks_refresh_works_for_jwt_providers_and_saml_without_usable_metadata_is_unusable() {
     bounded(async {
         let rig = AdminRig::new("admin_diag_jwt_refresh").await;
@@ -650,7 +642,6 @@ async fn jwks_refresh_works_for_jwt_providers_and_saml_without_usable_metadata_i
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn debug_login_refusals_and_provider_failures() {
     bounded(async {
         let rig = AdminRig::new("admin_diag_debug_refusals").await;
@@ -759,7 +750,6 @@ async fn debug_login_refusals_and_provider_failures() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_organization_provider_needs_org_idp_for_the_debug_login() {
     bounded(async {
         let rig = AdminRig::new("admin_diag_org_license").await;
@@ -804,7 +794,6 @@ async fn an_organization_provider_needs_org_idp_for_the_debug_login() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_email_without_a_domain_is_masked_by_length_and_prefix() {
     bounded(async {
         let rig = AdminRig::new("admin_diag_mask_plain_email").await;
@@ -825,7 +814,6 @@ async fn an_email_without_a_domain_is_masked_by_length_and_prefix() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn diagnostics_refuse_a_public_base_url_that_cannot_carry_a_path() {
     bounded(async {
         let rig = AdminRig::new("admin_diag_bad_base").await;
@@ -838,6 +826,69 @@ async fn diagnostics_refuse_a_public_base_url_that_cannot_carry_a_path() {
             &Url::parse("mailto:ops@example.test").unwrap(),
         );
         assert!(matches!(built, Err(SsoError::Unavailable)));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_successful_jwks_refresh_is_recorded_on_the_provider_and_bumps_the_revision() {
+    bounded(async {
+        let rig = AdminRig::new("admin_diag_refresh_marker").await;
+        rig.bootstrap().await;
+        let idp = debug_idp().await;
+        let oidc = add_oidc(&rig, &idp).await;
+        let uri = provider_uri(oidc, "jwks/refresh");
+        let provider = litellm_infra_postgres::ids::to_uuid(oidc.ulid());
+        let marker = || async {
+            sqlx::query_scalar!(
+                r#"SELECT (jwks_refreshed_at IS NOT NULL) AS "set!" FROM identity_providers WHERE id = $1"#,
+                provider
+            )
+            .fetch_one(&rig.base.pool)
+            .await
+            .unwrap()
+        };
+        let revision = || async {
+            sqlx::query_scalar!(
+                r#"SELECT revision AS "r!" FROM config_revision WHERE org_id IS NULL"#
+            )
+            .fetch_one(&rig.base.pool)
+            .await
+            .unwrap()
+        };
+        let audits = || async {
+            sqlx::query_scalar!(
+                r#"SELECT count(*) AS "n!" FROM audit_log WHERE action = 'identity_provider.jwks_refresh'"#
+            )
+            .fetch_one(&rig.base.pool)
+            .await
+            .unwrap()
+        };
+
+        idp.set_jwks_fault(Some(Fault::Status(500)));
+        let (revision_before, audits_before) = (revision().await, audits().await);
+        let failed = rig.key(Method::POST, &uri).send(&rig.app).await;
+        assert_eq!(
+            body_json(failed).await,
+            json!({"name": "jwks", "status": "error:jwks"})
+        );
+        assert!(!marker().await, "a refresh that failed changes nothing anywhere");
+        assert_eq!(revision().await, revision_before);
+        assert_eq!(audits().await, audits_before);
+
+        idp.set_jwks_fault(None);
+        let refreshed = rig.key(Method::POST, &uri).send(&rig.app).await;
+        assert_eq!(
+            body_json(refreshed).await,
+            json!({"name": "jwks", "status": "ok"})
+        );
+        assert!(marker().await, "the refresh is on the provider row");
+        assert_eq!(
+            revision().await,
+            revision_before + 1,
+            "the revision bump reaches the other instances"
+        );
+        assert_eq!(audits().await, audits_before + 1);
     })
     .await;
 }

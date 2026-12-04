@@ -1,0 +1,9 @@
+# The write operations of the management document that no sample of `samples/*.toml` exercises yet
+# (plan Task 48, `p10_closure::every_write_route_writes_one_audit_row`). The list only shrinks:
+# a sample added for a route removes the route from here, a route in both is an error, and a new
+# write operation needs a sample, not a row here (the ceiling in the test is the size of this
+# list at the time it was written). Each entry is `METHOD path` as the document spells it.
+#
+# Every write operation of the document has a sample; a new one that cannot get one yet is listed
+# here with the reason written above it.
+pending = []

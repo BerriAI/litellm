@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO memberships (id, user_id, org_id, team_id, role)\n         SELECT $1::uuid, $2::uuid, $3::uuid, $4::uuid, 'member'\n          WHERE NOT EXISTS (SELECT 1 FROM memberships\n                             WHERE user_id = $2::uuid AND team_id = $4::uuid)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f47432ba7082076f2fa865bb3146322608478c4f77a7cf140292768bba0aacbf"
+}

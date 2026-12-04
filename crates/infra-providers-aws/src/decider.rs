@@ -335,7 +335,7 @@ impl CostBoundProvider for DeciderAdapter {
             .aws
             .deps
             .prices
-            .model(price, &self.id(), &model)
+            .model_for(price, d.row, &self.id(), &model, req.priced_at)
             .ok_or(fail("cost", "price_missing"))?;
         let mut usage = Usage {
             requests: 1,

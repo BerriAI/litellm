@@ -11,6 +11,7 @@ use bytes::Bytes;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::usage::Usage;
 use litellm_domain::usage::normalize::AnthropicUsage;
+use litellm_infra_providers_core::betas::{self, PARAM_ANTHROPIC_BETA};
 use litellm_ports::provider::{Call, DeploymentView, Outcome, UpstreamError, upstream_model_of};
 use litellm_protocol::messages;
 use serde::Deserialize;
@@ -36,6 +37,8 @@ const USAGE_KEYS: [&str; 5] = [
     "cache_creation",
 ];
 const MAX_CODE_CHARS: usize = 64;
+/// The provider of the beta header catalog whose column InvokeModel follows.
+const PROVIDER_BEDROCK: &str = "bedrock";
 
 /// The names of the optional fields a request sets, and of its unnamed fields, that InvokeModel
 /// may not accept.
@@ -73,10 +76,12 @@ pub(crate) fn anthropic_version<'a>(d: &DeploymentView<'a>) -> &'a str {
         .map_or(DEFAULT_ANTHROPIC_VERSION, String::as_str)
 }
 
-/// The InvokeModel body of `req`: its fields as sent, less what Bedrock does not take.
+/// The InvokeModel body of `req`: its fields as sent, less what Bedrock does not take, with the
+/// catalog's `betas` as `anthropic_beta` (a client's own `anthropic_beta` field never goes through).
 pub(crate) fn body(
     req: &messages::Request,
     d: &DeploymentView<'_>,
+    betas: &[String],
 ) -> Result<Bytes, UpstreamError> {
     if !is_claude(d) {
         return Err(unexpressible("invoke_model_family"));
@@ -86,7 +91,7 @@ pub(crate) fn body(
     let encoded = serde_json::to_vec(req).map_err(|_| server())?;
     let mut fields: BTreeMap<String, Box<RawValue>> =
         serde_json::from_slice(&encoded).map_err(|_| server())?;
-    for name in ["model", "stream"]
+    for name in ["model", "stream", PARAM_ANTHROPIC_BETA]
         .into_iter()
         .chain(GATEWAY_LEVEL)
         .chain(dropped.iter().map(String::as_str))
@@ -98,6 +103,13 @@ pub(crate) fn body(
         "anthropic_version".to_owned(),
         RawValue::from_string(version).map_err(|_| server())?,
     );
+    if !betas.is_empty() {
+        let betas = serde_json::to_string(betas).map_err(|_| server())?;
+        fields.insert(
+            PARAM_ANTHROPIC_BETA.to_owned(),
+            RawValue::from_string(betas).map_err(|_| server())?,
+        );
+    }
     serde_json::to_vec(&fields)
         .map(Bytes::from)
         .map_err(|_| server())
@@ -207,7 +219,12 @@ impl BedrockAdapter {
         litellm_infra_providers_core::media::gate_content("bedrock", &call.request.messages)?;
         let attempt = Attempt::of(&call);
         let model = upstream_model_of(call.deployment.row, call.deployment.captured_model);
-        let bytes = body(&call.request, call.deployment)?;
+        let requested = betas::requested(
+            call.deployment,
+            call.client_headers.anthropic_beta.as_deref(),
+        );
+        let placed = betas::place(&*self.betas, PROVIDER_BEDROCK, &requested);
+        let bytes = body(&call.request, call.deployment, &placed.body)?;
         let streaming = call.request.stream == Some(true);
         let (action, accept) = if streaming {
             ("invoke-with-response-stream", ACCEPT_EVENT_STREAM)

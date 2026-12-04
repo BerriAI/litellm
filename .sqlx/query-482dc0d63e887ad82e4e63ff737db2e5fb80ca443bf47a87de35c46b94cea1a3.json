@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT k.owner_org IS NULL AS \"platform!\"\n             FROM credentials k JOIN mcp_oauth_clients c ON c.credential_id = k.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "platform!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "482dc0d63e887ad82e4e63ff737db2e5fb80ca443bf47a87de35c46b94cea1a3"
+}

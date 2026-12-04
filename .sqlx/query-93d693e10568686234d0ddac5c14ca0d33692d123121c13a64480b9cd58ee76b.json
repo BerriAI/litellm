@@ -1,0 +1,68 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT job_name, leader_epoch, leader_instance_id,\n                      (extract(epoch from elected_at) * 1000000)::bigint AS \"elected_us?\",\n                      (extract(epoch from last_started_at) * 1000000)::bigint AS \"started_us?\",\n                      (extract(epoch from last_success_at) * 1000000)::bigint AS \"success_us?\",\n                      last_error, consecutive_failures, total_failures\n                 FROM job_runs ORDER BY job_name",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "job_name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "leader_epoch",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "leader_instance_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 3,
+        "name": "elected_us?",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 4,
+        "name": "started_us?",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 5,
+        "name": "success_us?",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 6,
+        "name": "last_error",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 7,
+        "name": "consecutive_failures",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 8,
+        "name": "total_failures",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      null,
+      null,
+      null,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "93d693e10568686234d0ddac5c14ca0d33692d123121c13a64480b9cd58ee76b"
+}

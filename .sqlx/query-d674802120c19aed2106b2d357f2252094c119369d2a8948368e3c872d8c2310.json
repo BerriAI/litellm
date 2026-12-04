@@ -1,0 +1,62 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT s.turn_count, s.disengagement_count, s.satisfaction_count, s.exhaustion_count,\n                  s.last_processed_turn, s.clean_credit_awarded, s.terminal_status, s.classified_type\n           FROM adaptive_router_sessions s JOIN model_groups mg ON mg.id = s.model_group_id\n           WHERE mg.name = 'fast'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "turn_count",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 1,
+        "name": "disengagement_count",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 2,
+        "name": "satisfaction_count",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 3,
+        "name": "exhaustion_count",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 4,
+        "name": "last_processed_turn",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 5,
+        "name": "clean_credit_awarded",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 6,
+        "name": "terminal_status",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 7,
+        "name": "classified_type",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "d674802120c19aed2106b2d357f2252094c119369d2a8948368e3c872d8c2310"
+}

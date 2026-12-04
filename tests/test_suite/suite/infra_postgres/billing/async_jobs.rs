@@ -210,7 +210,6 @@ async fn to_finalizing(repo: &PgAsyncJobRepo, claim: &ClaimedJob) {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn accept_async_hands_the_operation_and_the_job_over_in_one_transaction() {
     bounded(async {
         let (l, repo) = open("jobs_accept").await;
@@ -257,7 +256,6 @@ impl Ledger {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn operation_enters_async_pending_only_after_accept_async_commit() {
     bounded(async {
         let (l, repo) = open("jobs_accept_rollback").await;
@@ -337,7 +335,6 @@ async fn operation_enters_async_pending_only_after_accept_async_commit() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn accept_async_is_idempotent_fenced_and_only_from_dispatched() {
     bounded(async {
         let (l, _repo) = open("jobs_accept_guards").await;
@@ -404,7 +401,6 @@ async fn accept_async_is_idempotent_fenced_and_only_from_dispatched() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn finish_settles_the_operation_and_registers_derived_resources_in_one_transaction() {
     bounded(async {
         let (l, repo) = open("jobs_finish").await;
@@ -444,7 +440,6 @@ async fn finish_settles_the_operation_and_registers_derived_resources_in_one_tra
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_failed_finish_leaves_the_operation_the_job_and_the_resources_untouched() {
     bounded(async {
         let (l, repo) = open("jobs_finish_rollback").await;
@@ -485,7 +480,6 @@ async fn a_failed_finish_leaves_the_operation_the_job_and_the_resources_untouche
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn stale_poll_generation_write_is_rejected() {
     bounded(async {
         let (l, repo) = open("jobs_stale_generation").await;
@@ -581,7 +575,6 @@ async fn stale_poll_generation_write_is_rejected() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn two_instances_claim_disjoint_jobs() {
     bounded(async {
         let (l, repo) = open("jobs_claim_disjoint").await;
@@ -615,7 +608,6 @@ async fn two_instances_claim_disjoint_jobs() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn job_state_changes_apply_exactly_the_whitelist() {
     bounded(async {
         let (l, repo) = open("jobs_whitelist").await;
@@ -701,7 +693,6 @@ async fn job_state_changes_apply_exactly_the_whitelist() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn cancel_request_is_idempotent_and_only_for_live_jobs() {
     bounded(async {
         let (l, repo) = open("jobs_cancel_request").await;
@@ -755,7 +746,6 @@ async fn cancel_request_is_idempotent_and_only_for_live_jobs() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn suspension_moves_the_job_and_its_operation_together() {
     bounded(async {
         let (l, repo) = open("jobs_suspend").await;
@@ -803,7 +793,6 @@ async fn suspension_moves_the_job_and_its_operation_together() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn job_effects_need_their_operation_transition() {
     bounded(async {
         let (l, _repo) = open("jobs_effect_guards").await;
@@ -879,7 +868,6 @@ async fn job_effects_need_their_operation_transition() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn late_evidence_finishes_a_timed_out_job() {
     bounded(async {
         let (l, repo) = open("jobs_late_evidence").await;
@@ -969,7 +957,6 @@ async fn jobs_stored(l: &Ledger) -> i64 {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_streamed_run_is_recorded_finished_in_the_settlement_and_is_never_polled() {
     bounded(async {
         let (l, repo) = open("jobs_streamed_record").await;
@@ -1006,7 +993,6 @@ async fn a_streamed_run_is_recorded_finished_in_the_settlement_and_is_never_poll
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn settling_a_streamed_run_twice_writes_one_job() {
     bounded(async {
         let (l, _repo) = open("jobs_streamed_twice").await;
@@ -1030,7 +1016,6 @@ async fn settling_a_streamed_run_twice_writes_one_job() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_cancelled_operation_records_no_streamed_run() {
     bounded(async {
         let (l, _repo) = open("jobs_streamed_cancelled").await;
@@ -1054,7 +1039,6 @@ async fn a_cancelled_operation_records_no_streamed_run() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_failed_settlement_takes_the_streamed_run_back() {
     bounded(async {
         let (l, _repo) = open("jobs_streamed_rollback").await;
@@ -1079,7 +1063,6 @@ async fn a_failed_settlement_takes_the_streamed_run_back() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_streamed_run_that_stops_for_input_hands_its_operation_over_and_waits() {
     bounded(async {
         let (l, repo) = open("jobs_streamed_stop").await;
@@ -1116,6 +1099,65 @@ async fn a_streamed_run_that_stops_for_input_hands_its_operation_over_and_waits(
             .unwrap();
         assert_eq!(again, id);
         assert_eq!(jobs_stored(&l).await, 1);
+        l.close().await;
+    })
+    .await;
+}
+
+/// Seconds since the job's last recorded state change.
+async fn state_change_age_secs(l: &Ledger, id: &ManagedId) -> f64 {
+    sqlx::query_scalar!(
+        r#"SELECT extract(epoch FROM now() - state_changed_at)::float8 AS "age!"
+             FROM async_jobs WHERE job_id = $1"#,
+        id.as_str()
+    )
+    .fetch_one(&l.pool)
+    .await
+    .unwrap()
+}
+
+async fn backdate_state_change(l: &Ledger, id: &ManagedId) {
+    sqlx::query!(
+        "UPDATE async_jobs SET state_changed_at = now() - interval '1 hour' WHERE job_id = $1",
+        id.as_str()
+    )
+    .execute(&l.pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn state_changed_at_moves_on_a_state_change_and_stays_on_a_claim_or_reschedule() {
+    bounded(async {
+        let (l, repo) = open("jobs_state_changed_at").await;
+        let job = accepted(&l).await;
+        let at_insert = sqlx::query_scalar!(
+            r#"SELECT (state_changed_at = created_at) AS "same!" FROM async_jobs WHERE job_id = $1"#,
+            job.id.as_str()
+        )
+        .fetch_one(&l.pool)
+        .await
+        .unwrap();
+        assert!(at_insert, "the insert records the first state");
+
+        backdate_state_change(&l, &job.id).await;
+        let claim = claim_one(&repo).await;
+        let kept = repo
+            .reschedule(&claim, Duration::ZERO, LastError::Keep)
+            .await
+            .unwrap();
+        assert_eq!(kept, Write::Applied(JS::Running));
+        assert!(
+            state_change_age_secs(&l, &job.id).await >= 3599.0,
+            "neither the claim nor the reschedule changes the state"
+        );
+
+        let claim = claim_one(&repo).await;
+        to_finalizing(&repo, &claim).await;
+        assert!(
+            state_change_age_secs(&l, &job.id).await < 60.0,
+            "the move to finalizing records the change"
+        );
         l.close().await;
     })
     .await;

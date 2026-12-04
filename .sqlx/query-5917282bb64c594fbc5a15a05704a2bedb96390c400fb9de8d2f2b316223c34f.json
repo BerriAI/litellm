@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT o.key_id, o.team_id,\n                      COALESCE((SELECT k.org_id FROM api_keys k WHERE k.id = o.key_id),\n                               (SELECT t.org_id FROM teams t WHERE t.id = o.team_id)) AS org_id\n                 FROM tool_policy_overrides o WHERE o.id = $1 AND o.tool_id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "key_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "team_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "org_id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true,
+      true,
+      null
+    ]
+  },
+  "hash": "5917282bb64c594fbc5a15a05704a2bedb96390c400fb9de8d2f2b316223c34f"
+}

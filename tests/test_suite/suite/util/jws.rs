@@ -3,8 +3,8 @@ use std::sync::OnceLock;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use litellm_util::jws::{
-    Algorithm, Jws, JwsError, KeySet, MAX_TOKEN_BYTES, SignError, SigningKey, sign_compact,
-    unverified_payload,
+    Algorithm, Jws, JwsError, KeyRefusal, KeySet, MAX_TOKEN_BYTES, MIN_RSA_BITS, SignError,
+    SigningKey, sign_compact, unverified_payload,
 };
 use rsa::traits::PublicKeyParts;
 use serde_json::{Map, Value, json};
@@ -339,4 +339,55 @@ fn signing_key_from_pem_refuses_everything_that_is_not_an_unencrypted_private_ke
     ] {
         assert!(SigningKey::from_pem(input).is_none(), "{label}");
     }
+}
+
+fn jwks_of(keys: &[Value]) -> Vec<u8> {
+    serde_json::to_vec(&json!({ "keys": keys })).unwrap()
+}
+
+#[test]
+fn a_jwk_set_names_why_each_weak_or_off_list_key_was_refused() {
+    let weak = jwk(
+        &SigningKey::Rsa(rsa::RsaPrivateKey::new(&mut rand::rngs::OsRng, 1024).unwrap()),
+        "weak",
+    );
+    let p521 = json!({
+        "kty": "EC", "crv": "P-521", "kid": "p521",
+        "x": b64(&[1; 66]), "y": b64(&[2; 66]),
+    });
+    let strong = jwk(&SigningKey::Rsa(rsa_key().clone()), "strong");
+
+    let refused = |keys: &[Value]| KeySet::parse_reporting(&jwks_of(keys)).err();
+    assert_eq!(
+        refused(std::slice::from_ref(&weak)),
+        Some(vec![KeyRefusal::RsaTooSmall])
+    );
+    assert_eq!(
+        refused(std::slice::from_ref(&p521)),
+        Some(vec![KeyRefusal::CurveNotAllowed])
+    );
+    assert_eq!(
+        refused(&[weak.clone(), p521.clone()]),
+        Some(vec![KeyRefusal::RsaTooSmall, KeyRefusal::CurveNotAllowed])
+    );
+    assert_eq!(
+        KeySet::parse_reporting(b"not a document").err(),
+        Some(Vec::new())
+    );
+
+    let (keys, mixed) = KeySet::parse_reporting(&jwks_of(&[weak, p521, strong])).unwrap();
+    assert_eq!(
+        mixed,
+        [KeyRefusal::RsaTooSmall, KeyRefusal::CurveNotAllowed]
+    );
+    assert!(keys.has_key_for(Algorithm::Rs256, Some("strong")));
+    assert!(!keys.has_key_for(Algorithm::Rs256, Some("weak")));
+}
+
+#[test]
+fn the_rsa_minimum_is_one_value_and_a_2048_bit_jwk_is_accepted() {
+    assert_eq!(MIN_RSA_BITS, 2048);
+    let strong = jwk(&SigningKey::Rsa(rsa_key().clone()), "s");
+    let (_, refused) = KeySet::parse_reporting(&jwks_of(&[strong])).unwrap();
+    assert!(refused.is_empty());
 }

@@ -126,7 +126,6 @@ fn unknown_provider_id_is_withheld_and_logged() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn rewrite_over_resolved_resources_maps_each_deployment_to_its_own_copy() {
     bounded(async {
         let w: World = world("res_rewrite_real", 2).await;

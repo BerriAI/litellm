@@ -1,18 +1,16 @@
 //! `/v1/workflows/runs` (design §8.23.14): create, list, read and patch runs, append and list
 //! their events and messages. Every reply is private.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
-use axum::extract::{ConnectInfo, Path, Request, State};
+use axum::extract::{Path, Request, State};
 use axum::response::Response;
 use axum::routing::get;
 use http::request::Parts;
 use http::{HeaderValue, StatusCode, header};
 use litellm_app::auth::Principal;
-use litellm_app::error::AppError;
 use litellm_app::identity::api_auth::ApiAuthentication;
 use litellm_app::platform::workflows::{
     NewEventRequest, NewMessageRequest, NewRunRequest, RunListQuery, RunPatch,
@@ -24,10 +22,8 @@ use litellm_domain::platform::workflow::RunStatus;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
 
-use crate::auth::credentials;
-use crate::client_ip::{TrustedProxies, request_context};
-use crate::error::ErrorProtocol;
-use crate::inference::fail;
+use crate::auth::InferenceAuth;
+use crate::client_ip::TrustedProxies;
 use crate::ops::json_response;
 use crate::session::{form_pairs, only};
 
@@ -119,44 +115,106 @@ fn failure(error: &WorkflowError) -> Response {
     }
 }
 
+/// A run as both the data plane and the management API show it.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct WorkflowRunView {
+    pub run_id: String,
+    pub session_id: String,
+    pub workflow_type: String,
+    pub status: String,
+    #[schema(value_type = Object, nullable)]
+    pub input: Option<Value>,
+    #[schema(value_type = Object, nullable)]
+    pub output: Option<Value>,
+    #[schema(value_type = Object, nullable)]
+    pub metadata: Option<Value>,
+    pub created_by: String,
+    pub team_id: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl WorkflowRunView {
+    pub(crate) fn of(run: &WorkflowRun) -> WorkflowRunView {
+        WorkflowRunView {
+            run_id: run.id.to_string(),
+            session_id: run.session_id.clone(),
+            workflow_type: run.workflow_type.clone(),
+            status: run.status.clone(),
+            input: run.input.clone(),
+            output: run.output.clone(),
+            metadata: run.metadata.clone(),
+            created_by: run.owner_principal.clone(),
+            team_id: run.team.to_string(),
+            created_at: run.created_at.to_string(),
+            updated_at: run.updated_at.to_string(),
+        }
+    }
+}
+
+/// One event of a run's log.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct WorkflowEventView {
+    pub event_id: String,
+    pub run_id: String,
+    pub event_type: String,
+    pub step_name: String,
+    pub sequence_number: u64,
+    #[schema(value_type = Object, nullable)]
+    pub data: Option<Value>,
+    pub created_at: String,
+}
+
+impl WorkflowEventView {
+    pub(crate) fn of(event: &WorkflowEvent) -> WorkflowEventView {
+        WorkflowEventView {
+            event_id: event.id.to_string(),
+            run_id: event.run.to_string(),
+            event_type: event.event_type.clone(),
+            step_name: event.step_name.clone(),
+            sequence_number: event.sequence,
+            data: event.data.clone(),
+            created_at: event.created_at.to_string(),
+        }
+    }
+}
+
+/// One message of a run's conversation.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct WorkflowMessageView {
+    pub message_id: String,
+    pub run_id: String,
+    pub role: String,
+    pub content: String,
+    pub sequence_number: u64,
+    pub session_id: Option<String>,
+    pub created_at: String,
+}
+
+impl WorkflowMessageView {
+    pub(crate) fn of(message: &WorkflowMessage) -> WorkflowMessageView {
+        WorkflowMessageView {
+            message_id: message.id.to_string(),
+            run_id: message.run.to_string(),
+            role: message.role.clone(),
+            content: message.content.clone(),
+            sequence_number: message.sequence,
+            session_id: message.session_id.clone(),
+            created_at: message.created_at.to_string(),
+        }
+    }
+}
+
 fn run_json(run: &WorkflowRun) -> Value {
-    json!({
-        "run_id": run.id.to_string(),
-        "session_id": run.session_id,
-        "workflow_type": run.workflow_type,
-        "status": run.status,
-        "input": run.input,
-        "output": run.output,
-        "metadata": run.metadata,
-        "created_by": run.owner_principal,
-        "team_id": run.team.to_string(),
-        "created_at": run.created_at.to_string(),
-        "updated_at": run.updated_at.to_string(),
-    })
+    crate::admin::shape(&WorkflowRunView::of(run))
 }
 
 fn event_json(event: &WorkflowEvent) -> Value {
-    json!({
-        "event_id": event.id.to_string(),
-        "run_id": event.run.to_string(),
-        "event_type": event.event_type,
-        "step_name": event.step_name,
-        "sequence_number": event.sequence,
-        "data": event.data,
-        "created_at": event.created_at.to_string(),
-    })
+    crate::admin::shape(&WorkflowEventView::of(event))
 }
 
 fn message_json(message: &WorkflowMessage) -> Value {
-    json!({
-        "message_id": message.id.to_string(),
-        "run_id": message.run.to_string(),
-        "role": message.role,
-        "content": message.content,
-        "sequence_number": message.sequence,
-        "session_id": message.session_id,
-        "created_at": message.created_at.to_string(),
-    })
+    crate::admin::shape(&WorkflowMessageView::of(message))
 }
 
 async fn authenticate<A, S>(
@@ -166,25 +224,14 @@ async fn authenticate<A, S>(
 where
     A: ApiAuthentication + 'static,
 {
-    let refused = |error: AppError| Box::new(fail(&error, ErrorProtocol::OpenAi));
-    let creds = credentials(&parts.headers).map_err(|error| refused(error.into()))?;
-    let peer = parts
-        .extensions
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|connected| connected.0)
-        .ok_or_else(|| refused(AppError::Internal("the peer address is not available")))?;
-    let ctx = request_context(
-        parts,
-        peer,
-        &api.trusted_proxies,
-        PATH,
-        &api.identity_header_names,
-        &api.webhook_header_names,
-    );
-    api.auth
-        .authenticate_inference(creds.as_ref(), &ctx)
-        .await
-        .map_err(|error| refused(error.into()))
+    InferenceAuth {
+        auth: &*api.auth,
+        trusted_proxies: &api.trusted_proxies,
+        identity_header_names: &api.identity_header_names,
+        webhook_header_names: &api.webhook_header_names,
+    }
+    .authenticate(parts, PATH)
+    .await
 }
 
 fn object<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {

@@ -36,8 +36,8 @@ use litellm_ports::guardrail::{
 };
 use litellm_ports::integration::ConfigError;
 use litellm_ports::telemetry::{
-    AttemptOutcome, DeliveryOutcome, DeploymentLabel, RequestLabels, ServiceMetrics, StatusClass,
-    Suppressed,
+    AttemptOutcome, DeliveryOutcome, DeploymentLabel, RequestLabels, ServiceMetrics, ShapeLabel,
+    StatusClass, Suppressed,
 };
 use litellm_test_suite::fake_guardrail_vendor::{
     Behavior, FakeGuardrailVendor, LoopbackEgressProvider, VendorEnvelopeDriver,
@@ -210,7 +210,7 @@ impl ServiceMetrics for Recorder {
 
     fn zero_cost_request(&self, _deployment: &litellm_ports::telemetry::DeploymentLabel) {}
 
-    fn ratelimit_rejected(&self, _scope_type: &'static str) {}
+    fn ratelimit_rejected(&self, _scope_type: &'static str, _shape: ShapeLabel) {}
 
     fn dependency_latency(&self, _dependency: &'static str, _took: Duration) {}
 

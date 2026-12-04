@@ -14,8 +14,10 @@ use litellm_infra_http::{
     ClientTimeouts, ConnectionReuse, Egress, HttpClients, HttpError, OutboundClient,
     OutboundResponse, PoolKey, TlsProfile, UrlPolicy,
 };
-use litellm_ports::a2a::{A2aClient, A2aError, AgentBackend, RpcCall, SseEvent};
+use litellm_ports::a2a::{A2aClient, A2aError, AgentBackend, BridgeBackend, RpcCall, SseEvent};
 use litellm_ports::platform::NetworkScope;
+use litellm_ports::provider::AwsCredentials;
+use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
 use url::Url;
 
@@ -71,12 +73,24 @@ impl HttpA2aClient {
         backend: &AgentBackend,
         timeouts: ClientTimeouts,
     ) -> Result<OutboundClient, A2aError> {
-        let origin = PoolKey::origin_of(&backend.url).ok_or(A2aError::Refused)?;
-        let (policy, egress) = match backend.network {
+        self.client_at(&backend.url, backend.network, &backend.binding, timeouts)
+    }
+
+    /// The client for `url` under the outbound policy of `network`, pooled per origin and per
+    /// agent so that no connection is shared between two agents' credentials.
+    fn client_at(
+        &self,
+        url: &Url,
+        network: NetworkScope,
+        binding: &str,
+        timeouts: ClientTimeouts,
+    ) -> Result<OutboundClient, A2aError> {
+        let origin = PoolKey::origin_of(url).ok_or(A2aError::Refused)?;
+        let (policy, egress) = match network {
             NetworkScope::PublicOnly => (
                 UrlPolicy::public_only(),
                 self.clients
-                    .org_egress(&backend.url)
+                    .org_egress(url)
                     .map_err(|_| A2aError::Refused)?,
             ),
             NetworkScope::PrivateAllowed => (
@@ -88,7 +102,7 @@ impl HttpA2aClient {
             purpose: PURPOSE.to_owned(),
             origin,
             tls: TlsProfile::Default,
-            credential: Some(backend.binding.clone()),
+            credential: Some(binding.to_owned()),
         };
         self.clients
             .client_with_reuse(key, policy, timeouts, egress, ConnectionReuse::OneShot)
@@ -361,5 +375,87 @@ impl A2aClient for HttpA2aClient {
         timeout: Duration,
     ) -> BoxFuture<'a, Result<Value, A2aError>> {
         Box::pin(self.rpc(backend, endpoint, call, timeout))
+    }
+}
+
+/// One HTTP request of a bridge to its backend. Every request of a bridge passes the same
+/// outbound policy as an agent call and is pooled per agent.
+pub struct BridgeHttp<'a> {
+    pub method: http::Method,
+    pub url: &'a Url,
+    /// The headers of the request, in addition to the ones the gateway composed for the agent.
+    pub headers: &'a [(String, SecretValue)],
+    pub content_type: Option<&'static str>,
+    pub accept: &'static str,
+    pub body: Option<Bytes>,
+    pub sign: Option<AwsSigning<'a>>,
+    /// Whether the headers the gateway composed for the agent go with this request. A request to a
+    /// host other than the agent's (a token exchange) carries only what the bridge names.
+    pub agent_headers: bool,
+}
+
+/// SigV4 signing of a bridge request.
+pub struct AwsSigning<'a> {
+    pub signer: &'a dyn AwsCredentials,
+    pub service: &'a str,
+    pub region: &'a str,
+}
+
+impl HttpA2aClient {
+    /// One exchange of a bridge: the body of a 2xx answer. Any other status is an
+    /// [`A2aError::Status`]; a body above the limit is [`A2aError::TooLarge`].
+    pub async fn exchange(
+        &self,
+        backend: &BridgeBackend,
+        request: BridgeHttp<'_>,
+    ) -> Result<Bytes, A2aError> {
+        let client = self.client_at(
+            request.url,
+            backend.network,
+            &backend.binding,
+            timeouts(backend.timeout),
+        )?;
+        let mut built = http::Request::builder()
+            .method(request.method)
+            .uri(request.url.as_str())
+            .body(request.body.unwrap_or_default())
+            .map_err(|_| A2aError::Refused)?;
+        let headers = built.headers_mut();
+        let composed: &[(String, SecretValue)] = if request.agent_headers {
+            &backend.headers
+        } else {
+            &[]
+        };
+        for (name, value) in composed.iter().chain(request.headers) {
+            let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| A2aError::Refused)?;
+            let mut value = HeaderValue::from_str(value.expose()).map_err(|_| A2aError::Refused)?;
+            value.set_sensitive(true);
+            headers.append(name, value);
+        }
+        headers.insert(ACCEPT, HeaderValue::from_static(request.accept));
+        if let Some(content_type) = request.content_type {
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+        }
+        if let Some(signing) = request.sign {
+            signing
+                .signer
+                .sign(
+                    &mut built,
+                    signing.service,
+                    signing.region,
+                    std::time::SystemTime::now(),
+                )
+                .await
+                .map_err(|error| {
+                    tracing::error!(event = "bridge_signing_failed", %error);
+                    A2aError::Refused
+                })?;
+        }
+        let response = client.send(built).await.map_err(failure)?;
+        ensure_success(&response)?;
+        response
+            .bytes_limited(self.limits.response_bytes)
+            .await
+            .map_err(failure)
     }
 }

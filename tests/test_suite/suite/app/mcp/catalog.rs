@@ -33,8 +33,8 @@ use litellm_ports::clock::Clock;
 use litellm_ports::config::{McpServerRow, McpToolsetRow};
 use litellm_ports::mcp::{
     CallContext, CatalogAlert, CatalogRepoError, ConnectError, CredentialSource, ItemPage,
-    McpCatalogRepo, OutboundHeaders, ResolvedCredential, ToolIdentity, ToolPage, UpstreamClient,
-    UpstreamConnector, UpstreamError,
+    McpCatalogRepo, OutboundHeaders, ResolvedCredential, ToolIdentity, ToolPage, ToolResume,
+    UpstreamClient, UpstreamConnector, UpstreamError,
 };
 use litellm_ports::secrets::{EnvelopeError, SubkeyPurpose, SubkeySource};
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
@@ -55,6 +55,7 @@ fn tool(name: &str, description: &str) -> ToolDef {
         name: name.to_owned(),
         description: Some(description.to_owned()),
         input_schema: json!({"type": "object", "properties": {}}),
+        read_only: false,
     }
 }
 
@@ -86,6 +87,8 @@ struct Fake {
     scripts: Mutex<HashMap<String, Script>>,
     connects: Mutex<HashMap<String, usize>>,
     seen_headers: Mutex<SeenHeaders>,
+    /// The user and gateway session each connect was made for.
+    seen_callers: Mutex<Vec<(Option<UserId>, Option<String>)>>,
 }
 
 impl Fake {
@@ -119,9 +122,14 @@ impl UpstreamConnector for FakeConnector {
         server: &'a McpServerDef,
         cred: &'a ResolvedCredential,
         _session: Option<&'a UpstreamRef>,
-        _ctx: &'a CallContext,
+        ctx: &'a CallContext,
     ) -> BoxFuture<'a, Result<Arc<dyn UpstreamClient>, ConnectError>> {
         Box::pin(async move {
+            self.0
+                .seen_callers
+                .lock()
+                .unwrap()
+                .push((ctx.caller.user, ctx.caller.session.clone()));
             let name = server.name.clone();
             *self
                 .0
@@ -218,6 +226,7 @@ impl UpstreamClient for FakeClient {
         &'a self,
         _: &'a str,
         _: Option<Value>,
+        _: Option<&'a ToolResume>,
         _: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<Value, UpstreamError>> {
         unused()
@@ -590,6 +599,7 @@ impl Rig {
                 timeout: spec.timeout,
                 rpm: None,
                 max_concurrent_requests: None,
+                features: Default::default(),
                 version: 1,
             });
         }
@@ -645,6 +655,7 @@ impl Rig {
             upstream_credential: None,
             consumed: HashSet::new(),
             headers: HeaderMap::new(),
+            client_ip: None,
         };
         Rig {
             svc,
@@ -675,6 +686,7 @@ impl Rig {
             upstream_credential: None,
             consumed: HashSet::new(),
             headers: HeaderMap::new(),
+            client_ip: None,
         }
     }
 
@@ -896,6 +908,29 @@ async fn per_user_credential_catalogs_are_cached_per_user() {
     }
     assert_eq!(rig.fake.connects("srv"), 2);
     rig.close().await;
+}
+
+#[tokio::test]
+async fn a_listing_connects_for_the_calling_user_and_session() {
+    let rig = Rig::new(
+        "catalog_caller_scope",
+        vec![spec("srv", vec![tools(&["x"])])],
+    )
+    .await;
+    let alice = UserId::new(Ulid::new());
+    let mut principal = rig.user(alice);
+    principal.headers.insert(
+        http::HeaderName::from_static("mcp-session-id"),
+        http::HeaderValue::from_static("sess-4"),
+    );
+    rig.svc
+        .list_tools(&principal, &RouteScope::Aggregate, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        *rig.fake.seen_callers.lock().unwrap(),
+        [(Some(alice), Some("sess-4".to_owned()))]
+    );
 }
 
 #[tokio::test]
@@ -1615,4 +1650,193 @@ async fn servers_outside_the_grant_are_not_listed_or_resolved() {
     );
     assert_eq!(rig.fake.total_connects(), 1);
     rig.close().await;
+}
+
+/// The tool source of the semantic filter over the real authorizer, catalog service and a PG
+/// database: only tools of servers the caller's own access reaches are candidates.
+#[tokio::test]
+async fn semantic_filter_tool_source_only_names_tools_the_caller_reaches() {
+    use litellm_app::guardrails::binder::BoundGuardrails;
+    use litellm_app::inference::{AttachedCall, RequestEdge};
+    use litellm_app::mcp::authz::{ManagementMode, McpAuthorizer, McpAuthzConfig};
+    use litellm_app::mcp::semantic_filter::{CatalogToolSource, McpToolSource};
+    use litellm_domain::controls::RequestControls;
+    use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
+    use litellm_domain::ids::{CatalogVersionId, ModelGroupId, OrgId, TeamId};
+    use litellm_domain::mcp::exposure::ClientAllowlist;
+    use litellm_ports::config::{Grantee, McpGrantRow, McpGrantTarget};
+
+    let db = TestDb::fresh("catalog_filter_source").unwrap();
+    let pool = db.pool().await.unwrap();
+    let pools = PgPools::connect(&PoolsConfig {
+        url: SecretValue::new(db.url()),
+        read_replica_url: None,
+        sizes: test_pool_sizes(),
+        acquire_timeout: Duration::from_secs(5),
+        analytics_statement_timeout: Duration::from_secs(30),
+        admission_statement_timeout: Duration::from_secs(30),
+        application_name: "litellm-test-catalog-filter".to_owned(),
+        close_timeout: Duration::from_secs(30),
+    })
+    .await
+    .unwrap();
+    let repo = McpRepo::new(&pools);
+    let fake = Arc::new(Fake::default());
+    let mut world = World::new();
+    let other_org = OrgId::new(Ulid::new());
+    // (name, visibility, owner, granted to the caller's team)
+    let servers = [
+        ("reach", Visibility::Granted, None, true),
+        ("open", Visibility::AllKeys, None, false),
+        ("hidden", Visibility::Granted, None, false),
+        ("foreign", Visibility::Granted, Some(other_org), true),
+    ];
+    let mut rows = Vec::new();
+    let mut grants = Vec::new();
+    for (name, visibility, owner, granted) in servers {
+        let id = McpServerId::new(Ulid::new());
+        let mut server_def = def(name, &spec(name, vec![]));
+        server_def.visibility = visibility;
+        server_def.owner_org = owner;
+        if owner.is_none() {
+            repo.insert_server(id, &server_def, None).await.unwrap();
+        }
+        fake.set(
+            name,
+            Script {
+                pages: vec![tools(&["t"])],
+                ..Script::default()
+            },
+        );
+        if granted {
+            grants.push(McpGrantRow {
+                id: litellm_domain::ids::GrantId::new(Ulid::new()),
+                target: McpGrantTarget::Server(id),
+                grantee: Grantee::Team(world.team),
+            });
+        }
+        rows.push(McpServerRow {
+            id,
+            def: server_def,
+            credential_id: None,
+            variables: Vec::new(),
+            allow_caller_credential_override: false,
+            filter: ServerFilter::default(),
+            prompts_enabled: true,
+            resources_enabled: true,
+            timeout: Duration::from_secs(5),
+            rpm: None,
+            max_concurrent_requests: None,
+            version: 1,
+            features: Default::default(),
+        });
+    }
+    world.mcp_global.servers = rows;
+    world.mcp_org.grants = grants;
+    let handle = world.publish().await;
+    let catalog = Arc::new(CatalogService::new(
+        handle.clone(),
+        Arc::new(FakeConnector(Arc::clone(&fake))),
+        FakeCreds::default(),
+        StaticKeys::random(),
+        ScanHooks::default(),
+        CountingRepo {
+            inner: Arc::new(McpRepo::new(&pools)),
+            record_calls: Arc::new(AtomicUsize::new(0)),
+        },
+        Arc::new(ManualClock(AtomicI64::new(1_700_000_000_000))),
+        Arc::new(UlidGen),
+        config(),
+    ));
+    let authorizer = Arc::new(McpAuthorizer::new(
+        handle.clone(),
+        McpRepo::new(&pools),
+        McpAuthzConfig {
+            internal_cidrs: Vec::new(),
+            allowlist: ClientAllowlist::default(),
+            client_header: http::HeaderName::from_static("x-mcp-client-id"),
+            management_mode: ManagementMode::Restricted,
+        },
+    ));
+    let source = CatalogToolSource::new(catalog, authorizer);
+
+    let function = |name: &str| json!({ "type": "function", "function": { "name": name } });
+    let request = json!({ "tools": [] });
+    let request_tools = vec![
+        function("native_clock"),
+        function("reach-t"),
+        function("open-t"),
+        function("hidden-t"),
+        function("foreign-t"),
+    ];
+    let edge = RequestEdge {
+        ctx: litellm_app::auth::RequestContext {
+            peer: [203, 0, 113, 9].into(),
+            client_ip: [203, 0, 113, 9].into(),
+            method: "POST".to_owned(),
+            route: "/v1/chat/completions".to_owned(),
+            trusted_peer: false,
+            identity_headers: BTreeMap::new(),
+            webhook_headers: BTreeMap::new(),
+        },
+        headers: Vec::new(),
+    };
+    let snapshot = handle.load();
+    let (guardrails, controls, cancel) = (
+        BoundGuardrails::none(),
+        RequestControls::default(),
+        CancellationToken::new(),
+    );
+    let names_for = |principal: Principal| {
+        let (request, request_tools, edge, snapshot) = (&request, &request_tools, &edge, &snapshot);
+        let (guardrails, controls, cancel, source) = (&guardrails, &controls, &cancel, &source);
+        async move {
+            let call = AttachedCall {
+                principal: &principal,
+                group: ModelGroupId::new(Ulid::new()),
+                request,
+                guardrails,
+                controls,
+                edge: Some(edge),
+                cancel,
+                deadline: std::time::Instant::now() + Duration::from_secs(60),
+                snapshot,
+                price: PriceVersion {
+                    catalog: CatalogVersionId::new(Ulid::new()),
+                    overrides: OverridesRevision(0),
+                },
+                priced_at: Timestamp::UNIX_EPOCH,
+                max_output: 0,
+                carried: &[],
+            };
+            source
+                .candidates(&call, request_tools)
+                .await
+                .into_iter()
+                .map(|candidate| (candidate.index, candidate.name))
+                .collect::<Vec<_>>()
+        }
+    };
+
+    let member = Principal {
+        key: Some(litellm_domain::ids::ApiKeyId::new(Ulid::new())),
+        ..world.principal()
+    };
+    assert_eq!(
+        names_for(member.clone()).await,
+        vec![(1, "reach-t".to_owned()), (2, "open-t".to_owned())],
+        "the team grant contributes `reach`; `hidden` has no grant and the other organization's \
+         `foreign` is never visible, though both names are in the request"
+    );
+    let outsider = Principal {
+        team: TeamId::new(Ulid::new()),
+        ..member
+    };
+    assert_eq!(
+        names_for(outsider).await,
+        vec![(2, "open-t".to_owned())],
+        "another team has no grant on `reach`"
+    );
+    pool.close().await;
+    pools.close().await.unwrap();
 }

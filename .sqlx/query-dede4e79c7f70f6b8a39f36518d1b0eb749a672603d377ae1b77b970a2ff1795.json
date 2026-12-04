@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE teams SET allow_request_modification = true, opted_out_global_guardrails = ARRAY[$2::uuid]\n              WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "dede4e79c7f70f6b8a39f36518d1b0eb749a672603d377ae1b77b970a2ff1795"
+}

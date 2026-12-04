@@ -946,7 +946,6 @@ mod llm_guard_license {
     }
 
     #[tokio::test]
-    #[serial_test::serial(pg_heavy)]
     async fn unlicensed_llm_guard_blocks_in_scope_requests_with_403() {
         bounded(async {
             let mut w = GuardrailWorld::new("gr_llm_guard_license").await;

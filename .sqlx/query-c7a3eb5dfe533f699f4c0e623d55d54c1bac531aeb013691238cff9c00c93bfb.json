@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (extract(epoch FROM enqueued_at) * 1000000)::bigint AS \"enqueued!\",\n                      (extract(epoch FROM sequenced_at) * 1000000)::bigint AS \"sequenced!\"\n               FROM event_log WHERE event_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "enqueued!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "sequenced!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "c7a3eb5dfe533f699f4c0e623d55d54c1bac531aeb013691238cff9c00c93bfb"
+}

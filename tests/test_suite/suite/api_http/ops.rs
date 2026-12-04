@@ -47,7 +47,6 @@ fn drain_request(token: Option<&str>) -> axum::http::Request<Body> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn drain_disabled_404_wrong_token_401_drains_inflight() {
     bounded(async {
         let mut site = Site::open("http_drain", Setup::default(), 100).await;
@@ -107,7 +106,6 @@ async fn drain_disabled_404_wrong_token_401_drains_inflight() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn drain_waits_for_the_call_in_flight() {
     bounded(async {
         let mut site = Site::open("http_drain_wait", Setup::default(), 100).await;
@@ -155,7 +153,6 @@ async fn drain_waits_for_the_call_in_flight() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn backlog_counts() {
     bounded(async {
         let mut site = Site::open(
@@ -229,7 +226,6 @@ async fn backlog_counts() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn shared_status_reports_redis() {
     bounded(async {
         let mut site = Site::open("http_shared_status", Setup::default(), 100).await;

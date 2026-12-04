@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO shadow_eval_attempts\n               (id, job_id, request_id, outcome, router_group_id, tier, real_model, shadow_model,\n                confidence, judge_cost, shadow_cost, real_cost, real_classifier_cost,\n                shadow_classifier_cost, real_cache_hit, error)\n             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)\n             ON CONFLICT (job_id, request_id, router_group_id) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Float8",
+        "Numeric",
+        "Numeric",
+        "Numeric",
+        "Numeric",
+        "Numeric",
+        "Bool",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a83afaa63445119aaa0957fda5c040a7058adb71ec8c0a357c7541d14ff249b4"
+}

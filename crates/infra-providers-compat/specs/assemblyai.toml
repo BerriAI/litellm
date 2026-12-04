@@ -1,0 +1,50 @@
+# AssemblyAI LLM Gateway (write-back 2026-12-04). Evidence: reference litellm/llms/openai_like/providers.json (the pre-rewrite gateway) names the base https://llm-gateway.assemblyai.com/v1 and a plain OpenAI client, which sends the key as `Authorization: Bearer`; that is the declared auth. AssemblyAI's own gateway pages show the key as a raw `Authorization` value, which was not re-read, so a Bearer key the gateway refuses is a 401 in the live register, not a guess made safe here.
+# The reference passes every OpenAI parameter through unfiltered and lists no model endpoint; no vendor page was read for the parameter list, so the matrix is the smallest common set, streamed usage is not assumed and nothing settles at zero on a status alone. The transcription API (an async upload, create and poll job) has no handler in the reference, only the pass-through route `/assemblyai/{endpoint}` and its logging handler, so it is not declared here.
+schema_version = 1
+id = "assemblyai"
+display_name = "AssemblyAI"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://llm-gateway.assemblyai.com/v1"
+base_url_override = "deployment"
+
+[endpoint.paths]
+chat = "/chat/completions"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+[protocols.chat]
+stream = true
+stream_usage = "none"
+
+[params.chat]
+output_cap = "max_tokens"
+supported = ["max_tokens", "temperature", "top_p", "stop", "stream"]
+renames = { max_completion_tokens = "max_tokens" }
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+# No documented status proves the request did not run: nothing settles at zero on a status alone.
+[settlement]
+proven_zero = []
+
+# The output cap is not documented as enforced: a hard budget refuses the request until it is recorded.
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"

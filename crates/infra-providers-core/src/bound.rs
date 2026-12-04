@@ -47,9 +47,12 @@ const STORED: Unboundable = fail("input_uncached", "server_stored_content");
 
 /// The catalog capability (`supports_reasoning`) of a reasoning model.
 const REASONING_CAPABILITY: &str = "reasoning";
+/// The catalog flag of a model whose thinking cannot be switched off: it reasons on every call.
+const THINKING_ALWAYS_ON_CAPABILITY: &str = "thinking_always_on";
 /// Content part types that carry a file or PDF in any of the OpenAI and Anthropic shapes.
 const FILE_PARTS: [&str; 3] = ["file", "document", "input_file"];
 const REASONING_OFF: &str = "none";
+#[derive(Clone)]
 pub struct SpecCostBound {
     spec: Arc<ValidatedSpec>,
     prices: Arc<dyn PriceLookup>,
@@ -142,7 +145,9 @@ impl SpecCostBound {
         if !cb.output_cap_enforced || unenforced {
             return Err(fail("output_text", "output_cap_not_enforced"));
         }
-        let reasoning = caps.supports.contains(REASONING_CAPABILITY) || reasoning_on(&req.body);
+        let reasoning = caps.supports.contains(REASONING_CAPABILITY)
+            || caps.supports.contains(THINKING_ALWAYS_ON_CAPABILITY)
+            || reasoning_on(&req.body);
         if reasoning && !cb.reasoning_in_cap {
             return Err(REASONING);
         }
@@ -189,9 +194,14 @@ impl SpecCostBound {
         }
         let entry = self
             .prices
-            .model(price, &self.id(), &model_of(d))
+            .model_for(price, d.row, &self.id(), &model_of(d), req.priced_at)
             .ok_or(fail("cost", "price_missing"))?;
         let prices = &entry.lowered.prices;
+        let output_seconds = declared.native.as_deref().is_some_and(|id| {
+            SERVICE_IMPLS
+                .get(id)
+                .is_some_and(|native| native.bills_output_seconds())
+        });
         let usage = match service {
             SpecService::Rerank
             | SpecService::Moderations
@@ -200,7 +210,7 @@ impl SpecCostBound {
             | SpecService::Extraction => {
                 self.text_service_usage(service, declared, body, req, &entry)?
             }
-            _ => media_service_usage(service, declared.units, body, prices)?,
+            _ => media_service_usage(service, declared.units, body, prices, output_seconds)?,
         };
         let ctx = PricingContext {
             at: self.clock.now(),
@@ -332,6 +342,7 @@ fn media_service_usage(
     units: ServiceUnits,
     body: &MediaBody,
     prices: &Prices,
+    output_seconds: bool,
 ) -> Result<Usage, Unboundable> {
     let (fixed, bound_unit) = match (service, units) {
         (
@@ -361,6 +372,14 @@ fn media_service_usage(
         ..Usage::estimated()
     };
     add_bound(&mut usage, &inputs, unit, bound_unit)?;
+    if output_seconds && service == SpecService::AudioTranscription {
+        add_bound(
+            &mut usage,
+            &inputs,
+            ServiceUnit::AudioOutSeconds,
+            BoundUnit::AudioOutSeconds,
+        )?;
+    }
     if matches!(body, MediaBody::ImageEdit(_) | MediaBody::ImageVariation(_)) {
         add_bound(
             &mut usage,
@@ -399,8 +418,10 @@ pub(crate) struct Exposure {
 }
 
 impl Exposure {
-    /// Unreadable content counts as files (fail closed).
-    pub(crate) fn of(body: &FrozenBody) -> Exposure {
+    /// Unreadable content counts as files (fail closed). A model whose thinking cannot be switched
+    /// off (`thinking_always_on`) reasons whatever the request says, so a hook that writes the
+    /// switch on adds nothing the bound has not counted.
+    pub(crate) fn of(body: &FrozenBody, thinking_always_on: bool) -> Exposure {
         let choices = match body {
             FrozenBody::Chat(r) => r.n.unwrap_or(1),
             FrozenBody::Completions(r) => r.n.unwrap_or(1).max(r.best_of.unwrap_or(1)),
@@ -414,7 +435,7 @@ impl Exposure {
         };
         Exposure {
             choices,
-            reasoning: reasoning_on(body),
+            reasoning: thinking_always_on || reasoning_on(body),
             server_tool: server_tool(body),
             stored: stored_content(body),
             files: has_files(body).unwrap_or(true),
@@ -646,7 +667,7 @@ impl CostBoundProvider for SpecCostBound {
         let cb = &self.spec.spec().cost_bound;
         let entry = self
             .prices
-            .model(price, &self.id(), &model_of(d))
+            .model_for(price, d.row, &self.id(), &model_of(d), req.priced_at)
             .ok_or(fail("cost", "price_missing"))?;
         let caps = &entry.capabilities;
         let output = self.output(cb, req, caps)?;

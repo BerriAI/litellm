@@ -42,12 +42,14 @@ use super::bounded;
 
 mod admit;
 mod async_jobs;
+mod backlog_check;
 mod concurrency;
-mod metrics;
-pub(crate) mod payload_txn;
-mod p8_events;
 mod effects;
+mod metrics;
+mod p8_events;
+pub(crate) mod payload_txn;
 mod schema;
+mod session_accounts;
 mod settle_and_arm;
 mod transitions;
 
@@ -72,7 +74,7 @@ pub(crate) async fn activate_embedded_catalog(db: &TestDb) -> Uuid {
 /// The `application_name` of the ledger's pools (the backends a case may terminate).
 pub(crate) const LEDGER_APP: &str = "litellm-test-billing";
 
-fn pools_config(db: &TestDb, sizes: PoolSizes) -> PoolsConfig {
+pub(crate) fn pools_config(db: &TestDb, sizes: PoolSizes) -> PoolsConfig {
     PoolsConfig {
         url: SecretValue::new(db.url()),
         read_replica_url: None,
@@ -215,6 +217,7 @@ impl Ledger {
         charge: ChargePolicy,
     ) -> OperationSpec {
         OperationSpec {
+            priced_at: jiff::Timestamp::UNIX_EPOCH,
             key: OperationKey {
                 request_id: request,
                 attempt_index: attempt,

@@ -112,6 +112,9 @@ fn capabilities_tokenizer_is_some_for_a_spec_that_names_one() {
         tpm: None,
         ptu_count: None,
         cost_per_ptu_per_hour: None,
+        subscription_account: None,
+
+        lar1_type: None,
     };
     let view = DeploymentView {
         row: &row,

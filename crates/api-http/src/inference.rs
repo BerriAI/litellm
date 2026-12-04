@@ -5,12 +5,14 @@
 //! The edge generates the request id, reads the body under its size limit as it arrives, turns
 //! the pipeline's answer into a response, and renders every refusal through [`crate::error`].
 
+pub mod compliance;
 pub mod harness;
+pub mod traces;
 
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::Router;
@@ -36,6 +38,7 @@ use litellm_app::inference::{
     EmbeddingsEndpoint, GenerateContentEndpoint, Inbound, MessagesEndpoint, PipelineServices,
     ResponseBody, ResponseHeaders, ResponsesEndpoint,
 };
+use litellm_app::mcp::round::{ToolLoopEntry, ToolLoopReply, ToolWire};
 use litellm_app::ops::edge::{EventLogGate, EventLogVerdict, SharedStatus};
 use litellm_domain::identity::network::{
     HARNESS_CHAT, HARNESS_COMPLETIONS, HARNESS_COUNT_TOKENS, HARNESS_EMBEDDINGS, HARNESS_MESSAGES,
@@ -92,6 +95,23 @@ pub trait AuthHeaderNames: Send + Sync {
     fn webhook(&self) -> Vec<String>;
 }
 
+/// Where the chat route finds the tool loop, which is built after the edge (it needs the MCP
+/// gateway): empty until the server sets it, and then every chat request that names MCP tools of
+/// this gateway is served by the loop.
+#[derive(Clone, Default)]
+pub struct ToolLoopSlot(Arc<OnceLock<Arc<dyn ToolLoopEntry>>>);
+
+impl ToolLoopSlot {
+    /// Sets the loop once; a second call keeps the first.
+    pub fn set(&self, entry: Arc<dyn ToolLoopEntry>) {
+        self.0.set(entry).ok();
+    }
+
+    fn get(&self) -> Option<&Arc<dyn ToolLoopEntry>> {
+        self.0.get()
+    }
+}
+
 /// The agent path a chat request reaches when its `model` is `a2a/<agent>`: the lookup,
 /// authorization, admission and settlement of a call to a registered agent. Without one, such a
 /// model is looked up as a model group and is not found.
@@ -141,6 +161,12 @@ pub struct Edge {
     pub realtime: RealtimeEdge,
     /// Where a chat request for `a2a/<agent>` goes; `None` serves no agent on this route.
     pub agents: Option<Arc<dyn AgentChatEntry>>,
+    /// The model and tool loop of the chat route (design §8.10.17).
+    pub tool_loop: ToolLoopSlot,
+    /// The request log (design §8.26): when set, every request gets a context and one record.
+    pub request_log: Option<Arc<litellm_app::request_log::RequestLogHook>>,
+    /// The bounds of a RAG query (`[rag]`), which the route checks the request against.
+    pub rag_limits: litellm_app::inference::rag::RagQueryLimits,
 }
 
 pub(crate) struct Http<A: ApiAuthentication> {
@@ -196,11 +222,15 @@ pub fn router<A: ApiAuthentication + 'static>(
     edge: Edge,
 ) -> Router {
     let realtime = Arc::new(Realtime::new(&services, &edge.realtime));
+    let log = edge
+        .request_log
+        .clone()
+        .map(|hook| crate::request_log_mw::LogEdge::new(hook, edge.trusted_proxies.clone()));
     let http = Arc::new(Http {
         svc: services,
         edge,
     });
-    Router::new()
+    let router = Router::new()
         .route(
             CHAT_PATH,
             call_route::<ChatEndpoint, A>(ErrorProtocol::OpenAi, CHAT_PATH),
@@ -289,6 +319,8 @@ pub fn router<A: ApiAuthentication + 'static>(
         .merge(crate::jobs::service_routes::<A>())
         .merge(crate::jobs::run_routes::<A>())
         .merge(crate::resources::routes::<A>())
+        .merge(crate::rag::routes::<A>())
+        .merge(crate::rag::ingest_routes::<A>())
         .merge(crate::realtime::routes::<A>(realtime))
         .merge(inference_health::<A>())
         .merge(crate::session_summary::routes::<A>())
@@ -299,9 +331,10 @@ pub fn router<A: ApiAuthentication + 'static>(
             crate::skills_local::intercept::<A>,
         ))
         .layer(axum::middleware::from_fn_with_state(
-            http,
+            Arc::clone(&http),
             crate::passthrough::intercept::<A>,
-        ))
+        ));
+    crate::request_log_mw::attach(router, log)
 }
 
 /// The inference handlers under `/harness/v1`, the entrypoint of the CLIs a harness session runs.
@@ -548,7 +581,11 @@ fn answer((status, headers, body): (StatusCode, HeaderMap, Bytes)) -> Response {
 }
 
 pub(crate) fn fail(error: &AppError, protocol: ErrorProtocol) -> Response {
-    answer(render(error, protocol))
+    let mut response = answer(render(error, protocol));
+    response
+        .extensions_mut()
+        .insert(crate::request_log_mw::LoggedError::of(error));
+    response
 }
 
 enum BodyError {
@@ -748,6 +785,8 @@ async fn serve<E: CallEndpoint, A: ApiAuthentication + 'static>(
 /// What the edge hands a pipeline once the request is admitted to the instance: the call, the
 /// slot that counts it as in flight, and the guard that cancels it when the client goes away.
 struct Arrival {
+    /// The caller, authenticated once at the edge.
+    principal: Arc<Principal>,
     inbound: Inbound,
     in_flight: InFlightGuard,
     client_gone: DropGuard,
@@ -765,11 +804,21 @@ async fn arrive<A: ApiAuthentication + 'static>(
 ) -> Result<Arrival, AppError> {
     let in_flight = http.edge.drain.enter().ok_or(AppError::ShuttingDown)?;
     let creds = credentials(&parts.headers)?.ok_or(AppError::Auth(AuthError::Unauthenticated))?;
+    let log = parts
+        .extensions
+        .get::<Arc<litellm_app::request_log::RequestLogContext>>();
+    if let Some(log) = log {
+        log.set_presented_key(creds.token().expose());
+    }
     let ctx = http.context(parts, route.pattern)?;
-    http.svc
+    let principal = http
+        .svc
         .auth
         .authenticate_inference(Some(&creds), &ctx)
         .await?;
+    if let Some(log) = log {
+        log.set_principal(&principal);
+    }
     let limit = http.edge.max_body_bytes;
     let raw = read_body(
         body,
@@ -788,6 +837,7 @@ async fn arrive<A: ApiAuthentication + 'static>(
     let cancel = http.edge.shutdown.child_token();
     let client_gone = cancel.clone().drop_guard();
     Ok(Arrival {
+        principal,
         inbound: Inbound {
             creds: Some(creds),
             ctx,
@@ -820,6 +870,73 @@ pub(crate) async fn detached<T: Send + 'static>(
         .map_err(|_| AppError::Internal("the call task failed"))
 }
 
+/// The routes whose requests the tool loop may serve: chat completions and Responses creation, not
+/// the harness aliases or the Azure style paths.
+const RESPONSES_PATHS: [&str; 3] = ["/v1/responses", "/responses", "/openai/v1/responses"];
+
+fn tool_wire<E: CallEndpoint>(pattern: &str, bound: bool) -> Option<ToolWire> {
+    if bound {
+        return None;
+    }
+    if is_chat::<E>() && pattern == CHAT_PATH {
+        Some(ToolWire::Chat)
+    } else if std::any::TypeId::of::<E>() == std::any::TypeId::of::<ResponsesEndpoint>()
+        && RESPONSES_PATHS.contains(&pattern)
+    {
+        Some(ToolWire::Responses)
+    } else {
+        None
+    }
+}
+
+/// Whether the endpoint is the chat completions endpoint.
+fn is_chat<E: CallEndpoint>() -> bool {
+    std::any::TypeId::of::<E>() == std::any::TypeId::of::<ChatEndpoint>()
+}
+
+/// The answer of the tool loop: the chat completion, or the SSE frames of the streamed loop. The
+/// slot that counts the request as in flight stays with a stream until it ends.
+fn tool_loop_success(reply: ToolLoopReply, in_flight: InFlightGuard) -> Response {
+    let facts = litellm_app::request_log::ResponseFacts {
+        deployment: None,
+        fallback: false,
+        cost: None,
+    };
+    let mut headers = HeaderMap::new();
+    let body = match reply {
+        ToolLoopReply::Complete(completion) => match serde_json::to_vec(&completion) {
+            Ok(bytes) => {
+                headers.insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                );
+                Body::from(bytes)
+            }
+            Err(_) => {
+                return fail(
+                    &AppError::Internal("response encoding"),
+                    ErrorProtocol::OpenAi,
+                );
+            }
+        },
+        ToolLoopReply::Stream(frames) => {
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/event-stream"),
+            );
+            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            Body::from_stream(frames.map(move |frame| {
+                let _held = &in_flight;
+                Ok::<Bytes, Infallible>(frame)
+            }))
+        }
+    };
+    let mut out = Response::new(body);
+    *out.headers_mut() = headers;
+    out.extensions_mut().insert(facts);
+    out
+}
+
 /// Whether `body` is a chat completion request whose model names an agent (`a2a/<agent>`). Only
 /// the chat endpoint carries one; any other endpoint looks the name up as a model group.
 fn chat_for_agent<E: CallEndpoint>(body: &[u8]) -> bool {
@@ -827,7 +944,7 @@ fn chat_for_agent<E: CallEndpoint>(body: &[u8]) -> bool {
     struct Named {
         model: Option<String>,
     }
-    std::any::TypeId::of::<E>() == std::any::TypeId::of::<ChatEndpoint>()
+    is_chat::<E>()
         && serde_json::from_slice::<Named>(body)
             .ok()
             .and_then(|named| named.model)
@@ -862,10 +979,17 @@ async fn chat_agent<A: ApiAuthentication + 'static>(
         cancel: inbound.cancel,
     };
     let agents = Arc::clone(agents);
-    detached(&http.svc.tasks, async move {
+    let answered = detached(&http.svc.tasks, async move {
         agents.chat(&principal, request).await
     })
-    .await?
+    .await??;
+    if let Some(log) = parts
+        .extensions
+        .get::<Arc<litellm_app::request_log::RequestLogContext>>()
+    {
+        log.set_agent(answered.agent);
+    }
+    Ok(answered)
 }
 
 async fn call<E: CallEndpoint, A: ApiAuthentication + 'static>(
@@ -878,6 +1002,7 @@ async fn call<E: CallEndpoint, A: ApiAuthentication + 'static>(
 ) -> Response {
     let bound = path_model.is_some();
     let Arrival {
+        principal,
         inbound,
         in_flight,
         client_gone,
@@ -899,10 +1024,42 @@ async fn call<E: CallEndpoint, A: ApiAuthentication + 'static>(
             Err(error) => fail(&error, route.protocol),
         };
     }
-    let pipeline = CallPipeline::<E, A>::new(Arc::clone(&http.svc));
     let drain = Arc::clone(&http.edge.drain);
+    let log = parts
+        .extensions
+        .get::<Arc<litellm_app::request_log::RequestLogContext>>()
+        .cloned();
+    let looped = tool_wire::<E>(route.pattern, bound).and_then(|wire| {
+        http.edge
+            .tool_loop
+            .get()
+            .filter(|tool_loop| tool_loop.wants(&inbound.body))
+            .map(|tool_loop| (Arc::clone(tool_loop), wire))
+    });
+    if let Some((tool_loop, wire)) = looped {
+        let finished = detached(&http.svc.tasks, async move {
+            let run = tool_loop.serve(wire, principal, inbound);
+            let result = match &log {
+                Some(log) => log.scope(run).await,
+                None => run.await,
+            };
+            drain.tally(result.as_ref().err());
+            (result, in_flight)
+        })
+        .await;
+        drop(client_gone.disarm());
+        return match finished {
+            Ok((Ok(reply), in_flight)) => tool_loop_success(reply, in_flight),
+            Ok((Err(error), _)) | Err(error) => fail(&error, route.protocol),
+        };
+    }
+    let pipeline = CallPipeline::<E, A>::new(Arc::clone(&http.svc));
     let finished = detached(&http.svc.tasks, async move {
-        let result = pipeline.run(inbound).await;
+        let run = pipeline.run(inbound);
+        let result = match &log {
+            Some(log) => log.scope(run).await,
+            None => run.await,
+        };
         drain.tally(result.as_ref().err());
         (result, in_flight)
     })
@@ -1006,6 +1163,7 @@ async fn count<A: ApiAuthentication + 'static>(
         inbound,
         in_flight,
         client_gone,
+        ..
     } = match arrive(http, &entry, route, binding, parts, body).await {
         Ok(arrival) => arrival,
         Err(error) => return fail(&error, route.protocol),
@@ -1210,6 +1368,7 @@ async fn utils_supported_params<A: ApiAuthentication + 'static>(
             inbound,
             in_flight: _in_flight,
             client_gone,
+            ..
         } = match arrive(http, &entry, route, None, parts, body).await {
             Ok(arrival) => arrival,
             Err(error) => return fail(&error, route.protocol),
@@ -1252,6 +1411,7 @@ async fn utils_transform_request<A: ApiAuthentication + 'static>(
             inbound,
             in_flight: _in_flight,
             client_gone,
+            ..
         } = match arrive(http, &entry, route, None, parts, body).await {
             Ok(arrival) => arrival,
             Err(error) => return fail(&error, route.protocol),
@@ -1293,7 +1453,7 @@ async fn utils_model_info<A: ApiAuthentication + 'static>(
     .await
 }
 
-fn gateway_headers(source: &ResponseHeaders) -> HeaderMap {
+pub fn gateway_headers(source: &ResponseHeaders) -> HeaderMap {
     let mut headers = ratelimit_headers(&source.ratelimit);
     set(&mut headers, "x-litellm-model-group", &source.model_group);
     if let Some(deployment) = source.deployment {
@@ -1315,9 +1475,24 @@ fn gateway_headers(source: &ResponseHeaders) -> HeaderMap {
             &source.dropped_params.join(","),
         );
     }
+    if source.prioritized {
+        set(
+            &mut headers,
+            "x-litellm-request-prioritization-used",
+            "true",
+        );
+    }
     if let Some((applied, sources)) = policy_header_values(&source.policies) {
         set(&mut headers, "x-litellm-applied-policies", &applied);
         set(&mut headers, "x-litellm-policy-sources", &sources);
+    }
+    for (name, value) in &source.extra {
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(value),
+        ) {
+            headers.insert(name, value);
+        }
     }
     if let Some(cost) = &source.response_cost {
         set(
@@ -1343,6 +1518,11 @@ pub(crate) fn success<E: CallEndpoint>(
             &AppError::Internal("the pipeline answered with an invalid status"),
             protocol,
         );
+    };
+    let facts = litellm_app::request_log::ResponseFacts {
+        deployment: response.headers.deployment,
+        fallback: response.headers.fallback,
+        cost: response.headers.response_cost,
     };
     let mut headers = gateway_headers(&response.headers);
     let body = match response.body {
@@ -1381,6 +1561,7 @@ pub(crate) fn success<E: CallEndpoint>(
     let mut out = Response::new(body);
     *out.status_mut() = status;
     *out.headers_mut() = headers;
+    out.extensions_mut().insert(facts);
     out
 }
 

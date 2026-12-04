@@ -160,7 +160,6 @@ async fn audit_actions(w: &World) -> Vec<String> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn platform_channel_is_platform_admin_only() {
     bounded(async {
         let w = World::open("alert_admin_channels").await;
@@ -226,7 +225,6 @@ async fn platform_channel_is_platform_admin_only() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn org_admin_routes_only_own_scope_and_cannot_touch_platform_types() {
     bounded(async {
         let w = World::open("alert_admin_routes").await;
@@ -336,7 +334,6 @@ async fn org_admin_routes_only_own_scope_and_cannot_touch_platform_types() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn route_filters_digests_and_inline_secrets_are_validated() {
     bounded(async {
         let w = World::open("alert_admin_validation").await;
@@ -399,7 +396,6 @@ async fn route_filters_digests_and_inline_secrets_are_validated() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn silence_roundtrip_and_expiry() {
     bounded(async {
         let w = World::open("alert_admin_silences").await;
@@ -482,7 +478,6 @@ async fn silence_roundtrip_and_expiry() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn gated_channels_return_license_required_for_new_config() {
     bounded(async {
         let w = World::open("alert_admin_license").await;
@@ -518,7 +513,6 @@ async fn gated_channels_return_license_required_for_new_config() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn every_write_leaves_an_audit_record_without_secrets() {
     bounded(async {
         let w = World::open("alert_admin_audit").await;
@@ -586,7 +580,6 @@ async fn audit_details(w: &World, action: &str) -> Vec<serde_json::Value> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn channel_test_endpoint_is_redacted_and_rate_limited() {
     bounded(async {
         let w = World::open("alert_admin_channel_test").await;
@@ -669,7 +662,6 @@ async fn channel_test_endpoint_is_redacted_and_rate_limited() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_gated_channel_cannot_be_tested_without_its_license() {
     bounded(async {
         let w = World::open("alert_admin_test_license").await;
@@ -702,7 +694,6 @@ async fn a_gated_channel_cannot_be_tested_without_its_license() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn channel_patch_revalidates_and_is_audited() {
     bounded(async {
         let w = World::open("alert_admin_patch").await;
@@ -768,7 +759,6 @@ async fn channel_patch_revalidates_and_is_audited() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn alert_history_joins_state_and_deliveries_without_bodies() {
     bounded(async {
         let w = World::open("alert_admin_history").await;
@@ -814,7 +804,6 @@ async fn alert_history_joins_state_and_deliveries_without_bodies() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn detector_patch_validates_ranges_and_scopes_org_budget_thresholds() {
     bounded(async {
         let w = World::open("alert_admin_detectors").await;
@@ -922,7 +911,6 @@ async fn detector_patch_validates_ranges_and_scopes_org_budget_thresholds() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn event_email_settings_reset_restores_defaults_and_branding_needs_its_license() {
     bounded(async {
         let w = World::open("alert_admin_email_events").await;
@@ -1039,7 +1027,6 @@ async fn event_email_settings_reset_restores_defaults_and_branding_needs_its_lic
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn secrets_never_appear_in_responses_or_audit_rows() {
     bounded(async {
         let w = World::open("alert_admin_no_secrets").await;

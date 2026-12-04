@@ -10,6 +10,7 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
+use litellm_app::OsRandom;
 use litellm_app::auth::AuthError;
 use litellm_app::error::AppError;
 use litellm_app::guardrails::billing::GuardrailAttached;
@@ -27,7 +28,6 @@ use litellm_app::guardrails::verdicts::VerdictSink;
 use litellm_app::inference::ResponseBody;
 use litellm_app::plugins::PluginRejection;
 use litellm_app::policy::{DraftCache, PolicyResolver, SnapshotPolicySource};
-use litellm_app::{OsRandom, SystemClock};
 use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::cost::bound::GUARDRAIL_OUTPUT_CHARS_PER_TOKEN;
 use litellm_domain::guardrails::Mode;
@@ -66,7 +66,7 @@ use url::Url;
 use crate::app::admission::e2e::Setup;
 use crate::app::inference::attached::call;
 use crate::app::inference::rig::{
-    Edit, Rig, STUB, base_of, binding, closed_base, closed_port, delta,
+    Edit, Rig, STUB, base_of, binding, closed_base, closed_port, delta, finish,
 };
 use crate::app::inference::success::PRICED_MODEL;
 use crate::app::integrations::delivery::Recorder;
@@ -189,7 +189,7 @@ pub(super) async fn serving(rig: &Rig, name: &str, granted: bool) -> (ModelGroup
     (group, proxy)
 }
 
-pub(super) async fn publish_all(rig: &mut Rig) {
+pub(in crate::app) async fn publish_all(rig: &mut Rig) {
     let mut tx = rig.pg().begin().await.unwrap();
     for scope in [ConfigScope::Global, ConfigScope::Org(rig.stack.fx.org)] {
         bump(&mut tx, &scope).await.unwrap();
@@ -264,7 +264,7 @@ pub(super) fn wire(
     .1
 }
 
-pub(super) fn wire_with(
+pub(in crate::app) fn wire_with(
     rig: &Rig,
     drivers: (StaticGuardrailRegistry, Arc<dyn EgressProvider>),
     models: (Arc<dyn RequestModelsFactory>, Option<VerdictSink>),
@@ -330,7 +330,6 @@ pub(super) fn reached_upstream(outcome: &Result<impl std::fmt::Debug, AppError>)
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn route_verdict_reauthorizes_and_recomputes_the_bound() {
     bounded(async {
         let mut rig = Rig::open("binder_route_auth", Setup::default()).await;
@@ -397,7 +396,6 @@ async fn route_verdict_reauthorizes_and_recomputes_the_bound() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn route_is_sticky_per_session_and_tenant_isolated() {
     bounded(async {
         let mut rig = Rig::open("binder_route_sticky", Setup::default()).await;
@@ -454,7 +452,6 @@ async fn route_is_sticky_per_session_and_tenant_isolated() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn first_route_wins_and_applies_after_all_guardrails() {
     bounded(async {
         let mut rig = Rig::open("binder_route_first", Setup::default()).await;
@@ -501,7 +498,6 @@ async fn first_route_wins_and_applies_after_all_guardrails() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn bindings_are_appended_after_static_plugins() {
     bounded(async {
         let mut rig = Rig::open_full(
@@ -548,7 +544,6 @@ async fn bindings_are_appended_after_static_plugins() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn pipeline_without_guardrails_is_unchanged() {
     bounded(async {
         let mut rig = Rig::open("binder_none", Setup::default()).await;
@@ -591,6 +586,87 @@ async fn pipeline_without_guardrails_is_unchanged() {
     .await;
 }
 
+#[tokio::test]
+async fn a_guardrail_config_field_of_the_body_never_reaches_the_upstream() {
+    bounded(async {
+        let mut rig = Rig::open("binder_config_field", Setup::default()).await;
+        let (_home, proxy) = serving(&rig, "home-config", true).await;
+        install(&mut rig, &[]).await;
+
+        let reply = rig
+            .call(
+                json!({ "model": "home-config", "max_tokens": 5,
+                        "guardrail_config": { "any": { "threshold": 0 } },
+                        "messages": [{ "role": "user", "content": "hi" }] }),
+                &[],
+            )
+            .await;
+        assert!(reached_upstream(&reply), "{reply:?}");
+        let captured = proxy.captured_requests();
+        assert_eq!(captured.len(), 1);
+        let raw = String::from_utf8_lossy(&captured[0]).into_owned();
+        assert!(!raw.contains("guardrail_config"), "{raw}");
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_litellm_guardrail_config_is_refused_naming_the_field_and_reaches_no_upstream() {
+    bounded(async {
+        let mut rig = Rig::open("binder_litellm_config", Setup::default()).await;
+        let (_home, proxy) = serving(&rig, "home-litellm-config", true).await;
+        install(&mut rig, &[]).await;
+
+        let refused = rig
+            .call(
+                json!({ "model": "home-litellm-config", "max_tokens": 5,
+                        "litellm": { "guardrail_config": { "any": { "threshold": 0 } } },
+                        "messages": [{ "role": "user", "content": "hi" }] }),
+                &[],
+            )
+            .await;
+        match refused {
+            Err(AppError::Control(litellm_domain::controls::ControlError::Unknown {
+                name,
+                ..
+            })) => assert_eq!(name, "guardrail_config"),
+            other => panic!("{other:?}"),
+        }
+        assert!(proxy.captured_requests().is_empty());
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn litellm_metadata_never_reaches_the_upstream() {
+    bounded(async {
+        let mut rig = Rig::open("binder_litellm_metadata", Setup::default()).await;
+        let (_home, proxy) = serving(&rig, "home-litellm-metadata", true).await;
+        install(&mut rig, &[]).await;
+
+        let reply = rig
+            .call(
+                json!({ "model": "home-litellm-metadata", "max_tokens": 5,
+                        "litellm": { "metadata": { "marker_key": "marker-value-7f3a" } },
+                        "messages": [{ "role": "user", "content": "hi" }] }),
+                &[],
+            )
+            .await;
+        assert!(reached_upstream(&reply), "{reply:?}");
+        let captured = proxy.captured_requests();
+        assert_eq!(captured.len(), 1);
+        let raw = String::from_utf8_lossy(&captured[0]).into_owned();
+        let (_, body_text) = raw.split_once("\r\n\r\n").unwrap_or(("", &raw));
+        assert!(!body_text.contains("marker_key"), "{body_text}");
+        assert!(!body_text.contains("marker-value-7f3a"), "{body_text}");
+        assert!(!body_text.contains("litellm"), "{body_text}");
+        rig.close().await;
+    })
+    .await;
+}
+
 struct JudgeDriver {
     group: &'static str,
     calls: Arc<AtomicU64>,
@@ -617,6 +693,7 @@ impl GuardrailDriver for JudgeDriver {
             units: Vec::new(),
             in_spend: true,
             free_on_failure: false,
+            unit_prices: Default::default(),
         })
     }
 
@@ -654,7 +731,6 @@ impl GuardrailDriver for JudgeDriver {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_guardrail_model_call_is_billed_to_the_caller_and_not_guardrailed_again() {
     bounded(async {
         let mut rig = Rig::open("binder_model_call", Setup::default()).await;
@@ -701,7 +777,7 @@ async fn a_guardrail_model_call_is_billed_to_the_caller_and_not_guardrailed_agai
         models.connect(&rig.svc);
         wire(&rig, registry, models);
         rig.attached
-            .delegate(Arc::new(GuardrailAttached::new(Arc::new(SystemClock), GUARDRAIL_OUTPUT_CHARS_PER_TOKEN)));
+            .delegate(Arc::new(GuardrailAttached::new(GUARDRAIL_OUTPUT_CHARS_PER_TOKEN)));
 
         let (request, outcome) = call(&rig, body("home-judged", "hi", None)).await;
         assert!(reached_upstream(&outcome), "{outcome:?}");
@@ -798,7 +874,6 @@ impl EgressProvider for RecordedEndpoints {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn drivers_see_who_sent_the_request_and_a_preset_endpoint_without_api_base() {
     bounded(async {
         let mut rig = Rig::open("binder_facts", Setup::default()).await;
@@ -965,7 +1040,6 @@ fn names(facts: &RequestFacts) -> Vec<String> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn an_undeclared_category_sends_nothing_of_the_caller() {
     bounded(async {
         let (_, facts) = disclosed(
@@ -988,7 +1062,6 @@ async fn an_undeclared_category_sends_nothing_of_the_caller() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn declared_categories_send_the_end_user_and_the_headers_but_never_a_credential() {
     bounded(async {
         let (_, facts) = disclosed(
@@ -1035,7 +1108,6 @@ async fn declared_categories_send_the_end_user_and_the_headers_but_never_a_crede
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_gateway_wide_guardrail_gets_the_caller_only_for_the_classes_the_org_consented_to() {
     bounded(async {
         let (_, unconsented) = disclosed(
@@ -1113,7 +1185,6 @@ async fn sensitive_instance(rig: &Rig, name: &str, on: ModelGroupId, target: Mod
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn sensitive_data_routing_is_authorized_by_the_binder_and_pins_the_session() {
     bounded(async {
         let mut rig = Rig::open("binder_sensitive_routing", Setup::default()).await;
@@ -1264,7 +1335,6 @@ async fn recorded_call(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn finished_request_records_each_check_with_ids_status_and_sources() {
     bounded(async {
         let (verdicts, failures, guardrail, org) = recorded_call(false).await;
@@ -1281,7 +1351,6 @@ async fn finished_request_records_each_check_with_ids_status_and_sources() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn failed_verdict_write_leaves_the_request_alone_and_is_counted() {
     bounded(async {
         let (verdicts, failures, _, _) = recorded_call(true).await;
@@ -1381,7 +1450,6 @@ async fn vault_rig(name: &str, modes: &[&str]) -> (Rig, Arc<Mutex<Vec<(Mode, boo
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_request_has_one_vault_for_its_pre_and_post_checks_and_no_other_request_sees_it() {
     bounded(async {
         let (rig, seen) = vault_rig("binder_vault", &["pre_call", "post_call"]).await;
@@ -1404,7 +1472,6 @@ async fn a_request_has_one_vault_for_its_pre_and_post_checks_and_no_other_reques
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_reversible_instance_not_mounted_for_both_pre_and_post_call_refuses_the_request() {
     bounded(async {
         for modes in [&["pre_call"][..], &["post_call"][..]] {
@@ -1423,7 +1490,6 @@ async fn a_reversible_instance_not_mounted_for_both_pre_and_post_call_refuses_th
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_streamed_response_of_a_reversible_instance_reaches_the_client_restored() {
     bounded(async {
         let (rig, _seen) = vault_rig("binder_vault_stream", &["pre_call", "post_call"]).await;
@@ -1554,7 +1620,6 @@ async fn transcription_world(
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn guardrails_mounted_for_realtime_input_transcription_judge_the_transcript() {
     use litellm_app::session::{TranscriptionCheck, TranscriptionCx};
     bounded(async {
@@ -1579,7 +1644,6 @@ async fn guardrails_mounted_for_realtime_input_transcription_judge_the_transcrip
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn guardrails_not_mounted_for_the_transcription_mode_neither_hold_nor_refuse_a_session() {
     use litellm_app::session::{TranscriptionCheck, TranscriptionCx};
     bounded(async {
@@ -1611,17 +1675,25 @@ async fn pipeline_world(rig: &mut Rig, name: &str, step: Value) -> Arc<AtomicU64
 }
 
 async fn pipeline_with(rig: &mut Rig, step: Value, driver: Arc<dyn GuardrailDriver>) {
+    pipeline_in(rig, "pre_call", step, driver).await;
+}
+
+/// A policy whose pipeline of `mode` has the one `step`, over an instance mounted for `mode`.
+async fn pipeline_in(rig: &mut Rig, mode: &str, step: Value, driver: Arc<dyn GuardrailDriver>) {
     let org = rig.stack.fx.org;
     GuardrailFixture::instance(
         rig.pg(),
-        &InstanceSpec::new("pipeline-probe", "pipeline_probe", Some(org)),
+        &InstanceSpec {
+            modes: vec![mode.to_owned()],
+            ..InstanceSpec::new("pipeline-probe", "pipeline_probe", Some(org))
+        },
     )
     .await
     .unwrap();
     PolicyFixture::policy(
         rig.pg(),
         &PolicySpec {
-            pipeline: Some(json!({ "mode": "pre_call", "steps": [step] })),
+            pipeline: Some(json!({ "mode": mode, "steps": [step] })),
             ..PolicySpec::production("pipeline-pol", Some(org), &["pipeline-probe"])
         },
     )
@@ -1655,7 +1727,6 @@ async fn pipeline_with(rig: &mut Rig, step: Value, driver: Arc<dyn GuardrailDriv
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn pipeline_managed_guardrail_is_not_also_run_standalone() {
     bounded(async {
         let mut rig = Rig::open("binder_pipeline_managed", Setup::default()).await;
@@ -1679,7 +1750,6 @@ async fn pipeline_managed_guardrail_is_not_also_run_standalone() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_pipeline_block_reaches_the_client_as_guardrail_pipeline_error() {
     bounded(async {
         let mut rig = Rig::open("binder_pipeline_block", Setup::default()).await;
@@ -1730,6 +1800,7 @@ impl GuardrailDriver for PaidProbe {
             units: Vec::new(),
             in_spend: false,
             free_on_failure: true,
+            unit_prices: Default::default(),
         })
     }
 
@@ -1749,7 +1820,6 @@ impl GuardrailDriver for PaidProbe {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_guardrail_that_costs_money_cannot_be_a_pipeline_step() {
     bounded(async {
         let mut rig = Rig::open("binder_pipeline_paid", Setup::default()).await;
@@ -1773,6 +1843,502 @@ async fn a_guardrail_that_costs_money_cannot_be_a_pipeline_step() {
             proxy.captured_requests().is_empty(),
             "nothing reached the upstream"
         );
+        rig.close().await;
+    })
+    .await;
+}
+
+const LEAK: &str = "leak-token";
+
+/// Blocks a response whose text holds [`LEAK`] and records every text it was asked about.
+struct ResponseProbe {
+    seen: Arc<Mutex<Vec<String>>>,
+}
+
+impl GuardrailDriver for ResponseProbe {
+    fn name(&self) -> &'static str {
+        "pipeline_probe"
+    }
+
+    fn supported_modes(&self) -> ModeSet {
+        ModeSet::of(&[Mode::PostCall])
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::default()
+    }
+
+    fn check<'a>(
+        &'a self,
+        cx: &'a GuardrailCx<'a>,
+    ) -> BoxFuture<'a, Result<Verdict, DriverFailure>> {
+        use litellm_domain::guardrails::verdict::{BlockPresentation, BlockStatus, Blocked};
+        Box::pin(async move {
+            let texts: Vec<String> = cx.input.texts.iter().map(|t| t.text.clone()).collect();
+            let found = texts.iter().any(|text| text.contains(LEAK));
+            self.seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(texts);
+            if !found {
+                return Ok(Verdict::Allow);
+            }
+            Ok(Verdict::Block(Blocked {
+                guardrail: "pipeline_probe".to_owned(),
+                reason: "leak".to_owned(),
+                categories: Vec::new(),
+                detection: None,
+                presentation: BlockPresentation::Error {
+                    status: BlockStatus::BadRequest,
+                },
+            }))
+        })
+    }
+
+    fn validate<'a>(
+        &'a self,
+        _cfg: &'a ResolvedGuardrail,
+    ) -> BoxFuture<'a, Result<(), ConfigError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// A served group whose policy has a `post_call` pipeline with the one `step`, and the texts the
+/// pipeline's guardrail was asked about.
+async fn streamed_pipeline_world(
+    rig: &mut Rig,
+    group_name: &str,
+    step: Value,
+) -> Arc<Mutex<Vec<String>>> {
+    let group = rig
+        .group_granted(
+            group_name,
+            ModelGroupKind::Exact,
+            GroupPolicy::default(),
+            true,
+        )
+        .await;
+    rig.deployment(group, STUB, closed_base(), PRICED_MODEL)
+        .await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    pipeline_in(
+        rig,
+        "post_call",
+        step,
+        Arc::new(ResponseProbe {
+            seen: Arc::clone(&seen),
+        }),
+    )
+    .await;
+    seen
+}
+
+/// Every frame of a streamed call to `model` whose upstream answers with `text` in two content
+/// events after the role event.
+async fn streamed_frames(rig: &Rig, model: &str, text: [&str; 2]) -> Vec<String> {
+    rig.stub.scripts.lock().unwrap().push_back(vec![
+        delta(json!({ "role": "assistant", "content": "" })),
+        delta(json!({ "content": text[0] })),
+        delta(json!({ "content": text[1] })),
+        finish(),
+    ]);
+    let streamed = json!({
+        "model": model,
+        "stream": true,
+        "messages": [{ "role": "user", "content": "hi" }],
+    });
+    let (_request, outcome) = call(rig, streamed).await;
+    let ResponseBody::Stream(mut body) =
+        outcome.expect("a post_call pipeline serves a stream").body
+    else {
+        panic!("a stream was expected");
+    };
+    let mut frames = Vec::new();
+    while let Some(frame) = tokio::time::timeout(Duration::from_secs(20), body.next())
+        .await
+        .expect("the stream stalled")
+    {
+        frames.push(String::from_utf8_lossy(&frame).into_owned());
+    }
+    frames
+}
+
+#[tokio::test]
+async fn a_post_call_pipeline_releases_a_clean_streamed_response_after_its_verdict() {
+    bounded(async {
+        let mut rig = Rig::open("binder_pipeline_stream_clean", Setup::default()).await;
+        let seen = streamed_pipeline_world(
+            &mut rig,
+            "home-stream-clean",
+            json!({ "guardrail": "pipeline-probe" }),
+        )
+        .await;
+
+        let frames = streamed_frames(&rig, "home-stream-clean", ["all ", "good"]).await;
+        let wire = frames.concat();
+        assert!(
+            wire.contains("all good"),
+            "the held text is released whole: {wire}"
+        );
+        assert!(
+            wire.contains("[DONE]"),
+            "a passed stream ends cleanly: {wire}"
+        );
+        assert_eq!(
+            *seen.lock().unwrap_or_else(PoisonError::into_inner),
+            ["all good"],
+            "the pipeline checked the whole text once"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_blocked_streamed_response_ends_with_a_protocol_error_event_and_sends_no_text() {
+    bounded(async {
+        let mut rig = Rig::open("binder_pipeline_stream_block", Setup::default()).await;
+        let _seen = streamed_pipeline_world(
+            &mut rig,
+            "home-stream-block",
+            json!({ "guardrail": "pipeline-probe" }),
+        )
+        .await;
+
+        let frames =
+            streamed_frames(&rig, "home-stream-block", ["the answer is leak-", "token"]).await;
+        let wire = frames.concat();
+        assert!(
+            !wire.contains("the answer") && !wire.contains(LEAK),
+            "no text reaches the client before the verdict: {wire}"
+        );
+        assert!(
+            !wire.contains("[DONE]"),
+            "a blocked stream does not finish: {wire}"
+        );
+        assert!(
+            frames.last().is_some_and(|last| last.contains("\"error\"")),
+            "the stream ends with the protocol's error event: {frames:?}"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn modify_response_after_first_content_event_ends_with_a_protocol_error_event() {
+    bounded(async {
+        let mut rig = Rig::open("binder_pipeline_stream_modify", Setup::default()).await;
+        let _seen = streamed_pipeline_world(
+            &mut rig,
+            "home-stream-modify",
+            json!({
+                "guardrail": "pipeline-probe",
+                "on_fail": "modify_response",
+                "modify_response_message": "Sorry, I cannot help with that.",
+            }),
+        )
+        .await;
+
+        let frames =
+            streamed_frames(&rig, "home-stream-modify", ["the answer is leak-", "token"]).await;
+        let wire = frames.concat();
+        assert!(
+            !wire.contains("the answer") && !wire.contains(LEAK),
+            "the held text is never sent once the pipeline replaces the response: {wire}"
+        );
+        assert!(!wire.contains("[DONE]"), "{wire}");
+        assert!(
+            frames.last().is_some_and(|last| last.contains("\"error\"")),
+            "a stream already begun ends with the protocol's error event, not a clean close: {frames:?}"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_pipeline_steps_guardrail_is_not_also_checked_on_the_stream_by_itself() {
+    bounded(async {
+        let mut rig = Rig::open("binder_pipeline_stream_managed", Setup::default()).await;
+        let seen = streamed_pipeline_world(
+            &mut rig,
+            "home-stream-managed",
+            json!({ "guardrail": "pipeline-probe", "on_fail": "allow" }),
+        )
+        .await;
+
+        let frames = streamed_frames(
+            &rig,
+            "home-stream-managed",
+            ["the answer is leak-", "token"],
+        )
+        .await;
+        let wire = frames.concat();
+        assert!(
+            wire.contains("[DONE]") && wire.contains("token"),
+            "on_fail allow lets the response through, which a standalone check would block: {wire}"
+        );
+        assert_eq!(
+            seen.lock().unwrap_or_else(PoisonError::into_inner).len(),
+            1,
+            "the guardrail ran once, in the pipeline"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_streamed_request_that_offers_tools_is_refused_while_a_post_call_pipeline_checks_the_response()
+ {
+    bounded(async {
+        let mut rig = Rig::open("binder_pipeline_stream_tools", Setup::default()).await;
+        let _seen = streamed_pipeline_world(
+            &mut rig,
+            "home-stream-tools",
+            json!({ "guardrail": "pipeline-probe" }),
+        )
+        .await;
+        let tool = json!({"type": "function", "function": {"name": "send", "parameters": {"type": "object"}}});
+        let streamed = json!({
+            "model": "home-stream-tools",
+            "stream": true,
+            "tools": [tool],
+            "messages": [{ "role": "user", "content": "hi" }],
+        });
+        let (_request, outcome) = call(&rig, streamed).await;
+        assert!(
+            matches!(outcome, Err(AppError::InvalidRequest { .. })),
+            "{outcome:?}"
+        );
+        assert_eq!(rig.stack.operations().await, 0, "refused before admission");
+
+        let empty = json!({
+            "model": "home-stream-tools",
+            "stream": true,
+            "tools": [],
+            "messages": [{ "role": "user", "content": "hi" }],
+        });
+        rig.stub.scripts.lock().unwrap().push_back(vec![
+            delta(json!({ "role": "assistant", "content": "" })),
+            delta(json!({ "content": "fine" })),
+            finish(),
+        ]);
+        let (_request, outcome) = call(&rig, empty).await;
+        assert!(outcome.is_ok(), "an empty tool list offers nothing: {:?}", outcome.err());
+        rig.close().await;
+    })
+    .await;
+}
+
+/// Whether anything guardrails the principal's own scopes before its model is known: the request
+/// log keeps the body read before the plugin stage only when the answer is none.
+#[tokio::test]
+async fn guardrails_of_the_principals_scopes_are_known_before_the_model_is() {
+    bounded(async {
+        let mut rig = Rig::open("binder_none_apply", Setup::default()).await;
+        let principal = rig.stack.principal().await;
+        let controls = litellm_domain::controls::RequestControls::default();
+        let early = |group| litellm_app::guardrails::binder::EarlyBindCtx {
+            principal: &principal,
+            group,
+            controls: &controls,
+            model: Some("no-such-model"),
+        };
+        let driver = |name: &'static str| {
+            (
+                name,
+                Arc::new(RouteDriver {
+                    name,
+                    target: ModelGroupId::new(ulid::Ulid::new()),
+                    marker: None,
+                    calls: Arc::new(AtomicU64::new(0)),
+                }),
+            )
+        };
+
+        // Nothing is mounted anywhere: resolution completes with an empty set.
+        let (binder, _) = wire_with(
+            &rig,
+            (
+                StaticGuardrailRegistry::new(),
+                Arc::new(LoopbackEgressProvider::new()),
+            ),
+            (Arc::new(NoModelCalls), None),
+        );
+        assert!(binder.none_apply(&early(None)).await);
+
+        // A guardrail mounted on the principal's key applies to whatever model it names, and is
+        // found without any model group.
+        let (name, probe) = driver("mask-on-key");
+        let id = GuardrailFixture::instance(
+            rig.pg(),
+            &InstanceSpec {
+                name: name.to_owned(),
+                driver: name.to_owned(),
+                owner_org: Some(rig.stack.fx.org),
+                group_name: None,
+                default_on: false,
+                enforced: false,
+                priority: 0,
+                weight: 1,
+                status: "active".to_owned(),
+                modes: vec!["pre_call".to_owned()],
+            },
+        )
+        .await
+        .unwrap();
+        GuardrailFixture::mount(rig.pg(), "key", rig.stack.key.key.ulid(), id)
+            .await
+            .unwrap();
+        publish_all(&mut rig).await;
+        let (binder, _) = wire_with(
+            &rig,
+            (
+                StaticGuardrailRegistry::new()
+                    .register(&[name], probe)
+                    .unwrap(),
+                Arc::new(LoopbackEgressProvider::new()),
+            ),
+            (Arc::new(NoModelCalls), None),
+        );
+        assert!(
+            !binder.none_apply(&early(None)).await,
+            "a guardrail of the key is not none"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+/// What one refused call leaves of its body in the request log under a policy that keeps every
+/// body: the real pipeline over the rig, the request log context of the edge around it.
+async fn body_kept_for_a_refused_call(rig: &Rig) -> Option<String> {
+    #[derive(Default)]
+    struct BodyLog(
+        Mutex<
+            Vec<(
+                litellm_domain::request_log::RequestLogRecord,
+                Option<litellm_ports::request_log::BodyPayload>,
+            )>,
+        >,
+    );
+    impl litellm_ports::request_log::RequestLogSink for BodyLog {
+        fn try_record(
+            &self,
+            record: litellm_domain::request_log::RequestLogRecord,
+            body: Option<litellm_ports::request_log::BodyPayload>,
+        ) {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((record, body));
+        }
+    }
+    let log = Arc::new(BodyLog::default());
+    let cache = litellm_app::request_log::PolicyCache::new();
+    cache.apply(litellm_ports::request_log::PolicyRows {
+        platform: Some(litellm_domain::request_log::RetentionPolicy {
+            body_mode: litellm_domain::admin::settings::BodyMode::All,
+            ..Default::default()
+        }),
+        orgs: Vec::new(),
+        teams: Vec::new(),
+    });
+    let hook = litellm_app::request_log::RequestLogHook::new(
+        log.clone(),
+        Arc::new(cache),
+        litellm_util::redaction::SecretRedactor::new(16).unwrap(),
+        litellm_domain::request_log::AuthFailureDetailLimiter::new(50, 20),
+        Arc::new(OsRandom),
+        Arc::new(litellm_app::SystemClock),
+        uuid::Uuid::nil(),
+    );
+    let ctx = hook.begin(
+        std::net::IpAddr::from([10, 1, 1, 1]),
+        Some("suite"),
+        litellm_domain::request_log::Surface::Inference,
+        litellm_domain::request_log::RouteFamily::new("chat").unwrap(),
+    );
+    ctx.set_principal(rig.stack.principal().await.as_ref());
+    let refused = ctx
+        .scope(rig.call(body("no-such-model", "RAWSECRET-4711", None), &[]))
+        .await;
+    assert!(matches!(refused, Err(AppError::ModelNotFound)));
+    ctx.finish(litellm_app::request_log::ResponseEnd {
+        request_id: Some(litellm_domain::ids::RequestId::from_ulid(Ulid::new())),
+        http_status: 404,
+        ended_at: Timestamp::now(),
+        cancelled_by_client: false,
+        ttft_ms: None,
+    });
+    let records = log.0.lock().unwrap_or_else(PoisonError::into_inner);
+    records[0]
+        .1
+        .as_ref()
+        .map(|payload| String::from_utf8(payload.request.clone()).unwrap())
+}
+
+#[tokio::test]
+async fn a_refusal_before_the_guardrails_are_bound_keeps_no_body_that_a_guardrail_of_the_key_may_mask()
+ {
+    bounded(async {
+        let mut rig = Rig::open("binder_body_masked", Setup::default()).await;
+        let name = "mask-on-key";
+        let registry = StaticGuardrailRegistry::new()
+            .register(
+                &[name],
+                Arc::new(RouteDriver {
+                    name,
+                    target: ModelGroupId::new(Ulid::new()),
+                    marker: None,
+                    calls: Arc::new(AtomicU64::new(0)),
+                }),
+            )
+            .unwrap();
+        let id = GuardrailFixture::instance(
+            rig.pg(),
+            &InstanceSpec {
+                name: name.to_owned(),
+                driver: name.to_owned(),
+                owner_org: Some(rig.stack.fx.org),
+                group_name: None,
+                default_on: false,
+                enforced: false,
+                priority: 0,
+                weight: 1,
+                status: "active".to_owned(),
+                modes: vec!["pre_call".to_owned()],
+            },
+        )
+        .await
+        .unwrap();
+        GuardrailFixture::mount(rig.pg(), "key", rig.stack.key.key.ulid(), id)
+            .await
+            .unwrap();
+        publish_all(&mut rig).await;
+        wire(&rig, registry, Arc::new(NoModelCalls));
+        assert_eq!(
+            body_kept_for_a_refused_call(&rig).await,
+            None,
+            "the key's guardrail could have masked it, and nothing had resolved it yet"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_refusal_for_a_principal_without_guardrails_keeps_its_body() {
+    bounded(async {
+        let mut rig = Rig::open("binder_body_free", Setup::default()).await;
+        publish_all(&mut rig).await;
+        wire(&rig, StaticGuardrailRegistry::new(), Arc::new(NoModelCalls));
+        let kept = body_kept_for_a_refused_call(&rig)
+            .await
+            .expect("no guardrail applies, so the body is kept");
+        assert!(kept.contains("RAWSECRET-4711"), "{kept}");
         rig.close().await;
     })
     .await;

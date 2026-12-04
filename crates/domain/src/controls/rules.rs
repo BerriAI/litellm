@@ -9,6 +9,9 @@ pub enum Capability {
     DeploymentPin,
     ByokRequest,
     RedactionOptOut,
+    TransformDebug,
+
+    SemanticFilterOptOut,
 }
 
 persisted_names!(Capability, name, {
@@ -16,6 +19,9 @@ persisted_names!(Capability, name, {
     DeploymentPin => "deployment_pin",
     ByokRequest => "byok_request",
     RedactionOptOut => "redaction_opt_out",
+    TransformDebug => "transform_debug",
+
+    SemanticFilterOptOut => "semantic_filter_opt_out",
 });
 
 /// A switch in the target model group's `RoutingPolicy` that a `GroupOpt` control needs.
@@ -119,6 +125,7 @@ pub enum ControlField {
     AgentId,
     SemanticFilter,
     SemanticFilterTools,
+    SemanticFilterOptOut,
 }
 
 /// One row of the static table: dotted path in the `litellm` object, rule, header form.
@@ -129,7 +136,7 @@ struct Row(
 );
 
 impl ControlField {
-    pub const ALL: [ControlField; 47] = [
+    pub const ALL: [ControlField; 48] = [
         ControlField::Fallbacks,
         ControlField::ContextWindowFallbacks,
         ControlField::ContentPolicyFallbacks,
@@ -177,6 +184,7 @@ impl ControlField {
         ControlField::AgentId,
         ControlField::SemanticFilter,
         ControlField::SemanticFilterTools,
+        ControlField::SemanticFilterOptOut,
     ];
 
     fn row(self) -> Row {
@@ -294,6 +302,11 @@ impl ControlField {
                 Open,
                 Some(("semantic-filter-tools", List)),
             ),
+            ControlField::SemanticFilterOptOut => Row(
+                "x-litellm-semantic-filter",
+                ControlRule::Capability(C::SemanticFilterOptOut),
+                None,
+            ),
         }
     }
 
@@ -301,6 +314,19 @@ impl ControlField {
     /// the name every `ControlError` reports.
     pub fn path(self) -> &'static str {
         self.row().0
+    }
+
+    /// The name a key's `allowed_cache_controls` list uses for this control (the legacy spelling
+    /// of the `cache` request field, A.3.3 `cache_control_check`); `None` for a control that is
+    /// not a cache control.
+    pub fn cache_control_name(self) -> Option<&'static str> {
+        match self {
+            ControlField::CacheNoCache => Some("no-cache"),
+            ControlField::CacheNoStore => Some("no-store"),
+            ControlField::CacheTtl => Some("ttl"),
+            ControlField::CacheMaxAge => Some("s-maxage"),
+            _ => None,
+        }
     }
 
     /// The first field at `path`; for `logging.redact` that is the `Narrow` one.

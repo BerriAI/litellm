@@ -23,6 +23,7 @@ use litellm_domain::guardrails::input::{
 use litellm_domain::guardrails::mounts::{
     FrozenGuardrailSet, MountSource, RequestGuardrailFields, ResolveOptions, TeamGuardrailFlags,
 };
+use litellm_domain::guardrails::price_override;
 use litellm_domain::guardrails::stream::StreamPolicy;
 use litellm_domain::guardrails::verdict::Verdict;
 use litellm_domain::ids::{GuardrailId, ModelGroupId, OrgId, RequestId};
@@ -32,6 +33,7 @@ use litellm_ports::guardrail::{
     GuardrailVerdict, MAX_TOKEN_CHARS, Metering, ModelCallError, ModelCallReply, ModelCallRequest,
     ModelCaller, PiiVault, PolicyFacts, ResolveCtx, ResolvedGuardrail, RoutePins,
 };
+use litellm_ports::plugin::Plugin;
 use litellm_ports::provider::Protocol;
 use serde_json::{Map, Value};
 use url::Url;
@@ -41,14 +43,16 @@ use super::resolver::{
     AppliedPolicy, Disclosure, GuardrailBindError, GuardrailResolver, ResolveRequest, ResolveStage,
     ResolvedGuardrails,
 };
+use super::retrieval::{Retrieval, RetrievalBackend};
 use super::runner::{GuardrailInstance, GuardrailRunner, RequestModels, RunCtx};
 use super::stream::{
     AbortCause, StageSpec, StreamAbort, StreamGuard, StreamGuardConfig, StreamLimits,
+    StreamRecording,
 };
 use super::verdicts::{VerdictRecorder, VerdictSink};
 use crate::auth::Principal;
 use crate::error::AppError;
-use crate::plugins::{PluginBinding, PluginMode};
+use crate::plugins::{PluginBinding, PluginMode, principal_summary};
 use crate::policy::pipeline::{PipelineExecutor, PipelinePlugin};
 use crate::session::{TranscriptionCheck, TranscriptionCx};
 use tokio_util::sync::CancellationToken;
@@ -66,6 +70,15 @@ pub struct CallerFacts<'a> {
 
 /// What the binder needs of one request. The guardrail fields of the body are in
 /// `controls.guardrails`.
+/// What is known of a request before its model group is settled.
+pub struct EarlyBindCtx<'a> {
+    pub principal: &'a Principal,
+    pub group: Option<ModelGroupId>,
+    pub controls: &'a RequestControls,
+    /// The model name the client asked for.
+    pub model: Option<&'a str>,
+}
+
 pub struct BindCtx<'a> {
     pub caller: CallerFacts<'a>,
     pub request_id: RequestId,
@@ -117,7 +130,20 @@ pub struct BoundGuardrails {
     pinned: Option<ModelGroupId>,
     session: Option<SessionPin>,
     stream: Mutex<Option<StreamGuard>>,
+    /// The ids of the `post_call` pipelines the stream guard runs over the buffered response.
+    buffered: BTreeSet<String>,
     recorder: Option<VerdictRecorder>,
+}
+
+/// The sources a bound guardrail was mounted from.
+fn mount_sources(bound: &Bound) -> Vec<MountSource> {
+    bound
+        .plugin
+        .set()
+        .members()
+        .iter()
+        .flat_map(|member| member.sources.iter().copied())
+        .collect()
 }
 
 fn closed() -> AppError {
@@ -138,6 +164,11 @@ impl Drop for BoundGuardrails {
 }
 
 impl BoundGuardrails {
+    /// Whether any guardrail is bound for the request.
+    pub fn is_bound(&self) -> bool {
+        !self.plugins.is_empty()
+    }
+
     pub fn none() -> BoundGuardrails {
         BoundGuardrails {
             bindings: Vec::new(),
@@ -147,6 +178,7 @@ impl BoundGuardrails {
             pinned: None,
             session: None,
             stream: Mutex::new(None),
+            buffered: BTreeSet::new(),
             recorder: None,
         }
     }
@@ -159,37 +191,12 @@ impl BoundGuardrails {
         self.plugins
             .iter()
             .flat_map(|bound| {
-                let sources = bound
-                    .plugin
-                    .set()
-                    .members()
-                    .iter()
-                    .flat_map(|member| member.sources.iter().copied())
-                    .collect::<Vec<_>>();
+                let sources = mount_sources(bound);
                 bound
                     .plugin
                     .recorded()
                     .into_iter()
-                    .map(move |(mode, result)| GuardrailVerdict {
-                        request: recorder.request,
-                        guardrail: result.guardrail,
-                        mode,
-                        status: result.status,
-                        took_ms: u64::try_from(result.took.as_millis()).unwrap_or(u64::MAX),
-                        units: result
-                            .units
-                            .iter()
-                            .map(|(unit, count)| (unit.as_str().to_owned(), *count))
-                            .collect(),
-                        sources: sources.clone(),
-                        score: result
-                            .detection
-                            .as_ref()
-                            .and_then(|detection| detection.score)
-                            .map(|score| f64::from(score.get())),
-                        org: recorder.org,
-                        team: recorder.team,
-                    })
+                    .map(move |(mode, result)| recorder.verdict(mode, &result, sources.clone()))
             })
             .collect()
     }
@@ -201,6 +208,18 @@ impl BoundGuardrails {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()
+    }
+
+    /// Whether the stream guard holds the response of a stream until the plugin `plugin_id`, a
+    /// `post_call` pipeline, has checked all of it, so the stream cannot skip the plugin.
+    pub fn buffers_response_for(&self, plugin_id: &str) -> bool {
+        self.buffered.contains(plugin_id)
+    }
+
+    /// Whether a `post_call` pipeline holds the response of this stream. Such a pipeline reads the
+    /// text of the response only, so a request that offers the model tools cannot be streamed.
+    pub fn buffers_any_response(&self) -> bool {
+        !self.buffered.is_empty()
     }
 
     /// The error a stream the guard stopped ends with. A stop no guardrail's check caused, or one
@@ -314,6 +333,14 @@ pub trait GuardrailBinder: Send + Sync {
         &'a self,
         ctx: &'a BindCtx<'a>,
     ) -> BoxFuture<'a, Result<BoundGuardrails, GuardrailBindError>>;
+
+    /// Whether resolution of the guardrails of a request completes with nothing to run, for the
+    /// scopes known before the request is routed: the principal's own (global, organization, team,
+    /// project, key, policies, what the request names) and the model group when there is one. A
+    /// resolution that fails or cannot be done answers `false`: unknown is not "none".
+    fn none_apply<'a>(&'a self, _ctx: &'a EarlyBindCtx<'a>) -> BoxFuture<'a, bool> {
+        Box::pin(std::future::ready(false))
+    }
 }
 
 /// The binder of a request that has no guardrails (static pipelines, tests of other features).
@@ -327,6 +354,10 @@ impl GuardrailBinder for NoGuardrails {
     ) -> BoxFuture<'a, Result<BoundGuardrails, GuardrailBindError>> {
         Box::pin(std::future::ready(Ok(BoundGuardrails::none())))
     }
+
+    fn none_apply<'a>(&'a self, _ctx: &'a EarlyBindCtx<'a>) -> BoxFuture<'a, bool> {
+        Box::pin(std::future::ready(true))
+    }
 }
 
 pub struct SnapshotGuardrailBinder {
@@ -338,6 +369,7 @@ pub struct SnapshotGuardrailBinder {
     stream_limits: StreamLimits,
     pub(super) default_timeout: Duration,
     verdicts: Option<VerdictSink>,
+    retrieval: Option<Arc<RetrievalBackend>>,
 }
 
 impl SnapshotGuardrailBinder {
@@ -358,7 +390,14 @@ impl SnapshotGuardrailBinder {
             stream_limits,
             default_timeout: FailurePolicy::default().timeout(),
             verdicts: None,
+            retrieval: None,
         }
+    }
+
+    /// Lets the instances whose driver adds a retrieve tool serve it on `backend`.
+    pub fn with_retrieval(mut self, backend: Arc<RetrievalBackend>) -> SnapshotGuardrailBinder {
+        self.retrieval = Some(backend);
+        self
     }
 
     /// Records what the guardrail checks of each request ended with, after the request is done.
@@ -391,18 +430,27 @@ impl SnapshotGuardrailBinder {
                 may_test: may_test_policies(ctx.principal),
             },
         };
+        let (team, opts) = self.controls_of(ctx.principal);
         self.resolver
             .resolve(&ResolveRequest {
                 ctx: &facts,
                 stage: ResolveStage::PreCall,
-                team: TeamGuardrailFlags {
-                    allow_request_modification: false,
-                },
-                opts: ResolveOptions::default(),
+                team,
+                opts,
                 fields: ctx.controls.guardrails.fields,
                 requested: &ctx.controls.guardrails.requested,
             })
             .await
+    }
+
+    /// What the management plane says about the principal's team and key: whether a request may
+    /// carry guardrail fields, and the global guardrails they opted out of.
+    fn controls_of(&self, principal: &Principal) -> (TeamGuardrailFlags, ResolveOptions) {
+        self.resolver.controls(
+            principal.org,
+            principal.team,
+            principal.key_admission.disable_global_guardrails,
+        )
     }
 
     async fn pinned(&self, session: Option<&SessionPin>) -> Option<ModelGroupId> {
@@ -432,7 +480,15 @@ fn may_test_policies(principal: &Principal) -> bool {
     ) == Decision::Allow
 }
 
-pub(super) fn params_of(row: &GuardrailConfigRow, overrides: Option<&Map<String, Value>>) -> Value {
+/// Whether the fees of an instance count toward spend: its own `in_spend` column, then the
+/// `in_spend` parameter, then the driver's default.
+pub(super) fn effective_in_spend(row: &GuardrailConfigRow, params: &Value, default: bool) -> bool {
+    row.in_spend
+        .or_else(|| params.get("in_spend").and_then(Value::as_bool))
+        .unwrap_or(default)
+}
+
+pub(crate) fn params_of(row: &GuardrailConfigRow, overrides: Option<&Map<String, Value>>) -> Value {
     let mut params = match &row.params {
         Value::Object(params) => params.clone(),
         _ => Map::new(),
@@ -444,6 +500,7 @@ pub(super) fn params_of(row: &GuardrailConfigRow, overrides: Option<&Map<String,
                 .map(|(key, value)| (key.clone(), value.clone())),
         );
     }
+    params.remove("price_override");
     Value::Object(params)
 }
 
@@ -525,7 +582,7 @@ fn sticky_of(params: &Value) -> bool {
         .unwrap_or(true)
 }
 
-pub(super) fn instance_of(
+pub(crate) fn instance_of(
     row: &GuardrailConfigRow,
     params: Value,
     (models, request, vault): (RequestModels, RequestFacts, PiiVault),
@@ -533,6 +590,8 @@ pub(super) fn instance_of(
 ) -> Result<GuardrailInstance, GuardrailBindError> {
     let invalid = |_| GuardrailBindError::InvalidInstance { guardrail: row.id };
     let scan = ScanScope::from_params(&params).map_err(invalid)?;
+    price_override(&row.params)
+        .map_err(|_| GuardrailBindError::InvalidInstance { guardrail: row.id })?;
     Ok(GuardrailInstance {
         scope: row
             .owner_org
@@ -611,7 +670,7 @@ impl SnapshotGuardrailBinder {
             .get(&id)
             .ok_or(GuardrailBindError::InvalidInstance { guardrail: id })?;
         let modes: BTreeSet<Mode> = row.modes.iter().copied().collect();
-        if !REQUEST_PATH_MODES.iter().any(|mode| modes.contains(mode)) {
+        if row.logging_only || !REQUEST_PATH_MODES.iter().any(|mode| modes.contains(mode)) {
             return Ok(None);
         }
         let member = resolved
@@ -623,7 +682,6 @@ impl SnapshotGuardrailBinder {
             .ok_or(GuardrailBindError::InvalidInstance { guardrail: id })?;
         let params = params_of(row, resolved.overrides.get(&id));
         let sticky = sticky_of(&params);
-        let in_spend = params.get("in_spend").and_then(Value::as_bool);
         let open = resolved.disclosure.get(&id).copied().unwrap_or_default();
         let facts = facts_of(ctx.principal, (ctx.caller, &ctx.controls.tags), open);
         let instance = instance_of(
@@ -639,12 +697,16 @@ impl SnapshotGuardrailBinder {
         let stream = (ctx.stream && modes.contains(&Mode::PostCall) && !restores)
             .then(|| stream_policy_of(row, &params))
             .transpose()?;
+        let unit_prices = price_override(&row.params)
+            .map_err(|_| GuardrailBindError::InvalidInstance { guardrail: id })?;
         let metering = self.runner.metering(&instance).map(|metering| Metering {
-            in_spend: in_spend.unwrap_or(metering.in_spend),
+            in_spend: effective_in_spend(row, &params, metering.in_spend),
+            unit_prices,
             ..metering
         });
         let pre_attached = metering.is_some() && modes.contains(&Mode::PreCall);
-        let plugin = GuardrailPlugin::new(
+        let retrieve = self.runner.retrieve_tool(&instance);
+        let mut plugin = GuardrailPlugin::new(
             Arc::clone(&self.runner),
             GuardrailPluginSpec {
                 name: row.name.clone(),
@@ -658,6 +720,19 @@ impl SnapshotGuardrailBinder {
                 metered: metering.is_some(),
             },
         )?;
+        let serves = retrieve
+            .filter(|_| !ctx.stream)
+            .zip(self.retrieval.as_ref())
+            .and_then(|(tool, backend)| {
+                Retrieval::new(
+                    Arc::clone(backend),
+                    principal_summary(ctx.principal),
+                    (tool, ctx.protocol),
+                )
+            });
+        if let Some(retrieval) = serves {
+            plugin = plugin.with_retrieval(retrieval);
+        }
         Ok(Some(Bound {
             stream: stream.filter(|_| plugin.checks_stream()),
             restores,
@@ -667,18 +742,27 @@ impl SnapshotGuardrailBinder {
         }))
     }
 
+    /// The guard of a stream. A guardrail a pipeline names is run by the pipeline and by nothing
+    /// else, and a `post_call` pipeline gets a stage that holds the whole response.
     fn stream_guard(
         &self,
         ctx: &BindCtx<'_>,
-        plugins: &[Bound],
+        (plugins, managed): (&[Bound], &BTreeSet<GuardrailId>),
+        pipelines: &[Arc<PipelinePlugin>],
         vault: &PiiVault,
+        recorder: Option<&VerdictRecorder>,
     ) -> Result<Option<StreamGuard>, GuardrailBindError> {
         let checked: Vec<(&Bound, StreamPolicy)> = plugins
             .iter()
+            .filter(|bound| !managed.contains(&bound.plugin.guardrail()))
             .filter_map(|bound| bound.stream.map(|policy| (bound, policy)))
             .collect();
+        let buffered: Vec<&Arc<PipelinePlugin>> = pipelines
+            .iter()
+            .filter(|plugin| ctx.stream && plugin.checks_response())
+            .collect();
         let restores = ctx.stream && plugins.iter().any(|bound| bound.restores);
-        if checked.is_empty() && !restores {
+        if checked.is_empty() && buffered.is_empty() && !restores {
             return Ok(None);
         }
         let instances: BTreeMap<GuardrailId, GuardrailInstance> = checked
@@ -698,6 +782,9 @@ impl SnapshotGuardrailBinder {
                 requires_full_response: false,
                 full_buffer_limit: None,
             })
+            .chain(buffered.iter().map(|plugin| StageSpec::Pipeline {
+                plugin: Arc::clone(plugin),
+            }))
             .chain(restores.then(|| StageSpec::Reversible {
                 holdback_chars: u32::try_from(MAX_TOKEN_CHARS).unwrap_or(u32::MAX),
                 vault: vault.clone(),
@@ -712,12 +799,61 @@ impl SnapshotGuardrailBinder {
             limits: self.stream_limits,
             upstream: CancellationToken::new(),
         })
-        .map(Some)
+        .map(|guard| {
+            Some(match recorder {
+                Some(recorder) => guard.with_recording(StreamRecording {
+                    recorder: recorder.clone(),
+                    sources: checked
+                        .iter()
+                        .map(|(bound, _)| (bound.plugin.guardrail(), mount_sources(bound)))
+                        .collect(),
+                }),
+                None => guard,
+            })
+        })
         .map_err(GuardrailBindError::from)
     }
 }
 
 impl GuardrailBinder for SnapshotGuardrailBinder {
+    fn none_apply<'a>(&'a self, ctx: &'a EarlyBindCtx<'a>) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            let facts = ResolveCtx {
+                org: Some(ctx.principal.org),
+                team: Some(ctx.principal.team),
+                project: ctx.principal.project,
+                key: ctx.principal.key,
+                model_group: ctx.group,
+                tags: ctx.controls.tags.clone(),
+                policy: PolicyFacts {
+                    key_alias: ctx.principal.key_alias.clone(),
+                    model: ctx.model.map(str::to_owned),
+                    route: None,
+                    metadata: ctx.controls.metadata.clone().unwrap_or_default(),
+                    direct: ctx.principal.policies.clone(),
+                    requested: ctx.controls.guardrails.policies.clone(),
+                    may_test: may_test_policies(ctx.principal),
+                },
+            };
+            let (team, opts) = self.controls_of(ctx.principal);
+            let resolved = self
+                .resolver
+                .resolve(&ResolveRequest {
+                    ctx: &facts,
+                    stage: ResolveStage::PreCall,
+                    team,
+                    opts,
+                    fields: ctx.controls.guardrails.fields,
+                    requested: &ctx.controls.guardrails.requested,
+                })
+                .await;
+            matches!(resolved, Ok(resolved)
+                if resolved.set.members().is_empty()
+                    && resolved.pipelines.is_empty()
+                    && resolved.policies.is_empty())
+        })
+    }
+
     fn bind<'a>(
         &'a self,
         ctx: &'a BindCtx<'a>,
@@ -756,14 +892,26 @@ impl GuardrailBinder for SnapshotGuardrailBinder {
                 ttl: self.pin_ttl,
             });
             let pinned = self.pinned(session.as_ref()).await;
-            let stream = Mutex::new(self.stream_guard(ctx, &plugins, &vault)?);
+            let pipelines = self.pipeline_plugins(&resolved, &plugins)?;
             let recorder = self
                 .verdicts
                 .as_ref()
                 .map(|sink| sink.recorder(ctx.request_id, ctx.principal.org, ctx.principal.team));
-            let pipelines = self.pipeline_plugins(&resolved, &plugins)?;
+            let stream = Mutex::new(self.stream_guard(
+                ctx,
+                (&plugins, &resolved.managed),
+                &pipelines,
+                &vault,
+                recorder.as_ref(),
+            )?);
+            let buffered = pipelines
+                .iter()
+                .filter(|plugin| ctx.stream && plugin.checks_response())
+                .map(|plugin| plugin.id().to_owned())
+                .collect();
             Ok(BoundGuardrails {
                 stream,
+                buffered,
                 recorder,
                 bindings: plugins
                     .iter()
@@ -811,14 +959,13 @@ impl SnapshotGuardrailBinder {
                 ..PolicyFacts::default()
             },
         };
+        let (team, opts) = self.controls_of(principal);
         self.resolver
             .resolve(&ResolveRequest {
                 ctx: &facts,
                 stage: ResolveStage::PreCall,
-                team: TeamGuardrailFlags {
-                    allow_request_modification: false,
-                },
-                opts: ResolveOptions::default(),
+                team,
+                opts,
                 fields: RequestGuardrailFields::default(),
                 requested: &[],
             })

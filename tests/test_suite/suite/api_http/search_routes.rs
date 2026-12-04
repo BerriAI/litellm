@@ -70,7 +70,6 @@ fn app(site: &Site, service: &Arc<Stub>, max_body: usize) -> axum::Router {
 const BODY: &str = r#"{"query":"a"}"#;
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn every_route_authenticates_and_the_path_names_the_tool() {
     bounded(async {
         let site = Site::open("http_search_routes", Setup::default(), 100).await;

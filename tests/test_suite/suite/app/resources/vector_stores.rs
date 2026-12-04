@@ -16,11 +16,12 @@ use litellm_app::resources::files::FilesEndpoint;
 use litellm_app::resources::storage_meter::{
     StorageMeter, StoragePrices, StoragePricing, StorageSizes,
 };
+use litellm_app::resources::vector_store_admin::VectorStoreAdmin;
 use litellm_app::resources::vector_stores::{
     FileCopier, FileCopy, VectorStoreFilesEndpoint, VectorStoreUpstream, VectorStores,
     VectorStoresEndpoint,
 };
-use litellm_app::resources::{BindingTarget, Deleters, ResourcesConfig};
+use litellm_app::resources::{BindingTarget, Deleters, ManagedResourceService, ResourcesConfig};
 use litellm_domain::ids::DeploymentId;
 use litellm_domain::managed::ManagedId;
 use litellm_domain::router::{Timeouts, UpstreamErrorClass};
@@ -45,6 +46,7 @@ use serde_json::{Value, json};
 
 use super::files::UploadFiles;
 use super::{World, leaky, provider_id, world};
+use crate::app::inference::rig::{STUB_RESPONSES, offset_from_now, price_content};
 use crate::support::{bounded, capture_logs};
 
 const PROVIDER: &str = "stubresponses";
@@ -334,6 +336,7 @@ impl FileCopier for StubCopier {
 
 struct Vs {
     w: World,
+    svc: Arc<ManagedResourceService>,
     upstream: Arc<VectorStoreUpstream>,
     vs: VectorStores,
     stub: Arc<StubStores>,
@@ -341,7 +344,16 @@ struct Vs {
 }
 
 async fn vs_world(case: &str, deployments: usize, with_copier: bool) -> Vs {
-    let w = world(case, deployments).await;
+    vs_world_with_plugins(case, deployments, with_copier, Vec::new()).await
+}
+
+async fn vs_world_with_plugins(
+    case: &str,
+    deployments: usize,
+    with_copier: bool,
+    plugins: Vec<litellm_app::plugins::PluginBinding>,
+) -> Vs {
+    let w = super::world_with_plugins(case, deployments, ResourcesConfig::default(), plugins).await;
     let stub = Arc::new(StubStores::default());
     let registry = Arc::new(ProviderRegistry::new([stub.ports()]).unwrap());
     let upstream = Arc::new(VectorStoreUpstream::new(
@@ -360,6 +372,7 @@ async fn vs_world(case: &str, deployments: usize, with_copier: bool) -> Vs {
         deleters,
         ResourcesConfig::default(),
     ));
+    let admin_svc = Arc::clone(&svc);
     let copier = Arc::new(StubCopier::default());
     let vs = VectorStores::new(
         svc,
@@ -370,6 +383,7 @@ async fn vs_world(case: &str, deployments: usize, with_copier: bool) -> Vs {
     );
     Vs {
         w,
+        svc: admin_svc,
         upstream,
         vs,
         stub,
@@ -462,7 +476,6 @@ fn dump<T: serde::Serialize>(value: &T) -> String {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn every_vector_store_entry_point_enforces_ownership() {
     bounded(async {
         let mut v = vs_world("vs_ownership", 2, true).await;
@@ -607,7 +620,6 @@ fn update_req(name: &str) -> UpdateRequest {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn vector_store_lives_on_single_deployment_and_is_not_replicated() {
     bounded(async {
         let v = vs_world("vs_single", 3, true).await;
@@ -630,7 +642,6 @@ async fn vector_store_lives_on_single_deployment_and_is_not_replicated() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn vector_store_file_without_binding_on_same_deployment_streams_a_copy_from_active_source() {
     bounded(async {
         let v = vs_world("vs_copy", 2, true).await;
@@ -681,7 +692,6 @@ async fn vector_store_file_without_binding_on_same_deployment_streams_a_copy_fro
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_failed_copy_or_a_missing_copier_never_forwards_the_file() {
     bounded(async {
         let v = vs_world("vs_copy_fail", 2, true).await;
@@ -725,7 +735,6 @@ async fn a_failed_copy_or_a_missing_copier_never_forwards_the_file() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn client_file_ids_never_reach_the_provider_unrewritten() {
     bounded(async {
         let mut v = vs_world("vs_rewrite", 2, true).await;
@@ -789,7 +798,6 @@ async fn client_file_ids_never_reach_the_provider_unrewritten() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn search_query_and_filters_travel_in_the_body_not_the_path() {
     bounded(async {
         let v = vs_world("vs_search_body", 2, true).await;
@@ -811,7 +819,6 @@ async fn search_query_and_filters_travel_in_the_body_not_the_path() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn search_results_file_ids_become_gateway_ids_and_foreign_ids_are_withheld() {
     bounded(async {
         let mut v = vs_world("vs_search_rewrite", 2, true).await;
@@ -872,7 +879,6 @@ async fn search_results_file_ids_become_gateway_ids_and_foreign_ids_are_withheld
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn deleting_a_store_cascades_its_files_and_leaves_other_tenants_alone() {
     bounded(async {
         let mut v = vs_world("vs_cascade", 2, true).await;
@@ -953,7 +959,6 @@ async fn deleting_a_store_cascades_its_files_and_leaves_other_tenants_alone() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn vector_store_file_state_refreshes_from_the_provider_on_get() {
     bounded(async {
         let v = vs_world("vs_file_state", 2, true).await;
@@ -974,7 +979,6 @@ async fn vector_store_file_state_refreshes_from_the_provider_on_get() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn listings_and_updates_speak_gateway_ids_only() {
     bounded(async {
         let v = vs_world("vs_lists", 2, true).await;
@@ -1030,7 +1034,6 @@ async fn listings_and_updates_speak_gateway_ids_only() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn deleting_a_file_detaches_it_with_both_provider_ids_and_keeps_the_file() {
     bounded(async {
         let v = vs_world("vs_detach", 2, true).await;
@@ -1065,7 +1068,6 @@ async fn deleting_a_file_detaches_it_with_both_provider_ids_and_keeps_the_file()
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_failed_attachment_during_creation_removes_the_store_and_hides_the_provider_error() {
     bounded(async {
         let v = vs_world("vs_create_rollback", 2, true).await;
@@ -1090,7 +1092,6 @@ async fn a_failed_attachment_during_creation_removes_the_store_and_hides_the_pro
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_file_cannot_be_attached_twice() {
     bounded(async {
         let v = vs_world("vs_duplicate", 2, true).await;
@@ -1109,7 +1110,6 @@ async fn a_file_cannot_be_attached_twice() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_refused_store_delete_leaves_its_files_untouched() {
     bounded(async {
         let mut v = vs_world("vs_delete_checks_first", 2, true).await;
@@ -1287,7 +1287,6 @@ fn lease() -> litellm_ports::jobs::LeaderLease {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn storage_meter_accrues_once_per_resource_per_utc_day() {
     use litellm_app::jobs::Job;
     bounded(async {
@@ -1317,7 +1316,6 @@ async fn storage_meter_accrues_once_per_resource_per_utc_day() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn storage_meter_falls_back_to_the_recorded_size_and_fails_when_it_has_none() {
     use litellm_app::jobs::Job;
     use litellm_ports::resources::NewResource;
@@ -1378,7 +1376,6 @@ async fn storage_meter_falls_back_to_the_recorded_size_and_fails_when_it_has_non
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_provider_reported_size_is_what_the_meter_reads() {
     use litellm_app::resources::vector_stores::VectorStoreSizes;
     bounded(async {
@@ -1416,7 +1413,6 @@ async fn search_operations(v: &Vs, team: litellm_domain::ids::TeamId) -> i64 {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_search_is_a_billable_operation_of_the_owner_and_a_foreign_search_creates_none() {
     bounded(async {
         let mut v = vs_world("vs_search_billed", 2, true).await;
@@ -1716,7 +1712,6 @@ impl Cp {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_copy_streams_the_recorded_bytes_to_the_stores_deployment_and_binds_the_copy() {
     bounded(async {
         let c = cp_world("vs_cp_happy", false).await;
@@ -1758,7 +1753,6 @@ async fn a_copy_streams_the_recorded_bytes_to_the_stores_deployment_and_binds_th
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn repeated_attach_is_refused_once_and_never_copies_the_file_twice() {
     bounded(async {
         let c = cp_world("vs_cp_repeat", false).await;
@@ -1788,7 +1782,6 @@ async fn repeated_attach_is_refused_once_and_never_copies_the_file_twice() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn concurrent_attaches_of_one_file_leave_exactly_one_live_copy() {
     bounded(async {
         let c = cp_world("vs_cp_race", false).await;
@@ -1824,7 +1817,6 @@ async fn concurrent_attaches_of_one_file_leave_exactly_one_live_copy() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_failed_download_or_upload_leaves_no_copy_and_no_binding_and_a_retry_succeeds() {
     bounded(async {
         let c = cp_world("vs_cp_steps", false).await;
@@ -1860,7 +1852,6 @@ async fn a_failed_download_or_upload_leaves_no_copy_and_no_binding_and_a_retry_s
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_source_that_disagrees_with_the_recorded_size_is_never_kept() {
     bounded(async {
         let c = cp_world("vs_cp_size", false).await;
@@ -1896,7 +1887,6 @@ async fn a_source_that_disagrees_with_the_recorded_size_is_never_kept() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_binding_that_cannot_be_written_deletes_the_copy() {
     bounded(async {
         let c = cp_world("vs_cp_bind", false).await;
@@ -1928,7 +1918,6 @@ async fn a_binding_that_cannot_be_written_deletes_the_copy() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_copy_that_lost_the_binding_race_is_deleted_and_the_winners_copy_is_used() {
     bounded(async {
         let c = cp_world("vs_cp_lost", true).await;
@@ -1956,7 +1945,6 @@ async fn a_copy_that_lost_the_binding_race_is_deleted_and_the_winners_copy_is_us
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn only_the_owners_file_is_copied_and_every_other_id_is_not_found() {
     bounded(async {
         let mut c = cp_world("vs_cp_tenancy", false).await;
@@ -2001,7 +1989,6 @@ async fn only_the_owners_file_is_copied_and_every_other_id_is_not_found() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_deployment_without_a_credential_is_never_read_from_or_written_to() {
     bounded(async {
         let c = cp_world("vs_cp_credentials", false).await;
@@ -2035,7 +2022,6 @@ async fn a_deployment_without_a_credential_is_never_read_from_or_written_to() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn the_copier_refuses_a_deployment_of_another_organization() {
     bounded(async {
         let c = cp_world("vs_cp_scope", false).await;
@@ -2094,3 +2080,300 @@ async fn the_copier_refuses_a_deployment_of_another_organization() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_provider_margin_prices_the_vector_store_search_bound_and_settlement() {
+    use litellm_domain::money::Money;
+    bounded(async {
+        let v = vs_world("vs_search_margin", 2, true).await;
+        let owner = v.w.owner().await;
+        let file = v.file(&owner, "a").await;
+        let store = v.store(&owner, &[&file]).await;
+        let mut content = price_content(
+            Some((STUB_RESPONSES, "1", (offset_from_now(3600), None))),
+            None,
+        );
+        content["model_price_overrides"] = json!({ "gpt-4o": {
+            "input_cost_per_token": 0.0,
+            "output_cost_per_token": 0.0,
+            "input_cost_per_query": 0.01,
+        }});
+        v.w.rig.publish_price_content(content).await;
+        let resources = litellm_app::resources::vector_store_api::VectorStoreResources::with_stores(
+            Arc::clone(&v.w.rig.svc),
+            VectorStores::new(
+                Arc::clone(&v.w.rig.svc.resources),
+                Arc::new(VectorStoresEndpoint::new(Arc::clone(&v.upstream))),
+                Arc::new(VectorStoreFilesEndpoint::new(Arc::clone(&v.upstream))),
+                Arc::clone(&v.upstream),
+                None,
+            ),
+        );
+        let before = locked(&v.w.rig.settled).len();
+        resources
+            .search(&owner, &store.id, search_req(json!(["q1", "q2"])))
+            .await
+            .unwrap();
+        let settled = locked(&v.w.rig.settled).clone();
+        assert_eq!(settled.len(), before + 1);
+        let item = settled.last().expect("the search settled");
+        let expected = "0.04".parse::<rust_decimal::Decimal>().unwrap();
+        assert_eq!(
+            item.cost.total,
+            Money::new(expected),
+            "two queries at 0.01, doubled by the margin"
+        );
+        let bound = sqlx::query_scalar!(
+            r#"SELECT upper_bound FROM billing_operations
+                WHERE role = 'primary' AND team_id = $1 ORDER BY event_at DESC LIMIT 1"#,
+            litellm_infra_postgres::ids::to_uuid(owner.team.ulid())
+        )
+        .fetch_one(&v.w.rig.stack.fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(bound, expected, "the bound carries the margin");
+        v.close().await;
+    })
+    .await;
+}
+
+/// What the management API deletes leaves its audit row here.
+#[derive(Default)]
+struct RecordedAudit(Mutex<Vec<litellm_ports::audit::AuditEntry>>);
+
+impl litellm_ports::audit::AuditSink for RecordedAudit {
+    fn record(
+        &self,
+        entry: litellm_ports::audit::AuditEntry,
+    ) -> BoxFuture<'_, Result<(), litellm_ports::audit::AuditError>> {
+        locked(&self.0).push(entry);
+        Box::pin(std::future::ready(Ok(())))
+    }
+}
+
+fn actor_with(
+    role: litellm_domain::authz::Role,
+    scope: litellm_domain::authz::RoleScope,
+) -> litellm_ports::tenancy::Actor {
+    use litellm_domain::authz::{Caller, RoleGrant, Subject};
+    litellm_ports::tenancy::Actor {
+        subject: Subject {
+            caller: Caller::Session {
+                user: litellm_domain::ids::UserId::new(ulid::Ulid::new()),
+            },
+            grants: vec![RoleGrant { role, scope }],
+        },
+        audit_id: "vector-store-admin-test".to_owned(),
+    }
+}
+
+fn admin_over(v: &Vs, audit: &Arc<RecordedAudit>) -> VectorStoreAdmin {
+    let stores = Arc::new(VectorStoresEndpoint::new(Arc::clone(&v.upstream)));
+    let files = Arc::new(VectorStoreFilesEndpoint::new(Arc::clone(&v.upstream)));
+    let use_cases = VectorStores::new(
+        Arc::clone(&v.svc),
+        stores,
+        files,
+        Arc::clone(&v.upstream),
+        None,
+    );
+    VectorStoreAdmin::new(
+        Arc::clone(&v.svc),
+        Arc::new(use_cases),
+        Arc::clone(audit) as Arc<dyn litellm_ports::audit::AuditSink>,
+        Arc::clone(&v.w.rig.svc.clock),
+        Arc::new(litellm_app::UlidGen),
+    )
+}
+
+#[tokio::test]
+async fn an_org_admin_lists_reads_and_deletes_the_stores_of_its_own_organization() {
+    use litellm_domain::authz::{Role, RoleScope};
+    bounded(async {
+        let v = vs_world("vs_admin_org", 2, true).await;
+        let owner = v.w.owner().await;
+        let file = v.file(&owner, "a").await;
+        let first = v.store(&owner, &[&file]).await;
+        let second = v.store(&owner, &[]).await;
+        let third = v.store(&owner, &[]).await;
+        let audit = Arc::new(RecordedAudit::default());
+        let admin = admin_over(&v, &audit);
+        let actor = actor_with(Role::OrgAdmin, RoleScope::Org(owner.org));
+
+        let page = admin.list(&actor, None, 2).await.unwrap();
+        assert_eq!(page.items.len(), 2);
+        let next = page.next.clone().expect("a third store remains");
+        let rest = admin.list(&actor, Some(&next), 2).await.unwrap();
+        assert_eq!(rest.items.len(), 1);
+        assert!(rest.next.is_none());
+        let mut seen: Vec<String> = page
+            .items
+            .iter()
+            .chain(&rest.items)
+            .map(|store| store.id.clone())
+            .collect();
+        seen.sort();
+        let mut made = vec![first.id.clone(), second.id.clone(), third.id.clone()];
+        made.sort();
+        assert_eq!(seen, made);
+
+        let view = admin.get(&actor, &first.id).await.unwrap();
+        assert_eq!((view.org, view.team), (owner.org, owner.team));
+        assert_no_provider_ids(&format!("{view:?}{page:?}"));
+
+        admin.delete(&actor, &first.id).await.unwrap();
+        assert!(matches!(
+            v.vs.get(&owner, &first.id).await,
+            Err(AppError::NotFound)
+        ));
+        assert_eq!(
+            locked(&v.stub.deleted_stores).len(),
+            1,
+            "the data plane's deletion ran"
+        );
+        assert_eq!(locked(&v.stub.deleted_files).len(), 1, "with its cascade");
+        assert!(v.vs.get(&owner, &second.id).await.is_ok());
+        let rows = locked(&audit.0).clone();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].action, "vector_store.deleted");
+        assert_eq!(rows[0].target_kind, "vector_store");
+        assert_eq!(rows[0].target_id, first.id);
+        assert_eq!(rows[0].org, Some(owner.org));
+        v.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_administrator_outside_the_owners_scope_sees_and_deletes_nothing() {
+    use litellm_domain::authz::{Role, RoleScope};
+    bounded(async {
+        let mut v = vs_world("vs_admin_foreign", 2, true).await;
+        let owner = v.w.owner().await;
+        let other = v.w.other_team().await;
+        let store = v.store(&owner, &[]).await;
+        let audit = Arc::new(RecordedAudit::default());
+        let admin = admin_over(&v, &audit);
+        let foreign_org = actor_with(
+            Role::OrgAdmin,
+            RoleScope::Org(litellm_domain::ids::OrgId::new(ulid::Ulid::new())),
+        );
+        let foreign_team = actor_with(Role::TeamAdmin, RoleScope::Team(other.team));
+        let project = actor_with(
+            Role::ProjectAdmin,
+            RoleScope::Project(litellm_domain::ids::ProjectId::new(ulid::Ulid::new())),
+        );
+        let member = actor_with(Role::Member, RoleScope::Team(owner.team));
+        let viewer = actor_with(Role::Viewer, RoleScope::Team(owner.team));
+        let billing = actor_with(Role::BillingAdmin, RoleScope::Platform);
+        let bare = litellm_ports::tenancy::Actor {
+            subject: litellm_domain::authz::Subject {
+                caller: litellm_domain::authz::Caller::Session {
+                    user: litellm_domain::ids::UserId::new(ulid::Ulid::new()),
+                },
+                grants: Vec::new(),
+            },
+            audit_id: "bare".to_owned(),
+        };
+        for (who, actor) in [
+            ("an org admin of another organization", &foreign_org),
+            ("a team admin of another team", &foreign_team),
+            ("a project admin", &project),
+            ("a member", &member),
+            ("a viewer", &viewer),
+            ("a billing admin", &billing),
+            ("a caller with no grant", &bare),
+        ] {
+            assert!(
+                admin.list(actor, None, 10).await.unwrap().items.is_empty(),
+                "{who} lists nothing"
+            );
+            assert_eq!(
+                admin.get(actor, &store.id).await,
+                Err(litellm_app::admin::failure::AdminFailure::NotFound),
+                "{who} reads nothing"
+            );
+            assert_eq!(
+                admin.delete(actor, &store.id).await,
+                Err(litellm_app::admin::failure::AdminFailure::Forbidden),
+                "{who} deletes nothing"
+            );
+        }
+        assert!(v.vs.get(&owner, &store.id).await.is_ok());
+        assert!(locked(&v.stub.deleted_stores).is_empty());
+        assert!(locked(&audit.0).is_empty());
+        v.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_platform_viewer_reads_every_store_and_a_team_admin_deletes_its_own_teams_store() {
+    use litellm_domain::authz::{Role, RoleScope};
+    bounded(async {
+        let v = vs_world("vs_admin_roles", 2, true).await;
+        let owner = v.w.owner().await;
+        let store = v.store(&owner, &[]).await;
+        let audit = Arc::new(RecordedAudit::default());
+        let admin = admin_over(&v, &audit);
+        let viewer = actor_with(Role::PlatformViewer, RoleScope::Platform);
+        assert_eq!(admin.list(&viewer, None, 10).await.unwrap().items.len(), 1);
+        assert!(admin.get(&viewer, &store.id).await.is_ok());
+        assert_eq!(
+            admin.delete(&viewer, &store.id).await,
+            Err(litellm_app::admin::failure::AdminFailure::Forbidden)
+        );
+        let team_admin = actor_with(Role::TeamAdmin, RoleScope::Team(owner.team));
+        admin.delete(&team_admin, &store.id).await.unwrap();
+        assert_eq!(
+            admin.get(&team_admin, &store.id).await,
+            Err(litellm_app::admin::failure::AdminFailure::NotFound)
+        );
+        assert_eq!(
+            admin.delete(&team_admin, &store.id).await,
+            Err(litellm_app::admin::failure::AdminFailure::Forbidden),
+            "a store that is gone is refused like one that is not the caller's"
+        );
+        assert_eq!(locked(&audit.0).len(), 1);
+        v.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_file_id_or_another_kind_of_resource_is_not_a_vector_store_to_the_management_api() {
+    use litellm_domain::authz::{Role, RoleScope};
+    bounded(async {
+        let v = vs_world("vs_admin_kind", 2, true).await;
+        let owner = v.w.owner().await;
+        let file = v.file(&owner, "a").await;
+        let audit = Arc::new(RecordedAudit::default());
+        let admin = admin_over(&v, &audit);
+        let actor = actor_with(Role::OrgAdmin, RoleScope::Org(owner.org));
+        assert_eq!(
+            admin.get(&actor, &file).await,
+            Err(litellm_app::admin::failure::AdminFailure::NotFound)
+        );
+        assert_eq!(
+            admin.delete(&actor, &file).await,
+            Err(litellm_app::admin::failure::AdminFailure::Forbidden)
+        );
+        assert_eq!(
+            admin.delete(&actor, "not-an-id").await,
+            Err(litellm_app::admin::failure::AdminFailure::Forbidden)
+        );
+        assert!(
+            v.w.rig
+                .resources_repo
+                .get(&ManagedId::parse(&file).unwrap())
+                .await
+                .unwrap()
+                .is_some_and(|row| row.state == ResourceState::Active)
+        );
+        v.close().await;
+    })
+    .await;
+}
+
+mod rag_ingest;
+mod rag_retrieval;

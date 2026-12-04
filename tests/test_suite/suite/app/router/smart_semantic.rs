@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use futures_util::future::BoxFuture;
 use litellm_app::router::smart::Embedder;
 use litellm_app::router::smart::embeddings_job::{EMBEDDINGS_PERIOD, RouterEmbeddingsJob};
-use litellm_app::router::smart::semantic::{SemanticRequest, SemanticRouter};
+use litellm_app::router::smart::hook::SmartStrategy;
+use litellm_app::router::smart::semantic::{SemanticRequest, SemanticRouter, SemanticStrategy};
 use litellm_app::subcall::{EmbedReply, SubCallError, SubCallParent};
 use litellm_domain::billing::UsageOrigin;
 use litellm_domain::ids::{InstanceId, OrgId, RouterProfileId};
@@ -219,6 +220,43 @@ async fn route_with(
         })
         .await
         .unwrap()
+}
+
+#[test]
+fn the_strategy_candidates_are_the_routes_and_the_default_target() {
+    let config = cfg(2000);
+    let row = profile(&config, 1);
+    let strategy = SemanticStrategy::new(
+        SemanticRouter::new(
+            MemStore::default(),
+            Shared(Stub::new(Answer::Fail)),
+            Duration::ZERO,
+        ),
+        Duration::from_secs(3),
+    );
+
+    assert_eq!(
+        strategy.candidate_groups(&row),
+        vec![
+            "code-model".to_owned(),
+            "chat-model".to_owned(),
+            DEFAULT.to_owned()
+        ]
+    );
+
+    let mut no_default = row.clone();
+    no_default.default_target = None;
+    assert_eq!(
+        strategy.candidate_groups(&no_default),
+        vec!["code-model".to_owned(), "chat-model".to_owned()]
+    );
+
+    let mut other_kind = row;
+    other_kind.config = None;
+    assert_eq!(
+        strategy.candidate_groups(&other_kind),
+        vec![DEFAULT.to_owned()]
+    );
 }
 
 #[tokio::test]
@@ -471,7 +509,6 @@ fn job(rig: &Rig) -> Job {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn query_embedding_is_attached_and_billed_to_the_caller() {
     bounded(async {
         let rig = stocked("smart_semantic_query", Setup::default()).await;
@@ -540,7 +577,6 @@ async fn query_embedding_is_attached_and_billed_to_the_caller() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn classifier_budget_denial_routes_to_default_and_never_fails_the_parent() {
     bounded(async {
         let rig = stocked(
@@ -612,7 +648,6 @@ async fn classifier_budget_denial_routes_to_default_and_never_fails_the_parent()
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn utterance_embedding_is_billed_to_the_owner_system_team() {
     bounded(async {
         let mut rig = stocked("smart_semantic_job_billing", Setup::default()).await;
@@ -679,7 +714,6 @@ async fn utterance_embedding_is_billed_to_the_owner_system_team() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn embeddings_job_runs_only_on_the_leader() {
     bounded(async {
         let mut rig = stocked("smart_semantic_job_leader", Setup::default()).await;
@@ -688,7 +722,7 @@ async fn embeddings_job_runs_only_on_the_leader() {
         rig.bump_org(org).await;
         rig.publish().await;
         let job = job(&rig);
-        assert!(litellm_app::jobs::Job::admin_only(&job));
+        assert!(!litellm_app::jobs::Job::admin_only(&job));
         assert_eq!(
             litellm_app::jobs::Job::schedule(&job),
             litellm_app::jobs::Schedule::Every(EMBEDDINGS_PERIOD)
@@ -727,7 +761,6 @@ async fn embeddings_job_runs_only_on_the_leader() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn a_profile_that_cannot_be_embedded_does_not_stop_the_others() {
     bounded(async {
         let mut rig = stocked("smart_semantic_job_isolation", Setup::default()).await;

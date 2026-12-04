@@ -2,7 +2,9 @@
 
 use std::collections::BTreeSet;
 
-use crate::ids::{ApiKeyId, IdentityProviderId, OAuthGrantId, OrgId, ProjectId, TeamId, UserId};
+use crate::ids::{
+    ApiKeyId, IdentityProviderId, McpServerId, OAuthGrantId, OrgId, ProjectId, TeamId, UserId,
+};
 use crate::oauth::scope::OAuthScope;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -106,6 +108,11 @@ pub enum AuthMethod {
     GatewayOAuth {
         grant: OAuthGrantId,
     },
+    /// A bridge envelope of one `OAuthDelegate` server (§8.10.12): the envelope proves which user
+    /// authorized the upstream, and it is only good for that server.
+    BridgeEnvelope {
+        server: McpServerId,
+    },
     /// The gateway acting for itself (§8.23: a classifier, an embedding, a maintenance call). It
     /// is built only by gateway code and is never read from a credential, a header, a token or the
     /// configuration; the external authentication paths refuse a selection that names it.
@@ -158,7 +165,6 @@ pub enum AdminResource {
     McpOpenapiSpecs,
     McpStdioSpecs,
     McpToolsets,
-    McpAccessGroups,
     McpGrants,
     McpSubmissions,
     McpSessions,
@@ -193,6 +199,9 @@ pub enum AdminResource {
     Skills,
     SubscriptionAccounts,
     UiPlugins,
+    /// Managed vector stores (§8.11.7: P, O, T). Metadata and deletion only; the registry of
+    /// external indexes is not part of the gateway (design gap recorded in §8.11.7).
+    VectorStores,
     /// Management resources of P10 (§8.11). Organization admins reach the tenancy ones in their
     /// own organization; the platform-wide ones (settings of the console, catalog, routing,
     /// pricing, passthrough, health, system, cache, job runs, provider specs) stay platform-only.
@@ -216,6 +225,10 @@ pub enum AdminResource {
     JobRuns,
     /// A user's own connections to upstream providers; self-service only.
     ProviderConnections,
+    /// Workflow runs with their events and messages (§8.23.14). Organization admins read and
+    /// write their organization's runs, platform viewers read all, a team administrator reads its
+    /// teams' runs, a member its own; the management API only reads.
+    Workflows,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -311,7 +324,9 @@ pub enum OwnerReach {
 /// - `GatedConfigs`: `org` = the row's `owner_org`, `None` for global rows (org admins cannot see
 ///   them)
 /// - `DebugLogin`: platform_admin only, independent of the Target
-/// - email-domain revoke uses `ApproveEmailDomain`; merges only go through `authorize_merge`
+/// - email-domain revoke of a verified claim uses `ApproveEmailDomain`, of a pending claim
+///   `Write(EmailDomains)` (the organization's own admin may withdraw it); merges only go through
+///   `authorize_merge`
 /// - `OwnerReach::` literals appear only in `crates/domain` and tests; app code always calls this
 ///
 /// A Target without `owner_reach` is denied for org admins on these resources, for reads and
@@ -466,6 +481,12 @@ fn self_service_allows(
         },
         Action::Read(AdminResource::UserIdentities | AdminResource::Sessions)
         | Action::Write(AdminResource::Sessions) => own,
+        // Design §8.11.1: `me/provider-connections` is "已登录即可 | 自己": every console session
+        // manages the connections it owns, whatever roles it holds. Keys and external callers never.
+        Action::Read(AdminResource::ProviderConnections)
+        | Action::Write(AdminResource::ProviderConnections) => {
+            own && matches!(caller, Caller::Session { .. })
+        }
         Action::ManageOwnMcpCredential => own,
         Action::Inference
         | Action::Mcp
@@ -659,7 +680,6 @@ fn org_manages(resource: AdminResource) -> bool {
         | AdminResource::Guardrails
         | AdminResource::McpOpenapiSpecs
         | AdminResource::McpToolsets
-        | AdminResource::McpAccessGroups
         | AdminResource::McpGrants
         | AdminResource::McpSubmissions
         | AdminResource::McpSessions
@@ -681,6 +701,7 @@ fn org_manages(resource: AdminResource) -> bool {
         | AdminResource::ShadowEvals
         | AdminResource::Skills
         | AdminResource::SubscriptionAccounts
+        | AdminResource::VectorStores
         | AdminResource::Projects
         | AdminResource::Settings
         | AdminResource::EndUsers
@@ -691,7 +712,8 @@ fn org_manages(resource: AdminResource) -> bool {
         | AdminResource::Health
         | AdminResource::Pricing
         | AdminResource::Routing
-        | AdminResource::Passthrough => true,
+        | AdminResource::Passthrough
+        | AdminResource::Workflows => true,
         AdminResource::EmailDomains
         | AdminResource::AuthPolicy
         | AdminResource::Sessions
@@ -848,7 +870,8 @@ fn org_admin_allows(action: &Action) -> bool {
         }
         Action::Write(AdminResource::McpUserCredentials) => false,
         Action::Write(r) => org_manages(*r),
-        Action::Test(AdminResource::Policies) => true,
+        // A routing test is a dry run billed to a named team (user ruling 2026-12-03).
+        Action::Test(AdminResource::Policies | AdminResource::RouterProfiles) => true,
         // Claiming issues a key, so it follows `keys:write` (ruling D27-a).
         Action::ClaimKey => org_manages(AdminResource::Keys),
         Action::RotateKey
@@ -897,6 +920,10 @@ fn team_admin_allows(action: &Action) -> bool {
                 | AdminResource::Prompts
                 | AdminResource::Invitations
                 | AdminResource::Integrations
+                // Its own team's managed stores (§8.11.7 scope T).
+                | AdminResource::VectorStores
+
+                | AdminResource::Workflows
         ),
         Action::Write(r) => matches!(
             r,
@@ -905,8 +932,11 @@ fn team_admin_allows(action: &Action) -> bool {
                 | AdminResource::Keys
                 | AdminResource::Invitations
                 | AdminResource::Integrations
+                | AdminResource::VectorStores
         ),
         Action::RotateKey | Action::ClaimKey | Action::McpSubmit => true,
+        // Its own team's routing test: a dry run billed to the team (user ruling 2026-12-03).
+        Action::Test(AdminResource::RouterProfiles) => true,
         Action::Inference
         | Action::Mcp
         | Action::ResolveBilling
@@ -983,6 +1013,7 @@ fn member_allows(action: &Action) -> bool {
                 | AdminResource::RequestLogs
                 | AdminResource::ProviderConnections
                 | AdminResource::Prompts
+                | AdminResource::Workflows
         ),
         Action::Write(r) => matches!(r, AdminResource::Keys | AdminResource::ProviderConnections),
         // Only on the member's own keys (`role_allows` checks the owner): the owner claims (D27-a).

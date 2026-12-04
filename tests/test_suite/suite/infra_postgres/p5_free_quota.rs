@@ -104,7 +104,6 @@ async fn freed_and_cost(l: &Ledger) -> Vec<(i64, Decimal)> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn spend_event_records_free_units_and_discounted_cost() {
     bounded(async {
         let l = Ledger::open("p5_quota_event", POOL).await;
@@ -130,7 +129,6 @@ async fn spend_event_records_free_units_and_discounted_cost() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn free_units_are_never_deducted_twice_for_one_operation() {
     bounded(async {
         let l = Ledger::open("p5_quota_twice", POOL).await;
@@ -153,7 +151,6 @@ async fn free_units_are_never_deducted_twice_for_one_operation() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn concurrent_settlements_never_free_more_than_the_allowance() {
     bounded(async {
         let l = Ledger::open("p5_quota_concurrent", POOL).await;
@@ -188,7 +185,6 @@ async fn concurrent_settlements_never_free_more_than_the_allowance() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn period_rollover_starts_a_new_counter_row() {
     bounded(async {
         let l = Ledger::open("p5_quota_rollover", POOL).await;
@@ -206,7 +202,6 @@ async fn period_rollover_starts_a_new_counter_row() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn claim_and_plain_settlements_interleave_without_deadlock_on_the_same_budget_account() {
     bounded(async {
         let l = Ledger::open("p5_quota_interleave", POOL).await;

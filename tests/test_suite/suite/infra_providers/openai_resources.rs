@@ -18,6 +18,7 @@ use litellm_ports::provider::{
 };
 use litellm_protocol::{batches, files, fine_tuning, vector_stores};
 use litellm_test_suite::recording_server::{RecordingServer, Reply};
+use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
 
 use super::wire::{SECRET, ScriptedDialer, Target, bearer, call, header, openai_adapter};
@@ -677,5 +678,109 @@ async fn proven_zero_statuses_declared_per_family() {
         for status in [408, 500, 502, 503, 504, 529] {
             assert!(!zero.contains(&status), "{provider} {status}");
         }
+    }
+}
+
+#[tokio::test]
+async fn pg_vector_sidecar_serves_vector_stores_below_v1_of_its_root_with_a_bearer_key() {
+    let rig = Rig::flavored(
+        Flavor::PgVector,
+        "pg_vector",
+        "",
+        DeploymentParams::default(),
+    )
+    .await;
+    let creds = Provider::credentials_for(&rig.adapter, &SecretValue::new(SECRET)).unwrap();
+    rig.server.queue(Reply::json(
+        200,
+        &json!({"id": "vs_1", "object": "vector_store", "status": "completed"}),
+    ));
+    rig.server.queue(Reply::json(
+        200,
+        &json!({"object": "vector_store.search_results.page", "data": [], "has_more": false}),
+    ));
+    let view = rig.target.view();
+    let span = tracing::Span::none();
+    let create: vector_stores::CreateRequest =
+        serde_json::from_value(json!({"name": "docs"})).unwrap();
+    let created = VectorStoresProvider::create_on(&rig.adapter, call(create, &view, &creds, &span))
+        .await
+        .unwrap();
+    let search: vector_stores::SearchRequest =
+        serde_json::from_value(json!({"query": "q", "max_num_results": 3})).unwrap();
+    rig.adapter
+        .search_on(&created.reference, call(search, &view, &creds, &span))
+        .await
+        .unwrap();
+    let requests = rig.server.requests();
+    assert_eq!(requests[0].path, "/v1/vector_stores");
+    assert_eq!(requests[1].path, "/v1/vector_stores/vs_1/search");
+    assert_eq!(
+        requests[1].json(),
+        json!({"query": "q", "max_num_results": 3})
+    );
+    for request in &requests {
+        assert_eq!(
+            request.header("authorization"),
+            Some(format!("Bearer {SECRET}").as_str())
+        );
+    }
+}
+
+#[tokio::test]
+async fn pg_vector_call_without_a_key_is_refused_before_sending() {
+    let rig = Rig::flavored(
+        Flavor::PgVector,
+        "pg_vector",
+        "",
+        DeploymentParams::default(),
+    )
+    .await;
+    let view = rig.target.view();
+    let span = tracing::Span::none();
+    let search: vector_stores::SearchRequest =
+        serde_json::from_value(json!({"query": "q"})).unwrap();
+    let store = ProviderResourceRef::new("vs_1");
+    let error = rig
+        .adapter
+        .search_on(
+            &store,
+            call(search, &view, &ResolvedCredentials::None, &span),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!((error.class, error.sent), (UpstreamErrorClass::Auth, false));
+    assert!(rig.server.requests().is_empty());
+}
+
+#[tokio::test]
+async fn pg_vector_serves_no_family_but_vector_stores_and_declares_no_proven_zero_status() {
+    let rig = Rig::flavored(
+        Flavor::PgVector,
+        "pg_vector",
+        "",
+        DeploymentParams::default(),
+    )
+    .await;
+    let view = rig.target.view();
+    assert!(Provider::proven_zero_statuses(&rig.adapter, &view).is_empty());
+    assert!(
+        Provider::capabilities(&rig.adapter, &view)
+            .native
+            .is_empty()
+    );
+    let ports = rig.adapter.ports();
+    assert!(ports.families.vector_stores.is_some());
+    assert!(ports.chat.is_none() && ports.embeddings.is_none());
+    assert!(ports.families.images.is_none() && ports.families.audio.is_none());
+    assert!(ports.families.files.is_none() && ports.families.batches.is_none());
+    assert_eq!(ports.provider().id().0, "pg_vector");
+}
+
+#[tokio::test]
+async fn openai_and_azure_adapters_leave_credential_formatting_to_their_specs() {
+    for flavor in [Flavor::OpenAi, Flavor::Azure] {
+        let rig = Rig::flavored(flavor, "openai", "/v1", DeploymentParams::default()).await;
+        assert!(Provider::credentials_for(&rig.adapter, &SecretValue::new(SECRET)).is_none());
     }
 }

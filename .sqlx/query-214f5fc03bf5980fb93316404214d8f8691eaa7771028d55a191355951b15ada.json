@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE responses SET deleted_at = clock_timestamp(), version = version + 1\n                WHERE id = $1 AND deleted_at IS NULL RETURNING version AS \"version!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "version!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "214f5fc03bf5980fb93316404214d8f8691eaa7771028d55a191355951b15ada"
+}

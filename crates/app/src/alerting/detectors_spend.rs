@@ -12,7 +12,9 @@ use jiff::{Span, Timestamp, tz::TimeZone};
 use litellm_domain::alerting::{
     AlertType, Level, deprecation_tier, projected_limit_exceeded, spend_anomaly,
 };
-use litellm_ports::alerting::{OpsAlert, OpsAlertWriter, RankBy, SpendAlertSource, SpendRank};
+use litellm_ports::alerting::{
+    DeploymentDay, OpsAlert, OpsAlertWriter, RankBy, SpendAlertSource, SpendRank,
+};
 use litellm_ports::clock::Clock;
 use litellm_ports::jobs::{JobError, JobName, LeaderLease};
 use rust_decimal::Decimal;
@@ -25,11 +27,14 @@ use crate::jobs::{Job, Schedule};
 pub const USER_SPEND_JOB: JobName = JobName("alert_detector_user_spend");
 pub const REPORTS_JOB: JobName = JobName("alert_detector_reports");
 pub const FALLBACK_JOB: JobName = JobName("alert_detector_fallback_report");
+pub const DAILY_REPORT_JOB: JobName = JobName("alert_detector_daily_report");
 pub const DEPRECATION_JOB: JobName = JobName("alert_detector_deprecation");
 pub const PROJECTION_JOB: JobName = JobName("alert_detector_projected_limit");
 pub const TRACKING_JOB: JobName = JobName("alert_detector_failed_tracking");
 
 const RANK_ALL: usize = 10_000;
+/// The `daily_reports` window (design §8.22.2): twelve hours, the cadence of the job.
+const DAILY_REPORT_WINDOW: Duration = Duration::from_secs(12 * 3600);
 
 /// Thresholds and times of the spend detectors; the defaults are the designed ones. A user
 /// threshold left `None` switches that rule off.
@@ -44,6 +49,8 @@ pub struct SpendSettings {
     pub report_top: usize,
     pub weekly_report_day: Weekday,
     pub reports_at: Time,
+    pub daily_report_every: Duration,
+    pub daily_report_top: usize,
     pub fallback_report_at: Time,
     pub deprecation_at: Time,
     pub projection_at: Time,
@@ -62,6 +69,8 @@ impl Default for SpendSettings {
             report_top: 10,
             weekly_report_day: Weekday::Monday,
             reports_at: Time::constant(8, 0, 0, 0),
+            daily_report_every: DAILY_REPORT_WINDOW,
+            daily_report_top: 5,
             fallback_report_at: Time::constant(9, 0, 0, 0),
             deprecation_at: Time::constant(6, 0, 0, 0),
             projection_at: Time::constant(7, 0, 0, 0),
@@ -299,6 +308,109 @@ impl Job for SpendReports {
 
     fn schedule(&self) -> Schedule {
         Schedule::DailyAt(self.settings.reports_at)
+    }
+
+    fn admin_only(&self) -> bool {
+        true
+    }
+
+    async fn run_once(&self, _lease: &LeaderLease) -> Result<(), JobError> {
+        self.detect().await
+    }
+}
+
+/// `daily_reports`: every 12 hours the deployments with the most failed requests and those with
+/// the highest latency per output token (design §8.22.2, read from `request_rollups` of the UTC
+/// day the window ends in; rollups are daily, so the noon report covers the day so far). The
+/// alert is keyed by the window end, so a rerun inside the window and a failover repeat nothing.
+pub struct DailyReport {
+    source: Arc<dyn SpendAlertSource>,
+    ops: Arc<dyn OpsAlertWriter>,
+    clock: Arc<dyn Clock>,
+    every: Duration,
+    top: usize,
+}
+
+impl DailyReport {
+    pub fn new(
+        source: Arc<dyn SpendAlertSource>,
+        ops: Arc<dyn OpsAlertWriter>,
+        clock: Arc<dyn Clock>,
+        settings: &SpendSettings,
+    ) -> DailyReport {
+        DailyReport {
+            source,
+            ops,
+            clock,
+            every: settings.daily_report_every,
+            top: settings.daily_report_top,
+        }
+    }
+
+    pub async fn detect(&self) -> Result<(), JobError> {
+        let every = i64::try_from(self.every.as_secs())
+            .ok()
+            .filter(|secs| *secs > 0)
+            .ok_or_else(|| failed("the daily report window is empty"))?;
+        let end = self.clock.now().as_second().div_euclid(every) * every;
+        let at = |second: i64| Timestamp::from_second(second).map_err(failed);
+        let (window_start, window_end) = (at(end - every)?, at(end)?);
+        let day = utc_day(at(end - 1)?);
+        let days = self.source.deployment_days(day).await.map_err(failed)?;
+        let mut failures: Vec<&DeploymentDay> = days.iter().filter(|d| d.errors > 0).collect();
+        failures.sort_by(|a, b| {
+            (b.errors, a.deployment.to_string()).cmp(&(a.errors, b.deployment.to_string()))
+        });
+        let mut slowest: Vec<(&DeploymentDay, Decimal)> = days
+            .iter()
+            .filter(|d| d.output_tokens > 0)
+            .map(|d| {
+                let seconds = Decimal::from(d.duration_ms_sum) / Decimal::from(1000);
+                (d, (seconds / Decimal::from(d.output_tokens)).round_dp(6))
+            })
+            .collect();
+        slowest.sort_by(|a, b| {
+            (b.1, a.0.deployment.to_string()).cmp(&(a.1, b.0.deployment.to_string()))
+        });
+        if failures.is_empty() && slowest.is_empty() {
+            return Ok(());
+        }
+        emit(
+            self.ops.as_ref(),
+            OpsAlert {
+                alert_type: AlertType::DailyReports,
+                level: Level::Low,
+                org: None,
+                summary: format!("daily report for the window ending {window_end}"),
+                detail: json!({
+                    "window_start": window_start.to_string(),
+                    "window_end": window_end.to_string(),
+                    "day": day.to_string(),
+                    "top_failures": failures.iter().take(self.top).map(|d| json!({
+                        "deployment": d.deployment.to_string(),
+                        "errors": d.errors,
+                        "requests": d.requests,
+                    })).collect::<Vec<_>>(),
+                    "slowest_seconds_per_output_token": slowest.iter().take(self.top).map(|(d, rate)| json!({
+                        "deployment": d.deployment.to_string(),
+                        "seconds_per_output_token": rate.normalize().to_string(),
+                        "output_tokens": d.output_tokens,
+                    })).collect::<Vec<_>>(),
+                }),
+            },
+        )
+        .await;
+        Ok(())
+    }
+}
+
+impl Job for DailyReport {
+    fn name(&self) -> JobName {
+        DAILY_REPORT_JOB
+    }
+
+    fn schedule(&self) -> Schedule {
+        Schedule::Every(self.every)
     }
 
     fn admin_only(&self) -> bool {

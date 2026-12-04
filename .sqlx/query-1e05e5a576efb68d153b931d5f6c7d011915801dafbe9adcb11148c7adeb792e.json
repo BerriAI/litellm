@@ -1,0 +1,78 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT mg.name AS router, r.router_type, r.turns, r.last_group,\n                      r.cost, r.saved_cost, r.estimated_turns, r.estimated_actual_cost,\n                      r.estimated_saved_cost, r.baseline_models\n               FROM smart_router_session_rollups r\n               JOIN model_groups mg ON mg.id = r.router_group_id\n               WHERE r.principal_kind = $1 AND r.principal_id = $2 AND r.session_hash = $3\n               ORDER BY r.last_turn_at DESC\n               LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "router",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "router_type",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "turns",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 3,
+        "name": "last_group",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "cost",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 5,
+        "name": "saved_cost",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 6,
+        "name": "estimated_turns",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 7,
+        "name": "estimated_actual_cost",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 8,
+        "name": "estimated_saved_cost",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 9,
+        "name": "baseline_models",
+        "type_info": "Jsonb"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "1e05e5a576efb68d153b931d5f6c7d011915801dafbe9adcb11148c7adeb792e"
+}

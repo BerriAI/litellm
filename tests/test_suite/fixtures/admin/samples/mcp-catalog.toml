@@ -1,0 +1,110 @@
+# What reaches an MCP server and what a call costs (design §8.10.7, §8.10.16): toolsets, grants,
+# permission rows and per-tool prices, over one organization server of this file. `=org` captures
+# the literal subject kind of the permission routes, whose path names it.
+
+[[step]]
+method = "POST"
+path = "/admin/v1/mcp-servers"
+body = { owner_org = "${org}", name = "mcpcat_server", transport = "http", url = "https://mcp.example.test/catalog", auth = { kind = "none" } }
+status = 201
+audit_rows = 1
+capture = { mcpcat_server = "id", mcpcat_kind = "=org" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/mcp-toolsets"
+body = { owner_org = "${org}", name = "mcpcat_toolset", tools = {} }
+status = 201
+audit_rows = 1
+capture = { mcpcat_toolset = "id", mcpcat_toolset_v = "version" }
+
+[[step]]
+method = "PUT"
+path = "/admin/v1/mcp-toolsets/${mcpcat_toolset}"
+if_match = "${mcpcat_toolset_v}"
+body = { tools = {} }
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/mcp-toolsets/${mcpcat_toolset}"
+status = 204
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/mcp-grants"
+body = { mcp_server_id = "${mcpcat_server}", team_id = "${team}" }
+status = 201
+audit_rows = 1
+capture = { mcpcat_grant = "id" }
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/mcp-grants/${mcpcat_grant}"
+status = 204
+audit_rows = 1
+
+[[step]]
+method = "PUT"
+path = "/admin/v1/mcp-permissions/${mcpcat_kind}/${org}"
+body = { servers = ["${mcpcat_server}"] }
+status = 201
+audit_rows = 1
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/mcp-permissions/${mcpcat_kind}/${org}"
+status = 204
+audit_rows = 1
+
+[[step]]
+method = "PUT"
+path = "/admin/v1/mcp-tool-prices"
+body = { server_id = "${mcpcat_server}", tool = "echo", unit_price = "0.01" }
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/mcp-tool-prices?server_id=${mcpcat_server}&tool=echo"
+status = 204
+audit_rows = 1
+
+# The tool registry rows of a tool the gateway has seen on the server (the runner records `echo` of
+# `${mcpcat_server}` before the listing, as a tool listing of the server would): the administrator
+# of the organization that owns the server sets the tool's policy, overrides it for the fixture
+# team and removes the override. Each write is one audit row naming the registry tool.
+[[step]]
+method = "GET"
+path = "/admin/v1/tools?name=echo"
+caller = "platform"
+seed = "mcp_tool"
+status = 200
+audit_rows = 0
+capture = { mcpcat_tool = "items.0.id" }
+
+[[step]]
+method = "PUT"
+path = "/admin/v1/tools/${mcpcat_tool}/policy"
+body = { policy = "allow" }
+status = 201
+audit_rows = 1
+audit = { action = "tool_policy.set", target_kind = "tool", target_id = "${mcpcat_tool}", actor_kind = "user" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/tools/${mcpcat_tool}/overrides"
+body = { team_id = "${team}", policy = "deny" }
+status = 201
+audit_rows = 1
+capture = { mcpcat_override = "id" }
+audit = { action = "tool_policy_override.put", target_kind = "tool", target_id = "${mcpcat_tool}", actor_kind = "user" }
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/tools/${mcpcat_tool}/overrides/${mcpcat_override}"
+status = 204
+audit_rows = 1
+audit = { action = "tool_policy_override.delete", target_kind = "tool", target_id = "${mcpcat_tool}", actor_kind = "user" }

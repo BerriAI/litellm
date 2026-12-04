@@ -764,7 +764,6 @@ pub(crate) fn config() -> litellm_app::inference::InferenceConfig {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn image_bound_uses_largest_tier_for_size_auto() {
     bounded(async {
         let mut rig = Rig::open("img_tier", Setup::default()).await;
@@ -802,7 +801,6 @@ async fn image_bound_uses_largest_tier_for_size_auto() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn image_response_without_usage_settles_on_the_images_returned() {
     bounded(async {
         let mut rig = Rig::open("img_count", Setup::default()).await;
@@ -841,7 +839,6 @@ async fn image_response_without_usage_settles_on_the_images_returned() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn image_token_priced_partial_images_each_add_output_tokens() {
     bounded(async {
         let mut rig = Rig::open("img_partials", Setup::default()).await;
@@ -896,7 +893,6 @@ async fn image_token_priced_partial_images_each_add_output_tokens() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn image_stream_cut_settles_partial_by_delivered_partials() {
     bounded(async {
         let mut rig = Rig::open("img_cut", Setup::default()).await;
@@ -979,7 +975,6 @@ fn image_headers_give_their_pixel_size() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn image_edit_variation_input_bounds_per_size() {
     bounded(async {
         let mut rig = Rig::open("img_inputs", Setup::default()).await;
@@ -1212,7 +1207,6 @@ fn staged_audio(model: &str) -> Staged<audio::TranscriptionRequest> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn no_bridge_for_images_transcriptions_embeddings_rerank_ocr_video() {
     bounded(async {
         let mut rig = Rig::open("media_no_bridge", Setup::default()).await;
@@ -1337,7 +1331,6 @@ fn pointer_cases() -> Vec<(&'static str, &'static str, Value)> {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn media_gate_covers_every_media_entry_point() {
     bounded(async {
         let mut rig = Rig::open("media_gate", Setup::default()).await;

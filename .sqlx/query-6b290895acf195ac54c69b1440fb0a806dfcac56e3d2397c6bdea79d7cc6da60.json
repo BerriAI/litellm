@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO oauth_clients (client_id, redirect_uris, created_at, last_used_at)\n         VALUES ($1, ARRAY['https://app.example.test/cb'],\n                 now() - $3::text::interval,\n                 CASE WHEN $2::text = 'never' THEN NULL ELSE now() - $2::text::interval END)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6b290895acf195ac54c69b1440fb0a806dfcac56e3d2397c6bdea79d7cc6da60"
+}

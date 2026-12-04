@@ -84,6 +84,15 @@ pub fn specs_sha256(specs: &[StoredSpec]) -> String {
     hex::encode(Sha256::digest(lines.concat().as_bytes()))
 }
 
+/// What a version stores of a document besides its bytes: the digest of the bytes, how many
+/// entries it holds and a load report.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DocumentSummary {
+    pub content_sha256: String,
+    pub entry_count: usize,
+    pub load_report: serde_json::Value,
+}
+
 /// Stored catalog versions.
 pub trait CatalogStore: Send + Sync {
     /// Loads and verifies one stored catalog document.
@@ -127,6 +136,34 @@ pub trait CatalogStore: Send + Sync {
         specs: &[StoredSpec],
     ) -> impl Future<Output = Result<CatalogVersionId, CatalogStoreError>> + Send;
 
+    /// The verified bytes of version `id` (at most `max_bytes` once decompressed): the digest of
+    /// what is returned equals the stored one. For documents other than the price catalog, which
+    /// parse them themselves.
+    fn load_raw(
+        &self,
+        id: CatalogVersionId,
+        max_bytes: usize,
+    ) -> impl Future<Output = Result<Vec<u8>, CatalogStoreError>> + Send;
+
+    /// [`CatalogStore::upsert_embedded`] for a document that pins no specs, described by `summary`
+    /// (`raw` must hash to `summary.content_sha256`).
+    fn upsert_embedded_raw(
+        &self,
+        kind: DocKind,
+        raw: &[u8],
+        summary: &DocumentSummary,
+    ) -> impl Future<Output = Result<UpsertOutcome, CatalogStoreError>> + Send;
+
+    /// [`CatalogStore::insert_and_activate`] for a document that pins no specs.
+    fn insert_and_activate_raw(
+        &self,
+        lease: &LeaderLease,
+        kind: DocKind,
+        raw: &[u8],
+        summary: &DocumentSummary,
+        url: &str,
+    ) -> impl Future<Output = Result<CatalogVersionId, CatalogStoreError>> + Send;
+
     /// The specs pinned to `version`, by `spec_id`.
     fn specs_of(
         &self,
@@ -162,4 +199,54 @@ pub enum CatalogSourceError {
 /// A remote origin of catalog documents.
 pub trait CatalogSource: Send + Sync {
     fn fetch(&self) -> impl Future<Output = Result<FetchedCatalog, CatalogSourceError>> + Send;
+}
+
+/// The refresh schedule of the Anthropic beta header catalog (design §8.23.19): one global row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BetaHeaderSchedule {
+    pub interval_hours: u32,
+    /// When the leader last tried a fetch, and why it failed, if it did.
+    pub last_run_at: Option<jiff::Timestamp>,
+    pub last_error: Option<String>,
+    pub updated_at: jiff::Timestamp,
+}
+
+/// The schedule row and the audited on-demand activation of the beta header catalog.
+pub trait BetaHeaderRepo: Send + Sync {
+    /// The schedule, `None` when no refresh is scheduled.
+    fn schedule(
+        &self,
+    ) -> impl Future<Output = Result<Option<BetaHeaderSchedule>, CatalogStoreError>> + Send;
+
+    /// Schedules a refresh every `interval_hours` (replacing the earlier interval). A new
+    /// schedule starts a fresh cadence: the last attempt is forgotten, so the next poll fetches.
+    fn set_schedule(
+        &self,
+        audit: &crate::tenancy::AuditEntry,
+        interval_hours: u32,
+    ) -> impl Future<Output = Result<(), CatalogStoreError>> + Send;
+
+    /// Removes the schedule; the job then never fetches. Returns whether there was one.
+    fn clear_schedule(
+        &self,
+        audit: &crate::tenancy::AuditEntry,
+    ) -> impl Future<Output = Result<bool, CatalogStoreError>> + Send;
+
+    /// Records the outcome of a fetch attempt, fenced by the lease: a stale lease writes nothing.
+    fn record_run(
+        &self,
+        lease: &LeaderLease,
+        at: jiff::Timestamp,
+        error: Option<&str>,
+    ) -> impl Future<Output = Result<(), CatalogStoreError>> + Send;
+
+    /// Stores `raw` as a remote version fetched from `url` and activates it, audited and with the
+    /// global revision bumped (the activation reaches every instance through it).
+    fn insert_remote(
+        &self,
+        audit: &crate::tenancy::AuditEntry,
+        raw: &[u8],
+        summary: &DocumentSummary,
+        url: &str,
+    ) -> impl Future<Output = Result<CatalogVersionId, CatalogStoreError>> + Send;
 }

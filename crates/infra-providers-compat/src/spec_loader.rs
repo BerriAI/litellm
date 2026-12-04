@@ -10,12 +10,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use litellm_domain::ids::DeploymentId;
 use litellm_infra_providers_core::quirks::QuirkRegistry;
 use litellm_infra_providers_core::spec::{KnownIds, ProviderSpec, SpecError, Trust, ValidatedSpec};
 use litellm_infra_providers_core::validate::validate_appended;
 use litellm_ports::catalog::StoredSpec;
-use litellm_ports::config::DeploymentRow;
 
 const MAX_SPEC_BYTES: u64 = 256 * 1024;
 const MAX_REPORTED_ID: usize = 64;
@@ -282,16 +280,4 @@ fn load_file(
         spec: Arc::new(valid),
         text,
     })
-}
-
-/// The enabled deployments whose provider has no spec now (§7.4.6): they are set disabled, never
-/// routed to another provider.
-pub fn deployments_to_disable(
-    rows: &[DeploymentRow],
-    unavailable: &BTreeSet<String>,
-) -> Vec<DeploymentId> {
-    rows.iter()
-        .filter(|row| row.enabled && unavailable.contains(&row.provider))
-        .map(|row| row.id)
-        .collect()
 }

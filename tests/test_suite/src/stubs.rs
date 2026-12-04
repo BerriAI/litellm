@@ -3,8 +3,8 @@
 //! A test supplies the values a stub answers with, typed through the protocol and domain types,
 //! to check settlement arithmetic and control flow. A stub never speaks a provider wire format.
 
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use bytes::Bytes;
@@ -1035,6 +1035,49 @@ pub struct StubSearch {
 impl SearchProvider for StubSearch {
     fn search<'a>(&'a self, _: Call<'a, search::Request>) -> UnaryResult<'a, search::Response> {
         Box::pin(async move { Ok((self.response.clone(), self.usage.clone())) })
+    }
+}
+
+/// Fails its first searches with the errors the test gives, in order, then answers with the
+/// response and usage the test gives; `proven_zero` is the set of statuses its contract declares
+/// as not billed.
+pub struct StubFlakySearch {
+    pub id: &'static str,
+    pub response: search::Response,
+    pub usage: Usage,
+    pub failures: Mutex<VecDeque<UpstreamError>>,
+    pub proven_zero: BTreeSet<u16>,
+    pub calls: AtomicUsize,
+}
+
+impl Provider for StubFlakySearch {
+    fn id(&self) -> ProviderId {
+        ProviderId(self.id.to_owned())
+    }
+
+    fn capabilities(&self, _: &DeploymentView<'_>) -> Capabilities {
+        no_capabilities()
+    }
+
+    fn proven_zero_statuses(&self, _: &DeploymentView<'_>) -> BTreeSet<u16> {
+        self.proven_zero.clone()
+    }
+}
+
+impl SearchProvider for StubFlakySearch {
+    fn search<'a>(&'a self, _: Call<'a, search::Request>) -> UnaryResult<'a, search::Response> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let failure = self
+            .failures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front();
+        Box::pin(async move {
+            match failure {
+                Some(error) => Err(error),
+                None => Ok((self.response.clone(), self.usage.clone())),
+            }
+        })
     }
 }
 

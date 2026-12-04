@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM spend_export_chunks\n              WHERE export_id IN (SELECT id FROM spend_exports\n                                   WHERE state IN ('succeeded', 'failed') AND expires_at < now())",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "9b3ceef469731b3c8453f9b41b73fb990a637ba6f7c49633c112d3192f04080c"
+}

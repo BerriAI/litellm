@@ -143,6 +143,18 @@ pub fn rpc_endpoint(backend: &url::Url, card: &Value) -> url::Url {
         .unwrap_or_else(|| backend.clone())
 }
 
+/// The address agent `agent` (an id or a name) is called at on the gateway: `{base}/a2a/{agent}`.
+/// `None` when `base` cannot hold a path. The card route and the public agent catalog both name
+/// the gateway endpoint this way.
+pub fn gateway_agent_url(base: &url::Url, agent: &str) -> Option<String> {
+    let mut url = base.clone();
+    url.path_segments_mut()
+        .ok()?
+        .pop_if_empty()
+        .extend(["a2a", agent]);
+    Some(url.to_string())
+}
+
 /// The card a caller reads: its endpoint is the gateway in the served `version` and no other
 /// address of the backend is left in it. `additionalInterfaces` and every supported interface but
 /// the first (which now names the gateway) are dropped, since each could name the backend.

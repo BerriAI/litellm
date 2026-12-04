@@ -8,13 +8,13 @@
 
 use bytes::Bytes;
 use litellm_domain::guardrails::input::{
-    Direction, GuardrailInput, ImageRef, Message, Role, ScanScope, TextPath, TextRef, ToolCall,
-    ToolDef, UnscannableRef,
+    Direction, GuardrailInput, ImageRef, InlineImage, Message, Role, ScanScope, TextPath, TextRef,
+    ToolCall, ToolDef, UnscannableRef,
 };
 use litellm_domain::guardrails::verdict::{AppliedEdits, EditError, MAX_EDITED_TEXT_BYTES};
 use litellm_domain::ids::ModelGroupId;
 use litellm_ports::provider::Protocol;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 /// The text carried by one stream chunk.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +34,14 @@ impl GuardrailProtocolUnsupported {
     pub const STATUS: u16 = 400;
 }
 
+/// A tool the gateway adds to a request, as a neutral definition each protocol writes in its own
+/// shape.
+pub struct AddedTool<'a> {
+    pub name: &'a str,
+    pub description: &'a str,
+    pub parameters: Value,
+}
+
 pub trait GuardrailView: Send + Sync {
     /// Lists what a driver may inspect. `scope` history and role flags apply to requests only,
     /// because every part of a response is new output.
@@ -47,6 +55,13 @@ pub trait GuardrailView: Send + Sync {
 
     /// Writes `edits` back. Either every position is written or `body` is left untouched.
     fn apply(&self, body: &mut Value, edits: &AppliedEdits) -> Result<(), EditError>;
+
+    /// Appends `tool` to the tools of the request in this protocol's own shape. A protocol
+    /// the gateway cannot answer the tool on, a `tools` that is not a list and a tool of that name
+    /// already in the request are refused, and `body` is left untouched.
+    fn append_tool(&self, _body: &mut Value, _tool: &AddedTool<'_>) -> Result<(), EditError> {
+        Err(EditError::ToolNotDeclared)
+    }
 
     /// `None` when the chunk carries neither text nor the end of the stream.
     fn chunk_text(&self, chunk: &Bytes) -> Option<ChunkText>;
@@ -152,6 +167,45 @@ impl GuardrailView for ProtocolView {
         Ok(())
     }
 
+    fn append_tool(&self, body: &mut Value, tool: &AddedTool<'_>) -> Result<(), EditError> {
+        let entry = match self.0 {
+            Surface::Chat => json!({
+                "type": "function",
+                "function": {
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.parameters,
+                },
+            }),
+            Surface::Messages => json!({
+                "name": tool.name,
+                "description": tool.description,
+                "input_schema": tool.parameters,
+            }),
+            Surface::Responses
+            | Surface::TextCompletion
+            | Surface::GenerateContent
+            | Surface::Embeddings => return Err(EditError::ToolNotDeclared),
+        };
+        let map = body.as_object_mut().ok_or(EditError::ToolNotDeclared)?;
+        match map.get_mut("tools") {
+            None | Some(Value::Null) => {
+                map.insert("tools".to_owned(), Value::Array(vec![entry]));
+            }
+            Some(Value::Array(tools)) => {
+                if tools
+                    .iter()
+                    .any(|existing| tool_name_of(existing) == Some(tool.name))
+                {
+                    return Err(EditError::ToolNotDeclared);
+                }
+                tools.push(entry);
+            }
+            Some(_) => return Err(EditError::ToolNotDeclared),
+        }
+        Ok(())
+    }
+
     fn chunk_text(&self, chunk: &Bytes) -> Option<ChunkText> {
         let frame = Frame::parse(chunk)?;
         text_of(&scan_chunk(self.0, &frame.json))
@@ -173,6 +227,14 @@ impl GuardrailView for ProtocolView {
         }
         frame.render()
     }
+}
+
+/// The name a tool entry of a request declares: a chat tool names itself under `function`, every
+/// other protocol at the top.
+pub(crate) fn tool_name_of(tool: &Value) -> Option<&str> {
+    tool.pointer("/function/name")
+        .or_else(|| tool.get("name"))
+        .and_then(Value::as_str)
 }
 
 pub(super) fn chunk_error() -> EditError {
@@ -398,13 +460,20 @@ impl Segment {
         }
     }
 
-    fn image(&mut self, path: &str, media_type: Option<&str>, size_bytes: Option<u64>) {
+    fn image(
+        &mut self,
+        path: &str,
+        media_type: Option<&str>,
+        size_bytes: Option<u64>,
+        content: Option<InlineImage>,
+    ) {
         self.images.push(ImageRef {
             path: TextPath::new(path),
             media_type: media_type
                 .filter(|media| !media.is_empty())
                 .map(str::to_owned),
             size_bytes,
+            content,
         });
     }
 
@@ -417,8 +486,11 @@ impl Segment {
 
     fn url_image(&mut self, path: &str, url: Option<&str>) {
         match url.and_then(data_url_meta) {
-            Some((media_type, size)) => self.image(path, Some(media_type), Some(size)),
-            None => self.image(path, None, None),
+            Some((media_type, size, payload)) => {
+                let content = payload.and_then(|base64| InlineImage::new(media_type, base64));
+                self.image(path, Some(media_type), Some(size), content)
+            }
+            None => self.image(path, None, None, None),
         }
     }
 
@@ -480,17 +552,18 @@ fn base64_len(payload: &str) -> u64 {
     u64::try_from(decoded.saturating_sub(padding)).unwrap_or(u64::MAX)
 }
 
-fn data_url_meta(url: &str) -> Option<(&str, u64)> {
+/// The media type, the size and, for a base64 payload, the payload of a `data:` URL.
+fn data_url_meta(url: &str) -> Option<(&str, u64, Option<&str>)> {
     let rest = url.strip_prefix("data:")?;
     let (head, payload) = rest.split_once(',')?;
     let mut params = head.split(';');
     let media_type = params.next().unwrap_or_default();
-    let size = if params.any(|p| p == "base64") {
-        base64_len(payload)
+    if params.any(|p| p == "base64") {
+        Some((media_type, base64_len(payload), Some(payload)))
     } else {
-        u64::try_from(payload.len()).unwrap_or(u64::MAX)
-    };
-    Some((media_type, size))
+        let size = u64::try_from(payload.len()).unwrap_or(u64::MAX);
+        Some((media_type, size, None))
+    }
 }
 
 fn role_of(name: Option<&str>) -> Role {
@@ -791,16 +864,18 @@ fn anthropic_block(
 
 fn anthropic_image(seg: &mut Segment, source: Option<&Value>, path: &str) {
     let Some(source) = source.and_then(Value::as_object) else {
-        seg.image(path, None, None);
+        seg.image(path, None, None, None);
         return;
     };
+    let media_type = source.get("media_type").and_then(Value::as_str);
     match source.get("data").and_then(Value::as_str) {
         Some(data) => seg.image(
             path,
-            source.get("media_type").and_then(Value::as_str),
+            media_type,
             Some(base64_len(data)),
+            media_type.and_then(|media| InlineImage::new(media, data)),
         ),
-        None => seg.image(path, source.get("media_type").and_then(Value::as_str), None),
+        None => seg.image(path, media_type, None, None),
     }
 }
 
@@ -944,13 +1019,18 @@ fn gemini_part(
         let media_type = ["mimeType", "mime_type"]
             .into_iter()
             .find_map(|k| blob.get(k).and_then(Value::as_str));
-        main.image(&join(path, key), media_type, size);
+        let content = blob
+            .get("data")
+            .and_then(Value::as_str)
+            .zip(media_type)
+            .and_then(|(data, media)| InlineImage::new(media, data));
+        main.image(&join(path, key), media_type, size, content);
     }
     for (key, file) in aliased(o, ["fileData", "file_data"]) {
         let media_type = ["mimeType", "mime_type"]
             .into_iter()
             .find_map(|k| file.get(k).and_then(Value::as_str));
-        main.image(&join(path, key), media_type, None);
+        main.image(&join(path, key), media_type, None, None);
     }
     for (key, call) in aliased(o, ["functionCall", "function_call"]) {
         let name = call.get("name").and_then(Value::as_str).unwrap_or_default();

@@ -120,7 +120,7 @@ fn translate_input(raw: &[u8], d: &DeploymentView<'_>) -> Result<Translated, Ups
         if request.stream == Some(true) {
             return Err(bad_request());
         }
-        let (body, ttl) = converse::build(&request, d)?;
+        let (body, ttl) = converse::build(&request, d, &[])?;
         if ttl != CacheWriteTtl::FiveMinutes {
             return Err(bad_request());
         }

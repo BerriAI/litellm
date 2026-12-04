@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE budget_accounts SET reserved = reserved + 1 WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "883eb5d81f27aa4eff4226d89c6ef279d066c001fccefaf88f430a493872d611"
+}

@@ -35,3 +35,4 @@ serde.workspace = true
 url.workspace = true
 uuid.workspace = true
 rand.workspace = true
+futures-util.workspace = true

@@ -1,0 +1,7 @@
+# Legacy external connector routes (appendix A.2 g40) and why none is served (design appendix
+# A.4: Moyai is a BerriAI external product with no public contract, recorded not applicable by the
+# design owner's decision of 2026-11-01).
+rows = [
+  ["POST", "/moyai/connect/exchange", "not_applicable", "not served, external vendor product without a public contract (design appendix A.4)"],
+  ["POST", "/moyai/connect/start", "not_applicable", "not served, external vendor product without a public contract (design appendix A.4)"],
+]

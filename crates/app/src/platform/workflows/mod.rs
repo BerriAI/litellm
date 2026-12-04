@@ -10,5 +10,6 @@ pub use litellm_ports::platform::{
 pub use service::{
     NewEventRequest, NewMessageRequest, NewRunRequest, RunDetail, RunListQuery, RunPatch,
     WORKFLOW_EVENTS_DEFAULT, WORKFLOW_EVENTS_MAX, WORKFLOW_MESSAGES_DEFAULT, WORKFLOW_MESSAGES_MAX,
-    WORKFLOW_RUNS_DEFAULT, WORKFLOW_RUNS_MAX, WorkflowError, WorkflowFlows, WorkflowService,
+    WORKFLOW_RUNS_DEFAULT, WORKFLOW_RUNS_MAX, WorkflowAdminFlows, WorkflowError, WorkflowFlows,
+    WorkflowService,
 };

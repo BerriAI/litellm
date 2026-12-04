@@ -1,0 +1,86 @@
+# Model groups of the fixture organization and their documents: rename, visibility, aliases, the
+# routing and cache policies, the fallback chain, and the deletes (design §8.11.4). Each write is
+# one audit row written with the group's version bump. The primary group falls back to the backup
+# one, so the primary is deleted first.
+
+[[step]]
+method = "POST"
+path = "/admin/v1/model-groups"
+body = { owner_org_id = "${org}", name = "samples-mg-primary", aliases = ["samples-mg-alias"] }
+status = 201
+audit_rows = 1
+capture = { mg_primary = "id", mg_primary_version = "version" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/model-groups"
+body = { owner_org_id = "${org}", name = "samples-mg-backup" }
+status = 201
+audit_rows = 1
+capture = { mg_backup = "id" }
+
+[[step]]
+method = "PATCH"
+path = "/admin/v1/model-groups/${mg_primary}"
+body = { name = "samples-mg-primary-renamed" }
+if_match = "${mg_primary_version}"
+status = 200
+audit_rows = 1
+capture = { mg_primary_version = "version" }
+
+[[step]]
+method = "PUT"
+path = "/admin/v1/model-groups/${mg_primary}/visibility"
+body = { visibility = "private" }
+if_match = "${mg_primary_version}"
+status = 200
+audit_rows = 1
+capture = { mg_primary_version = "version" }
+
+[[step]]
+method = "PUT"
+path = "/admin/v1/model-groups/${mg_primary}/aliases"
+body = { aliases = ["samples-mg-alias-a", "samples-mg-alias-b"] }
+if_match = "${mg_primary_version}"
+status = 200
+audit_rows = 1
+capture = { mg_primary_version = "version" }
+
+# An empty document is the default routing policy, whose fallbacks are the group's own (none yet).
+[[step]]
+method = "PUT"
+path = "/admin/v1/model-groups/${mg_primary}/routing-policy"
+body = {}
+if_match = "${mg_primary_version}"
+status = 200
+audit_rows = 1
+capture = { mg_primary_version = "version" }
+
+[[step]]
+method = "PUT"
+path = "/admin/v1/model-groups/${mg_primary}/cache-policy"
+body = { enabled = true, ttl_s = 90 }
+if_match = "${mg_primary_version}"
+status = 200
+audit_rows = 1
+capture = { mg_primary_version = "version" }
+
+[[step]]
+method = "PUT"
+path = "/admin/v1/model-groups/${mg_primary}/fallbacks"
+body = { general = ["${mg_backup}"] }
+if_match = "${mg_primary_version}"
+status = 200
+audit_rows = 1
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/model-groups/${mg_primary}"
+status = 204
+audit_rows = 1
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/model-groups/${mg_backup}"
+status = 204
+audit_rows = 1

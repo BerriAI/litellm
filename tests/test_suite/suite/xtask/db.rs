@@ -1,5 +1,5 @@
 use ::xtask::XtaskError;
-use ::xtask::db::{DbTarget, drop, reset, schema_sha256};
+use ::xtask::db::{DbTarget, drop, list_case_databases, reset, schema_sha256};
 use litellm_infra_postgres::schema::SCHEMA_SHA256;
 use litellm_test_suite::{env::TestEnv, pg::TestDb, workspace_root};
 use serde_json::Value;
@@ -11,6 +11,23 @@ fn embedded_schema_hash_matches_file() {
         schema_sha256(&workspace_root()).unwrap(),
         "scripts/schema.sql changed but litellm-infra-postgres was not rebuilt"
     );
+}
+
+#[test]
+fn case_databases_are_listed_only_for_their_workspace() {
+    let env = TestEnv::get().unwrap();
+    let db = TestDb::empty("xtask_list_case").unwrap();
+    let own = format!("litellm_rust_{}_t_", env.workspace_tag);
+    let listed = list_case_databases(&env.pg_admin_url, &env.workspace_tag).unwrap();
+    assert!(listed.iter().any(|name| name == db.name()));
+    assert!(listed.iter().all(|name| name.starts_with(&own)));
+    let other_tag = if env.workspace_tag == "00000000" {
+        "11111111"
+    } else {
+        "00000000"
+    };
+    let other = list_case_databases(&env.pg_admin_url, other_tag).unwrap();
+    assert!(other.iter().all(|name| !name.starts_with(&own)));
 }
 
 #[test]

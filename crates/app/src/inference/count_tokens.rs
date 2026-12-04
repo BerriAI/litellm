@@ -242,7 +242,22 @@ pub(crate) async fn counted_in_rate<A, T>(
 where
     A: ApiAuthentication + 'static,
 {
-    let ticket = svc.admission.admit(principal, shape, plan(group)).await?;
+    counted_under(svc, principal, shape, plan(group), work).await
+}
+
+/// [`counted_in_rate`] for a plan that carries a token estimate: the limits of `shape` that count
+/// tokens count it too.
+pub(crate) async fn counted_under<A, T>(
+    svc: &PipelineServices<A>,
+    principal: &Principal,
+    shape: AdmissionShape,
+    plan: CallPlan,
+    work: impl Future<Output = Result<T, AppError>>,
+) -> Result<(T, RateLimitHeaders), AppError>
+where
+    A: ApiAuthentication + 'static,
+{
+    let ticket = svc.admission.admit(principal, shape, plan).await?;
     let ratelimit = ticket.headers().clone();
     let outcome = work.await;
     if let Err(error) = settle_with_retries(
@@ -520,7 +535,7 @@ fn messages_subject(body: &[u8]) -> Result<Subject, AppError> {
 }
 
 /// The plan of a count: the served group and nothing to reserve.
-fn plan(group: ModelGroupId) -> CallPlan {
+pub(crate) fn plan(group: ModelGroupId) -> CallPlan {
     CallPlan {
         admit_effects: Vec::new(),
         served_group: group,

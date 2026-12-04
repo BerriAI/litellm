@@ -197,7 +197,6 @@ async fn ledger_rows(f: &Fixture) -> i64 {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn ws_passthrough_unauthenticated_upgrade_refused_before_accept() {
     bounded(async {
         let f = open("pt_ws_unauth", 1000, |_| {}).await;
@@ -246,7 +245,6 @@ async fn ws_passthrough_unauthenticated_upgrade_refused_before_accept() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn ws_passthrough_anonymous_endpoint_is_throttled_per_ip_and_unbilled() {
     bounded(async {
         let f = open("pt_ws_anon", 1, |_| {}).await;
@@ -271,7 +269,6 @@ async fn ws_passthrough_anonymous_endpoint_is_throttled_per_ip_and_unbilled() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn ws_passthrough_frame_limit_and_handshake_header_cap_hold() {
     bounded(async {
         let f = open("pt_ws_limits", 1000, |cfg| {
@@ -329,7 +326,6 @@ async fn ws_passthrough_frame_limit_and_handshake_header_cap_hold() {
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn ws_passthrough_accepts_the_sdk_subprotocol_key_and_never_sends_it_upstream() {
     bounded(async {
         let f = open("pt_ws_subprotocol", 1000, |_| {}).await;
@@ -375,7 +371,6 @@ async fn ws_passthrough_accepts_the_sdk_subprotocol_key_and_never_sends_it_upstr
 }
 
 #[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn ws_passthrough_never_selects_or_forwards_a_key_bearing_subprotocol() {
     bounded(async {
         let f = open("pt_ws_key_not_selected", 1000, |_| {}).await;
