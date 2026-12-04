@@ -22,7 +22,7 @@ use super::*;
 const REGION: [(&str, &str); 1] = [("region", "us-east-1")];
 const CHARACTERS: &str = "x-amzn-requestcharacters";
 
-fn deps() -> BedrockDeps {
+pub(super) fn deps() -> BedrockDeps {
     BedrockDeps {
         http: HttpClients::new(HttpConfig::default()).unwrap(),
         global_policy: loopback(),

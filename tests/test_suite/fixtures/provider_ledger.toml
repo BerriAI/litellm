@@ -1957,10 +1957,10 @@ crate = "infra-providers-aws"
 mode = "cloud"
 task = "Task 43（G6）"
 tier = "T2"
-status = "not_implemented"
+status = "implemented"
 deferred_to = ""
 note = ""
-reason = "vector port shape unverified, ruled not implemented"
+live = "exception: live acceptance pending until vendor credentials and a reachable store are provided (user ruling 2026-12-04 #24)"
 
 [[row]]
 id = "sagemaker"

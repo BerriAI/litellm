@@ -29,8 +29,8 @@ use litellm_infra_postgres::spec_attestations::PgSpecAttestationRepo;
 use litellm_infra_providers_agents::a2a::A2aDeps;
 use litellm_infra_providers_anthropic::{AnthropicDeps, BetaPolicy, SkillsDeps};
 use litellm_infra_providers_aws::{
-    BedrockAdapter, BedrockDeps, POLLY_ID, PROVIDER_ID as BEDROCK_ID, SAGEMAKER_CHAT_ID,
-    SAGEMAKER_NOVA_ID, TEXTRACT_ID,
+    BedrockAdapter, BedrockDeps, POLLY_ID, PROVIDER_ID as BEDROCK_ID, S3_VECTORS_ID,
+    SAGEMAKER_CHAT_ID, SAGEMAKER_NOVA_ID, TEXTRACT_ID,
 };
 use litellm_infra_providers_azure_ai::PROVIDER_ID as AZURE_AI_ID;
 use litellm_infra_providers_compat::adapter::{CompatDeps, UnregisteredQuirk};
@@ -423,6 +423,7 @@ impl TokenSource for AwsSource {
                 SAGEMAKER_NOVA_ID,
                 POLLY_ID,
                 TEXTRACT_ID,
+                S3_VECTORS_ID,
                 OPENSEARCH_ID,
             ];
             if !aws_providers.contains(&d.provider.as_str()) {

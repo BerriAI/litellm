@@ -236,6 +236,7 @@ fn implemented_native_rows_are_exactly_the_adapters_the_crates_register() {
         litellm_infra_providers_media::riva::PROVIDER_ID,
         litellm_infra_providers_aws::SAGEMAKER_CHAT_ID,
         litellm_infra_providers_aws::SAGEMAKER_NOVA_ID,
+        litellm_infra_providers_aws::S3_VECTORS_ID,
         litellm_infra_providers_vector::MONGODB_ID,
         litellm_infra_providers_vector::OPENSEARCH_ID,
         litellm_infra_providers_vector::VALKEY_ID,
