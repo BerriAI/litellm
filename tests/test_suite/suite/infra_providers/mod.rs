@@ -42,4 +42,5 @@ mod reducto;
 mod rerank_services;
 mod spec;
 mod video_tasks;
+mod vendor_media_services;
 pub(crate) mod wire;

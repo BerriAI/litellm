@@ -4,6 +4,8 @@
 mod azure_speech;
 mod black_forest_labs_images;
 mod cloudflare_run;
+mod dashscope_images;
+mod dashscope_rerank;
 mod dashscope_video;
 mod databricks_decisions;
 mod dataforseo_search;
@@ -17,13 +19,16 @@ mod fireworks_rerank;
 mod huggingface_rerank;
 mod json_search;
 mod list_rerank;
+mod minimax_tts;
 mod minimax_video;
 mod mistral_batches;
 mod mistral_moderations;
 mod mistral_tts;
+mod openrouter_images;
 mod rerank_wire;
 mod runwayml_images;
 mod stability_images;
+mod tencent_images;
 mod topaz_variations;
 mod typesafe_decisions;
 mod video_wire;
@@ -75,6 +80,11 @@ static INFINITY_RERANK: list_rerank::ListRerank = list_rerank::ListRerank {
     results: "/results",
 };
 static XAI_VIDEO: xai_video::XaiVideo = xai_video::XaiVideo;
+static DASHSCOPE_IMAGES: dashscope_images::DashscopeImages = dashscope_images::DashscopeImages;
+static DASHSCOPE_RERANK: dashscope_rerank::DashscopeRerank = dashscope_rerank::DashscopeRerank;
+static MINIMAX_TTS: minimax_tts::MinimaxTts = minimax_tts::MinimaxTts;
+static OPENROUTER_IMAGES: openrouter_images::OpenrouterImages = openrouter_images::OpenrouterImages;
+static TENCENT_IMAGES: tencent_images::TencentImages = tencent_images::TencentImages;
 static MINIMAX_VIDEO: minimax_video::MinimaxVideo = minimax_video::MinimaxVideo;
 static DASHSCOPE_VIDEO: dashscope_video::DashscopeVideo = dashscope_video::DashscopeVideo;
 
@@ -305,6 +315,11 @@ pub static SERVICE_IMPLS: ServiceRegistry = phf::phf_map! {
     "infinity_rerank" => &INFINITY_RERANK,
     "xai_video" => &XAI_VIDEO,
     "dashscope_video" => &DASHSCOPE_VIDEO,
+    "dashscope_images" => &DASHSCOPE_IMAGES,
+    "dashscope_rerank" => &DASHSCOPE_RERANK,
+    "minimax_tts" => &MINIMAX_TTS,
+    "openrouter_images" => &OPENROUTER_IMAGES,
+    "tencent_images" => &TENCENT_IMAGES,
     "minimax_video" => &MINIMAX_VIDEO,
     "tavily_search" => &TAVILY_SEARCH,
     "exa_ai_search" => &EXA_AI_SEARCH,
