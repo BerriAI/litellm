@@ -39,7 +39,7 @@ use rmcp::transport::streamable_http_server::session::{
 };
 use serde_json::Value;
 use tokio::sync::RwLock;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::events::{EventStoreFault, GatewayEventStore, SessionScope};
 use crate::handoff::{ClientResponseSink, InstanceChannel};
@@ -100,6 +100,8 @@ pub enum ResponseRoute {
 struct Held {
     token: CancellationToken,
     epoch: u64,
+    /// Cancels the hold's `ended` token when the hold is dropped, which a takeover waits for.
+    _ended: DropGuard,
 }
 
 struct ForwardPlan<S> {
@@ -246,10 +248,18 @@ where
                 tracing::warn!(%error, sid = %short(sid), "revoke of the previous stream owner was not sent");
             }
         }
-        Ok(Held {
-            token: self.channel.hold(sid, claim.epoch),
+        let taken = self.channel.hold(sid, claim.epoch);
+        let held = Held {
+            token: taken.token,
             epoch: claim.epoch,
-        })
+            _ended: taken.ended.drop_guard(),
+        };
+        if let Some(previous_ended) = taken.previous_ended {
+            // The previous pump still owns the local stream until it is gone: a stream opened
+            // before that would be a shadow without notifications.
+            previous_ended.cancelled().await;
+        }
+        Ok(held)
     }
 
     fn plan(&self, sid: &SessionId, lease: Option<Lease>, held: Option<Held>) -> ForwardPlan<S> {
@@ -437,13 +447,20 @@ fn forward<S: McpSessionStore + 'static>(
                 }
                 next = inner.next() => {
                     let Some(message) = next else { break };
-                    register_pending(&plan, &message).await;
-                    if tx.send(message).await.is_err() {
+                    let delivered = tokio::select! {
+                        () = cancelled(plan.held.as_ref()) => break,
+                        delivered = async {
+                            register_pending(&plan, &message).await;
+                            tx.send(message).await
+                        } => delivered,
+                    };
+                    if delivered.is_err() {
                         break;
                     }
                 }
             }
         }
+        drop(inner);
         if let Some(held) = &plan.held {
             plan.channel.release(&plan.sid, held.epoch);
         }

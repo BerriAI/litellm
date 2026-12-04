@@ -16,6 +16,15 @@ use tokio_util::sync::CancellationToken;
 struct Hold {
     epoch: u64,
     token: CancellationToken,
+    ended: CancellationToken,
+}
+
+/// What taking the stream of a session yields: the token that ends the new holder's pump, the
+/// token the pump cancels when it is gone, and the previous holder's own, which a takeover waits for.
+pub(crate) struct Taken {
+    pub(crate) token: CancellationToken,
+    pub(crate) ended: CancellationToken,
+    pub(crate) previous_ended: Option<CancellationToken>,
 }
 
 pub struct InstanceChannel {
@@ -43,8 +52,9 @@ impl InstanceChannel {
             .is_some_and(|hold| !hold.token.is_cancelled())
     }
 
-    pub(crate) fn hold(&self, sid: &SessionId, epoch: u64) -> CancellationToken {
+    pub(crate) fn hold(&self, sid: &SessionId, epoch: u64) -> Taken {
         let token = CancellationToken::new();
+        let ended = CancellationToken::new();
         let previous = self
             .holds
             .lock()
@@ -54,12 +64,18 @@ impl InstanceChannel {
                 Hold {
                     epoch,
                     token: token.clone(),
+                    ended: ended.clone(),
                 },
             );
-        if let Some(previous) = previous {
+        let previous_ended = previous.map(|previous| {
             previous.token.cancel();
+            previous.ended
+        });
+        Taken {
+            token,
+            ended,
+            previous_ended,
         }
-        token
     }
 
     pub(crate) fn release(&self, sid: &SessionId, epoch: u64) {
@@ -69,22 +85,18 @@ impl InstanceChannel {
         }
     }
 
+    /// Ends the stream of a closed session. The hold stays until its pump releases it, so a later
+    /// takeover still waits for the pump.
     pub(crate) fn release_session(&self, sid: &SessionId) {
-        let hold = self
-            .holds
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(sid);
-        if let Some(hold) = hold {
+        let holds = self.holds.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(hold) = holds.get(sid) {
             hold.token.cancel();
         }
     }
 
     pub fn revoke(&self, sid: &SessionId, epoch: u64) {
-        let mut holds = self.holds.lock().unwrap_or_else(PoisonError::into_inner);
-        if holds.get(sid).is_some_and(|hold| hold.epoch < epoch)
-            && let Some(hold) = holds.remove(sid)
-        {
+        let holds = self.holds.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(hold) = holds.get(sid).filter(|hold| hold.epoch < epoch) {
             hold.token.cancel();
         }
     }
