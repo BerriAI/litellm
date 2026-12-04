@@ -14378,3 +14378,35 @@ def test_completion_cost_charges_an_anthropic_refusal_only_where_anthropic_bills
     )
 
     assert (cost > 0) == billed
+
+
+@pytest.mark.parametrize("provider", ["azure_ai", "openai", "openrouter"])
+@pytest.mark.parametrize("service_tier,multiplier", [(None, 1), ("priority", 2)])
+def test_chat_calculator_prices_cached_tokens_at_the_served_tier(
+    monkeypatch: pytest.MonkeyPatch, provider: str, service_tier: str | None, multiplier: int
+) -> None:
+    model: Final = f"{provider}/test-chat"
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            model: {
+                "litellm_provider": provider,
+                "mode": "chat",
+                "input_cost_per_token": 0.001,
+                "output_cost_per_token": 0.004,
+                "cache_read_input_token_cost": 0.0001,
+                "input_cost_per_token_priority": 0.002,
+                "output_cost_per_token_priority": 0.008,
+                "cache_read_input_token_cost_priority": 0.0002,
+            }
+        },
+    )
+    cost: Final = cost_per_token(
+        model=model,
+        custom_llm_provider=provider,
+        usage_object=Usage(prompt_tokens=200, completion_tokens=30, prompt_tokens_details={"cached_tokens": 50}),
+        service_tier=service_tier,
+    )
+
+    assert cost == pytest.approx(((150 * 0.001 + 50 * 0.0001) * multiplier, 30 * 0.004 * multiplier))

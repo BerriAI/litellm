@@ -1,11 +1,18 @@
 from typing import Final
 
 from litellm import verbose_logger
-from litellm.cost.chat.calculator import has_token_or_tiered_pricing
 from litellm.types.utils import ModelInfoBase
 from litellm.utils import cached_model_info_for_call
 
 _WALL_CLOCK_PRICED_MODES: Final = frozenset({"audio_transcription", "chat", "completion", "embedding", "responses"})
+
+
+def has_token_or_tiered_pricing(model_info: ModelInfoBase) -> bool:
+    return (
+        (model_info.get("input_cost_per_token") or 0.0) > 0
+        or (model_info.get("output_cost_per_token") or 0.0) > 0
+        or model_info.get("tiered_pricing") is not None
+    )
 
 
 def _bills_wall_clock_seconds(model_info: ModelInfoBase) -> bool:

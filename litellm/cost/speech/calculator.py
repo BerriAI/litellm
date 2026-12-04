@@ -1,10 +1,10 @@
 from typing import Final
 
 import litellm
-from litellm.cost.shared.request import PreparedCostRequest
 from litellm.cost.shared.utils import generic_cost_per_character, generic_cost_per_token, select_cost_metric_for_model
 from litellm.cost.speech.providers.vertex_ai import vertex_speech_cost
 from litellm.types.llms.openai import HttpxBinaryResponseContent
+from litellm.types.utils import CallTypesLiteral, Usage
 from litellm.utils import cached_get_model_info_helper
 
 
@@ -19,16 +19,18 @@ def speech_billed_characters(
     return litellm.utils.count_characters(text=prompt)
 
 
-def speech_cost(prepared: PreparedCostRequest) -> tuple[float, float]:
-    model: Final = prepared.model
-    model_without_prefix: Final = prepared.provider_model
-    custom_llm_provider: Final = prepared.custom_llm_provider
-    usage_block: Final = prepared.usage
-    prompt_characters: Final = prepared.request.prompt_characters
-    completion_characters: Final = prepared.request.completion_characters
-    service_tier: Final = prepared.request.service_tier
-    data_residency: Final = prepared.request.data_residency
-    call_type: Final = prepared.request.call_type
+def speech_cost(
+    *,
+    model: str,
+    model_without_prefix: str,
+    custom_llm_provider: str,
+    usage_block: Usage,
+    prompt_characters: int | None,
+    completion_characters: int | None,
+    service_tier: str | None,
+    data_residency: str | None,
+    call_type: CallTypesLiteral,
+) -> tuple[float, float]:
     if custom_llm_provider in ("vertex_ai", "vertex_ai_beta"):
         lyria_generation_cost: Final = vertex_speech_cost(model_without_prefix)
         if lyria_generation_cost is not None:

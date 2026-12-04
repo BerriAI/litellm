@@ -5,7 +5,6 @@ from pydantic import TypeAdapter, ValidationError
 from litellm.constants import OPENAI_AUDIO_TRANSCRIPTION_PROVIDERS, TRANSCRIPTION_ADDON_PRICING_MODELS_KEY
 from litellm.cost.shared.model_info import model_info_for_cost as _cost_map_model_info
 from litellm.cost.shared.model_resolution import raw_cost_map_entry as _raw_cost_map_entry
-from litellm.cost.shared.request import PreparedCostRequest
 from litellm.cost.shared.response_usage import get_transcription_usage_duration as _get_transcription_usage_duration
 from litellm.cost.shared.utils import generic_cost_per_token
 from litellm.cost.transcription.pricing import TRANSCRIPTION_SECOND_RATE_KEYS as _TRANSCRIPTION_SECOND_RATE_KEYS
@@ -99,15 +98,17 @@ def transcription_cost(model: str, custom_llm_provider: str | None, duration: fl
 ADDON_PRICING_MODELS: Final = TypeAdapter(tuple[str, ...])
 
 
-def calculate_transcription_cost(prepared: PreparedCostRequest) -> tuple[float, float]:
-    model: Final = prepared.model
-    model_without_prefix: Final = prepared.provider_model
-    custom_llm_provider: Final = prepared.custom_llm_provider
-    usage_block: Final = prepared.usage
-    service_tier: Final = prepared.request.service_tier
-    data_residency: Final = prepared.request.data_residency
-    response: Final = prepared.request.response
-    audio_transcription_file_duration: Final = prepared.request.audio_transcription_file_duration
+def calculate_transcription_cost(
+    *,
+    model: str,
+    model_without_prefix: str,
+    custom_llm_provider: str,
+    usage_block: Usage,
+    service_tier: str | None,
+    data_residency: str | None,
+    response: object | None,
+    audio_transcription_file_duration: float,
+) -> tuple[float, float]:
     transcription_provider: Final = _transcription_pricing_provider(model_without_prefix, custom_llm_provider)
     if _transcription_uses_token_pricing(model_without_prefix, transcription_provider, usage_block):
         return generic_cost_per_token(

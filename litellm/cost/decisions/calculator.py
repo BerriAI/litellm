@@ -1,23 +1,21 @@
-from typing import Final
-
-from pydantic import TypeAdapter
+from typing import Final, cast
 
 import litellm
 from litellm.cost.shared.decisions_pricing import decisions_pricing_fields, decisions_request_price
-from litellm.cost.shared.request import PreparedCostRequest
 from litellm.cost.shared.utils import generic_cost_per_token
-from litellm.types.utils import ModelInfo
+from litellm.types.utils import ModelInfo, Usage
 from litellm.utils import cached_model_info_for_call
 
 
-def decisions_cost(prepared: PreparedCostRequest) -> tuple[float, float] | None:
-    model: Final = prepared.model
-    custom_llm_provider: Final = prepared.custom_llm_provider
-    usage_block: Final = prepared.usage
-    api_base: Final = prepared.request.api_base
-    api_key: Final = prepared.request.api_key
-    service_tier: Final = prepared.request.service_tier
-    data_residency: Final = prepared.request.data_residency
+def decisions_cost(
+    model: str,
+    custom_llm_provider: str,
+    usage_block: Usage,
+    api_base: str | None,
+    api_key: str | None,
+    service_tier: str | None,
+    data_residency: str | None,
+) -> tuple[float, float] | None:
     decisions_model_info: Final = cached_model_info_for_call(model, custom_llm_provider, api_base, api_key)
     decisions_overrides: Final = decisions_pricing_fields(
         litellm.model_cost.get(decisions_model_info["key"], {})  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # model cost map is dynamically loaded
@@ -32,6 +30,8 @@ def decisions_cost(prepared: PreparedCostRequest) -> tuple[float, float] | None:
             custom_llm_provider=custom_llm_provider,
             service_tier=service_tier,
             data_residency=data_residency,
-            model_info=TypeAdapter(ModelInfo).validate_python({**decisions_model_info, **decisions_overrides}),
+            model_info=cast(  # cast-ok: _decisions fields override same-named ModelInfo rates
+                ModelInfo, {**decisions_model_info, **decisions_overrides}
+            ),
         )
     return None
