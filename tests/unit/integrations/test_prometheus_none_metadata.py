@@ -201,7 +201,10 @@ async def test_a_success_event_without_a_logging_payload_is_skipped(
     assert _requests_recorded() == before
 
 
-async def test_a_background_interaction_create_without_usage_is_skipped(prometheus_logger: PrometheusLogger):
+@pytest.mark.parametrize("status", ["in_progress", "queued"])
+async def test_an_unfinished_interaction_create_without_usage_is_skipped(
+    prometheus_logger: PrometheusLogger, status: str
+):
     before: Final = _requests_recorded()
 
     await prometheus_logger.async_log_success_event(
@@ -211,7 +214,7 @@ async def test_a_background_interaction_create_without_usage_is_skipped(promethe
             "litellm_params": {},
             "standard_logging_object": None,
         },
-        response_obj=InteractionsAPIResponse(id="interaction-1", status="in_progress"),
+        response_obj=InteractionsAPIResponse(id="interaction-1", status=status),
         start_time=datetime.now(),
         end_time=datetime.now(),
     )
@@ -223,6 +226,8 @@ async def test_a_background_interaction_create_without_usage_is_skipped(promethe
     ("call_type", "response_obj"),
     [
         ("acompletion", None),
+        ("acreate_interaction", InteractionsAPIResponse(id="interaction-1", status="completed")),
+        ("acreate_interaction", InteractionsAPIResponse(id="interaction-1", status="requires_action")),
         (
             "acreate_interaction",
             InteractionsAPIResponse(id="interaction-1", status="completed", usage={"total_tokens": 12}),

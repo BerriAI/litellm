@@ -667,15 +667,20 @@ _PAYLOADLESS_SUCCESS_CALL_TYPES: Final[frozenset[str]] = frozenset(
     ("_arealtime", "aget_interaction", "adelete_interaction", "acancel_interaction", "avideo_content")
 )
 _INTERACTION_CREATE_CALL_TYPES: Final[frozenset[str]] = frozenset(("acreate_interaction", "acreate"))
+_UNFINISHED_INTERACTION_STATUSES: Final[frozenset[str]] = frozenset(("in_progress", "queued"))
 
 
 def _success_has_no_payload_by_design(kwargs: Mapping[str, object], response_obj: object) -> bool:
     """Reads, deletes, cancels, and downloads never carry a logging payload. An interaction create
-    carries none only while it has no usage yet, as a background create does."""
+    carries none only while it is still running, as a background create is."""
     call_type: Final = str(kwargs.get("call_type"))
     if call_type in _PAYLOADLESS_SUCCESS_CALL_TYPES:
         return True
-    return call_type in _INTERACTION_CREATE_CALL_TYPES and getattr(response_obj, "usage", None) is None
+    return (
+        call_type in _INTERACTION_CREATE_CALL_TYPES
+        and getattr(response_obj, "status", None) in _UNFINISHED_INTERACTION_STATUSES
+        and getattr(response_obj, "usage", None) is None
+    )
 
 
 class PrometheusLogger(CustomLogger):
