@@ -165,9 +165,11 @@ fn language_hints(value: &Value) -> Option<Value> {
 /// reads a form value that does not parse as the structure).
 fn context(value: &Value) -> Option<Value> {
     match value {
-        Value::String(text) if text.trim_start().starts_with('{') => {
-            Some(json_text(text).filter(is_context).unwrap_or_else(|| value.clone()))
-        }
+        Value::String(text) if text.trim_start().starts_with('{') => Some(
+            json_text(text)
+                .filter(is_context)
+                .unwrap_or_else(|| value.clone()),
+        ),
         Value::String(_) => Some(value.clone()),
         Value::Object(_) if is_context(value) => Some(value.clone()),
         _ => None,
@@ -231,7 +233,10 @@ fn nested(extra: &Extra, param: &str) -> Map<String, Value> {
                         Some((entry.to_owned(), (*value).clone()))
                     })
                     .collect();
-                object.insert((*field).to_owned(), Value::Array(vec![Value::Object(entries)]));
+                object.insert(
+                    (*field).to_owned(),
+                    Value::Array(vec![Value::Object(entries)]),
+                );
             }
         }
     }
@@ -246,9 +251,9 @@ fn nest(extra: &Extra) -> Map<String, Value> {
     let mut consumed: Vec<&str> = Vec::new();
     for param in [CONTEXT, TRANSLATION] {
         let object = Value::Object(nested(extra, param));
-        let keys = extra.keys().filter(|key| {
-            bracketed(key).is_some_and(|(owner, _, _)| owner == param)
-        });
+        let keys = extra
+            .keys()
+            .filter(|key| bracketed(key).is_some_and(|(owner, _, _)| owner == param));
         let kept = object.as_object().is_some_and(|fields| !fields.is_empty())
             && (param != CONTEXT || is_context(&object));
         if kept {
@@ -340,7 +345,11 @@ fn render(pieces: &[Piece]) -> String {
             && Some(next) != language
         {
             language = Some(next);
-            let prefix = if piece.translated { "[Translation] " } else { "" };
+            let prefix = if piece.translated {
+                "[Translation] "
+            } else {
+                ""
+            };
             out.push_str(&format!("\n{prefix}[{next}] "));
             text = text.trim_start();
         }
@@ -372,7 +381,10 @@ fn text_of(transcript: &Value, pieces: &[Piece], format: Option<&str>) -> String
     }
     match transcript.get("text").and_then(Value::as_str) {
         Some(text) if !text.is_empty() => text.to_owned(),
-        _ => pieces.iter().map(|piece| piece.token.text.as_str()).collect(),
+        _ => pieces
+            .iter()
+            .map(|piece| piece.token.text.as_str())
+            .collect(),
     }
 }
 
@@ -490,7 +502,10 @@ impl ServiceImpl for SonioxTranscription {
         match resource.status.as_deref() {
             Some("queued" | "processing") => Ok(PollStep::Running),
             Some("completed") => {
-                let id = resource.id.filter(|id| valid_id(id)).ok_or_else(malformed)?;
+                let id = resource
+                    .id
+                    .filter(|id| valid_id(id))
+                    .ok_or_else(malformed)?;
                 Ok(PollStep::Fetch {
                     target: PollTarget::Under(vec![id, TRANSCRIPT.to_owned()]),
                     held: polled,

@@ -907,12 +907,7 @@ impl AnthropicAdapter {
             upstream_model_of(call.deployment.row, call.deployment.captured_model).into_owned();
         let body = request(&call.request, model, call.deployment)?;
         let streaming = body.stream == Some(true);
-        let out = self.post(
-            &attempt,
-            MESSAGES_PATH,
-            &body,
-            streaming,
-        )?;
+        let out = self.post(&attempt, MESSAGES_PATH, &body, streaming)?;
         let created = u64::try_from(self.deps.clock.now().as_second()).unwrap_or_default();
         if !streaming {
             let (response, usage) = self.unary(&attempt, out).await?;

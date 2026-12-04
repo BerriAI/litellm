@@ -174,17 +174,11 @@ async fn a_responses_answer_with_object_content_is_read_with_list_content_and_a_
     assert_eq!(response["usage"]["total_tokens"], 7);
 }
 
-
 #[tokio::test]
 async fn a_responses_business_error_envelope_in_a_200_is_the_failure_its_code_names_and_never_a_success()
  {
     for (code, class, status, provider_code) in [
-        (
-            json!(1261),
-            UpstreamErrorClass::ContextWindow,
-            400,
-            "1261",
-        ),
+        (json!(1261), UpstreamErrorClass::ContextWindow, 400, "1261"),
         (
             json!("1301"),
             UpstreamErrorClass::ContentPolicy,
@@ -196,14 +190,16 @@ async fn a_responses_business_error_envelope_in_a_200_is_the_failure_its_code_na
         (json!(503), UpstreamErrorClass::Server, 503, "503"),
         (json!(9999), UpstreamErrorClass::Server, 500, "9999"),
     ] {
-        let error = send_responses_as(
-            json!({"success": false, "code": code, "msg": "no"}),
-            false,
-        )
-        .await
-        .unwrap_err();
+        let error = send_responses_as(json!({"success": false, "code": code, "msg": "no"}), false)
+            .await
+            .unwrap_err();
         assert_eq!(
-            (error.class, error.status, error.provider_code.as_deref(), error.sent),
+            (
+                error.class,
+                error.status,
+                error.provider_code.as_deref(),
+                error.sent
+            ),
             (class, Some(status), Some(provider_code), true),
             "{code}"
         );

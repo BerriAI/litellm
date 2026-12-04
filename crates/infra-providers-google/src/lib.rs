@@ -319,8 +319,14 @@ impl Sender {
             headers.insert(http::HeaderName::from_static(name), value.clone());
         }
         authorize(&mut headers, attempt.credentials)?;
-        self.http
-            .request(attempt.deployment, attempt.route, method, url, headers, body)
+        self.http.request(
+            attempt.deployment,
+            attempt.route,
+            method,
+            url,
+            headers,
+            body,
+        )
     }
 
     /// One non-streaming exchange within `total_non_stream`: the body of a 2xx response.

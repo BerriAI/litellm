@@ -622,10 +622,17 @@ async fn dashscope_speech_posts_the_family_path_and_body_chosen_by_the_model() {
             &json!({"output": {"audio": {"url": "https://example.com/a.wav"}}}),
         ));
         let error = rig.speak(extra).await.unwrap_err();
-        assert_eq!(refused(&error), (UpstreamErrorClass::Server, true), "{model}");
+        assert_eq!(
+            refused(&error),
+            (UpstreamErrorClass::Server, true),
+            "{model}"
+        );
         let sent = rig.server.requests();
         assert_eq!(sent.len(), 1, "{model}");
-        assert_eq!((sent[0].method.as_str(), sent[0].path.as_str()), ("POST", path));
+        assert_eq!(
+            (sent[0].method.as_str(), sent[0].path.as_str()),
+            ("POST", path)
+        );
         assert_eq!(sent[0].json(), body, "{model}");
     }
 }
@@ -662,7 +669,11 @@ async fn dashscope_speech_refuses_what_its_wire_cannot_carry_and_an_answer_witho
         json!({"vol": 2}),
     ] {
         let error = rig.speak(extra.clone()).await.unwrap_err();
-        assert_eq!(refused(&error), (UpstreamErrorClass::BadRequest, false), "{extra}");
+        assert_eq!(
+            refused(&error),
+            (UpstreamErrorClass::BadRequest, false),
+            "{extra}"
+        );
     }
     assert!(rig.server.requests().is_empty());
     rig.server.queue(Reply::json(

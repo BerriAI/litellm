@@ -1195,8 +1195,14 @@ impl OllamaAdapter {
             headers.insert(CONTENT_TYPE, HeaderValue::from_static(JSON));
         }
         authorize(&mut headers, attempt.credentials)?;
-        self.sender
-            .request(attempt.deployment, attempt.route, method, &url, headers, body)
+        self.sender.request(
+            attempt.deployment,
+            attempt.route,
+            method,
+            &url,
+            headers,
+            body,
+        )
     }
 
     fn post<B: Serialize>(

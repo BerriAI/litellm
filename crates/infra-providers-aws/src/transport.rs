@@ -330,8 +330,7 @@ impl BedrockAdapter {
         }
         self.authorize(&mut request, attempt, service, model)
             .await?;
-        self.sender
-            .wrap(attempt.deployment, attempt.route, request)
+        self.sender.wrap(attempt.deployment, attempt.route, request)
     }
 
     async fn authorize(

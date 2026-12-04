@@ -422,8 +422,10 @@ async fn minimax_unknown_task_answered_500_record_not_found_is_a_bad_request_not
         panic!("refused")
     };
     assert_eq!(error.class, UpstreamErrorClass::BadRequest);
-    rig.server
-        .queue(Reply::json(500, &json!({"base_resp": {"status_msg": "boom"}})));
+    rig.server.queue(Reply::json(
+        500,
+        &json!({"base_resp": {"status_msg": "boom"}}),
+    ));
     let Err(error) = rig
         .adapter
         .poll(&view, &rig.creds, &ProviderJobRef::new("m-500".to_owned()))

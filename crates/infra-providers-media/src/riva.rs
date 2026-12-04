@@ -32,8 +32,8 @@ use litellm_ports::media::{MediaBody, bound_inputs};
 use litellm_ports::provider::{
     AudioProvider, Call, CallResult, Capabilities, CostBoundProvider, DeploymentView, FamilyPorts,
     FrozenBody, FrozenRequest, Outcome, ParamMatrix, PriceLookup, Protocol, ProtocolSet, Provider,
-    ProviderId, ProviderPorts, ResolvedCredentials, UnaryResult, Upload, UploadPart,
-    UpstreamError, upstream_model_of,
+    ProviderId, ProviderPorts, ResolvedCredentials, UnaryResult, Upload, UploadPart, UpstreamError,
+    upstream_model_of,
 };
 use litellm_protocol::audio;
 use litellm_util::secret::SecretValue;
@@ -385,7 +385,9 @@ impl Plan {
     }
 
     fn word_offsets(&self) -> bool {
-        self.granularities.iter().any(|granularity| granularity == "word")
+        self.granularities
+            .iter()
+            .any(|granularity| granularity == "word")
     }
 
     /// The wire format is the one the audio was converted to, whatever the request said.
@@ -433,7 +435,10 @@ fn transcription(
     plan: &Plan,
     seconds: f64,
 ) -> Result<audio::TranscriptionResponse, UpstreamError> {
-    let text: String = results.iter().map(|part| part.transcript.as_str()).collect();
+    let text: String = results
+        .iter()
+        .map(|part| part.transcript.as_str())
+        .collect();
     let mut body = Map::new();
     body.insert("text".to_owned(), json!(text.trim()));
     body.insert("task".to_owned(), json!("transcribe"));
@@ -497,9 +502,7 @@ impl CallMetadata {
         }
         match credentials {
             ResolvedCredentials::None => {}
-            ResolvedCredentials::Header { name, value }
-                if *name == http::header::AUTHORIZATION =>
-            {
+            ResolvedCredentials::Header { name, value } if *name == http::header::AUTHORIZATION => {
                 entries.push((AUTHORIZATION, secret_metadata(value)?));
             }
             _ => return Err(refused(UpstreamErrorClass::Auth)),
@@ -522,8 +525,8 @@ impl CallMetadata {
 }
 
 fn secret_metadata(secret: &SecretValue) -> Result<MetadataValue<Ascii>, UpstreamError> {
-    let mut value = MetadataValue::try_from(secret.expose())
-        .map_err(|_| refused(UpstreamErrorClass::Auth))?;
+    let mut value =
+        MetadataValue::try_from(secret.expose()).map_err(|_| refused(UpstreamErrorClass::Auth))?;
     value.set_sensitive(true);
     Ok(value)
 }
@@ -531,10 +534,7 @@ fn secret_metadata(secret: &SecretValue) -> Result<MetadataValue<Ascii>, Upstrea
 /// Plaintext gRPC is only for an operator-run Riva: a global deployment that carries no credential.
 /// A credential, or an organization's deployment, needs `https`; otherwise the call is refused
 /// before any connection as a configuration error. This is the one place the rule is checked.
-fn require_tls(
-    d: &DeploymentView<'_>,
-    metadata: &CallMetadata,
-) -> Result<(), UpstreamError> {
+fn require_tls(d: &DeploymentView<'_>, metadata: &CallMetadata) -> Result<(), UpstreamError> {
     let plaintext = d.base_url.scheme() == "http";
     if plaintext && (d.row.owner_org.is_some() || metadata.carries_credential()) {
         tracing::warn!(deployment = %d.row.id, event = "riva_plaintext_refused");
@@ -582,7 +582,11 @@ async fn read_audio(part: UploadPart) -> Result<(Vec<u8>, FormatHint), std::io::
 }
 
 impl RivaAdapter {
-    fn connector(&self, d: &DeploymentView<'_>, timeout: std::time::Duration) -> Result<PolicyConnector, UpstreamError> {
+    fn connector(
+        &self,
+        d: &DeploymentView<'_>,
+        timeout: std::time::Duration,
+    ) -> Result<PolicyConnector, UpstreamError> {
         let policy = if d.row.owner_org.is_some() {
             UrlPolicy::public_only()
         } else if self.deps.proxy_required {
@@ -635,10 +639,12 @@ impl RivaAdapter {
             )),
             ..StreamingRecognizeRequest::default()
         };
-        let slices = pcm.chunks(CHUNK_BYTES).map(|slice| StreamingRecognizeRequest {
-            streaming_request: Some(StreamingRequest::AudioContent(slice.to_vec())),
-            ..StreamingRecognizeRequest::default()
-        });
+        let slices = pcm
+            .chunks(CHUNK_BYTES)
+            .map(|slice| StreamingRecognizeRequest {
+                streaming_request: Some(StreamingRequest::AudioContent(slice.to_vec())),
+                ..StreamingRecognizeRequest::default()
+            });
         let messages: Vec<StreamingRecognizeRequest> =
             std::iter::once(configuration).chain(slices).collect();
         let request = metadata.request(futures_util::stream::iter(messages), timeout);
@@ -689,7 +695,9 @@ impl RivaAdapter {
             .collect())
     }
 
-    async fn pcm_of(call: &mut Call<'_, Upload<audio::TranscriptionRequest>>) -> Result<Pcm, UpstreamError> {
+    async fn pcm_of(
+        call: &mut Call<'_, Upload<audio::TranscriptionRequest>>,
+    ) -> Result<Pcm, UpstreamError> {
         let mut files = std::mem::take(&mut call.request.files);
         let part = match (files.pop(), files.is_empty()) {
             (Some(part), true) if part.field == FILE_FIELD => part,
@@ -725,8 +733,8 @@ impl RivaAdapter {
         );
         let remaining = deadline.saturating_duration_since(Instant::now());
         let channel = self.channel(call.deployment, call.timeouts.connect).await?;
-        let mut client = RivaSpeechRecognitionClient::new(channel)
-            .max_decoding_message_size(MAX_RESPONSE_BYTES);
+        let mut client =
+            RivaSpeechRecognitionClient::new(channel).max_decoding_message_size(MAX_RESPONSE_BYTES);
         let rpc = async {
             if plan.offline {
                 Self::offline(&mut client, &metadata, &plan, bytes, remaining).await

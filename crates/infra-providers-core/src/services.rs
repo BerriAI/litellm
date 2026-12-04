@@ -929,7 +929,11 @@ impl CompatAdapter {
             tracing::error!(spec = %self.spec().spec().id, "compat_result_address_refused");
             return Err(sent_failure(UpstreamErrorClass::Server));
         }
-        let scope = env.d.row.owner_org.map_or(FetchScope::Platform, FetchScope::Org);
+        let scope = env
+            .d
+            .row
+            .owner_org
+            .map_or(FetchScope::Platform, FetchScope::Org);
         let fetcher =
             HttpDocumentFetcher::new(Arc::new(self.http.clone()), self.global_policy.clone());
         let deadline = attempt_deadline(Instant::now(), env.timeouts.total_non_stream, env.budget);
