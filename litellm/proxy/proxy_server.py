@@ -5447,13 +5447,17 @@ def validate_deployment_access_windows(model: Mapping[str, object]) -> None:
 
 
 def validate_deployment_wildcard_order(model: Mapping[str, object]) -> None:
-    """Reject a `model_info.wildcard_order` that is not an integer, for the reason `access_windows` is checked here."""
-    model_info: Final = model.get("model_info")
-    if not isinstance(model_info, Mapping):
+    model_info: Final = as_str_mapping(model.get("model_info"))
+    if model_info is None:
         return
     error: Final = wildcard_order_config_error(model_info, model_name=str(model.get("model_name", "")))
     if error is not None:
         raise ValueError(error)
+
+
+def validate_deployment_model_info(model: Mapping[str, object]) -> None:
+    validate_deployment_access_windows(model)
+    validate_deployment_wildcard_order(model)
 
 
 def validate_auto_router_capability_limits(model_list: Sequence[Mapping[str, object]], *, limit: int | None) -> None:
@@ -7476,8 +7480,7 @@ class ProxyConfig:
                         model["litellm_params"][k] = get_secret(v)
                 validate_deployment_max_agentic_loops(model)
                 validate_deployment_complexity_router_placement(model)
-                validate_deployment_access_windows(model)
-                validate_deployment_wildcard_order(model)
+                validate_deployment_model_info(model)
                 pin_complexity_router_model_id(model)
                 complexity_router_config = model["litellm_params"].get("complexity_router_config")
                 if isinstance(complexity_router_config, dict):

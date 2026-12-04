@@ -55,6 +55,7 @@ from litellm.proxy.proxy_server import (
     resolve_routing_plugins,
     validate_auto_router_capability_limits,
     validate_deployment_access_windows,
+    validate_deployment_model_info,
     validate_deployment_wildcard_order,
     validate_deployment_complexity_router_placement,
     validate_deployment_max_agentic_loops,
@@ -6757,6 +6758,20 @@ def test_validate_deployment_wildcard_order_accepts_an_integer_or_none(model_inf
 
     assert validate_deployment_wildcard_order(model) is None
     assert Deployment.model_validate(model).model_info.wildcard_order == model_info.get("wildcard_order")
+
+
+@pytest.mark.parametrize(
+    ("model_info", "named"),
+    [
+        ({"wildcard_order": "1"}, "wildcard_order"),
+        ({"access_windows": [{"start": "25:00", "end": "06:00", "team_ids": ["t"]}]}, "access_windows"),
+    ],
+)
+def test_a_config_deployment_with_a_malformed_model_info_field_is_refused(model_info: dict[str, object], named: str):
+    model: Final = {"model_name": "or/*", "litellm_params": {"model": "openai/*"}, "model_info": model_info}
+
+    with pytest.raises(ValueError, match=named):
+        validate_deployment_model_info(model)
 
 
 def test_validate_deployment_access_windows_accepts_valid_and_absent():
