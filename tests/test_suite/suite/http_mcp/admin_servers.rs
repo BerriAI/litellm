@@ -30,7 +30,7 @@ use litellm_app::mcp::server_ops::{
     ProbeFailure, ProbeLimits, ProbeTarget, ServerOps, ServerOpsConfig, ServerOpsFlows,
     ServerProbe,
 };
-use litellm_app::mcp::servers::{ServerAdminError, ServerService};
+use litellm_app::mcp::servers::{ServerAdminError, ServerService, SigningKeyService};
 use litellm_app::secrets::{CredentialService, PlaintextCache};
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::credential::CredentialKind;
@@ -287,6 +287,8 @@ struct World {
     sealing: Arc<Sealing>,
     fetcher: FakeFetcher,
     drafts: RecordingDrafts,
+    /// The credential rows the signing key routes open, as the snapshot would hold them.
+    rows: SharedRows,
 }
 
 const SPEC: &str = r##"
@@ -421,11 +423,23 @@ async fn world(case: &str) -> World {
         },
     };
     let auth = MasterOnly(proxies);
+    let rows = SharedRows::default();
+    let signing_keys = Arc::new(SigningKeyService::new(
+        PgMcpServerRepo::new(&pools),
+        CredentialServerSecrets::new(Arc::clone(&sealing), NoReferences, rows.clone()),
+        UlidGen,
+        JWKS_CACHE,
+    ));
     let app = litellm_api_http::admin::mcp_servers::router(
         auth.clone(),
         Arc::new(ServerService::new(PgMcpServerRepo::new(&pools), UlidGen)),
         edge.clone(),
     )
+    .merge(litellm_api_http::admin::mcp_servers::signing_keys_router(
+        auth.clone(),
+        signing_keys,
+        edge.clone(),
+    ))
     .merge(litellm_api_http::admin::mcp_server_ops::router(
         auth.clone(),
         ops.clone(),
@@ -458,6 +472,7 @@ async fn world(case: &str) -> World {
         sealing,
         fetcher,
         drafts,
+        rows,
     }
 }
 
@@ -2664,4 +2679,531 @@ mod draft_oauth {
         assert_eq!(migrated[0].3, "draft-access-token");
         w.close().await;
     }
+}
+
+/// The JWK Set cache time of the signing key routes: a retired key stays published for the longest
+/// token lifetime (300 s) plus this.
+const JWKS_CACHE: Duration = Duration::from_secs(600);
+
+/// Credential rows that grow as a test stores credentials, as a reloaded snapshot would hold them.
+#[derive(Clone, Default)]
+struct SharedRows(Arc<Mutex<Vec<CredentialRow>>>);
+
+impl CredentialRows for SharedRows {
+    fn row(&self, id: CredentialId) -> Option<CredentialRow> {
+        lock(&self.0).iter().find(|row| row.id == id).cloned()
+    }
+}
+
+fn signer_pem() -> String {
+    use rsa::pkcs8::{EncodePrivateKey, LineEnding};
+    rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048)
+        .unwrap()
+        .to_pkcs8_pem(LineEnding::LF)
+        .unwrap()
+        .to_string()
+}
+
+fn suite_audit() -> AuditEntry {
+    AuditEntry {
+        id: litellm_domain::ids::EventId::new(Ulid::new()),
+        actor_kind: litellm_ports::tenancy::AuditActorKind::System,
+        actor_id: "suite".to_owned(),
+    }
+}
+
+impl World {
+    /// Seals and stores a credential of `owner` and makes its row readable to the signing key
+    /// routes.
+    async fn stored_credential(
+        &self,
+        owner: Option<OrgId>,
+        kind: CredentialKind,
+        payload: Value,
+    ) -> CredentialId {
+        let scope = owner.map_or(litellm_ports::config::ConfigScope::Global, |org| {
+            litellm_ports::config::ConfigScope::Org(org)
+        });
+        let new = self
+            .sealing
+            .prepare_new(
+                scope,
+                None,
+                &format!("signing-{}", Ulid::new()),
+                kind,
+                payload.to_string().as_bytes(),
+                None,
+                Vec::new(),
+                &kek(),
+            )
+            .unwrap();
+        let version = litellm_ports::credentials::CredentialRepo::insert(
+            &PgCredentialRepo::new(&self.pools),
+            &new,
+        )
+        .await
+        .unwrap();
+        lock(&self.rows.0).push(CredentialRow {
+            id: new.id,
+            owner_org: owner,
+            owner_user_id: None,
+            name: new.name.clone(),
+            kind,
+            allowed_provider: None,
+            allowed_origins: Vec::new(),
+            sealed: new.sealed.clone(),
+            version,
+        });
+        new.id
+    }
+
+    async fn rsa_key(&self, owner: Option<OrgId>, kid: Option<&str>) -> CredentialId {
+        self.stored_credential(
+            owner,
+            CredentialKind::OauthPrivateKey,
+            json!({"private_key_pem": signer_pem(), "key_id": kid}),
+        )
+        .await
+    }
+
+    /// A `jwt_signer` server of `owner` signing with `current`. Written through the repository:
+    /// the create route attaches no credential, which a `jwt_signer` server requires.
+    async fn jwt_signer_server(
+        &self,
+        owner: Option<OrgId>,
+        name: &str,
+        current: Option<CredentialId>,
+    ) -> McpServerId {
+        let mut def = parse_def(&server(name, owner, "https://mcp.example.com/mcp"));
+        def.owner_org = owner;
+        def.auth = litellm_domain::mcp::auth::UpstreamAuth::JwtSigner {
+            issuer: "https://gw.example.com".to_owned(),
+            audience: "https://mcp.example.com".to_owned(),
+            ttl_secs: 300,
+        };
+        let id = McpServerId::new(Ulid::new());
+        McpServerRepo::create(
+            &PgMcpServerRepo::new(&self.pools),
+            &suite_audit(),
+            id,
+            &def,
+            self.admin,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        if let Some(current) = current {
+            sqlx::query!(
+                "UPDATE mcp_servers SET credential_id = $1 WHERE id = $2",
+                litellm_infra_postgres::ids::to_uuid(current.ulid()),
+                litellm_infra_postgres::ids::to_uuid(id.ulid())
+            )
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        }
+        id
+    }
+
+    /// The `kid`s the gateway publishes for `server` now: its current key, then the next and
+    /// retired keys the store says are published.
+    async fn published_kids(&self, server: McpServerId) -> Vec<String> {
+        let repo = PgMcpServerRepo::new(&self.pools);
+        let row = repo.get(server).await.unwrap().unwrap();
+        let rotated = litellm_ports::mcp::SigningKeyRepo::published_signing_keys(&repo, &[server])
+            .await
+            .unwrap();
+        let secrets = CredentialServerSecrets::new(
+            Arc::clone(&self.sealing),
+            NoReferences,
+            self.rows.clone(),
+        );
+        litellm_app::mcp::server_credentials::published_signing_keys(&secrets, &[row], &rotated)
+            .await
+            .iter()
+            .map(|key| key["kid"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    async fn current_credential(&self, server: McpServerId) -> Option<CredentialId> {
+        PgMcpServerRepo::new(&self.pools)
+            .get(server)
+            .await
+            .unwrap()
+            .unwrap()
+            .credential_id
+    }
+}
+
+fn states(reply: &Value) -> Vec<(String, String)> {
+    reply["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|key| {
+            (
+                key["state"].as_str().unwrap().to_owned(),
+                key["kid"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect()
+}
+
+fn pair(state: &str, kid: &str) -> (String, String) {
+    (state.to_owned(), kid.to_owned())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_next_key_is_published_without_signing_and_promoting_it_retires_the_old_key_for_the_overlap()
+ {
+    let w = world("http_mcp_signing_rotation").await;
+    let old = w.rsa_key(None, Some("key-old")).await;
+    let id = w.jwt_signer_server(None, "signer", Some(old)).await;
+    let path = format!("/admin/v1/mcp-servers/{id}/signing-keys");
+    let (status, listed) = w.call("GET", &path, "platform", None).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(states(&listed), [pair("current", "key-old")]);
+    assert_eq!(w.published_kids(id).await, ["key-old"]);
+
+    let new = w.rsa_key(None, Some("key-new")).await;
+    let (status, added) = w
+        .call(
+            "POST",
+            &path,
+            "platform",
+            Some(json!({"credential_id": new.to_string()})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{added}");
+    assert_eq!(
+        states(&added),
+        [pair("current", "key-old"), pair("next", "key-new")]
+    );
+    assert!(
+        !added.to_string().contains("PRIVATE KEY"),
+        "no key material in a reply"
+    );
+    assert_eq!(
+        w.current_credential(id).await,
+        Some(old),
+        "a next key does not sign"
+    );
+    assert_eq!(w.published_kids(id).await, ["key-old", "key-new"]);
+
+    let (status, promoted) = w
+        .call("POST", &format!("{path}/promote"), "platform", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{promoted}");
+    assert_eq!(
+        states(&promoted),
+        [pair("current", "key-new"), pair("retired", "key-old")]
+    );
+    assert_eq!(w.current_credential(id).await, Some(new));
+    let retired = &promoted["keys"][1];
+    let retired_at: jiff::Timestamp = retired["retired_at"].as_str().unwrap().parse().unwrap();
+    let until: jiff::Timestamp = retired["publish_until"].as_str().unwrap().parse().unwrap();
+    assert_eq!(
+        until.duration_since(retired_at),
+        jiff::SignedDuration::from_secs(300 + 600),
+        "the overlap is the longest token lifetime plus the JWK Set cache time"
+    );
+    assert_eq!(w.published_kids(id).await, ["key-new", "key-old"]);
+
+    // When the window ends the retired key leaves the JWK Set; its row stays as the record.
+    sqlx::query!(
+        "UPDATE mcp_signing_keys SET retired_at = now() - interval '2 seconds',
+                publish_until = now() - interval '1 second'
+          WHERE credential_id = $1",
+        litellm_infra_postgres::ids::to_uuid(old.ulid())
+    )
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(w.published_kids(id).await, ["key-new"]);
+    let (_, listed) = w.call("GET", &path, "platform", None).await;
+    assert_eq!(
+        states(&listed),
+        [pair("current", "key-new"), pair("retired", "key-old")]
+    );
+    let actions = w.audit_actions().await;
+    assert!(
+        actions.contains(&"mcp_server.signing_key_add".to_owned()),
+        "{actions:?}"
+    );
+    assert!(
+        actions.contains(&"mcp_server.signing_key_promote".to_owned()),
+        "{actions:?}"
+    );
+    w.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retired_or_current_credential_is_refused_as_a_next_key_so_a_retired_key_never_signs_again()
+ {
+    let w = world("http_mcp_signing_reuse").await;
+    let old = w.rsa_key(None, Some("key-old")).await;
+    let id = w.jwt_signer_server(None, "signer", Some(old)).await;
+    let other_current = w.rsa_key(None, Some("key-other")).await;
+    let other = w
+        .jwt_signer_server(None, "other_signer", Some(other_current))
+        .await;
+    let path = format!("/admin/v1/mcp-servers/{id}/signing-keys");
+    let new = w.rsa_key(None, Some("key-new")).await;
+    let (status, _) = w
+        .call(
+            "POST",
+            &path,
+            "platform",
+            Some(json!({"credential_id": new.to_string()})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) = w
+        .call("POST", &format!("{path}/promote"), "platform", None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    for (server, credential) in [(id, old), (other, old), (id, new), (id, other_current)] {
+        let (status, reply) = w
+            .call(
+                "POST",
+                &format!("/admin/v1/mcp-servers/{server}/signing-keys"),
+                "platform",
+                Some(json!({"credential_id": credential.to_string()})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+        assert_eq!(reply["error"]["code"], "signing_key_taken", "{reply}");
+    }
+    assert_eq!(w.current_credential(id).await, Some(new));
+    assert_eq!(w.current_credential(other).await, Some(other_current));
+    w.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_next_key_must_be_an_owned_rsa_key_with_an_unused_kid_and_only_one_waits() {
+    let w = world("http_mcp_signing_refusals").await;
+    let current = w.rsa_key(None, Some("key-1")).await;
+    let id = w.jwt_signer_server(None, "signer", Some(current)).await;
+    let path = format!("/admin/v1/mcp-servers/{id}/signing-keys");
+    let refusals = [
+        (
+            w.rsa_key(Some(w.org_a), Some("org-key")).await,
+            "credential_id",
+        ),
+        (CredentialId::new(Ulid::new()), "credential_id"),
+        (
+            w.stored_credential(None, CredentialKind::ApiKey, json!({"api_key": "k-1"}))
+                .await,
+            "rsa_private_key_with_kid",
+        ),
+        (w.rsa_key(None, None).await, "rsa_private_key_with_kid"),
+        (w.rsa_key(None, Some("key-1")).await, "kid_in_use"),
+    ];
+    for (credential, reason) in refusals {
+        let (status, reply) = w
+            .call(
+                "POST",
+                &path,
+                "platform",
+                Some(json!({"credential_id": credential.to_string()})),
+            )
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{reason}: {reply}"
+        );
+        assert_eq!(reply["error"]["code"], "signing_key_unusable", "{reply}");
+        assert_eq!(reply["error"]["details"]["reason"], reason, "{reply}");
+    }
+    let (status, _) = w
+        .call(
+            "POST",
+            &path,
+            "platform",
+            Some(json!({"credential_id": "nope"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let first = w.rsa_key(None, Some("key-2")).await;
+    let (status, _) = w
+        .call(
+            "POST",
+            &path,
+            "platform",
+            Some(json!({"credential_id": first.to_string()})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let second = w.rsa_key(None, Some("key-3")).await;
+    let (status, reply) = w
+        .call(
+            "POST",
+            &path,
+            "platform",
+            Some(json!({"credential_id": second.to_string()})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["error"]["code"], "next_key_exists");
+    let (status, reply) = w
+        .call(
+            "POST",
+            &path,
+            "platform",
+            Some(json!({"credential_id": first.to_string()})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(
+        reply["error"]["code"], "signing_key_taken",
+        "the waiting key again"
+    );
+    assert_eq!(w.current_credential(id).await, Some(current));
+    w.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn promoting_without_a_next_key_or_rotating_a_server_that_does_not_sign_is_refused() {
+    let w = world("http_mcp_signing_no_next").await;
+    let current = w.rsa_key(None, Some("key-1")).await;
+    let id = w.jwt_signer_server(None, "signer", Some(current)).await;
+    let (status, reply) = w
+        .call(
+            "POST",
+            &format!("/admin/v1/mcp-servers/{id}/signing-keys/promote"),
+            "platform",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["error"]["code"], "no_next_key");
+    assert_eq!(w.current_credential(id).await, Some(current));
+
+    let plain = w.add_server("plain", json!({"kind": "none"})).await;
+    let key = w.rsa_key(None, Some("key-2")).await;
+    for (method, suffix, body) in [
+        ("GET", "", None),
+        ("POST", "", Some(json!({"credential_id": key.to_string()}))),
+        ("POST", "/promote", None),
+    ] {
+        let (status, reply) = w
+            .call(
+                method,
+                &format!("/admin/v1/mcp-servers/{plain}/signing-keys{suffix}"),
+                "platform",
+                body,
+            )
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{method} {suffix}: {reply}"
+        );
+        assert_eq!(reply["error"]["code"], "not_jwt_signer");
+    }
+    let unknown = McpServerId::new(Ulid::new());
+    let (status, _) = w
+        .call(
+            "GET",
+            &format!("/admin/v1/mcp-servers/{unknown}/signing-keys"),
+            "platform",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    w.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signing_keys_are_read_and_rotated_only_by_who_may_read_and_write_the_server() {
+    let w = world("http_mcp_signing_authz").await;
+    let platform = w
+        .jwt_signer_server(
+            None,
+            "platform_signer",
+            Some(w.rsa_key(None, Some("p-1")).await),
+        )
+        .await;
+    let org_key = w.rsa_key(Some(w.org_a), Some("o-1")).await;
+    let org = w
+        .jwt_signer_server(Some(w.org_a), "org_signer", Some(org_key))
+        .await;
+    let platform_next = w.rsa_key(None, Some("p-2")).await;
+    let org_next = w.rsa_key(Some(w.org_a), Some("o-2")).await;
+    let admin_a = w.org_admin(w.org_a);
+    let admin_b = w.org_admin(w.org_b);
+    let member = format!("member-team:{}", w.team_a);
+    let calls = |server: McpServerId, next: CredentialId| {
+        [
+            (
+                "GET",
+                format!("/admin/v1/mcp-servers/{server}/signing-keys"),
+                None,
+            ),
+            (
+                "POST",
+                format!("/admin/v1/mcp-servers/{server}/signing-keys"),
+                Some(json!({"credential_id": next.to_string()})),
+            ),
+            (
+                "POST",
+                format!("/admin/v1/mcp-servers/{server}/signing-keys/promote"),
+                None,
+            ),
+        ]
+    };
+    // Who cannot read the server finds nothing; who can read but not write is forbidden.
+    let cases: [(&str, McpServerId, CredentialId, [StatusCode; 3]); 5] = [
+        (
+            &admin_a,
+            platform,
+            platform_next,
+            [StatusCode::NOT_FOUND; 3],
+        ),
+        (&admin_b, org, org_next, [StatusCode::NOT_FOUND; 3]),
+        (&member, org, org_next, [StatusCode::NOT_FOUND; 3]),
+        ("grantless", org, org_next, [StatusCode::NOT_FOUND; 3]),
+        (
+            "platform-viewer",
+            platform,
+            platform_next,
+            [StatusCode::OK, StatusCode::FORBIDDEN, StatusCode::FORBIDDEN],
+        ),
+    ];
+    for (actor, server, next, expected) in cases {
+        for ((method, path, body), want) in calls(server, next).into_iter().zip(expected) {
+            let (status, reply) = w.call(method, &path, actor, body).await;
+            assert_eq!(status, want, "{actor} {method} {path}: {reply}");
+        }
+    }
+    assert_eq!(w.current_credential(org).await, Some(org_key));
+    assert!(
+        !w.audit_actions()
+            .await
+            .iter()
+            .any(|action| action.starts_with("mcp_server.signing_key")),
+        "a refused rotation writes nothing"
+    );
+
+    // The organization's own administrator rotates its server.
+    let path = format!("/admin/v1/mcp-servers/{org}/signing-keys");
+    let (status, reply) = w
+        .call(
+            "POST",
+            &path,
+            &admin_a,
+            Some(json!({"credential_id": org_next.to_string()})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    let (status, reply) = w
+        .call("POST", &format!("{path}/promote"), &admin_a, None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(w.current_credential(org).await, Some(org_next));
+    w.close().await;
 }
