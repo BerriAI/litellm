@@ -168,6 +168,7 @@ async def _with_native_safeguard_results(
         return AnthropicMessagesStreamingResponse(
             completion_stream=SafeguardedAnthropicSSEStream(response, evaluator),
             hidden_params=response.hidden_params,
+            litellm_logging_obj=response.litellm_logging_obj,
         )
     if isinstance(response, dict):
         return await with_safeguard_results(response, evaluator)
