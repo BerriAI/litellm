@@ -7,6 +7,7 @@ mod admin_audit;
 mod admin_billing_import;
 mod admin_billing_ops;
 mod admin_branch_dependent_routes;
+mod admin_collab;
 mod admin_budgets;
 mod admin_claude_code_plugin_read;
 mod admin_cli_login_keys;
