@@ -15,6 +15,7 @@ from typing_extensions import Unpack
 from litellm._internal_context import nested_tool_call_failure
 from litellm._logging import verbose_logger
 from litellm.constants import MAXIMUM_TRACEBACK_LINES_TO_LOG
+from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
 from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     NO_GATEWAY_TOOLS,
     GatewayTool,
@@ -1094,6 +1095,12 @@ class LiteLLM_Proxy_MCP_Handler:
                     )
                 )
 
+                server_guardrails: Final = list(
+                    global_mcp_server_manager.guardrails_for_tool_call(server_name, sanitized_tool_name)
+                )
+                if litellm_logging_obj:
+                    litellm_logging_obj.model_call_details[MCP_SERVER_GUARDRAILS_KEY] = server_guardrails
+
                 if proxy_logging_obj:
                     result = await proxy_logging_obj.post_mcp_call_hook(
                         response=result,
@@ -1101,7 +1108,7 @@ class LiteLLM_Proxy_MCP_Handler:
                             **(
                                 litellm_logging_obj.model_call_details
                                 if litellm_logging_obj
-                                else {"mcp_tool_name": tool_name}
+                                else {"mcp_tool_name": tool_name, MCP_SERVER_GUARDRAILS_KEY: server_guardrails}
                             ),
                             "metadata": logging_metadata,
                         },
