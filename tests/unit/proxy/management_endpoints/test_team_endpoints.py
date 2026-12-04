@@ -20499,6 +20499,13 @@ def test_team_budget_windows_reject_invalid_windows(request_type, windows):
         request_type(team_id="team-1", budget_limits=windows)
 
 
+@pytest.mark.parametrize("request_type", [NewTeamRequest, UpdateTeamRequest])
+def test_team_max_parallel_requests_must_fit_the_int4_column(request_type):
+    assert request_type(team_id="team-1", max_parallel_requests=2147483647).max_parallel_requests == 2147483647
+    with pytest.raises(ValidationError):
+        request_type(team_id="team-1", max_parallel_requests=2147483648)
+
+
 def test_stored_team_windows_load_without_request_validation():
     team = LiteLLM_TeamTable(
         team_id="team-1", budget_limits=[{"budget_duration": "1d", "max_budget": -1.0}, {"budget_duration": "1d", "max_budget": 2.0}]
