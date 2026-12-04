@@ -76,6 +76,11 @@ def validate_connected_model_request(route: ConnectedRoute, body: Mapping[str, o
         for tool in as_object_list(body.get("tools")) or ()
     ):
         raise InvalidConnectedModelRequest("Model scope does not authorize MCP or stored vector stores")
+    for tool in as_object_list(body.get("tools")) or ():
+        if is_str_keyed_dict(tool) and tool.get("type") == "code_interpreter":
+            container: Final = tool.get("container")
+            if not is_str_keyed_dict(container) or container.get("type") != "auto":
+                raise InvalidConnectedModelRequest("Connected code interpreter tools require an auto container")
     if route is ConnectedRoute.CHAT:
         if not isinstance(body.get("messages"), list):
             raise InvalidConnectedModelRequest("Connected chat requires explicit messages")

@@ -1649,6 +1649,7 @@ async def common_checks(
     matched_model_access_groups: Final = await stamp_matched_model_access_groups(
         model=_model,
         valid_token=valid_token,
+        user_object=user_object,
         team_object=team_object,
         project_object=project_object,
         llm_router=llm_router,
@@ -5754,10 +5755,12 @@ async def _granted_model_lists(
     team_membership_loaded: bool = False,
     *,
     check_db_only: bool = False,
+    user_object: LiteLLM_UserTable | None = None,
 ) -> tuple[Sequence[str], ...]:
     """One model allowlist per level that participates in authorizing the request."""
     return (
         _resolve_key_models_for_auth_check(valid_token=valid_token),
+        user_object.models if valid_token.is_delegated and user_object is not None else (),
         team_object.models if team_object is not None else (),
         await _team_member_granted_models(
             valid_token=valid_token,
@@ -5793,12 +5796,13 @@ async def collect_matched_model_access_groups(
     team_membership_loaded: bool = False,
     *,
     check_db_only: bool = False,
+    user_object: LiteLLM_UserTable | None = None,
 ) -> tuple[str, ...]:
     """
     The budgeted model access groups that authorized this request, sorted and deduplicated.
 
     A group is charged only when its name appears on an allowlist the caller was granted -- key,
-    team, team-member scope, project or org -- *and* that group serves the requested model. Asking
+    delegated user, team, team-member scope, project or org -- *and* that group serves the requested model. Asking
     for a model that merely belongs to a group attributes nothing, because nothing about the caller
     named the group.
 
@@ -5837,6 +5841,7 @@ async def collect_matched_model_access_groups(
         granted_model
         for granted_models in await _granted_model_lists(
             valid_token=valid_token,
+            user_object=user_object,
             team_object=team_object,
             project_object=project_object,
             prisma_client=prisma_client,
@@ -5870,6 +5875,7 @@ async def stamp_matched_model_access_groups(
     team_membership_loaded: bool = False,
     *,
     check_db_only: bool = False,
+    user_object: LiteLLM_UserTable | None = None,
 ) -> tuple[str, ...]:
     """Record the groups that authorized this request on its auth object, for the post-call spend
     writer and the reservation counters, and hand them back for the budget check."""
@@ -5880,6 +5886,7 @@ async def stamp_matched_model_access_groups(
         matched: Final = await collect_matched_model_access_groups(
             model=model,
             valid_token=valid_token,
+            user_object=user_object,
             team_object=team_object,
             project_object=project_object,
             llm_router=llm_router,
