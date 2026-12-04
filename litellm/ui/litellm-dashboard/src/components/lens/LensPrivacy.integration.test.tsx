@@ -39,6 +39,20 @@ describe("Lens privacy preference", () => {
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
+  it("keeps the last privacy status visible when a background refresh fails", async () => {
+    network
+      .mockResolvedValueOnce(preference(true, true, true))
+      .mockResolvedValueOnce(Response.json({ detail: "Service unavailable" }, { status: 503 }));
+    renderWithProviders(<LensPrivacyPreference userId="member" />);
+    expect(await screen.findByRole("switch", { name: optOutName })).toBeChecked();
+    await act(async () => {
+      await testQueryClient.refetchQueries();
+    });
+    expect(await screen.findByRole("alert")).toBeVisible();
+    expect(screen.getByRole("switch", { name: optOutName })).toBeChecked();
+    expect(screen.getByText(exclusionLabel)).toBeVisible();
+  });
+
   it("shows the admin exclusion without showing a personal switch when self-service is off", async () => {
     network.mockResolvedValueOnce(preference(false, true, false));
     renderWithProviders(<LensPrivacyPreference userId="member" />);

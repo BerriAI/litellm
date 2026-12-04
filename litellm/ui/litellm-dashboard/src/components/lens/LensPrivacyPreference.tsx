@@ -37,20 +37,18 @@ export function LensPrivacyPreference({ userId }: { userId: string }) {
     },
   });
 
-  if (isError) {
-    return (
-      <div className="flex items-center gap-2 px-3 py-2">
-        <p className="text-sm text-foreground" role="alert">
-          {t("lensPrivacy.preferenceLoadFailed")}
-        </p>
-        <Button variant="outline" size="sm" onClick={() => void refetch()} disabled={isFetching}>
-          {t("lensPrivacy.retry")}
-        </Button>
-      </div>
-    );
-  }
+  const loadError = isError ? (
+    <div className="flex items-center gap-2 px-3 py-2">
+      <p className="text-sm text-foreground" role="alert">
+        {t("lensPrivacy.preferenceLoadFailed")}
+      </p>
+      <Button variant="outline" size="sm" onClick={() => void refetch()} disabled={isFetching}>
+        {t("lensPrivacy.retry")}
+      </Button>
+    </div>
+  ) : null;
 
-  if (!data || (!data.allow_lens_self_opt_out && !data.excluded)) return null;
+  if (!data || (!data.allow_lens_self_opt_out && !data.excluded)) return loadError;
 
   return (
     <div className="space-y-1 px-3 py-2">
@@ -66,6 +64,7 @@ export function LensPrivacyPreference({ userId }: { userId: string }) {
           />
         </div>
       )}
+      {loadError}
       {data.excluded && <p className="text-xs font-medium text-muted-foreground">{t("lensPrivacy.excludedByAdmin")}</p>}
     </div>
   );
