@@ -1,0 +1,51 @@
+# The OAuth relay of MCP servers (design §8.10.15): a draft registers an OAuth client and starts an
+# authorization with the upstream before it is saved, and a saved server registers its client. The
+# upstream authorization server is the rig's fake, so no step reaches a network. A draft lives in
+# Redis only, so its steps write no audit row; the registration of a saved server's client is an
+# audit row of the server, written by the default administrator.
+
+[[step]]
+method = "POST"
+path = "/admin/v1/mcp-server-drafts"
+body = { owner_org = "${org}", name = "mcpoauth_drafted", transport = "http", url = "https://mcp.example.test/oauth-drafted", auth = { kind = "oauth_delegate", dcr_bridge = false } }
+status = 201
+audit_rows = 0
+capture = { mcpoauth_draft = "id" }
+
+# The creator of the draft registers a client with the upstream and starts an authorization with it.
+[[step]]
+method = "POST"
+path = "/admin/v1/mcp-server-drafts/${mcpoauth_draft}/oauth/register"
+body = {}
+status = 201
+audit_rows = 0
+
+[[step]]
+method = "POST"
+path = "/admin/v1/mcp-server-drafts/${mcpoauth_draft}/oauth/authorize"
+body = { return_to = "/ui/servers", scopes = ["mcp.read"] }
+status = 200
+audit_rows = 0
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/mcp-server-drafts/${mcpoauth_draft}"
+status = 204
+audit_rows = 0
+
+# A saved server has one client: the registration is 201 and the server's audit row names it.
+[[step]]
+method = "POST"
+path = "/admin/v1/mcp-servers"
+body = { owner_org = "${org}", name = "mcpoauth_saved", transport = "http", url = "https://mcp.example.test/oauth-saved", auth = { kind = "oauth_delegate", dcr_bridge = false } }
+status = 201
+audit_rows = 1
+capture = { mcpoauth_saved = "id" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/mcp-servers/${mcpoauth_saved}/oauth-client/register"
+body = {}
+status = 201
+audit_rows = 1
+audit = { action = "mcp_server.oauth_client_register", target_kind = "mcp_server", target_id = "${mcpoauth_saved}", actor_kind = "user", actor_id = "${oa_user}" }
