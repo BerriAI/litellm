@@ -37,8 +37,8 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::async_jobs::{
-    Awaiting, DerivedSpec, DriverPoll, Finalized, JobAccess, JobDriver, JobDrivers, JobLedger,
-    JobsConfig, OpenJob, job_store_error, sanitize_status, service_detail,
+    Awaiting, DerivedSpec, DriverPoll, Finalized, JobAccess, JobCharge, JobDriver, JobDrivers,
+    JobLedger, JobsConfig, OpenJob, job_store_error, sanitize_status, service_detail,
 };
 use crate::billing::settle_item_for_job;
 use crate::config::SnapshotHandle;
@@ -640,7 +640,10 @@ impl AsyncJobPoller {
                     .await;
             }
         };
-        let charged = finalized.charge;
+        let charged = match finalized.charge {
+            Some(JobCharge::Amount(amount)) => Some(amount),
+            Some(JobCharge::Reserved) | None => None,
+        };
         let derived = self.derived(claim, open, &finalized.derived).await?;
         let batch = SettlementBatch {
             lease: None,
@@ -764,7 +767,10 @@ impl AsyncJobPoller {
             finalized.evidence.clone(),
             &owned.view(),
         )?;
-        if let Some(total) = finalized.charge {
+        if let Some(total) = finalized.charge.map(|charge| match charge {
+            JobCharge::Amount(amount) => amount,
+            JobCharge::Reserved => claim.facts.reserved,
+        }) {
             item.cost = CostBreakdown {
                 total,
                 lines: Vec::new(),
