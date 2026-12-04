@@ -1159,8 +1159,6 @@ class PreRouter:
         request_kwargs.update(surface)
         if surface.get("reasoning_effort") == "none":
             request_kwargs.update({_EFFORT_NONE_TIER_PIN_KWARG: True})
-        elif "reasoning_effort" in surface:
-            request_kwargs.pop(_EFFORT_NONE_TIER_PIN_KWARG, None)
 
 
 def as_dict(value: object) -> Mapping[str, object]:

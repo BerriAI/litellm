@@ -497,9 +497,13 @@ async def test_a_tier_pinning_effort_none_logs_the_clear_thinking_removal_once(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fallback_effort", ["low", "high"])
-async def test_a_fallback_into_a_tier_pinning_a_thinking_effort_keeps_the_clear_thinking_edit(
-    make_core: MakeCore, host: ScriptedHost, fallback_effort: str
+@pytest.mark.parametrize("effort_set_by", ["tier", "fallback entry"])
+async def test_a_fallback_setting_a_thinking_effort_keeps_the_clear_thinking_edit(
+    make_core: MakeCore, host: ScriptedHost, fallback_effort: str, effort_set_by: str
 ) -> None:
+    fallback_target: Final = (
+        "smart-thinking" if effort_set_by == "tier" else {"model": "sonnet", "reasoning_effort": fallback_effort}
+    )
     core: Final = make_core(
         model_list=[
             deployment("small", "s0", model="anthropic/claude-fable-5"),
@@ -516,7 +520,7 @@ async def test_a_fallback_into_a_tier_pinning_a_thinking_effort_keeps_the_clear_
             ),
         ],
         num_retries=0,
-        fallbacks=[{"smart": ["smart-thinking"]}],
+        fallbacks=[{"smart": [fallback_target]}],
     )
     host.answer("anthropic/claude-fable-5", server_error())
     await core.acompletion(  # pyright: ignore[reportUnknownMemberType]  # the core's untyped endpoint surface

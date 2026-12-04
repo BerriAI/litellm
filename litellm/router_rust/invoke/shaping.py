@@ -745,7 +745,7 @@ def update_kwargs_with_deployment(
         deployment_params, kwargs.pop(_ALIAS_MARKER_FORWARDED_PARAMS_KWARG, ())
     ):
         kwargs.pop(key, None)
-    if kwargs.pop(_EFFORT_NONE_TIER_PIN_KWARG, False):
+    if kwargs.pop(_EFFORT_NONE_TIER_PIN_KWARG, False) and kwargs.get("reasoning_effort") == "none":
         _drop_clear_thinking_edits_the_deployment_cannot_keep(deployment, kwargs, shaping.host)
     kwargs.pop("daily_reset_time", None)
     defaults: Final = shaping.default_litellm_params
