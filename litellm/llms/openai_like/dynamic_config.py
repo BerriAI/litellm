@@ -7,6 +7,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Collection, Coroutine, Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, overload
+from urllib.parse import urlsplit
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -15,6 +16,7 @@ from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     handle_messages_with_content_list_to_str_conversion,
 )
+from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.llms.openai_like.chat.transformation import OpenAILikeChatConfig
 from litellm.secret_managers.main import get_secret_str
@@ -140,6 +142,15 @@ class MapsAllowedResponsesParams(ABC):
         return params
 
 
+def _with_model_api_path(api_base: str, api_path: str | None) -> str:
+    if api_path is None:
+        return api_base
+    base: Final = api_base.rstrip("/")
+    if urlsplit(base).path.endswith(f"/{api_path.lstrip('/')}"):
+        return base
+    return join_api_base(base, api_path)
+
+
 def create_config_class(provider: SimpleProviderConfig):
     """Generate config class dynamically from JSON configuration"""
 
@@ -223,6 +234,14 @@ def create_config_class(provider: SimpleProviderConfig):
         ) -> tuple[str | None, str | None]:
             return self._get_openai_compatible_provider_info(api_base, api_key)
 
+        def get_model_provider_info(
+            self, model: str, api_base: str | None, api_key: str | None
+        ) -> tuple[str | None, str | None]:
+            resolved_base, resolved_key = self._get_openai_compatible_provider_info(api_base, api_key)
+            if resolved_base is None:
+                return None, resolved_key
+            return _with_model_api_path(resolved_base, provider.api_path_for(model)), resolved_key
+
         def get_complete_url(
             self,
             api_base: str | None,
@@ -233,16 +252,13 @@ def create_config_class(provider: SimpleProviderConfig):
             stream: bool | None = None,
         ) -> str:
             """Build complete URL for the API endpoint"""
-            if not api_base:
-                api_base = provider.base_url
-
-            if api_base is None:
-                raise ValueError(f"api_base is required for provider {provider.slug}")
-
-            if not api_base.endswith("/chat/completions"):
-                api_base = f"{api_base}/chat/completions"
-
-            return api_base
+            match api_base or provider.base_url:
+                case str() as base if base.endswith("/chat/completions"):
+                    return base
+                case str() as base:
+                    return f"{_with_model_api_path(base, provider.api_path_for(model))}/chat/completions"
+                case _:
+                    raise ValueError(f"api_base is required for provider {provider.slug}")
 
         def get_supported_openai_params(self, model: str) -> list:
             """Get supported OpenAI params, excluding tool-related params for models

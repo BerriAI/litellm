@@ -119,6 +119,20 @@ The provider inherits all request/response handling from OpenAI's Responses API 
 
 If `supported_endpoints` is omitted, it defaults to `[]` (only chat completions, which is always enabled for JSON providers).
 
+When the provider's `api_base_env` or a deployment's `api_base` names a host shared with non-chat routes, list the path each chat model needs under `model_api_paths`. LiteLLM adds it to whichever base wins, unless that base already ends with it, so `https://api.example.com` and `https://api.example.com/v1` both resolve to `https://api.example.com/v1`:
+
+```json
+{
+  "your_provider": {
+    "base_url": "https://api.example.com",
+    "api_base_env": "YOUR_PROVIDER_API_BASE",
+    "model_api_paths": {
+      "chat-model": "v1"
+    }
+  }
+}
+```
+
 When only some models need `reads_prompt_cache_breakpoint`, `rejects_json_object_response_format` or `starts_background_runs`, set it under `model_special_handling`. A model's flags override the provider's. Every other `special_handling` flag applies to the whole provider only:
 
 ```json
