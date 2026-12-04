@@ -2907,6 +2907,12 @@ fn scheduler(
     jobs.register(Box::new(litellm_app::jobs::ShadowEvalCloseJob {
         repo: litellm_infra_postgres::shadow_evals::PgShadowEvalRunRepo::new(pools),
     }));
+    jobs.register(Box::new(
+        litellm_app::agents::session::SessionBudgetReclaimJob {
+            repo: billing.clone(),
+            idle: cfg.a2a.session_ttl(),
+        },
+    ));
     for job in p4_wiring::leader_jobs(cfg, pools, billing, &upstream.snapshot) {
         jobs.register(job);
     }

@@ -820,6 +820,22 @@ pub trait BillingRepo: Send + Sync {
     ) -> impl Future<Output = Result<u64, BillingError>> + Send;
 }
 
+/// The close of the budget accounts of agent sessions that went idle (design §8.23.7, D-S1): the
+/// account of a session lives for the session, and nothing else removes it.
+pub trait SessionBudgetReclaim: Send + Sync {
+    /// Deletes up to `limit` `agent_session` accounts that were not touched for `idle` (no
+    /// reservation, settlement or adjustment) and hold no reservation, together with their
+    /// settled and released reservation rows and their adjustments. An account with a held
+    /// reservation, or locked by a concurrent admission or settlement, is left for a later run.
+    /// One transaction fenced by `lease` (`Fenced`); returns how many accounts were deleted.
+    fn reclaim_idle_session_accounts(
+        &self,
+        lease: &LeaderLease,
+        idle: std::time::Duration,
+        limit: u32,
+    ) -> impl Future<Output = Result<u64, BillingError>> + Send;
+}
+
 /// The organization and team a system charge is attributed to (D30), with the limit policies
 /// and versions its budget scopes are built from.
 #[derive(Debug, Clone, PartialEq, Eq)]

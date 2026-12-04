@@ -780,6 +780,23 @@ impl BillingRepo for PgBillingRepo {
     }
 }
 
+impl litellm_ports::billing::SessionBudgetReclaim for PgBillingRepo {
+    async fn reclaim_idle_session_accounts(
+        &self,
+        lease: &LeaderLease,
+        idle: Duration,
+        limit: u32,
+    ) -> Result<u64, BillingError> {
+        let span = txn_span!("billing.reclaim_session_accounts_txn");
+        let mut n = Statements::default();
+        let result = archive::reclaim_idle_sessions(&self.jobs, lease, idle, limit, &mut n)
+            .instrument(span.clone())
+            .await;
+        n.record(&span);
+        result
+    }
+}
+
 impl PgBillingRepo {
     /// One transition transaction of the settlement engine under `span`.
     async fn transact(

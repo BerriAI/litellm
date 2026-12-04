@@ -1,7 +1,7 @@
 //! The billing archive (design §8.7.1 tombstone fence, §8.16; plan D23, R3, R9): final
 //! operations past the fence age whose spend-event detail has expired leave the main table for
 //! `billing_operations_archive` and `billing_operation_tombstones`, which admission S1 and the
-//! settlement replay path S1b read.
+//! settlement replay path S1b read. It also holds the reclaim of idle agent session accounts.
 
 use std::time::Duration;
 
@@ -95,4 +95,75 @@ pub(super) async fn archive_batch(
     tx.commit().await.map_err(persistence)?;
     u64::try_from(archived)
         .map_err(|_| persistence(DbError::IntegerOutOfRange("archived operations")))
+}
+
+/// `BEGIN` + the fence + the pick + one delete. The pick locks, least recently touched first and
+/// skipping accounts locked elsewhere (`SKIP LOCKED`), up to `limit` `agent_session` accounts that
+/// nothing reserved, settled or adjusted for `idle` and that have no reserved amount; the lock is
+/// the one admission and settlement take before they write an account, so a call that reserves
+/// on the account either committed first (the touch excludes it from the pick) or waits for this
+/// transaction. The delete is a second statement, so it sees every reservation committed before
+/// the locks were taken: an account with a held reservation stays (its operation settles or
+/// releases it exactly once through the billing state machine, which touches the account again).
+/// The rest go with their settled and released reservation rows and their adjustments. Returns
+/// how many accounts were deleted.
+pub(super) async fn reclaim_idle_sessions(
+    pool: &PgPool,
+    lease: &LeaderLease,
+    idle: Duration,
+    limit: u32,
+    n: &mut Statements,
+) -> Result<u64, BillingError> {
+    let idle_us = duration_to_micros(idle).map_err(persistence)?;
+    n.sent();
+    let mut tx = pool.begin().await.map_err(persistence)?;
+    n.sent();
+    fence(&mut tx, lease).await.map_err(|e| match e {
+        fenced @ JobError::Fenced { .. } => BillingError::Fenced(fenced),
+        other => persistence(other),
+    })?;
+    n.sent_lock();
+    let picked = sqlx::query_scalar!(
+        r#"SELECT a.id AS "id!" FROM budget_accounts a
+            WHERE a.scope_kind = 'agent_session'
+              AND a.updated_at < clock_timestamp() - $1::bigint * interval '1 microsecond'
+              AND a.reserved = 0
+              AND NOT EXISTS (SELECT 1 FROM budget_reservations r
+                               WHERE r.account_id = a.id AND r.state = 'held')
+            ORDER BY a.updated_at
+            LIMIT $2
+              FOR UPDATE OF a SKIP LOCKED"#,
+        idle_us,
+        i64::from(limit)
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(persistence)?;
+    n.lock_acquired();
+    if picked.is_empty() {
+        tx.commit().await.map_err(persistence)?;
+        return Ok(0);
+    }
+    n.sent();
+    let deleted = sqlx::query_scalar!(
+        r#"WITH idle AS (
+             SELECT i.id
+               FROM unnest($1::uuid[]) AS i(id)
+              WHERE NOT EXISTS (SELECT 1 FROM budget_reservations r
+                                 WHERE r.account_id = i.id AND r.state = 'held')),
+           released AS (
+             DELETE FROM budget_reservations r USING idle WHERE r.account_id = idle.id),
+           adjusted AS (
+             DELETE FROM budget_adjustments j USING idle WHERE j.account_id = idle.id),
+           gone AS (
+             DELETE FROM budget_accounts a USING idle WHERE a.id = idle.id RETURNING a.id)
+           SELECT count(*) AS "deleted!" FROM gone"#,
+        &picked
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(persistence)?;
+    tx.commit().await.map_err(persistence)?;
+    u64::try_from(deleted)
+        .map_err(|_| persistence(DbError::IntegerOutOfRange("reclaimed session accounts")))
 }
