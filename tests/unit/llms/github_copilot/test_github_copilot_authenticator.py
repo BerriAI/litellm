@@ -11,8 +11,8 @@ import pytest
 import respx
 
 from litellm.llms.github_copilot.authenticator import Authenticator, github_api_headers
-from litellm.llms.github_copilot.per_user_auth import aattach_github_copilot_user_session
 from litellm.llms.github_copilot.common_utils import GetAccessTokenError, GetDeviceCodeError
+from litellm.llms.github_copilot.per_user_auth import aattach_github_copilot_user_session
 
 COPILOT_USER_URL: Final = "https://api.github.com/copilot_internal/user"
 DEVICE_CODE_URL: Final = "https://github.com/login/device/code"
@@ -507,3 +507,18 @@ async def test_async_failed_shared_login_lookup_is_not_repeated_on_the_event_loo
         assert Authenticator().get_api_base() is None
 
     assert route.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_async_shared_login_lookup_retries_on_the_next_request_after_a_failure(
+    logged_in_token_dir: tuple[Path, str],
+) -> None:
+    with respx.mock(assert_all_called=True) as router:
+        route: Final = router.get(COPILOT_USER_URL).mock(
+            side_effect=[httpx.Response(503), httpx.Response(200, json={"endpoints": {"api": TENANT_API}})]
+        )
+        await aattach_github_copilot_user_session({}, "github_copilot/gpt-4o")
+        await aattach_github_copilot_user_session({}, "github_copilot/gpt-4o")
+        assert Authenticator().get_api_base() == TENANT_API
+
+    assert route.call_count == 2

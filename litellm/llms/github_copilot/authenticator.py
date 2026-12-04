@@ -230,6 +230,7 @@ class Authenticator:
         access_token: Final = self._stored_access_token()
         if access_token is None:
             return
+        _ = _REQUEST_API_BASE_LOOKUP.set(None)
         looked_up: Final = await asyncio.to_thread(_copilot_api_base_for_token, access_token, endpoints)
         _ = _REQUEST_API_BASE_LOOKUP.set((_api_base_cache_key(access_token, endpoints), looked_up))
 
