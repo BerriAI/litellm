@@ -19,7 +19,7 @@ use futures_util::StreamExt;
 use http::header::RETRY_AFTER;
 use http::{HeaderValue, Method, Request, StatusCode};
 use ipnet::IpNet;
-use litellm_api_http::admin::{mcp_me, mcp_server_ops, mcp_stdio};
+use litellm_api_http::admin::{mcp_me, mcp_server_ops, mcp_servers, mcp_stdio};
 use litellm_api_http::inference::AuthHeaderNames;
 use litellm_api_http::mcp::legacy::LegacySessions;
 use litellm_api_http::mcp::public::{self as mcp_public, IpLimiter, PublicRateLimit};
@@ -68,6 +68,7 @@ use litellm_app::mcp::server_ops::{
     ConnectorProbe, CredentialDraftTokens, ProbeLimits, ServerOps, ServerOpsConfig, ServerOpsFlows,
     ServerProbe,
 };
+use litellm_app::mcp::servers::SigningKeyService;
 use litellm_app::mcp::session::{McpAdmission, McpGateway, ToolSearchPresentation};
 use litellm_app::mcp::settings::SettingsService;
 use litellm_app::mcp::stdio_inputs::ServerStdioInputs;
@@ -1180,8 +1181,23 @@ pub(crate) async fn admin(
         drafts: draft_callbacks,
     })
     .await?;
+    let signing_keys = Arc::new(SigningKeyService::new(
+        PgMcpServerRepo::new(pools),
+        CredentialServerSecrets::new(
+            Arc::clone(credential_service),
+            Arc::clone(resolver),
+            snapshot.clone(),
+        ),
+        UlidGen,
+        cfg.mcp.jwt_signer_jwks_cache,
+    ));
     let router = mcp_server_ops::router(auth(), Arc::clone(&server_ops), edge())
         .merge(draft_router)
+        .merge(mcp_servers::signing_keys_router(
+            auth(),
+            signing_keys,
+            edge(),
+        ))
         .merge(mcp_server_ops::rest_test_router(auth(), server_ops, edge()))
         .merge(mcp_server_ops::specs_router(auth(), specs, edge()))
         .merge(mcp_me::router(auth(), credential_admin, edge()))
@@ -1504,6 +1520,7 @@ where
             Arc::clone(resolver),
             snapshot.clone(),
         ),
+        PgMcpServerRepo::new(pools),
         snapshot.clone(),
     )));
     let server = Arc::new(match drafts {

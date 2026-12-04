@@ -108,6 +108,14 @@ impl ServerSecrets for Secrets {
         })
     }
 
+    async fn open_credential(
+        &self,
+        _: &McpServerRow,
+        _: CredentialId,
+    ) -> Result<ServerSecret, SecretFailure> {
+        Err(SecretFailure::NotFound)
+    }
+
     async fn reference(&self, _: &SecretRef) -> Result<SecretValue, SecretFailure> {
         Ok(SecretValue::new("global-token-1"))
     }

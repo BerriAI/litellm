@@ -237,16 +237,18 @@ fn a_token_does_not_verify_against_another_key_published_under_the_same_kid() {
 }
 
 #[test]
-fn after_rotation_the_new_kid_verifies_and_the_design_defines_no_overlap_for_the_old_one() {
+fn during_the_overlap_both_kids_verify_and_after_it_only_the_new_one_does() {
     let old = token(key_a(), "key-1", "user-42");
     let new = token(key_b(), "key-2", "user-42");
     let only_new = json!({ "keys": [public_jwk(key_b(), "key-2")] });
     assert!(verified_claims(&new, &only_new).is_ok());
     assert!(
         verified_claims(&old, &only_new).is_err(),
-        "the rotated-out kid is no longer published, no overlap is defined"
+        "after its overlap window the retired kid is no longer published"
     );
-    let both = json!({ "keys": [public_jwk(key_a(), "key-1"), public_jwk(key_b(), "key-2")] });
+    // Within the window the JWK Set holds the current key and the retired one (E-JWT-4): a token
+    // the retired key signed before the promotion still verifies.
+    let both = json!({ "keys": [public_jwk(key_b(), "key-2"), public_jwk(key_a(), "key-1")] });
     assert!(verified_claims(&old, &both).is_ok());
     assert!(verified_claims(&new, &both).is_ok());
 }
