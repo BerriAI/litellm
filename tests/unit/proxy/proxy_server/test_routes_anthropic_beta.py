@@ -291,7 +291,10 @@ def test_schedule_anthropic_beta_headers_reload_db_timeout_names_the_error(clien
         response = client.post("/schedule/anthropic_beta_headers_reload", params={"hours": 6})
 
     assert response.status_code == 500
-    assert response.json()["detail"] == "Failed to schedule anthropic beta headers reload: ReadTimeout"
+    assert response.json()["detail"] == (
+        "Could not confirm that the anthropic beta headers reload schedule was saved (ReadTimeout). The change may "
+        "still apply if the database write completes, so check the reload status before trying again."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -359,7 +362,10 @@ def test_cancel_anthropic_beta_headers_reload_db_timeout_names_the_error(client,
         response = client.delete("/schedule/anthropic_beta_headers_reload")
 
     assert response.status_code == 500
-    assert response.json()["detail"] == "Failed to cancel anthropic beta headers reload: ReadTimeout"
+    assert response.json()["detail"] == (
+        "Could not confirm that the anthropic beta headers reload schedule was cancelled (ReadTimeout). The change "
+        "may still apply if the database write completes, so check the reload status before trying again."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -439,6 +445,22 @@ def test_get_anthropic_beta_headers_reload_status_no_interval_unscheduled(
         "last_run": None,
         "next_run": None,
     }
+
+
+def test_get_anthropic_beta_headers_reload_status_db_timeout_names_the_error(client, auth_as, monkeypatch):
+    import httpx
+
+    from litellm.proxy._types import LitellmUserRoles
+
+    prisma = _make_prisma_with_config()
+    prisma.db.litellm_config.find_unique = AsyncMock(side_effect=httpx.ReadTimeout(""))
+    _install_prisma(monkeypatch, prisma)
+
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        response = client.get("/schedule/anthropic_beta_headers_reload/status")
+
+    assert response.status_code == 500
+    assert response.json()["detail"] == "Failed to get anthropic beta headers reload status: ReadTimeout"
 
 
 def test_get_anthropic_beta_headers_reload_status_not_admin_forbidden(client, auth_as):

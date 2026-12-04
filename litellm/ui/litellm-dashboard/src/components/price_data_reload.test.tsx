@@ -134,7 +134,10 @@ describe("PriceDataReload", () => {
     await user.click(screen.getByRole("button", { name: "Yes" }));
 
     await waitFor(() =>
-      expect(toast.error).toHaveBeenCalledWith("Failed to reload price data", { description: detail }),
+      expect(toast.error).toHaveBeenCalledWith("Failed to reload price data", {
+        description: detail,
+        durationMs: 15_000,
+      }),
     );
   });
 
@@ -177,7 +180,10 @@ describe("PriceDataReload", () => {
     await user.click(screen.getByRole("button", { name: "Schedule" }));
 
     await waitFor(() =>
-      expect(toast.error).toHaveBeenCalledWith("Failed to schedule periodic reload", { description: detail }),
+      expect(toast.error).toHaveBeenCalledWith("Failed to schedule periodic reload", {
+        description: detail,
+        durationMs: 15_000,
+      }),
     );
   });
 
@@ -227,7 +233,10 @@ describe("PriceDataReload", () => {
     await user.click(await screen.findByRole("button", { name: /Cancel Periodic Reload/ }));
 
     await waitFor(() =>
-      expect(toast.error).toHaveBeenCalledWith("Failed to cancel periodic reload", { description: detail }),
+      expect(toast.error).toHaveBeenCalledWith("Failed to cancel periodic reload", {
+        description: detail,
+        durationMs: 15_000,
+      }),
     );
   });
 });

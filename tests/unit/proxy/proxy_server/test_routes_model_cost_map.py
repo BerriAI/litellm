@@ -371,7 +371,10 @@ def test_schedule_model_cost_map_reload_db_timeout_names_the_error(client, auth_
         response = client.post("/schedule/model_cost_map_reload?hours=6")
 
     assert response.status_code == 500
-    assert response.json()["detail"] == "Failed to schedule model cost map reload: ReadTimeout"
+    assert response.json()["detail"] == (
+        "Could not confirm that the model cost map reload schedule was saved (ReadTimeout). The change may still "
+        "apply if the database write completes, so check the reload status before trying again."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -436,7 +439,10 @@ def test_cancel_model_cost_map_reload_db_timeout_names_the_error(client, auth_as
         response = client.delete("/schedule/model_cost_map_reload")
 
     assert response.status_code == 500
-    assert response.json()["detail"] == "Failed to cancel model cost map reload: ReadTimeout"
+    assert response.json()["detail"] == (
+        "Could not confirm that the model cost map reload schedule was cancelled (ReadTimeout). The change may still "
+        "apply if the database write completes, so check the reload status before trying again."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -547,6 +553,23 @@ def test_get_model_cost_map_reload_status_no_config_not_scheduled(
         "next_run": None,
         **get_model_cost_map_provenance(),
     }
+
+
+def test_get_model_cost_map_reload_status_db_timeout_names_the_error(client, auth_as, monkeypatch, mock_prisma):
+    import httpx
+
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import LitellmUserRoles
+
+    table = _attach_litellm_config(mock_prisma)
+    table.find_unique = AsyncMock(side_effect=httpx.ReadTimeout(""))
+    monkeypatch.setattr(ps, "prisma_client", mock_prisma)
+
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        response = client.get("/schedule/model_cost_map_reload/status")
+
+    assert response.status_code == 500
+    assert response.json()["detail"] == "Failed to get model cost map reload status: ReadTimeout"
 
 
 def test_get_model_cost_map_reload_status_not_admin_forbidden(client, auth_as):
