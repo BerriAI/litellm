@@ -103,6 +103,10 @@ pub enum Command {
     Claude(agents::AgentArgs),
     /// Start Codex through the gateway.
     Codex(agents::AgentArgs),
+    /// Start OpenCode through the gateway.
+    Opencode(agents::AgentArgs),
+    /// Start pi through the gateway.
+    Pi(agents::AgentArgs),
     /// Write the gateway into the settings of Claude Code or Codex.
     Configure(configure::ConfigureArgs),
     /// Apply the gateway settings again.
@@ -298,6 +302,8 @@ pub async fn run(cli: Cli, env: Box<dyn EnvSource>) -> Result<(), CliError> {
         Command::Http(args) => http::run(&ctx, args).await,
         Command::Claude(args) => agents::run(&ctx, agents::Agent::Claude, args).await,
         Command::Codex(args) => agents::run(&ctx, agents::Agent::Codex, args).await,
+        Command::Opencode(args) => agents::run(&ctx, agents::Agent::Opencode, args).await,
+        Command::Pi(args) => agents::run(&ctx, agents::Agent::Pi, args).await,
         Command::Configure(args) => configure::configure(&ctx, &args).await,
         Command::Reconfigure(args) => configure::configure(&ctx, &args).await,
         Command::Unconfigure(args) => configure::unconfigure(&ctx, &args),

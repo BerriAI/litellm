@@ -14,6 +14,9 @@ use crate::store::write_private;
 pub const CACHE_TTL_SECONDS: u64 = 5;
 const DEGRADED: &str = "litellm: unavailable";
 const MAX_STDIN: u64 = 1024 * 1024;
+/// The command of the Codex Stop hook that `configure codex --statusline` and `litellm codex`
+/// install.
+pub const CODEX_HOOK_COMMAND: &str = "litellm statusline --codex-hook";
 
 #[derive(Debug, Args)]
 pub struct StatuslineArgs {
