@@ -361,6 +361,8 @@ class MockDB:
         self.batchers: List[MockBatcher] = []
         self.key_default_tiers: List[str] = []
         self.key_tiers_spent_through: Dict[str, List[str]] = {}
+        self.key_customer_lookups_that_succeed: int | None = None
+        self.key_customer_lookups = 0
 
     async def query_raw(self, query: str, *args: Any) -> List[Dict[str, Any]]:
         """Answers which expiring tiers a key names as its ``end_user_budget_id``, and which of them
@@ -369,6 +371,12 @@ class MockDB:
         if "LiteLLM_DailyEndUserSpend" not in query:
             return [{"budget_id": tier} for tier in self.key_default_tiers if tier in args[0]]
         user_ids, closing_tiers = args
+        self.key_customer_lookups += 1
+        if (
+            self.key_customer_lookups_that_succeed is not None
+            and self.key_customer_lookups > self.key_customer_lookups_that_succeed
+        ):
+            raise RuntimeError("daily end user spend is unreadable")
         return [
             {"user_id": user_id, "budget_id": min(tiers)}
             for user_id in user_ids
@@ -797,6 +805,36 @@ def test_a_key_default_tier_expiring_writes_nothing_when_no_unlinked_customer_sp
     asyncio.run(reset_budget_job.reset_budget_for_litellm_budget_table())
 
     assert _enduser_writes(mock_prisma_client) == []
+
+
+def test_a_failed_key_default_lookup_after_the_commit_still_invalidates_the_linked_customers_of_the_page(
+    reset_budget_job, mock_prisma_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("litellm.max_end_user_budget_id", None)
+    mock_prisma_client.data["budget"] = [_budget_row(budget_id="key-tier", budget_duration="1d")]
+    mock_prisma_client.db.key_default_tiers = ["key-tier"]
+    mock_prisma_client.db.key_tiers_spent_through = {"customer-spruce": ["key-tier"]}
+    mock_prisma_client.db.key_customer_lookups_that_succeed = 1
+    mock_prisma_client.db.litellm_endusertable.set_find_many_results(
+        [
+            types.SimpleNamespace(user_id="customer-linked", budget_id="key-tier", spend=3.0),
+            _unlinked_enduser("customer-spruce"),
+        ]
+    )
+    counter_cache: Final = _make_counter_invalidation_job(monkeypatch)
+
+    asyncio.run(reset_budget_job.reset_budget_for_litellm_budget_table())
+
+    assert mock_prisma_client.db.key_customer_lookups == 2
+    assert [set(deleted) for deleted in counter_cache.deletes] == [
+        {
+            "spend:end_user:customer-linked",
+            "spend:committed:end_user:customer-linked",
+            "spend:end_user:customer-spruce",
+            "spend:committed:end_user:customer-spruce",
+        },
+        {"spend:end_user:customer-linked", "spend:committed:end_user:customer-linked"},
+    ]
 
 
 def test_an_expiring_proxy_wide_default_tier_resets_every_unlinked_customer(

@@ -1112,7 +1112,6 @@ class ResetBudgetJob:
         """Invalidate one page of customers and say where the walk goes next."""
         try:
             rows: Final = await self._fetch_enduser_page(where=where, cursor=cursor)
-            reset_rows: Final = self._rows_on_expiring_tiers(rows, await self._enduser_tiers(rows, cascade))
         except Exception as e:
             verbose_proxy_logger.warning(
                 "Failed to fetch end users for cache invalidation after %s customers (cursor %r): %s. "
@@ -1124,6 +1123,7 @@ class ResetBudgetJob:
             return _EndUserWalk(cursor=None, invalidated=reached, truncated=True)
         if not rows:
             return _EndUserWalk(cursor=None, invalidated=reached)
+        reset_rows: Final = await self._rows_to_invalidate(rows, cascade)
         await self._invalidate_caches(
             counter_keys=tuple(_enduser_counter_key(row) for row in reset_rows),
             cache_keys=tuple(key for row in reset_rows for key in _enduser_cache_keys(row)),
@@ -1132,6 +1132,21 @@ class ResetBudgetJob:
         if len(rows) < RESET_BUDGET_JOB_BATCH_SIZE:
             return _EndUserWalk(cursor=None, invalidated=walked)
         return _EndUserWalk(cursor=rows[-1].user_id, invalidated=walked)
+
+    async def _rows_to_invalidate(
+        self, rows: Sequence[_EndUserRow], cascade: _BudgetCascade
+    ) -> tuple[_EndUserRow, ...]:
+        """The page's customers on an expiring tier. A failed key default lookup keeps the linked
+        ones, so the walk goes on to the later pages."""
+        try:
+            return self._rows_on_expiring_tiers(rows, await self._enduser_tiers(rows, cascade))
+        except Exception as e:
+            verbose_proxy_logger.warning(
+                "Failed to read which customers spent through a key default tier: %s. "
+                "The unlinked customers of this page keep their cached spend until it expires.",
+                e,
+            )
+            return tuple(row for row in rows if row.budget_id is not None)
 
     async def _closing_windows(
         self, budgets_to_reset: Sequence[LiteLLM_BudgetTableFull], now: datetime
