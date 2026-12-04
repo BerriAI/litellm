@@ -79,8 +79,12 @@ impl Endpoint {
             .username(&self.username)
             .database(&self.database)
             .ssl_mode(self.ssl_mode.into())
-            .options(self.options.iter().map(|(name, value)| (name, value)))
             .statement_cache_capacity(self.statement_cache_capacity);
+        let options = if self.options.is_empty() {
+            options
+        } else {
+            options.options(self.options.iter().map(|(name, value)| (name, value)))
+        };
         let options = match &self.socket {
             Some(directory) => options.socket(directory),
             None => options,
