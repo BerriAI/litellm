@@ -3179,6 +3179,22 @@ def test_a_json_schema_union_that_grows_past_the_inlining_budget_once_aligned_an
     assert exc_info.value.status_code == 400
 
 
+def test_a_json_schema_union_counts_escaped_json_bytes_against_the_growth_budget(
+    config: VertexAIFilesConfig,
+) -> None:
+    from litellm.litellm_core_utils.prompt_templates.common_utils import DEFS_MAX_INLINED_BYTES
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    fields: Final = {f"{'я' * 100}{index}": {"type": "string"} for index in range(1000)}
+    null_branches: Final = DEFS_MAX_INLINED_BYTES // len(json.dumps({"properties": fields})) + 1
+    branches: Final = [{"type": "object", "properties": fields}, *[{"type": "null"}] * null_branches]
+    schema: Final = {"type": "object", "properties": {"value": {"anyOf": branches}}}
+
+    with pytest.raises(VertexAIError, match=r"line 1 .*json_schema grows by more than") as exc_info:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, [_schema_entry(schema)])
+    assert exc_info.value.status_code == 400
+
+
 def test_a_small_json_schema_union_that_would_grow_past_the_budget_answers_400_without_building_it(
     config: VertexAIFilesConfig,
 ) -> None:

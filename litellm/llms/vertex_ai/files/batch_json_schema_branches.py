@@ -144,14 +144,18 @@ def _keyword_filler(key: str, value: object) -> object:
     return _filler_skeleton(value, names_properties=key == "properties")
 
 
+def _entry_json_bytes(key: str, value: object) -> int:
+    return len(json.dumps(key)) + 4 + _schema_json_bytes(value)
+
+
 def _schema_json_bytes(value: object) -> int:
     entries: Final = as_str_mapping(value)
     if entries is not None:
-        return 2 + sum(len(key) + 4 + _schema_json_bytes(child) for key, child in entries.items())
+        return 2 + sum(_entry_json_bytes(key, child) for key, child in entries.items())
     elements: Final = as_object_list(value)
     if elements is not None:
-        return 2 + sum(1 + _schema_json_bytes(child) for child in elements)
-    return len(value) + 2 if isinstance(value, str) else len(json.dumps(value))
+        return 2 + sum(2 + _schema_json_bytes(child) for child in elements)
+    return len(json.dumps(value))
 
 
 def _holds_schema_lists(value: object, levels: int) -> bool:
@@ -225,7 +229,7 @@ def _column(
     filler: Final = _MISSING if missing == 0 else _filler(group, key, first_aligned)
     if filler is _MISSING:
         return _Column(key=key, aligned_at=aligned_at, filler=_MISSING)
-    if not group.budget.spend(missing * (len(key) + 4 + _schema_json_bytes(filler))):
+    if not group.budget.spend(missing * _entry_json_bytes(key, filler)):
         return _GROWS_PAST_BUDGET
     filled_keyword: Final = "properties" if group.names_properties else key
     missing_owners: Final = (owner for index, owner in enumerate(group.owners) if index not in aligned_at)
