@@ -28,7 +28,7 @@ use futures_util::stream::{self, BoxStream, StreamExt};
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_infra_providers_core::error::classify;
 use litellm_ports::provider::{AwsSessionKeys, UpstreamError};
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::Receiver;
 use url::Url;
 
 use crate::{refused, sent_failure};
@@ -47,12 +47,12 @@ pub struct BidiTarget {
 pub type BidiEvents = BoxStream<'static, Result<Bytes, UpstreamError>>;
 
 /// Opens a bidirectional stream; `input` yields the JSON event payloads to send, in order, and
-/// ends when the session closes.
+/// ends when the session closes. It is bounded, so a session that outruns the upstream waits.
 pub trait BidiTransport: Send + Sync {
     fn open(
         &self,
         target: BidiTarget,
-        input: UnboundedReceiver<Bytes>,
+        input: Receiver<Bytes>,
     ) -> BoxFuture<'static, Result<BidiEvents, UpstreamError>>;
 }
 
@@ -61,7 +61,7 @@ pub struct SdkBidiTransport;
 
 /// The client's input stream: the session's payloads as SDK chunks. A struct rather than an
 /// `unfold`, because the SDK requires a `Sync` stream.
-struct Input(UnboundedReceiver<Bytes>);
+struct Input(Receiver<Bytes>);
 
 impl Stream for Input {
     type Item =
@@ -141,7 +141,7 @@ impl BidiTransport for SdkBidiTransport {
     fn open(
         &self,
         target: BidiTarget,
-        input: UnboundedReceiver<Bytes>,
+        input: Receiver<Bytes>,
     ) -> BoxFuture<'static, Result<BidiEvents, UpstreamError>> {
         Box::pin(async move {
             let client = client_of(&target);
