@@ -7,6 +7,7 @@ from typing import Final
 from unittest.mock import MagicMock, patch
 
 import httpx
+import litellm
 import pytest
 import respx
 
@@ -537,6 +538,35 @@ async def test_failed_shared_login_lookup_is_retried_once_the_async_call_ends(
         assert Authenticator().get_api_base() == TENANT_API
 
     assert route.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_sdk_retry_of_an_async_call_keeps_the_shared_login_lookup_off_the_event_loop(
+    logged_in_token_dir: tuple[Path, str],
+) -> None:
+    loop_thread: Final = threading.current_thread()
+    lookup_threads: Final[list[threading.Thread]] = []
+    attempts: Final[list[str | None]] = []
+
+    def lookup(_request: httpx.Request) -> httpx.Response:
+        lookup_threads.append(threading.current_thread())
+        return httpx.Response(503)
+
+    @litellm.utils.client
+    async def acompletion(model: str, messages: list[dict[str, str]], **_kwargs: object) -> None:
+        attempts.append(Authenticator().get_api_base())
+        raise litellm.APIConnectionError(message="upstream down", llm_provider="github_copilot", model=model)
+
+    with respx.mock(assert_all_called=True) as router:
+        _ = router.get(COPILOT_USER_URL).mock(side_effect=lookup)
+        with pytest.raises(litellm.APIConnectionError):
+            await acompletion(
+                model="github_copilot/gpt-4o", messages=[{"role": "user", "content": "hi"}], num_retries=1
+            )
+
+    assert len(attempts) > 1, "the call was never retried"
+    assert lookup_threads, "the lookup never ran"
+    assert loop_thread not in lookup_threads, "a retry ran the GitHub lookup on the event loop"
 
 
 @pytest.mark.asyncio

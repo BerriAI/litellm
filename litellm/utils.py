@@ -3114,6 +3114,17 @@ def client(original_function):
                     raise e
 
             retry_call_type: Final = _get_call_type_from_public_name(original_function.__name__)
+
+            async def retried_function(
+                *retry_args: object,
+                **retry_kwargs: object,  # kwargs-ok: forwards the retried call unchanged
+            ) -> object:
+                from litellm.llms.github_copilot.per_user_auth import github_copilot_shared_login_api_base as pinned
+
+                retry_model: Final = retry_kwargs.get("model", retry_args[0] if retry_args else None)
+                async with pinned(retry_kwargs, retry_model):
+                    return await original_function(*retry_args, **retry_kwargs)  # pyright: ignore[reportUnknownVariableType]  # original_function is the untyped wrapped callable
+
             num_retries, kwargs = _get_wrapper_num_retries(kwargs=kwargs, exception=e)
             if retry_call_type == CallTypes.acompletion.value:
                 context_window_fallback_dict: Final = kwargs.get("context_window_fallback_dict")
@@ -3130,7 +3141,7 @@ def client(original_function):
                     try:
                         litellm.num_retries = None  # set retries to None to prevent infinite loops
                         kwargs["num_retries"] = num_retries
-                        kwargs["original_function"] = original_function
+                        kwargs["original_function"] = retried_function
                         if isinstance(e, openai.RateLimitError):  # rate limiting specific error
                             kwargs["retry_strategy"] = "exponential_backoff_retry"
                         elif isinstance(e, openai.APIError):  # generic api error
@@ -3151,7 +3162,7 @@ def client(original_function):
                         args[0] = subscript(context_window_fallback_dict, model)
                     else:
                         kwargs["model"] = subscript(context_window_fallback_dict, model)
-                    result = await original_function(*args, **kwargs)
+                    result = await retried_function(*args, **kwargs)
                     return result
             elif retry_call_type == CallTypes.aresponses.value:
                 is_aresponses_litellm_router_call: Final = _is_litellm_router_call(kwargs)
@@ -3167,7 +3178,7 @@ def client(original_function):
                     try:
                         litellm.num_retries = None  # set retries to None to prevent infinite loops
                         kwargs["num_retries"] = num_retries
-                        kwargs["original_function"] = original_function
+                        kwargs["original_function"] = retried_function
                         if isinstance(e, openai.RateLimitError):  # rate limiting specific error
                             kwargs["retry_strategy"] = "exponential_backoff_retry"
                         elif isinstance(e, openai.APIError):  # generic api error
