@@ -38656,6 +38656,10 @@ export interface components {
          * @description Represents a LiteLLM_MCPServerTable record
          */
         LiteLLM_MCPServerTable: {
+            /** Accepted Audiences */
+            accepted_audiences?: string[];
+            /** Accepted Scopes */
+            accepted_scopes?: string[];
             /** Alias */
             alias?: string | null;
             /**
@@ -43227,6 +43231,10 @@ export interface components {
         };
         /** NewMCPServerRequest */
         NewMCPServerRequest: {
+            /** Accepted Audiences */
+            accepted_audiences?: string[];
+            /** Accepted Scopes */
+            accepted_scopes?: string[];
             /** Alias */
             alias?: string | null;
             /**
@@ -54503,6 +54511,10 @@ export interface components {
         };
         /** UpdateMCPServerRequest */
         UpdateMCPServerRequest: {
+            /** Accepted Audiences */
+            accepted_audiences?: string[];
+            /** Accepted Scopes */
+            accepted_scopes?: string[];
             /** Alias */
             alias?: string | null;
             /**
