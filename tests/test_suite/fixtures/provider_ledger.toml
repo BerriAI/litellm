@@ -1283,14 +1283,14 @@ live = "exception: live acceptance pending until credentials are provided (Task 
 [[row]]
 id = "manus"
 family = "OpenAI 兼容·有差异"
-crate = "infra-providers-compat"
-mode = "spec_quirks"
+crate = "infra-providers-native"
+mode = "native"
 task = "Task 33（D4）"
 tier = "T1"
-status = "not_implemented"
+status = "implemented"
 deferred_to = ""
-note = ""
-reason = "usage is absent in the answer (the reference defaults it to 0, fail-open billing) and there is no price unit for an agent task"
+note = "[用户裁定 2026-12-04：ruling 28] billed one agent task per call at the catalog input_cost_per_task; an unpriced model is refused at admission under every scope (price_required), usage is never defaulted to 0"
+live = "exception: live acceptance pending until Manus credentials are provided (live-acceptance register)"
 
 [[row]]
 id = "maritalk"

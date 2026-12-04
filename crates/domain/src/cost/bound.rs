@@ -22,6 +22,18 @@ pub struct Unboundable {
     pub reason: &'static str,
 }
 
+/// The reason of a call whose deployment is billed only under a catalog price the catalog does
+/// not have (an agent platform without its per-request price, user ruling 2026-12-04): such a
+/// call is refused at admission under every scope, not only under a hard budget.
+pub const PRICE_REQUIRED: &str = "price_required";
+
+impl Unboundable {
+    /// Whether admission refuses the call whatever the budgets of its scopes are.
+    pub fn refused_under_every_scope(&self) -> bool {
+        self.reason == PRICE_REQUIRED
+    }
+}
+
 const MISSING_INPUT: &str = "missing_input";
 const OVERFLOW: &str = "overflow";
 const BYTES_PER_SECOND_DIVISOR: Decimal = Decimal::ONE_THOUSAND;
@@ -132,6 +144,7 @@ pub enum BoundUnit {
     TextCharsIn,
     ImageInCount,
     ImageOutPixels,
+    Tasks,
     Requests,
 }
 
@@ -183,6 +196,7 @@ impl BoundUnit {
             BoundUnit::TextCharsIn => "text_chars_in",
             BoundUnit::ImageInCount => "image_in_count",
             BoundUnit::ImageOutPixels => "image_out_pixels",
+            BoundUnit::Tasks => "tasks",
             BoundUnit::Requests => "requests",
         }
     }
@@ -259,7 +273,10 @@ pub fn unit_upper_bound(unit: BoundUnit, inp: &BoundInputs) -> Result<Quantity, 
             count(unit.mul(documents.div_ceil(RERANK_DOCUMENTS_PER_UNIT), queries)?)
         }
         BoundUnit::StorageGbDays => count(0),
-        BoundUnit::CodeInterpreterSessions | BoundUnit::SandboxSessions => count(1),
+        // One call starts one session or one agent task.
+        BoundUnit::CodeInterpreterSessions | BoundUnit::SandboxSessions | BoundUnit::Tasks => {
+            count(1)
+        }
         BoundUnit::Requests => count(REQUESTS_PER_CALL),
         BoundUnit::FileSearchCalls => count(unit.need(inp.file_search_max_calls)?),
         BoundUnit::ServerToolCalls => count(unit.need(inp.server_tool_max_calls)?),
@@ -566,6 +583,7 @@ pub fn meter_label(meter: &Meter) -> &'static str {
             InputUnit::TextMessage => "input_text_messages",
             InputUnit::AudioSecond => "input_audio_seconds",
             InputUnit::VideoSecond { .. } => "input_video_seconds",
+            InputUnit::Task => "input_tasks",
         },
         Meter::Output(unit) => match unit {
             OutputUnit::Token(TokenKind::Text) => "output_text_tokens",

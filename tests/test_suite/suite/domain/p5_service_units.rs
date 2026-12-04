@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
-use litellm_domain::cost::bound::{BoundInputs, BoundUnit, unit_upper_bound};
+use litellm_domain::cost::apply::apply;
+use litellm_domain::cost::bound::{BoundInputs, BoundUnit, price_upper_bound, unit_upper_bound};
+use litellm_domain::cost::lower::{LoweredEntry, lower_entry};
 use litellm_domain::cost::meter::{InputUnit, Meter, OutputUnit};
 use litellm_domain::money::Quantity;
 use litellm_domain::usage::{ServiceUnit, Usage};
@@ -162,5 +164,56 @@ fn bound_rules_for_new_units_fail_closed_without_input() {
     assert_eq!(
         unit_upper_bound(BoundUnit::ImageOutPixels, &known),
         Ok(Quantity::from_u64(3 * 1024 * 512))
+    );
+}
+
+/// A hand-written catalog row with one per-task price ([用户裁定 2026-12-04：ruling 28], manus).
+fn task_priced(price: f64) -> LoweredEntry {
+    let row = serde_json::json!({ "input_cost_per_task": price });
+    lower_entry(row.as_object().unwrap()).unwrap()
+}
+
+fn lower_without_task_price() -> LoweredEntry {
+    let row = serde_json::json!({ "input_cost_per_token": 0.000001 });
+    lower_entry(row.as_object().unwrap()).unwrap()
+}
+
+#[test]
+fn an_agent_task_round_trips_as_tasks_and_prices_at_the_per_task_rate() {
+    let usage = service(&[(ServiceUnit::Tasks, "1")]);
+    let json = serde_json::to_string(&usage).unwrap();
+    assert!(json.contains("\"tasks\""), "{json}");
+    assert_eq!(serde_json::from_str::<Usage>(&json).unwrap(), usage);
+    let entry = task_priced(0.25);
+    let breakdown = apply(&entry.prices, &entry.adjustments, &usage, &ctx(AT_PEAK)).unwrap();
+    assert!(breakdown.is_complete(), "{:?}", breakdown.price_missing);
+    assert_eq!(breakdown.lines.len(), 1);
+    assert_eq!(breakdown.lines[0].meter, Meter::Input(InputUnit::Task));
+    assert_eq!(breakdown.total.amount(), dec("0.25"));
+}
+
+#[test]
+fn an_unpriced_agent_task_is_price_missing_and_its_bound_is_unboundable() {
+    let usage = service(&[(ServiceUnit::Tasks, "1")]);
+    let entry = lower_without_task_price();
+    let breakdown = apply(&entry.prices, &entry.adjustments, &usage, &ctx(AT_PEAK)).unwrap();
+    assert!(
+        breakdown
+            .price_missing
+            .contains(&Meter::Input(InputUnit::Task))
+    );
+    assert!(breakdown.lines.is_empty());
+    let refused =
+        price_upper_bound(&entry.prices, &entry.adjustments, &usage, &ctx(AT_PEAK)).unwrap_err();
+    assert_eq!(refused.unit, "input_tasks");
+    assert_eq!(refused.reason, "price_missing");
+}
+
+#[test]
+fn a_call_starts_exactly_one_agent_task_whatever_its_inputs() {
+    assert_eq!(BoundUnit::Tasks.name(), "tasks");
+    assert_eq!(
+        unit_upper_bound(BoundUnit::Tasks, &BoundInputs::default()),
+        Ok(Quantity::from_u64(1))
     );
 }
