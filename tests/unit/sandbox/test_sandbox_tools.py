@@ -27,6 +27,7 @@ def test_register_resolves_provider_key_and_base():
         "sandbox_provider": "e2b",
         "api_key": "sk-literal",
         "api_base": "https://sandbox.internal",
+        "fallbacks": (),
     }
     _reset()
 
@@ -175,3 +176,35 @@ def test_register_swaps_registry_atomically():
     assert set(after) == {"b", "c"}
     assert "a" not in after
     _reset()
+
+
+def _tool(name: str, fallbacks: list[str] | None = None) -> dict[str, object]:
+    return {"sandbox_tool_name": name, "litellm_params": {"sandbox_provider": "e2b", "fallbacks": fallbacks or []}}
+
+
+def test_fallbacks_follow_the_primary_in_order_without_repeats_or_unknown_tools() -> None:
+    from litellm.sandbox import sandbox_tools as st
+
+    st.clear_sandbox_tools()
+    try:
+        st.register_sandbox_tools([_tool("primary", ["b", "missing", "primary", "a", "b"]), _tool("a"), _tool("b")])
+        assert [name for name, _ in st.sandbox_tool_with_fallbacks("primary")] == ["primary", "b", "a"]
+        assert st.sandbox_tool_with_fallbacks("missing") == ()
+    finally:
+        st.clear_sandbox_tools()
+
+
+def test_a_database_tool_replaces_the_config_tool_of_the_same_name() -> None:
+    from litellm.sandbox import sandbox_tools as st
+
+    st.clear_sandbox_tools()
+    try:
+        st.register_sandbox_tools([_tool("shared")])
+        st.register_db_sandbox_tools([{"sandbox_tool_name": "shared", "litellm_params": {"sandbox_provider": "modal"}}])
+        resolved = st.resolve_sandbox_tool("shared")
+        assert resolved is not None and resolved["sandbox_provider"] == "modal"
+        st.register_db_sandbox_tools([])
+        resolved = st.resolve_sandbox_tool("shared")
+        assert resolved is not None and resolved["sandbox_provider"] == "e2b"
+    finally:
+        st.clear_sandbox_tools()
