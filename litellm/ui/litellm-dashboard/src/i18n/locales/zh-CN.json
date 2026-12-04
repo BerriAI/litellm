@@ -2565,8 +2565,8 @@
         "enablePromptCaching": "启用提示词缓存",
         "enablePromptCachingHint": "自动为此密钥的请求添加提示词缓存断点（cache_control 标记），降低重复提示词的输入成本。适用于 Anthropic 和 Bedrock Claude 模型，不会修改已自行设置 cache_control 标记的请求。",
         "maxParallelRequests": "最大并发请求数",
-        "modelTpmLimit": "模型 TPM 限额",
-        "modelRpmLimit": "模型 RPM 限额",
+        "perModelRateLimits": "各模型速率限制",
+        "perModelRateLimitsHint": "为此密钥上的单个模型设置 TPM 和 RPM 限制。未在此处设置的模型仅使用密钥级限制。",
         "estimatedOutputTokens": "预计输出 Token 数",
         "estimatedOutputTokensPerModel": "各模型预计输出 Token 数",
         "perTagRateLimits": "各标签速率限制",
@@ -3060,6 +3060,9 @@
       "ownership": "密钥归属",
       "details": "密钥详情",
       "optional": "可选设置",
+      "budget": "预算设置",
+      "rateLimit": "速率限制设置",
+      "advancedBudget": "高级预算设置",
       "mcp": "MCP 设置",
       "agent": "智能体设置",
       "skill": "技能设置",
@@ -3186,6 +3189,10 @@
       "tooltip": "批处理提交（/v1/batches）的每日 Token 预算。设置后，批处理输入文件计入此 24 小时窗口，而非密钥的 TPM/RPM 限制。在线请求仍使用 TPM/RPM 限制。",
       "help": "TPD 不能超过团队 TPD 上限：{{limit}}",
       "ceiling": "TPD 上限不能超过团队 TPD 上限：{{limit}}"
+    },
+    "modelRateLimits": {
+      "label": "各模型速率限制",
+      "tooltip": "为此密钥上的单个模型设置 TPM 和 RPM 限制。未在此处设置的模型仅使用密钥级限制。"
     },
     "tagRateLimits": {
       "label": "各标签速率限制",
@@ -3356,7 +3363,7 @@
         },
         "weekly": {
           "label": "每周",
-          "resetHint": "每周日 UTC 00:00 重置"
+          "resetHint": "每周一 UTC 00:00 重置"
         },
         "monthly": {
           "label": "每月",
@@ -3380,6 +3387,16 @@
       "rpmPlaceholder": "RPM",
       "removeTagLimit": "移除标签限额",
       "addTagLimit": "+ 添加标签限额"
+    },
+    "modelRateLimitEditor": {
+      "model": "模型",
+      "modelPlaceholder": "选择模型",
+      "tpmLimit": "每分钟 Token 限额（TPM）",
+      "tpmPlaceholder": "TPM",
+      "rpmLimit": "每分钟请求限额（RPM）",
+      "rpmPlaceholder": "RPM",
+      "removeModelLimit": "移除模型限额",
+      "addModelLimit": "添加模型限额"
     }
   },
   "permissions": {
@@ -3805,7 +3822,7 @@
     },
     "panel": {
       "title": "预算",
-      "description": "可分配给客户的费用、TPM 和 RPM 限额。",
+      "description": "可分配给密钥、客户、组织、项目和标签的费用、TPM 和 RPM 限额。",
       "createButton": "创建预算",
       "tabs": {
         "budgets": "预算",
@@ -3826,11 +3843,24 @@
         "tpd": "TPD（批处理）"
       },
       "examples": {
-        "intro": "如何使用预算 ID",
+        "intro": "如何通过预算 ID 分配预算",
         "tabs": {
-          "assignBudget": "为客户分配预算",
-          "curl": "测试（Curl）",
-          "openaiSdk": "测试（OpenAI SDK）"
+          "key": "密钥",
+          "customer": "客户",
+          "organization": "组织",
+          "project": "项目",
+          "tag": "标签"
+        },
+        "existing": {
+          "key": "将预算分配给现有密钥",
+          "customer": "将预算分配给现有客户"
+        },
+        "create": {
+          "key": "或在创建密钥时分配预算",
+          "customer": "或在创建客户时分配预算",
+          "organization": "在创建组织时分配预算",
+          "project": "在创建项目时分配预算",
+          "tag": "在创建标签时分配预算"
         }
       }
     },
@@ -3844,7 +3874,7 @@
       "searchPlaceholder": "按预算 ID 搜索…",
       "emptyState": {
         "title": "暂无预算",
-        "description": "创建预算，为客户设置费用、TPM 和 RPM 限额。",
+        "description": "创建预算，为密钥、客户、组织、项目和标签设置费用、TPM 和 RPM 限额。",
         "noMatchTitle": "没有匹配的预算",
         "noMatchDescription": "没有符合搜索或筛选条件的预算。"
       },
@@ -15916,10 +15946,6 @@
       "view": "查看用户记录"
     },
     "clientPanel": {
-      "allAITools": "所有 AI 工具",
-      "toolMemberFilter": "正在显示 {{team}} 中 {{member}} 的 {{tool}} 用量",
-      "toolTeamFilter": "正在显示 {{team}} 中的 {{tool}} 用量",
-      "clearFilters": "清除筛选条件",
       "tokenBreakdown": {
         "unavailable": "暂无数据",
         "cacheReads": "缓存读取",
@@ -16120,8 +16146,6 @@
         "claudeUnspecified": "无法识别客户端",
         "codex": "OpenAI 编程智能体",
         "opencode": "开源终端编程智能体",
-        "antigravity": "Google 的智能体开发平台",
-        "geminiCli": "Google 的终端编程智能体",
         "cursor": "AI 代码编辑器",
         "copilot": "GitHub 编程助手",
         "hermes": "开源智能体",
@@ -17651,48 +17675,6 @@
       },
       "empty": "无可用权限"
     },
-    "aiToolBudgets": {
-      "title": "各 AI 工具的限额",
-      "column": "AI 工具",
-      "viewDetails": "查看 AI 工具支出和限额",
-      "setLimits": "设置限额",
-      "addLimit": "添加限额",
-      "emptyDescription": "为 {{tool1}}、{{tool2}} 或 {{tool3}} 等 AI 工具设置支出限额。",
-      "description": "为每个工具设置支出限额和可选的重置周期。",
-      "teamDescription": "设置团队共享的工具限额和成员默认限额。",
-      "resetPeriod": "重置周期",
-      "lifetime": "从不",
-      "period1d": "每天",
-      "period7d": "每周",
-      "period30d": "每月",
-      "resetsAt": "重置时间：{{date}}",
-      "teamDefault": "团队默认值",
-      "override": "成员自定义限额",
-      "memberDefaultLimit": "每位成员的默认限额（美元）",
-      "memberDefaultSummary": "每位成员默认限额 {{limit}}",
-      "balance": "{{spend}} / {{limit}}",
-      "withoutLimit": "已支出 {{spend}} · 无限制",
-      "atLimit": "已达限额",
-      "nearLimit": "接近限额",
-      "limit": "限额（美元）",
-      "limitFor": "{{tool}} 的限额（美元）",
-      "unlimited": "无限额",
-      "set": "设置限额",
-      "setFor": "设置 {{tool}} 的限额",
-      "edit": "编辑限额",
-      "editFor": "编辑 {{tool}} 的限额",
-      "cancel": "取消",
-      "save": "保存",
-      "saveFor": "保存 {{tool}} 的限额",
-      "saved": "已保存 AI 工具预算",
-      "saveError": "无法保存 AI 工具预算。请重试。",
-      "moreTools": "无支出或限额的工具",
-      "allToolsUsage": "查看所有 AI 工具的用量",
-      "viewUsage": "查看用量",
-      "clientUsage": "查看 {{tool}} 的用量",
-      "loadError": "无法加载 AI 工具预算。",
-      "loading": "正在加载 AI 工具预算…"
-    },
     "memberTab": {
       "budgetSource": {
         "teamDefault": "团队默认值",
@@ -17795,6 +17777,61 @@
         "title": "模型范围",
         "tooltip": "您在此团队内可访问的模型。",
         "allTeamModels": "所有团队模型"
+      }
+    },
+    "bulkAddMembers": {
+      "open": "批量添加成员",
+      "title": "向此团队批量添加成员",
+      "description": "粘贴邮箱地址或上传 CSV。列表中的每个人都会获得相同的角色和预算，没有账号的人会自动创建账号。较长的列表每次添加 50 人。",
+      "cancel": "取消",
+      "add_one": "添加 {{count}} 名成员",
+      "add_other": "添加 {{count}} 名成员",
+      "adding": "正在添加成员，已完成 {{processed}} / {{total}}",
+      "preview_one": "将添加 {{count}} 名成员",
+      "preview_other": "将添加 {{count}} 名成员",
+      "overLimit": "一次最多添加 {{limit}} 名成员。请拆分列表后分批添加。",
+      "skippedTitle_one": "将跳过 {{count}} 项",
+      "skippedTitle_other": "将跳过 {{count}} 项",
+      "skipReason": {
+        "invalid": "不是有效的邮箱地址",
+        "duplicate": "重复出现",
+        "existing": "已是此团队的成员"
+      },
+      "roles": {
+        "user": "用户",
+        "admin": "管理员"
+      },
+      "fields": {
+        "emails": {
+          "label": "邮箱地址",
+          "description": "每行一个，或用逗号分隔。也可以粘贴带有 email 列的 CSV。"
+        },
+        "file": {
+          "label": "或上传 CSV 文件"
+        },
+        "role": {
+          "label": "列表中所有人的角色"
+        },
+        "budget": {
+          "label": "成员预算（美元）",
+          "description": "留空则使用团队的默认成员预算。",
+          "invalid": "请输入不小于 0 的数字。"
+        }
+      },
+      "results": {
+        "summary": "已添加 {{added}} 人，{{existing}} 人已是成员",
+        "added": "已添加",
+        "existing": "已是成员",
+        "failed": "未添加",
+        "failedTitle_one": "{{count}} 名成员未添加",
+        "failedTitle_other": "{{count}} 名成员未添加",
+        "failedDescription": "返回列表即可重试。已添加的成员下次会被跳过。",
+        "back": "返回列表",
+        "done": "完成",
+        "columns": {
+          "email": "邮箱",
+          "result": "结果"
+        }
       }
     },
     "bulkGenerateKeys": {

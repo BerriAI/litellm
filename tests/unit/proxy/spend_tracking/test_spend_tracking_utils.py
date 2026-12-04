@@ -400,7 +400,16 @@ def test_spend_is_logged_when_a_payload_field_is_excluded_with_the_ledger_off(
         function_id="excluded-model-map",
     )
     logger.update_environment_variables(optional_params={}, custom_llm_provider="openai", litellm_params={})
-    response: Final = litellm.ModelResponse(id="chatcmpl-excluded-model-map", model="gpt-4o-mini")
+    response: Final = litellm.ModelResponse(
+        id="chatcmpl-excluded-model-map",
+        model="gpt-4o-mini",
+        usage=litellm.Usage(
+            prompt_tokens=2000,
+            completion_tokens=5,
+            total_tokens=2005,
+            prompt_tokens_details={"cached_tokens": 1500},
+        ),
+    )
     standard: Final = get_standard_logging_object_payload(
         kwargs=logger.model_call_details,
         init_response_obj=response,
@@ -424,6 +433,8 @@ def test_spend_is_logged_when_a_payload_field_is_excluded_with_the_ledger_off(
     assert (payload["spend"], payload["team_id"]) == (0.5, "team-1"), payload
     stored_model_map: Final = json.loads(payload["metadata"])["model_map_information"]
     assert (stored_model_map is None) is (excluded_field == "model_map_information"), stored_model_map
+    stored_usage: Final = json.loads(payload["metadata"])["usage_object"]
+    assert stored_usage["prompt_tokens_details"]["cached_tokens"] == 1500, stored_usage
 
 
 @pytest.mark.parametrize("store_prompts,redact", [(True, False), (False, False), (True, True)])
@@ -6092,24 +6103,19 @@ def test_get_spend_logs_id_prefers_the_response_id_for_batch_and_file_calls(call
     assert get_spend_logs_id(call_type, {"id": "batch_abc123"}, {"litellm_call_id": "call-id-1"}) == expected
 
 
-@pytest.mark.parametrize("status_call_type", ["avideo_status", "video_status"])
 @pytest.mark.parametrize(
-    ("response_cost", "status_id"),
+    ("status_call_type", "response_cost", "status_id"),
     [
-        (0.42, "video_abc_video_cost"),
-        (0.0, "video_abc"),
-        (None, "video_abc"),
-        (float("nan"), "video_abc"),
+        ("avideo_status", 0.42, "video_abc_video_cost"),
+        ("video_status", 0.42, "video_abc_video_cost"),
+        ("avideo_status", 0.0, "video_abc_video_status"),
+        ("video_status", None, "video_abc_video_status"),
+        ("avideo_status", float("nan"), "video_abc_video_status"),
     ],
-    ids=["charged", "free", "unpriced", "non_finite"],
 )
-def test_get_logging_payload_gives_only_a_charged_video_poll_a_row_of_its_own(
-    status_call_type, response_cost, status_id
-):
-    """A custom provider charges the video on the poll that sees it completed, so that poll needs
-    a row apart from the create row, which answers with the same video id and would drop it on the
-    skip_duplicates insert. A poll that charges nothing keeps the bare id, so it still lands on the
-    create row and adds no row of its own."""
+def test_get_logging_payload_keeps_every_video_poll_off_the_create_row(status_call_type, response_cost, status_id):
+    """A poll answers with the create's video id, and the skip_duplicates insert keeps whichever row
+    lands first, so a poll sharing the create's id drops the create row and its spend (#55740)."""
     from litellm.types.videos.main import VideoObject
 
     video = VideoObject(id="video_abc", object="video", status="completed")
@@ -9389,3 +9395,128 @@ async def test_client_metadata_cannot_attribute_a_chat_request_to_generate_conte
     )
     assert updated["metadata"]["user_api_key_request_route"] == "/chat/completions"
     assert "route_call_type" not in stored
+
+
+def _prefix_hash_ids(count: int) -> list[str]:
+    return [f"hash-{index}" for index in range(count)]
+
+
+def _prefix_spend_row(
+    monkeypatch: pytest.MonkeyPatch,
+    spend_logs_metadata: Mapping[str, object],
+    usage: Mapping[str, int],
+    standard_logging_tokens: Mapping[str, int] | None = None,
+) -> SpendLogsPayload:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"use_spend_logs_ledger": False})
+    now: Final = datetime.datetime(2026, 1, 1, tzinfo=timezone.utc)
+    kwargs: Final[dict[str, object]] = {
+        "model": "gpt-4o-mini",
+        "call_type": "acompletion",
+        "response_cost": 0.125,
+        "litellm_params": {"metadata": {"status": "success", "spend_logs_metadata": dict(spend_logs_metadata)}},
+        **(
+            {
+                "standard_logging_object": {
+                    "metadata": {},
+                    "model_map_information": None,
+                    **dict(standard_logging_tokens),
+                }
+            }
+            if standard_logging_tokens is not None
+            else {}
+        ),
+    }
+    return get_logging_payload(kwargs, {"id": "chatcmpl-prefix", "usage": dict(usage)}, now, now)
+
+
+@pytest.mark.parametrize(
+    ("prompt_tokens", "hashes", "kept"),
+    [
+        (511, {"block_size": 512, "hash_ids": _prefix_hash_ids(1)}, True),
+        (512, {"block_size": 512, "hash_ids": _prefix_hash_ids(1)}, True),
+        (513, {"block_size": 512, "hash_ids": _prefix_hash_ids(2)}, True),
+        (1000, {"block_size": 512, "hash_ids": _prefix_hash_ids(2)}, True),
+        (1000, {"block_size": 512, "hash_ids": _prefix_hash_ids(3)}, False),
+        (1000, {"block_size": 512, "hash_ids": _prefix_hash_ids(1)}, False),
+        (516, {"block_size": 512, "hash_ids": _prefix_hash_ids(2)}, True),
+        (516, {"block_size": 512, "hash_ids": _prefix_hash_ids(1)}, False),
+        (1000, {"block_size": 256, "hash_ids": _prefix_hash_ids(4)}, True),
+        (512, {"block_size": "512", "hash_ids": _prefix_hash_ids(1)}, False),
+        (0, {"block_size": 512, "hash_ids": []}, False),
+    ],
+)
+def test_spend_row_keeps_prefix_hashes_only_when_they_match_stored_prompt_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+    prompt_tokens: int,
+    hashes: Mapping[str, object],
+    kept: bool,
+) -> None:
+    row: Final = _prefix_spend_row(
+        monkeypatch,
+        {"owner": "kept", "prefix_block_hashes": dict(hashes)},
+        {"prompt_tokens": prompt_tokens, "completion_tokens": 17, "total_tokens": prompt_tokens + 17},
+    )
+    stored: Final = json.loads(row["metadata"])
+    expected: Final = {
+        "owner": "kept",
+        **({"prefix_block_hashes": dict(hashes)} if kept else {"prefix_block_hashes_status": "token_count_mismatch"}),
+    }
+    assert stored["spend_logs_metadata"] == expected
+    assert stored["status"] == "success"
+    assert (row["prompt_tokens"], row["completion_tokens"], row["total_tokens"], row["spend"]) == (
+        prompt_tokens,
+        17,
+        prompt_tokens + 17,
+        0.125,
+    )
+
+
+def test_a_prefix_hash_mismatch_records_status_and_preserves_unrelated_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    usage: Final = {"prompt_tokens": 1000, "completion_tokens": 17, "total_tokens": 1017}
+    plain: Final = {"owner": "kept", "nested": {"plan": "original"}}
+    hashes: Final = {"block_size": 512, "hash_ids": _prefix_hash_ids(3)}
+    captured: Final = {**plain, "prefix_block_hashes": hashes, "prefix_block_hashes_status": "captured"}
+    dropped: Final = _prefix_spend_row(monkeypatch, captured, usage)
+    untouched: Final = _prefix_spend_row(monkeypatch, plain, usage)
+    assert json.loads(dropped["metadata"]) == {
+        **json.loads(untouched["metadata"]),
+        "spend_logs_metadata": {**plain, "prefix_block_hashes_status": "token_count_mismatch"},
+    }
+    assert (dropped["prompt_tokens"], dropped["completion_tokens"], dropped["total_tokens"]) == (1000, 17, 1017)
+    assert dropped["spend"] == untouched["spend"] == 0.125
+    assert dropped["status"] == untouched["status"] == "success"
+
+
+def test_prefix_hashes_follow_response_usage_ahead_of_the_logging_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hashes: Final = {"block_size": 512, "hash_ids": _prefix_hash_ids(1)}
+    row: Final = _prefix_spend_row(
+        monkeypatch,
+        {"owner": "kept", "prefix_block_hashes": hashes},
+        {"prompt_tokens": 512, "completion_tokens": 1, "total_tokens": 513},
+        {"prompt_tokens": 1000, "completion_tokens": 1, "total_tokens": 1001},
+    )
+    stored: Final = json.loads(row["metadata"])
+    assert stored["spend_logs_metadata"] == {"owner": "kept", "prefix_block_hashes": hashes}
+    assert (row["prompt_tokens"], row["completion_tokens"], row["total_tokens"], row["spend"]) == (512, 1, 513, 0.125)
+
+
+@pytest.mark.parametrize("prompt_tokens", (None, "512", True))
+def test_invalid_prompt_usage_drops_prefix_hashes_without_losing_the_spend_row(
+    monkeypatch: pytest.MonkeyPatch, prompt_tokens: object
+) -> None:
+    usage: Final = {"prompt_tokens": prompt_tokens, "completion_tokens": 1, "total_tokens": 513}
+    plain: Final = {"owner": "kept"}
+    hashes: Final = {"block_size": 512, "hash_ids": _prefix_hash_ids(1)}
+    original: Final = _prefix_spend_row(monkeypatch, plain, usage)
+    row: Final = _prefix_spend_row(monkeypatch, {**plain, "prefix_block_hashes": hashes}, usage)
+    assert json.loads(row["metadata"]) == {
+        **json.loads(original["metadata"]),
+        "spend_logs_metadata": {**plain, "prefix_block_hashes_status": "token_count_mismatch"},
+    }
+    assert row["spend"] == original["spend"] == 0.125

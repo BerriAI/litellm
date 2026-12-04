@@ -827,6 +827,13 @@ impl MessagesPythonHost {
             }
             None => self.capabilities(py, &model, custom_llm_provider.as_deref())?,
         };
+        let capabilities = MessagesModelCapabilities {
+            supports_per_turn_effort: super::model_catalog::declared_per_turn_effort(argument(
+                "model_info",
+            )?)
+            .unwrap_or(capabilities.supports_per_turn_effort),
+            ..capabilities
+        };
         let vertex = match custom_llm_provider.as_deref() {
             Some(VERTEX_AI_PROVIDER) => VertexShaping {
                 supported_regions: super::model_catalog::vertex_supported_regions(py, &model)?,

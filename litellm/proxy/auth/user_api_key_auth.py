@@ -12,6 +12,7 @@ import base64
 import re
 import secrets
 from collections.abc import Awaitable, Callable, Container, Mapping, Sequence
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache, partial, reduce
 from typing import TYPE_CHECKING, Final, Protocol, TypeVar, cast
@@ -172,6 +173,8 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     _safe_get_request_headers,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _safe_get_request_query_params,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _safe_set_request_parsed_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    can_rewrite_request_model,
+    is_form_served_from_parsed_body,
     is_opaque_pass_through_request,
     populate_request_with_path_params,
     read_raw_json_body,
@@ -199,7 +202,6 @@ from litellm.proxy.litellm_pre_call_utils import (
     sanitize_for_log,
 )
 from litellm.proxy.request_auth_context import REQUEST_AUTH
-from litellm.proxy.spend_tracking.ai_tool_budget import AIToolBudgetStore
 from litellm.proxy.spend_tracking.carried_budget_state import (
     carry_committed_budget_spend,
     carry_team_and_user_budget_state,
@@ -436,7 +438,7 @@ async def _resolve_router_settings_model_group_alias(
         and not _is_codex_native_litellm_turn(route, requested, llm_router, valid_token.team_id)
     ):
         return
-    if not isinstance(requested, str) or await read_raw_json_body(request=request) is None:
+    if not isinstance(requested, str) or not await can_rewrite_request_model(request):
         return
     settings: Final = await proxy_config.get_hierarchical_router_settings(
         user_api_key_dict=valid_token, prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj
@@ -526,6 +528,44 @@ def _warn_once_of_settings_on_latest_alias(key: str | None, team_id: str | None,
     )
 
 
+async def _latest_alias_candidates(
+    request_data: Mapping[str, object], request: Request | None, route: str, team_id: str | None
+) -> tuple[str, Sequence[str], str | None] | None:
+    """The requested latest alias, the versioned models that serve it and the model the path names, or None
+    when the request is not rewritten.
+    """
+    from litellm.proxy.proxy_server import llm_router
+
+    if request is None or llm_router is None or not RouteChecks.is_llm_api_route(route=route):
+        return None
+    if request_dispatched_to_pass_through_endpoint(request) or request_dispatched_to_provider_pass_through(request):
+        return None
+    path_model: Final = google_native_path_model(request, route)
+    requested: Final = path_model or request_data.get("model")
+    if not isinstance(requested, str) or request_data.get("user_config") is not None:
+        return None
+    if path_model is not None and (
+        get_model_from_request_context(dict(request_data), route, request, llm_router, team_id) != path_model
+    ):
+        return None
+    candidates: Final = latest_alias_versioned_models(requested, llm_router, team_id)
+    if not candidates or not await can_rewrite_request_model(request):
+        return None
+    return requested, candidates, path_model
+
+
+def _rewrite_latest_alias(
+    request_data: dict[str, object],  # mutable-ok: the request body is rewritten in place for every downstream reader
+    request: Request,
+    requested: str,
+    target: str,
+    path_model: str | None,
+) -> None:
+    _rewrite_model_keeping_client_name(request_data, request, requested, target)
+    if path_model is not None:
+        request.path_params.update({GOOGLE_NATIVE_MODEL_PATH_PARAM: target})
+
+
 async def _resolve_latest_alias_model(
     request_data: dict[str, object],  # mutable-ok: the request body is rewritten in place for every downstream reader
     valid_token: UserAPIKeyAuth,
@@ -538,29 +578,32 @@ async def _resolve_latest_alias_model(
     """
     from litellm.proxy.proxy_server import llm_router
 
-    if request is None or llm_router is None or not RouteChecks.is_llm_api_route(route=route):
+    resolved: Final = await _latest_alias_candidates(request_data, request, route, valid_token.team_id)
+    if resolved is None or request is None or llm_router is None:
         return
-    if request_dispatched_to_pass_through_endpoint(request) or request_dispatched_to_provider_pass_through(request):
-        return
-    path_model: Final = google_native_path_model(request, route)
-    requested: Final = path_model or request_data.get("model")
-    if not isinstance(requested, str) or request_data.get("user_config") is not None:
-        return
-    if path_model is not None and (
-        get_model_from_request_context(request_data, route, request, llm_router, valid_token.team_id) != path_model
-    ):
-        return
-    candidates: Final = latest_alias_versioned_models(requested, llm_router, valid_token.team_id)
-    if not candidates or await read_raw_json_body(request=request) is None:
-        return
+    requested, candidates, path_model = resolved
     target: Final = await _first_callable_model(candidates, valid_token, llm_router)
     if _sets_something_on(valid_token, requested):
         _warn_once_of_settings_on_latest_alias(
             valid_token.key_alias or valid_token.key_name, valid_token.team_id, requested, target
         )
-    _rewrite_model_keeping_client_name(request_data, request, requested, target)
-    if path_model is not None:
-        request.path_params.update({GOOGLE_NATIVE_MODEL_PATH_PARAM: target})
+    _rewrite_latest_alias(request_data, request, requested, target, path_model)
+
+
+async def _resolve_latest_alias_before_jwt_auth(
+    auth_request: core.AuthRequest,
+    request_data: dict[str, object],  # mutable-ok: the request body is rewritten in place for every downstream reader
+    request: Request,
+) -> core.AuthRequest:
+    """A JWT's role, scope and team models are checked on the versioned model, so the latest alias is rewritten
+    before the JWT is authenticated. The caller is not known yet, so the first versioned config model serves.
+    """
+    resolved: Final = await _latest_alias_candidates(request_data, request, auth_request.route, None)
+    if resolved is None:
+        return auth_request
+    requested, candidates, path_model = resolved
+    _rewrite_latest_alias(request_data, request, requested, candidates[0], path_model)
+    return replace(auth_request, model=candidates[0])
 
 
 async def _first_callable_model(
@@ -1141,8 +1184,9 @@ async def _try_team_member_model_budget_fallback(
     user_api_key_cache: UserApiKeyCache | None = None,
     proxy_logging_obj: ProxyLogging | None = None,
 ) -> bool:
-    if request.headers.get("content-type", "").lower().startswith(
-        "multipart/form-data"
+    if (
+        request.headers.get("content-type", "").lower().startswith("multipart/form-data")
+        and not is_form_served_from_parsed_body(request)
     ) or references_provider_scoped_resource(request_data):
         return False
 
@@ -2087,9 +2131,22 @@ async def _reject_from_headers_before_reading_body(
     try:
         await raise_if_over_limit_before_body(limiter, rate_limited)
     except HTTPException as rejection:
-        failure_data: Final = dict(await _preflight_failure_request_data(request, route, rate_limited))
+        from litellm.proxy.litellm_pre_call_utils import logging_safe_request_headers
+
+        proxy_server_request: Final = MappingProxyType(
+            {
+                "url": str(request.url),
+                "method": request.method,
+                "headers": logging_safe_request_headers(request, proxy_server.general_settings_view(), rate_limited),
+            }
+        )
+        failure_data: Final = {
+            **await _preflight_failure_request_data(request, route, rate_limited),
+            "proxy_server_request": dict(proxy_server_request),
+        }
         transformed: Final = await proxy_logging_obj.post_call_failure_hook(  # pyright: ignore[reportUnknownMemberType]  # bare dict in sig
             request_data=failure_data,
+            logging_safe_proxy_server_request=proxy_server_request,
             original_exception=rejection,
             user_api_key_dict=rate_limited,
             route=route,
@@ -2099,6 +2156,18 @@ async def _reject_from_headers_before_reading_body(
         if isinstance(failure, ProxyException):
             raise failure
         raise proxy_exception_from_http_exception(failure, dict(failure.headers or {}))
+
+
+async def run_pre_body_auth_checks(
+    request: Request, api_key: str | None, custom_litellm_key_header: str | None
+) -> None:
+    _ensure_parent_otel_span_on_request_state(request)
+    await _reject_from_headers_before_reading_body(
+        request=request,
+        api_key=api_key,
+        custom_litellm_key_header=custom_litellm_key_header,
+        route=get_request_route(request=request),
+    )
 
 
 async def _record_unparsable_body_failure(
@@ -2181,6 +2250,7 @@ async def _core_outcome(
     settings: "RustAuthSettings",
     host: "PythonAuthHost",
     request: Request,
+    request_data: dict[str, object],  # mutable-ok: a latest alias is rewritten in place before a JWT is authenticated
     pass_through_endpoints: Sequence[object] | None,
 ) -> "RustAuthOutcome":
     match path:
@@ -2193,7 +2263,8 @@ async def _core_outcome(
                 )
             return await core.drive(RustAuth.authenticate_key(auth_request, key, settings), host)
         case RustPlan.Jwt | RustPlan.JwtWithOperatorCode:
-            return await core.drive(RustAuth.authenticate_jwt(auth_request, settings), host)
+            resolved: Final = await _resolve_latest_alias_before_jwt_auth(auth_request, request_data, request)
+            return await core.drive(RustAuth.authenticate_jwt(resolved, settings), host)
         case _:
             raise ValueError(f"no credential path for auth plan {path!r}")
 
@@ -2293,7 +2364,7 @@ async def user_api_key_auth_builder(
                 return UserAPIKeyAuth()
             case plan:
                 outcome: Final = await _core_outcome(
-                    plan, auth_request, api_key, settings, rust_host, request, pass_through_endpoints
+                    plan, auth_request, api_key, settings, rust_host, request, request_data, pass_through_endpoints
                 )
         if outcome.is_denied:
             denied_key = outcome.denied_key  # rebind-ok: see above
@@ -3090,16 +3161,6 @@ async def run_centralized_common_checks(
                 project_object if isinstance(project_object, LiteLLM_ProjectTableCachedObj) else None
             )
             if not route_skips_budget_checks(route=route):
-                if prisma_client is not None and RouteChecks.runs_inference_checks(route):
-                    tool_headers: Final = cast(  # cast-ok: the header helper returns an unparameterized dict
-                        Mapping[str, object], safe_get_request_headers(request)
-                    )
-                    user_agent: Final = tool_headers.get("user-agent")
-                    await AIToolBudgetStore(prisma_client).check(
-                        user_api_key_auth_obj.team_id,
-                        user_api_key_auth_obj.user_id,
-                        user_agent if isinstance(user_agent, str) else None,
-                    )
                 await _check_team_member_model_budget_with_fallback(
                     valid_token=user_api_key_auth_obj,
                     model_max_budget_limiter=model_max_budget_limiter,
@@ -3697,12 +3758,11 @@ async def user_api_key_auth(
     # body. _read_request_body can raise ProxyException for malformed JSON;
     # without this, that path leaves no span for the exception handler to
     # close, and the trace never reaches the backend.
-    _ensure_parent_otel_span_on_request_state(request)
+    await run_pre_body_auth_checks(
+        request=request, api_key=api_key, custom_litellm_key_header=custom_litellm_key_header
+    )
 
     route: Final[str] = get_request_route(request=request)
-    await _reject_from_headers_before_reading_body(
-        request=request, api_key=api_key, custom_litellm_key_header=custom_litellm_key_header, route=route
-    )
     request_data, body_parse_exception = await _read_request_body_deferring_parse_failure(request=request)
     phase_event("litellm.request.body_parsed")
     ## CHECK IF ROUTE IS ALLOWED

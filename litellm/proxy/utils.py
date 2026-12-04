@@ -92,6 +92,7 @@ from litellm.proxy._types import (
     SpendLogsMetadata,
     SpendLogsPayload,
 )
+from litellm.proxy.auth.auth_utils import model_name_holds_a_newline
 from litellm.proxy.auth.password_policy import MIN_ALLOWED_LENGTH
 from litellm.proxy.bug_report_config import build_proxy_bug_report
 from litellm.proxy.common_utils.fips import fips_mode_active
@@ -1950,7 +1951,7 @@ def _deployment_attribution_for_model_group(model_group: object, team_id: str | 
     ``custom_llm_provider`` when every deployment in the group resolves to the same
     provider, plus ``model_info`` and ``deployment`` when the group has exactly one.
     ``team_id`` picks the key's team deployments over a global group of the same public name."""
-    if not isinstance(model_group, str):
+    if not isinstance(model_group, str) or model_name_holds_a_newline(model_group):
         return _EMPTY_LIFT
 
     from litellm.proxy.proxy_server import llm_router
@@ -4753,6 +4754,7 @@ class ProxyLogging:
         traceback_str: str | None = None,
         dispatched_call_type: str | None = None,
         reply_logs_success: bool = False,
+        logging_safe_proxy_server_request: Mapping[str, object] | None = None,
     ) -> HTTPException | None:
         """
         Allows users to raise custom exceptions/log when a call fails, without having to deal with parsing Request body.
@@ -4770,6 +4772,7 @@ class ProxyLogging:
             - error_type: Optional[ProxyErrorTypes] - The error type.
             - route: Optional[str] - The route.
             - traceback_str: Optional[str] - The traceback string, sometimes upstream endpoints might need to send the upstream traceback. In which case we use this
+            - logging_safe_proxy_server_request: Optional[Mapping] - The request's url, method and logging-safe headers, built by the proxy for a request refused before request setup, so failure logs keep the caller's custom headers.
             - reply_logs_success: bool - True when the caller answers a guardrail's reply-style block through a stream that logs the reply as a success event, so the block is not also logged as a failure.
 
         Returns:
@@ -4825,6 +4828,7 @@ class ProxyLogging:
                 original_exception=original_exception,
                 error_type=error_type,
                 dispatched_call_type=dispatched_call_type,
+                logging_safe_proxy_server_request=logging_safe_proxy_server_request,
             )
 
         request_data.update(
@@ -4948,6 +4952,7 @@ class ProxyLogging:
         original_exception: Exception | None = None,
         error_type: ProxyErrorTypes | None = None,
         dispatched_call_type: str | None = None,
+        logging_safe_proxy_server_request: Mapping[str, object] | None = None,
     ):
         """
         Handle logging for proxy only errors by calling `litellm_logging_obj.async_failure_handler`
@@ -5013,6 +5018,11 @@ class ProxyLogging:
             )
             litellm_params: Final = {
                 **_litellm_params,
+                **(
+                    {"proxy_server_request": dict(logging_safe_proxy_server_request)}
+                    if logging_safe_proxy_server_request is not None
+                    else {}
+                ),
                 "metadata": {
                     **_as_str_mapping(existing.get("metadata")),
                     **_as_str_mapping(_litellm_params.get("metadata")),
@@ -5620,13 +5630,11 @@ class ProxyLogging:
                         _callback = callback
                     if _callback is not None and isinstance(_callback, CustomLogger):
                         _drop_token_ids_ahead_of_chunk_check(_callback, response, data)
-                        if str_so_far is not None:
-                            complete_response = str_so_far + response_str
-                        else:
-                            complete_response = response_str
+                        if not response_str:
+                            continue
                         callback_response = await _callback.async_post_call_streaming_hook(
                             user_api_key_dict=user_api_key_dict,
-                            response=complete_response,
+                            response=(str_so_far or "") + response_str,
                         )
                         if callback_response is not None:
                             response = callback_response
@@ -6887,7 +6895,7 @@ class PrismaClient:
         self,
         key: str,
         value: object,
-        table_name: Literal["users", "keys", "config", "spend"],
+        table_name: Literal["users", "keys", "config"],
     ):
         """
         Generic implementation of get data.
@@ -6910,8 +6918,6 @@ class PrismaClient:
                     "TableActions[prisma_models.LiteLLM_Config]", ConfigRepository(self).table
                 )
                 return await config_table.find_first(where={key: value})
-            elif table_name == "spend":
-                return await self.db.l.find_first(where={key: value})
             return None
 
         try:

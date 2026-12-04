@@ -2422,7 +2422,7 @@ def _assistant_turn_indexes(messages: Sequence[object]) -> tuple[int, ...]:
     )
 
 
-def _split_tool_use_ids_by_message(
+def split_tool_use_ids_per_message(
     messages: Sequence[object], object_count: Callable[[object], int], sanitize: Callable[[str], str], infix: str
 ) -> tuple[Mapping[str, tuple[str, ...]], ...]:
     """Per message, the extra tool use ids each tool call of its assistant turn splits into.
@@ -2463,13 +2463,13 @@ def _split_tool_use_ids_by_message(
     return tuple(by_turn.get(turn, _NO_SPLIT_TOOL_USE_IDS) for turn in turns)
 
 
-def _split_tool_use_ids_at(
+def split_tool_use_ids_of_message(
     split_tool_use_ids_by_message: Sequence[Mapping[str, tuple[str, ...]]], message_index: int
 ) -> Mapping[str, tuple[str, ...]]:
     return split_tool_use_ids_by_message[message_index] if split_tool_use_ids_by_message else _NO_SPLIT_TOOL_USE_IDS
 
 
-def _anthropic_argument_object_count(arguments: object) -> int:
+def concatenated_argument_object_count(arguments: object) -> int:
     if not isinstance(arguments, str) or _BACK_TO_BACK_JSON_OBJECTS.search(arguments) is None:
         return 1
     try:
@@ -3543,8 +3543,8 @@ def anthropic_messages_pt(
     replaced_server_tool_answers: Final = server_tool_answers_replaced_by_their_result(messages)
     client_answered_tool_ids: Final = _tool_call_ids_in_tool_messages(messages) - replaced_server_tool_answers
     rename_tool_use_id: Final = sanitize_anthropic_tool_use_id if rewrites_tool_use_ids else _callers_tool_use_id
-    split_tool_use_ids_by_message: Final = _split_tool_use_ids_by_message(
-        messages, _anthropic_argument_object_count, rename_tool_use_id, "__concat_"
+    split_tool_use_ids_by_message: Final = split_tool_use_ids_per_message(
+        messages, concatenated_argument_object_count, rename_tool_use_id, "__concat_"
     )
 
     # add role=tool support to allow function call result/error submission
@@ -3683,7 +3683,7 @@ def anthropic_messages_pt(
                 user_content.extend(
                     _anthropic_tool_results_for_split_ids(
                         _tool_result,
-                        _split_tool_use_ids_at(split_tool_use_ids_by_message, msg_i).get(
+                        split_tool_use_ids_of_message(split_tool_use_ids_by_message, msg_i).get(
                             str(message_field(user_message_types_block, "tool_call_id")), ()
                         ),
                     )
@@ -3748,7 +3748,7 @@ def anthropic_messages_pt(
                     tool_results=_provider_specific_fields.get("tool_results"),
                     answered_tool_ids=client_answered_tool_ids,
                     server_tool_call_ids=_server_tool_call_ids(assistant_content_block),
-                    split_tool_use_ids=_split_tool_use_ids_at(split_tool_use_ids_by_message, msg_i),
+                    split_tool_use_ids=split_tool_use_ids_of_message(split_tool_use_ids_by_message, msg_i),
                     rename_tool_use_id=rename_tool_use_id,
                 )
                 if assistant_tool_calls is not None
@@ -5859,7 +5859,7 @@ class BedrockConverseMessagesProcessor:
             messages, model, llm_provider, user_continue_message
         )
         message_objects: Final = cast(Sequence[object], messages)  # cast-ok: the builders take an untyped list
-        split_tool_use_ids_by_message: Final = _split_tool_use_ids_by_message(
+        split_tool_use_ids_by_message: Final = split_tool_use_ids_per_message(
             messages, _bedrock_argument_object_count, _sanitize_bedrock_tool_use_id, "_"
         )
         message_count: Final = len(messages)
@@ -5965,7 +5965,7 @@ class BedrockConverseMessagesProcessor:
                 tool_content.extend(
                     _bedrock_tool_results_for_split_ids(
                         tool_call_result,
-                        _split_tool_use_ids_at(split_tool_use_ids_by_message, msg_i).get(
+                        split_tool_use_ids_of_message(split_tool_use_ids_by_message, msg_i).get(
                             str(message_field(current_message, "tool_call_id")), ()
                         ),
                     )
@@ -6100,7 +6100,7 @@ class BedrockConverseMessagesProcessor:
                             model=model,
                             deployment_model=deployment_model,
                             model_info=model_info,
-                            split_tool_use_ids=_split_tool_use_ids_at(split_tool_use_ids_by_message, msg_i),
+                            split_tool_use_ids=split_tool_use_ids_of_message(split_tool_use_ids_by_message, msg_i),
                         )
                     )
 
@@ -6345,7 +6345,7 @@ def _bedrock_converse_messages_pt(
         messages, model, llm_provider, user_continue_message
     )
     message_objects: Final = cast(Sequence[object], messages)  # cast-ok: the builders take an untyped list
-    split_tool_use_ids_by_message: Final = _split_tool_use_ids_by_message(
+    split_tool_use_ids_by_message: Final = split_tool_use_ids_per_message(
         messages, _bedrock_argument_object_count, _sanitize_bedrock_tool_use_id, "_"
     )
     message_count: Final = len(messages)
@@ -6451,7 +6451,7 @@ def _bedrock_converse_messages_pt(
             tool_content.extend(
                 _bedrock_tool_results_for_split_ids(
                     tool_call_result,
-                    _split_tool_use_ids_at(split_tool_use_ids_by_message, msg_i).get(
+                    split_tool_use_ids_of_message(split_tool_use_ids_by_message, msg_i).get(
                         str(message_field(current_message, "tool_call_id")), ()
                     ),
                 )
@@ -6585,7 +6585,7 @@ def _bedrock_converse_messages_pt(
                         model=model,
                         deployment_model=deployment_model,
                         model_info=model_info,
-                        split_tool_use_ids=_split_tool_use_ids_at(split_tool_use_ids_by_message, msg_i),
+                        split_tool_use_ids=split_tool_use_ids_of_message(split_tool_use_ids_by_message, msg_i),
                     )
                 )
 
@@ -6649,11 +6649,11 @@ def add_cache_point_tool_block(
 ) -> BedrockToolBlock | None:
     from litellm.llms.bedrock.common_utils import (
         bedrock_cache_point_ttl_supported,
-        bedrock_model_accepts_cache_points,
+        bedrock_model_accepts_tool_cache_points,
     )
 
     cache_control: Final = tool.get("cache_control", None)
-    if cache_control is not None and bedrock_model_accepts_cache_points(model, deployment_model, model_info):
+    if cache_control is not None and bedrock_model_accepts_tool_cache_points(model, deployment_model, model_info):
         cache_point: Final = cache_control.get("type", "ephemeral")
         if cache_point == "ephemeral":
             cache_point_block: Final[CachePointBlock] = {"type": "default"}
