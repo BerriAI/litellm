@@ -7281,7 +7281,7 @@ async def virtual_key_max_budget_alert_check(
         owner_email: Final = user_obj.user_email if user_obj else user_email
         alert_email_config: Final[dict[str, list[str]] | None] = _merge_budget_alert_email_configs(
             global_cfg=litellm.default_key_max_budget_alert_emails,
-            per_key_cfg=(valid_token.metadata or {}).get("max_budget_alert_emails"),
+            per_key_cfg=_valid_alert_threshold_config((valid_token.metadata or {}).get("max_budget_alert_emails")),
         )
 
         if isinstance(alert_email_config, dict) and alert_email_config:

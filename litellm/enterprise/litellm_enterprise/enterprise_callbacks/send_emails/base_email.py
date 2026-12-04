@@ -102,7 +102,7 @@ def _max_budget_alert_id(user_info: CallInfo) -> str:
 
 def _soft_budget_alert_id(user_info: CallInfo) -> str:
     if user_info.event_group == Litellm_EntityType.PROJECT and user_info.project_id:
-        return get_budget_alert_type("soft_budget").get_id(user_info)
+        return f"{get_budget_alert_type('soft_budget').get_id(user_info)}:{user_info.user_email or user_info.user_id}"
     if user_info.event_group == Litellm_EntityType.TEAM:
         return user_info.team_id or "default_id"
     if user_info.event_group == Litellm_EntityType.ORGANIZATION:

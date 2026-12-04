@@ -158,6 +158,20 @@ async def test_key_budget_dispatch_preserves_spend_and_one_sender_per_email_even
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("spent,refused", [(50, False), (110, True)])
+async def test_malformed_percentage_alert_config_never_changes_key_admission(
+    store: SpendCounterStore, monkeypatch: pytest.MonkeyPatch, spent: float, refused: bool
+) -> None:
+    monkeypatch.setattr(litellm, "default_key_max_budget_alert_emails", None)
+    store.set_local("spend:key:budget-key", spent)
+    key: Final = UserAPIKeyAuth(
+        token="budget-key", spend=0, max_budget=100, metadata={"max_budget_alert_emails": "ops@example.test"}
+    )
+    with pytest.raises(litellm.BudgetExceededError) if refused else nullcontext():
+        await _host().key_budgets(key, None, True)
+
+
+@pytest.mark.asyncio
 async def test_end_user_row_carries_the_id_it_was_asked_for_not_the_request_bodys() -> None:
     end_user: Final = await _host(request_data={"user": "from-body"}).end_user("from-key")
 

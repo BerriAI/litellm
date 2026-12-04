@@ -1474,6 +1474,27 @@ async def test_budget_alert_no_duplicate_on_concurrent_crossing(
     assert len(sends) == 1
 
 
+@pytest.mark.asyncio
+async def test_project_soft_budget_emails_each_user_once(base_email_logger):
+    base_email_logger.internal_usage_cache = DualCache()
+    project = dict(soft_budget=50.0, spend=60.0, project_id="project-a")
+    emailed = []
+
+    async def record(event):
+        emailed.append(event.user_id)
+
+    with mock.patch.object(base_email_logger, "send_soft_budget_alert_email", side_effect=record):
+        for user in ("alice", "bob", "alice"):
+            await base_email_logger.budget_alerts(
+                type="soft_budget",
+                user_info=_budget_alert_user_info(project).model_copy(
+                    update={"user_id": user, "user_email": None, "token": f"key-{user}"}
+                ),
+            )
+
+    assert emailed == ["alice", "bob"]
+
+
 @pytest.mark.parametrize(
     "branch, alert_type, send_method, ci_kwargs",
     _BUDGET_ALERT_BRANCHES,
