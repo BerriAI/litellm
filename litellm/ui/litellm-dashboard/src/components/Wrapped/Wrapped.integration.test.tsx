@@ -83,6 +83,7 @@ describe("LiteLLM Wrapped", () => {
     expect(announcement.getByRole("button", { name: "Mark as read" })).toBeInTheDocument();
     await user.click(announcement.getByRole("button", { name: announcementName }));
     const dialog = await screen.findByRole("dialog", { name: dialogName });
+    expect(within(dialog).getByRole("img", { name: "LiteLLM", exact: true })).toBeVisible();
     expect(within(dialog).getByText("My 2026")).toBeInTheDocument();
     expect(within(dialog).getByText("@ada")).toBeInTheDocument();
     expect(within(dialog).getByText("custom-model")).toBeInTheDocument();

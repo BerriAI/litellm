@@ -8,8 +8,10 @@ import { getProviderLogoAndName } from "@/components/provider_info_helpers";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { productNames } from "@/i18n/untranslated/productNames";
 import { cn } from "@/lib/cva.config";
 import type { components } from "@/lib/http/schema";
+import wordmark from "../../../public/assets/logos/litellm_logo_dark.png";
 import monogram from "../../../public/assets/logos/litellm_monogram_dark.svg";
 
 export type WrappedSummary = components["schemas"]["WrappedSummary"];
@@ -91,24 +93,15 @@ function WrappedCard({
 
   return (
     <article className="w-full rounded-[22px] border border-[#282828] bg-[#0b0b0b] p-4 text-[#f3f1ea] sm:p-5">
-      <div className="mb-3.5 flex items-center gap-4">
-        <Image
-          src={monogram}
-          alt=""
-          width={80}
-          height={80}
-          unoptimized
-          className="size-20 shrink-0 rounded-2xl bg-[#2f3dff]"
-        />
-        <div className="min-w-0">
-          <p className="text-4xl leading-none font-black tracking-tight">
-            {t("usage.wrapped.cardTitle", { year: String(summary.year) })}
-          </p>
-          <p className="mt-2 break-words font-mono text-xs">
-            {`@${handle}`}
-            {gateway && ` · ${gateway}`}
-          </p>
-        </div>
+      <div className="mb-3.5">
+        <Image src={wordmark} alt={productNames.liteLLM} unoptimized loading="eager" className="mb-3 h-7 w-auto" />
+        <p className="text-4xl leading-none font-black tracking-tight">
+          {t("usage.wrapped.cardTitle", { year: String(summary.year) })}
+        </p>
+        <p className="mt-2 break-words font-mono text-xs">
+          {`@${handle}`}
+          {gateway && ` · ${gateway}`}
+        </p>
       </div>
       {summary.partial && <p className="mb-2 text-xs text-[#c5c2b9]">{t("usage.wrapped.partial")}</p>}
       <div className="grid grid-cols-[1.25fr_1fr] gap-2.5">
