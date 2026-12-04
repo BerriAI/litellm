@@ -22,6 +22,7 @@ import litellm
 from litellm.exceptions import MidStreamFallbackError
 from litellm.llms.bedrock.chat.agentcore.transformation import AmazonAgentCoreConfig
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+from litellm.types.llms.openai import AllMessageValues
 
 
 class TestAgentCoreAcceptHeader:
@@ -1385,7 +1386,7 @@ _TEXT_ONLY: Final = [{"role": "user", "content": [_SPOKEN_QUESTION[0]["content"]
 def test_estimated_usage_counts_audio_only_when_agentcore_forwards_it() -> None:
     from litellm.types.utils import ModelResponse
 
-    def prompt_tokens(messages: list, optional_params: dict) -> int:
+    def prompt_tokens(messages: list[AllMessageValues], optional_params: dict[str, object]) -> int:
         return (
             AmazonAgentCoreConfig()
             .transform_response(

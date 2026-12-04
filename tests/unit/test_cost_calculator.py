@@ -11816,6 +11816,30 @@ def test_predictive_cost_prices_input_audio_at_the_audio_token_rate(
     )
 
 
+def test_predictive_cost_leaves_input_audio_uncounted_when_the_token_counter_is_disabled(
+    _local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model: Final = "openai/cc-spoken-question-chat"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "input_cost_per_token": 1e-6,
+            "output_cost_per_token": 2e-6,
+            "input_cost_per_audio_token": 1e-4,
+        },
+    )
+    monkeypatch.setattr(litellm, "disable_token_counter", True)
+    question: Final = {"type": "text", "text": "What does the audio say?"}
+    clip: Final = {"type": "input_audio", "input_audio": {"data": _silent_wav_base64(2), "format": "wav"}}
+
+    spoken_cost: Final = completion_cost(model=model, messages=[{"role": "user", "content": [question, clip]}])
+
+    assert spoken_cost == completion_cost(model=model, messages=[{"role": "user", "content": [question]}])
+
+
 @pytest.mark.parametrize("async_mode", [False, True])
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("isolated_pricing_registry")

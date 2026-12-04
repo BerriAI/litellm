@@ -10,6 +10,7 @@ import litellm
 from litellm.llms.predibase.chat.handler import PredibaseChatCompletion
 from litellm.llms.predibase.chat.transformation import PredibaseConfig
 from litellm.llms.predibase.common_utils import PredibaseError
+from litellm.types.llms.openai import AllMessageValues
 from litellm.utils import Choices, Message, ModelResponse
 
 
@@ -704,7 +705,7 @@ _TEXT_ONLY: Final = [{"role": "user", "content": [_SPOKEN_QUESTION[0]["content"]
 
 
 def test_predibase_estimated_usage_leaves_out_the_audio_it_never_sends():
-    def prompt_tokens(messages: list) -> int:
+    def prompt_tokens(messages: list[AllMessageValues]) -> int:
         return (
             PredibaseConfig()
             .transform_response(

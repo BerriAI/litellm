@@ -11,6 +11,7 @@ from litellm.llms.replicate.chat.handler import async_completion
 from litellm.llms.replicate.chat.handler import completion as replicate_completion
 from litellm.llms.replicate.chat.transformation import ReplicateConfig
 from litellm.llms.replicate.common_utils import ReplicateError
+from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse
 
 
@@ -418,7 +419,7 @@ _TEXT_ONLY: Final = [{"role": "user", "content": [_SPOKEN_QUESTION[0]["content"]
 
 
 def test_transform_response_estimated_usage_leaves_out_the_audio_it_never_sends():
-    def prompt_tokens(messages: list) -> int:
+    def prompt_tokens(messages: list[AllMessageValues]) -> int:
         return (
             ReplicateConfig()
             .transform_response(

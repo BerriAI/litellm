@@ -11,6 +11,8 @@ import os
 import wave
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import reduce
+from itertools import accumulate, pairwise, repeat, takewhile
 from typing import Final, Protocol
 
 from pydantic import ConfigDict, TypeAdapter, ValidationError
@@ -431,7 +433,7 @@ def audio_duration_seconds(data: str) -> float | None:
         return None
     try:
         audio: Final = base64.b64decode(data, validate=True)
-        duration: Final = calculate_request_duration(audio) or _wav_duration(audio) or _mp3_duration(audio)
+        duration: Final = _mp3_duration(audio) or calculate_request_duration(audio) or _wav_duration(audio)
     except (ValueError, binascii.Error):
         return None
     return duration if duration is not None and math.isfinite(duration) and duration > 0 else None
@@ -557,23 +559,46 @@ def _id3_tag_end(audio: bytes) -> int:
     return 10 + size + footer
 
 
-def _mp3_duration(audio: bytes) -> float | None:
-    start: Final = _id3_tag_end(audio)
-    header: Final = int.from_bytes(audio[start : start + 4], "big") if len(audio) >= start + 4 else 0
+def _mp3_header(audio: bytes, offset: int) -> int:
+    return int.from_bytes(audio[offset : offset + 4], "big") if len(audio) >= offset + 4 else 0
+
+
+def _mp3_frame_length(audio: bytes, offset: int) -> int:
+    header: Final = _mp3_header(audio, offset)
     version, layer = header >> 19 & 3, header >> 17 & 3
     bitrate_index, rate_index = header >> 12 & 15, header >> 10 & 3
     layer3_frame: Final = header >> 21 == 0x7FF and layer == _LAYER_III and version != 1
     if not layer3_frame or bitrate_index in (0, 15) or rate_index == 3:
+        return 0
+    kbps: Final = (_MP3_MPEG1_KBPS if version == _MPEG1 else _MP3_MPEG2_KBPS)[bitrate_index]
+    slot_bytes: Final = 144 if version == _MPEG1 else 72
+    length: Final = slot_bytes * kbps * 1000 // _MP3_SAMPLE_RATES[version][rate_index] + (header >> 9 & 1)
+    return length if offset + length <= len(audio) else 0
+
+
+def _mp3_frames(audio: bytes, start: int) -> tuple[int, int]:
+    offsets: Final = accumulate(repeat(0), lambda offset, _: offset + _mp3_frame_length(audio, offset), initial=start)
+    frame_ends: Final = (end for _, end in takewhile(lambda bounds: bounds[0] < bounds[1], pairwise(offsets)))
+    return reduce(lambda _, counted: counted, enumerate(frame_ends, 1), (0, start))
+
+
+def _mp3_duration(audio: bytes) -> float | None:
+    start: Final = _id3_tag_end(audio)
+    if _mp3_frame_length(audio, start) == 0:
         return None
-    sample_rate: Final = _MP3_SAMPLE_RATES[version][rate_index]
+    header: Final = _mp3_header(audio, start)
+    version: Final = header >> 19 & 3
+    samples_per_frame: Final = 1152 if version == _MPEG1 else 576
+    sample_rate: Final = _MP3_SAMPLE_RATES[version][header >> 10 & 3]
     mono: Final = header >> 6 & 3 == 3
     side_info: Final = (17 if mono else 32) if version == _MPEG1 else (9 if mono else 17)
     tag_start: Final = start + 4 + (0 if header >> 16 & 1 else 2) + side_info
     tag: Final = audio[tag_start : tag_start + 12]
     if tag[:4] in (b"Xing", b"Info") and int.from_bytes(tag[4:8], "big") & 1:
-        return int.from_bytes(tag[8:12], "big") * (1152 if version == _MPEG1 else 576) / sample_rate
-    kbps: Final = (_MP3_MPEG1_KBPS if version == _MPEG1 else _MP3_MPEG2_KBPS)[bitrate_index]
-    return (len(audio) - start) * 8 / (kbps * 1000)
+        return int.from_bytes(tag[8:12], "big") * samples_per_frame / sample_rate
+    frames, end = _mp3_frames(audio, start)
+    kbps: Final = (_MP3_MPEG1_KBPS if version == _MPEG1 else _MP3_MPEG2_KBPS)[header >> 12 & 15]
+    return frames * samples_per_frame / sample_rate + (len(audio) - end) * 8 / (kbps * 1000)
 
 
 def _wav_shape(audio: bytes) -> tuple[int, int, int] | None:

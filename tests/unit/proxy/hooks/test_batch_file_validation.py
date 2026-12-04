@@ -2872,8 +2872,6 @@ async def test_disable_flag_still_skips_batch_processing_with_enqueued_limits():
 
 @pytest.mark.asyncio
 async def test_input_audio_row_reserves_size_based_floor():
-    """A chat row carrying an OpenAI `input_audio` content block keeps the size-based estimate (serialized bytes / 4)
-    it reserved before token_counter could count the block (#38459)."""
     import json as _json
 
     import httpx
@@ -2881,15 +2879,15 @@ async def test_input_audio_row_reserves_size_based_floor():
     from litellm.proxy.hooks.batch_rate_limiter import _PROXY_BatchRateLimiter
     from litellm.types.llms.openai import BatchInputFormat, HttpxBinaryResponseContent
 
-    prl = MagicMock()
+    prl: Final = MagicMock()
     prl.no_max_tokens_output_floor.return_value = 0
-    rate_limiter = _PROXY_BatchRateLimiter(
+    rate_limiter: Final = _PROXY_BatchRateLimiter(
         internal_usage_cache=MagicMock(),
         parallel_request_limiter=prl,
     )
 
-    blob = "A" * 400_000
-    audio_row_bytes = _json.dumps(
+    blob: Final = "A" * 400_000
+    audio_row_bytes: Final = _json.dumps(
         {
             "custom_id": "row-1",
             "method": "POST",
@@ -2908,7 +2906,7 @@ async def test_input_audio_row_reserves_size_based_floor():
             },
         }
     ).encode("utf-8")
-    fake_content = HttpxBinaryResponseContent(
+    fake_content: Final = HttpxBinaryResponseContent(
         httpx.Response(200, content=audio_row_bytes), batch_input_format=BatchInputFormat.OPENAI
     )
 
@@ -2916,13 +2914,13 @@ async def test_input_audio_row_reserves_size_based_floor():
         "litellm.afile_content",
         new=AsyncMock(return_value=fake_content),
     ):
-        usage = await rate_limiter.count_input_file_usage(
+        usage: Final = await rate_limiter.count_input_file_usage(
             file_id="file-not-managed",
             custom_llm_provider="openai",
             user_api_key_dict=None,
         )
 
-    size_based_floor = len(audio_row_bytes) // 4
+    size_based_floor: Final = len(audio_row_bytes) // 4
     assert usage.request_count == 1
     assert usage.total_tokens >= size_based_floor, (
         f"audio-block row must reserve at least the size-based estimate "
@@ -2930,9 +2928,7 @@ async def test_input_audio_row_reserves_size_based_floor():
         f"{usage.total_tokens} — a large audio payload would evade TPM limits"
     )
 
-    # Control: a plain-text row must NOT be floored at its serialized size —
-    # measured text rows keep the (smaller) real token count.
-    text_row_bytes = _json.dumps(
+    text_row_bytes: Final = _json.dumps(
         {
             "custom_id": "row-1",
             "method": "POST",
@@ -2943,7 +2939,7 @@ async def test_input_audio_row_reserves_size_based_floor():
             },
         }
     ).encode("utf-8")
-    fake_text_content = HttpxBinaryResponseContent(
+    fake_text_content: Final = HttpxBinaryResponseContent(
         httpx.Response(200, content=text_row_bytes), batch_input_format=BatchInputFormat.OPENAI
     )
 
@@ -2951,7 +2947,7 @@ async def test_input_audio_row_reserves_size_based_floor():
         "litellm.afile_content",
         new=AsyncMock(return_value=fake_text_content),
     ):
-        text_usage = await rate_limiter.count_input_file_usage(
+        text_usage: Final = await rate_limiter.count_input_file_usage(
             file_id="file-not-managed",
             custom_llm_provider="openai",
             user_api_key_dict=None,

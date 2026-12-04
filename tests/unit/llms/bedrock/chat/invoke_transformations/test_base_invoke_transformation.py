@@ -17,6 +17,7 @@ from litellm.llms.bedrock.chat.invoke_transformations.base_invoke_transformation
 )
 from litellm.llms.bedrock.common_utils import BedrockError
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+from litellm.types.llms.openai import AllMessageValues
 from tests._support.stream_chunk_size import DEFAULT_CHUNKING_REQUESTS, ROUTER_CHUNK_SIZE_CASES, keys_at_every_depth
 
 
@@ -718,7 +719,7 @@ _TEXT_ONLY: Final = [{"role": "user", "content": [_SPOKEN_QUESTION[0]["content"]
 def test_transform_response_without_token_count_headers_leaves_out_the_audio_it_never_sends() -> None:
     from litellm.types.utils import ModelResponse
 
-    def prompt_tokens(messages: list) -> int:
+    def prompt_tokens(messages: list[AllMessageValues]) -> int:
         return (
             AmazonInvokeConfig()
             .transform_response(

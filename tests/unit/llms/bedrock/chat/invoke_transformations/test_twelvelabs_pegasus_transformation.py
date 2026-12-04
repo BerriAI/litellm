@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict
 from litellm.llms.bedrock.chat.invoke_transformations.amazon_twelvelabs_pegasus_transformation import (
     AmazonTwelveLabsPegasusConfig,
 )
+from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse
 
 
@@ -176,7 +177,7 @@ _TEXT_ONLY: Final = [{"role": "user", "content": [_SPOKEN_QUESTION[0]["content"]
 
 
 def test_transform_response_without_token_count_headers_leaves_out_the_audio_it_never_sends() -> None:
-    def prompt_tokens(messages: list) -> int:
+    def prompt_tokens(messages: list[AllMessageValues]) -> int:
         return (
             AmazonTwelveLabsPegasusConfig()
             .transform_response(

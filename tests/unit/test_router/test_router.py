@@ -5089,7 +5089,7 @@ async def test_a_prompt_the_pre_call_check_cannot_count_is_served_with_one_debug
         model_list=[
             {
                 "model_name": "video",
-                "litellm_params": {"model": "gemini/gemini-3.8-flash", "api_key": "sk-test"},
+                "litellm_params": {"model": "gemini/gemini-3.8-flash", "api_key": "<API_KEY>"},
                 "model_info": {"max_input_tokens": 128000},
             }
         ],

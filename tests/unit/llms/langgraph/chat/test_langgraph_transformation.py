@@ -30,6 +30,7 @@ import pytest
 
 import litellm
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, get_async_httpx_client
+from litellm.types.llms.openai import AllMessageValues
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
 
@@ -316,7 +317,7 @@ def test_langgraph_estimated_usage_leaves_out_the_audio_it_never_sends():
     from litellm.llms.langgraph.chat.transformation import LangGraphConfig
     from litellm.types.utils import ModelResponse
 
-    def prompt_tokens(messages: list) -> int:
+    def prompt_tokens(messages: list[AllMessageValues]) -> int:
         return (
             LangGraphConfig()
             .transform_response(

@@ -6,6 +6,7 @@ import pytest
 
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.huggingface.embedding.transformation import HuggingFaceEmbeddingConfig
+from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse
 
 
@@ -122,7 +123,7 @@ _TEXT_ONLY: Final = [{"role": "user", "content": [_SPOKEN_QUESTION[0]["content"]
 
 
 def test_tgi_estimated_usage_leaves_out_the_audio_it_never_sends() -> None:
-    def prompt_tokens(messages: list) -> int:
+    def prompt_tokens(messages: list[AllMessageValues]) -> int:
         return (
             HuggingFaceEmbeddingConfig()
             .transform_response(

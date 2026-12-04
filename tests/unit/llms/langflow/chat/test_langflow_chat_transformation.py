@@ -5,6 +5,7 @@ import httpx
 import pytest
 
 from litellm.llms.langflow.chat.transformation import LangFlowConfig, LangFlowError
+from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import LlmProviders, ModelResponse
 from litellm.utils import ProviderConfigManager
 
@@ -401,7 +402,7 @@ _TEXT_ONLY: Final = [{"role": "user", "content": [_SPOKEN_QUESTION[0]["content"]
 
 
 def test_langflow_estimated_usage_leaves_out_the_audio_it_never_sends():
-    def prompt_tokens(messages: list) -> int:
+    def prompt_tokens(messages: list[AllMessageValues]) -> int:
         return (
             LangFlowConfig()
             .transform_response(

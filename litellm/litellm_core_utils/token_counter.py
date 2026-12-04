@@ -2003,6 +2003,8 @@ def input_audio_durations(messages: object) -> tuple[float, ...]:
 
 def input_audio_tokens(model: str, messages: object) -> int:
     """The part of ``token_counter(model=model, messages=messages)`` that counts the messages' ``input_audio`` clips."""
+    if litellm.disable_token_counter is True:
+        return 0
     models: Final = (model,) if model else ()
     return sum(estimate_media_block_tokens(block, models, None) for block in _input_audio_blocks(messages))
 

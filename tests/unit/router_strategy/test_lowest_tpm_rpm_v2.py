@@ -452,7 +452,7 @@ async def test_deployment_tpm_counts_audio_at_its_own_model_audio_rate(
         model_list=[
             {
                 "model_name": "voice",
-                "litellm_params": {"model": model, "api_key": "sk-test", "tpm": openai_rate_tokens + 100},
+                "litellm_params": {"model": model, "api_key": "<API_KEY>", "tpm": openai_rate_tokens + 100},
                 "model_info": {"id": "voice-0"},
             }
         ],
@@ -487,7 +487,7 @@ async def test_a_mixed_group_counts_audio_at_each_deployments_own_rate(routing_s
         model_list=[
             {
                 "model_name": "voice",
-                "litellm_params": {"model": model, "api_key": "sk-test", "tpm": tpm},
+                "litellm_params": {"model": model, "api_key": "<API_KEY>", "tpm": tpm},
                 "model_info": {"id": id},
             }
             for id, model in (("voice-gemini", "gemini/gemini-3.8-flash"), ("voice-openai", "gpt-audio-1.5"))
@@ -515,7 +515,7 @@ async def test_routing_counts_an_audio_request_off_the_event_loop(routing_strate
         model_list=[
             {
                 "model_name": "voice",
-                "litellm_params": {"model": "gpt-audio-1.5", "api_key": "sk-test", "tpm": 10**9},
+                "litellm_params": {"model": "gpt-audio-1.5", "api_key": "<API_KEY>", "tpm": 10**9},
                 "model_info": {"id": "voice-0"},
             }
         ],

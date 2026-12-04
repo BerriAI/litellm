@@ -106,6 +106,8 @@ def test_audio_estimate_reads_a_streamed_wav_with_unknown_length_headers_without
 
 _ID3_TAG_OF_1000_BYTES: Final = b"ID3\x04\x00\x00\x00\x00\x07\x68" + b"\x00" * 1000
 _MPEG1_LAYER3_32KBPS_44KHZ_MONO_HEADER: Final = b"\xff\xfb\x10\xc4"
+_MPEG1_LAYER3_32KBPS_44KHZ_STEREO_HEADER: Final = b"\xff\xfb\x10\x00"
+_MPEG1_LAYER3_320KBPS_44KHZ_STEREO_HEADER: Final = b"\xff\xfb\xe0\x00"
 
 
 def _encoded_mp3(seconds: int, sample_rate: int) -> bytes:
@@ -133,6 +135,33 @@ def test_audio_estimate_reads_an_mp3_clip_length_without_soundfile(
 def test_audio_estimate_reads_a_constant_bitrate_mp3_length_without_soundfile(monkeypatch: pytest.MonkeyPatch) -> None:
     frame: Final = _MPEG1_LAYER3_32KBPS_44KHZ_MONO_HEADER + b"\x00" * 100
     clip: Final = frame * (60 * 32000 // 8 // len(frame))
+    monkeypatch.setitem(sys.modules, "soundfile", None)
+
+    estimate: Final = estimate_audio_tokens(base64.b64encode(clip).decode())
+
+    assert abs(estimate - 60 * AUDIO_TOKENS_PER_SECOND) <= AUDIO_TOKENS_PER_SECOND
+
+
+@pytest.mark.parametrize("soundfile_installed", [True, False])
+def test_audio_estimate_reads_a_variable_bitrate_mp3_length_without_a_xing_header(
+    monkeypatch: pytest.MonkeyPatch, soundfile_installed: bool
+) -> None:
+    loud_frame: Final = _MPEG1_LAYER3_320KBPS_44KHZ_STEREO_HEADER + b"\x00" * 1040
+    quiet_frame: Final = _MPEG1_LAYER3_32KBPS_44KHZ_STEREO_HEADER + b"\x00" * 100
+    pairs: Final = 600
+    if not soundfile_installed:
+        monkeypatch.setitem(sys.modules, "soundfile", None)
+
+    estimate: Final = estimate_audio_tokens(base64.b64encode((loud_frame + quiet_frame) * pairs).decode())
+
+    assert abs(estimate - 2 * pairs * 1152 / 44100 * AUDIO_TOKENS_PER_SECOND) <= AUDIO_TOKENS_PER_SECOND
+
+
+def test_audio_estimate_counts_bytes_after_the_last_mp3_frame_at_the_first_frame_bitrate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    frame: Final = _MPEG1_LAYER3_32KBPS_44KHZ_MONO_HEADER + b"\x00" * 100
+    clip: Final = frame + b"\x00" * (60 * 32000 // 8)
     monkeypatch.setitem(sys.modules, "soundfile", None)
 
     estimate: Final = estimate_audio_tokens(base64.b64encode(clip).decode())
