@@ -43,6 +43,9 @@ _TYPES_EACH_KEYWORD_APPLIES_TO: Final = MappingProxyType(
     }
 )
 _NEUTRAL_FILLERS: Final = MappingProxyType({"title": "", "description": "", "readOnly": False, "nullable": False})
+_NO_OP_VALUES: Final = MappingProxyType(
+    {"format": "", "pattern": "", "minLength": 0, "minItems": 0, "uniqueItems": False}
+)
 _KEYWORDS_VERTEX_REFUSES_AS_NULL: Final = frozenset({"type", *_NEUTRAL_FILLERS, *_TYPES_EACH_KEYWORD_APPLIES_TO})
 _SUBSCHEMA_KEYWORDS: Final = frozenset({"items", "additionalProperties"})
 _SUBSCHEMA_LIST_KEYWORDS: Final = frozenset({"anyOf", "oneOf", "allOf", "prefixItems"})
@@ -223,24 +226,35 @@ def _aligned_values(
     return present
 
 
-def _column(
+def _missing_entries_filler(
     group: _Entries, key: str, aligned_at: Mapping[int, object], first_aligned: object
-) -> _Column | UnloadableJsonSchema:
-    missing: Final = len(group.entries) - len(aligned_at)
-    filler: Final = _MISSING if missing == 0 else _filler(group, key, first_aligned)
+) -> object | UnloadableJsonSchema:
+    filler: Final = _filler(group, key, first_aligned)
     if filler is _MISSING:
-        return _Column(key=key, aligned_at=aligned_at, filler=_MISSING)
-    if not group.budget.spend(missing * _entry_json_bytes(key, filler)):
-        return _GROWS_PAST_BUDGET
+        return _MISSING
     filled_keyword: Final = "properties" if group.names_properties else key
     missing_owners: Final = (owner for index, owner in enumerate(group.owners) if index not in aligned_at)
     if all(_takes_a_filler(owner, filled_keyword) for owner in missing_owners):
-        return _Column(key=key, aligned_at=aligned_at, filler=filler)
+        return filler
+    if not group.names_properties and key in _NO_OP_VALUES:
+        return _NO_OP_VALUES[key]
     shown: Final = _shown_key(group, key)
     return _unloadable(
         group.path,
         f"only some of them set {shown}, and Vertex AI refuses the null that BigQuery puts in the others",
     )
+
+
+def _column(
+    group: _Entries, key: str, aligned_at: Mapping[int, object], first_aligned: object
+) -> _Column | UnloadableJsonSchema:
+    missing: Final = len(group.entries) - len(aligned_at)
+    filler: Final = _MISSING if missing == 0 else _missing_entries_filler(group, key, aligned_at, first_aligned)
+    if isinstance(filler, UnloadableJsonSchema):
+        return filler
+    if filler is not _MISSING and not group.budget.spend(missing * _entry_json_bytes(key, filler)):
+        return _GROWS_PAST_BUDGET
+    return _Column(key=key, aligned_at=aligned_at, filler=filler)
 
 
 def _aligned_column(group: _Entries, key: str, present_at: tuple[int, ...]) -> _Column | UnloadableJsonSchema:

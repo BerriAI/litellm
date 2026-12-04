@@ -3065,6 +3065,48 @@ def test_a_json_schema_union_gives_each_branch_the_keys_its_siblings_set_that_do
     ) == {"type": "object", "properties": {"tags": uploaded_field}}
 
 
+@pytest.mark.parametrize(
+    ("branches", "uploaded_branches"),
+    [
+        (
+            [{"type": "string", "format": "date-time"}, {"type": "string"}],
+            [{"type": "string", "format": "date-time"}, {"type": "string", "format": ""}],
+        ),
+        (
+            [{"type": "string", "format": "uri", "minLength": 1}, {"type": "string"}],
+            [{"type": "string", "format": "uri", "minLength": 1}, {"type": "string", "format": "", "minLength": 0}],
+        ),
+        (
+            [{"type": "string", "pattern": "^[A-Z]+$"}, {"type": "string"}],
+            [{"type": "string", "pattern": "^[A-Z]+$"}, {"type": "string", "pattern": ""}],
+        ),
+        (
+            [
+                {"type": "array", "items": {"type": "string"}, "uniqueItems": True, "minItems": 1},
+                {"type": "array", "items": {"type": "string"}},
+            ],
+            [
+                {"type": "array", "items": {"type": "string"}, "uniqueItems": True, "minItems": 1},
+                {"type": "array", "items": {"type": "string"}, "uniqueItems": False, "minItems": 0},
+            ],
+        ),
+        (
+            [{"type": "string", "format": "date-time"}, {"type": "string"}, {"type": "null"}],
+            [{"type": "string", "format": "date-time"}, {"type": "string", "format": ""}, {"type": "null", "format": ""}],
+        ),
+    ],
+    ids=["datetime_or_string", "url_or_string", "pattern_or_string", "set_or_list", "optional_datetime_or_string"],
+)
+def test_a_json_schema_union_gives_a_branch_of_the_same_type_the_value_that_changes_nothing(
+    config: VertexAIFilesConfig, branches: list[dict[str, object]], uploaded_branches: list[dict[str, object]]
+) -> None:
+    """A `datetime | str` field still failed its row with 'value at properties.when.anyOf.1 must be a string', since a
+    copied `format` would stop the plain string branch from taking any string"""
+    assert _uploaded_json_schema(
+        config, _GEMINI_DEPLOYMENT, {"type": "object", "properties": {"when": {"anyOf": branches}}}
+    ) == {"type": "object", "properties": {"when": {"anyOf": uploaded_branches}}}
+
+
 def test_a_json_schema_optional_object_gives_its_null_branch_the_objects_keys_but_not_its_required_list(
     config: VertexAIFilesConfig,
 ) -> None:
@@ -3144,6 +3186,13 @@ _UNMERGEABLE_PET: Final = MappingProxyType(
         {"anyOf": [{"type": ["string", "null"]}, {"type": "integer"}]},
         {"anyOf": [{"type": "array", "items": True}, {"type": "array", "items": {"type": "string"}}]},
         {"anyOf": [True, {"type": "string"}]},
+        {"anyOf": [{"type": "string", "maxLength": 3}, {"type": "string"}]},
+        {
+            "anyOf": [
+                {"type": "object", "properties": {"format": {"type": "string"}}},
+                {"type": "object", "properties": {}},
+            ]
+        },
     ],
     ids=[
         "objects_with_different_properties",
@@ -3151,6 +3200,8 @@ _UNMERGEABLE_PET: Final = MappingProxyType(
         "type_list_beside_type_name",
         "boolean_items_beside_schema_items",
         "boolean_branch_beside_schema_branch",
+        "bound_with_no_value_that_changes_nothing",
+        "objects_with_a_property_named_like_a_keyword",
     ],
 )
 def test_a_json_schema_union_bigquery_cannot_merge_goes_as_is_even_with_drop_params(
