@@ -1155,11 +1155,6 @@ def test_shipped_claude_baseline_leaves_other_providers_entries_unfilled(shipped
         assert {field: info.get(field) for field in missing} == dict.fromkeys(missing), key
 
 
-# --------------------------------------------------------------------------- #
-# Shipped rules: OpenRouter reasoning families
-# --------------------------------------------------------------------------- #
-
-
 @pytest.fixture
 def openrouter_cost_map(
     shipped_cost_map: None, monkeypatch: pytest.MonkeyPatch
