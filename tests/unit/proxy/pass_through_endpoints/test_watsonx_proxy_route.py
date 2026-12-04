@@ -14,7 +14,8 @@ from fastapi import HTTPException, Request, Response
 
 
 import litellm
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import ProxyException, UserAPIKeyAuth
+from litellm.types.utils import CredentialItem
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
     watsonx_proxy_route,
 )
@@ -469,7 +470,9 @@ async def _route_target_and_iam_apikey(
     body: dict | None = None,
     caller: UserAPIKeyAuth | None = None,
     request: Request | None = None,
-) -> tuple[str, str, str]:
+    endpoint: str = "ml/v1/text/generation",
+    credentials: list[CredentialItem] | None = None,
+) -> tuple[str, str, str | None]:
     from litellm.llms.watsonx.common_utils import iam_token_cache
     from litellm.proxy.pass_through_endpoints.passthrough_endpoint_router import PassthroughEndpointRouter
 
@@ -477,7 +480,7 @@ async def _route_target_and_iam_apikey(
         monkeypatch.delenv(name, raising=False)
     for name, value in env.items():
         monkeypatch.setenv(name, value)
-    monkeypatch.setattr(litellm, "credential_list", [])
+    monkeypatch.setattr(litellm, "credential_list", credentials or [])
     iam_token_cache.flush_cache()
     monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", llm_router)
     monkeypatch.setattr(
@@ -493,7 +496,7 @@ async def _route_target_and_iam_apikey(
         ) as create_route,
     ):
         await watsonx_proxy_route(
-            endpoint="ml/v1/text/generation",
+            endpoint=endpoint,
             request=request or _json_request(body or {"input": "hi", "project_id": "proj"}),
             fastapi_response=MagicMock(spec=Response),
             user_api_key_dict=caller or UserAPIKeyAuth(),
@@ -502,7 +505,7 @@ async def _route_target_and_iam_apikey(
     return (
         route_kwargs["target"],
         route_kwargs["custom_headers"]["Authorization"],
-        iam_post.call_args.kwargs["data"]["apikey"],
+        iam_post.call_args.kwargs["data"]["apikey"] if iam_post.call_args else None,
     )
 
 
@@ -643,11 +646,12 @@ async def test_watsonx_route_refuses_a_request_no_flagged_deployment_matches(mon
         ]
     )
 
-    with pytest.raises(HTTPException) as refused:
+    with pytest.raises(ProxyException) as refused:
         await _route_target_and_iam_apikey(monkeypatch, llm_router, env={"WX_API_KEY": "env-key"}, body=body)
 
-    assert refused.value.status_code == 400
-    assert named in refused.value.detail
+    assert (refused.value.code, refused.value.type, refused.value.param) == ("400", "bad_request_error", None)
+    assert refused.value.message.startswith("No watsonx deployment with use_in_pass_through matches this request")
+    assert named in refused.value.message
 
 
 @pytest.mark.asyncio
@@ -687,21 +691,20 @@ async def test_watsonx_route_serves_a_team_deployment_to_its_own_team(monkeypatc
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("team_id", ["team-other", None])
-async def test_watsonx_route_refuses_another_teams_deployment(monkeypatch, team_id):
+async def test_watsonx_route_falls_back_to_env_when_only_another_teams_deployment_is_flagged(monkeypatch, team_id):
     llm_router = litellm.Router(
         model_list=[_flagged("wx-team", _JP_TOK, "key-team", project_id="project-a", team_id="team-t")]
     )
 
-    with pytest.raises(HTTPException) as refused:
-        await _route_target_and_iam_apikey(
-            monkeypatch,
-            llm_router,
-            env={"WX_API_KEY": "env-key", "WATSONX_API_BASE": _US_SOUTH},
-            body=_generation(project_id="project-a"),
-            caller=UserAPIKeyAuth(team_id=team_id),
-        )
+    target, _, iam_apikey = await _route_target_and_iam_apikey(
+        monkeypatch,
+        llm_router,
+        env={"WX_API_KEY": "env-key", "WATSONX_API_BASE": _US_SOUTH},
+        body=_generation(project_id="project-a"),
+        caller=UserAPIKeyAuth(team_id=team_id),
+    )
 
-    assert refused.value.status_code == 400
+    assert (target, iam_apikey) == (f"{_US_SOUTH}/ml/v1/text/generation", "env-key")
 
 
 @pytest.mark.asyncio
@@ -783,11 +786,11 @@ async def test_watsonx_route_ranks_scope_first_then_an_exact_model_over_a_wildca
 async def test_watsonx_route_refuses_a_selector_value_that_is_not_a_string(monkeypatch, field):
     llm_router = litellm.Router(model_list=[_flagged("wx-any", _EU_DE, "key-any", model="watsonx/*")])
 
-    with pytest.raises(HTTPException) as refused:
+    with pytest.raises(ProxyException) as refused:
         await _route_target_and_iam_apikey(monkeypatch, llm_router, env={}, body={"input": "hi", field: 7})
 
-    assert refused.value.status_code == 400
-    assert f"{field}=7" in refused.value.detail
+    assert refused.value.code == "400"
+    assert f"{field}=7" in refused.value.message
 
 
 def _tag_filtering_key(tag: str) -> UserAPIKeyAuth:
@@ -813,7 +816,7 @@ async def test_watsonx_route_refuses_a_key_whose_tags_exclude_the_deployment(mon
         model_list=[_flagged("wx-project-a", _EU_DE, "key-a", project_id="project-a", tags=["team-a"])]
     )
 
-    with pytest.raises(HTTPException) as refused:
+    with pytest.raises(ProxyException) as refused:
         await _route_target_and_iam_apikey(
             monkeypatch,
             llm_router,
@@ -822,7 +825,12 @@ async def test_watsonx_route_refuses_a_key_whose_tags_exclude_the_deployment(mon
             caller=_tag_filtering_key("team-b"),
         )
 
-    assert refused.value.status_code == 403
+    assert refused.value.to_dict() == {
+        "message": "This key's tags do not allow the watsonx deployment wx-project-a",
+        "type": "auth_error",
+        "param": None,
+        "code": "403",
+    }
 
 
 @pytest.mark.asyncio
@@ -834,7 +842,7 @@ async def test_watsonx_route_refuses_an_untagged_key_a_deployment_its_group_keep
         ]
     )
 
-    with pytest.raises(HTTPException) as refused:
+    with pytest.raises(ProxyException) as refused:
         await _route_target_and_iam_apikey(
             monkeypatch,
             llm_router,
@@ -843,7 +851,7 @@ async def test_watsonx_route_refuses_an_untagged_key_a_deployment_its_group_keep
             caller=UserAPIKeyAuth(router_settings={"enable_tag_filtering": True}),
         )
 
-    assert refused.value.status_code == 403
+    assert refused.value.code == "403"
 
 
 @pytest.mark.asyncio
@@ -864,3 +872,101 @@ async def test_watsonx_route_judges_tags_only_within_the_selected_deployments_gr
     )
 
     assert (target, iam_apikey) == (f"{_EU_DE}/ml/v1/text/generation", "key-a")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment_project", "credential_project", "expected_base", "expected_key"),
+    [
+        pytest.param(None, "project-b", _US_SOUTH, "key-b", id="credential-scopes-the-deployment"),
+        pytest.param("project-b", "project-x", _US_SOUTH, "key-b", id="deployment-value-beats-the-credential"),
+    ],
+)
+async def test_watsonx_route_scopes_a_deployment_by_the_project_in_its_saved_credential(
+    monkeypatch, deployment_project, credential_project, expected_base, expected_key
+):
+    project: dict[str, str] = {"project_id": deployment_project} if deployment_project else {}
+    llm_router = litellm.Router(
+        model_list=[
+            _flagged("wx-any-project", _EU_DE, "key-any"),
+            _flagged("wx-project-b", _US_SOUTH, litellm_credential_name="wx-b", **project),
+        ]
+    )
+    credential = CredentialItem(
+        credential_name="wx-b",
+        credential_values={"api_key": "key-b", "project_id": credential_project},
+        credential_info={},
+    )
+
+    target, _, iam_apikey = await _route_target_and_iam_apikey(
+        monkeypatch, llm_router, env={}, body=_generation(project_id="project-b"), credentials=[credential]
+    )
+
+    assert (target, iam_apikey) == (f"{expected_base}/ml/v1/text/generation", expected_key)
+
+
+@pytest.mark.asyncio
+async def test_watsonx_route_selects_by_the_model_form_field_of_a_multipart_request(monkeypatch):
+    llm_router = litellm.Router(
+        model_list=[
+            _flagged("wx-granite", _EU_DE, "key-granite"),
+            _flagged("wx-whisper", _US_SOUTH, "key-whisper", model="watsonx/whisper-large-v3-turbo"),
+        ]
+    )
+
+    target, _, iam_apikey = await _route_target_and_iam_apikey(
+        monkeypatch,
+        llm_router,
+        env={},
+        request=_multipart_request({"model": "whisper-large-v3-turbo", "project_id": "proj"}),
+        endpoint="ml/v1/audio/transcriptions",
+    )
+
+    assert (target, iam_apikey) == (f"{_US_SOUTH}/ml/v1/audio/transcriptions", "key-whisper")
+
+
+@pytest.mark.asyncio
+async def test_watsonx_route_selects_the_deployment_the_endpoint_path_names(monkeypatch):
+    llm_router = litellm.Router(
+        model_list=[
+            _flagged("wx-granite", _EU_DE, "key-granite"),
+            _flagged("wx-dep-b", _US_SOUTH, "key-dep-b", model="watsonx/deployment/dep-b"),
+        ]
+    )
+
+    target, _, iam_apikey = await _route_target_and_iam_apikey(
+        monkeypatch,
+        llm_router,
+        env={},
+        body={"input": "hi"},
+        endpoint="ml/v1/deployments/dep-b/text/generation",
+    )
+
+    assert (target, iam_apikey) == (f"{_US_SOUTH}/ml/v1/deployments/dep-b/text/generation", "key-dep-b")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment_auth", "credential_values", "expected_authorization"),
+    [
+        pytest.param({"token": "dep-token"}, {}, "Bearer dep-token", id="token"),
+        pytest.param({"zen_api_key": "dep-zen"}, {}, "ZenApiKey dep-zen", id="zen-api-key"),
+        pytest.param(
+            {"litellm_credential_name": "wx-zen"}, {"zen_api_key": "cred-zen"}, "ZenApiKey cred-zen", id="credential"
+        ),
+    ],
+)
+async def test_watsonx_route_authenticates_with_the_deployments_token_or_zen_api_key(
+    monkeypatch, deployment_auth, credential_values, expected_authorization
+):
+    llm_router = litellm.Router(model_list=[_flagged("wx-project-a", _EU_DE, project_id="project-a", **deployment_auth)])
+
+    _, authorization, iam_apikey = await _route_target_and_iam_apikey(
+        monkeypatch,
+        llm_router,
+        env={"WX_API_KEY": "env-key"},
+        body=_generation(project_id="project-a"),
+        credentials=[CredentialItem(credential_name="wx-zen", credential_values=credential_values, credential_info={})],
+    )
+
+    assert (authorization, iam_apikey) == (expected_authorization, None)

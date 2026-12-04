@@ -43,7 +43,10 @@ from litellm.litellm_core_utils.url_utils import (
 )
 from litellm.llms.azure.passthrough.transformation import AZURE_DEPLOYMENT_SEGMENT, azure_router_model_in_endpoint
 from litellm.llms.nvidia_nim.passthrough.transformation import nvidia_nim_model_group_in_path
-from litellm.llms.watsonx.passthrough.transformation import watsonx_pass_through_model_group
+from litellm.llms.watsonx.passthrough.transformation import (
+    select_watsonx_pass_through_deployment,
+    watsonx_pass_through_model_group,
+)
 from litellm.proxy._types import *
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.common_utils.http_parsing_utils import (
@@ -72,6 +75,7 @@ from litellm.types.utils import (
     oauth_token_exchange_litellm_params,
 )
 from litellm.types.videos.main import DecodedVideoId
+from litellm.utils import with_named_credential
 
 
 def is_unauthorized_error(exception: BaseException | None) -> bool:
@@ -2941,12 +2945,15 @@ def get_model_from_request(
         return model if nvidia_nim_model is None else nvidia_nim_model
 
     if route.startswith("/watsonx/"):
-        watsonx_model: Final = (
-            watsonx_pass_through_model_group(
-                llm_router.registry().deployments(), request_data, request_query_params or {}, team_id
+        watsonx_model: Final = watsonx_pass_through_model_group(
+            select_watsonx_pass_through_deployment(
+                llm_router.registry().deployments() if llm_router else None,
+                request_data,
+                request_query_params or {},
+                route.removeprefix("/watsonx/"),
+                team_id,
+                with_named_credential,
             )
-            if llm_router
-            else None
         )
         return model if watsonx_model is None else watsonx_model
 

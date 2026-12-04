@@ -26,7 +26,7 @@ from urllib.parse import quote, unquote
 
 import httpx
 import openai
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, Security, WebSocket
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, Security, WebSocket, status
 from fastapi.responses import StreamingResponse
 from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError
 from starlette.websockets import WebSocketState
@@ -115,6 +115,7 @@ from litellm.llms.watsonx.passthrough.transformation import (
     MatchedWatsonxPassThroughDeployment,
     NoMatchingWatsonxPassThroughDeployment,
     NoWatsonxPassThroughDeployment,
+    WatsonxPassThroughAuth,
 )
 from litellm.passthrough.main import AsyncPassthroughStreamingResponse, is_provider_error
 from litellm.passthrough.utils import BasePassthroughUtils
@@ -5459,29 +5460,33 @@ async def handle_gigachat_passthrough_router_model(
         return result
 
 
-async def _watsonx_pass_through_credentials(
-    request_body: Mapping[str, object], query_params: Mapping[str, object], caller: UserAPIKeyAuth
-) -> tuple[str | None, str | None]:
+async def _watsonx_pass_through_auth(
+    request_body: Mapping[str, object], query_params: Mapping[str, object], endpoint: str, caller: UserAPIKeyAuth
+) -> WatsonxPassThroughAuth:
     from litellm.proxy.proxy_server import caller_tags_allow_deployment
 
-    match passthrough_endpoint_router.select_watsonx_deployment(request_body, query_params, caller.team_id):
+    match passthrough_endpoint_router.select_watsonx_deployment(request_body, query_params, endpoint, caller.team_id):
         case NoWatsonxPassThroughDeployment():
-            return None, None
+            return WatsonxPassThroughAuth(api_key=None, api_base=None, token=None, zen_api_key=None)
         case NoMatchingWatsonxPassThroughDeployment(selector=selector):
-            raise HTTPException(
-                status_code=400,
-                detail=(
+            raise ProxyException(
+                message=(
                     "No watsonx deployment with use_in_pass_through matches this request "
                     f"(model_id={selector.model_id}, project_id={selector.project_id}, space_id={selector.space_id})"
                 ),
+                type=ProxyErrorTypes.bad_request_error,
+                param=None,
+                code=status.HTTP_400_BAD_REQUEST,
             )
         case MatchedWatsonxPassThroughDeployment(deployment=selected):
             if not await caller_tags_allow_deployment(selected["model_name"], selected, caller):
-                raise HTTPException(
-                    status_code=403,
-                    detail=f"This key's tags do not allow the watsonx deployment {selected['model_name']}",
+                raise ProxyException(
+                    message=f"This key's tags do not allow the watsonx deployment {selected['model_name']}",
+                    type=ProxyErrorTypes.auth_error,
+                    param=None,
+                    code=status.HTTP_403_FORBIDDEN,
                 )
-            return passthrough_endpoint_router.get_deployment_pass_through_credentials(selected)
+            return passthrough_endpoint_router.get_watsonx_deployment_auth(selected)
 
 
 @router.api_route(
@@ -5516,12 +5521,14 @@ async def watsonx_proxy_route(
         raise HTTPException(status_code=404, detail="Watsonx passthrough config not found")
 
     request_body: Final = _OBJECT_MAPPING.validate_python(await read_request_body(request))
-    api_key, api_base = await _watsonx_pass_through_credentials(request_body, request.query_params, user_api_key_dict)
+    deployment_auth: Final = await _watsonx_pass_through_auth(
+        request_body, request.query_params, endpoint, user_api_key_dict
+    )
 
     # Get complete URL with version parameter
     complete_url, _ = provider_config.get_complete_url(
-        api_base=api_base,
-        api_key=api_key,
+        api_base=deployment_auth.api_base,
+        api_key=deployment_auth.api_key,
         model="",
         endpoint=endpoint,
         request_query_params=None,
@@ -5533,10 +5540,14 @@ async def watsonx_proxy_route(
         headers={},
         model="",
         messages=[],
-        optional_params={},
+        optional_params={
+            field: value
+            for field, value in (("token", deployment_auth.token), ("zen_api_key", deployment_auth.zen_api_key))
+            if value is not None
+        },
         litellm_params={},
-        api_key=api_key,
-        api_base=api_base,
+        api_key=deployment_auth.api_key,
+        api_base=deployment_auth.api_base,
     )
 
     is_streaming_request: Final = request.method == "POST" and bool(request_body.get("stream"))

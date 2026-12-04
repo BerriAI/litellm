@@ -1,5 +1,5 @@
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from operator import itemgetter
 from typing import TYPE_CHECKING, Final, TypeAlias
@@ -18,6 +18,9 @@ if TYPE_CHECKING:
     from httpx import URL
 
 
+EffectiveParams: TypeAlias = Callable[[Mapping[str, object]], Mapping[str, object]]
+
+
 @dataclass(frozen=True, slots=True)
 class WatsonxSelector:
     model_id: object
@@ -27,7 +30,7 @@ class WatsonxSelector:
 
 @dataclass(frozen=True, slots=True)
 class NoWatsonxPassThroughDeployment:
-    pass
+    selector: WatsonxSelector
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,6 +43,14 @@ class MatchedWatsonxPassThroughDeployment:
     deployment: DeploymentTypedDict
 
 
+@dataclass(frozen=True, slots=True)
+class WatsonxPassThroughAuth:
+    api_key: str | None
+    api_base: str | None
+    token: str | None
+    zen_api_key: str | None
+
+
 WatsonxPassThroughSelection: TypeAlias = (
     NoWatsonxPassThroughDeployment | NoMatchingWatsonxPassThroughDeployment | MatchedWatsonxPassThroughDeployment
 )
@@ -48,6 +59,7 @@ _UNSCOPED: Final = 1
 _EXACT_MODEL: Final = 0
 _WILDCARD_MODEL: Final = 1
 _WILDCARDS: Final = PatternMatchRouter()
+_DEPLOYMENT_CALL: Final = re.compile(r"^ml/v1/deployments/([^/]+)/.")
 
 
 def _str_field(values: Mapping[str, object], key: str) -> str | None:
@@ -68,10 +80,13 @@ def _pass_through_upstream_model(litellm_params: Mapping[str, object]) -> str | 
     return upstream_model if provider == LlmProviders.WATSONX.value else None
 
 
-def _scope_rank(litellm_params: Mapping[str, object], selector: WatsonxSelector) -> int | None:
+def _scope_rank(
+    litellm_params: Mapping[str, object], selector: WatsonxSelector, effective_params: EffectiveParams
+) -> int | None:
+    effective: Final = effective_params(litellm_params)
     scope: Final = (
-        _str_field(litellm_params, "project_id") or _str_field(litellm_params, "watsonx_project"),
-        _str_field(litellm_params, "space_id"),
+        _str_field(effective, "project_id") or _str_field(effective, "watsonx_project"),
+        _str_field(effective, "space_id"),
     )
     wanted: Final = (selector.project_id, selector.space_id)
     if scope == (None, None):
@@ -98,12 +113,10 @@ def _owner_team_id(deployment: Mapping[str, object]) -> object:
 
 
 def _match_rank(
-    deployment: DeploymentTypedDict, upstream_model: str, selector: WatsonxSelector, team_id: str | None
+    deployment: DeploymentTypedDict, upstream_model: str, selector: WatsonxSelector, effective_params: EffectiveParams
 ) -> tuple[int, int] | None:
-    if not team_may_use_deployment(_owner_team_id(deployment), team_id):
-        return None
     model_rank: Final = _model_rank(upstream_model, selector.model_id)
-    scope_rank: Final = _scope_rank(deployment["litellm_params"], selector)
+    scope_rank: Final = _scope_rank(deployment["litellm_params"], selector, effective_params)
     if model_rank is None or scope_rank is None:
         return None
     return scope_rank, model_rank
@@ -115,46 +128,60 @@ def _has_malformed_value(selector: WatsonxSelector) -> bool:
     )
 
 
+def _requested_model(request_fields: Mapping[str, object], endpoint: str) -> object:
+    deployment_call: Final = _DEPLOYMENT_CALL.match(endpoint.lstrip("/"))
+    named: Final = (
+        request_fields.get("model_id"),
+        request_fields.get("model"),
+        None if deployment_call is None else f"deployment/{deployment_call.group(1)}",
+    )
+    return next((value for value in named if value is not None), None)
+
+
+def _selector(request_body: Mapping[str, object], query_params: Mapping[str, object], endpoint: str) -> WatsonxSelector:
+    request_fields: Final = {**query_params, **request_body}
+    return WatsonxSelector(
+        model_id=_requested_model(request_fields, endpoint),
+        project_id=request_fields.get("project_id"),
+        space_id=request_fields.get("space_id"),
+    )
+
+
 def select_watsonx_pass_through_deployment(
     deployments: Iterable[DeploymentTypedDict] | None,
     request_body: Mapping[str, object],
     query_params: Mapping[str, object],
+    endpoint: str,
     team_id: str | None,
+    effective_params: EffectiveParams,
 ) -> WatsonxPassThroughSelection:
-    flagged: Final = tuple(
+    selector: Final = _selector(request_body, query_params, endpoint)
+    usable: Final = tuple(
         (deployment, upstream_model)
         for deployment in deployments or ()
         if (upstream_model := _pass_through_upstream_model(deployment["litellm_params"])) is not None
+        and team_may_use_deployment(_owner_team_id(deployment), team_id)
     )
-    if not flagged:
-        return NoWatsonxPassThroughDeployment()
-    request_fields: Final = {**query_params, **request_body}
-    selector: Final = WatsonxSelector(
-        model_id=request_fields.get("model_id"),
-        project_id=request_fields.get("project_id"),
-        space_id=request_fields.get("space_id"),
-    )
+    if not usable:
+        return NoWatsonxPassThroughDeployment(selector=selector)
     if _has_malformed_value(selector):
         return NoMatchingWatsonxPassThroughDeployment(selector=selector)
     ranked: Final = tuple(
         (rank, deployment)
-        for deployment, upstream_model in flagged
-        if (rank := _match_rank(deployment, upstream_model, selector, team_id)) is not None
+        for deployment, upstream_model in usable
+        if (rank := _match_rank(deployment, upstream_model, selector, effective_params)) is not None
     )
     if not ranked:
         return NoMatchingWatsonxPassThroughDeployment(selector=selector)
     return MatchedWatsonxPassThroughDeployment(deployment=min(ranked, key=itemgetter(0))[1])
 
 
-def watsonx_pass_through_model_group(
-    deployments: Iterable[DeploymentTypedDict] | None,
-    request_body: Mapping[str, object],
-    query_params: Mapping[str, object],
-    team_id: str | None,
-) -> str | None:
-    match select_watsonx_pass_through_deployment(deployments, request_body, query_params, team_id):
+def watsonx_pass_through_model_group(selection: WatsonxPassThroughSelection) -> str | None:
+    match selection:
         case MatchedWatsonxPassThroughDeployment(deployment=matched):
             return matched["model_name"]
+        case NoWatsonxPassThroughDeployment(selector=WatsonxSelector(model_id=str() as requested)) if requested:
+            return f"{LlmProviders.WATSONX.value}/{requested}"
         case NoWatsonxPassThroughDeployment() | NoMatchingWatsonxPassThroughDeployment():
             return None
 

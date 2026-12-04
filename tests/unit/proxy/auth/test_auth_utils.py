@@ -2197,6 +2197,71 @@ def test_get_model_from_request_watsonx_routes_resolve_the_deployment_the_handle
     )
 
 
+def _flagged_watsonx(model_name: str, model: str, **model_info: str) -> dict:
+    return {
+        "model_name": model_name,
+        "litellm_params": {"model": model, "api_key": "k", "use_in_pass_through": True},
+        "model_info": model_info,
+    }
+
+
+@pytest.mark.parametrize(
+    ("model_list", "request_data", "team_id", "expected"),
+    [
+        pytest.param([], {"model_id": "ibm/granite-4-h-small"}, None, "watsonx/ibm/granite-4-h-small", id="no-flagged"),
+        pytest.param(
+            [_flagged_watsonx("wx-team", "watsonx/ibm/granite-4-h-small", team_id="team-t")],
+            {"model_id": "ibm/granite-4-h-small", "project_id": "project-a"},
+            "team-other",
+            "watsonx/ibm/granite-4-h-small",
+            id="only-another-teams-deployment",
+        ),
+        pytest.param([], {"project_id": "project-a"}, None, None, id="catalog-call-names-no-model"),
+    ],
+)
+def test_get_model_from_request_watsonx_env_fallback_names_the_requested_model(
+    model_list, request_data, team_id, expected
+):
+    from litellm.router import Router
+
+    assert (
+        get_model_from_request(
+            request_data=request_data,
+            route="/watsonx/ml/v1/text/generation",
+            llm_router=Router(model_list=model_list),
+            team_id=team_id,
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("request_data", "route", "expected"),
+    [
+        pytest.param({"model": "whisper-large-v3-turbo"}, "/watsonx/ml/v1/audio/transcriptions", "wx-whisper", id="form"),
+        pytest.param({"input": "hi"}, "/watsonx/ml/v1/deployments/dep-b/text/generation", "wx-dep-b", id="path"),
+        pytest.param(
+            {"model_id": "ibm/granite-4-h-small", "model": "whisper-large-v3-turbo"},
+            "/watsonx/ml/v1/text/generation",
+            "wx-granite",
+            id="model-id-first",
+        ),
+    ],
+)
+def test_get_model_from_request_watsonx_reads_the_model_field_and_the_deployment_path(request_data, route, expected):
+    from litellm.router import Router
+
+    llm_router = Router(
+        model_list=[
+            _flagged_watsonx("wx-granite", "watsonx/ibm/granite-4-h-small"),
+            _flagged_watsonx("wx-whisper", "watsonx/whisper-large-v3-turbo"),
+            _flagged_watsonx("wx-dep-b", "watsonx/deployment/dep-b"),
+        ]
+    )
+
+    assert get_model_from_request(request_data=request_data, route=route, llm_router=llm_router) == expected
+
+
 @pytest.mark.parametrize(
     ("route", "selector", "authorized_as"),
     [

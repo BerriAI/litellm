@@ -16,6 +16,7 @@ from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.llms.watsonx.passthrough.transformation import (
+    WatsonxPassThroughAuth,
     WatsonxPassThroughSelection,
     select_watsonx_pass_through_deployment,
 )
@@ -29,6 +30,7 @@ from litellm.types.llms.vertex_ai import VERTEX_CREDENTIALS_TYPES
 from litellm.types.passthrough_endpoints.vertex_ai import VertexPassThroughCredentials
 from litellm.types.router import DeploymentTypedDict, LiteLLMParamsTypedDict
 from litellm.types.utils import DEPLOYMENT_SCOPED_PRICING_FIELDS, CustomPricingLiteLLMParams
+from litellm.utils import with_named_credential
 
 if TYPE_CHECKING:
     from litellm.router import Router
@@ -82,7 +84,7 @@ def _is_under_api_base(called_url: str, api_base: str) -> bool:
     )
 
 
-def _get_str_value(values: dict[str, object] | None, key: str) -> str | None:
+def _get_str_value(values: Mapping[str, object] | None, key: str) -> str | None:
     value: Final = values.get(key) if values is not None else None
     return value if isinstance(value, str) else None
 
@@ -176,17 +178,35 @@ class PassthroughEndpointRouter:
         )
 
     def select_watsonx_deployment(
-        self, request_body: Mapping[str, object], query_params: Mapping[str, object], team_id: str | None
+        self, request_body: Mapping[str, object], query_params: Mapping[str, object], endpoint: str, team_id: str | None
     ) -> WatsonxPassThroughSelection:
         llm_router: Final = self.llm_router_getter()
         return select_watsonx_pass_through_deployment(
-            llm_router.registry().deployments() if llm_router is not None else None, request_body, query_params, team_id
+            llm_router.registry().deployments() if llm_router is not None else None,
+            request_body,
+            query_params,
+            endpoint,
+            team_id,
+            with_named_credential,
         )
 
-    @classmethod
-    def get_deployment_pass_through_credentials(cls, deployment: DeploymentTypedDict) -> tuple[str | None, str | None]:
-        api_key, api_base = cls._get_deployment_api_key_and_base(deployment["litellm_params"])
-        return _resolve_oidc_reference(api_key), api_base
+    @staticmethod
+    def get_watsonx_deployment_auth(deployment: DeploymentTypedDict) -> WatsonxPassThroughAuth:
+        litellm_params: Final = _str_keyed(deployment["litellm_params"])
+        credential_name: Final = litellm_params.get("litellm_credential_name")
+        credential_values: Final = (
+            CredentialAccessor.get_credential_values(credential_name) if isinstance(credential_name, str) else None
+        )
+        api_key, api_base, token, zen_api_key = (
+            _get_str_value(credential_values, field) or _get_str_value(litellm_params, field)
+            for field in ("api_key", "api_base", "token", "zen_api_key")
+        )
+        return WatsonxPassThroughAuth(
+            api_key=_resolve_oidc_reference(api_key),
+            api_base=api_base,
+            token=_resolve_oidc_reference(token),
+            zen_api_key=_resolve_oidc_reference(zen_api_key),
+        )
 
     def has_credentials(self, custom_llm_provider: str) -> bool:
         if (
