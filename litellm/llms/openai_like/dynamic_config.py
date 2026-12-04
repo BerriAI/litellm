@@ -30,6 +30,19 @@ if TYPE_CHECKING:
 
 _PARAM_NAMES_ADAPTER: Final[TypeAdapter[tuple[str, ...]]] = TypeAdapter(tuple[str, ...])
 _PAYLOAD_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+_ITEMS_ADAPTER: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
+
+
+def _as_items(value: object) -> tuple[object, ...] | None:
+    try:
+        return _ITEMS_ADAPTER.validate_python(value)
+    except ValidationError:
+        return None
+
+
+def _is_accepted(value: object, accepted: tuple[AcceptedValue, ...]) -> bool:
+    items: Final = _as_items(value)
+    return value in accepted if items is None else all(item in accepted for item in items)
 
 
 def _values_outside_accepted(
@@ -39,7 +52,7 @@ def _values_outside_accepted(
         {
             param: value
             for param, value in params.items()
-            if param in accepted_values and value not in accepted_values[param]
+            if param in accepted_values and not _is_accepted(value, accepted_values[param])
         }
     )
 
@@ -146,6 +159,8 @@ def _with_model_api_path(api_base: str, api_path: str | None) -> str:
     if api_path is None:
         return api_base
     base: Final = api_base.rstrip("/")
+    if base.endswith("/chat/completions"):
+        return base.removesuffix("/chat/completions")
     if urlsplit(base).path.endswith(f"/{api_path.lstrip('/')}"):
         return base
     return join_api_base(base, api_path)
