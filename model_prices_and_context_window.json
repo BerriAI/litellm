@@ -34842,7 +34842,7 @@
         "mode": "chat",
         "output_cost_per_reasoning_token": 9e-06,
         "output_cost_per_token": 9e-06,
-        "output_cost_per_video_token": 1.75e-05,
+        "output_cost_per_video_token": 1.2e-05,
         "rpm": 2000,
         "source": "https://ai.google.dev/gemini-api/docs/deprecations",
         "supported_endpoints": [
@@ -73577,7 +73577,7 @@
         "mode": "chat",
         "output_cost_per_reasoning_token": 9e-06,
         "output_cost_per_token": 9e-06,
-        "output_cost_per_video_token": 1.75e-05,
+        "output_cost_per_video_token": 1.2e-05,
         "rpm": 2000,
         "source": "https://ai.google.dev/gemini-api/docs/models/gemini-omni-flash",
         "successor_model": "gemini/gemini-omni-1.2-flash",
