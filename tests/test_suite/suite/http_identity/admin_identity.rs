@@ -820,6 +820,7 @@ impl AdminRig {
             .merge(super::admin_collab_resources::routes(
                 &base,
                 snapshot.clone(),
+                Arc::clone(&authenticator) as Arc<dyn litellm_app::auth::OwnerSeats>,
                 admin_auth.clone(),
                 public_edge.clone(),
             ))
