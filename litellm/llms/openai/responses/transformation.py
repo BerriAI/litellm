@@ -42,6 +42,7 @@ from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils i
 )
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
+from litellm.llms.azure_ai.common_utils import is_azure_openai_host
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, RelayOnlyBodyLLMException
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.llms.openai.chat.gpt_reasoning_transformation import (
@@ -74,7 +75,7 @@ from litellm.types.utils import LlmProviders
 from litellm.types.workload_identity import OPENAI_WIF_KWARGS_KEYS
 from litellm.utils import declares_system_first
 
-from ..common_utils import OpenAIError, without_cache_control
+from ..common_utils import OpenAIError, is_openai_backed_api_base, without_cache_control
 from ..workload_identity import get_workload_identity_bearer_token, resolve_openai_workload_identity_config
 
 OPENAI_RESPONSES_API_MIN_MAX_OUTPUT_TOKENS: Final = 16
@@ -477,7 +478,7 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
 
     @staticmethod
     def supports_reasoning_param(model: str) -> bool:
-        from litellm.utils import get_model_info_helper
+        from litellm.utils import catalog_with_runtime_registrations, get_model_info_helper
 
         try:
             info: Final = get_model_info_helper(
@@ -488,7 +489,12 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
         declared: Final = info.get("supports_reasoning")
         if declared is not None:
             return declared
-        return info["key"] in _bundled_openai_reasoning_models()
+        if info["key"] in _bundled_openai_reasoning_models():
+            return True
+        # A Router writes a cost map row for every deployment, so an unlisted custom model resolves here with a
+        # row that says nothing about reasoning. Only a row the catalog or register_model wrote means the model
+        # is known not to reason. A row from the Router alone is still an unknown model, so it is not refused.
+        return info["key"] not in catalog_with_runtime_registrations()
 
     @staticmethod
     def _is_known_non_reasoning_model(model: str) -> bool:
@@ -1343,6 +1349,12 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
             except Exception as e:
                 verbose_logger.debug("Error getting model info in OpenAIResponsesAPIConfig: %s", e)
         return False
+
+    def starts_background_runs(self, model: str, api_base: str | None) -> bool:
+        served_from: Final = (
+            self.get_complete_url(api_base, {}) if self.custom_llm_provider is LlmProviders.OPENAI else api_base
+        )
+        return served_from is not None and (is_openai_backed_api_base(served_from) or is_azure_openai_host(served_from))
 
     def supports_native_websocket(self) -> bool:
         """OpenAI supports native WebSocket for Responses API"""

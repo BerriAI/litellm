@@ -10,7 +10,10 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use litellm_config::GeneralSettings;
-use litellm_gateway_auth_core::{Allowlists, RequestDenial, check_request, client_address::Origin};
+use litellm_gateway_auth_core::{
+    Allowlists, RequestDenial, check_request,
+    client_address::{Origin, peer_address},
+};
 use serde_json::json;
 
 const FORWARDED_FOR: &str = "x-forwarded-for";
@@ -31,18 +34,18 @@ impl Settings {
 }
 
 /// `pre_db_read_auth_checks`' address and route checks, which Python's authentication runs, so
-/// `middleware::allowlisted` puts this outside the native routes' `authenticate` and on no other
+/// `middleware::allowlisted` puts this outside the Rust routes' `authenticate` and on no other
 /// route. A preflight never reaches it, since CORS answers one first. The route is the path the
 /// router matched, with `root_path` taken off as Python's `get_request_route` takes it off. Python
 /// matches on the percent-decoded path and axum on the path as sent, so a path that spells a
-/// native route with an escape never reaches this. The body is the OpenAI one the proxy's auth
+/// Rust route with an escape never reaches this. The body is the OpenAI one the proxy's auth
 /// error handler writes, on every route.
 pub(super) async fn refuse_unlisted(
     State(allowlists): State<Arc<Allowlists>>,
     request: Request,
     next: Next,
 ) -> Response {
-    match checked(
+    match check_allowlists(
         &allowlists,
         request.uri().path(),
         request.headers(),
@@ -63,7 +66,7 @@ pub(super) async fn refuse_unlisted(
 }
 
 /// `admit` asks the same question first, so a request this refuses is never read further.
-pub(crate) fn checked(
+pub(crate) fn check_allowlists(
     allowlists: &Allowlists,
     route: &str,
     headers: &HeaderMap,
@@ -85,17 +88,6 @@ pub(crate) fn checked(
     check_request(route, origin, allowlists)
 }
 
-/// The peer as Python's `_restore_peer` writes it: the address alone, and an IPv6 one with its
-/// numeric scope.
-fn peer_address(peer: SocketAddr) -> String {
-    match peer {
-        SocketAddr::V6(peer) if peer.scope_id() != 0 => {
-            format!("{}%{}", peer.ip(), peer.scope_id())
-        }
-        _ => peer.ip().to_string(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use axum::{Router, body::Body, middleware::from_fn_with_state, routing::post};
@@ -105,7 +97,7 @@ mod tests {
 
     use super::*;
 
-    async fn answered(
+    async fn status_for(
         yaml: &str,
         path: &str,
         peer: &str,
@@ -220,6 +212,6 @@ mod tests {
         #[case] forwarded_for: Option<&[u8]>,
         #[case] expected: (StatusCode, serde_json::Value),
     ) {
-        assert_eq!(answered(yaml, path, peer, forwarded_for).await, expected);
+        assert_eq!(status_for(yaml, path, peer, forwarded_for).await, expected);
     }
 }

@@ -70,6 +70,7 @@ from litellm.cost_calculator import (
     BaseTokenUsageProcessor,
     RealtimeAPITokenUsageProcessor,
     ResponsesWebSocketTokenUsageProcessor,
+    bedrock_arn_without_rates,
     billed_flat_cost,
     declared_cost_map_pricing,
     get_response_cost_from_hidden_params,
@@ -116,6 +117,7 @@ from litellm.integrations.sqs import SQSLogger
 from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.add_retry_fallback_headers import get_hidden_params_dict
 from litellm.litellm_core_utils.agentic_followup_failure import ServedRound
+from litellm.litellm_core_utils.aws_partition import strip_to_bedrock_arn
 from litellm.litellm_core_utils.batch_utils import (
     POLLED_BATCH_COST_IS_FINAL_KWARG,
     POLLED_BATCH_ID_KWARG,
@@ -137,6 +139,7 @@ from litellm.litellm_core_utils.core_helpers import (
     has_attributes,
     is_expected_client_error,
     native_messages_reported_cost,
+    prompt_management_callback_names,
     provider_reported_usage_cost,
     proxy_stamped_kubernetes_pod_routing,
     proxy_stamped_used_client_oauth_token,
@@ -177,8 +180,10 @@ from litellm.litellm_core_utils.llm_cost_calc.usage_object_transformation import
     InteractionsUsageObjectTransformation,
 )
 from litellm.litellm_core_utils.llm_cost_calc.zero_cost_diagnostic import (
+    diagnose_unpriced_bedrock_arn,
     diagnose_zero_cost,
     is_explicitly_free_usage,
+    is_priced_zero_token_usage,
     zero_cost_warning,
 )
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import LiteLLMResponseObjectHandler
@@ -347,6 +352,7 @@ if TYPE_CHECKING:
     from litellm.integrations.otel.model.config import ExporterSpec, OpenTelemetryV2Config
     from litellm.integrations.shadow_eval_logger import GuardrailRequestSnapshot
     from litellm.litellm_core_utils.llm_cost_calc.utils import BilledTokenRates
+    from litellm.llms.anthropic.chat.transformation import AnthropicConfig
     from litellm.llms.base_llm.passthrough.transformation import PassthroughStreamCollector
     from litellm.proxy.hooks.autorouter_baseline_cache import BaselineCacheContext, CapturedBaselineObservation
     from litellm.proxy.hooks.search_free_tier import SearchAllowanceAllocation
@@ -1104,6 +1110,7 @@ class Logging(LiteLLMLoggingBaseClass):
     streamed_anthropic_message_id: str | None = None
     served_agentic_follow_up: bool = False
     bridged_model_response: ModelResponse | None = None
+    _native_messages_logging_override: "tuple[Response, AnthropicConfig] | None" = None
     classifier_input: Mapping[str, JsonValue] | None = None
     baseline_cache_context: "BaselineCacheContext | None" = None
     baseline_observation: "CapturedBaselineObservation | None" = None
@@ -1679,13 +1686,12 @@ class Logging(LiteLLMLoggingBaseClass):
                 "start_time": self.start_time,
                 "stream": self.stream,
                 "user": user,
-                "call_type": str(self.call_type),
                 "litellm_call_id": self.litellm_call_id,
                 "completion_start_time": self.completion_start_time,
                 "standard_callback_dynamic_params": self.standard_callback_dynamic_params,
-                **_without_logging_owned_billing_fields(
-                    {**_LITELLM_PARAMS.validate_python(optional_params), **additional_params}
-                ),
+                **_without_logging_owned_billing_fields(_LITELLM_PARAMS.validate_python(optional_params)),
+                "call_type": str(self.call_type),
+                **_without_logging_owned_billing_fields(additional_params),
             }
         )
         self._copy_logged_provider_to_litellm_params(logged_provider)
@@ -1805,14 +1811,15 @@ class Logging(LiteLLMLoggingBaseClass):
             **additional_params,
         )
 
-    def update_messages(self, messages: list[AllMessageValues]):
+    def update_messages(self, messages: str | Sequence[object]):
         """
         Update the logged value of the messages in the model_call_details
 
         Allows pre-call hooks to update the messages before the call is made
         """
-        self.messages = messages
-        self.model_call_details["messages"] = messages
+        logged: Final = [{"role": "user", "content": messages}] if isinstance(messages, str) else messages
+        self.messages = logged
+        self.model_call_details["messages"] = logged
 
     def should_run_prompt_management_hooks(
         self,
@@ -2096,7 +2103,7 @@ class Logging(LiteLLMLoggingBaseClass):
     ) -> CustomLogger | None:
         # First check if model starts with a known custom logger compatible callback
         # This takes precedence for backward compatibility
-        for callback_name in litellm._known_custom_logger_compatible_callbacks:
+        for callback_name in prompt_management_callback_names(litellm._known_custom_logger_compatible_callbacks):
             if model.startswith(callback_name):
                 custom_logger = _init_custom_logger_compatible_class(
                     logging_integration=callback_name,
@@ -3069,10 +3076,16 @@ class Logging(LiteLLMLoggingBaseClass):
             ),
             litellm_logging_obj=self,
         )
-        if pricing is None:
-            return None
-        diagnostic: Final = diagnose_zero_cost(
-            usage=usage, pricing_model=pricing[0], pricing_entry=pricing[1], calculation_failed=calculation_failed
+        diagnostic: Final = (
+            None
+            if pricing is None
+            else diagnose_zero_cost(
+                usage=usage, pricing_model=pricing[0], pricing_entry=pricing[1], calculation_failed=calculation_failed
+            )
+        ) or diagnose_unpriced_bedrock_arn(
+            usage,
+            self._per_call_pricing(self.custom_pricing_for(result)) or ({} if pricing is None else pricing[1]),
+            self._unpriced_bedrock_arn(model),
         )
         if diagnostic is None:
             return None
@@ -3085,18 +3098,38 @@ class Logging(LiteLLMLoggingBaseClass):
             usage=usage,
         )
 
+    def _unpriced_bedrock_arn(self, model: str) -> str | None:
+        optional_params: Final = object_mapping(getattr(self, "optional_params", None)) or {}
+        arn_source: Final = next(
+            (
+                candidate
+                for candidate in (model, optional_params.get("model_id"))
+                if isinstance(candidate, str) and bedrock_arn_without_rates(candidate)
+            ),
+            None,
+        )
+        return None if arn_source is None else strip_to_bedrock_arn(arn_source)
+
     def is_usage_explicitly_free(self, result: object) -> bool:
+        return self._usage_matches_pricing(result, is_explicitly_free_usage, self.model)
+
+    def prices_zero_token_usage(self, result: object) -> bool:
+        model: Final = self.routed_deployment_model() or self.model
+        return self._usage_matches_pricing(result, is_priced_zero_token_usage, model)
+
+    def _usage_matches_pricing(
+        self, result: object, matches: Callable[[Usage, Mapping[str, object]], bool], model: str | None
+    ) -> bool:
         usage: Final = get_usage_object(completion_response=result)
         if usage is None or self.model_call_details.get("response_cost_failure_debug_information") is not None:
             return False
         custom_pricing: Final = self.custom_pricing_for(result)
-        if custom_pricing and self.custom_model_info is not None:
-            return is_explicitly_free_usage(usage, self.custom_model_info)
-        if custom_pricing and self.custom_cost_per_token is not None:
-            return is_explicitly_free_usage(usage, self.custom_cost_per_token)
+        per_call_pricing: Final = self._per_call_pricing(custom_pricing)
+        if per_call_pricing is not None:
+            return matches(usage, per_call_pricing)
         custom_llm_provider: Final = self.model_call_details.get("custom_llm_provider")
         pricing: Final = pricing_entry_for_cost_calc(
-            model=self.model,
+            model=model,
             completion_response=result,
             custom_llm_provider=self.get_router_pricing_provider() or custom_llm_provider,
             custom_pricing=custom_pricing,
@@ -3105,13 +3138,13 @@ class Logging(LiteLLMLoggingBaseClass):
             region_name=_resolve_mantle_region_for_cost(
                 custom_llm_provider=custom_llm_provider,
                 litellm_params=self.model_call_details.get("litellm_params"),
-                model=self.model,
+                model=model,
             ),
             litellm_logging_obj=self,
         )
         if pricing is None:
             return False
-        return is_explicitly_free_usage(usage, pricing[1])
+        return matches(usage, pricing[1])
 
     def spilled_over_ptu_for(self, result: object) -> bool:
         result_hidden_params: Final = getattr(result, HIDDEN_PARAMS_ATTR, None) or MappingProxyType({})
@@ -3129,6 +3162,11 @@ class Logging(LiteLLMLoggingBaseClass):
     def set_per_call_pricing(self, custom_model_info: ModelInfo | None) -> None:
         """Price this call from its own full price entry instead of ``litellm.model_cost``."""
         self.custom_model_info = custom_model_info
+
+    def _per_call_pricing(self, custom_pricing: bool) -> Mapping[str, object] | None:
+        if not custom_pricing:
+            return None
+        return self.custom_model_info if self.custom_model_info is not None else self.custom_cost_per_token
 
     def custom_pricing_for(self, result: object) -> bool:
         if self.spilled_over_ptu_for(result):
@@ -6656,7 +6694,13 @@ class Logging(LiteLLMLoggingBaseClass):
         streamed_message_id: Final = self.streamed_anthropic_message_id
         if streamed_message_id is None:
             return logged
-        return logged.model_copy(update={"id": streamed_message_id})
+        keyed: Final = logged.model_copy(update={"id": streamed_message_id})
+        if logged.id != streamed_message_id:
+            set_hidden_params(keyed, {**(get_hidden_params(logged) or {}), "provider_response_id": logged.id})
+        return keyed
+
+    def record_native_messages_logging_override(self, response: Response, config: "AnthropicConfig | None") -> None:
+        self._native_messages_logging_override = None if config is None else (response, config)
 
     def _handle_anthropic_messages_response_logging(self, result: object) -> ModelResponse:
         """
@@ -6699,7 +6743,11 @@ class Logging(LiteLLMLoggingBaseClass):
             return bridged if provider_response_id is None else bridged.model_copy(update={"id": provider_response_id})
         httpx_response: Final = self.model_call_details.get("httpx_response", None)
         if httpx_response and isinstance(httpx_response, httpx.Response):
-            result = litellm.AnthropicConfig().transform_response(
+            override: Final = self._native_messages_logging_override
+            config: Final = (
+                override[1] if override is not None and override[0] is httpx_response else litellm.AnthropicConfig()
+            )
+            result = config.transform_response(
                 raw_response=httpx_response,
                 model_response=litellm.ModelResponse(id=provider_response_id),
                 model=self.model,
@@ -7312,6 +7360,18 @@ def build_custom_logger_compatible_class(
         _levo_otel_logger: Final = LevoLogger(config=otel_config, callback_name="levo")
         _in_memory_loggers.append(_levo_otel_logger)
         return _levo_otel_logger
+    elif logging_integration == "lens":
+        from litellm.integrations.lens.sdk_callback import LensLogger, build_lens_logger
+
+        for callback in _in_memory_loggers:
+            if isinstance(callback, LensLogger):
+                return callback
+        lens_logger: Final = build_lens_logger(
+            _get_custom_logger_settings_from_proxy_server(callback_name=logging_integration),  # pyright: ignore[reportUnknownArgumentType]  # legacy config reader leaves dict parameters untyped
+        )
+        if lens_logger is not None:
+            _in_memory_loggers.append(lens_logger)
+        return lens_logger
     elif logging_integration == "otel":
         # Gate the new typed V2 adapter behind LITELLM_OTEL_V2. When off,
         # the legacy 3,227-line god-class is used unchanged. The two are
@@ -8051,6 +8111,12 @@ def get_custom_logger_compatible_class(
         elif logging_integration == "langfuse":
             for callback in _in_memory_loggers:
                 if isinstance(callback, LangfusePromptManagement):
+                    return callback
+        elif logging_integration == "lens":
+            from litellm.integrations.lens.sdk_callback import LensLogger
+
+            for callback in _in_memory_loggers:
+                if isinstance(callback, LensLogger):
                     return callback
         elif logging_integration == "otel":
             from litellm.integrations.opentelemetry import OpenTelemetry

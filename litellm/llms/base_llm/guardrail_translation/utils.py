@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from itertools import chain
 from typing import Final, TypeVar, cast  # noqa: TID251  # a rebuilt chat row has no typed constructor across roles
 
 from openai.types.responses import ResponseFunctionWebSearch
@@ -398,6 +399,22 @@ def anthropic_tool_names(tool: object) -> tuple[str, ...]:
     function: Final = _dict_or_none(fields.get("function")) if fields.get("type") == "function" else None
     function_name: Final = function.get("name") if function is not None else None
     return tuple(name for name in (fields.get("name"), function_name) if isinstance(name, str) and name)
+
+
+def _inline_tool_definition(block: object) -> object | None:
+    fields: Final = _dict_or_none(block)
+    if fields is None or fields.get("type") != "tool_addition":
+        return None
+    tool: Final = _dict_or_none(fields.get("tool"))
+    if tool is None or tool.get("type") != "tool_definition":
+        return None
+    return tool.get("definition")
+
+
+def anthropic_inline_tool_definitions(data: object) -> tuple[object, ...]:
+    """Tools defined by value in ``tool_addition`` blocks, callable like ``tools[]`` entries."""
+    blocks: Final = chain.from_iterable(list_field(message, "content") for message in list_field(data, "messages"))
+    return tuple(definition for definition in map(_inline_tool_definition, blocks) if definition is not None)
 
 
 def anthropic_mcp_server_name(server: object) -> str | None:

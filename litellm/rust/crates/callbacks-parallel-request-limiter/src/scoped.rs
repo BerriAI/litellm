@@ -86,7 +86,7 @@ pub struct Scoped {
     pub outcome: Outcome,
 }
 
-fn failed(what: &str, error: impl std::fmt::Display) -> CallbackError {
+fn decode_error(what: &str, error: impl std::fmt::Display) -> CallbackError {
     CallbackError::Failed(format!("the scoped limiter {what} do not decode: {error}"))
 }
 
@@ -166,7 +166,7 @@ impl ParallelRequestLimiter {
                 let message = error.to_string();
                 match python_int_error(&message) {
                     Some((exception, raised)) => Ok(Err(refusal::python_error(exception, raised))),
-                    None => Err(failed("descriptors", message)),
+                    None => Err(decode_error("descriptors", message)),
                 }
             }
         }
@@ -174,7 +174,7 @@ impl ParallelRequestLimiter {
 
     /// Build an entry point's descriptors and run its action on the shared engine. An empty set
     /// is never sent to the engine: it admits.
-    pub async fn scoped(
+    pub async fn run_scoped(
         &self,
         inputs: ScopedInputs,
         state: Option<&LimiterState>,
@@ -239,7 +239,7 @@ impl ParallelRequestLimiter {
                 self.engine()
                     .reserve_io_tokens(&descriptors, input_tokens, output_tokens, ctx)
                     .await
-                    .map(|(response, _, _)| response),
+                    .map(|reserved| reserved.response),
             ),
             Action::SettleIo {
                 input_tokens,
@@ -298,21 +298,32 @@ mod tests {
     }
 
     #[rstest]
-    fn a_socket_turn_that_charges_project_io_keeps_its_project_windows_but_not_ptu() {
+    #[case::responses_turn_checks_the_ptu_share(false, vec![
+        json!({"key": "model_per_team_ptu", "value": "t:m",
+            "rate_limit": {"tokens_per_unit": 6, "window_size": 60}}),
+    ])]
+    #[case::realtime_turn_checks_input_and_output_windows(true, vec![
+        json!({"key": "model_per_project_itpm", "value": "p:m",
+            "rate_limit": {"tokens_per_unit": 9, "window_size": 60}}),
+        json!({"key": "model_per_project_otpm", "value": "p:m",
+            "rate_limit": {"tokens_per_unit": 4, "window_size": 60}}),
+        json!({"key": "model_per_key_itpm", "value": "k:m",
+            "rate_limit": {"tokens_per_unit": 8, "window_size": 60}}),
+        json!({"key": "model_per_team_otpm", "value": "t:m",
+            "rate_limit": {"tokens_per_unit": 3, "window_size": 60}}),
+    ])]
+    fn a_socket_turn_checks_the_ptu_share_or_input_and_output_windows_by_which_its_turns_charge(
+        #[case] project_io: bool,
+        #[case] checked: Vec<Value>,
+    ) {
         let built = vec![
             descriptor("model_per_project_itpm", "p:m", json!(null), json!(9)),
             descriptor("model_per_project_otpm", "p:m", json!(null), json!(4)),
+            descriptor("model_per_key_itpm", "k:m", json!(null), json!(8)),
+            descriptor("model_per_team_otpm", "t:m", json!(null), json!(3)),
             descriptor("model_per_team_ptu", "t:m", json!(null), json!(6)),
         ];
-        assert_eq!(
-            socket_turn_tpm_windows(built, &[], true),
-            vec![
-                json!({"key": "model_per_project_itpm", "value": "p:m",
-                    "rate_limit": {"tokens_per_unit": 9, "window_size": 60}}),
-                json!({"key": "model_per_project_otpm", "value": "p:m",
-                    "rate_limit": {"tokens_per_unit": 4, "window_size": 60}}),
-            ]
-        );
+        assert_eq!(socket_turn_tpm_windows(built, &[], project_io), checked);
     }
 
     #[rstest]

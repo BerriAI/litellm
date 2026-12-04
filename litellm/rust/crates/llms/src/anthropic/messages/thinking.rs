@@ -191,7 +191,11 @@ fn fit_budget_to_python_number(
 }
 
 fn known_thinking(request: &MessagesRequest) -> Option<&ThinkingConfig> {
-    request.params.thinking.as_ref().and_then(Recognized::known)
+    request
+        .params
+        .thinking
+        .as_ref()
+        .and_then(Recognized::as_known)
 }
 
 fn known_effort(request: &MessagesRequest) -> Option<&Recognized<EffortLevel>> {
@@ -199,7 +203,7 @@ fn known_effort(request: &MessagesRequest) -> Option<&Recognized<EffortLevel>> {
         .params
         .output_config
         .as_ref()
-        .and_then(Recognized::known)
+        .and_then(Recognized::as_known)
         .and_then(|config| config.effort.as_ref())
         .filter(|effort| !matches!(effort, Recognized::Unrecognized(Value::Null)))
 }
@@ -279,6 +283,30 @@ fn translate_reasoning_effort(
         output_effort(effort),
         budget_for_effort(&context.budgets, effort),
     ) else {
+        if context.capabilities.thinking_always_on
+            && context.capabilities.supports_between_tools_thinking
+        {
+            return Ok(MessagesRequest {
+                params: MessagesOptionalParams {
+                    thinking: Some(Recognized::Known(ThinkingConfig::BetweenTools(
+                        DisabledThinking::default(),
+                    ))),
+                    output_config: None,
+                    ..request.params
+                },
+                ..request
+            });
+        }
+        if context.capabilities.thinking_always_on && !context.drop_params {
+            return Err(Error::InvalidRequest(
+                crate::ErrorDetail::UnsupportedParameter {
+                    model: request.model.clone(),
+                    param: "reasoning_effort".into(),
+                    value: "none".into(),
+                    hint: "This model cannot disable thinking. ".into(),
+                },
+            ));
+        }
         return Ok(MessagesRequest {
             params: MessagesOptionalParams {
                 thinking: (context.capabilities.thinking_on_by_default
@@ -340,11 +368,22 @@ fn translate_reasoning_effort(
     })
 }
 
-fn drop_disabled_thinking(request: MessagesRequest, context: &ThinkingContext) -> MessagesRequest {
+fn map_disabled_thinking(request: MessagesRequest, context: &ThinkingContext) -> MessagesRequest {
     if !context.capabilities.thinking_always_on
         || !matches!(known_thinking(&request), Some(ThinkingConfig::Disabled(_)))
     {
         return request;
+    }
+    if context.capabilities.supports_between_tools_thinking {
+        return MessagesRequest {
+            params: MessagesOptionalParams {
+                thinking: Some(Recognized::Known(ThinkingConfig::BetweenTools(
+                    DisabledThinking::default(),
+                ))),
+                ..request.params
+            },
+            ..request
+        };
     }
     if context.warns_dropped_disabled_thinking {
         tracing::warn!(
@@ -372,13 +411,13 @@ fn numeric_budget_tokens(budget: &Recognized<u64>) -> Option<i64> {
         Value::Number(number) => number
             .as_i64()
             .or_else(|| number.as_f64().map(|float| float.trunc() as i64)),
-        Value::String(text) => python_int(text),
+        Value::String(text) => saturating_int(text),
         Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => None,
     }
 }
 
 /// Python's `int(str)`, saturating at the `i64` bounds.
-fn python_int(text: &str) -> Option<i64> {
+fn saturating_int(text: &str) -> Option<i64> {
     let value = number::int(text)?;
     Some(i64::try_from(&value).unwrap_or(if value < BigInt::from(0) {
         i64::MIN
@@ -593,7 +632,7 @@ pub fn translate_thinking(
     context: &ThinkingContext,
 ) -> Result<MessagesRequest, Error> {
     let request = translate_reasoning_effort(request, context)?;
-    let request = drop_disabled_thinking(request, context);
+    let request = map_disabled_thinking(request, context);
     let request = translate_legacy_thinking_for_adaptive_model(request, context)?;
     let request = translate_adaptive_effort_for_non_adaptive_model(request, context)?;
     Ok(drop_incompatible_temperature_for_thinking(request, context))
@@ -931,7 +970,6 @@ mod tests {
     #[rstest]
     #[case::default_thinking(true, false, Some(serde_json::json!({"type": "disabled"}))) ]
     #[case::legacy(false, false, None)]
-    #[case::always_on(true, true, None)]
     fn none_disables_only_optional_default_thinking(
         #[case] thinking_on_by_default: bool,
         #[case] thinking_always_on: bool,
@@ -952,6 +990,63 @@ mod tests {
                 serde_json::json!({"max_tokens": 1024, "reasoning_effort": "none"})
             ),
             Ok(request(expected))
+        );
+    }
+
+    #[rstest]
+    #[case::reject(false)]
+    #[case::drop(true)]
+    fn always_on_none_requires_drop_params(#[case] drop_params: bool) {
+        let context = ThinkingContext {
+            drop_params,
+            capabilities: MessagesModelCapabilities {
+                thinking_always_on: true,
+                thinking_on_by_default: true,
+                ..opus_4_7()
+            },
+            ..ThinkingContext::default()
+        };
+        let result = translate_thinking(
+            request(serde_json::json!({"max_tokens": 1024, "reasoning_effort": "none"})),
+            &context,
+        );
+        if drop_params {
+            assert_eq!(result, Ok(request(serde_json::json!({"max_tokens": 1024}))));
+        } else {
+            assert!(matches!(
+                result,
+                Err(Error::InvalidRequest(
+                    crate::ErrorDetail::UnsupportedParameter { .. }
+                ))
+            ));
+        }
+    }
+
+    #[rstest]
+    #[case::without_dropping(false)]
+    #[case::with_dropping(true)]
+    fn none_uses_between_tools_without_effort(#[case] drop_params: bool) {
+        let context = ThinkingContext {
+            drop_params,
+            capabilities: MessagesModelCapabilities {
+                thinking_always_on: true,
+                supports_between_tools_thinking: true,
+                ..opus_4_7()
+            },
+            ..ThinkingContext::default()
+        };
+        let result = translate_thinking(
+            request(
+                serde_json::json!({"max_tokens": 64, "reasoning_effort": "none",
+                "thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}}),
+            ),
+            &context,
+        );
+        assert_eq!(
+            result,
+            Ok(request(
+                serde_json::json!({"max_tokens": 64, "thinking": {"type": "between_tools"}})
+            ))
         );
     }
 
@@ -1045,6 +1140,11 @@ mod tests {
 
     #[rstest]
     #[case::omitted_on_always_on_model(fable_5_1(), serde_json::json!({"type": "disabled"}), None)]
+    #[case::between_tools_on_always_on_model_that_has_it(
+        MessagesModelCapabilities { supports_between_tools_thinking: true, ..fable_5_1() },
+        serde_json::json!({"type": "disabled"}),
+        Some(serde_json::json!({"type": "between_tools"}))
+    )]
     #[case::kept_on_adaptive_model(opus_4_7(), serde_json::json!({"type": "disabled"}), Some(serde_json::json!({"type": "disabled"})))]
     #[case::kept_on_budget_model(haiku_4_5(), serde_json::json!({"type": "disabled"}), Some(serde_json::json!({"type": "disabled"})))]
     #[case::adaptive_kept_on_always_on_model(
@@ -1052,7 +1152,7 @@ mod tests {
         serde_json::json!({"type": "adaptive"}),
         Some(serde_json::json!({"type": "adaptive"}))
     )]
-    fn disabled_thinking_is_omitted_only_for_always_on_models(
+    fn disabled_thinking_maps_only_on_always_on_models(
         #[case] capabilities: MessagesModelCapabilities,
         #[case] thinking: Value,
         #[case] expected_thinking: Option<Value>,
