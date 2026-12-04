@@ -266,7 +266,10 @@ def _imported_modules_the_wheel_leaves_out(excludes: tuple[str, ...]) -> tuple[s
     return tuple(
         name
         for name, module in tuple(sys.modules.items())
-        if any(_left_out_of_the_wheel(Path(where).resolve(), excludes) for where in _spec_locations(module.__spec__))
+        if any(
+            _left_out_of_the_wheel(Path(where).resolve(), excludes)
+            for where in _spec_locations(getattr(module, "__spec__", None))
+        )
     )
 
 
