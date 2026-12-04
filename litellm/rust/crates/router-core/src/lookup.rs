@@ -9,6 +9,7 @@
 
 use std::sync::Arc;
 
+use jiff::Timestamp;
 use litellm_python_compat::truthy::json_truthy as truthy;
 use serde_json::{Map, Value, json};
 
@@ -672,6 +673,7 @@ impl<'a> Lookup<'a> {
         team_id: Option<&str>,
         members: Option<&[String]>,
         requests: &[String],
+        now: Timestamp,
     ) -> Result<Vec<String>, Row> {
         if let Some(members) = members {
             let mut ids: Vec<String> = Vec::new();
@@ -692,7 +694,7 @@ impl<'a> Lookup<'a> {
                     return self.ids_of(&team_rows);
                 }
             }
-            let wildcard = self.wildcard_route(resolved, team_id, requests);
+            let wildcard = self.wildcard_route(resolved, team_id, requests, now);
             if !wildcard.is_empty() {
                 return self.ids_of(&wildcard);
             }
@@ -707,6 +709,7 @@ impl<'a> Lookup<'a> {
         model: &str,
         team_id: Option<&str>,
         requests: &[String],
+        now: Timestamp,
     ) -> Vec<Row> {
         let route = |router: &crate::host_index::PatternRouter| -> Vec<Value> {
             requests
@@ -723,13 +726,19 @@ impl<'a> Lookup<'a> {
             .map(|(_, router)| route(router))
             .unwrap_or_default();
         let proxy_wide = route(&self.host.patterns);
-        let shared_pattern = proxy_wide
+        let usable = proxy_wide
             .iter()
-            .find(|entry| {
+            .filter(|entry| {
                 let owner = entry.pointer("/model_info/team_id");
                 owner.is_none_or(|owner| owner.is_null() || owner.as_str() == team_id)
             })
-            .and_then(|entry| entry.get("model_name")?.as_str());
+            .filter_map(|entry| entry.pointer("/model_info/id").map(id_text))
+            .filter_map(|id| self.deployments.iter().find(|d| d.id == id).cloned())
+            .collect();
+        let (open, _) = crate::access::filter_reserved(usable, team_id, now);
+        let shared_pattern = open
+            .first()
+            .map(|deployment| deployment.model_name.as_str());
         let team_wins = team_owned
             .first()
             .and_then(|entry| {
@@ -838,7 +847,39 @@ mod tests {
              "model_info": {"id": "shared", "team_id": other_owner}},
         ]));
         let model = "or/google/gemini";
-        let routed = Lookup::new(&registry).wildcard_route(model, team_id, &[model.to_owned()]);
+        let routed = Lookup::new(&registry).wildcard_route(
+            model,
+            team_id,
+            &[model.to_owned()],
+            Timestamp::now(),
+        );
+        let ids: Vec<Value> = routed
+            .iter()
+            .filter_map(|row| row.wire().pointer("/pattern/model_info/id").cloned())
+            .collect();
+        assert_eq!(ids, [json!(served_by)]);
+    }
+
+    #[rstest::rstest]
+    #[case::reserved_for_another_team("U", "team")]
+    #[case::reserved_for_the_team("T", "shared")]
+    fn a_more_specific_proxy_wide_wildcard_routes_a_team_only_when_its_access_window_admits_the_team(
+        #[case] reserved_for: &str,
+        #[case] served_by: &str,
+    ) {
+        let registry = registry(json!([
+            {"model_name": "model_name_T_1", "litellm_params": {"model": "openai/*"},
+             "model_info": {"id": "team", "team_id": "T", "team_public_model_name": "or/*"}},
+            {"model_name": "or/google/*", "litellm_params": {"model": "openai/*"},
+             "model_info": {"id": "shared", "access_windows": [
+                {"start": "00:00", "end": "12:00", "timezone": "UTC", "team_ids": [reserved_for]},
+                {"start": "12:00", "end": "00:00", "timezone": "UTC", "team_ids": [reserved_for]},
+             ]}},
+        ]));
+        let model = "or/google/gemini";
+        let now = "2026-01-01T09:00:00Z".parse().unwrap();
+        let routed =
+            Lookup::new(&registry).wildcard_route(model, Some("T"), &[model.to_owned()], now);
         let ids: Vec<Value> = routed
             .iter()
             .filter_map(|row| row.wire().pointer("/pattern/model_info/id").cloned())

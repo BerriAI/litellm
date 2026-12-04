@@ -5865,6 +5865,47 @@ def test_the_more_specific_wildcard_serves_a_team_and_its_own_wins_a_tie(
     ) == ((expected_id,), frozenset({f"openai/{expected_id}"}), expected_id)
 
 
+@pytest.mark.parametrize(
+    ("reserved_for", "expected_id"),
+    [
+        pytest.param("team-b", "team", id="reserved-for-another-team"),
+        pytest.param("team-a", "shared", id="reserved-for-the-team"),
+    ],
+)
+def test_a_more_specific_proxy_wide_wildcard_serves_a_team_only_when_its_access_window_admits_the_team(
+    reserved_for: str, expected_id: str
+):
+    all_day: Final = [
+        {"start": "00:00", "end": "12:00", "timezone": "UTC", "team_ids": [reserved_for]},
+        {"start": "12:00", "end": "00:00", "timezone": "UTC", "team_ids": [reserved_for]},
+    ]
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "model_name_team-a_internal",
+                "litellm_params": {"model": "openai/team-*"},
+                "model_info": {"id": "team", "team_id": "team-a", "team_public_model_name": "or/*"},
+            },
+            {
+                "model_name": "or/google/*",
+                "litellm_params": {"model": "openai/shared-*"},
+                "model_info": {"id": "shared", "access_windows": all_day},
+            },
+        ]
+    )
+    requested: Final = "or/google/gemini"
+
+    served: Final = router.wildcard_route_deployments(requested, "team-a")
+    credential: Final = router.get_credential_deployment(model_id=requested, team_id="team-a")
+
+    assert credential is not None
+    assert (
+        tuple(Deployment.model_validate(d).model_info.id for d in served),
+        frozenset(model.partition("-")[0] for model in router.wildcard_routed_models(requested, "team-a")),
+        credential.model_info.id,
+    ) == ((expected_id,), frozenset({f"openai/{expected_id}"}), expected_id)
+
+
 def test_get_deployment_credentials_with_provider_aws_bedrock_runtime_endpoint():
     """
     Test that get_deployment_credentials_with_provider correctly copies
