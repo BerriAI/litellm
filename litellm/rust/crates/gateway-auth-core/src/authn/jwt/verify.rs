@@ -826,10 +826,7 @@ fn without_leading_zeros(bytes: &[u8]) -> &[u8] {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::HashMap,
-        sync::{Mutex, Once},
-    };
+    use std::{collections::HashMap, sync::Mutex};
 
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use jsonwebtoken::{EncodingKey, Header, crypto::rust_crypto, errors::ErrorKind};
@@ -838,7 +835,10 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::{ErrorType, JwtDenial, PublicDenial, testing::ScriptedHost};
+    use crate::{
+        ErrorType, JwtDenial, PublicDenial,
+        testing::{ScriptedHost, jwt_crypto_provider},
+    };
 
     const NOW: f64 = 1_700_000_000.0;
     const AT: Timestamp = Timestamp::constant(1_700_000_000, 0);
@@ -1097,8 +1097,7 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
     /// when Python imports it.
     #[fixture]
     fn settings() -> JwtSettings {
-        static PROVIDER: Once = Once::new();
-        PROVIDER.call_once(|| install_crypto_provider().unwrap());
+        jwt_crypto_provider();
         JwtSettings {
             public_key_urls: vec![JWKS.to_owned()],
             ..JwtSettings::default()

@@ -105,14 +105,12 @@ fn with_userinfo(
 mod tests {
     use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-    use std::sync::Once;
-
     use litellm_config::{JwtAuthSettings, JwtIssuerConfig};
     use rstest::{fixture, rstest};
     use serde_json::json;
 
     use super::*;
-    use crate::{authn::jwt::install_crypto_provider, testing::ScriptedHost};
+    use crate::testing::{ScriptedHost, jwt_crypto_provider};
 
     const JWKS: &str = "https://idp.example/jwks";
     const AT: Timestamp = Timestamp::constant(1_700_000_000, 0);
@@ -212,8 +210,7 @@ mod tests {
     }
 
     fn jwt_settings(enabled: bool, endpoint: Option<&str>) -> JwtSettings {
-        static PROVIDER: Once = Once::new();
-        PROVIDER.call_once(|| install_crypto_provider().unwrap());
+        jwt_crypto_provider();
         JwtSettings {
             config: JwtAuthSettings {
                 oidc_userinfo_enabled: enabled,
