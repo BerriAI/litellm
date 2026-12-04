@@ -1583,6 +1583,7 @@ class MCPRequestHandler:
             refreshed.access_group_ids = current.access_group_ids
         else:
             return refreshed
+        refreshed.set_lens_user_collection_allowed(current.lens_user_collection_allowed)
         if refreshed.mcp_toolset_id is not None:
             from litellm.proxy.mcp_server.server import apply_toolset_scope
 
@@ -1606,7 +1607,7 @@ class MCPRequestHandler:
         project, org, and budget state are NOT re-checked here; the caller runs the admitted
         identity through ``_enforce_admitted_live_policy`` for those.
         """
-        from litellm.proxy.auth.auth_checks import get_key_object
+        from litellm.proxy.auth.auth_checks import get_key_object, lens_owner_allows_collection
         from litellm.proxy.mcp_server.bridge_token_flow import (
             master_key_admin_auth,  # noqa: PLC0415  # inline import avoids a module-load circular import
         )
@@ -1632,9 +1633,14 @@ class MCPRequestHandler:
         if not MCPRequestHandler._admitted_key_is_active(key_object):
             raise HTTPException(status_code=401, detail="Invalid or expired credential")
         await MCPRequestHandler._reject_if_admitted_owner_scim_deactivated(key_object)
-        key_object.api_key = key_hash
-        key_object.via_virtual_key = True
-        return key_object
+        admitted: Final = key_object.model_copy()
+        admitted.api_key = key_hash
+        admitted.via_virtual_key = True
+        if admitted.user_id:
+            admitted.set_lens_user_collection_allowed(
+                await lens_owner_allows_collection(admitted.user_id, prisma_client)
+            )
+        return admitted
 
     @staticmethod
     def _raise_503_if_db_unavailable(e: Exception) -> None:
