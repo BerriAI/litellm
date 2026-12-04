@@ -12056,6 +12056,10 @@ class ProviderConfigManager:
             )
 
             return VolcEngineImageGenerationConfig()
+        elif LlmProviders.CLOUDFLARE == provider:
+            from litellm.llms.cloudflare.image_generation import CloudflareImageGenerationConfig
+
+            return CloudflareImageGenerationConfig()
         return None
 
     @staticmethod
