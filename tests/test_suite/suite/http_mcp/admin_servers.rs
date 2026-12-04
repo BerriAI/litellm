@@ -3820,3 +3820,76 @@ async fn signing_keys_are_read_and_rotated_only_by_who_may_read_and_write_the_se
     assert_eq!(w.current_credential(org).await, Some(org_next));
     w.close().await;
 }
+
+/// A server update never changes the signing key of a `jwt_signer` server: the 409 names the
+/// rotation routes, and adding a next key and promoting it there is what changes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signing_credential_changes_through_the_rotation_routes_and_never_through_an_update() {
+    let w = world("http_mcp_signing_update_or_rotate").await;
+    let old = w.rsa_key(None, Some("key-old")).await;
+    let new = w.rsa_key(None, Some("key-new")).await;
+    let signer = |credential: CredentialId| {
+        let mut body = server("signed", None, "https://mcp.example.com/mcp");
+        body["auth"] = json!({"kind": "jwt_signer", "issuer": "https://gw.example.com",
+                              "audience": "upstream", "ttl_secs": 60});
+        body["credential_id"] = json!(credential.to_string());
+        body
+    };
+    let (status, created) = w
+        .call(
+            "POST",
+            "/admin/v1/mcp-servers",
+            "platform",
+            Some(signer(old)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id: McpServerId = created["id"].as_str().unwrap().parse().unwrap();
+
+    let (status, reply) = w
+        .call_as(
+            "PUT",
+            &format!("/admin/v1/mcp-servers/{id}"),
+            "platform",
+            w.admin,
+            &[("if-match", created["version"].to_string())],
+            Some(signer(new)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["error"]["code"], "signing_key_rotation_required");
+    let message = reply["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("/admin/v1/mcp-servers/{id}/signing-keys")
+            && message.contains("/signing-keys/promote"),
+        "the refusal names the rotation routes: {message}"
+    );
+    assert_eq!(w.current_credential(id).await, Some(old));
+
+    let path = format!("/admin/v1/mcp-servers/{id}/signing-keys");
+    let (status, added) = w
+        .call(
+            "POST",
+            &path,
+            "platform",
+            Some(json!({"credential_id": new.to_string()})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{added}");
+    let (status, promoted) = w
+        .call("POST", &format!("{path}/promote"), "platform", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{promoted}");
+    assert_eq!(w.current_credential(id).await, Some(new));
+    let (status, read) = w
+        .call(
+            "GET",
+            &format!("/admin/v1/mcp-servers/{id}"),
+            "platform",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    assert_eq!(read["credential_id"], new.to_string());
+    w.close().await;
+}

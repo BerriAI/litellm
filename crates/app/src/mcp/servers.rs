@@ -58,7 +58,8 @@ pub enum ServerAdminError {
     /// the three read the same so that a refusal reveals nothing about the credential.
     #[error("the credential does not exist or cannot be used by the caller")]
     CredentialUnavailable,
-    /// A JWT signer server changes its signing credential only through two-phase key rotation.
+    /// A JWT signer server changes its signing credential only through two-phase key rotation
+    /// (`/admin/v1/mcp-servers/{id}/signing-keys`, then `.../signing-keys/promote`).
     #[error("the signing credential of a jwt_signer server changes only through key rotation")]
     SigningKeyRotationRequired,
     #[error("the server already has an upstream OAuth client")]

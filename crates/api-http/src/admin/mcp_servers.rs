@@ -121,7 +121,9 @@ impl From<ServerAdminError> for AdminError {
             ServerAdminError::SigningKeyRotationRequired => AdminError::new(
                 StatusCode::CONFLICT,
                 "signing_key_rotation_required",
-                "the signing credential of a jwt_signer server changes only through key rotation",
+                "the signing credential of a jwt_signer server changes only through key rotation: add the \
+                 new key with POST /admin/v1/mcp-servers/{id}/signing-keys, then promote it with \
+                 POST /admin/v1/mcp-servers/{id}/signing-keys/promote",
             ),
             ServerAdminError::PinRequiresCredential => AdminError::new(
                 StatusCode::CONFLICT,
