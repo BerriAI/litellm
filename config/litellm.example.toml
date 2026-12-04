@@ -688,10 +688,17 @@ retrieval_timeout = "10m"
 # until it ends. Set it in production.
 # pdf_worker_path = "/usr/local/bin/litellm-pdf-worker"
 # Limits of the child, set by a `ulimit` wrapper. The address space limit (in MiB) is honored on
-# Linux and ignored by macOS, the CPU limit (seconds) is honored on both. There is no network or
-# file system sandbox.
+# Linux and ignored by macOS, the CPU limit (seconds) is honored on both. The child leads its own
+# process group, which is killed whole when the time is up.
 # pdf_worker_memory_mib = 1024
 # pdf_worker_cpu_seconds = 30
+# On Linux the worker sandboxes itself with landlock before it reads the document: no file may be
+# opened, and TCP bind and connect are denied on kernels with landlock ABI 4 or later. When the
+# kernel cannot apply landlock the worker refuses every parse (logged as
+# `pdf_worker_sandbox_unavailable`). Set false only to accept running without the sandbox.
+# `litellm-pdf-worker --check-sandbox` prints what the sandbox denies on this host. macOS has no
+# sandbox (development only; the gateway logs `pdf_worker_unsandboxed` at startup).
+# pdf_worker_require_sandbox = true
 
 [compression]
 # The `compression_interception` plugin: an over-long /v1/messages request is shortened by

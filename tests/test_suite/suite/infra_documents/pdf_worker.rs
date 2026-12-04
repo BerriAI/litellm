@@ -1,6 +1,7 @@
 //! The PDF worker child (plan P9 Task 16, design §8.23.8): the real worker program parses real
 //! PDFs, and stand-in programs under `/bin/sh` show what the wrapper and the parent do with a child
-//! that hangs, burns CPU, crashes or answers garbage.
+//! that hangs, burns CPU, crashes, answers garbage or starts processes of its own. The sandbox the
+//! worker applies to itself (landlock, Linux only) is checked through `--check-sandbox`.
 //!
 //! The real worker binary must be built first: `cargo build --profile release-fast -p
 //! litellm-infra-documents --bin litellm-pdf-worker`.
@@ -10,7 +11,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use litellm_domain::ids::OrgId;
-use litellm_infra_documents::{PdfTextExtractor, PdfWorker};
+use litellm_infra_documents::{
+    Enforcement, PdfTextExtractor, PdfWorker, SANDBOX_REFUSED_EXIT, SandboxMode,
+};
 use litellm_ports::documents::{DocError, PdfExtractor, PdfLimits};
 use tokio::sync::Semaphore;
 use ulid::Ulid;
@@ -47,6 +50,7 @@ fn real_worker() -> PdfWorker {
         args: Vec::new(),
         memory_limit_kib: 2 * 1024 * 1024,
         cpu_seconds: 20,
+        sandbox: SandboxMode::Required,
     }
 }
 
@@ -56,6 +60,7 @@ fn shell(script: &str) -> PdfWorker {
         args: vec!["-c".to_owned(), script.to_owned()],
         memory_limit_kib: 2 * 1024 * 1024,
         cpu_seconds: 7,
+        sandbox: SandboxMode::Required,
     }
 }
 
@@ -204,6 +209,7 @@ async fn a_child_that_crashes_or_answers_garbage_is_a_failure() {
             args: Vec::new(),
             memory_limit_kib: 1024 * 1024,
             cpu_seconds: 5,
+            sandbox: SandboxMode::Required,
         };
         let extractor = PdfTextExtractor::new(2, 2).with_worker(missing);
         assert_eq!(
@@ -355,4 +361,164 @@ fn child_alive(pid: &str) -> bool {
         .stderr(std::process::Stdio::null())
         .status()
         .is_ok_and(|status| status.success())
+}
+
+#[tokio::test]
+async fn a_timed_out_child_is_killed_with_every_process_it_started() {
+    bounded(async {
+        let dir = litellm_test_suite::workspace_root()
+            .join("dist")
+            .join(format!("pdf_worker_group_{}", Ulid::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("pid");
+        let grandchild_file = dir.join("grandchild");
+        let script = format!(
+            "sleep 30 & echo $! > {g}; echo $$ > {p}; wait",
+            g = grandchild_file.display(),
+            p = pid_file.display()
+        );
+        let extractor = PdfTextExtractor::new(2, 2).with_worker(shell(&script));
+        let result = run(
+            &extractor,
+            pdf(&["Hello"]),
+            limits(None, Duration::from_millis(900)),
+        )
+        .await;
+        assert_eq!(result, Err(DocError::Timeout));
+        for file in [&pid_file, &grandchild_file] {
+            let pid = std::fs::read_to_string(file).unwrap().trim().to_owned();
+            let mut alive = true;
+            for _ in 0..30 {
+                alive = child_alive(&pid);
+                if !alive {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert!(
+                !alive,
+                "{} ({pid}) is gone after the timeout",
+                file.display()
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_worker_is_told_the_sandbox_mode_of_the_configuration() {
+    bounded(async {
+        for (mode, flag) in [
+            (SandboxMode::Required, "required"),
+            (SandboxMode::BestEffort, "best_effort"),
+        ] {
+            let mut echo = shell("printf '{\"ok\":\"%s\"}' \"$*\"");
+            echo.sandbox = mode;
+            let extractor = PdfTextExtractor::new(2, 2).with_worker(echo);
+            let out = run(
+                &extractor,
+                pdf(&["Hello"]),
+                limits(None, Duration::from_secs(20)),
+            )
+            .await
+            .unwrap();
+            assert!(out.ends_with(&format!("--sandbox {flag}")), "{out}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_worker_that_refuses_to_run_without_its_sandbox_is_a_failure() {
+    bounded(async {
+        let refusing = shell(&format!("exit {SANDBOX_REFUSED_EXIT}"));
+        let extractor = PdfTextExtractor::new(2, 2).with_worker(refusing);
+        assert_eq!(
+            run(
+                &extractor,
+                pdf(&["Hello"]),
+                limits(None, Duration::from_secs(20))
+            )
+            .await,
+            Err(DocError::Failed)
+        );
+    })
+    .await;
+}
+
+#[test]
+fn a_required_sandbox_refuses_only_when_nothing_is_enforced() {
+    assert!(!SandboxMode::Required.admits(Enforcement::None));
+    assert!(SandboxMode::Required.admits(Enforcement::Partial));
+    assert!(SandboxMode::Required.admits(Enforcement::Full));
+    for enforcement in [Enforcement::None, Enforcement::Partial, Enforcement::Full] {
+        assert!(SandboxMode::BestEffort.admits(enforcement));
+    }
+    for mode in [SandboxMode::Required, SandboxMode::BestEffort] {
+        assert_eq!(SandboxMode::from_flag(mode.flag()), Some(mode));
+    }
+    assert_eq!(SandboxMode::from_flag("off"), None);
+    assert_eq!(SandboxMode::from_flag(""), None);
+}
+
+/// Runs the real worker program the way the parent does (empty environment, `/` as the working
+/// directory) with `args` and nothing on stdin.
+fn worker_output(args: &[&str]) -> std::process::Output {
+    std::process::Command::new(real_worker().program)
+        .args(args)
+        .env_clear()
+        .current_dir("/")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn the_worker_program_refuses_an_unknown_sandbox_flag_before_reading_anything() {
+    let out = worker_output(&["--max-pages", "1", "--max-chars", "1", "--sandbox", "off"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn on_macos_the_worker_runs_without_a_sandbox_even_when_one_is_required() {
+    let out = worker_output(&["--check-sandbox", "--sandbox", "required"]);
+    assert!(out.status.success(), "{:?}", out.status);
+    let report: litellm_infra_documents::SandboxReport =
+        serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report.enforcement, Enforcement::None);
+    assert!(!report.read_denied);
+    assert!(!report.write_denied);
+    assert!(!report.connect_denied);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn on_linux_the_sandboxed_worker_cannot_read_write_or_connect_and_refuses_without_landlock() {
+    let out = worker_output(&["--check-sandbox", "--sandbox", "best_effort"]);
+    assert!(out.status.success(), "{:?}", out.status);
+    let report: litellm_infra_documents::SandboxReport =
+        serde_json::from_slice(&out.stdout).unwrap();
+    if report.enforcement == Enforcement::None {
+        // A kernel without landlock: the default mode refuses before doing anything.
+        let required = worker_output(&["--check-sandbox"]);
+        assert_eq!(
+            required.status.code(),
+            Some(i32::from(SANDBOX_REFUSED_EXIT))
+        );
+        assert!(required.stdout.is_empty());
+        let parse = worker_output(&["--max-pages", "1", "--max-chars", "1"]);
+        assert_eq!(parse.status.code(), Some(i32::from(SANDBOX_REFUSED_EXIT)));
+        assert!(parse.stdout.is_empty());
+        return;
+    }
+    assert!(report.read_denied, "{report:?}");
+    assert!(report.write_denied, "{report:?}");
+    if report.enforcement == Enforcement::Full {
+        assert!(report.connect_denied, "{report:?}");
+    }
+    let required = worker_output(&["--check-sandbox"]);
+    assert!(required.status.success(), "{:?}", required.status);
 }
