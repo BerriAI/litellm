@@ -1530,11 +1530,26 @@ impl Rig {
         kind: &str,
         config: serde_json::Value,
     ) -> ModelGroupId {
+        self.smart_router_group_in(None, name, kind, config, true)
+            .await
+    }
+
+    /// A smart router group of `owner` (`None` = gateway-wide) over a profile of `kind` stored as
+    /// `config`; `granted` is whether the caller's organization is granted it (a private group of
+    /// the caller's own organization needs no grant, one of another organization can never be).
+    pub(in crate::app) async fn smart_router_group_in(
+        &self,
+        owner: Option<litellm_domain::ids::OrgId>,
+        name: &str,
+        kind: &str,
+        config: serde_json::Value,
+        granted: bool,
+    ) -> ModelGroupId {
         let pool = &self.stack.fx.h.pool;
-        let profile = ModelFixture::router_profile(pool, None, name, kind, config)
+        let profile = ModelFixture::router_profile(pool, owner, name, kind, config)
             .await
             .unwrap();
-        let id = ModelFixture::smart_router_group(pool, None, name, profile)
+        let id = ModelFixture::smart_router_group(pool, owner, name, profile)
             .await
             .unwrap();
         // The router group opts in to the callers' routing hints (`smart_routing_hints`).
@@ -1546,19 +1561,21 @@ impl Rig {
         .execute(pool)
         .await
         .unwrap();
-        sqlx::query!(
-            "INSERT INTO grants (id, model_group_id, org_id, team_id, project_id, created_by_user_id) \
-             VALUES ($1, $2, $3, $4, $5, $6)",
-            to_uuid(Ulid::new()),
-            to_uuid(id.ulid()),
-            Some(to_uuid(self.stack.fx.org.ulid())),
-            None::<uuid::Uuid>,
-            None::<uuid::Uuid>,
-            to_uuid(self.stack.fx.owner.ulid())
-        )
-        .execute(pool)
-        .await
-        .unwrap();
+        if granted {
+            sqlx::query!(
+                "INSERT INTO grants (id, model_group_id, org_id, team_id, project_id, created_by_user_id) \
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+                to_uuid(Ulid::new()),
+                to_uuid(id.ulid()),
+                Some(to_uuid(self.stack.fx.org.ulid())),
+                None::<uuid::Uuid>,
+                None::<uuid::Uuid>,
+                to_uuid(self.stack.fx.owner.ulid())
+            )
+            .execute(pool)
+            .await
+            .unwrap();
+        }
         id
     }
 
