@@ -1239,6 +1239,15 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "rpm": {"type": "number"},
             "source": {"type": "string"},
             "comment": {"type": "string"},
+            "scheduled_pricing": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {"effective_at": {"type": "string"}, "source": {"type": "string"}},
+                    "required": ["effective_at"],
+                    "additionalProperties": {"type": ["number", "null"], "minimum": 0},
+                },
+            },
             "supports_assistant_prefill": {"type": "boolean"},
             "supports_anthropic_compaction": {"type": "boolean"},
             "supports_audio_input": {"type": "boolean"},
@@ -9444,6 +9453,103 @@ def test_register_model_over_a_builtin_row_bills_explicit_cache_hits(
         assert litellm.completion_cost(completion_response=explicit_hit, model=key) == pytest.approx(
             1000 * billed_cache_read_rate
         )
+    finally:
+        publish(litellm.model_cost)
+
+
+@pytest.mark.parametrize(
+    "registered_prices, named_prices",
+    [
+        pytest.param(
+            {"input_cost_per_token": 1e-06, "output_cost_per_token": 5e-06},
+            "cache_read_input_token_cost and cache_creation_input_token_cost",
+            id="input-priced",
+        ),
+        pytest.param(
+            {"output_cost_per_token": 5e-06},
+            "cache_read_input_token_cost and cache_creation_input_token_cost",
+            id="output-only",
+        ),
+        pytest.param({"max_tokens": 4096}, None, id="unpriced"),
+        pytest.param(
+            {"input_cost_per_token": 1e-06, "output_cost_per_token": 5e-06, "cache_creation_input_token_cost": 1.25e-06},
+            "cache_read_input_token_cost",
+            id="cache-write-priced",
+        ),
+        pytest.param(
+            {"input_cost_per_token": 1e-06, "output_cost_per_token": 5e-06, "cache_read_input_token_cost": 1e-07},
+            None,
+            id="cache-read-priced",
+        ),
+        pytest.param(
+            {
+                "input_cost_per_token": 1e-06,
+                "output_cost_per_token": 5e-06,
+                "cache_read_input_token_cost": 1e-07,
+                "cache_creation_input_token_cost": 1.25e-06,
+            },
+            None,
+            id="cache-priced",
+        ),
+    ],
+)
+def test_register_model_warns_when_priced_tokens_leave_the_cache_read_price_unset(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    registered_prices: dict[str, float],
+    named_prices: str | None,
+) -> None:
+    from litellm.litellm_core_utils.model_cost_table import publish
+
+    key: Final = "unpriced-cache-warning-test-model"
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+    try:
+        with caplog.at_level(logging.WARNING, logger=verbose_logger.name):
+            litellm.register_model({key: registered_prices}, persist_across_reloads=False)
+        warnings: Final = [
+            record.getMessage() for record in caplog.records if f"register_model: model={key} " in record.getMessage()
+        ]
+        expected: Final = (
+            []
+            if named_prices is None
+            else [
+                f"register_model: model={key} has custom pricing but not in built-in cost map and no prefix/region "
+                "variant matched; cache tokens without a price of their own fall back to LiteLLM's default rate, "
+                f"usually this model's input price (0 when it has none). To price them separately, add {named_prices} "
+                "to model_info"
+            ]
+        )
+        assert warnings == expected
+    finally:
+        publish(litellm.model_cost)
+
+
+def test_router_deployment_with_custom_token_prices_on_a_builtin_model_with_a_cache_read_price_does_not_warn(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from litellm.litellm_core_utils.model_cost_table import publish
+
+    builtin_model: Final = next(
+        key
+        for key, row in litellm.model_cost.items()
+        if row.get("litellm_provider") == "openai"
+        and row.get("mode") == "chat"
+        and row.get("cache_read_input_token_cost") is not None
+        and row.get("cache_creation_input_token_cost") is None
+    )
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+    try:
+        with caplog.at_level(logging.WARNING, logger=verbose_logger.name):
+            litellm.Router(
+                model_list=[
+                    {
+                        "model_name": "builtin-with-custom-token-prices",
+                        "litellm_params": {"model": f"openai/{builtin_model}", "api_key": "sk-test"},
+                        "model_info": {"input_cost_per_token": 1e-06, "output_cost_per_token": 5e-06},
+                    }
+                ]
+            )
+        assert [record.getMessage() for record in caplog.records if "register_model: model=" in record.getMessage()] == []
     finally:
         publish(litellm.model_cost)
 

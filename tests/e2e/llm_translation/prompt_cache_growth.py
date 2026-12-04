@@ -5,7 +5,6 @@ import itertools
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from types import MappingProxyType
 from typing import Final, Literal, TypeAlias
 
 import pytest
@@ -22,7 +21,6 @@ from openai.types.responses import ResponseInputParam
 from proxy_client import ProxyClient
 from sdk_clients import NO_PROXY_CACHE, SdkClients
 
-MODELS: Final = ("gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol", "gpt-5.6-sol")
 CONVERSATION_ATTEMPTS: Final = 3
 SECONDS_BETWEEN_TURNS: Final = 3.0
 RULES: Final = 160
@@ -36,76 +34,109 @@ Surface: TypeAlias = Literal["chat_completions", "messages", "responses"]
 
 
 @dataclass(frozen=True, slots=True)
-class Backend:
-    id: str
-    registry_route: str
-    provider: Provider
+class Deployment:
     litellm_params: LiteLLMParamsBody
+    provider: Provider
+    registry_route: str
+    responses_api: bool
 
 
-AZURE_ENV_PREFIXES: Final = MappingProxyType({"gpt-6.2-sol": "AZURE_EASTUS"})
+@dataclass(frozen=True, slots=True)
+class AzureResource:
+    api_base: str
+    api_key: str
 
 
-def _openai(model: str, api: str = "") -> Backend:
-    return Backend(
-        f"openai-{model}",
-        "openai",
+AZURE_EAST_US_2: Final = AzureResource("os.environ/AZURE_API_BASE", "os.environ/AZURE_API_KEY")
+AZURE_EAST_US: Final = AzureResource("os.environ/AZURE_EASTUS_API_BASE", "os.environ/AZURE_EASTUS_API_KEY")
+
+
+def _api(responses_api: bool) -> str:
+    return "responses/" if responses_api else ""
+
+
+def _openai(model: str, *, responses_api: bool = False) -> Deployment:
+    return Deployment(
+        LiteLLMParamsBody(model=f"openai/{_api(responses_api)}{model}", api_key="os.environ/OPENAI_API_KEY"),
         Provider.OPENAI,
-        LiteLLMParamsBody(model=f"openai/{api}{model}", api_key="os.environ/OPENAI_API_KEY"),
+        "openai",
+        responses_api,
     )
 
 
-def _azure(model: str, api: str = "") -> Backend:
-    env: Final = AZURE_ENV_PREFIXES.get(model, "AZURE")
-    return Backend(
-        f"azure-{model}",
-        "azure_openai",
-        Provider.AZURE,
+def _azure(model: str, resource: AzureResource, *, responses_api: bool = False) -> Deployment:
+    return Deployment(
         LiteLLMParamsBody(
-            model=f"azure/{api}{model}", api_base=f"os.environ/{env}_API_BASE", api_key=f"os.environ/{env}_API_KEY"
+            model=f"azure/{_api(responses_api)}{model}", api_base=resource.api_base, api_key=resource.api_key
         ),
+        Provider.AZURE,
+        "azure_openai",
+        responses_api,
     )
 
 
-def _bedrock_mantle(model: str) -> Backend:
-    return Backend(
-        f"bedrock_mantle-{model}",
-        "bedrock_mantle",
-        Provider.BEDROCK_MANTLE,
+def _bedrock_mantle(model: str) -> Deployment:
+    return Deployment(
         LiteLLMParamsBody(model=f"bedrock_mantle/openai.{model}", aws_region_name="us-east-1"),
+        Provider.BEDROCK_MANTLE,
+        "bedrock_mantle",
+        responses_api=False,
     )
 
 
-BACKENDS: Final = tuple(
-    provider(model) for provider, model in itertools.product((_openai, _azure, _bedrock_mantle), MODELS)
+DEPLOYMENTS: Final = (
+    _openai("gpt-6.2-sol"),
+    _openai("gpt-6.2-sol", responses_api=True),
+    _azure("gpt-6.2-sol", AZURE_EAST_US),
+    _azure("gpt-6.2-sol", AZURE_EAST_US, responses_api=True),
+    _bedrock_mantle("gpt-6.2-sol"),
+    _openai("gpt-6.1-sol"),
+    _openai("gpt-6.1-sol", responses_api=True),
+    _azure("gpt-6.1-sol", AZURE_EAST_US_2),
+    _azure("gpt-6.1-sol", AZURE_EAST_US_2, responses_api=True),
+    _bedrock_mantle("gpt-6.1-sol"),
+    _openai("gpt-6-sol"),
+    _openai("gpt-6-sol", responses_api=True),
+    _azure("gpt-6-sol", AZURE_EAST_US_2),
+    _azure("gpt-6-sol", AZURE_EAST_US_2, responses_api=True),
+    _bedrock_mantle("gpt-6-sol"),
+    _openai("gpt-5.6-sol"),
+    _openai("gpt-5.6-sol", responses_api=True),
+    _azure("gpt-5.6-sol", AZURE_EAST_US_2),
+    _azure("gpt-5.6-sol", AZURE_EAST_US_2, responses_api=True),
+    _bedrock_mantle("gpt-5.6-sol"),
 )
-AZURE_RESPONSES_API_BACKENDS: Final = tuple(_azure(model, "responses/") for model in MODELS)
-RESPONSES_API_BACKENDS: Final = (*(_openai(model, "responses/") for model in MODELS), *AZURE_RESPONSES_API_BACKENDS)
 
 
-def backends(surface: Surface, assertion: str, among: tuple[Backend, ...] = BACKENDS) -> tuple[ParameterSet, ...]:
+def deployment_id(deployment: Deployment) -> str:
+    return deployment.litellm_params.model.replace("/", "-")
+
+
+def _covered_cell(surface: Surface, deployment: Deployment, assertion: str) -> str:
+    via: Final = "_via_responses_api" if deployment.responses_api else ""
+    return f"llm.{surface}.{deployment.registry_route}.prompt_cache_5m.nonstream.{assertion}{via}"
+
+
+def deployments(surface: Surface, assertion: str) -> tuple[ParameterSet, ...]:
     return tuple(
         pytest.param(
-            backend,
-            id=backend.id,
+            deployment,
+            id=deployment_id(deployment),
             marks=(
-                pytest.mark.covers(
-                    f"llm.{surface}.{backend.registry_route}.prompt_cache_5m.nonstream.{assertion}",
-                    exercised_on=[surface],
-                ),
+                pytest.mark.covers(_covered_cell(surface, deployment, assertion), exercised_on=[surface]),
                 meta(
                     Subject(
                         domain=Domain.LLM_TRANSLATION,
                         route=Route(surface),
-                        providers=(backend.provider,),
-                        models=(backend.litellm_params.model,),
+                        providers=(deployment.provider,),
+                        models=(deployment.litellm_params.model,),
                         capabilities=(Capability.PROMPT_CACHING,),
                         mode=Mode.NONSTREAM,
                     )
                 ),
             ),
         )
-        for backend in among
+        for deployment in DEPLOYMENTS
     )
 
 
@@ -262,10 +293,10 @@ def _conversations_until_the_cache_grows(send: TurnSender, attempts: int) -> tup
     return (turns, *_conversations_until_the_cache_grows(send, attempts - 1))
 
 
-@step("Add a prompt cache growth deployment for {backend.id} that calls {backend.litellm_params.model}")
-def register(proxy: ProxyClient, resources: ResourceManager, backend: Backend) -> str:
-    model: Final = f"e2e-prompt-cache-growth-{backend.id}-{unique_marker()}"
-    model_id: Final = proxy.create_model(model, backend.litellm_params)
+@step("Add a prompt cache growth deployment that calls {deployment.litellm_params.model}")
+def register(proxy: ProxyClient, resources: ResourceManager, deployment: Deployment) -> str:
+    model: Final = f"e2e-prompt-cache-growth-{deployment_id(deployment)}-{unique_marker()}"
+    model_id: Final = proxy.create_model(model, deployment.litellm_params)
     resources.defer(lambda: proxy.delete_model(model_id))
     return model
 

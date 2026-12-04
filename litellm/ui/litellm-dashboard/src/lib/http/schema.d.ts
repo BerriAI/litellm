@@ -28159,7 +28159,8 @@ export interface components {
             execution_mode?: "autonomous" | "delegated" | "both";
             /** Extra Headers */
             extra_headers?: string[] | null;
-            identity?: components["schemas"]["EntraIdentityConfig"] | null;
+            /** Identity */
+            identity?: components["schemas"]["EntraIdentityConfig"] | components["schemas"]["OktaIdentityConfig"] | null;
             kill_switch?: components["schemas"]["AgentKillSwitchConfig"] | null;
             /** Litellm Params */
             litellm_params?: {
@@ -28263,9 +28264,9 @@ export interface components {
             last_authenticated_at?: string | null;
             /**
              * Provider
-             * @constant
+             * @enum {string}
              */
-            provider: "microsoft_entra";
+            provider: "microsoft_entra" | "okta";
             /**
              * Required Roles
              * @default []
@@ -30600,7 +30601,7 @@ export interface components {
              */
             passthrough: boolean;
             /** Purpose */
-            purpose: string;
+            purpose?: string | null;
             /**
              * Target Model Names
              * @default
@@ -30629,7 +30630,7 @@ export interface components {
              */
             passthrough: boolean;
             /** Purpose */
-            purpose: string;
+            purpose?: string | null;
             /**
              * Target Model Names
              * @default
@@ -30658,7 +30659,7 @@ export interface components {
              */
             passthrough: boolean;
             /** Purpose */
-            purpose: string;
+            purpose?: string | null;
             /**
              * Target Model Names
              * @default
@@ -44372,6 +44373,23 @@ export interface components {
                 [key: string]: unknown;
             } | null;
         };
+        /** OktaIdentityConfig */
+        OktaIdentityConfig: {
+            /** Client Id */
+            client_id: string;
+            /** Issuer */
+            issuer: string;
+            /**
+             * Provider
+             * @constant
+             */
+            provider: "okta";
+            /**
+             * Required Scopes
+             * @default []
+             */
+            required_scopes: string[];
+        };
         /** OpenAIBoxAnswer */
         OpenAIBoxAnswer: {
             box: components["schemas"]["DecisionsBox"];
@@ -45393,7 +45411,8 @@ export interface components {
             execution_mode?: "autonomous" | "delegated" | "both";
             /** Extra Headers */
             extra_headers?: string[] | null;
-            identity?: components["schemas"]["EntraIdentityConfig"] | null;
+            /** Identity */
+            identity?: components["schemas"]["EntraIdentityConfig"] | components["schemas"]["OktaIdentityConfig"] | null;
             kill_switch?: components["schemas"]["AgentKillSwitchConfig"] | null;
             /** Litellm Params */
             litellm_params?: {
@@ -50317,6 +50336,8 @@ export interface components {
             max_retries?: number | null;
             /** Search Provider */
             search_provider: string;
+            /** Search Tool Name */
+            search_tool_name?: string | null;
             /** Timeout */
             timeout?: number | null;
         };
