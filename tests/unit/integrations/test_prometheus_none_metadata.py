@@ -201,8 +201,8 @@ async def test_a_success_event_without_a_logging_payload_is_skipped(
     assert _requests_recorded() == before
 
 
-@pytest.mark.parametrize("status", ["in_progress", "queued"])
-async def test_an_unfinished_interaction_create_without_usage_is_skipped(
+@pytest.mark.parametrize("status", ["in_progress", "queued", "failed", "cancelled", "incomplete", "budget_exceeded"])
+async def test_an_interaction_create_that_produced_no_output_is_skipped_without_usage(
     prometheus_logger: PrometheusLogger, status: str
 ):
     before: Final = _requests_recorded()
@@ -228,6 +228,7 @@ async def test_an_unfinished_interaction_create_without_usage_is_skipped(
         ("acompletion", None),
         ("acreate_interaction", InteractionsAPIResponse(id="interaction-1", status="completed")),
         ("acreate_interaction", InteractionsAPIResponse(id="interaction-1", status="requires_action")),
+        ("acreate_interaction", InteractionsAPIResponse(id="interaction-1", status="requires_continuation")),
         (
             "acreate_interaction",
             InteractionsAPIResponse(id="interaction-1", status="completed", usage={"total_tokens": 12}),
