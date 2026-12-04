@@ -9,7 +9,7 @@ use litellm_domain::cost::price::{Adjustments, Billing, Price, Prices, When};
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::ids::CatalogVersionId;
 use litellm_domain::money::{Money, UnitPrice};
-use litellm_domain::session::turn_bound::{TurnCtx, bound};
+use litellm_domain::session::turn_bound::{TurnCtx, bound, gateway_metered, window_seconds};
 use rust_decimal::Decimal;
 use ulid::Ulid;
 
@@ -108,7 +108,7 @@ fn turn_bound_prices_output_at_the_dearer_of_text_and_audio() {
 }
 
 #[test]
-fn turn_bound_adds_the_transcription_of_the_longest_window() {
+fn turn_bound_of_a_transcription_window_is_its_seconds_at_the_price_per_second() {
     let p = prices(&[
         (TEXT_IN, 1),
         (AUDIO_IN, 1),
@@ -116,16 +116,53 @@ fn turn_bound_adds_the_transcription_of_the_longest_window() {
         (TEXT_OUT, 1),
         (SECONDS_IN, 100),
     ]);
-    let without = run(&p, &window(100, 10)).unwrap();
-    let with = run(
-        &p,
+    let transcription = Window {
+        context: None,
+        output_cap: None,
+        transcription: true,
+    };
+    assert_eq!(run(&p, &transcription).unwrap().amount(), dec(10 * 100));
+    let seconds_only = prices(&[(SECONDS_IN, 7)]);
+    assert_eq!(
+        run(&seconds_only, &transcription).unwrap().amount(),
+        dec(10 * 7)
+    );
+}
+
+#[test]
+fn window_seconds_rounds_a_partial_second_up() {
+    assert_eq!(window_seconds(Duration::from_secs(10)), 10);
+    assert_eq!(window_seconds(Duration::from_millis(10_001)), 11);
+    assert_eq!(window_seconds(Duration::ZERO), 0);
+}
+
+#[test]
+fn turn_bound_refuses_an_unpriced_transcription_window_under_every_scope() {
+    let tokens_only = prices(&[(TEXT_IN, 1), (AUDIO_IN, 1), (AUDIO_OUT, 1), (TEXT_OUT, 1)]);
+    let refused = run(
+        &tokens_only,
         &Window {
             transcription: true,
             ..window(100, 10)
         },
     )
-    .unwrap();
-    assert_eq!(with.checked_sub(without).unwrap().amount(), dec(10 * 100));
+    .unwrap_err();
+    assert_eq!(refused.reason, "price_required");
+    assert!(refused.refused_under_every_scope());
+}
+
+#[test]
+fn turn_bound_of_a_gateway_metered_table_keeps_a_missing_price_hard_budget_only() {
+    let voice = prices(&[
+        (SECONDS_IN, 1),
+        (Meter::Input(InputUnit::TextMessage), 1),
+    ]);
+    assert!(gateway_metered(&voice));
+    let refused = run(&voice, &window(100, 10)).unwrap_err();
+    assert_eq!(refused.reason, "price_missing");
+    assert!(!refused.refused_under_every_scope());
+    let tokens = prices(&[(TEXT_IN, 1), (Meter::Input(InputUnit::TextMessage), 1)]);
+    assert!(!gateway_metered(&tokens));
 }
 
 #[test]
@@ -156,8 +193,9 @@ fn turn_bound_unboundable_when_provider_cannot_cap_output_under_hard_budget() {
 }
 
 #[test]
-fn turn_bound_refuses_an_unpriced_audio_window() {
+fn turn_bound_refuses_an_unpriced_audio_window_under_every_scope() {
     let no_audio_in = prices(&[(TEXT_IN, 1), (TEXT_OUT, 1), (AUDIO_OUT, 1)]);
     let refused = run(&no_audio_in, &window(100, 10)).unwrap_err();
-    assert_eq!(refused.reason, "price_missing");
+    assert_eq!(refused.reason, "price_required");
+    assert!(refused.refused_under_every_scope());
 }
