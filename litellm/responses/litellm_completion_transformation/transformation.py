@@ -2022,6 +2022,7 @@ class LiteLLMCompletionResponsesConfig:
             ),
             keep_tool_references=chat_config_builds_anthropic_request(chat_config),
             replays_runs_in_order=_builds_claude_content_blocks(chat_config),
+            keeps_assistant_block_order=chat_config_builds_anthropic_request(chat_config),
         )
         chat_completion_session: Final = (
             await lookup(previous_response_id)
