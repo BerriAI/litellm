@@ -531,6 +531,7 @@ Key 带 `scopes`：`inference`、`mcp`、`admin:read`、`admin:write`、`guardra
 
 - `Price`：从目录解析（§8.8），支持阈值分层（`_above_Nk_tokens`）、cache 读写价格（含 1h 写入）、reasoning 价格、service tier（flex/priority）价格、server tool 按次价格（如 `search_context_cost_per_query`）。目录缺少某计量字段的价格而该字段非零时，结算标记 `price_missing` 并告警，不按 0 计费静默通过；硬预算作用域下该组合在准入时即拒绝。
 - `Cost = price.apply(usage)`，用 `rust_decimal::Decimal`（禁止 f64 记账）。
+- **[用户裁定 2026-12-04：OD-15 上游自报费用从不参与结算]**：edenai（`x-edenai-cost` 头）、openrouter（`usage.cost`、`cost_details`）、xai（`cost_in_usd_ticks`）、opencode_go（上游报价）与 litellm_proxy（成本头）等上游自报的费用一律不用于结算，结算金额总是目录价格乘归一化 usage（`Cost = price.apply(usage)`）；上游自报值最多作为 evidence 记录供事后核对，不改变账本金额。（原 P5 计划 OD-15 待设计方决定，现按推荐方案裁定。）
 - `UsageEvent` 与服务计量见下文。每次可能计费的 attempt 独立结算，以 operation_id 幂等，request_id 用于聚合整次请求，不能丢弃失败尝试产生的费用
 - provider 专有用量随 Usage 保留，经桥接与流聚合传到成本计算，不用隐藏字段旁路传递。遵循既有 [usage ADR](../../adrs/adr_001_provider_usage_fields_ride_as_usage_extras.md) 的信息保留原则，计价前由对应适配器验证扩展字段
 
@@ -6807,7 +6808,7 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
 - 执行：`[smart_routing] shadow_eval_concurrency`（默认 16）与 `shadow_eval_call_timeout`（默认 60 s）；重放与 judge 是被采样请求的子调用，以账本重建的计费主体运行，`origin = shadow_eval | judge`，每次调用经准入并同时受 `budget_accounts(shadow_eval_job)` 的硬限额约束（`JobBudget`，拒绝而非截断）；被预算拒绝的调用不写 attempt 行、计 `withheld`。没有上报成本的调用记为 error attempt（`cost_unreported`），不按 0 计。judge 温度 0、`max_tokens` 4096、严格 `{preference, confidence}`，A/B 随机交换后还原；无法解析记 error attempt 并保留已花费的成本。`shadow_eval_attempts` 对 `(job_id, request_id, router_group_id)` 唯一，同一臂不重复写。
 - 收尾任务 `shadow_eval_close`：每分钟（§8.16 表原为每小时，改为每分钟以便预算耗尽的 leg 及时释放目标与方向），`admin_only`，经 `leader_epoch` 围栏；Redis 暂存正文各自 10 分钟到期，不需要清理。
 - **重放不得越过原 key 的模型允许列表（用户裁定（按推荐方案，2026-12-03））**：重放的计费主体由账本重建（组织、团队、项目、key 谱系限额），不含 key 自身的 `allowed_models`，所以消费者在提交每一臂前按被采样请求的 key 行重建该列表（`ShadowEvalRunRepo::key_allowed_models`，`auth::key_allows_model` 用与请求路径同一套名称解析）。目标模型原 key 不得使用的臂跳过并计 `withheld`（每臂一次）；key 行已不存在或读取失败时该请求的所有臂跳过并计 `withheld`（fail closed）；没有 key 的调用者没有 key 级列表，只受团队、项目、组织各层约束。
-- **DESIGN-GAP**：`real_classifier_cost` 与 `shadow_classifier_cost` 可空，分类器没有上报成本时为空而不是 0，影子臂的分类器成本记在该臂的子调用下、不单独拆出。
+- **[用户裁定 2026-12-04：按实现接受]**（原记为设计缺口，现按实现接受）：`real_classifier_cost` 与 `shadow_classifier_cost` 可空，分类器没有上报成本时为空而不是 0，影子臂的分类器成本记在该臂的子调用下、不单独拆出。
 
 **其他 auto_router 管理路由**
 - `POST /auto_router/validate_complexity_router_config`：domain 校验，返回逐项错误。
@@ -9335,11 +9336,11 @@ P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr
 
 | 方法 | 旧路径 | 来源 | 企业 | 状态 |
 |---|---|---|---|---|
-| GET | `/debug/asyncio-tasks` | `P/common_utils/debug_utils.py` |  | 待核实（拟不适用，待 waiver：Python interpreter introspection, no Rust counterpart (OD-8)；依据 tests/test_suite/fixtures/admin/parity 的 g49 行） |
-| GET | `/debug/memory/details` | `P/common_utils/debug_utils.py` |  | 待核实（拟不适用，待 waiver：Python interpreter introspection, no Rust counterpart (OD-8)；依据 tests/test_suite/fixtures/admin/parity 的 g49 行） |
-| POST | `/debug/memory/gc/configure` | `P/common_utils/debug_utils.py` |  | 待核实（拟不适用，待 waiver：Python interpreter introspection, no Rust counterpart (OD-8)；依据 tests/test_suite/fixtures/admin/parity 的 g49 行） |
-| GET | `/debug/memory/summary` | `P/common_utils/debug_utils.py` |  | 待核实（拟不适用，待 waiver：Python interpreter introspection, no Rust counterpart (OD-8)；依据 tests/test_suite/fixtures/admin/parity 的 g49 行） |
-| GET | `/debug/report` | `P/common_utils/debug_utils.py` |  | 待核实（拟不适用，待 waiver：Python interpreter introspection, no Rust counterpart (OD-8)；依据 tests/test_suite/fixtures/admin/parity 的 g49 行） |
+| GET | `/debug/asyncio-tasks` | `P/common_utils/debug_utils.py` |  | 不适用（[用户裁定 2026-12-04：g49 诊断路由不移植] waiver：Python interpreter introspection, no Rust counterpart (OD-8)；fixture `g49-warnings` 同行 `not_applicable`）**[用户决定]** |
+| GET | `/debug/memory/details` | `P/common_utils/debug_utils.py` |  | 不适用（[用户裁定 2026-12-04：g49 诊断路由不移植] waiver：Python interpreter introspection, no Rust counterpart (OD-8)；fixture `g49-warnings` 同行 `not_applicable`）**[用户决定]** |
+| POST | `/debug/memory/gc/configure` | `P/common_utils/debug_utils.py` |  | 不适用（[用户裁定 2026-12-04：g49 诊断路由不移植] waiver：Python interpreter introspection, no Rust counterpart (OD-8)；fixture `g49-warnings` 同行 `not_applicable`）**[用户决定]** |
+| GET | `/debug/memory/summary` | `P/common_utils/debug_utils.py` |  | 不适用（[用户裁定 2026-12-04：g49 诊断路由不移植] waiver：Python interpreter introspection, no Rust counterpart (OD-8)；fixture `g49-warnings` 同行 `not_applicable`）**[用户决定]** |
+| GET | `/debug/report` | `P/common_utils/debug_utils.py` |  | 不适用（[用户裁定 2026-12-04：g49 诊断路由不移植] waiver：Python interpreter introspection, no Rust counterpart (OD-8)；fixture `g49-warnings` 同行 `not_applicable`）**[用户决定]** |
 | GET | `/health` | `P/health_endpoints/_health_endpoints.py` |  | 已验收（P10，Task 21：新路径 `GET /admin/v1/health/latest`，不保留旧路径别名；用例 `http_identity::admin_health::latest_lists_one_row_per_deployment_and_an_org_admin_sees_only_own_org`） |
 | GET | `/health/backlog` | `P/health_endpoints/_health_endpoints.py` |  | 已验收（用例 `api_http::ops::backlog_counts`；P3，D34：返回 `{in_flight_requests, admitted_requests, rejected_requests}`（本实例计数），E-T25-1：不对普通租户 key 开放，需要 `[server] drain_token`（`X-Drain-Token`）或平台管理员作用域） |
 | GET | `/health/deployment_warnings` | `P/health_endpoints/deployment_warning_endpoints.py` |  | 已验收（用例 `http_identity::admin_ops::warnings_can_be_acknowledged_and_org_admins_reach_nothing`；新路径 `GET`） |
@@ -9358,14 +9359,14 @@ P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr
 | GET | `/health/services` | `P/health_endpoints/_health_endpoints.py` |  | 已验收（用例 `server::probe_and_unserved_routes::probe_routes_answer_get_and_options_and_the_legacy_names_do_not_exist`；P8，Task 18：新系统不提供旧路径，由 `POST /admin/v1/integrations/{id}/test` 取代，`/health/services` 返回 404） |
 | GET | `/health/shared-status` | `P/health_endpoints/_health_endpoints.py` |  | 已验收（用例 `api_http::ops::shared_status_reports_redis`；P3，D34：返回 `{shared_health_enabled, redis_available, cooling_deployments}`，访问控制同 `/health/backlog`） |
 | POST | `/health/test_connection` | `P/health_endpoints/_health_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_models::deployment_test_connection_answers_alike_licensed_and_unlicensed`；P10：由 `POST /admin/v1/deployments/{id}/test-connection` 与草稿路由 `POST /admin/v1/deployments:test-connection` 取代，不受任何 license 特性控制，已授权、社区、过期三种状态答复一致） |
-| POST | `/lazy/warm/{name}` | `P/_lazy_features.py` |  | 待核实（拟不适用，待 waiver：Python lazy route loading, no Rust counterpart (OD-8)；依据 tests/test_suite/fixtures/admin/parity 的 g49 行） |
-| GET | `/memory-usage` | `P/common_utils/debug_utils.py` |  | 待核实（拟不适用，待 waiver：Python interpreter introspection, no Rust counterpart (OD-8)；依据 tests/test_suite/fixtures/admin/parity 的 g49 行） |
-| GET | `/memory-usage-in-mem-cache` | `P/common_utils/debug_utils.py` |  | 待核实（拟不适用，待 waiver：Python interpreter introspection, no Rust counterpart (OD-8)；依据 tests/test_suite/fixtures/admin/parity 的 g49 行） |
-| GET | `/memory-usage-in-mem-cache-items` | `P/common_utils/debug_utils.py` |  | 待核实（拟不适用，待 waiver：Python interpreter introspection, no Rust counterpart (OD-8)；依据 tests/test_suite/fixtures/admin/parity 的 g49 行） |
-| GET | `/otel-spans` | `P/common_utils/debug_utils.py` |  | 待核实（拟不适用，待 waiver：replaced by the OpenTelemetry backend (OD-8)；依据 tests/test_suite/fixtures/admin/parity 的 g49 行） |
+| POST | `/lazy/warm/{name}` | `P/_lazy_features.py` |  | 不适用（[用户裁定 2026-12-04：g49 诊断路由不移植] waiver：Python lazy route loading, no Rust counterpart (OD-8)；fixture `g49-warnings` 同行 `not_applicable`）**[用户决定]** |
+| GET | `/memory-usage` | `P/common_utils/debug_utils.py` |  | 不适用（[用户裁定 2026-12-04：g49 诊断路由不移植] waiver：Python interpreter introspection, no Rust counterpart (OD-8)；fixture `g49-warnings` 同行 `not_applicable`）**[用户决定]** |
+| GET | `/memory-usage-in-mem-cache` | `P/common_utils/debug_utils.py` |  | 不适用（[用户裁定 2026-12-04：g49 诊断路由不移植] waiver：Python interpreter introspection, no Rust counterpart (OD-8)；fixture `g49-warnings` 同行 `not_applicable`）**[用户决定]** |
+| GET | `/memory-usage-in-mem-cache-items` | `P/common_utils/debug_utils.py` |  | 不适用（[用户裁定 2026-12-04：g49 诊断路由不移植] waiver：Python interpreter introspection, no Rust counterpart (OD-8)；fixture `g49-warnings` 同行 `not_applicable`）**[用户决定]** |
+| GET | `/otel-spans` | `P/common_utils/debug_utils.py` |  | 不适用（[用户裁定 2026-12-04：g49 诊断路由不移植] waiver：replaced by the OpenTelemetry backend (OD-8)；fixture `g49-warnings` 同行 `not_applicable`）**[用户决定]** |
 | GET | `/robots.txt` | `E/proxy/enterprise_routes.py` | ENT | 已验收（用例 `server::probe_and_unserved_routes::robots_txt_forbids_crawling_for_everyone_with_or_without_a_license`） |
-| GET | `/routes` | `P/proxy_server.py` |  | 未开始 |
-| GET | `/test` | `P/health_endpoints/_health_endpoints.py` |  | 未开始 |
+| GET | `/routes` | `P/proxy_server.py` |  | 不适用（[用户裁定 2026-12-04：`/routes` 不移植] 路由清单就是 OpenAPI 文档（`GET /admin/v1/openapi.json` 与数据面文档），不另设运行时路由列表；fixture `g49-health` 同行 `not_applicable`）**[用户决定]** |
+| GET | `/test` | `P/health_endpoints/_health_endpoints.py` |  | 不适用（[用户裁定 2026-12-04：`/test` 不移植] Python 已标为废弃，由健康探针 `GET /health/live`、`GET /health/ready` 取代；fixture `g49-health` 同行 `not_applicable`）**[用户决定]** |
 
 #### 运行时注册路由（不计入总数）
 

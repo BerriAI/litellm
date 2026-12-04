@@ -1244,7 +1244,7 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 | OD-12 **[已撤销]** | `openai_like` 的鉴权可配。设计已有判据：§7.4.7 不允许 deployment 覆盖鉴权，§7.4.6 允许追加 spec | 29、12 | 不是开放决策，按设计执行：内置 `openai_like` 只用 `Authorization: Bearer`，`base_url_override = "deployment"`，自定义头名走追加 spec（`unverified`，硬预算下不可用） |
 | OD-13 **[待设计方决定]** | 免费额度计数键的两个空缺：目录 `shared_group` 缺省时的键，调用没有 `credential_id`（BYOK 请求级凭证）时是否给折扣。快照中 47 条条目全部带 `shared_group` | 1、4 | 推荐 `shared_group` 缺省取目录模型 id，无 `credential_id` 不给折扣（按全价记账）。理由：快照事实上不会触发第一个分支，第二个分支没有计数主体，不给折扣不会少记金额 |
 | OD-14 **[设计方决定，控制方签字，用户可否决]** | 免费额度结算事务的锁顺序。§8.2 把 `free_quota_counters` 排在 `budget_accounts` 之后，扣减量决定结算金额。§8.2 约束的是加锁顺序而不是数据依赖，`settle.rs` 头注释写明账户 delta 在账户锁之后计算 | 4、44 | **采纳方案 A**：含 claim 的结算在 `lock_operations` 之后、`lock_accounts` 之前按主键锁计数行（只对非终态行锁与扣减），折扣后再算金额，顺序 ①②④③，无环：只有结算事务拿④，且拿了④之后只拿③，没有事务先持有③再请求④，准入事务不拿④。设计回写 §8.2 与 §8.23.9 各一句，`concurrency.rs` 既有用例不受影响，补含 claim 的交错用例。**备选方案 B**：保持 ①③④，在 S2 之后追加 S2b 锁计数行，再回改 Applied 金额、usage event 与 `SettleOutcome`，改动面大且三处金额需一致，不采用 |
-| OD-15 **[待设计方决定]** | 上游自报费用（edenai 的 `x-edenai-cost` 头、openrouter 的 usage 费用字段、xai 的 `cost_in_usd_ticks`、opencode_go 的上游报价、amazon_nova 的自有成本计算）是否参与结算 | 19、30、32 | 推荐不参与结算，金额一律由目录价格与归一化 usage 计算（§6.4 `Cost = price.apply(usage)`），上游自报值只作为 evidence 记录供事后核对。理由：设计没有采信上游报价的规则，采信会让可被上游改变的数字进入账本 |
+| OD-15 **[用户裁定 2026-12-04：上游自报费用从不参与结算]** | 上游自报费用（edenai 的 `x-edenai-cost` 头、openrouter 的 usage 费用字段、xai 的 `cost_in_usd_ticks`、opencode_go 的上游报价、amazon_nova 的自有成本计算）是否参与结算 | 19、30、32 | 已裁定（按推荐）：edenai、openrouter、xai、opencode_go、litellm_proxy 等上游自报费用从不用于结算，结算金额是目录价格乘归一化 usage，设计 §6.4 同步回写。原推荐：不参与结算，金额一律由目录价格与归一化 usage 计算（§6.4 `Cost = price.apply(usage)`），上游自报值只作为 evidence 记录供事后核对。理由：设计没有采信上游报价的规则，采信会让可被上游改变的数字进入账本 |
 
 ## 设计 ↔ 计划对照表
 
