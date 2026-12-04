@@ -621,10 +621,9 @@ class TestGroqReasoningParams:
     @pytest.mark.parametrize(
         "model",
         [
-            "groq/deepseek-r1-distill-llama-70b",
-            "deepseek-r1-distill-llama-70b",
             "groq/qwen/qwen3.8-27b",
             "groq/openai/gpt-oss-120b",
+            "groq/openai/gpt-oss-20b",
         ],
     )
     def test_reasoning_format_in_supported_params_for_reasoning_models(self, model: str):

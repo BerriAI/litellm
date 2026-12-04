@@ -115,7 +115,7 @@ class GroqChatConfig(OpenAILikeChatConfig):
             base_params.remove("web_search_options")
 
         try:
-            if self._supports_reasoning(model):
+            if litellm.supports_reasoning(model=model, custom_llm_provider=self.custom_llm_provider):
                 base_params.append("reasoning_format")
                 if self._model_supports_reasoning_effort(model):
                     base_params.append("reasoning_effort")
@@ -135,10 +135,8 @@ class GroqChatConfig(OpenAILikeChatConfig):
             from litellm.utils import get_model_info
 
             model_info = get_model_info(model=model, custom_llm_provider="groq")
-            if model_info.get("supports_reasoning_effort") is False:
-                return False
-            if model_info.get("supports_reasoning_effort") is True:
-                return True
+            if (supports_effort := model_info.get("supports_reasoning_effort")) is not None:
+                return bool(supports_effort)
         except Exception:
             pass
         return not cls._is_deepseek_r1_model(model)
@@ -147,16 +145,6 @@ class GroqChatConfig(OpenAILikeChatConfig):
     def _is_deepseek_r1_model(model: str) -> bool:
         clean_model = model.removeprefix("groq/").lower()
         return "deepseek-r1" in clean_model
-
-    @classmethod
-    def _supports_reasoning(cls, model: str) -> bool:
-        clean_model = model.removeprefix("groq/").lower()
-        if "deepseek-r1" in clean_model or "qwq" in clean_model:
-            return True
-        try:
-            return litellm.supports_reasoning(model=model, custom_llm_provider="groq")
-        except Exception:
-            return False
 
     @staticmethod
     def _is_compound_model(model: str) -> bool:
