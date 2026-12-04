@@ -2,17 +2,20 @@
 Unit tests for OpenAI Text-to-Speech Guardrail Translation Handler
 """
 
-from typing import List, Optional, Tuple
+from collections.abc import Mapping
+from types import MappingProxyType
+from typing import Final, List, Literal, Optional, Tuple
 
 import pytest
 
 
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.llms import get_guardrail_translation_mapping
+from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
 from litellm.llms.openai.speech.guardrail_translation.handler import (
     OpenAITextToSpeechHandler,
 )
-from litellm.types.utils import CallTypes
+from litellm.types.utils import CallTypes, GenericGuardrailAPIInputs
 
 
 class MockGuardrail(CustomGuardrail):
@@ -339,3 +342,60 @@ class TestMultilingualTTS:
 
             assert f"Testing with {voice} voice [GUARDRAILED]" == result["input"]
             assert result["voice"] == voice
+
+
+class _EmailMaskingGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: Mapping[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: object = None,
+    ) -> GenericGuardrailAPIInputs:
+        return {**inputs, "texts": [text.replace("alice@example.com", "<EMAIL>") for text in inputs.get("texts", [])]}
+
+
+class _FirstTextOnlyGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: Mapping[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: object = None,
+    ) -> GenericGuardrailAPIInputs:
+        return {**inputs, "texts": inputs.get("texts", [])[:1]}
+
+
+_GEMINI_TTS_REQUEST: Final[Mapping[str, object]] = MappingProxyType(
+    {
+        "model": "gemini/gemini-3.8-flash-tts",
+        "input": "Read the receipt to alice@example.com",
+        "instructions": "Speak warmly, as alice@example.com's assistant",
+        "voice": "Kore",
+    }
+)
+
+
+class TestInstructions:
+    @pytest.mark.asyncio
+    async def test_instructions_are_guardrailed_and_written_back_to_their_own_key(self) -> None:
+        result: Final = await OpenAITextToSpeechHandler().process_input_messages(
+            dict(_GEMINI_TTS_REQUEST), _EmailMaskingGuardrail(guardrail_name="mask")
+        )
+
+        assert result["input"] == "Read the receipt to <EMAIL>"
+        assert result["instructions"] == "Speak warmly, as <EMAIL>'s assistant"
+
+    @pytest.mark.asyncio
+    async def test_a_guardrail_that_answers_fewer_texts_than_input_and_instructions_is_rejected(self) -> None:
+        data: Final = dict(_GEMINI_TTS_REQUEST)
+
+        with pytest.raises(UnappliableRequestRewrite):
+            await OpenAITextToSpeechHandler().process_input_messages(
+                data, _FirstTextOnlyGuardrail(guardrail_name="first-only")
+            )
+
+        assert (data["input"], data["instructions"]) == (
+            _GEMINI_TTS_REQUEST["input"],
+            _GEMINI_TTS_REQUEST["instructions"],
+        )

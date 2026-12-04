@@ -11,6 +11,7 @@ from litellm.types.files import FILE_MIME_TYPES, FileType
 
 if TYPE_CHECKING:
     from litellm import Logging as LiteLLMLoggingObj
+    from litellm.llms.vertex_ai.common_utils import SpeechMetadataRejected
     from litellm.types.llms.openai import (
         ChatCompletionTextObject,
         ChatCompletionUserMessage,
@@ -87,35 +88,32 @@ class SpeechToCompletionBridgeTransformationHandler:
 
     def _speech_style(
         self, model: str, custom_llm_provider: str, instructions: object, drop_params: bool
-    ) -> str | None:
+    ) -> "str | SpeechMetadataRejected | None":
         import litellm
 
         tts_model: Final = litellm.model_alias_map.get(model, model)
         if instructions is None or instructions == "" or not self._is_gemini_tts_model(tts_model):
             return None
-        from litellm.exceptions import UnsupportedParamsError
-        from litellm.llms.vertex_ai.common_utils import gemini_takes_speech_metadata
+        from litellm.llms.vertex_ai.common_utils import SpeechMetadataRejected, gemini_takes_speech_metadata
 
         if not isinstance(instructions, str):
-            if drop_params:
-                return None
-            raise UnsupportedParamsError(
-                message=f"{model} needs instructions to be a string. Send one, or set drop_params to ignore it.",
-                model=model,
-                llm_provider=custom_llm_provider,
+            return (
+                None
+                if drop_params
+                else SpeechMetadataRejected(
+                    f"{model} needs instructions to be a string. Send one, or set drop_params to ignore it."
+                )
             )
         catalog_provider: Final = "gemini" if custom_llm_provider == "gemini" else "vertex_ai"
         if gemini_takes_speech_metadata(tts_model, catalog_provider):
             return instructions
-        if drop_params:
-            return None
-        raise UnsupportedParamsError(
-            message=(
+        return (
+            None
+            if drop_params
+            else SpeechMetadataRejected(
                 f"{model} on {custom_llm_provider} does not support instructions. "
                 "Remove them, or set drop_params to ignore them."
-            ),
-            model=model,
-            llm_provider=custom_llm_provider,
+            )
         )
 
     def _user_message(self, input: str, style: str | None) -> "ChatCompletionUserMessage":
@@ -148,6 +146,10 @@ class SpeechToCompletionBridgeTransformationHandler:
             optional_params.get("instructions"),
             drops_unsupported_params(litellm_params.get("drop_params")),
         )
+        from litellm.llms.vertex_ai.common_utils import SpeechMetadataRejected, raise_speech_metadata_rejected
+
+        if isinstance(style, SpeechMetadataRejected):
+            raise_speech_metadata_rejected(style, model, custom_llm_provider)
         return_kwargs: Final = {
             "model": model,
             "messages": [self._user_message(input, style)],

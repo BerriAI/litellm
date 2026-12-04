@@ -43,6 +43,11 @@ from litellm.integrations.custom_guardrail import (
     log_guardrail_information,
 )
 from litellm.llms.anthropic.pass_through.stream_assembly import has_unreadable_json_event
+from litellm.llms.base_llm.guardrail_translation.utils import (
+    MessageTextSlot,
+    message_speech_metadata_texts,
+    with_speech_metadata_text,
+)
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.sse_keepalive import last_sse_frame_end
 from litellm.proxy.guardrails.anthropic_sse import (
@@ -1083,8 +1088,8 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             messages: Final = data.get("messages", None)
             if messages is None:
                 return data
-            tasks: Final = []
-            task_mappings: list[tuple[int, int | None]] = []  # Track (message_index, content_index) for each task
+            tasks: Final = list[Awaitable[str]]()
+            task_mappings: list[MessageTextSlot] = []  # Track (message_index, content_index) for each task
 
             for msg_idx, m in enumerate(messages):
                 content = m.get("content", None)
@@ -1114,6 +1119,17 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                             )
                         )
                         task_mappings.append((msg_idx, int(content_idx)))
+                    metadata_texts = message_speech_metadata_texts(m)
+                    tasks.extend(
+                        self.check_pii(
+                            text=metadata_text,
+                            output_parse_pii=self.output_parse_pii,
+                            presidio_config=presidio_config,
+                            request_data=data,
+                        )
+                        for _, _, metadata_text in metadata_texts
+                    )
+                    task_mappings.extend((msg_idx, content_idx, field) for content_idx, field, _ in metadata_texts)
 
             responses: Final = await asyncio.gather(*tasks)
 
@@ -1127,6 +1143,10 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                     continue
                 if isinstance(content, str) and content_idx_optional is None:
                     messages[msg_idx]["content"] = r  # replace content with redacted string
+                elif isinstance(content, list) and len(mapping) == 3:
+                    content[mapping[1]]["speech_metadata"] = with_speech_metadata_text(
+                        messages[msg_idx], mapping[1], mapping[2], r
+                    )
                 elif isinstance(content, list) and content_idx_optional is not None:
                     messages[msg_idx]["content"][content_idx_optional]["text"] = r
 
@@ -1170,7 +1190,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         """
         if call_type == "completion" or call_type == "acompletion":  # /chat/completions requests
             messages: Final[list | None] = kwargs.get("messages", None)
-            tasks: Final = []
+            tasks: Final = list[Awaitable[str]]()
             task_mappings: list[tuple[int, int | None]] = []  # Track (message_index, content_index) for each task
 
             if messages is None:

@@ -2,7 +2,14 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from typing import Final, TypeVar, cast  # noqa: TID251  # a rebuilt chat row has no typed constructor across roles
+from itertools import chain
+from typing import (
+    Final,
+    Literal,
+    TypeAlias,
+    TypeVar,
+    cast,  # noqa: TID251  # a rebuilt chat row has no typed constructor across roles
+)
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
@@ -130,6 +137,41 @@ def stream_item_field(item: object, field: str) -> object | None:
     if isinstance(item, dict):
         return item.get(field)
     return getattr(item, field, None)
+
+
+SpeechMetadataField: TypeAlias = Literal["style", "speaker"]
+MessageTextSlot: TypeAlias = tuple[int, int | None] | tuple[int, int, SpeechMetadataField]
+_SPEECH_METADATA_FIELDS: Final[tuple[SpeechMetadataField, ...]] = ("style", "speaker")
+
+
+def _content_items(message: object) -> Sequence[object]:
+    content: Final = stream_item_field(message, "content")
+    return content if isinstance(content, list) else ()
+
+
+def _speech_metadata(content_item: object) -> Mapping[object, object] | None:
+    speech_metadata: Final = content_item.get("speech_metadata") if isinstance(content_item, dict) else None
+    return speech_metadata if isinstance(speech_metadata, dict) else None
+
+
+def _speech_metadata_texts(content_item: object) -> Iterator[tuple[SpeechMetadataField, str]]:
+    speech_metadata: Final = _speech_metadata(content_item) or {}
+    return ((field, text) for field in _SPEECH_METADATA_FIELDS if isinstance(text := speech_metadata.get(field), str))
+
+
+def message_speech_metadata_texts(message: object) -> tuple[tuple[int, SpeechMetadataField, str], ...]:
+    return tuple(
+        chain.from_iterable(
+            ((content_idx, field, text) for field, text in _speech_metadata_texts(content_item))
+            for content_idx, content_item in enumerate(_content_items(message))
+        )
+    )
+
+
+def with_speech_metadata_text(
+    message: object, content_idx: int, field: SpeechMetadataField, text: str
+) -> Mapping[object, object]:
+    return {**(_speech_metadata(_content_items(message)[content_idx]) or {}), field: text}
 
 
 def stream_item_fingerprint(item: object) -> str:
