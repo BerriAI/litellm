@@ -456,7 +456,10 @@ async fn a_manual_check_that_ran_writes_one_audit_row_and_a_refused_one_writes_n
         let rig = rig("health_manual_audit").await;
         let id = deployment(&rig, Some(rig.fx.org), URL_ENDPOINT).await;
         assert_eq!(
-            rig.service.manual_check(&rig.fx.member, id).await.unwrap_err(),
+            rig.service
+                .manual_check(&rig.fx.member, id)
+                .await
+                .unwrap_err(),
             AdminFailure::Forbidden
         );
         assert!(health_check_audit_rows(&rig, id).await.is_empty());

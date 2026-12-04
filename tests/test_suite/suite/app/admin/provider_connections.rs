@@ -684,7 +684,14 @@ async fn a_started_flow_writes_one_audit_row_and_a_refused_start_writes_none() {
     bounded(async {
         let rig = rig("pc_start_audit").await;
         let me = &rig.fx.member;
-        credential(&rig.fx, "plain-device", false, "oauth_device", "github_copilot").await;
+        credential(
+            &rig.fx,
+            "plain-device",
+            false,
+            "oauth_device",
+            "github_copilot",
+        )
+        .await;
         assert_eq!(
             rig.service.start(me, "plain-device").await.unwrap_err(),
             AdminFailure::NotFound

@@ -745,7 +745,8 @@ async fn fallbacks_of_the_same_owner_are_kept_in_order_on_create_and_update() {
 }
 
 #[tokio::test]
-async fn fallbacks_naming_an_unknown_tool_or_another_orgs_tool_are_refused_and_nothing_is_written() {
+async fn fallbacks_naming_an_unknown_tool_or_another_orgs_tool_are_refused_and_nothing_is_written()
+{
     bounded(async {
         let env = env("search_fallbacks_unknown").await;
         env.svc
@@ -790,7 +791,10 @@ async fn a_self_reference_a_repeated_name_or_a_list_over_the_limit_is_refused_an
         let cases = [
             (create(&["main"]), FallbacksInvalid::SelfReference),
             (create(&["f1", "f1"]), FallbacksInvalid::Duplicate),
-            (create(&["f1", "f2", "f3", "f4"]), FallbacksInvalid::TooMany(3)),
+            (
+                create(&["f1", "f2", "f3", "f4"]),
+                FallbacksInvalid::TooMany(3),
+            ),
             (create(&["not a name"]), FallbacksInvalid::InvalidName),
         ];
         for (request, expected) in cases {
@@ -858,7 +862,12 @@ async fn an_update_that_closes_a_cycle_through_other_tools_is_refused() {
             .unwrap();
         let refused = env
             .svc
-            .update(&env.admin_a, a.id, a.version, settings_with_fallbacks(&["c"]))
+            .update(
+                &env.admin_a,
+                a.id,
+                a.version,
+                settings_with_fallbacks(&["c"]),
+            )
             .await;
         assert_eq!(
             refused.unwrap_err(),

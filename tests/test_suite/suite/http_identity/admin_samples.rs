@@ -431,6 +431,15 @@ async fn run(case: &str) -> (AdminRig, Vec<String>) {
         (rig.base.pg_now().await + SignedDuration::from_hours(24)).to_string(),
     );
     vars.insert("kind_team".to_owned(), "team".to_owned());
+    // The two RSA keys of the JWT signer rotation samples.
+    for name in ["signing_key_pem_a", "signing_key_pem_b"] {
+        use rsa::pkcs8::{EncodePrivateKey, LineEnding};
+        let pem = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048)
+            .unwrap()
+            .to_pkcs8_pem(LineEnding::LF)
+            .unwrap();
+        vars.insert(name.to_owned(), pem.to_string());
+    }
     // Path segments the management document spells as a template: a sample names them by variable.
     vars.insert("kind_integration".to_owned(), "integration".to_owned());
     vars.insert("detector_budget".to_owned(), "budget_alerts".to_owned());

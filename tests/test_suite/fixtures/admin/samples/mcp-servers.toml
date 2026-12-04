@@ -159,3 +159,48 @@ method = "DELETE"
 path = "/admin/v1/mcp-servers/${mcpsrv_main}"
 status = 204
 audit_rows = 1
+
+# A gateway-wide JWT signer server rotates its signing key in two phases (design §8.10.9 E-JWT-4):
+# the next key is published first, then promoted, which retires the old key for the overlap. The
+# two RSA keys are made by the rig for the run.
+[[step]]
+method = "POST"
+path = "/admin/v1/credentials"
+caller = "platform"
+body = { name = "mcpsrv-signing-a", kind = "oauth_private_key", payload = { private_key_pem = "${signing_key_pem_a}", key_id = "samples-signing-a" } }
+status = 201
+audit_rows = 1
+capture = { mcpsrv_signing_a = "id" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/credentials"
+caller = "platform"
+body = { name = "mcpsrv-signing-b", kind = "oauth_private_key", payload = { private_key_pem = "${signing_key_pem_b}", key_id = "samples-signing-b" } }
+status = 201
+audit_rows = 1
+capture = { mcpsrv_signing_b = "id" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/mcp-servers"
+caller = "platform"
+body = { name = "mcpsrv_signer", transport = "http", url = "https://mcp.example.test/signer", auth = { kind = "jwt_signer", issuer = "https://gw.example.test", audience = "upstream", ttl_secs = 60 }, credential_id = "${mcpsrv_signing_a}" }
+status = 201
+audit_rows = 1
+capture = { mcpsrv_signer = "id" }
+
+[[step]]
+method = "POST"
+path = "/admin/v1/mcp-servers/${mcpsrv_signer}/signing-keys"
+caller = "platform"
+body = { credential_id = "${mcpsrv_signing_b}" }
+status = 201
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/mcp-servers/${mcpsrv_signer}/signing-keys/promote"
+caller = "platform"
+status = 200
+audit_rows = 1
