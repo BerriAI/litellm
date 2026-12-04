@@ -4,6 +4,14 @@ from typing import Final, Literal
 from litellm.types.integrations.slack_alerting import CallInfo, Litellm_EntityType
 
 
+def uses_dedicated_budget_email(type: str) -> bool:
+    return type in ("soft_budget", "soft_budget_crossed", "max_budget_alert")
+
+
+def uses_generic_budget_email(trigger: str, event: str) -> bool:
+    return event == "budget_crossed" or not (uses_dedicated_budget_email(trigger) or uses_dedicated_budget_email(event))
+
+
 class BaseBudgetAlertType(ABC):
     """Base class for different budget alert types"""
 
@@ -31,6 +39,12 @@ class SoftBudgetAlert(BaseBudgetAlertType):
     def get_id(self, user_info: CallInfo) -> str:
         if user_info.event_group == Litellm_EntityType.TEAM:
             return user_info.team_id or "default_id"
+        if user_info.event_group == Litellm_EntityType.TAG:
+            return f"tag:{user_info.tag}"
+        if user_info.event_group == Litellm_EntityType.MODEL_ACCESS_GROUP:
+            return f"model_access_group:{user_info.model_access_group}"
+        if user_info.event_group == Litellm_EntityType.PROJECT:
+            return f"project:{user_info.project_id}" if user_info.project_id else user_info.token or "default_id"
         return user_info.token or "default_id"
 
 
@@ -81,7 +95,7 @@ class ProjectBudgetAlert(BaseBudgetAlertType):
         return "Project Budget: "
 
     def get_id(self, user_info: CallInfo) -> str:
-        return user_info.token or "default_id"
+        return f"project:{user_info.project_id}" if user_info.project_id else user_info.token or "default_id"
 
 
 def get_budget_alert_type(

@@ -1,9 +1,19 @@
+import asyncio
+import random
+from collections.abc import Awaitable, Callable, Mapping
+from datetime import datetime
 from typing import Final
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
-from fastapi import Request
+from fastapi import HTTPException, Request
+from pydantic import TypeAdapter
 
+import litellm
+from litellm import Router
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
     VertexAIPassThroughHandler,
@@ -13,8 +23,15 @@ from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
 )
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     HttpPassThroughEndpointHelpers,
+    _build_passthrough_failure_request_payload,
+    _log_passthrough_upstream_failure,
+)
+from litellm.router_strategy.least_busy import LeastBusyLoggingHandler
+from litellm.types.passthrough_endpoints.pass_through_endpoints import (
+    LITELLM_PASS_THROUGH_DEPLOYMENT_MODEL_INFO_STATE_KEY,
 )
 from litellm.types.router import DeploymentTypedDict
+from litellm.types.utils import CallTypes
 
 
 @pytest.mark.asyncio
@@ -93,7 +110,7 @@ async def test_vertex_passthrough_load_balancing():
 
         # Verify
         # 1. Check that select(kind="pass_through") was called with the correct model ID
-        mock_router.select.assert_awaited_once_with("gemini-pro", kind="pass_through")
+        mock_router.select.assert_awaited_once_with("gemini-pro", {"litellm_call_id": ANY}, kind="pass_through")
 
         # 2. Check that get_model_list was NOT called (this ensures we aren't doing the old logic)
         mock_router.get_model_list.assert_not_called()
@@ -214,12 +231,17 @@ def test_get_available_deployment_for_pass_through_load_balancing():
 
     # Call multiple times and track selected deployments
     selections = {"project-1": 0, "project-2": 0}
-    for _ in range(100):
-        deployment = router.get_available_deployment_for_pass_through(
-            model="gemini-pro"
-        )
-        project = deployment["litellm_params"]["vertex_project"]
-        selections[project] += 1
+    random_state = random.getstate()
+    random.seed(2025)
+    try:
+        for _ in range(100):
+            deployment = router.get_available_deployment_for_pass_through(
+                model="gemini-pro"
+            )
+            project = deployment["litellm_params"]["vertex_project"]
+            selections[project] += 1
+    finally:
+        random.setstate(random_state)
 
     # Due to rpm weight, project-2 should be selected more times
     assert selections["project-2"] > selections["project-1"]
@@ -741,7 +763,7 @@ async def test_vertex_passthrough_custom_model_name_replaced_in_url():
         )
 
         # Verify the router was called with the custom model name (extracted from URL)
-        mock_router.select.assert_awaited_once_with("gcp/google/gemini-3-pro", kind="pass_through")
+        mock_router.select.assert_awaited_once_with("gcp/google/gemini-3-pro", {"litellm_call_id": ANY}, kind="pass_through")
 
         # Verify the target URL passed to create_pass_through_route contains
         # the REAL Vertex AI model name, not the custom one
@@ -760,18 +782,6 @@ async def test_vertex_passthrough_attributes_the_call_to_the_resolved_deployment
     """The router deployment that rewrote the upstream URL is the one the logging kwargs must name, so
     the Prometheus model_id label (and SpendLogs.model_id) on a Vertex passthrough success reads the
     deployment's id instead of "" (LIT-1761)."""
-    mock_request: Final = Request({
-        "type": "http",
-        "method": "POST",
-        "scheme": "http",
-        "server": ("0.0.0.0", 4000),
-        "path": "/vertex_ai/v1/projects/p/locations/global/publishers/google/models/gemini-3.8-flash:generateContent",
-        "headers": [],
-        "query_string": b"",
-    })
-    mock_handler = MagicMock()
-    mock_handler.get_default_base_target_url.return_value = "https://aiplatform.googleapis.com"
-
     mock_router = MagicMock()
     mock_router.select = AsyncMock()
     mock_router.select.return_value = {
@@ -785,21 +795,53 @@ async def test_vertex_passthrough_attributes_the_call_to_the_resolved_deployment
         "model_info": {"id": "vertex-gemini-38-flash-dep"},
     }
 
+    logging_kwargs = await _vertex_pass_through_logging_kwargs(mock_router, "gemini-3.8-flash", "lit-1761-call-id")
+
+    assert _routed_deployment_id(logging_kwargs) == "vertex-gemini-38-flash-dep"
+
+
+_VERTEX_GROUP: Final = "gemini-3.8-flash"
+_VERTEX_BODY: Final = {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}
+_MAPPING: Final = TypeAdapter(Mapping[str, object])
+
+
+def _routed_deployment_id(kwargs: Mapping[str, object]) -> object:
+    litellm_params: Final = _MAPPING.validate_python(kwargs["litellm_params"])
+    metadata: Final = _MAPPING.validate_python(litellm_params["metadata"])
+    return _MAPPING.validate_python(metadata["model_info"])["id"]
+
+
+async def _vertex_pass_through_logging_kwargs(
+    llm_router: object, url_model: str, call_id: str, body: Mapping[str, object] = _VERTEX_BODY
+) -> Mapping[str, object]:
+    endpoint: Final = f"v1/projects/p/locations/global/publishers/google/models/{url_model}:generateContent"
+    request: Final = Request({
+        "type": "http",
+        "method": "POST",
+        "scheme": "http",
+        "server": ("0.0.0.0", 4000),
+        "path": f"/vertex_ai/{endpoint}",
+        "headers": [],
+        "query_string": b"",
+    })
+    handler: Final = MagicMock()
+    handler.get_default_base_target_url.return_value = "https://aiplatform.googleapis.com"
+
     async def relay_returning_logging_kwargs(
         request: Request, fastapi_response: object, user_api_key_dict: UserAPIKeyAuth
-    ) -> dict:
+    ) -> dict[str, object]:
         return HttpPassThroughEndpointHelpers._init_kwargs_for_pass_through_endpoint(
             request=request,
             user_api_key_dict=user_api_key_dict,
             passthrough_logging_payload=MagicMock(),
             logging_obj=MagicMock(),
-            _parsed_body={"contents": [{"role": "user", "parts": [{"text": "hi"}]}]},
-            litellm_call_id="lit-1761-call-id",
+            _parsed_body=dict(body),
+            litellm_call_id=call_id,
         )
 
     with (
         patch(  # test-quality-ok: the route reads this proxy global at call time, nothing injects it
-            "litellm.proxy.proxy_server.llm_router", mock_router
+            "litellm.proxy.proxy_server.llm_router", llm_router
         ),
         patch(  # test-quality-ok: the route reads this proxy global at call time, nothing injects it
             "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.passthrough_endpoint_router"
@@ -815,17 +857,331 @@ async def test_vertex_passthrough_attributes_the_call_to_the_resolved_deployment
         ),
     ):
         mock_pt_router.get_vertex_credentials.return_value = MagicMock()
-
-        logging_kwargs = await _base_vertex_proxy_route(
-            endpoint="v1/projects/p/locations/global/publishers/google/models/gemini-3.8-flash:generateContent",
-            request=mock_request,
+        relayed: Final = await _base_vertex_proxy_route(
+            endpoint=endpoint,
+            request=request,
             fastapi_response=MagicMock(),
-            get_vertex_pass_through_handler=mock_handler,
+            get_vertex_pass_through_handler=handler,
             general_settings={},
             user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
         )
+    return _MAPPING.validate_python(relayed)
 
-    assert logging_kwargs["litellm_params"]["metadata"]["model_info"]["id"] == "vertex-gemini-38-flash-dep"
+
+def _vertex_deployment(group: str, model: str, deployment_id: str) -> DeploymentTypedDict:
+    return {
+        "model_name": group,
+        "litellm_params": {
+            "model": model,
+            "vertex_project": "p",
+            "vertex_location": "global",
+            "use_in_pass_through": True,
+        },
+        "model_info": {"id": deployment_id},
+    }
+
+
+def _least_busy_of(router: Router) -> LeastBusyLoggingHandler:
+    return next(
+        callback
+        for callback in litellm.callbacks
+        if isinstance(callback, LeastBusyLoggingHandler) and callback.router_cache is router.health().store
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("group", "model", "first_url_model", "second_url_model", "body"),
+    [
+        ("gemini-3.8-flash", "vertex_ai/gemini-3.8-flash", "gemini-3.8-flash", "gemini-3.8-flash", _VERTEX_BODY),
+        ("gemini-3.8-flash", "vertex_ai/gemini-3.8-flash", "alias", "alias", _VERTEX_BODY),
+        ("gemini-3.8-flash", "vertex_ai/gemini-3.8-flash", "alias", "gemini-3.8-flash", _VERTEX_BODY),
+        (
+            "gemini-3.8-flash",
+            "vertex_ai/gemini-3.8-flash",
+            "alias",
+            "alias",
+            {**_VERTEX_BODY, "metadata": {"deployment_model_name": "caller-named-group"}},
+        ),
+        ("vertex_ai/*", "vertex_ai/*", "gemini-3.8-flash", "gemini-3.8-flash", _VERTEX_BODY),
+    ],
+    ids=["group", "alias", "alias-then-group", "alias-with-a-caller-named-group", "wildcard"],
+)
+async def test_a_vertex_passthrough_call_in_flight_keeps_its_deployment_busy_whatever_name_the_url_uses(
+    group: str, model: str, first_url_model: str, second_url_model: str, body: Mapping[str, object]
+) -> None:
+    router: Final = Router(
+        model_list=[_vertex_deployment(group, model, "dep-a"), _vertex_deployment(group, model, "dep-b")],
+        model_group_alias={"alias": group},
+        routing_strategy="least-busy",
+    )
+
+    first: Final = await _vertex_pass_through_logging_kwargs(router, first_url_model, "first-call", body)
+    _least_busy_of(router).log_pre_api_call(model=first_url_model, messages=[], kwargs=first)
+    second: Final = await _vertex_pass_through_logging_kwargs(router, second_url_model, "second-call", body)
+
+    assert _routed_deployment_id(second) != _routed_deployment_id(first)
+
+
+@pytest.mark.asyncio
+async def test_a_vertex_passthrough_call_the_upstream_rejected_leaves_its_deployment_idle() -> None:
+    router: Final = Router(
+        model_list=[
+            _vertex_deployment(_VERTEX_GROUP, "vertex_ai/gemini-3.8-flash", "dep-a"),
+            _vertex_deployment(_VERTEX_GROUP, "vertex_ai/gemini-3.8-flash", "dep-b"),
+        ],
+        routing_strategy="least-busy",
+    )
+    kwargs: Final = await _vertex_pass_through_logging_kwargs(router, _VERTEX_GROUP, "rejected-call")
+    _least_busy_of(router).log_pre_api_call(model=_VERTEX_GROUP, messages=[], kwargs=kwargs)
+    logging_obj: Final = Logging(
+        model=_VERTEX_GROUP,
+        messages=[],
+        stream=False,
+        call_type=CallTypes.pass_through.value,
+        start_time=datetime.now(),
+        litellm_call_id="rejected-call",
+        function_id="rejected-call",
+    )
+    upstream_url: Final = (
+        "https://aiplatform.googleapis.com/v1/projects/p/locations/global/publishers/google/models/"
+        f"{_VERTEX_GROUP}:generateContent"
+    )
+
+    await _log_passthrough_upstream_failure(
+        response=httpx.Response(
+            400, json={"error": {"code": 400}}, request=httpx.Request("POST", upstream_url)
+        ),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        request_payload=_build_passthrough_failure_request_payload(
+            parsed_body=dict(_VERTEX_BODY),
+            kwargs=kwargs,
+            logging_obj=logging_obj,
+            custom_llm_provider="vertex_ai",
+        ),
+        logging_obj=logging_obj,
+    )
+
+    served: Final = _routed_deployment_id(kwargs)
+    assert router.health().store.get_cache(f"{_VERTEX_GROUP}_request_count:{served}") == 0
+
+
+_VERTEX_MODEL: Final = "gemini-3.8-flash"
+_VERTEX_ENDPOINT: Final = f"v1/projects/p/locations/global/publishers/google/models/{_VERTEX_MODEL}:generateContent"
+_CHAT_MODEL: Final = "guardrail-model"
+
+
+def _least_busy_vertex_router() -> Router:
+    return Router(
+        model_list=[
+            *(
+                {
+                    "model_name": _VERTEX_MODEL,
+                    "litellm_params": {
+                        "model": f"vertex_ai/{_VERTEX_MODEL}",
+                        "vertex_project": deployment_id,
+                        "vertex_location": "global",
+                        "use_in_pass_through": True,
+                    },
+                    "model_info": {"id": deployment_id},
+                }
+                for deployment_id in ("vertex-a", "vertex-b")
+            ),
+            {
+                "model_name": _CHAT_MODEL,
+                "litellm_params": {"model": "openai/gpt-5.4-nano", "api_key": "sk-test", "mock_response": "ok"},
+                "model_info": {"id": "chat"},
+            },
+        ],
+        routing_strategy="least-busy",
+    )
+
+
+async def _routed_chat_call(router: Router) -> None:
+    await router.acompletion(model=_CHAT_MODEL, messages=[{"role": "user", "content": "hi"}])
+
+
+def _vertex_request() -> Request:
+    return Request({
+        "type": "http",
+        "method": "POST",
+        "scheme": "http",
+        "server": ("0.0.0.0", 4000),
+        "path": f"/vertex_ai/{_VERTEX_ENDPOINT}",
+        "headers": [],
+        "query_string": b"",
+    })
+
+
+def _picked_deployment(request: Request) -> str:
+    return getattr(request.state, LITELLM_PASS_THROUGH_DEPLOYMENT_MODEL_INFO_STATE_KEY)["id"]
+
+
+async def _relay_vertex(request: Request) -> object:
+    handler: Final = MagicMock()
+    handler.get_default_base_target_url.return_value = "https://aiplatform.googleapis.com"
+    return await _base_vertex_proxy_route(
+        endpoint=_VERTEX_ENDPOINT,
+        request=request,
+        fastapi_response=MagicMock(),
+        get_vertex_pass_through_handler=handler,
+        general_settings={},
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+    )
+
+
+def _relay_holding_until(burst: asyncio.Barrier) -> Callable[[Request, object, UserAPIKeyAuth], Awaitable[None]]:
+    async def relay(request: Request, fastapi_response: object, user_api_key_dict: UserAPIKeyAuth) -> None:
+        await burst.wait()
+
+    return relay
+
+
+@pytest.mark.asyncio
+async def test_a_concurrent_vertex_passthrough_burst_spreads_across_least_busy_deployments():
+    """Each pass-through pick holds its deployment until the call starts, so four calls in flight at once on a
+    two-deployment least-busy group split two and two instead of all landing on the first deployment"""
+    requests: Final = tuple(_vertex_request() for _ in range(4))
+    with (
+        patch(  # test-quality-ok: the route reads this proxy global at call time, nothing injects it
+            "litellm.proxy.proxy_server.llm_router", _least_busy_vertex_router()
+        ),
+        patch(  # test-quality-ok: the route reads this proxy global at call time, nothing injects it
+            "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.passthrough_endpoint_router"
+        ),
+        patch(  # test-quality-ok: the route offers no injection point for its header preparation
+            "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints._prepare_vertex_auth_headers",
+            new_callable=AsyncMock,
+            return_value=({}, False, "p", "global"),
+        ),
+        patch(  # test-quality-ok: the relay holds the calls in flight together, the route offers no seam
+            "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.create_pass_through_route",
+            return_value=_relay_holding_until(asyncio.Barrier(len(requests))),
+        ),
+    ):
+        await asyncio.gather(*(_relay_vertex(request) for request in requests))
+
+    picked: Final = sorted(_picked_deployment(request) for request in requests)
+    assert picked == ["vertex-a", "vertex-a", "vertex-b", "vertex-b"]
+
+
+@pytest.mark.asyncio
+async def test_a_vertex_passthrough_that_fails_before_the_upstream_call_frees_its_pick():
+    """A pass-through that fails before reaching Vertex never starts its pick, so the next call sees that
+    deployment as idle again instead of steering away from it for the reservation's lifetime"""
+    failed: Final = _vertex_request()
+    relayed: Final = _vertex_request()
+    with (
+        patch(  # test-quality-ok: the route reads this proxy global at call time, nothing injects it
+            "litellm.proxy.proxy_server.llm_router", _least_busy_vertex_router()
+        ),
+        patch(  # test-quality-ok: the route reads this proxy global at call time, nothing injects it
+            "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.passthrough_endpoint_router"
+        ),
+        patch(  # test-quality-ok: the route offers no injection point for its header preparation
+            "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints._prepare_vertex_auth_headers",
+            new_callable=AsyncMock,
+            side_effect=[HTTPException(status_code=401), ({}, False, "p", "global")],
+        ),
+        patch(  # test-quality-ok: the relay is replaced so no upstream call is made, the route offers no seam
+            "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.create_pass_through_route",
+            return_value=AsyncMock(),
+        ),
+    ):
+        with pytest.raises(HTTPException):
+            await _relay_vertex(failed)
+        await _relay_vertex(relayed)
+
+    assert _picked_deployment(relayed) == _picked_deployment(failed)
+
+
+class _PassThroughPickInsideRoutedCall(CustomLogger):
+    def __init__(self, router: Router) -> None:
+        super().__init__()
+        self._router: Final = router
+
+    async def async_filter_deployments(
+        self,
+        model: str,
+        healthy_deployments: list[object],
+        messages: object,
+        request_kwargs: object = None,
+        parent_otel_span: object = None,
+    ) -> list[object]:
+        if model == _CHAT_MODEL:
+            await self._router.select(_VERTEX_MODEL, {"litellm_call_id": "hook-pick"}, kind="pass_through")
+        return healthy_deployments
+
+
+@pytest.mark.asyncio
+async def test_a_passthrough_pick_made_inside_a_routed_call_holds_no_deployment(monkeypatch: pytest.MonkeyPatch):
+    """A callback's pass-through pick inside a routed SDK call makes no Vertex call, so it must not hold a
+    deployment and steer the next Vertex pass-through call away from the idle first deployment"""
+    router: Final = _least_busy_vertex_router()
+    monkeypatch.setattr(litellm, "callbacks", [_PassThroughPickInsideRoutedCall(router)])
+    request: Final = _vertex_request()
+    with (
+        patch(  # test-quality-ok: the route reads this proxy global at call time, nothing injects it
+            "litellm.proxy.proxy_server.llm_router", router
+        ),
+        patch(  # test-quality-ok: the route reads this proxy global at call time, nothing injects it
+            "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.passthrough_endpoint_router"
+        ),
+        patch(  # test-quality-ok: the route offers no injection point for its header preparation
+            "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints._prepare_vertex_auth_headers",
+            new_callable=AsyncMock,
+            return_value=({}, False, "p", "global"),
+        ),
+        patch(  # test-quality-ok: the relay is replaced so no upstream call is made, the route offers no seam
+            "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.create_pass_through_route",
+            return_value=AsyncMock(),
+        ),
+    ):
+        await _routed_chat_call(router)
+        await _relay_vertex(request)
+
+    assert _picked_deployment(request) == "vertex-a"
+
+
+@pytest.mark.asyncio
+async def test_a_routed_call_made_inside_a_vertex_passthrough_keeps_that_calls_pick_held():
+    """A guardrail's routed call inside a pass-through call finishes before the Vertex call starts, and must not
+    free the pass-through call's pick, so a second call arriving meanwhile goes to the other deployment"""
+    router: Final = _least_busy_vertex_router()
+    guarded: Final = _vertex_request()
+    arriving: Final = _vertex_request()
+    guardrail_done: Final = asyncio.Event()
+    arrival_done: Final = asyncio.Event()
+
+    async def guarded_relay(request: Request, fastapi_response: object, user_api_key_dict: UserAPIKeyAuth) -> None:
+        await _routed_chat_call(router)
+        guardrail_done.set()
+        await arrival_done.wait()
+
+    with (
+        patch(  # test-quality-ok: the route reads this proxy global at call time, nothing injects it
+            "litellm.proxy.proxy_server.llm_router", router
+        ),
+        patch(  # test-quality-ok: the route reads this proxy global at call time, nothing injects it
+            "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.passthrough_endpoint_router"
+        ),
+        patch(  # test-quality-ok: the route offers no injection point for its header preparation
+            "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints._prepare_vertex_auth_headers",
+            new_callable=AsyncMock,
+            return_value=({}, False, "p", "global"),
+        ),
+        patch(  # test-quality-ok: the relays hold the first call in flight, the route offers no seam
+            "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.create_pass_through_route",
+            side_effect=[guarded_relay, AsyncMock()],
+        ),
+    ):
+        first: Final = asyncio.ensure_future(_relay_vertex(guarded))
+        await guardrail_done.wait()
+        await _relay_vertex(arriving)
+        arrival_done.set()
+        await first
+
+    assert {_picked_deployment(guarded), _picked_deployment(arriving)} == {"vertex-a", "vertex-b"}
 
 
 def _router_without_deployment() -> MagicMock:
@@ -854,6 +1210,7 @@ async def test_vertex_passthrough_without_a_resolved_deployment_keeps_the_url_an
     resolved = await _resolve_vertex_model_from_router(
         model_id="gemini-3.8-flash",
         llm_router=llm_router,
+        call_id="vertex-call",
         encoded_endpoint="/v1/projects/p/locations/global/publishers/google/models/gemini-3.8-flash:generateContent",
         endpoint="v1/projects/p/locations/global/publishers/google/models/gemini-3.8-flash:generateContent",
         vertex_project="url-project",

@@ -12,8 +12,74 @@ import pytest
 from litellm.llms.deepinfra.rerank.transformation import DeepinfraRerankConfig
 from litellm.types.rerank import (
     OptionalRerankParams,
+    RerankBilledUnits,
     RerankResponse,
 )
+from litellm.types.utils import ModelInfo
+
+
+def _rerank_model_info(input_cost_per_token: float | None, input_cost_per_query: float | None) -> ModelInfo:
+    return ModelInfo(
+        key="deepinfra/Qwen/Qwen3-Reranker-0.6B",
+        max_tokens=None,
+        max_input_tokens=None,
+        max_output_tokens=None,
+        input_cost_per_token=input_cost_per_token,
+        input_cost_per_query=input_cost_per_query,
+        output_cost_per_token=0.0,
+        litellm_provider="deepinfra",
+        mode="rerank",
+        supported_openai_params=None,
+    )
+
+
+@pytest.mark.parametrize(
+    ("input_cost_per_token", "input_cost_per_query", "search_units", "total_tokens", "expected_prompt_cost"),
+    [
+        pytest.param(1e-08, None, None, 1000, 1e-05, id="token_price_charges_total_tokens"),
+        pytest.param(1e-08, 2e-03, None, 1000, 1e-05, id="query_price_without_search_units_charges_tokens"),
+        pytest.param(1e-08, 2e-03, 3, 1000, 6e-03, id="query_pricing_takes_precedence"),
+        pytest.param(1e-08, 0.0, 3, 1000, 0.0, id="zero_query_price_still_takes_precedence"),
+        pytest.param(None, 2e-03, 3, None, 6e-03, id="query_price_only"),
+        pytest.param(1e-08, None, None, 0, 0.0, id="zero_total_tokens"),
+        pytest.param(1e-08, None, None, None, 0.0, id="missing_total_tokens"),
+        pytest.param(None, None, 3, 1000, 0.0, id="no_price"),
+    ],
+)
+def test_deepinfra_rerank_cost(
+    input_cost_per_token: float | None,
+    input_cost_per_query: float | None,
+    search_units: int | None,
+    total_tokens: int | None,
+    expected_prompt_cost: float,
+) -> None:
+    prompt_cost, completion_cost = DeepinfraRerankConfig().calculate_rerank_cost(
+        model="Qwen/Qwen3-Reranker-0.6B",
+        custom_llm_provider="deepinfra",
+        billed_units=RerankBilledUnits(search_units=search_units, total_tokens=total_tokens),
+        model_info=_rerank_model_info(input_cost_per_token, input_cost_per_query),
+    )
+
+    assert prompt_cost == pytest.approx(expected_prompt_cost)
+    assert completion_cost == 0.0
+
+
+@pytest.mark.parametrize(
+    ("billed_units", "model_info"),
+    [
+        pytest.param(None, _rerank_model_info(1e-08, None), id="missing_billed_units"),
+        pytest.param(RerankBilledUnits(total_tokens=1000), None, id="missing_model_info"),
+    ],
+)
+def test_deepinfra_rerank_cost_without_metadata_is_free(
+    billed_units: RerankBilledUnits | None, model_info: ModelInfo | None
+) -> None:
+    assert DeepinfraRerankConfig().calculate_rerank_cost(
+        model="Qwen/Qwen3-Reranker-0.6B",
+        custom_llm_provider="deepinfra",
+        billed_units=billed_units,
+        model_info=model_info,
+    ) == (0.0, 0.0)
 
 
 class TestDeepinfraRerankTransform:
