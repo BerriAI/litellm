@@ -13,8 +13,10 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+import litellm
 import litellm.proxy.policy_engine.attachment_registry as attachment_registry_module
 import litellm.proxy.policy_engine.policy_registry as policy_registry_module
+from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.proxy.policy_engine.attachment_registry import AttachmentRegistry
 from litellm.proxy.policy_engine.policy_matcher import PolicyMatcher
 from litellm.proxy.policy_engine.policy_registry import PolicyRegistry
@@ -258,7 +260,21 @@ def _inherited_registries(monkeypatch, parent_condition=None):
     return policies
 
 
-def _pipeline_registries(monkeypatch, policy_overrides=None):
+PIPELINE_GUARDRAIL_HOOKS: Final = {
+    "input-scan": "pre_call",
+    "output-scan": "post_call",
+    "custom-input-scan": "pre_call",
+    "custom-output-scan": "post_call",
+}
+
+
+def _pipeline_registries(monkeypatch, policy_overrides=None, guardrail_hooks=None):
+    hooks = {**PIPELINE_GUARDRAIL_HOOKS, **(guardrail_hooks or {})}
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [CustomGuardrail(guardrail_name=name, event_hook=hook) for name, hook in hooks.items() if hook is not None],
+    )
     policies = PolicyRegistry()
     policies.load_policies(
         {
@@ -360,6 +376,22 @@ class TestGetMatchingPoliciesFallback:
         context = PolicyMatchContext(team_alias="t", key_alias="k", model="gpt-5.5", tags=["custom"])
 
         assert PolicyMatcher.get_matching_policies(context=context) == expected
+
+    @pytest.mark.parametrize(
+        "output_scan_hook",
+        [
+            pytest.param(["pre_call", "post_call"], id="step-guardrail-also-runs-on-another-hook"),
+            pytest.param("pre_call", id="step-guardrail-runs-on-the-other-hook"),
+            pytest.param(None, id="step-guardrail-not-initialized"),
+        ],
+    )
+    def test_a_pipeline_step_not_limited_to_its_pipelines_mode_counts_on_every_hook(
+        self, monkeypatch, output_scan_hook
+    ):
+        _pipeline_registries(monkeypatch, guardrail_hooks={"output-scan": output_scan_hook})
+        context = PolicyMatchContext(team_alias="t", key_alias="k", model="gpt-5.5", tags=["custom"])
+
+        assert PolicyMatcher.get_matching_policies(context=context) == ["custom-input"]
 
     def test_policy_applies_reads_registry_once(self, monkeypatch):
         policies = _global_registries(monkeypatch)

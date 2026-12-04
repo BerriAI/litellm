@@ -1,8 +1,10 @@
 import pytest
 
+import litellm
 import litellm.proxy.policy_engine.attachment_registry as attachment_registry_module
 import litellm.proxy.policy_engine.policy_registry as policy_registry_module
 import litellm.proxy.policy_engine.policy_resolve_endpoints as policy_resolve_endpoints
+from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.policy_engine.attachment_registry import AttachmentRegistry
 from litellm.proxy.policy_engine.policy_registry import PolicyRegistry
@@ -36,6 +38,14 @@ def default_output_with_tag_input_override(monkeypatch):
     for module in (attachment_registry_module, policy_resolve_endpoints):
         monkeypatch.setattr(module, "get_attachment_registry", lambda: attachments)
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", object())
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [
+            CustomGuardrail(guardrail_name="output-scan", event_hook="post_call"),
+            CustomGuardrail(guardrail_name="custom-input-scan", event_hook="pre_call"),
+        ],
+    )
 
 
 async def test_resolve_keeps_default_output_pipeline_when_a_tag_overrides_input(

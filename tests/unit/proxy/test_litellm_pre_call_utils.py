@@ -5734,7 +5734,8 @@ def test_match_and_track_policies_keeps_condition_missing_child_alongside_uncond
     assert data["metadata"]["applied_policies"] == ["baseline", "child"]
 
 
-def test_match_and_track_policies_keeps_default_output_scan_when_tag_overrides_input_scan():
+def test_match_and_track_policies_keeps_default_output_scan_when_tag_overrides_input_scan(monkeypatch):
+    from litellm.integrations.custom_guardrail import CustomGuardrail
     from litellm.proxy.policy_engine.attachment_registry import AttachmentRegistry
     from litellm.types.proxy.policy_engine import (
         GuardrailPipeline,
@@ -5755,6 +5756,18 @@ def test_match_and_track_policies_keeps_default_output_scan_when_tag_overrides_i
         "default-output": pipeline_policy("output-scan", "post_call"),
         "custom-input": pipeline_policy("custom-input-scan", "pre_call"),
     }
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [
+            CustomGuardrail(guardrail_name=name, event_hook=hook)
+            for name, hook in (
+                ("input-scan", "pre_call"),
+                ("output-scan", "post_call"),
+                ("custom-input-scan", "pre_call"),
+            )
+        ],
+    )
     attachment_registry = AttachmentRegistry()
     attachment_registry.load_attachments(
         [

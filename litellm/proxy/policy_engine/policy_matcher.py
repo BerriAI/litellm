@@ -10,7 +10,9 @@ Policies are matched via policy_attachments which define WHERE each policy appli
 from collections.abc import Callable, Mapping, Sequence
 from typing import Final
 
+import litellm
 from litellm._logging import verbose_proxy_logger
+from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.policy_engine.policy_resolver import PolicyResolver
 from litellm.types.proxy.policy_engine import Policy, PolicyMatchContext, PolicyScope
@@ -168,22 +170,39 @@ class PolicyMatcher:
         return applies
 
     @staticmethod
-    def policy_hooks(policies: Mapping[str, Policy] | None = None) -> Callable[[str], frozenset[str]]:
+    def policy_hooks(
+        policies: Mapping[str, Policy] | None = None,
+        guardrail_callbacks: Sequence[object] | None = None,
+    ) -> Callable[[str], frozenset[str]]:
         """
         Lookup of the hooks a policy runs on: its pipeline's mode when every guardrail the policy resolves to,
-        inherited ones included, is a step of that pipeline, else every hook.
+        inherited ones included, is a step of that pipeline whose initialized guardrail runs on that mode alone,
+        else every hook.
         """
         resolved: Final = policies if policies is not None else PolicyMatcher._registry_policies()
+        callbacks: Final = guardrail_callbacks if guardrail_callbacks is not None else litellm.callbacks
+
+        def runs_only_on(guardrail_name: str, mode: str) -> bool:
+            event_hook: Final = next(
+                (
+                    cb.event_hook
+                    for cb in callbacks
+                    if isinstance(cb, CustomGuardrail) and cb.guardrail_name == guardrail_name
+                ),
+                None,
+            )
+            return event_hook in (mode, [mode])
 
         def hooks(policy_name: str) -> frozenset[str]:
             policy: Final = resolved.get(policy_name)
             if policy is None or policy.pipeline is None:
                 return VALID_PIPELINE_MODES
+            mode: Final = policy.pipeline.mode
             steps: Final = frozenset(step.guardrail for step in policy.pipeline.steps)
             guardrails: Final = PolicyResolver.resolve_policy_guardrails(policy_name=policy_name, policies=resolved)
-            if not steps.issuperset(guardrails.guardrails):
+            if not steps.issuperset(guardrails.guardrails) or not all(runs_only_on(step, mode) for step in steps):
                 return VALID_PIPELINE_MODES
-            return frozenset({policy.pipeline.mode})
+            return frozenset({mode})
 
         return hooks
 

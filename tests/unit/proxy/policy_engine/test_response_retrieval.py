@@ -3,6 +3,8 @@ from collections.abc import Iterator, Mapping
 
 import pytest
 
+import litellm
+from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.policy_engine.attachment_registry import get_attachment_registry
 from litellm.proxy.policy_engine.policy_registry import get_policy_registry
@@ -145,7 +147,15 @@ def test_tag_attached_policy_governs_a_retrieval_whose_metadata_carries_the_tag(
 
 
 @pytest.fixture
-def default_output_with_team_input_override() -> Iterator[None]:
+def default_output_with_team_input_override(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [
+            CustomGuardrail(guardrail_name="default-output-filter", event_hook="post_call"),
+            CustomGuardrail(guardrail_name="team-input-filter", event_hook="pre_call"),
+        ],
+    )
     policy_registry = get_policy_registry()
     attachment_registry = get_attachment_registry()
     policy_registry.load_policies(

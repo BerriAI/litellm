@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.proxy.policy_engine.attachment_registry import (
     AttachmentRegistry,
     get_attachment_registry,
@@ -662,6 +663,15 @@ class TestDefaultAttachmentsPerHook:
         "custom-output": _pipeline_policy("custom-output-scan", "post_call"),
         "custom-flat": Policy(guardrails=PolicyGuardrails(add=["custom-flat-scan"])),
     }
+    GUARDRAILS: Final = tuple(
+        CustomGuardrail(guardrail_name=name, event_hook=hook)
+        for name, hook in (
+            ("input-scan", "pre_call"),
+            ("output-scan", "post_call"),
+            ("custom-input-scan", "pre_call"),
+            ("custom-output-scan", "post_call"),
+        )
+    )
 
     @staticmethod
     def _registry() -> AttachmentRegistry:
@@ -696,7 +706,7 @@ class TestDefaultAttachmentsPerHook:
         context = PolicyMatchContext(team_alias="t", key_alias="k", model="m", tags=tags)
 
         attached = self._registry().get_attached_policies(
-            context, policy_hooks=PolicyMatcher.policy_hooks(self.POLICIES)
+            context, policy_hooks=PolicyMatcher.policy_hooks(self.POLICIES, self.GUARDRAILS)
         )
 
         assert attached == expected
@@ -705,7 +715,7 @@ class TestDefaultAttachmentsPerHook:
         context = PolicyMatchContext(team_alias="t", key_alias="k", model="m", tags=["custom-input"])
 
         results = self._registry().get_attached_policies_with_reasons(
-            context, policy_hooks=PolicyMatcher.policy_hooks(self.POLICIES)
+            context, policy_hooks=PolicyMatcher.policy_hooks(self.POLICIES, self.GUARDRAILS)
         )
 
         assert results == [
