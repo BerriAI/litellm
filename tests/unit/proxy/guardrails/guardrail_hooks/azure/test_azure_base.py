@@ -167,11 +167,13 @@ async def test_requests_waiting_on_a_failing_credential_share_one_worker_thread(
     api_base: str, capturing_handler: CapturingHandler
 ) -> None:
     handler, sent = capturing_handler
+    minting: Final = threading.Event()
     release: Final = threading.Event()
     minting_threads: Final[list[int]] = []  # mutable-ok: callee-filled thread log
 
     def _fails_slowly() -> str:
         minting_threads.append(threading.get_ident())
+        minting.set()
         release.wait(timeout=10)
         raise RuntimeError("no managed identity endpoint found")
 
@@ -188,12 +190,11 @@ async def test_requests_waiting_on_a_failing_credential_share_one_worker_thread(
         )
         for _ in range(40)
     ]
-    await asyncio.sleep(0.2)
-    threads_held_while_waiting: Final = len(minting_threads)
+    await asyncio.to_thread(minting.wait, 10)
     release.set()
     outcomes: Final = await asyncio.gather(*scans, return_exceptions=True)
 
-    assert threads_held_while_waiting == 1
+    assert len(minting_threads) == 1
     assert all(isinstance(outcome, ValueError) for outcome in outcomes)
     assert sent == []
 
@@ -203,9 +204,11 @@ async def test_a_cancelled_request_does_not_fail_the_others_waiting_on_the_same_
     api_base: str, capturing_handler: CapturingHandler
 ) -> None:
     handler, sent = capturing_handler
+    minting: Final = threading.Event()
     release: Final = threading.Event()
 
     def _mints_slowly() -> str:
+        minting.set()
         release.wait(timeout=10)
         return "entra-token"
 
@@ -222,7 +225,7 @@ async def test_a_cancelled_request_does_not_fail_the_others_waiting_on_the_same_
         )
         for _ in range(2)
     )
-    await asyncio.sleep(0.1)
+    await asyncio.to_thread(minting.wait, 10)
     first.cancel()
     release.set()
     await second
