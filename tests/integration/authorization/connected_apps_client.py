@@ -107,6 +107,7 @@ def run(
                 ),
                 200,
             )
+        registered_agent = None
         if agent:
             registered_agent = check(
                 http.post(
@@ -128,12 +129,14 @@ def run(
                 ),
                 200,
             ).json()["agent_id"]
+        if skills or registered_agent is not None:
             with psycopg.connect(os.environ["DATABASE_URL"]) as db:
                 db.execute(
-                    """INSERT INTO "LiteLLM_ObjectPermissionTable" (object_permission_id, agents)
-                       VALUES (%s, ARRAY[%s])
-                       ON CONFLICT (object_permission_id) DO UPDATE SET agents = excluded.agents""",
-                    (installation, registered_agent),
+                    """INSERT INTO "LiteLLM_ObjectPermissionTable" (object_permission_id, skills, agents)
+                       VALUES (%s, %s, %s)
+                       ON CONFLICT (object_permission_id) DO UPDATE
+                       SET skills = excluded.skills, agents = excluded.agents""",
+                    (installation, [skill_name] if skills else [], [registered_agent] if registered_agent else []),
                 )
                 table, identity_field = ("LiteLLM_TeamTable", "team_id") if team else ("LiteLLM_UserTable", "user_id")
                 db.execute(
