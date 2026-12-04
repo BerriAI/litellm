@@ -19,8 +19,7 @@ const UNATTRIBUTED_TRACKABLE_CALL_TYPES: [&str; 5] = [
     "call_mcp_tool",
     "aretrieve_batch",
 ];
-/// `_PAYLOADLESS_CALL_TYPES`: a realtime session, and the reads, deletes and cancels of a stored
-/// interaction, which are never billed. Their success carries no logging payload by design.
+/// `_PAYLOADLESS_CALL_TYPES`: never billed, so a success carries no logging payload by design.
 const PAYLOADLESS_CALL_TYPES: [&str; 4] = [
     "_arealtime",
     "aget_interaction",
