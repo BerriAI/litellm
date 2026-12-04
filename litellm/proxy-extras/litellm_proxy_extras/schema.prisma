@@ -973,6 +973,8 @@ model LiteLLM_SpendLogs {
   @@index([session_id])
   @@index([litellm_call_id])
   @@index([api_key, startTime])
+  @@index([team_id, startTime])
+  @@index([organization_id, startTime])
 }
 
 model LiteLLM_BudgetWindowSpend {
