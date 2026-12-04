@@ -6625,16 +6625,29 @@ def make_valid_bedrock_tool_name(input_tool_name: str) -> str:
     return "".join(char if char.isalnum() or char in ("_", "-") else "_" for char in lettered)
 
 
+def _computer_use_tool_sent_name(tool: object) -> str | None:
+    match tool:
+        case {"type": str(tool_type), "function": {"name": str(name)}} if tool_type.startswith("computer_"):
+            return name
+        case {"type": str(tool_type), "function": {}} if tool_type.startswith("computer_"):
+            return "computer"
+        case {"type": str(tool_type), "name": str(name)} if tool_type.startswith(BEDROCK_COMPUTER_USE_TOOLS):
+            return name
+        case {"type": str(tool_type)} if tool_type.startswith("bash_"):
+            return "bash"
+        case {"type": str(tool_type)} if tool_type.startswith("text_editor_"):
+            return "str_replace_editor"
+        case _:
+            return None
+
+
 def _sent_and_declared_tool_name(tool: object) -> tuple[str, str] | None:
     match tool:
         case {"toolSpec": {"name": str(name)}} | {"systemTool": {"name": str(name)}}:
             return name, name
-        case {"type": str(tool_type), "function": {"name": str(name)}} if tool_type.startswith("computer_"):
-            return name, name
-        case {"type": str(tool_type), "name": str(name)} if tool_type.startswith(BEDROCK_COMPUTER_USE_TOOLS):
-            return name, name
         case {"type": str(tool_type)} if tool_type.startswith(BEDROCK_COMPUTER_USE_TOOLS):
-            return None
+            sent: Final = _computer_use_tool_sent_name(tool)
+            return None if sent is None else (sent, sent)
         case {"function": {"name": str(name)}} | {"input_schema": object(), "name": str(name)}:
             return make_valid_bedrock_tool_name(name), name
         case _:
