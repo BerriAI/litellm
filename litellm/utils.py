@@ -11532,6 +11532,8 @@ class ProviderConfigManager:
             # bedrock-runtime serves the OpenAI models on an OpenAI-compatible surface
             # (/openai/v1/responses) alongside Converse. The adapter decides whether a
             # given model is on it; None keeps the chat-completions bridge.
+            if model is None:
+                return litellm.BedrockOpenAIResponsesConfig()
             return litellm.BedrockOpenAIResponsesConfig.for_model(model)
         elif litellm.LlmProviders.BEDROCK_MANTLE == provider:
             # Capability and wire path are data-driven from the model's price-map
