@@ -15,8 +15,9 @@ import threading
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 from datetime import datetime
 from typing import Any, Dict, Final, List
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, create_autospec
 
+import openai
 import pytest
 import respx
 from fastapi import HTTPException
@@ -32,6 +33,8 @@ from litellm.llms.anthropic.pass_through.messages.streaming_iterator import (
     BaseAnthropicMessagesStreamingIterator,
 )
 from litellm.proxy._types import StreamingCallbackError, UserAPIKeyAuth
+from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
 from litellm.proxy.utils import ProxyLogging, _failure_fields_to_lift
 from litellm.router_utils.add_retry_fallback_headers import prepare_response_for_header_attachment
 from litellm.types.guardrails import GuardrailEventHooks
@@ -774,6 +777,15 @@ def _arm_success_dispatch(logging_obj: LiteLLMLoggingObj, events: list[str]) -> 
     logging_obj._on_deferred_stream_complete = _dispatch_success
 
 
+def _guardrail_connection_drop() -> StreamingCallbackError:
+    try:
+        raise StreamingCallbackError("Cato guardrail connection closed unexpectedly") from ConnectionResetError(
+            "websocket closed"
+        )
+    except StreamingCallbackError as dropped:
+        return dropped
+
+
 class _BlocksOnSecondChunk(CustomLogger):
     def __init__(self, error: Exception) -> None:
         super().__init__()
@@ -821,6 +833,7 @@ async def _drain(
         pytest.param(HTTPException(status_code=400, detail="blocked"), id="content_filter_block"),
         pytest.param(BlockedPiiEntityError(entity_type="EMAIL", guardrail_name="pii"), id="pii_block"),
         pytest.param(StreamingCallbackError("blocked by policy"), id="streaming_callback_block"),
+        pytest.param(_guardrail_connection_drop(), id="guardrail_connection_drop"),
     ],
 )
 async def test_stream_blocked_mid_stream_bills_what_the_provider_already_streamed(
@@ -921,7 +934,7 @@ class _RecordsWhileTheLoopRuns:
         self.loop_ran: Final = loop_ran
         self.saw_the_loop_run: bool | None = None
 
-    def record_partial_usage_for_failure(self) -> None:
+    def record_streamed_usage_for_failure(self) -> None:
         self.saw_the_loop_run = self.loop_ran.wait(timeout=5)
 
 
@@ -1037,6 +1050,135 @@ async def test_stream_blocked_after_a_mid_stream_fallback_bills_the_fallbacks_to
         usage.prompt_tokens * rates["input_cost_per_token"] + usage.completion_tokens * rates["output_cost_per_token"]
     )
     await stream.aclose()
+
+
+class _RewrapsProviderStreamFailures(CustomLogger):
+    async def async_post_call_streaming_iterator_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterator[object], request_data: dict[str, object]
+    ) -> AsyncGenerator[object, None]:
+        try:
+            async for chunk in response:
+                yield chunk
+        except Exception as provider_failure:
+            raise StreamingCallbackError("Cato guardrail upstream stream failed") from provider_failure
+
+
+def _router_with_fallback() -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": "a",
+                "litellm_params": {
+                    "model": f"openai/{_CUT_MODEL}",
+                    "api_key": "sk-test",
+                    "api_base": "https://primary.test/v1",
+                },
+            },
+            {
+                "model_name": "b",
+                "litellm_params": {
+                    "model": f"openai/{_FALLBACK_MODEL}",
+                    "api_key": "sk-test",
+                    "api_base": "https://fallback.test/v1",
+                    "max_retries": 0,
+                },
+            },
+        ],
+        fallbacks=[{"a": ["b"]}],
+        num_retries=0,
+    )
+
+
+def _primary_stream_cut_by_its_provider(shape: str) -> str:
+    match shape:
+        case "fallback_failed_to_open":
+            return _chat_sse(
+                _CUT_MODEL,
+                {"role": "assistant", "content": ""},
+                error={"message": "rate limited", "type": "rate_limit_exceeded"},
+            )
+        case _:
+            return _chat_sse(
+                _CUT_MODEL,
+                {"role": "assistant", "content": "The lighthouse"},
+                {"content": " keeper"},
+                error={"message": "overloaded", "type": "server_error"},
+            )
+
+
+async def _stream_cut_by_its_provider(shape: str, logging_obj: LiteLLMLoggingObj) -> object:
+    messages: Final = [{"role": "user", "content": _CUT_PROMPT}]
+    match shape:
+        case "cut_without_a_router":
+            return await litellm.acompletion(
+                model=f"openai/{_CUT_MODEL}",
+                api_key="sk-test",
+                api_base="https://primary.test/v1",
+                messages=messages,
+                stream=True,
+                litellm_logging_obj=logging_obj,
+            )
+        case _:
+            return await _router_with_fallback().acompletion(
+                model="a", messages=messages, stream=True, litellm_logging_obj=logging_obj
+            )
+
+
+async def _failure_spend_rows(
+    proxy_logging: ProxyLogging,
+    user_api_key_dict: UserAPIKeyAuth,
+    monkeypatch: pytest.MonkeyPatch,
+    shape: str,
+    guardrails: tuple[CustomLogger, ...],
+) -> tuple[type[BaseException], list[tuple[float, int]]]:
+    with respx.mock:
+        _provider_streams("https://primary.test/v1", _primary_stream_cut_by_its_provider(shape))
+        respx.post("https://fallback.test/v1/chat/completions").mock(
+            return_value=Response(429, json={"error": {"message": "rate limited", "type": "rate_limit_exceeded"}})
+        )
+        logging_obj: Final = _request_logging_obj()
+        stream: Final = await _stream_cut_by_its_provider(shape, logging_obj)
+        _arm_success_dispatch(logging_obj, [])
+        spend_writer: Final = create_autospec(DBSpendUpdateWriter, instance=True)
+        monkeypatch.setattr(litellm, "callbacks", [*guardrails, ProxyDBLogger(spend_writer=lambda: spend_writer)])
+        request_data: Final[dict[str, object]] = {
+            "model": "a",
+            "messages": [{"role": "user", "content": _CUT_PROMPT}],
+            "stream": True,
+            "metadata": {},
+            "litellm_logging_obj": logging_obj,
+        }
+
+        with pytest.raises((StreamingCallbackError, openai.APIError)) as raised:
+            async for _ in proxy_logging.async_post_call_streaming_iterator_hook(
+                response=stream, user_api_key_dict=user_api_key_dict, request_data=request_data
+            ):
+                pass
+        await proxy_logging.post_call_failure_hook(
+            request_data=request_data, original_exception=raised.value, user_api_key_dict=user_api_key_dict
+        )
+
+    return raised.type, [
+        (call.kwargs["response_cost"], call.kwargs["kwargs"]["combined_usage_object"].total_tokens)
+        for call in spend_writer.update_database.await_args_list
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["cut_after_content", "fallback_failed_to_open", "cut_without_a_router"])
+async def test_provider_stream_failure_a_guardrail_rewraps_is_billed_once(
+    proxy_logging: ProxyLogging, make_user_api_key_auth, monkeypatch: pytest.MonkeyPatch, shape: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    user_api_key_dict: Final = make_user_api_key_auth(request_route="/v1/chat/completions")
+
+    _, unwrapped_rows = await _failure_spend_rows(proxy_logging, user_api_key_dict, monkeypatch, shape, ())
+    wrapped_error, wrapped_rows = await _failure_spend_rows(
+        proxy_logging, user_api_key_dict, monkeypatch, shape, (_RewrapsProviderStreamFailures(),)
+    )
+
+    assert (len(unwrapped_rows), unwrapped_rows[0][0] > 0) == (1, True)
+    assert (wrapped_error, wrapped_rows) == (StreamingCallbackError, unwrapped_rows)
 
 
 # ---------------------------------------------------------------------------

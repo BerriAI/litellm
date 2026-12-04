@@ -381,6 +381,7 @@ class CustomStreamWrapper:
         ).get("include_usage") is True and getattr(logging_obj, "stream_usage_stripped", False) is not True
         self.tool_call = False
         self.chunks: list = []  # keep track of the returned chunks - used for calculating the input/output tokens for stream options
+        self._failure_logging: asyncio.Task[None] | None = None
         self._repeated_messages_count = 1
         self.is_function_call = self.check_is_function_call(logging_obj=logging_obj)
         self.created: int | None = None
@@ -2227,7 +2228,7 @@ class CustomStreamWrapper:
         except Exception as e:
             surfaced_error: Final = self._surfaced_error(e)
             traceback_exception: Final = traceback.format_exc()
-            self.record_partial_usage_for_failure()
+            self._record_partial_usage_for_failure()
             # LOG FAILURE - handle streaming failure logging in the _next_ object, remove `handle_failure` once it's deprecated
             threading.Thread(
                 target=self.logging_obj.failure_handler, args=(surfaced_error, traceback_exception)
@@ -2363,9 +2364,9 @@ class CustomStreamWrapper:
             ## ADD DEBUG INFORMATION - E.G. LITELLM REQUEST TIMEOUT
             traceback_exception += f"\nLiteLLM Default Request Timeout - {litellm.request_timeout}"
             if self.logging_obj is not None:
-                self.record_partial_usage_for_failure()
+                self._record_partial_usage_for_failure()
                 ## LOGGING
-                asyncio.create_task(
+                self._failure_logging = asyncio.create_task(
                     self.logging_obj.dispatch_failure_handlers(e, traceback_exception, prefer_async_handlers=True)
                 )
             await self.aclose()
@@ -2493,16 +2494,25 @@ class CustomStreamWrapper:
         surfaced_error: Final = self._surfaced_error(e)
         traceback_exception: Final = traceback.format_exc()
         if self.logging_obj is not None:
-            self.record_partial_usage_for_failure()
+            self._record_partial_usage_for_failure()
             ## LOGGING
-            asyncio.create_task(
+            self._failure_logging = asyncio.create_task(
                 self.logging_obj.dispatch_failure_handlers(
                     surfaced_error, traceback_exception, prefer_async_handlers=True
                 )
             )
         self._handle_stream_fallback_error(surfaced_error)
 
-    def record_partial_usage_for_failure(self) -> None:
+    @property
+    def has_dispatched_failure_logging(self) -> bool:
+        return self._failure_logging is not None
+
+    def record_streamed_usage_for_failure(self) -> None:
+        if self.has_dispatched_failure_logging:
+            return
+        self._record_partial_usage_for_failure()
+
+    def _record_partial_usage_for_failure(self) -> None:
         """
         A stream that breaks mid-flight still billed the provider for the chunks
         already delivered. Recover that partial usage from the chunks seen so

@@ -228,7 +228,7 @@ async def test_async_streaming_completion_cut_mid_stream_records_the_streamed_us
     )
     first: Final = await anext(stream)
 
-    stream.record_partial_usage_for_failure()
+    stream.record_streamed_usage_for_failure()
 
     usage: Final = logging_obj.model_call_details["combined_usage_object"]
     assert first.choices[0].text == "The lighthouse keeper"
@@ -250,7 +250,7 @@ async def test_async_streaming_completion_refused_before_its_first_read_bills_no
         litellm_logging_obj=logging_obj,
     )
 
-    stream.record_partial_usage_for_failure()
+    stream.record_streamed_usage_for_failure()
 
     assert (route.called, "combined_usage_object" in logging_obj.model_call_details) == (False, False)
 

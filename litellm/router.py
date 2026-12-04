@@ -1172,14 +1172,17 @@ class FallbackAwareStreamWrapper(CustomStreamWrapper):
     attempt the Router picked first and have to repoint themselves when a fallback takes over."""
 
     fallback_headers_adopted: bool = False
+    _source_stream: CustomStreamWrapper
     _serving_stream: object = None
 
-    def record_partial_usage_for_failure(self) -> None:
-        serving: Final = self._serving_stream
-        if serving is None:
-            super().record_partial_usage_for_failure()
-        elif isinstance(serving, RecordsPartialStreamUsage):
-            serving.record_partial_usage_for_failure()
+    def record_streamed_usage_for_failure(self) -> None:
+        match self._serving_stream:
+            case RecordsPartialStreamUsage() as serving:
+                serving.record_streamed_usage_for_failure()
+            case None if not self._source_stream.has_dispatched_failure_logging:
+                super().record_streamed_usage_for_failure()
+            case _:
+                return
 
     def adopt_fallback_response_headers(
         self,
@@ -3469,6 +3472,7 @@ class Router:
                     _response_headers=getattr(model_response, "_response_headers", None),
                 )
                 self._async_generator = async_generator
+                self._source_stream = model_response
                 inner_chunks: Final[object] = getattr(model_response, "chunks", None)
                 if isinstance(inner_chunks, list):
                     self.chunks = inner_chunks
@@ -4151,6 +4155,7 @@ class Router:
                     _response_headers=getattr(model_response, "_response_headers", None),
                 )
                 self._sync_generator = sync_generator
+                self._source_stream = model_response
                 model_response_hidden_params: Final = get_hidden_params(model_response)
                 if model_response_hidden_params is not None:
                     self._hidden_params = dict(model_response_hidden_params)
