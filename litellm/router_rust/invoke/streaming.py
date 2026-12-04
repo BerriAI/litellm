@@ -413,10 +413,11 @@ class _AnthropicStreamUsage:
     cumulative output tokens on each ``message_delta``. A frame split across byte chunks is read once its
     line completes."""
 
-    __slots__ = ("_open_line", "_output", "_prompt", "saw_terminal_event")
+    __slots__ = ("_open_line", "_output", "_prompt", "error_frame", "saw_terminal_event")
 
     def __init__(self) -> None:
         self._open_line = b""
+        self.error_frame: tuple[str, str, int] | None = None  # the provider's ``event: error`` frame, once forwarded
         self.saw_terminal_event = False
         self._prompt: dict[str, int] = {}  # mutable-ok: the newest count per prompt field
         self._output = 0
@@ -463,6 +464,16 @@ def _is_terminal_anthropic_chunk(chunk: object) -> bool:
     from litellm.llms.anthropic.messages.native.streaming_iterator import is_message_stop_chunk, is_provider_error_chunk
 
     return is_message_stop_chunk(chunk) or is_provider_error_chunk(chunk)
+
+
+def _anthropic_stream_end_failure(usage: _AnthropicStreamUsage, model: str) -> Exception | None:
+    """The failure a stream that ended counts as: the provider's own error frame, or an end with no terminal
+    event; None when it ended with ``message_stop``."""
+    from litellm.llms.anthropic.common_utils import anthropic_error_frame_exception
+
+    if usage.error_frame is not None:
+        return anthropic_error_frame_exception(*usage.error_frame, model)
+    return None if usage.saw_terminal_event else _incomplete_anthropic_stream_error(model)
 
 
 def _incomplete_anthropic_stream_error(model: str) -> Exception:
@@ -1600,9 +1611,7 @@ def wrap_anthropic_stream(
                 reads,
                 usage.total_tokens,
                 usage.observe,
-                ended_incomplete=lambda: (
-                    None if usage.saw_terminal_event else _incomplete_anthropic_stream_error(model)
-                ),
+                ended_incomplete=lambda: _anthropic_stream_end_failure(usage, model),
             ):
                 if _goes_out_live_while_held(chunk, not has_generated_content, sends_message_start_live, not buffered):
                     message_start_sent = message_start_sent or _opens_message_start(chunk)
@@ -1621,6 +1630,8 @@ def wrap_anthropic_stream(
                 if _stream_commits_now(parse_window, has_generated_content, len(buffered)):
                     has_generated_content = True
                 error_event = parse_anthropic_error_event(parse_window)
+                if error_event is not None:
+                    usage.error_frame = error_event
                 bridged_failure = _bridged_stream_failure(source_iterator) if error_event is not None else None
                 if bridged_failure is not None:
                     attempt.report_failure(bridged_failure)
