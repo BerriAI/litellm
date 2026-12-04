@@ -1188,6 +1188,7 @@ openai_compatible_endpoints: Final[list[str]] = [
     "https://gigachat.devices.sberbank.ru/api/v1",
     "https://api.openinfer.ai/v1",
     "https://vanchin.streamlake.ai/api/gateway/v1/endpoints",
+    "https://inference.us-west.modal.direct/v1",
 ]
 
 
@@ -1277,6 +1278,7 @@ openai_compatible_providers: Final[list[str]] = [
     "streamlake",
     "wally",
     "huawei_maas",
+    "modal",
 ]
 
 OPENAI_AUDIO_TRANSCRIPTION_PROVIDERS: Final = frozenset({"openai"} | frozenset(openai_compatible_providers))
