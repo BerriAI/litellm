@@ -38,6 +38,7 @@ from psycopg import sql
 from psycopg.abc import Params, QueryNoTemplate
 from psycopg.conninfo import make_conninfo
 from psycopg.rows import class_row
+from pydantic import BaseModel, ConfigDict, Field
 
 from litellm.constants import SPEND_LOG_PARTITION_PRECREATE_AHEAD
 from litellm.proxy.db.db_transaction_queue.spend_logs_partition_manager import upcoming_partitions
@@ -103,6 +104,9 @@ ORIGINAL_MIGRATION_SQL: Final = MappingProxyType(
 )
 CALL_ID_INDEX_DEFINITION: Final = next(index for index in REQUEST_LOG_INDEXES if index.name == CALL_ID_INDEX)
 END_USER_INDEX: Final = next(index for index in REQUEST_LOG_INDEXES if index.table == "LiteLLM_EndUserTable")
+KEY_ALIAS_INDEX: Final = next(
+    index for index in REQUEST_LOG_INDEXES if index.name == "LiteLLM_VerificationToken_key_alias_idx"
+)
 RELEASES: Final = pytest.mark.parametrize(
     "release", (API_KEY_INDEX_MIGRATION, CALL_ID_INDEX_MIGRATION), ids=("v1.102.1", "v1.103.0")
 )
@@ -118,6 +122,32 @@ RUNBOOK_TODAY: Final = "today CONSTANT date := (now() AT TIME ZONE 'UTC')::date;
 RUNBOOK_INTERVAL: Final = "partition_interval CONSTANT text := 'day';"
 ROWS_PER_PARTITION: Final = 200
 RESOLVERS: Final = pytest.mark.parametrize("use_v2_resolver", (True, False), ids=("v2", "v1"))
+PARTIAL_BACKGROUND_INDEXES: Final = pytest.mark.parametrize(
+    "expected_index",
+    (
+        RequestLogIndex(
+            "LiteLLM_ManagedObjectTable",
+            "LiteLLM_ManagedObjectTable_unprocessed_created_id_idx",
+            '("created_at", "id") WHERE (batch_processed = false)',
+        ),
+        RequestLogIndex(
+            "LiteLLM_VerificationToken",
+            "LiteLLM_VerificationToken_key_alias_idx",
+            '("key_alias") WHERE (key_alias IS NOT NULL)',
+        ),
+        RequestLogIndex(
+            "LiteLLM_VerificationToken",
+            "LiteLLM_VerificationToken_auto_rotate_idx",
+            '("key_rotation_at") WHERE (auto_rotate = true)',
+        ),
+        RequestLogIndex(
+            "LiteLLM_TeamMembership",
+            "LiteLLM_TeamMembership_budget_id_idx",
+            '("budget_id") WHERE (budget_id IS NOT NULL)',
+        ),
+    ),
+    ids=("unprocessed_objects", "key_alias", "key_rotation", "membership_budget"),
+)
 
 
 def _base_url() -> str:
@@ -1361,6 +1391,45 @@ def test_a_partial_workaround_index_is_reused_without_a_second_copy(scratch_data
 
 
 @requires_db
+@PARTIAL_BACKGROUND_INDEXES
+def test_a_background_partial_workaround_index_is_adopted_without_a_second_copy(
+    scratch_database: str, expected_index: RequestLogIndex
+) -> None:
+    index: Final = next(index for index in REQUEST_LOG_INDEXES if index.name == expected_index.name)
+    before: Final = _index_oids(scratch_database, expected_index.table)
+    original: Final = _create_index(
+        scratch_database, "partial_by_hand", expected_index.table, expected_index.definition
+    )
+
+    assert ensure_request_log_indexes(scratch_database, "public", indexes=(index,)) is True
+
+    assert _index_oids(scratch_database, expected_index.table) == {**before, expected_index.name: original}
+
+
+@requires_db
+@PARTIAL_BACKGROUND_INDEXES
+def test_a_missing_background_partial_index_is_built_and_a_rerun_keeps_it(
+    scratch_database: str, expected_index: RequestLogIndex
+) -> None:
+    index: Final = next(index for index in REQUEST_LOG_INDEXES if index.name == expected_index.name)
+    before: Final = _index_oids(scratch_database, expected_index.table)
+    assert expected_index.name not in before
+
+    assert ensure_request_log_indexes(scratch_database, "public", indexes=(index,)) is True
+
+    after: Final = _index_oids(scratch_database, expected_index.table)
+    assert after == {**before, expected_index.name: after[expected_index.name]}
+    with psycopg.connect(scratch_database) as conn:
+        row: Final = conn.execute(
+            "SELECT indisvalid, pg_get_expr(indpred, indrelid) FROM pg_index WHERE indexrelid = to_regclass(%s)",
+            (f'"{expected_index.name}"',),
+        ).fetchone()
+    assert row == (True, expected_index.predicate)
+    assert ensure_request_log_indexes(scratch_database, "public", indexes=(index,)) is True
+    assert _index_oids(scratch_database, expected_index.table) == after
+
+
+@requires_db
 @pytest.mark.parametrize("definition", ("(user_id)", "(user_id) WHERE blocked", "(user_id) WHERE NOT blocked"))
 def test_a_different_partial_predicate_is_not_adopted(scratch_database: str, definition: str) -> None:
     original: Final = _create_index(scratch_database, "different_predicate", END_USER_INDEX.table, definition)
@@ -1434,7 +1503,8 @@ async def test_literal_restricted_ids_match_the_prisma_filter_with_null_empty_an
             'ALTER TABLE "LiteLLM_EndUserTable" DROP CONSTRAINT IF EXISTS "LiteLLM_EndUserTable_budget_id_fkey"'
         )
         conn.execute(
-            'ALTER TABLE "LiteLLM_EndUserTable" DROP CONSTRAINT IF EXISTS "LiteLLM_EndUserTable_object_permission_id_fkey"'
+            'ALTER TABLE "LiteLLM_EndUserTable" DROP CONSTRAINT IF EXISTS '
+            '"LiteLLM_EndUserTable_object_permission_id_fkey"'
         )
         combinations: Final = product(
             (False, True, None),
@@ -1495,6 +1565,130 @@ def test_a_generic_registry_plan_reads_the_partial_index_not_unrestricted_rows(s
         assert scan["Node Type"] == "Index Only Scan"
         assert scan["Index Name"] == END_USER_INDEX.name
         assert scan["Actual Rows"] == 0
+
+
+class _QueryPlan(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    node_type: str = Field(alias="Node Type")
+    index_name: str | None = Field(default=None, alias="Index Name")
+    actual_rows: int = Field(alias="Actual Rows")
+    plans: tuple["_QueryPlan", ...] = Field(default=(), alias="Plans")
+
+
+def _plan_uses_index(plan: _QueryPlan, index_name: str) -> bool:
+    return (
+        plan.node_type in ("Index Scan", "Index Only Scan", "Bitmap Index Scan") and plan.index_name == index_name
+    ) or any(_plan_uses_index(child, index_name) for child in plan.plans)
+
+
+@requires_db
+def test_control_plane_callers_use_selective_indexes_after_prepared_plan_warmup(scratch_database: str) -> None:
+    assert ProxyExtrasDBManager.setup_database(use_migrate=True, use_v2_resolver=True) is True
+    with psycopg.connect(scratch_database, autocommit=True) as conn:
+        conn.execute(
+            """\
+            INSERT INTO "LiteLLM_ManagedObjectTable"
+                (id, unified_object_id, model_object_id, file_object, file_purpose,
+                 batch_processed, created_at, updated_at)
+            SELECT 'object-' || n, 'unified-' || n, 'model-' || n, '{}',
+                   CASE WHEN n % 3 = 0 THEN 'fine-tune' ELSE 'batch' END, n % 100 <> 0,
+                   TIMESTAMP '2026-11-01' + n * INTERVAL '1 minute', TIMESTAMP '2026-11-01'
+            FROM generate_series(1, 5000) n
+            """
+        )
+        conn.execute(
+            """\
+            INSERT INTO "LiteLLM_VerificationToken" (token, models, key_alias, auto_rotate, key_rotation_at)
+            SELECT 'token-' || n, ARRAY[]::text[], CASE WHEN n % 2 = 0 THEN 'alias-' || n END,
+                   n % 100 = 0,
+                   CASE WHEN n % 3 = 0 THEN NULL
+                        WHEN n % 3 = 1 THEN TIMESTAMP '2026-11-01'
+                        ELSE TIMESTAMP '2027-01-01' END
+            FROM generate_series(1, 5000) n
+            """
+        )
+        conn.execute(
+            """\
+            INSERT INTO "LiteLLM_BudgetTable" (budget_id, created_by, updated_by)
+            SELECT 'budget-' || n, 'test-admin', 'test-admin' FROM generate_series(10, 5000, 10) n
+            """
+        )
+        conn.execute(
+            """\
+            INSERT INTO "LiteLLM_TeamMembership" (user_id, team_id, budget_id)
+            SELECT 'user-' || n, 'team-' || (n % 500), CASE WHEN n % 10 = 0 THEN 'budget-' || n END
+            FROM generate_series(1, 5000) n
+            """
+        )
+        conn.execute(
+            """\
+            INSERT INTO "LiteLLM_UserTable" (user_id, models, teams, metadata)
+            SELECT 'user-' || n, ARRAY[]::text[],
+                   ARRAY['team-' || (n % 2000), 'team-' || ((n + 1) % 2000)],
+                   jsonb_build_object('note', repeat('x', 200))
+            FROM generate_series(1, 10000) n
+            """
+        )
+        assert ensure_request_log_indexes(scratch_database, "public") is True
+        for table in (
+            "LiteLLM_ManagedObjectTable",
+            "LiteLLM_VerificationToken",
+            "LiteLLM_TeamMembership",
+            "LiteLLM_UserTable",
+        ):
+            conn.execute(sql.SQL("ANALYZE {}").format(sql.Identifier(table)))
+        conn.execute("SET plan_cache_mode = auto")
+        callers: Final = (
+            (
+                """\
+                PREPARE batch_cost(text, boolean, timestamp, bigint) AS
+                SELECT * FROM "LiteLLM_ManagedObjectTable"
+                WHERE file_purpose = $1 AND batch_processed = $2 AND created_at <= $3
+                ORDER BY created_at ASC, id ASC LIMIT $4
+                """,
+                "EXECUTE batch_cost('batch', false, '2026-12-01', 25)",
+                "LiteLLM_ManagedObjectTable_unprocessed_created_id_idx",
+            ),
+            (
+                'PREPARE key_alias(text) AS SELECT * FROM "LiteLLM_VerificationToken" WHERE key_alias = $1',
+                "EXECUTE key_alias('alias-100')",
+                KEY_ALIAS_INDEX.name,
+            ),
+            (
+                """\
+                PREPARE key_rotation(boolean, timestamp) AS
+                SELECT * FROM "LiteLLM_VerificationToken"
+                WHERE auto_rotate = $1 AND (key_rotation_at IS NULL OR key_rotation_at <= $2)
+                """,
+                "EXECUTE key_rotation(true, '2026-12-01')",
+                "LiteLLM_VerificationToken_auto_rotate_idx",
+            ),
+            (
+                'PREPARE membership_budget(text[]) AS SELECT * FROM "LiteLLM_TeamMembership" '
+                "WHERE budget_id = ANY($1::text[])",
+                "EXECUTE membership_budget(ARRAY['budget-10', 'budget-20'])",
+                "LiteLLM_TeamMembership_budget_id_idx",
+            ),
+            (
+                'PREPARE membership_team(text) AS SELECT * FROM "LiteLLM_TeamMembership" WHERE team_id = $1',
+                "EXECUTE membership_team('team-10')",
+                "LiteLLM_TeamMembership_team_id_idx",
+            ),
+            (
+                'PREPARE user_teams(text[]) AS SELECT * FROM "LiteLLM_UserTable" WHERE teams && $1::text[]',
+                "EXECUTE user_teams(ARRAY['team-10'])",
+                "LiteLLM_UserTable_teams_idx",
+            ),
+        )
+        for prepare, execute, index_name in callers:
+            conn.execute(prepare)
+            for execution in range(1, 7):
+                result: Final = conn.execute("EXPLAIN (ANALYZE, FORMAT JSON) " + execute).fetchone()
+                assert result is not None
+                plan: Final = _QueryPlan.model_validate(result[0][0]["Plan"])
+                assert plan.actual_rows > 0, result
+                assert _plan_uses_index(plan, index_name), (index_name, execution, result)
 
 
 @requires_db
@@ -1568,6 +1762,11 @@ def test_a_valid_partitioned_parent_index_under_another_name_is_renamed_with_its
         f"to {CALL_ID_INDEX} instead of building a second one",
         "Building index LiteLLM_DailyUserSpend_api_key_date_idx on LiteLLM_DailyUserSpend concurrently",
         "Building index LiteLLM_EndUserTable_restricted_idx on LiteLLM_EndUserTable concurrently",
+        "Building index LiteLLM_ManagedObjectTable_unprocessed_created_id_idx "
+        "on LiteLLM_ManagedObjectTable concurrently",
+        "Building index LiteLLM_VerificationToken_key_alias_idx on LiteLLM_VerificationToken concurrently",
+        "Building index LiteLLM_VerificationToken_auto_rotate_idx on LiteLLM_VerificationToken concurrently",
+        "Building index LiteLLM_TeamMembership_budget_id_idx on LiteLLM_TeamMembership concurrently",
         "Request-log indexes are all in place",
     ]
     oids: Final = _index_oids(partitioned_database)
@@ -1654,6 +1853,43 @@ def test_a_serving_proxy_index_build_that_meets_too_long_keys_reports_the_rows_i
     )
     assert "exceeds btree version 4 maximum" not in caplog.text, caplog.text
     assert API_KEY_INDEX not in _index_validity(scratch_database, "api_key_startTime_idx")
+
+
+@requires_db
+def test_an_oversized_key_alias_defers_its_index_until_the_alias_is_shortened(
+    scratch_database: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    with psycopg.connect(scratch_database, autocommit=True) as conn:
+        block_size: Final = conn.execute("SHOW block_size").fetchone()
+        limit_bytes: Final = migration_data_checks.btree_max_entry_bytes(
+            int(str(block_size[0])) if block_size else migration_data_checks.DEFAULT_BLOCK_SIZE
+        )
+        conn.execute(
+            'INSERT INTO "LiteLLM_VerificationToken" (token, models, key_alias) VALUES (%s, %s, %s)',
+            ("oversized-alias-token", [], secrets.token_hex(limit_bytes)),
+        )
+
+    with caplog.at_level("WARNING", logger="litellm_proxy_extras"):
+        built: Final = ensure_request_log_indexes(scratch_database, "public", indexes=(KEY_ALIAS_INDEX,))
+
+    assert built is False
+    assert f"Not building index {KEY_ALIAS_INDEX.name}" in caplog.text, caplog.text
+    assert f"index entry over {limit_bytes} bytes" in caplog.text, caplog.text
+    assert f"exceeds btree version 4 maximum {limit_bytes}" not in caplog.text, caplog.text
+    assert KEY_ALIAS_INDEX.name not in _index_oids(scratch_database, KEY_ALIAS_INDEX.table)
+
+    with psycopg.connect(scratch_database, autocommit=True) as conn:
+        conn.execute(
+            'UPDATE "LiteLLM_VerificationToken" SET key_alias = %s WHERE token = %s',
+            ("short-alias", "oversized-alias-token"),
+        )
+    assert ensure_request_log_indexes(scratch_database, "public", indexes=(KEY_ALIAS_INDEX,)) is True
+    with psycopg.connect(scratch_database) as conn:
+        validity: Final = conn.execute(
+            "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass(%s)",
+            (f'"{KEY_ALIAS_INDEX.name}"',),
+        ).fetchone()
+    assert validity == (True,)
 
 
 @requires_db

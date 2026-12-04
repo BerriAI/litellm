@@ -76,6 +76,26 @@ REQUEST_LOG_INDEXES: Final = (
         "LiteLLM_EndUserTable_restricted_idx",
         '("user_id") WHERE ' + END_USER_RESTRICTED_PREDICATE,
     ),
+    RequestLogIndex(
+        "LiteLLM_ManagedObjectTable",
+        "LiteLLM_ManagedObjectTable_unprocessed_created_id_idx",
+        '("created_at", "id") WHERE (batch_processed = false)',
+    ),
+    RequestLogIndex(
+        "LiteLLM_VerificationToken",
+        "LiteLLM_VerificationToken_key_alias_idx",
+        '("key_alias") WHERE (key_alias IS NOT NULL)',
+    ),
+    RequestLogIndex(
+        "LiteLLM_VerificationToken",
+        "LiteLLM_VerificationToken_auto_rotate_idx",
+        '("key_rotation_at") WHERE (auto_rotate = true)',
+    ),
+    RequestLogIndex(
+        "LiteLLM_TeamMembership",
+        "LiteLLM_TeamMembership_budget_id_idx",
+        '("budget_id") WHERE (budget_id IS NOT NULL)',
+    ),
     RequestLogIndex("LiteLLM_SpendLogs", "LiteLLM_SpendLogs_session_id_idx", '("session_id")'),
     RequestLogIndex("LiteLLM_SpendLogs", "LiteLLM_SpendLogs_startTime_request_id_idx", '("startTime", "request_id")'),
     RequestLogIndex(
