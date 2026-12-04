@@ -2053,10 +2053,10 @@ crate = "infra-providers-native"
 mode = "native"
 task = "Task 34（E1）"
 tier = "T1"
-status = "not_implemented"
+status = "implemented"
 deferred_to = ""
-note = ""
-reason = "vendor documents no chat endpoint, only /compress/raw/, compression belongs to P8"
+note = "chat mapped by model name to the native classify, extract, summarize, compress and decisions operations per the reference gateway (user ruling 2026-12-04); streaming not offered"
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "scaleway"
@@ -2120,14 +2120,14 @@ live = "exception: live acceptance pending until credentials are provided (Task 
 
 [[row]]
 id = "snowflake"
-family = "OpenAI 兼容·纯配置"
+family = "OpenAI 兼容·有差异"
 crate = "infra-providers-compat"
-mode = "spec"
+mode = "spec_quirks"
 task = "Task 35（E2）"
 tier = "T2"
 status = "implemented"
 deferred_to = ""
-note = ""
+note = "chat (OpenAI form), messages (Anthropic form) and embeddings (POST cortex/inference:embed per the reference gateway, the snowflake hook renames input to text and unwraps each vector, user ruling 2026-12-04)"
 live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]

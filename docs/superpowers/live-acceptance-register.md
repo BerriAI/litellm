@@ -1079,7 +1079,7 @@ P8 的 live 欠账汇总。代码与用例已写全的行缺环境变量时 skip
 | nlp_cloud chat | NLP Cloud token | 第三方：厂商自己的 Python 客户端（URL、`Token` 鉴权、请求字段）与参考实现（`generated_text`、`nb_input_tokens`、`nb_generated_tokens`、`length_no_input` 与 `remove_input` 的含义），docs.nlpcloud.com 返回 403，`stop` 字段名不一致而不转发，输出上限是否强制与 `max_length` 默认值未核实 |
 | predibase chat | Predibase API token 与 tenant id | 第三方：Hugging Face TGI 的 `/generate` OpenAPI 与参考实现的 Predibase URL，Predibase 文档站已跳转，URL、Bearer 鉴权、默认主机 `serving.app.predibase.com` 均未经厂商核实，`details` 与 finish reason 未读 |
 | bytez chat | Bytez 密钥 | 鉴权为原始密钥（用户裁定，页面如此），无用量对象与流式格式，默认输出上限 256，原生路由的 chat 输出形状未核实 |
-| 未实现：scaledown | Scaledown 密钥 | 厂商只文档了压缩端点，没有 chat，压缩留给 P8（用户裁定） |
+| scaledown chat（classify、extract、summarize、compress、decisions） | Scaledown 密钥 | [用户裁定 2026-12-04：按 Python 参考做原生适配器] 来源是参考实现 `litellm/llms/scaledown/chat/transformation.py`（未经厂商核实）：除 `/compress/raw/` 外各原生路径、请求字段、`input_tokens` 与 `original_prompt_tokens`、decisions 的 `classify-1` 与 `usage` 形状、错误体都未核实，不提供流式 |
 
 ## 67. P5 Task 35 登记（snowflake chat，E-P5T35-1 至 E-P5T35-3）
 
@@ -1088,6 +1088,7 @@ P8 的 live 欠账汇总。代码与用例已写全的行缺环境变量时 skip
 | 用例 | 变量 | 说明 |
 |---|---|---|
 | snowflake chat | Snowflake 账号主机与令牌 | 输出上限参数名与是否强制（未核实，按 `max_tokens`），流式帧与错误 JSON 体（未核实），`response_format` 除 `json_schema` 外是否可用（未核实），会话令牌过期的 200 加 390112 响应，PAT、JWT、OAuth 三种令牌类型头可省略是否对三者都成立（页面说按令牌推断） |
+| snowflake embeddings（`/api/v2/cortex/inference:embed`） | Snowflake 账号主机与令牌 | [实现期回写 2026-12-04，按 Python 参考] 来源只有参考实现（厂商页只有 SQL 函数 `AI_EMBED`）：路径、`{text, model}` 请求体、向量外的一层列表、`usage.total_tokens` 作为输入计数、错误体都未核实 |
 | 未实现：snowflake 的 embeddings | 同上 | embeddings 在 `cortex/v1` 基址之外且答复要拆平嵌套列表（`/messages` 见 §76） |
 | 未实现：gigachat | Sber 授权密钥 | `RqUID` 令牌请求头、俄罗斯可信根证书、新旧主机、`functions` 与 `tools`，需要用户裁定引擎项 |
 | 未实现：sap | SAP AI Core 服务密钥 | 响应体、编排路径与用量字段没有官方证据 |

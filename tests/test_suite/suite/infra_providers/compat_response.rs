@@ -898,7 +898,7 @@ fn classify(id: &str, status: u16, body: &Value) -> Option<UpstreamErrorClass> {
     )
 }
 
-const PART_D_QUIRKS: [&str; 14] = [
+const PART_D_QUIRKS: [&str; 15] = [
     "bigmodel",
     "deepinfra",
     "docker_model_runner",
@@ -910,6 +910,7 @@ const PART_D_QUIRKS: [&str; 14] = [
     "ovhcloud",
     "perplexity",
     "sambanova",
+    "snowflake",
     "tencent",
     "text-completion-codestral",
     "zai",
@@ -1010,6 +1011,7 @@ fn builtin_specs_pin_every_provider_spec() {
         "ovhcloud",
         "perplexity",
         "sambanova",
+        "snowflake",
         "tencent",
         "text-completion-codestral",
         "together_ai",

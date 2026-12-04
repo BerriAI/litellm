@@ -412,6 +412,8 @@ pub struct Sampling<'a> {
     pub top_p: Option<f64>,
     pub stop: Vec<String>,
     pub seed: Option<u64>,
+    /// The chat call's `response_format`; `None` for a text completion.
+    pub response_format: Option<&'a chat::ResponseFormat>,
     pub extra: &'a Extra,
 }
 
@@ -452,6 +454,12 @@ pub trait Backend: Send + Sync {
     /// The OpenAI parameter names the backend forwards; any other the request carries is refused
     /// or dropped by the deployment's policy.
     fn supported(&self) -> &'static [&'static str];
+
+    /// The parameter names forwarded for calls to `model`, a subset of `supported`; a backend
+    /// whose models take different parameters narrows it.
+    fn supported_for(&self, _model: &str) -> &'static [&'static str] {
+        self.supported()
+    }
 
     /// The backend answers chat calls (by the deployment's prompt template); text completion is
     /// always served.
@@ -627,9 +635,22 @@ impl PromptAdapter {
         }
     }
 
-    fn check_params(&self, params: &[String], d: &DeploymentView<'_>) -> Result<(), UpstreamError> {
+    fn check_params(
+        &self,
+        params: &[String],
+        d: &DeploymentView<'_>,
+        model: &str,
+    ) -> Result<(), UpstreamError> {
         let names: Vec<&str> = params.iter().map(String::as_str).collect();
-        self.matrix()
+        let matrix = ParamMatrix {
+            supported: self
+                .backend
+                .supported_for(model)
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect(),
+        };
+        matrix
             .check(&names, d.row.params.unsupported_params)
             .map(drop)
             .map_err(|unsupported| {
@@ -687,7 +708,8 @@ impl PromptAdapter {
         if !self.backend.serves_chat() || call.request.stream == Some(true) {
             return Err(unexpressible(id, "chat_or_stream"));
         }
-        self.check_params(&chat_params(&call.request), d)?;
+        let model = upstream_model_of(d.row, d.captured_model);
+        self.check_params(&chat_params(&call.request), d, &model)?;
         let prompt = if self.backend.renders_prompt() {
             let template = d
                 .row
@@ -707,9 +729,9 @@ impl PromptAdapter {
             top_p: call.request.top_p,
             stop: stop_list(call.request.stop.as_ref()),
             seed: call.request.seed.and_then(|seed| u64::try_from(seed).ok()),
+            response_format: call.request.response_format.as_ref(),
             extra: &call.request.extra,
         };
-        let model = upstream_model_of(d.row, d.captured_model);
         let attempt = Attempt::of(&call);
         let (generation, meta) = self
             .answer(attempt, &prompt, &call.request.messages, sampling, &model)
@@ -731,7 +753,8 @@ impl PromptAdapter {
         if call.request.stream == Some(true) {
             return Err(unexpressible(id, "stream"));
         }
-        self.check_params(&completions_params(&call.request), d)?;
+        let model = upstream_model_of(d.row, d.captured_model);
+        self.check_params(&completions_params(&call.request), d, &model)?;
         let prompt = match &call.request.prompt {
             completions::Prompt::Text(text) => text.as_str(),
             completions::Prompt::Texts(texts) if texts.len() == 1 => texts
@@ -746,9 +769,9 @@ impl PromptAdapter {
             top_p: call.request.top_p,
             stop: stop_list(call.request.stop.as_ref()),
             seed: call.request.seed.and_then(|seed| u64::try_from(seed).ok()),
+            response_format: None,
             extra: &call.request.extra,
         };
-        let model = upstream_model_of(d.row, d.captured_model);
         let attempt = Attempt::of(&call);
         let (generation, meta) = self.answer(attempt, prompt, &[], sampling, &model).await?;
         let (usage, wire) = usage_of(&generation);
