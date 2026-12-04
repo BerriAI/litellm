@@ -21,3 +21,7 @@ A 与 B 如上；两者都改变对外稳定性承诺（A 把内部 crate 变成
 ## Consequences
 
 `litellm-client` 目前不会出现在 crates.io；CLI 与 Rust 用户通过仓库构建使用。设计方裁定 A 或 B 之后，本记录由新的 ADR 取代。
+
+## Package metadata（2026-12-04）
+
+`crates/client/Cargo.toml` 写了 `description`、`repository`、`readme`（`crates/client/README.md`）、`keywords`、`categories`，`license` 与 `publish = false` 来自 workspace。只补元数据，没有发布，也没有放宽 `publish = false`；用例 `xtask::release_check::client::client_manifest_declares_the_package_metadata_and_stays_unpublished` 钉住这一点。
