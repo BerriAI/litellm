@@ -5043,37 +5043,9 @@ class TestRouterPreRoutingAliasOverrides:
         assert "thinking" not in request_kwargs
         assert "output_config" not in request_kwargs
 
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("small_models", "reasoning_effort", "client_thinking", "keeps_edit"),
-        [
-            pytest.param((SONNET_4_6,), "none", ADAPTIVE, False, id="none-over-requested-thinking"),
-            pytest.param(("anthropic/claude-sonnet-5",), "none", {}, False, id="none-over-default-thinking"),
-            pytest.param((SONNET_4_6,), "none", {}, True, id="none-without-client-thinking"),
-            pytest.param((SONNET_4_6,), "none", {"thinking": {"type": "disabled"}}, True, id="none-over-disabled-thinking"),
-            pytest.param((SONNET_4_6,), "low", ADAPTIVE, True, id="low-keeps-thinking-on"),
-            pytest.param(("anthropic/claude-fable-5",), "none", ADAPTIVE, True, id="always-on-model-still-thinks"),
-            pytest.param(("anthropic/claude-sonnet-5-5",), "none", ADAPTIVE, False, id="none-maps-to-between-tools"),
-            pytest.param((BEDROCK_INVOKE_SONNET_4_6,), "none", ADAPTIVE, False, id="bedrock-invoke-follows-the-pin"),
-            pytest.param(
-                ("bedrock_mantle/claude-sonnet-4-6",), "none", ADAPTIVE, False, id="bedrock-mantle-follows-the-pin"
-            ),
-            pytest.param(("openai/gpt-5.6",), "none", ADAPTIVE, True, id="provider-without-the-edit"),
-            pytest.param(
-                (BEDROCK_INVOKE_SONNET_4_6, "anthropic/claude-fable-5"),
-                "none",
-                ADAPTIVE,
-                False,
-                id="one-deployment-stops-thinking",
-            ),
-        ],
-    )
-    async def test_tier_pinning_effort_none_removes_the_clear_thinking_edit_where_a_deployment_stops_thinking(
-        self, small_models: tuple[str, ...], reasoning_effort: str, client_thinking: Dict, keeps_edit: bool
-    ):
-        clear_thinking_edit: Final = {"type": "clear_thinking_20251015", "keep": "all"}
-        clear_tool_uses_edit: Final = {"type": "clear_tool_uses_20250919"}
-        router: Final = Router(
+    @staticmethod
+    def _effort_tier_router(reasoning_effort: str, deployments: tuple[tuple[str, float], ...]) -> Router:
+        return Router(
             model_list=[
                 {
                     "model_name": "smart-router",
@@ -5090,60 +5062,103 @@ class TestRouterPreRoutingAliasOverrides:
                     },
                 },
                 *(
-                    {"model_name": "small", "litellm_params": {"model": model, "use_in_pass_through": True}}
-                    for model in small_models
+                    {"model_name": "small", "litellm_params": {"model": model, "weight": weight}}
+                    for model, weight in deployments
                 ),
             ]
         )
-        request_kwargs: Final[Dict] = {
-            **client_thinking,
-            "context_management": {"edits": [clear_thinking_edit, clear_tool_uses_edit]},
-        }
 
-        await router.async_get_available_deployment_for_pass_through(
-            model="smart-router",
-            request_kwargs=request_kwargs,
-            messages=[{"role": "user", "content": "hi"}],
+    @staticmethod
+    async def _sent_to_the_deployment(router: Router, **request_params) -> dict:
+        mock_acompletion: Final = AsyncMock(
+            return_value=litellm.ModelResponse(choices=[{"message": {"content": "hi"}}])
         )
-
-        assert request_kwargs["reasoning_effort"] == reasoning_effort
-        assert request_kwargs["context_management"] == {
-            "edits": [clear_thinking_edit, clear_tool_uses_edit] if keeps_edit else [clear_tool_uses_edit]
-        }
+        with patch.object(litellm, "acompletion", mock_acompletion):
+            await router.acompletion(
+                model="smart-router", messages=[{"role": "user", "content": "hi"}], **request_params
+            )
+        return mock_acompletion.call_args.kwargs
 
     @pytest.mark.asyncio
-    async def test_tier_pinning_effort_none_logs_the_clear_thinking_removal_once(self, caplog: pytest.LogCaptureFixture):
+    @pytest.mark.parametrize(
+        ("deployments", "reasoning_effort", "client_thinking", "keeps_edit"),
+        [
+            pytest.param(((SONNET_4_6, 1),), "none", ADAPTIVE, False, id="none-over-requested-thinking"),
+            pytest.param((("anthropic/claude-sonnet-5", 1),), "none", {}, False, id="none-over-default-thinking"),
+            pytest.param(((SONNET_4_6, 1),), "none", {}, False, id="none-without-client-thinking"),
+            pytest.param(
+                ((SONNET_4_6, 1),), "none", {"thinking": {"type": "disabled"}}, False, id="none-over-disabled-thinking"
+            ),
+            pytest.param(((SONNET_4_6, 1),), "low", ADAPTIVE, True, id="low-keeps-thinking-on"),
+            pytest.param((("anthropic/claude-fable-5", 1),), "none", ADAPTIVE, True, id="always-on-model-still-thinks"),
+            pytest.param(
+                (("anthropic/claude-sonnet-5-5", 1),), "none", ADAPTIVE, False, id="none-maps-to-between-tools"
+            ),
+            pytest.param(
+                ((BEDROCK_INVOKE_SONNET_4_6, 1),), "none", ADAPTIVE, False, id="bedrock-invoke-follows-the-pin"
+            ),
+            pytest.param(
+                (("bedrock_mantle/claude-sonnet-4-6", 1),), "none", ADAPTIVE, False, id="bedrock-mantle-follows-the-pin"
+            ),
+            pytest.param((("openai/gpt-5.6", 1),), "none", ADAPTIVE, True, id="provider-without-the-edit"),
+            pytest.param(
+                ((BEDROCK_INVOKE_SONNET_4_6, 0), ("anthropic/claude-fable-5", 1)),
+                "none",
+                ADAPTIVE,
+                True,
+                id="always-on-deployment-picked-beside-one-that-stops-thinking",
+            ),
+            pytest.param(
+                ((BEDROCK_INVOKE_SONNET_4_6, 1), ("anthropic/claude-fable-5", 0)),
+                "none",
+                ADAPTIVE,
+                False,
+                id="deployment-that-stops-thinking-picked-beside-an-always-on-one",
+            ),
+        ],
+    )
+    async def test_tier_pinning_effort_none_removes_the_clear_thinking_edit_where_the_picked_deployment_stops_thinking(
+        self,
+        deployments: tuple[tuple[str, float], ...],
+        reasoning_effort: str,
+        client_thinking: Dict,
+        keeps_edit: bool,
+    ):
+        clear_thinking_edit: Final = {"type": "clear_thinking_20251015", "keep": "all"}
         clear_tool_uses_edit: Final = {"type": "clear_tool_uses_20250919"}
-        router: Final = Router(
-            model_list=[
-                {
-                    "model_name": "smart-router",
-                    "litellm_params": {
-                        "model": "auto_router/complexity_router",
-                        "complexity_router_config": {
-                            "tiers": {"SIMPLE": {"model_name": "small", "litellm_params": {"reasoning_effort": "none"}}}
-                        },
-                    },
-                },
-                {"model_name": "small", "litellm_params": {"model": SONNET_4_6, "use_in_pass_through": True}},
-            ]
-        )
-        request_kwargs: Final[Dict] = {
-            **ADAPTIVE,
-            "context_management": {"edits": [{"type": "clear_thinking_20251015"}, clear_tool_uses_edit]},
-        }
 
-        with caplog.at_level(logging.WARNING, logger="LiteLLM"), caplog.at_level(logging.WARNING, logger="LiteLLM Router"):
-            await router.async_get_available_deployment_for_pass_through(
-                model="smart-router",
-                request_kwargs=request_kwargs,
-                messages=[{"role": "user", "content": "hi"}],
+        sent: Final = await self._sent_to_the_deployment(
+            self._effort_tier_router(reasoning_effort, deployments),
+            **client_thinking,
+            context_management={"edits": [clear_thinking_edit, clear_tool_uses_edit]},
+        )
+
+        assert sent["reasoning_effort"] == reasoning_effort
+        assert sent["context_management"] == {
+            "edits": [clear_thinking_edit, clear_tool_uses_edit] if keeps_edit else [clear_tool_uses_edit]
+        }
+        assert "_effort_none_tier_pin" not in sent
+
+    @pytest.mark.asyncio
+    async def test_tier_pinning_effort_none_logs_the_clear_thinking_removal_once(
+        self, caplog: pytest.LogCaptureFixture
+    ):
+        clear_tool_uses_edit: Final = {"type": "clear_tool_uses_20250919"}
+
+        with (
+            caplog.at_level(logging.WARNING, logger="LiteLLM"),
+            caplog.at_level(logging.WARNING, logger="LiteLLM Router"),
+        ):
+            sent: Final = await self._sent_to_the_deployment(
+                self._effort_tier_router("none", ((SONNET_4_6, 1),)),
+                **ADAPTIVE,
+                context_management={"edits": [{"type": "clear_thinking_20251015"}, clear_tool_uses_edit]},
             )
 
         removals: Final = tuple(
             record.getMessage() for record in caplog.records if "removed the clear_thinking" in record.getMessage()
         )
-        assert request_kwargs["context_management"] == {"edits": [clear_tool_uses_edit]}
+        assert sent["context_management"] == {"edits": [clear_tool_uses_edit]}
         assert len(removals) == 1, removals
 
     def test_drop_client_effort_carriers_helper_edge_shapes(self):
