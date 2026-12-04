@@ -295,15 +295,25 @@ async def test_invoke_agent_a2a_handles_none_agent_card_params():
         assert "no URL configured" in body["error"]["message"]
 
 
+@pytest.mark.parametrize(
+    "provider, model, key, subject, verified, expected_prefix",
+    [
+        ("langflow", "langflow/flow-1", "qa-key-fingerprint", "subject-one", True, None),
+        ("bedrock", "agentcore/test", "qa-key-fingerprint", "subject-one", False, None),
+        ("bedrock", "agentcore/test", "qa-key-fingerprint", "", True, None),
+        ("bedrock", "agentcore/test", "qa-key-fingerprint", "subject-one", True, "8c194bcee852052a"),
+        ("bedrock", "agentcore/test", "qa-key-fingerprint", "subject-two", True, "9ae6bad015077c90"),
+        ("bedrock", "agentcore/test", None, "subject-one", True, "591f8ada6a37811c"),
+    ],
+)
 @pytest.mark.asyncio
-async def test_invoke_agent_a2a_injects_authenticated_key_hash_for_bridge():
-    """Completion-bridge agents must receive the authenticated key hash in
-    litellm_params so provider configs (e.g. LangFlow) can scope provider-side
-    session memory per key. Regression for cross-key A2A session bleed."""
+async def test_invoke_agent_a2a_passes_the_admitted_session_principal_to_the_bridge(
+    provider: str, model: str, key: str | None, subject: str, verified: bool, expected_prefix: str | None
+):
     from litellm.a2a_protocol.litellm_completion_bridge.handler import (
         A2A_USER_API_KEY_HASH_PARAM,
     )
-    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.a2a_protocol.utils import scope_session_to_principal
 
     captured = {}
 
@@ -326,11 +336,10 @@ async def test_invoke_agent_a2a_injects_authenticated_key_hash_for_bridge():
     mock_agent = MagicMock()
     mock_agent.agent_id = "lf-agent"
     mock_agent.agent_name = "lf-agent"
-    # No URL: the bridge derives the endpoint from the LangFlow agent config.
     mock_agent.agent_card_params = {"name": "LF Agent"}
     mock_agent.litellm_params = {
-        "custom_llm_provider": "langflow",
-        "model": "langflow/flow-1",
+        "custom_llm_provider": provider,
+        "model": model,
     }
     mock_agent.static_headers = None
     mock_agent.extra_headers = None
@@ -354,10 +363,12 @@ async def test_invoke_agent_a2a_injects_authenticated_key_hash_for_bridge():
     )
 
     mock_user_api_key_dict = UserAPIKeyAuth(
-        api_key="sk-hashed-123",
-        user_id="test-user",
+        api_key=key,
+        user_id=subject,
         team_id="test-team",
     )
+
+    mock_user_api_key_dict.authenticated_by_custom_auth = verified
 
     with (
         patch(
@@ -391,9 +402,13 @@ async def test_invoke_agent_a2a_injects_authenticated_key_hash_for_bridge():
             user_api_key_dict=mock_user_api_key_dict,
         )
 
-    assert captured.get("litellm_params", {}).get(A2A_USER_API_KEY_HASH_PARAM) == mock_user_api_key_dict.api_key, (
-        "authenticated key hash was not forwarded to the completion bridge"
-    )
+    forwarded_params = captured["litellm_params"]
+    principal = forwarded_params.get(A2A_USER_API_KEY_HASH_PARAM)
+    if expected_prefix is None:
+        assert principal == key
+    else:
+        assert scope_session_to_principal("demo-context", principal) == f"{expected_prefix}-demo-context"
+    assert A2A_USER_API_KEY_HASH_PARAM not in mock_agent.litellm_params
 
 
 def _make_agent_mock(url: str = "http://backend-agent:10001") -> MagicMock:

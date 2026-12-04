@@ -2565,8 +2565,8 @@
         "enablePromptCaching": "启用提示词缓存",
         "enablePromptCachingHint": "自动为此密钥的请求添加提示词缓存断点（cache_control 标记），降低重复提示词的输入成本。适用于 Anthropic 和 Bedrock Claude 模型，不会修改已自行设置 cache_control 标记的请求。",
         "maxParallelRequests": "最大并发请求数",
-        "modelTpmLimit": "模型 TPM 限额",
-        "modelRpmLimit": "模型 RPM 限额",
+        "perModelRateLimits": "各模型速率限制",
+        "perModelRateLimitsHint": "为此密钥上的单个模型设置 TPM 和 RPM 限制。未在此处设置的模型仅使用密钥级限制。",
         "estimatedOutputTokens": "预计输出 Token 数",
         "estimatedOutputTokensPerModel": "各模型预计输出 Token 数",
         "perTagRateLimits": "各标签速率限制",
@@ -3190,6 +3190,10 @@
       "help": "TPD 不能超过团队 TPD 上限：{{limit}}",
       "ceiling": "TPD 上限不能超过团队 TPD 上限：{{limit}}"
     },
+    "modelRateLimits": {
+      "label": "各模型速率限制",
+      "tooltip": "为此密钥上的单个模型设置 TPM 和 RPM 限制。未在此处设置的模型仅使用密钥级限制。"
+    },
     "tagRateLimits": {
       "label": "各标签速率限制",
       "tooltip": "按请求标签设置速率限制，使每个标签独立计算 RPM。没有匹配标签的请求使用密钥级限制。"
@@ -3383,6 +3387,16 @@
       "rpmPlaceholder": "RPM",
       "removeTagLimit": "移除标签限额",
       "addTagLimit": "+ 添加标签限额"
+    },
+    "modelRateLimitEditor": {
+      "model": "模型",
+      "modelPlaceholder": "选择模型",
+      "tpmLimit": "每分钟 Token 限额（TPM）",
+      "tpmPlaceholder": "TPM",
+      "rpmLimit": "每分钟请求限额（RPM）",
+      "rpmPlaceholder": "RPM",
+      "removeModelLimit": "移除模型限额",
+      "addModelLimit": "添加模型限额"
     }
   },
   "permissions": {
@@ -15878,6 +15892,63 @@
     "placeholder": "选择策略（生产或已发布版本）"
   },
   "usage": {
+    "wrapped": {
+      "open": "LiteLLM 年度回顾",
+      "announcement": "查看你的 {{year}} 年度回顾",
+      "banner": {
+        "description": "回顾你的网关这一年的请求、模型和更多使用数据。",
+        "open": "打开年度回顾",
+        "dismiss": "关闭提示"
+      },
+      "release": "已安装 v{{version}}",
+      "version": "v{{version}}",
+      "cardTitle": "我的 {{year}}",
+      "title": "你的网关 {{year}} 年度回顾",
+      "description": "查看团队今年通过此 LiteLLM 网关处理的用量，下载并分享回顾。",
+      "releaseNotes": "阅读发行说明",
+      "download": "下载 PNG",
+      "downloading": "正在下载 PNG",
+      "downloadFailed": "无法下载图片，请重试。",
+      "hideSpend": "隐藏费用",
+      "close": "关闭",
+      "requests": "请求",
+      "tokens": "令牌",
+      "routed": "通过 LiteLLM 路由",
+      "topModel": "最常用模型",
+      "topAgents": "请求数最多的智能体",
+      "topClients": "请求数最多的客户端",
+      "empty": "今年尚无使用记录。",
+      "preparing": "正在准备您的年度回顾",
+      "unavailable": "暂时无法查看年度回顾",
+      "partial": "此回顾不完整，部分用量未能纳入。",
+      "peakDay": "峰值日期",
+      "requestCount_one": "{{formatted}} 次请求",
+      "requestCount_other": "{{formatted}} 次请求",
+      "cacheSaved": "缓存节省",
+      "providers": "提供商",
+      "unattributed": "未归属",
+      "modelsUsed": "使用的模型",
+      "busiestWeekday": "最繁忙的星期",
+      "totalSpend": "总费用",
+      "gatewayLevel": "网关等级",
+      "monthlyRequests": "每月请求",
+      "dailyRequests": "每日请求",
+      "weekdays": {
+        "Monday": "星期一",
+        "Tuesday": "星期二",
+        "Wednesday": "星期三",
+        "Thursday": "星期四",
+        "Friday": "星期五",
+        "Saturday": "星期六",
+        "Sunday": "星期日"
+      },
+      "levels": {
+        "active": "活跃网关",
+        "single_model": "模型专家",
+        "multi_model": "多模型专家",
+        "multi_provider": "多提供商专家"
+      }
+    },
     "pageView": {
       "accessDenied": "无权访问此用量视图",
       "linkCopied": "链接已复制",

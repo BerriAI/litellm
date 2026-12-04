@@ -49,7 +49,11 @@ from litellm.integrations.custom_guardrail import (
     guardrail_request_data_with_streaming,
     without_server_streaming_classification,
 )
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, get_metadata_variable_name_from_kwargs
+from litellm.litellm_core_utils.core_helpers import (
+    UPSTREAM_USAGE_COST,
+    as_str_mapping,
+    get_metadata_variable_name_from_kwargs,
+)
 from litellm.litellm_core_utils.internal_call_metadata import is_background_response, requests_background
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
@@ -732,7 +736,7 @@ async def cursor_chat_completions(
         user_temperature,
         version,
     )
-    from litellm.types.llms.openai import ResponsesAPIResponse
+    from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
     from litellm.types.utils import ModelResponse
 
     raw_body: Final = await read_request_body(request=request)
@@ -846,9 +850,17 @@ async def cursor_chat_completions(
         # Transform non-streaming Responses API response to chat completions format
         if isinstance(response, ResponsesAPIResponse):
             logging_obj: Final = _DECODED_JSON.validate_python(processor.data.get("litellm_logging_obj"))
+            hidden_params: Final = response.hidden_params
+            chat_source: Final = (
+                response.model_copy(
+                    update={"usage": response.usage.model_copy(update={"cost": hidden_params[UPSTREAM_USAGE_COST]})}
+                )
+                if isinstance(response.usage, ResponseAPIUsage) and UPSTREAM_USAGE_COST in hidden_params
+                else response
+            )
             transformed_response: Final = responses_api_bridge.transformation_handler.transform_response(
                 model=processor.data.get("model", ""),
-                raw_response=response,
+                raw_response=chat_source,
                 model_response=ModelResponse(),
                 logging_obj=logging_obj,
                 request_data=processor.data,

@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import Awaitable, Callable
 from typing import Final
 
@@ -12,6 +13,7 @@ from litellm.proxy._types import LiteLLM_ProjectTableCachedObj
 from litellm.proxy.auth.host import identity as auth_identity
 from litellm.proxy.auth.host.facts import EndUserRow
 from litellm.proxy.auth.host.python import PythonAuthHost
+from litellm.redis.stores.auth_cache import AuthObject
 from litellm.rust_bridge._rust import RustDenial, RustIdentity, RustKeyContext, RustTeamGrant
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.proxy.auth.user_roles import LitellmUserRoles
@@ -218,6 +220,41 @@ async def test_master_key_is_named_by_its_alias_never_the_key(
         "eu",
     )
     assert token.via_virtual_key is True
+
+
+@pytest.mark.asyncio
+async def test_master_key_cached_by_one_end_user_carries_none_of_their_limits_to_the_next(
+    auth_host: Callable[..., PythonAuthHost],
+) -> None:
+    host: Final = auth_host("jwt")
+    small: Final = EndUserRow(
+        end_user_id="small",
+        end_user=LiteLLM_EndUserTable(user_id="small", blocked=False),
+        params={"end_user_id": "small", "end_user_rpm_limit": 3, "end_user_max_budget": 2.0},
+    )
+    large: Final = EndUserRow(
+        end_user_id="large",
+        end_user=LiteLLM_EndUserTable(user_id="large", blocked=False),
+        params={"end_user_id": "large"},
+    )
+
+    already_running: Final = asyncio.all_tasks()
+    first: Final = await auth_identity.project(
+        _Outcome(identity=RustIdentity.MasterKey(hash="master-hash", end_user=small)),  # pyright: ignore[reportArgumentType]  # outcome double
+        host,
+    )
+    _ = await asyncio.gather(*(asyncio.all_tasks() - already_running))
+    cached: Final = await host.user_api_key_cache.async_get_cache(
+        key=AuthObject.virtual_key("master-hash"), model_type=UserAPIKeyAuth
+    )
+    assert cached is not None, "the master key was never cached"
+    second: Final = await auth_identity.project(
+        _Outcome(identity=RustIdentity.CachedAdmin(key=cached, end_user=large)),  # pyright: ignore[reportArgumentType]  # outcome double
+        host,
+    )
+
+    assert (second.end_user_id, second.end_user_rpm_limit, second.end_user_max_budget) == ("large", None, None)
+    assert (first.end_user_id, first.end_user_rpm_limit, first.end_user_max_budget) == ("small", 3, None)
 
 
 @pytest.mark.asyncio
