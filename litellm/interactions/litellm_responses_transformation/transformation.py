@@ -13,6 +13,7 @@ from typing import Final, Literal, Protocol, cast
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
+from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.core_helpers import attribute_or_none, billed_usage_cost, has_attributes
 from litellm.types.interactions import (
     InteractionInput,
@@ -30,7 +31,7 @@ _STEP_TYPE_ROLES: Final = MappingProxyType(
     {"user_input": "user", "model_output": "assistant", _SYSTEM_INPUT_STEP: "system"}
 )
 _TOOLS: Final = TypeAdapter(tuple[object, ...])
-_TOOL_FIELDS: Final = TypeAdapter(Mapping[str, object])
+_FIELDS: Final = TypeAdapter(Mapping[str, object])
 
 
 class _SystemInputStep(BaseModel):
@@ -172,9 +173,19 @@ class LiteLLMResponsesInteractionsConfig:
     @staticmethod
     def _system_input_step(item: object) -> _SystemInputStep | None:
         try:
-            return _SystemInputStep.model_validate(item)
+            fields: Final = _FIELDS.validate_python(item)
         except ValidationError:
             return None
+        if fields.get("type") != _SYSTEM_INPUT_STEP:
+            return None
+        try:
+            return _SystemInputStep.model_validate(fields)
+        except ValidationError as error:
+            raise BadRequestError(
+                message=f"Invalid system_input step: {error.errors(include_url=False, include_input=False)}",
+                model=None,
+                llm_provider=None,
+            ) from error
 
     @staticmethod
     def _is_tool_only_system_input(item: object) -> bool:
@@ -183,7 +194,6 @@ class LiteLLMResponsesInteractionsConfig:
 
     @staticmethod
     def _apply_system_input_tool_changes(tools: object, input: InteractionInput | None) -> tuple[object, ...]:
-        """Apply each system_input step's removed_tools and added_tools, in order, to the request-level tools."""
         steps: Final = (
             (LiteLLMResponsesInteractionsConfig._system_input_step(item) for item in input)
             if isinstance(input, list)
@@ -208,7 +218,7 @@ class LiteLLMResponsesInteractionsConfig:
     @staticmethod
     def _is_same_tool(tool: object, other: Mapping[str, object]) -> bool:
         try:
-            fields: Final = _TOOL_FIELDS.validate_python(tool)
+            fields: Final = _FIELDS.validate_python(tool)
         except ValidationError:
             return False
         if fields.get("type") != other.get("type"):

@@ -12,6 +12,7 @@ from typing import Final
 import pytest
 from pydantic import ValidationError
 
+from litellm.exceptions import BadRequestError
 from litellm.interactions.litellm_responses_transformation.transformation import (
     LiteLLMResponsesInteractionsConfig,
 )
@@ -129,8 +130,6 @@ def _bridge_request(tools: list[Mapping[str, object]] | None, steps: list[Mappin
 
 
 class TestBridgeSystemInputToolChanges:
-    """A system_input step can swap tools mid-conversation. The Responses API only has request-level tools."""
-
     def test_removed_and_added_tools_change_request_tools(self):
         request = _bridge_request(
             [_function_tool("get_store_hours"), _function_tool("issue_refund")],
@@ -269,3 +268,17 @@ class TestBridgeResponseTransformation:
 
         with pytest.raises(ValidationError):
             LiteLLMResponsesInteractionsConfig.transform_responses_response_to_interactions_response(reply, None)
+
+    @pytest.mark.parametrize("field", ["added_tools", "removed_tools"])
+    def test_malformed_tool_change_is_rejected(self, field):
+        with pytest.raises(BadRequestError, match=field):
+            _bridge_request(
+                [_function_tool("issue_refund")],
+                [
+                    {
+                        "type": "system_input",
+                        "removed_tools": [{"type": "function", "name": "issue_refund"}],
+                        field: "issue_refund",
+                    }
+                ],
+            )
