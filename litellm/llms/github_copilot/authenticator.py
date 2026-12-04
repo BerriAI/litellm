@@ -1,8 +1,10 @@
+import asyncio
 import hashlib
 import json
 import os
 import time
 from collections.abc import Mapping
+from contextvars import ContextVar
 from typing import (
     TYPE_CHECKING,
     Final,
@@ -80,11 +82,23 @@ _COPILOT_API_BASE_CACHE: Final[_CopilotAPIBaseCache] = cast(  # cast-ok: [LIT006
 )
 
 
+_REQUEST_API_BASE_LOOKUP: Final[ContextVar[tuple[str, str | None] | None]] = ContextVar(
+    "github_copilot_request_api_base_lookup", default=None
+)
+
+
+def _api_base_cache_key(access_token: str, endpoints: "GithubHostEndpoints") -> str:
+    return hashlib.sha256(f"{endpoints.host}\n{access_token}".encode()).hexdigest()
+
+
 def _copilot_api_base_for_token(access_token: str, endpoints: "GithubHostEndpoints") -> str | None:
-    cache_key: Final = hashlib.sha256(f"{endpoints.host}\n{access_token}".encode()).hexdigest()
+    cache_key: Final = _api_base_cache_key(access_token, endpoints)
     cached_api_base: Final[object] = _COPILOT_API_BASE_CACHE.get_cache(cache_key)
     if isinstance(cached_api_base, str):
         return cached_api_base
+    request_lookup: Final = _REQUEST_API_BASE_LOOKUP.get()
+    if request_lookup is not None and request_lookup[0] == cache_key:
+        return request_lookup[1]
 
     try:
         response: Final = cast(  # cast-ok: [LIT006] HTTPHandler.get has no return annotation
@@ -207,6 +221,17 @@ class Authenticator:
         if looked_up is not None or endpoints.host == GITHUB_COPILOT_DEFAULT_HOST:
             return looked_up
         return os.getenv("GITHUB_COPILOT_API_BASE") or endpoints.default_copilot_api_base
+
+    async def aresolve_api_base(self) -> None:
+        """Look up the Copilot endpoint in a worker thread and pin the outcome to this request, so the sync provider resolution that follows never does the lookup on the event loop."""
+        from .github_host import github_host_endpoints, shared_login_github_host
+
+        endpoints: Final = github_host_endpoints(shared_login_github_host())
+        access_token: Final = self._stored_access_token()
+        if access_token is None:
+            return
+        looked_up: Final = await asyncio.to_thread(_copilot_api_base_for_token, access_token, endpoints)
+        _ = _REQUEST_API_BASE_LOOKUP.set((_api_base_cache_key(access_token, endpoints), looked_up))
 
     def _stored_access_token(self) -> str | None:
         try:

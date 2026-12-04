@@ -878,8 +878,15 @@ def attach_github_copilot_user_session(
     _strip_caller_authorization(kwargs)
 
 
+def _is_github_copilot_call(kwargs: Mapping[str, object], model: object) -> bool:
+    return kwargs.get("custom_llm_provider") == _LLM_PROVIDER or (
+        isinstance(model, str) and model.startswith(f"{_LLM_PROVIDER}/")
+    )
+
+
 async def aattach_github_copilot_user_session(
     kwargs: dict[str, object],  # mutable-ok: kwargs is the request mutation channel
+    model: object = None,
 ) -> None:
     from .app_auth import APP_TOKEN_MANAGER, app_config
 
@@ -892,6 +899,10 @@ async def aattach_github_copilot_user_session(
     credential_name_obj: Final[object] = kwargs.get("litellm_credential_name")
     auth_type_obj: Final[object] = kwargs.get(GITHUB_COPILOT_AUTH_TYPE_KEY)
     if not github_copilot_auth_mode(credential_name_obj, auth_type_obj):
+        if _is_github_copilot_call(kwargs, model if model is not None else kwargs.get("model")):
+            from .authenticator import Authenticator
+
+            await Authenticator().aresolve_api_base()
         return
     if isinstance(kwargs.get(GITHUB_COPILOT_USER_SESSION_KWARG_KEY), GithubCopilotUserSession):
         return

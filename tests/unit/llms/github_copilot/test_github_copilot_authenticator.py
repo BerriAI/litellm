@@ -1,13 +1,17 @@
+import asyncio
 import os
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Final
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 import respx
 
 from litellm.llms.github_copilot.authenticator import Authenticator, github_api_headers
+from litellm.llms.github_copilot.per_user_auth import aattach_github_copilot_user_session
 from litellm.llms.github_copilot.common_utils import GetAccessTokenError, GetDeviceCodeError
 
 COPILOT_USER_URL: Final = "https://api.github.com/copilot_internal/user"
@@ -455,3 +459,51 @@ def test_login_requests_device_code_and_polls_for_access_token() -> None:
         "Please visit https://github.com/login/device and enter code ABCD-EFGH to authenticate.",
         flush=True,
     )
+
+
+@pytest.mark.asyncio
+async def test_async_shared_login_lookup_does_not_block_the_event_loop(
+    logged_in_token_dir: tuple[Path, str],
+) -> None:
+    loop_ran_during_lookup: Final = threading.Event()
+    seen_by_lookup: Final[list[bool]] = []
+
+    async def other_request() -> None:
+        loop_ran_during_lookup.set()
+
+    def lookup(_request: httpx.Request) -> httpx.Response:
+        seen_by_lookup.append(loop_ran_during_lookup.wait(timeout=5))
+        return httpx.Response(200, json={"endpoints": {"api": TENANT_API}})
+
+    with respx.mock(assert_all_called=True) as router:
+        route: Final = router.get(COPILOT_USER_URL).mock(side_effect=lookup)
+        other: Final = asyncio.create_task(other_request())
+        await aattach_github_copilot_user_session({}, "github_copilot/gpt-4o")
+        await other
+        assert Authenticator().get_api_base() == TENANT_API
+
+    assert seen_by_lookup == [True], "the GitHub lookup ran on the event loop and stalled the other request"
+    assert route.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_async_attach_skips_the_shared_login_lookup_for_other_providers(
+    logged_in_token_dir: tuple[Path, str],
+) -> None:
+    with respx.mock(assert_all_called=False) as router:
+        route: Final = router.get(COPILOT_USER_URL).respond(json={"endpoints": {"api": TENANT_API}})
+        await aattach_github_copilot_user_session({}, "openai/gpt-4o")
+
+    assert route.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_async_failed_shared_login_lookup_is_not_repeated_on_the_event_loop(
+    logged_in_token_dir: tuple[Path, str],
+) -> None:
+    with respx.mock(assert_all_called=True) as router:
+        route: Final = router.get(COPILOT_USER_URL).respond(status_code=503)
+        await aattach_github_copilot_user_session({}, "github_copilot/gpt-4o")
+        assert Authenticator().get_api_base() is None
+
+    assert route.call_count == 1
