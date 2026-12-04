@@ -5043,6 +5043,7 @@ class SearchProviders(str, Enum):
     WEBIQ = "webiq"
     DEEPSEEK = "deepseek"
     XAI = "xai"
+    LITELLM_PROXY = "litellm_proxy"
 
 
 # Create a set of all search provider values for quick lookup
