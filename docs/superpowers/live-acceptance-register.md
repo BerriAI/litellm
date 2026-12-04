@@ -1427,3 +1427,12 @@ Open decisions for the design owner (each needs a design line before code):
 Live debt (blocked until 1 and 2 are decided and a real AWS account exists): `StartTranscriptionJob` through `/transcribe` with real SigV4 credentials, the billed seconds against the AWS invoice, and the provider error mapping (`BadRequestException`, `NotFoundException`, throttling).
 
 Fake-server tests, the unpriced-model admission refusal and the error mapping tests named in the assignment were not written because no code path exists to exercise them (the route fails closed at credential injection before any upstream call).
+
+## (number at merge) P11 launchers, Codex Stop hook, release notes (2026-12-04, not compiled)
+
+Tests use real executables that print what they were started with, and a local HTTP server for `/v1/models`; no real agent CLI was started.
+
+1. `litellm opencode`: the `OPENCODE_CONFIG_CONTENT` provider shape (`@ai-sdk/openai-compatible`, `{env:OPENAI_API_KEY}`, `reasoning_options`, `variants`) follows the Python reference at `a713ed6bab`; whether current OpenCode 1.x and 2.x accept it is unchecked. Needs a real OpenCode.
+2. `litellm pi`: the `models.json` provider entry (`openai-completions`, `$LITELLM_PROXY_API_KEY`, `thinkingLevelMap`) follows the Python reference; whether current pi reads it, and that the `--model litellm/<id>` pin selects the model, is unchecked. Needs a real pi.
+3. Codex Stop hook: `-c hooks.Stop=[{hooks=[{type="command",command=...}]}]` and the `hooks.Stop` table written by `configure codex --statusline` follow the Python reference; the JSON a real Codex sends to a Stop hook (`session_id` assumed by `statusline --codex-hook`) is unchecked. Needs a real Codex.
+4. git-cliff: `cliff.toml` was written without running git-cliff; the template and parsers are unchecked against the pinned release. `xtask release-check changelog` checks the file's structure and the generated notes only.

@@ -11,6 +11,43 @@ const PROVIDER: &str = "litellm";
 pub struct CodexPatch {
     pub base_url: String,
     pub env_key: String,
+    /// The command of a `hooks.Stop` entry to install. A config that already declares `hooks`
+    /// keeps its own and nothing is added.
+    pub stop_hook_command: Option<String>,
+}
+
+fn hook_path() -> Vec<String> {
+    vec!["hooks".to_owned(), "Stop".to_owned()]
+}
+
+/// Whether the config text declares `hooks` in any form (`[hooks]`, `hooks.Stop = ...`,
+/// `[[hooks.Stop]]`). Codex takes a `hooks.Stop` given on the command line as a replacement of the
+/// whole list, so a user's own hooks must win over ours. Text that does not parse declares nothing
+/// we can see: Codex reports its own TOML failure at launch.
+pub fn declares_hooks(text: &str) -> bool {
+    text.parse::<DocumentMut>()
+        .is_ok_and(|doc| doc.contains_key("hooks"))
+}
+
+/// The `hooks.Stop` value of the config text as canonical JSON, so that what we wrote is compared
+/// with what is there by meaning and not by formatting.
+fn stop_hook_digest(text: &str) -> Option<String> {
+    let table: toml::Table = toml::from_str(text).ok()?;
+    let stop = table.get("hooks")?.get("Stop")?;
+    serde_json::to_string(stop)
+        .ok()
+        .map(|json| digest_of_text(&json))
+}
+
+fn stop_hook_item(command: &str) -> Result<Item, SettingsError> {
+    let quoted = serde_json::to_string(command).map_err(invalid)?;
+    let doc: DocumentMut =
+        format!("value = [{{ hooks = [{{ type = \"command\", command = {quoted} }}] }}]")
+            .parse()
+            .map_err(invalid)?;
+    doc.get("value")
+        .cloned()
+        .ok_or_else(|| invalid("the Stop hook did not render"))
 }
 
 fn leaf_updates(patch: &CodexPatch) -> Vec<(Vec<String>, String)> {
@@ -46,6 +83,10 @@ fn leaf<'a>(doc: &'a DocumentMut, path: &[String]) -> Option<&'a Item> {
 }
 
 fn set_leaf(doc: &mut DocumentMut, path: &[String], text: &str) -> Result<(), SettingsError> {
+    set_item(doc, path, value(text))
+}
+
+fn set_item(doc: &mut DocumentMut, path: &[String], item: Item) -> Result<(), SettingsError> {
     let (last, parents) = path.split_last().ok_or_else(|| invalid("empty path"))?;
     let mut table = doc.as_table_mut();
     for part in parents {
@@ -56,7 +97,7 @@ fn set_leaf(doc: &mut DocumentMut, path: &[String], text: &str) -> Result<(), Se
             .as_table_mut()
             .ok_or_else(|| invalid(format!("`{part}` is not a table")))?;
     }
-    table.insert(last, value(text));
+    table.insert(last, item);
     Ok(())
 }
 
@@ -93,6 +134,13 @@ fn prune(doc: &mut DocumentMut) {
     {
         doc.remove("model_providers");
     }
+    if doc
+        .get("hooks")
+        .and_then(Item::as_table)
+        .is_some_and(Table::is_empty)
+    {
+        doc.remove("hooks");
+    }
 }
 
 fn digest_of_text(text: &str) -> String {
@@ -123,6 +171,20 @@ pub fn edit(
             written_digest: digest_of_text(&text),
         });
     }
+    if let Some(command) = &patch.stop_hook_command {
+        let path = hook_path();
+        let ours_before = earlier.is_some_and(|r| r.touched.iter().any(|t| t.path == path));
+        if ours_before || !doc.contains_key("hooks") {
+            set_item(&mut doc, &path, stop_hook_item(command)?)?;
+            let written = stop_hook_digest(&doc.to_string())
+                .ok_or_else(|| invalid("the Stop hook did not render"))?;
+            touched.push(Touched {
+                path,
+                before: KeyBefore::Absent,
+                written_digest: written,
+            });
+        }
+    }
     Ok((doc.to_string(), touched))
 }
 
@@ -131,8 +193,14 @@ pub fn unedit(current: &str, record: &UndoRecord) -> Result<(String, Vec<String>
     let mut doc: DocumentMut = current.parse().map_err(invalid)?;
     let mut kept = Vec::new();
     for touched in &record.touched {
-        let now = leaf(&doc, &touched.path).and_then(Item::as_str);
-        if now.map(digest_of_text).as_deref() != Some(touched.written_digest.as_str()) {
+        let now = if touched.path == hook_path() {
+            stop_hook_digest(current)
+        } else {
+            leaf(&doc, &touched.path)
+                .and_then(Item::as_str)
+                .map(digest_of_text)
+        };
+        if now.as_deref() != Some(touched.written_digest.as_str()) {
             kept.push(touched.path.join("."));
             continue;
         }

@@ -3,6 +3,7 @@
 
 pub mod claude;
 pub mod codex;
+pub mod pi;
 pub mod undo;
 
 use std::path::{Path, PathBuf};
@@ -109,6 +110,10 @@ impl JsonDoc {
                 text
             })
             .map_err(|e| SettingsError::Undo(e.to_string()))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.top.0.is_empty()
     }
 
     pub fn get(&self, path: &[String]) -> Option<Value> {
