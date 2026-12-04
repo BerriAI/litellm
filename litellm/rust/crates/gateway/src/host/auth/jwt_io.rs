@@ -109,9 +109,13 @@ impl JwtIo {
         result
     }
 
-    /// The claims the provider's UserInfo endpoint reports for the token it is shown.
+    /// The claims the provider's UserInfo endpoint reports for the token it is shown. An endpoint
+    /// that was not reached is unusable too, so the core does not cache the outage as an answer.
     pub async fn fetch_userinfo(&self, endpoint: &str, token: &str) -> Fetched {
-        self.get(endpoint, Some(token)).await
+        self.get(endpoint, Some(token))
+            .await?
+            .map(Some)
+            .ok_or(Unusable)
     }
 
     async fn get(&self, url: &str, bearer: Option<&str>) -> Fetched {
@@ -263,6 +267,18 @@ mod tests {
         assert_eq!(
             io.fetch_userinfo(&url, "presented").await,
             Ok(Some(json!({"asked_with": "Bearer presented"})))
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn userinfo_that_is_not_reached_is_unusable() {
+        let io = JwtIo::new(litellm_http::Client::for_test());
+
+        assert_eq!(
+            io.fetch_userinfo("http://127.0.0.1:1/userinfo", "presented")
+                .await,
+            Err(Unusable)
         );
     }
 
