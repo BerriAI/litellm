@@ -145,6 +145,7 @@ def _shown() -> object:
             id="at_the_day_after_daylight_time_ends",
         ),
         pytest.param("openai", "2026-12-01T00:00:00Z", _SWITCH, _REGULAR, id="a_utc_time_on_a_pacific_provider"),
+        pytest.param("openai", "2026-12-01 00:00:00", _SWITCH, _REGULAR, id="a_time_written_after_a_space"),
         pytest.param(
             "openai", "2026-11-30T16:00:00-08:00", _SWITCH - timedelta(hours=1), _PROMO, id="before_an_offset_time"
         ),

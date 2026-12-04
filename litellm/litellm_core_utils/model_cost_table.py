@@ -110,12 +110,12 @@ def _effective_at(written: object, provider: object) -> datetime | None:
     """The UTC moment ``written`` names. A date with no time is midnight Pacific for the providers that announce prices there, and midnight UTC for the rest."""
     if not isinstance(written, str):
         return None
+    if _announces_in_pacific(provider):
+        try:
+            return _pacific_midnight(date.fromisoformat(written))
+        except ValueError:
+            pass
     try:
-        if "T" not in written:
-            day: Final = date.fromisoformat(written)
-            if _announces_in_pacific(provider):
-                return _pacific_midnight(day)
-            return datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
         moment: Final = datetime.fromisoformat(written.replace("Z", "+00:00"))
     except ValueError:
         return None
