@@ -444,6 +444,10 @@ def _remote_urls_to_inline(
     return tuple(dict.fromkeys(remote.url for remote in remotes if should_inline(_remote_media(remote))))
 
 
+def has_remote_media(messages: Iterable[AllMessageValues]) -> bool:
+    return bool(_remote_urls_to_inline(messages, inline_every_remote_url))
+
+
 def _message_parts(messages: Iterable[AllMessageValues]) -> Iterator[object]:
     return chain.from_iterable(_content_parts(message) for message in messages)
 

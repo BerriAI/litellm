@@ -36,7 +36,11 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     response_schema_prompt,
     skip_unfetched_video,
 )
-from litellm.litellm_core_utils.prompt_templates.image_handling import RemoteMedia, async_inline_remote_media
+from litellm.litellm_core_utils.prompt_templates.image_handling import (
+    RemoteMedia,
+    async_inline_remote_media,
+    has_remote_media,
+)
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import (
     is_system_message,
     message_field,
@@ -325,7 +329,7 @@ def _video_may_need_download(video_url: object) -> bool:
 
 
 def _openai_messages_may_need_sync_gcs_metadata_fetch(
-    messages: list[AllMessageValues],
+    messages: Sequence[AllMessageValues],
 ) -> bool:
     """
     Heuristic: True if any message part can trigger a blocking GCS JSON
@@ -1757,6 +1761,10 @@ def sync_transform_request_body(
 def _explicit_mime_type(fields: Mapping[str, object]) -> str | None:
     hint: Final = fields.get("format") or fields.get("mime_type") or fields.get("content_type")
     return hint if isinstance(hint, str) else None
+
+
+def openai_messages_may_need_sync_media_fetch(messages: Sequence[AllMessageValues]) -> bool:
+    return has_remote_media(messages) or _openai_messages_may_need_sync_gcs_metadata_fetch(messages)
 
 
 def _ai_studio_inlines(media: RemoteMedia) -> bool:
