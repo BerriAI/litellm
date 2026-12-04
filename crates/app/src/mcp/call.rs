@@ -347,9 +347,40 @@ fn timeout_refusal() -> Refused {
     }
 }
 
-fn conforms_to_schema(schema: &Value, arguments: &Map<String, Value>) -> bool {
-    jsonschema::validator_for(schema)
-        .is_ok_and(|validator| validator.is_valid(&Value::Object(arguments.clone())))
+/// The deepest nesting of a tool's fixed input schema, and of the arguments checked against it,
+/// that the full validation of rewritten arguments accepts; a deeper document is refused before it
+/// is compiled or walked (design §8.10.8 step 6, E-P7T20-6).
+pub const MAX_ARGUMENT_SCHEMA_DEPTH: usize = 32;
+
+/// Whether `value` nests no deeper than `limit` levels; walked without recursion, so a hostile
+/// document cannot exhaust the stack.
+fn depth_within(value: &Value, limit: usize) -> bool {
+    let mut pending = vec![(value, 1_usize)];
+    while let Some((node, depth)) = pending.pop() {
+        if depth > limit {
+            return false;
+        }
+        match node {
+            Value::Object(map) => pending.extend(map.values().map(|inner| (inner, depth + 1))),
+            Value::Array(items) => pending.extend(items.iter().map(|inner| (inner, depth + 1))),
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Whether `arguments` are valid for a tool's fixed input schema under full JSON Schema
+/// validation. No `$ref` is ever fetched (the validator is offline, so a remote or file reference
+/// fails to compile), and a schema or an argument document deeper than
+/// [`MAX_ARGUMENT_SCHEMA_DEPTH`] is refused. Every failure refuses: nothing is sent upstream.
+pub fn arguments_conform(schema: &Value, arguments: &Map<String, Value>) -> bool {
+    let document = Value::Object(arguments.clone());
+    depth_within(schema, MAX_ARGUMENT_SCHEMA_DEPTH)
+        && depth_within(&document, MAX_ARGUMENT_SCHEMA_DEPTH)
+        && jsonschema::options()
+            .offline()
+            .build(schema)
+            .is_ok_and(|validator| validator.is_valid(&document))
 }
 
 fn needs_authorization(auth: &UpstreamAuth) -> bool {
@@ -977,7 +1008,7 @@ where
             .is_some_and(|allowed| {
                 check_params(allowed, &Value::Object(arguments.clone())).is_err()
             });
-        if violates_params || !conforms_to_schema(&target.resolved.tool.input_schema, arguments) {
+        if violates_params || !arguments_conform(&target.resolved.tool.input_schema, arguments) {
             return Err(Refused {
                 text: "the arguments a guardrail produced are not valid for this tool".to_owned(),
                 error: None,
