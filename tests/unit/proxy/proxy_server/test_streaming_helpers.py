@@ -34,8 +34,9 @@ from pydantic import BaseModel, model_serializer
 
 import litellm
 import litellm.proxy.proxy_server as ps
-from litellm.constants import RETURN_RAW_MODEL_NAME_METADATA_KEY
+from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM, RETURN_RAW_MODEL_NAME_METADATA_KEY
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_request_processing import create_response
 from litellm.proxy.common_utils.responses_stream_errors import ResponsesStreamErrorState
@@ -69,6 +70,7 @@ from litellm.types.utils import (
     ChatCompletionDeltaToolCall,
     Delta,
     Function,
+    ModelResponse,
     ModelResponseStream,
     StreamingChoices,
     TextChoices,
@@ -909,6 +911,39 @@ def test_restamp_streaming_chunk_model_records_the_client_model_on_the_logging_o
         model_mismatch_logged=False,
     )
     assert logging_obj.client_facing_stream_model == "gpt-4"
+
+
+@pytest.mark.parametrize(
+    "upstream_model, served_model",
+    [("databricks/meta-llama-served", "meta-llama-served"), ("databricks/", "databricks/")],
+)
+def test_global_raw_stream_logs_the_model_the_client_received(upstream_model: str, served_model: str) -> None:
+    import time
+
+    from litellm.litellm_core_utils.litellm_logging import Logging
+
+    logging_obj: Final = Logging(
+        model=upstream_model,
+        messages=[],
+        stream=True,
+        call_type="acompletion",
+        start_time=time.time(),
+        litellm_call_id="test-id",
+        function_id="test-id",
+    )
+    chunk: Final = _simple_chunk(model=upstream_model)
+    set_hidden_param(chunk, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, "databricks/")
+
+    sent_chunk, _ = _restamp_streaming_chunk_model(
+        chunk=chunk,
+        requested_model_from_client="public-alias",
+        request_data={"litellm_logging_obj": logging_obj},
+        model_mismatch_logged=False,
+        response_model_settings={"return_raw_model_name": True},
+    )
+    logged_response: Final = logging_obj._with_client_facing_stream_model(ModelResponse(model=upstream_model))
+
+    assert (sent_chunk.model, logged_response.model) == (served_model, served_model)
 
 
 def test_format_fallback_metadata_sse_event():
