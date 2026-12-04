@@ -51,6 +51,12 @@ mapping = "openai_chat"
 [errors]
 retry_after_headers = ["retry-after"]
 
+# The reference answers an unknown task id with 400: MiniMax sends it as a 500 whose message is "record not found", which would be retried and cool the deployment down.
+[[errors.rules]]
+status = 500
+body_contains = "record not found"
+class = "BadRequest"
+
 # No documented status proves the request did not run: nothing settles at zero on a status alone.
 [settlement]
 proven_zero = []
