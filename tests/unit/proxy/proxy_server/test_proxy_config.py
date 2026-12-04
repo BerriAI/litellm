@@ -6747,7 +6747,7 @@ def test_validate_deployment_wildcard_order_rejects_what_is_not_a_signed_64_bit_
         "model_info": {"wildcard_order": order},
     }
 
-    with pytest.raises(ValueError, match="'or/\\*'.*wildcard_order"):
+    with pytest.raises(ValueError, match=r"'or/\*'.*wildcard_order"):
         validate_deployment_wildcard_order(model)
 
 
