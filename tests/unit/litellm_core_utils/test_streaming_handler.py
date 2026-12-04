@@ -55,6 +55,7 @@ from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
 )
 from litellm.responses.mcp.chat_completions_handler import _add_mcp_metadata_to_response
 from litellm.responses.streaming_iterator import drain_logging_tasks
+from litellm.types.llms.openai import ChatCompletionToolParam
 from litellm.types.utils import (
     ChatCompletionTokenLogprob,
     ChoiceLogprobs,
@@ -6990,6 +6991,53 @@ def test_record_partial_usage_for_failure_counts_prompt_tokens_from_request_mess
 
     stashed = logging_obj.model_call_details["combined_usage_object"]
     assert stashed.prompt_tokens > 0
+
+
+_ORCHARD_FACT_TOOL: Final[ChatCompletionToolParam] = {
+    "type": "function",
+    "function": {
+        "name": "orchard_fact",
+        "description": "Return one fact about where a fruit tree grows in the orchard.",
+        "parameters": {"type": "object", "properties": {"fruit": {"type": "string"}}, "required": ["fruit"]},
+    },
+}
+
+
+@pytest.mark.parametrize("hosted_tools", [(), ({"type": "tool_search"},)])
+@pytest.mark.asyncio
+async def test_a_bridged_tool_stream_cut_mid_answer_counts_the_request_tools_in_its_prompt_tokens(
+    hosted_tools: tuple[Mapping[str, str], ...], respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    api_base: Final = "https://bridged-tool-stream-cut.test/v1"
+    respx_mock.post(f"{api_base}/responses").mock(
+        return_value=httpx.Response(
+            200,
+            content=b"".join(f"data: {json.dumps(event)}\n\n".encode() for event in _BRIDGED_TEXT_EVENTS[:3]),
+            headers={"content-type": "text/event-stream"},
+        )
+    )
+    messages: Final = [{"role": "user", "content": "Tell me a long story"}]
+    stream: Final = await litellm.acompletion(
+        model="openai/responses/gpt-6-luna",
+        api_base=api_base,
+        api_key="sk-bridged-tool-stream-cut",
+        messages=messages,
+        tools=[_ORCHARD_FACT_TOOL, *hosted_tools],
+        stream=True,
+    )
+    async for chunk in stream:
+        if chunk.choices and chunk.choices[0].delta.content:
+            break
+
+    stream.record_streamed_usage_for_failure()
+
+    stashed: Final = stream.logging_obj.model_call_details["combined_usage_object"]
+    assert stashed.prompt_tokens == litellm.token_counter(
+        model="gpt-6-luna", messages=messages, tools=[_ORCHARD_FACT_TOOL]
+    )
+    assert stashed.prompt_tokens > litellm.token_counter(model="gpt-6-luna", messages=messages)
 
 
 def test_record_partial_usage_for_failure_backfills_missing_cache_fields():

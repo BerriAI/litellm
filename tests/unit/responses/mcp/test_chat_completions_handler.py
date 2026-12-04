@@ -1853,7 +1853,9 @@ def _assert_one_stream_row_bills_both_rounds_once(
 
 def _prompt_tokens_the_follow_up_sent(respx_mock: respx.MockRouter) -> int:
     follow_up_request: Final = json.loads(respx_mock.calls[1].request.content)
-    return litellm.token_counter(model="gpt-5.6", messages=follow_up_request["messages"])
+    return litellm.token_counter(
+        model="gpt-5.6", messages=follow_up_request["messages"], tools=follow_up_request.get("tools")
+    )
 
 
 def _assert_one_row_bills_round_one(logged: Sequence[StandardLoggingPayload]) -> None:
@@ -1954,30 +1956,64 @@ async def test_stream_auto_execute_blocked_by_a_post_call_guardrail_bills_both_r
     assert recorder.failed[0]["response_cost"] == pytest.approx(charged_once)
 
 
+class _RejectsTheStreamAfter(CustomLogger):
+    def __init__(self, last_chunk_served: Callable[[ModelResponseStream], bool]) -> None:
+        super().__init__()
+        self._last_chunk_served: Final = last_chunk_served
+
+    async def async_post_call_streaming_iterator_hook(
+        self,
+        user_api_key_dict: object,
+        response: AsyncIterator[ModelResponseStream],
+        request_data: Mapping[str, object],
+    ) -> AsyncIterator[ModelResponseStream]:
+        from fastapi import HTTPException
+
+        async for chunk in response:
+            yield chunk
+            if self._last_chunk_served(chunk):
+                raise HTTPException(status_code=400, detail="rejected by a stream hook")
+
+
 async def _rejected_by_the_proxy_after(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, read: Callable[[CustomStreamWrapper], object]
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    last_chunk_served: Callable[[ModelResponseStream], bool],
 ) -> _ChatRoundRecorder:
-    from fastapi import HTTPException
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
-    from litellm.proxy.utils import ProxyLogging
 
     monkeypatch.setattr(litellm, "cost_margin_config", {"openai": {"fixed_amount": _FIXED_MARGIN}})
     _serve_chat_rounds(respx_mock, monkeypatch, (_streamed(_CHAT_ROUND_ONE), _streamed(_CHAT_ROUND_TWO)))
+    router: Final = _chat_rounds_router()
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(litellm, "callbacks", [_RejectsTheStreamAfter(last_chunk_served)])
     recorder: Final = _ChatRoundRecorder()
     logging_obj: Final = _chat_rounds_logging_obj(recorder, "mcp-chat-stream-rejected-mid-stream", stream=True)
-    rejected: Final = HTTPException(status_code=400, detail="rejected by a stream hook")
 
     with _echo_tool_served():
-        stream: Final = await _open_chat_echo_stream(logging_obj)
+        stream: Final = await router.acompletion(
+            model="mcp-chat-rounds",
+            messages=[{"role": "user", "content": "Call echo with PING"}],
+            tools=[{"type": "mcp", "server_url": "litellm_proxy/mcp/demo", "require_approval": "never"}],
+            stream=True,
+            stream_options={"include_usage": True},
+            litellm_logging_obj=logging_obj,
+        )
         ProxyBaseLLMRequestProcessing(data={})._arm_deferred_stream_dispatch(
             response=stream, route_type="acompletion", user_api_key_dict=MagicMock(), logging_obj=logging_obj
         )
-        await read(stream)
-        assert await ProxyLogging.bill_stream_ended_by_proxy_error(
-            {"litellm_logging_obj": logging_obj}, stream, rejected
-        ) == (len(respx_mock.calls) == 2)
-        await logging_obj.async_failure_handler(rejected, "rejected by a stream hook")
+        frames: Final = [
+            frame
+            async for frame in proxy_server.async_data_generator(
+                response=stream,
+                user_api_key_dict=UserAPIKeyAuth(request_route="/chat/completions"),
+                request_data={"litellm_logging_obj": logging_obj, "model": "mcp-chat-rounds", "metadata": {}},
+            )
+        ]
         await recorder.settled(failed=1)
+    assert any("rejected by a stream hook" in str(frame) for frame in frames)
     return recorder
 
 
@@ -2000,7 +2036,7 @@ def _priced_on_gpt_5_6(prompt_tokens: int, completion_tokens: int) -> float:
 async def test_stream_auto_execute_rejected_by_the_proxy_mid_first_round_bills_what_it_streamed_on_the_failure_row(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ):
-    recorder: Final = await _rejected_by_the_proxy_after(respx_mock, monkeypatch, lambda stream: anext(aiter(stream)))
+    recorder: Final = await _rejected_by_the_proxy_after(respx_mock, monkeypatch, lambda chunk: True)
 
     assert (len(respx_mock.calls), recorder.logged, len(recorder.failed)) == (1, (), 1)
     failed: Final = recorder.failed[0]
@@ -2015,7 +2051,7 @@ async def test_stream_auto_execute_rejected_by_the_proxy_during_the_follow_up_bi
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ):
     recorder: Final = await _rejected_by_the_proxy_after(
-        respx_mock, monkeypatch, lambda stream: _read_until(stream, "PING")
+        respx_mock, monkeypatch, lambda chunk: bool(chunk.choices) and chunk.choices[0].delta.content == "PING"
     )
 
     assert (recorder.logged, len(recorder.failed)) == ((), 1)

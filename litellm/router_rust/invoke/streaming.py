@@ -962,8 +962,8 @@ class FallbackAwareStreamWrapper(CustomStreamWrapper):
         match self._serving_stream:
             case RecordsPartialStreamUsage() as serving:
                 serving.record_streamed_usage_for_failure()
-            case None if not self._source_stream.has_dispatched_failure_logging:
-                super().record_streamed_usage_for_failure()
+            case None:
+                self._source_stream.record_streamed_usage_for_failure()
             case _:
                 return
 

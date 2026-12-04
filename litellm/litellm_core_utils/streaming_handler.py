@@ -20,6 +20,7 @@ from collections.abc import (
     Sized,
 )
 from dataclasses import dataclass
+from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, NoReturn, ParamSpec, Protocol, TypeVar, cast, runtime_checkable
 
@@ -66,10 +67,11 @@ from litellm.litellm_core_utils.hidden_params import (
     set_hidden_param,
     stored_attribute,
 )
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import object_items
+from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import object_items, object_mapping
 from litellm.litellm_core_utils.model_response_utils import (
     is_model_response_stream_empty,
 )
+from litellm.litellm_core_utils.prompt_templates.factory import chat_completion_tools_for, is_flat_responses_tool
 from litellm.litellm_core_utils.redact_messages import LiteLLMLoggingObject, drop_token_ids
 from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.llms.base_llm.base_model_iterator import UpstreamAbortError, upstream_abort_error
@@ -77,6 +79,7 @@ from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.github_copilot.usage import chat_usage_with_copilot_cache
 from litellm.llms.ollama.common_utils import OllamaResponseIdNormalizer
 from litellm.types.llms.base import LiteLLMBaseModel
+from litellm.types.llms.openai import ChatCompletionToolParam
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import (
     CHOICE_LOGPROBS_OR_JSON,
@@ -257,6 +260,26 @@ def _provider_finish_reasons(evidence: object) -> Mapping[int, str]:
         return MappingProxyType(dict(_PROVIDER_FINISH_REASONS.validate_python(evidence, strict=True)))
     except ValidationError:
         return _NO_FINISH_REASONS_BY_INDEX
+
+
+_REQUEST_TOOL: Final = TypeAdapter(ChatCompletionToolParam)
+
+
+def _chat_tool(tool: Mapping[str, object]) -> ChatCompletionToolParam | None:
+    try:
+        return _REQUEST_TOOL.validate_python(tool)
+    except ValidationError:
+        return None
+
+
+def _request_tools(logging_obj: object) -> tuple[ChatCompletionToolParam, ...]:
+    optional_params: Final = object_mapping(getattr(logging_obj, "optional_params", None))
+    request_tools: Final = None if optional_params is None else optional_params.get("tools")
+    tools: Final = filter(None, map(object_mapping, object_items(request_tools)))
+    chat_tools: Final = chain.from_iterable(
+        chat_completion_tools_for(tool) if is_flat_responses_tool(tool) else (tool,) for tool in tools
+    )
+    return tuple(chat_tool for chat_tool in map(_chat_tool, chat_tools) if chat_tool is not None)
 
 
 def _finish_reasons_by_index(upstream_chunk: object) -> Mapping[int, str]:
@@ -3232,6 +3255,7 @@ class CustomStreamWrapper:
                 messages=self.messages if isinstance(self.messages, list) else None,
                 logging_obj=self.logging_obj,
                 count_prompt_tokens=self.count_prompt_tokens,
+                tools=_request_tools(self.logging_obj),
             )
             if self.chunks
             else None
