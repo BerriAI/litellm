@@ -1,6 +1,8 @@
 //! What a Messages request carries in its body.
 
+use litellm_config::OptionalPreCallCheck;
 use litellm_gateway_inference::messages::REQUEST_SETTINGS;
+use litellm_llms::anthropic::common_utils::replays_raw_encrypted_reasoning;
 use litellm_llms_types::formats::messages::MessagesOptionalParams;
 use litellm_python_compat::unicode::isspace;
 use serde_json::{Map, Value};
@@ -14,7 +16,7 @@ const HOSTED_TOOLS: [&str; 2] = ["mcp", "advisor_20260301"];
 /// and the proxy reads its own (`user`, `tags`, `timeout`, `fallbacks`). The Rust route reads
 /// the request's messages settings (`drop_params`, `additional_drop_params`) as the proxy does.
 /// The rest are Messages params the proxy acts on before the provider sees them.
-pub(in crate::admit) fn fields(_: &Admit, fields: &Map<String, Value>) -> Option<Reason> {
+pub(in crate::admit) fn fields(admit: &Admit, fields: &Map<String, Value>) -> Option<Reason> {
     let sent = |key: &str| fields.get(key).filter(|value| !value.is_null());
     let is_read = |key: &str| {
         REQUIRED.contains(&key)
@@ -38,6 +40,10 @@ pub(in crate::admit) fn fields(_: &Admit, fields: &Map<String, Value>) -> Option
             sent("metadata").is_some_and(|metadata| !is_a_user_id(metadata)),
         ),
         ("hosted_tool", names_a_hosted_tool(fields)),
+        (
+            "router_settings.optional_pre_call_checks",
+            pins_encrypted_reasoning(admit, fields),
+        ),
     ]
     .into_iter()
     .find(|(_, found)| *found)
@@ -53,6 +59,26 @@ fn names_a_hosted_tool(fields: &Map<String, Value>) -> bool {
         .flatten()
         .filter_map(|tool| tool.get("type")?.as_str())
         .any(|kind| HOSTED_TOOLS.contains(&kind))
+}
+
+/// `encrypted_content_affinity` exists for Responses, where every request goes to Python. A
+/// Messages turn meets it only when it replays encrypted reasoning the proxy's adapter wrapped after
+/// a Responses-backed deployment answered, and Python pins that turn to the deployment that
+/// produced it, or to one sharing its encryption boundary. Router-core's filter for the check keeps
+/// every candidate, and the native route strips raw encrypted reasoning, so any other turn is
+/// served the same.
+fn pins_encrypted_reasoning(admit: &Admit, fields: &Map<String, Value>) -> bool {
+    admit
+        .config
+        .router_settings
+        .optional_pre_call_checks
+        .iter()
+        .flatten()
+        .any(|check| matches!(check, OptionalPreCallCheck::EncryptedContentAffinity))
+        && fields
+            .get("messages")
+            .and_then(Value::as_array)
+            .is_some_and(|messages| replays_raw_encrypted_reasoning(messages))
 }
 
 /// The end user a body's `metadata.user_id` names (`get_end_user_id_from_request_body`), trimmed

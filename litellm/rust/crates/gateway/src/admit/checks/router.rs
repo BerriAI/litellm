@@ -9,7 +9,8 @@ use std::collections::BTreeMap;
 use litellm_config::{OptionalPreCallCheck, RouterSettings};
 use litellm_router_core::pre_call_checks;
 
-/// Whether `optional_pre_call_checks` names a check router-core asks the host to run.
+/// Whether `optional_pre_call_checks` names a check router-core asks the host to run. The native
+/// host runs none.
 pub(super) fn checked_by_the_host(checks: &Option<Vec<OptionalPreCallCheck>>) -> bool {
     checks
         .iter()

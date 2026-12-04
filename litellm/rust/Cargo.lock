@@ -4290,6 +4290,7 @@ dependencies = [
  "litellm-inference",
  "litellm-inference-messages",
  "litellm-license",
+ "litellm-llms",
  "litellm-llms-types",
  "litellm-model-catalog",
  "litellm-model-catalog-refresh",

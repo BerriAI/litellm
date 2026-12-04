@@ -1404,6 +1404,15 @@ fn with_native_raw_redacted_data(block: Value) -> Value {
     Value::Object(fields)
 }
 
+/// Whether raw `messages` hold a block [`strip_raw_encrypted_reasoning_blocks`] strips.
+pub fn replays_raw_encrypted_reasoning(messages: &[Value]) -> bool {
+    messages
+        .iter()
+        .filter_map(|message| message.get("content")?.as_array())
+        .flatten()
+        .any(is_raw_encrypted_reasoning_block)
+}
+
 /// [`strip_encrypted_reasoning_blocks`] on a raw message.
 pub fn strip_raw_encrypted_reasoning_blocks(message: Value) -> Option<Value> {
     with_raw_blocks(message, |blocks| {

@@ -1,0 +1,27 @@
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  router_settings:
+    optional_pre_call_checks: []
+  general_settings:
+    master_key: gateway-key
+
+requests:
+  - name: a turn replaying encrypted reasoning with affinity disabled
+    headers: {authorization: Bearer gateway-key}
+    body:
+      model: claude
+      max_tokens: 16
+      messages:
+        - {role: user, content: hi}
+        - role: assistant
+          content:
+            - type: thinking
+              thinking: hmm
+              signature: 'litellm_encrypted_reasoning:litellm_enc:bW9kZWxfaWQ6b3BlbmFpLTE=;gAAAA'
+            - {type: text, text: hello}
+        - {role: user, content: again}
+    expect: rust
