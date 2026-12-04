@@ -6,7 +6,11 @@ from typing import TYPE_CHECKING, Final, cast
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.caching.caching_handler import create_cache_write_task, is_response_without_output
+from litellm.caching.caching_handler import (
+    create_cache_write_task,
+    is_anthropic_message_cached_dict,
+    is_response_without_output,
+)
 from litellm.litellm_core_utils.core_helpers import FinishEvidence, finish_evidence_of
 from litellm.llms.anthropic.messages.native.streaming_iterator import (
     AnthropicMessagesStreamingResponse,
@@ -180,12 +184,14 @@ def convert_cached_anthropic_messages_result(
     cached_result: Mapping[str, object],
     logging_obj: "LiteLLMLoggingObj",
     kwargs: Mapping[str, object],
-) -> Mapping[str, object] | CachedAnthropicMessagesStreamIterator:
+) -> Mapping[str, object] | CachedAnthropicMessagesStreamIterator | None:
     events: Final = get_cached_stream_events(cached_result)
-    if events is None:
-        return cached_result
-    return CachedAnthropicMessagesStreamIterator(
-        events=events,
-        litellm_logging_obj=logging_obj,
-        request_body=kwargs,
-    )
+    if events is not None:
+        return CachedAnthropicMessagesStreamIterator(
+            events=events,
+            litellm_logging_obj=logging_obj,
+            request_body=kwargs,
+        )
+    if not is_anthropic_message_cached_dict(cached_result):
+        return None
+    return cached_result
