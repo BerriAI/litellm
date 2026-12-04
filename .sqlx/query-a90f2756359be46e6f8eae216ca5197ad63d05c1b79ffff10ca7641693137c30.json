@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT settlement_basis AS \"basis!\" FROM billing_operations\n            WHERE response_id = $1 AND settlement_basis IS NOT NULL ORDER BY created_at",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "basis!",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "a90f2756359be46e6f8eae216ca5197ad63d05c1b79ffff10ca7641693137c30"
+}

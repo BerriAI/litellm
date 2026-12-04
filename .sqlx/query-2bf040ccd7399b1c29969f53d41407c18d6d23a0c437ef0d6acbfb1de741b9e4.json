@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO deployments (id, model_group_id, provider, endpoint, upstream_model)\n         VALUES ($1, $2, 'openai', '{\"kind\":\"url\",\"base_url\":\"https://api.openai.com\"}'::jsonb, 'gpt-4o')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2bf040ccd7399b1c29969f53d41407c18d6d23a0c437ef0d6acbfb1de741b9e4"
+}

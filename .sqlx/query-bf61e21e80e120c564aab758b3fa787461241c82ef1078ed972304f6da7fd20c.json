@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE org_email_domains SET status = 'revoked'\n              WHERE id = $1 AND status <> 'revoked' RETURNING org_id, domain",
+  "query": "UPDATE org_email_domains SET status = 'revoked'\n              WHERE id = $1 AND status = $2 AND status <> 'revoked' RETURNING org_id, domain",
   "describe": {
     "columns": [
       {
@@ -16,7 +16,8 @@
     ],
     "parameters": {
       "Left": [
-        "Uuid"
+        "Uuid",
+        "Text"
       ]
     },
     "nullable": [
@@ -24,5 +25,5 @@
       false
     ]
   },
-  "hash": "5ba86b796a2b74189c70eba8164890e8da19851b963e0f90df4991c2b7cdf11c"
+  "hash": "bf61e21e80e120c564aab758b3fa787461241c82ef1078ed972304f6da7fd20c"
 }

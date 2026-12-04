@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO api_keys (id, org_id, team_id, state, owner_user_id,\n                                       owner_service_account_id, bound_role, name, lineage_root_id,\n                                       predecessor_key_id, claim_expires_at)\n                 SELECT $1, org_id, team_id, 'pending_claim', owner_user_id,\n                        owner_service_account_id, bound_role, name, lineage_root_id, id,\n                        now() + interval '1 hour'\n                   FROM api_keys WHERE id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cc7cd714ebaa6326c73f3f972774741ca526ac3779fdf91a281e31426ab5ebb9"
+}

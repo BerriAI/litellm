@@ -576,6 +576,8 @@ pub const OPS: &[Op] = &[
     Op { id: "get_admin_v1_vector_stores", method: "GET", path: "/admin/v1/vector-stores" },
     Op { id: "delete_admin_v1_vector_stores_id", method: "DELETE", path: "/admin/v1/vector-stores/{id}" },
     Op { id: "get_admin_v1_vector_stores_id", method: "GET", path: "/admin/v1/vector-stores/{id}" },
+    Op { id: "vector_stores_ingest", method: "POST", path: "/admin/v1/vector-stores/{id}/ingest" },
+    Op { id: "vector_stores_search", method: "POST", path: "/admin/v1/vector-stores/{id}/search" },
     Op { id: "get_admin_v1_workflows_runs", method: "GET", path: "/admin/v1/workflows/runs" },
     Op { id: "get_admin_v1_workflows_runs_id", method: "GET", path: "/admin/v1/workflows/runs/{id}" },
     Op { id: "get_admin_v1_workflows_runs_id_events", method: "GET", path: "/admin/v1/workflows/runs/{id}/events" },

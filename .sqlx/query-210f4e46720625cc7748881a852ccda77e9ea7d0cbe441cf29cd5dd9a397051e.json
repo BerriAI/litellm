@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE deployments SET params = $1 WHERE provider = 'mistral'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "210f4e46720625cc7748881a852ccda77e9ea7d0cbe441cf29cd5dd9a397051e"
+}

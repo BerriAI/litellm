@@ -3903,6 +3903,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/admin/v1/openapi.json": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** console: serve document */
+        get: operations["get_admin_v1_openapi_json"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/admin/v1/org-email-domains": {
         parameters: {
             query?: never;
@@ -5016,6 +5033,22 @@ export interface paths {
         get: operations["router_profiles_session"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/router-profiles/test-routing": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["router_profiles_test_routing"];
         delete?: never;
         options?: never;
         head?: never;
@@ -6584,6 +6617,38 @@ export interface paths {
         post?: never;
         /** vector-stores: remove */
         delete: operations["delete_admin_v1_vector_stores_id"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/vector-stores/{id}/ingest": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["vector_stores_ingest"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/vector-stores/{id}/search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["vector_stores_search"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -10055,6 +10120,27 @@ export interface components {
             /** Format: int64 */
             version: number;
         };
+        /**
+         * @description A request to route without sending it: the conversation as `messages`, or one user turn as
+         *     `prompt`, with the `system` prompt and `tools` a surface carries beside it.
+         */
+        RoutingTestBody: {
+            messages?: Record<string, never>[] | null;
+            /** @description The router group, by the name a request would use. */
+            model: string;
+            prompt?: string | null;
+            system?: Record<string, never> | null;
+            /** @description The team the test is made as; the caller must be able to act in it. */
+            team_id: string;
+            tools?: Record<string, never>[] | null;
+        };
+        /** @description Where the router sent the request. */
+        RoutingTestReply: {
+            routed_model: string;
+            router: string;
+            /** @description The decision as a request would record it; no savings baseline is derived for a test. */
+            routing_decision: Record<string, never>;
+        };
         /** @description What a sandbox may reach: `mode` is `deny_all_except_gateway` or `allowlist` (with `targets`). */
         SandboxEgressPolicy: {
             mode: string;
@@ -11163,6 +11249,43 @@ export interface components {
         UserViewPage: {
             items: components["schemas"]["UserView"][];
             next_cursor: string | null;
+        };
+        VectorStoreIngestBody: {
+            chunking_strategy?: Record<string, never> | null;
+            /**
+             * @description `{filename, content (base64), content_type}`; exactly one of `file`, `file_url` and
+             *     `file_id` names the document.
+             */
+            file?: Record<string, never> | null;
+            file_id?: string | null;
+            file_url?: string | null;
+            /** @description The OCR model that reads a PDF into text. */
+            ocr_model?: string | null;
+        };
+        /** @description What an ingest stored and attached. */
+        VectorStoreIngestReply: {
+            file_id: string;
+            vector_store_id: string;
+        };
+        VectorStoreSearchBody: {
+            filters?: Record<string, never> | null;
+            /** Format: int32 */
+            max_num_results?: number | null;
+            /** @description A string or an array of strings. */
+            query: Record<string, never>;
+            ranking_options?: Record<string, never> | null;
+            rewrite_query?: boolean | null;
+        };
+        /** @description One hit of a search: the file and its score; the chunk text stays with the owner. */
+        VectorStoreSearchHit: {
+            file_id?: string | null;
+            filename?: string | null;
+            /** Format: double */
+            score?: number | null;
+        };
+        VectorStoreSearchReply: {
+            has_more: boolean;
+            hits: components["schemas"]["VectorStoreSearchHit"][];
         };
         /** @description A managed vector store as the management API shows it. */
         VectorStoreView: {
@@ -21786,6 +21909,35 @@ export interface operations {
             };
         };
     };
+    get_admin_v1_openapi_json: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": string;
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     get_admin_v1_org_email_domains: {
         parameters: {
             query?: never;
@@ -25359,6 +25511,56 @@ export interface operations {
             };
             /** @description No flushed turn of the session under the caller's identity */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    router_profiles_test_routing: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RoutingTestBody"];
+            };
+        };
+        responses: {
+            /** @description Where the router would send the request; nothing is sent to the target and the classifier's calls are billed to the team */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoutingTestReply"];
+                };
+            };
+            /** @description The caller may not act in the team, or no target is allowed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description No router group of that name is usable by the team */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -30001,6 +30203,124 @@ export interface operations {
             };
             /** @description Error */
             default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    vector_stores_ingest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VectorStoreIngestBody"];
+            };
+        };
+        responses: {
+            /** @description The document was stored and attached to the store; the work was admitted and billed to the store's owner */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VectorStoreIngestReply"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description The caller may not write the store, or the owner's admission refused the call */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    vector_stores_search: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VectorStoreSearchBody"];
+            };
+        };
+        responses: {
+            /** @description The files and scores the store finds; the search was admitted and billed to the store's owner */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VectorStoreSearchReply"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description The caller may not write the store, or the owner's admission refused the call */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };
