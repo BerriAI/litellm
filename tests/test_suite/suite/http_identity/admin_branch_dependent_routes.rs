@@ -1,5 +1,4 @@
-    let source = remote.map_or_else(closed_port_source, Remote::beta_header_source);
-    let admin = BetaHeaderAdmin::new(//! Routes whose code is not on this branch: the Anthropic beta header catalog
+//! Routes whose code is not on this branch: the Anthropic beta header catalog
 //! (`/admin/v1/catalogs/anthropic-beta-headers/*`, appendix A.2 g30) and the router profile
 //! validation (`/admin/v1/router-profiles/validate`, appendix A.2 g31).
 //!

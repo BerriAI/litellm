@@ -730,15 +730,12 @@ fn pending_writes() -> Vec<(String, String)> {
         .collect()
 }
 
-/// The size `samples_pending.toml` had when it was written; the list only shrinks.
-const PENDING_CEILING: usize = 33;
-
 #[test]
 fn every_write_route_writes_one_audit_row() {
     // Every write operation of the management document is either exercised by a step of
     // `samples/*.toml` (which `http_identity::admin_samples` runs and which states the audit rows
-    // the step writes) or still listed as pending; none is in both, and the pending list never
-    // grows. A read step states no audit row.
+    // the step writes) or still listed as pending; none is in both, and the pending list stays
+    // empty. A read step states no audit row.
     let sampled: BTreeSet<(String, String)> = sample_steps()
         .iter()
         .filter(|step| is_write(step["method"].as_str().unwrap()))
@@ -758,8 +755,8 @@ fn every_write_route_writes_one_audit_row() {
         "a pending route is listed twice"
     );
     assert!(
-        pending.len() <= PENDING_CEILING,
-        "the pending list grew to {}; a new write route needs a sample, not a row there",
+        pending.is_empty(),
+        "the pending list holds {} routes; a new write route needs a sample, not a row there",
         pending.len()
     );
     let unknown: Vec<_> = sampled.difference(&writes).collect();

@@ -325,7 +325,18 @@ async fn seed(
                 json!({ "items": [record] }).to_string(),
             );
         }
-        other => return Err(format!("no seed is named `{other}`")),
+        other => {
+            if let Some(done) = super::admin_collab_mcp::seed(rig, other, vars).await {
+                return done;
+            }
+            if let Some(done) = super::admin_collab_resources::seed(rig, other, vars).await {
+                return done;
+            }
+            if let Some(done) = super::admin_collab_accounts::seed(rig, other, vars).await {
+                return done;
+            }
+            return Err(format!("no seed is named `{other}`"));
+        }
     }
     Ok(())
 }
@@ -376,8 +387,9 @@ fn audit_mismatch(
 /// captured) is recorded and the run goes on, so that one run lists every broken sample; the run
 /// fails at the end when any step did.
 async fn run(case: &str) -> (AdminRig, Vec<String>) {
-    let rig = AdminRig::in_maintenance(case).await;
+    let rig = AdminRig::for_samples(case).await;
     ensure_kek(&rig).await;
+    super::admin_collab::prepare(&rig).await;
     let boss = rig
         .browser_with("closure-oa@example.test", None, true)
         .await;
@@ -388,6 +400,15 @@ async fn run(case: &str) -> (AdminRig, Vec<String>) {
         ("team".to_owned(), rig.base.team.to_string()),
         ("canary".to_owned(), CANARY.to_owned()),
     ]);
+    // The administrator of the fixture organization, the actor of the audit rows it writes.
+    let me = body_json_or_null(boss.get("/admin/v1/me").send(&rig.app).await).await;
+    vars.insert(
+        "oa_user".to_owned(),
+        me["user_id"]
+            .as_str()
+            .expect("the administrator's profile names its user")
+            .to_owned(),
+    );
     vars.insert(
         "srl_envelope".to_owned(),
         String::from_utf8(rig.base.srl_envelope(3, LicenseId::new(Ulid::new()))).unwrap(),
