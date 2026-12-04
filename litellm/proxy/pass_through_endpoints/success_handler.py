@@ -26,6 +26,7 @@ from litellm.litellm_core_utils.core_helpers import (
     proxy_request_headers,
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.litellm_logging import billed_at_call_start
 from litellm.proxy._types import PassThroughEndpointLoggingResultValues, PassThroughEndpointLoggingTypedDict
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     SETTLES_BACKGROUND_RESPONSE_KWARG,
@@ -1216,20 +1217,21 @@ class PassThroughEndpointLogging:
         forwarded: Mapping[str, object],
     ) -> bool:
         try:
-            normalized_llm_passthrough_logging_payload: Final = self.normalize_llm_passthrough_logging_payload(
-                httpx_response=httpx_response,
-                response_body=response_body,
-                request_body=request_body,
-                logging_obj=logging_obj,
-                url_route=url_route,
-                result=result,
-                start_time=start_time,
-                end_time=end_time,
-                cache_hit=cache_hit,
-                custom_llm_provider=custom_llm_provider,
-                background_response_settled_before=background_response_settled_before,
-                **forwarded,
-            )
+            with billed_at_call_start(start_time):
+                normalized_llm_passthrough_logging_payload: Final = self.normalize_llm_passthrough_logging_payload(
+                    httpx_response=httpx_response,
+                    response_body=response_body,
+                    request_body=request_body,
+                    logging_obj=logging_obj,
+                    url_route=url_route,
+                    result=result,
+                    start_time=start_time,
+                    end_time=end_time,
+                    cache_hit=cache_hit,
+                    custom_llm_provider=custom_llm_provider,
+                    background_response_settled_before=background_response_settled_before,
+                    **forwarded,
+                )
         except Exception:
             if not finalize_before_dispatch:
                 raise

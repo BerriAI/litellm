@@ -600,6 +600,46 @@ def test_response_cost_reads_the_off_peak_window_at_the_moment_the_row_prices_at
     assert cost == pytest.approx(expected_cost)
 
 
+def test_a_per_call_price_keeps_the_off_peak_rate_for_a_long_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.litellm_core_utils.per_call_pricing import per_call_model_info
+
+    model: Final = "off-peak-band-per-call-test"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {
+            "input_cost_per_token": 0.01,
+            "output_cost_per_token": 0.02,
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "off_peak_pricing": {
+                "hours_utc": "00:00-00:00",
+                "input_cost_per_token": 0.001,
+                "input_cost_per_token_above_50_tokens": 0.003,
+            },
+        },
+    )
+    per_call_prices: Final = {"output_cost_per_token": 0.05}
+    logger: Final = LitellmLogging(
+        model=model,
+        messages=[],
+        stream=False,
+        call_type="completion",
+        start_time=datetime.datetime.now(),
+        litellm_call_id="off-peak-band-per-call",
+        function_id="off-peak-band-per-call",
+    )
+    logger.update_environment_variables(
+        model=model, optional_params={}, custom_llm_provider="openai", litellm_params=per_call_prices
+    )
+    logger.set_per_call_pricing(per_call_model_info(model, "openai", per_call_prices, "chat"))
+    response: Final = litellm.ModelResponse(
+        model=model, usage=litellm.Usage(prompt_tokens=100, completion_tokens=10, total_tokens=110)
+    )
+
+    assert logger.response_cost_calculator(response) == pytest.approx(100 * 0.003 + 10 * 0.05)
+
+
 @pytest.mark.asyncio
 async def test_async_post_mcp_tool_call_hook_preserves_and_returns_content(logging_obj):
     from litellm.types.mcp import MCPPostCallResponseObject

@@ -2,7 +2,7 @@ import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator, Iterator, Mapping
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Final
 from unittest.mock import MagicMock
 
@@ -10,6 +10,7 @@ import httpx
 import pytest
 
 import litellm
+from litellm._internal_context import pinned_billing_time
 from litellm.interactions.background_cost_polling import PollSchedule
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import get_standard_logging_object_payload
@@ -262,6 +263,56 @@ def test_streaming_generate_content_bills_against_the_requested_provider(
 
     assert kwargs["response_cost"] == pytest.approx(expected_cost)
     assert logging_obj.model_call_details["custom_llm_provider"] == expected_provider
+
+
+_OFF_PEAK_OPENS: Final = datetime(2026, 12, 2, 23, 0, tzinfo=timezone.utc)
+_OFF_PEAK_GEMINI_COST: Final = PROMPT_TOKENS * GEMINI_INPUT_RATE / 2 + COMPLETION_TOKENS * GEMINI_OUTPUT_RATE / 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("started", "finished", "expected_cost"),
+    (
+        (_OFF_PEAK_OPENS - timedelta(seconds=1), _OFF_PEAK_OPENS + timedelta(seconds=30), GEMINI_COST),
+        (_OFF_PEAK_OPENS + timedelta(minutes=30), _OFF_PEAK_OPENS + timedelta(minutes=90), _OFF_PEAK_GEMINI_COST),
+    ),
+    ids=("started before the window", "started in the window"),
+)
+async def test_a_streamed_pass_through_call_prices_at_its_start_when_its_row_asks(
+    monkeypatch: pytest.MonkeyPatch, started: datetime, finished: datetime, expected_cost: float
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"gemini/{MODEL}",
+        {
+            "input_cost_per_token": GEMINI_INPUT_RATE,
+            "output_cost_per_token": GEMINI_OUTPUT_RATE,
+            "litellm_provider": "gemini",
+            "mode": "chat",
+            "off_peak_pricing": {
+                "hours_utc": "23:00-00:00",
+                "priced_at": "request_start",
+                "input_cost_per_token": GEMINI_INPUT_RATE / 2,
+                "output_cost_per_token": GEMINI_OUTPUT_RATE / 2,
+            },
+        },
+    )
+    logging_obj: Final = _logging_obj()
+
+    with pinned_billing_time(finished):
+        await PassThroughStreamingHandler.route_streaming_logging_to_handler(
+            litellm_logging_obj=logging_obj,
+            passthrough_success_handler_obj=PassThroughEndpointLogging(),
+            url_route="/v1/streamGenerateContent",
+            request_body={},
+            endpoint_type=EndpointType.GEMINI,
+            start_time=started.astimezone().replace(tzinfo=None),
+            raw_bytes=[chunk.encode("utf-8") for chunk in _chunks()],
+            end_time=finished.astimezone().replace(tzinfo=None),
+            model=MODEL,
+        )
+
+    assert logging_obj.dispatch_success_handlers.await_args.kwargs["response_cost"] == pytest.approx(expected_cost)
 
 
 def test_vertex_generate_content_payload_prices_gemini_urls_at_gemini_rates():

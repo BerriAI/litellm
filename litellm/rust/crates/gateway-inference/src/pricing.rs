@@ -335,6 +335,7 @@ mod tests {
                 ..TokenUsage::default()
             },
             service_tier: None,
+            started_at: None,
         }
     }
 

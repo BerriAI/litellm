@@ -1063,7 +1063,7 @@ def _cache_hit(value: object) -> bool | None:
     return None if value is None else value is True
 
 
-def _billed_at_call_start(start_time: object) -> AbstractContextManager[None]:
+def billed_at_call_start(start_time: object) -> AbstractContextManager[None]:
     if isinstance(start_time, datetime.datetime):
         return call_started_at(start_time.astimezone(datetime.timezone.utc))
     return nullcontext()
@@ -2908,7 +2908,7 @@ class Logging(LiteLLMLoggingBaseClass):
         try:
             reported_cost: Final = self._provider_reported_cost
             route_cost: Final = self._route_priced_cost
-            with _billed_at_call_start(self.start_time):
+            with billed_at_call_start(self.start_time):
                 response_cost: Final = (
                     route_cost
                     if route_cost is not None

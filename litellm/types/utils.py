@@ -54,6 +54,7 @@ from pydantic import (
     field_serializer,
     field_validator,
     model_serializer,
+    with_config,
 )
 from pydantic.main import IncEx
 from pydantic_core import core_schema
@@ -308,6 +309,7 @@ class OffPeakWindow(TypedDict, total=False):
     weekdays: ReadOnly[Sequence[int | str]]
 
 
+@with_config(ConfigDict(extra="allow"))
 class OffPeakPricing(TypedDict, total=False):
     """Time-windowed off-peak rates for providers that discount by time of day (e.g. DeepSeek).
 

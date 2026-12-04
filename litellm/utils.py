@@ -297,6 +297,7 @@ from litellm.types.utils import (
     ModelInfoBase,
     ModelResponse,
     ModelResponseStream,
+    OffPeakPricing,
     ProviderField,
     ProviderSpecificModelInfo,
     RawRequestTypedDict,
@@ -4685,6 +4686,32 @@ def _prices_tokens_without_cache_pricing(value: Mapping[str, object]) -> bool:
     )
 
 
+_OFF_PEAK_PRICING: Final = TypeAdapter(OffPeakPricing)
+
+
+def _off_peak_problem(registration: Mapping[str, object]) -> ValidationError | None:
+    block: Final = registration.get("off_peak_pricing")
+    if block is None:
+        return None
+    try:
+        _OFF_PEAK_PRICING.validate_python(block)
+    except ValidationError as problem:
+        return problem
+    return None
+
+
+def _warn_unreadable_off_peak_pricing(
+    entries: Mapping[str, Mapping[str, object]], warning_display_name: str | None
+) -> None:
+    for key, registration in entries.items():
+        if (problem := _off_peak_problem(registration)) is not None:
+            verbose_logger.warning(
+                "register_model: model=%s has off_peak_pricing fields that are not valid, and pricing ignores them. An unknown priced_at prices the call at its completion time. %s",
+                warning_display_name or key,
+                problem,
+            )
+
+
 def _warn_unpriced_cache(unmatched: Mapping[str, Mapping[str, object]], warning_display_name: str | None) -> None:
     for key, registration in unmatched.items():
         if _prices_tokens_without_cache_pricing(registration):
@@ -4953,6 +4980,7 @@ def register_model(
     }
     unmatched: Final = _register_on_current_map(entries, persist_across_reloads, custom_llm_provider)
     _warn_unpriced_cache(unmatched, warning_display_name)
+    _warn_unreadable_off_peak_pricing(entries, warning_display_name)
     if add_to_provider_model_sets:
         litellm.openrouter_models.update(
             key.split("/", 1)[-1] for key, value in entries.items() if value.get("litellm_provider") == "openrouter"
