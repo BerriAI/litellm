@@ -1099,6 +1099,21 @@ def bedrock_row_rejects_stop_sequences(model: str) -> bool:
     )
 
 
+def bedrock_row_rejects_sampling_params(model: str) -> bool:
+    """Whether the price-map row sets ``supports_sampling_params: false`` for a model AWS refuses them on outright.
+
+    Amazon Ergo answers ``temperature`` and ``top_p`` with a 400 unless they hold its fixed values. Claude rows set the
+    flag for Anthropic's own rule, which lets ``temperature: 1`` through, and GPT rows for AWS refusing them only while
+    the model reasons, so neither counts here.
+    """
+    if _is_claude_behind_any_region_prefix(model) or bedrock_model_is_openai_gpt(model):
+        return False
+    return any(
+        entry is not None and entry.get("supports_sampling_params") is False
+        for entry in _bedrock_inference_profile_entries(model)
+    )
+
+
 def bedrock_rejects_stop_sequences(model: str) -> bool:
     """Whether litellm keeps stop sequences away from AWS for this model on every Bedrock route.
 
