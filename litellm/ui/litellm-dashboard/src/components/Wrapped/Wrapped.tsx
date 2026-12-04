@@ -1,38 +1,42 @@
 "use client";
 
 import { useQuery } from "@tanstack/react-query";
-import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
+import { createContext, useContext, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { useCurrentUser } from "@/app/(dashboard)/hooks/currentUser/useCurrentUser";
 import { useHealthReadinessDetails } from "@/app/(dashboard)/hooks/healthReadiness/useHealthReadinessDetails";
 import { useLatestReleaseInfo } from "@/app/(dashboard)/hooks/latestRelease/useLatestReleaseInfo";
+import { markAnnouncementRead } from "@/app/(dashboard)/hooks/useAnnouncementRead";
 import { getProxyBaseUrl } from "@/components/networking";
 import { Button } from "@/components/ui/button";
 import { useWorker } from "@/hooks/useWorker";
 import { backgroundFetchClient } from "@/lib/http/api";
 import type { components } from "@/lib/http/schema";
-import { getLocalStorageItem, setLocalStorageItem } from "@/utils/localStorageUtils";
 import { isProxyAdminRole } from "@/utils/roles";
 import { WrappedDialog, type WrappedSummary } from "./WrappedDialog";
 
-type WrappedButtonState = (() => void) | "preparing" | "partial" | null;
+export type WrappedAnnouncement = { status: "ready"; year: number; readKey: string; open: () => void };
 export type WrappedStatus = components["schemas"]["WrappedStatus"];
 
-const WrappedContext = createContext<WrappedButtonState>(null);
+const WrappedContext = createContext<WrappedAnnouncement | WrappedStatus | null>(null);
+
+export function useWrappedAnnouncement() {
+  return useContext(WrappedContext);
+}
 
 export function WrappedButton() {
-  const state = useContext(WrappedContext);
+  const state = useWrappedAnnouncement();
   const { t } = useTranslation();
   if (!state) return null;
-  if (typeof state !== "function") {
+  if (state.status !== "ready") {
     return (
       <Button variant="outline" disabled>
-        {t(state === "preparing" ? "usage.wrapped.preparing" : "usage.wrapped.unavailable")}
+        {t(state.status === "preparing" ? "usage.wrapped.preparing" : "usage.wrapped.unavailable")}
       </Button>
     );
   }
   return (
-    <Button variant="outline" onClick={state}>
+    <Button variant="outline" onClick={state.open}>
       {t("usage.wrapped.open")}
     </Button>
   );
@@ -60,18 +64,6 @@ function useWrappedSummary(scope: string | null, connected: boolean) {
   return useQuery(options).data;
 }
 
-function useWrappedDialog(storageKey: string | null) {
-  const [dialog, setDialog] = useState<{ key: string | null; open: boolean }>({ key: null, open: false });
-  if (dialog.key !== storageKey) {
-    setDialog({ key: storageKey, open: storageKey !== null && getLocalStorageItem(storageKey) !== "seen" });
-  }
-  const setOpen = (open: boolean) => setDialog({ key: storageKey, open });
-  useEffect(() => {
-    if (storageKey && dialog.open && dialog.key === storageKey) setLocalStorageItem(storageKey, "seen");
-  }, [dialog, storageKey]);
-  return { open: dialog.open, setOpen };
-}
-
 function useWrappedRecap(accessToken: string | null) {
   const { data: user, isError: userError } = useCurrentUser(accessToken);
   const admin = !userError && user && isProxyAdminRole(user.user_role ?? "") ? user : null;
@@ -96,19 +88,32 @@ function useWrappedRecap(accessToken: string | null) {
 
 export function WrappedProvider({ accessToken, children }: { accessToken: string | null; children: ReactNode }) {
   const result = useWrappedRecap(accessToken);
-  const state = result && "status" in result ? result.status : null;
   const recap = result && "summary" in result ? result : null;
-  const { open, setOpen } = useWrappedDialog(recap?.storageKey ?? null);
+  const dialogKey = recap ? `${recap.storageKey}:${recap.summary.year}` : null;
+  const [dialog, setDialog] = useState({ key: dialogKey, open: false });
+  if (dialog.key !== dialogKey) setDialog({ key: dialogKey, open: false });
   const { selectedWorker } = useWorker();
+  const pending = result && "status" in result ? result : null;
+  const announcement: WrappedAnnouncement | WrappedStatus | null = recap
+    ? {
+        status: "ready",
+        year: recap.summary.year,
+        readKey: recap.storageKey,
+        open: () => {
+          markAnnouncementRead(recap.storageKey);
+          setDialog({ key: dialogKey, open: true });
+        },
+      }
+    : pending;
 
   return (
-    <WrappedContext.Provider value={recap ? () => setOpen(true) : state}>
+    <WrappedContext.Provider value={announcement}>
       {children}
       {recap && (
         <WrappedDialog
-          key={recap.storageKey}
-          open={open}
-          onOpenChange={setOpen}
+          key={dialogKey}
+          open={dialog.key === dialogKey && dialog.open}
+          onOpenChange={(open) => setDialog({ key: dialogKey, open })}
           summary={recap.summary}
           version={recap.version}
           handle={recap.handle}

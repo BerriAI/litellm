@@ -15894,6 +15894,7 @@
   "usage": {
     "wrapped": {
       "open": "LiteLLM Wrapped",
+      "announcement": "See your {{year}} Wrapped",
       "release": "Installed v{{version}}",
       "version": "v{{version}}",
       "cardTitle": "My {{year}}",

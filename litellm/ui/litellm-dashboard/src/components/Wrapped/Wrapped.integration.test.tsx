@@ -1,5 +1,6 @@
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { NotificationsBellView } from "@/components/Navbar/NotificationsBell/NotificationsBell";
 import { renderWithProviders, screen, testQueryClient, waitFor, within } from "../../../tests/test-utils";
 import { WrappedButton, WrappedProvider, type WrappedStatus } from "./Wrapped";
 import type { WrappedSummary } from "./WrappedDialog";
@@ -46,10 +47,14 @@ function proxy({
 function dashboard() {
   return (
     <WrappedProvider accessToken="<API_KEY>">
+      <NotificationsBellView currentVersion={undefined} latestRelease={undefined} />
       <WrappedButton />
     </WrappedProvider>
   );
 }
+
+const dialogName = "Your gateway’s 2026, wrapped.";
+const announcementName = "See your 2026 Wrapped";
 
 describe("LiteLLM Wrapped", () => {
   beforeEach(() => {
@@ -63,11 +68,17 @@ describe("LiteLLM Wrapped", () => {
     vi.useRealTimers();
   });
 
-  it("opens once per installed version and reopens from the dashboard with spend hidden", async () => {
+  it("announces a ready recap without opening it and keeps it read after opening and reloading", async () => {
     proxy();
     const user = userEvent.setup();
     const first = renderWithProviders(dashboard());
-    const dialog = await screen.findByRole("dialog", { name: "Your gateway’s 2026, wrapped." });
+    const bell = await screen.findByRole("button", { name: "Notifications, 2 unread" });
+    expect(screen.queryByRole("dialog", { name: dialogName })).not.toBeInTheDocument();
+    await user.click(bell);
+    const announcement = within(screen.getByRole("article", { name: announcementName }));
+    expect(announcement.getByRole("button", { name: "Mark as read" })).toBeInTheDocument();
+    await user.click(announcement.getByRole("button", { name: announcementName }));
+    const dialog = await screen.findByRole("dialog", { name: dialogName });
     expect(within(dialog).getByText("My 2026")).toBeInTheDocument();
     expect(within(dialog).getByText("@ada")).toBeInTheDocument();
     expect(within(dialog).getByText("custom-model")).toBeInTheDocument();
@@ -81,18 +92,31 @@ describe("LiteLLM Wrapped", () => {
     expect(within(dialog).getByText("$120")).toBeInTheDocument();
     expect(within(dialog).getByText("$32")).toBeInTheDocument();
     await user.click(within(dialog).getByRole("button", { name: "Close" }));
+    expect(screen.getByRole("button", { name: "Notifications, 1 unread" })).toBeInTheDocument();
     first.unmount();
 
+    testQueryClient.clear();
     const second = renderWithProviders(dashboard());
     const reopen = await screen.findByRole("button", { name: "LiteLLM Wrapped" });
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: dialogName })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Notifications, 1 unread" }));
+    const readAnnouncement = within(screen.getByRole("article", { name: announcementName }));
+    expect(readAnnouncement.queryByRole("button", { name: "Mark as read" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Notifications, 1 unread" }));
     await user.click(reopen);
-    expect(await screen.findByRole("dialog")).toBeInTheDocument();
+    const reopened = await screen.findByRole("dialog", { name: dialogName });
+    expect(within(reopened).queryByText("Total spend")).not.toBeInTheDocument();
     second.unmount();
 
     testQueryClient.clear();
     proxy({ version: "1.104.0" });
     renderWithProviders(dashboard());
+    await user.click(await screen.findByRole("button", { name: "Notifications, 2 unread" }));
+    const newAnnouncement = within(screen.getByRole("article", { name: announcementName }));
+    await user.click(newAnnouncement.getByRole("button", { name: "Mark as read" }));
+    expect(screen.getByRole("button", { name: "Notifications, 1 unread" })).toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: dialogName })).not.toBeInTheDocument();
+    await user.click(newAnnouncement.getByRole("button", { name: announcementName }));
     expect(await screen.findByText("Installed v1.104.0")).toBeInTheDocument();
   });
 
@@ -114,16 +138,24 @@ describe("LiteLLM Wrapped", () => {
     expect(screen.queryByRole("button", { name: "LiteLLM Wrapped" })).not.toBeInTheDocument();
   });
 
-  it("shows a disabled preparing button and opens the recap after a refresh finds it ready", async () => {
+  it("shows preparing without adding an unread announcement until the recap is ready", async () => {
+    const user = userEvent.setup();
     const { wrapped } = proxy({ usage: { status: "preparing" } });
     const first = renderWithProviders(dashboard());
 
     expect(await screen.findByRole("button", { name: "Preparing your recap" })).toBeDisabled();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Notifications, 1 unread" }));
+    expect(
+      within(screen.getByRole("dialog", { name: "Notifications" })).getByRole("button", {
+        name: "Preparing your recap",
+      }),
+    ).toBeDisabled();
     first.unmount();
     wrapped.mockImplementation(() => Response.json(summary));
     renderWithProviders(dashboard());
 
-    expect(await screen.findByRole("dialog", { name: "Your gateway’s 2026, wrapped." })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Notifications, 2 unread" })).toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: dialogName })).not.toBeInTheDocument();
   });
 });

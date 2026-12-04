@@ -15894,6 +15894,7 @@
   "usage": {
     "wrapped": {
       "open": "LiteLLM 年度回顾",
+      "announcement": "查看你的 {{year}} 年度回顾",
       "release": "已安装 v{{version}}",
       "version": "v{{version}}",
       "cardTitle": "我的 {{year}}",
