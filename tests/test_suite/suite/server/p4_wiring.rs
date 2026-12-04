@@ -702,11 +702,16 @@ impl StallingUpstream {
     }
 
     pub(crate) async fn wait_for_call(&self, gateway_output: impl Fn() -> String) {
+        self.wait_for_calls(1, gateway_output).await;
+    }
+
+    pub(crate) async fn wait_for_calls(&self, calls: usize, gateway_output: impl Fn() -> String) {
         let deadline = Instant::now() + Duration::from_secs(15);
-        while self.calls.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        while self.calls.load(std::sync::atomic::Ordering::SeqCst) < calls {
             assert!(
                 Instant::now() < deadline,
-                "the upstream was never called; the gateway wrote:\n{}",
+                "the upstream was called {} times, expected {calls}; the gateway wrote:\n{}",
+                self.calls.load(std::sync::atomic::Ordering::SeqCst),
                 gateway_output()
             );
             tokio::time::sleep(Duration::from_millis(50)).await;

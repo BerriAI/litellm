@@ -95,10 +95,13 @@ pub(crate) fn test_key() -> String {
 struct Answering {
     seen: Mutex<Vec<HeaderMap>>,
     pub(crate) delay: Duration,
+    completion: &'static str,
 }
 
 /// A local OpenAI-compatible endpoint: it records the headers of every call, then answers after
-/// `delay`.
+/// `delay`: a chat completion at `/v1/chat/completions`, and at `/v1/embeddings` one one-float
+/// vector and one token for each input of the call (the cases that use it count inputs and parts,
+/// not vector values).
 pub(crate) struct Upstream {
     pub(crate) base: String,
     answering: Arc<Answering>,
@@ -112,17 +115,51 @@ async fn answer(State(state): State<Arc<Answering>>, headers: HeaderMap, _body: 
         .unwrap_or_else(PoisonError::into_inner)
         .push(headers);
     tokio::time::sleep(state.delay).await;
-    COMPLETION.to_owned()
+    state.completion.to_owned()
+}
+
+async fn embed(State(state): State<Arc<Answering>>, headers: HeaderMap, body: Bytes) -> String {
+    state
+        .seen
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(headers);
+    tokio::time::sleep(state.delay).await;
+    let inputs = match serde_json::from_slice::<serde_json::Value>(&body) {
+        Ok(serde_json::Value::Object(request)) => match request.get("input") {
+            Some(serde_json::Value::Array(items)) => items.len(),
+            Some(serde_json::Value::String(_)) => 1,
+            _ => 0,
+        },
+        _ => 0,
+    };
+    let data: Vec<serde_json::Value> = (0..inputs)
+        .map(|index| serde_json::json!({"object": "embedding", "index": index, "embedding": [0.5]}))
+        .collect();
+    serde_json::json!({
+        "object": "list",
+        "data": data,
+        "model": "mistral-embed",
+        "usage": {"prompt_tokens": inputs, "total_tokens": inputs},
+    })
+    .to_string()
 }
 
 impl Upstream {
     pub(crate) async fn start(delay: Duration) -> Upstream {
+        Upstream::start_answering(delay, COMPLETION).await
+    }
+
+    /// As [`Upstream::start`], answering chat calls with `completion`.
+    pub(crate) async fn start_answering(delay: Duration, completion: &'static str) -> Upstream {
         let answering = Arc::new(Answering {
             seen: Mutex::new(Vec::new()),
             delay,
+            completion,
         });
         let app = Router::new()
             .route("/v1/chat/completions", post(answer))
+            .route("/v1/embeddings", post(embed))
             .with_state(Arc::clone(&answering));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -537,6 +574,14 @@ impl Gateway {
             .unwrap();
         tx.commit().await.unwrap();
         self.wait_for_model(group).await;
+    }
+
+    /// Publishes the global-scope configuration change just written to the database; the servers
+    /// reload on the notification.
+    pub(crate) async fn publish_global_config(&self) {
+        let mut tx = self.pool.begin().await.unwrap();
+        bump(&mut tx, &ConfigScope::Global).await.unwrap();
+        tx.commit().await.unwrap();
     }
 
     /// A chat call to `model`.
