@@ -1,7 +1,7 @@
 # CoroutineChecker utility for checking if functions/callables are coroutines or coroutine functions
 
 import inspect
-from typing import Any, Final
+from typing import Final
 from weakref import WeakKeyDictionary
 
 from litellm.constants import (
@@ -19,7 +19,7 @@ class CoroutineChecker:
         self._cache: WeakKeyDictionary[object, bool] = WeakKeyDictionary()
         self._max_size = COROUTINE_CHECKER_MAX_SIZE_IN_MEMORY
 
-    def is_async_callable(self, callback: Any) -> bool:
+    def is_async_callable(self, callback: object) -> bool:
         """Fast, cached check for whether a callback is an async function.
         Falls back gracefully if the object cannot be weak-referenced or cached.
         2.59x speedup.
@@ -33,19 +33,15 @@ class CoroutineChecker:
         except Exception:
             pass
 
-        # Determine target - optimized path for common cases
-        target: object = candidate
-        if not inspect.isfunction(target) and not inspect.ismethod(target):
-            try:
-                call_attr: Final[object] = getattr(target, "__call__", None)  # noqa: B004  # value unwrap so iscoroutinefunction sees through functors
-                if call_attr is not None:
-                    target = call_attr
-            except Exception:
-                pass
-
         # Compute result
         try:
-            result = inspect.iscoroutinefunction(target)
+            result = inspect.iscoroutinefunction(candidate) or (
+                not inspect.isfunction(candidate)
+                and not inspect.ismethod(candidate)
+                and inspect.iscoroutinefunction(
+                    getattr(candidate, "__call__", None)  # noqa: B004  # inspect callable instances without invoking them
+                )
+            )
         except Exception:
             result = False
 
