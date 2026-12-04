@@ -4871,6 +4871,9 @@ pub struct SearchToolAllowanceBody {
 pub struct SearchToolCreateBody {
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub credential_id: ::std::option::Option<::std::string::String>,
+    #[doc = "Names of tools of the same owner tried in order after a failure proven unbilled."]
+    #[serde(default, skip_serializing_if = "::std::vec::Vec::is_empty")]
+    pub fallbacks: ::std::vec::Vec<::std::string::String>,
     #[serde(default, skip_serializing_if = "::serde_json::Map::is_empty")]
     pub info: ::serde_json::Map<::std::string::String, ::serde_json::Value>,
     pub name: ::std::string::String,
@@ -4895,6 +4898,9 @@ pub struct SearchToolProvidersReply {
 pub struct SearchToolPutBody {
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub credential_id: ::std::option::Option<::std::string::String>,
+    #[doc = "The whole fallback list; left out, the tool has none."]
+    #[serde(default, skip_serializing_if = "::std::vec::Vec::is_empty")]
+    pub fallbacks: ::std::vec::Vec<::std::string::String>,
     #[serde(default, skip_serializing_if = "::serde_json::Map::is_empty")]
     pub info: ::serde_json::Map<::std::string::String, ::serde_json::Value>,
     #[serde(default, skip_serializing_if = "::serde_json::Map::is_empty")]
@@ -4907,6 +4913,7 @@ pub struct SearchToolView {
     pub created_at: ::std::string::String,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub credential_id: ::std::option::Option<::std::string::String>,
+    pub fallbacks: ::std::vec::Vec<::std::string::String>,
     pub id: ::std::string::String,
     pub info: ::serde_json::Map<::std::string::String, ::serde_json::Value>,
     pub name: ::std::string::String,

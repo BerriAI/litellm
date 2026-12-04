@@ -39906,6 +39906,13 @@
               "null"
             ]
           },
+          "fallbacks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Names of tools of the same owner tried in order after a failure proven unbilled."
+          },
           "info": {
             "type": "object"
           },
@@ -39966,6 +39973,13 @@
               "null"
             ]
           },
+          "fallbacks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The whole fallback list; left out, the tool has none."
+          },
           "info": {
             "type": "object"
           },
@@ -39987,6 +40001,7 @@
           "provider",
           "params",
           "info",
+          "fallbacks",
           "created_at",
           "updated_at",
           "version"
@@ -40000,6 +40015,12 @@
               "string",
               "null"
             ]
+          },
+          "fallbacks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           },
           "id": {
             "type": "string"

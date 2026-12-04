@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE async_jobs\n            SET state = $2, poll_generation = poll_generation + 1,\n                state_changed_at = CASE WHEN state = $2 THEN state_changed_at ELSE now() END,\n                deadline_at = timestamptz 'epoch' + $3::bigint * interval '1 microsecond',\n                next_poll_at = clock_timestamp() + $4::bigint * interval '1 microsecond',\n                poll_owner = NULL, poll_lease_until = NULL, last_error = NULL\n          WHERE job_id = $1\n      RETURNING poll_generation",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "poll_generation",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "87f1c08848d6ac3bcce9aa0a9c568cb8b2c377c8d71a4edafd6329e2e494df7a"
+}

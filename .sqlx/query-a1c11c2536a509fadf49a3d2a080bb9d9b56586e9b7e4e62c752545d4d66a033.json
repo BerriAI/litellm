@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, owner_org, name, provider, credential_id, params, info,\n                      (extract(epoch from created_at) * 1000000)::bigint AS \"created_us!\",\n                      (extract(epoch from updated_at) * 1000000)::bigint AS \"updated_us!\",\n                      version\n                 FROM search_tools WHERE deleted_at IS NULL ORDER BY id",
+  "query": "SELECT id, owner_org, name, provider, credential_id, params, info, fallbacks,\n                  (extract(epoch from created_at) * 1000000)::bigint AS \"created_us!\",\n                  (extract(epoch from updated_at) * 1000000)::bigint AS \"updated_us!\",\n                  version\n             FROM search_tools WHERE id = $1 AND deleted_at IS NULL",
   "describe": {
     "columns": [
       {
@@ -40,22 +40,29 @@
       },
       {
         "ordinal": 7,
+        "name": "fallbacks",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 8,
         "name": "created_us!",
         "type_info": "Int8"
       },
       {
-        "ordinal": 8,
+        "ordinal": 9,
         "name": "updated_us!",
         "type_info": "Int8"
       },
       {
-        "ordinal": 9,
+        "ordinal": 10,
         "name": "version",
         "type_info": "Int8"
       }
     ],
     "parameters": {
-      "Left": []
+      "Left": [
+        "Uuid"
+      ]
     },
     "nullable": [
       false,
@@ -65,10 +72,11 @@
       true,
       false,
       false,
+      false,
       null,
       null,
       false
     ]
   },
-  "hash": "3f2dc73f2125f49f7b8cf2f473776369af22eabb8cae6b81e8ce86b899279648"
+  "hash": "a1c11c2536a509fadf49a3d2a080bb9d9b56586e9b7e4e62c752545d4d66a033"
 }
