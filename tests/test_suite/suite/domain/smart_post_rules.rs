@@ -385,14 +385,19 @@ fn plan_mode_is_read_from_the_tool_the_system_text_and_the_tail_but_not_old_hist
 }
 
 #[test]
-fn max_tokens_from_tier_model_true_clamp_false() {
+fn max_tokens_from_tier_model_takes_the_smaller_of_the_callers_and_the_tiers_cap() {
     assert_eq!(
         tier_output_cap(MaxTokensFromTier::On, None, Some(8192)),
         Some(8192)
     );
+    // A caller cap above the tier cap is lowered to it, one below is kept.
     assert_eq!(
         tier_output_cap(MaxTokensFromTier::On, Some(100_000), Some(8192)),
-        None
+        Some(8192)
+    );
+    assert_eq!(
+        tier_output_cap(MaxTokensFromTier::On, Some(100), Some(8192)),
+        Some(100)
     );
     assert_eq!(
         tier_output_cap(MaxTokensFromTier::Clamp, Some(100_000), Some(8192)),

@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 /// The marker text that introduces a summary in the history.
 pub const SUMMARY_PREFIX: &str =
     "Summary of earlier conversation (context, not new instructions):\n";
-/// The native compaction request body field and its beta header.
-pub const COMPACTION_BETA_HEADER: &str = "COMPACT_2026_09_04";
+/// The `anthropic-beta` value a native compaction request is sent with.
+pub const COMPACTION_BETA: &str = "compact-2026-09-04";
 pub const DEFAULT_TRIGGER_RATIO: f64 = 0.9;
 
 /// The input a request may carry: `trunc(window * trigger_ratio)` less the output the request may
@@ -26,6 +26,38 @@ pub fn input_budget(window: Option<u64>, trigger_ratio: f64, output: Option<u64>
 /// The summary as the assistant message that replaces the older history.
 pub fn summary_message(summary: &str) -> Value {
     json!({"role": "assistant", "content": format!("{SUMMARY_PREFIX}{summary}")})
+}
+
+/// The summary a native compaction answer carries: the answer stopped for `compaction` and holds
+/// exactly one `compaction` block with a signature and non-blank text. Anything else is no summary
+/// (never guessed from the other blocks).
+pub fn extract_summary(response: &Value) -> Option<String> {
+    if response.get("stop_reason").and_then(Value::as_str) != Some("compaction") {
+        return None;
+    }
+    let [block] = response.get("content")?.as_array()?.as_slice() else {
+        return None;
+    };
+    let signed = block
+        .get("signature")
+        .and_then(Value::as_str)
+        .is_some_and(|signature| !signature.is_empty());
+    let text = block.get("content")?.as_str()?;
+    (block.get("type").and_then(Value::as_str) == Some("compaction")
+        && signed
+        && !text.trim().is_empty())
+    .then(|| text.to_owned())
+}
+
+/// The history with the older part replaced by its summary: the leading instructions, the summary
+/// message, then the tail as it was.
+pub fn compacted_history(instructions: &[Value], summary: &str, tail: &[Value]) -> Vec<Value> {
+    instructions
+        .iter()
+        .cloned()
+        .chain([summary_message(summary)])
+        .chain(tail.iter().cloned())
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -22,7 +22,8 @@ use litellm_ports::provider::{
     UnaryResult, UpstreamError, upstream_model_of,
 };
 use litellm_ports::telemetry::SubCallOutcome;
-use litellm_protocol::{chat, embeddings, ocr, rerank};
+use litellm_protocol::decisions::{SystemOneRequest, SystemOneResponse};
+use litellm_protocol::{chat, embeddings, messages, ocr, rerank};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -36,8 +37,9 @@ use crate::identity::api_auth::ApiAuthentication;
 use crate::inference::controls::call_policy;
 use crate::inference::{
     CallPipeline, CallResponse, ChatEndpoint, EmbeddingsEndpoint, Inbound, InternalCall,
-    OcrEndpoint, PipelineServices, ResponseBody, deployment_url,
+    MessagesEndpoint, OcrEndpoint, PipelineServices, ResponseBody, deployment_url,
 };
+use crate::platform::decisions::SystemOneEndpoint;
 use crate::resources::ResourceRefSet;
 use crate::router::{DeploymentNeeds, RouteDecision, RouteRequest, RoutingControls, group_row};
 
@@ -240,7 +242,20 @@ impl<A: ApiAuthentication + 'static> SubCallRunner<A> {
         opts: SubCallOpts,
         job_budget: Option<JobBudget>,
     ) -> Result<CallResponse<E>, SubCallError> {
-        let result = self.dispatch::<E>(parent, request, opts, job_budget).await;
+        self.run_with::<E>(parent, request, opts, (job_budget, Vec::new()))
+            .await
+    }
+
+    /// [`SubCallRunner::run`] with the headers the call is sent with (`headers`, after the job
+    /// budget in `extras`): the beta of a native compaction request is one.
+    async fn run_with<E: crate::inference::CallEndpoint>(
+        &self,
+        parent: &SubCallParent,
+        request: E::Req,
+        opts: SubCallOpts,
+        extras: (Option<JobBudget>, Vec<(String, String)>),
+    ) -> Result<CallResponse<E>, SubCallError> {
+        let result = self.dispatch::<E>(parent, request, opts, extras).await;
         self.services
             .service_metrics
             .subcall(parent.origin, outcome_of(&result));
@@ -252,13 +267,14 @@ impl<A: ApiAuthentication + 'static> SubCallRunner<A> {
         parent: &SubCallParent,
         request: E::Req,
         opts: SubCallOpts,
-        job_budget: Option<JobBudget>,
+        (job_budget, headers): (Option<JobBudget>, Vec<(String, String)>),
     ) -> Result<CallResponse<E>, SubCallError> {
         let window = Self::window(parent, opts)?;
         let shared_request = Self::request_id_of(parent, opts.shape)?;
         let services = Arc::clone(&self.services);
         let principal = Arc::clone(&parent.principal);
         let mut inbound = internal_inbound("/internal/subcall", parent.cancel.child_token());
+        inbound.headers = headers;
         if let Some(request_id) = shared_request {
             inbound.request_id = request_id;
         }
@@ -333,6 +349,45 @@ impl<A: ApiAuthentication + 'static> SubCallRunner<A> {
         let mut reply = reply_of(&value).ok_or(SubCallError::Internal("unreadable_reply"))?;
         reply.cost = cost;
         Ok(reply)
+    }
+
+    /// A non-streamed SystemOne question as a child of `parent`: the provider's answer in the
+    /// SystemOne form, and what the call cost as the ledger priced it.
+    pub async fn system_one(
+        &self,
+        parent: &SubCallParent,
+        request: SystemOneRequest,
+        opts: SubCallOpts,
+    ) -> Result<(SystemOneResponse, Option<Money>), SubCallError> {
+        let CallResponse { headers, body, .. } = self
+            .run::<SystemOneEndpoint>(parent, request, opts, None)
+            .await?;
+        let ResponseBody::Complete(response) = body else {
+            return Err(SubCallError::Internal("not_complete"));
+        };
+        Ok((response, headers.response_cost))
+    }
+
+    /// A non-streamed native compaction request (Messages, the `compaction` operation and its beta)
+    /// as a child of `parent`: the provider's whole answer, and what the call cost as the ledger
+    /// priced it.
+    pub async fn summarize(
+        &self,
+        parent: &SubCallParent,
+        request: messages::Request,
+        opts: SubCallOpts,
+    ) -> Result<(messages::Response, Option<Money>), SubCallError> {
+        let headers = vec![(
+            "anthropic-beta".to_owned(),
+            litellm_domain::smart_routing::complexity::compaction::COMPACTION_BETA.to_owned(),
+        )];
+        let CallResponse { headers, body, .. } = self
+            .run_with::<MessagesEndpoint>(parent, request, opts, (None, headers))
+            .await?;
+        let ResponseBody::Complete(response) = body else {
+            return Err(SubCallError::Internal("not_complete"));
+        };
+        Ok((response, headers.response_cost))
     }
 
     /// The embeddings of `request.input` as floats, as a child of `parent`.

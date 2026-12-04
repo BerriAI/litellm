@@ -48,6 +48,10 @@ pub struct SmartRequest<'a> {
     pub snapshot: &'a Snapshot,
     pub principal: &'a Arc<Principal>,
     pub router: &'a ModelGroupRow,
+    /// The endpoint the request came in on: the shape of `body`.
+    pub protocol: Protocol,
+    /// The output limit the caller asked for, before any cap was set on the request.
+    pub caller_max_tokens: Option<u64>,
     /// The request as the endpoint's JSON, after the plugins ran.
     pub body: &'a Value,
     pub tags: &'a [String],
@@ -71,6 +75,9 @@ pub struct SmartOutcome {
     pub affinity_ttl: Option<Duration>,
     /// Labels only, never content (`x-litellm-adaptive-router-model`, `x-litellm-quality-router-*`).
     pub response_headers: Vec<(String, String)>,
+    /// The request the target is called with when the strategy rewrote it (a compacted history):
+    /// the endpoint's JSON, which the pipeline counts again and freezes in place of the original.
+    pub rewritten_body: Option<Value>,
 }
 
 /// What a call a smart router routed leaves for the router to learn from, owned so the learning
@@ -108,6 +115,18 @@ pub trait SmartRouting: Send + Sync {
         principal: &Principal,
         router: &ModelGroupRow,
     ) -> Result<Vec<ModelGroupId>, SmartFailure>;
+
+    /// [`SmartStrategy::output_allowance`] of the router's strategy; `None` for a router that
+    /// never raises the caller's cap.
+    fn output_allowance(
+        &self,
+        _snapshot: &Snapshot,
+        _principal: &Principal,
+        _router: &ModelGroupRow,
+        _caller: Option<u64>,
+    ) -> Option<u64> {
+        None
+    }
 
     fn route<'a>(
         &'a self,
@@ -194,6 +213,8 @@ pub struct StrategyDecision {
     pub params: TierParams,
     pub affinity_ttl: Option<Duration>,
     pub response_headers: Vec<(String, String)>,
+    /// See [`SmartOutcome::rewritten_body`].
+    pub rewritten_body: Option<Value>,
 }
 
 impl StrategyDecision {
@@ -208,6 +229,7 @@ impl StrategyDecision {
             params: TierParams::default(),
             affinity_ttl: None,
             response_headers: Vec::new(),
+            rewritten_body: None,
         }
     }
 }
@@ -230,6 +252,8 @@ pub struct SmartCtx<'a> {
     pub config: &'a RouterProfileConfig,
     pub snapshot: &'a Snapshot,
     pub principal: &'a Arc<Principal>,
+    pub protocol: Protocol,
+    pub caller_max_tokens: Option<u64>,
     pub body: &'a Value,
     pub messages: &'a [Message],
     pub tags: &'a [String],
@@ -283,10 +307,34 @@ pub trait SmartStrategy: Send + Sync {
         cx: &'a SmartCtx<'a>,
     ) -> BoxFuture<'a, Result<StrategyDecision, SmartError>>;
 
+    /// Whether a live session pin must not serve this request and the request is placed afresh
+    /// (`modality_pin_override`: an image turn whose pinned group cannot take images).
+    fn displaces_pin<'a>(
+        &'a self,
+        _cx: &'a SmartCtx<'a>,
+        _pinned: &'a StrategyDecision,
+    ) -> BoxFuture<'a, bool> {
+        Box::pin(async { false })
+    }
+
     /// The overrides of `tier` in the profile, for a call routed by a session pin that carries no
     /// decision of its own.
     fn tier_params(&self, _config: &RouterProfileConfig, _tier: &str) -> TierParams {
         TierParams::default()
+    }
+
+    /// The largest output cap a tier of this router may set on a request of a caller who asked for
+    /// `caller` (`None`: no cap), which can be above it. The router's admission reserves for it, so
+    /// a call the router serves with a raised cap never settles past what was reserved. `None` when
+    /// the router never raises the cap.
+    fn output_allowance(
+        &self,
+        _snapshot: &Snapshot,
+        _principal: &Principal,
+        _profile: &RouterProfileRow,
+        _caller: Option<u64>,
+    ) -> Option<u64> {
+        None
     }
 }
 
@@ -407,6 +455,17 @@ impl SmartRouting for SmartRuntime {
         Ok(groups)
     }
 
+    fn output_allowance(
+        &self,
+        snapshot: &Snapshot,
+        principal: &Principal,
+        router: &ModelGroupRow,
+        caller: Option<u64>,
+    ) -> Option<u64> {
+        let (strategy, profile, _) = self.strategy_of(snapshot, router)?;
+        strategy.output_allowance(snapshot, principal, profile, caller)
+    }
+
     fn route<'a>(
         &'a self,
         request: SmartRequest<'a>,
@@ -421,6 +480,8 @@ impl SmartRouting for SmartRuntime {
                 config,
                 snapshot: request.snapshot,
                 principal: request.principal,
+                protocol: request.protocol,
+                caller_max_tokens: request.caller_max_tokens,
                 body: request.body,
                 messages: &messages,
                 tags: request.tags,
@@ -453,8 +514,16 @@ impl SmartRouting for SmartRuntime {
                 }
                 None => None,
             };
+            let mut displaced_pin = false;
+            let reused = match reused {
+                Some(kept) if strategy.displaces_pin(&cx, &kept).await => {
+                    displaced_pin = true;
+                    None
+                }
+                other => other,
+            };
             let reused_pin = reused.is_some();
-            let decided = match reused {
+            let mut decided = match reused {
                 Some(decided) => decided,
                 None => strategy.route(&cx).await.map_err(|error| match error {
                     SmartError::Forbidden | SmartError::NoDefaultTarget => {
@@ -463,12 +532,15 @@ impl SmartRouting for SmartRuntime {
                     SmartError::Config => SmartFailure::Unavailable,
                 })?,
             };
+            if displaced_pin {
+                decided.cause = Cause::ModalityPinOverride;
+            }
             let target = cx
                 .resolve(&decided.target)
                 .ok_or(SmartFailure::TargetForbidden)?;
             if let (Some((store, session, ttl)), false, false, false) = (
                 pin,
-                reused_pin,
+                reused_pin || displaced_pin,
                 request.dry_run,
                 super::affinity::is_stand_in(decided.cause),
             ) {
@@ -498,6 +570,7 @@ impl SmartRouting for SmartRuntime {
                 params: decided.params,
                 affinity_ttl: decided.affinity_ttl,
                 response_headers: decided.response_headers,
+                rewritten_body: decided.rewritten_body,
             })
         })
     }

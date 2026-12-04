@@ -3,6 +3,8 @@
 rows = [
   ["POST", "/auto_router/validate_complexity_router_config", "route", "POST /admin/v1/router-profiles/validate"],
   ["POST", "/auto_router/test_routing", "route", "POST /admin/v1/router-profiles/test-routing"],
+  ["GET", "/auto_router/classifier/default_prompt", "route", "GET /admin/v1/router-profiles/classifier-prompt"],
+  ["POST", "/auto_router/classifier/default_prompt", "route", "POST /admin/v1/router-profiles/classifier-prompt"],
   ["GET", "/auto_router/session", "route", "GET /admin/v1/router-profiles/session"],
   ["POST", "/auto_router/availability", "route", "POST /admin/v1/router-profiles/availability"],
   ["GET", "/auto_router/benchmarks", "route", "GET /admin/v1/router-profiles/{id}/benchmarks"],

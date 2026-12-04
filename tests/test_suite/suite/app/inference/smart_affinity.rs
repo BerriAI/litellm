@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
+use litellm_app::router::smart::complexity::ComplexityStrategy;
 use litellm_app::router::smart::hook::{
     SmartCtx, SmartError, SmartRuntime, SmartStrategy, StrategyDecision,
 };
@@ -304,6 +305,149 @@ async fn a_stand_in_decision_is_not_remembered_so_the_next_turn_classifies_again
 
         assert_eq!(w.asked.load(Ordering::SeqCst), 2);
         assert_eq!(w.store.writes.load(Ordering::SeqCst), 0);
+        w.rig.close().await;
+    })
+    .await;
+}
+
+const TEXT_ONLY_MODEL: &str = "gpt-3.5-turbo";
+
+struct ImageWorld {
+    rig: Rig,
+    store: Arc<MemAffinity>,
+    router: ModelGroupId,
+    text_only: ModelGroupId,
+}
+
+/// A complexity router whose SIMPLE tier is a model without vision and whose other tiers see; the
+/// session is already pinned to the SIMPLE group.
+async fn image_world(case: &str, pin_override: bool) -> ImageWorld {
+    let mut rig = Rig::open(case, Setup::default()).await;
+    let mut text_only = None;
+    for (name, model) in [("textonly", TEXT_ONLY_MODEL), ("seeing", PRICED_MODEL)] {
+        let group = rig
+            .group_granted(name, ModelGroupKind::Exact, GroupPolicy::default(), true)
+            .await;
+        rig.deployment(group, STUB, closed_base(), model).await;
+        if name == "textonly" {
+            text_only = Some(group);
+        }
+    }
+    let router = rig
+        .smart_router_group_of(
+            "auto",
+            "complexity",
+            serde_json::json!({
+                "tiers": {
+                    "SIMPLE": "textonly", "MEDIUM": "seeing",
+                    "COMPLEX": "seeing", "REASONING": "seeing"
+                },
+                "session_affinity": true,
+                "session_affinity_ttl_seconds": PROFILE_TTL.as_secs(),
+                "modality_routing": true,
+                "modality_pin_override": pin_override,
+            }),
+        )
+        .await;
+    rig.publish().await;
+    let store = Arc::new(MemAffinity::default());
+    rig.smart.set(Arc::new(
+        SmartRuntime::new(BTreeMap::from([(
+            RouterKind::Complexity,
+            Arc::new(ComplexityStrategy::new()) as Arc<dyn SmartStrategy>,
+        )]))
+        .with_affinity(Arc::clone(&store) as Arc<dyn SmartAffinity>),
+    ));
+    let text_only = text_only.expect("the text-only group is created");
+    let org = rig.principal().await.org;
+    store.pin(
+        router,
+        org,
+        SESSION.1,
+        AffinityEntry {
+            target: text_only,
+            tier: Some("SIMPLE".to_owned()),
+        },
+    );
+    ImageWorld {
+        rig,
+        store,
+        router,
+        text_only,
+    }
+}
+
+fn image_turn() -> serde_json::Value {
+    serde_json::json!({
+        "model": "auto",
+        "messages": [{ "role": "user", "content": [
+            { "type": "text", "text": "what is in this picture" },
+            { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } }
+        ] }]
+    })
+}
+
+#[tokio::test]
+async fn an_image_turn_keeps_a_pinned_group_without_vision_when_modality_pin_override_is_off() {
+    bounded(async {
+        let w = image_world("inf_saff_image_pin_kept", false).await;
+
+        let response = w.rig.call(image_turn(), &[SESSION]).await.unwrap();
+
+        assert_eq!(response.headers.model_group, "textonly");
+        assert_eq!(
+            causes(&w.rig).await,
+            vec!["session_affinity_pin".to_owned()]
+        );
+        w.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_image_turn_displaces_a_pinned_group_without_vision_and_leaves_the_stored_pin() {
+    bounded(async {
+        let w = image_world("inf_saff_image_pin_override", true).await;
+
+        let response = w.rig.call(image_turn(), &[SESSION]).await.unwrap();
+
+        assert_eq!(response.headers.model_group, "seeing");
+        assert_eq!(
+            causes(&w.rig).await,
+            vec!["modality_pin_override".to_owned()]
+        );
+        assert_eq!(
+            w.store.writes.load(Ordering::SeqCst),
+            0,
+            "the pin of the session is left for the next text turn"
+        );
+        let text = w.rig.call(chat("auto"), &[SESSION]).await.unwrap();
+        assert_eq!(text.headers.model_group, "textonly");
+        let org = w.rig.principal().await.org;
+        let kept = w
+            .store
+            .get(w.router, org, SESSION.1, PROFILE_TTL)
+            .await
+            .unwrap()
+            .expect("the pin is still there");
+        assert_eq!(kept.target, w.text_only);
+        w.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_text_turn_keeps_the_pin_when_modality_pin_override_is_on() {
+    bounded(async {
+        let w = image_world("inf_saff_text_pin_override_on", true).await;
+
+        let response = w.rig.call(chat("auto"), &[SESSION]).await.unwrap();
+
+        assert_eq!(response.headers.model_group, "textonly");
+        assert_eq!(
+            causes(&w.rig).await,
+            vec!["session_affinity_pin".to_owned()]
+        );
         w.rig.close().await;
     })
     .await;

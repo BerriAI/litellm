@@ -23,6 +23,20 @@ body = { org_id = "${org}", kind = "semantic", config = { routes = [{ name = "cl
 status = 200
 audit_rows = 0
 
+# The classifier prompt preview reads nothing of the gateway and writes nothing.
+[[step]]
+method = "GET"
+path = "/admin/v1/router-profiles/classifier-prompt"
+status = 200
+audit_rows = 0
+
+[[step]]
+method = "POST"
+path = "/admin/v1/router-profiles/classifier-prompt"
+body = { classification_rubric = "agentic", tier_labels = { SIMPLE = "Cheap" }, context_window_size = 0 }
+status = 200
+audit_rows = 0
+
 [[step]]
 method = "POST"
 path = "/admin/v1/router-profiles"
