@@ -1613,7 +1613,7 @@ class ResetBudgetJob:
         await _run_phase_in_chunks(self._reset_budget_for_litellm_keys_chunk)
 
     async def _reset_budget_for_litellm_keys_chunk(self) -> _ChunkOutcome:
-        now: Final = datetime.utcnow()
+        now: Final = datetime.now(timezone.utc).replace(tzinfo=None)
         start_time: Final = time.time()
         keys_to_reset: list[LiteLLM_VerificationToken] | None = None
         try:
@@ -1726,7 +1726,7 @@ class ResetBudgetJob:
         await _run_phase_in_chunks(self._reset_budget_for_litellm_users_chunk)
 
     async def _reset_budget_for_litellm_users_chunk(self) -> _ChunkOutcome:
-        now: Final = datetime.utcnow()
+        now: Final = datetime.now(timezone.utc).replace(tzinfo=None)
         start_time: Final = time.time()
         users_to_reset: list[LiteLLM_UserTable] | None = None
         try:
@@ -1855,7 +1855,7 @@ class ResetBudgetJob:
         await _run_phase_in_chunks(self._reset_budget_for_litellm_teams_chunk)
 
     async def _reset_budget_for_litellm_teams_chunk(self) -> _ChunkOutcome:
-        now: Final = datetime.utcnow()
+        now: Final = datetime.now(timezone.utc).replace(tzinfo=None)
         start_time: Final = time.time()
         teams_to_reset: list[LiteLLM_TeamTable] | None = None
         try:
@@ -2085,7 +2085,7 @@ class ResetBudgetJob:
 
         from litellm.proxy.proxy_server import spend_counter_store
 
-        now: Final = datetime.utcnow()
+        now: Final = datetime.now(timezone.utc).replace(tzinfo=None)
         for source in _WINDOW_SOURCES:
             try:
                 await self._reset_windows_for(source=source, now=now, spend_counter_store=spend_counter_store)

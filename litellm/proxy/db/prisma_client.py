@@ -13,7 +13,7 @@ import time
 import urllib
 import urllib.parse
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Final, Protocol, TypeVar
 
 from pydantic import TypeAdapter
@@ -683,7 +683,7 @@ class PrismaWrapper:
         refresh_at: Final = expiration_time - timedelta(seconds=self.TOKEN_REFRESH_BUFFER_SECONDS)
 
         # How long until refresh time?
-        now: Final = datetime.utcnow()
+        now: Final = datetime.now(timezone.utc).replace(tzinfo=None)
         seconds_until_refresh: Final = (refresh_at - now).total_seconds()
 
         # Past refresh time means refresh as soon as the floor allows, not instantly:
@@ -704,7 +704,7 @@ class PrismaWrapper:
             verbose_proxy_logger.debug("Could not parse token expiration, treating as expired")
             return True
 
-        return datetime.utcnow() > expiration_time
+        return datetime.now(timezone.utc).replace(tzinfo=None) > expiration_time
 
     def get_rds_iam_token(self) -> str | None:
         """Mint a fresh database token and update the configured DB URL env var.
@@ -1056,7 +1056,7 @@ class PrismaWrapper:
                     else:
                         os.environ[self._db_url_env_var] = previous_db_url
                     raise
-                self._last_refresh_time = datetime.utcnow()
+                self._last_refresh_time = datetime.now(timezone.utc).replace(tzinfo=None)
                 verbose_proxy_logger.info(
                     "%s%s refreshed successfully.",
                     self._log_prefix,
@@ -1083,7 +1083,7 @@ class PrismaWrapper:
         expiration_time: Final = self._parse_token_expiration(token)
         if expiration_time is None:
             return False
-        seconds_left: Final = (expiration_time - datetime.utcnow()).total_seconds()
+        seconds_left: Final = (expiration_time - datetime.now(timezone.utc).replace(tzinfo=None)).total_seconds()
         return seconds_left > self.TOKEN_REFRESH_BUFFER_SECONDS
 
     if TYPE_CHECKING:
