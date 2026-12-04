@@ -189,7 +189,7 @@ async fn insert_key(gateway: &Gateway, key: NewKey<'_>) -> Ulid {
         "INSERT INTO api_keys (id, lineage_root_id, org_id, team_id, state, owner_user_id, \
                                owner_service_account_id, bound_role, predecessor_key_id, \
                                key_hash, key_prefix, issued_at) \
-         VALUES ($1, COALESCE($2, $1), $3, $4, 'active', $5, $6, \
+         VALUES ($1::uuid, COALESCE($2::uuid, $1::uuid), $3, $4, 'active', $5, $6, \
                  CASE WHEN $6::uuid IS NULL THEN NULL ELSE 'member' END, $2, $7, $8, now())",
         to_uuid(id),
         key.predecessor.map(to_uuid),

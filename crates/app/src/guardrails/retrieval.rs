@@ -209,7 +209,9 @@ impl Retrieval {
         match self.shape {
             Shape::Chat => {
                 let calls = body.pointer("/choices/0/message/tool_calls")?.as_array()?;
-                let named = |call: &Value| call.pointer("/function/name").and_then(Value::as_str);
+                fn named(call: &Value) -> Option<&str> {
+                    call.pointer("/function/name").and_then(Value::as_str)
+                }
                 if calls.is_empty() || calls.iter().any(|call| named(call) != Some(name)) {
                     return None;
                 }

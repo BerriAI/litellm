@@ -178,10 +178,10 @@ async fn ingest<Au: AdminAuthority, S: VectorStoreOwnerFlows>(
             },
         )
         .await?;
-    Ok(ok(&VectorStoreIngestReply {
+    Ok(ok(&shape(&VectorStoreIngestReply {
         vector_store_id: reply.vector_store_id,
         file_id: reply.file_id,
-    }))
+    })))
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -240,7 +240,7 @@ async fn search<Au: AdminAuthority, S: VectorStoreOwnerFlows>(
             },
         )
         .await?;
-    Ok(ok(&VectorStoreSearchReply {
+    Ok(ok(&shape(&VectorStoreSearchReply {
         hits: found
             .hits
             .into_iter()
@@ -251,5 +251,5 @@ async fn search<Au: AdminAuthority, S: VectorStoreOwnerFlows>(
             })
             .collect(),
         has_more: found.has_more,
-    }))
+    })))
 }

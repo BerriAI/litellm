@@ -1151,7 +1151,6 @@ async fn an_administrator_refresh_drops_the_older_copy_and_fetches_once_per_refr
         assert_eq!(fetches(), 1);
 
         let refreshed = marked(&env, 5);
-        |row: &ProviderRow, now: Timestamp| env.verifier.verify_jwt(row, &env.cfg, &old_key, now);
         assert_eq!(
             verify_with(&env, &refreshed, &old_key, at(11)).await,
             Err(JwtRejection::UnknownKid),
