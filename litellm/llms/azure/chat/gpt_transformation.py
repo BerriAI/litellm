@@ -276,8 +276,10 @@ class AzureOpenAIConfig(BaseConfig):
         headers: dict,
     ) -> dict:
         ordered_messages: Final = system_messages_first(messages) if litellm.openai_system_messages_first else messages
-        rendered_messages: Final = tool_reference_parts_as_text_in_tool_messages(ordered_messages)
-        azure_messages: Final = convert_to_azure_openai_messages(hoist_images_from_tool_messages(rendered_messages))
+        rendered_messages: Final = tool_reference_parts_as_text_in_tool_messages(
+            hoist_images_from_tool_messages(ordered_messages)
+        )
+        azure_messages: Final = convert_to_azure_openai_messages(rendered_messages)
         request_params: Final = MappingProxyType(
             {
                 key: value

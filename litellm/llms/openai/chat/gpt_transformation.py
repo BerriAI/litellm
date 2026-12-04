@@ -385,8 +385,9 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         self, messages: list[AllMessageValues], model: str, is_async: bool = False
     ) -> list[AllMessageValues] | Coroutine[object, object, list[AllMessageValues]]:
         """OpenAI no longer supports image_url as a string, so we need to convert it to a dict"""
-        rendered_messages: Final = tool_reference_parts_as_text_in_tool_messages(messages)
-        hoisted_messages: Final = hoist_images_from_tool_messages(rendered_messages)
+        hoisted_messages: Final = tool_reference_parts_as_text_in_tool_messages(
+            hoist_images_from_tool_messages(messages)
+        )
 
         async def _async_transform():
             for message in hoisted_messages:

@@ -16,6 +16,8 @@ import respx
 
 import litellm
 from litellm.litellm_core_utils.prompt_templates.factory import (
+    azure_text_pt,
+    custom_prompt,
     BEDROCK_DOCUMENT_PLACEHOLDER_TEXT,
     EMPTY_TEXT_PLACEHOLDER,
     BedrockConverseMessagesProcessor,
@@ -6356,17 +6358,39 @@ def test_convert_gemini_tool_call_result_answers_tool_reference_only_result():
     assert result == {"function_response": {"name": "ToolSearch", "response": {"content": "Loaded tool WebFetch."}}}
 
 
-def test_convert_gemini_tool_call_result_puts_each_loaded_tool_on_its_own_line():
-    result: Final = convert_to_gemini_tool_call_result(
-        message=ChatCompletionToolMessage(
-            role="tool",
-            tool_call_id="toolu_01",
-            content=[
+@pytest.mark.parametrize(
+    ("content", "sent_text"),
+    [
+        pytest.param(
+            [
                 {"type": "text", "text": "Found 2 tools."},
                 {"type": "tool_reference", "tool_name": "WebFetch"},
                 {"type": "tool_reference", "tool_name": "WebSearch"},
             ],
+            "Found 2 tools.\nLoaded tool WebFetch.\nLoaded tool WebSearch.",
+            id="text-then-references",
         ),
+        pytest.param(
+            [{"type": "tool_reference", "tool_name": "WebFetch"}, {"type": "text", "text": "after"}],
+            "Loaded tool WebFetch.\nafter",
+            id="reference-then-text",
+        ),
+        pytest.param(
+            [
+                {"type": "text", "text": "a"},
+                {"type": "text", "text": "b"},
+                {"type": "tool_reference", "tool_name": "WebFetch"},
+            ],
+            "ab\nLoaded tool WebFetch.",
+            id="split-text-then-reference",
+        ),
+    ],
+)
+def test_convert_gemini_tool_call_result_puts_each_loaded_tool_on_its_own_line(
+    content: list[object], sent_text: str
+):
+    result: Final = convert_to_gemini_tool_call_result(
+        message=cast(ChatCompletionToolMessage, {"role": "tool", "tool_call_id": "toolu_01", "content": content}),
         last_message_with_tool_calls={
             "role": "assistant",
             "tool_calls": [
@@ -6379,12 +6403,24 @@ def test_convert_gemini_tool_call_result_puts_each_loaded_tool_on_its_own_line()
         },
     )
 
-    assert result == {
-        "function_response": {
-            "name": "ToolSearch",
-            "response": {"content": "Found 2 tools.\nLoaded tool WebFetch.\nLoaded tool WebSearch."},
-        }
+    assert result == {"function_response": {"name": "ToolSearch", "response": {"content": sent_text}}}
+
+
+@pytest.mark.parametrize(
+    "render",
+    [
+        pytest.param(azure_text_pt, id="azure_text_pt"),
+        pytest.param(lambda messages: custom_prompt(role_dict={}, messages=messages), id="custom_prompt"),
+    ],
+)
+def test_a_text_prompt_names_each_loaded_tool_after_the_tool_result_text(render: Callable[[list], str]):
+    tool_search_result: Final = {
+        "role": "tool",
+        "tool_call_id": "call_1",
+        "content": [{"type": "text", "text": "Matches:"}, {"type": "tool_reference", "tool_name": "get_weather"}],
     }
+
+    assert render([tool_search_result]) == "Matches:\nLoaded tool get_weather."
 
 
 def test_convert_to_anthropic_tool_invoke_degrades_unpaired_server_tool_use():

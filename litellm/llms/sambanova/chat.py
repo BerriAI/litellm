@@ -124,8 +124,8 @@ class SambanovaConfig(OpenAIGPTConfig):
         SambaNova API doesn't support content as a list - only string content.
         This converts content lists like [{"type": "text", "text": "..."}] to strings.
         """
-        str_messages: Final = handle_messages_with_content_list_to_str_conversion(
-            tool_reference_parts_as_text_in_tool_messages(messages)
+        str_messages: Final = tool_reference_parts_as_text_in_tool_messages(
+            handle_messages_with_content_list_to_str_conversion(messages)
         )
 
         async def _async_transform():

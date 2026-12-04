@@ -198,19 +198,30 @@ class TestOllamaChatConfigResponseFormat:
         assert result["messages"][0]["content"] == ""
         assert result["messages"][0]["role"] == "user"
 
-    def test_transform_request_names_each_loaded_tool(self):
+    @pytest.mark.parametrize(
+        ("content", "sent_content"),
+        [
+            pytest.param(
+                [
+                    {"type": "tool_reference", "tool_name": "WebFetch"},
+                    {"type": "tool_reference", "tool_name": "WebSearch"},
+                ],
+                "Loaded tool WebFetch.\nLoaded tool WebSearch.",
+                id="references-only",
+            ),
+            pytest.param(
+                [
+                    {"type": "text", "text": "Matches:", "cache_control": {"type": "ephemeral"}},
+                    {"type": "tool_reference", "tool_name": "WebFetch"},
+                ],
+                "Matches:\nLoaded tool WebFetch.",
+                id="cached-text-then-reference",
+            ),
+        ],
+    )
+    def test_transform_request_names_each_loaded_tool(self, content, sent_content):
         messages: Final = cast(
-            list[AllMessageValues],
-            [
-                {
-                    "role": "tool",
-                    "tool_call_id": "call_1",
-                    "content": [
-                        {"type": "tool_reference", "tool_name": "WebFetch"},
-                        {"type": "tool_reference", "tool_name": "WebSearch"},
-                    ],
-                }
-            ],
+            list[AllMessageValues], [{"role": "tool", "tool_call_id": "call_1", "content": content}]
         )
 
         result: Final = OllamaChatConfig().transform_request(
@@ -221,9 +232,7 @@ class TestOllamaChatConfigResponseFormat:
             headers={},
         )
 
-        assert [message["content"] for message in result["messages"]] == [
-            "Loaded tool WebFetch.\nLoaded tool WebSearch."
-        ]
+        assert [message["content"] for message in result["messages"]] == [sent_content]
 
     def test_transform_request_image_extraction(self):
         """Test that images are properly extracted from messages in transform_request"""

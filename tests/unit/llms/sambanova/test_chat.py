@@ -110,7 +110,29 @@ class TestSambanovaContentListHandling:
         assert transformed_messages[2]["content"] == "I need your location."
         assert transformed_messages[3]["content"] == "I'm in San Francisco"
 
-    def test_tool_search_result_names_each_loaded_tool(self):
+    @pytest.mark.parametrize(
+        ("content", "sent_content"),
+        [
+            pytest.param(
+                [
+                    {"type": "tool_reference", "tool_name": "WebFetch"},
+                    {"type": "tool_reference", "tool_name": "WebSearch"},
+                ],
+                "Loaded tool WebFetch.\nLoaded tool WebSearch.",
+                id="references-only",
+            ),
+            pytest.param(
+                [
+                    {"type": "text", "text": "foo"},
+                    {"type": "text", "text": "bar"},
+                    {"type": "tool_reference", "tool_name": "WebFetch"},
+                ],
+                "foobar\nLoaded tool WebFetch.",
+                id="split-text-then-reference",
+            ),
+        ],
+    )
+    def test_tool_search_result_names_each_loaded_tool(self, content, sent_content):
         messages: Final = [
             {"role": "user", "content": "load the web tools"},
             {
@@ -120,14 +142,7 @@ class TestSambanovaContentListHandling:
                     {"id": "call_1", "type": "function", "function": {"name": "ToolSearch", "arguments": "{}"}}
                 ],
             },
-            {
-                "role": "tool",
-                "tool_call_id": "call_1",
-                "content": [
-                    {"type": "tool_reference", "tool_name": "WebFetch"},
-                    {"type": "tool_reference", "tool_name": "WebSearch"},
-                ],
-            },
+            {"role": "tool", "tool_call_id": "call_1", "content": content},
         ]
 
         transformed_messages: Final = SambanovaConfig().transform_messages(
@@ -137,7 +152,7 @@ class TestSambanovaContentListHandling:
         assert transformed_messages[2] == {
             "role": "tool",
             "tool_call_id": "call_1",
-            "content": "Loaded tool WebFetch.\nLoaded tool WebSearch.",
+            "content": sent_content,
         }
 
 

@@ -1247,25 +1247,60 @@ def test_update_messages_xlitellm_decode_does_not_override_mapping():
     assert updated[0]["content"][0]["file"]["file_id"] == "provider-explicit-id"
 
 
-def test_tool_reference_parts_become_text_after_the_text_parts_they_followed():
+_CACHED_TEXT: Final = {"type": "text", "text": "loaded", "cache_control": {"type": "ephemeral"}}
+
+
+@pytest.mark.parametrize(
+    ("content", "expected_content"),
+    [
+        pytest.param(
+            [
+                {"type": "text", "text": "WebFetch tool loaded successfully."},
+                {"type": "tool_reference", "tool_name": "WebFetch"},
+            ],
+            [
+                {"type": "text", "text": "WebFetch tool loaded successfully."},
+                {"type": "text", "text": "Loaded tool WebFetch."},
+            ],
+            id="text-then-reference",
+        ),
+        pytest.param(
+            [
+                {"type": "text", "text": "foo"},
+                {"type": "text", "text": "bar"},
+                {"type": "tool_reference", "tool_name": "get_weather"},
+            ],
+            [
+                {"type": "text", "text": "foo"},
+                {"type": "text", "text": "bar"},
+                {"type": "text", "text": "Loaded tool get_weather."},
+            ],
+            id="split-text-then-reference",
+        ),
+        pytest.param(
+            [{"type": "tool_reference", "tool_name": "WebFetch"}, _CACHED_TEXT],
+            [{"type": "text", "text": "Loaded tool WebFetch."}, _CACHED_TEXT],
+            id="reference-then-cached-text",
+        ),
+        pytest.param(
+            [{"type": "tool_reference", "tool_name": ""}, {"type": "text", "text": "1 tool found"}],
+            [{"type": "text", "text": "1 tool found"}],
+            id="nameless-reference-beside-text",
+        ),
+    ],
+)
+def test_a_tool_result_with_other_parts_keeps_its_list_with_each_reference_in_place(
+    content: list[object], expected_content: list[object]
+):
     from litellm.litellm_core_utils.prompt_templates.common_utils import (
         tool_reference_parts_as_text_in_tool_messages,
     )
 
-    messages = [
-        _assistant_tool_call_msg("call_1"),
-        _tool_msg(
-            [
-                {"type": "text", "text": "WebFetch tool loaded successfully."},
-                {"type": "tool_reference", "tool_name": "WebFetch"},
-            ]
-        ),
-    ]
+    messages: Final = [_assistant_tool_call_msg("call_1"), _tool_msg(content)]
 
-    result = tool_reference_parts_as_text_in_tool_messages(messages)
+    result: Final = tool_reference_parts_as_text_in_tool_messages(messages)
 
-    assert result[1]["content"] == "WebFetch tool loaded successfully.\nLoaded tool WebFetch."
-    assert result[1]["tool_call_id"] == "call_1"
+    assert result[1] == {"role": "tool", "tool_call_id": "call_1", "content": expected_content}
 
 
 def test_reference_only_tool_result_names_each_loaded_tool():
@@ -1290,26 +1325,6 @@ def test_reference_only_tool_result_names_each_loaded_tool():
         "tool_call_id": "call_1",
         "content": "Loaded tool WebFetch.\nLoaded tool WebSearch.",
     }
-
-
-def test_tool_reference_result_is_one_line_per_part_only_when_every_part_is_plain_text():
-    from litellm.litellm_core_utils.prompt_templates.common_utils import (
-        tool_reference_parts_as_text_in_tool_messages,
-    )
-
-    cached_text: Final = {"type": "text", "text": "loaded", "cache_control": {"type": "ephemeral"}}
-    messages: Final = [
-        _assistant_tool_call_msg("call_1", "call_2"),
-        _tool_msg([{"type": "tool_reference", "tool_name": "WebFetch"}, {"type": "text", "text": "loaded"}], "call_1"),
-        _tool_msg([{"type": "tool_reference", "tool_name": "WebFetch"}, cached_text], "call_2"),
-    ]
-
-    result: Final = tool_reference_parts_as_text_in_tool_messages(messages)
-
-    assert [message["content"] for message in result[1:]] == [
-        "Loaded tool WebFetch.\nloaded",
-        [{"type": "text", "text": "Loaded tool WebFetch."}, cached_text],
-    ]
 
 
 def test_nameless_tool_references_leave_an_empty_tool_result():
@@ -1346,6 +1361,24 @@ def test_nameless_tool_references_leave_an_empty_tool_result():
             ],
             "Loaded tool WebFetch.\nloaded",
             id="reference-then-cached-text",
+        ),
+        pytest.param(
+            [
+                {"type": "text", "text": "Matches:", "cache_control": {"type": "ephemeral"}},
+                {"type": "tool_reference", "tool_name": "get_weather"},
+            ],
+            "Matches:\nLoaded tool get_weather.",
+            id="cached-text-then-reference",
+        ),
+        pytest.param(
+            [
+                {"type": "tool_reference", "tool_name": "get_weather"},
+                {"type": "text", "text": "a"},
+                {"type": "text", "text": "b"},
+                {"type": "tool_reference", "tool_name": "get_forecast"},
+            ],
+            "Loaded tool get_weather.\nab\nLoaded tool get_forecast.",
+            id="references-around-split-text",
         ),
         pytest.param(
             [{"type": "tool_reference", "tool_name": ""}, {"type": "tool_reference"}],

@@ -80,6 +80,8 @@ from .common_utils import (
     salvage_concatenated_tool_arguments,
     schema_with_root_ref_resolved,
     schema_without_unreferenced_defs,
+    text_with_tool_reference_lines,
+    tool_reference_result_text,
     tool_reference_text,
 )
 from .image_handling import convert_url_to_base64
@@ -1688,6 +1690,14 @@ def _gemini_tool_result_video_blob(
     return BlobType(data=video["data"], mime_type=video["media_type"])
 
 
+def _gemini_tool_result_text(part: object) -> str | None:
+    match part:
+        case {"type": "text", "text": str() as text}:
+            return text
+        case _:
+            return None
+
+
 def convert_to_gemini_tool_call_result(
     message: ChatCompletionToolMessage | ChatCompletionFunctionMessage,
     last_message_with_tool_calls: dict | None,
@@ -1725,7 +1735,11 @@ def convert_to_gemini_tool_call_result(
         ]
     }
     """
-    content_str: str = ""
+    content_str: str = (
+        text_with_tool_reference_lines(tool_content, _gemini_tool_result_text)
+        if isinstance(tool_content := message.get("content"), list)
+        else ""
+    )
     media_parts: Final[list[FunctionResponsePartType]] = []  # mutable-ok: preserve tool result media order
 
     if "content" in message:
@@ -1748,11 +1762,9 @@ def convert_to_gemini_tool_call_result(
             content_list: Final = message["content"]
             for content in content_list:
                 content_type = content.get("type", "")
-                if content_type == "text":
-                    content_str += content.get("text", "")
-                elif (reference_text := tool_reference_text(content)) is not None:
-                    content_str += f"\n{reference_text}" if content_str else reference_text
-                elif content_type == "image":  # pyright: ignore[reportUnnecessaryComparison]  # loose runtime dict
+                if content_type == "text" or is_tool_reference_part(content):
+                    continue
+                if content_type == "image":  # pyright: ignore[reportUnnecessaryComparison]  # loose runtime dict
                     if (image_part := _gemini_anthropic_tool_image_part(content.get("source"))) is not None:
                         media_parts.append(image_part)
                 elif content_type in ("input_image", "image_url"):
@@ -3850,6 +3862,12 @@ def azure_text_pt(messages: list):
     for message in messages:
         if isinstance(message["content"], str):
             prompt += message["content"]
+        elif (
+            reference_text := tool_reference_result_text(
+                cast("Mapping[str, object]", message)  # cast-ok: azure_text_pt takes untyped chat message dicts
+            )
+        ) is not None:
+            prompt += reference_text
         elif isinstance(message["content"], list):
             # see https://docs.litellm.ai/docs/providers/openai#openai-vision-models
             for element in message["content"]:
@@ -6134,6 +6152,12 @@ def custom_prompt(
         )
         if isinstance(message["content"], str):
             prompt += pre_message_str + message["content"] + post_message_str
+        elif (
+            reference_text := tool_reference_result_text(
+                cast("Mapping[str, object]", message)  # cast-ok: custom_prompt takes untyped chat message dicts
+            )
+        ) is not None:
+            prompt += pre_message_str + reference_text + post_message_str
         elif isinstance(message["content"], list):
             text_str = ""
             for content in message["content"]:
