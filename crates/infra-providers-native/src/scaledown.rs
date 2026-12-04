@@ -299,7 +299,7 @@ fn nullable_branch<'a>(schema: &View<'a>) -> Result<Option<View<'a>>, UpstreamEr
     };
     if ["properties", "items", "$ref", "type"]
         .iter()
-        .any(|key| schema.contains_key(key))
+        .any(|key| schema.contains_key(*key))
         || (schema.contains_key("anyOf") && schema.contains_key("oneOf"))
     {
         return Err(bad("schema_nullable_branch_beside_sibling_definitions"));
@@ -393,7 +393,7 @@ fn deref<'a>(
         };
         if ["properties", "items", "type"]
             .iter()
-            .any(|key| current.contains_key(key))
+            .any(|key| current.contains_key(*key))
         {
             return Err(bad("schema_ref_beside_sibling_definitions"));
         }
