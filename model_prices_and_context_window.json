@@ -4435,8 +4435,8 @@
         "prompt_cache_min_tokens": 1024
     },
     "azure_ai/claude-sonnet-4-5": {
-        "deprecation_date": "2026-11-30",
-        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/concepts/model-lifecycle-retirement",
+        "deprecation_date": "2026-12-01",
+        "deprecation_source": "https://management.azure.com/subscriptions/{subscriptionId}/providers/Microsoft.CognitiveServices/locations/eastus/models?api-version=2024-10-01",
         "successor_model": "azure_ai/claude-sonnet-5-5",
         "cache_creation_input_token_cost": 3.75e-06,
         "cache_creation_input_token_cost_above_1hr": 6e-06,
@@ -14367,8 +14367,8 @@
         "source": "https://azure.microsoft.com/en-us/pricing/details/ai-foundry-models/mistral/"
     },
     "azure_ai/Cohere-parse-v5": {
-        "deprecation_date": "2026-12-15",
-        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/concepts/model-lifecycle-retirement",
+        "deprecation_date": "2027-01-15",
+        "deprecation_source": "https://management.azure.com/subscriptions/{subscriptionId}/providers/Microsoft.CognitiveServices/locations/eastus/models?api-version=2024-10-01",
         "litellm_provider": "azure_ai",
         "mode": "ocr",
         "ocr_cost_per_page": 0.0015,
@@ -14378,9 +14378,9 @@
         ]
     },
     "azure_ai/cohere-command-a": {
-        "deprecation_date": "2027-02-15",
-        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/concepts/model-lifecycle-retirement",
-        "successor_model": "coherelabs-command-a-plus-05-2026-fp81",
+        "deprecation_date": "2027-02-16",
+        "deprecation_source": "https://management.azure.com/subscriptions/{subscriptionId}/providers/Microsoft.CognitiveServices/locations/eastus/models?api-version=2024-10-01",
+        "successor_model": "coherelabs-command-a-plus-05-2026-fp8",
         "input_cost_per_token": 2.5e-06,
         "litellm_provider": "azure_ai",
         "max_input_tokens": 131072,
@@ -14551,8 +14551,8 @@
     "azure_ai/DeepSeek-V4-Flash-0731": {
         "cache_read_input_token_cost": 1.4e-08,
         "successor_model": "azure_ai/deepseek-v4.1-flash-1017",
-        "deprecation_date": "2026-12-03",
-        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/concepts/model-lifecycle-retirement",
+        "deprecation_date": "2027-03-06",
+        "deprecation_source": "https://management.azure.com/subscriptions/{subscriptionId}/providers/Microsoft.CognitiveServices/locations/eastus/models?api-version=2024-10-01",
         "input_cost_per_token": 4.4e-07,
         "litellm_provider": "azure_ai",
         "max_input_tokens": 1000000,
@@ -14718,6 +14718,48 @@
         "supports_tool_choice": true,
         "supports_web_search": true
     },
+    "azure_ai/eu/grok-4-1-fast-non-reasoning": {
+        "successor_model": "azure_ai/grok-4.7",
+        "deprecation_date": "2027-05-19",
+        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/concepts/model-lifecycle-retirement",
+        "input_cost_per_token": 2.2e-07,
+        "output_cost_per_token": 5.5e-07,
+        "litellm_provider": "azure_ai",
+        "token_count_framing": 161,
+        "token_count_tool_framing": 314,
+        "token_count_responses_framing": 167,
+        "token_count_responses_tool_framing": 183,
+        "max_input_tokens": 128000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "source": "https://prices.azure.com/api/retail/prices?$filter=productName%20eq%20'Azure%20Grok%20Models'%20and%20armRegionName%20eq%20'eastus2'",
+        "supports_function_calling": true,
+        "supports_pdf_input": false,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_web_search": true
+    },
+    "azure_ai/us/grok-4-1-fast-non-reasoning": {
+        "successor_model": "azure_ai/grok-4.7",
+        "deprecation_date": "2027-05-19",
+        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/concepts/model-lifecycle-retirement",
+        "input_cost_per_token": 2.2e-07,
+        "output_cost_per_token": 5.5e-07,
+        "litellm_provider": "azure_ai",
+        "token_count_framing": 161,
+        "token_count_tool_framing": 314,
+        "token_count_responses_framing": 167,
+        "token_count_responses_tool_framing": 183,
+        "max_input_tokens": 128000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "source": "https://prices.azure.com/api/retail/prices?$filter=productName%20eq%20'Azure%20Grok%20Models'%20and%20armRegionName%20eq%20'eastus2'",
+        "supports_function_calling": true,
+        "supports_pdf_input": false,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_web_search": true
+    },
     "azure_ai/grok-4-1-fast-reasoning": {
         "successor_model": "azure_ai/grok-4.7",
         "deprecation_date": "2027-05-19",
@@ -14733,6 +14775,50 @@
         "max_output_tokens": 128000,
         "mode": "chat",
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supports_function_calling": true,
+        "supports_pdf_input": false,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_web_search": true
+    },
+    "azure_ai/eu/grok-4-1-fast-reasoning": {
+        "successor_model": "azure_ai/grok-4.7",
+        "deprecation_date": "2027-05-19",
+        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/concepts/model-lifecycle-retirement",
+        "input_cost_per_token": 2.2e-07,
+        "output_cost_per_token": 5.5e-07,
+        "litellm_provider": "azure_ai",
+        "token_count_framing": 149,
+        "token_count_tool_framing": 302,
+        "token_count_responses_framing": 145,
+        "token_count_responses_tool_framing": 100,
+        "max_input_tokens": 128000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "source": "https://prices.azure.com/api/retail/prices?$filter=productName%20eq%20'Azure%20Grok%20Models'%20and%20armRegionName%20eq%20'eastus2'",
+        "supports_function_calling": true,
+        "supports_pdf_input": false,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_web_search": true
+    },
+    "azure_ai/us/grok-4-1-fast-reasoning": {
+        "successor_model": "azure_ai/grok-4.7",
+        "deprecation_date": "2027-05-19",
+        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/concepts/model-lifecycle-retirement",
+        "input_cost_per_token": 2.2e-07,
+        "output_cost_per_token": 5.5e-07,
+        "litellm_provider": "azure_ai",
+        "token_count_framing": 149,
+        "token_count_tool_framing": 302,
+        "token_count_responses_framing": 145,
+        "token_count_responses_tool_framing": 100,
+        "max_input_tokens": 128000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "source": "https://prices.azure.com/api/retail/prices?$filter=productName%20eq%20'Azure%20Grok%20Models'%20and%20armRegionName%20eq%20'eastus2'",
         "supports_function_calling": true,
         "supports_pdf_input": false,
         "supports_reasoning": true,
@@ -29620,6 +29706,78 @@
             "comment": "image-to-3D, returns a GLB mesh; priced by the request's resolution field (default 1024); served through the /fal_ai pass-through route"
         }
     },
+    "fal_ai/fal-ai/hunyuan3d-v3/text-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "text-to-3D, returns a mesh; fal bills $0.02 per unit and reports the unit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.02,
+        "source": "https://fal.ai/models/fal-ai/hunyuan3d-v3/text-to-3d"
+    },
+    "fal_ai/fal-ai/hunyuan3d-v3/image-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "image-to-3D, returns a mesh; fal bills $0.02 per unit and reports the unit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.02,
+        "source": "https://fal.ai/models/fal-ai/hunyuan3d-v3/image-to-3d"
+    },
+    "fal_ai/meshy/v7.1/text-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "text-to-3D, returns a mesh; fal bills $0.8 per generation and reports the generation count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.8,
+        "source": "https://fal.ai/models/meshy/v7.1/text-to-3d"
+    },
+    "fal_ai/meshy/v7.1/image-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "image-to-3D, returns a mesh; fal bills $0.8 per generation and reports the generation count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.8,
+        "source": "https://fal.ai/models/meshy/v7.1/image-to-3d"
+    },
+    "fal_ai/meshy/v7.1/multi-image-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "multi-image-to-3D, returns a mesh; fal bills $0.8 per generation and reports the generation count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.8,
+        "source": "https://fal.ai/models/meshy/v7.1/multi-image-to-3d"
+    },
+    "fal_ai/tripo3d/h3.1/text-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "text-to-3D, returns a mesh; fal bills $0.01 per credit and reports the credit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.01,
+        "source": "https://fal.ai/models/tripo3d/h3.1/text-to-3d"
+    },
+    "fal_ai/tripo3d/h3.1/image-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "image-to-3D, returns a mesh; fal bills $0.01 per credit and reports the credit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.01,
+        "source": "https://fal.ai/models/tripo3d/h3.1/image-to-3d"
+    },
+    "fal_ai/tripo3d/h3.1/multiview-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "multiview-to-3D, returns a mesh; fal bills $0.01 per credit and reports the credit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.01,
+        "source": "https://fal.ai/models/tripo3d/h3.1/multiview-to-3d"
+    },
     "fal_ai/fal-ai/flux-lora-depth": {
         "litellm_provider": "fal_ai",
         "metadata": {"notes":"fal bills fal-ai/flux-lora-depth at $0.035 per megapixel, rounding each image up to the nearest megapixel. The per-pixel rate is used when Fal reports the output size, and the flat per-image price prices the default 1 MP output like the sibling flux entries"},
@@ -35872,6 +36030,8 @@
     },
     "github_copilot/mai-code-1.1-flash": {
         "cache_read_input_token_cost": 2e-08,
+        "deprecation_date": "2026-12-18",
+        "deprecation_source": "https://github.blog/changelog/2026-11-17-upcoming-deprecation-of-mai-code-1-1-flash-in-december",
         "input_cost_per_token": 2e-07,
         "litellm_provider": "github_copilot",
         "max_input_tokens": 128000,
@@ -35879,6 +36039,7 @@
         "mode": "responses",
         "output_cost_per_token": 1.2e-06,
         "source": "https://raw.githubusercontent.com/github/docs/main/data/tables/copilot/models-and-pricing.yml",
+        "successor_model": "github_copilot/mai-code-2-flash",
         "supported_endpoints": [
             "/v1/responses"
         ],
@@ -36025,11 +36186,14 @@
         "supports_xhigh_reasoning_effort": true
     },
     "chatgpt/gpt-5.6-sol": {
+        "deprecation_date": "2026-12-23",
+        "deprecation_source": "https://learn.chatgpt.com/docs/models",
         "litellm_provider": "chatgpt",
         "source": "https://platform.openai.com/docs/models/gpt-5.6-sol",
         "max_input_tokens": 922000,
         "max_output_tokens": 128000,
         "mode": "responses",
+        "successor_model": "chatgpt/gpt-6.2-sol",
         "supported_endpoints": [
             "/v1/chat/completions",
             "/v1/responses"
@@ -36045,11 +36209,14 @@
         "supports_xhigh_reasoning_effort": true
     },
     "chatgpt/gpt-5.6-terra": {
+        "deprecation_date": "2026-12-23",
+        "deprecation_source": "https://learn.chatgpt.com/docs/models",
         "litellm_provider": "chatgpt",
         "source": "https://platform.openai.com/docs/models/gpt-5.6-terra",
         "max_input_tokens": 922000,
         "max_output_tokens": 128000,
         "mode": "responses",
+        "successor_model": "chatgpt/gpt-6.1-terra",
         "supported_endpoints": [
             "/v1/chat/completions",
             "/v1/responses"
@@ -46106,6 +46273,9 @@
         "supports_vision": true
     },
     "mistral/mistral-medium-2604": {
+        "successor_model": "mistral/mistral-large-4",
+        "deprecation_source": "https://docs.mistral.ai/getting-started/models/models_overview",
+        "deprecation_date": "2027-04-30",
         "cache_read_input_token_cost": 1.5e-07,
         "input_cost_per_token": 1.5e-06,
         "litellm_provider": "mistral",
@@ -51762,6 +51932,21 @@
         "supports_response_schema": true,
         "supports_vision": false
     },
+    "scx-ai/GLM-5.4": {
+        "cache_read_input_token_cost": 2.6e-07,
+        "input_cost_per_token": 1.4e-06,
+        "litellm_provider": "scx-ai",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 4.4e-06,
+        "source": "https://scx.ai/models/glm-5-4",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
     "scx-ai/Kimi-K3": {
         "cache_read_input_token_cost": 2.8e-07,
         "input_cost_per_token": 2.83e-06,
@@ -51774,7 +51959,6 @@
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
-        "supports_response_schema": true,
         "supports_vision": false
     },
     "scx-ai/GLM-5.2": {
@@ -51805,7 +51989,6 @@
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
-        "supports_response_schema": true,
         "supports_tool_choice": true,
         "supports_vision": true
     },
@@ -73513,6 +73696,9 @@
         "supports_reasoning": true
     },
     "mistral/mistral-medium-3.5": {
+        "successor_model": "mistral/mistral-large-4",
+        "deprecation_source": "https://docs.mistral.ai/getting-started/models/models_overview",
+        "deprecation_date": "2027-04-30",
         "cache_read_input_token_cost": 1.5e-07,
         "input_cost_per_token": 1.5e-06,
         "litellm_provider": "mistral",
@@ -73701,6 +73887,9 @@
         "supports_audio_input": true
     },
     "mistral/voxtral-mini-realtime-2602": {
+        "successor_model": "mistral/voxtral-mini-transcribe-realtime-3-0",
+        "deprecation_source": "https://docs.mistral.ai/getting-started/models/models_overview",
+        "deprecation_date": "2027-04-30",
         "input_cost_per_second": 0.0001,
         "litellm_provider": "mistral",
         "mode": "audio_transcription",
@@ -74373,6 +74562,39 @@
         "output_cost_per_second": 0.0,
         "source": "https://elevenlabs.io/pricing/api"
     },
+    "elevenlabs/scribe_v3_live": {
+        "input_cost_per_second": 6.1111e-05,
+        "litellm_provider": "elevenlabs",
+        "metadata": {
+            "calculation": "$0.22/hour = $0.003667/minute = $0.000061111 per second",
+            "original_pricing_per_hour": 0.22
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://elevenlabs.io/pricing/api",
+        "supported_endpoints": [
+            "/v1/realtime"
+        ],
+        "supported_modalities": [
+            "audio"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_audio_input": true
+    },
+    "elevenlabs/scribe_v3_live/keyterms": {
+        "input_cost_per_second": 1.3889e-05,
+        "litellm_provider": "elevenlabs",
+        "metadata": {
+            "calculation": "$0.05/hour = $0.000013889 per second",
+            "note": "Keyterm prompting add-on for Scribe v3 Live, billed on top of the base rate",
+            "original_pricing_per_hour": 0.05
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://elevenlabs.io/pricing/api"
+    },
     "scaleway/glm-5.2": {
         "deprecation_source": "https://www.scaleway.com/en/docs/generative-apis/reference-content/supported-models/",
         "successor_model": "zai/glm-5.3",
@@ -74578,7 +74800,7 @@
     "azure_ai/Cohere-command-a-plus-05-2026": {
         "deprecation_date": "2026-10-16",
         "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/concepts/model-lifecycle-retirement",
-        "successor_model": "coherelabs-command-a-plus-05-2026-fp81",
+        "successor_model": "coherelabs-command-a-plus-05-2026-fp8",
         "input_cost_per_token": 8e-07,
         "litellm_provider": "azure_ai",
         "max_input_tokens": 128000,
@@ -77068,14 +77290,14 @@
     "azure/us-gov/text-embedding-3-large": {
         "input_cost_per_token": 1.63e-07,
         "litellm_provider": "azure",
-        "max_input_tokens": 8191,
+        "max_input_tokens": 8192,
         "mode": "embedding",
         "output_cost_per_token": 0.0
     },
     "azure/us-gov/text-embedding-3-small": {
         "input_cost_per_token": 2.5e-08,
         "litellm_provider": "azure",
-        "max_input_tokens": 8191,
+        "max_input_tokens": 8192,
         "mode": "embedding",
         "output_cost_per_token": 0.0
     },
@@ -77422,9 +77644,9 @@
         "litellm_provider": "perplexity",
         "mode": "responses",
         "supports_function_calling": true,
-        "input_cost_per_token": 2e-06,
-        "output_cost_per_token": 1e-05,
-        "cache_read_input_token_cost": 1e-07,
+        "input_cost_per_token": 4e-06,
+        "output_cost_per_token": 2e-05,
+        "cache_read_input_token_cost": 2e-07,
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/google/gemini-4-hydrogen": {
@@ -77442,9 +77664,9 @@
         "litellm_provider": "perplexity",
         "mode": "responses",
         "supports_function_calling": true,
-        "input_cost_per_token": 2e-06,
-        "output_cost_per_token": 1e-05,
-        "cache_read_input_token_cost": 1e-07,
+        "input_cost_per_token": 4e-06,
+        "output_cost_per_token": 2e-05,
+        "cache_read_input_token_cost": 2e-07,
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/google/gemini-3.6-flash": {
@@ -80858,7 +81080,8 @@
         "max_input_tokens": 65536,
         "mode": "evaluation",
         "output_cost_per_token": 0.0,
-        "source": "https://docs.typesafe.ai/models"
+        "source": "https://docs.typesafe.ai/models",
+        "supports_vision": true
     },
     "typesafe/jev-1.14.0": {
         "input_cost_per_token": 4.2e-08,
@@ -80867,7 +81090,8 @@
         "mode": "evaluation",
         "output_cost_per_token": 0.0,
         "source": "https://docs.typesafe.ai/models",
-        "supports_box_questions": true
+        "supports_box_questions": true,
+        "supports_vision": true
     },
     "typesafe/jev-latest": {
         "input_cost_per_token": 4.2e-08,
@@ -80876,7 +81100,8 @@
         "mode": "evaluation",
         "output_cost_per_token": 0.0,
         "source": "https://docs.typesafe.ai/models",
-        "supports_box_questions": true
+        "supports_box_questions": true,
+        "supports_vision": true
     },
     "typesafe/jev-preview": {
         "input_cost_per_token": 4.2e-08,
@@ -80885,7 +81110,8 @@
         "mode": "evaluation",
         "output_cost_per_token": 0.0,
         "source": "https://docs.typesafe.ai/models",
-        "supports_box_questions": true
+        "supports_box_questions": true,
+        "supports_vision": true
     },
     "eu_jev/eu-jeff-1.0.0": {
         "input_cost_per_token": 4.15e-08,
@@ -80916,7 +81142,7 @@
         "max_input_tokens": 1049000,
         "max_output_tokens": 1048576,
         "mode": "chat",
-        "output_cost_per_token": 6.5e-07,
+        "output_cost_per_token": 5.9e-07,
         "source": "https://www.coreweave.com/products/coreweave-forge/serverless-inference",
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -86389,7 +86615,8 @@
     },
     "azure_ai/Cohere-Embed-V5-Fast": {
         "successor_model": "azure_ai/embed-v-4-0",
-        "deprecation_date": "2027-01-23",
+        "deprecation_date": "2027-08-10",
+        "deprecation_source": "https://management.azure.com/subscriptions/{subscriptionId}/providers/Microsoft.CognitiveServices/locations/eastus/models?api-version=2024-10-01",
         "input_cost_per_image_token": 4e-07,
         "input_cost_per_token": 8e-08,
         "litellm_provider": "azure_ai",
@@ -86409,7 +86636,8 @@
     },
     "azure_ai/Cohere-Embed-V5-Pro": {
         "successor_model": "azure_ai/embed-v-4-0",
-        "deprecation_date": "2027-01-23",
+        "deprecation_date": "2027-08-10",
+        "deprecation_source": "https://management.azure.com/subscriptions/{subscriptionId}/providers/Microsoft.CognitiveServices/locations/eastus/models?api-version=2024-10-01",
         "input_cost_per_image_token": 4e-07,
         "input_cost_per_token": 1.2e-07,
         "litellm_provider": "azure_ai",
@@ -86911,7 +87139,7 @@
         "input_cost_per_token": 3e-07,
         "litellm_provider": "vertex_ai-deepseek_models",
         "max_input_tokens": 1048576,
-        "max_output_tokens": 1048576,
+        "max_output_tokens": 393216,
         "mode": "chat",
         "output_cost_per_token": 1.2e-06,
         "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
@@ -129145,7 +129373,7 @@
         "input_cost_per_token": 3e-07,
         "litellm_provider": "vertex_ai-deepseek_models",
         "max_input_tokens": 1048576,
-        "max_output_tokens": 1048576,
+        "max_output_tokens": 393216,
         "mode": "chat",
         "output_cost_per_token": 1.2e-06,
         "source": "https://cloud.google.com/model-garden/partner-models/pricing",
@@ -129238,6 +129466,62 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "fal_ai/blackforestlabs/flux-3.1/text-to-image": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"notes":"per output image by the request's resolution field; output_cost_per_image is the default 1k rate; aspect ratio does not change the price"},
+        "mode": "image_generation",
+        "output_cost_per_image": 0.03,
+        "output_cost_per_image_1K": 0.03,
+        "output_cost_per_image_2K": 0.06,
+        "output_cost_per_image_4K": 0.28,
+        "source": "https://fal.ai/models/blackforestlabs/flux-3.1/text-to-image",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "fal_ai/blackforestlabs/flux-3.1/edit-image": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"notes":"per output image by the request's resolution field; output_cost_per_image is the default 1k rate; aspect ratio and the number of reference images (up to 10) do not change the price"},
+        "mode": "image_generation",
+        "output_cost_per_image": 0.03,
+        "output_cost_per_image_1K": 0.03,
+        "output_cost_per_image_2K": 0.06,
+        "output_cost_per_image_4K": 0.28,
+        "source": "https://fal.ai/models/blackforestlabs/flux-3.1/edit-image",
+        "supported_endpoints": [
+            "/v1/images/edits",
+            "/v1/images/generations"
+        ],
+        "supports_vision": true
+    },
+    "fal_ai/blackforestlabs/flux-3.1/fast/text-to-image": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"notes":"per output image by the request's resolution field; output_cost_per_image is the default 1k rate; aspect ratio does not change the price"},
+        "mode": "image_generation",
+        "output_cost_per_image": 0.015,
+        "output_cost_per_image_1K": 0.015,
+        "output_cost_per_image_2K": 0.04,
+        "output_cost_per_image_4K": 0.11,
+        "source": "https://fal.ai/models/blackforestlabs/flux-3.1/fast/text-to-image",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "fal_ai/blackforestlabs/flux-3.1/fast/edit-image": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"notes":"per output image by the request's resolution field; output_cost_per_image is the default 1k rate; aspect ratio and the number of reference images (up to 10) do not change the price"},
+        "mode": "image_generation",
+        "output_cost_per_image": 0.015,
+        "output_cost_per_image_1K": 0.015,
+        "output_cost_per_image_2K": 0.04,
+        "output_cost_per_image_4K": 0.11,
+        "source": "https://fal.ai/models/blackforestlabs/flux-3.1/fast/edit-image",
+        "supported_endpoints": [
+            "/v1/images/edits",
+            "/v1/images/generations"
+        ],
         "supports_vision": true
     }
 }

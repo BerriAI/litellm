@@ -561,6 +561,11 @@ class BaseEmailLogger(CustomLogger):
                         "Skipping team soft budget email alert: no alert_emails configured",
                     )
                     return
+            elif user_info.event_group in (Litellm_EntityType.TAG, Litellm_EntityType.MODEL_ACCESS_GROUP):
+                verbose_proxy_logger.debug(
+                    "Skipping soft budget email alert: a tag or model access group has no recipient",
+                )
+                return
             else:
                 # For non-team alerts, require either max_budget or soft_budget
                 if user_info.max_budget is None and user_info.soft_budget is None:
