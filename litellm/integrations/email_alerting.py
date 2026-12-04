@@ -87,7 +87,7 @@ def render_budget_email(webhook_event: WebhookEvent) -> tuple[str, str]:
     email_logo_url: Final = LITELLM_LOGO_URL if configured_logo is None else configured_logo
     email_support_contact: Final = LITELLM_SUPPORT_CONTACT if configured_support is None else configured_support
     max_budget: Final = webhook_event.max_budget
-    if webhook_event.event == "budget_crossed" and webhook_event.event_group == Litellm_EntityType.TEAM:
+    if webhook_event.event_group == Litellm_EntityType.TEAM:
         team_alias: Final = webhook_event.team_alias
         return (
             f"LiteLLM {webhook_event.event_message} for Team {team_alias}",
