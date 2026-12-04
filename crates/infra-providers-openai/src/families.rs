@@ -34,11 +34,13 @@ use litellm_ports::provider::{
     VideoProvider,
 };
 use litellm_ports::session::{RealtimeProvider, SocketDialer};
+use litellm_util::secret::SecretValue;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use url::Url;
 
 const AZURE_PREFIX: [&str; 2] = ["openai", "v1"];
+const PG_VECTOR_PREFIX: [&str; 1] = ["v1"];
 const API_VERSION_PARAM: &str = "api_version";
 const API_VERSION_QUERY: &str = "api-version";
 const JSON: &str = "application/json";
@@ -49,11 +51,14 @@ const ASSISTANTS_BETA: &str = "assistants=v2";
 /// Statuses OpenAI rejects before any work is done, so a request answered with one is not billed.
 const PROVEN_ZERO: [u16; 7] = [400, 401, 403, 404, 409, 422, 429];
 
-/// Which wire an adapter speaks.
+/// Which wire an adapter speaks. `PgVector` is the OpenAI vector store wire of the pgvector sidecar
+/// (`https://github.com/BerriAI/litellm-pgvector`): the deployment names the sidecar root, the
+/// routes sit below `/v1`, and the sidecar takes a Bearer key. It serves no family but vector stores.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Flavor {
     OpenAi,
     Azure,
+    PgVector,
 }
 
 impl Flavor {
@@ -61,6 +66,7 @@ impl Flavor {
         match self {
             Flavor::OpenAi => crate::OPENAI_ID,
             Flavor::Azure => crate::AZURE_ID,
+            Flavor::PgVector => crate::PG_VECTOR_ID,
         }
     }
 }
@@ -91,10 +97,27 @@ impl OpenAiFamilies {
         format!("litellm-{}", self.deps.ids.ulid())
     }
 
-    /// Every family this adapter serves. Chat, messages, responses, completions and embeddings
-    /// are not served here: a call of those on a deployment of this provider is not routable.
+    /// Every family this adapter serves (vector stores only for `PgVector`). Chat, messages,
+    /// responses, completions and embeddings are not served here: a call of those on a deployment
+    /// of this provider is not routable.
     pub fn ports(self) -> ProviderPorts {
         let adapter = Arc::new(self);
+        if adapter.flavor == Flavor::PgVector {
+            return ProviderPorts {
+                chat: None,
+                messages: None,
+                responses: None,
+                completions: None,
+                embeddings: None,
+                count_tokens: None,
+                models: None,
+                families: FamilyPorts {
+                    vector_stores: Some(Arc::clone(&adapter) as Arc<dyn VectorStoresProvider>),
+                    ..FamilyPorts::default()
+                },
+                bound: adapter,
+            };
+        }
         ProviderPorts {
             chat: None,
             messages: None,
@@ -130,18 +153,20 @@ impl Provider for OpenAiFamilies {
     }
 
     fn capabilities(&self, _: &DeploymentView<'_>) -> Capabilities {
-        let native: ProtocolSet = [
-            Protocol::ImageGeneration,
-            Protocol::ImageEdit,
-            Protocol::ImageVariation,
-            Protocol::Transcription,
-            Protocol::Translation,
-            Protocol::Speech,
-            Protocol::Moderations,
-            Protocol::Decisions,
-        ]
-        .into_iter()
-        .collect();
+        let served: &[Protocol] = match self.flavor {
+            Flavor::PgVector => &[],
+            Flavor::OpenAi | Flavor::Azure => &[
+                Protocol::ImageGeneration,
+                Protocol::ImageEdit,
+                Protocol::ImageVariation,
+                Protocol::Transcription,
+                Protocol::Translation,
+                Protocol::Speech,
+                Protocol::Moderations,
+                Protocol::Decisions,
+            ],
+        };
+        let native: ProtocolSet = served.iter().copied().collect();
         let usage_source: BTreeMap<Protocol, UsageSource> = native
             .iter()
             .map(|protocol| (protocol, UsageSource::Upstream))
@@ -157,8 +182,23 @@ impl Provider for OpenAiFamilies {
         }
     }
 
+    /// OpenAI's own statuses; the sidecar documents none.
     fn proven_zero_statuses(&self, _: &DeploymentView<'_>) -> BTreeSet<u16> {
-        PROVEN_ZERO.into_iter().collect()
+        match self.flavor {
+            Flavor::PgVector => BTreeSet::new(),
+            Flavor::OpenAi | Flavor::Azure => PROVEN_ZERO.into_iter().collect(),
+        }
+    }
+
+    /// The sidecar takes the key as a Bearer token; OpenAI and Azure take theirs from their specs.
+    fn credentials_for(&self, key: &SecretValue) -> Option<ResolvedCredentials> {
+        match self.flavor {
+            Flavor::PgVector => Some(ResolvedCredentials::Header {
+                name: AUTHORIZATION,
+                value: SecretValue::new(format!("Bearer {}", key.expose())),
+            }),
+            Flavor::OpenAi | Flavor::Azure => None,
+        }
     }
 }
 
@@ -293,8 +333,10 @@ impl OpenAiFamilies {
                 .path_segments_mut()
                 .map_err(|()| refused(UpstreamErrorClass::Server))?;
             path.pop_if_empty();
-            if self.flavor == Flavor::Azure {
-                path.extend(AZURE_PREFIX);
+            match self.flavor {
+                Flavor::Azure => path.extend(AZURE_PREFIX),
+                Flavor::PgVector => path.extend(PG_VECTOR_PREFIX),
+                Flavor::OpenAi => {}
             }
         }
         Ok(url)
