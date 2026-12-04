@@ -27,11 +27,12 @@ use litellm_ports::provider::{
     DeploymentView, ResolvedCredentials, UpstreamError, upstream_model_of,
 };
 use litellm_ports::session::{
-    ClientFrameBytes, RealtimeProvider, SessionOpen, UpstreamEvent, UpstreamSession,
+    ClientFrameBytes, RealtimeProvider, SessionOpen, UPSTREAM_QUEUE_FRAMES, UpstreamEvent,
+    UpstreamSession,
 };
 use litellm_protocol::realtime::ServerEvent;
 use serde_json::{Map, Value, json};
-use tokio::sync::mpsc::{self, UnboundedSender};
+use tokio::sync::mpsc::{self, Sender};
 
 use crate::bidi::BidiTarget;
 use crate::transport::{Host, endpoint_allowed, region_of};
@@ -58,6 +59,8 @@ const TRIGGER_PCM: &[u8] = include_bytes!("nova_sonic_trigger.pcm");
 const TRIGGER_RATE: u64 = 16_000;
 const TRIGGER_CHUNK: usize = 1024;
 const TRIGGER_BYTES_PER_SECOND: usize = 32_000;
+/// OpenAI's code for a `response.create` sent while a response is in progress.
+const ACTIVE_RESPONSE: &str = "conversation_already_has_active_response";
 
 pub(crate) fn serves(model: &str) -> bool {
     let bare = |name: &str| MODEL_PREFIXES.iter().any(|prefix| name.starts_with(prefix));
@@ -141,6 +144,9 @@ pub(crate) struct NovaSession {
     prompt_started: bool,
     audio_content: Option<(String, u64)>,
     client_audio_streamed: bool,
+    /// A `response.create` was accepted and its response has not ended: the trigger audio goes
+    /// upstream at most once per response.
+    response_requested: bool,
     // Server direction.
     response_id: Option<String>,
     conversation_id: Option<String>,
@@ -209,6 +215,7 @@ impl NovaSession {
             prompt_started: false,
             audio_content: None,
             client_audio_streamed: false,
+            response_requested: false,
             response_id: None,
             conversation_id: None,
             item_id: None,
@@ -509,9 +516,15 @@ impl NovaSession {
                 }
             }
             "response.create" => {
+                if self.response_requested || self.response_id.is_some() {
+                    let message = "a response is in progress; wait for response.done".to_owned();
+                    step.local.push(self.error(event_id, ACTIVE_RESPONSE, message, "type"));
+                    return step;
+                }
                 self.start_prompt(&mut step.upstream);
                 if !self.client_audio_streamed {
                     self.trigger(&mut step.upstream);
+                    self.response_requested = true;
                 }
             }
             other => tracing::debug!(event = other, "nova_sonic_client_event_dropped"),
@@ -578,6 +591,7 @@ impl NovaSession {
     }
 
     fn done(&mut self, out: &mut Vec<Value>) {
+        self.response_requested = false;
         let Some(id) = self.response_id.take() else {
             return;
         };
@@ -846,12 +860,26 @@ fn server_event(value: &Value) -> Result<UpstreamEvent, UpstreamError> {
         .map_err(|_| malformed())
 }
 
-fn send_all(tx: &UnboundedSender<Bytes>, events: Vec<Value>) -> Result<(), UpstreamError> {
+/// Sends `events` upstream in order, waiting while the bounded queue is full.
+async fn send_all(tx: &Sender<Bytes>, events: Vec<Value>) -> Result<(), UpstreamError> {
     for event in events {
         tx.send(Bytes::from(event.to_string()))
+            .await
             .map_err(|_| crate::sent_failure(UpstreamErrorClass::Connection))?;
     }
     Ok(())
+}
+
+/// Queues the events the gateway answers with itself. The engine does not read events while it
+/// waits on the sink, so this queue cannot wait: a client that outruns its own replies past the
+/// bound ends the session.
+fn answer_locally(tx: &Sender<Value>, events: Vec<Value>) -> Result<(), UpstreamError> {
+    events.into_iter().try_for_each(|event| {
+        tx.try_send(event).map_err(|_| {
+            tracing::warn!(event = "nova_sonic_local_queue_full");
+            crate::sent_failure(UpstreamErrorClass::BadRequest)
+        })
+    })
 }
 
 type Shared = Arc<Mutex<NovaSession>>;
@@ -862,8 +890,8 @@ fn lock(session: &Shared) -> std::sync::MutexGuard<'_, NovaSession> {
 
 fn client_sink(
     session: Shared,
-    upstream: UnboundedSender<Bytes>,
-    local: UnboundedSender<Value>,
+    upstream: Sender<Bytes>,
+    local: Sender<Value>,
 ) -> impl Sink<ClientFrameBytes, Error = UpstreamError> + Send {
     sink::unfold((), move |(), ClientFrameBytes(frame)| {
         let step = serde_json::from_slice::<Value>(&frame)
@@ -872,14 +900,12 @@ fn client_sink(
                 tracing::debug!(event = "nova_sonic_client_frame_not_json");
                 Step::default()
             });
-        let sent = send_all(&upstream, step.upstream).and_then(|()| {
-            step.local.into_iter().try_for_each(|event| {
-                local
-                    .send(event)
-                    .map_err(|_| crate::sent_failure(UpstreamErrorClass::Connection))
-            })
-        });
-        std::future::ready(sent)
+        let upstream = upstream.clone();
+        let local = local.clone();
+        async move {
+            send_all(&upstream, step.upstream).await?;
+            answer_locally(&local, step.local)
+        }
     })
 }
 
@@ -936,12 +962,10 @@ impl BedrockAdapter {
             cap,
             drop_params,
         )));
-        let (upstream_tx, upstream_rx) = mpsc::unbounded_channel::<Bytes>();
-        let (local_tx, local_rx) = mpsc::unbounded_channel::<Value>();
+        let (upstream_tx, upstream_rx) = mpsc::channel::<Bytes>(UPSTREAM_QUEUE_FRAMES);
+        let (local_tx, local_rx) = mpsc::channel::<Value>(UPSTREAM_QUEUE_FRAMES);
         let created = lock(&session).opened();
-        local_tx
-            .send(created)
-            .map_err(|_| refused(UpstreamErrorClass::Connection))?;
+        answer_locally(&local_tx, vec![created])?;
         let upstream = tokio::select! {
             opened = self.bidi.open(target, upstream_rx) => opened?,
             () = open.cancel.cancelled() => return Err(refused(UpstreamErrorClass::Connection)),
@@ -975,10 +999,11 @@ impl BedrockAdapter {
         let sink = client_sink(Arc::clone(&session), upstream_tx.clone(), local_tx);
         let closer = move || -> BoxFuture<'static, ()> {
             let closing = lock(&session).close();
-            if let Err(error) = send_all(&upstream_tx, closing) {
-                tracing::debug!(?error, "nova_sonic_close_not_sent");
-            }
-            Box::pin(std::future::ready(()))
+            Box::pin(async move {
+                if let Err(error) = send_all(&upstream_tx, closing).await {
+                    tracing::debug!(?error, "nova_sonic_close_not_sent");
+                }
+            })
         };
         Ok(UpstreamSession::new(Box::pin(sink), events, closer))
     }

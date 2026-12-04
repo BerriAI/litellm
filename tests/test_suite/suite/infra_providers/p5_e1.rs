@@ -1537,6 +1537,17 @@ impl litellm_ports::provider::AwsCredentials for RecordingSigner {
             Ok(())
         })
     }
+
+    fn session_keys(
+        &self,
+    ) -> futures_util::future::BoxFuture<
+        '_,
+        Result<litellm_ports::provider::AwsSessionKeys, litellm_ports::provider::SigningError>,
+    > {
+        Box::pin(std::future::ready(Err(litellm_ports::provider::SigningError(
+            "test signer has no session keys".to_owned(),
+        ))))
+    }
 }
 
 async fn sagemaker_chat(

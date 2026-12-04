@@ -28,7 +28,7 @@ struct Opened {
 
 struct Scripted {
     opened: Mutex<Option<Opened>>,
-    input: Mutex<Option<mpsc::UnboundedReceiver<Bytes>>>,
+    input: Mutex<Option<mpsc::Receiver<Bytes>>>,
     script: Mutex<Option<(Vec<Value>, oneshot::Receiver<()>)>>,
 }
 
@@ -59,7 +59,7 @@ impl BidiTransport for Scripted {
     fn open(
         &self,
         target: BidiTarget,
-        input: mpsc::UnboundedReceiver<Bytes>,
+        input: mpsc::Receiver<Bytes>,
     ) -> BoxFuture<'static, Result<BidiEvents, UpstreamError>> {
         *self.opened.lock().unwrap() = Some(Opened {
             region: target.region,
@@ -507,4 +507,40 @@ async fn nova_refuses_before_dialing_without_sigv4_an_official_host_or_a_sonic_m
         assert_eq!((error.class, error.sent), (class, false), "{}", target.row.upstream_model);
     }
     assert!(scripted.opened.lock().unwrap().is_none(), "nothing was dialed");
+}
+
+#[tokio::test]
+async fn nova_response_create_while_a_response_is_pending_is_refused_without_more_trigger_audio() {
+    let (target, scripted, release) = sonic(Vec::new());
+    let view = target.view();
+    let credentials = sigv4();
+    let mut session = target
+        .adapter
+        .connect(&view, &credentials, open(None))
+        .await
+        .unwrap();
+    let _created = session.events.next().await;
+    session
+        .sink
+        .send(frame(json!({"type": "response.create"})))
+        .await
+        .unwrap();
+    let first = scripted.sent();
+    let trigger_chunks = first
+        .iter()
+        .filter(|payload| payload["event"].get("audioInput").is_some())
+        .count();
+    assert!(trigger_chunks > 0);
+    for _ in 0..3 {
+        session
+            .sink
+            .send(frame(json!({"type": "response.create", "event_id": "again"})))
+            .await
+            .unwrap();
+        let error = json_of(session.events.next().await.unwrap().unwrap());
+        assert_eq!(error["error"]["code"], "conversation_already_has_active_response");
+        assert_eq!(error["error"]["event_id"], "again");
+    }
+    assert!(scripted.sent().is_empty(), "nothing more went upstream");
+    drop(release);
 }
