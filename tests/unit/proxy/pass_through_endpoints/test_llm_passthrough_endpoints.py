@@ -250,7 +250,11 @@ class _DenyingFileAccessGuard:
 
 
 async def _call_gemini_pass_through(
-    method: str, endpoint: str, override_header: str | None = None, body: bytes | None = None
+    method: str,
+    endpoint: str,
+    override_header: str | None = None,
+    body: bytes | None = None,
+    content_type: bytes = b"application/json",
 ) -> object:
     from fastapi import Request, Response
 
@@ -266,7 +270,7 @@ async def _call_gemini_pass_through(
         "root_path": "",
         "query_string": b"key=sk-9876",
         "headers": [
-            (b"content-type", b"application/json"),
+            (b"content-type", content_type),
             *([(override_header.encode(), b"DELETE")] if override_header else []),
         ],
         "client": ("127.0.0.1", 51234),
@@ -1350,6 +1354,50 @@ async def test_gemini_pass_through_follows_a_redirect_sending_the_key_only_to_it
     redirect_target: Final = respx_mock.get(location).mock(return_value=httpx.Response(200, json={"ok": True}))
 
     response: Final = await _call_gemini_pass_through("GET", endpoint)
+
+    assert response.status_code == 200
+    assert redirect_target.call_count == 1
+    assert redirect_target.calls[0].request.headers.get("x-goog-api-key") == (
+        "gemini-test-key" if key_follows else None
+    )
+
+
+def _multipart_upload() -> tuple[bytes, bytes]:
+    import httpx
+
+    upload: Final = httpx.Request("POST", "https://unused.test", files={"file": ("a.txt", b"hello", "text/plain")})
+    return upload.read(), upload.headers["content-type"].encode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("multipart", [False, True])
+@pytest.mark.parametrize(
+    ("status", "location", "key_follows"),
+    [
+        (302, "https://redirect-target.test/landing", False),
+        (307, "https://generativelanguage.googleapis.com/landing", True),
+    ],
+)
+async def test_gemini_streaming_pass_through_follows_a_redirect_sending_the_key_only_to_its_origin(
+    respx_mock: "respx.MockRouter",
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+    multipart: bool,
+    status: int,
+    location: str,
+    key_follows: bool,
+) -> None:
+    import httpx
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    endpoint: Final = "v1beta/models/gemini-2.5-flash:streamGenerateContent"
+    respx_mock.post(f"https://generativelanguage.googleapis.com/{endpoint}").mock(
+        return_value=httpx.Response(status, headers={"location": location})
+    )
+    redirect_target: Final = respx_mock.route(url=location).mock(return_value=httpx.Response(200, content=b"data: {}\n\n"))
+    body, content_type = _multipart_upload() if multipart else (b'{"contents": []}', b"application/json")
+
+    response: Final = await _call_gemini_pass_through("POST", endpoint, body=body, content_type=content_type)
 
     assert response.status_code == 200
     assert redirect_target.call_count == 1
