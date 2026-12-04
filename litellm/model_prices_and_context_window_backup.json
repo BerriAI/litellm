@@ -46014,6 +46014,9 @@
         "source": "https://docs.mistral.ai/models/mistral-embed-23-12"
     },
     "mistral/mistral-medium-3": {
+        "successor_model": "mistral/mistral-large-4",
+        "deprecation_source": "https://docs.mistral.ai/getting-started/models/models_overview",
+        "deprecation_date": "2027-04-30",
         "cache_read_input_token_cost": 1.5e-07,
         "input_cost_per_token": 1.5e-06,
         "litellm_provider": "mistral",
@@ -46671,6 +46674,9 @@
         "supports_vision": true
     },
     "mistral/mistral-medium": {
+        "successor_model": "mistral/mistral-large-4",
+        "deprecation_source": "https://docs.mistral.ai/getting-started/models/models_overview",
+        "deprecation_date": "2027-04-30",
         "cache_read_input_token_cost": 1.5e-07,
         "input_cost_per_token": 1.5e-06,
         "litellm_provider": "mistral",
@@ -74182,6 +74188,9 @@
         "supports_vision": true
     },
     "mistral/mistral-vibe-cli-latest": {
+        "successor_model": "mistral/mistral-large-4",
+        "deprecation_source": "https://docs.mistral.ai/getting-started/models/models_overview",
+        "deprecation_date": "2027-04-30",
         "cache_read_input_token_cost": 1.5e-07,
         "input_cost_per_token": 1.5e-06,
         "litellm_provider": "mistral",
@@ -74202,6 +74211,9 @@
         "supports_vision": true
     },
     "mistral/mistral-vibe-cli-with-tools": {
+        "successor_model": "mistral/mistral-large-4",
+        "deprecation_source": "https://docs.mistral.ai/getting-started/models/models_overview",
+        "deprecation_date": "2027-04-30",
         "cache_read_input_token_cost": 1.5e-07,
         "input_cost_per_token": 1.5e-06,
         "litellm_provider": "mistral",
@@ -74242,6 +74254,8 @@
         "supports_vision": true
     },
     "mistral/mistral-code-latest": {
+        "deprecation_date": "2026-12-31",
+        "deprecation_source": "https://docs.mistral.ai/getting-started/models/",
         "cache_read_input_token_cost": 3e-08,
         "input_cost_per_token": 3e-07,
         "litellm_provider": "mistral",
@@ -74256,6 +74270,8 @@
         "supports_tool_choice": true
     },
     "mistral/mistral-code-fim-latest": {
+        "deprecation_date": "2026-12-31",
+        "deprecation_source": "https://docs.mistral.ai/getting-started/models/",
         "cache_read_input_token_cost": 3e-08,
         "input_cost_per_token": 3e-07,
         "litellm_provider": "mistral",
@@ -81260,6 +81276,8 @@
         "supports_vision": true
     },
     "aiand/motif-technologies/motif-3": {
+        "deprecation_date": "2026-12-17",
+        "deprecation_source": "https://api.aiand.com/v1/models",
         "cache_read_input_token_cost": 2e-07,
         "input_cost_per_token": 5e-07,
         "litellm_provider": "aiand",
