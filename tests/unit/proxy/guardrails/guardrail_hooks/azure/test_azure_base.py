@@ -306,6 +306,8 @@ async def test_api_key_guardrail_never_reaches_azure_identity(
         "https://contoso.cognitiveservices.azure.com.attacker.example",
         "https://attacker.example",
         "https://australiaeast.api.cognitive.microsoft.com",
+        "https://attacker.example\\@contoso.cognitiveservices.azure.com",
+        "https://user:pass@contoso.cognitiveservices.azure.com",
     ],
 )
 def test_keyless_guardrail_refuses_a_non_azure_destination(bad_api_base: str) -> None:

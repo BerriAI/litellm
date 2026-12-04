@@ -907,7 +907,7 @@ async def test_initialize_guardrail_without_api_key_authenticates_with_entra(
 ) -> None:
     handler, sent = capturing_handler
 
-    guardrail = initialize_guardrail(
+    guardrail: Final = initialize_guardrail(
         LitellmParams(guardrail="azure/prompt_shield", mode="pre_call", api_base=api_base),
         {"guardrail_name": "azure-prompt-shield"},
         entra_token_provider=lambda: "entra-token",
@@ -940,7 +940,7 @@ async def test_clearing_api_key_at_runtime_switches_to_entra(
     """A dashboard edit that removes the key must re-authenticate, not keep sending a stale header."""
     handler, sent = capturing_handler
 
-    guardrail = AzureContentSafetyPromptShieldGuardrail(
+    guardrail: Final = AzureContentSafetyPromptShieldGuardrail(
         guardrail_name="azure_prompt_shield",
         api_base=api_base,
         api_key="secret-key",
@@ -962,10 +962,9 @@ async def test_clearing_api_key_at_runtime_switches_to_entra(
 async def test_config_without_api_version_uses_the_content_safety_default(
     api_base: str, capturing_handler: CapturingHandler
 ) -> None:
-    """A config that omits api_version gets the Content Safety default, not another guardrail's."""
     handler, sent = capturing_handler
 
-    guardrail = initialize_guardrail(
+    guardrail: Final = initialize_guardrail(
         LitellmParams(guardrail="azure/prompt_shield", mode="pre_call", api_base=api_base),
         {"guardrail_name": "azure-prompt-shield"},
         entra_token_provider=lambda: "entra-token",
@@ -979,10 +978,9 @@ async def test_config_without_api_version_uses_the_content_safety_default(
 
 @pytest.mark.asyncio
 async def test_config_api_version_is_honoured(api_base: str, capturing_handler: CapturingHandler) -> None:
-    """Pinning an older Content Safety version stays possible."""
     handler, sent = capturing_handler
 
-    guardrail = initialize_guardrail(
+    guardrail: Final = initialize_guardrail(
         LitellmParams(guardrail="azure/prompt_shield", mode="pre_call", api_base=api_base, api_version="2023-10-01"),
         {"guardrail_name": "azure-prompt-shield"},
         entra_token_provider=lambda: "entra-token",
@@ -1002,7 +1000,7 @@ async def test_config_pricing_extras_survive_the_forwarded_params(
     fields, so forwarding only the params the config set must still carry them through."""
     handler, _ = capturing_handler
 
-    guardrail = initialize_guardrail(
+    guardrail: Final = initialize_guardrail(
         LitellmParams(
             guardrail="azure/prompt_shield",
             mode="pre_call",
@@ -1014,7 +1012,7 @@ async def test_config_pricing_extras_survive_the_forwarded_params(
         entra_token_provider=lambda: "entra-token",
     )
     guardrail.async_handler = handler
-    request_data = {"metadata": {}}
+    request_data: Final = {"metadata": {}}
 
     await guardrail.apply_guardrail(inputs={"texts": ["hello"]}, request_data=request_data, input_type="request")
 

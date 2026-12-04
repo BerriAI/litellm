@@ -817,7 +817,7 @@ async def test_initialize_guardrail_without_api_key_authenticates_with_entra(
 ) -> None:
     handler, sent = capturing_handler
 
-    guardrail = initialize_guardrail(
+    guardrail: Final = initialize_guardrail(
         LitellmParams(guardrail="azure/text_moderations", mode="pre_call", api_base=api_base),
         {"guardrail_name": "azure-text-moderation"},
         entra_token_provider=lambda: "entra-token",
@@ -837,10 +837,9 @@ async def test_initialize_guardrail_without_api_key_authenticates_with_entra(
 async def test_config_without_api_version_uses_the_content_safety_default(
     api_base: str, capturing_handler: CapturingHandler
 ) -> None:
-    """A config that omits api_version gets the Content Safety default, not another guardrail's."""
     handler, sent = capturing_handler
 
-    guardrail = initialize_guardrail(
+    guardrail: Final = initialize_guardrail(
         LitellmParams(guardrail="azure/text_moderations", mode="pre_call", api_base=api_base),
         {"guardrail_name": "azure-text-moderation"},
         entra_token_provider=lambda: "entra-token",
@@ -856,10 +855,9 @@ async def test_config_without_api_version_uses_the_content_safety_default(
 async def test_config_moderation_options_still_reach_the_request(
     api_base: str, capturing_handler: CapturingHandler
 ) -> None:
-    """Forwarding only params the config set must not drop the guardrail's own options."""
     handler, sent = capturing_handler
 
-    guardrail = initialize_guardrail(
+    guardrail: Final = initialize_guardrail(
         LitellmParams(
             guardrail="azure/text_moderations",
             mode="pre_call",
@@ -874,7 +872,7 @@ async def test_config_moderation_options_still_reach_the_request(
 
     await guardrail.apply_guardrail(inputs={"texts": ["hello"]}, request_data={}, input_type="request")
 
-    body = json.loads(sent[0].content)
+    body: Final = json.loads(sent[0].content)
     assert body["outputType"] == "EightSeverityLevels"
     assert body["blocklistNames"] == ["my-blocklist"]
 

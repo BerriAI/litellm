@@ -3,7 +3,7 @@ import os
 import re
 from collections.abc import Callable, Mapping
 from functools import cache
-from typing import Any, Final, cast
+from typing import Any, Final, TypeAlias, cast
 from urllib.parse import urlparse
 
 import httpx
@@ -62,7 +62,8 @@ def _assert_entra_destination_is_azure(api_base: str) -> None:
     requires the resource's custom subdomain, so any other host is not a valid destination."""
     parsed: Final = urlparse(api_base)
     host: Final = (parsed.hostname or "").lower()
-    if parsed.scheme == "https" and host.endswith(AZURE_CONTENT_SAFETY_ENTRA_HOST_SUFFIXES):
+    has_userinfo: Final = "@" in parsed.netloc
+    if parsed.scheme == "https" and not has_userinfo and host.endswith(AZURE_CONTENT_SAFETY_ENTRA_HOST_SUFFIXES):
         return
     raise ValueError(
         f"Azure Content Safety: refusing to send a Microsoft Entra token to api_base {api_base!r}. "
@@ -87,7 +88,7 @@ def _default_entra_token_provider(scope: str) -> Callable[[], str]:
         ) from e
 
 
-_EntraMintKey = tuple[asyncio.AbstractEventLoop, Callable[[], str]]
+_EntraMintKey: TypeAlias = tuple[asyncio.AbstractEventLoop, Callable[[], str]]
 _entra_mints_in_flight: Final[dict[_EntraMintKey, asyncio.Future[str]]] = {}  # mutable-ok: in-flight mints per loop
 
 
