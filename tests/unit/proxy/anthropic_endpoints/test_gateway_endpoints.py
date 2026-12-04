@@ -7,7 +7,7 @@ settings, OTLP ingestion, and the enable flag.
 """
 
 import asyncio
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from types import MappingProxyType
@@ -128,7 +128,9 @@ class _Minter:
         self.failure: Final = failure
         self.calls: tuple[tuple[str, str | None], ...] = ()
 
-    async def __call__(self, user_id: str, team_id: str | None) -> MintedProxyCredential | ProxyCredentialMintFailure:
+    async def __call__(
+        self, user_id: str, team_id: str | None, *, allowed_routes: Sequence[str] | None = None
+    ) -> MintedProxyCredential | ProxyCredentialMintFailure:
         self.calls = (*self.calls, (user_id, team_id))
         if self.failure is not None:
             return self.failure
@@ -575,7 +577,10 @@ def test_token_signs_in_without_a_refresh_token_when_session_signing_is_unusable
         assert replay.status_code == 400
         assert replay.json()["error"] == "expired_token"
         principal = SessionPrincipal(
-            user_id="user-123", client_id=gateway_endpoints.CLAUDE_CODE_CLIENT_ID, audience="proxy_api", team_id="team-a"
+            user_id="user-123",
+            client_id=gateway_endpoints.CLAUDE_CODE_CLIENT_ID,
+            audience="proxy_api",
+            team_id="team-a",
         )
         refused = _refresh(client, _foreign_refresh_token(principal))
     assert refused.status_code == 500
