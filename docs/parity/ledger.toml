@@ -3143,7 +3143,8 @@ rows = [
 ]
 tests = [
   "infra_providers::p5_c1::snowflake_asks_for_streamed_usage_and_only_takes_the_response_format_its_page_shows",
-  "infra_providers::p5_c1::snowflake_serves_chat_only_and_needs_the_deployment_to_name_its_account",
+  "infra_providers::p5_c1::snowflake_serves_chat_and_messages_and_needs_the_deployment_to_name_its_account",
+  "infra_providers::p5_c1::snowflake_messages_post_the_anthropic_form_with_the_bearer_key_and_the_anthropic_version",
   "infra_providers::compat::spec_matrix_parameterized",
   "infra_providers::compat::builtin_specs_validate",
   "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",

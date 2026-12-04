@@ -105,7 +105,7 @@ fn batch_ids() -> impl Iterator<Item = &'static str> {
         .chain(D2.into_iter().filter(|id| *id != "ragflow"))
         .chain(D3)
         .chain(D4)
-        .chain(["snowflake", "bedrock_mantle"])
+        .chain(["snowflake", "bedrock_mantle", "gdc"])
         .chain(F)
 }
 
@@ -3414,12 +3414,34 @@ async fn snowflake_posts_the_openai_form_under_the_account_base_with_a_bearer_to
     assert_eq!(sent.json()["max_tokens"], 6);
 }
 
+#[tokio::test]
+async fn snowflake_messages_post_the_anthropic_form_with_the_bearer_key_and_the_anthropic_version()
+{
+    let (server, usage) = send_messages(
+        "snowflake",
+        json!({"input_tokens": 3, "output_tokens": 2, "cache_read_input_tokens": 4}),
+    )
+    .await;
+    let sent = &server.requests()[0];
+    assert_eq!(sent.path, "/v1/messages");
+    assert_eq!(
+        sent.header("authorization"),
+        Some(format!("Bearer {SECRET}").as_str())
+    );
+    assert_eq!(sent.header("anthropic-version"), Some("2023-06-01"));
+    assert_eq!(sent.header("x-snowflake-authorization-token-type"), None);
+    assert_eq!(
+        (usage.input_uncached, usage.cache_read, usage.output_text),
+        (3, 4, 2)
+    );
+}
+
 #[test]
-fn snowflake_serves_chat_only_and_needs_the_deployment_to_name_its_account() {
+fn snowflake_serves_chat_and_messages_and_needs_the_deployment_to_name_its_account() {
     let spec = ProviderSpec::from_toml(spec_text("snowflake")).unwrap();
-    assert!(spec.endpoint.paths.messages.is_none());
+    assert_eq!(spec.endpoint.paths.messages.as_deref(), Some("/messages"));
     assert!(spec.endpoint.paths.embeddings.is_none());
-    assert!(spec.protocols.messages.is_none() && spec.protocols.embeddings.is_none());
+    assert!(spec.protocols.messages.is_some() && spec.protocols.embeddings.is_none());
     assert!(spec.endpoint.base_url.is_none());
     assert!(validated("snowflake").deployment_base_url(None).is_err());
 }
@@ -3443,6 +3465,35 @@ async fn snowflake_asks_for_streamed_usage_and_only_takes_the_response_format_it
     )
     .await;
     refused_before_sending("snowflake", json!({"seed": 1})).await;
+}
+
+#[test]
+fn gdc_serves_chat_only_under_a_base_the_deployment_writes_and_is_not_granted_the_private_network()
+{
+    let spec = ProviderSpec::from_toml(spec_text("gdc")).unwrap();
+    assert_eq!(
+        spec.protocols.declared().collect::<Vec<_>>(),
+        [SpecProtocol::Chat]
+    );
+    assert!(spec.services.is_empty());
+    assert!(spec.endpoint.base_url.is_none());
+    assert!(!spec.endpoint.allow_private_network);
+    assert!(validated("gdc").deployment_base_url(None).is_err());
+}
+
+#[tokio::test]
+async fn gdc_sends_the_model_and_the_bearer_key_under_the_project_and_location_base() {
+    let (result, server) = send("gdc", json!({"max_completion_tokens": 6})).await;
+    result.unwrap();
+    let sent = &server.requests()[0];
+    assert_eq!(sent.path, "/v1/chat/completions");
+    assert_eq!(
+        sent.header("authorization"),
+        Some(format!("Bearer {SECRET}").as_str())
+    );
+    assert_eq!(sent.header("x-goog-user-project"), None);
+    assert_eq!(sent.json()["model"], "upstream-model");
+    assert_eq!(sent.json()["max_tokens"], 6);
 }
 
 #[test]
