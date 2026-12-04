@@ -239,6 +239,7 @@ where
         clock: Arc::clone(&services.clock),
         tasks: services.tasks.clone(),
         cfg: SearchCallConfig::default(),
+        retry: litellm_domain::router::retry::RetryPolicy::default(),
     });
     search::router(SearchApi {
         auth: Arc::new(services.auth.clone()),

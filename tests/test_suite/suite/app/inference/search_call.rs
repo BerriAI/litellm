@@ -5,9 +5,10 @@
 //! response and usage the test gives. The tool registry, grants, price lookup, admission,
 //! dispatch and settlement run for real.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use litellm_app::UlidGen;
@@ -26,15 +27,19 @@ use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::ids::RequestId;
 use litellm_domain::money::Quantity;
 use litellm_domain::platform::search::SearchToolAllowance;
+use litellm_domain::router::UpstreamErrorClass;
+use litellm_domain::router::retry::RetryPolicy;
 use litellm_domain::usage::detail::UsageDetail;
 use litellm_domain::usage::{ServiceUnit, Usage};
 use litellm_infra_postgres::search_tools::PgSearchToolRepo;
 use litellm_ports::billing::SettleItem;
 use litellm_ports::config::DeploymentRow;
-use litellm_ports::provider::{FamilyPorts, ProviderPorts, ProviderRegistry, ResolvedCredentials};
+use litellm_ports::provider::{
+    FamilyPorts, ProviderPorts, ProviderRegistry, ResolvedCredentials, UpstreamError,
+};
 use litellm_ports::tenancy::Actor;
 use litellm_protocol::search;
-use litellm_test_suite::stubs::{StubBound, StubCountingSearch, StubSearch};
+use litellm_test_suite::stubs::{StubBound, StubCountingSearch, StubFlakySearch, StubSearch};
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
@@ -108,6 +113,18 @@ struct World {
 }
 
 async fn world(case: &str, reported_queries: Option<u64>) -> World {
+    world_with(
+        case,
+        RetryPolicy::default(),
+        vec![
+            provider(PRICED, reported_queries),
+            provider(UNPRICED, reported_queries),
+        ],
+    )
+    .await
+}
+
+async fn world_with(case: &str, retry: RetryPolicy, providers: Vec<ProviderPorts>) -> World {
     let mut rig = Rig::open(case, Setup::default()).await;
     rig.publish().await;
     let services = rig.services();
@@ -116,11 +133,7 @@ async fn world(case: &str, reported_queries: Option<u64>) -> World {
         UlidGen,
         BTreeSet::from([PRICED.to_owned(), UNPRICED.to_owned()]),
     ));
-    let registry = ProviderRegistry::new([
-        provider(PRICED, reported_queries),
-        provider(UNPRICED, reported_queries),
-    ])
-    .unwrap();
+    let registry = ProviderRegistry::new(providers).unwrap();
     let caller = SearchCaller::new(SearchCallParts {
         tools: Arc::clone(&tools),
         providers: Arc::new(registry),
@@ -131,6 +144,7 @@ async fn world(case: &str, reported_queries: Option<u64>) -> World {
         clock: Arc::clone(&services.clock),
         tasks: services.tasks.clone(),
         cfg: SearchCallConfig::default(),
+        retry,
     });
     let inbound = rig.inbound(json!({}), &[]);
     let principal = services
@@ -663,5 +677,171 @@ async fn a_provider_margin_prices_the_search_bound_and_settlement() {
         "the bound carries the margin"
     );
     assert!(items[1].cost.total.amount() <= bounds[1]);
+    w.rig.close().await;
+}
+
+fn failure(class: UpstreamErrorClass, status: Option<u16>, sent: bool) -> UpstreamError {
+    UpstreamError {
+        class,
+        status,
+        provider_code: None,
+        retry_after: None,
+        sent,
+    }
+}
+
+/// A world whose only search provider fails first with `failures` and has `statuses` as the
+/// statuses its contract declares as not billed; the backoff is a few milliseconds.
+async fn flaky_world(
+    case: &str,
+    failures: Vec<UpstreamError>,
+    statuses: &[u16],
+) -> (World, Arc<StubFlakySearch>) {
+    let mut usage = Usage {
+        requests: 1,
+        ..Usage::default()
+    };
+    usage.service.insert(
+        ServiceUnit::SearchQueries { tier: None },
+        Quantity::from_u64(1),
+    );
+    let port = Arc::new(StubFlakySearch {
+        id: PRICED,
+        response: serde_json::from_value(json!({
+            "id": "s-1",
+            "results": [{"title": "t", "url": "https://example.com/a"}],
+        }))
+        .unwrap(),
+        usage,
+        failures: Mutex::new(VecDeque::from(failures)),
+        proven_zero: statuses.iter().copied().collect(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let ports = ProviderPorts {
+        chat: None,
+        messages: None,
+        responses: None,
+        completions: None,
+        embeddings: None,
+        count_tokens: None,
+        models: None,
+        families: FamilyPorts {
+            search: Some(Arc::clone(&port)),
+            ..FamilyPorts::default()
+        },
+        bound: Arc::new(StubBound { id: PRICED }),
+    };
+    let retry = RetryPolicy {
+        base_ms: 5,
+        max_ms: 20,
+        ..RetryPolicy::default()
+    };
+    let w = world_with(case, retry, vec![ports]).await;
+    w.tool("web", PRICED).await;
+    (w, port)
+}
+
+fn calls(port: &StubFlakySearch) -> usize {
+    port.calls.load(Ordering::SeqCst)
+}
+
+#[tokio::test]
+async fn a_search_that_never_left_is_retried_and_billed_once() {
+    let (w, port) = flaky_world(
+        "search_retry_unsent",
+        vec![failure(UpstreamErrorClass::Connection, None, false)],
+        &[],
+    )
+    .await;
+    w.search(Some("web"), json!({"query": "a"}), &w.principal)
+        .await
+        .unwrap();
+    assert_eq!(calls(&port), 2);
+    let items = w.settled();
+    assert_eq!(items.len(), 1, "one operation, one settlement");
+    assert_eq!(queries_of(&items[0]), Quantity::from_u64(1));
+    assert_eq!(items[0].cost.total.amount(), dec("0.008"));
+    w.rig.close().await;
+}
+
+#[tokio::test]
+async fn a_status_the_provider_declares_unbilled_is_retried() {
+    let (w, port) = flaky_world(
+        "search_retry_proven_zero",
+        vec![failure(UpstreamErrorClass::RateLimited, Some(429), true)],
+        &[429],
+    )
+    .await;
+    w.search(Some("web"), json!({"query": "a"}), &w.principal)
+        .await
+        .unwrap();
+    assert_eq!(calls(&port), 2);
+    assert_eq!(w.settled().len(), 1);
+    w.rig.close().await;
+}
+
+#[tokio::test]
+async fn a_failure_that_may_have_been_billed_is_not_retried() {
+    let (w, port) = flaky_world(
+        "search_retry_maybe_billed",
+        vec![failure(UpstreamErrorClass::Server, Some(503), true)],
+        &[429],
+    )
+    .await;
+    let error = w
+        .search(Some("web"), json!({"query": "a"}), &w.principal)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, AppError::Upstream(_)), "{error:?}");
+    assert_eq!(calls(&port), 1, "a second call could be billed again");
+    assert_eq!(w.settled().len(), 1);
+    w.rig.close().await;
+}
+
+#[tokio::test]
+async fn retries_stop_at_the_policy_count_and_never_for_a_credential_failure() {
+    let transient = failure(UpstreamErrorClass::Connection, None, false);
+    let (w, port) = flaky_world(
+        "search_retry_exhausted",
+        vec![transient.clone(), transient.clone(), transient.clone()],
+        &[],
+    )
+    .await;
+    let error = w
+        .search(Some("web"), json!({"query": "a"}), &w.principal)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, AppError::Upstream(_)), "{error:?}");
+    assert_eq!(calls(&port), 3, "the first call and two retries");
+    w.rig.close().await;
+
+    let (w, port) = flaky_world(
+        "search_retry_auth",
+        vec![failure(UpstreamErrorClass::Auth, Some(401), false)],
+        &[],
+    )
+    .await;
+    w.search(Some("web"), json!({"query": "a"}), &w.principal)
+        .await
+        .unwrap_err();
+    assert_eq!(calls(&port), 1, "the same credential would fail again");
+    w.rig.close().await;
+}
+
+#[tokio::test]
+async fn a_retry_that_does_not_fit_the_timeout_is_not_made() {
+    let (w, port) = flaky_world(
+        "search_retry_budget",
+        vec![UpstreamError {
+            retry_after: Some(Duration::from_secs(3600)),
+            ..failure(UpstreamErrorClass::Connection, None, false)
+        }],
+        &[],
+    )
+    .await;
+    w.search(Some("web"), json!({"query": "a"}), &w.principal)
+        .await
+        .unwrap_err();
+    assert_eq!(calls(&port), 1);
     w.rig.close().await;
 }
