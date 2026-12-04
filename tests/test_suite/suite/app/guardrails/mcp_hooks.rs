@@ -272,6 +272,7 @@ async fn world(case: &str, members: &[Mounted]) -> World {
         consumed: HashSet::new(),
         headers: HeaderMap::new(),
         client_ip: None,
+        agent: None,
     };
     World {
         rig,

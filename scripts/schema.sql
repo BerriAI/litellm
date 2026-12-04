@@ -488,6 +488,23 @@ CREATE TABLE mcp_servers (
 );
 CREATE UNIQUE INDEX mcp_servers_owner_name_live ON mcp_servers (owner_org, name) NULLS NOT DISTINCT WHERE deleted_at IS NULL;
 CREATE UNIQUE INDEX mcp_servers_short_prefix_live ON mcp_servers (short_prefix) WHERE deleted_at IS NULL AND short_prefix IS NOT NULL;
+-- jwt_signer 两阶段 kid 轮换（§8.10.9 E-JWT-4，用户裁定 2026-12-04）：current 是 mcp_servers.credential_id（唯一签名的 key），
+-- 本表只存 next（已发布、不签名，每个 server 至多一个）与 retired（不签名；公钥发布到 publish_until 为止，之后行保留作记录）。
+-- 晋升在一个事务内：next 的凭证成为 current，原 current 成为 retired，publish_until = 晋升时刻 + 重叠期。
+CREATE TABLE mcp_signing_keys (
+  id uuid PRIMARY KEY, server_id uuid NOT NULL REFERENCES mcp_servers (id) ON DELETE CASCADE,
+  credential_id uuid NOT NULL REFERENCES credentials (id) ON DELETE CASCADE,   -- 删除凭证即撤下该 key：next 消失，retired 的公钥提前停止发布
+  state text NOT NULL CHECK (state IN ('next','retired')),
+  created_by_user_id uuid REFERENCES users (id), created_at timestamptz NOT NULL DEFAULT now(),
+  retired_at timestamptz, publish_until timestamptz,
+  CHECK ((state = 'retired') = (retired_at IS NOT NULL)), CHECK ((state = 'retired') = (publish_until IS NOT NULL)),
+  CHECK (publish_until IS NULL OR publish_until > retired_at)
+);
+CREATE UNIQUE INDEX mcp_signing_keys_one_next ON mcp_signing_keys (server_id) WHERE state = 'next';
+CREATE INDEX mcp_signing_keys_server ON mcp_signing_keys (server_id, state);
+-- 一个凭证一生只做一次签名 key：加入 next 时它不能是任何 live server 的 current，也不能已在本表（next 或 retired）；
+-- 本唯一索引挡住并发加入，所以 retired 的私钥不会再成为任何 server 的 current。
+CREATE UNIQUE INDEX mcp_signing_keys_credential_once ON mcp_signing_keys (credential_id);
 CREATE TABLE mcp_toolsets (
   id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), name text NOT NULL, description text,
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),

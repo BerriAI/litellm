@@ -21,7 +21,7 @@ use litellm_app::secrets::{CredentialService, PlaintextCache};
 use litellm_domain::authz::AuthMethod;
 use litellm_domain::credential::{CredentialKind, credential_aad};
 use litellm_domain::ids::{
-    CredentialId, IdentityProviderId, McpServerId, OrgId, ServiceAccountId, UserId,
+    AgentId, CredentialId, IdentityProviderId, McpServerId, OrgId, ServiceAccountId, UserId,
 };
 use litellm_domain::mcp::auth::{
     ClientAuthMethod, DcrMode, DiscoveryMode, ExchangeProfile, IdentityBinding, ResourceClient,
@@ -43,8 +43,8 @@ use litellm_ports::credentials::{
 use litellm_ports::mcp::{
     AwsIdentity, BuiltHeaders, ClientKey, CredentialSource, CredentialUser, CredentialUsers,
     HeaderBuildFailure, HeaderRequest, InboundHeaders, OAuthClientSecret, OutboundHeaders,
-    SubjectToken, UpstreamHeaders, UpstreamSecret, UpstreamTokenError, UpstreamTokens,
-    UserCredentialError,
+    SigningKeyRow, SigningKeyState, SubjectToken, UpstreamHeaders, UpstreamSecret,
+    UpstreamTokenError, UpstreamTokens, UserCredentialError,
 };
 use litellm_ports::secrets::{Envelope, KekId, SealedRecord, SecretError, SecretResolver};
 use litellm_util::secret::SecretValue;
@@ -63,6 +63,8 @@ const TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
 #[derive(Clone, Default)]
 pub(super) struct Secrets {
     servers: Arc<Mutex<HashMap<McpServerId, Result<ServerSecret, SecretFailure>>>>,
+    credentials: Arc<Mutex<HashMap<CredentialId, Result<ServerSecret, SecretFailure>>>>,
+    credentials_asked: Arc<Mutex<Vec<CredentialId>>>,
     references: Arc<Mutex<HashMap<String, Result<SecretValue, SecretFailure>>>>,
     asked: Arc<Mutex<Vec<String>>>,
 }
@@ -70,6 +72,19 @@ pub(super) struct Secrets {
 impl Secrets {
     fn give(&self, server: &McpServerRow, secret: Result<ServerSecret, SecretFailure>) {
         self.servers.lock().unwrap().insert(server.id, secret);
+    }
+
+    /// A next or retired signing key, opened through `open_credential`.
+    fn give_credential(
+        &self,
+        credential: CredentialId,
+        secret: Result<ServerSecret, SecretFailure>,
+    ) {
+        self.credentials.lock().unwrap().insert(credential, secret);
+    }
+
+    fn credentials_asked(&self) -> Vec<CredentialId> {
+        self.credentials_asked.lock().unwrap().clone()
     }
 
     fn give_reference(&self, reference: &str, value: Result<SecretValue, SecretFailure>) {
@@ -104,6 +119,20 @@ impl ServerSecrets for Secrets {
             .cloned()
             .unwrap_or(Ok(ServerSecret::None))
     }
+
+    async fn open_credential(
+        &self,
+        _: &McpServerRow,
+        credential: CredentialId,
+    ) -> Result<ServerSecret, SecretFailure> {
+        self.credentials_asked.lock().unwrap().push(credential);
+        self.credentials
+            .lock()
+            .unwrap()
+            .get(&credential)
+            .cloned()
+            .unwrap_or(Err(SecretFailure::NotFound))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,6 +155,7 @@ enum TokenCall {
     JwtSigner {
         sub: String,
         kid: Option<String>,
+        agent: Option<AgentId>,
     },
 }
 
@@ -203,10 +233,12 @@ impl UpstreamTokens for Tokens {
         _: &McpServerDef,
         key: &ClientKey,
         sub: &str,
+        agent: Option<AgentId>,
     ) -> Result<SecretValue, UpstreamTokenError> {
         self.answer(TokenCall::JwtSigner {
             sub: sub.to_owned(),
             kid: key.kid.clone(),
+            agent,
         })
     }
 }
@@ -410,6 +442,7 @@ fn caller(
             .collect::<HashSet<_>>(),
         headers: map,
         client_ip: None,
+        agent: None,
     }
 }
 
@@ -1568,6 +1601,7 @@ async fn a_jwt_signer_server_signs_for_the_authenticated_user_and_sends_it_as_be
         [TokenCall::JwtSigner {
             sub: user_of(&caller).to_string(),
             kid: Some("key-1".to_owned()),
+            agent: None,
         }]
     );
 }
@@ -1599,7 +1633,70 @@ async fn a_service_account_is_the_subject_and_its_catalog_is_not_shared() {
         [TokenCall::JwtSigner {
             sub: account.to_string(),
             kid: Some("key-1".to_owned()),
+            agent: None,
         }]
+    );
+}
+
+#[tokio::test]
+async fn in_an_agent_session_the_signer_names_the_agent_and_the_catalog_is_not_the_users() {
+    let rig = rig();
+    let row = server(None, jwt_signer_auth());
+    rig.secrets.give(&row, Ok(signing_key(Some("key-1"))));
+    let agent = AgentId::new(Ulid::new());
+    let mut in_session = member();
+    in_session.agent = Some(agent);
+    let access = rig.resolver.resolve(&in_session, &row).await.unwrap();
+    assert_eq!(
+        header(&access, "authorization").as_deref(),
+        Some("Bearer upstream-token")
+    );
+    assert_eq!(
+        access.scope,
+        CredentialScope::Principal(in_session.digest())
+    );
+    assert_ne!(
+        access.scope,
+        CredentialScope::User(user_of(&in_session)),
+        "a token that names the agent is not the user's own"
+    );
+    assert_eq!(
+        rig.tokens.calls(),
+        [TokenCall::JwtSigner {
+            sub: user_of(&in_session).to_string(),
+            kid: Some("key-1".to_owned()),
+            agent: Some(agent),
+        }]
+    );
+}
+
+#[tokio::test]
+async fn a_client_supplied_agent_never_reaches_the_signer() {
+    let rig = rig();
+    let mut row = server(None, jwt_signer_auth());
+    row.def.forward_headers = vec!["x-litellm-agent-id".to_owned()];
+    rig.secrets.give(&row, Ok(signing_key(Some("key-1"))));
+    let forged = AgentId::new(Ulid::new()).to_string();
+    let hostile = caller(
+        Some(UserId::new(Ulid::new())),
+        AuthMethod::VirtualKey,
+        &[
+            ("x-litellm-agent-id", forged.as_str()),
+            ("x-agent-id", forged.as_str()),
+            ("x-jwt-act", forged.as_str()),
+        ],
+        &[],
+    );
+    let access = rig.resolver.resolve(&hostile, &row).await.unwrap();
+    assert_eq!(access.scope, CredentialScope::User(user_of(&hostile)));
+    assert_eq!(
+        rig.tokens.calls(),
+        [TokenCall::JwtSigner {
+            sub: user_of(&hostile).to_string(),
+            kid: Some("key-1".to_owned()),
+            agent: None,
+        }],
+        "only the agent the gateway resolved for the session is signed for"
     );
 }
 
@@ -1649,6 +1746,7 @@ async fn client_headers_cannot_set_the_subject_or_replace_the_signed_token() {
         [TokenCall::JwtSigner {
             sub: user_of(&hostile).to_string(),
             kid: Some("key-1".to_owned()),
+            agent: None,
         }]
     );
 }
@@ -1718,8 +1816,12 @@ async fn the_published_keys_are_the_public_halves_of_the_active_platform_signers
     let static_server = server(None, static_key());
     secrets.give(&static_server, Ok(pem_key(&rsa_pem(), Some("static-key"))));
 
-    let keys =
-        published_signing_keys(&secrets, &[one, disabled, organization, static_server, two]).await;
+    let keys = published_signing_keys(
+        &secrets,
+        &[one, disabled, organization, static_server, two],
+        &[],
+    )
+    .await;
     assert_eq!(kids(&keys), ["key-1", "key-2"]);
     for key in &keys {
         assert_eq!(key["kty"], "RSA");
@@ -1759,7 +1861,7 @@ async fn a_signer_whose_key_cannot_be_published_is_left_out_and_the_others_stay(
     .collect();
     let mut all = broken;
     all.push(good);
-    let keys = published_signing_keys(&secrets, &all).await;
+    let keys = published_signing_keys(&secrets, &all, &[]).await;
     assert_eq!(kids(&keys), ["good"]);
 }
 
@@ -1775,11 +1877,118 @@ async fn one_kid_is_published_once_and_never_for_a_different_key() {
     secrets.give(&first, Ok(pem_key(&shared, Some("key-1"))));
     secrets.give(&again, Ok(pem_key(&shared, Some("key-1"))));
     secrets.give(&impostor, Ok(pem_key(&rsa_pem(), Some("key-1"))));
-    let keys = published_signing_keys(&secrets, &[first, again, impostor]).await;
+    let keys = published_signing_keys(&secrets, &[first, again, impostor], &[]).await;
     assert_eq!(kids(&keys), ["key-1"]);
     let expected = litellm_util::jws::SigningKey::from_pem(&shared)
         .unwrap()
         .rsa_public_jwk("key-1")
         .unwrap();
     assert_eq!(keys[0], expected);
+}
+
+fn rotated(
+    server: &McpServerRow,
+    credential: CredentialId,
+    state: SigningKeyState,
+) -> SigningKeyRow {
+    let now = jiff::Timestamp::now();
+    let retired = state == SigningKeyState::Retired;
+    SigningKeyRow {
+        server: server.id,
+        credential,
+        state,
+        created_at: now,
+        retired_at: retired.then_some(now),
+        publish_until: retired.then(|| {
+            now.checked_add(jiff::SignedDuration::from_secs(900))
+                .unwrap()
+        }),
+    }
+}
+
+#[tokio::test]
+async fn the_next_and_open_retired_keys_are_published_after_the_current_key_of_platform_signers_only()
+ {
+    let secrets = Secrets::default();
+    let platform = server(None, jwt_signer_auth());
+    secrets.give(&platform, Ok(pem_key(&rsa_pem(), Some("current"))));
+    let (next, retired) = (
+        CredentialId::new(Ulid::new()),
+        CredentialId::new(Ulid::new()),
+    );
+    secrets.give_credential(next, Ok(pem_key(&rsa_pem(), Some("next"))));
+    secrets.give_credential(retired, Ok(pem_key(&rsa_pem(), Some("retired"))));
+
+    let organization = server(Some(OrgId::new(Ulid::new())), jwt_signer_auth());
+    secrets.give(&organization, Ok(pem_key(&rsa_pem(), Some("org-current"))));
+    let org_next = CredentialId::new(Ulid::new());
+    secrets.give_credential(org_next, Ok(pem_key(&rsa_pem(), Some("org-next"))));
+
+    let rows = [
+        rotated(&platform, next, SigningKeyState::Next),
+        rotated(&platform, retired, SigningKeyState::Retired),
+        rotated(&organization, org_next, SigningKeyState::Next),
+    ];
+    let keys = published_signing_keys(&secrets, &[platform, organization], &rows).await;
+    assert_eq!(kids(&keys), ["current", "next", "retired"]);
+    assert!(!secrets.credentials_asked().contains(&org_next));
+    for key in &keys {
+        for private in ["d", "p", "q", "dp", "dq", "qi"] {
+            assert!(key.get(private).is_none(), "{private} is private material");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_rotated_key_under_the_current_kid_with_other_material_is_left_out_and_logged() {
+    let (logs, _guard) = capture_logs();
+    let secrets = Secrets::default();
+    let row = server(None, jwt_signer_auth());
+    let current = rsa_pem();
+    secrets.give(&row, Ok(pem_key(&current, Some("key-1"))));
+    let (impostor, unreadable) = (
+        CredentialId::new(Ulid::new()),
+        CredentialId::new(Ulid::new()),
+    );
+    secrets.give_credential(impostor, Ok(pem_key(&rsa_pem(), Some("key-1"))));
+    let rows = [
+        rotated(&row, impostor, SigningKeyState::Next),
+        rotated(&row, unreadable, SigningKeyState::Retired),
+    ];
+    let keys = published_signing_keys(&secrets, &[row], &rows).await;
+    assert_eq!(kids(&keys), ["key-1"]);
+    let expected = litellm_util::jws::SigningKey::from_pem(&current)
+        .unwrap()
+        .rsa_public_jwk("key-1")
+        .unwrap();
+    assert_eq!(keys[0], expected);
+    let text = logs.text();
+    assert!(text.contains("mcp_jwt_signer_kid_collision"), "{text}");
+    assert!(text.contains("mcp_jwt_signer_key_unpublishable"), "{text}");
+}
+
+#[tokio::test]
+async fn a_jwt_signer_with_next_and_retired_keys_signs_with_its_current_key_only() {
+    let rig = rig();
+    let row = server(None, jwt_signer_auth());
+    rig.secrets.give(&row, Ok(signing_key(Some("current"))));
+    let (next, retired) = (
+        CredentialId::new(Ulid::new()),
+        CredentialId::new(Ulid::new()),
+    );
+    rig.secrets
+        .give_credential(next, Ok(signing_key(Some("next"))));
+    rig.secrets
+        .give_credential(retired, Ok(signing_key(Some("retired"))));
+    let caller = member();
+    rig.resolver.resolve(&caller, &row).await.unwrap();
+    assert_eq!(
+        rig.tokens.calls(),
+        [TokenCall::JwtSigner {
+            sub: user_of(&caller).to_string(),
+            kid: Some("current".to_owned()),
+            agent: None,
+        }]
+    );
+    assert!(rig.secrets.credentials_asked().is_empty());
 }

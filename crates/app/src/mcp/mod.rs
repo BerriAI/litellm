@@ -37,7 +37,7 @@ use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 use http::{HeaderMap, HeaderName};
-use litellm_domain::ids::McpServerId;
+use litellm_domain::ids::{AgentId, McpServerId};
 use litellm_domain::mcp::filter::ScanVerdict;
 use litellm_domain::mcp::permission::Effective;
 use litellm_domain::mcp::pin::ToolDef;
@@ -64,6 +64,10 @@ pub struct McpPrincipal {
     pub headers: HeaderMap,
     /// The client address of the request, for the request log of a tool call made over HTTP.
     pub client_ip: Option<std::net::IpAddr>,
+    /// The agent the gateway resolved for the session (the agent the authenticated key acts as),
+    /// whose permission layer the authorization applied. No client header or field sets it. It is
+    /// the outermost actor of the RFC 8693 `act` claim of a `jwt_signer` token (design §8.10.9).
+    pub agent: Option<AgentId>,
 }
 
 impl fmt::Debug for McpPrincipal {
@@ -91,6 +95,14 @@ impl McpPrincipal {
             p.project.map(|id| id.to_string()),
         ] {
             let part = part.unwrap_or_default();
+            hasher.update((part.len() as u64).to_be_bytes());
+            hasher.update(part.as_bytes());
+        }
+        // Two agents of one owner can share every id above (a managed agent identity has no key
+        // and no user), so the agent of the session is part of the identity when there is one.
+        if let Some(agent) = self.agent {
+            let part = agent.to_string();
+            hasher.update(b"agent");
             hasher.update((part.len() as u64).to_be_bytes());
             hasher.update(part.as_bytes());
         }
