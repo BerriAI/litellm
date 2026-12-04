@@ -1566,7 +1566,7 @@ tier = "T1"
 status = "not_implemented"
 deferred_to = ""
 note = ""
-reason = "gRPC streaming ASR on 16 kHz PCM resampled in process (reference litellm/llms/nvidia_riva/audio_transcription/handler.py), no HTTP surface and no gRPC client in the gateway"
+reason = "gRPC streaming ASR on 16 kHz PCM resampled in process (reference litellm/llms/nvidia_riva/audio_transcription/handler.py), no HTTP surface and no gRPC client in the gateway; it needs a gRPC stack (tonic and prost 0.14 lines, prost 0.14.4 is already locked, tonic is not), the Riva ASR protos generated at build time, a connector that applies the outbound URL policy, and audio decoding and resampling, each a new dependency the user has not decided"
 
 [[row]]
 id = "oci"
