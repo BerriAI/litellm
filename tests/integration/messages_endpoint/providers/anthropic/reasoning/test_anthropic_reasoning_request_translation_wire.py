@@ -233,11 +233,12 @@ def test_rebuilt_legacy_thinking_drops_unknown_keys_only_under_drop_params(
 
 
 @pytest.mark.parametrize(
-    ("upstream_model", "sent", "received"),
+    ("upstream_model", "sent", "received", "other_changes"),
     (
         pytest.param(
             "claude-fable-5-1",
             {"thinking": {"type": "disabled"}},
+            {},
             {},
             id="fable-5.1-always-thinks-so-disabled-is-dropped",
         ),
@@ -245,16 +246,21 @@ def test_rebuilt_legacy_thinking_drops_unknown_keys_only_under_drop_params(
             "claude-opus-4-7",
             {"thinking": {"type": "disabled"}},
             {"thinking": {"type": "disabled"}},
-            id="opus-4.7-keeps-disabled",
+            {"context_management": {"expected": cc.CONTEXT_MANAGEMENT, "upstream": None}},
+            id="opus-4.7-keeps-disabled-and-claude-codes-default-drop-params-drops-the-edit",
         ),
     ),
 )
 def test_disabled_thinking_is_dropped_only_for_always_on_thinking_models(
-    gateway: Gateway, upstream_model: str, sent: dict[str, JsonValue], received: dict[str, JsonValue]
+    gateway: Gateway,
+    upstream_model: str,
+    sent: dict[str, JsonValue],
+    received: dict[str, JsonValue],
+    other_changes: dict[str, JsonValue],
 ) -> None:
     forwarded: Final = _forward(gateway, upstream_model, sent)
     assert forwarded.reasoning == received, forwarded
-    assert forwarded.other_changes == {}, forwarded.other_changes
+    assert forwarded.other_changes == other_changes, forwarded.other_changes
     assert forwarded.reasoning_betas == cc.CLAUDE_CODE_REASONING_BETAS, forwarded.reasoning_betas
 
 

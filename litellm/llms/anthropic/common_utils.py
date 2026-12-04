@@ -2533,9 +2533,7 @@ def drop_clear_thinking_edits_for_dropped_thinking(
 def effort_none_pin_drops_clear_thinking_edits(
     model: str, custom_llm_provider: str, request_params: Mapping[str, object], max_tokens: object
 ) -> bool:
-    if not has_clear_thinking_edit(request_params) or not AnthropicModelInfo.will_think(
-        model, custom_llm_provider, request_params
-    ):
+    if not has_clear_thinking_edit(request_params):
         return False
     provider: Final = next((member for member in LlmProviders if member.value == custom_llm_provider), None)
     if provider is None:

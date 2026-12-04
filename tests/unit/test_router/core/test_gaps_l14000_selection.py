@@ -402,51 +402,73 @@ ADAPTIVE: Final = {"thinking": {"type": "adaptive"}}
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("small_models", "reasoning_effort", "client_thinking", "keeps_edit"),
+    ("small_deployments", "reasoning_effort", "client_thinking", "keeps_edit"),
     [
-        pytest.param((SONNET_4_6,), "none", ADAPTIVE, False, id="none-over-requested-thinking"),
-        pytest.param(("anthropic/claude-sonnet-5",), "none", {}, False, id="none-over-default-thinking"),
-        pytest.param((SONNET_4_6,), "none", {}, True, id="none-without-client-thinking"),
-        pytest.param((SONNET_4_6,), "none", {"thinking": {"type": "disabled"}}, True, id="none-over-disabled-thinking"),
-        pytest.param((SONNET_4_6,), "low", ADAPTIVE, True, id="low-keeps-thinking-on"),
-        pytest.param(("anthropic/claude-fable-5",), "none", ADAPTIVE, True, id="always-on-model-still-thinks"),
-        pytest.param(("anthropic/claude-sonnet-5-5",), "none", ADAPTIVE, False, id="none-maps-to-between-tools"),
-        pytest.param((BEDROCK_INVOKE_SONNET_4_6,), "none", ADAPTIVE, False, id="bedrock-invoke-follows-the-pin"),
-        pytest.param(("bedrock_mantle/claude-sonnet-4-6",), "none", ADAPTIVE, False, id="bedrock-mantle-follows-the-pin"),
-        pytest.param(("openai/gpt-5.6",), "none", ADAPTIVE, True, id="provider-without-the-edit"),
+        pytest.param(((SONNET_4_6, 1),), "none", ADAPTIVE, False, id="none-over-requested-thinking"),
+        pytest.param((("anthropic/claude-sonnet-5", 1),), "none", {}, False, id="none-over-default-thinking"),
+        pytest.param(((SONNET_4_6, 1),), "none", {}, False, id="none-without-client-thinking"),
         pytest.param(
-            (BEDROCK_INVOKE_SONNET_4_6, "anthropic/claude-fable-5"), "none", ADAPTIVE, False, id="one-deployment-stops-thinking"
+            ((SONNET_4_6, 1),), "none", {"thinking": {"type": "disabled"}}, False, id="none-over-disabled-thinking"
+        ),
+        pytest.param(((SONNET_4_6, 1),), "low", ADAPTIVE, True, id="low-keeps-thinking-on"),
+        pytest.param((("anthropic/claude-fable-5", 1),), "none", ADAPTIVE, True, id="always-on-model-still-thinks"),
+        pytest.param((("anthropic/claude-sonnet-5-5", 1),), "none", ADAPTIVE, False, id="none-maps-to-between-tools"),
+        pytest.param(((BEDROCK_INVOKE_SONNET_4_6, 1),), "none", ADAPTIVE, False, id="bedrock-invoke-follows-the-pin"),
+        pytest.param(
+            (("bedrock_mantle/claude-sonnet-4-6", 1),), "none", ADAPTIVE, False, id="bedrock-mantle-follows-the-pin"
+        ),
+        pytest.param((("openai/gpt-5.6", 1),), "none", ADAPTIVE, True, id="provider-without-the-edit"),
+        pytest.param(
+            ((BEDROCK_INVOKE_SONNET_4_6, 0), ("anthropic/claude-fable-5", 1)),
+            "none",
+            ADAPTIVE,
+            True,
+            id="always-on-deployment-picked-beside-one-that-stops-thinking",
+        ),
+        pytest.param(
+            ((BEDROCK_INVOKE_SONNET_4_6, 1), ("anthropic/claude-fable-5", 0)),
+            "none",
+            ADAPTIVE,
+            False,
+            id="deployment-that-stops-thinking-picked-beside-an-always-on-one",
         ),
     ],
 )
-async def test_a_tier_pinning_effort_none_removes_the_clear_thinking_edit_where_a_deployment_stops_thinking(
+async def test_a_tier_pinning_effort_none_removes_the_clear_thinking_edit_where_the_picked_deployment_stops_thinking(
     make_core: MakeCore,
-    small_models: tuple[str, ...],
+    host: ScriptedHost,
+    small_deployments: tuple[tuple[str, float], ...],
     reasoning_effort: str,
     client_thinking: Mapping[str, object],
     keeps_edit: bool,
 ) -> None:
     core: Final = make_core(
         model_list=[
-            *(deployment("small", f"s{index}", model=model) for index, model in enumerate(small_models)),
+            *(
+                deployment("small", f"s{index}", model=model, weight=weight)
+                for index, (model, weight) in enumerate(small_deployments)
+            ),
             deployment("big", "b"),
             _complexity_router(tiers=_pinned(reasoning_effort=reasoning_effort)),
         ]
     )
-    request: Final[dict[str, object]] = {
+    await core.acompletion(  # pyright: ignore[reportUnknownMemberType]  # the core's untyped endpoint surface
+        model="smart",
+        messages=MESSAGES,
         **client_thinking,
-        "context_management": {"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]},
-    }
-    await core.select("smart", request, messages=MESSAGES)  # pyright: ignore[reportCallIssue]
-    assert request["reasoning_effort"] == reasoning_effort
-    assert request["context_management"] == {
+        context_management={"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]},
+    )
+    sent: Final = host.calls[0].kwargs
+    assert sent["reasoning_effort"] == reasoning_effort
+    assert sent["context_management"] == {
         "edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT] if keeps_edit else [CLEAR_TOOL_USES_EDIT]
     }
+    assert "_effort_none_tier_pin" not in sent
 
 
 @pytest.mark.asyncio
 async def test_a_tier_pinning_effort_none_logs_the_clear_thinking_removal_once(
-    make_core: MakeCore, caplog: pytest.LogCaptureFixture
+    make_core: MakeCore, host: ScriptedHost, caplog: pytest.LogCaptureFixture
 ) -> None:
     core: Final = make_core(
         model_list=[
@@ -455,17 +477,21 @@ async def test_a_tier_pinning_effort_none_logs_the_clear_thinking_removal_once(
             _complexity_router(tiers=_pinned(reasoning_effort="none")),
         ]
     )
-    request: Final[dict[str, object]] = {
-        **ADAPTIVE,
-        "context_management": {"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]},
-    }
-    with caplog.at_level(logging.WARNING, logger="LiteLLM"), caplog.at_level(logging.WARNING, logger="LiteLLM Router"):
-        await core.select("smart", request, messages=MESSAGES)  # pyright: ignore[reportCallIssue]
+    with (
+        caplog.at_level(logging.WARNING, logger="LiteLLM"),
+        caplog.at_level(logging.WARNING, logger="LiteLLM Router"),
+    ):
+        await core.acompletion(  # pyright: ignore[reportUnknownMemberType]  # the core's untyped endpoint surface
+            model="smart",
+            messages=MESSAGES,
+            **ADAPTIVE,
+            context_management={"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]},
+        )
 
     removals: Final = tuple(
         record.getMessage() for record in caplog.records if "removed the clear_thinking" in record.getMessage()
     )
-    assert request["context_management"] == {"edits": [CLEAR_TOOL_USES_EDIT]}
+    assert host.calls[0].kwargs["context_management"] == {"edits": [CLEAR_TOOL_USES_EDIT]}
     assert len(removals) == 1, removals
 
 
