@@ -3747,6 +3747,14 @@ def catalog_row_with_runtime_registrations(key: str) -> Mapping[str, object] | N
     return loaded if registered is None else {**(loaded or {}), **registered}
 
 
+def catalog_has_registration_row(key: str, litellm_provider: str | None) -> bool:
+    """Whether a ``register_model`` write of ``key`` lands on a row the catalog has, router writes aside."""
+    landing: Final = _registration_base(
+        key, {"litellm_provider": litellm_provider}, custom_llm_provider=None, warning_display_name=None
+    ).key
+    return catalog_row_with_runtime_registrations(landing) is not None
+
+
 def runtime_model_cost_registrations(
     model: str, custom_llm_provider: str
 ) -> tuple[tuple[str, Mapping[str, object]], ...]:

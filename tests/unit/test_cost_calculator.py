@@ -1936,6 +1936,48 @@ def test_a_deployment_declaring_another_provider_leaves_the_catalog_row_of_its_m
     assert litellm.get_model_info("gpt-6.1-sol", custom_llm_provider="openai") == catalog_info
 
 
+def test_a_call_to_a_deployment_declaring_another_provider_leaves_the_catalog_row_of_its_model_alone() -> None:
+    catalog_info: Final = dict(litellm.get_model_info("gpt-6.1-sol", custom_llm_provider="openai"))
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "foreign-deployment",
+                "litellm_params": {
+                    "model": "openai/gpt-6.1-sol",
+                    "input_cost_per_token": 5e-6,
+                    "output_cost_per_token": 5e-6,
+                },
+                "model_info": {"litellm_provider": "azure", "max_tokens": 9},
+            }
+        ]
+    )
+
+    router.completion(model="foreign-deployment", messages=[{"role": "user", "content": "hi"}], mock_response="hello")
+
+    assert litellm.get_model_info("gpt-6.1-sol", custom_llm_provider="openai") == catalog_info
+
+
+def test_a_deployment_declaring_another_provider_still_describes_a_model_the_cost_map_lacks() -> None:
+    litellm.Router(
+        model_list=[
+            {
+                "model_name": "mistral-custom",
+                "litellm_params": {"model": "mistral/mistral-medium-custom"},
+                "model_info": {"litellm_provider": "openai", "reasoning_effort_levels": ["high"]},
+            }
+        ]
+    )
+
+    mapped: Final = litellm.MistralConfig().map_openai_params(
+        non_default_params={"reasoning_effort": "low"},
+        optional_params={},
+        model="mistral-medium-custom",
+        drop_params=False,
+    )
+
+    assert mapped["reasoning_effort"] == "high"
+
+
 def test_a_deployment_declaring_a_provider_it_signs_in_to_leaves_the_catalog_row_of_its_model_alone() -> None:
     catalog_window: Final = litellm.get_model_info("gpt-6.1-sol", custom_llm_provider="openai")["max_input_tokens"]
 
