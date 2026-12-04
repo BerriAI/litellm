@@ -436,6 +436,44 @@ fn result_affecting_controls_and_context_are_part_of_the_key() {
     }
 }
 
+/// User ruling 2026-12-04 (design §8.5): Responses `metadata` annotates the stored response and
+/// is not part of the key; chat `metadata` still is.
+#[test]
+fn responses_metadata_is_not_part_of_the_key() {
+    let team = TeamId::new(Ulid::new());
+    let group = ModelGroupId::new(Ulid::new());
+    let key = |protocol, body: &Value| {
+        cache_key(
+            team,
+            &CacheRequest {
+                protocol,
+                ..request(group, body)
+            },
+        )
+        .digest
+    };
+    let a = json!({"model": "m", "input": "hi", "store": true, "metadata": {"n": "a"}});
+    let b = json!({"model": "m", "input": "hi", "store": true, "metadata": {"n": "b"}});
+    let none = json!({"model": "m", "input": "hi", "store": true});
+    assert_eq!(key(Protocol::Responses, &a), key(Protocol::Responses, &b));
+    assert_eq!(
+        key(Protocol::Responses, &a),
+        key(Protocol::Responses, &none)
+    );
+    assert_ne!(
+        key(Protocol::Responses, &a),
+        key(
+            Protocol::Responses,
+            &json!({"model": "m", "input": "hi!", "store": true, "metadata": {"n": "a"}})
+        )
+    );
+    let chat = |n: &str| json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "metadata": {"n": n}});
+    assert_ne!(
+        key(Protocol::Chat, &chat("a")),
+        key(Protocol::Chat, &chat("b"))
+    );
+}
+
 #[test]
 fn plugin_influence_has_its_own_slot_in_the_key() {
     let team = TeamId::new(Ulid::new());

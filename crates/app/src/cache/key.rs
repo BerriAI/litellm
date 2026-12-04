@@ -17,6 +17,16 @@ const FORMAT_VERSION: u32 = 2;
 /// whole: its result-affecting parts travel in [`KeyedControls`], never inside the body.
 const DELIVERY_FIELDS: [&str; 4] = ["stream", "stream_options", "litellm", "user"];
 
+/// Body fields of one protocol that annotate the stored resource and never reach the provider
+/// (user ruling 2026-12-04, design Â§8.5): Responses `metadata` is stored on the response and
+/// echoed, so two requests that differ only in it share an entry.
+fn annotation_fields(protocol: Protocol) -> &'static [&'static str] {
+    match protocol {
+        Protocol::Responses => &["metadata"],
+        _ => &[],
+    }
+}
+
 fn protocol_tag(protocol: Protocol) -> &'static str {
     match protocol {
         Protocol::Chat => "chat",
@@ -73,12 +83,16 @@ fn canonical(value: &Value, out: &mut String) {
     }
 }
 
-/// The request body without its delivery fields.
-fn result_shaping(normalized: &Value) -> Value {
+/// The request body without its delivery fields and the annotations of its protocol.
+fn result_shaping(protocol: Protocol, normalized: &Value) -> Value {
+    let annotations = annotation_fields(protocol);
     match normalized {
         Value::Object(map) => Value::Object(
             map.iter()
-                .filter(|(name, _)| !DELIVERY_FIELDS.contains(&name.as_str()))
+                .filter(|(name, _)| {
+                    !DELIVERY_FIELDS.contains(&name.as_str())
+                        && !annotations.contains(&name.as_str())
+                })
                 .map(|(name, member)| (name.clone(), member.clone()))
                 .collect(),
         ),
@@ -129,7 +143,7 @@ pub fn cache_key(team: TeamId, req: &CacheRequest<'_>) -> CacheKey {
         "plugin_policy_version": req.plugin_policy_version,
         "plugin_influence": req.plugin_influence,
         "controls": controls_value(req.controls),
-        "request": result_shaping(req.normalized),
+        "request": result_shaping(req.protocol, req.normalized),
     });
     let mut text = String::new();
     canonical(&identity, &mut text);
