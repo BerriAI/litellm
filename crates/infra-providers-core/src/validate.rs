@@ -376,6 +376,14 @@ fn secret_like(value: &str) -> bool {
 /// Rule 3, for the spec-wide auth and each protocol's own.
 fn auth(spec: &ProviderSpec, errors: &mut Vec<SpecError>) {
     let auth = &spec.auth;
+    if auth.personal_connection
+        && (spec.trust != Trust::Builtin
+            || auth.kind != AuthKind::Header
+            || auth.optional
+            || spec.endpoint.base_url_override != BaseUrlOverride::Never)
+    {
+        errors.push(SpecError::PersonalConnectionNotAllowed);
+    }
     static_headers(auth.header.as_deref(), &auth.static_headers, "auth", errors);
     let declared: BTreeSet<SpecProtocol> = spec.protocols.declared().collect();
     for protocol in SpecProtocol::ALL {

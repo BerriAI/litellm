@@ -1,0 +1,80 @@
+# GitHub Copilot (plan P5 Task 33, design §7.3.5; [用户裁定 2026-12-04：ruling 28] built over the
+# recommendation, with each user's own connection). Evidence: reference
+# litellm/llms/github_copilot/{chat,responses}/transformation.py and common_utils.py (pre-rewrite
+# gateway, git a713ed6bab); no vendor documentation exists for this internal backend, so every
+# vendor behaviour is a live case.
+# Every call carries the calling user's own Copilot token (the GitHub token of the user's
+# `/me/provider-connections` device flow, exchanged at call time); there is no platform key, no
+# client key and no base url override, so a user's token never leaves for another host.
+schema_version = 1
+id = "github_copilot"
+display_name = "GitHub Copilot"
+family = "compat_quirks"
+quirks = "github_copilot"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://api.githubcopilot.com"
+base_url_override = "never"
+
+[endpoint.paths]
+chat = "/chat/completions"
+responses = "/responses"
+
+# The reference's editor identification headers (common_utils.py `GITHUB_COPILOT_*`).
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+personal_connection = true
+static_headers = { "copilot-integration-id" = "vscode-chat", "editor-version" = "vscode/1.95.0", "editor-plugin-version" = "copilot-chat/0.26.7", "user-agent" = "GitHubCopilotChat/0.26.7", "openai-intent" = "conversation-panel", "x-github-api-version" = "2025-04-01" }
+
+# Streamed usage is not documented: estimated until recorded.
+[protocols.chat]
+stream = true
+stream_usage = "none"
+
+[protocols.responses]
+stream = true
+
+[params.chat]
+output_cap = "max_tokens"
+supported = [
+  "max_tokens", "temperature", "top_p", "n", "stop", "stream", "stream_options", "tools", "tool_choice",
+  "parallel_tool_calls", "response_format", "seed", "user", "reasoning_effort",
+]
+renames = { max_completion_tokens = "max_tokens" }
+
+[params.responses]
+output_cap = "max_output_tokens"
+supported = [
+  "max_output_tokens", "instructions", "previous_response_id", "tools", "tool_choice",
+  "parallel_tool_calls", "temperature", "top_p", "stream", "store", "reasoning", "text", "include",
+  "user",
+]
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+# No documented status proves the request did not run: nothing settles at zero on a status alone.
+[settlement]
+proven_zero = []
+
+# The output cap is not documented as enforced: a hard budget refuses the request until it is recorded.
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[capabilities]
+vision = true
+tools = true
