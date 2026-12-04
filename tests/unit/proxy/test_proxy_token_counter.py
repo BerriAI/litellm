@@ -5660,6 +5660,41 @@ async def test_messages_count_tokens_for_a_model_with_no_deployment_drops_an_inv
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment_params", "expected_status"),
+    (({"drop_params": False}, 400), ({}, None)),
+    ids=("strict-deployment", "deployment-without-drop-params"),
+)
+async def test_claude_code_count_tokens_drops_an_invalid_edit_unless_the_deployment_sets_drop_params_false(
+    monkeypatch: pytest.MonkeyPatch, deployment_params: dict[str, JsonValue], expected_status: int | None
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm.llms.gemini.count_tokens import handler as gemini_count_tokens_handler
+
+    monkeypatch.setattr(
+        proxy_server, "llm_router", Router(model_list=[_gemini_deployment("gemini-agent", deployment_params)])
+    )
+    monkeypatch.setattr(proxy_server, "proxy_config", proxy_server.ProxyConfig())
+    monkeypatch.setattr(litellm, "drop_params", False)
+    body: Final[dict[str, JsonValue]] = {
+        "model": "gemini-agent",
+        "messages": _agent_turns_with_tool_results(3),
+        "tools": [_READ_FILE_TOOL],
+        "context_management": _INVALID_COMPACT_EDIT,
+    }
+    with patch.object(
+        gemini_count_tokens_handler,
+        "get_async_httpx_client",
+        return_value=AsyncHTTPHandler(transport=httpx.MockTransport(_GeminiCountTokensPeer())),
+    ):
+        response: Final = await anthropic_count_tokens(
+            _json_request(body, "claude-cli/2.1.0 (external, cli)"), Response(), UserAPIKeyAuth()
+        )
+
+    assert (response.status_code if isinstance(response, JSONResponse) else None) == expected_status
+
+
+@pytest.mark.asyncio
 async def test_gemini_messages_count_tokens_rejects_an_invalid_edit_without_drop_params() -> None:
     with patch.object(litellm, "drop_params", False):
         response, sent_bodies = await _count_through_the_messages_endpoint(
