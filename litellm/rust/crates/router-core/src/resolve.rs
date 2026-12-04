@@ -413,15 +413,24 @@ pub fn resolve_request(
         let eligible = |route: Vec<Arc<Deployment>>| {
             filter_reserved_deployments(model, route, caller, now).unwrap_or_default()
         };
-        let team_owned = team_owned.filter(|(_, deployments)| {
-            proxy_wide.as_ref().is_none_or(|(_, shared)| {
-                let usable = shared.iter().filter(|d| d.usable_by_team(team_id));
-                crate::registry::team_wildcard_wins(
-                    &eligible(deployments.clone()),
-                    &eligible(usable.cloned().collect()),
-                )
-            })
-        });
+        let overriding = team_owned.as_ref().zip(proxy_wide.as_ref()).and_then(
+            |((_, team), (pattern, shared))| {
+                shared
+                    .iter()
+                    .any(|d| d.model_info.wildcard_order.is_some())
+                    .then(|| {
+                        let usable = shared.iter().filter(|d| d.usable_by_team(team_id));
+                        eligible(usable.cloned().collect())
+                    })
+                    .filter(|open| {
+                        !crate::registry::team_wildcard_wins(&eligible(team.clone()), open)
+                    })
+                    .map(|open| (pattern, open))
+            },
+        );
+        if let Some((pattern, open)) = overriding {
+            return resolved(ResolveKind::Wildcard, pattern, open);
+        }
         if let Some((request, deployments)) = team_owned {
             let routed = deployments.iter().flat_map(|deployment| {
                 let public = deployment.model_info.team_public_model_name.as_deref();
@@ -840,6 +849,10 @@ mod tests {
         json!([["or/*", "a", "T", null], ["or/google/*", "b", "U", 1], ["or/google/*", "c", null, null]]),
         &["a"]
     )]
+    #[case::proxy_wide_route_serves_only_members_the_team_may_use(
+        json!([["or/*", "a", "T", 3], ["or/google/*", "b", "U", 1], ["or/google/*", "c", null, 2]]),
+        &["c"]
+    )]
     fn the_winning_wildcard_route_serves_its_deployments_in_their_own_order(
         #[case] routes: Value,
         #[case] served_by: &[&str],
@@ -945,6 +958,44 @@ mod tests {
             "2026-01-01T09:00:00Z".parse().unwrap(),
         );
         assert_eq!(ids(resolution.unwrap()), ["team"]);
+    }
+
+    #[rstest]
+    #[case::reserved_for_another_team(json!({"id": "closed", "wildcard_order": 1, "access_windows": [
+        {"start": "00:00", "end": "12:00", "timezone": "UTC", "team_ids": ["U"]},
+        {"start": "12:00", "end": "00:00", "timezone": "UTC", "team_ids": ["U"]},
+    ]}))]
+    #[case::refusing_the_endpoint(json!({
+        "id": "closed", "wildcard_order": 1,
+        "enforce_supported_endpoints": true, "supported_endpoints": ["/v1/embeddings"],
+    }))]
+    fn a_proxy_wide_wildcard_order_serves_a_team_only_the_deployments_it_may_call(
+        #[case] closed_info: Value,
+    ) {
+        let registry = registry(json!([
+            {"model_name": "model_name_T_1", "litellm_params": {"model": "openai/*"},
+             "model_info": {"id": "team", "team_id": "T", "team_public_model_name": "or/*"}},
+            {"model_name": "or/google/*", "litellm_params": {"model": "openai/*"},
+             "model_info": {"id": "owned_by_u", "team_id": "U", "wildcard_order": 1}},
+            {"model_name": "or/google/*", "litellm_params": {"model": "openai/*"}, "model_info": closed_info},
+            {"model_name": "or/google/*", "litellm_params": {"model": "openai/*"},
+             "model_info": {"id": "open", "wildcard_order": 2}},
+        ]));
+        let caller = Caller {
+            team_id: Some("T"),
+            endpoint: Some("/v1/chat/completions"),
+            ..Caller::default()
+        };
+        let resolution = resolve_request(
+            &registry,
+            "or/google/gemini",
+            false,
+            caller,
+            None,
+            None,
+            "2026-01-01T09:00:00Z".parse().unwrap(),
+        );
+        assert_eq!(ids(resolution.unwrap()), ["open"]);
     }
 
     #[test]

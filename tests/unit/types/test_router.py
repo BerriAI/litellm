@@ -117,6 +117,12 @@ def test_pricing_strings_are_coerced_to_float():
     assert info.output_cost_per_token == 2e-06
 
 
+@pytest.mark.parametrize("order", ["1", 1.0, 1.5, True])
+def test_a_wildcard_order_that_is_not_an_integer_is_rejected(order: object):
+    with pytest.raises(ValueError, match="wildcard_order"):
+        ModelInfo(id="x", wildcard_order=order)
+
+
 def test_invalid_pricing_is_rejected():
     with pytest.raises(ValueError, match="validation error for ModelInfo"):
         ModelInfo(id="x", input_cost_per_token="free")

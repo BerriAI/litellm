@@ -726,21 +726,37 @@ impl<'a> Lookup<'a> {
             .map(|(_, router)| route(router))
             .unwrap_or_default();
         let proxy_wide = route(&self.host.patterns);
+        let ordered = |entry: &Value| {
+            entry
+                .pointer("/model_info/wildcard_order")
+                .is_some_and(Value::is_i64)
+        };
         let eligible = |route: &[Value]| {
-            let usable = route
+            let ids: std::collections::HashSet<String> = route
                 .iter()
                 .filter(|entry| {
                     let owner = entry.pointer("/model_info/team_id");
                     owner.is_none_or(|owner| owner.is_null() || owner.as_str() == team_id)
                 })
                 .filter_map(|entry| entry.pointer("/model_info/id").map(id_text))
-                .filter_map(|id| self.deployments.iter().find(|d| d.id == id).cloned())
                 .collect();
-            crate::access::filter_reserved(usable, team_id, now).0
+            let usable = self.deployments.iter().filter(|d| ids.contains(&d.id));
+            crate::access::filter_reserved(usable.cloned().collect(), team_id, now).0
         };
-        let team_wins = !team_owned.is_empty()
-            && crate::registry::team_wildcard_wins(&eligible(&team_owned), &eligible(&proxy_wide));
-        let routed = if team_wins { team_owned } else { proxy_wide };
+        let overriding = (!team_owned.is_empty() && proxy_wide.iter().any(ordered))
+            .then(|| eligible(&proxy_wide))
+            .filter(|open| !crate::registry::team_wildcard_wins(&eligible(&team_owned), open));
+        let routed = match overriding {
+            Some(open) => proxy_wide
+                .into_iter()
+                .filter(|entry| {
+                    let id = entry.pointer("/model_info/id").map(id_text);
+                    open.iter().any(|d| Some(&d.id) == id.as_ref())
+                })
+                .collect(),
+            None if team_owned.is_empty() => proxy_wide,
+            None => team_owned,
+        };
         routed
             .into_iter()
             .map(|entry| Row::Pattern {
@@ -924,6 +940,10 @@ mod tests {
         json!([["or/*", "a", "T", null], ["or/google/*", "b", "U", 1], ["or/google/*", "c", null, null]]),
         &["a"]
     )]
+    #[case::proxy_wide_route_serves_only_members_the_team_may_use(
+        json!([["or/*", "a", "T", 3], ["or/google/*", "b", "U", 1], ["or/google/*", "c", null, 2]]),
+        &["c"]
+    )]
     fn the_winning_wildcard_route_lists_its_deployments_in_their_own_order(
         #[case] routes: Value,
         #[case] served_by: &[&str],
@@ -980,6 +1000,32 @@ mod tests {
             .filter_map(|row| row.wire().pointer("/pattern/model_info/id").cloned())
             .collect();
         assert_eq!(ids, [json!(served_by)]);
+    }
+
+    #[rstest::rstest]
+    fn a_proxy_wide_wildcard_order_routes_a_team_only_the_deployments_it_may_call() {
+        let registry = registry(json!([
+            {"model_name": "model_name_T_1", "litellm_params": {"model": "openai/*"},
+             "model_info": {"id": "team", "team_id": "T", "team_public_model_name": "or/*"}},
+            {"model_name": "or/google/*", "litellm_params": {"model": "openai/*"},
+             "model_info": {"id": "owned_by_u", "team_id": "U", "wildcard_order": 1}},
+            {"model_name": "or/google/*", "litellm_params": {"model": "openai/*"},
+             "model_info": {"id": "closed", "wildcard_order": 1, "access_windows": [
+                {"start": "00:00", "end": "12:00", "timezone": "UTC", "team_ids": ["U"]},
+                {"start": "12:00", "end": "00:00", "timezone": "UTC", "team_ids": ["U"]},
+             ]}},
+            {"model_name": "or/google/*", "litellm_params": {"model": "openai/*"},
+             "model_info": {"id": "open", "wildcard_order": 2}},
+        ]));
+        let model = "or/google/gemini";
+        let now = "2026-01-01T09:00:00Z".parse().unwrap();
+        let routed =
+            Lookup::new(&registry).wildcard_route(model, Some("T"), &[model.to_owned()], now);
+        let ids: Vec<Value> = routed
+            .iter()
+            .filter_map(|row| row.wire().pointer("/pattern/model_info/id").cloned())
+            .collect();
+        assert_eq!(ids, [json!("open")]);
     }
 
     fn entry(name: &str, id: &str, info: Value) -> Value {

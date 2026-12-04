@@ -183,6 +183,13 @@ def team_may_use_deployment(owner_team_id: object, team_id: str | None) -> bool:
     return owner_team_id is None or owner_team_id == team_id
 
 
+def wildcard_order_config_error(model_info: Mapping[str, object], *, model_name: str) -> str | None:
+    order: Final = model_info.get("wildcard_order")
+    if order is None or (isinstance(order, int) and not isinstance(order, bool)):
+        return None
+    return f"model '{model_name}': invalid model_info.wildcard_order: {order!r} is not an integer"
+
+
 def wildcard_rank(route: Iterable[Mapping[str, object]]) -> tuple[bool, int]:
     """Where a wildcard route stands against the other scope's: its lowest integer ``model_info.wildcard_order``,
     a route with none after every number."""

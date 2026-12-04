@@ -5936,6 +5936,11 @@ def test_the_lower_wildcard_order_serves_a_team_and_its_own_wins_a_tie(
             ("a",),
             id="member-of-another-team-is-not-consulted",
         ),
+        pytest.param(
+            (("or/*", "a", "team-a", 3), ("or/google/*", "b", "team-b", 1), ("or/google/*", "c", None, 2)),
+            ("c",),
+            id="proxy-wide-route-serves-only-members-the-team-may-use",
+        ),
     ],
 )
 def test_the_winning_wildcard_route_serves_its_deployments_in_their_own_order(
@@ -6048,10 +6053,17 @@ def test_a_proxy_wide_wildcard_order_counts_only_on_a_deployment_that_admits_the
         ]
     )
 
-    credential: Final = router.get_credential_deployment(model_id="or/google/gemini", team_id="team-a")
+    requested: Final = "or/google/gemini"
+
+    served: Final = router.wildcard_route_deployments(requested, "team-a")
+    credential: Final = router.get_credential_deployment(model_id=requested, team_id="team-a")
 
     assert credential is not None
-    assert credential.model_info.id == expected_id
+    assert (
+        tuple(Deployment.model_validate(d).model_info.id for d in served),
+        frozenset(model.partition("-")[0] for model in router.wildcard_routed_models(requested, "team-a")),
+        credential.model_info.id,
+    ) == ((expected_id,), frozenset({f"openai/{expected_id}"}), expected_id)
 
 
 def test_get_deployment_credentials_with_provider_aws_bedrock_runtime_endpoint():
