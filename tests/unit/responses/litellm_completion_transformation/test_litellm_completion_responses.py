@@ -9383,13 +9383,21 @@ _MALFORMED_SLICE_ITEMS: Final = (
         {"type": "input_audio", "input_audio": {"data": "c291bmQ=", "format": "wav"}, "audio_metadata": "60s"},
         id="beside-input_audio",
     ),
+    pytest.param(
+        {"type": "input_file", "file_data": "data:application/pdf;base64,JVBERg==", "document_metadata": []},
+        id="empty-list-beside-input_file",
+    ),
+    pytest.param(
+        {"type": "input_image", "image_url": {"url": "data:audio/wav;base64,c291bmQ=", "audio_metadata": []}},
+        id="empty-list-inside-input_image",
+    ),
 )
 _SLICE_KEYS: Final = frozenset({"video_metadata", "document_metadata", "spreadsheet_metadata", "audio_metadata"})
 
 
 def _slice_keys_in(part: Mapping[str, object]) -> frozenset[str]:
     nested: Final = [value for value in part.values() if isinstance(value, Mapping)]
-    return _SLICE_KEYS.intersection(part, *nested)
+    return _SLICE_KEYS.intersection(frozenset(part).union(*nested))
 
 
 @pytest.mark.parametrize("drop_params", [None, True])

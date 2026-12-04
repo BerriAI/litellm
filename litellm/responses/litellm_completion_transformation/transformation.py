@@ -37,7 +37,6 @@ from litellm._logging import verbose_logger
 from litellm.caching import InMemoryCache
 from litellm.constants import (
     CALLER_SESSION_ID_METADATA_KEY,
-    GEMINI_FILE_INSPECTION_KEYS,
     PREVIOUS_RESPONSE_IDS_METADATA_KEY,
     REDACTED_BY_LITELLM,
     REDACTED_TOOL_CALL_ARGUMENTS_PLACEHOLDER,
@@ -355,13 +354,7 @@ def _valid_content_type(content_type: str) -> ValidChatCompletionMessageContentT
 _AUDIO_PART_ADAPTER: Final = TypeAdapter(ChatCompletionAudioObject)
 _IMAGE_URL_ADAPTER: Final = TypeAdapter(S3MediaImageUrlObject)
 _FILE_ADAPTER: Final = TypeAdapter(_ResponsesFile)
-_RESPONSES_FILE_KEYS: Final = (
-    "file_data",
-    "filename",
-    "detail",
-    "video_metadata",
-    *sorted(GEMINI_FILE_INSPECTION_KEYS),
-)
+_RESPONSES_FILE_KEYS: Final = ("file_data", "filename", "detail")
 _MessageT = TypeVar("_MessageT")
 _MediaT = TypeVar("_MediaT")
 _SlicedMediaT = TypeVar("_SlicedMediaT", bound=Mapping[str, object])
@@ -406,6 +399,11 @@ def _non_slice_fields(fields: Mapping[str, object]) -> Mapping[str, object]:
     return {key: value for key, value in fields.items() if key not in GEMINI_ONLY_MEDIA_KEYS}
 
 
+def _nested_or_beside(fields: Mapping[str, object], item: Mapping[str, object], key: str) -> object:
+    nested: Final = fields.get(key)
+    return item.get(key) if nested is None else nested
+
+
 def _validate_responses_media_keeping_slices(
     adapter: TypeAdapter[_SlicedMediaT], fields: Mapping[str, object]
 ) -> _SlicedMediaT:
@@ -444,8 +442,8 @@ def _responses_image_part(item: Mapping[str, object]) -> _ResponsesImagePart:
         or item.get("content_type")
     )
     detail: Final = fields.get("detail") or item.get("detail")
-    video_metadata: Final = fields.get("video_metadata") or item.get("video_metadata")
-    audio_metadata: Final = fields.get("audio_metadata") or item.get("audio_metadata")
+    video_metadata: Final = _nested_or_beside(fields, item, "video_metadata")
+    audio_metadata: Final = _nested_or_beside(fields, item, "audio_metadata")
     url: Final = (fields.get("url") if isinstance(source, Mapping) else source) or ""
     image_url: Final = _validate_responses_media_keeping_slices(
         _IMAGE_URL_ADAPTER,
@@ -474,6 +472,7 @@ def _responses_file_part(item: Mapping[str, object]) -> _ResponsesFilePart:
         _FILE_ADAPTER,
         {
             **{key: fields[key] for key in _RESPONSES_FILE_KEYS if fields.get(key)},
+            **{key: value for key, value in _slice_fields(fields).items() if value is not None},
             **({"file_id": file_id} if file_id else {}),
             **({"format": media_format} if media_format is not None else {}),
             **_s3_bucket_owner_field(file_id or fields.get("file_data"), fields.get("bucket_owner")),
