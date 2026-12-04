@@ -70585,6 +70585,51 @@
                     "supports_prompt_caching": true,
                     "supports_web_search": true
                 }
+            },
+            {
+                "name": "openrouter-zai-glm-reasoning",
+                "pattern": "(?:^|/)z-ai/glm-[5-9]",
+                "fill_missing_for_providers": ["openrouter"],
+                "description": "Any Z.ai GLM id at version 5 or later in the z-ai/ namespace, under any provider prefix: OpenRouter's model list declares `reasoning` in supported_parameters for glm-5.3, glm-5.3-flash and glm-5.4. GLM-5 is hybrid-thinking, so an id the map has not described yet is treated as reasoning-capable and keeps the caller's reasoning_effort instead of dropping it or raising UnsupportedParamsError. Rules lose to exact entries. Carries no mode, limits or pricing, so cost stays on the standard unpriced behavior and the deployment does not read as catalog-mapped to the router's reasoning-effort resolver.",
+                "model_info": {
+                    "supports_reasoning": true
+                }
+            },
+            {
+                "name": "openrouter-deepseek-v4-reasoning",
+                "pattern": "(?:^|/)deepseek/deepseek-v[4-9]",
+                "fill_missing_for_providers": ["openrouter"],
+                "description": "Any DeepSeek V4 or later id in the deepseek/ namespace, under any provider prefix: OpenRouter lists `reasoning` in supported_parameters for deepseek-v4.1-flash, its dated snapshot and the v4-pro line. Anchored at major 4+ on the v-prefixed line so deepseek/deepseek-chat and older non-reasoning ids are unaffected. Rules lose to exact entries. Carries no mode, limits or pricing, so cost stays on the standard unpriced behavior.",
+                "model_info": {
+                    "supports_reasoning": true
+                }
+            },
+            {
+                "name": "openrouter-moonshot-kimi-k-reasoning",
+                "pattern": "(?:^|/)moonshotai/kimi-k[3-9]",
+                "fill_missing_for_providers": ["openrouter"],
+                "description": "Any Moonshot Kimi K-series id in the moonshotai/ namespace, under any provider prefix: OpenRouter lists `reasoning` in supported_parameters for kimi-k3 and kimi-k3.1-pro. Anchored to the kimi-k line so other Moonshot ids are unaffected. Rules lose to exact entries. Carries no mode, limits or pricing, so cost stays on the standard unpriced behavior.",
+                "model_info": {
+                    "supports_reasoning": true
+                }
+            },
+            {
+                "name": "openrouter-xiaomi-mimo-reasoning",
+                "pattern": "(?:^|/)xiaomi/mimo-v[2-9]",
+                "fill_missing_for_providers": ["openrouter"],
+                "description": "Any Xiaomi MiMo V-series id in the xiaomi/ namespace, under any provider prefix: OpenRouter lists `reasoning` in supported_parameters for mimo-v2.6-pro, but not `reasoning_effort`, so the capability is declared without an effort ladder. Rules lose to exact entries. Carries no mode, limits or pricing, so cost stays on the standard unpriced behavior.",
+                "model_info": {
+                    "supports_reasoning": true
+                }
+            },
+            {
+                "name": "openrouter-meta-muse-spark-reasoning",
+                "pattern": "(?:^|/)meta/muse-spark",
+                "fill_missing_for_providers": ["openrouter"],
+                "description": "Any Meta Muse Spark id in the meta/ namespace, under any provider prefix: OpenRouter lists `reasoning` in supported_parameters for meta/muse-spark-open. Rules lose to exact entries. Carries no mode, limits or pricing, so cost stays on the standard unpriced behavior.",
+                "model_info": {
+                    "supports_reasoning": true
+                }
             }
         ]
     },
