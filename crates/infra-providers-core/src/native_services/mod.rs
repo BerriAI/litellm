@@ -6,6 +6,7 @@ mod black_forest_labs_images;
 mod cloudflare_run;
 mod dashscope_images;
 mod dashscope_rerank;
+mod dashscope_tts;
 mod dashscope_video;
 mod databricks_decisions;
 mod dataforseo_search;
@@ -84,6 +85,7 @@ static XAI_VIDEO: xai_video::XaiVideo = xai_video::XaiVideo;
 static DASHSCOPE_IMAGES: dashscope_images::DashscopeImages = dashscope_images::DashscopeImages;
 static DASHSCOPE_IMAGE_EDIT: dashscope_images::DashscopeImageEdit =
     dashscope_images::DashscopeImageEdit;
+static DASHSCOPE_TTS: dashscope_tts::DashscopeTts = dashscope_tts::DashscopeTts;
 static DASHSCOPE_RERANK: dashscope_rerank::DashscopeRerank = dashscope_rerank::DashscopeRerank;
 static MINIMAX_TTS: minimax_tts::MinimaxTts = minimax_tts::MinimaxTts;
 static OPENROUTER_IMAGES: openrouter_images::OpenrouterImages = openrouter_images::OpenrouterImages;
@@ -324,6 +326,7 @@ pub static SERVICE_IMPLS: ServiceRegistry = phf::phf_map! {
     "dashscope_images" => &DASHSCOPE_IMAGES,
     "dashscope_image_edit" => &DASHSCOPE_IMAGE_EDIT,
     "dashscope_rerank" => &DASHSCOPE_RERANK,
+    "dashscope_tts" => &DASHSCOPE_TTS,
     "minimax_tts" => &MINIMAX_TTS,
     "openrouter_images" => &OPENROUTER_IMAGES,
     "openrouter_image_edit" => &OPENROUTER_IMAGE_EDIT,

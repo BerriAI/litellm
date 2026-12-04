@@ -16,6 +16,7 @@ videos = "/api/v1/services/aigc/video-generation/video-synthesis"
 image_generations = "/api/v1/services/aigc/multimodal-generation/generation"
 image_edits = "/api/v1/services/aigc/multimodal-generation/generation"
 rerank = "/compatible-api/v1/reranks"
+audio_speech = "/api/v1/services/aigc/multimodal-generation/generation"
 
 [auth]
 kind = "header"
@@ -102,3 +103,13 @@ native = "dashscope_rerank"
 [services.images_edit]
 units = "count"
 native = "dashscope_image_edit"
+
+# Text-to-speech (write-back 2026-12-04 from litellm/llms/dashscope/text_to_speech): the vendor answers the address
+# of the audio. The engine fetches it with no credential, through the outbound URL policy (an organization's is
+# public-only, no redirect is followed, at most 64 MiB), and only from an https address on aliyuncs.com; any other
+# address is refused as a sent failure. The path is chosen by the model (qwen-audio-* is SpeechSynthesizer, the rest
+# multimodal-generation); the path declared above is the latter. Billed per input character as the catalog prices it,
+# so a model without a price is refused at admission.
+[services.audio_speech]
+units = "characters"
+native = "dashscope_tts"

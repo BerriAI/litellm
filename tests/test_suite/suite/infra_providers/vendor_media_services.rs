@@ -598,3 +598,77 @@ async fn openrouter_edit_is_a_chat_call_with_image_url_parts_and_image_modalitie
         })
     );
 }
+
+#[tokio::test]
+async fn dashscope_speech_posts_the_family_path_and_body_chosen_by_the_model() {
+    for (model, path, extra, body) in [
+        (
+            "qwen-audio-tts",
+            "/api/v1/services/audio/tts/SpeechSynthesizer",
+            json!({"response_format": "mp3", "instructions": "calm"}),
+            json!({"model": "qwen-audio-tts", "input": {
+                "text": "hello", "voice": "alloy", "format": "mp3", "instruction": "calm"}}),
+        ),
+        (
+            "qwen3-tts-flash",
+            "/api/v1/services/aigc/multimodal-generation/generation",
+            json!({"response_format": "wav"}),
+            json!({"model": "qwen3-tts-flash", "input": {"text": "hello", "voice": "alloy"}}),
+        ),
+    ] {
+        let rig = ServiceRig::new("dashscope", "/compatible-mode/v1", model).await;
+        rig.server.queue(Reply::json(
+            200,
+            &json!({"output": {"audio": {"url": "https://example.com/a.wav"}}}),
+        ));
+        let error = rig.speak(extra).await.unwrap_err();
+        assert_eq!(refused(&error), (UpstreamErrorClass::Server, true), "{model}");
+        let sent = rig.server.requests();
+        assert_eq!(sent.len(), 1, "{model}");
+        assert_eq!((sent[0].method.as_str(), sent[0].path.as_str()), ("POST", path));
+        assert_eq!(sent[0].json(), body, "{model}");
+    }
+}
+
+#[tokio::test]
+async fn dashscope_speech_never_fetches_an_audio_address_off_aliyuncs_nor_sends_the_key_there() {
+    for url in [
+        "https://attacker.example/a.wav",
+        "http://attacker.example/a.wav",
+        "https://aliyuncs.com.attacker.example/a.wav",
+        "https://user:pw@oss.aliyuncs.com/a.wav",
+        "https://oss.aliyuncs.com:8443/a.wav",
+        "file:///etc/passwd",
+    ] {
+        let rig = ServiceRig::new("dashscope", "/compatible-mode/v1", "qwen3-tts-flash").await;
+        rig.server.queue(Reply::json(
+            200,
+            &json!({"output": {"audio": {"url": url}}}),
+        ));
+        let error = rig.speak(json!({})).await.unwrap_err();
+        assert_eq!(refused(&error), (UpstreamErrorClass::Server, true), "{url}");
+        assert_eq!(rig.server.requests().len(), 1, "{url}");
+    }
+}
+
+#[tokio::test]
+async fn dashscope_speech_refuses_what_its_wire_cannot_carry_and_an_answer_without_audio() {
+    let rig = ServiceRig::new("dashscope", "/compatible-mode/v1", "qwen3-tts-flash").await;
+    for extra in [
+        json!({"speed": 1.5}),
+        json!({"response_format": "mp3"}),
+        json!({"instructions": "calm"}),
+        json!({"stream_format": "sse"}),
+        json!({"vol": 2}),
+    ] {
+        let error = rig.speak(extra.clone()).await.unwrap_err();
+        assert_eq!(refused(&error), (UpstreamErrorClass::BadRequest, false), "{extra}");
+    }
+    assert!(rig.server.requests().is_empty());
+    rig.server.queue(Reply::json(
+        200,
+        &json!({"code": "InvalidParameter", "message": "bad voice"}),
+    ));
+    let error = rig.speak(json!({})).await.unwrap_err();
+    assert_eq!(refused(&error), (UpstreamErrorClass::BadRequest, true));
+}
