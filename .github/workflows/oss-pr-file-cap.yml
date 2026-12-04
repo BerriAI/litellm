@@ -2,7 +2,7 @@ name: OSS PR file cap
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled, unlabeled]
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
 
 permissions: {}
 
@@ -20,7 +20,8 @@ jobs:
     steps:
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
         with:
+          ref: ${{ github.event.pull_request.base.sha }}
           persist-credentials: false
-          sparse-checkout: .github/scripts
+          sparse-checkout: .github/scripts/ci
       - name: Fail outside contributor PRs that change more than 20 files
-        run: python3 .github/scripts/check_pr_file_cap.py
+        run: python3 .github/scripts/ci/check_pr_file_cap.py

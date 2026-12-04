@@ -1,9 +1,7 @@
-"""Tests for .github/scripts/check_pr_file_cap.py."""
+"""Tests for .github/scripts/ci/check_pr_file_cap.py."""
 
 import importlib.util
 import json
-import os
-import subprocess
 import sys
 from pathlib import Path
 from typing import Final
@@ -11,7 +9,7 @@ from typing import Final
 import pytest
 
 _REPO_ROOT: Final = Path(__file__).resolve().parents[2]
-_MODULE_PATH: Final = _REPO_ROOT / ".github" / "scripts" / "check_pr_file_cap.py"
+_MODULE_PATH: Final = _REPO_ROOT / ".github" / "scripts" / "ci" / "check_pr_file_cap.py"
 _spec: Final = importlib.util.spec_from_file_location("check_pr_file_cap", _MODULE_PATH)
 cap: Final = importlib.util.module_from_spec(_spec)
 sys.modules[_spec.name] = cap
@@ -36,28 +34,24 @@ def _event(
     }
 
 
-def _run(event: dict[str, object], tmp_path: Path) -> subprocess.CompletedProcess[str]:
+def _run(event: dict[str, object], tmp_path: Path) -> int:
     event_path: Final = tmp_path / "event.json"
     event_path.write_text(json.dumps(event), encoding="utf-8")
-    return subprocess.run(
-        (sys.executable, str(_MODULE_PATH)),
-        env={**os.environ, "GITHUB_EVENT_PATH": str(event_path), "GITHUB_REPOSITORY": _REPO},
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    return cap.main(event_path, _REPO)
 
 
 @pytest.mark.parametrize("association", ["CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER", "NONE"])
-def test_outside_fork_pr_over_the_cap_fails_with_the_count_and_the_way_out(tmp_path: Path, association: str):
-    result: Final = _run(_event(cap.MAX_CHANGED_FILES + 1, association=association), tmp_path)
-    assert result.returncode == 1
-    assert f"changes {cap.MAX_CHANGED_FILES + 1} files" in result.stdout
-    assert cap.OVERRIDE_LABEL in result.stdout
+def test_outside_fork_pr_over_the_cap_fails_with_the_count_and_the_way_out(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], association: str
+):
+    assert _run(_event(cap.MAX_CHANGED_FILES + 1, association=association), tmp_path) == 1
+    output: Final = capsys.readouterr().out
+    assert f"changes {cap.MAX_CHANGED_FILES + 1} files" in output
+    assert cap.OVERRIDE_LABEL in output
 
 
 def test_outside_fork_pr_exactly_at_the_cap_passes(tmp_path: Path):
-    assert _run(_event(cap.MAX_CHANGED_FILES), tmp_path).returncode == 0
+    assert _run(_event(cap.MAX_CHANGED_FILES), tmp_path) == 0
 
 
 @pytest.mark.parametrize(
@@ -71,8 +65,8 @@ def test_outside_fork_pr_exactly_at_the_cap_passes(tmp_path: Path):
     ],
 )
 def test_exempt_prs_over_the_cap_pass(tmp_path: Path, event: dict[str, object]):
-    assert _run(event, tmp_path).returncode == 0
+    assert _run(event, tmp_path) == 0
 
 
 def test_pr_whose_fork_was_deleted_is_still_capped(tmp_path: Path):
-    assert _run(_event(cap.MAX_CHANGED_FILES + 1, head_repo=None), tmp_path).returncode == 1
+    assert _run(_event(cap.MAX_CHANGED_FILES + 1, head_repo=None), tmp_path) == 1

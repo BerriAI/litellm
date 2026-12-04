@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fail an outside contributor's PR that changes more files than a reviewer can check in one pass.
 
-Reads the `pull_request` event at $GITHUB_EVENT_PATH. A PR passes when its author is a member or
+Reads the `pull_request` event at the given path. A PR passes when its author is a member or
 collaborator, when its branch lives in this repository (only people with write access can push one), when
 a maintainer has added the override label, or when it changes at most MAX_CHANGED_FILES files.
 
@@ -61,9 +61,9 @@ def rejection(pull_request: PullRequest, repository: str) -> str | None:
     )
 
 
-def main() -> int:
-    event: Final = json.loads(pathlib.Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
-    message: Final = rejection(PullRequest.from_event(event), os.environ["GITHUB_REPOSITORY"])
+def main(event_path: pathlib.Path, repository: str) -> int:
+    event: Final = json.loads(event_path.read_text(encoding="utf-8"))
+    message: Final = rejection(PullRequest.from_event(event), repository)
     if message is None:
         sys.stdout.write("PR is within the file cap or exempt from it\n")
         return 0
@@ -72,4 +72,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(pathlib.Path(os.environ["GITHUB_EVENT_PATH"]), os.environ["GITHUB_REPOSITORY"]))
