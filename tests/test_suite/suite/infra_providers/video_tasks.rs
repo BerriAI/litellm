@@ -405,3 +405,31 @@ async fn dashscope_poll_keeps_a_task_id_with_a_slash_inside_one_encoded_path_seg
     assert_eq!((status.status.as_str(), reached), ("RUNNING", None));
     assert_eq!(rig.server.requests()[0].path, "/api/v1/tasks/a%2Fb");
 }
+
+#[tokio::test]
+async fn minimax_unknown_task_answered_500_record_not_found_is_a_bad_request_not_a_server_fault() {
+    let rig = ServiceRig::minimax().await;
+    rig.server.queue(Reply::json(
+        500,
+        &json!({"base_resp": {"status_code": 1004, "status_msg": "record not found"}}),
+    ));
+    let view = rig.target.view();
+    let Err(error) = rig
+        .adapter
+        .poll(&view, &rig.creds, &ProviderJobRef::new("m-404".to_owned()))
+        .await
+    else {
+        panic!("refused")
+    };
+    assert_eq!(error.class, UpstreamErrorClass::BadRequest);
+    rig.server
+        .queue(Reply::json(500, &json!({"base_resp": {"status_msg": "boom"}})));
+    let Err(error) = rig
+        .adapter
+        .poll(&view, &rig.creds, &ProviderJobRef::new("m-500".to_owned()))
+        .await
+    else {
+        panic!("refused")
+    };
+    assert_eq!(error.class, UpstreamErrorClass::Server);
+}
