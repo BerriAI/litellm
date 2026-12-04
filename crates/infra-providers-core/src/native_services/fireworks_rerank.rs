@@ -1,11 +1,11 @@
 use bytes::Bytes;
-use litellm_domain::router::UpstreamErrorClass;
 use litellm_ports::provider::UpstreamError;
 use litellm_protocol::{Extra, rerank};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::exchange::{malformed, refused};
+use super::rerank_wire::{text_of, unsupported};
+use crate::exchange::malformed;
 use crate::services::ServiceImpl;
 use crate::spec::SpecService;
 
@@ -29,21 +29,6 @@ struct Item {
 #[derive(Deserialize)]
 struct WireUsage {
     prompt_tokens: Option<u64>,
-}
-
-fn unsupported() -> UpstreamError {
-    refused(UpstreamErrorClass::BadRequest)
-}
-
-fn text_of(document: &Value) -> Result<Value, UpstreamError> {
-    match document {
-        Value::String(_) => Ok(document.clone()),
-        Value::Object(fields) if fields.len() == 1 => match fields.get("text") {
-            Some(text @ Value::String(_)) => Ok(text.clone()),
-            _ => Err(unsupported()),
-        },
-        _ => Err(unsupported()),
-    }
 }
 
 impl ServiceImpl for FireworksRerank {

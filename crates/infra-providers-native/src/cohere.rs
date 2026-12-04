@@ -132,7 +132,7 @@ pub struct CohereAdapter {
     sender: Sender,
 }
 
-fn code_of(status: u16, _body: &[u8]) -> Option<String> {
+fn code_of(status: u16, _headers: &HeaderMap, _body: &[u8]) -> Option<String> {
     (status == 404).then(|| "model_not_found".to_owned())
 }
 

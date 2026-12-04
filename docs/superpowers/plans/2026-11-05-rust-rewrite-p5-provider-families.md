@@ -1026,6 +1026,10 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 
 **状态（2026-12-04 按台账核对，取代 2026-11-21 的原段；设计"Task 36 至 43"段仍是首批回写）**：本任务 8 行里 5 行为 `implemented`：compat spec 的 deepgram、elevenlabs、fal_ai、runwayml（用例在 `p5_c1.rs`、`p5_s1.rs`）与 aws_polly（`infra-providers-aws/src/polly.rs`，SigV4 与二进制音频，用例在 `infra_providers/bedrock/p5_aws_services.rs`）。仍为 `not_implemented` 的 3 行：soniox（REST 加 websocket，引擎之外）、assemblyai（转写 API 是引擎之外的异步作业，网关聊天文档里是裸 key）、nvidia_riva（没有可用的官方文档），理由取自台账原文。
 
+**[实现期回写 2026-12-04，按 Python 参考，待用户复核]**：soniox 的 stt 已按参考实现交付（`soniox.toml` 与原生服务 `soniox_transcription`，五步调用、有界上传、轮询、取结果与清理，见设计"P5 T33b 补齐"段）；soniox 的 realtime 与 nvidia_riva 仍未实现，原因与补实现所需依赖见设计同段。
+
+**[用户裁定 2026-12-04：nvidia_riva 引入 tonic 实现]**：nvidia_riva 已交付（`crates/infra-providers-media` 的 `riva.rs`、`audio.rs`、`connector.rs` 与 `build.rs`，Riva 的 ASR proto 放在 `proto/riva/proto`，假 gRPC 服务端用例在 `tests/test_suite/suite/infra_providers/nvidia_riva.rs`）：新依赖、连接器与出站 URL 策略、音频格式与计费口径见设计"P5 T33b 补齐"段的第 ⑤ 项；台账行为 `implemented`，live 登记待凭证。
+
 **Files:**
 - Create: `crates/infra-providers-media/src/{soniox.rs, deepgram.rs, nvidia_riva.rs, elevenlabs.rs, runwayml.rs, fal_ai.rs, assemblyai.rs}`、`crates/infra-providers-aws/src/polly.rs`、`crates/infra-providers-compat/specs/assemblyai.toml`
 - Modify: 各 crate `lib.rs`

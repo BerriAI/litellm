@@ -1,5 +1,7 @@
 # BigModel (Zhipu, plan P5 Task 30, batch D1). Evidence: https://docs.bigmodel.cn/api-reference (the chat completions page, checked 2026-11-16, doc, not recorded) for the server https://open.bigmodel.cn/api, POST /paas/v4/chat/completions, Bearer auth, the parameters (as for Z.ai, plus stream_options.chunk_include_usage), response_format text or json_object on text models only, tool_choice only auto, usage fields incl. completion_tokens_details.reasoning_tokens. The page lists neither the business codes nor any status other than 200. Codes 1261 (context window) and 1301 (content policy) are the reference's (litellm/llms/bigmodel) and are read from error.code by the shared hook.
-# The reference also serves /api/anthropic/v1/messages and /api/v1/responses and a /api/coding/paas/v4 chat endpoint, no vendor page for them was read, so only chat is declared (a deployment can point its base at the coding endpoint). NOT implemented, awaiting a ruling: the reference rewrites thinking {type: disabled} to reasoning_effort low plus thinking enabled for a model the catalog marks thinking_always_on. The hook cost-bound invariant refuses a rewrite that turns reasoning on when reasoning_in_cap is false (the adapter would fail such a call with a 500), and the page does not say whether thinking tokens count toward max_tokens, so declaring reasoning_in_cap = true has no evidence. The request is sent as the client wrote it and the upstream decides. json_schema is refused here (the page lists none, the reference forwarded it). stream_options.include_usage is not injected because the page names chunk_include_usage instead.
+# [实现期回写 2026-12-04，按 Python 参考，待用户复核] The Python reference (litellm/llms/bigmodel/common_utils.py get_bigmodel_url, chat|messages|responses/transformation.py, git show a713ed6bab:<path>) serves three endpoints from the root https://open.bigmodel.cn: chat /api/paas/v4/chat/completions, responses /api/v1/responses, messages /api/anthropic/v1/messages (x-api-key with anthropic-version 2023-06-01, the reference's DEFAULT_ANTHROPIC_API_VERSION). The base is therefore the root and the three paths are declared, a deployment that overrides the base writes the root. The reference also derives the /api/coding/paas/v4 chat endpoint from a base that ends there; paths are relative to one base here, so that endpoint is a DESIGN-GAP (a deployment cannot reach it).
+# For a model the catalog marks thinking_always_on the hook rewrites thinking = disabled (chat: thinking enabled plus reasoning_effort low unless the client set one; Messages: thinking adaptive plus output_config.effort low). The hook cost-bound invariant counts an always-on model as reasoning in the bound itself and in the before/after exposure, so the rewrite widens nothing; reasoning_in_cap stays false (no vendor text says thinking tokens count toward max_tokens), which keeps such a model unboundable for a hard budget. The Responses answer is normalized by a raw rewrite (see the hook). NOT implemented: the Messages answer's server_tool_use.web_fetch_requests default and the Responses stream-part defaults (the reference needs them for strict pydantic models, the typed protocol here reads the answer without them, unverified live). json_schema is refused here (the page lists none, the reference forwarded it). stream_options.include_usage is not injected because the page names chunk_include_usage instead.
+# [实现期回写 2026-12-04，按 Python 参考，待用户复核] A Responses answer that is an HTTP 200 business error envelope (success = false) is the failure the reference raises: code 1261 is ContextWindow and 1301 ContentPolicy (string or number), else the status is the code when it is an integer in 400..599, the reference table (401: 1000 1001 1003 1005; 400: 1210-1215 1221 1222; 403: 1220; 429: 1113 1302 1305 1308-1311 1313-1321) or 500, and it is classified by that status; the call is never settled as a success and not billed. A streamed Responses request the vendor answers with one JSON body (the reference `may_answer_stream_with_json`) is read the same way when it is such an envelope, and refused as unreadable (a sent Server failure) otherwise: it is not converted into events, which is where this differs from the reference.
 schema_version = 1
 id = "bigmodel"
 display_name = "BigModel"
@@ -8,18 +10,31 @@ quirks = "bigmodel"
 trust = "builtin"
 
 [endpoint]
-base_url = "https://open.bigmodel.cn/api/paas/v4"
+base_url = "https://open.bigmodel.cn"
 base_url_override = "deployment"
 
 [endpoint.paths]
-chat = "/chat/completions"
+chat = "/api/paas/v4/chat/completions"
+responses = "/api/v1/responses"
+messages = "/api/anthropic/v1/messages"
 
 [auth]
 kind = "header"
 header = "Authorization"
 format = "Bearer {key}"
 
+[auth.messages]
+header = "x-api-key"
+static_headers = { "anthropic-version" = "2023-06-01" }
+
 [protocols.chat]
+stream = true
+stream_usage = "none"
+
+[protocols.responses]
+stream = true
+
+[protocols.messages]
 stream = true
 stream_usage = "none"
 
@@ -52,6 +67,19 @@ type = "string"
 [params.chat.extra.user_id]
 type = "string"
 
+[params.responses]
+output_cap = "max_output_tokens"
+supported = [
+  "max_output_tokens", "instructions", "previous_response_id", "tools", "tool_choice", "parallel_tool_calls",
+  "temperature", "top_p", "stream", "store", "reasoning", "text", "include", "prompt_cache_key",
+]
+
+[params.messages]
+supported = [
+  "stop_sequences", "stream", "temperature", "top_p", "thinking", "tools", "tool_choice", "metadata",
+  "output_config",
+]
+
 [usage]
 source = "upstream"
 mapping = "openai_chat"
@@ -75,3 +103,8 @@ file_input = "unbounded"
 
 [capabilities]
 tools = true
+
+# A model the catalog does not list takes the reference's answer for an unlisted model: thinking can be switched off (supports_factory thinking_always_on is false), so the request is sent as the client wrote it.
+[capabilities.unknown_model]
+reasoning = true
+function_calling = true
