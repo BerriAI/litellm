@@ -2,6 +2,7 @@
 //! the admission of the billed queries and the call to the provider that serves the tool. The
 //! call is judged by the tool, not by a model group, so it never enters the model pipeline.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::sync::Arc;
@@ -19,7 +20,9 @@ use litellm_domain::ids::{DeploymentId, ModelGroupId, RequestId};
 use litellm_domain::money::Quantity;
 use litellm_domain::ratelimit::InputTokens;
 use litellm_domain::resource::{ResourceRef, TargetRef};
+use litellm_domain::router::error_class::UpstreamErrorClass;
 use litellm_domain::router::policy::{DeploymentParams, Endpoint};
+use litellm_domain::router::retry::{RetryPolicy, next_delay};
 use litellm_domain::router::timeouts::Timeouts;
 use litellm_domain::usage::detail::{EndpointFamily, UsageDetail};
 use litellm_domain::usage::{ServiceUnit, Usage, UsageSource};
@@ -28,7 +31,8 @@ use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::config::DeploymentRow;
 use litellm_ports::platform::{AgentScope, SearchToolRepo, StoredSearchTool};
 use litellm_ports::provider::{
-    Call, ClientHeaders, DeploymentView, PriceLookup, ProviderId, ProviderRegistry, within_request,
+    Call, ClientHeaders, DeploymentView, PriceLookup, ProviderId, ProviderRegistry,
+    ResolvedCredentials, SearchProvider, UpstreamError, within_request,
 };
 use litellm_protocol::search::{Request, Response};
 use tokio_util::sync::CancellationToken;
@@ -56,6 +60,9 @@ const TOOL_NAME_FIELD: &str = "search_tool_name";
 const OVERRIDE_FIELDS: [&str; 3] = ["search_provider", "api_key", "api_base"];
 const PROSE_FIELDS: [&str; 2] = ["query", "search_domain_filter"];
 const API_BASE: &str = "api_base";
+
+/// The jitter factor of a retry delay (1.0): the backoff as the policy states it.
+const NO_JITTER_PERMILLE: u16 = 1000;
 
 pub const SEARCH_SHAPE: AdmissionShape = AdmissionShape {
     counts_rpm: true,
@@ -90,6 +97,8 @@ pub struct SearchCallParts<R, G> {
     pub clock: Arc<dyn Clock>,
     pub tasks: TaskTracker,
     pub cfg: SearchCallConfig,
+    /// The retry counts and backoff the router uses; a search retries within them (§8.23.9).
+    pub retry: RetryPolicy,
 }
 
 pub struct SearchRequest {
@@ -445,22 +454,21 @@ impl<R: SearchToolRepo + 'static, G: IdGen + 'static> SearchCaller<R, G> {
             let proven_zero: BTreeSet<u16> = port.proven_zero_statuses(&view);
             let span = tracing::Span::current();
             let started = std::time::Instant::now();
-            let attempt = Call {
-                request,
-                deployment: &view,
-                credentials: &credentials,
-                timeouts: Timeouts {
-                    total_non_stream: p.cfg.timeout,
-                    ..Timeouts::default()
+            let answer = search_with_retries(
+                &*port,
+                &*p,
+                SearchAttempt {
+                    request,
+                    request_id,
+                    view: &view,
+                    credentials: &credentials,
+                    span: &span,
+                    cancel: &cancel,
+                    started,
+                    proven_zero: &proven_zero,
                 },
-                request_budget: started + p.cfg.timeout,
-                cancel,
-                span: &span,
-                attempt_index: 0,
-                session_id: None,
-                client_headers: ClientHeaders::default(),
-            };
-            let answer = within_request(request_id, port.search(attempt)).await;
+            )
+            .await;
             let detail = |usage: Usage| UsageDetail::Service {
                 family: EndpointFamily::Search,
                 target: TargetRef::SearchTool(tool_id),
@@ -552,6 +560,86 @@ impl<R: SearchToolRepo + 'static, G: IdGen + 'static> SearchCaller<R, G> {
                 self.p.admission.abandon(ticket).await;
             }
         }
+    }
+}
+
+/// What one search call needs besides the provider and the policy.
+struct SearchAttempt<'a> {
+    request: Request,
+    request_id: RequestId,
+    view: &'a DeploymentView<'a>,
+    credentials: &'a ResolvedCredentials,
+    span: &'a tracing::Span,
+    cancel: &'a CancellationToken,
+    started: std::time::Instant,
+    proven_zero: &'a BTreeSet<u16>,
+}
+
+/// Calls the search provider, and calls it again after a failure that cost nothing: the request
+/// never left (`sent = false`) or the status is one the provider's contract declares as not
+/// billed. The class must have a retry left in the policy and the backoff must fit the call's
+/// timeout; `Auth` is not retried because the same tool and credential would fail again (the
+/// router retries it on another deployment, and a tool name has one). A failure that may have been
+/// charged ends the call, so one operation never pays for two upstream calls.
+async fn search_with_retries<R, G>(
+    port: &dyn SearchProvider,
+    p: &SearchCallParts<R, G>,
+    attempt: SearchAttempt<'_>,
+) -> Result<(Response, Usage), UpstreamError> {
+    let mut used: BTreeMap<UpstreamErrorClass, u32> = BTreeMap::new();
+    let mut attempt_index = 0_u16;
+    loop {
+        let call = Call {
+            request: attempt.request.clone(),
+            deployment: attempt.view,
+            credentials: attempt.credentials,
+            timeouts: Timeouts {
+                total_non_stream: p.cfg.timeout,
+                ..Timeouts::default()
+            },
+            request_budget: attempt.started + p.cfg.timeout,
+            cancel: attempt.cancel.clone(),
+            span: attempt.span,
+            attempt_index,
+            session_id: None,
+            client_headers: ClientHeaders::default(),
+        };
+        let error = match within_request(attempt.request_id, port.search(call)).await {
+            Ok(answer) => return Ok(answer),
+            Err(error) => error,
+        };
+        let free = !error.sent
+            || error
+                .status
+                .is_some_and(|s| attempt.proven_zero.contains(&s));
+        let delay = (free && error.class != UpstreamErrorClass::Auth)
+            .then(|| {
+                let class_used = used.entry(error.class).or_default();
+                next_delay(
+                    &p.retry,
+                    error.class,
+                    *class_used,
+                    error.retry_after,
+                    NO_JITTER_PERMILLE,
+                )
+                .inspect(|_| *class_used += 1)
+            })
+            .flatten()
+            .filter(|delay| attempt.started.elapsed() + *delay < p.cfg.timeout);
+        let Some(delay) = delay else {
+            return Err(error);
+        };
+        tracing::warn!(
+            event = "search_retry",
+            class = error.class.name(),
+            attempt = attempt_index,
+            delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX)
+        );
+        tokio::select! {
+            () = tokio::time::sleep(delay) => {}
+            () = attempt.cancel.cancelled() => return Err(error),
+        }
+        attempt_index = attempt_index.saturating_add(1);
     }
 }
 
