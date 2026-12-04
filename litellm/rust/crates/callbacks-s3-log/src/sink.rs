@@ -125,7 +125,7 @@ fn manifest() -> Manifest {
             activation: Activation::DefaultOn,
             opt_out_by: vec![OptOutBy::Admin],
             honors_no_log: true,
-            ..Selection::named(NAME)
+            ..Selection::with_name(NAME)
         },
         subscriptions: vec![Subscription {
             reads: FieldSet::of(&[
@@ -341,12 +341,12 @@ impl S3Log {
             Ok(element) => {
                 self.push(element);
             }
-            Err(error) => self.failed(&error),
+            Err(error) => self.report_failure(&error),
         }
         Ok(())
     }
 
-    fn failed(&self, error: &str) {
+    fn report_failure(&self, error: &str) {
         tracing::error!("s3 Layer Error - {error}");
         self.host.callback_failed();
     }

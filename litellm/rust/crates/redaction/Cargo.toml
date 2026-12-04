@@ -9,6 +9,9 @@ repository.workspace = true
 aho-corasick.workspace = true
 fancy-regex.workspace = true
 regex.workspace = true
+regex-automata.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
+serde_json.workspace = true
 rstest.workspace = true

@@ -325,7 +325,6 @@ impl AnthropicBeta {
             | Self::ExtendedCacheTtl20250411
             | Self::FallbackCredit20260601
             | Self::FallbackCredit20260701
-            | Self::InlineTools20260915
             | Self::ManagedAgents20260401
             | Self::McpTunnels20260622
             | Self::MidConversationSystemClearAt20260821
@@ -403,6 +402,7 @@ impl AnthropicBeta {
             | Self::TokenEfficientTools20250219
             | Self::WebSearch20250305 => &[BetaProvider::BedrockConverse, BetaProvider::Bedrock],
             Self::Compact20260904
+            | Self::InlineTools20260915
             | Self::MidConversationOutputConfig20260701
             | Self::MidConversationToolChanges20260701 => &[
                 BetaProvider::BedrockConverse,

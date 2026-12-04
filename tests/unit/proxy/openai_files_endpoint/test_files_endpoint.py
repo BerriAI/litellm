@@ -1,3 +1,4 @@
+import asyncio
 import email.policy
 import io
 import itertools
@@ -26,6 +27,7 @@ import litellm
 from litellm import CreateFileRequest, Router
 from litellm.constants import ANTHROPIC_DEFAULT_FILE_LIST_LIMIT
 from litellm.files.types import FileContentStreamingResult
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.batch_utils import rewrite_rows_naming_model
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import extract_file_data
 from litellm.llms.openai.common_utils import CreatedOnSomeDeployments
@@ -1248,6 +1250,59 @@ def test_batch_upload_keeps_the_callers_drop_params_over_the_deployment(batch_up
     assert provider_upload.call_args.kwargs["drop_params"] is True
 
 
+_ANTHROPIC_FILES_SETTINGS: Final = [{"custom_llm_provider": "anthropic", "api_key": "<API_KEY>"}]
+
+
+@pytest.mark.parametrize(
+    ("path", "params", "form", "expected_purpose"),
+    [
+        ("/anthropic/v1/files", {}, {}, "messages"),
+        ("/v1/files", {"custom_llm_provider": "anthropic"}, {}, "messages"),
+        ("/anthropic/v1/files", {}, {"purpose": "assistants"}, "assistants"),
+    ],
+    ids=["provider-in-path", "provider-in-query", "explicit-purpose-kept"],
+)
+def test_anthropic_upload_without_a_purpose_is_sent_as_a_messages_file(
+    batch_upload_seams,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    params: dict[str, str],
+    form: dict[str, str],
+    expected_purpose: str,
+):
+    _, provider_upload, _ = batch_upload_seams
+    monkeypatch.setattr(
+        "litellm.proxy.openai_files_endpoints.files_endpoints.files_config", _ANTHROPIC_FILES_SETTINGS
+    )
+
+    response = client.post(
+        path,
+        params=params,
+        files={"file": ("notes.pdf", b"%PDF-1.4 notes", "application/pdf")},
+        data=form,
+        headers={"Authorization": "Bearer test-key"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert provider_upload.call_args.kwargs["custom_llm_provider"] == "anthropic"
+    assert provider_upload.call_args.kwargs["purpose"] == expected_purpose
+
+
+@pytest.mark.parametrize("path", ["/v1/files", "/files", "/openai/v1/files", "/vertex_ai/v1/files"])
+def test_upload_without_a_purpose_is_still_refused_for_other_providers(batch_upload_seams, path: str):
+    _, provider_upload, _ = batch_upload_seams
+
+    response = client.post(
+        path,
+        files={"file": ("notes.pdf", b"%PDF-1.4 notes", "application/pdf")},
+        headers={"Authorization": "Bearer test-key"},
+    )
+
+    assert response.status_code == 422, response.text
+    assert [(error["type"], error["loc"]) for error in response.json()["detail"]] == [("missing", ["body", "purpose"])]
+    provider_upload.assert_not_called()
+
+
 def _batch_row(custom_id: str, model: str) -> bytes:
     return json.dumps(
         {
@@ -1579,6 +1634,42 @@ async def _route_alias_upload(llm_router: Router, file: FileTypes) -> None:
         custom_llm_provider="openai",
         model="gpt-5.4-nano-batch",
     )
+
+
+class _FirstLoggedId(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.id: Final[asyncio.Future[object]] = asyncio.get_running_loop().create_future()
+
+    async def async_log_success_event(
+        self, kwargs: object, response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        if not self.id.done():
+            self.id.set_result(getattr(response_obj, "id", None))
+
+
+@pytest.mark.asyncio
+async def test_model_routed_upload_is_logged_under_the_file_id_the_caller_receives(
+    uploads_at_the_provider: Collection[ExtractedFileData], monkeypatch: pytest.MonkeyPatch
+):
+    logged: Final = _FirstLoggedId()
+    monkeypatch.setattr(litellm, "callbacks", [logged])
+
+    uploaded: Final = await route_create_file(
+        llm_router=_router_with_executed_batch_model(),
+        _create_file_request=CreateFileRequest(file=("batch.jsonl", b"{}\n", "application/jsonl"), purpose="batch"),
+        purpose="batch",
+        proxy_logging_obj=MagicMock(get_proxy_hook=MagicMock(return_value=None)),
+        user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test-user"),
+        target_model_names_list=[],
+        is_router_model=False,
+        router_model=None,
+        custom_llm_provider="openai",
+        model="gpt-5.4-nano-batch",
+    )
+
+    assert uploaded.id != "file-kept"
+    assert await asyncio.wait_for(logged.id, timeout=5) == uploaded.id
 
 
 MALFORMED_TRAILING_BATCH_CONTENT: Final = (

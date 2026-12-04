@@ -1,6 +1,7 @@
 import json
 import types
 from collections.abc import AsyncIterator, Iterator, Mapping
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, TypeVar
 
 import httpx
@@ -11,10 +12,10 @@ from litellm import verbose_logger
 from litellm._uuid import uuid
 from litellm.caching.caching import InMemoryCache
 from litellm.constants import RESPONSE_FORMAT_TOOL_NAME
+from litellm.cost.shared.guardrail_cost import object_mapping
 from litellm.litellm_core_utils.aws_event_stream import EventStreamTally
 from litellm.litellm_core_utils.core_helpers import decoded_json_object, map_finish_reason
 from litellm.litellm_core_utils.litellm_logging import Logging
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import object_mapping
 from litellm.litellm_core_utils.llm_response_utils.get_headers import provider_request_id_headers
 from litellm.litellm_core_utils.optional_imports import ensure_optional_import
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
@@ -33,14 +34,23 @@ from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     get_httpx_client,
 )
-from litellm.llms.custom_httpx.stream_close import aclose_if_supported, aiter_bytes_then_close
+from litellm.llms.custom_httpx.stream_close import (
+    AsyncStreamThatClosesItsResponse,
+    SyncStreamThatClosesItsResponse,
+    aclose_if_supported,
+    aiter_bytes_then_close,
+    close_if_supported,
+    iter_bytes_then_close,
+)
 from litellm.types.llms.bedrock import *
 from litellm.types.llms.openai import (
+    AllMessageValues,
     ChatCompletionRedactedThinkingBlock,
     ChatCompletionThinkingBlock,
     ChatCompletionToolCallChunk,
 )
 from litellm.types.utils import (
+    ChatCompletionUsageBlock,
     Delta,
     ModelResponse,
     ModelResponseStream,
@@ -218,7 +228,7 @@ def _stream_decoder(
         )
     if bedrock_invoke_provider == "deepseek_r1":
         return AmazonDeepSeekR1StreamDecoder(model=model, sync_stream=sync_stream)
-    if bedrock_invoke_provider == "moonshot":
+    if bedrock_invoke_provider in ("moonshot", "openai"):
         return AmazonOpenAICompatibleStreamDecoder(model=model, sync_stream=sync_stream)
     if bedrock_invoke_provider is not None and invoke_takes_openai_chat_body(model):
         from litellm.llms.bedrock.chat.chat_completions.transformation import (
@@ -256,7 +266,7 @@ async def make_call(
     headers: dict[str, object],
     data: str,
     model: str,
-    messages: list,
+    messages: list[AllMessageValues],
     logging_obj: Logging,
     fake_stream: bool = False,
     json_mode: bool | None = False,
@@ -264,6 +274,7 @@ async def make_call(
     stream_chunk_size: int | None = None,
     timeout: float | httpx.Timeout | None = None,
     optional_params: Mapping[str, object] | None = None,
+    signed_json_body: bytes | None = None,
 ) -> tuple[
     base_model_iterator.MockResponseIterator | AsyncIterator[GChunk | ModelResponseStream | dict[str, object]],
     httpx.Headers,
@@ -274,7 +285,9 @@ async def make_call(
                 llm_provider=litellm.LlmProviders.BEDROCK,
                 params=(
                     {"ssl_verify": logging_obj.litellm_params.get("ssl_verify")}
-                    if logging_obj and logging_obj.litellm_params and logging_obj.litellm_params.get("ssl_verify")
+                    if logging_obj
+                    and logging_obj.litellm_params
+                    and logging_obj.litellm_params.get("ssl_verify") is not None
                     else None
                 ),
             )  # Create a new client if none provided
@@ -282,7 +295,7 @@ async def make_call(
         response: Final = await client.post(
             api_base,
             headers=headers,
-            data=data,
+            data=signed_json_body if signed_json_body is not None else data,
             stream=not fake_stream,
             logging_obj=logging_obj,
             timeout=timeout,
@@ -322,8 +335,11 @@ async def make_call(
                 sync_stream=False,
                 response_format_schema=response_format_schema_from_request(data, json_mode),
             )
-            completion_stream = decoder.aiter_bytes(
-                aiter_bytes_then_close(response, chunk_size=stream_chunk_size), response_headers=response.headers
+            completion_stream = AsyncStreamThatClosesItsResponse(
+                decoder.aiter_bytes(
+                    aiter_bytes_then_close(response, chunk_size=stream_chunk_size), response_headers=response.headers
+                ),
+                response,
             )
 
         # LOGGING
@@ -358,7 +374,7 @@ def make_sync_call(
     data: str,
     signed_json_body: bytes | None,
     model: str,
-    messages: list,
+    messages: list[AllMessageValues],
     logging_obj: Logging,
     fake_stream: bool = False,
     json_mode: bool | None = False,
@@ -373,7 +389,9 @@ def make_sync_call(
             client = get_httpx_client(
                 params=(
                     {"ssl_verify": logging_obj.litellm_params.get("ssl_verify")}
-                    if logging_obj and logging_obj.litellm_params and logging_obj.litellm_params.get("ssl_verify")
+                    if logging_obj
+                    and logging_obj.litellm_params
+                    and logging_obj.litellm_params.get("ssl_verify") is not None
                     else None
                 )
             )
@@ -420,8 +438,11 @@ def make_sync_call(
                 sync_stream=True,
                 response_format_schema=response_format_schema_from_request(data, json_mode),
             )
-            completion_stream = decoder.iter_bytes(
-                response.iter_bytes(chunk_size=stream_chunk_size), response_headers=response.headers
+            completion_stream = SyncStreamThatClosesItsResponse(
+                decoder.iter_bytes(
+                    iter_bytes_then_close(response, chunk_size=stream_chunk_size), response_headers=response.headers
+                ),
+                response,
             )
 
         # LOGGING
@@ -449,6 +470,23 @@ def make_sync_call(
         raise BedrockError(status_code=500, message=str(e))
 
 
+_LLAMA_STREAM_EVENT: Final = TypeAdapter(dict[str, object])
+
+
+@dataclass(frozen=True, slots=True)
+class _LlamaStreamFields:
+    finish_reason: str
+    usage: ChatCompletionUsageBlock | None
+
+
+def _llama_finish_reason(stop_reason: object) -> str:
+    # A stream that reports no reason already ends as "stop", so only a different reason is signalled
+    if not isinstance(stop_reason, str) or not stop_reason:
+        return ""
+    finish_reason: Final = map_finish_reason(stop_reason)
+    return "" if finish_reason == "stop" else finish_reason
+
+
 class AWSEventStreamDecoder:
     def __init__(self, model: str, json_mode: bool | None = False) -> None:
         ensure_optional_import("botocore")
@@ -465,6 +503,7 @@ class AWSEventStreamDecoder:
         self._thinking_block_index = -1
         self._thinking_content_block_index: int | None = None
         self._provider_reasoning_tokens: int | None = None
+        self._llama_prompt_tokens: int | None = None
 
     def check_empty_tool_call_args(self) -> bool:
         """
@@ -786,6 +825,16 @@ class AWSEventStreamDecoder:
         # meta mapping
         elif "generation" in chunk_data:
             text = chunk_data["generation"]  # bedrock.meta
+            llama_fields: Final = self._llama_stream_fields(_LLAMA_STREAM_EVENT.validate_python(chunk_data))
+            llama_chunk: Final[GChunk] = {
+                "text": text,
+                "is_finished": bool(llama_fields.finish_reason),
+                "finish_reason": llama_fields.finish_reason,
+                "usage": llama_fields.usage,
+                "index": 0,
+                "tool_use": None,
+            }
+            return llama_chunk
         # cohere mapping
         elif "text" in chunk_data:
             text = chunk_data["text"]  # bedrock.cohere
@@ -805,6 +854,26 @@ class AWSEventStreamDecoder:
             tool_use=None,
         )
 
+    def _llama_stream_fields(self, event: Mapping[str, object]) -> _LlamaStreamFields:
+        prompt_tokens: Final = event.get("prompt_token_count")
+        if isinstance(prompt_tokens, int):
+            self._llama_prompt_tokens = prompt_tokens
+        finish_reason: Final = _llama_finish_reason(event.get("stop_reason"))
+        return _LlamaStreamFields(
+            finish_reason=finish_reason, usage=self._llama_usage(event.get("generation_token_count"))
+        )
+
+    def _llama_usage(self, generation_tokens: object) -> ChatCompletionUsageBlock | None:
+        match self._llama_prompt_tokens, generation_tokens:
+            case int() as prompt_tokens, int() as completion_tokens:
+                return ChatCompletionUsageBlock(
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    total_tokens=prompt_tokens + completion_tokens,
+                )
+            case _:
+                return None
+
     def chunk_parser(
         self,
         chunk_data: dict[str, object],  # mutable-ok: mirrors override contract
@@ -818,12 +887,15 @@ class AWSEventStreamDecoder:
         tally: Final = EventStreamTally("Bedrock", get_bedrock_stream_event_statuses())
         request_id_headers: Final = provider_request_id_headers(response_headers)
         served_tier: Final = served_service_tier(response_headers)
-        for event in tally.decode(iterator):
-            message = self._decode_event(event, tally, request_id_headers)
-            if message:
-                # sse_event = ServerSentEvent(data=message, event="completion")
-                _data = json.loads(message)
-                yield _with_served_service_tier(self.chunk_parser(chunk_data=_data), served_tier)
+        try:
+            for event in tally.decode(iterator):
+                message = self._decode_event(event, tally, request_id_headers)
+                if message:
+                    # sse_event = ServerSentEvent(data=message, event="completion")
+                    _data = json.loads(message)
+                    yield _with_served_service_tier(self.chunk_parser(chunk_data=_data), served_tier)
+        finally:
+            close_if_supported(iterator)
         undecoded: Final = tally.undecoded_stream(response_headers)
         if undecoded is not None:
             raise BedrockError(status_code=undecoded.status_code, message=undecoded.message, headers=undecoded.headers)

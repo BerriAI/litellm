@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from typing import Final, Literal, TypeAlias
 from urllib.parse import quote, unquote
 
-from litellm.rust_bridge._native import NativeRedisStoreError
+from litellm.rust_bridge._rust import RedisStoreError
 
 SPEND_COUNTERS_TARGET: Final = "spend_counters"
 SPEND_COUNTER_PREFIX: Final = "spend:"
@@ -127,9 +127,9 @@ def committed_counter(counter_key: str) -> str:
 
 def is_unavailable(error: BaseException) -> bool:
     """Redis timed out or its breaker is open, the failures a post-call increment drops."""
-    return isinstance(error, NativeRedisStoreError) and error.args[:1] in (("timeout",), ("breaker_open",))
+    return isinstance(error, RedisStoreError) and error.args[:1] in (("timeout",), ("breaker_open",))
 
 
 def is_rejected(error: BaseException) -> bool:
     """Redis answered and refused the command, so it did not apply."""
-    return isinstance(error, NativeRedisStoreError) and error.args[:1] == ("rejected",)
+    return isinstance(error, RedisStoreError) and error.args[:1] == ("rejected",)

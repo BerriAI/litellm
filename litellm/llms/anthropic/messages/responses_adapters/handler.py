@@ -31,7 +31,7 @@ from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils i
     prompt_cache_breakpoint_with_readable_mode,
     with_prompt_cache_breakpoint,
 )
-from litellm.litellm_core_utils.reasoning_effort_capability import deployment_rounds_reasoning_effort
+from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_level
 from litellm.litellm_core_utils.tool_fields import drop_policy, tools_without_mcp_servers
 from litellm.llms.base_llm.base_utils import optional_str
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
@@ -58,6 +58,7 @@ from litellm.utils import ProviderConfigManager
 from ..adapters.handler import (
     context_management_explicitly_dropped,
     messages_without_rejected_reasoning,
+    model_info_with_request_base_model,
     request_safeguards_evaluator,
     resent_without_rejected_reasoning,
 )
@@ -72,14 +73,14 @@ from ..utils import (
     REASONING_EFFORT_OFF,
     ClientEffort,
     ThinkingOffSwitch,
-    deployment_reasoning_efforts,
-    is_unconfirmed_none,
     litellm_logging_obj_from_kwargs,
     local_model_name,
     maps_bare_output_effort,
+    model_excludes_effort,
     normalize_reasoning_effort_value,
     reasoning_off_level,
     thinking_off_switch,
+    unset_reasoning_effort,
 )
 from .streaming_iterator import AnthropicResponsesStreamWrapper
 from .transformation import LiteLLMAnthropicToResponsesAPIAdapter
@@ -408,7 +409,7 @@ def _reasoning_for_target(
         custom_llm_provider=custom_llm_provider,
         deployment_model_info=deployment_model_info,
     )
-    if drop_params and _model_excludes_effort(
+    if drop_params and model_excludes_effort(
         normalized, model=model, custom_llm_provider=custom_llm_provider, deployment_model_info=deployment_model_info
     ):
         verbose_logger.warning(
@@ -420,20 +421,18 @@ def _reasoning_for_target(
     return reasoning if normalized == effort else {**reasoning_params, "effort": normalized}
 
 
-def _responses_api_refuses_reasoning_effort(model: str, custom_llm_provider: str | None) -> bool:
-    return custom_llm_provider == LlmProviders.OPENAI.value and not OpenAIResponsesAPIConfig.supports_reasoning_param(
-        model
+def _falls_back_to_budget(requested_reasoning: object, thinking: object) -> bool:
+    thinking_params: Final = as_str_mapping(thinking)
+    return (
+        requested_reasoning is ClientEffort.DROPPED
+        and thinking_params is not None
+        and thinking_params.get("type") == "enabled"
     )
 
 
-def _model_excludes_effort(
-    effort: str, *, model: str, custom_llm_provider: str | None, deployment_model_info: object
-) -> bool:
-    if deployment_rounds_reasoning_effort(deployment_model_info):
-        return False
-    levels: Final = deployment_reasoning_efforts(model, custom_llm_provider, deployment_model_info) or ()
-    return (bool(levels) and effort not in levels) or is_unconfirmed_none(
-        effort, model, custom_llm_provider, deployment_model_info=deployment_model_info
+def _responses_api_refuses_reasoning_effort(model: str, custom_llm_provider: str | None) -> bool:
+    return custom_llm_provider == LlmProviders.OPENAI.value and not OpenAIResponsesAPIConfig.supports_reasoning_param(
+        model
     )
 
 
@@ -520,7 +519,9 @@ def _maps_reasoning(
 ) -> bool:
     return bool(thinking) or (
         forwarded_kwargs.get("reasoning_effort") is None
-        and maps_bare_output_effort(model, provider, deployment_model_info=forwarded_kwargs.get("model_info"))
+        and maps_bare_output_effort(
+            model, provider, deployment_model_info=model_info_with_request_base_model(forwarded_kwargs)
+        )
     )
 
 
@@ -638,16 +639,24 @@ def _build_responses_kwargs(
         else AnthropicMessagesRequest(**request_data)
     )
     drop_params: Final = drops_unsupported_params(forwarded_kwargs.get("drop_params"))
+    auto_summary_level: Final = auto_reasoning_summary(model, forwarded_kwargs.get("custom_llm_provider"))
+    deployment_effort: Final = reasoning_effort_level(forwarded_kwargs.get("reasoning_effort"))
     responses_kwargs: Final = _ADAPTER.translate_request(
         anthropic_request,
         include_encrypted_reasoning=_provider_returns_encrypted_reasoning(
             model, forwarded_kwargs.get("custom_llm_provider")
         ),
-        auto_summary_level=auto_reasoning_summary(model, forwarded_kwargs.get("custom_llm_provider")),
+        auto_summary_level=auto_summary_level,
         drop_params=drop_params,
         preserve_system_instructions=preserves_system_instructions(forwarded_kwargs),
         deferred_tools=usable_deferred_tools_mode(
             forwarded_kwargs.get("model_info"), optional_str(forwarded_kwargs.get("custom_llm_provider"))
+        ),
+        default_effort=deployment_effort,
+        unset_effort=unset_reasoning_effort(
+            model,
+            optional_str(forwarded_kwargs.get("custom_llm_provider")),
+            deployment_model_info=model_info_with_request_base_model(forwarded_kwargs),
         ),
     )
 
@@ -665,19 +674,33 @@ def _build_responses_kwargs(
     provider_hint: Final = forwarded_kwargs.get("custom_llm_provider")
     provider: Final = provider_hint if isinstance(provider_hint, str) else None
     bridged_reasoning: Final[object] = responses_kwargs.pop("reasoning", None)
-    target_reasoning: Final = (
-        _reasoning_for_target(
-            bridged_reasoning,
-            model=model,
-            custom_llm_provider=provider,
-            deployment_model_info=forwarded_kwargs.get("model_info"),
-            drop_params=drop_params,
-            off_switch=thinking_off_switch(anthropic_request),
+    for_target: Final = partial(
+        _reasoning_for_target,
+        model=model,
+        custom_llm_provider=provider,
+        deployment_model_info=model_info_with_request_base_model(forwarded_kwargs),
+        drop_params=drop_params,
+        off_switch=thinking_off_switch(anthropic_request),
+    )
+    requested_reasoning: Final = (
+        for_target(bridged_reasoning) if _maps_reasoning(thinking, model, provider, forwarded_kwargs) else None
+    )
+    budget_reasoning: Final = (
+        _ADAPTER.translate_thinking_to_reasoning(
+            thinking, None, auto_summary_level, model=model, drop_params=drop_params
         )
-        if _maps_reasoning(thinking, model, provider, forwarded_kwargs)
+        if _falls_back_to_budget(requested_reasoning, thinking)
         else None
     )
+    target_reasoning: Final = (
+        for_target(budget_reasoning)
+        if budget_reasoning is not None and budget_reasoning != bridged_reasoning
+        else requested_reasoning
+    )
     client_effort_dropped: Final = target_reasoning is ClientEffort.DROPPED
+    withholds_deployment_effort: Final = LiteLLMAnthropicToResponsesAPIAdapter.withholds_deployment_effort(
+        anthropic_request, deployment_effort
+    )
     if target_reasoning is not None and not client_effort_dropped:
         responses_kwargs["reasoning"] = target_reasoning
 
@@ -688,7 +711,7 @@ def _build_responses_kwargs(
     excluded: Final = (
         CONVERTED_STREAM_KEYS
         | {"anthropic_messages", "mcp_servers", "cache_control", "inference_geo"}
-        | (frozenset({"reasoning_effort"}) if client_effort_dropped else frozenset())
+        | (frozenset({"reasoning_effort"}) if client_effort_dropped or withholds_deployment_effort else frozenset())
     )
     for key, value in forwarded_kwargs.items():
         if key == "litellm_logging_obj" and value is not None:

@@ -52,7 +52,6 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.proxy.proxy_server import (  # Replace with the actual module where your FastAPI router is defined
-    app,
     initialize,
     save_worker_config,
 )
@@ -178,7 +177,10 @@ async def test_proxy_shutdown_drains_active_admin_tool_before_closing_connector(
             assert state == {"tracing_receiver": None, "database": None}
             request: Final = asyncio.create_task(client.post(
                 "/admin/mcp",
-                headers={"Authorization": "Bearer admin", "Accept": "application/json, text/event-stream"},
+                headers={
+                    "Authorization": f"Bearer {os.environ['LITELLM_MASTER_KEY']}",
+                    "Accept": "application/json, text/event-stream",
+                },
                 json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_teams"}},
             ))
             await asyncio.wait_for(started.wait(), timeout=5)
@@ -660,7 +662,7 @@ def client_no_auth(fake_env_vars):
     config_fp = f"{filepath}/test_configs/test_config_no_auth.yaml"
     # initialize can get run in parallel, it sets specific variables for the fast api app, sinc eit gets run in parallel different tests use the wrong variables
     asyncio.run(initialize(config=config_fp, debug=True))
-    return TestClient(app)
+    return TestClient(litellm.proxy.proxy_server.app)
 
 
 @mock_patch_acompletion()
@@ -3827,7 +3829,7 @@ def test_realtime_websocket_team_alias_selects_restricted_deployment(
     monkeypatch.setattr("websockets.connect", connect)
 
     is_live_session: Final = route == "/v1/live/sessions"
-    with TestClient(app).websocket_connect(route if is_live_session else f"{route}?model={alias}") as websocket:
+    with TestClient(proxy_server.app).websocket_connect(route if is_live_session else f"{route}?model={alias}") as websocket:
         if is_live_session:
             websocket.send_json({"type": "session.start", "session": {"model": alias}})
         with pytest.raises(WebSocketDisconnect):
