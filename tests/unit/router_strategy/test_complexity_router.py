@@ -5184,7 +5184,7 @@ class TestRouterPreRoutingAliasOverrides:
         import time
 
         monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path))
-        (tmp_path / "api-key.json").write_text(json.dumps({"token": "tid=test", "expires_at": int(time.time()) + 3600}))
+        (tmp_path / "access-token").write_text("gho_test")
         router = Router(
             model_list=[
                 {
@@ -14749,7 +14749,7 @@ class TestContextWindowEscalation:
         import time
 
         monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path))
-        (tmp_path / "api-key.json").write_text(json.dumps({"token": "tid=test", "expires_at": int(time.time()) + 3600}))
+        (tmp_path / "access-token").write_text("gho_test")
         router = ComplexityRouter(
             model_name="test-router",
             litellm_router_instance=Router(
