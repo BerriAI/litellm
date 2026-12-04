@@ -2854,6 +2854,16 @@ async def test_bulk_metadata_changes_preserve_each_users_lens_preference(mocker:
     transaction.query_raw = mocker.AsyncMock(return_value=[{"user_id": user.user_id} for user in users])
     mocker.patch("litellm.proxy.proxy_server.prisma_client", database)  # test-quality-ok: substitute the database
     admin: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+    transaction.query_raw.return_value = [{"user_id": str(index)} for index in range(501)]
+    with pytest.raises(HTTPException, match="Maximum 500 users") as over_limit:
+        await bulk_user_update(
+            data=BulkUpdateUserRequest(all_users=True, user_updates={"metadata": {"department": "engineering"}}),
+            user_api_key_dict=admin,
+            litellm_changed_by=None,
+        )
+    assert over_limit.value.status_code == 400
+    table.update_many.assert_not_awaited()
+    transaction.query_raw.return_value = [{"user_id": user.user_id} for user in users]
     with pytest.raises(HTTPException, match="Lens privacy") as rejected:
         await bulk_user_update(
             data=BulkUpdateUserRequest(all_users=True, user_updates={"metadata": {"lens_self_opted_out": False}}),
