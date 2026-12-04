@@ -342,6 +342,8 @@ pub struct GrantBody {
         super::shadow_evals::stop,
         super::router_profiles::list,
         super::router_profiles::validate,
+        super::router_profiles::classifier_prompt_default,
+        super::router_profiles::classifier_prompt_edited,
         super::router_profiles::test_routing,
         super::router_profiles::read,
         super::router_profiles::create,

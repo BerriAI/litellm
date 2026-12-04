@@ -1,6 +1,8 @@
 //! `/admin/v1/router-profiles` (design §8.24.1, §8.11.4): the configuration of the smart routers.
 //! A gateway-wide profile is the platform's, an organization's profile is its administrator's.
 
+use std::collections::BTreeMap;
+use std::str::FromStr;
 use std::sync::Arc;
 
 use axum::Router;
@@ -10,11 +12,12 @@ use axum::routing::{get, post};
 use http::HeaderValue;
 use http::header::ETAG;
 use litellm_app::router::smart::admin::{
-    Created, ProfilePatch, ProfileRow, ProfileSpec, RouterProfileFlows, RoutingTestFlows,
-    RoutingTestQuery, issues_json, profile_json,
+    ClassifierPromptQuery, Created, ProfilePatch, ProfileRow, ProfileSpec, RouterProfileFlows,
+    RoutingTestFlows, RoutingTestQuery, classifier_prompt, issues_json, profile_json,
 };
 use litellm_domain::ids::{OrgId, TeamId};
-use litellm_domain::smart_routing::profile::RouterKind;
+use litellm_domain::smart_routing::profile::{ClassificationRubric, ComplexityTier, RouterKind};
+use litellm_domain::smart_routing::tiers::TierDefinitions;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
@@ -22,7 +25,7 @@ use super::error::AdminError;
 use super::extract::{
     AdminAuthority, AdminCaller, Group, IdempotencyKey, IfMatch, Page, json_body,
 };
-use super::{created, ok, parsed, path_id};
+use super::{created, ok, parsed, path_id, query_param};
 use crate::session::PublicEdge;
 
 /// The routes behind a management session or key.
@@ -39,6 +42,10 @@ where
         .route(
             "/admin/v1/router-profiles/validate",
             post(validate::<Au, S>),
+        )
+        .route(
+            "/admin/v1/router-profiles/classifier-prompt",
+            get(classifier_prompt_default::<Au, S>).post(classifier_prompt_edited::<Au, S>),
         )
         .route(
             "/admin/v1/router-profiles/{id}",
@@ -219,6 +226,95 @@ async fn validate<Au: AdminAuthority, S: RouterProfileFlows>(
     let body: RouterProfileValidateBody = json_body(&parts.headers, body).await?;
     let issues = st.service.validate(&caller.actor, body.spec()?).await?;
     Ok(ok(&issues_json(&issues)))
+}
+
+/// The system prompt an LLM classifier sends.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct ClassifierPromptReply {
+    pub system_prompt: String,
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+struct ClassifierPromptBody {
+    /// An operator-defined tier set; absent for the built-in tiers.
+    #[schema(value_type = Option<Vec<Object>>)]
+    tier_definitions: Option<TierDefinitions>,
+    /// Display names of the built-in tiers, by canonical tier name.
+    #[schema(value_type = Option<Object>)]
+    tier_labels: Option<BTreeMap<ComplexityTier, String>>,
+    /// `legacy`, `agentic`, `chat` or `business`.
+    #[schema(value_type = Option<String>)]
+    classification_rubric: Option<ClassificationRubric>,
+    context_window_size: Option<u32>,
+    classification_prompt: Option<String>,
+    classification_examples: Option<String>,
+}
+
+/// A query parameter that holds a JSON document.
+struct JsonParam<T>(T);
+
+impl<T: serde::de::DeserializeOwned> FromStr for JsonParam<T> {
+    type Err = serde_json::Error;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        serde_json::from_str(raw).map(JsonParam)
+    }
+}
+
+/// A query parameter that names a classification rubric preset.
+struct RubricParam(ClassificationRubric);
+
+impl FromStr for RubricParam {
+    type Err = serde_json::Error;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        serde_json::from_value(Value::String(raw.to_owned())).map(RubricParam)
+    }
+}
+
+fn prompt_reply(query: &ClassifierPromptQuery) -> Result<Response, AdminError> {
+    let system_prompt = classifier_prompt(query)?;
+    Ok(ok(&json!({ "system_prompt": system_prompt })))
+}
+
+#[utoipa::path(get, path = "/admin/v1/router-profiles/classifier-prompt", tag = "router-profiles", operation_id = "router_profiles_classifier_prompt", params(("context_window_size" = Option<u32>, Query), ("tier_labels" = Option<String>, Query, description = "a JSON object of tier name to display name"), ("classification_rubric" = Option<String>, Query)), responses((status = 200, description = "The system prompt a router with these settings sends to its LLM classifier", body = ClassifierPromptReply), (status = 400, body = crate::admin::openapi::ErrorEnvelope), (status = 422, body = crate::admin::openapi::ErrorEnvelope)))]
+async fn classifier_prompt_default<Au: AdminAuthority, S: RouterProfileFlows>(
+    State(_): State<Group<Au, S>>,
+    _caller: AdminCaller,
+    req: Request,
+) -> Result<Response, AdminError> {
+    let query = req.uri().query().map(str::to_owned);
+    prompt_reply(&ClassifierPromptQuery {
+        tier_labels: query_param::<JsonParam<BTreeMap<ComplexityTier, String>>>(
+            &query,
+            "tier_labels",
+        )?
+        .map(|labels| labels.0)
+        .unwrap_or_default(),
+        classification_rubric: query_param::<RubricParam>(&query, "classification_rubric")?
+            .map(|rubric| rubric.0),
+        context_window_size: query_param(&query, "context_window_size")?,
+        ..ClassifierPromptQuery::default()
+    })
+}
+
+#[utoipa::path(post, path = "/admin/v1/router-profiles/classifier-prompt", tag = "router-profiles", operation_id = "router_profiles_classifier_prompt_edited", request_body = ClassifierPromptBody, responses((status = 200, description = "The system prompt an edited tier set sends; the operator's text travels in the body, never in a URL", body = ClassifierPromptReply), (status = 422, body = crate::admin::openapi::ErrorEnvelope)))]
+async fn classifier_prompt_edited<Au: AdminAuthority, S: RouterProfileFlows>(
+    State(_): State<Group<Au, S>>,
+    _caller: AdminCaller,
+    req: Request,
+) -> Result<Response, AdminError> {
+    let (parts, body) = req.into_parts();
+    let body: ClassifierPromptBody = json_body(&parts.headers, body).await?;
+    prompt_reply(&ClassifierPromptQuery {
+        tier_definitions: body.tier_definitions,
+        tier_labels: body.tier_labels.unwrap_or_default(),
+        classification_rubric: body.classification_rubric,
+        context_window_size: body.context_window_size,
+        classification_prompt: body.classification_prompt,
+        classification_examples: body.classification_examples,
+    })
 }
 
 #[utoipa::path(get, path = "/admin/v1/router-profiles/{id}", tag = "router-profiles", operation_id = "router_profiles_read", params(("id" = String, Path)), responses((status = 200, description = "The profile; ETag is its version", body = RouterProfileView), (status = 404, body = crate::admin::openapi::ErrorEnvelope)))]

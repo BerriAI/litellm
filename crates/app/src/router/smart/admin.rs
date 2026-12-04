@@ -20,9 +20,12 @@ use litellm_domain::ids::{EventId, OrgId, RequestId, RouterProfileId, TeamId};
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::license::gate::GatedConfig;
 use litellm_domain::smart_routing::ConfigIssue;
+use litellm_domain::smart_routing::complexity::rubric::{self, PromptPreview};
 use litellm_domain::smart_routing::profile::{
-    GroupKinds, RouterKind, RouterProfileConfig, ValidateCtx, validate,
+    ClassificationRubric, ComplexityTier, DEFAULT_CLASSIFIER_CONTEXT_WINDOW_SIZE, GroupKinds,
+    RouterKind, RouterProfileConfig, ValidateCtx, validate,
 };
+use litellm_domain::smart_routing::tiers::TierDefinitions;
 use litellm_ports::clock::IdGen;
 use litellm_ports::idempotency::{IdemOutcome, IdempotencyKey, IdempotencyLedger};
 use litellm_ports::license::LicenseRepo;
@@ -104,6 +107,44 @@ pub fn issues_json(issues: &[ConfigIssue]) -> Value {
             .iter()
             .map(|issue| json!({"path": issue.path, "code": issue.code.name()}))
             .collect::<Vec<_>>(),
+    })
+}
+
+/// What the prompt preview of the dashboard is asked for (`classifier-prompt`).
+#[derive(Debug, Clone, Default)]
+pub struct ClassifierPromptQuery {
+    pub tier_definitions: Option<TierDefinitions>,
+    pub tier_labels: BTreeMap<ComplexityTier, String>,
+    pub classification_rubric: Option<ClassificationRubric>,
+    /// The router's `classifier_context_window_size`; absent means the profile default.
+    pub context_window_size: Option<u32>,
+    pub classification_prompt: Option<String>,
+    pub classification_examples: Option<String>,
+}
+
+/// The system prompt an LLM classifier with these settings sends. It reads nothing of the
+/// gateway and needs only an authenticated caller: the text is the operator's own sections laid
+/// over the shipped rubric. A rule the labels or sections break is a field error; an operator's
+/// text is never echoed into the error.
+pub fn classifier_prompt(query: &ClassifierPromptQuery) -> Result<String, AdminFailure> {
+    rubric::preview_prompt(&PromptPreview {
+        tier_definitions: query.tier_definitions.as_ref(),
+        tier_labels: &query.tier_labels,
+        classification_rubric: query.classification_rubric,
+        context_window_size: query
+            .context_window_size
+            .unwrap_or(DEFAULT_CLASSIFIER_CONTEXT_WINDOW_SIZE),
+        classification_prompt: query.classification_prompt.as_deref(),
+        classification_examples: query.classification_examples.as_deref(),
+    })
+    .map_err(|issues| AdminFailure::Validation {
+        fields: issues
+            .iter()
+            .map(|issue| FieldError {
+                path: issue.path.clone(),
+                reason: issue.code.name().to_owned(),
+            })
+            .collect(),
     })
 }
 
