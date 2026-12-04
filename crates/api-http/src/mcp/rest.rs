@@ -202,13 +202,29 @@ async fn call<F: McpFlows>(State(st): State<Arc<McpHttp<F>>>, request: Request<B
             safety_identifier: None,
         },
     };
-    let cancel = tokio_util::sync::CancellationToken::new();
-    let _guard = cancel.clone().drop_guard();
-    match st
-        .flows
-        .call_tool(&authenticated.principal, &scope, request, cancel)
-        .await
-    {
+    // A tool call answered as one JSON body is not a streaming request: a client that leaves does
+    // not cancel it (design §8.4 client disconnect, user ruling 2026-12-04). It runs in a task of
+    // its own, so the handler future being dropped on a disconnect neither drops nor cancels it;
+    // it settles as it would have and its answer is discarded. Only the gateway shutdown cancels
+    // it.
+    let cancel = st.config.shutdown.child_token();
+    let owner = Arc::clone(&st);
+    let principal = authenticated.principal;
+    let answer = tokio::spawn(async move {
+        owner
+            .flows
+            .call_tool(&principal, &scope, request, cancel)
+            .await
+    })
+    .await;
+    let answer = match answer {
+        Ok(answer) => answer,
+        Err(error) => {
+            tracing::error!(%error, "the task of a rest tool call ended without an answer");
+            return refusal(StatusCode::INTERNAL_SERVER_ERROR, "internal");
+        }
+    };
+    match answer {
         Ok(ToolReply::Result(result)) => json_reply(StatusCode::OK, &result),
         Ok(ToolReply::Failed(failure)) => call_failure(&failure),
         Ok(ToolReply::InvalidArguments) => error_reply(400, "invalid_params", None),
