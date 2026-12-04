@@ -5164,6 +5164,10 @@ async def delete_validated_teams(
         llm_router=llm_router,
     )
 
+    from litellm.proxy.spend_tracking.budget_scopes import delete_team_scopes
+
+    await delete_team_scopes(prisma_client, team_ids)
+
     return await delete_validated_team_rows(
         teams=teams,
         prisma_client=prisma_client,

@@ -1,6 +1,7 @@
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
+from itertools import chain
 from typing import Annotated, Final, Literal, TypeAlias
 from uuid import uuid4
 
@@ -76,11 +77,14 @@ class ScopeView(BaseModel):
     resets_at: str
 
 
-async def evict_scope_teams(team_ids: Sequence[str]) -> None:
+async def evict_scope_teams(matches: Iterable[ScopeMatch]) -> None:
     from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
     from litellm.proxy.proxy_server import user_api_key_cache
 
-    await evict_and_broadcast(tuple(AuthObject.team(team_id).key for team_id in set(team_ids)), user_api_key_cache)
+    await evict_and_broadcast(
+        tuple(AuthObject.team(team_id).key for team_id in set(chain.from_iterable(match.team_id for match in matches))),
+        user_api_key_cache,
+    )
 
 
 def _validate_match(match: Mapping[str, tuple[str, ...]]) -> ScopeMatch:
@@ -180,7 +184,7 @@ async def create_scope(data: ScopeChange, actor: _Admin) -> ScopeView:
             safe_dumps(group),
             actor,
         )
-    await evict_scope_teams(match.team_id)
+    await evict_scope_teams((match,))
     return await _view(await _get(scope_id))
 
 
@@ -228,13 +232,7 @@ async def update_scope(data: ScopeUpdate, actor: _Admin) -> ScopeView:
             actor,
         )
     sharing: Final = await db.query_raw(SCOPE_SELECT + " WHERE s.budget_id = $1", budget_id) if changes_limit else ()
-    await evict_scope_teams(
-        (
-            *current.match.team_id,
-            *match.team_id,
-            *(team for row in sharing for team in ScopePolicy.model_validate(row).match.team_id),
-        )
-    )
+    await evict_scope_teams((current.match, match, *(ScopePolicy.model_validate(row).match for row in sharing)))
     return await _view(await _get(data.scope_id))
 
 
@@ -246,10 +244,7 @@ async def delete_scopes(data: ScopeDelete, _actor: _Admin) -> int:
         safe_dumps(data.scope_ids),
     )
     matches: Final = tuple(ScopeMatch.model_validate(row["match"]) for row in rows)
-    teams: Final = tuple(
-        team_id for scope in matches for team_id in scope.team_id
-    )  # comprehension-ok: flatten matched teams
-    await evict_scope_teams(teams)
+    await evict_scope_teams(matches)
     return len(rows)
 
 

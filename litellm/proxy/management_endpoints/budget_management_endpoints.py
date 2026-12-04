@@ -381,9 +381,7 @@ async def update_budget(
         budget_obj_jsonified,
         budget_obj.budget_limits if isinstance(budget_obj, BudgetWriteRequest) else None,
     )
-    await evict_scope_teams(
-        tuple(team for scope in scopes for team in scope.match.team_id)
-    )  # comprehension-ok: flatten matched teams for cache eviction
+    await evict_scope_teams(scope.match for scope in scopes)
     await evict_and_broadcast((AuthObject.customer_app_budget(budget_obj.budget_id).key,), user_api_key_cache)
     members: Final = await CustomerMemberRepository(prisma_client).table.find_many(
         where={

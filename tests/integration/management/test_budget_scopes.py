@@ -51,3 +51,21 @@ def test_claude_code_and_codex_share_one_team_budget(gateway: Gateway, scenario:
     finally:
         deleted: Final = gateway.request("POST", "/budget/scope/delete", {"scope_ids": [scope]})
         assert deleted.status_code == 200, deleted.text
+
+
+def test_deleting_a_team_deletes_its_budget_scopes(gateway: Gateway, scenario: Scenario) -> None:
+    team: Final = string_value(gateway.post("/team/new", {"team_alias": "scope-owner-to-delete"})["team_id"])
+    kept_team: Final = scenario.team()
+    limit: Final = {"max_budget": 1.0, "budget_duration": "1mo"}
+    scope: Final = gateway.post("/budget/scope/new", {"match": {"team_id": [team], "ai_tool": ["codex"]}, **limit})
+    kept: Final = gateway.post("/budget/scope/new", {"match": {"team_id": [kept_team], "ai_tool": ["codex"]}, **limit})
+    scope_id: Final = string_value(scope["scope_id"])
+    kept_id: Final = string_value(kept["scope_id"])
+    try:
+        gateway.post("/team/delete", {"team_ids": [team]})
+        gone: Final = gateway.request("GET", "/budget/scope/info", params={"scope_id": scope_id})
+        assert gone.status_code == 404, gone.text
+        assert gateway.get("/budget/scope/info", {"scope_id": kept_id})["scope_id"] == kept_id
+    finally:
+        deleted: Final = gateway.request("POST", "/budget/scope/delete", {"scope_ids": [scope_id, kept_id]})
+        assert deleted.status_code == 200, deleted.text

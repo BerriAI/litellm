@@ -2778,7 +2778,7 @@ class LiteLLMProxyRequestSetup:
         headers: Mapping[str, str],
         data: dict[str, object],
     ) -> list[str] | None:
-        tags: list[str] | None = None
+        tags = None
 
         # Check request headers for tags
         if "x-litellm-tags" in headers:
@@ -3591,11 +3591,9 @@ async def add_litellm_data_to_request(
     )
 
     if tags is not None:
-        data[_metadata_variable_name]["tags"] = (
-            LiteLLMProxyRequestSetup.merge_tags(  # rebind-ok: write the trusted tag into request metadata
-                request_tags=data[_metadata_variable_name].get("tags"),
-                tags_to_add=tags,
-            )
+        data[_metadata_variable_name]["tags"] = LiteLLMProxyRequestSetup.merge_tags(
+            request_tags=data[_metadata_variable_name].get("tags"),
+            tags_to_add=tags,
         )
 
     LiteLLMProxyRequestSetup.merge_caller_body_tags(request_data=data, metadata_variable_name=_metadata_variable_name)
