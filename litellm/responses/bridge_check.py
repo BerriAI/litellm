@@ -20,6 +20,7 @@ from litellm.llms.azure_ai.common_utils import (
     foundry_chat_rejects_function_tools_while_reasoning,
     is_foundry_project_agent,
 )
+from litellm.llms.base_llm.responses.transformation import ReasoningFieldValues
 from litellm.llms.openai.chat.gpt_reasoning_transformation import OpenAIGPT5Config
 from litellm.llms.vertex_ai.common_utils import VertexAIModelRoute, get_vertex_ai_model_route
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
@@ -202,6 +203,17 @@ class _OpenAIReasoningJudge:
             )
         )
 
+    def declared_values(self) -> ReasoningFieldValues:
+        from litellm.responses.utils import declared_reasoning_field_values
+
+        return declared_reasoning_field_values(
+            model=self.model,
+            base_model=self.base_model,
+            custom_llm_provider="openai",
+            api_base=self.api_base,
+            deployment_model_info=self.deployment_model_info,
+        )
+
     def _with_effort_checked(self, nested: Mapping[str, object]) -> Mapping[str, object]:
         return _without_refused_effort(
             nested,
@@ -374,7 +386,15 @@ def _backend_serves_responses(shared_model_info: Mapping[str, object]) -> bool:
     return "/v1/responses" in supported_endpoints
 
 
-def _openai_accepts_responses_only_reasoning(
+def _only_responses_carries(value: object, allowed: frozenset[str | None] | None, *, drop_params: bool) -> bool:
+    if value is None:
+        return False
+    if allowed is None:
+        return not drop_params
+    return len(allowed) > 1
+
+
+def _openai_needs_responses_for_reasoning(
     reasoning_effort: str | Mapping[str, object] | None,
     *,
     model_info: Mapping[str, object],
@@ -383,16 +403,23 @@ def _openai_accepts_responses_only_reasoning(
     base_model: str | None,
     api_base: str | None,
     deployment_model_info: Mapping[str, object] | None,
+    drop_params: bool,
+    additional_drop_params: object,
 ) -> bool:
     if model_info.get("mode") == "responses" or not _reaches_openai(custom_llm_provider, api_base):
         return False
     requested: Final = str_keyed_mapping(reasoning_effort)
     if requested is None or not _backend_serves_responses(model_info):
         return False
-    accepted: Final = _OpenAIReasoningJudge(model, base_model, api_base, deployment_model_info).accepted(
-        requested, additional_drop_params=None
+    judge: Final = _OpenAIReasoningJudge(model, base_model, api_base, deployment_model_info)
+    accepted: Final = judge.accepted(requested, additional_drop_params)
+    if accepted is None:
+        return False
+    allowed_by_field: Final = judge.declared_values()
+    return any(
+        _only_responses_carries(accepted.get(field), allowed_by_field.get(field), drop_params=drop_params)
+        for field in _RESPONSES_ONLY_REASONING_FIELDS
     )
-    return accepted is not None and any(accepted.get(field) is not None for field in _RESPONSES_ONLY_REASONING_FIELDS)
 
 
 def backend_serves_chat_completions(shared_model_info: Mapping[str, object]) -> bool:
@@ -442,6 +469,8 @@ def responses_api_bridge_check(
     api_base: str | None = None,
     deployment_model_info: Mapping[str, object] | None = None,
     base_model: str | None = None,
+    drop_params: bool = False,
+    additional_drop_params: object = None,
 ) -> tuple[dict[str, object], str]:
     model_info: dict[str, object] = {}
 
@@ -569,7 +598,7 @@ def responses_api_bridge_check(
         model_info["mode"] = "responses"
         model = model.replace("responses/", "")
 
-    if _openai_accepts_responses_only_reasoning(
+    if _openai_needs_responses_for_reasoning(
         reasoning_effort,
         model_info=model_info,
         custom_llm_provider=custom_llm_provider,
@@ -577,6 +606,8 @@ def responses_api_bridge_check(
         base_model=base_model,
         api_base=api_base,
         deployment_model_info=deployment_model_info,
+        drop_params=drop_params,
+        additional_drop_params=additional_drop_params,
     ):
         model_info["mode"] = "responses"
 

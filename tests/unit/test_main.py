@@ -3676,9 +3676,7 @@ def test_openai_chat_sends_no_reasoning_effort_for_an_object_with_no_effort_unde
     assert "reasoning_effort" not in json.loads(openai_chat_route.calls[0].request.content)
 
 
-def test_openai_chat_does_not_restore_an_effort_the_model_refuses_under_drop_params(
-    openai_chat_route: respx.Route, openai_responses_route: respx.Route
-):
+def test_openai_chat_does_not_restore_an_effort_the_model_refuses_under_drop_params(openai_chat_route: respx.Route):
     litellm.completion(
         model="openai/gpt-6.1-standard-only",
         messages=[{"role": "user", "content": "hello"}],
@@ -3687,8 +3685,7 @@ def test_openai_chat_does_not_restore_an_effort_the_model_refuses_under_drop_par
         api_key="fake-key",
     )
 
-    assert openai_chat_route.called is False
-    assert json.loads(openai_responses_route.calls[0].request.content)["reasoning"] == {"mode": "standard"}
+    assert "reasoning_effort" not in json.loads(openai_chat_route.calls[0].request.content)
 
 
 _ACCEPTED_REASONING: Final = {"effort": "low", "mode": "standard", "context": "current_turn"}
@@ -3738,9 +3735,8 @@ def test_openai_chat_sends_an_accepted_reasoning_object_as_its_effort_only_when_
         ("gpt-6.1-standard-only", {"effort": "low", "context": "current_turn"}),
         ("gpt-6.1-standard-only", {"context": "current_turn"}),
         ("o9", _ACCEPTED_REASONING),
-        ("gpt-9-not-in-the-catalog", {"effort": "low", "mode": "pro", "context": "all_turns"}),
     ],
-    ids=["mode", "context", "context-with-no-effort", "both-fields", "model-not-in-the-catalog"],
+    ids=["mode", "context", "context-with-no-effort", "both-fields"],
 )
 def test_openai_chat_bridges_an_accepted_reasoning_mode_or_context_to_the_responses_api(
     drop_params: bool,
@@ -3760,6 +3756,87 @@ def test_openai_chat_bridges_an_accepted_reasoning_mode_or_context_to_the_respon
     assert openai_chat_route.called is False
     assert json.loads(openai_responses_route.calls[0].request.content)["reasoning"] == reasoning
     assert response.choices[0].message.content == "Done."
+
+
+_UNDECLARED_FIELDS_REASONING: Final = {"effort": "low", "mode": "pro", "context": "all_turns"}
+
+
+@pytest.fixture
+def undeclared_reasoning_fields_model(openai_chat_route: respx.Route) -> str:
+    litellm.register_model(
+        {
+            "o10": {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "supports_reasoning": True,
+                "input_cost_per_token": 0.0,
+                "output_cost_per_token": 0.0,
+            }
+        },
+        persist_across_reloads=False,
+    )
+    return "o10"
+
+
+@pytest.mark.parametrize("model", ["o10", "gpt-9-not-in-the-catalog"], ids=["undeclared-row", "not-in-the-catalog"])
+def test_openai_chat_bridges_a_reasoning_mode_the_catalog_does_not_declare_without_drop_params(
+    model: str,
+    undeclared_reasoning_fields_model: str,
+    openai_chat_route: respx.Route,
+    openai_responses_route: respx.Route,
+):
+    litellm.completion(
+        model=f"openai/{model}",
+        messages=[{"role": "user", "content": "hello"}],
+        reasoning_effort=_UNDECLARED_FIELDS_REASONING,
+        api_key="fake-key",
+    )
+
+    assert openai_chat_route.called is False
+    assert json.loads(openai_responses_route.calls[0].request.content)["reasoning"] == _UNDECLARED_FIELDS_REASONING
+
+
+@pytest.mark.parametrize("model", ["o10", "gpt-9-not-in-the-catalog"], ids=["undeclared-row", "not-in-the-catalog"])
+def test_openai_chat_drops_a_reasoning_mode_the_catalog_does_not_declare_under_drop_params(
+    model: str,
+    undeclared_reasoning_fields_model: str,
+    openai_chat_route: respx.Route,
+    openai_responses_route: respx.Route,
+):
+    litellm.completion(
+        model=f"openai/{model}",
+        messages=[{"role": "user", "content": "hello"}],
+        reasoning_effort=_UNDECLARED_FIELDS_REASONING,
+        drop_params=True,
+        api_key="fake-key",
+    )
+
+    assert openai_responses_route.called is False
+    assert json.loads(openai_chat_route.calls[0].request.content)["reasoning_effort"] == "low"
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+@pytest.mark.parametrize(
+    "reasoning",
+    [{"effort": "low", "mode": "standard"}, {"effort": "low", "mode": "standard", "context": None}],
+    ids=["mode", "mode-with-a-null-context"],
+)
+def test_openai_chat_keeps_the_only_reasoning_mode_a_model_declares_on_chat(
+    drop_params: bool,
+    reasoning: dict[str, str | None],
+    openai_chat_route: respx.Route,
+    openai_responses_route: respx.Route,
+):
+    litellm.completion(
+        model="openai/gpt-6.1-standard-only",
+        messages=[{"role": "user", "content": "hello"}],
+        reasoning_effort=reasoning,
+        drop_params=drop_params,
+        api_key="fake-key",
+    )
+
+    assert openai_responses_route.called is False
+    assert json.loads(openai_chat_route.calls[0].request.content)["reasoning_effort"] == "low"
 
 
 @pytest.mark.parametrize("key", ["reasoning", "reasoning_effort"])
@@ -3842,6 +3919,7 @@ def test_openai_chat_keeps_an_accepted_reasoning_mode_on_chat_for_a_model_openai
     assert openai_chat_route.called is True
 
 
+@pytest.mark.parametrize("model", ["gpt-6.1-standard-only", "gpt-6.1-terra"], ids=["mode-refused", "mode-accepted"])
 @pytest.mark.parametrize("drop_params", [False, True])
 @pytest.mark.parametrize(
     "additional_drop_params, expected_effort",
@@ -3849,10 +3927,15 @@ def test_openai_chat_keeps_an_accepted_reasoning_mode_on_chat_for_a_model_openai
     ids=["mode", "whole-object"],
 )
 def test_openai_chat_applies_additional_drop_params_to_a_reasoning_object(
-    drop_params: bool, additional_drop_params: list[str], expected_effort: str | None, openai_chat_route: respx.Route
+    model: str,
+    drop_params: bool,
+    additional_drop_params: list[str],
+    expected_effort: str | None,
+    openai_chat_route: respx.Route,
+    openai_responses_route: respx.Route,
 ):
     litellm.completion(
-        model="openai/gpt-6.1-standard-only",
+        model=f"openai/{model}",
         messages=[{"role": "user", "content": "hello"}],
         reasoning_effort=_REFUSED_MODE_REASONING,
         additional_drop_params=additional_drop_params,
@@ -3860,6 +3943,7 @@ def test_openai_chat_applies_additional_drop_params_to_a_reasoning_object(
         api_key="fake-key",
     )
 
+    assert openai_responses_route.called is False
     assert json.loads(openai_chat_route.calls[0].request.content).get("reasoning_effort") == expected_effort
 
 

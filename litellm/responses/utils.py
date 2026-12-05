@@ -1738,6 +1738,25 @@ def _reasoning_field_values(
     return _with_declared_reasoning_values(defaults, model, custom_llm_provider, deployment_model_info)
 
 
+def declared_reasoning_field_values(
+    *,
+    model: str,
+    base_model: str | None,
+    custom_llm_provider: str,
+    api_base: str | None,
+    deployment_model_info: Mapping[str, object] | None,
+) -> ReasoningFieldValues:
+    from litellm.utils import ProviderConfigManager
+
+    responses_config: Final = ProviderConfigManager.get_provider_responses_api_config(
+        custom_llm_provider, model, api_base
+    )
+    values_by_field: Final = _reasoning_field_values(
+        model, base_model, custom_llm_provider, responses_config, deployment_model_info
+    )
+    return ANY_REASONING_FIELD_VALUES if values_by_field is None else values_by_field
+
+
 def _accepts_reasoning_field(key: str, value: object, values_by_field: ReasoningFieldValues) -> bool:
     if key == "effort":
         return True
