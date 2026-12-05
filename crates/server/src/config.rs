@@ -2904,7 +2904,7 @@ impl Default for RoutingSection {
 /// the gateway as OAuth authorization server (design §8.10.12, plan P7 Tasks 25 to 28b). The
 /// authorization server is served when `server.public_base_url` is set and `signing_keys` is not
 /// empty; without either its routes answer 503.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub(crate) struct OauthSection {
     /// Where a GitHub token is exchanged for a Copilot token; GitHub.com when unset.
@@ -2939,19 +2939,6 @@ pub(crate) struct OauthIdJagApp {
     pub(crate) client_id: String,
     #[serde(default, deserialize_with = "de_opt_secret_ref")]
     pub(crate) secret_ref: Option<SecretRef>,
-}
-
-impl Default for OauthSection {
-    fn default() -> Self {
-        OauthSection {
-            copilot_token_url: None,
-            github_enterprise_hosts: Vec::new(),
-            signing_keys: Vec::new(),
-            trusted_redirect_origins: Vec::new(),
-            native_callbacks: Vec::new(),
-            idjag_apps: Vec::new(),
-        }
-    }
 }
 
 impl OauthSection {
