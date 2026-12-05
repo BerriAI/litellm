@@ -19,6 +19,7 @@ export interface KeyRateLimits {
   readonly parallel: number | null;
   readonly perModel: readonly ModelLimitRow[];
   readonly perTag: readonly TagLimitRow[];
+  readonly perMcp: readonly { readonly server: string; readonly rpm: number }[];
 }
 
 export interface RateLimitSource {
@@ -104,13 +105,15 @@ export const keyRateLimits = (key: RateLimitSource): KeyRateLimits => {
       tpm: tpmByModel.get(model) ?? null,
     })),
     perTag: numberEntries(key.metadata?.tag_rpm_limit).map(([tag, rpm]) => ({ tag, rpm })),
+    perMcp: numberEntries(key.metadata?.mcp_rpm_limit).map(([server, rpm]) => ({ server, rpm })),
   };
 };
 
 export const hasRateLimits = (limits: KeyRateLimits): boolean =>
   [limits.rpm, limits.tpm, limits.tpd, limits.parallel].some((limit) => limit !== null) ||
   limits.perModel.length > 0 ||
-  limits.perTag.length > 0;
+  limits.perTag.length > 0 ||
+  limits.perMcp.length > 0;
 
 const mcpGrant = (permission: ObjectPermission | null | undefined): McpGrant => {
   const servers = stringList(permission?.mcp_servers);

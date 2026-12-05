@@ -1,4 +1,23 @@
 {
+  "mcpRateLimits": {
+    "label": "MCP server RPM limits",
+    "keyHint": "Per-server requests per minute for this key. Team and server limits still apply.",
+    "teamHint": "Per-server requests per minute shared across all keys in this team. Server limits still apply.",
+    "server": "MCP server for limit {{number}}",
+    "serverColumn": "MCP server",
+    "selectServer": "Select MCP server",
+    "rpm": "RPM for MCP limit {{number}}",
+    "rpmPlaceholder": "RPM",
+    "add": "Add MCP server limit",
+    "remove": "Remove MCP limit {{number}}",
+    "invalid": "Select a different MCP server for each row and enter a non-negative whole-number RPM, or remove the row.",
+    "loading": "Loading MCP servers…",
+    "noServers": "No MCP servers available",
+    "loadFailed": "Couldn't load MCP servers. Saved limits are unchanged.",
+    "retry": "Retry",
+    "search": "Search MCP server limits",
+    "summary": "{{server}}, {{rpm}} RPM"
+  },
   "lensControls": {
     "title": "Lens",
     "tracing": "Tracing",

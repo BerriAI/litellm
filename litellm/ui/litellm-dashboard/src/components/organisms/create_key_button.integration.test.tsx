@@ -28,6 +28,7 @@ const state = vi.hoisted(() => ({
   accessGroups: [] as { access_group_id: string; access_group_name: string }[],
   projects: [] as { project_id: string; project_alias: string; team_id?: string | null; models?: string[] }[],
   lensServiceError: false,
+  mcpServers: [] as { server_id: string; server_name: string; alias: string }[],
   includeAdvancedJsonFields: false,
   requiredAdvancedFields: [] as string[],
 }));
@@ -76,7 +77,7 @@ vi.mock("@/app/(dashboard)/hooks/accessGroups/useAccessGroups", () => ({
   useAccessGroups: () => ({ data: state.accessGroups, isLoading: false, isError: false }),
 }));
 vi.mock("@/app/(dashboard)/hooks/mcpServers/useMCPServers", () => ({
-  useMCPServers: () => ({ data: [], isLoading: false }),
+  useMCPServers: () => ({ data: state.mcpServers, isLoading: false }),
 }));
 vi.mock("@/app/(dashboard)/hooks/mcpServers/useMCPAccessGroups", () => ({
   useMCPAccessGroups: () => ({ data: [], isLoading: false }),
@@ -252,6 +253,20 @@ const createdPayload = async () => {
 };
 
 describe("CreateKey", () => {
+  it("creates a key with an MCP RPM limit using the server alias and preserving zero", async () => {
+    state.mcpServers = [{ server_id: "docs-id", server_name: "Documentation", alias: "docs-api" }];
+    await openModal();
+    await nameTheKey("MCP key");
+    await openSection(/Optional Settings/i);
+    await userEvent.click(screen.getByRole("button", { name: "Add MCP server limit" }));
+    await userEvent.click(screen.getByRole("combobox", { name: "MCP server for limit 1" }));
+    await userEvent.click(await screen.findByRole("option", { name: /Documentation/ }));
+    fireEvent.change(screen.getByRole("spinbutton", { name: "RPM for MCP limit 1" }), { target: { value: "0" } });
+    await submit();
+    const payload = await createdPayload();
+    expect(payload.mcp_rpm_limit).toEqual({ "docs-api": 0 });
+    expect(payload).not.toHaveProperty("mcp_rate_limits");
+  });
   beforeEach(() => {
     testQueryClient.clear();
     state.authorized = { accessToken: "test-token", userId: "test-user-id", userRole: "Admin", premiumUser: false };
@@ -263,6 +278,7 @@ describe("CreateKey", () => {
     state.projects = [];
     state.accessGroups = [];
     state.lensServiceError = false;
+    state.mcpServers = [];
     state.includeAdvancedJsonFields = false;
     state.requiredAdvancedFields = [];
     vi.mocked(keyCreateCall).mockClear().mockResolvedValue({ key: "sk-created", soft_budget: null });

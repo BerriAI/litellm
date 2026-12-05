@@ -3196,6 +3196,37 @@ describe("KeyEditView", () => {
       },
     } as KeyResponse;
 
+    it.each(["0", null])("sends changed MCP RPM limits %j and marks them dirty for permission checks", async (rpm) => {
+      const onSubmitMock = vi.fn().mockResolvedValue(undefined);
+      renderForPayload(onSubmitMock, {
+        ...MOCK_KEY_DATA,
+        metadata: { mcp_rpm_limit: { "docs-api": 20 } },
+      } as KeyResponse);
+      await screen.findByRole("button", { name: /save changes/i });
+      if (rpm === null) {
+        await userEvent.click(screen.getByRole("button", { name: "Remove MCP limit 1" }));
+      } else {
+        fireEvent.change(screen.getByRole("spinbutton", { name: "RPM for MCP limit 1" }), { target: { value: rpm } });
+      }
+      await userEvent.click(screen.getByRole("button", { name: /save changes/i }));
+      await waitFor(() => expect(onSubmitMock).toHaveBeenCalled());
+      expect(onSubmitMock.mock.calls[0][0].mcp_rpm_limit).toEqual(rpm === null ? {} : { "docs-api": 0 });
+      expect(onSubmitMock.mock.calls[0][1]).toContain("mcp_rpm_limit");
+      expect(onSubmitMock.mock.calls[0][0]).not.toHaveProperty("mcp_rate_limits");
+    });
+
+    it("does not send an MCP RPM change on an untouched save", async () => {
+      const onSubmitMock = vi.fn().mockResolvedValue(undefined);
+      renderForPayload(onSubmitMock, {
+        ...MOCK_KEY_DATA,
+        metadata: { mcp_rpm_limit: { "docs-api": 20 } },
+      } as KeyResponse);
+      await userEvent.click(await screen.findByRole("button", { name: /save changes/i }));
+      await waitFor(() => expect(onSubmitMock).toHaveBeenCalled());
+      expect(onSubmitMock.mock.calls[0][0]).not.toHaveProperty("mcp_rpm_limit");
+      expect(onSubmitMock.mock.calls[0][1]).not.toContain("mcp_rpm_limit");
+    });
+
     it("leaves the per-model limits off the payload on an untouched save", async () => {
       const onSubmitMock = vi.fn().mockResolvedValue(undefined);
       renderForPayload(onSubmitMock, keyWithModelLimits);
