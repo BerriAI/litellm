@@ -98,11 +98,11 @@ export const integrationSpecs: Readonly<Record<string, PageSpec>> = {
       rowActions: [remove(`${GUARDRAILS}/{id}`, 'guardrails:write')],
     }),
     provider_param_schema: list('/admin/v1/guardrail-drivers'),
-    test_apply: form('test', { method: 'POST', path: `${GUARDRAILS}/test`, needs: 'guardrails:test', fields: [body] }),
+    test_apply: form('test', { method: 'POST', path: `${GUARDRAILS}/test`, needs: 'guardrails:write', fields: [body] }),
     cel_rule_test: form('test', {
       method: 'POST',
       path: `${GUARDRAILS}/test`,
-      needs: 'guardrails:test',
+      needs: 'guardrails:write',
       fields: [json('draft', true), text('mode', true), names('texts')],
     }),
     blocked_words_validate: [
@@ -123,7 +123,7 @@ export const integrationSpecs: Readonly<Record<string, PageSpec>> = {
     realtime_test: form('test', {
       method: 'POST',
       path: `${GUARDRAILS}/test`,
-      needs: 'guardrails:test',
+      needs: 'guardrails:write',
       body: { mode: 'realtime_input_transcription' },
       fields: [json('draft', true), names('texts')],
     }),

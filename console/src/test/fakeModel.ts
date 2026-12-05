@@ -95,6 +95,13 @@ export class FakeModel {
       return;
     }
     const answer = this.says.shift() ?? 'ok';
+    // A compliance check answers one JSON report (design 8.23.22), never a stream.
+    if (req.url?.startsWith('/compliance/')) {
+      res.setHeader('content-type', 'application/json');
+      const regulation = req.url.slice('/compliance/'.length);
+      res.end(JSON.stringify({ compliant: true, regulation, checks: [{ check_name: 'stand_in', article: '', passed: true, detail: answer }] }));
+      return;
+    }
     res.setHeader('content-type', 'text/event-stream');
     for (const piece of answer.split(' ')) {
       res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: `${piece} ` } }] })}\n\n`);

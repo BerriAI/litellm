@@ -235,7 +235,7 @@ export function Playground() {
             panel={form('test', {
               method: 'POST',
               path: '/admin/v1/guardrails/test',
-              needs: 'guardrails:test',
+              needs: 'guardrails:write',
               fields: [body],
             })}
           />

@@ -58,6 +58,15 @@ pub(crate) async fn run_batch(test: &str, file: &'static str, page_ids: &[&str],
         "request_log.policy_refresh",
         toml::Value::String("1s".to_owned()),
     );
+    // One vitest file renders the public catalog pages many times from one address in a few seconds
+    // (every case of `model_hub` and `model_hub_table` reads the model and agent hubs and the
+    // info): far more than the 60 reads a minute one anonymous client is allowed. The limit itself is
+    // asserted by `http_identity::public_model_hub`, not by the page suites.
+    crate::server::set(
+        &mut config,
+        "public_catalog.rate_limit_per_window",
+        toml::Value::Integer(10_000),
+    );
     let server = fx.spawn(&slug, &config, &[]);
     server.wait_ready(crate::server::STARTUP).await.unwrap();
     let seed = seed(&fx, &server).await;
