@@ -51,7 +51,7 @@ _SELECT: Final = select(
     mappings.c.last_error,
     mappings.c.unreachable,
 ).select_from(_JOIN)
-_PENDING: Final = teams.c.desired.is_not(None) & mappings.c.applied_revision.is_distinct_from(teams.c.revision)
+_MANAGED: Final = teams.c.desired.is_not(None)
 
 
 async def linked_mappings(connection: AsyncConnection, fleet_team_id: str) -> tuple[MappedTeam, ...]:
@@ -142,8 +142,12 @@ class FleetTeamStore:
             rows: Final = await connection.execute(
                 select(mappings.c.fleet_team_id, mappings.c.dataplane_id)
                 .select_from(_JOIN)
-                .where(_PENDING)
-                .order_by(mappings.c.fleet_team_id, mappings.c.dataplane_id)
+                .where(_MANAGED)
+                .order_by(
+                    mappings.c.applied_revision.is_distinct_from(teams.c.revision).desc(),
+                    mappings.c.fleet_team_id,
+                    mappings.c.dataplane_id,
+                )
             )
             return tuple(MappingKey.model_validate(row) for row in rows.mappings())
 
@@ -161,7 +165,7 @@ class FleetTeamStore:
                 (
                     await connection.execute(
                         _SELECT.where(
-                            _PENDING, teams.c.id == key.fleet_team_id, mappings.c.dataplane_id == key.dataplane_id
+                            _MANAGED, teams.c.id == key.fleet_team_id, mappings.c.dataplane_id == key.dataplane_id
                         ).with_for_update(of=mappings, skip_locked=True)
                     )
                 )
