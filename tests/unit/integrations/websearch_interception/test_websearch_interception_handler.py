@@ -5,6 +5,7 @@ Tests the WebSearchInterceptionLogger class and helper functions.
 """
 
 from collections.abc import Awaitable, Callable
+from itertools import chain
 from types import SimpleNamespace
 from typing import Any, Final
 from unittest.mock import AsyncMock, MagicMock, Mock
@@ -1231,7 +1232,8 @@ async def test_router_chat_completion_web_search_honors_the_native_tool_domain_f
         ],
     )
 
-    search_result: Final = next(m["content"] for messages in sent_messages for m in messages if m["role"] == "tool")
+    all_messages: Final = chain.from_iterable(sent_messages)
+    search_result: Final = str(next(m["content"] for m in all_messages if m["role"] == "tool"))
     assert [url for url in _DOMAIN_FILTER_URLS if url in search_result] == expected_urls
     assert mock_asearch.await_args.kwargs.get("search_domain_filter") == expected_provider_filter
 
