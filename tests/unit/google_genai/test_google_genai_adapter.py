@@ -12,7 +12,11 @@ import pytest
 
 from litellm.google_genai.adapters.transformation import GoogleGenAIAdapter, GoogleGenAIStreamWrapper
 from litellm.google_genai.main import agenerate_content
-from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
+from litellm.litellm_core_utils.prompt_templates.factory import (
+    THOUGHT_SIGNATURE_SEPARATOR,
+    anthropic_messages_pt,
+    missing_tool_result_message,
+)
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionAssistantToolCall
 from litellm.types.utils import (
     ChatCompletionDeltaToolCall,
@@ -1886,6 +1890,7 @@ def test_native_function_calls_split_across_consecutive_model_contents_share_one
     tool_results: Final = [(msg["tool_call_id"], msg["content"]) for msg in messages if msg["role"] == "tool"]
     assert tool_results == [
         ("call_lookup", '{"hit": "answered"}'),
+        ("call_lookup_2", missing_tool_result_message("call_lookup_2", "lookup")["content"]),
         ("call_get_weather", '{"city": "Tokyo"}'),
         ("call_get_weather_2", '{"city": "Osaka"}'),
         ("call_lookup", '{"hit": "late"}'),
@@ -2183,6 +2188,111 @@ def test_client_ids_differing_only_in_thought_signature_stay_unique_once_signatu
         ("Milan", '{"city": "Milan"}'),
         ("Rome", '{"city": "Rome"}'),
     ]
+
+
+def _anthropic_tool_pairs(messages: list[AllMessageValues]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    turns: Final = anthropic_messages_pt(messages, model="claude-sonnet-5-5", llm_provider="anthropic")
+    blocks: Final = tuple(chain.from_iterable(turn["content"] for turn in turns if isinstance(turn["content"], list)))
+    return (
+        tuple(block["id"] for block in blocks if block["type"] == "tool_use"),
+        tuple(block["tool_use_id"] for block in blocks if block["type"] == "tool_result"),
+    )
+
+
+def test_client_ids_differing_only_in_characters_claude_rejects_reach_claude_as_distinct_ids() -> None:
+    contents: Final = [
+        {"role": "user", "parts": [{"text": "Weather and time in Paris?"}]},
+        {
+            "role": "model",
+            "parts": [
+                {"functionCall": {"id": "tool.1", "name": "get_weather", "args": {"city": "Paris"}}},
+                {"functionCall": {"id": "tool:1", "name": "get_time", "args": {"city": "Paris"}}},
+            ],
+        },
+        {
+            "role": "user",
+            "parts": [
+                {"functionResponse": {"id": "tool:1", "name": "get_time", "response": {"time": "14:05"}}},
+                {"functionResponse": {"id": "tool.1", "name": "get_weather", "response": {"temp_c": 18}}},
+            ],
+        },
+    ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    tool_use_ids, tool_result_ids = _anthropic_tool_pairs(messages)
+    result_by_call: Final = {
+        call["function"]["name"]: next(
+            msg["content"] for msg in messages if msg["role"] == "tool" and msg["tool_call_id"] == call["id"]
+        )
+        for call in _upstream_tool_calls(messages)
+    }
+    assert len(set(tool_use_ids)) == 2
+    assert sorted(tool_result_ids) == sorted(tool_use_ids)
+    assert result_by_call == {"get_weather": '{"temp_c": 18}', "get_time": '{"time": "14:05"}'}
+
+
+def test_text_entry_between_two_result_entries_goes_after_both_results() -> None:
+    contents: Final = [
+        {"role": "user", "parts": [{"text": "Weather in Paris and Rome?"}]},
+        {
+            "role": "model",
+            "parts": [
+                {"functionCall": {"id": "toolu_paris_1", "name": "get_weather", "args": {"city": "Paris"}}},
+                {"functionCall": {"id": "toolu_rome_1", "name": "get_weather", "args": {"city": "Rome"}}},
+            ],
+        },
+        {
+            "role": "user",
+            "parts": [{"functionResponse": {"id": "toolu_paris_1", "name": "get_weather", "response": {"temp_c": 18}}}],
+        },
+        {"role": "user", "parts": [{"text": "Rome took longer, here it is."}]},
+        {
+            "role": "user",
+            "parts": [{"functionResponse": {"id": "toolu_rome_1", "name": "get_weather", "response": {"temp_c": 24}}}],
+        },
+    ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    turns: Final = anthropic_messages_pt(messages, model="claude-sonnet-5-5", llm_provider="anthropic")
+    reply: Final = turns[2]["content"]
+    assert [msg["role"] for msg in messages] == ["user", "assistant", "tool", "tool", "user"]
+    assert _tool_response_ids(messages) == ("toolu_paris_1", "toolu_rome_1")
+    assert messages[-1]["content"] == "Rome took longer, here it is."
+    assert isinstance(reply, list)
+    assert [block["type"] for block in reply] == ["tool_result", "tool_result", "text"]
+
+
+def _two_weather_calls_then(*replies: dict[str, object]) -> list[dict[str, object]]:
+    return [
+        {"role": "user", "parts": [{"text": "Weather in Paris and Rome?"}]},
+        {
+            "role": "model",
+            "parts": [
+                {"functionCall": {"name": "get_weather", "args": {"city": "Paris"}}},
+                {"functionCall": {"name": "get_weather", "args": {"city": "Rome"}}},
+            ],
+        },
+        *replies,
+    ]
+
+
+def test_partial_answer_gives_each_unanswered_call_a_no_result_message() -> None:
+    contents: Final = _two_weather_calls_then(
+        {"role": "user", "parts": [{"functionResponse": {"name": "get_weather", "response": {"temp_c": 18}}}]}
+    )
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    paris_call, rome_call = _upstream_tool_calls(messages)
+    results: Final = {msg["tool_call_id"]: msg["content"] for msg in messages if msg["role"] == "tool"}
+    tool_use_ids, tool_result_ids = _anthropic_tool_pairs(messages)
+    assert results == {
+        paris_call["id"]: '{"temp_c": 18}',
+        rome_call["id"]: missing_tool_result_message(rome_call["id"], "get_weather")["content"],
+    }
+    assert sorted(tool_result_ids) == sorted(tool_use_ids)
+
+
+def test_reply_with_no_function_response_gets_no_made_up_results() -> None:
+    contents: Final = _two_weather_calls_then({"role": "user", "parts": [{"text": "Never mind."}]})
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    assert [msg["role"] for msg in messages] == ["user", "assistant", "user"]
 
 
 def test_outbound_generate_content_preserves_and_roundtrips_tool_call_ids() -> None:

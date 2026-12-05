@@ -1621,6 +1621,13 @@ ALIAS_CASES: Final = (
         "get_thought_signature_from_tool",
         False,
     ),
+    (
+        "litellm.litellm_core_utils.prompt_templates.factory",
+        "",
+        "_sanitize_anthropic_tool_use_id",
+        "sanitize_anthropic_tool_use_id",
+        False,
+    ),
     ("litellm.litellm_core_utils.prompt_templates.factory", "", "_parse_mime_type", "parse_mime_type", False),
     (
         "litellm.litellm_core_utils.prompt_templates.huggingface_template_handler",

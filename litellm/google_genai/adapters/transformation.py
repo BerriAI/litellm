@@ -18,6 +18,8 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import filter_valu
 from litellm.litellm_core_utils.prompt_templates.factory import (
     THOUGHT_SIGNATURE_SEPARATOR,
     cap_tool_call_id_length,
+    missing_tool_result_message,
+    sanitize_anthropic_tool_use_id,
 )
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -203,6 +205,10 @@ def _unsigned_tool_call_id(tool_call_id: str) -> str:
     return tool_call_id.partition(THOUGHT_SIGNATURE_SEPARATOR)[0]
 
 
+def _upstream_tool_call_id_key(tool_call_id: str) -> str:
+    return sanitize_anthropic_tool_use_id(_unsigned_tool_call_id(tool_call_id))
+
+
 def _genai_function_call_part(call_id: str | None, name: str, args: Mapping[str, object]) -> _GenAIPart:
     function_call: Final[_GenAIFunctionCall] = (
         {"id": call_id, "name": name, "args": args} if call_id else {"name": name, "args": args}
@@ -217,15 +223,15 @@ class _PendingQueueKind(Enum):
 
 class _PendingToolCalls:
     def __init__(self) -> None:
-        self._unmatched: Final = set[str]()
+        self._unmatched: Final = dict[str, str | None]()
         self._queues: Final = defaultdict[tuple[_PendingQueueKind, str], deque[str]](deque)
 
     def clear(self) -> None:
         self._unmatched.clear()
         self._queues.clear()
 
-    def add(self, call_id: str, explicit_id: str | None, default_id: str) -> None:
-        self._unmatched.add(call_id)
+    def add(self, call_id: str, name: str | None, explicit_id: str | None, default_id: str) -> None:
+        self._unmatched[call_id] = name
         self._queues[_PendingQueueKind.DEFAULT, default_id].append(call_id)
         if explicit_id is not None:
             self._queues[_PendingQueueKind.EXPLICIT, explicit_id].append(call_id)
@@ -233,8 +239,11 @@ class _PendingToolCalls:
     def _claim(self, call_id: str) -> str | None:
         if call_id not in self._unmatched:
             return None
-        self._unmatched.remove(call_id)
+        del self._unmatched[call_id]
         return call_id
+
+    def unanswered(self) -> tuple[tuple[str, str | None], ...]:
+        return tuple(self._unmatched.items())
 
     def _pop(self, kind: _PendingQueueKind, key: str) -> str | None:
         queue: Final = self._queues.get((kind, key))
@@ -266,16 +275,17 @@ def _reconcile_tool_call_ids(entries: Iterable[_ContentEntry]) -> Iterator[AllMe
         unique_id: Final = next(
             capped
             for candidate in candidates
-            if _unsigned_tool_call_id(capped := cap_tool_call_id_length(candidate)) not in used_ids
+            if _upstream_tool_call_id_key(capped := cap_tool_call_id_length(candidate)) not in used_ids
         )
-        used_ids.add(_unsigned_tool_call_id(unique_id))
+        used_ids.add(_upstream_tool_call_id_key(unique_id))
         return unique_id
 
     def register_call(call: ChatCompletionAssistantToolCall) -> ChatCompletionAssistantToolCall:
-        default_id: Final = _default_tool_call_id(call["function"].get("name"))
+        name: Final = call["function"].get("name")
+        default_id: Final = _default_tool_call_id(name)
         explicit_id: Final = _client_id(call["id"])
         call_id: Final = next_unique_id(explicit_id or default_id)
-        pending.add(call_id=call_id, explicit_id=explicit_id, default_id=default_id)
+        pending.add(call_id=call_id, name=name, explicit_id=explicit_id, default_id=default_id)
         return ChatCompletionAssistantToolCall(id=call_id, type=call["type"], function=call["function"])
 
     def reconcile_model_turn(turn: Iterable[_ContentEntry]) -> Iterator[AllMessageValues]:
@@ -290,19 +300,30 @@ def _reconcile_tool_call_ids(entries: Iterable[_ContentEntry]) -> Iterator[AllMe
             else:
                 yield message
 
+    def reconcile_reply_entry(entry: _ContentEntry, id_match: str | None) -> AllMessageValues:
+        message, response = entry
+        if message["role"] != "tool" or response is None:
+            return message
+        return ChatCompletionToolMessage(
+            role="tool",
+            tool_call_id=id_match or pending.match_name(response),
+            content=message["content"],
+        )
+
     def reconcile_reply_turn(turn: tuple[_ContentEntry, ...]) -> Iterator[AllMessageValues]:
         id_matches: Final = tuple(
             pending.match_id(entry.response) if entry.response is not None else None for entry in turn
         )
-        for (message, response), id_match in zip(turn, id_matches, strict=True):
-            if message["role"] == "tool" and response is not None:
-                yield ChatCompletionToolMessage(
-                    role="tool",
-                    tool_call_id=id_match or pending.match_name(response),
-                    content=message["content"],
-                )
-            else:
-                yield message
+        messages: Final = tuple(
+            reconcile_reply_entry(entry, id_match) for entry, id_match in zip(turn, id_matches, strict=True)
+        )
+        results: Final = tuple(message for message in messages if message["role"] == "tool")
+        unanswered: Final = (
+            tuple(missing_tool_result_message(call_id, name) for call_id, name in pending.unanswered())
+            if results
+            else ()
+        )
+        return chain(results, unanswered, (message for message in messages if message["role"] != "tool"))
 
     return chain.from_iterable(
         reconcile_model_turn(turn) if is_model else reconcile_reply_turn(tuple(turn))
