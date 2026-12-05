@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO request_logs (request_id, started_at, duration_ms, surface, route_family, outcome, http_status,\n                                         org_id, team_id, served_group_id, deployment_id, cache_hit)\n               VALUES ($1, now(), $2, 'inference', 'chat', 'success', 200, $3, $4, $5, $6, false)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int4",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c72a9495ad180f075f6fb4f8515712b79eb96ad2f3d4f0cf29fd5bd17f0afd81"
+}

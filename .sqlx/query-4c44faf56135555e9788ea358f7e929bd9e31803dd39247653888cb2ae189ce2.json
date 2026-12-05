@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, owner_org, name, card, card_version, backend_kind, backend_url, credential_id,\n                  passthrough_headers, secrets, secrets_team, enabled, execution_mode, price,\n                  require_trace_id, guardrails, limit_policy, bridge_config, visibility,\n                  identity_managed,\n                  created_by_user_id,\n                  (extract(epoch from created_at) * 1000000)::bigint AS \"created_us!\",\n                  (extract(epoch from updated_at) * 1000000)::bigint AS \"updated_us!\",\n                  version\n             FROM agents WHERE id = $1 AND deleted_at IS NULL",
+  "query": "SELECT a.id, a.owner_org, a.name, a.card, a.card_version, a.backend_kind,\n                      a.backend_url, a.credential_id, a.passthrough_headers, a.secrets,\n                      a.secrets_team, a.enabled, a.execution_mode, a.price, a.require_trace_id,\n                      a.guardrails, a.limit_policy, a.bridge_config, a.model_group_id,\n                      a.system_prompt, a.mcp_tools, a.owner_team, a.owner_user, a.visibility, a.identity_managed,\n                      a.created_by_user_id,\n                      (extract(epoch from a.created_at) * 1000000)::bigint AS \"created_us!\",\n                      (extract(epoch from a.updated_at) * 1000000)::bigint AS \"updated_us!\",\n                      a.version\n                 FROM agents a\n                WHERE a.deleted_at IS NULL\n                  AND (a.owner_org = $1\n                       OR (a.owner_org IS NULL\n                           AND (EXISTS (SELECT 1 FROM grants g\n                                         WHERE g.agent_id = a.id\n                                           AND (g.org_id = $1 OR g.team_id = $2 OR g.project_id = $3))\n                                OR EXISTS (SELECT 1 FROM grants g\n                                             JOIN access_group_members m\n                                               ON m.access_group_id = g.access_group_id\n                                            WHERE m.agent_id = a.id\n                                              AND (g.org_id = $1 OR g.team_id = $2\n                                                   OR g.project_id = $3)))))\n                ORDER BY a.id",
   "describe": {
     "columns": [
       {
@@ -95,37 +95,64 @@
       },
       {
         "ordinal": 18,
+        "name": "model_group_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 19,
+        "name": "system_prompt",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 20,
+        "name": "mcp_tools",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 21,
+        "name": "owner_team",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 22,
+        "name": "owner_user",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 23,
         "name": "visibility",
         "type_info": "Text"
       },
       {
-        "ordinal": 19,
+        "ordinal": 24,
         "name": "identity_managed",
         "type_info": "Bool"
       },
       {
-        "ordinal": 20,
+        "ordinal": 25,
         "name": "created_by_user_id",
         "type_info": "Uuid"
       },
       {
-        "ordinal": 21,
+        "ordinal": 26,
         "name": "created_us!",
         "type_info": "Int8"
       },
       {
-        "ordinal": 22,
+        "ordinal": 27,
         "name": "updated_us!",
         "type_info": "Int8"
       },
       {
-        "ordinal": 23,
+        "ordinal": 28,
         "name": "version",
         "type_info": "Int8"
       }
     ],
     "parameters": {
       "Left": [
+        "Uuid",
+        "Uuid",
         "Uuid"
       ]
     },
@@ -148,6 +175,11 @@
       false,
       true,
       true,
+      true,
+      true,
+      false,
+      true,
+      true,
       false,
       false,
       true,
@@ -156,5 +188,5 @@
       false
     ]
   },
-  "hash": "a9a69c8758adb85e626275281848ac195de0219508bd710cc8852378a856cae4"
+  "hash": "4c44faf56135555e9788ea358f7e929bd9e31803dd39247653888cb2ae189ce2"
 }

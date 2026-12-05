@@ -1,0 +1,45 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT deployment_id, sum(sample_weight)::bigint AS \"requests!\",\n                              COALESCE(sum(sample_weight) FILTER (WHERE duration_ms >= $12), 0)::bigint AS \"slow!\"\n                         FROM request_logs\n                        WHERE started_at >= ($1::text || ' 00:00:00+00')::timestamptz\n                          AND started_at < ($2::text || ' 00:00:00+00')::timestamptz\n                          AND served_group_id = $9 AND cache_hit IS NOT TRUE\n                          AND ($10::uuid IS NULL OR key_id = $10)\n                          AND ($11::uuid IS NULL OR end_user_id = $11)\n                          AND ($3 OR org_id = ANY($4) OR team_id = ANY($5) OR project_id = ANY($6)\n                               OR (user_id = $7 AND team_id = ANY($8)))\n                        GROUP BY deployment_id ORDER BY 3 DESC, 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "deployment_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "requests!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "slow!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Bool",
+        "UuidArray",
+        "UuidArray",
+        "UuidArray",
+        "Uuid",
+        "UuidArray",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      true,
+      null,
+      null
+    ]
+  },
+  "hash": "2d89a0b0bc56c1c1f268d7e574d60056ab6f9a099fbef7a5bd82473ea2fdee66"
+}

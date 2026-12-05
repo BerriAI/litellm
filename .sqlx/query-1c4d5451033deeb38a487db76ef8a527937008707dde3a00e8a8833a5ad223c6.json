@@ -1,11 +1,11 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT reauth_required AS \"reauth_required!\" FROM credentials WHERE id = $1",
+  "query": "SELECT EXISTS (SELECT 1 FROM organizations WHERE id = $1 AND deleted_at IS NULL) AS \"live!\"",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "reauth_required!",
+        "name": "live!",
         "type_info": "Bool"
       }
     ],
@@ -15,8 +15,8 @@
       ]
     },
     "nullable": [
-      false
+      null
     ]
   },
-  "hash": "0d31ef3d0a5c834d698eae06d0309bbc0a0981d9980c2a8fe668c36c1232aca2"
+  "hash": "1c4d5451033deeb38a487db76ef8a527937008707dde3a00e8a8833a5ad223c6"
 }
