@@ -505,6 +505,13 @@ pub(crate) fn build(
             clean.set(field, get_or_none(&persisted_metadata, field).clone());
         }
     }
+    clean.set(
+        "agent_actor_chain",
+        match get_or_none(&persisted_metadata, "agent_actor_chain") {
+            Value::Str(chain) => Value::Str(chain.clone()),
+            _ => Value::None,
+        },
+    );
     for field in CUSTOMER_IDENTITY_FIELDS {
         if let Some(content) = non_blank_str(get_or_none(&persisted_metadata, field)) {
             clean.set(field, text(content));
@@ -1061,6 +1068,49 @@ mod tests {
         assert_eq!(
             (row.model_group.as_str(), row.model_id.as_str()),
             (model_group, model_id)
+        );
+    }
+
+    #[rstest]
+    #[case::string(serde_json::json!({"agent_actor_chain": "wlp1agent -> 0oa1service"}), Some("wlp1agent -> 0oa1service"))]
+    #[case::missing(serde_json::json!({}), None)]
+    #[case::non_string(serde_json::json!({"agent_actor_chain": ["wlp1agent"]}), None)]
+    fn spend_row_stores_string_agent_actor_chain_and_clears_others(
+        #[case] metadata: serde_json::Value,
+        #[case] expected: Option<&str>,
+    ) {
+        let builder = SpendLogRowBuilder::new(
+            RowConfig::default(),
+            Arc::new(TokenRedactor::new(16, Vec::new())),
+        );
+        let raw = litellm_python_compat::json::loads(
+            &serde_json::json!({
+                "request_id": "actor-chain-test",
+                "call_type": "acompletion",
+                "metadata": metadata,
+                "start_time": {"utc": "2026-11-02T00:00:00+00:00", "raw": "2026-11-02T00:00:00+00:00"},
+                "end_time": {"utc": "2026-11-02T00:00:00+00:00", "raw": "2026-11-02T00:00:00+00:00"},
+                "now": 1_762_041_600.0,
+                "fallback_session_id": "session-1",
+                "kwargs": {
+                    "model": "gpt-4o-mini",
+                    "custom_llm_provider": "openai",
+                    "litellm_params": {"metadata": metadata},
+                },
+            })
+            .to_string(),
+        )
+        .expect("json parses");
+        let input = RowInput::from_value(&raw).expect("input parses");
+
+        let row = builder.build_row(&input).expect("row builds");
+        let stored: serde_json::Value =
+            serde_json::from_str(&row.metadata).expect("metadata parses");
+        assert_eq!(
+            stored
+                .get("agent_actor_chain")
+                .and_then(serde_json::Value::as_str),
+            expected
         );
     }
 }

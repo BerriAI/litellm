@@ -567,6 +567,7 @@ class LiteLLMRoutes(enum.Enum):
         "/v1/agents/make_public",
         "/v1/agents/{agent_id}/make_public",
         "/v1/agents/{agent_id}/kill_switch",
+        "/v1/agents/identity/providers/okta",
     )
 
     # Backwards-compat union — virtual keys may be configured with
@@ -4101,6 +4102,7 @@ class SpendLogsMetadata(TypedDict):
     billing_agent_id: ReadOnly[NotRequired[str | None]]
     agent_execution_mode: ReadOnly[NotRequired[str | None]]
     verified_human_user_id: ReadOnly[NotRequired[str | None]]
+    agent_actor_chain: ReadOnly[NotRequired[str | None]]
     autorouter_baseline_observation: ReadOnly[str | None]
     """
     Specific metadata k,v pairs logged to spendlogs for easier cost tracking

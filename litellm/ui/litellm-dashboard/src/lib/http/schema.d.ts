@@ -9590,6 +9590,50 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/lens/admin/privacy/exclusions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Lens Exclusions
+         * @description List user IDs excluded from Lens by a proxy admin, ordered by user ID.
+         */
+        get: operations["list_lens_exclusions_lens_admin_privacy_exclusions_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/lens/admin/privacy/exclusions/{user_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Add Lens Exclusion
+         * @description Exclude a user from future gateway Lens collection regardless of their key settings.
+         */
+        put: operations["add_lens_exclusion_lens_admin_privacy_exclusions__user_id__put"];
+        post?: never;
+        /**
+         * Remove Lens Exclusion
+         * @description Remove an admin exclusion without changing the user's own Lens preference.
+         */
+        delete: operations["remove_lens_exclusion_lens_admin_privacy_exclusions__user_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/lens/login": {
         parameters: {
             query?: never;
@@ -9622,6 +9666,30 @@ export interface paths {
         options?: never;
         head?: never;
         patch?: never;
+        trace?: never;
+    };
+    "/lens/privacy/me": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Lens Privacy
+         * @description Get the signed-in dashboard user's Lens collection preference and admin exclusion status.
+         */
+        get: operations["get_lens_privacy_lens_privacy_me_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Update Lens Privacy
+         * @description Change the signed-in dashboard user's Lens preference if self-service is enabled.
+         */
+        patch: operations["update_lens_privacy_lens_privacy_me_patch"];
         trace?: never;
     };
     "/lens/service": {
@@ -21332,6 +21400,23 @@ export interface paths {
         };
         /** Get Agent Identity Providers */
         get: operations["get_agent_identity_providers_v1_agents_identity_providers_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/agents/identity/providers/okta": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Okta Agent Identity Providers */
+        get: operations["get_okta_agent_identity_providers_v1_agents_identity_providers_okta_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -38034,6 +38119,34 @@ export interface components {
             /** Version */
             version: string;
         };
+        /** LensExclusion */
+        LensExclusion: {
+            /** Excluded */
+            excluded: boolean;
+            /** User Id */
+            user_id: string;
+        };
+        /** LensExclusionPage */
+        LensExclusionPage: {
+            /** Next Cursor */
+            next_cursor: string | null;
+            /** User Ids */
+            user_ids: string[];
+        };
+        /** LensPrivacyPreference */
+        LensPrivacyPreference: {
+            /** Opted Out */
+            opted_out: boolean;
+        };
+        /** LensPrivacyStatus */
+        LensPrivacyStatus: {
+            /** Allow Lens Self Opt Out */
+            allow_lens_self_opt_out: boolean;
+            /** Excluded */
+            excluded: boolean;
+            /** Opted Out */
+            opted_out: boolean;
+        };
         /** ListAccessGroupsResponse */
         ListAccessGroupsResponse: {
             /** Access Groups */
@@ -42083,6 +42196,11 @@ export interface components {
              * @description Embedding model from model_list used to rank tools by meaning. Unset keeps keyword matching.
              */
             embedding_model?: string | null;
+            /**
+             * Rerank Model
+             * @description Rerank model from model_list that re-orders the best matches before top_k is applied. Unset keeps the keyword or embedding order, which is also kept if the rerank call fails.
+             */
+            rerank_model?: string | null;
             /**
              * Similarity Threshold
              * @description Lowest cosine similarity a tool needs to appear in semantic results (0.0 = no cutoff).
@@ -56577,6 +56695,26 @@ export interface components {
             /** Requests */
             requests: number;
         };
+        /** WrappedGrowth */
+        WrappedGrowth: {
+            /** First Month */
+            first_month: number;
+            /** Last Month */
+            last_month: number;
+            /** Multiple */
+            multiple: number;
+        };
+        /** WrappedInsights */
+        WrappedInsights: {
+            /** Breakout Multiple */
+            breakout_multiple: number | null;
+            growth: components["schemas"]["WrappedGrowth"] | null;
+            /** Longest Streak Days */
+            longest_streak_days: number;
+            top_ai_tool: components["schemas"]["WrappedRank"] | null;
+            /** Top Model Share */
+            top_model_share: number | null;
+        };
         /** WrappedProvider */
         WrappedProvider: {
             /** Name */
@@ -56612,6 +56750,7 @@ export interface components {
              * @enum {string}
              */
             gateway_level: "active" | "single_model" | "multi_model" | "multi_provider";
+            insights?: components["schemas"]["WrappedInsights"] | null;
             /** Models Used */
             models_used: number;
             /** Monthly Requests */
@@ -56627,6 +56766,11 @@ export interface components {
             top_clients: components["schemas"]["WrappedRank"][];
             /** Top Model */
             top_model: string | null;
+            /**
+             * Top Models
+             * @default []
+             */
+            top_models: components["schemas"]["WrappedRank"][];
             /** Total Requests */
             total_requests: number;
             /** Total Spend */
@@ -71286,6 +71430,100 @@ export interface operations {
             };
         };
     };
+    list_lens_exclusions_lens_admin_privacy_exclusions_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                cursor?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LensExclusionPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    add_lens_exclusion_lens_admin_privacy_exclusions__user_id__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                user_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LensExclusion"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    remove_lens_exclusion_lens_admin_privacy_exclusions__user_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                user_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LensExclusion"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     lens_login_lens_login_get: {
         parameters: {
             query?: never;
@@ -71322,6 +71560,59 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+        };
+    };
+    get_lens_privacy_lens_privacy_me_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LensPrivacyStatus"];
+                };
+            };
+        };
+    };
+    update_lens_privacy_lens_privacy_me_patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LensPrivacyPreference"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LensPrivacyStatus"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -88231,6 +88522,26 @@ export interface operations {
         };
     };
     get_agent_identity_providers_v1_agents_identity_providers_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": string[];
+                };
+            };
+        };
+    };
+    get_okta_agent_identity_providers_v1_agents_identity_providers_okta_get: {
         parameters: {
             query?: never;
             header?: never;
