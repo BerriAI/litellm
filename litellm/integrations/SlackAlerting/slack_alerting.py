@@ -116,6 +116,11 @@ def _proxy_llm_router() -> Router | None:
 _DAILY_REPORT_TARGET: Final = "daily_report_schedule"
 
 
+def _alert_queue(queue: list[AlertQueueItem]) -> list[AlertQueueItem]:  # mutable-ok: the batch logger's queue
+    """The batch logger declares its queue untyped; this reads it as the alerts SlackAlerting puts on it."""
+    return queue
+
+
 async def _model_deprecations_enabled() -> bool:
     from litellm.proxy.proxy_server import prisma_client
 
@@ -1646,7 +1651,7 @@ Model Info:
             self._enqueue_ms_teams_alert(formatted_message=formatted, alert_type=alert_type)
         if "slack" in self.alerting:
             await self._enqueue_slack_alert(formatted, message, level, alert_type, request_model, api_base)
-        if sum(not item.get("receipt") for item in self.log_queue) >= self.batch_size:
+        if sum(not item.get("receipt") for item in self._queued_alerts()) >= self.batch_size:
             await self.flush_queue()
 
     def _format_chat_message(
@@ -1778,13 +1783,17 @@ Model Info:
         }
         self.log_queue.append(item)
 
+    def _queued_alerts(self) -> list[AlertQueueItem]:  # mutable-ok: the batch logger's queue, changed in place
+        return _alert_queue(self.log_queue)
+
     async def async_send_batch(self):
         """The batch logger then trims what this flush took and keeps what was added meanwhile, so a budget digest
         Slack did not accept is added back for the next flush."""
-        if not self.log_queue:
+        queue: Final = self._queued_alerts()
+        if not queue:
             return
 
-        taken: Final = tuple(self.log_queue)
+        taken: Final = tuple(queue)
         unaccepted: Final = await asyncio.gather(
             *(self._send_budget_digest(item, receipt) for item in taken if (receipt := item.get("receipt"))),
             *(
@@ -1793,9 +1802,9 @@ Model Info:
             ),
         )
         retry: Final = sorted((kept for kept in unaccepted if kept), key=lambda kept: kept[0] == "failed")
-        self.log_queue.extend(item for _, item in retry)
+        queue.extend(item for _, item in retry)
         if any(outcome == "failed" for outcome, _ in retry):
-            del self.log_queue[: len(taken)]
+            del queue[: len(taken)]
             raise RuntimeError("Slack rejected a budget digest; the batch logger retries it on the next flush")
 
     async def _send_budget_digest(
@@ -1828,7 +1837,7 @@ Model Info:
 
         now: Final = datetime.now()
         flushed_keys: Final[list[str]] = []
-        retrying: Final = frozenset(item.get("receipt") for item in self.log_queue)
+        retrying: Final = frozenset(item.get("receipt") for item in self._queued_alerts())
 
         async with self.digest_lock:
             for key, entry in self.digest_buckets.items():
