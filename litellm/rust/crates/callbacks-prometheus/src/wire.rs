@@ -51,7 +51,7 @@ pub(crate) fn is_opaque(value: &Value) -> bool {
 }
 
 /// The object marker for an object whose `str()` is `text`.
-pub(crate) fn stringified(text: &str, is_truthy: bool, type_name: &str) -> Value {
+pub(crate) fn opaque_marker(text: &str, is_truthy: bool, type_name: &str) -> Value {
     let mut members = serde_json::Map::from_iter([
         (OPAQUE_KEY.to_owned(), Value::from(text)),
         (TYPE_KEY.to_owned(), Value::from(type_name)),

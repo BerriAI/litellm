@@ -105,7 +105,7 @@ pub enum UserRead<R> {
 }
 
 impl<R> UserRead<R> {
-    pub fn found(self) -> Option<User<R>> {
+    pub fn into_user(self) -> Option<User<R>> {
         match self {
             Self::Found(user) => Some(user),
             Self::Absent => None,
@@ -139,6 +139,7 @@ pub struct Org<R> {
 /// `JWTIdentity`
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClaimIdentity<R> {
+    pub is_proxy_admin: bool,
     pub user_id: Option<String>,
     pub agent_id: Option<String>,
     pub user: Option<R>,

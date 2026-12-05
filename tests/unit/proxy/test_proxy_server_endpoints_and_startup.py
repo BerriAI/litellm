@@ -33,6 +33,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.staticfiles import StaticFiles
 from fastapi.testclient import TestClient
 from starlette.datastructures import URL
+from starlette.routing import Mount
 
 import litellm
 import litellm.proxy.proxy_server as proxy_server_module
@@ -69,7 +70,7 @@ from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.rate_limits import RateLimitScope, RateLimitStore
 from litellm.redis.stores.spend_counters import SpendCounterStore
-from litellm.rust_bridge._native import NativeRedisStoreError
+from litellm.rust_bridge._rust import RedisStoreError
 from tests._master_key import MASTER_KEY
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 from tests.unit.proxy.spend_tracking.native_budgets_replica import native_reservation
@@ -919,6 +920,29 @@ def test_admin_ui_export_serves_nested_extensionless_routes(tmp_path: Path):
     landed = client.get("/ui/mcp/oauth/callback?code=abc&state=xyz")
     assert landed.status_code == 200
     assert "<html" in landed.text.lower()
+
+
+@pytest.mark.parametrize(
+    ("path", "expected_location"),
+    (
+        ("/ui", "/ui/"),
+        ("/ui/connect?connect_flow=x%2By&state=z", "/ui/connect/?connect_flow=x%2By&state=z"),
+    ),
+)
+def test_ui_slash_redirects_stay_on_the_public_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str, expected_location: str
+) -> None:
+    (tmp_path / "connect").mkdir()
+    (tmp_path / "connect" / "index.html").write_text("Connect")
+    (tmp_path / "index.html").write_text("Dashboard")
+    ui: Final = Mount("/ui", app=StaticFiles(directory=tmp_path, html=True))
+    monkeypatch.setattr(app.router, "routes", [ui, *app.routes])
+    client: Final = TestClient(app, base_url="http://dashboard.example")
+
+    response: Final = client.head(path, headers={"Host": "internal.example"}, follow_redirects=False)
+
+    assert response.status_code == 307
+    assert response.headers["location"] == expected_location
 
 
 def test_restructure_always_happens(monkeypatch):
@@ -6671,12 +6695,10 @@ async def test_tag_cache_update_multiple_tags():
 
 
 @pytest.mark.asyncio
-async def test_update_cache_pipeline_honors_user_api_key_cache_ttl():
+async def test_update_cache_adds_spend_without_moving_the_entry_deadline():
     """
-    Regression for LIT-3338: the spend-update writeback must honor
-    ``user_api_key_cache_ttl`` (configured as ``default_in_memory_ttl``) instead of
-    a hardcoded 60s, otherwise every priced request resets an active key's cache
-    entry back to 60s and the configured TTL is never observed.
+    Regression for LIT-3338: a priced request must not reset an active entry's
+    deadline, so the entry expires on the TTL it was loaded with.
     """
     cache, fake = shared_cache(default_in_memory_ttl=300)
     cache.set_local(AuthObject.tag("active-tag"), {"tag_name": "active-tag", "spend": 1.0}, 60)
@@ -6692,10 +6714,36 @@ async def test_update_cache_pipeline_honors_user_api_key_cache_ttl():
         cache=cache,
     )
 
-    stored, ttl = fake.memory["tag:active-tag"]
-    assert ttl == 300
-    assert stored["spend"] == 6.0
+    assert fake.memory["tag:active-tag"] == ({"tag_name": "active-tag", "spend": 6.0}, 60)
     assert fake.commands == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key", "ids"),
+    [
+        pytest.param(AuthObject.user("u1"), {"user_id": "u1"}, id="user"),
+        pytest.param(AuthObject.end_user("e1"), {"end_user_id": "e1"}, id="end_user"),
+        pytest.param(AuthObject.team("t1"), {"team_id": "t1"}, id="team"),
+        pytest.param(AuthObject.tag("g1"), {"tags": ["g1"]}, id="tag"),
+    ],
+)
+async def test_update_cache_does_not_recreate_an_evicted_object(key: AuthObject, ids: dict[str, object]):
+    """An object a peer's update evicted must stay evicted when a finished request adds its spend."""
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+
+    cache = UserApiKeyCache()
+    cache.set_local(key, {"models": ["old-model"], "spend": 1.0}, None)
+    cache.delete_local(key.key)
+
+    await litellm.proxy.proxy_server.update_cache(
+        **{"token": None, "user_id": None, "end_user_id": None, "team_id": None, **ids},
+        response_cost=5.0,
+        parent_otel_span=None,
+        cache=cache,
+    )
+
+    assert cache.get_local(key) is None
 
 
 @pytest.mark.asyncio
@@ -7594,7 +7642,7 @@ async def test_async_data_generator_cleanup_on_early_exit():
     from litellm.proxy.proxy_server import async_data_generator
     from litellm.proxy.utils import ProxyLogging
 
-    mock_user_api_key_dict = MagicMock(spec=UserAPIKeyAuth)
+    mock_user_api_key_dict = UserAPIKeyAuth()
     mock_request_data = {
         "model": "gpt-3.5-turbo",
         "messages": [{"role": "user", "content": "test"}],
@@ -7743,7 +7791,7 @@ async def test_async_data_generator_closes_the_guardrail_chain_before_returning_
             cleanup_ran.append(True)
 
     with patch("litellm.proxy.proxy_server.proxy_logging_obj", _guarded_chain_logging(guarded_chain)):
-        gen = async_data_generator(MagicMock(), MagicMock(spec=UserAPIKeyAuth), {"model": "gpt-4o-mini"})
+        gen = async_data_generator(MagicMock(), UserAPIKeyAuth(), {"model": "gpt-4o-mini"})
         first_chunk = await gen.__anext__()
         await gen.aclose()
 
@@ -7804,7 +7852,7 @@ async def test_async_data_generator_closes_the_guardrail_chain_while_a_keepalive
         patch.object(litellm, "sse_keepalive_ping_interval_seconds", 1.0),
         patch("litellm.proxy.proxy_server.proxy_logging_obj", _guarded_chain_logging(guarded_chain)),
     ):
-        gen = async_data_generator(MagicMock(), MagicMock(spec=UserAPIKeyAuth), {"model": "gpt-4o-mini"})
+        gen = async_data_generator(MagicMock(), UserAPIKeyAuth(), {"model": "gpt-4o-mini"})
         first_chunk = await gen.__anext__()
         heartbeat = await gen.__anext__()
         await gen.aclose()
@@ -9725,7 +9773,7 @@ async def test_increment_spend_counter_invalidates_stale_cache_on_redis_failure(
     spend = FakeSpendCounters(memory={"spend:team:redis-fail": 4.0}, fail=True)
     monkeypatch.setattr(ps, "spend_counter_store", spend.store())
 
-    with pytest.raises(NativeRedisStoreError):
+    with pytest.raises(RedisStoreError):
         await ps.increment_spend_counter_cache(counter_key="spend:team:redis-fail", increment=0.5)
 
     assert spend.memory == {}
@@ -11517,6 +11565,45 @@ class TestTransformRequestOffEventLoop:
         assert response.status_code == 200, response.text
         assert response.json()["raw_request_body"]["model"] == "gpt-5.6-sol"
         assert seen == {"on_event_loop": False}, "return_raw_request ran on the event loop thread"
+
+
+@pytest.mark.parametrize(
+    ("field", "direction", "expected_ids"),
+    [
+        ("created_at", "asc", ("deployment-b", "deployment-c", "deployment-a", "deployment-d")),
+        ("created_at", "desc", ("deployment-a", "deployment-c", "deployment-b", "deployment-d")),
+        ("id", "asc", ("deployment-a", "deployment-b", "deployment-c", "deployment-d")),
+        ("id", "desc", ("deployment-d", "deployment-c", "deployment-b", "deployment-a")),
+    ],
+)
+def test_model_info_sort_agrees_across_replicas(field: str, direction: str, expected_ids: tuple[str, ...]) -> None:
+    def model(deployment_id: str, created_at: str | None) -> dict[str, object]:
+        return {"model_info": {"id": deployment_id, "created_at": created_at}}
+
+    first_replica: Final = [
+        model("deployment-c", "2026-01-01T00:00:00Z"),
+        model("deployment-d", None),
+        model("deployment-b", "2025-12-31T19:00:00-05:00"),
+        model("deployment-a", "2026-01-02T00:00:00Z"),
+    ]
+    second_replica: Final = list(reversed(first_replica))
+
+    def ids(rows: Sequence[Mapping[str, object]]) -> tuple[object, ...]:
+        return tuple(info.get("id") for row in rows if isinstance(info := row["model_info"], Mapping))
+
+    first_sorted: Final = proxy_server_module._sort_models(first_replica, field, direction)
+    second_sorted: Final = proxy_server_module._sort_models(second_replica, field, direction)
+    assert ids(first_sorted) == ids(second_sorted) == expected_ids
+
+
+@pytest.mark.parametrize("field", [None, "model_name"])
+def test_model_info_sort_preserves_input_order_for_default_and_tied_names(field: str | None) -> None:
+    models: Final[list[dict[str, object]]] = [
+        {"model_name": "shared", "model_info": {"id": "deployment-b"}},
+        {"model_name": "shared", "model_info": {"id": "deployment-a"}},
+    ]
+
+    assert proxy_server_module._sort_models(models, field) == models
 
 
 class TestSortModelsByDisplayName:
@@ -16168,7 +16255,7 @@ async def test_token_counter_loads_a_custom_tokenizer_off_the_event_loop(monkeyp
 
 async def test_token_counter_loads_a_custom_tokenizer_once_per_identifier_revision_and_token(monkeypatch):
     from litellm import Router
-    from litellm.rust_bridge._native import Tokenizer
+    from litellm.rust_bridge._rust import Tokenizer
     from litellm.types.router import DeploymentTypedDict
 
     claude_tokenizer: Final[Tokenizer] = litellm.utils.select_tokenizer("claude-fable-5")["tokenizer"]
@@ -16730,6 +16817,9 @@ async def test_spend_capture_rate_check_job_clears_the_gauge_once_the_setting_is
     assert prometheus.set_spend_capture_rate.call_args_list == [
         call(api_provider="openai", capture_rate=0.97),
         call(api_provider="openai", capture_rate=None),
+        call(api_provider="bedrock", capture_rate=None),
+        call(api_provider="azure", capture_rate=None),
+        call(api_provider="vertex_ai", capture_rate=None),
     ]
 
 

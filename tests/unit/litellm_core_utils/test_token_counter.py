@@ -372,6 +372,36 @@ def test_token_counter_normal_plus_function_calling():
 # test_token_counter_normal_plus_function_calling()
 
 
+def _tool_turn(tool_call_id: str) -> list[AllMessageValues]:
+    return [
+        {"role": "user", "content": "What is the weather in Paris?"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": tool_call_id,
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": tool_call_id, "content": "18C and sunny"},
+    ]
+
+
+def test_token_counter_counts_a_gemini_signed_tool_call_id_like_its_unsigned_id():
+    signature: Final = base64.b64encode(bytes(range(256)) * 40).decode()
+    plain_id: Final = "call_abc123_" + "weather" * 20
+
+    unsigned: Final = token_counter_new(model="gpt-4o", messages=_tool_turn(plain_id))
+    signed: Final = token_counter_new(model="gpt-4o", messages=_tool_turn(f"{plain_id}__thought__{signature}"))
+    short_id: Final = token_counter_new(model="gpt-4o", messages=_tool_turn("call_abc123"))
+
+    assert signed == unsigned
+    assert unsigned > short_id
+
+
 def test_token_counter_legacy_function_call_counts_arguments():
     """
     Regression for VERIA-492 (Token-counter function_call bypass).
@@ -1631,9 +1661,9 @@ class _NativePanic(BaseException):
 
 
 def _fork_guard_error() -> BaseException:
-    from litellm.rust_bridge.fork_guard import ForkedAfterNativeRuntimeStarted
+    from litellm.rust_bridge.fork_guard import ForkedAfterRustRuntimeStarted
 
-    return ForkedAfterNativeRuntimeStarted("native runtime started before fork")
+    return ForkedAfterRustRuntimeStarted("native runtime started before fork")
 
 
 def _native_panic() -> BaseException:
@@ -1731,14 +1761,14 @@ def test_retry_thread_that_cannot_start_answers_the_count_and_retries_after_the_
 
 
 def test_fork_guard_error_while_loading_a_tokenizer_is_raised_and_not_remembered():
-    from litellm.rust_bridge.fork_guard import ForkedAfterNativeRuntimeStarted
+    from litellm.rust_bridge.fork_guard import ForkedAfterRustRuntimeStarted
 
     _HUGGINGFACE_TOKENIZER_LOAD_OUTCOMES.flush_cache()
     model: Final = "databricks/databricks-meta-llama-3-3-70b-instruct"
-    forked: Final = ForkedAfterNativeRuntimeStarted("native runtime started before fork")
+    forked: Final = ForkedAfterRustRuntimeStarted("native runtime started before fork")
     try:
         with patch("litellm.utils.tokenizer_dispatch.from_pretrained", side_effect=forked):
-            with pytest.raises(ForkedAfterNativeRuntimeStarted):
+            with pytest.raises(ForkedAfterRustRuntimeStarted):
                 _select_tokenizer_helper(model)
         with patch("litellm.utils.tokenizer_dispatch.from_pretrained", return_value=sentinel.tokenizer):
             loaded: Final = _select_tokenizer_helper(model)

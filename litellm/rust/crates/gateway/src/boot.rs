@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use crate::host::NativeBootHost;
+use crate::host::RustBootHost;
 use litellm_config::{Config, Environment, LiteLlmSettings, Spelled};
 use litellm_inference_messages::MessagesSettings;
 use litellm_python_compat::number::float;
@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 
 use crate::Error;
 
-fn written(value: &impl serde::Serialize) -> Map<String, Value> {
+fn to_json_object(value: &impl serde::Serialize) -> Map<String, Value> {
     match serde_json::to_value(value) {
         Ok(Value::Object(fields)) => fields,
         _ => Map::new(),
@@ -24,8 +24,8 @@ fn entries(config: &Config) -> Vec<Map<String, Value>> {
         .model_list
         .iter()
         .map(|model| {
-            let params = written(&model.written_params);
-            written(&*model.additional_fields)
+            let params = to_json_object(&model.written_params);
+            to_json_object(&*model.additional_fields)
                 .into_iter()
                 .chain([
                     (
@@ -35,7 +35,7 @@ fn entries(config: &Config) -> Vec<Map<String, Value>> {
                     ("litellm_params".to_owned(), Value::Object(params)),
                     (
                         "model_info".to_owned(),
-                        Value::Object(written(&*model.model_info)),
+                        Value::Object(to_json_object(&*model.model_info)),
                     ),
                 ])
                 .collect()
@@ -43,7 +43,7 @@ fn entries(config: &Config) -> Vec<Map<String, Value>> {
         .collect()
 }
 
-/// `litellm_settings.request_timeout` as Python's `float()` reads it, when the native call keeps
+/// `litellm_settings.request_timeout` as Python's `float()` reads it, when the Rust call keeps
 /// it as a timeout: zero and a value no `Duration` holds are none.
 pub(crate) fn request_timeout(settings: &LiteLlmSettings) -> Option<f64> {
     let seconds = match settings.request_timeout.as_ref()? {
@@ -98,7 +98,7 @@ pub(crate) async fn router(config: &Config) -> Result<Router, Error> {
     let router = Router::new(settings, dynamic)?;
     router
         .build(
-            &NativeBootHost,
+            &RustBootHost,
             BuildPath::Create,
             entries(config),
             true,
@@ -111,7 +111,7 @@ pub(crate) async fn router(config: &Config) -> Result<Router, Error> {
 /// The router `config` describes with no host behind its build, for a test that asks it only what
 /// its settings and model groups say.
 #[cfg(test)]
-pub(crate) fn unhosted(config: &Config) -> Router {
+pub(crate) fn router_without_host(config: &Config) -> Router {
     let (settings, dynamic) = RouterConfig::from_settings(&config.router_settings).unwrap();
     let model_list = entries(config)
         .into_iter()

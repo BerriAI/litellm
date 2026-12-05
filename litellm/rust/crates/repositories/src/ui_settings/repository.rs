@@ -27,7 +27,7 @@ impl UiSettingsRepository {
     pub async fn find(&self) -> Result<Option<RawJson>, litellm_db::Error> {
         self.database
             .run(FIND_UI_SETTINGS, || async {
-                let mut session = self.database.session(Side::Read).await?;
+                let mut session = self.database.open_session(Side::Read).await?;
                 queries::find_ui_settings(session.executor()).await
             })
             .await

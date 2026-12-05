@@ -108,7 +108,7 @@ def asynchronous(
 
 
 def _execution(value: object) -> Execution:
-    return cast("Execution", value)  # cast-ok: native entrypoints return Execution per _native.pyi
+    return cast("Execution", value)  # cast-ok: native entrypoints return Execution per _rust.pyi
 
 
 class AsyncStream(AsyncIterator[object]):

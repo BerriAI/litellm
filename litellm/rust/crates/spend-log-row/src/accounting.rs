@@ -82,7 +82,7 @@ fn entry_cost(entry: &Value) -> f64 {
     };
     let cost = match lookup(fields, "guardrail_cost") {
         None | Some(Value::None) => None,
-        Some(found) => match pydantic::lax_float(found) {
+        Some(found) => match pydantic::validate_float(found) {
             Some(cost) => Some(cost),
             None => return 0.0,
         },
@@ -90,7 +90,7 @@ fn entry_cost(entry: &Value) -> f64 {
     let in_spend = match lookup(fields, "guardrail_cost_in_spend") {
         None => Some(true),
         Some(Value::None) => None,
-        Some(found) => match pydantic::lax_bool(found) {
+        Some(found) => match pydantic::validate_bool(found) {
             Some(flag) => Some(flag),
             None => return 0.0,
         },
@@ -253,6 +253,7 @@ impl SpendLogRow {
             ("prompt_tokens", integer(self.prompt_tokens)),
             ("completion_tokens", integer(self.completion_tokens)),
             ("request_tags", text(&self.request_tags)),
+            ("ai_tool", optional_text(self.ai_tool.as_deref())),
             ("end_user", text(&self.end_user)),
             ("model_group", text(&self.model_group)),
             ("agent_id", optional_text(self.agent_id.as_deref())),
