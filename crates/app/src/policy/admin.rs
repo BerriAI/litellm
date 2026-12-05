@@ -17,7 +17,9 @@ use litellm_domain::platform::policy::inherit::{
     InheritanceGraph, PolicyNode, ensure_acyclic, resolve_chain, resolve_guardrails,
 };
 use litellm_domain::platform::policy::matcher::{Attachment, MatchCtx, PolicyMatcher};
-use litellm_domain::platform::policy::pipeline::{PipelineInvalid, validate as validate_pipeline};
+use litellm_domain::platform::policy::pipeline::{
+    Pipeline, PipelineInvalid, validate as validate_pipeline,
+};
 use litellm_domain::platform::policy::state::{IllegalTransition, PolicyStatus};
 use litellm_domain::platform::policy::wire::{parse_condition, parse_pipeline, valid_policy_name};
 use litellm_ports::clock::IdGen;
@@ -48,6 +50,16 @@ pub enum PolicyError {
     UnknownGuardrail { name: String },
     #[error("the policy inherits from itself")]
     InheritanceCycle,
+    /// The policy reaches `MAX_INHERITANCE_DEPTH` parents up its chain.
+    #[error("the inheritance chain is too deep")]
+    InheritanceTooDeep,
+    /// A validated policy inherits from a name that is neither validated with it nor a
+    /// production policy its owner sees.
+    #[error("the parent policy does not exist")]
+    UnknownParent { name: String },
+    /// A validated policy's pipeline runs a guardrail its `guardrails_add` does not name.
+    #[error("a pipeline step runs a guardrail the policy does not add")]
+    PipelineGuardrailNotAdded { name: String },
     #[error("{0}")]
     Condition(ConditionInvalid),
     #[error("{0}")]
@@ -100,6 +112,45 @@ pub struct CreatePolicy {
     pub remove: Vec<String>,
     pub condition: Option<Value>,
     pub pipeline: Option<Value>,
+}
+
+/// The most policies one validation checks; more are refused, never cut.
+pub const MAX_VALIDATED_POLICIES: usize = 100;
+
+/// The most parents a policy chain may climb (the reference refuses a chain of 100 hops).
+pub const MAX_INHERITANCE_DEPTH: usize = 100;
+
+/// One policy of a validation, as a create would take it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PolicyCandidate {
+    pub name: String,
+    pub inherit: Option<String>,
+    pub description: Option<String>,
+    pub add: Vec<String>,
+    pub remove: Vec<String>,
+    pub condition: Option<Value>,
+    pub pipeline: Option<Value>,
+}
+
+/// A blocking finding of a validation, about the policy `policy`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyFinding {
+    pub policy: String,
+    pub error: PolicyError,
+}
+
+/// A non-blocking finding of a validation, about the policy `policy`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyWarning {
+    pub policy: String,
+    pub message: String,
+}
+
+/// Everything a validation found: valid when `errors` is empty.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PolicyValidation {
+    pub errors: Vec<PolicyFinding>,
+    pub warnings: Vec<PolicyWarning>,
 }
 
 /// A stored version with what the write found worth saying: a removed guardrail that does not
@@ -204,6 +255,71 @@ struct Parts<'a> {
     pipeline: Option<&'a Value>,
 }
 
+impl<'a> Parts<'a> {
+    fn of(owner: Option<OrgId>, candidate: &'a PolicyCandidate) -> Parts<'a> {
+        Parts {
+            owner,
+            name: &candidate.name,
+            inherit: candidate.inherit.as_deref(),
+            add: &candidate.add,
+            remove: &candidate.remove,
+            condition: candidate.condition.as_ref(),
+            pipeline: candidate.pipeline.as_ref(),
+        }
+    }
+}
+
+/// The checks of a policy that need no store: its names, its condition and its pipeline. Returns
+/// the parsed pipeline.
+fn syntax(parts: &Parts<'_>) -> Result<Option<Pipeline>, PolicyError> {
+    if !valid_policy_name(parts.name) {
+        return Err(PolicyError::Invalid("the policy name is not valid"));
+    }
+    if parts
+        .inherit
+        .is_some_and(|parent| !valid_policy_name(parent))
+    {
+        return Err(PolicyError::Invalid("the parent policy name is not valid"));
+    }
+    if parts
+        .add
+        .iter()
+        .chain(parts.remove)
+        .any(|name| !valid_policy_name(name))
+    {
+        return Err(PolicyError::Invalid("a guardrail name is not valid"));
+    }
+    if let Some(value) = parts.condition {
+        let condition = parse_condition(value)
+            .map_err(|_| PolicyError::Invalid("the condition is malformed"))?;
+        validate_condition(&condition).map_err(PolicyError::Condition)?;
+    }
+    parts
+        .pipeline
+        .map(|value| {
+            let pipeline = parse_pipeline(value)
+                .map_err(|_| PolicyError::Invalid("the pipeline is malformed"))?;
+            validate_pipeline(&pipeline).map_err(PolicyError::Pipeline)?;
+            Ok(pipeline)
+        })
+        .transpose()
+}
+
+/// How many parents `name` climbs through the graph, counting at most `MAX_INHERITANCE_DEPTH`
+/// so a cycle cannot loop; a parent missing from the graph ends the chain.
+fn parent_hops(graph: &InheritanceGraph, name: &str) -> usize {
+    let mut hops = 0;
+    let mut next = graph.get(name).and_then(|node| node.inherit.as_deref());
+    while let Some(parent) = next.filter(|parent| graph.contains_key(*parent)) {
+        hops += 1;
+        if hops >= MAX_INHERITANCE_DEPTH {
+            break;
+        }
+        next = graph.get(parent).and_then(|node| node.inherit.as_deref());
+    }
+    hops
+}
+
 impl<R: PolicyAdminRepo, G: IdGen> PolicyAdmin<R, G> {
     pub fn new(repo: R, ids: G) -> PolicyAdmin<R, G> {
         PolicyAdmin { repo, ids }
@@ -290,74 +406,77 @@ impl<R: PolicyAdminRepo, G: IdGen> PolicyAdmin<R, G> {
     }
 
     /// Checks everything a stored policy must satisfy, and returns the warnings of a removal of a
-    /// guardrail that does not exist.
+    /// guardrail that does not exist. The first finding refuses.
     async fn validate(&self, parts: Parts<'_>) -> Result<Vec<String>, PolicyError> {
-        if !valid_policy_name(parts.name) {
-            return Err(PolicyError::Invalid("the policy name is not valid"));
+        let pipeline = syntax(&parts)?;
+        let graph = match parts.inherit {
+            Some(parent) => {
+                let mut graph = self.graph(parts.owner).await?;
+                graph.insert(
+                    parts.name.to_owned(),
+                    PolicyNode {
+                        inherit: Some(parent.to_owned()),
+                        ..PolicyNode::default()
+                    },
+                );
+                graph
+            }
+            None => InheritanceGraph::new(),
+        };
+        let (errors, warnings) = self.semantic(&parts, pipeline.as_ref(), &graph).await?;
+        match errors.into_iter().next() {
+            Some(first) => Err(first),
+            None => Ok(warnings),
         }
-        if parts
-            .inherit
-            .is_some_and(|parent| !valid_policy_name(parent))
-        {
-            return Err(PolicyError::Invalid("the parent policy name is not valid"));
-        }
-        if parts
-            .add
-            .iter()
-            .chain(parts.remove)
-            .any(|name| !valid_policy_name(name))
-        {
-            return Err(PolicyError::Invalid("a guardrail name is not valid"));
-        }
-        if let Some(value) = parts.condition {
-            let condition = parse_condition(value)
-                .map_err(|_| PolicyError::Invalid("the condition is malformed"))?;
-            validate_condition(&condition).map_err(PolicyError::Condition)?;
-        }
-        if let Some(parent) = parts.inherit {
-            let mut graph = self.graph(parts.owner).await?;
-            graph.insert(
-                parts.name.to_owned(),
-                PolicyNode {
-                    inherit: Some(parent.to_owned()),
-                    ..PolicyNode::default()
-                },
-            );
-            ensure_acyclic(&graph, parts.name).map_err(|_| PolicyError::InheritanceCycle)?;
-        }
-        let mut warnings = Vec::new();
-        for name in parts.add {
-            if !self.repo.guardrail_exists(parts.owner, name).await? {
-                return Err(PolicyError::UnknownGuardrail { name: name.clone() });
+    }
+
+    /// The checks of a policy against the store, every finding collected in the order a create
+    /// meets them: an inheritance cycle through `graph` (which holds the policy), each added
+    /// guardrail that does not exist, each pipeline step's guardrail that does not exist. A removed
+    /// guardrail that does not exist is a warning. Only a store failure is the error.
+    async fn semantic(
+        &self,
+        parts: &Parts<'_>,
+        pipeline: Option<&Pipeline>,
+        graph: &InheritanceGraph,
+    ) -> Result<(Vec<PolicyError>, Vec<String>), PolicyError> {
+        let mut errors = Vec::new();
+        if parts.inherit.is_some() {
+            if ensure_acyclic(graph, parts.name).is_err() {
+                errors.push(PolicyError::InheritanceCycle);
+            } else if parent_hops(graph, parts.name) >= MAX_INHERITANCE_DEPTH {
+                errors.push(PolicyError::InheritanceTooDeep);
             }
         }
+        for name in parts.add {
+            if !self.repo.guardrail_exists(parts.owner, name).await? {
+                errors.push(PolicyError::UnknownGuardrail { name: name.clone() });
+            }
+        }
+        let mut warnings = Vec::new();
         for name in parts.remove {
             if !self.repo.guardrail_exists(parts.owner, name).await? {
                 warnings.push(format!("the removed guardrail `{name}` does not exist"));
             }
         }
-        if let Some(value) = parts.pipeline {
-            let pipeline = parse_pipeline(value)
-                .map_err(|_| PolicyError::Invalid("the pipeline is malformed"))?;
-            validate_pipeline(&pipeline).map_err(PolicyError::Pipeline)?;
-            for step in &pipeline.steps {
-                if !self
-                    .repo
-                    .guardrail_exists(parts.owner, &step.guardrail)
-                    .await?
-                {
-                    return Err(PolicyError::UnknownGuardrail {
-                        name: step.guardrail.clone(),
-                    });
-                }
+        for step in pipeline.map_or(&[][..], |pipeline| pipeline.steps.as_slice()) {
+            if !self
+                .repo
+                .guardrail_exists(parts.owner, &step.guardrail)
+                .await?
+            {
+                errors.push(PolicyError::UnknownGuardrail {
+                    name: step.guardrail.clone(),
+                });
             }
         }
-        Ok(warnings)
+        Ok((errors, warnings))
     }
 
-    /// Every check a create of `request` runs, in its order, with nothing stored: the warnings the
-    /// create would give, or its refusal. A caller that may not write the policy is `Forbidden`.
-    pub async fn validate_create(
+    /// Every check a create of `request` runs, in its order, before anything is stored: the
+    /// warnings the create gives, or its refusal. A caller that may not write the policy is
+    /// `Forbidden`.
+    async fn validate_create(
         &self,
         actor: &Actor,
         request: &CreatePolicy,
@@ -387,6 +506,102 @@ impl<R: PolicyAdminRepo, G: IdGen> PolicyAdmin<R, G> {
             pipeline: request.pipeline.as_ref(),
         })
         .await
+    }
+
+    /// The legacy `/policy/validate` (reference `PolicyValidator.validate_policy_config`): checks a
+    /// set of policies of one owner together, stores nothing, and collects every finding instead
+    /// of stopping at the first. A policy that fails the store-free checks of a create ends the
+    /// validation after that pass, as a parse failure does in the reference. Then, per policy: a
+    /// seed-managed name, a parent that is neither in the set nor a production policy the owner
+    /// sees, a pipeline step whose guardrail the policy does not add, and the store checks of a
+    /// create, with the inheritance cycle judged over the stored policies and the whole set. The
+    /// caller must be able to write policies of the owner; 1 to `MAX_VALIDATED_POLICIES` policies
+    /// with distinct names, otherwise the request is refused.
+    pub async fn validate_policies(
+        &self,
+        actor: &Actor,
+        owner: Option<OrgId>,
+        candidates: &[PolicyCandidate],
+    ) -> Result<PolicyValidation, PolicyError> {
+        if candidates.is_empty() || candidates.len() > MAX_VALIDATED_POLICIES {
+            return Err(PolicyError::Invalid("a validation names 1 to 100 policies"));
+        }
+        let names: BTreeSet<&str> = candidates.iter().map(|c| c.name.as_str()).collect();
+        if names.len() != candidates.len() {
+            return Err(PolicyError::Invalid("a validation names each policy once"));
+        }
+        if !decision(actor, Action::Write(AdminResource::Policies), owner) {
+            return Err(PolicyError::Forbidden);
+        }
+        let mut found = PolicyValidation::default();
+        let mut pipelines = Vec::with_capacity(candidates.len());
+        for candidate in candidates {
+            match syntax(&Parts::of(owner, candidate)) {
+                Ok(pipeline) => pipelines.push(pipeline),
+                Err(error) => found.errors.push(PolicyFinding {
+                    policy: candidate.name.clone(),
+                    error,
+                }),
+            }
+        }
+        if !found.errors.is_empty() {
+            return Ok(found);
+        }
+        let existing = self.repo.list(Some(owner.as_slice())).await?;
+        let mut graph = self.graph(owner).await?;
+        for candidate in candidates {
+            graph.insert(
+                candidate.name.clone(),
+                PolicyNode {
+                    inherit: candidate.inherit.clone(),
+                    ..PolicyNode::default()
+                },
+            );
+        }
+        for (candidate, pipeline) in candidates.iter().zip(&pipelines) {
+            let policy = || candidate.name.clone();
+            let mut errors = Vec::new();
+            if existing.iter().any(|other| {
+                other.row.owner_org == owner
+                    && other.row.name == candidate.name
+                    && other.managed_by_seed
+            }) {
+                errors.push(PolicyError::SeedManaged);
+            }
+            if let Some(parent) = candidate
+                .inherit
+                .as_ref()
+                .filter(|parent| !graph.contains_key(*parent))
+            {
+                errors.push(PolicyError::UnknownParent {
+                    name: parent.clone(),
+                });
+            }
+            for step in pipeline.iter().flat_map(|pipeline| &pipeline.steps) {
+                if !candidate.add.contains(&step.guardrail) {
+                    errors.push(PolicyError::PipelineGuardrailNotAdded {
+                        name: step.guardrail.clone(),
+                    });
+                }
+            }
+            let (stored, warnings) = self
+                .semantic(&Parts::of(owner, candidate), pipeline.as_ref(), &graph)
+                .await?;
+            errors.extend(stored);
+            found
+                .errors
+                .extend(errors.into_iter().map(|error| PolicyFinding {
+                    policy: policy(),
+                    error,
+                }));
+            found
+                .warnings
+                .extend(warnings.into_iter().map(|message| PolicyWarning {
+                    policy: policy(),
+                    message,
+                }));
+        }
+        Ok(found)
     }
 
     pub async fn create(&self, actor: &Actor, request: CreatePolicy) -> Result<Saved, PolicyError> {
@@ -915,11 +1130,12 @@ pub trait PolicyFlows: Send + Sync + 'static {
         request: CreatePolicy,
     ) -> impl std::future::Future<Output = Result<Saved, PolicyError>> + Send;
 
-    fn validate_create(
+    fn validate_policies(
         &self,
         actor: &Actor,
-        request: &CreatePolicy,
-    ) -> impl std::future::Future<Output = Result<Vec<String>, PolicyError>> + Send;
+        owner: Option<OrgId>,
+        candidates: &[PolicyCandidate],
+    ) -> impl std::future::Future<Output = Result<PolicyValidation, PolicyError>> + Send;
 
     fn patch(
         &self,
@@ -1031,12 +1247,13 @@ where
         PolicyAdmin::create(self, actor, request).await
     }
 
-    async fn validate_create(
+    async fn validate_policies(
         &self,
         actor: &Actor,
-        request: &CreatePolicy,
-    ) -> Result<Vec<String>, PolicyError> {
-        PolicyAdmin::validate_create(self, actor, request).await
+        owner: Option<OrgId>,
+        candidates: &[PolicyCandidate],
+    ) -> Result<PolicyValidation, PolicyError> {
+        PolicyAdmin::validate_policies(self, actor, owner, candidates).await
     }
 
     async fn patch(

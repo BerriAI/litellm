@@ -12,8 +12,8 @@ use axum::routing::{get, post, put};
 use http::StatusCode;
 use litellm_app::policy::admin::{
     AttachmentRecord, Comparison, CreatePolicy, DraftChange, Overview, PolicyAttachmentRow,
-    PolicyBindingFlows, PolicyError, PolicyFlows, PolicyHolder, PolicyRecord, ResolvedVersion,
-    Saved,
+    PolicyBindingFlows, PolicyCandidate, PolicyError, PolicyFlows, PolicyHolder, PolicyRecord,
+    ResolvedVersion, Saved,
 };
 use litellm_app::policy::preview::{DryRun, PolicyPreviewFlows, Preview, PreviewRequest};
 use litellm_domain::ids::{OrgId, PolicyAttachmentId, PolicyId, ProjectId, TeamId, UserId};
@@ -46,6 +46,20 @@ impl From<PolicyError> for AdminError {
                 "inheritance_cycle",
                 "the policy inherits from itself through its parents",
             ),
+            PolicyError::InheritanceTooDeep => unprocessable(
+                "inheritance_too_deep",
+                "the policy climbs 100 or more parents",
+            ),
+            PolicyError::UnknownParent { name } => unprocessable(
+                "unknown_parent_policy",
+                "the parent policy is neither validated with it nor a production policy",
+            )
+            .with_details(json!({"policy": name})),
+            PolicyError::PipelineGuardrailNotAdded { name } => unprocessable(
+                "pipeline_guardrail_not_added",
+                "a pipeline step runs a guardrail the policy does not add",
+            )
+            .with_details(json!({"guardrail": name})),
             PolicyError::Condition(reason) => {
                 unprocessable("invalid_condition", &reason.to_string())
             }
@@ -415,9 +429,11 @@ where
     Ok(ok(&shape(&PolicyVersionsDeletedReply { deleted })))
 }
 
-/// `POST /admin/v1/policies/validate` (legacy `POST /policy/validate`): the checks of a create of
-/// the body, with nothing stored. A finding about the policy is answered `200` with `valid: false`;
-/// a caller that may not write the policy, and a store that cannot answer, get their usual refusal.
+/// `POST /admin/v1/policies/validate` (legacy `POST /policy/validate`): a set of policies of one
+/// owner checked together, nothing stored. Findings about the policies are answered `200` with
+/// `valid: false` and every finding; a caller that may not write policies of the owner, a set that
+/// is empty, too large or names a policy twice, and a store that cannot answer get their usual
+/// refusal.
 async fn validate<Au, S>(
     State(st): State<St<Au, S>>,
     caller: AdminCaller,
@@ -428,39 +444,50 @@ where
     S: PolicyFlows,
 {
     let (parts, body) = req.into_parts();
-    let body: CreateBody = json_body(&parts.headers, body).await?;
-    let reply = match st
+    let body: ValidateBody = json_body(&parts.headers, body).await?;
+    let candidates: Vec<PolicyCandidate> = body
+        .policies
+        .into_iter()
+        .map(|policy| PolicyCandidate {
+            name: policy.name,
+            inherit: policy.inherit,
+            description: policy.description,
+            add: policy.guardrails_add,
+            remove: policy.guardrails_remove,
+            condition: policy.condition,
+            pipeline: policy.pipeline,
+        })
+        .collect();
+    let found = st
         .service
-        .validate_create(&caller.actor, &create_request(body))
-        .await
-    {
-        Ok(warnings) => PolicyValidationReply {
-            valid: true,
-            errors: Vec::new(),
-            warnings,
-        },
-        Err(
-            finding @ (PolicyError::Invalid(_)
-            | PolicyError::UnknownGuardrail { .. }
-            | PolicyError::InheritanceCycle
-            | PolicyError::Condition(_)
-            | PolicyError::Pipeline(_)
-            | PolicyError::SeedManaged),
-        ) => {
-            let refusal = AdminError::from(finding);
-            PolicyValidationReply {
-                valid: false,
-                errors: vec![PolicyFindingView {
-                    code: refusal.code().to_owned(),
-                    message: refusal.message().to_owned(),
-                    details: refusal.details().clone(),
-                }],
-                warnings: Vec::new(),
+        .validate_policies(&caller.actor, body.owner_org_id, &candidates)
+        .await?;
+    let errors = found
+        .errors
+        .into_iter()
+        .map(|finding| {
+            let refusal = AdminError::from(finding.error);
+            PolicyFindingView {
+                policy: finding.policy,
+                code: refusal.code().to_owned(),
+                message: refusal.message().to_owned(),
+                details: refusal.details().clone(),
             }
-        }
-        Err(refused) => return Err(refused.into()),
-    };
-    Ok(ok(&shape(&reply)))
+        })
+        .collect::<Vec<_>>();
+    let warnings = found
+        .warnings
+        .into_iter()
+        .map(|warning| PolicyWarningView {
+            policy: warning.policy,
+            message: warning.message,
+        })
+        .collect();
+    Ok(ok(&shape(&PolicyValidationReply {
+        valid: errors.is_empty(),
+        errors,
+        warnings,
+    })))
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -954,21 +981,63 @@ pub struct PolicyVersionsDeletedReply {
     pub deleted: u32,
 }
 
-/// One finding of a validation: the `code`, `message` and `details` a create would refuse with.
+/// One blocking finding of a validation about the policy `policy`: the `code`, `message` and
+/// `details` a create would refuse with, or a finding only a validation makes.
 #[derive(serde::Serialize, utoipa::ToSchema)]
 pub struct PolicyFindingView {
+    pub policy: String,
     pub code: String,
     pub message: String,
     #[schema(value_type = Object)]
     pub details: Value,
 }
 
-/// `valid` with the create's warnings, or not `valid` with the first finding in `errors`.
+/// One non-blocking finding of a validation about the policy `policy`.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct PolicyWarningView {
+    pub policy: String,
+    pub message: String,
+}
+
+/// `valid` when `errors` is empty; every finding of every policy.
 #[derive(serde::Serialize, utoipa::ToSchema)]
 pub struct PolicyValidationReply {
     pub valid: bool,
     pub errors: Vec<PolicyFindingView>,
-    pub warnings: Vec<String>,
+    pub warnings: Vec<PolicyWarningView>,
+}
+
+/// The body of a validation: the owner of every policy and the policies, each named once.
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+#[schema(as = PolicyValidateBody)]
+pub(crate) struct ValidateBody {
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    owner_org_id: Option<OrgId>,
+    policies: Vec<CandidateBody>,
+}
+
+/// One policy of a validation: a create body without its owner.
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+#[schema(as = PolicyCandidateBody)]
+pub(crate) struct CandidateBody {
+    name: String,
+    #[serde(default)]
+    inherit: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    guardrails_add: Vec<String>,
+    #[serde(default)]
+    guardrails_remove: Vec<String>,
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    condition: Option<Value>,
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    pipeline: Option<Value>,
 }
 
 /// `scope` is `*` for a gateway-wide attachment and null otherwise.

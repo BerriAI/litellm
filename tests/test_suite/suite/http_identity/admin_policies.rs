@@ -724,40 +724,154 @@ async fn validated(router: &axum::Router, body: &Value) -> (StatusCode, Value) {
     (status, body_json(reply).await)
 }
 
+/// A validation of `policies` owned by organization A.
+fn validation(w: &GuardrailWorld, policies: &[Value]) -> Value {
+    json!({"owner_org_id": w.a.org, "policies": policies})
+}
+
+/// `(policy, code)` of every error of a validation reply, in order.
+fn findings(reply: &Value) -> Vec<(String, String)> {
+    reply["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e["policy"].as_str().unwrap().to_owned(),
+                e["code"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
 #[tokio::test]
-async fn validate_answers_the_create_warnings_or_its_first_finding_and_stores_nothing() {
+async fn validate_collects_every_finding_of_every_policy_and_stores_nothing() {
     bounded(async {
         let w = GuardrailWorld::new("pol_http_validate").await;
         guard(&w, "g", Some(w.a.org)).await;
         let r = routes(&w);
-        let mut warned = policy_body(&w, "p", &["g"]);
-        warned["guardrails_remove"] = json!(["gone"]);
-        let (status, reply) = validated(&r.admin, &warned).await;
-        assert_eq!(status, StatusCode::OK);
+
+        // A set whose child inherits from a parent validated with it is valid; a removal of a
+        // guardrail that does not exist is a warning.
+        let (status, reply) = validated(
+            &r.admin,
+            &validation(
+                &w,
+                &[
+                    json!({"name": "base", "guardrails_add": ["g"]}),
+                    json!({"name": "child", "inherit": "base", "guardrails_remove": ["gone"]}),
+                ],
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
         assert_eq!(reply["valid"], true);
         assert_eq!(reply["errors"], json!([]));
-        assert_eq!(reply["warnings"].as_array().unwrap().len(), 1);
+        assert_eq!(reply["warnings"][0]["policy"], "child");
 
-        let (status, reply) = validated(&r.admin, &policy_body(&w, "p", &["missing"])).await;
+        // Every finding, not the first: two unknown guardrails, a parent nobody has, a pipeline
+        // step outside the policy's adds, and a cycle through the set.
+        let (status, reply) = validated(
+            &r.admin,
+            &validation(
+                &w,
+                &[
+                    json!({"name": "two", "guardrails_add": ["m1", "m2"]}),
+                    json!({"name": "orphan", "inherit": "nobody"}),
+                    json!({"name": "piped", "guardrails_add": ["g"],
+                           "pipeline": {"mode": "pre_call", "steps": [{"guardrail": "g"}, {"guardrail": "other"}]}}),
+                    json!({"name": "a", "inherit": "b"}),
+                    json!({"name": "b", "inherit": "a"}),
+                ],
+            ),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(reply["valid"], false);
-        assert_eq!(reply["errors"][0]["code"], "unknown_guardrail");
-        assert_eq!(reply["errors"][0]["details"]["guardrail"], "missing");
-        assert_eq!(reply["warnings"], json!([]));
+        let found = findings(&reply);
+        let has = |policy: &str, code: &str| found.contains(&(policy.to_owned(), code.to_owned()));
+        assert_eq!(
+            found
+                .iter()
+                .filter(|(p, c)| p == "two" && c == "unknown_guardrail")
+                .count(),
+            2,
+            "{found:?}"
+        );
+        assert!(has("orphan", "unknown_parent_policy"), "{found:?}");
+        assert!(has("piped", "pipeline_guardrail_not_added"), "{found:?}");
+        assert!(has("piped", "unknown_guardrail"), "{found:?}");
+        assert!(has("a", "inheritance_cycle") && has("b", "inheritance_cycle"), "{found:?}");
 
-        let mut piped = policy_body(&w, "p", &["g"]);
-        piped["pipeline"] = json!({"mode": "pre_call", "steps": []});
-        let (_, reply) = validated(&r.admin, &piped).await;
-        assert_eq!(reply["valid"], false);
-        assert_eq!(reply["errors"][0]["code"], "invalid_pipeline");
-
-        let mut unknown = policy_body(&w, "p", &["g"]);
-        unknown["unknown_field"] = json!(1);
-        let (status, _) = validated(&r.admin, &unknown).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // A malformed policy ends the validation after the store-free pass, like a parse failure.
+        let (_, reply) = validated(
+            &r.admin,
+            &validation(
+                &w,
+                &[
+                    json!({"name": "bad", "pipeline": {"mode": "pre_call", "steps": []}}),
+                    json!({"name": "fine", "guardrails_add": ["missing"]}),
+                ],
+            ),
+        )
+        .await;
+        assert_eq!(findings(&reply), vec![("bad".to_owned(), "invalid_pipeline".to_owned())]);
 
         let listed = body_json(Req::get("/admin/v1/policies").send(&r.admin).await).await;
-        assert!(listed["items"].as_array().unwrap().is_empty());
+        assert!(listed["items"].as_array().unwrap().is_empty(), "nothing was stored");
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn validate_reports_a_chain_of_one_hundred_parents_as_too_deep_and_ninety_nine_as_valid() {
+    bounded(async {
+        let w = GuardrailWorld::new("pol_http_validate_depth").await;
+        guard(&w, "g", Some(w.a.org)).await;
+        let r = routes(&w);
+        let root = create(&r.admin, &policy_body(&w, "root", &["g"])).await;
+        move_to(&r.admin, &root, &["published", "production"]).await;
+
+        // `p0 -> p1 -> ... -> p99 -> root`: p0 climbs 100 parents, p1 climbs 99.
+        let chain: Vec<Value> = (0..100)
+            .map(|i| {
+                let parent = if i == 99 {
+                    "root".to_owned()
+                } else {
+                    format!("p{}", i + 1)
+                };
+                json!({"name": format!("p{i}"), "inherit": parent})
+            })
+            .collect();
+        let (status, reply) = validated(&r.admin, &validation(&w, &chain)).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(
+            findings(&reply),
+            vec![("p0".to_owned(), "inheritance_too_deep".to_owned())]
+        );
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn validate_refuses_an_empty_oversized_or_repeated_set_and_unknown_fields() {
+    bounded(async {
+        let w = GuardrailWorld::new("pol_http_validate_shape").await;
+        guard(&w, "g", Some(w.a.org)).await;
+        let r = routes(&w);
+        let many: Vec<Value> = (0..101).map(|i| json!({"name": format!("p{i}")})).collect();
+        for body in [
+            validation(&w, &[]),
+            validation(&w, &many),
+            validation(&w, &[json!({"name": "p"}), json!({"name": "p"})]),
+            validation(&w, &[json!({"name": "p", "unknown_field": 1})]),
+            policy_body(&w, "p", &["g"]),
+        ] {
+            let (status, reply) = validated(&r.admin, &body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+        }
         w.close().await;
     })
     .await;
@@ -771,7 +885,7 @@ async fn validate_is_forbidden_to_a_caller_that_may_not_write_the_policy() {
         guard(&w, "global-g", None).await;
         let r = routes(&w);
         let viewer = routes_for(&w, platform_viewer());
-        let body = policy_body(&w, "p", &["g"]);
+        let body = validation(&w, &[json!({"name": "p", "guardrails_add": ["g"]})]);
         for router in [&r.other, &viewer] {
             let (status, reply) = validated(router, &body).await;
             assert_eq!(status, StatusCode::FORBIDDEN);
@@ -779,10 +893,14 @@ async fn validate_is_forbidden_to_a_caller_that_may_not_write_the_policy() {
         }
         let (status, _) = validated(
             &r.admin,
-            &json!({"name": "gp", "guardrails_add": ["global-g"]}),
+            &json!({"policies": [{"name": "gp", "guardrails_add": ["global-g"]}]}),
         )
         .await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "global policies are the platform's"
+        );
         w.close().await;
     })
     .await;
