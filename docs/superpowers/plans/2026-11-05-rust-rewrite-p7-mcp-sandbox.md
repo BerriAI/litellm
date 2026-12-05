@@ -1133,7 +1133,7 @@ live 项的变量名在 `tests/test_suite/ENVIRONMENT.md` 登记名称与含义�
 
 **Interfaces:** 无代码接口。回写内容必须与代码一致，设计、计划、代码三者不一致时不得合并。
 
-**执行状态（2026-12-02 文档轮）**：Step 1、2（含缺口说明）、3 已完成，Step 4、4b 未做（需编译与 parity 工具层），Step 5 部分；逐项、未合并分支索引、对照表增补与矛盾清单见本计划"P7 收尾回写（Task 43，2026-12-02，文档轮，未编译）"一节。Task 41、42 的用例在未合并分支 `feature/mcp-interop-tests`（`22fde9a734`），合并并通过前阶段退出条件不满足。
+**执行状态（2026-12-02 文档轮）**：Step 1、2（含缺口说明）、3 已完成，Step 4、4b 未做（需编译与 parity 工具层），Step 5 部分；逐项、未合并分支索引、对照表增补与矛盾清单见本计划"P7 收尾回写（Task 43，2026-12-02，文档轮，未编译）"一节。Task 41、42 的用例在未合并分支 `feature/mcp-interop-tests`（`22fde9a734`），合并并通过前阶段退出条件不满足。**[收尾核对 2026-12-05]** 该分支已并入 main（`22fde9a734` 是 HEAD 的祖先），用例在 `mcp_interop` 与 `infra_mcp::fault_injection`；Step 4、4b 的全量运行由协调方的编译槽负责（merge-all 全量运行 2026-12-05）。
 
 - [ ] **Step 1: 写三个 ADR**：设计 ADR-014 的 stdio 部分（凭证 owner 与 origin 绑定、stdio 仅平台注册并在受限环境执行）、ADR-038（sandbox-runner 独立服务，网关不执行用户代码、不持有后端凭证）、ADR-039（单一 OAuth 授权服务器，MCP 客户端与 CLI 共用）；每个含背景、决定、被否决的备选、后果。
 - [ ] **Step 2: 回写 adr_008 与设计**：把 D1（infra 依赖约束与端口划分）、D3（Redis 键的 hash tag 形态）、D6、D7（org DEK）、D11、D12、D15 与 OD 的裁定写回设计对应小节；设计 §8.10.3 去掉"infra-mcp 含 Redis 会话存储"的含糊写法；以下回写项必须标 **[设计方决定]** 并与代码一致：§8.10.4 的 `mcp_servers` 补列（`variables`、`allow_caller_credential_override`、`retry_read_only`、`core_tools`、`token_validation`、`identity_binding`、`discovery_mode`、`dcr_mode`）与新增表 `mcp_settings`、`org_deks`、`oauth_clients`、`oauth_grants` 的结构；§8.10.5 每所有者会话上限收窄为"最终不超过 100 加并发窗口"与 Redis 键的 hash tag 形态（D3）；§8.21.11 与 §8.10.9 关于 SSO assertion 存储的矛盾（Task 14 的选择）；§8.10.3 与 §11 的互操作矩阵有效/无效单元格表（OD-9，2024-11-05 只定义 HTTP+SSE，与有状态及无状态 streamable HTTP 的组合无效，2026-07-28 只在无状态 streamable HTTP 有效）；§8.10.12 的 `/authorize/device` 验证页（OD-1）；§5.2 JWS 单一实现位于 `util`（D16）；对 P6 Task 32 的补充：`jsonwebtoken` 替换成本评估结论。A.2 MCP 93 行与 Tool 管理 8 行逐行更新状态（"已验收"需 Task 41 与 live 证据，live 依赖的行保持"实现中"并写明缺的环境）；全局 `x-mcp-auth` 记"不适用（安全）"；`admin_mcp` 托管端点按 OD-8 记录。
@@ -1509,6 +1509,8 @@ P7 新增的 `FeatureId`：无（`McpIdpTokenExchange` 与 `AdminMcp` 已存在�
 
 这些分支合并后，本计划的"P7 实现期裁定汇总"表应补入 E-MF-1 至 9、`mcp-debts` 的六条裁定、E-P7T29-1、E-P7T39-1、E-T37-4（E-T24-4、E-T24-5 随 `feature/mcp-semantic-filter` 带入）。
 
+**[收尾核对 2026-12-05]**：本表六个分支都已并入 main（`git merge-base --is-ancestor` 对 `10aa98327e`、`581e8e7f96`、`7ee75b5142`、`c8650d7e3b`、`240dc7a318`、`22fde9a734` 均成立），"UNMERGED"标记作废；设计回写已随各分支进入设计 §8.10.10、§8.10.11、§8.10.12、§8.10.14、§8.10.15、§8.10.17、§8.10.18、附录 A.3.3。Task 41、42 的用例在 `tests/test_suite/suite/mcp_interop` 与 `infra_mcp::fault_injection`。
+
 ### 设计 ↔ 计划对照表（收尾增补）
 
 正向与反向主表见上文"设计 ↔ 计划对照表"，未改动。本轮新增的设计条目与计划任务对应如下，双向都核对过。
@@ -1524,8 +1526,18 @@ P7 新增的 `FeatureId`：无（`McpIdpTokenExchange` 与 `AdminMcp` 已存在�
 | §14 与 §9 | D9、Task 1 |
 | 附录 A.2 MCP 93 行、Tool 管理 8 行 | Task 21、22、24、24b、25 至 28b、30 至 32、31（Tool 管理）；"已验收"待 Task 41 |
 | adr_047 / 048 / 049 | D9；Task 5、6、10、11、13、25 至 28、33 至 36 |
+| §8.10.9 server 凭证引用的写入（用户裁定 2026-12-04 第 31 条） | Task 18c、30（收尾增补 2026-12-05） |
+| §8.10.9 `client_credentials` 的关联 client，E-P7T18c-5(a)（第 32 条） | Task 18c、12b（收尾增补 2026-12-05） |
+| §8.10.9 全局变量的值 `mcp_servers.variables_credential_id`，E-P7T18c-5(b)（第 33 条） | Task 1（DDL）、18c（收尾增补 2026-12-05） |
+| §8.10.9 E-P7T18c-5(c) `stored_assertion` 失败关闭（第 34 条） | Task 18c（收尾增补 2026-12-05） |
+| §8.10.8 E-P7T19-1 server 资源预算与父资源覆盖（第 35 条） | Task 19（收尾增补 2026-12-05） |
+| §8.10.8 E-P7T20-6 钩子改写后的 JSON Schema 复验（第 36 条） | Task 20（收尾增补 2026-12-05） |
+| §8.10.9 E-JWT-2 `act` 链按 RFC 8693 嵌套（用户裁定 2026-12-04） | Task 7b、18c（收尾增补 2026-12-05；本计划 E-JWT-2 行） |
+| §8.10.9 E-JWT-4 两阶段 `kid` 轮换（用户裁定 2026-12-04） | Task 1（`mcp_signing_keys` DDL）、7b、18c（收尾增补 2026-12-05；用例 `app::mcp::server_credentials::a_jwt_signer_with_next_and_retired_keys_signs_with_its_current_key_only`） |
 
 反向：本轮写入的每一条都能追溯到上表的任务或裁定，没有超范围项。**设计中有、计划中也有任务、但代码未做的条目**（对照表上不能记完成）：`/authorize/mcp-session`（设计 §8.10.12 与 A.2 各一处，无任务承担，无代码）；OD-1 的 `console_url` 302（计划推荐，代码无）；`mcp_catalog_snapshots`（设计 §9、§8.22.2 仍引用，P7 不建，E-T1-3）；Task 41、42 全部用例；docker 与 kubernetes 后端的真实创建（G18、G19）；`x-litellm-semantic-filter(-tools)` 响应头与语义过滤生产装配（UNMERGED）；Responses 循环的最终响应存储（UNMERGED）；`/admin` 托管 admin MCP（OD-8，设计未定义）。
+
+**[收尾核对 2026-12-05]** 上段"代码未做"清单已过期，逐项现状：`/authorize/mcp-session` 已挂载（`crates/api-http/src/oauth.rs:373`，用例 `http_mcp::oauth::the_mcp_session_authorize_alias_is_the_aggregate_authorization_entry`）；OD-1 的 `console_url` 302 已做（`crates/app/src/oauth/mod.rs:62`，用例 `http_mcp::oauth::the_connection_page_redirects_only_to_the_configured_console`）；Task 41、42 的用例已合并（`mcp_interop`、`infra_mcp::fault_injection`）；语义过滤与 `x-litellm-semantic-filter(-tools)` 响应头已合并（`crates/app/src/mcp/semantic_filter.rs`）；Responses 循环的存储按设计 §8.10.17 的 2026-12-04 回写（网关保存 Response，上游 `store=false`，`crates/app/src/mcp/round.rs:447`）。仍未做：`mcp_catalog_snapshots`（P7 不建，E-T1-3）；docker 与 kubernetes 后端的真实创建（G18、G19，live）；`/admin` 托管 admin MCP（OD-8，设计未定义，另一 lane 按第 53 条处理）。
 
 ### 设计、计划、代码矛盾清单（本轮发现，未改代码）
 
