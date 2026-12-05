@@ -3476,6 +3476,17 @@ app 层在用例入口统一调用这两个函数：管理写入走 `classify_wr
 | `admin_mcp` | 托管 admin MCP | — | `block_request` | 该端点直接返回 403，属于独立入口，不影响其他能力 |
 | `console_admin_assistant` | console Aria 助手的管理（变更）模式（§8.25.2；旧系统 premium 门控，`ui/litellm-dashboard/src/components/liteadmin/LiteAdmin.tsx:67`） | — | `skip_with_alert` | 退回只读用量问答（核心）。变更本身仍经 `/admin/v1` 的 RBAC 与确认卡执行，门控只决定 console 是否提供变更模式，不是访问控制，因此是 fail-safe **[设计方决定]** |
 
+**托管 admin MCP `/admin/mcp` 的契约 [用户裁定 2026-12-05：裁定 53，/admin 托管 MCP（P7 OD-8）与 admin_mcp 设计并实现]**（对照 `P/admin_mcp.py`；P7 计划 OD-8 的"设计未定义"由本段补齐，`FeatureId::AdminMcp` 从此被引用）：
+
+- **开关与配置**：引导配置 `[admin_mcp]`（替代 Python 的环境变量，不读环境变量）。`enabled` 默认 false（Python `LITELLM_ENABLE_ADMIN_MCP`），关闭时路由不挂载（404）。`read_only` 默认 false（`LITELLM_ADMIN_READ_ONLY`）：为 true 时只暴露 GET 操作。`allowed_tools` 默认空即全部（`LITELLM_ADMIN_TOOLS`）：列出的每个名称必须是工具目录里的名称，否则启动时按配置错误退出（fail closed）。`max_result_bytes` 默认 1 MiB（1 KiB 到 16 MiB）：单次工具调用读取管理响应的上限，超出时该次工具结果为错误 `result_too_large`。消息大小、host/origin 校验与协议版本沿用 `[mcp]` 下游策略（`McpLimits.max_message_bytes`、`HostOriginPolicy`、`ProtocolPolicy`），不另设一套。
+- **授权门控**：`admin_mcp` 是 `block_request`（上表）：未授权时每个请求在认证之前返回 403 `{"error": "license_required", "feature_id": "admin_mcp", "mount": "/admin/mcp"}`，计数与每小时一次的告警经 `Gate::runtime(AdminMcp, "platform")`（§8.17.5）。
+- **传输**：`POST /admin/mcp`（及 `/admin/mcp/`）是 MCP streamable HTTP 的无状态 JSON 形态，复用 `api_http::mcp` 的 rmcp `StreamableHttpService` 与 `NeverSessionManager`（与 `/mcp` 无状态路径同一配置函数）：不发 `Mcp-Session-Id`、不开 SSE，只声明 `tools` 能力，其他方法 `method not found`。
+- **认证**：调用方必须在请求头携带凭证（`Authorization: Bearer`、`x-api-key`、`x-litellm-api-key`、`x-goog-api-key`），由管理认证链判定（`AdminAuthority`，与 `/admin/v1/*` 相同，含 lockout 与管理限流）。会话 cookie 与可信代理身份头不被接受（cookie 在认证之前移除），所以浏览器会话不能被跨站驱动执行管理操作。没有凭证 401。
+- **工具目录**：由管理 openapi 文档（`admin_document()`，与 `GET /admin/v1/openapi.json` 同源）在进程内生成一次：每个操作一个工具，名称为其 `operationId`（不符合 `^[A-Za-z0-9_-]{1,64}$` 的操作不成为工具），描述为 summary 加方法与路径，输入 schema 为 `{"path": {每个路径参数一个必填字符串}, "query": object, "body": any, "if_match": string, "idempotency_key": string}`。`/admin/mcp` 自身与 `/admin/v1/openapi.json` 不在目录中。`tools/list` 列出目录经 `read_only` 与 `allowed_tools` 过滤后的结果，不按调用者角色过滤：目录内容等同 openapi 文档，后者对任何已认证调用方公开（§8.25.1）；能否执行只由每次调用时路由自身的授权决定。
+- **执行（授权的唯一事实来源是路由本身）**：`tools/call` 把调用转成一次进程内 HTTP 请求，交给同一张管理路由表（`tower::ServiceExt::oneshot`）。方法与路径模板来自目录，路径参数逐段百分号编码，`query` 是对象（值为字符串、数字、布尔或它们的数组），`body` 序列化为 JSON（GET、DELETE 不带 body）。转发的请求头是白名单：调用方的凭证（规范化为 `Authorization: Bearer <token>`）、`content-type: application/json`、`accept: application/json`，以及参数给出的 `If-Match`、`Idempotency-Key`；cookie、`x-forwarded-*`、身份头等其他调用方头一律不转发。客户端地址（`ConnectInfo`）沿用外层请求，所以 lockout、限流与 CIDR 判定与直接调用相同。路由自身的认证、RBAC、license 写门控、`If-Match` 与审计照常执行：MCP 不增加、也不绕过任何授权，写操作的审计行就是该路由的审计行（actor 为凭证的主体）。
+- **结果**：`CallToolResult` 的 `content` 为一条 text（管理响应正文），`structuredContent` 为 `{"status": <HTTP 状态码>, "body": <JSON 正文或 null>}`，非 2xx 时 `isError = true`。未知工具、`read_only` 下的非 GET 工具、`allowed_tools` 之外的工具、缺少路径参数或参数类型不符，一律 JSON-RPC `invalid_params`，不发出内部请求。
+- **不移植**：Python 的 `litellm_key_header_name` 重写（新系统按固定的凭证头读取）与 `LITELLM_MCP_PUBLIC_URL`（无状态 JSON 形态不需要公开 URL）；`/user/info?admin_mcp=true` 的 `admin_mcp_permissions` 视图不移植，按操作的授权在执行时由路由判定。
+
 #### 8.17.5 `unlicensed_behavior` 的精确语义
 
 当前 `LicenseEvaluation` 对某个 FeatureId 给出 `Unlicensed` 时：
@@ -4447,6 +4458,15 @@ provider 创建出的派生资源（batch output file、video content、fine-tun
   - 旧 `x-litellm-disable-callbacks` / `litellm_disabled_callbacks`（premium + `allow_dynamic_callback_disabling`，`E/.../callback_controls.py:15-97`）→ 新请求头 `x-litellm-disable-integrations: <id,…>`，仅当 key/team 策略 `allow_request_disable = true` 时生效，受 `request_callback_override` 控制；计费、审计与告警消费者不可被禁用。**[用户决定，2026-11-16]** 内置消费者（`alert_router`、`guardrail_logging`、`shadow_eval`）不受 `no_log` 与禁用集约束：请求级 `no_log` 与 `x-litellm-disable-integrations` 只作用于外部目的地的投递过滤，内置消费者仍读取该事件（告警、guardrail 结果与计量不能因客户端请求而缺失），但请求级 `mask_input`、`mask_output` 对内置消费者同样生效（用户决定 2026-11-16）：内置消费者只看到脱敏后的内容，fail closed，无法确认掩码已应用时不交付正文；`no_log` 与禁用集的过滤只在外部目的地的 `assemble` 路径，`InternalConsumer` 不经过它。事件持久化的 `event_controls`（`billing_operations`、`spend_events`）只由客户端请求路径写入，存储值不可读按 `no_log` 处理（只收紧不放宽）。
   - 旧 `no-log` 参数 → 同一机制的"全部非必需目的地"简写，受 `global_disable_no_log_param` 等价开关控制。
 - **URL 与出站**：所有集成端点经 §8.14 `UrlPolicy`；组织级集成的自定义 endpoint 不能指向私网。旧 signoz V2 的 `provider_url_destination_allowed_hosts` 对应 platform 级的 per-driver 主机白名单。
+- **外部日志回放入口 `POST /v1/rust_control_plane/logs` [用户裁定 2026-12-05：裁定 53，rust_control_plane/logs 设计并实现]**（对照 `P/logging_endpoints/callback_logs_endpoints.py`、`litellm/types/proxy/callback_logs_endpoints.py`、`litellm/constants.py:146 MAX_CALLBACK_LOG_RECORDS = 1000`）。Python 用它让进程外的生产者（当时是 Rust 网关）把已完成的 `StandardLoggingPayload` 送回 callback 扇出。新系统的对应物是把外部记录写成 outbox 事件，经 §8.19.3 同一套游标投递给订阅它的集成目的地：
+  - **路径与授权**：路径保持旧值，挂在管理面，经管理认证（`AdminAuthority`）；授权动作 `Action::IngestExternalLogs`，与 `ImportBilling` 同一规则：只有 platform_admin（key 需 `admin:write`），其他角色 403。
+  - **请求与上限**：`{"records": [{"status": "success"|"failure", "standard_logging_payload": {…}, "error": "…"?}]}`，正文按管理 API 的 1 MiB 上限（超出 413），`records` 为 1 到 1000 条，空或超出 422（拒绝，不截断）；`status` 不是这两个值、或记录不是对象时整个请求 400。
+  - **逐条处理，一条坏记录不影响其余**：回答 `{"processed", "failed", "failures": [{"index", "error"}]}`，错误码为 `org_required`（`standard_logging_payload.metadata.user_api_key_org_id` 缺失或不是合法 id）、`org_unknown`（组织不存在或已删除）、`team_unknown`（给了 `user_api_key_team_id` 但不是该组织的存活 team）、`payload_too_large`（白名单字段序列化后超过 64 KiB）。
+  - **只取白名单字段（fail closed）**：事件元数据只含 `{"source": "external", "status", "error", "record": {…}}`，`record` 只从记录中复制这些非正文字段：`id`、`trace_id`、`call_type`、`stream`、`status`、`custom_llm_provider`、`model`、`model_id`、`model_group`、`startTime`、`endTime`、`completionStartTime`、`response_time`、`prompt_tokens`、`completion_tokens`、`total_tokens`、`cache_hit`、`request_tags`、`response_cost`（改名 `reported_cost`），以及 `metadata` 下的 `user_api_key_hash`、`user_api_key_alias`、`user_api_key_user_id`、`user_api_key_end_user_id`；`error` 取记录的 `error` 或 `error_str`，截到 1024 字符。`messages`、`response`、`hidden_params`、`requester_ip_address`、`spend_logs_metadata`、`api_base` 等一律不进入事件（正文只有 §8.19.4 的加密正文路径能携带，外部记录不经过它）。
+  - **不进账本**：外部记录**不**写 `spend_events`、预算账户、`request_logs`，也不触发结算；`reported_cost` 只是生产者声称的数值，供目的地展示。账本只由网关自身的结算写入（§8.7）。
+  - **事件与审计**：每条通过的记录写一行 `event_outbox`，`kind = external_log`（`event_outbox.kind` CHECK 与 `EventKind::ALL` 同步加入），`org_id`/`team_id` 取校验后的值，无 dedup 键；同一事务写一条审计 `external_logs.ingest`（target_kind `external_logs`，details 为 `{"processed", "failed"}`）及其 `admin_audit` 事件。整批在一个事务内提交，数据库错误时整批回滚并 503。
+  - **投递**：`external_log` 是普通事件种类：`event_kinds` 为空的目的地（接收全部种类）与显式列出它的目的地都会收到；它不是告警来源（`alert_of` 返回 None），dedup 窗口为 0。
+  - **openapi**：管理文档经 `TABLE_ROUTES` 记录该路由（tag `integrations`）。
 
 #### 8.19.6 编译期注册（manifest + xtask）**[设计方决定]**
 
@@ -6256,6 +6276,12 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
 - cost map 返回当前 active 的 `catalog_versions` 内容，以及全局价格覆盖。`catalog_only=true` 时只返回目录本身。组织私有的价格覆盖不公开。
 - 健康状态来自 §8.3 的共享健康态（Redis `hs:`）与最近一次探活结果，不新增表。
 - 内置 JSON（providers fields、endpoints、agents fields、blog posts、autorouter presets、fuse presets）以 `include_str!` 编译进二进制，与 §8.8 价格目录的 last-good 机制一致。远程 URL（RSS、presets）的拉取经 `UrlPolicy`，在实例内缓存，离线模式只用内置数据（对等）。
+- **版本更新检查与博客 feed 的契约 [用户裁定 2026-12-05：裁定 53，版本更新检查与博客 feed 设计并实现]**（对照 `P/ui_crud_endpoints/latest_release_endpoints.py`、`P/public_endpoints/public_endpoints.py`）：
+  - **出站地址只来自引导配置，从不来自管理 API 或请求**。博客 feed 是 `[public_catalog] blog_posts_url`（已实现，见上）。版本检查读两个固定文档：`[public_catalog] release_feed_url`（默认 `https://docs.litellm.ai/release_notes/rss.xml`，对应 Python `CHANGELOG_FEED_URL`）与 `release_notes_url`（默认 `https://api.github.com/repos/BerriAI/litellm/releases?per_page=100`）。两者都是完整 URL，不做模板替换（Python 按 tag 拼 `RELEASE_BY_TAG_URL`，这里改为读一次 releases 列表，所以不存在由数据决定的出站路径）；`https`、无 userinfo、经 `UrlPolicy::public_only`，超时与大小上限沿用 `remote_timeout`、`remote_max_bytes`；`offline = true` 或任一 URL 为空时从不出站。
+  - **`settings/release-check` 只剩 `{enabled}`**（默认关闭，从未写入视同关闭）：原 `url` 字段删除，写入带 `url` 的值按未知字段 422 拒绝。设置只决定是否检查，不能把网关指向任意地址。
+  - **路由 `GET /admin/v1/system/latest-release`**（替代 `/get/latest_release_info`）：任何已认证的管理调用方可读（与 §8.25.1 的 `api-reference` 文档相同，无权限门；内容是公开发布信息，不含租户数据），未认证 401。回答 `{"release": null}` 或 `{"release": {"version", "new_features", "bug_fixes", "other_updates", "release_url"}}`。开关关闭、未配置、离线或上游不可用时回答 `release: null`（Python 返回 null 让横幅不渲染），不可用写 warn 日志 `latest_release_unavailable` 带原因，不是错误响应。
+  - **计算（与 Python 一致）**：changelog feed 中 `<item><link>` 形如 `<feed 基址>v{major}.{minor}.{patch}/` 的条目（feed 基址为 `release_feed_url` 去掉末尾 `rss.xml`；`-rc` 等非纯数字版本不匹配）取版本号最高者，`release_url` 为该链接；releases 列表中 tag 为 `v{major}.{minor}.{p}`（`0 ≤ p ≤ patch`）且非 draft、非 prerelease 的版本组成该 minor 线，最新版本的 tag 必须在列表中（否则不可用），更早的补丁缺失则跳过；逐行计数 release body 中以 `* ` 开头的 bullet：`* @x made their first contribution` 不计，conventional commit 前缀 `feat` 计入 `new_features`、`fix` 计入 `bug_fixes`，其余（含无前缀）计入 `other_updates`。`version` 为最新 tag 去掉前缀 `v`。
+  - **缓存**：实例内单个条目，成功结果 1 小时、不可用结果 5 分钟；同一时刻只有一个拉取在进行（互斥锁内二次检查）。开关在每次请求时读取，关闭后立即回答 null 且不出站。
 
 ---
 
@@ -9217,7 +9243,7 @@ P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr
 | GET | `/callbacks/list` | `P/management_endpoints/callback_management_endpoints.py` |  | 已验收（用例 `api_http::integrations::team_callbacks::paused_callback_is_listed_as_disabled_and_resume_makes_it_active_again`） |
 | POST | `/config/callback/delete` | `P/proxy_server.py` |  | 已验收（用例 `api_http::integrations::team_callbacks::team_admin_adds_lists_and_deletes_only_its_own_team_callbacks`） |
 | GET | `/get/config/callbacks` | `P/proxy_server.py` |  | 已验收（用例 `api_http::integrations::team_callbacks::team_admin_adds_lists_and_deletes_only_its_own_team_callbacks`） |
-| POST | `/v1/rust_control_plane/logs` | `P/logging_endpoints/callback_logs_endpoints.py` |  | 未开始 |
+| POST | `/v1/rust_control_plane/logs` | `P/logging_endpoints/callback_logs_endpoints.py` |  | 实现中（[用户裁定 2026-12-05：裁定 53] 契约见 §8.19.5"外部日志回放入口"；api-http::admin::external_logs，用例 `http_identity::admin_external_logs::*` 已写未运行，待 slot 编译） |
 | GET | `/team/{team_id:path}/callback` | `P/management_endpoints/team_callback_endpoints.py` |  | 已验收（用例 `api_http::integrations::team_callbacks::team_admin_adds_lists_and_deletes_only_its_own_team_callbacks`） |
 | POST | `/team/{team_id:path}/callback` | `P/management_endpoints/team_callback_endpoints.py` |  | 已验收（用例 `api_http::integrations::team_callbacks::team_admin_adds_lists_and_deletes_only_its_own_team_callbacks`） |
 | DELETE | `/team/{team_id:path}/callback/{callback_name}` | `P/management_endpoints/team_callback_endpoints.py` |  | 已验收（用例 `api_http::integrations::team_callbacks::team_admin_adds_lists_and_deletes_only_its_own_team_callbacks`） |
@@ -9261,7 +9287,7 @@ P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr
 | POST | `/config_overrides/hashicorp_vault/test_connection` | `P/management_endpoints/config_override_endpoints.py` |  | 已验收（用例 `http_identity::admin_settings_legacy_equivalents::secret_backend_status_reads_without_probing_and_the_probe_needs_write_rights`） |
 | GET | `/get/default_team_settings` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 已验收（用例 `http_identity::admin_settings_legacy_equivalents::tenant_defaults_team_and_user_round_trip_with_the_version_rule_and_refuse_wide_roles`） |
 | GET | `/get/internal_user_settings` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 已验收（用例 `http_identity::admin_settings_legacy_equivalents::tenant_defaults_team_and_user_round_trip_with_the_version_rule_and_refuse_wide_roles`） |
-| GET | `/get/latest_release_info` | `P/ui_crud_endpoints/latest_release_endpoints.py` |  | 已验收（用例 `http_identity::admin_settings_legacy_equivalents::release_check_setting_is_off_by_default_and_reaches_only_a_configured_https_url`） |
+| GET | `/get/latest_release_info` | `P/ui_crud_endpoints/latest_release_endpoints.py` |  | 实现中（[用户裁定 2026-12-05：裁定 53] 映射到 `GET /admin/v1/system/latest-release`，契约见 §8.23.17"版本更新检查与博客 feed 的契约"；用例 `http_identity::admin_release_check::*` 与 `http_identity::admin_settings_legacy_equivalents::release_check_setting_is_off_by_default_and_refuses_a_url_field` 已写未运行，待 slot 编译） |
 | GET | `/get/ui_settings` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 已验收（用例 `http_identity::admin_settings_legacy_equivalents::ui_settings_theme_and_banner_read_back_what_was_written_and_refuse_bad_values`） |
 | GET | `/get/ui_theme_settings` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 已验收（用例 `http_identity::admin_settings_legacy_equivalents::ui_settings_theme_and_banner_read_back_what_was_written_and_refuse_bad_values`） |
 | GET | `/get/user_banner` | `P/ui_crud_endpoints/user_banner_endpoints.py` |  | 已验收（用例 `http_identity::admin_settings_legacy_equivalents::ui_settings_theme_and_banner_read_back_what_was_written_and_refuse_bad_values`） |
@@ -9281,7 +9307,7 @@ P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr
 |---|---|---|---|---|
 | GET | `/.well-known/litellm-ui-config` | `P/discovery_endpoints/ui_discovery_endpoints.py` |  | 已验收（用例 `http_identity::admin_settings_legacy_equivalents::public_ui_config_follows_the_hub_setting_and_legacy_discovery_paths_are_not_served`） |
 | GET | `/litellm/.well-known/litellm-ui-config` | `P/discovery_endpoints/ui_discovery_endpoints.py` |  | 已验收（用例 `http_identity::admin_settings_legacy_equivalents::public_ui_config_follows_the_hub_setting_and_legacy_discovery_paths_are_not_served`） |
-| GET | `/public/agent_hub` | `P/public_endpoints/public_endpoints.py` |  | 已验收（用例 `http_identity::public_model_hub::v1_and_agent_routes_share_the_configured_address_limit`，用例在未合入分支 feature/console-routes，合入后生效） |
+| GET | `/public/agent_hub` | `P/public_endpoints/public_endpoints.py` |  | 已验收（用例 `http_identity::public_model_hub::v1_and_agent_routes_share_the_configured_address_limit`） |
 | GET | `/public/agents/fields` | `P/public_endpoints/public_endpoints.py` |  | 未开始 |
 | GET | `/public/autorouter_presets` | `P/public_endpoints/public_endpoints.py` |  | 已验收（用例 `http_identity::public_catalog::autorouter_presets_are_fetched_once_per_process_and_fall_back_when_unusable`，用例在未合入分支 feature/console-routes，合入后生效） |
 | GET | `/public/complexity_router/fuse_presets` | `P/public_endpoints/public_endpoints.py` |  | 已验收（用例 `http_identity::public_catalog::static_documents_have_their_shape_and_a_short_cache_lifetime`，用例在未合入分支 feature/console-routes，合入后生效） |
@@ -9398,7 +9424,7 @@ P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr
 
 | 方法 | 旧路径 | 来源 | 企业 | 状态 |
 |---|---|---|---|---|
-| MOUNT | `/admin`（入口 `/admin/mcp`；`LITELLM_ENABLE_ADMIN_MCP=true` 且企业授权时在 lifespan 插入 `routes[0]`；保留 `/admin` 前缀，同名 MCP server 别名须先改名） | `P/admin_mcp.py:276-278` | ENT | 未开始（P7 不实现，计划 OD-8：设计未定义该端点的路由、语义与授权后行为，待设计方补写；`FeatureId::AdminMcp` 保留在注册表中不被引用） |
+| MOUNT | `/admin`（入口 `/admin/mcp`；`LITELLM_ENABLE_ADMIN_MCP=true` 且企业授权时在 lifespan 插入 `routes[0]`；保留 `/admin` 前缀，同名 MCP server 别名须先改名） | `P/admin_mcp.py:276-278` | ENT | 实现中（[用户裁定 2026-12-05：裁定 53] 契约见 §8.17.4"托管 admin MCP `/admin/mcp` 的契约"，OD-8 由该段补齐；api-http::admin_mcp，用例 `http_identity::admin_mcp::*` 已写未运行，待 slot 编译） |
 | MOUNT | `/metrics`（主端口；启用 `prometheus` callback 时，无鉴权） | `litellm/integrations/prometheus.py:5026` |  | 未开始 |
 | MOUNT | `/metrics`（独立 metrics 端口） | `P/prometheus_metrics_server.py:80` |  | 未开始 |
 | GET | `/health`（独立 metrics 端口，返回 `{status, multiproc_dir}`） | `P/prometheus_metrics_server.py:82` |  | 未开始 |
@@ -10362,7 +10388,7 @@ UI 能力表共 32 项，第一列为节内唯一的 key。
 | Moyai quick-connect | `litellm/proxy/moyai_endpoints.py`、`app/moyai` | 不实现，或按 §8.23.24 实现 | 不适用（附理由）**[设计方决定，经用户授权代决 2026-11-01]** | 只对接 BerriAI 外部产品，没有公开契约；通用的"应用接入"由 CLI OAuth 与 key 签发覆盖 |
 | 产品遥测（telemetry） | `litellm/proxy/telemetry/`、`app/(dashboard)/telemetry` | 不实现，或按 §8.23.12 实现 | 不适用（附理由）**[设计方决定，经用户授权代决 2026-11-01]** | 新系统不向厂商回传数据；运维可观测性由 §8.9 提供 |
 | Lens 远程适配 | `litellm/proxy/lens/`、`@litellm/lens-ui` | 请求日志 + 用户自己的 OTel 后端，或按 §8.23.13 实现 | 不适用（附理由）**[设计方决定，经用户授权代决 2026-11-01]** | 依赖第三方服务与外部 npm 包，没有公开契约；由请求日志、内置基础 trace 浏览与用户自有 OTel 后端取代 |
-| 版本更新检查、博客 feed | `/get/latest_release_info`、`/public/litellm_blog_posts` | `settings/release-check`（默认关闭，开启后访问配置的 URL）；release notes 随 console 打包 | 未开始 | 默认不访问外网（§8.8 的供应链信任原则） |
+| 版本更新检查、博客 feed | `/get/latest_release_info`、`/public/litellm_blog_posts` | `settings/release-check` 只含 `{enabled}`（默认关闭）；出站地址只来自引导配置 `[public_catalog]` 的 `release_feed_url`、`release_notes_url`、`blog_posts_url`（§8.23.17）[用户裁定 2026-12-05：裁定 53] | 实现中（博客 feed 已验收；版本检查用例已写未运行） | 默认不访问外网（§8.8 的供应链信任原则） |
 
 #### A.4.1 SDK 函数替代
 
