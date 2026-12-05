@@ -488,9 +488,14 @@ _WEATHER_TOOL: Final = {
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "backend",
-    ["groq/llama-3.3-70b-versatile", "anthropic/claude-haiku-5-5"],
-    ids=["no-token-counter", "token-counter"],
+    "backend_params",
+    [
+        {"model": "groq/llama-3.3-70b-versatile"},
+        {"model": "anthropic/claude-haiku-5-5"},
+        {"model": "openai/chat_completions/gpt-5.6"},
+        {"model": "openai/gpt-5.6", "use_chat_completions_api": True},
+    ],
+    ids=["no-token-counter", "token-counter", "forced-chat-by-model-prefix", "forced-chat-by-flag"],
 )
 @pytest.mark.parametrize(
     ("request_input", "param"),
@@ -504,14 +509,19 @@ _WEATHER_TOOL: Final = {
     ],
 )
 async def test_responses_count_refuses_a_message_without_a_role_on_a_bridged_model_like_inference(
-    monkeypatch: pytest.MonkeyPatch, backend: str, request_input: list[JsonValue], param: str
+    monkeypatch: pytest.MonkeyPatch,
+    backend_params: Mapping[str, JsonValue],
+    request_input: list[JsonValue],
+    param: str,
 ):
     from litellm.proxy.response_api_endpoints.endpoints import responses_input_tokens
 
     monkeypatch.setattr(
         litellm.proxy.proxy_server,
         "llm_router",
-        Router(model_list=[{"model_name": "bridged-model", "litellm_params": {"model": backend, "api_key": "sk-test"}}]),
+        Router(
+            model_list=[{"model_name": "bridged-model", "litellm_params": {**backend_params, "api_key": "<API_KEY>"}}]
+        ),
     )
 
     with pytest.raises(ProxyException) as refused:

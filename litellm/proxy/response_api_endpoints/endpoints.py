@@ -429,6 +429,7 @@ async def responses_api(
     ```
     """
     from litellm.proxy.proxy_server import (
+        background_responses_input_error,
         general_settings,
         llm_router,
         native_background_mode,
@@ -499,7 +500,11 @@ async def responses_api(
                 route_type="aresponses",
                 llm_router=llm_router,
             )
-            raise_if_required_body_param_missing(route_type="aresponses", data=data, llm_router=llm_router)
+            responses_request: Final = _PROXY_SERVER_REQUEST_ADAPTER.validate_python(data)
+            raise_if_required_body_param_missing(route_type="aresponses", data=responses_request, llm_router=llm_router)
+            refused_input: Final = background_responses_input_error(responses_request)
+            if refused_input is not None:
+                raise refused_input
         except Exception as e:
             raise await processor.handle_llm_api_exception(
                 e=e,

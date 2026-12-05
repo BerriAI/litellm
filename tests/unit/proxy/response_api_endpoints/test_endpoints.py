@@ -613,6 +613,91 @@ async def test_responses_api_background_polling_rejects_missing_input():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("group_models", "refused_param"),
+    [
+        pytest.param(("anthropic/claude-haiku-5-5",), "input[0].role", id="every-deployment-bridges"),
+        pytest.param(
+            ("anthropic/claude-haiku-5-5", "fireworks_ai/accounts/fireworks/models/kimi-k3"),
+            None,
+            id="a-native-deployment-may-serve-it",
+        ),
+    ],
+)
+async def test_background_polling_refuses_a_message_without_a_role_before_handing_out_a_polling_id(
+    monkeypatch: pytest.MonkeyPatch, group_models: tuple[str, ...], refused_param: str | None
+):
+    from fastapi import Response as FastAPIResponse
+    from starlette.requests import Request
+
+    from litellm.exceptions import MissingResponsesMessageRoleError
+    from litellm.proxy.response_api_endpoints.endpoints import responses_api
+
+    body: Final = {"model": "bridged-group", "background": True, "input": [{"content": "What is the weather in SF?"}]}
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        litellm.Router(
+            model_list=[
+                {"model_name": "bridged-group", "litellm_params": {"model": model, "api_key": "<API_KEY>"}}
+                for model in group_models
+            ]
+        ),
+    )
+    processor: Final = MagicMock()
+
+    async def return_exception(*, e: Exception, **kwargs: object) -> Exception:
+        return e
+
+    processor.handle_llm_api_exception = AsyncMock(side_effect=return_exception)
+    processor.common_processing_pre_call_logic = AsyncMock(return_value=(dict(body), MagicMock()))
+
+    async def receive():
+        return {"type": "http.request", "body": json.dumps(body).encode(), "more_body": False}
+
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/responses",
+            "headers": [(b"content-type", b"application/json")],
+        },
+        receive,
+    )
+
+    async def answer() -> object:
+        try:
+            return await responses_api(
+                request=request, fastapi_response=FastAPIResponse(), user_api_key_dict=UserAPIKeyAuth()
+            )
+        except MissingResponsesMessageRoleError as error:
+            return error.param
+
+    with (
+        patch(  # test-quality-ok: endpoint constructs the processor directly
+            "litellm.proxy.response_api_endpoints.endpoints.ProxyBaseLLMRequestProcessing",
+            return_value=processor,
+        ),
+        patch(  # test-quality-ok: polling decision is imported inside the endpoint
+            "litellm.proxy.response_polling.polling_handler.should_use_polling_for_request",
+            return_value=True,
+        ),
+        patch(  # test-quality-ok: background task is imported inside the endpoint
+            "litellm.proxy.response_polling.background_streaming.background_streaming_task",
+            new_callable=AsyncMock,
+        ),
+        patch(  # test-quality-ok: polling handler is imported inside the endpoint
+            "litellm.proxy.response_polling.polling_handler.ResponsePollingHandler.create_initial_state",
+            new_callable=AsyncMock,
+            return_value="queued",
+        ),
+    ):
+        answered: Final = await answer()
+
+    assert answered == (refused_param or "queued")
+
+
+@pytest.mark.asyncio
 async def test_responses_api_background_polling_accepts_input_from_prompt_template():
     from fastapi import Response as FastAPIResponse
     from starlette.requests import Request

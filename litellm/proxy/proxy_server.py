@@ -402,7 +402,7 @@ from litellm.constants import (
     WEEKLY_SPEND_REPORT_JOB_ID,
     XAI_API_BASE,
 )
-from litellm.exceptions import RejectedRequestError
+from litellm.exceptions import MissingResponsesMessageRoleError, RejectedRequestError
 from litellm.integrations.custom_guardrail import CustomGuardrail, ModifyResponseException
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.generic_api.generic_api_callback import GenericAPILogger
@@ -15433,11 +15433,11 @@ from litellm.repositories.verification_token_repository import VerificationToken
 from litellm.responses.litellm_completion_transformation.count_request import (
     COUNTED_CHAT_PARAMS,
     ChatCountBridgeError,
-    bridged_input_error,
     chat_count_request,
     counted_chat_params,
     with_provider_file_ids,
 )
+from litellm.responses.litellm_completion_transformation.missing_role import missing_message_role
 
 _PROVIDERS_WITH_LISTING_ONLY_MODEL_INFO: Final = frozenset({LlmProviders.OPENROUTER})
 
@@ -16382,17 +16382,41 @@ def _deployment_llm_provider(
     return resolved_model, provider
 
 
-def _bridged_input_error(
+def _missing_role_on_the_bridge(
     deployment: _TokenCountDeployment, request_model: str, responses_request: Mapping[str, object]
-) -> ChatCountBridgeError | None:
+) -> MissingResponsesMessageRoleError | None:
     served_by: Final = _deployment_llm_provider(deployment, request_model, responses_request)
     return (
         None
-        if served_by is None
-        else bridged_input_error(
-            *served_by, _deployment_api_base(deployment, responses_request), responses_request.get("input")
-        )
+        if served_by is None or _serves_native_responses(deployment, request_model, responses_request)
+        else missing_message_role(responses_request.get("input"), *served_by)
     )
+
+
+def _bridged_input_error(
+    deployment: _TokenCountDeployment, request_model: str, responses_request: Mapping[str, object]
+) -> ChatCountBridgeError | None:
+    missing_role: Final = _missing_role_on_the_bridge(deployment, request_model, responses_request)
+    return (
+        None
+        if missing_role is None
+        else ChatCountBridgeError(message=str(missing_role.message), param=missing_role.param)
+    )
+
+
+def background_responses_input_error(
+    responses_request: Mapping[str, object],
+) -> MissingResponsesMessageRoleError | None:
+    """The 400 every deployment of the model would answer, which a mixed group leaves to the pick."""
+    request_model: Final = str(responses_request.get("model") or "")
+    named: Final = None if llm_router is None else llm_router.registry().deployments(request_model, source="named")
+    refusals: Final = tuple(
+        _missing_role_on_the_bridge(
+            _TOKEN_COUNT_DEPLOYMENT.validate_python(deployment), request_model, responses_request
+        )
+        for deployment in named or (_TokenCountDeployment(),)
+    )
+    return refusals[0] if refusals and all(refusal is not None for refusal in refusals) else None
 
 
 def _xai_tool_choice_off_xai(

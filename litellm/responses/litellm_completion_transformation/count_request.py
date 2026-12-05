@@ -16,7 +16,6 @@ from litellm.llms.base_llm.files.batch_records import responses_batch_body_to_ch
 from litellm.responses.additional_tools import with_additional_tools_hoisted
 from litellm.responses.file_search.emulated_handler import replace_file_search_tools
 from litellm.responses.litellm_completion_transformation.compaction_items import holds_compaction_summary
-from litellm.responses.litellm_completion_transformation.missing_role import missing_message_role
 from litellm.responses.litellm_completion_transformation.transformation import (
     ChatCompletionSession,
     LiteLLMCompletionResponsesConfig,
@@ -194,30 +193,6 @@ def _fields_outside_responses_api(responses_request: Mapping[str, object]) -> Ma
     return {key: value for key, value in responses_request.items() if key not in responses_request_keys()}
 
 
-def _bridged_to_chat(model: str, custom_llm_provider: str, api_base: str | None) -> bool:
-    return (
-        ProviderConfigManager.get_provider_responses_api_config(
-            provider=custom_llm_provider, model=model, api_base=api_base
-        )
-        is None
-    )
-
-
-def bridged_input_error(
-    model: str, custom_llm_provider: str | None, api_base: str | None, responses_input: object
-) -> ChatCountBridgeError | None:
-    missing_role: Final = (
-        missing_message_role(responses_input, model, custom_llm_provider)
-        if custom_llm_provider is not None and _bridged_to_chat(model, custom_llm_provider, api_base)
-        else None
-    )
-    return (
-        None
-        if missing_role is None
-        else ChatCountBridgeError(message=str(missing_role.message), param=missing_role.param)
-    )
-
-
 async def chat_count_request(
     model: str,
     custom_llm_provider: str | None,
@@ -231,7 +206,12 @@ async def chat_count_request(
 ) -> ChatCountRequest | ChatCountBridgeError | None:
     """The chat request Responses inference sends a provider with no native Responses API, or None
     when inference sends this provider the Responses body itself."""
-    if custom_llm_provider is None or not _bridged_to_chat(model, custom_llm_provider, api_base):
+    if custom_llm_provider is None or (
+        ProviderConfigManager.get_provider_responses_api_config(
+            provider=custom_llm_provider, model=model, api_base=api_base
+        )
+        is not None
+    ):
         return None
     try:
         hoisted_request: Final = with_additional_tools_hoisted(
