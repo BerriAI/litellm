@@ -21,6 +21,7 @@ export function McpRateLimitEditor({ id, value = [], onChange, onBlur, teamId, u
   const { data: servers = [], isLoading, isError, refetch } = useMCPServers(teamId, userId);
   const options = mcpRateLimitOptions(servers);
   const used = new Set(value.map(({ server }) => server));
+  const showNoServers = !isLoading && !isError && options.length === 0;
   const update = (rowId: string, patch: Partial<McpRateLimitRow>) =>
     onChange(value.map((row) => (row.id === rowId ? { ...row, ...patch } : row)));
 
@@ -82,9 +83,7 @@ export function McpRateLimitEditor({ id, value = [], onChange, onBlur, teamId, u
         <Plus className="size-3" />
         {t("mcpRateLimits.add")}
       </Button>
-      {!isLoading && !isError && options.length === 0 && (
-        <p className="text-xs text-muted-foreground">{t("mcpRateLimits.noServers")}</p>
-      )}
+      {showNoServers && <p className="text-xs text-muted-foreground">{t("mcpRateLimits.noServers")}</p>}
     </div>
   );
 }

@@ -111,9 +111,7 @@ export const keyRateLimits = (key: RateLimitSource): KeyRateLimits => {
 
 export const hasRateLimits = (limits: KeyRateLimits): boolean =>
   [limits.rpm, limits.tpm, limits.tpd, limits.parallel].some((limit) => limit !== null) ||
-  limits.perModel.length > 0 ||
-  limits.perTag.length > 0 ||
-  limits.perMcp.length > 0;
+  [limits.perModel, limits.perTag, limits.perMcp].some((rows) => rows.length > 0);
 
 const mcpGrant = (permission: ObjectPermission | null | undefined): McpGrant => {
   const servers = stringList(permission?.mcp_servers);

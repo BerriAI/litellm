@@ -6,10 +6,11 @@ export const mcpRateLimitRowsSchema = z
   .array(z.object({ id: z.string(), server: z.string().nullable(), rpm: z.number().nullable() }))
   .refine(
     (rows) =>
-      rows.every(
-        ({ server, rpm }) =>
-          server !== null && server.trim().length > 0 && rpm !== null && Number.isSafeInteger(rpm) && rpm >= 0,
-      ) && new Set(rows.map(({ server }) => server)).size === rows.length,
+      rows.every(({ server, rpm }) => {
+        const hasServer = server !== null && server.trim().length > 0;
+        const hasValidRpm = rpm !== null && Number.isSafeInteger(rpm) && rpm >= 0;
+        return hasServer && hasValidRpm;
+      }) && new Set(rows.map(({ server }) => server)).size === rows.length,
     { error: () => i18n.t("mcpRateLimits.invalid") },
   );
 

@@ -3402,7 +3402,12 @@ describe("KeyEditView", () => {
     ) =>
       renderWithProviders(
         <KeyEditView
-          keyData={{ ...MOCK_KEY_DATA, team_id: "team-1", user_id: "member-user" }}
+          keyData={{
+            ...MOCK_KEY_DATA,
+            team_id: "team-1",
+            user_id: "member-user",
+            metadata: { ...MOCK_KEY_DATA.metadata, mcp_rpm_limit: { "docs-api": 10 } },
+          }}
           teams={[
             {
               team_id: "team-1",
@@ -3416,6 +3421,7 @@ describe("KeyEditView", () => {
           accessToken="test-token"
           userID="team-admin-user"
           userRole="Internal User"
+          editingMemberKeyAsTeamAdmin
         />,
       );
 
@@ -3442,6 +3448,8 @@ describe("KeyEditView", () => {
       fireEvent.change(await screen.findByRole("spinbutton", { name: "Max Budget (USD)" }), {
         target: { value: "25" },
       });
+      expect(screen.queryByRole("button", { name: "Add MCP server limit" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("spinbutton", { name: "RPM for MCP limit 1" })).not.toBeInTheDocument();
 
       expect(await firstSavePayload(onSubmit)).toEqual({
         kind: "ok",

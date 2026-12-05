@@ -631,16 +631,18 @@ function KeyEditSession({
             />
           </Field>
 
-          <FormField
-            control={form.control}
-            name="mcp_rate_limits"
-            label={t("mcpRateLimits.label")}
-            description={t("mcpRateLimits.keyHint")}
-          >
-            {({ ref: _ref, ...field }) => (
-              <McpRateLimitEditor {...field} teamId={mcpScope.teamId} userId={mcpScope.userId} />
-            )}
-          </FormField>
+          {!editingMemberKeyAsTeamAdmin && (
+            <FormField
+              control={form.control}
+              name="mcp_rate_limits"
+              label={t("mcpRateLimits.label")}
+              description={t("mcpRateLimits.keyHint")}
+            >
+              {({ ref: _ref, ...field }) => (
+                <McpRateLimitEditor {...field} teamId={mcpScope.teamId} userId={mcpScope.userId} />
+              )}
+            </FormField>
+          )}
 
           <FormField
             control={form.control}
