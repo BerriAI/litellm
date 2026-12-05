@@ -4810,7 +4810,11 @@ class ProxyLogging:
 
         ### ALERTING ###
         await self.update_request_status(litellm_call_id=request_data.get("litellm_call_id", ""), status="fail")
-        if AlertType.llm_exceptions in self.alert_types and not _is_client_error_exception(original_exception):
+        if (
+            AlertType.llm_exceptions in self.alert_types
+            and not _is_client_error_exception(original_exception)
+            and not self.slack_alerting_instance.should_suppress_llm_exception(original_exception)
+        ):
             """
             Just alert on LLM API exceptions. Do not alert on user errors
 

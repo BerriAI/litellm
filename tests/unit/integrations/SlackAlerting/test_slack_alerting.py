@@ -15,7 +15,7 @@ import pytest
 import pytest_asyncio
 from time_machine import travel
 from openai import APIError
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
@@ -36,6 +36,71 @@ from litellm.proxy._types import WebhookEvent
 from litellm.integrations.lens.proxy.model_gateway import key_request
 from litellm.types.integrations.slack_alerting import VirtualKeyEvent
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
+
+
+@pytest.mark.parametrize(
+    ("exception_type", "message", "provider", "model", "suppressed"),
+    (
+        ("InternalServerError", "temporarily overloaded", "test-provider", "test-model", True),
+        ("RateLimitError", "temporarily overloaded", "test-provider", "test-model", False),
+        ("InternalServerError", "another failure", "test-provider", "test-model", False),
+        ("InternalServerError", "Temporarily overloaded", "test-provider", "test-model", False),
+        ("InternalServerError", "temporarily overloaded", "another-provider", "test-model", False),
+        ("InternalServerError", "temporarily overloaded", "test-provider", "another-model", False),
+    ),
+)
+def test_exception_exclusions_require_every_field(
+    exception_type: str, message: str, provider: str, model: str, suppressed: bool
+) -> None:
+    alerts: Final = SlackAlerting(
+        alert_type_config={
+            "llm_exceptions": {
+                "exclude": [
+                    {"exception_type": "InternalServerError", "message_contains": "not present"},
+                    {
+                        "exception_type": exception_type,
+                        "message_contains": "temporarily overloaded",
+                        "provider": "test-provider",
+                        "model": "test-model",
+                    },
+                ]
+            }
+        }
+    )
+    error: Final = litellm.InternalServerError(message, provider, model)
+    assert alerts.should_suppress_llm_exception(error) is suppressed
+    assert alerts.should_suppress_llm_exception(Exception(message)) is False
+
+
+@pytest.mark.parametrize(
+    "rule",
+    (
+        {},
+        {"exception_type": "InternalServerError"},
+        {"exception_type": "InternalServerError", "message_contains": ""},
+        {"exception_type": "", "message_contains": "overloaded"},
+        {"exception_type": "InternalServerError", "message_contains": "overloaded", "provider": ""},
+        {"exception_type": "InternalServerError", "message_contains": "overloaded", "model": ""},
+        {"exception_type": "InternalServerError", "message_contains": "overloaded", "message_regex": ".*"},
+    ),
+)
+def test_exception_exclusions_reject_incomplete_or_misspelled_rules(rule: dict[str, str]) -> None:
+    with pytest.raises(ValidationError):
+        SlackAlerting(alert_type_config={"llm_exceptions": {"exclude": [rule]}})
+
+
+def test_exception_exclusions_default_to_disabled_and_can_be_cleared() -> None:
+    alerts: Final = SlackAlerting()
+    error: Final = litellm.InternalServerError("overloaded", "test-provider", "test-model")
+    assert alerts.should_suppress_llm_exception(error) is False
+    alerts.update_values(
+        alert_type_config={
+            "llm_exceptions": {"exclude": [{"exception_type": "InternalServerError", "message_contains": "overloaded"}]}
+        }
+    )
+    assert alerts.should_suppress_llm_exception(error) is True
+    alerts.update_values(alert_type_config={"llm_exceptions": {"exclude": []}})
+    assert alerts.should_suppress_llm_exception(error) is False
 
 
 class _BudgetIO:

@@ -21,6 +21,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy._types import ProxyErrorTypes, UserAPIKeyAuth
 from litellm.proxy.utils import REJECTED_BEFORE_REQUEST_SETUP, REJECTED_BEFORE_REQUEST_SETUP_KEY, ProxyLogging
 from litellm.types.utils import CachingDetails
+from litellm.types.integrations.slack_alerting import AlertType
 
 
 @pytest.fixture(autouse=True)
@@ -28,6 +29,75 @@ def _clear_caps_cache():
     ProxyLogging._callback_capabilities_cache.clear()
     yield
     ProxyLogging._callback_capabilities_cache.clear()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("digest", (False, True))
+@pytest.mark.parametrize("exclude", (False, True))
+async def test_exception_exclusions_keep_unrelated_failures(
+    proxy_logging: ProxyLogging, monkeypatch: pytest.MonkeyPatch, digest: bool, exclude: bool
+) -> None:
+    class FailureObserver(CustomLogger):
+        def __init__(self) -> None:
+            self.errors: Final[asyncio.Queue[Exception]] = asyncio.Queue()
+
+        async def async_post_call_failure_hook(
+            self,
+            request_data: dict[str, object],
+            original_exception: Exception,
+            user_api_key_dict: UserAPIKeyAuth,
+            traceback_str: str | None = None,
+        ) -> None:
+            self.errors.put_nowait(original_exception)
+
+    observer: Final = FailureObserver()
+    monkeypatch.setattr(litellm, "callbacks", [observer])
+    monkeypatch.setenv("SLACK_WEBHOOK_URL", "https://alerts.example.test/webhook")
+    proxy_logging.update_values(
+        alerting=["slack"],
+        alert_types=[AlertType.llm_exceptions, AlertType.outage_alerts],
+        alert_type_config={
+            "llm_exceptions": {
+                "digest": digest,
+                "exclude": (
+                    [{"exception_type": "InternalServerError", "message_contains": "temporarily overloaded"}]
+                    if exclude
+                    else []
+                ),
+            }
+        },
+    )
+    alerts: Final = proxy_logging.slack_alerting_instance
+    alerts.periodic_started = True
+    pending_before: Final = asyncio.all_tasks()
+    for message in ("temporarily overloaded", "unrelated failure", "temporarily overloaded"):
+        error: Final = litellm.InternalServerError(message, "test-provider", "test-model")
+        result: Final = await proxy_logging.post_call_failure_hook(
+            request_data={"model": "test-model"},
+            original_exception=error,
+            user_api_key_dict=UserAPIKeyAuth(),
+        )
+        assert result is None
+        assert observer.errors.get_nowait() is error
+    await asyncio.gather(*(asyncio.all_tasks() - pending_before))
+    expected_count: Final = 1 if exclude else 3
+    if digest:
+        bucket: Final = next(iter(alerts.digest_buckets.values()))
+        assert len(alerts.digest_buckets) == 1
+        assert bucket["count"] == expected_count
+        assert ("unrelated failure" if exclude else "temporarily overloaded") in bucket["first_message"]
+        assert alerts.log_queue == []
+    else:
+        assert len(alerts.log_queue) == expected_count
+        assert alerts.digest_buckets == {}
+        assert any("unrelated failure" in str(item["payload"]) for item in alerts.log_queue)
+    await alerts.send_alert(
+        message="temporarily overloaded",
+        level="High",
+        alert_type=AlertType.outage_alerts,
+        alerting_metadata={},
+    )
+    assert alerts.log_queue[-1]["alert_type"] == AlertType.outage_alerts
 
 
 def _reply_block(*, log_as_failure: bool) -> ModifyResponseException:

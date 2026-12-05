@@ -654,6 +654,28 @@ Provider API keys live in Secret Manager; reference resource IDs (e.g. `projects
 
 The Terraform modules live at [`litellm/deploy/terraform/litellm/aws/`](./litellm/deploy/terraform/litellm/aws/) and [`litellm/deploy/terraform/litellm/gcp/`](./litellm/deploy/terraform/litellm/gcp/) in this repo; the registry entries are read-only mirrors updated on each release.
 
+### Filter LLM exception alerts
+
+To suppress a known error notification, add an exclusion under `general_settings.alert_type_config.llm_exceptions` in your proxy configuration.
+
+```yaml
+general_settings:
+  alerting: [slack]
+  alert_types: [llm_exceptions, outage_alerts]
+  alert_type_config:
+    llm_exceptions:
+      digest: true
+      digest_interval: 3600
+      exclude:
+        - exception_type: InternalServerError
+          provider: chatgpt
+          message_contains: "Our servers are currently overloaded. Please try again later."
+```
+
+Each rule requires an exact exception class name and a nonempty, case-sensitive `message_contains` substring. Optional `provider` and `model` fields match the exception's provider and model exactly, rather than the gateway's public model alias. Every field in a rule must match. Any matching rule suppresses the notification before immediate delivery or digest aggregation, so excluded errors never increase a digest's count.
+
+The filter applies only to `llm_exceptions` notifications. Retries, client responses, failure callbacks, and other alert types keep their existing behavior. Omit `exclude` or set it to `[]` to keep all existing notifications. Regular expressions are not supported.
+
 ### Run in Developer Mode
 #### Services
 1. Setup .env file in root
