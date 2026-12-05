@@ -536,7 +536,8 @@ API_BASE_CHAT_PROVIDERS: Final = (
     "databricks", "databricks_agent", "datarobot", "deepinfra", "deepseek", "docker_model_runner", "edenai",
     "empiriolabs", "empower", "featherless_ai", "fireworks_ai", "friendliai", "galadriel", "gemini", "github",
     "groq", "helicone", "heroku", "hosted_vllm", "hostinger_router", "huawei_maas", "huggingface", "hyperbolic",
-    "inception", "inferenceapis", "kyma", "lambda_ai", "langflow", "langgraph", "lemonade", "libertai", "litellm_proxy",
+    "inception", "inferenceapis", "inpherio", "kyma", "lambda_ai", "langflow", "langgraph", "lemonade", "libertai",
+    "litellm_proxy",
     "llamafile", "lm_studio", "lyceum", "maritalk", "meta", "meta_llama", "minimax", "mistral", "modelscope",
     "moonshot", "morph", "nadir", "nano-gpt", "nebius", "neosantara", "novita", "nscale", "nvidia_nim", "ollama",
     "ollama_chat", "oobabooga", "openai", "opencode_go", "openinfer", "openrouter", "ovhcloud", "parasail",
@@ -605,7 +606,8 @@ EMBEDDING_ROUTES: Final = MappingProxyType(
             provider: Route(f"{provider}/wire-model")
             for provider in (
                 "azure_ai", "cohere", "cohere_chat", "cometapi", "dashscope", "databricks", "edenai", "empiriolabs",
-                "fireworks_ai", "gemini", "hosted_vllm", "hostinger_router", "infinity", "jina_ai", "litellm_proxy",
+                "fireworks_ai", "gemini", "hosted_vllm", "hostinger_router", "infinity", "inpherio", "jina_ai",
+                "litellm_proxy",
                 "llamafile", "lm_studio", "lyceum", "mistral", "nebius", "nvidia_nim", "ollama", "oobabooga", "openai",
                 "openai_like", "openrouter", "ovhcloud", "perplexity", "qwen_ai_platform", "qwencloud", "sambanova",
                 "snowflake", "together_ai", "triton", "vercel_ai_gateway", "volcengine", "voyage", "wandb",
