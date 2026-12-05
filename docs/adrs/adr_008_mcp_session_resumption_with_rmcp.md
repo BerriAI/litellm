@@ -1,6 +1,6 @@
 # ADR 008: MCP session resumption uses rmcp 3.8.0's session and event stores, behind a gateway-owned `SessionManager` wrapper
 
-Status: Accepted (P7 closeout update below; two verification items remain open and are named there)
+Status: Accepted (P7 closeout update below; two verification items remain open and are named there; the 2026-12-05 update at the end closes one of them)
 
 ## Context
 
@@ -205,3 +205,7 @@ The in-process form of tests 2 and 3 cannot show real process death or a real SI
 ### rmcp pin
 
 `rmcp = "=3.8.0"` as recorded here. Features in use (decision D8): `server`, `client`, `transport-streamable-http-server`, `transport-streamable-http-client`, `elicitation`. `auth`, `reqwest`, `transport-streamable-http-client-reqwest` and `transport-child-process` are off. The upstream HTTP side goes through our own `StreamableHttpClient` implementation on `infra-http`. The three source behaviors this ADR depends on (`resume` ignoring the session id, `{sid}:common` stream ids, `close_session` not deleting the store entry) were re-read against rmcp 3.8.0 at the P7 entry check (plan "P7 入口核对总结"), by ADR text only, not line by line; every rmcp upgrade re-checks them.
+
+## Update (2026-12-05, docs closeout)
+
+The multi-process kill and drain tests (2 and 3) are merged and run on main: `infra_mcp::fault_injection::sigkill_owner_then_resume_elsewhere`, `infra_mcp::fault_injection::sigterm_drain_writes_retry_and_replays` and `infra_mcp::fault_injection::sigkill_with_a_priced_call_in_flight_settles_once`. The "unmerged branch" wording above is superseded. The one open item is the Redis Cluster half of test 1: `infra_mcp::fault_injection::adr008_s1_to_s8_on_redis_cluster` returns early when no cluster is configured, so it is recorded as live debt and the decision is reopened if it fails there.
