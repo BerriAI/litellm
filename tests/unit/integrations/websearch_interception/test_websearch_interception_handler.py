@@ -1063,7 +1063,7 @@ async def test_messages_web_search_honors_the_native_tool_domain_filter(
     domain_field: str,
     expected_urls: list[str],
     expected_provider_filter: list[str] | None,
-):
+) -> None:
     from litellm.llms.anthropic.pass_through.messages.handler import anthropic_messages
 
     import litellm
@@ -1144,7 +1144,7 @@ async def test_messages_web_search_domain_path_rules_match_whole_path_segments(
     domain_field: str,
     rule: str,
     expected_urls: list[str],
-):
+) -> None:
     from litellm.llms.anthropic.pass_through.messages.handler import anthropic_messages
 
     import litellm
@@ -1189,17 +1189,17 @@ async def test_router_chat_completion_web_search_honors_the_native_tool_domain_f
     domain_field: str,
     expected_urls: list[str],
     expected_provider_filter: list[str] | None,
-):
+) -> None:
     import litellm
     from litellm import Router
     from litellm.integrations.custom_logger import CustomLogger
     from litellm.llms.base_llm.search.transformation import SearchResult
     from litellm.proxy import proxy_server
 
-    sent_messages: list[list[dict]] = []
+    sent_messages: Final[list[list[dict[str, object]]]] = []
 
     class _SentMessages(CustomLogger):
-        def log_pre_api_call(self, model, messages, kwargs):
+        def log_pre_api_call(self, model: str, messages: list[dict[str, object]], kwargs: dict[str, object]) -> None:
             sent_messages.append(messages)
 
     domain: Final = {"allowed_domains": "example.org", "blocked_domains": "example.net"}[domain_field]
@@ -1249,8 +1249,8 @@ _PROVIDER_DOMAIN_FIELDS: Final = (
 def _sent_domain_fields(request: httpx.Request) -> dict[str, object]:
     import json
 
-    sent: object = dict(request.url.params) if request.method == "GET" else json.loads(request.content)
-    task: object = sent[0] if isinstance(sent, list) else sent
+    sent: Final[object] = dict(request.url.params) if request.method == "GET" else json.loads(request.content)
+    task: Final[object] = sent[0] if isinstance(sent, list) else sent
     assert isinstance(task, dict)
     return {field: task[field] for field in _PROVIDER_DOMAIN_FIELDS if field in task}
 
@@ -1326,7 +1326,7 @@ async def test_messages_web_search_forwards_allowed_domains_only_where_the_provi
     search_tool_params: dict[str, object],
     allowed_domains: list[str],
     expected_sent: dict[str, object],
-):
+) -> None:
     import httpx
     import respx
     from litellm.llms.anthropic.pass_through.messages.handler import anthropic_messages
