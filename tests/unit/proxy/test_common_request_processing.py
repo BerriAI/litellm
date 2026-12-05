@@ -15641,6 +15641,79 @@ class TestPostCallMaskedOutputReachesDeferredLogging:
         assert recorded_at_enqueue[SERVED_OUTPUT_TEXTS_KEY] == ("Card: <CREDIT_CARD>",)
 
 
+class _BlocksTheSecondChunk(CustomLogger):
+    async def async_post_call_streaming_iterator_hook(
+        self, user_api_key_dict: ProxyUserAPIKeyAuth, response: AsyncIterable[object], request_data: dict[str, object]
+    ) -> AsyncGenerator[object, None]:
+        chunks: Final = aiter(response)
+        yield await anext(chunks)
+        await anext(chunks)
+        raise HTTPException(status_code=400, detail="blocked")
+
+
+def _text_completion_events(*texts: str) -> str:
+    events: Final = tuple(
+        json.dumps(
+            {
+                "id": "cmpl-chat-to-text",
+                "object": "text_completion",
+                "created": 1677652288,
+                "model": "gpt-3.5-turbo-instruct",
+                "choices": [{"text": text, "index": 0, "logprobs": None, "finish_reason": None}],
+            }
+        )
+        for text in texts
+    )
+    return "".join(f"data: {event}\n\n" for event in events) + "data: [DONE]\n\n"
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_chat_stream_to_a_text_completion_model_blocked_mid_stream_bills_what_streamed(monkeypatch):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [_BlocksTheSecondChunk()])
+    respx.post("https://api.openai.com/v1/completions").mock(
+        return_value=httpx.Response(
+            200,
+            text=_text_completion_events("The lighthouse keeper", " lights the lamp", " at dusk."),
+            headers={"content-type": "text/event-stream"},
+        )
+    )
+    messages: Final = [{"role": "user", "content": "Tell me about the lighthouse keeper"}]
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="gpt-3.5-turbo-instruct",
+        messages=messages,
+        stream=True,
+        call_type="acompletion",
+        start_time=datetime.datetime.now(),
+        litellm_call_id="chat-to-text-block",
+        function_id="chat-to-text-block",
+    )
+    stream: Final = await litellm.acompletion(
+        model="text-completion-openai/gpt-3.5-turbo-instruct",
+        messages=messages,
+        stream=True,
+        api_key="sk-test",
+        litellm_logging_obj=logging_obj,
+    )
+    user_api_key_dict: Final = ProxyUserAPIKeyAuth(api_key="sk-test")
+    ProxyBaseLLMRequestProcessing(data={})._arm_deferred_stream_dispatch(
+        stream, "acompletion", user_api_key_dict, logging_obj
+    )
+
+    with pytest.raises(HTTPException):
+        async for _ in ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_iterator_hook(
+            response=stream,
+            user_api_key_dict=user_api_key_dict,
+            request_data={"metadata": {}, "litellm_logging_obj": logging_obj},
+        ):
+            pass
+
+    usage: Final = logging_obj.model_call_details["combined_usage_object"]
+    assert (usage.prompt_tokens > 0, usage.completion_tokens > 0) == (True, True)
+    assert logging_obj.model_call_details["response_cost"] > 0
+
+
 class TestStreamingResponseHeadersFollowFallback:
     """LIT-6767: the streaming branch has to publish the deployment that served the stream."""
 

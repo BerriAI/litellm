@@ -153,6 +153,7 @@ from litellm.litellm_core_utils.streaming_handler import (
 from litellm.litellm_core_utils.token_counter import offload_token_count
 from litellm.litellm_core_utils.tool_fields import DropPolicy, MalformedField, drop_policy, resolve_tool_fields
 from litellm.llms.a2a.common_utils import extract_text_from_a2a_response
+from litellm.llms.openai.completion.handler import OpenAITextCompletionStream
 from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
 from litellm.proxy._types import LiteLLMRoutes, LitellmUserRoles, ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.anthropic_endpoints.answered_status import is_provider_overload, with_openai_overload_status
@@ -5480,8 +5481,8 @@ class ProxyBaseLLMRequestProcessing:
         guardrail_information.
 
         Two closure shapes, matching who owns logging for the stream:
-        - CustomStreamWrapper (chat completions) stores
-          (assembled_response, cache_hit); the closure also runs
+        - CustomStreamWrapper (chat completions), or the text-completion relay
+          serving one, stores (assembled_response, cache_hit); the closure also runs
           non-apply_guardrail post-call hooks via
           _run_deferred_stream_guardrails.
         - Every other anthropic_messages/aresponses/atext_completion stream
@@ -5507,7 +5508,7 @@ class ProxyBaseLLMRequestProcessing:
 
         unwrapped: Final = response.inner if isinstance(response, HiddenParamsAsyncIteratorWrapper) else response
 
-        if isinstance(unwrapped, CustomStreamWrapper):
+        if isinstance(unwrapped, (CustomStreamWrapper, OpenAITextCompletionStream)):
             # Intentionally a live reference (not a copy) — mirrors
             # ProxyLogging.post_call_success_hook which also mutates
             # data["guardrail_to_apply"] during iteration.
