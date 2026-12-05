@@ -1,6 +1,6 @@
 # Replay recording schedule
 
-This page holds the scheduling formula and the check command. It holds no calendar dates. The parity freeze date and the target cut-over date have not been given (plan decision OD-7, user question U7), so no window is planned and none is invented here. When both dates exist, the formulas below are evaluated once and the result is added to this page as a dated table.
+This page holds the scheduling formula, the check command and, below, the dated table. The parity freeze date and the target cut-over date were given by user ruling 58 (2026-12-05: `D_freeze` 2026-12-31, `D_cut` 2027-01-29), and the two duration estimates by user ruling 66 (2026-12-05: `T_review` 5 days, `T_live` 7 days); this settles plan decision OD-7 and user question U7. The formulas below are evaluated once in the section "Dated schedule".
 
 ## Inputs
 
@@ -25,6 +25,20 @@ The recording period is feasible only if `D_freeze + T_record + 72 hours + T_rev
 The Keycloak and Ollama backfill must start no later than `D_cut - T_live`, and it must finish before the strict release run starts.
 
 The nightly canary keeps live cases fresh for 72 hours, and the asynchronous families for 7 days (plan decision D12). The last canary run that counts for the cut-over must start no earlier than 72 hours before the strict release run, or 7 days for the asynchronous families.
+
+## Dated schedule
+
+**[用户裁定 2026-12-05：T_review 5 天，T_live 7 天]**, with user ruling 58 (`D_freeze` 2026-12-31, `D_cut` 2027-01-29). All times are UTC. Each date means 00:00 UTC of that day, so `D_cut` is 2027-01-29T00:00Z.
+
+| Rule | Formula | Evaluated |
+|---|---|---|
+| Earliest batch start | `t0 >= max(D_freeze, D_cut - 90 days)` | `D_cut - 90 days` = 2026-10-31, so `t0 >= max(2026-12-31, 2026-10-31)` = **2026-12-31T00:00Z** |
+| Latest batch end | `t1 <= D_cut - 72 hours - T_review` | 2027-01-29 - 3 days - 5 days = **2027-01-21T00:00Z** |
+| Feasibility | `D_freeze + T_record + 72 hours + T_review <= D_cut` | `D_cut - D_freeze` = 29 days, so `T_record <= 29 - 3 - 5` = **21 days** for the longest chain of batches on one credential |
+| Keycloak and Ollama backfill (task 40b) | start no later than `D_cut - T_live`, finish before the strict release run starts | 2027-01-29 - 7 days = start no later than **2027-01-22T00:00Z** |
+| Last counting canary run | start no earlier than 72 hours before the strict release run (7 days for the asynchronous families, plan decision D12) | relative to the strict run start `S`: canary start `>= S - 72 hours`, or `>= S - 7 days` for the asynchronous families; `S` itself is not fixed by the rulings and must leave the run finished before `D_cut` |
+
+The 10 minute quiet margins sit inside these bounds: a batch with `t1` at the latest end occupies its credential until 2027-01-21T00:10Z, and its provider export is read no earlier than 2027-01-24T00:00Z.
 
 ## Checks
 

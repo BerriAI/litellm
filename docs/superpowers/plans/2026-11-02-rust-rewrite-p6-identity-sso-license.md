@@ -1,5 +1,7 @@
 # P6 身份、SSO、SCIM 与授权机制 Implementation Plan
 
+> **收尾勾选（2026-12-05，docs-closeout）**：按审计 `audit-final-2026-12-05.md` §F 判为 DONE 的任务，其步骤复选框已全部勾选；PARTIAL、NOT DONE、WAIVED、BLOCKED 的任务保持未勾选。勾选只表示代码与本机用例已交付，live 验收欠账不由勾选表示，见 `docs/superpowers/live-acceptance-register.md`。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** 管理面登录与身份全链路（本地账户、OIDC、SAML、会话与 CSRF、JIT 与角色映射、域名认领、邀请领取、SCIM v2、JWT/JWT→key/OAuth2 introspection/可信头/认证 webhook、IP 白名单与可信代理），以及离线授权（Ed25519 签名的授权文件与吊销列表、`FeatureId` 注册表与门控、limits、时钟高水位与授权状态机写库），在 §8.12 启动顺序中插入 `license_evaluation`；A.2 SSO/SCIM/登录/会话/JWT 映射、Onboarding/邀请、`/health/license` 与 A.3.7、A.3.12 门控部分在真实 PG、Redis 与真实 IdP（Keycloak）上验收。
@@ -304,11 +306,11 @@ live 项（Okta、Entra、DNS、PKCS#11、HIBP、生产公钥）不阻塞任何�
 - Consumes: 路线图 P6 入口（P2 退出；R2、R5 完成）；adr_009 第 4 项"P6 开始时重跑评估"；P2 计划 Task 25 的退出记录。
 - Produces: 入口结论（通过 / 带条件通过 / 阻塞），供控制方决定是否开工。
 
-- [ ] **Step 1: P2 核心退出核对**：读 P2 计划"执行期裁定"与 Task 25 记录，确认核心退出成立（全量测试通过、G3 事务级正式测量状态）。G3 正式测量仍未在 adr_007 环境完成时，记 `E-T0-1`：P6 入口按用户 2026-11-02 对 P2 后续任务的临时解除处理（与 track A 的 P3 同一前提），并向用户报告该前提。
-- [ ] **Step 2: R2、R5 核对**：确认设计 §8.17.4 表 B 已含 P0-R 裁定第 12、13、18、19 条的归类（liteadmin 不移植、`enterprise_custom_auth` 并入 `custom_auth_webhook`、定时 key 轮换归核心、`console_admin_assistant`）；确认 `docs/adrs/adr_034_saml_pure_rust_xml_signature.md` 状态为 Accepted、`docs/adrs/adr_009_saml_library_choice.md` 状态为 Superseded by ADR 034（Task 0 已按当时的 adr_009 执行，E-T21-0 之后以 adr_034 为准）。
-- [ ] **Step 3: 重跑 adr_009 评估**（已于 2026-11-02 按当时的 samael 路线执行，E-T0-2；E-T21-0 之后 samael 路线被 adr_034 取代，本步不再重复，adr_034 的入口条件在 Task 21 核对）（只读公开信息，不读 `enterprise/`）：crates.io 上 `samael` 的最新版本与发布时间；RustSec 与 GitHub 公告；issue #82（xmlsec 1.2.3x）、#90（AES-192/256）的状态；0.0.22 源码中 libxml2 解析是否禁用 DTD/外部实体；0.0.22 源码中 NotBefore/NotOnOrAfter/IssueInstant 是否以墙钟校验、能否配置为更宽或关闭（R-12，结论决定 Task 21 包装层的时间判定方式）。结论写入 `E-T0-2`；出现 adr_009 第 3 项触发条件 → 阻塞 Task 21 并报告用户。
-- [ ] **Step 4: 本机服务核对**（原系统库核对 `pkg-config`/`xmlsec1` 已由 E-T21-0 取消，adr_034 之后 SAML 路径无系统库依赖）：`LITELLM_TEST_KEYCLOAK_URL` 可达（`GET <url>/realms/master/.well-known/openid-configuration` 返回 200）。缺失项逐条写入 `E-T0-3`，作为"需用户动作"立即报告（R-17：Keycloak 26.x + JDK 21 是核心依赖，系统库安装改动本机环境，二者都不属于"G3/live 未决可继续"的常设授权；控制方已于 2026-11-02 告知用户）。不阻塞两者都不需要的任务（0、2–19、22、24–27，见"用户依赖与受阻任务"表）；Step 4 本身不阻塞 Task 0 完成。
-- [ ] **Step 5: Commit**：`docs(plan): record p6 entry checks`。
+- [x] **Step 1: P2 核心退出核对**：读 P2 计划"执行期裁定"与 Task 25 记录，确认核心退出成立（全量测试通过、G3 事务级正式测量状态）。G3 正式测量仍未在 adr_007 环境完成时，记 `E-T0-1`：P6 入口按用户 2026-11-02 对 P2 后续任务的临时解除处理（与 track A 的 P3 同一前提），并向用户报告该前提。
+- [x] **Step 2: R2、R5 核对**：确认设计 §8.17.4 表 B 已含 P0-R 裁定第 12、13、18、19 条的归类（liteadmin 不移植、`enterprise_custom_auth` 并入 `custom_auth_webhook`、定时 key 轮换归核心、`console_admin_assistant`）；确认 `docs/adrs/adr_034_saml_pure_rust_xml_signature.md` 状态为 Accepted、`docs/adrs/adr_009_saml_library_choice.md` 状态为 Superseded by ADR 034（Task 0 已按当时的 adr_009 执行，E-T21-0 之后以 adr_034 为准）。
+- [x] **Step 3: 重跑 adr_009 评估**（已于 2026-11-02 按当时的 samael 路线执行，E-T0-2；E-T21-0 之后 samael 路线被 adr_034 取代，本步不再重复，adr_034 的入口条件在 Task 21 核对）（只读公开信息，不读 `enterprise/`）：crates.io 上 `samael` 的最新版本与发布时间；RustSec 与 GitHub 公告；issue #82（xmlsec 1.2.3x）、#90（AES-192/256）的状态；0.0.22 源码中 libxml2 解析是否禁用 DTD/外部实体；0.0.22 源码中 NotBefore/NotOnOrAfter/IssueInstant 是否以墙钟校验、能否配置为更宽或关闭（R-12，结论决定 Task 21 包装层的时间判定方式）。结论写入 `E-T0-2`；出现 adr_009 第 3 项触发条件 → 阻塞 Task 21 并报告用户。
+- [x] **Step 4: 本机服务核对**（原系统库核对 `pkg-config`/`xmlsec1` 已由 E-T21-0 取消，adr_034 之后 SAML 路径无系统库依赖）：`LITELLM_TEST_KEYCLOAK_URL` 可达（`GET <url>/realms/master/.well-known/openid-configuration` 返回 200）。缺失项逐条写入 `E-T0-3`，作为"需用户动作"立即报告（R-17：Keycloak 26.x + JDK 21 是核心依赖，系统库安装改动本机环境，二者都不属于"G3/live 未决可继续"的常设授权；控制方已于 2026-11-02 告知用户）。不阻塞两者都不需要的任务（0、2–19、22、24–27，见"用户依赖与受阻任务"表）；Step 4 本身不阻塞 Task 0 完成。
+- [x] **Step 5: Commit**：`docs(plan): record p6 entry checks`。
 
 ---
 
@@ -326,15 +328,15 @@ live 项（Okta、Entra、DNS、PKCS#11、HIBP、生产公钥）不阻塞任何�
   - `browser::Browser::new(allow: Vec<IpNet>) -> Browser`（cookie 罐 + 手动重定向，最多 10 跳）；`get(&mut self, url: &Url) -> Result<Page { status, location: Option<Url>, body: String }, _>`；`post_form(&mut self, url, fields: &[(&str, &str)])`；`keycloak_login(&mut self, page: &Page, username, password: &SecretValue) -> Result<Page, _>`（解析 `kc-form-login` 的 action 并提交）；`saml_post_form(page: &Page) -> Result<SamlPost { acs: Url, saml_response: String, relay_state: Option<String> }, _>`
   - `license_keys::TestKeys::load() -> TestKeys`（读 `fixtures/license/test_keys.toml`：`lic-test-a`、`lic-test-b`（license 用途）、`srl-test-a`（srl 用途）、`lic-test-revoked`，每个含 32 字节种子 hex、签发窗口）；`TestKeys::signing_key(&self, key_id: &str) -> ed25519_dalek::SigningKey`；Task 10 在本模块追加 `TestKeys::trusted(&self) -> litellm_infra_license::TrustedKeys` 与 `sign_envelope(format: &str, key_id: &str, payload: &[u8]) -> Vec<u8>`（基于 Task 3 的 `signing_input`），Task 11 追加 `TestSigner(SigningKey)` 对 `Ed25519Signer` 的实现
   - `webhook_peer::WebhookPeer::start(secret: SecretValue, script: PeerScript) -> WebhookPeer { url: Url, received: Arc<Mutex<Vec<ReceivedCall>>> }`（本机 axum 服务；校验 `X-LiteLLM-Signature` ±300 s；按 `PeerScript` 返回 allow/deny/延迟/错误签名/超时）
-- [ ] **Step 1: 写失败测试**（`suite/harness.rs`）：
+- [x] **Step 1: 写失败测试**（`suite/harness.rs`）：
   - `harness::keycloak_realm_is_created_and_deleted`：建 realm、oidc client、用户；`GET <issuer>/.well-known/openid-configuration` → 200；`realm.delete().await` 后同一 URL → 404。
   - `harness::browser_completes_keycloak_password_login`：以 `response_type=code` 访问 authorize，`keycloak_login` 后 `location` 指向 redirect_uri 且带 `code` 与原 `state`。
   - `harness::test_keys_sign_and_verify`：每个测试种子签 `b"litellm-rs-license/1\0" ‖ payload`，`ed25519_dalek::VerifyingKey::verify_strict` 通过；改 1 字节失败。
   - `harness::webhook_peer_checks_and_signs`：时间戳偏 301 s 的请求被拒（401）；正确请求得到带签名的响应且签名可验证。
-- [ ] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
-- [ ] **Step 3: 实现**支撑模块与 fixture（种子由 `SecretRng` 一次性生成后写入 fixture，提交正文注明"测试专用、非生产"）。
-- [ ] **Step 4: 绿（本任务唯一一次测试运行，R-10）**（无 Keycloak 时前两条记入 `skipped.tsv`，其余 passed）。
-- [ ] **Step 5: Commit**：`test(support): keycloak realms, browser flow, license test keys and webhook peer`。
+- [x] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
+- [x] **Step 3: 实现**支撑模块与 fixture（种子由 `SecretRng` 一次性生成后写入 fixture，提交正文注明"测试专用、非生产"）。
+- [x] **Step 4: 绿（本任务唯一一次测试运行，R-10）**（无 Keycloak 时前两条记入 `skipped.tsv`，其余 passed）。
+- [x] **Step 5: Commit**：`test(support): keycloak realms, browser flow, license test keys and webhook peer`。
 
 ---
 
@@ -352,17 +354,17 @@ live 项（Okta、Entra、DNS、PKCS#11、HIBP、生产公钥）不阻塞任何�
   - `license::gate::{LicenseEvaluation { pub state: LicenseState, pub features: FeatureSet, pub limits: Limits, pub effective_license: Option<LicenseId>, pub t_eval: Timestamp, pub expires_at: Option<Timestamp>, pub grace_until: Option<Timestamp>, pub over_limit_since: Option<Timestamp>, pub rollback_detected_at: Option<Timestamp> }, Entitlement { Entitled, Unlicensed { behavior: UnlicensedBehavior } }, entitled(eval: &LicenseEvaluation, f: FeatureId) -> Entitlement}`（`state.controlled_features_available() && features.contains(f) && requires(f) 也满足`）；`LicenseEvaluation::community(t_eval)`
   - `license::gate::{GatedConfig, WriteClass { Create, Expand, Neutral, Narrow, Disable, Delete }, classify_write(f: FeatureId, before: Option<&GatedConfig>, after: Option<&GatedConfig>) -> WriteClass}`；`GatedConfig { Cidrs(BTreeSet<IpNet>), Routes(BTreeSet<String>), Mounts(BTreeSet<String>), Destinations(BTreeSet<String>), Idp(IdpGate { enabled: bool, mappings: BTreeSet<String>, max_role_rank: u8 /*0 最高*/ }), Enabled(bool), Count(u64), DurationCap(Option<u64> /*秒，None = 不限*/), Opaque([u8; 32]) }`。规则：`(None, Some)` → Create；`(Some, None)` → Delete；集合型：after ⊋ before → Expand，after ⊊ before → Narrow，相等 → Neutral，不可比 → Expand；`Idp`：`enabled` 由 true→false 且其余不扩大 → Disable，新增 mapping 或 `max_role_rank` 变小（变高）→ Expand，只删除 mapping 或降低 max_role → Narrow；`Enabled(true→false)` → Disable、`false→true` → Expand；`Count` 增加 → Expand、减少 → Narrow；`DurationCap`：上限变大或变为 None → Expand；`Opaque` 不同 → Expand（无法判定按扩大，§8.17.5）；变体不一致 → Expand
   - `license::gate::write_allowed(entitlement: Entitlement, class: WriteClass) -> bool`（`Neutral|Narrow|Disable|Delete` 恒 true，L-4；`Create|Expand` 仅 `Entitled`）
-- [ ] **Step 1: 写失败测试**：
+- [x] **Step 1: 写失败测试**：
   - `license::feature_ids_match_design_table_c`：`FeatureId::ALL` 的 `id()` 集合与本任务列出的 42 个字符串逐一相等；`FromStr` 往返；未知 id → `Err`。
   - `license::behaviors_match_design_table_c`：block/deny/skip 三个集合分别等于本任务列出的成员（19/8/15）。
   - `license::entitled_requires_available_state_feature_and_dependency`：对 7 个 `LicenseState` × {含/不含 f} 判定；`jwt_key_mapping` 在只含它而不含 `jwt_auth` 时为 `Unlicensed { BlockRequest }`。
   - `license::classify_write_matrix_for_every_feature`（D24）：对 42 个特性各取一个代表 `GatedConfig`（同一测试内的表，例：`scoped_ip_allowlist` 用 `Cidrs`、`saml_sso` 用 `Idp`、`priority_reservation` 用 `Count`、`key_duration_policy` 用 `DurationCap`、`ui_customization` 用 `Opaque`），断言 Create/Expand/Narrow/Delete 四类各一次得到预期 `WriteClass`，并对每类断言 `write_allowed(Unlicensed{..}, class)` 与 L-4 一致。
   - `license::incomparable_or_unknown_changes_are_expand`：`Cidrs({10.0.0.0/8}) → Cidrs({192.168.0.0/16})` → Expand；`Opaque(a) → Opaque(b)` → Expand；变体不同 → Expand。
   - `license::idp_disable_and_mapping_changes`：enabled true→false → Disable；新增 mapping → Expand；max_role 由 member 升到 org_admin → Expand。
-- [ ] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
-- [ ] **Step 3: 实现**。
-- [ ] **Step 4: 绿（本任务唯一一次测试运行，R-10）** → passed。
-- [ ] **Step 5: Commit**：`feat(domain): feature id registry, entitlement and gated write classification`。
+- [x] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
+- [x] **Step 3: 实现**。
+- [x] **Step 4: 绿（本任务唯一一次测试运行，R-10）** → passed。
+- [x] **Step 5: Commit**：`feat(domain): feature id registry, entitlement and gated write classification`。
 
 ---
 
@@ -380,7 +382,7 @@ live 项（Okta、Entra、DNS、PKCS#11、HIBP、生产公钥）不阻塞任何�
   - `limits::{Limits { max_users, max_orgs, max_teams, max_idp_users: Option<u64> }, LimitCounter { Users, Orgs, Teams, IdpUsers, AutoRouter(String) } /* name(): "users"…"auto_router:<cap>" */, LimitPoint { ScimProvision, ScimReactivate, ScimBulk, ControlledJit, JwtUpsert, NewControlledLink, AdminCreateUser, InviteUser, PlatformOidcJit, CreateOrg, CreateTeamAdmin, CreateTeamScim, AutoRouterCreate { capability: String } }, counters_for(point: &LimitPoint) -> Vec<LimitCounter>, LimitOutcome { Allow, AllowOverLimit { counter: LimitCounter }, Reject { counter: LimitCounter } }, limit_outcome(point: &LimitPoint, after: &BTreeMap<LimitCounter, u64>, limits: Option<&Limits> /*None = community*/, auto_router_entitled: bool) -> LimitOutcome, over_limit(after_core: &BTreeMap<LimitCounter, u64>, limits: &Limits) -> bool}`：执行点表逐行照 §8.17.9（SCIM 三个点与受控 JIT、JWT upsert：`users`、`idp_users` 硬拒；新受控链接：`idp_users` 硬拒；管理创建/邀请/平台 OIDC JIT：`users` 越线 → `AllowOverLimit`；建组织 `orgs` 同；管理建 team `teams` 同、SCIM 建组 `teams` 硬拒；auto router 未授权时上限 1 硬拒、授权时不限）；community（`limits = None`）除 auto router 外一律 `Allow`
   - `select::{Candidate { parsed: ParsedLicense, signature_ok: bool } /* id() = parsed.license_id（E-T3-1：不再有独立 id 字段）*/, CandidateStatus { Effective, Superseded, PendingSrl, NotYetValid, InstallMismatch, Revoked, Invalid } /* 声明顺序即同 id 多候选时的状态优先序；Task 12/13 映射为字符串时必须显式 match，不得经判别值或 Ord */, Selection { effective: Option<ParsedLicense>, statuses: BTreeMap<LicenseId, CandidateStatus>, /* 私有 input */ }, select_effective(cands: &[Candidate], srl: Option<&ParsedSrl>, install_id: Uuid, t_eval: Timestamp) -> Selection /* 逐候选判定，不按 id 查表 */, license_input(sel: &Selection, over_limit_since: Option<Timestamp>) -> LicenseInput}`：生效 = 验签通过、未吊销、install_id 匹配或缺省、`srl.sequence ≥ min_srl_sequence`、`not_before ≤ t_eval` 中 `issued_at` 最新者，不合并 features；无生效者而存在 `PendingSrl`/`NotYetValid` → `LicenseInput::Present(srl_pending = true 或 not_before 未到)` 使状态为 `Pending`；全部被吊销或无效 → `Invalid(Revoked)`/`Absent`
   - `clock::{t_eval(pg_now: Timestamp, high_water: Timestamp) -> Timestamp /* max */, is_rollback(pg_now, high_water) -> bool /* pg_now < high_water - 10 min */, ROLLBACK_TOLERANCE: SignedDuration = 10 min, startup_high_water(stored: Timestamp, max_audit_at: Option<Timestamp>, max_spend_event_at: Option<Timestamp>) -> Timestamp}`
-- [ ] **Step 1: 写失败测试**：
+- [x] **Step 1: 写失败测试**：
   - `license::envelope_rejects_malformed_inputs`：缺字段、非 base64url、签名 63/65 字节、`format` 不是两个已知值之一。
   - `license::payload_validation_bounds`：跨度 400 天通过、400 天 + 1 s → `Window`；`grace_days = 30` 通过、31 → `GraceTooLong`；缺省 14；`crit = ["x"]` → `UnknownCritical("x")`；`features = ["scim","future_x"]` → features 含 scim 且 `unknown_features = ["future_x"]`；`["*"]` → 全部。
   - `license::signing_inputs_are_domain_separated`：`signing_input(LICENSE_FORMAT, p) != signing_input(SRL_FORMAT, p)`，前缀以单个 `0x00` 结尾。
@@ -388,10 +390,10 @@ live 项（Okta、Entra、DNS、PKCS#11、HIBP、生产公钥）不阻塞任何�
   - `license::selection_excludes_revoked_mismatched_and_pending`：吊销 → `Revoked`；install_id 不同 → `InstallMismatch`；`min_srl_sequence = 5` 而 SRL 为 4 → `PendingSrl` 且状态求值为 `Pending`；`not_before` 在 t_eval 后 1 s → `NotYetValid`、`Pending`。
   - `license::limit_points_follow_design_table`：每个 `LimitPoint` 在 `after = limit` 时 `Allow`、`limit + 1` 时按表为 `Reject` 或 `AllowOverLimit`；`limits = None` 时除 auto router 外 `Allow`；`AutoRouterCreate` 未授权且已有 1 → `Reject`。
   - `license::rollback_and_t_eval`：`pg_now = hw - 10 min` 不是回拨，`hw - 10 min - 1 s` 是；`t_eval` 取较大值；`startup_high_water` 取三者最大。
-- [ ] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
-- [ ] **Step 3: 实现**。
-- [ ] **Step 4: 绿（本任务唯一一次测试运行，R-10）** → passed。
-- [ ] **Step 5: Commit**：`feat(domain): license documents, effective selection, limits and clock rules`。
+- [x] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
+- [x] **Step 3: 实现**。
+- [x] **Step 4: 绿（本任务唯一一次测试运行，R-10）** → passed。
+- [x] **Step 5: Commit**：`feat(domain): license documents, effective selection, limits and clock rules`。
 
 ---
 
@@ -408,11 +410,11 @@ live 项（Okta、Entra、DNS、PKCS#11、HIBP、生产公钥）不阻塞任何�
   - `Action` 新增：`ApproveEmailDomain`、`ApproveScimGuard`、`MergeUsers`、`ConfirmPlatformRoleMapping`、`ReadEntitlements`
   - `Target` 新增字段 `provider_scope: Option<ProviderScope { Platform, Org(OrgId) }>`（`Default` 为 None；身份资源的 Target 由 DB 行构造，P10 carry (1)）
   - 判定（§8.21.12 表逐格）：平台级 provider 及其子资源（mappings、SCIM token、guard、jwt-key-mappings）只有 platform_admin 写、platform_viewer 读；组织级的由 platform_admin 或本组织 org_admin 写（`org_idp` 门控在 app 层，不在 authz）；`EmailDomains`：org_admin 发起（`Write`，本组织），`ApproveEmailDomain` 只 platform_admin；`UserIdentities`：platform_admin 全部、org_admin 本组织用户中由本组织 provider 链接的身份（Target.provider_scope = Org(本组织)）、member 只读自己的（Target.owner_user = 自己）；`MergeUsers`：platform_admin，或两个用户都在本组织且都无平台角色的 org_admin（后一条件由 app 以 DB 行构造两个 Target 并都通过时才允许）；`AuthSettings`：platform_admin 写、platform_viewer 读；`AuthPolicy`：platform_admin、本组织 org_admin 写；`Sessions`：platform_admin 全部、org_admin 本组织成员、本人；`Invitations`：platform_admin、本组织 org_admin、本团队 team_admin（§8.11.1）；`License`：platform_admin 写、platform_viewer 读；`ReadEntitlements`：任意有 admin scope 的 key 或任意会话；`DeploymentIdentity`：只 platform_admin（读亦然）；`ConfirmPlatformRoleMapping`：只 platform_admin；`ApproveScimGuard`：platform_admin（平台级 provider）或本组织 org_admin（本组织 provider）
-- [ ] **Step 1: 写失败测试**：`authz_identity::table_8_21_12_cell_by_cell`——以 §8.21.12 表（含本任务补充的授权资源）为数据，每格一个断言（角色 × 资源 × {Read, Write, 特权动作} × {平台级, 本组织, 他组织}），"—" 格为 Deny；`authz_identity::org_admin_cannot_touch_other_org_provider`；`authz_identity::viewer_never_reads_deployment_identity`；`authz_identity::entitlements_readable_by_any_admin_caller`（`Caller::Key` 带 `admin:read` 与 `Caller::Session` 均 Allow，仅 `inference` scope 的 key → `MissingKeyScope(AdminRead)`）。；`authz_identity::external_caller_needs_admin_scope_for_admin_actions`（R-7）：`Caller::External { scopes: {Inference}, .. }` 带 org_admin grants 调 `Write(IdentityProviders)` → `MissingKeyScope(AdminWrite)`；`scopes ⊇ {AdminWrite}` → 按 grants Allow；`Action::Inference` 对 `{Inference}` Allow。
-- [ ] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
-- [ ] **Step 3: 实现**（只加新匹配臂；不改既有资源的判定）。
-- [ ] **Step 4: 绿（本任务唯一一次测试运行，R-10）**（同时 `domain::authz` 既有用例仍 passed）。
-- [ ] **Step 5: Commit**：`feat(domain): rbac rules for identity, session and license resources`。
+- [x] **Step 1: 写失败测试**：`authz_identity::table_8_21_12_cell_by_cell`——以 §8.21.12 表（含本任务补充的授权资源）为数据，每格一个断言（角色 × 资源 × {Read, Write, 特权动作} × {平台级, 本组织, 他组织}），"—" 格为 Deny；`authz_identity::org_admin_cannot_touch_other_org_provider`；`authz_identity::viewer_never_reads_deployment_identity`；`authz_identity::entitlements_readable_by_any_admin_caller`（`Caller::Key` 带 `admin:read` 与 `Caller::Session` 均 Allow，仅 `inference` scope 的 key → `MissingKeyScope(AdminRead)`）。；`authz_identity::external_caller_needs_admin_scope_for_admin_actions`（R-7）：`Caller::External { scopes: {Inference}, .. }` 带 org_admin grants 调 `Write(IdentityProviders)` → `MissingKeyScope(AdminWrite)`；`scopes ⊇ {AdminWrite}` → 按 grants Allow；`Action::Inference` 对 `{Inference}` Allow。
+- [x] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
+- [x] **Step 3: 实现**（只加新匹配臂；不改既有资源的判定）。
+- [x] **Step 4: 绿（本任务唯一一次测试运行，R-10）**（同时 `domain::authz` 既有用例仍 passed）。
+- [x] **Step 5: Commit**：`feat(domain): rbac rules for identity, session and license resources`。
 
 ---
 
@@ -428,7 +430,7 @@ live 项（Okta、Entra、DNS、PKCS#11、HIBP、生产公钥）不阻塞任何�
   - `provider::{ProviderKind { Oidc, Saml, Scim, Jwt, Oauth2Introspection, Oauth2Proxy, CustomAuthWebhook, CustomSsoWebhook } /* persisted_names */, ProviderScope (re-export Task 4), allowed_scope(kind, scope) -> bool /* 组织级只允许 Oidc|Saml|Scim|Jwt */, required_features(kind, scope) -> Vec<FeatureId> /* §8.21.2 表：Oidc 平台 = []，组织 = [OrgIdp]；Saml = [SamlSso](+OrgIdp)；Scim = [Scim](+OrgIdp)；Jwt = [JwtAuth](+OrgIdp)；Oauth2Introspection = [Oauth2Introspection]；Oauth2Proxy、CustomAuthWebhook = []；CustomSsoWebhook = [CustomSsoWebhook] */, ProviderConfig { Oidc(OidcConfig), Saml(SamlConfig), Scim(ScimConfig), Jwt(JwtConfig), Introspection(IntrospectionConfig), Oauth2Proxy(TrustedHeaderConfig), AuthWebhook(AuthWebhookConfig), SsoWebhook(SsoWebhookConfig) }, validate_config(kind, scope, json: &serde_json::Value) -> Result<ProviderConfig, ConfigError>}`；各配置结构字段：`OidcConfig { template: OidcTemplate { Google { hd: Option<String> }, Microsoft { tenant_id: String, graph_groups: bool }, Generic }, issuer: Url, client_id: String, scopes: Vec<String> /*必含 openid*/, email_trust: EmailTrust { VerifiedClaim, TenantPinned }, claim_map: ClaimMap { subject: String = "sub", email, display_name, groups: Option<String> }, allowed_email_domains: Vec<String>, required_groups: Vec<String>, end_session_endpoint: Option<Url> }`（`TenantPinned` 要求 Microsoft 的 issuer 为 `https://login.microsoftonline.com/{tid}/v2.0` 且 tid 非 `common/organizations/consumers`，或 Google 带 `hd`）；`SamlConfig { idp_metadata_xml: String, idp_entity_id: String, sp_entity_id: String, want_assertions_signed: bool = true, allow_idp_initiated: bool = false, authn_requests_signed: bool, max_issue_delay_s: u32 = 90 (1..=300), allowed_signature_algorithms: Vec<String> /*只能是允许表子集，空 → 拒绝*/, nameid_format: Option<String>, attribute_map: ClaimMap, allowed_email_domains, required_groups }`；`ScimConfig { auto_create_team_org_id: Option<OrgId>, guard: GuardConfig { threshold_min: u32 = 50, threshold_pct: Decimal = 0.10, window_s: u32 = 900 } }`；`JwtConfig { issuer: String, audience: String, jwks_uri: Url, tenant_claim: Option<(String, String)> /*组织级多租户 issuer 必填*/, claim_map: JwtClaimMap { user_id, email, team_id, team_ids, org_id, roles, scopes, end_user }, max_token_lifetime_s: u32 = 86400, unregistered_behavior: Unregistered { Reject, DefaultTeam(TeamId) } = Reject, user_id_upsert: bool, allow_admin_scopes: bool, userinfo: Option<Url> }`；`IntrospectionConfig { endpoint: Url, client_id: String, expected_client_id: Option<String>, expected_aud: Option<String>, user_field: String, team_field: String }`；`TrustedHeaderConfig { user_id_header: String, email_header: Option<String>, team_header: Option<String> }`（头名拒绝含 role/roles/scope 的名字，大小写不敏感）；`AuthWebhookConfig { url: Url /*必须 https*/, header_allowlist: Vec<String>, forward_credential: bool = false, timeout_ms: u32 = 2000 (1..=5000), mode: WebhookMode { Exclusive, FallbackAfterKeys } }`；`SsoWebhookConfig { url: Url, timeout_ms }`
   - `mapping::{MappingMatch { Group(String), ClaimValue { claim: String, value: String }, ScimGroup(String) }, MappingTarget { Platform(Role), Org(OrgId, Role), Team(TeamId, Role) } (`type GrantTarget = MappingTarget`), RoleMapping { id, match_: MappingMatch, target: MappingTarget, confirm_platform_role: bool }, mapping_write_allowed(target: &MappingTarget, provider_scope: ProviderScope, provider_max_role: Role, creator_grants: &[RoleGrant], confirm: bool) -> Result<(), MappingError>, effective_grants(mappings: &[RoleMapping], assertion: &VerifiedAssertion, provider_scope, provider_max_role) -> BTreeSet<GrantTarget> /* 评估时再次校验上限，超限的条目被丢弃并返回在 dropped 中 */, RoleSync { Sync, JitOnly }, sync_diff(current_from_provider: &BTreeSet<GrantTarget>, desired: &BTreeSet<GrantTarget>, mode: RoleSync, first_login: bool) -> RoleDiff { add: Vec<GrantTarget>, remove: Vec<GrantTarget> }, MappingError { AboveProviderMax, AboveCreator, OrgProviderPlatformRole, OrgProviderOtherOrg, BillingAdminNotMappable, PlatformRoleNeedsConfirmation, OrgMaxAboveOrgAdmin }}`（`mapping.role ≤ provider.max_role ≤ 创建者角色`；组织级 provider 的 max_role ≤ org_admin、目标只能是本组织或本组织 team；`billing_admin` 永不可映射；平台角色需 `confirm_platform_role`）
   - `login::{VerifiedAssertion { provider: IdentityProviderId, subject: String, email: Option<String>, email_verified: Option<bool>, tenant: Option<String>, display_name: Option<String>, groups: Vec<String>, claims: BTreeMap<String, Vec<String>> }, email_trusted(cfg_trust: EmailTrust, a: &VerifiedAssertion, pinned_tenant: Option<&str>) -> bool, LoginFacts { linked_user: Option<LinkedUser { id, status, home_org }>, provider_scope, jit_enabled: bool, email_trusted: bool, email_domain_verified_for_org: bool, invitation: Option<InvitationMatch { user: UserId }>, allowed_email_domains: &[String], required_groups: &[String], groups: &[String], org_policy: Option<OrgAuthPolicy>, user_is_platform_admin: bool }, LoginPlan { Existing(UserId), LinkInvited(UserId), JitPlatform, JitOrg(OrgId) }, LoginDenied { Disabled, NotProvisioned, EmailUntrusted, DomainNotAllowed, MissingRequiredGroup, PolicyRequiresOtherProvider, LocalLoginDisabledByPolicy }, decide_login(f: &LoginFacts) -> Result<LoginPlan, LoginDenied>, OrgAuthPolicy { sso_enforced: bool, allowed_providers: Vec<IdentityProviderId> }, IdentityChannel { PlatformOidc, OrgIdp, Saml, Scim, Jwt, CustomSso, AgentEnrollment } /* persisted_names 与 `user_identities.channel` 一致；`controlled()` 对 OrgIdp|Saml|Scim|Jwt|CustomSso 为 true（D41） */}`：步骤顺序照 §8.21.4 回调后处理 1、2、5（命中链接 → Existing；否则邀请且 email 可信且域名匹配 → LinkInvited；否则平台级且 jit → JitPlatform（平台级 JIT 不要求 email 可信，因为不据 email 判断归属）；组织级须 jit_enabled ∧ email 可信 ∧ 域名已验证 → JitOrg；`allowed_email_domains`/`required_groups` 在第 5 步检查；platform_admin 不受组织策略约束）
-- [ ] **Step 1: 写失败测试**：
+- [x] **Step 1: 写失败测试**：
   - `identity::scope_table_8_21_2`：8 种 kind × 2 作用域的 `allowed_scope` 与 `required_features` 与设计表逐格一致。
   - `identity::config_validation_rejects_inline_secrets_and_bad_values`：配置 JSON 含 `client_secret`/`private_key`/`hmac_secret` 任一键 → `ConfigError::InlineSecret`；webhook `http://` → 拒；`timeout_ms = 5001` → 拒；SAML 允许表含 `rsa-sha1` 或为空 → 拒；可信头名 `X-Role` → 拒；组织级 JWT 的 issuer 为 `https://login.microsoftonline.com/common/v2.0` 且无 `tenant_claim` → 拒。
   - `identity::mapping_ceiling_chain`：org provider max_role=org_admin、映射 org_admin → Ok；映射 team_admin 到他组织 team → `OrgProviderOtherOrg`；映射 platform_admin 无确认 → `PlatformRoleNeedsConfirmation`；`billing_admin` → `BillingAdminNotMappable`；创建者 team_admin 设 max_role org_admin → `AboveCreator`。
@@ -436,10 +438,10 @@ live 项（Okta、Entra、DNS、PKCS#11、HIBP、生产公钥）不阻塞任何�
   - `identity::sync_diff_modes`：`Sync` 下 current {A,B}、desired {B,C} → add [C] remove [A]；`JitOnly` 且非首次登录 → 空 diff；首次登录 → add desired。
   - `identity::decide_login_steps`：逐条覆盖 `LoginPlan` 四种与 `LoginDenied` 七种；`email_verified = false` 且 `VerifiedClaim` → 组织级 JIT `EmailUntrusted`；`sso_enforced` 组织的用户经本地密码 → `LocalLoginDisabledByPolicy`，platform_admin 例外。
   - `identity::tid_pinning_rules`（R-14）：`TenantPinned` + Microsoft 模板：issuer `https://login.microsoftonline.com/<tid>/v2.0` 且断言 `tenant = <tid>` → `email_trusted = true`；`tenant` 为另一 tid → false；issuer 为 `common`/`organizations`/`consumers` → `validate_config` 拒绝。
-- [ ] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
-- [ ] **Step 3: 实现**。
-- [ ] **Step 4: 绿（本任务唯一一次测试运行，R-10）** → passed。
-- [ ] **Step 5: Commit**：`feat(domain): identity providers, role mapping ceiling and login decision`。
+- [x] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
+- [x] **Step 3: 实现**。
+- [x] **Step 4: 绿（本任务唯一一次测试运行，R-10）** → passed。
+- [x] **Step 5: Commit**：`feat(domain): identity providers, role mapping ceiling and login decision`。
 
 ---
 
@@ -458,7 +460,7 @@ live 项（Okta、Entra、DNS、PKCS#11、HIBP、生产公钥）不阻塞任何�
   - `identity::session::{SessionPolicy { idle_s: u32 = 28800, absolute_s: u32 = 86400 }, validate_session_policy(p) /* 300 ≤ idle ≤ absolute ≤ 30 天 */, session_alive(created_at, last_seen_at, now, p) -> bool, ttl_for(created_at, last_seen_at, now, p) -> Duration, return_to(raw: Option<&str>) -> String /* Review Focus 1 */}`
   - `identity::jwt::{ALLOWED_ALGS: &[&str] = &["RS256","RS384","RS512","PS256","PS384","PS512","ES256","ES384","EdDSA"], header_acceptable(alg: &str, kid: Option<&str>) -> Result<(), JwtRejection>, claims_acceptable(iat: Option<i64>, exp: Option<i64>, nbf: Option<_>, now, max_lifetime_s, skew_s = 60) -> Result<(), JwtRejection>, JwtRejection { AlgNotAllowed, MissingKid, Expired, NotYetValid, LifetimeTooLong, MissingClaim, NonPositiveLifetime /* exp <= iat，E-T6-1 ② */, IssuerMismatch, AudienceMismatch, TenantMismatch, UnknownKid, BadSignature, JwksUnavailable }}`
   - `identity::webhook::{signature_header(secret: &[u8], t: i64, body: &[u8]) -> String /* "t=<t>, v1=<hex hmac-sha256(secret, t + "." + body)>" */, verify_signature(secret, header: &str, body, now: i64, tolerance_s: i64 = 300) -> Result<(), WebhookSigError>, AuthWebhookRequest { method, path, client_ip, headers: BTreeMap<String, String>, credential_sha256: String }, AuthWebhookResponse { decision: Allow|Deny, principal: Option<WebhookPrincipal { Key(ApiKeyId) | UserTeam(UserId, TeamId) | ServiceAccount(ServiceAccountId) }>, ttl_seconds: u32 }, parse_auth_webhook_response(bytes) -> Result<AuthWebhookResponse, WebhookError> /* 出现 role/roles/scopes/limits/models 等任何额外字段 → 拒绝 */, SsoWebhookResponse { display_name: Option<String>, groups: Vec<String> }, parse_sso_webhook_response(bytes)}`
-- [ ] **Step 1: 写失败测试**：
+- [x] **Step 1: 写失败测试**：
   - `identity::cidr_layers_intersect`：平台 {10/8}、key {10.1/16}：10.1.2.3 允许、10.2.0.1 拒（`DeniedLayer::Key`）；组织层为空列表 → 全拒；未配置层不限制。
   - `identity::password_policy_bounds`：min_len 7 → 拒、8 与 128 → 接受、129 → 拒；12 位默认下 11 字符 → `TooShort { min: 12 }`；129 字符 → `TooLong`。
   - `identity::throttle_aggregates_ipv6_per_64_and_delays`：`2001:db8:1:2:aaaa::1` 与 `2001:db8:1:2:bbbb::9` 同源；`slow_delay(1) = 250ms`、`(5) = 4s`、`(6) = 5s`。
@@ -466,10 +468,10 @@ live 项（Okta、Entra、DNS、PKCS#11、HIBP、生产公钥）不阻塞任何�
   - `identity::return_to_accepts_only_same_origin_relative_paths`（Review Focus 1）：`/ui/keys?x=1` 原样；`//evil.example`、`/\evil.example`、`https://evil.example`、`/%2F%2Fevil.example`、`javascript:alert(1)`、`/a\r\nLocation: x`、`None` → `/`。
   - `identity::jwt_rules`：`none`、`HS256` → `AlgNotAllowed`；无 kid → `MissingKid`；`exp - iat = 24h + 1s` → `LifetimeTooLong`；偏差 60 s 边界两侧。
   - `identity::webhook_signatures_and_privilege_fields`：签名往返；偏 301 s → 拒；响应体含 `"role":"platform_admin"` → `WebhookError::ForbiddenField("role")`；`ttl_seconds` 解析。
-- [ ] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
-- [ ] **Step 3: 实现**。
-- [ ] **Step 4: 绿（本任务唯一一次测试运行，R-10）** → passed。
-- [ ] **Step 5: Commit**：`feat(domain): client ip, allowlists, password, throttle, session and token rules`。
+- [x] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
+- [x] **Step 3: 实现**。
+- [x] **Step 4: 绿（本任务唯一一次测试运行，R-10）** → passed。
+- [x] **Step 5: Commit**：`feat(domain): client ip, allowlists, password, throttle, session and token rules`。
 
 ---
 
@@ -508,11 +510,11 @@ CREATE TABLE license_usage (name text PRIMARY KEY CHECK (name ~ '^(users|orgs|te
 INSERT INTO license_usage (name) VALUES ('users'), ('orgs'), ('teams'), ('idp_users');
 ```
 
-- [ ] **Step 1: 写失败测试** `schema::p6_license_singletons_exist`：新库中 `deployment_identity`、`license_clock`、`license_state` 各 1 行，`license_usage` 4 行且值为 0；`event_outbox` 接受 `kind = 'license'` 与 `'identity'`。
-- [ ] **Step 2: 运行确认失败**：`… cargo test --profile release-fast --test test_suite infra_postgres::schema` → FAIL。
-- [ ] **Step 3: 改 `schema.sql`**；`… cargo run --profile release-fast -p xtask -- db-reset dev && … db-reset tpl`。
-- [ ] **Step 4: 运行确认通过**（`infra_postgres::schema` 全部 passed，含 `schema_meta` hash 用例）。
-- [ ] **Step 5: Commit**：`chore(db): license tables and outbox kinds for p6`；按并行协议第 1 条通知控制方合入 track A。
+- [x] **Step 1: 写失败测试** `schema::p6_license_singletons_exist`：新库中 `deployment_identity`、`license_clock`、`license_state` 各 1 行，`license_usage` 4 行且值为 0；`event_outbox` 接受 `kind = 'license'` 与 `'identity'`。
+- [x] **Step 2: 运行确认失败**：`… cargo test --profile release-fast --test test_suite infra_postgres::schema` → FAIL。
+- [x] **Step 3: 改 `schema.sql`**；`… cargo run --profile release-fast -p xtask -- db-reset dev && … db-reset tpl`。
+- [x] **Step 4: 运行确认通过**（`infra_postgres::schema` 全部 passed，含 `schema_meta` hash 用例）。
+- [x] **Step 5: Commit**：`chore(db): license tables and outbox kinds for p6`；按并行协议第 1 条通知控制方合入 track A。
 
 ---
 
@@ -623,11 +625,11 @@ CREATE TABLE invitations (
 
 `invitations.token_sha256` 存邀请链接 token 的 hash（邀请链接是长期链接，onboarding token 是 15 min 的 AEAD 令牌，D21）。`platform_settings.auth` 的结构由 Task 16 的 domain `AuthSettings` 校验（`ip_allowlist`、`login_ip_allowlist`、`password_policy`、`login_throttle`、`session`、`admin_only_routes`）。
 
-- [ ] **Step 1: 写失败测试** `schema::p6_identity_constraints`：`credentials` 接受 `credential_kind = 'saml_sp_keypair'` 与 `'identity_secret'`（R-2）；组织级 `custom_auth_webhook` 插入失败（CHECK）；组织级 `max_role = 'platform_admin'` 失败；两个启用的 jwt provider 同 `(issuer, audience)` 失败；同域名两个非 revoked 认领失败、revoked 后可再认领；mapping 目标两列同时非空失败；`users.idp_subject` 列不存在；`platform_settings` 1 行。
-- [ ] **Step 2: 运行确认失败** → FAIL。
-- [ ] **Step 3: 改 `schema.sql`**；`db-reset dev`、`db-reset tpl`。
-- [ ] **Step 4: 运行确认通过**。
-- [ ] **Step 5: Commit**：`chore(db): identity, scim, invitation tables and new key, org, user columns`；通知控制方合入 track A。
+- [x] **Step 1: 写失败测试** `schema::p6_identity_constraints`：`credentials` 接受 `credential_kind = 'saml_sp_keypair'` 与 `'identity_secret'`（R-2）；组织级 `custom_auth_webhook` 插入失败（CHECK）；组织级 `max_role = 'platform_admin'` 失败；两个启用的 jwt provider 同 `(issuer, audience)` 失败；同域名两个非 revoked 认领失败、revoked 后可再认领；mapping 目标两列同时非空失败；`users.idp_subject` 列不存在；`platform_settings` 1 行。
+- [x] **Step 2: 运行确认失败** → FAIL。
+- [x] **Step 3: 改 `schema.sql`**；`db-reset dev`、`db-reset tpl`。
+- [x] **Step 4: 运行确认通过**。
+- [x] **Step 5: Commit**：`chore(db): identity, scim, invitation tables and new key, org, user columns`；通知控制方合入 track A。
 
 ---
 
@@ -653,7 +655,7 @@ CREATE TABLE invitations (
   - `app::identity::api_auth::trait ApiAuthentication: Send + Sync { fn authenticate_inference(&self, creds: Option<&Credentials>, ctx: &RequestContext) -> impl Future<Output = Result<Arc<Principal>, AuthError>> + Send; fn authenticate_admin(&self, creds: Option<&Credentials>, ctx: &RequestContext) -> impl Future<Output = Result<Actor, AuthError>> + Send; }`（RPITIT；P3 `PipelineServices` 对它泛型，不命名 `ApiAuthenticator<…>`，R-8）；`ApiAuthenticator<…>` 是唯一实现（本任务只含 virtual key 路径，Task 23–25 依次加入 JWT、introspection、webhook、可信头与网络控制，只改其内部泛型参数）；P2 `Authenticator` 作为其内部构件，`source_ip = ctx.client_ip`
   - `api_http::auth::credentials(headers: &HeaderMap) -> Result<Option<Credentials>, AuthError>`（`Authorization: Bearer`、`x-api-key`、`x-litellm-api-key`；同时出现且值不一致 → `Unauthenticated`；单一副本，P3 Task 25 与 P6 Task 28、29 调用，R-5）；`api_http::client_ip::{TrustedProxies { cidrs: Vec<IpNet>, xff_hops: u8 }, request_context(parts: &http::request::Parts, peer: SocketAddr, tp: &TrustedProxies, route: &str, identity_header_names: &[String]) -> RequestContext}`
   - 引导配置 `[server.trusted_proxies] cidrs = []`、`xff_hops = 1`（1–8，越界退出码 2，只报键路径），`ServerSection::trusted_proxies() -> TrustedProxies`
-- [ ] **Step 1: 写失败测试**：
+- [x] **Step 1: 写失败测试**：
   - `domain::identity::client_ip_ignores_client_supplied_left_entries`（Review Focus 3）：peer 10.0.0.2（可信 10.0.0.0/8），XFF `"1.2.3.4, 203.0.113.9"` → 203.0.113.9；两个头 `["1.2.3.4", "203.0.113.9, 10.0.0.3"]` → 203.0.113.9；`"[2001:db8::1]:443"` 解析为 2001:db8::1；`"garbage, 10.0.0.3"` → 10.0.0.3；`max_hops = 1` 且 XFF `"203.0.113.9, 10.0.0.3"` → 10.0.0.3；peer 不可信时忽略 XFF。
   - `domain::admission::keyless_facts_expand_scopes_from_team`：`PrincipalFacts { key: None, … }` 展开 → `project?, team, membership?, org, end_user?, tag*`，不含 key 作用域。
   - `app::identity::api_auth::virtual_key_principal_reports_its_method`：有效 key → `key == Some(id)`、`via == VirtualKey`、`subject.caller` 为 `Caller::Key`。
@@ -663,10 +665,10 @@ CREATE TABLE invitations (
   - `http_identity::extract::untrusted_peer_gets_no_identity_headers`：非可信 peer 带 `X-Forwarded-User` → `identity_headers` 为空、`client_ip = peer`。
   - `server::config::trusted_proxies_bounds`：`xff_hops = 0` 与 `9` → 退出码 2，错误只含 `server.trusted_proxies.xff_hops`。
   - `xtask::single_api_authenticator::only_api_auth_calls_the_virtual_key_authenticator`（R-9）：以 Rust 读取 `crates/api-http/src/**/*.rs` 与 `crates/app/src/**/*.rs`（`crates/app/src/inference` 由 P3 建立后自动纳入），断言除 `crates/app/src/identity/api_auth.rs` 与 `crates/app/src/auth/` 外没有文件引用 P2 `Authenticator` 类型或调用其 `authenticate`/`authenticate_admin`；不使用外部 grep。
-- [ ] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
-- [ ] **Step 3: 实现**，并迁移 track C 上全部 `principal.key` 与 `Authenticator::authenticate` 的使用点（准入的 key 作用域、`Attribution.key`、Principal 缓存键不变）。
-- [ ] **Step 4: 绿（本任务唯一一次测试运行，R-10）**：`… --test test_suite app::identity::api_auth app::auth app::admission domain::admission domain::identity http_identity::extract server::config xtask::single_api_authenticator` → passed（P2 既有用例全部仍通过）。
-- [ ] **Step 5: Commit**：`refactor(auth): keyless principals, external caller, request context and single api authentication`；按协议第 3 条立即合入 track A（控制方在 A 上迁移届时已存在的 P3 调用点，含 P3 Task 6 的 `affinity_key`，并做一次 `cargo check` + 过滤测试）。
+- [x] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
+- [x] **Step 3: 实现**，并迁移 track C 上全部 `principal.key` 与 `Authenticator::authenticate` 的使用点（准入的 key 作用域、`Attribution.key`、Principal 缓存键不变）。
+- [x] **Step 4: 绿（本任务唯一一次测试运行，R-10）**：`… --test test_suite app::identity::api_auth app::auth app::admission domain::admission domain::identity http_identity::extract server::config xtask::single_api_authenticator` → passed（P2 既有用例全部仍通过）。
+- [x] **Step 5: Commit**：`refactor(auth): keyless principals, external caller, request context and single api authentication`；按协议第 3 条立即合入 track A（控制方在 A 上迁移届时已存在的 P3 调用点，含 P3 Task 6 的 `affinity_key`，并做一次 `cargo check` + 过滤测试）。
 
 ---
 
@@ -682,7 +684,7 @@ CREATE TABLE invitations (
   - `ports::license::{VerifiedLicense { key_id: String, envelope_sha256: [u8; 32], parsed: ParsedLicense }, VerifiedSrl { key_id, parsed: ParsedSrl }, LicenseRejection { Envelope(DocError), UnknownKey, RevokedKey, WrongPurpose, BadSignature, OutsideSigningWindow, Payload(DocError) }, trait LicenseVerifier: Send + Sync { fn verify_license(&self, envelope: &[u8]) -> Result<VerifiedLicense, LicenseRejection>; fn verify_srl(&self, envelope: &[u8]) -> Result<VerifiedSrl, LicenseRejection>; }}`（同步方法：纯 CPU；`KeyPurpose` 来自 `litellm_domain::license::document`，R-1）
   - `infra_license::{TrustedKey { key_id: &'static str | String, purpose: KeyPurpose, public_key: [u8; 32], window_from: Timestamp, window_until: Option<Timestamp> }, TrustedKeys::{embedded() -> TrustedKeys, new(keys: Vec<TrustedKey>, revoked: Vec<String>) -> Result<TrustedKeys, KeySetError>, fingerprints(&self) -> BTreeSet<String> /* hex(sha256(pubkey)) */}, Ed25519Verifier::new(keys: TrustedKeys) -> Ed25519Verifier /* impl LicenseVerifier */}`；`keys.rs` 常量表 `EMBEDDED: &[TrustedKey]` 与 `REVOKED_KEY_IDS: &[&str]`，P6 为空表（D8）
   - 验签顺序按 D32；`VerifyingKey::from_bytes` 拒绝小阶点（`is_weak()` 为真即 `UnknownKey` 记 ERROR），`verify_strict`
-- [ ] **Step 1: 写失败测试**（`infra_license::*`，签名由 `TestSigner` 产生）：
+- [x] **Step 1: 写失败测试**（`infra_license::*`，签名由 `TestSigner` 产生）：
   - `infra_license::valid_license_verifies_and_parses`。
   - `infra_license::any_tampered_byte_is_rejected`：翻转 payload 任一字节 → `BadSignature`；翻转 signature 任一字节 → `BadSignature`。
   - `infra_license::unknown_or_revoked_key_rejected`：`key_id = "nope"` → `UnknownKey`；`lic-test-revoked` 列入 revoked → `RevokedKey`。
@@ -691,10 +693,10 @@ CREATE TABLE invitations (
   - `infra_license::cross_purpose_signatures_rejected`：以 license key 签 SRL 信封 → `WrongPurpose`；以 srl key 签名、但 `format` 写 license → `WrongPurpose`；把 license 签名挪到 SRL 信封（相同 payload）→ `BadSignature`（domain separation）。
   - `infra_license::unknown_critical_extension_rejects_whole_license`。
   - `infra_license::embedded_set_is_empty_in_p6`：`TrustedKeys::embedded().fingerprints()` 为空（D8；P12 前由 Task 11 的 xtask 校验与清单一致）。
-- [ ] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
-- [ ] **Step 3: 实现**；`… cargo run --quiet --profile release-fast -p xtask -- deps` → 0 违规。
-- [ ] **Step 4: 绿（本任务唯一一次测试运行，R-10）**。
-- [ ] **Step 5: Commit**：`feat(license): ed25519 envelope verifier with embedded trusted keys`。
+- [x] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
+- [x] **Step 3: 实现**；`… cargo run --quiet --profile release-fast -p xtask -- deps` → 0 违规。
+- [x] **Step 4: 绿（本任务唯一一次测试运行，R-10）**。
+- [x] **Step 5: Commit**：`feat(license): ed25519 envelope verifier with embedded trusted keys`。
 
 ---
 
@@ -710,15 +712,15 @@ CREATE TABLE invitations (
   - `license_signer::{trait Ed25519Signer { fn key_id(&self) -> &str; fn purpose(&self) -> litellm_domain::license::document::KeyPurpose /* R-1：不经 ports */; fn sign(&self, message: &[u8]) -> Result<[u8; 64], SignError>; }, sign_license(payload_json: &[u8], signer: &dyn Ed25519Signer) -> Result<Vec<u8> /*信封 JSON*/, SignError>, sign_srl(payload_json, signer), Pkcs11Signer::open(module: &Path, token_label: &str, pin: SecretValue, key_label: &str, key_id: String, purpose: KeyPurpose) -> Result<Pkcs11Signer, SignError>}`；`sign_*` 在输出前用 `Ed25519Verifier`（以 signer 的公钥构造）自检一次，失败即 `SignError::SelfCheck`
   - `xtask license sign --payload <file> --module <so> --token <label> --key <label> --key-id <id> --out <file>`（PIN 从环境变量 `LITELLM_SIGNER_PIN` 读取，不接受命令行参数）、`srl-sign` 同形、`verify --envelope <file> --keys config/license/production-keys.toml`
   - `xtask license-keys --check`：比对 `TrustedKeys::embedded().fingerprints()` 与 `production-keys.toml` 的指纹集合；扫描 `crates/` 与 `xtask/` 下全部文件中是否出现 `tests/test_suite/fixtures/license/test_keys.toml` 内任一公钥 hex 或种子 hex（命中即失败）；校验 `cargo metadata` 中 `litellm-server` 的依赖闭包不含 `litellm-license-signer`
-- [ ] **Step 1: 写失败测试**：
+- [x] **Step 1: 写失败测试**：
   - `xtask::license::check_passes_on_clean_tree`：在本仓库运行 `license_keys::check(root)` → Ok。
   - `xtask::license::check_fails_when_test_key_leaks_into_crates`：在 `dist/test_suite/license_leak/` 复制最小目录结构（`crates/x/src/lib.rs` 写入测试公钥 hex）→ `Err(TestKeyInProductionTree)`。
   - `xtask::license::server_closure_excludes_signer`：对真实 `cargo metadata` 断言。
   - `xtask::license::pkcs11_sign_roundtrip`（live：`LITELLM_TEST_PKCS11_*`）：经 SoftHSM 签发 license 与 SRL，`Ed25519Verifier` 以该公钥验签通过；签名器拒绝以 SRL 用途签 license。
-- [ ] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
-- [ ] **Step 3: 实现**。
-- [ ] **Step 4: 绿（本任务唯一一次测试运行，R-10）**（pkcs11 用例无变量时记入 `skipped.tsv`）。
-- [ ] **Step 5: Commit**：`feat(license): pkcs11 license signer and xtask key gates`。
+- [x] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
+- [x] **Step 3: 实现**。
+- [x] **Step 4: 绿（本任务唯一一次测试运行，R-10）**（pkcs11 用例无变量时记入 `skipped.tsv`）。
+- [x] **Step 5: Commit**：`feat(license): pkcs11 license signer and xtask key gates`。
 
 ---
 ### Task 12: `LicenseRepo`（infra-postgres）（§8.17.6–§8.17.9）
@@ -735,7 +737,7 @@ CREATE TABLE invitations (
   - `StateRecord { from: LicenseState, to: LicenseState, effective: Option<LicenseId>, t_eval: Timestamp, daily_alert: Option<&'static str> /* license_expiring|license_grace|license_over_limit|license_lapsed */ }`
   - `LicenseRepoError { Duplicate, SrlRollback { stored: u64, offered: u64 }, NotFound, Fenced, Persistence(String) }`
   - `trait LicenseRepo: Send + Sync`：`load_inputs(&self) -> Result<LicenseInputs, _>`（一个只读事务：install_id、未删除 licenses、SRL、`transaction_timestamp()` 与时钟行、`license_state`、`license_usage`）；`import_license(&self, audit: &AuditEntry, row: &NewLicenseRow)`（同事务写 `audit_log` `license.imported` 与 `admin_audit` outbox，bump `Global` revision；sha256 已存在 → `Duplicate`）；`remove_license(&self, audit, id)`（软删除 `removed_at`，bump global，审计 `license.removed`）；`import_srl(&self, audit, row: &NewSrlRow)`（`FOR UPDATE` 单行；`offered ≤ stored` → `SrlRollback`；bump global；审计 `srl.imported`）；`record_rejection(&self, audit, reason: &str, envelope_sha256: [u8; 32])`（审计 `license.rejected`，不存原文）；`clock_reading(&self) -> Result<ClockReading, _>`（D7）；`tick_clock(&self, lease: &LeaderLease) -> Result<ClockReading, _>`（`fence` 后 `UPDATE license_clock SET high_water_at = GREATEST(high_water_at, transaction_timestamp())`；若 `pg_now < high_water_at - 10 min` 且 `rollback_detected_at` 为空或早于本次，写 `rollback_detected_at`、审计 `license.clock_rollback`、`license` outbox（`alert_type = license_clock_rollback`，`dedup_key = license_clock_rollback:<UTC 日期>`））；`startup_high_water(&self) -> Result<Timestamp, _>`（`max(high_water_at, max(audit_log.at), max(spend_events.event_at))` 并回写 `GREATEST`）；`record_state(&self, lease, rec: &StateRecord) -> Result<bool /*是否写入*/, _>`（`fence`；`license_state` 行 `FOR UPDATE`，状态相同且无每日告警 → false；否则更新行、审计 `license.state_changed`（from/to/t_eval）、按需写 `license` outbox，`dedup_key = <alert_type>:<UTC 日期>`）；`reconcile_usage(&self, lease) -> Result<Vec<UsageDrift { counter: String, stored: u64, actual: u64 }>, _>`（按 D41 口径重新计数并修正，偏差写 `license` outbox 告警）
-- [ ] **Step 1: 写失败测试**：
+- [x] **Step 1: 写失败测试**：
   - `infra_postgres::license::import_is_idempotent_by_hash_and_bumps_global_revision`：同一信封导入两次 → 第二次 `Duplicate`；`config_revision` 全局行 +1 恰一次；`audit_log` 1 行，`action = 'license.imported'`，`details` 不含信封字节。
   - `infra_postgres::license::srl_sequence_only_increases`：导入 seq 5 → Ok；seq 5 → `SrlRollback { stored: 5, offered: 5 }`；seq 4 → Rollback；seq 6 → Ok。
   - `infra_postgres::license::remove_is_soft_and_keeps_envelope`。
@@ -743,10 +745,10 @@ CREATE TABLE invitations (
   - `infra_postgres::license::startup_high_water_cross_checks_append_only_tables`：插入一条 `at` 晚于高水位 2 h 的 `audit_log` 行 → `startup_high_water` 返回该时间且回写。
   - `infra_postgres::license::record_state_writes_only_on_change`。
   - `infra_postgres::license::reconcile_fixes_drift`：手工把 `license_usage.users` 改为 99（夹具）→ 修正为真实计数，返回 1 条 drift。
-- [ ] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
-- [ ] **Step 3: 实现**；`xtask sqlx-prepare`。
-- [ ] **Step 4: 绿（本任务唯一一次测试运行，R-10）**。
-- [ ] **Step 5: Commit**：`feat(postgres): license, revocation, clock, state and usage repository`。
+- [x] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
+- [x] **Step 3: 实现**；`xtask sqlx-prepare`。
+- [x] **Step 4: 绿（本任务唯一一次测试运行，R-10）**。
+- [x] **Step 5: Commit**：`feat(postgres): license, revocation, clock, state and usage repository`。
 
 ---
 
@@ -765,7 +767,7 @@ CREATE TABLE invitations (
   - `LicenseService<R, V, I: IdempotencyRepo>`：`import(&self, actor: &Actor, envelopes: &[Vec<u8>], idem_key: &str) -> Result<ImportReport { licenses: Vec<(LicenseId, ImportStatus)>, srl: Option<u64> }, LicenseError>`（platform_admin；验签在写库之前，失败写 `license.rejected` 审计并返回原因；输入可为单个信封或"信封 + SRL 信封"的 JSON 数组）、`remove(&self, actor, id)`、`import_srl(&self, actor, envelope)`、`view(&self, actor) -> LicenseView`（`GET /admin/v1/license` 的内容：state、生效授权、features、limits、usage、t_eval、宽限截止、回拨标记、blocked/skipped 计数）、`entitlements(&self, actor) -> BTreeMap<&'static str, bool>`、`list(&self, actor) -> Vec<LicenseSummary>`（不含原文）、`install_id(&self, actor) -> Uuid`（只 platform_admin）
   - `Gate`（`Clone`）：`check_write(&self, actor: &Actor, f: FeatureId, before: Option<&GatedConfig>, after: Option<&GatedConfig>, object: &GatedObject { kind: &'static str, id: String, org: Option<OrgId> }) -> Result<WriteClass, LicenseError>`（未授权的 `Create|Expand` 返回 `LicenseError::LicenseRequired { feature }`；拒绝时写审计 `license.gated_write_denied`；`Narrow|Disable|Delete` 在未授权状态下写审计 `license.gated_config_narrowed`）；`runtime(&self, f: FeatureId, scope_key: &str) -> RuntimeDecision { Allowed, Skip, Block }`（Unlicensed 时按 behavior；`Skip`/`Block` 时累加进程内计数 `blocked_total{feature}`/`skipped_total{feature}`，并对 `(feature, scope_key)` 每小时至多一次写 `license` outbox 告警 `license_feature_blocked`/`license_feature_skipped`（进程内 moka 1 h 去重 + `dedup_key = <alert>:<feature>:<scope_key>:<UTC 小时>`））
   - `trait GatedConfigSource: Send + Sync { fn gated_configs(&self, org: Option<OrgId>) -> impl Future<Output = Result<Vec<GatedConfigEntry { feature: FeatureId, owner_org: Option<OrgId>, object_kind: &'static str, object_id: String, summary: String }>, LicenseError>> + Send; }`（D45；本任务不实现来源，Task 16、25 实现）
-- [ ] **Step 1: 写失败测试**（真实 PG；授权由 `TestSigner` 签，时间以测试库 `transaction_timestamp()` 为基准，D7）：
+- [x] **Step 1: 写失败测试**（真实 PG；授权由 `TestSigner` 签，时间以测试库 `transaction_timestamp()` 为基准，D7）：
   - `app::license::state_walks_valid_expiring_grace_lapsed`：对 `expires_at` 分别取 `pg_now + 31d`、`+30d - 10min`、`-10min`、`-(14d) - 10min` 的四份授权（余量 ≥ 5 min，R-13；1 s 边界在 Task 3 的 domain 用例）（各自新库），评估结果依次 `valid`、`expiring`、`grace`、`lapsed`；`grace_days = 14`。
   - `app::license::pending_until_not_before_and_srl`：`not_before = pg_now + 10min` → `pending`（R-13）；`min_srl_sequence = 3`、本地 SRL 2 → `pending`，导入 SRL 3 后 `valid`。
   - `app::license::srl_import_revokes_without_grace`：生效授权被 SRL 吊销 → 下一次评估 `community`（无宽限），且 `licenses` 行与原文未被修改（L-2）。
@@ -774,10 +776,10 @@ CREATE TABLE invitations (
   - `app::license::import_requires_platform_admin_and_idempotency_key`：org_admin → `Forbidden`；同幂等键不同信封 → `IdempotencyMismatch`。
   - `app::license::gate_write_and_runtime_semantics`：未授权时 `check_write(ScopedIpAllowlist, None, Some(Cidrs{..}))` → `LicenseRequired`、审计 1 行；`Narrow`/`Delete` 放行并审计 `license.gated_config_narrowed`；`runtime(SkipWithAlert 特性)` 两次 → `Skip` 两次、outbox 告警 1 行（同小时去重）、`skipped_total` = 2。
   - `app::license::evaluator_reloads_on_global_revision`：导入授权提交后，另一个评估器实例（模拟第二实例）在 `InvalidationScope::All` 到达后 ≤ 1 次评估内看到新状态。
-- [ ] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
-- [ ] **Step 3: 实现**。
-- [ ] **Step 4: 绿（本任务唯一一次测试运行，R-10）**。
-- [ ] **Step 5: Commit**：`feat(app): license import, evaluator, handle and feature gate`。
+- [x] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
+- [x] **Step 3: 实现**。
+- [x] **Step 4: 绿（本任务唯一一次测试运行，R-10）**。
+- [x] **Step 5: Commit**：`feat(app): license import, evaluator, handle and feature gate`。
 
 ---
 
@@ -790,15 +792,15 @@ CREATE TABLE invitations (
 **Interfaces:**
 - Consumes: Task 12、13；P1 `Job`、`Schedule`、`LeaderLease`、`JobScheduler`（测试直接驱动 `run_once`）。
 - Produces: `LicenseClockTick<R>`（`"license_clock_tick"`，`Schedule::Every(5 min)`，`admin_only = false`）；`LicenseStateRecord<R>`（`"license_state_record"`，`Every(60 s)`；比较 `LicenseHandle::load()` 与 `recorded_state`，并在 `expiring`/`grace`/`over_limit_grace` 每 UTC 日首次运行时带 `daily_alert`，进入 `lapsed` 时带 `license_lapsed`）；`LicenseUsageReconcile<R>`（`"license_usage_reconcile"`，`Schedule::DailyAt(00:30 UTC)`）
-- [ ] **Step 1: 写失败测试**：
+- [x] **Step 1: 写失败测试**：
   - `app::license::clock_rollback_keeps_t_eval_and_alerts`（§11）：生效授权 `expires_at = pg_now + 12h`；把 `high_water_at` 置为 `pg_now + 1 day`（夹具）后跑 `tick_clock` 与评估 → `t_eval = high_water_at`（未倒退），状态为 `grace`（按高水位而非 pg_now 判定），`rollback_detected_at` 已写，审计 `license.clock_rollback` 1 行、outbox 告警 1 行。
   - `app::license::state_record_writes_transitions_once_with_fencing`：两个调度器实例并发运行 → `license.state_changed` 审计 1 行；旧 epoch 的 lease → `Fenced` 且无写入。
   - `app::license::daily_alerts_are_deduplicated_per_day`：`expiring` 状态下同日运行 3 次 → `license_expiring` outbox 1 行。
   - `app::license::usage_reconcile_alerts_on_drift`。
-- [ ] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
-- [ ] **Step 3: 实现**。
-- [ ] **Step 4: 绿（本任务唯一一次测试运行，R-10）**。
-- [ ] **Step 5: Commit**：`feat(app): license clock, state record and usage reconcile jobs`。
+- [x] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
+- [x] **Step 3: 实现**。
+- [x] **Step 4: 绿（本任务唯一一次测试运行，R-10）**。
+- [x] **Step 5: Commit**：`feat(app): license clock, state record and usage reconcile jobs`。
 
 ---
 
@@ -813,15 +815,15 @@ CREATE TABLE invitations (
 - Produces:
   - `ports::license::LimitContext { point: LimitPoint, limits: Option<Limits> /* community = None */, auto_router_entitled: bool }`；`LimitRejected { counter: String, value: u64, limit: u64 }`（`TenancyError` 新增变体 `LicenseLimit(LimitRejected)`）
   - 执行方式（每个实体写事务内、实体行之后、提交之前，锁顺序：实体行 → `license_usage` 行，§8.2 全局锁顺序表）：`UPDATE license_usage SET value = value + $d WHERE name = $1 RETURNING value`；按 `limit_outcome` 判定：`Reject` → 回滚并返回 `LicenseLimit`；`AllowOverLimit` → 同事务写 `license` outbox `LicenseOverLimit`（`dedup_key = license_over_limit:<counter>:<UTC 日期>`）并 `UPDATE license_state SET over_limit_since = COALESCE(over_limit_since, transaction_timestamp())`；任何核心计数全部回到上限以内时同事务清除 `over_limit_since`。停用/删除用户、删除组织与 team 在同事务递减对应计数。`TenancyRepo::{create_org, create_team, create_user}` 增加参数 `limit: &LimitContext`，bootstrap 的 platform_admin 用户计入 `users`（`platform-system` 组织与其 team 为 `is_system`，不计）
-- [ ] **Step 1: 写失败测试**：
+- [x] **Step 1: 写失败测试**：
   - `app::license::admin_create_over_limit_succeeds_and_enters_grace`（§8.17.14）：授权 `max_users = 2`、已有 2 个用户 → 管理 API 创建第 3 个成功；`license_state.over_limit_since` 非空；outbox `LicenseOverLimit` 1 行；评估结果 `over_limit_grace`。
   - `app::license::dropping_back_under_limit_clears_over_limit`：停用一个用户后 `over_limit_since` 为空。
   - `app::license::community_has_no_limits`：无授权创建 100 个组织全部成功，`over_limit_since` 始终为空，计数 = 100。
   - `app::license::counters_exclude_system_rows_and_service_accounts`。
-- [ ] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
-- [ ] **Step 3: 实现**；`xtask sqlx-prepare`。
-- [ ] **Step 4: 绿（本任务唯一一次测试运行，R-10）**（`app::tenancy`、`app::cascade` 既有用例随签名迁移仍通过）。
-- [ ] **Step 5: Commit**：`feat(tenancy): enforce license usage counters in entity transactions`。
+- [x] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
+- [x] **Step 3: 实现**；`xtask sqlx-prepare`。
+- [x] **Step 4: 绿（本任务唯一一次测试运行，R-10）**（`app::tenancy`、`app::cascade` 既有用例随签名迁移仍通过）。
+- [x] **Step 5: Commit**：`feat(tenancy): enforce license usage counters in entity transactions`。
 
 ---
 
@@ -839,7 +841,7 @@ CREATE TABLE invitations (
   - `ports::identity::{ProviderRow { id, owner_org: Option<OrgId>, name, kind, enabled, mode: ProviderMode { Active, Shadow }, config: serde_json::Value, credential_id, aux_credential_id: Option<CredentialId>, max_role: Role, role_sync: RoleSync, jit_enabled: bool, created_by_role: Option<Role>, version: u64 }, NewProvider, ProviderPatch, MappingRow, JwtKeyMappingRow, IdentityRepoError { NotFound, VersionConflict, Duplicate, Invalid(String), Persistence(String) }, trait IdentityRepo}`：`create_provider(audit, &NewProvider)`、`update_provider(audit, id, expected_version, &ProviderPatch)`、`delete_provider(audit, id)`（软删除；同事务删除其 SCIM token、jwt-key-mappings，保留 `user_identities` 供审计）、`list_providers(owner: Option<OrgId>)`、`get_provider(id)`、`create_mapping`、`delete_mapping`、`list_mappings(provider)`、`create_jwt_key_mapping`（校验被映射 key 与 provider 同作用域：组织级 provider 只能映射 `api_keys.org_id = owner_org`）、`update_jwt_key_mapping`、`delete_jwt_key_mapping`、`list_jwt_key_mappings`、`get_auth_settings()`、`update_auth_settings(audit, expected_version, &AuthSettings)`、`get_auth_policy(org)`、`put_auth_policy(audit, org, &OrgAuthPolicy)`、`load_directory() -> DirectoryRows`（启用的全部 provider + mappings + 平台设置 + 各组织 auth_policy 与 allowed_cidrs，一个只读事务）。每个写方法一个事务，写实体、bump 受影响作用域 revision（平台级 → Global，组织级 → Org）、审计与 `admin_audit` outbox
   - `app::identity::directory::IdentityDirectory`（`Clone`；`ArcSwap<Directory>`；`provider(id)`、`jwt_provider_for(iss, aud)`、`introspection()`、`webhook()`、`sso_webhook()`、`trusted_header()`、`auth_settings()`、`org_policy(org)`、`org_cidrs(org)`；`run(snapshot, shutdown)` 订阅失效重载，D5；discovery/JWKS 缓存挂在此处，D23）
   - `app::identity::providers::ProviderAdmin<R, C, …>`：`create/update/delete/list/get`、`create_mapping/delete_mapping/list_mappings`、`jwt_key_mappings` CRUD、`auth_settings get/patch`、`auth_policy get/put`；顺序：授权（Target 取自 DB 行；provider_scope 由 owner_org）→ `domain::identity::validate_config` → `required_features(kind, scope)` 中每个特性 `Gate::check_write(…, before, after)`（`GatedConfig::Idp`；`scoped_ip_allowlist` 对组织 `allowed_cidrs` 用 `GatedConfig::Cidrs`；`jwt_key_mapping` 用 `Destinations`）→ mapping 上限链（`mapping_write_allowed`，creator 取 actor 当前 grants）→ credential 引用存在且同 owner、kind 与 D34 一致 → 仓储写入；实现 `GatedConfigSource`（provider 与组织 CIDR、jwt-key-mappings）
-- [ ] **Step 1: 写失败测试**：
+- [x] **Step 1: 写失败测试**：
   - `infra_postgres::identity::provider_write_bumps_scope_revision_and_audits`：组织级写 → 该组织 revision +1、全局不变；平台级 → 全局 +1。
   - `infra_postgres::identity::jwt_key_mapping_scope_is_enforced`：组织级 provider 映射他组织 key → `Invalid`。
   - `app::identity::providers::org_saml_requires_saml_sso_and_org_idp`：授权只含 `saml_sso` → 组织级 SAML 创建 `LicenseRequired(org_idp)`；两者都有 → Ok；平台级 OIDC 无授权 → Ok（核心）。
@@ -847,10 +849,10 @@ CREATE TABLE invitations (
   - `app::identity::providers::credential_must_match_owner_and_kind`：组织级 provider 引用全局 credential → 拒；OIDC 引用 `TlsClient` kind → 拒。
   - `app::identity::providers::directory_reloads_on_revision`：写入后另一个 `IdentityDirectory` 在失效后看到新 provider。
   - `app::identity::providers::platform_role_mapping_requires_platform_admin_confirmation`：org_admin 无法创建；platform_admin 不带 confirm → 拒；带 confirm → Ok 且审计 `details.confirm_platform_role = true`。
-- [ ] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
-- [ ] **Step 3: 实现**；`xtask sqlx-prepare`。
-- [ ] **Step 4: 绿（本任务唯一一次测试运行，R-10）**。
-- [ ] **Step 5: Commit**：`feat(identity): provider configuration repository, directory and admin use cases`。
+- [x] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
+- [x] **Step 3: 实现**；`xtask sqlx-prepare`。
+- [x] **Step 4: 绿（本任务唯一一次测试运行，R-10）**。
+- [x] **Step 5: Commit**：`feat(identity): provider configuration repository, directory and admin use cases`。
 
 ---
 
@@ -869,17 +871,17 @@ CREATE TABLE invitations (
   - `trait ReplayGuard`：`first_use(&self, assertion_id: &str, until: Timestamp) -> Result<bool, SessionStoreError>`（SET NX PX；Redis 不可用 → `Err(Unavailable)`，调用方 fail closed）
   - `trait LoginThrottle`：`check(&self, src: &str, username: &str) -> Result<ThrottleState { Allowed { delay: Duration }, Banned { retry_after: Duration } }, _>`、`record_failure(&self, src, username, p: &ThrottleParams) -> Result<ThrottleState, _>`、`record_success(&self, src, username)`（清 pair 与 slow 计数）
   - `SessionStoreError { Unavailable, Timeout, Corrupt }`（`Corrupt` 只报种类，不含值）
-- [ ] **Step 1: 写失败测试**（真实 Redis，键在 `lgwtest:` 下）：
+- [x] **Step 1: 写失败测试**（真实 Redis，键在 `lgwtest:` 下）：
   - `infra_redis::sessions::create_get_touch_delete`；`list_for_user_skips_expired`；`delete_for_user_removes_all`。
   - `infra_redis::sessions::flow_state_is_single_use`：`take` 第二次 → None；并发 8 个 `take` 恰 1 个取得。
   - `infra_redis::sessions::replay_guard_rejects_second_use_until_expiry`：同 id 第二次 → false；TTL 到后可再次 true；Redis 连接被 `kill_client` 后 → `Err(Unavailable)`。
   - `infra_redis::sessions::throttle_bans_after_ten_failures_per_source`：第 10 次失败后 `Banned { retry_after ≈ 300s }`；另一 /64 来源不受影响；同一 /64 内不同地址共享计数。
   - `infra_redis::sessions::cross_source_failures_only_slow_down`：同一用户名从 20 个来源各失败 1 次 → 不封禁，`delay` 递增至 5 s 上限，第 20 次返回告警标记。
   - `infra_redis::sessions::lua_matches_domain_slow_delay`：表驱动对照 `slow_delay(n)`。
-- [ ] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
-- [ ] **Step 3: 实现**。
-- [ ] **Step 4: 绿（本任务唯一一次测试运行，R-10）**。
-- [ ] **Step 5: Commit**：`feat(redis): sessions, single-use flow state, saml replay guard and login throttle`。
+- [x] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
+- [x] **Step 3: 实现**。
+- [x] **Step 4: 绿（本任务唯一一次测试运行，R-10）**。
+- [x] **Step 5: Commit**：`feat(redis): sessions, single-use flow state, saml replay guard and login throttle`。
 
 ---
 
@@ -899,7 +901,7 @@ CREATE TABLE invitations (
   - `app::identity::sessions::Sessions<…>`：`issue(user, provider: Option<_>, ctx) -> IssuedSession`、`authenticate(&self, session_id: &SecretValue, csrf_header: Option<&SecretValue>, csrf_cookie: Option<&SecretValue>, unsafe_method: bool, ctx) -> Result<Actor, AuthError>`（D12/D13：取记录 → `session_alive` → `session_subject` 校验 epoch 与 status → 不安全方法校验 CSRF 双提交 → `Actor { subject: Subject { caller: Session { user }, grants }, audit_id: user }` → 必要时 `touch`）、`logout(&self, session_id) -> Option<Url /* end_session_endpoint */>`、`list(&self, actor, user) -> Vec<SessionInfo>`、`revoke(&self, actor, session_hash)`；`change_password(&self, actor: &Actor, current: SecretValue, new: SecretValue) -> Result<IssuedSession, LoginError>`（策略 + HIBP → `set_password`（epoch + 1 使全部旧会话失效）→ 为本次请求签发新会话，Review Focus 5 同理）
   - `PrincipalRepo::bootstrap(&self, audit, user, email, password_hash: &str, platform_org, platform_team)`；`app::auth::bootstrap` 接受 `{email, password}`，密码先经默认策略与 `Argon2Hasher`（D40）
   - `LoginError { InvalidCredentials, Throttled { retry_after }, Disabled, PolicyRequiresSso, PasswordRejected(PasswordRejection), Breached, IpNotAllowed, Unavailable }`（对外 `InvalidCredentials` 不区分"用户不存在"与"密码错误"）
-- [ ] **Step 1: 写失败测试**：
+- [x] **Step 1: 写失败测试**：
   - `infra_identity::password::argon2id_parameters_and_rehash`：PHC 前缀 `$argon2id$v=19$m=19456,t=2,p=1$`；以 m=8192 生成的 hash 校验 → `Match { needs_rehash: true }`。
   - `app::identity::local::login_issues_session_and_csrf`：会话可用于 `Sessions::authenticate`（GET 无 CSRF 通过）；POST 无 `X-CSRF-Token` → `AuthError::CsrfFailed`（Task 9′ 交付的变体，R-3）；头与 cookie 不一致 → 403；一致 → Ok。
   - `app::identity::local::unknown_user_and_wrong_password_are_indistinguishable`：两种失败返回同一错误，且两者都执行了一次 argon2 校验（以 `SpanCapture` 断言 `password.verify` span 各 1 个）。
@@ -912,10 +914,10 @@ CREATE TABLE invitations (
   - `app::identity::local::bootstrap_sets_initial_password_and_admin_can_log_in`。
   - `app::identity::local::hibp_rejects_breached_password`（live：`LITELLM_TEST_NETWORK`；以公开已泄露密码 `password` 断言 `Breached`）。
   - `app::identity::local::session_material_never_logged`：登录、CSRF 失败、登出全过程的日志与 span 中不出现会话 id、CSRF token、密码的子串。
-- [ ] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
-- [ ] **Step 3: 实现**；`xtask sqlx-prepare`；`xtask deps` → 0 违规。
-- [ ] **Step 4: 绿（本任务唯一一次测试运行，R-10）**。
-- [ ] **Step 5: Commit**：`feat(identity): local accounts, server sessions, csrf and bootstrap password`。
+- [x] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
+- [x] **Step 3: 实现**；`xtask sqlx-prepare`；`xtask deps` → 0 违规。
+- [x] **Step 4: 绿（本任务唯一一次测试运行，R-10）**。
+- [x] **Step 5: Commit**：`feat(identity): local accounts, server sessions, csrf and bootstrap password`。
 
 ---
 
@@ -931,7 +933,7 @@ CREATE TABLE invitations (
   - `ports::identity::trait SsoWebhookClient { fn enrich(&self, p: &ProviderRow, cfg: &SsoWebhookConfig, hmac: &SecretValue, assertion: &VerifiedAssertion) -> …Result<SsoWebhookResponse, IdpError>; }`（本任务定义 trait 与第 3 步的调用点；实现由 Task 24 提供，在此之前 server 不注册该 provider kind 的实现，配置了 `custom_sso_webhook` 的登录返回 `LoginFailure::WebhookFailed`）
   - `ports::identity::LoginRepo` 增加：`login_facts(&self, provider: IdentityProviderId, subject: &str, email: Option<&str>) -> …LoginLookup { linked: Option<LinkedUser>, invitation: Option<InvitationMatch>, verified_domain_org: Option<OrgId>, current_provider_grants: BTreeSet<GrantTarget>, user_is_platform_admin: bool }`；`apply_login(&self, audit, plan: &AppliedPlan { plan: LoginPlan, provider, subject, channel: IdentityChannel, email: Option<String>, display_name, diff: RoleDiff, limit: LimitContext }) -> Result<LoginApplied { user: UserId, created: bool }, LoginRepoError { EmailInUse, LicenseLimit(LimitRejected), LastPlatformAdmin, Persistence(String) }>`（一个事务：JIT 建用户（`home_org`、`managed_by_provider_id`）或链接邀请用户、写 `user_identities`（`channel` 受控时 `idp_users` 计数与 `NewControlledLink`/`ControlledJit` 执行点）、按 diff 增删 `memberships`（`granted_by_provider_id = provider`）与平台角色、**角色或成员关系有删减时 `session_epoch + 1`**、最后一个持有本地凭证的 platform_admin 或 break-glass 不可用时拒绝移除其平台角色（`LastPlatformAdmin`，告警 `identity` outbox）、`last_login_at`、受影响组织 bump revision、审计 `identity.login_jit`/`identity.link`/`identity.role_sync`）
   - `app::identity::login::LoginOrchestrator::complete(&self, assertion: VerifiedAssertion, ctx: &RequestContext) -> Result<IssuedSession, LoginFailure { Denied(LoginDenied), EmailInUse, LicenseLimit, WebhookFailed, Unavailable }>`：`login_facts` → `decide_login` → custom SSO webhook（若配置且 `entitled`：只取 `display_name` 与经映射表生效的 groups 选择）→ `effective_grants` + `sync_diff` → `apply_login`（`LimitPoint`：平台 OIDC JIT → `PlatformOidcJit`；受控通道 JIT → `ControlledJit`；已有用户首次受控链接 → `NewControlledLink`）→ `Sessions::issue`
-- [ ] **Step 1: 写失败测试**（真实 PG/Redis；`VerifiedAssertion` 是本用例的输入值——协议验证之后的 domain 值，如同 P2 用例直接构造 `PrincipalFacts`——由测试按设计中的字段直接构造；协议层的真实 IdP 路径在 Task 20、21 以 Keycloak 端到端覆盖同一编排，D18）：
+- [x] **Step 1: 写失败测试**（真实 PG/Redis；`VerifiedAssertion` 是本用例的输入值——协议验证之后的 domain 值，如同 P2 用例直接构造 `PrincipalFacts`——由测试按设计中的字段直接构造；协议层的真实 IdP 路径在 Task 20、21 以 Keycloak 端到端覆盖同一编排，D18）：
   - `app::identity::login::existing_link_logs_in_without_email_lookup`。
   - `app::identity::login::platform_jit_creates_roleless_user`：新用户无成员关系、无平台角色（§8.1"未映射用户只获得登录资格"）。
   - `app::identity::login::org_jit_requires_verified_domain_and_trusted_email`：域名 pending → `Denied(NotProvisioned)`；verified + `email_verified=false` → `EmailUntrusted`；全部满足 → `home_org` = 该组织、`idp_users` +1。
@@ -941,10 +943,10 @@ CREATE TABLE invitations (
   - `app::identity::login::sync_cannot_remove_last_platform_admin`。
   - `app::identity::login::controlled_jit_hits_license_limit`：`max_idp_users = 1` 已满 → `LicenseLimit`，无用户行、无链接行。
   - `app::identity::login::required_groups_and_allowed_domains_enforced`。
-- [ ] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
-- [ ] **Step 3: 实现**；`xtask sqlx-prepare`。
-- [ ] **Step 4: 绿（本任务唯一一次测试运行，R-10）**。
-- [ ] **Step 5: Commit**：`feat(identity): login orchestration with jit, linking, role sync and limits`。
+- [x] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
+- [x] **Step 3: 实现**；`xtask sqlx-prepare`。
+- [x] **Step 4: 绿（本任务唯一一次测试运行，R-10）**。
+- [x] **Step 5: Commit**：`feat(identity): login orchestration with jit, linking, role sync and limits`。
 
 ---
 
@@ -960,7 +962,7 @@ CREATE TABLE invitations (
   - `ports::identity::{OidcBegin { authorize_url: Url, state: String, nonce: SecretValue, pkce_verifier: SecretValue }, trait OidcClient { fn begin(&self, p: &ProviderRow, cfg: &OidcConfig, redirect_uri: &Url) -> …Result<OidcBegin, IdpError>; fn complete(&self, p, cfg, client_secret: Option<&SecretValue>, code: SecretValue, pkce_verifier: SecretValue, nonce: &SecretValue, redirect_uri: &Url) -> …Result<VerifiedAssertion, IdpError>; }}`（`IdpError` 见 Task 18）
   - `infra_identity::oidc::OpenIdClient::new(http: HttpClients)`（D15；Microsoft 模板且 `graph_groups` 时，id_token 含 `_claim_names.groups` 则以 client credentials 调 Graph `GET /v1.0/users/{oid}/transitiveMemberOf/microsoft.graph.group?$select=id,displayName`，分页至多 50 页）
   - `app::identity::sso::Sso<…>`：`oidc_start(&self, provider: IdentityProviderId, return_to: Option<&str>, ctx) -> Result<Url, SsoError>`（`entitled` 检查：组织级 → `org_idp`；`FlowStore::put(Oidc, state, {provider, nonce, verifier, return_to})`）；`oidc_callback(&self, state: &str, code: SecretValue, ctx) -> Result<(IssuedSession, String /*return_to*/), SsoError>`（`take` → `complete` → `LoginOrchestrator::complete`）
-- [ ] **Step 1: 写失败测试**（Keycloak，核心组）：
+- [x] **Step 1: 写失败测试**（Keycloak，核心组）：
   - `infra_identity::oidc::pkce_s256_is_always_sent`：`authorize_url` 含 `code_challenge_method=S256`；Keycloak client 设为"PKCE required"时登录成功。
   - `app::identity::sso::oidc_end_to_end_platform_jit`：浏览器登录 → 回调 → 会话可用。
   - `app::identity::sso::state_replay_is_rejected`：同一回调 URL 第二次 → `SsoError::UnknownState`。
@@ -972,10 +974,10 @@ CREATE TABLE invitations (
   - `app::identity::sso::org_provider_cannot_reach_loopback`：组织级 provider 的 issuer 为 Keycloak loopback 地址 → `IdpError::PolicyViolation`（§8.21.2 ④）。
   - `app::identity::sso::unlicensed_org_idp_blocks_login_but_platform_oidc_works`（L-1）：移除授权后组织级 provider 登录 → 403 `license_required(org_idp)`；平台级 OIDC 照常。
   - `app::identity::sso::entra_group_overage_falls_back_to_graph`（live：Entra 变量）：overage 用户登录后 groups 数 > 200 且映射生效。
-- [ ] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
-- [ ] **Step 3: 实现**。
-- [ ] **Step 4: 绿（本任务唯一一次测试运行，R-10）**。
-- [ ] **Step 5: Commit**：`feat(identity): oidc authorization code flow with pkce over infra-http`。
+- [x] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
+- [x] **Step 3: 实现**。
+- [x] **Step 4: 绿（本任务唯一一次测试运行，R-10）**。
+- [x] **Step 5: Commit**：`feat(identity): oidc authorization code flow with pkce over infra-http`。
 
 ---
 
@@ -993,13 +995,13 @@ CREATE TABLE invitations (
   - `infra_identity::saml::{guard::pre_parse(decoded: &[u8]) -> Result<(), SamlRejection> /* ≤ 256 KiB；拒 `<!DOCTYPE`、`<!ENTITY`（不区分大小写，含 UTF-16 BOM 检测）；深度 ≤ 64；单元素属性 ≤ 32；发现 `EncryptedAssertion` 元素 → EncryptedAssertionUnsupported */, DENIED_ALGORITHMS: &[&str] /* SHA-1 签名与摘要、MD5、全部 HMAC、DSA、rsa-1_5；固定在代码中，不可配置 */, ALLOWED_SIGNATURE_ALGORITHMS, ALLOWED_DIGESTS, ALLOWED_TRANSFORMS /* 仅 enveloped-signature 与 exc-c14n */, preflight_signatures(doc) -> Result<(), SamlRejection> /* 验签前遍历全部 ds:Signature：SignatureMethod、DigestMethod、CanonicalizationMethod、Transforms 逐项过允许表；每个 Reference URI 只能是 `#id` 或空 */, parse_signed_document(decoded: &[u8]) -> Result<SignedDocument, SamlRejection> /* guard 与预检之后的唯一解析入口：`uppsala::Parser::new().with_forbid_dtd(true)`，验签调用 `verify_all_document_with_source`，永不调用 `bergshamra_dsig::verify(&str)`；`DsigContext::new()` 之外的构造（含 `new_permissive`）不可达，`strict_verification` 保持开启 */, BergshamraSamlVerifier::new() /* impl SamlVerifier：只加载 IdP metadata 中预置的 RSA/EC 公钥（HMAC/DSA 因而天然被拒），忽略 KeyInfo；节点身份取用：只采用被已验证 Reference 的 `resolved_node` 覆盖的 Assertion，Assertion 恰好 1 个且为根 Response 的直接子节点，URI 为空的 Reference 视为覆盖根元素，所有字段按固定路径读取；身份字段（NameID、属性值）读完整文本（拼接所有文本节点），遇注释节点即拒绝，任何位置禁止调用 `element_text()`；时间窗由包装层以 `SamlExpectations.now` 自行判定 NotBefore/NotOnOrAfter/IssueInstant（Conditions 与 SubjectConfirmationData，60 s 偏差，R-12）；断言最大有效期不得超过 7 天：`NotOnOrAfter + 60 s - now` 超过 Task 17 的 `MAX_REPLAY_MS`（7 天，引用同一常量，不另写一份）即拒绝，因为重放窗口必须不短于断言可被接受的时间；`ReplayGuard` 返回 `InvalidParams` 同样映射为拒绝 */}`
   - SAML 邮箱信任（E-T21-0b）：验证器把断言映射为 `VerifiedAssertion` 时，`email_verified` 只有在邮箱是从被已验证签名所覆盖的 Assertion 节点读出时才为 `Some(true)`；邮箱不在签名覆盖的节点里则为 `None`（不可信）。SAML 协议没有 `email_verified` 概念，且 SAML IdP 由管理员配置、其证书被预置并固定，因此签名覆盖的断言里的邮箱视为 IdP 声明的已验证邮箱。`decide_login` 对 SAML 断言仍按 `email_verified == Some(true)` 才视为 email 可信。配套防线：组织级 JIT 仍要求邮箱域名属于该组织已验证的域名（Task 22）；`EmailInUse` 规则不变（同邮箱不会自动链接已有用户）；邮箱规范化沿用 domain 的统一函数
   - `app::identity::sso::Sso::{saml_start(provider, return_to, ctx) -> Url /* saml_req:{id} */, saml_acs(provider, saml_response: SecretValue, relay_state: Option<String>, ctx) -> Result<(IssuedSession, String), SsoError> /* 验证 → ReplayGuard::first_use(assertion_id, not_on_or_after + 60 s)（Redis 不可用 → fail closed）→ LoginOrchestrator */, saml_metadata(provider) -> String}`；`saml_sso`（及组织级 `org_idp`）未授权 → `LicenseRequired`
-- [ ] **Step 0: 入口条件（adr_034 第五节，E-T21-0；全部满足才可开工，任一项失败停止并向用户报告，不并行实现备选）**：
+- [x] **Step 0: 入口条件（adr_034 第五节，E-T21-0；全部满足才可开工，任一项失败停止并向用户报告，不并行实现备选）**：
   1. `cargo check --profile release-fast --target x86_64-unknown-linux-musl -p litellm-infra-identity` 与 `--target aarch64-unknown-linux-gnu` 通过，并在无 C 编译器的环境（容器或 `CC` 不可用）下构建通过；安装 `rustup target` 属本机环境改动，由控制方执行或经用户确认（每次 `cargo check` 经 `lockf` 锁，计入编译预算）
   2. xmlsec1 交叉验证作业落地：CI 作业定义已提交，在测试作业容器内（xmlsec1 只存在于该容器，不进入生产镜像与开发者依赖）同一批攻击样本与 Keycloak 响应同时喂给 xmlsec1 与本验证器，至少跑通一次且结果一致；不一致逐条裁定，记入 E-T21-1
   3. ADFS SHA-384/512 样本：修正 ruby-saml `adfs_response_sha{1,256,384,512}.xml` 的证书装载（评估时证书为双重编码，装载失败）后，SHA-384/512 样本验签通过，SHA-1 样本被预检拒绝
   4. 对 `saml-rs`、`risaml`、`nornir-auth-saml`、`saml` 跑同一批攻击样本，把结果记入 E-T21-1，确认没有比 `bergshamra` 加包装层更优的选择；任何一项发现使本任务的库选择失去依据时停止并报告
   5. 以下未验证项不属入口条件，在本任务内以失败优先测试补验：预置证书的 X.509 有效期检查（`skip_time_checks`）、DSA 样本、Reference 相对路径读 cwd 文件的实测、验签前 XSLT/XPath 执行的实测、属性数缩放曲线
-- [ ] **Step 1: 写失败测试**（全部以 Keycloak 签发的真实响应为基底，核心组；库不安全的默认值逐条成为测试，样本取自 adr_034 引用的评估报告第 3 节）：
+- [x] **Step 1: 写失败测试**（全部以 Keycloak 签发的真实响应为基底，核心组；库不安全的默认值逐条成为测试，样本取自 adr_034 引用的评估报告第 3 节）：
   - `infra_identity::saml::genuine_response_verifies`（Keycloak 签发的真实响应，Response 与 Assertion 各签名一例）。
   - `workspace::vendor_is_excluded_from_members`（R-11）：`cargo metadata --format-version 1 --no-deps` 的 `workspace_members` 不含 `bergshamra-*`、`uppsala`、`kryptering`，且 `vendor/` 下无 Python 文件；另断言 `Cargo.lock` 中 `bergshamra-dsig` 为 `0.11.1`、`uppsala` 为 `0.12.0`，且依赖图无 `openssl-sys`、`libxml`、`xmlsec`。
   - `infra_identity::saml::xsw_variants_1_to_8_are_rejected`：8 个变体逐一（Somorovsky 等 2012 的 XSW1–XSW8 定义：签名 Response 中移动/复制 Assertion、签名 Assertion 克隆进 `Extensions`/`Object`/`Subject`、未签名 Assertion 包裹签名 Assertion）→ 拒绝，且断言任何变体都不会返回攻击者 Assertion 中的 NameID。库对 XSW1/2/3/4/6/7 返回 VALID（评估实测），所以此用例证明的是包装层的节点身份取用而不是库。
@@ -1025,10 +1027,10 @@ CREATE TABLE invitations (
   - `app::identity::sso::saml_email_in_use_does_not_auto_link`：断言邮箱等于已有用户的邮箱且无身份链接 → `EmailInUse`，不自动链接已有用户。
   - `app::identity::sso::saml_email_normalized_by_domain_function`：断言邮箱大小写与首尾空白不同于库内邮箱 → 经 domain 统一规范化函数后与库内邮箱判定一致（同一个用户的 `EmailInUse`），SAML 路径不自带规范化实现。
   - `app::identity::sso::saml_end_to_end_with_sp_signed_authn_request`：`authn_requests_signed = true`，SP keypair 来自 `SamlSpKeypair` credential；metadata 含两个证书（轮换）。
-- [ ] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
-- [ ] **Step 3: 实现**；`cargo vendor` 后核对 `vendor/` 中各 crate 无 Python 文件；`cargo deny check`、`cargo audit`（现版本解析不了 CVSS 4.0 公告时，先升级工具，或按 adr_034 评估报告的静态版本区间对照留证）；`xtask zero-python`、`xtask deps`。
-- [ ] **Step 4: 绿（本任务唯一一次测试运行，R-10）**。
-- [ ] **Step 5: Commit**：`feat(identity): pure-rust saml service provider with adr_009 defenses`（正文写明 `bergshamra-dsig`/`uppsala`/`kryptering` 的精确版本、入口条件 Step 0 各项的结果、xmlsec1 交叉验证作业的运行结果；无系统库要求，不再需要合入 track A 前的系统库确认）。
+- [x] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
+- [x] **Step 3: 实现**；`cargo vendor` 后核对 `vendor/` 中各 crate 无 Python 文件；`cargo deny check`、`cargo audit`（现版本解析不了 CVSS 4.0 公告时，先升级工具，或按 adr_034 评估报告的静态版本区间对照留证）；`xtask zero-python`、`xtask deps`。
+- [x] **Step 4: 绿（本任务唯一一次测试运行，R-10）**。
+- [x] **Step 5: Commit**：`feat(identity): pure-rust saml service provider with adr_009 defenses`（正文写明 `bergshamra-dsig`/`uppsala`/`kryptering` 的精确版本、入口条件 Step 0 各项的结果、xmlsec1 交叉验证作业的运行结果；无系统库要求，不再需要合入 track A 前的系统库确认）。
 
 ---
 
@@ -1044,17 +1046,17 @@ CREATE TABLE invitations (
   - `ports::identity::{trait DnsTxtResolver { fn txt(&self, name: &str) -> …Result<Vec<String>, IdpError>; }, trait DomainRepo { claim(audit, org, domain, challenge) -> Result<EmailDomainClaimId, DomainError { AlreadyClaimed, Invalid }>; pending(limit: u32) -> Vec<PendingClaim>; mark_verified(lease_or_audit: VerifyActor, id) /* bump 组织 revision */; mark_checked(lease, id); revoke(audit, id); list(org: Option<OrgId>) }, trait UserIdentityRepo { list(user: Option<UserId>, org: Option<OrgId>) -> Vec<UserIdentityRow>; unlink(audit, id) /* session_epoch + 1；受控通道时 idp_users 计数递减 */; merge(audit, from: UserId, into: UserId) -> Result<MergeReport, MergeError { SameUser, PlatformRole, CrossOrg, Conflict }> /* 一个事务：链接、成员关系（冲突时保留较高角色）、key 归属移交，源用户停用，两者 session_epoch + 1 */ }}`
   - `infra_http::TxtResolver::system() -> Result<TxtResolver, HttpError>`（`hickory-resolver`，超时 5 s）
   - `app::identity::domains::{EmailDomains::{claim(actor, org, domain) -> ClaimInfo { txt_name: "_litellm-verify.<domain>", txt_value: "litellm-verify=<token>" }, verify_now(actor, id), approve(actor, id) /* platform_admin 人工批准 */, revoke(actor, id), list(actor, org)}, DomainClaimVerify<R, D>（"domain_claim_verify"，Every(10 min)，`admin_only = false`）, IdentityLinks::{list, unlink, merge}}`
-- [ ] **Step 1: 写失败测试**：
+- [x] **Step 1: 写失败测试**：
   - `app::identity::domains::domain_is_claimable_by_only_one_org`：组织 B 认领 A 已认领（pending 或 verified）的域名 → `AlreadyClaimed`；A 撤销后 B 可认领。
   - `app::identity::domains::manual_approval_by_platform_admin_only`：org_admin 调 `approve` → `Forbidden`；platform_admin → verified、组织 revision +1。
   - `app::identity::domains::verify_job_marks_verified_on_matching_txt`（live：`LITELLM_TEST_DNS_TXT_*`）：以夹具把认领行的 `challenge_token` 设为 `LITELLM_TEST_DNS_TXT_TOKEN` → 任务运行后 verified。
   - `app::identity::domains::verify_job_leaves_pending_without_txt`（live：`LITELLM_TEST_NETWORK`，域名 `example.com`）→ 仍 pending、`last_checked_at` 更新。
   - `app::identity::domains::merge_rules`：两个用户都在本组织且无平台角色 → org_admin 可合并；任一有平台角色 → `PlatformRole`；跨组织 → `Forbidden`；合并后源用户的旧会话 401、链接与 key 归属移交。
   - `app::identity::domains::unlink_invalidates_sessions`。
-- [ ] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
-- [ ] **Step 3: 实现**；`xtask sqlx-prepare`。
-- [ ] **Step 4: 绿（本任务唯一一次测试运行，R-10）**。
-- [ ] **Step 5: Commit**：`feat(identity): email domain claims with dns verification and identity links`。
+- [x] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
+- [x] **Step 3: 实现**；`xtask sqlx-prepare`。
+- [x] **Step 4: 绿（本任务唯一一次测试运行，R-10）**。
+- [x] **Step 5: Commit**：`feat(identity): email domain claims with dns verification and identity links`。
 
 ---
 
@@ -1070,7 +1072,7 @@ CREATE TABLE invitations (
   - `ports::identity::{VerifiedJwt { provider: IdentityProviderId, subject: String, claims: serde_json::Map<String, Value>, expires_at: Timestamp }, trait JwksSource { fn verify_jwt(&self, p: &ProviderRow, cfg: &JwtConfig, token: &SecretValue, now: Timestamp) -> …Result<VerifiedJwt, JwtRejection>; }, IntrospectionResult { active: bool, claims: serde_json::Map<String, Value>, exp: Option<Timestamp> }, trait TokenIntrospector { fn introspect(&self, p, cfg: &IntrospectionConfig, client_secret: &SecretValue, token: &SecretValue) -> …Result<IntrospectionResult, IdpError>; }}`
   - `ApiAuthenticator` 新增路径：JWT（`iss` 未命中任何启用 provider → 格式不匹配，进入下一种；命中后 `Gate::runtime(JwtAuth, provider)`：`Block` → `AuthError::LicenseRequired(jwt_auth)`；校验 → 先查 `jwt_key_mappings`（`Gate::runtime(JwtKeyMapping)`）命中 → 以该 key 组装 Principal（`via = Jwt`，`actor = subject`）；否则按 `claim_map` 选 user/team（组织级 provider 的 org 固定为 owner_org，team 必须在作用域内且可用；解析不出按 `unregistered_behavior`）；`roles` 经 `idp_role_mappings`、`scopes` 经映射表转为 key scopes（`admin:*` 需 `allow_admin_scopes` 且受上限链约束）；`user_id_upsert` 视为 JIT（`LimitPoint::JwtUpsert`）；正结果按 `sha256(token)` 缓存到 `min(exp, 60 s)`）；introspection（仅平台级；`Gate::runtime(Oauth2Introspection)`；`active=true`，可选 `client_id`/`aud` 校验；正缓存 `min(exp - now, 60 s)`、负缓存 10 s；端点故障 → `AuthError::Unavailable`（503，fail closed）；`user_field`/`team_field` 只选已存在实体）
   - 端点故障使用 Task 9′ 已交付的 `AuthError::Unavailable`（503，R-3），本任务不新增 `AuthError` 变体
-- [ ] **Step 1: 写失败测试**（Keycloak，核心组）：
+- [x] **Step 1: 写失败测试**（Keycloak，核心组）：
   - `infra_identity::jwt::keycloak_token_verifies_with_jwks`。
   - `infra_identity::jwt::algorithm_confusion_rejected`：以 realm RS256 公钥 PEM 作为 HMAC 密钥签的 HS256 令牌 → `AlgNotAllowed`（在取 key 之前）。
   - `infra_identity::jwt::unknown_kid_refreshes_at_most_once_per_minute`：两次未知 kid 相隔 10 s → JWKS 拉取 1 次（以 Keycloak 访问日志之外的方式断言：`SpanCapture` 中 `jwks.fetch` span 计数）。
@@ -1084,10 +1086,10 @@ CREATE TABLE invitations (
   - `app::identity::api_auth::unlicensed_jwt_auth_blocks_but_virtual_keys_work`（L-1）。
   - `app::identity::api_auth::introspection_active_and_cache`（Keycloak introspect 端点）：active → Principal；Keycloak 撤销会话后 60 s 内仍命中正缓存、之后 401；端点不可达 → 503。
   - `app::identity::api_auth::introspection_role_field_is_not_trusted`：introspection 结果含 `role=platform_admin` 且未映射 → 无平台角色。
-- [ ] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
-- [ ] **Step 3: 实现**；`xtask sqlx-prepare`。
-- [ ] **Step 4: 绿（本任务唯一一次测试运行，R-10）**。
-- [ ] **Step 5: Commit**：`feat(identity): jwt, jwt-to-key mapping and oauth2 introspection authentication`。
+- [x] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
+- [x] **Step 3: 实现**；`xtask sqlx-prepare`。
+- [x] **Step 4: 绿（本任务唯一一次测试运行，R-10）**。
+- [x] **Step 5: Commit**：`feat(identity): jwt, jwt-to-key mapping and oauth2 introspection authentication`。
 
 ---
 
@@ -1103,7 +1105,7 @@ CREATE TABLE invitations (
   - `ports::identity::trait AuthWebhookClient { fn decide(&self, p: &ProviderRow, cfg: &AuthWebhookConfig, hmac: &SecretValue, req: &AuthWebhookRequest, raw_credential: Option<&SecretValue>) -> …Result<AuthWebhookResponse, IdpError>; }`；`infra_identity::webhook::HttpWebhookClient::new(http)`（请求签名、响应签名校验、超时 `timeout_ms`、mTLS 用 `aux_credential_id` 的 `TlsClient`）；`SsoWebhookClient` 实现同一客户端
   - `ApiAuthenticator`：webhook 路径（`mode` 决定位置，D3）：允许结果按 `credential_sha256` 缓存 `min(ttl_seconds, 60 s)`、拒绝缓存 10 s；连续 5 次失败打开熔断 30 s 并写 `identity` outbox 告警；超时或错误 → 503；所选实体不可用 → 401；webhook 的 principal 只能是已存在实体；可信头路径：`ctx.trusted_peer` 且 `identity_headers` 含配置的 user 头 → 以 user（+可选 team）组装 Principal（`via = TrustedHeader`），角色只来自 DB
   - `LoginOrchestrator` 第 3 步：`SsoWebhookClient::enrich`（未授权 `custom_sso_webhook` → `Block`：登录失败 403，§8.17.4 表 C）
-- [ ] **Step 1: 写失败测试**：
+- [x] **Step 1: 写失败测试**：
   - `infra_identity::webhook::request_and_response_are_signed`：对端验证请求签名；篡改响应签名 → `IdpError::Token`（拒绝）。
   - `app::identity::api_auth::webhook_selects_existing_entities_only`：返回不存在的 user → 401；返回 `{key_id}` → 该 key 的 Principal。
   - `app::identity::api_auth::webhook_cannot_escalate`（提权回归，§8.21.13）：对端返回含 `role`/`scopes` 字段 → 解析失败 401；返回的 user 有 member 角色时管理调用按 member 授权。
@@ -1112,10 +1114,10 @@ CREATE TABLE invitations (
   - `app::identity::api_auth::trusted_headers_from_untrusted_peer_are_stripped`（Review Focus 3）：非可信对端带 `X-Forwarded-User` → 头被剥离、按无凭证 401；可信对端 → Principal。
   - `app::identity::api_auth::trusted_header_role_is_never_read`：配置中无法声明角色头（Task 5 已拒），请求带 `X-Forwarded-Groups: platform_admin` 不产生任何角色。
   - `app::identity::login::custom_sso_webhook_only_selects_mapped_groups`：webhook 返回未映射的组 → 无效果；返回 `display_name` → 写入；未授权 → 登录 403。
-- [ ] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
-- [ ] **Step 3: 实现**。
-- [ ] **Step 4: 绿（本任务唯一一次测试运行，R-10）**。
-- [ ] **Step 5: Commit**：`feat(identity): signed auth and sso webhooks and trusted proxy headers`。
+- [x] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
+- [x] **Step 3: 实现**。
+- [x] **Step 4: 绿（本任务唯一一次测试运行，R-10）**。
+- [x] **Step 5: Commit**：`feat(identity): signed auth and sso webhooks and trusted proxy headers`。
 
 ---
 
@@ -1128,17 +1130,17 @@ CREATE TABLE invitations (
 **Interfaces:**
 - Consumes: Task 6（`network::*`）、Task 9′、13、16。
 - Produces: `ApiAuthenticator` 在认证成功后执行 `network::allowed(ctx.client_ip, CidrLayers { platform, org, key, scim_token: None })`（组织层与 key 层未授权 `scoped_ip_allowlist` 时**照常执行已有配置**，`deny_new_config`）→ `route_allowed(ctx.route, key.allowed_routes)` 与 `admin_route_permitted`；失败 → `AuthError::Forbidden` 并按 P2 `authfail:{ip}` 计数；`KeyRecord { …, allowed_cidrs: Option<Vec<IpNet>>, allowed_routes: Option<Vec<String>> }`；`Keys::create` 的 `NewKey` 增加同名字段；`GatedConfigSource` 实现（组织与 key 的 CIDR、key 路由）
-- [ ] **Step 1: 写失败测试**：
+- [x] **Step 1: 写失败测试**：
   - `app::identity::network::layers_are_intersected`：平台 {10/8}、组织 {10.1/16}、key {10.1.2/24}：10.1.2.9 通过；10.1.3.1 → 403；未配置的层不限制。
   - `app::identity::network::existing_scoped_allowlist_keeps_enforcing_without_license`（L-3）：授权移除后已配置的 key 白名单仍拒绝外部 IP；新建 key 带白名单 → `LicenseRequired(scoped_ip_allowlist)`；把白名单收窄 → 允许。
   - `app::identity::network::platform_allowlist_is_core`：无授权也可配置并生效。
   - `app::identity::network::route_acl_and_admin_only_routes`：`allowed_routes = ["/v1/embeddings"]` 的 key 调 `/v1/chat/completions` → 403；`admin_only_routes = ["/v1/fine_tuning/*"]` 下无 `admin:*` scope 的 key → 403。
   - `app::identity::network::login_endpoint_allowlist`：`login_ip_allowlist` 不含来源 → 本地登录 403（计入 `authfail`）。
   - `app::identity::network::denials_count_toward_ip_throttle`。
-- [ ] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
-- [ ] **Step 3: 实现**；`xtask sqlx-prepare`。
-- [ ] **Step 4: 绿（本任务唯一一次测试运行，R-10）**。
-- [ ] **Step 5: Commit**：`feat(identity): layered ip allowlists and key route acl`。
+- [x] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
+- [x] **Step 3: 实现**；`xtask sqlx-prepare`。
+- [x] **Step 4: 绿（本任务唯一一次测试运行，R-10）**。
+- [x] **Step 5: Commit**：`feat(identity): layered ip allowlists and key route acl`。
 
 ---
 
@@ -1155,7 +1157,7 @@ CREATE TABLE invitations (
   - `domain::identity::scim::{ScimFilter { UserNameEq(String), ExternalIdEq(String), DisplayNameEq(String) }, parse_filter(s: &str) -> Result<ScimFilter, ScimError::InvalidFilter> /* 只支持这三种，属性名大小写不敏感，值为 JSON 字符串 */, PatchOp { op: Add|Remove|Replace, path: Option<String>, value: Option<Value> }, apply_user_patch(current: &ScimUser, ops: &[PatchOp]) -> Result<ScimUserChange, ScimError>, apply_group_patch(current_members: &BTreeSet<UserId>, ops) -> Result<GroupChange { add: BTreeSet<UserId>, remove: BTreeSet<UserId>, display_name: Option<String> }, ScimError>, GuardWindow { buckets: BTreeMap<i64 /*分钟*/, u64> }, guard_admit(w: &mut GuardWindow, now_min: i64, affected: u64, active_managed_users: u64, cfg: &GuardConfig, approved_until: Option<Timestamp>, now: Timestamp) -> GuardDecision { Proceed, Trip { retry_after_s: u64 } } /* 阈值 = max(threshold_min, ceil(threshold_pct × active)) */, destructive_count(change) -> u64 /* 停用 1；移除成员按人数；替换为更小集合按差集人数 */, ScimError { InvalidFilter, InvalidPath, InvalidValue, Mutability, Uniqueness, NoTarget, TooMany } /* scimType 名称照 RFC 7644 §3.12 */}`
   - `ports::identity::trait ScimRepo`：`token_lookup(hash) -> Option<ScimTokenRow { id, provider, expires_at, revoked, allowed_cidrs }>`（并更新 `last_used_at`，节流 60 s）；`create_token(audit, provider, row) -> Result<(), ScimTokenError::TooMany>`（provider 行锁下计数 ≤ 2，D37）、`revoke_token`、`list_tokens`；`create_user`、`replace_user`、`patch_user`、`get_user`、`list_users(filter, start, count)`、`deactivate_user`（status → `scim_deactivated`、key → blocked(`owner_disabled`)、`session_epoch + 1`、计数递减；不删除）；`create_group`（默认建 `managed_by_provider_id` team 或按 `scim_group_links`/`auto_create_team_org_id`；平台级无链接 → 只建 `scim_groups` 行）、`patch_group`、`replace_group`、`get_group`、`list_groups`、`delete_group`（只解除本 provider 授予的成员关系、`teams.scim_detached_at = now`、不删 team 与 key）；每个破坏性写在一个事务中先 `FOR UPDATE scim_change_guard` 行并调用 `guard_admit`；`shadow` 模式的 provider 只计算差异并写审计 `scim.shadow_diff`，不写实体；`approve_guard(audit, provider, until)`、`reset_guard(audit, provider)`、`guard_state(provider)`；全部写事务内执行 `LimitContext`（D41）
   - `app::identity::scim::Scim<…>`：`authenticate(token: &SecretValue, ctx) -> Result<ScimCaller { provider, scope }, ScimHttpError>`（token 格式 → hash 查找 → 过期/吊销 → `allowed_cidrs` 与平台白名单（`scim_token` 层）→ `Gate::runtime(Scim)` 与组织级 `OrgIdp`：`Block` → 403 SCIM 错误、数据不变）；`users_*`、`groups_*`、`service_provider_config()`、`schemas()`、`resource_types()`；token 管理与 guard 管理用例（权限按 Task 4）；`ScimHttpError { status: u16, scim_type: Option<&'static str>, detail: String, retry_after: Option<u64> }`
-- [ ] **Step 1: 写失败测试**：
+- [x] **Step 1: 写失败测试**：
   - `domain::identity::scim_filter_and_patch`：RFC 7644 §3.5.2 示例（`fixtures/scim/rfc7644/patch_*.json`）逐个应用的结果；不支持的过滤器（`emails co "x"`）→ `InvalidFilter`。
   - `domain::identity::guard_threshold_and_window`：活跃 300 → 阈值 50；活跃 1000 → 100；15 分钟桶滑出后恢复；`approved_until` 内放行。
   - `app::identity::scim::okta_and_entra_doc_requests_round_trip`：`okta_docs/*.json`、`entra_docs/*.json`（公开文档示例）的创建、查询、PATCH 停用依次成功，响应符合 RFC 7643 资源结构。
@@ -1170,10 +1172,10 @@ CREATE TABLE invitations (
   - `app::identity::scim::admin_group_promotion_only_via_confirmed_platform_mapping`：组织级 provider 的 `scim_group` 映射到 platform_admin → 写入即被拒；平台级经确认后生效。
   - `app::identity::scim::external_ids_are_idempotent`：同 `externalId` 重复 POST → 409 `uniqueness`。
   - `app::identity::scim::recorded_okta_requests_replay`、`recorded_entra_requests_replay`（live：录制 fixture 存在；`LITELLM_TEST_MODE=record` 时以 Okta/Entra 变量录制）。
-- [ ] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
-- [ ] **Step 3: 实现**；`xtask sqlx-prepare`。
-- [ ] **Step 4: 绿（本任务唯一一次测试运行，R-10）**。
-- [ ] **Step 5: Commit**：`feat(identity): scim v2 server with change guard, shadow mode and seat limits`。
+- [x] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
+- [x] **Step 3: 实现**；`xtask sqlx-prepare`。
+- [x] **Step 4: 绿（本任务唯一一次测试运行，R-10）**。
+- [x] **Step 5: Commit**：`feat(identity): scim v2 server with change guard, shadow mode and seat limits`。
 
 ---
 
@@ -1189,7 +1191,7 @@ CREATE TABLE invitations (
   - `infra_secrets::SubkeyPurpose::Onboarding`（info = `"litellm-subkey-v1|onboarding"`；派生复用已有 `KeyRing::derive_subkey(&self, kek: &KekId, purpose: SubkeyPurpose) -> Result<Zeroizing<[u8; 32]>, EnvelopeError>`，不新增函数或字节类型，R-4）；`ports::secrets::trait SubkeySource { fn subkeys(&self, purpose: SubkeyPurpose) -> Result<Vec<Zeroizing<[u8; 32]>> /* [active, target?] */, KekError>; }`（app 侧只经该 trait 取 active 与 target KEK 的子密钥）
   - `ports::identity::trait InvitationRepo { create(audit, NewInvitation { id, org, team: Option<TeamId>, email, role, token_sha256, expires_at }, limit: &LimitContext) -> Result<(InvitationId, UserId), _> /* 用户不存在则预建（无密码）并计 users */; get_by_token(sha256) -> Option<InvitationRow>; list(org) ; revoke(audit, id); update(audit, id, expires_at, role); claim(audit, id, user, phc: &str) -> Result<(), ClaimError { AlreadyAccepted, Expired, Revoked }> /* 同事务 accepted_at IS NULL 条件更新、设密码、session_epoch + 1、成员关系 */ }`
   - `app::identity::onboarding::Onboarding<…>`：`invite(actor, org, team, email, role) -> InvitationLink { url: Url /* <public_base_url>/ui/onboarding?invite=<token> */ }`（组织启用 OIDC 且 `sso_enforced` 时改为返回该组织 provider 的 SSO 登录链接）；`get_token(invite_link_token: &SecretValue) -> Result<OnboardingToken { token: SecretValue, login_url: Url, expires_at }, OnboardingError>`（D21 AEAD，15 min）；`claim(token: SecretValue, user_id: UserId, password: SecretValue, ctx) -> Result<IssuedSession, OnboardingError>`（AEAD 解密 → 策略与 HIBP → `claim` → 删除该用户全部 Redis 会话 → 新会话）；`list/revoke/update`
-- [ ] **Step 1: 写失败测试**：
+- [x] **Step 1: 写失败测试**：
   - `app::identity::onboarding::invite_get_token_claim_end_to_end`：claim 后可登录；`accepted_at` 非空；该用户旧会话全部失效。
   - `app::identity::onboarding::claim_is_single_use_under_concurrency`：同 token 并发 8 次 claim → 恰 1 成功、其余 `AlreadyAccepted`。
   - `app::identity::onboarding::token_expires_after_fifteen_minutes`（`Clock` + 15 min + 1 s → `Expired`）。
@@ -1198,10 +1200,10 @@ CREATE TABLE invitations (
   - `app::identity::onboarding::password_policy_and_breach_enforced`。
   - `app::identity::onboarding::team_admin_can_invite_only_into_own_team`；`org_admin` 不能邀请 `org_admin` 以上角色（角色上限）。
   - `app::identity::onboarding::sso_enforced_org_gets_sso_link`。
-- [ ] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
-- [ ] **Step 3: 实现**；`xtask sqlx-prepare`。
-- [ ] **Step 4: 绿（本任务唯一一次测试运行，R-10）**。
-- [ ] **Step 5: Commit**：`feat(identity): invitations and onboarding claim with kek-derived tokens`。
+- [x] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
+- [x] **Step 3: 实现**；`xtask sqlx-prepare`。
+- [x] **Step 4: 绿（本任务唯一一次测试运行，R-10）**。
+- [x] **Step 5: Commit**：`feat(identity): invitations and onboarding claim with kek-derived tokens`。
 
 ---
 
@@ -1218,7 +1220,7 @@ CREATE TABLE invitations (
   - `api_http::auth_v1::router(state: AuthV1State) -> Router`：`GET /auth/v1/providers`（登录页可展示的启用 provider：id、name、kind，仅 oidc/saml）、`GET /auth/v1/oidc/{provider_id}/login`（302 到 IdP）、`GET /auth/v1/oidc/callback`（成功：Set-Cookie + 302 到 `return_to`；失败：302 到 `/ui/login?error=<code>`，code ∈ `login_failed|license_required`，E-T28-2）、`GET /auth/v1/saml/{provider_id}/login`、`POST /auth/v1/saml/{provider_id}/acs`（成功与失败 303，`application/x-www-form-urlencoded`，`SAMLResponse` 体 ≤ 384 KiB）、`GET /auth/v1/saml/{provider_id}/metadata`（`application/samlmetadata+xml`）、`POST /auth/v1/local/login`（JSON `{email, password, response?}`；200 + Set-Cookie 或 `{code}`；401/429/403）、`POST /auth/v1/local/exchange`、`POST /auth/v1/logout`（删除会话、清 cookie；IdP 配置 `end_session_endpoint` 时 200 `{redirect}`）
   - `api_http::onboarding::router(state)`：`GET /onboarding/get_token?invite_link=`、`POST /onboarding/claim_token`（`{invitation_link, user_id, password}`，对等旧字段名）
   - `api_http::scim::router(state)`：`/scim/v2/{Users,Users/{id},Groups,Groups/{id},Schemas,Schemas/{id},ResourceTypes,ResourceTypes/{id},ServiceProviderConfig}`，`GET /scim/v2` 与 `/scim/v2/` 返回 ServiceProviderConfig 链接；`Content-Type: application/scim+json`；错误体照 RFC 7644 §3.12；503 带 `Retry-After`
-- [ ] **Step 1: 写失败测试**（in-process `tower::ServiceExt::oneshot`，`ConnectInfo` 注入 peer）：
+- [x] **Step 1: 写失败测试**（in-process `tower::ServiceExt::oneshot`，`ConnectInfo` 注入 peer）：
   - `http_identity::auth_v1::local_login_sets_secure_cookies_and_csrf`：`Set-Cookie` 含 `__Host-litellm_session=…; HttpOnly; Secure; SameSite=Strict; Path=/` 与 `litellm_csrf=…; Secure; SameSite=Strict; Path=/`（无 HttpOnly）。
   - `http_identity::auth_v1::oidc_callback_never_redirects_off_origin`（Review Focus 1）：`return_to=//evil.example` 的流程回调 `Location: /`。
   - `http_identity::auth_v1::oidc_and_saml_full_browser_flows`（Keycloak）：Browser 经 `/auth/v1/oidc/{id}/login` 与 `/auth/v1/saml/{id}/login` 登录，拿到会话 cookie。
@@ -1228,10 +1230,10 @@ CREATE TABLE invitations (
   - `http_identity::onboarding::legacy_field_names_round_trip`。
   - `http_identity::scim::content_type_errors_and_retry_after`：错误体 `schemas = ["urn:ietf:params:scim:api:messages:2.0:Error"]`、`status` 为字符串；熔断 503 带 `Retry-After`。
   - `http_identity::scim::all_legacy_routes_answer`：A.2-g24 的 19 条 `/scim/v2*` 旧路径（除 placeholders 两条，D29）逐一以正确方法调用得到非 404/405。
-- [ ] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
-- [ ] **Step 3: 实现**。
-- [ ] **Step 4: 绿（本任务唯一一次测试运行，R-10）**。
-- [ ] **Step 5: Commit**：`feat(api): auth v1, onboarding and scim http surfaces with session cookies`。
+- [x] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
+- [x] **Step 3: 实现**。
+- [x] **Step 4: 绿（本任务唯一一次测试运行，R-10）**。
+- [x] **Step 5: Commit**：`feat(api): auth v1, onboarding and scim http surfaces with session cookies`。
 
 ---
 
@@ -1248,7 +1250,7 @@ CREATE TABLE invitations (
   - `admin::error::AdminError`（`IntoResponse`）：只负责管理面信封 JSON `{"error": {"code", "message", "details"}}`；HTTP 状态码与 `code` **一律调用 P3 Task 24 的 §6.5 单一映射函数**（含 `LicenseRequired → 403 license_required` 带 `details.feature_id`、`CsrfFailed → 403 csrf_failed`、`Unavailable → 503`），P6 不另写状态表（R-3）；管理面特有的 `VersionConflict` 409 与 `IdempotencyMismatch` 422 若不在该函数中，由 P6 加入同一函数（加法），不另建表；错误文本不含任何 secret
   - `admin::router(state: AdminState) -> Router`（P10 在其上 `merge` 其余资源）：`POST /admin/v1/bootstrap`（master key + `{email, password}`）；`GET /admin/v1/license`、`GET /admin/v1/license/entitlements`、`GET /admin/v1/license/gated-configs`、`GET/POST /admin/v1/licenses`、`GET/DELETE /admin/v1/licenses/{id}`、`GET/POST /admin/v1/license-revocations`、`GET /admin/v1/deployment-identity`；§8.21.14 身份资源全表（`identity-providers` CRUD + `test`、`debug-login`、`jwks/refresh`；`role-mappings`、`scim-tokens`（创建只返回一次明文，需幂等键）、`scim-guard`（GET、`approve`、`reset`）、`scim-group-links`；`org-email-domains`（发起、`{domain}/verify`、批准、撤销、列表）；`jwt-key-mappings`；`user-identities`（列表、解除、`merge`）；`platform-settings/auth`（GET、PATCH + If-Match）；`organizations/{id}/auth-policy`（GET、PUT）；`sessions`（列表、`DELETE /{id}`））；`invitations`（create、list、revoke、update）；`GET /admin/v1/me`、`POST /admin/v1/me/password`
   - `identity-providers/{id}/test`：discovery、JWKS、SAML metadata 解析、introspection/webhook 连通（各项 `ok|error:<kind>`）；`debug-login`：只 platform_admin，执行一次 SSO 并返回脱敏 claims（值中 email 保留域名部分、其余字符串只保留长度与前 2 字符）
-- [ ] **Step 1: 写失败测试**：
+- [x] **Step 1: 写失败测试**：
   - `http_identity::admin_license::get_license_reports_state`（A.2 `/health/license`）：无授权 → `state = community`；导入后 → `valid`、`features`、`usage`、`t_eval`。
   - `http_identity::admin_license::import_requires_idempotency_key_and_platform_admin`。
   - `http_identity::admin_license::entitlements_visible_to_any_admin_caller_without_licensee`：响应只有 `{feature_id: bool}`，不含 licensee 与 limits。
@@ -1259,10 +1261,10 @@ CREATE TABLE invitations (
   - `http_identity::admin_identity::version_conflict_is_409`：过期 `If-Match` → 409。
   - `http_identity::admin_invitations::legacy_invitation_routes_parity`：`/invitation/{new,info,update,delete}` 的能力经 `invitations` 资源完成。
   - `http_identity::admin_identity::bootstrap_then_login_then_manage`：master key bootstrap（含密码）→ 本地登录 → 以会话创建平台级 OIDC provider。
-- [ ] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
-- [ ] **Step 3: 实现**。
-- [ ] **Step 4: 绿（本任务唯一一次测试运行，R-10）**。
-- [ ] **Step 5: Commit**：`feat(api): admin skeleton with license, identity, invitation and session resources`。
+- [x] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
+- [x] **Step 3: 实现**。
+- [x] **Step 4: 绿（本任务唯一一次测试运行，R-10）**。
+- [x] **Step 5: Commit**：`feat(api): admin skeleton with license, identity, invitation and session resources`。
 
 ---
 
@@ -1277,16 +1279,16 @@ CREATE TABLE invitations (
 **Interfaces:**
 - Consumes: Task 13（`Gate`）、P2 准入编排（`priority_reservation` 份额判定）、Task 16–27 的全部门控写入点。
 - Produces: `admit` 在调用 `priority_scope(&plan, team, &p.key_admission, &group, licensed: bool)` 前 `await gate.runtime(FeatureId::PriorityReservation, &format!("model_group:{id}"))`，`Skip` → `licensed = false`，`priority_scope` 不执行该 group 的优先级份额（公平份额），其余步骤不变；`Gate` 是非泛型 `Clone` 类型，`AdmissionService` 的泛型参数不变（R-6）
-- [ ] **Step 1: 写失败测试**：
+- [x] **Step 1: 写失败测试**：
   - `app::admission::d_p4_unlicensed_priority_reservation_falls_back_to_fair_share`（A.3.3.1 D-P4）：group 配置份额、无授权 → 低优先级 class 的请求不因份额被拒；`license_feature_skipped` 告警每 `(feature, group)` 每小时 1 条、`skipped_total` 递增；有授权 → 份额照常执行（复用 P2 `ptu_and_priority_shares_are_enforced_by_admission` 的数据）。
   - `app::license::gate_matrix_p6_owned_features`（D24）：对 `saml_sso`、`org_idp`、`scim`、`jwt_auth`、`jwt_key_mapping`、`oauth2_introspection`、`custom_sso_webhook`、`scoped_ip_allowlist`、`key_route_acl` 各执行"创建、扩大、收窄、删除"四类真实写入 × {有授权, 无授权} → 无授权时前两类 403 `license_required`、后两类成功，且审计行与 §8.17.12 事件名一致。
   - `app::license::runtime_block_and_skip_responses_and_dedup`：`block_request` 特性（`jwt_auth`）→ 403 `license_required{feature_id}`；`skip_with_alert`（`priority_reservation`）→ 跳过；同一 `(feature, scope)` 一小时内告警 1 条。
   - `app::license::l1_core_capabilities_survive_every_license_state`（§11、§8.17.14）：对 `community`（无授权）、`lapsed`（过期 + 宽限结束）、被吊销、验签失败四种状态，分别验证：virtual key 推理认证与准入成功、平台 OIDC 登录（Keycloak）成功、本地密码登录成功、硬预算拒绝照常 402、`audit_log` 写入照常、credential 解密照常、`/health/ready` 为 ready、`GET /admin/v1/license` 可读。
   - `app::license::license_loss_never_mutates_data`（L-2）：授权失效前后对 users、memberships、api_keys、identity_providers、scim 表做内容摘要，相等。
-- [ ] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
-- [ ] **Step 3: 实现**。
-- [ ] **Step 4: 绿（本任务唯一一次测试运行，R-10）**。
-- [ ] **Step 5: Commit**：`feat(license): gate priority reservation and pin core invariants under every license state`。
+- [x] **Step 2: 红（R-10）**：`lockf -k /Users/aidenpan/RustroverProjects/litellm/.worktrees/.cargo-compile.lock cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号尚不存在）；不跑测试。
+- [x] **Step 3: 实现**。
+- [x] **Step 4: 绿（本任务唯一一次测试运行，R-10）**。
+- [x] **Step 5: Commit**：`feat(license): gate priority reservation and pin core invariants under every license state`。
 
 ---
 
@@ -1303,17 +1305,17 @@ CREATE TABLE invitations (
   - 启动步骤：`… backlog_drain → license_evaluation → scheduler → http_listen → ready`；`license_evaluation` = `startup_high_water()` → 可选一次性导入 → `LicenseEvaluator::evaluate_once()`（失败只 WARN 并发布 community，不改变退出码与 ready，L-1）→ 启动评估循环与 `IdentityDirectory::run` 到后台任务集
   - 调度器注册（所有 role）：`license_clock_tick`、`license_state_record`、`license_usage_reconcile`、`domain_claim_verify`
   - 路由：admin role 与 all role 挂载 `auth_v1`、`onboarding`、`scim`、`admin`；data-plane role 不挂载管理面（`/auth/v1/*` 与 `/scim/v2/*` 也只在 admin/all 上，§4.1 角色划分）
-- [ ] **Step 1: 写失败测试**（`ServerProcess`，需要新构建的 server 二进制）：
+- [x] **Step 1: 写失败测试**（`ServerProcess`，需要新构建的 server 二进制）：
   - `server::p6_wiring::startup_steps_include_license_evaluation_in_order`（路线图 Review Focus 第一条）：`startup_step` 日志序列等于 `STARTUP_STEPS`（`bootstrap_config, secrets_kek, postgres, redis, listen, snapshot_load, backlog_drain, license_evaluation, scheduler, http_listen, ready`），不另写第二份列表。
   - `server::p6_wiring::license_failure_only_warns_and_ready_stays_true`：`[license] import_file` 指向签名无效的信封 → 进程启动、`/health/ready` 200、WARN 日志含 `license.rejected`、退出码不变。
   - `server::p6_wiring::one_time_license_import_is_deduplicated`：两个实例以同一文件同时启动 → `licenses` 1 行。
   - `server::p6_wiring::bad_trusted_proxy_config_exits_2`：`xff_hops = 9` → 退出码 2，错误只含 `server.trusted_proxies.xff_hops`。
   - `server::p6_wiring::p6_jobs_are_elected_on_every_role`：`job_runs` 中四个任务有 leader（以 `leader_instance_id` 断言）。
   - `server::p6_wiring::admin_surfaces_absent_on_data_plane`：data-plane 实例 `GET /auth/v1/providers` → 404；admin 实例 → 200。
-- [ ] **Step 2: 红（R-10）**：`lockf -k … cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号不存在）；不跑测试。
-- [ ] **Step 3: 实现**；`lockf -k … cargo build --profile release-fast -p litellm-server`（本任务唯一一次 server 构建，`ServerProcess` 用例需要新二进制）。
-- [ ] **Step 4: 绿（本任务唯一一次测试运行，R-10）**。
-- [ ] **Step 5: Commit**：`feat(server): license evaluation startup step, identity config and p6 jobs`。
+- [x] **Step 2: 红（R-10）**：`lockf -k … cargo check --profile release-fast -p litellm-test-suite --tests` → 编译失败（新用例引用的符号不存在）；不跑测试。
+- [x] **Step 3: 实现**；`lockf -k … cargo build --profile release-fast -p litellm-server`（本任务唯一一次 server 构建，`ServerProcess` 用例需要新二进制）。
+- [x] **Step 4: 绿（本任务唯一一次测试运行，R-10）**。
+- [x] **Step 5: Commit**：`feat(server): license evaluation startup step, identity config and p6 jobs`。
 
 ---
 
@@ -1327,7 +1329,7 @@ CREATE TABLE invitations (
   - [x] **批 1（Task 20、21、23、27 已验收，已回写设计 §8.21.4、§8.21.5、§8.21.8、§8.23.23 与 A.3.7 三行状态）**：OIDC 自写授权码流程与 JWS 验签（偏离 `openidconnect` 与 `jsonwebtoken`，`jwks.rs` 为 SSOT，E-T20-1）及验签规则；JWKS 缓存 OIDC 与 JWT 共用及冷却语义（每 provider 每 `(provider, jwks_uri)` 60 秒，拉取失败也计入冷却，`MAX_KEYS` 50，OIDC `ttl=max_age` 无过期副本，JWT 10 分钟加 1 小时过期副本）；SAML 措辞（纯 Rust 验签引擎 `BergshamraSamlVerifier`，不再有 samael 与系统库）及防线实现细节（预检顺序与限值、XSW 节点身份取用与多 Assertion 直接拒绝、`ds:Signature` 个数上限 2、V1 不支持 `EncryptedAssertion`、RSA-only 的 SP 密钥与 EC 加载时拒绝、单一时钟偏差常量、拒绝文本 128 字节截断与转义、SP 发起绑定与 IdP 发起默认关闭、证书到期规则）；E-T23-1（回退团队限定在 provider 的 `owner_org`、判决缓存键含方法、provider 与目录 generation）；API JWT 只靠 audience 不校验 `azp`；PS384 与 PS512 在允许表但未实现、fail closed；邀请改为地址制（不预建用户、不占席位、链接只经 `InvitationDelivery` 发往被邀请邮箱、claim 才判定已有账户与计席位，E-T27-2 至 E-T27-4）与 SSO 邀请匹配规则（E-T20-1）；A.3.7 加 SSO、SAML、JWT 三行（状态"实现中"，用例层已验收）。
   - [x] **批 2（Task 28 已验收，已回写设计 §8.21.4、§8.21.5、§8.21.7、§8.21.10、§8.21.14、§8.23.23、A.2-g24、A.2-g25 与 A.3.7 的 OIDC、SAML 两行；E-T28-1、E-T28-2）**：SAML ACS 每 provider 一个 `/auth/v1/saml/{provider_id}/acs`、成功与失败 303；binding cookie 属性（OIDC 为 HttpOnly、Secure、SameSite=Lax、Path 限定、Max-Age 600 秒、流程结束清除；SAML 为 SameSite=None 加 Secure，偏离 E-T21-2(6) 的"同 OIDC（Lax）"，理由与由 `InResponseTo` 绑定及重放防护承担 CSRF 防线已写明）与 `Cache-Control: no-store`；浏览器流错误码只有 `login_failed` 与 `license_required`（`email_in_use`、`throttled` 不输出，E-T20-1(6)）；get_token、claim 与 SCIM 的每源失败节流、SCIM 请求体 1 MiB 上限；凭证失败一律按配置的 `login_throttle` 计数、令牌路由与密码登录同一策略（E-T28-1）；邀请创建路由在 P8 邮件通道前不暴露；route-facing trait 放 `app` 层；会话 cookie 的 HTTP 细节；A.2-g24 的 50 行中 31 行记"实现中"（Task 31 接入 server 后验收）、`/sso/cli/*` 3 行 P7、其余 16 行依赖 Task 29；A.2-g25 的 6 行中 2 行记"实现中"、4 行依赖 Task 29。**批 2 保留项（未交付，不得回写为已完成）**：邀请创建的每 actor 限流（依赖 Task 29 的 `invitations` 资源，审计已由 Task 27 落地）、"已登录账户接受邀请"路径（Task 28 未交付，登记 Task 29 与 Task 31 评估落点）、E-T21-3 的"SCIM 录制回放驱动"（Task 28 未交付，代码中没有，登记 Task 32 收尾前补做，P12 Task 40b 依赖）。
   - [x] **批 3（Task 29、30、31 已验收，已回写）**：§8.21.2（D34 两个 credential 列与新 credential kind）、§8.21.14 管理资源（D29、D30、D36）、A.2-g49 `/health/license`、A.3.3.1 D-P4、A.3.12 门控部分；§8.12（新配置段、启动步骤）、§8.16 表与 `license_state_record`（D6、D35）；E-T21-5 登记的接线（`check_idp_metadata` 接入 provider 写入路径、`SamlCredentials` 生产实现经 `SpKeypair::validated`）落地后把设计 §8.21.4 证书到期一条改写为"已接线"；`Onboarding`、`KeyRingSubkeys`、`OidcCredentials`、`RedisFlowStore`、`OpenIdClient` 接线及邀请创建路由在 P8 邮件通道前不暴露的验收；批 2 保留项（邀请创建的每 actor 限流、"已登录账户接受邀请"路径、E-T21-3 的 SCIM 录制回放驱动）落地后回写；A.2-g24 的 16 行与 A.2-g25 的 4 行随 Task 29 回写，A.2-g24 与 A.2-g25 的"实现中"在 Task 31 接入 server 后改"已验收"；`ConfiguredThrottle` 以 `RedisLoginThrottle` 与目录接线（E-T28-1）。
-  - **批 3 回写结果**：设计 §8.21.2（D34 两个 credential 列与新 kind、`validate_keypair_pem`）、§8.21.4（证书到期改写为已接线，E-T21-5(1)(2)）、§8.21.13（SCIM 录制回放驱动已交付，E-T30-5）、§8.21.14（管理面实现状态：骨架约定、已落地资源、域名认领按认领记录 id 寻址、`/health/license` 由 `GET /admin/v1/license` 承接、SCIM token 轮换与组链接、诊断端点、错误映射收敛 E-T30-6、`AuthHeaderNames` 与各接线、邀请创建路由不暴露）、§8.23.23（邀请创建路由与限流、已登录账户接受邀请的限制）、§8.12（启动步骤共 11 步与四个配置段）、§8.16（`license_state_record` 与 `admin_only` 取值）、A.2-g24（47 行已验收）、A.2-g25（5 行已验收，`/invitation/new` 保持"实现中"）、A.2-g49（已验收）、A.3.3.1 D-P4（已验收，E-T30-1）、A.3.7（master key、OIDC、SAML、JWT 行更新，新增 SCIM、本地账户与会话、webhook 与可信头三行）、A.3.12（门控部分状态，E-T30-4）；E-T32-1 记录回写中的裁定。**批 3 保留项（未交付，不得回写为已完成）**：已登录账户接受邀请与邀请创建的每 actor 限流（落点 P8 邮件通道，已写入设计 §8.23.23、§8.21.14 与路线图 P8）、`AdminAuth` 构造请求上下文时没有身份头与 webhook 头名称（可信头与 webhook 认证只在推理路径生效，登记给 Task 33 审计与 P10，已写入设计 §8.21.14、A.3.7 与路线图 P10）、`scoped_ip_allowlist` 与 `key_route_acl` 的授权矩阵只有创建一个写入点（登记给 P10，已写入设计 §8.21.14、A.3.12 与路线图 P10）。
+  - **批 3 回写结果**：设计 §8.21.2（D34 两个 credential 列与新 kind、`validate_keypair_pem`）、§8.21.4（证书到期改写为已接线，E-T21-5(1)(2)）、§8.21.13（SCIM 录制回放驱动已交付，E-T30-5）、§8.21.14（管理面实现状态：骨架约定、已落地资源、域名认领按认领记录 id 寻址、`/health/license` 由 `GET /admin/v1/license` 承接、SCIM token 轮换与组链接、诊断端点、错误映射收敛 E-T30-6、`AuthHeaderNames` 与各接线、邀请创建路由不暴露）、§8.23.23（邀请创建路由与限流、已登录账户接受邀请的限制）、§8.12（启动步骤共 11 步与四个配置段）、§8.16（`license_state_record` 与 `admin_only` 取值）、A.2-g24（47 行已验收）、A.2-g25（5 行已验收，`/invitation/new` 保持"实现中"）、A.2-g49（已验收）、A.3.3.1 D-P4（已验收，E-T30-1）、A.3.7（master key、OIDC、SAML、JWT 行更新，新增 SCIM、本地账户与会话、webhook 与可信头三行）、A.3.12（门控部分状态，E-T30-4）；E-T32-1 记录回写中的裁定。**批 3 保留项（未交付，不得回写为已完成）**：已登录账户接受邀请与邀请创建的每 actor 限流（落点 P8 邮件通道，已写入设计 §8.23.23、§8.21.14 与路线图 P8）、`AdminAuth` 构造请求上下文时没有身份头与 webhook 头名称（可信头与 webhook 认证只在推理路径生效，登记给 Task 33 审计与 P10，已写入设计 §8.21.14、A.3.7 与路线图 P10）、`scoped_ip_allowlist` 与 `key_route_acl` 的授权矩阵只有创建一个写入点（登记给 P10，已写入设计 §8.21.14、A.3.12 与路线图 P10）。 **[收尾核对 2026-12-05]**：上列批 3 保留项中，邀请创建的每 actor 限流已交付（用例 `app::identity::onboarding::invitations_are_rate_limited_per_actor`），`AdminAuth` 已带身份头名称（`crates/api-http/src/admin/extract.rs` 的 `with_header_names`，`AuthHeaderNames`）；不再是未交付项。
   - [x] **批 4（授权块，Task 10 至 15 已验收，已回写）**：`adr_033_offline_license_mechanism.md`；§14 两套编号 030 -> `adr_033`；§8.17.3（D32 验签顺序）、§8.17.4（D5）、§8.17.7（D7）、§8.17.10、§8.17.11（D8、D9）、§8.17.13（D26 -> P8）；§9（P6 新表与新列）；§5.2 ports 表；E-T10-1、E-T11-1、E-T12-1、E-T15-1、E-T16-1 等裁定；A.3.8 授权与 SCIM 告警类型；路线图 P6、P7、P8、P10 各节、ADR 归属表与后台任务归属表（D1、D24 至 D28、D31、D41）。
   - **批 4 回写结果**：`docs/adrs/adr_033_offline_license_mechanism.md` 已写入（编号确认前 `docs/adrs` 下不存在 `adr_033`）；设计 §14 两套编号与 "P6 已写入的正式 ADR" 段、§8.17.3（D32 验签顺序与半开签发窗口）、§8.17.4（D5 发布方式）、§8.17.6 至 §8.17.13（D6、D7、D8、D9、D26、D41、E-T7-1、E-T10-1、E-T11-1、E-T12-1、E-T13-1、E-T13-2、E-T14-1、E-T15-1）、§8.17.15（`GatedConfigSource` 来源）、§9（P6 表与新列、`event_outbox` 不含 `feature_id`、Redis 键族）、§6.1（删除 `idp_subject`）、§5.2 ports 表、A.3.8（实际产生的授权类告警）；路线图 P6、P7、P8、P10 各节、ADR 归属表与后台任务归属表。E-T16-1 已由批 3 的 §8.21.2 与 §8.21.4 承接。
 - [x] **Step 2:** 自查：设计正文与本计划 D 表、对照表三者一致（逐条列出核对结果于提交正文）。
@@ -1356,7 +1358,7 @@ CREATE TABLE invitations (
 | 设计条目 | P6 负责的内容 | 任务 | 其他阶段 |
 |---|---|---|---|
 | §2.4 不读取 `enterprise/` | 授权、SSO、SCIM 全部按设计行为规范实现；R2 结论只用文件名 | Global Constraints、0 | — |
-| §3 约束 | release-fast、唯一测试入口、DDL SSOT、`query!`、lints、无测试开关 | Global Constraints、7、8、33 | — |
+| §3 约束 | release-fast（**[收尾核对 2026-12-05]** profile 口径以设计 §3 按用户裁定 2026-12-05 第 55 条改写后的文字为准）、唯一测试入口、DDL SSOT、`query!`、lints、无测试开关 | Global Constraints、7、8、33 | — |
 | §5.1 crate 清单（`infra-identity`、`infra-license`、`license-signer`） | 三个新 crate；`KeyPurpose` 在 domain（R-1）；`vendor/` 排除出 workspace（R-11） | 10、11、18、20、21 | `test-support` 不需要（D7） |
 | §5.2 依赖白名单与 ports 表 | 新 ports 与依赖边；`xtask deps` | 10、11、16–27、32（批 4）、33 | 设计 §5.2 已回写 P6 ports 与实现位置（批 4） |
 | §6.2 RBAC + §8.21.12 扩展 | 身份、会话、邀请、授权资源的角色判定；`Caller::External`（无 key 外部调用方，R-7） | 9′、4 | §8.10.7 MCP 扩展 P7；§8.11 完整表 P10 |
@@ -1534,3 +1536,63 @@ CREATE TABLE invitations (
 **E-T21-0 匹配性复核（2026-11-03）**：核对范围为设计 §8.21.4（库选择、加密断言、10 项防线、加固条目、邮箱信任、断言有效期）、§11 SAML 行、§14（ADR 清单）、§15（SAML 风险行）、附录 A.3.7（加密断言缺口）、路线图 P6 节与 ADR 归属表，对应本计划 Tech Stack、Global Constraints、协议第 6 条、用户依赖与受阻任务表、"用户需提供"表、D17、文件结构、R-11、R-12、R-17、E-T0-2、E-T0-3、Task 0、Task 21、Task 32、两张对照表。正向（设计 -> 计划）：库选择、加密断言拒绝、10 项防线、邮箱信任、7 天上限、入口条件、E-T16-1 的 `secret://` 密钥校验在 Task 21 均有对应条目与用例；反向（计划 -> 设计）：Task 21 Step 0 的入口条件追溯到 adr_034 第五节，其余新增用例追溯到设计 §8.21.4 与 adr_034 第一节的收紧项。无未处理项。仍需控制方裁定的偏差有三处，见 `.superpowers/sdd/2026-11-02-rust-rewrite-p6-identity-sso-license/saml-adr-report.md`：`adr_023` 编号与 P3 计划预留的 `adr_023` 至 `adr_032` 冲突（控制方已裁定改为 `adr_034`，本 ADR 已改名）；协议第 6 条在系统库前提消失后是否仍保持阶段末合入 track A；SAML 邮箱信任规则（已由控制方裁定为 E-T21-0b：邮箱来自签名覆盖的 Assertion 节点即视为已验证，原"未声明则不可信"写法作废）。
 
 **Task 32 批 3、批 4 回写核对（2026-11-06）**：核对范围为设计 §5.2、§6.1、§8.12、§8.16、§8.17.3 至 §8.17.15、§8.21.2、§8.21.4（证书到期）、§8.21.13、§8.21.14、§8.23.23、§9、§14、附录 A.2-g24、g25、g49、A.3.3.1 D-P4、A.3.7、A.3.8、A.3.12，路线图 P6、P7、P8、P10 各节、ADR 归属表与后台任务归属表，对应本计划 D1、D5 至 D9、D23 至 D29、D31、D32、D34 至 D36、D39、D41、D44、D45 与 E-T7-1、E-T10-1、E-T11-1、E-T12-1、E-T13-1、E-T13-2、E-T14-1、E-T15-1、E-T16-1、E-T21-5、E-T28-3、E-T30-1 至 E-T30-6、E-T31-1、E-T32-1，逐条对照 Task 10 至 15、29 至 31 的报告与代码。正向（设计 → 计划）：对照表每个设计条目在 Task 栏都有 32 的对应批次，且上表新增的三行（§6.1 `User`、路线图各节、E-T32-1）补齐了批 4 新写的条目。反向（计划 → 设计）：Task 10 至 15、29 至 31 的行都注明了设计回写位置，Task 32 行列出批 3 与批 4 实际回写的章节，没有凭空新增的设计条目。核对中发现并已写入的偏差共 6 项（见 E-T32-1）：域名认领按 id 寻址、`license_usage_reconcile` 的 `admin_only`、`jwks/refresh` 只刷新本实例（D23 未实现的部分）、两个新增告警类型、A.2 状态口径、三项未交付内容。**无未处理项**；三项未交付内容（已登录账户接受邀请与邀请创建的每 actor 限流落点 P8、`AdminAuth` 头名称登记 Task 33 审计与 P10、`scoped_ip_allowlist` 与 `key_route_acl` 授权矩阵登记 P10）是有落点的保留项，不是遗漏。
+
+## 设计 ↔ 计划对照表（逐节补行，2026-12-05）
+
+主表沿用上文，未改动。本表补齐 spec（`docs/superpowers/specs/2026-10-31-rust-rewrite-design.md`）每个 `##`/`###` 小节中主表没有以 `§<节号>` 列出的 40 节，每节一行。判定方法：在本计划正文（对照表以外）查找该节及其子节的 `§` 引用，按所在的任务标题归入"计划内"；没有引用的记"不在计划内"，并按路线图"设计 ↔ 计划对照表"的阶段列写明交付归属。"引用其他阶段已交付的内容"表示本计划在任务或说明中引用该节（接口、前置条件或约束），交付仍归路线图所列阶段。
+
+| 设计条目 | 本计划中的对应 | 归属与说明 |
+|---|---|---|
+| §1 意图与背景 | 不在计划内：跨阶段约束或总述，本计划不单独排任务（计划正文无 §1 及其子节的引用） | 路线图 跨阶段→P12 |
+| §2.1 目标（V1 = 一刀切上线版本 = 全量能力对等） | 计划内（跨阶段约束，本计划遵守）：「设计方决定（**[设计方决定]**，用户常设授权；均在对应任务中落地，Task 32 回写设计与路线图）」一节 | 路线图 跨阶段→P12 |
+| §2.2 非目标 | 不在计划内：跨阶段约束或总述，本计划不单独排任务（计划正文无 §2.2 及其子节的引用） | 路线图 P11（+跨阶段约束） |
+| §2.3 反目标（技术上能跑但视为失败） | 不在计划内：跨阶段约束或总述，本计划不单独排任务（计划正文无 §2.3 及其子节的引用） | 路线图 跨阶段 |
+| §4.2 一次推理请求的生命周期 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §4.2 及其子节的引用） | 交付归属 P3（+P4） |
+| §4.3 请求标识与响应头 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §4.3 及其子节的引用） | 交付归属 P0（+P3） |
+| §5.3 运行时并发模型 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §5.3 及其子节的引用） | 交付归属 P1（+P3） |
+| §6.3 模型与路由域 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §6.3 及其子节的引用） | 交付归属 P2（+P3） |
+| §6.4 用量与成本 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §6.4 及其子节的引用） | 交付归属 P0（+P2、P5、P8、P9） |
+| §6.6 状态机 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §6.6 及其子节的引用） | 交付归属 P0 |
+| §7 Provider 层 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §7 及其子节的引用） | 交付归属 P3 |
+| §7.1 协议族 + 显式桥接 **[设计方决定]** | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §7.1 及其子节的引用） | 交付归属 P3 |
+| §7.2 Provider 端口（`litellm-ports::provider`） | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §7.2 及其子节的引用） | 交付归属 P3 |
+| §7.3 Provider 覆盖策略 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §7.3 及其子节的引用） | 交付归属 P5（+P3） |
+| §7.4 声明式 provider spec | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §7.4 及其子节的引用） | 交付归属 P3 |
+| §7.5 网关级桥接矩阵 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §7.5 及其子节的引用） | 交付归属 P3 |
+| §8.3 Router（app::router） | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.3 及其子节的引用） | 交付归属 P0（+P3） |
+| §8.4 推理管道（app::inference） | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.4 及其子节的引用） | 交付归属 P3 |
+| §8.5 响应缓存（app::cache + infra） | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.5 及其子节的引用） | 交付归属 P3（+P9） |
+| §8.6 插件扩展点（ports::plugin）**[设计方决定]** | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.6 及其子节的引用） | 交付归属 P3 |
+| §8.7 Spend 账本（可靠计费） | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.7 及其子节的引用） | 交付归属 P2 |
+| §8.8 成本与模型目录 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.8 及其子节的引用） | 交付归属 P0（+P1） |
+| §8.9 可观测性 | 不在计划内：跨阶段约束或总述，本计划不单独排任务（计划正文无 §8.9 及其子节的引用） | 路线图 跨阶段 |
+| §8.14 出站 HTTP | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.14 及其子节的引用） | 交付归属 P1 |
+| §8.15 Responses 状态存储 **[决定，网关自存]** | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.15 及其子节的引用） | 交付归属 P4 |
+| §8.18 端点族与管道形态 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.18 及其子节的引用） | 交付归属 P4 |
+| §8.19 callback 集成 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.19 及其子节的引用） | 交付归属 P8 |
+| §8.20 guardrail 框架 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.20 及其子节的引用） | 交付归属 P8 |
+| §8.22 告警 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.22 及其子节的引用） | 交付归属 P8 |
+| §8.24 智能路由 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.24 及其子节的引用） | 交付归属 P9 |
+| §8.25 管理控制台 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.25 及其子节的引用） | 交付归属 P10 |
+| §8.26 请求与错误日志 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.26 及其子节的引用） | 交付归属 P10 |
+| §8.27 交付物（CLI、部署、扩展） | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.27 及其子节的引用） | 交付归属 P11 |
+| §10 非功能需求 **[设计方决定，待基准验证]** | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §10 及其子节的引用） | 交付归属 P0-R（+P12） |
+| §12 移植矩阵（官方 crate → 新 crate） | 不在计划内：跨阶段约束或总述，本计划不单独排任务（计划正文无 §12 及其子节的引用） | 路线图 跨阶段 |
+| §13 一刀切上线 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §13 及其子节的引用） | 交付归属 P12 |
+| §13.1 灾备 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §13.1 及其子节的引用） | 交付归属 P12（+P1） |
+| §16 设计 Review 记录（三轮） | 计划内（跨阶段约束，本计划遵守）：「设计方决定（**[设计方决定]**，用户常设授权；均在对应任务中落地，Task 32 回写设计与路线图）」一节 | 路线图 不产生任务 |
+| §16.1 原待定事项及其决定 | 不在计划内：跨阶段约束或总述，本计划不单独排任务（计划正文无 §16.1 及其子节的引用） | 路线图 跨阶段 |
+| §17 留给实现者的事项 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §17 及其子节的引用） | 交付归属 P0-R |
+
+### 双向审查结论
+
+**核对范围**（2026-12-05，docs-closeout lane）：spec 全部 `##`/`###` 小节；本计划全部 34 个任务标题；上文主表、反向表与本表；路线图对照表的阶段列。
+
+**正向（设计 → 计划）**：主表已覆盖的小节不变；本表补入 40 节，其中计划内 2 节（本阶段交付 0 节、跨阶段约束 2 节、引用其他阶段 0 节），不在计划内 38 节，每节写明原因与归属。计划内各行的归属由引用所在的任务标题或说明节得出，已逐行人工浏览确认引用指向该节；引用在任务以外的说明节（如 Global Constraints、裁定汇总）时记为该节。
+
+**反向（计划 → 设计）**：本计划每个任务标题的编号都出现在对照表的首列或末列（范围写法按"a 至 b"展开后核对），没有无法追溯到设计条目的任务，无超范围项。
+
+**不匹配清单与处理**：
+- 无。"不在计划内"的各节在路线图中均归其他阶段，或属跨阶段约束与总述，本计划不承担交付。
+
+结论：双向无未处理项；`~/.claude/hooks/check-plan-traceability.sh` 的 C3、C4 对本计划通过。

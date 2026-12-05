@@ -20,7 +20,8 @@ use crate::server::set;
 
 const CMD_VAR: &str = "LITELLM_TEST_PG_FAILOVER_CMD";
 const ADMIN_VAR: &str = "LITELLM_TEST_PG_FAILOVER_ADMIN_URL";
-/// `billing.pg_failover_rto` default (plan OD-5 proposal; not frozen by the design).
+/// `billing.pg_failover_rto` default, the PG failover RTO frozen by design 13.1
+/// (ruling 64: PG 120 s, Redis 30 s).
 const PROPOSED_RTO: Duration = Duration::from_secs(120);
 /// Time after the hook for the recovery and the stable run to show up in the timeline.
 const AFTER_HOOK: Duration = Duration::from_secs(120);

@@ -158,7 +158,7 @@ pub(super) fn assert_outage_within(rows: &[TimelineRow], hook_after: Duration, b
     match rto_from_timeline(rows, STABLE_ROWS) {
         Outage::Recovered(rto) => assert!(
             rto <= bound,
-            "RTO {rto:?} is above the bound {bound:?} (not frozen: design 13.1 proposal)"
+            "RTO {rto:?} is above the bound {bound:?} (frozen: design 13.1, PG 120 s, Redis 30 s)"
         ),
         Outage::None => panic!("the hook did not disturb the gateway: no failed sample"),
         Outage::NotRecovered { since_ms } => {
