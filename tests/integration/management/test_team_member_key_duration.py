@@ -147,6 +147,30 @@ def test_existing_team_member_key_respects_the_team_ceiling(
         assert abs(_expiry(info) - requested_at - timedelta(days=days)) <= CLOCK_SLACK
 
 
+@pytest.mark.parametrize("body", [None, {}], ids=["no-body", "empty-object"])
+def test_regenerate_without_duration_applies_tightened_team_ceiling(
+    scenario: Scenario, body: dict[str, JsonValue] | None
+) -> None:
+    gateway: Final = scenario.gateway
+    team: Final = scenario.team(team_member_key_duration="90d")
+    member: Final = scenario.member(team)
+    created: Final = gateway.post("/key/generate", {"team_id": team, "user_id": member})
+    key: Final = string_value(created["key"])
+    prior: Final = _expiry(_key_info(gateway, key))
+    gateway.post("/team/update", {"team_id": team, "team_member_key_duration": TEAM_DURATION})
+    requested_at: Final = datetime.now(timezone.utc)
+    key_id: Final = sha256(key.encode()).hexdigest()
+
+    response: Final = gateway.request("POST", f"/key/{key_id}/regenerate", body)
+
+    assert response.status_code == 200, response.text
+    rotated_key: Final = string_value(JSON_OBJECT.validate_json(response.content)["key"])
+    scenario.cleanups.callback(scenario.delete_key, rotated_key)
+    expiry: Final = _expiry(_key_info(gateway, rotated_key))
+    assert prior > expiry
+    assert abs(expiry - requested_at - TEAM_LIFETIME) <= CLOCK_SLACK
+
+
 @pytest.mark.parametrize("duration", ["", " \t"], ids=["empty", "whitespace"])
 def test_blank_team_member_update_keeps_expiry(scenario: Scenario, duration: str) -> None:
     gateway: Final = scenario.gateway

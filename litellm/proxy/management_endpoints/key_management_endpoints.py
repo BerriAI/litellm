@@ -3566,6 +3566,62 @@ async def _check_key_semantic_cache_update(
     validate_semantic_cache_metadata(requested_metadata, stored_metadata)
 
 
+async def _key_expiry_update(
+    data: UpdateKeyRequest | RegenerateKeyRequest,
+    existing_key_row: LiteLLM_VerificationToken,
+    prisma_client: PrismaClient | None,
+    team_obj: LiteLLM_TeamTableCachedObj | None,
+    user_api_key_cache: UserApiKeyCache | None,
+) -> Mapping[str, datetime | None]:
+    requested_duration: Final = data.duration
+    duration_requested: Final = "duration" in data.model_fields_set and (
+        requested_duration is None or bool(requested_duration.strip())
+    )
+    moved_to_team: Final = (
+        "team_id" in data.model_fields_set and data.team_id is not None and data.team_id != existing_key_row.team_id
+    )
+    assigned_first_owner: Final = (
+        "user_id" in data.model_fields_set and data.user_id is not None and existing_key_row.user_id is None
+    )
+    if not (duration_requested or moved_to_team or assigned_first_owner or isinstance(data, RegenerateKeyRequest)):
+        return {}
+    team_id: Final = (
+        (data.team_id if "team_id" in data.model_fields_set else existing_key_row.team_id)
+        if team_obj is not None or user_api_key_cache is not None
+        else None
+    )
+    is_member: Final = team_id is not None and (existing_key_row.user_id is not None or data.user_id is not None)
+    effective_team: Final = (
+        team_obj
+        if team_obj is not None and team_obj.team_id == team_id
+        else await get_team_object(
+            team_id=team_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            check_db_only=True,
+        )
+        if team_id is not None and is_member and user_api_key_cache is not None
+        else None
+    )
+    duration_input: Final = requested_duration if duration_requested else None
+    duration: Final = (
+        _key_duration_or_raise(_team_member_key_duration(effective_team, duration_input, duration_input))
+        if is_member
+        else duration_input
+    )
+    upperbound: Final = litellm.upperbound_key_generate_params
+    if duration_requested and upperbound is not None:
+        _enforce_duration_upperbound(data, "duration", duration, upperbound.duration, fill_defaults=False)
+    if duration is None or duration == "-1":
+        return {"expires": None} if duration_requested else {}
+    expires: Final = datetime.now(timezone.utc) + timedelta(seconds=duration_in_seconds(duration=duration))
+    stored_expiry: Final = None if duration_requested else existing_key_row.expires
+    parsed: Final = datetime.fromisoformat(stored_expiry) if isinstance(stored_expiry, str) else stored_expiry
+    if parsed is not None and (parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)) <= expires:
+        return {}
+    return {"expires": expires}
+
+
 async def prepare_key_update_data(
     data: UpdateKeyRequest | RegenerateKeyRequest,
     existing_key_row: LiteLLM_VerificationToken,
@@ -3643,61 +3699,9 @@ async def prepare_key_update_data(
         non_default_values[k] = v
 
     non_default_values.pop("duration", None)
-    requested_duration: Final = data.duration
-    duration_requested: Final = "duration" in data.model_fields_set and (
-        requested_duration is None or bool(requested_duration.strip())
+    non_default_values.update(
+        await _key_expiry_update(data, existing_key_row, prisma_client, team_obj, user_api_key_cache)
     )
-    moved_to_team: Final = (
-        "team_id" in data.model_fields_set and data.team_id is not None and data.team_id != existing_key_row.team_id
-    )
-    assigned_first_owner: Final = (
-        "user_id" in data.model_fields_set and data.user_id is not None and existing_key_row.user_id is None
-    )
-    if duration_requested or moved_to_team or assigned_first_owner:
-        team_id: Final = (
-            (data.team_id if "team_id" in data.model_fields_set else existing_key_row.team_id)
-            if team_obj is not None or user_api_key_cache is not None
-            else None
-        )
-        is_member: Final = team_id is not None and (existing_key_row.user_id is not None or data.user_id is not None)
-        effective_team: Final = (
-            team_obj
-            if team_obj is not None and team_obj.team_id == team_id
-            else await get_team_object(
-                team_id=team_id,
-                prisma_client=prisma_client,
-                user_api_key_cache=user_api_key_cache,
-                check_db_only=True,
-            )
-            if team_id is not None and is_member and user_api_key_cache is not None
-            else None
-        )
-        duration_input: Final = requested_duration if duration_requested else None
-        duration: Final = (
-            _key_duration_or_raise(_team_member_key_duration(effective_team, duration_input, duration_input))
-            if is_member
-            else duration_input
-        )
-        upperbound: Final = litellm.upperbound_key_generate_params
-        if duration_requested and upperbound is not None:
-            _enforce_duration_upperbound(data, "duration", duration, upperbound.duration, fill_defaults=False)
-        if duration is None or duration == "-1":
-            # Set expires to None to indicate the key never expires
-            if duration_requested:
-                non_default_values["expires"] = None
-        else:
-            duration_s: Final = duration_in_seconds(duration=duration)
-            expires: Final = datetime.now(timezone.utc) + timedelta(seconds=duration_s)
-            stored_expiry: Final = None if duration_requested else existing_key_row.expires
-            parsed_expiry: Final = (
-                datetime.fromisoformat(stored_expiry) if isinstance(stored_expiry, str) else stored_expiry
-            )
-            if (
-                parsed_expiry is None
-                or (parsed_expiry if parsed_expiry.tzinfo is not None else parsed_expiry.replace(tzinfo=timezone.utc))
-                > expires
-            ):
-                non_default_values["expires"] = expires
 
     if "budget_duration" in non_default_values:
         budget_duration: Final = non_default_values.pop("budget_duration")
@@ -7222,7 +7226,7 @@ async def _execute_virtual_key_regeneration(
     new_token_hash: Final = hash_token(new_token)
     new_token_key_name: Final = abbreviate_api_key(api_key=new_token)
 
-    non_default_values = {}
+    non_default_values: Final[Mapping[str, object]]
     if data is not None:
         update_request: Final = _regenerate_request_as_update_request(key=hashed_api_key, data=data)
         if update_request is not None:
@@ -7246,10 +7250,13 @@ async def _execute_virtual_key_regeneration(
             user_api_key_cache=user_api_key_cache,
         )
         # Only validate key_alias format if it's actually being changed
-        new_key_alias: Final = non_default_values.get("key_alias")
-        if new_key_alias != key_in_db.key_alias:
-            _validate_key_alias_format(key_alias=new_key_alias)
+        if data.key_alias != key_in_db.key_alias:
+            _validate_key_alias_format(key_alias=data.key_alias)
         verbose_proxy_logger.debug("non_default_values: %s", non_default_values)
+    else:
+        non_default_values = await _key_expiry_update(
+            RegenerateKeyRequest(), key_in_db, prisma_client, team_obj, user_api_key_cache
+        )
     await _enforce_custom_key_policy(
         hook=_custom_key_policy_hook(proxy_server),
         build_policy_request=lambda: _update_policy_request(

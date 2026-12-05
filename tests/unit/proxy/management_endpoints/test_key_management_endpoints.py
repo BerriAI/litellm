@@ -10800,6 +10800,20 @@ async def test_move_member_key_without_duration_applies_destination_team_ceiling
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("key_duration_clock")
+@pytest.mark.parametrize("stored_days", [None, 90, 1], ids=["missing", "later", "earlier"])
+async def test_regeneration_without_duration_rechecks_member_key_expiry(stored_days: int | None) -> None:
+    team: Final = LiteLLM_TeamTableCachedObj(team_id="team", metadata={"team_member_key_duration": "30d"})
+    prior: Final = _KEY_DURATION_NOW + timedelta(days=stored_days) if stored_days is not None else None
+    stored: Final = LiteLLM_VerificationToken(token="token", user_id="member", team_id=team.team_id, expires=prior)
+
+    prepared: Final = await prepare_key_update_data(RegenerateKeyRequest(), stored, team_obj=team)
+
+    ceiling: Final = _KEY_DURATION_NOW + timedelta(days=30)
+    assert prepared.get("expires", prior) == (ceiling if prior is None else min(ceiling, prior))
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("key_duration_clock")
 @pytest.mark.parametrize(
     ("stored_expiry", "expected"),
     [
