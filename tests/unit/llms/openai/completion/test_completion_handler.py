@@ -12,8 +12,7 @@ from typing import Final
 
 import pytest
 import respx
-from httpx import Response
-
+from httpx import AsyncByteStream, Response
 
 import litellm
 from litellm import atext_completion, text_completion
@@ -253,6 +252,39 @@ async def test_async_streaming_completion_refused_before_its_first_read_bills_no
     stream.record_streamed_usage_for_failure()
 
     assert (route.called, "combined_usage_object" in logging_obj.model_call_details) == (False, False)
+
+
+class _ClosableEventStream(AsyncByteStream):
+    def __init__(self, body: str) -> None:
+        self._body: Final = body.encode()
+        self.closed = False
+
+    async def __aiter__(self):
+        yield self._body
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+@respx.mock
+async def test_async_streaming_chat_to_a_text_completion_model_closed_mid_stream_releases_the_upstream_response(
+    monkeypatch,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    upstream: Final = _ClosableEventStream(_text_completion_sse("The lighthouse keeper", " lights the lamp"))
+    respx.post("https://api.openai.com/v1/completions").mock(
+        return_value=Response(200, stream=upstream, headers={"content-type": "text/event-stream"})
+    )
+    stream: Final = await litellm.acompletion(
+        model="text-completion-openai/gpt-3.5-turbo-instruct",
+        messages=[{"role": "user", "content": "Tell me about the lighthouse keeper"}],
+        stream=True,
+    )
+    await anext(stream)
+
+    await stream.aclose()
+
+    assert upstream.closed is True
 
 
 @respx.mock

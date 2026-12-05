@@ -361,6 +361,13 @@ class OpenAITextCompletionStream:
     async def __anext__(self) -> ModelResponseStream:
         return await anext(self._chunks)
 
+    async def aclose(self) -> None:
+        try:
+            await self._chunks.aclose()
+        finally:
+            if self._serving is not None:
+                await self._serving.aclose()
+
     def record_streamed_usage_for_failure(self) -> None:
         if self._serving is None:
             return

@@ -105,6 +105,7 @@ from litellm.litellm_core_utils.streaming_handler import (
     backfill_missing_cache_usage_fields,
     request_tools_for_prompt_count,
 )
+from litellm.litellm_core_utils.token_counter import offload_token_count
 from litellm.litellm_core_utils.tool_fields import DropPolicy, MalformedField, drop_policy, resolve_tool_fields
 from litellm.proxy._types import LiteLLMRoutes, LitellmUserRoles, ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import (
@@ -300,6 +301,7 @@ from litellm.types.utils import (
     ModelResponse,
     ModelResponseStream,
     StandardLoggingPayloadErrorInformation,
+    TextCompletionResponse,
     Usage,
 )
 
@@ -521,13 +523,17 @@ async def _bill_partial_streamed_spend_on_disconnect(request_data: dict, respons
         request_data.get("litellm_call_id"),
     )
     messages: Final[object] = getattr(response, "messages", None)
-    try:
-        partial_response: Final = litellm.stream_chunk_builder(
+
+    def assemble_partial_response() -> ModelResponse | TextCompletionResponse | None:
+        return litellm.stream_chunk_builder(
             chunks=chunks,
             messages=messages if isinstance(messages, list) else None,
             logging_obj=logging_obj,
             tools=request_tools_for_prompt_count(logging_obj),
         )
+
+    try:
+        partial_response: Final = await offload_token_count(assemble_partial_response)()
     except Exception as e:  # noqa: BLE001  # partial billing is best-effort; never break stream teardown
         verbose_proxy_logger.debug("Failed to assemble partial streamed response for disconnect billing: %s", e)
         return False
