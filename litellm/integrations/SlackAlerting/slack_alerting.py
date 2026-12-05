@@ -1538,7 +1538,9 @@ Model Info:
             return
         config: Final = self.alert_type_config.get(AlertType.budget_alerts.value)
         if config is not None and config.digest:
-            text: Final = _digest_text("budget_alerts", level, datetime.datetime.now(), message)
+            text: Final = _digest_text(
+                "budget_alerts", level, datetime.datetime.now(datetime.timezone.utc).astimezone(), message
+            )
             await asyncio.gather(
                 *(
                     self._budget_digests.enqueue(identity, url, text, config.digest_interval, self.max_queue_size)
@@ -1826,12 +1828,7 @@ Model Info:
         except httpx.HTTPStatusError as exc:
             status: Final = exc.response.status_code
             if status == 429:
-                seconds: Final = exc.response.headers["retry-after"] if "retry-after" in exc.response.headers else ""
-                return (
-                    RateLimited(int(seconds))
-                    if seconds.isascii() and seconds.isdigit() and len(seconds) <= 10 and int(seconds) > 0
-                    else "failed"
-                )
+                return RateLimited.from_headers(exc.response.headers)
             if status == 408 or status >= 500:
                 return "failed"
             verbose_proxy_logger.warning("Dropping budget digest after permanent Slack HTTP %s rejection", status)

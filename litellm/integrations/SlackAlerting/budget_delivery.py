@@ -3,7 +3,7 @@
 import asyncio
 import hashlib
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Final, Literal, Protocol, TypeAlias
 from uuid import uuid4
@@ -18,6 +18,13 @@ from litellm.caching.redis_cache import RedisCache
 @dataclass(frozen=True, slots=True)
 class RateLimited:
     seconds: int
+
+    @classmethod
+    def from_headers(cls, headers: Mapping[str, str]) -> "RateLimited":
+        seconds: Final = headers.get("retry-after", "")
+        if seconds.isascii() and seconds.isdigit() and len(seconds) <= 10:
+            return cls(max(1, int(seconds)))
+        return cls(5)
 
 
 DeliveryOutcome: TypeAlias = Literal["sent", "skipped", "failed", "rejected"] | RateLimited
