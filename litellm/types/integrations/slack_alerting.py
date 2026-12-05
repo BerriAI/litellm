@@ -6,7 +6,7 @@ from datetime import datetime as dt
 from enum import Enum
 from typing import Any, Final, Literal, Optional, Union
 
-from pydantic import Field
+from pydantic import BaseModel, ConfigDict, Field
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -269,8 +269,34 @@ class HangingRequestData(LiteLLMBaseModel):
     alerted: bool = False
 
 
+class LLMExceptionAlertExclusion(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    exception_type: str = Field(min_length=1)
+    message_contains: str = Field(min_length=1)
+    provider: str | None = Field(default=None, min_length=1)
+    model: str | None = Field(default=None, min_length=1)
+
+    def matches(self, exception: Exception) -> bool:
+        provider: Final[object] = getattr(exception, "llm_provider", None)
+        model: Final[object] = getattr(exception, "model", None)
+        return (
+            type(exception).__name__ == self.exception_type
+            and self.message_contains in str(exception)
+            and (self.provider is None or self.provider == provider)
+            and (self.model is None or self.model == model)
+        )
+
+
 class AlertTypeConfig(LiteLLMPydanticObjectBase):
     """Per-alert-type configuration, including digest mode settings."""
+
+    model_config = ConfigDict(frozen=True)
+
+    exclude: tuple[LLMExceptionAlertExclusion, ...] = Field(
+        default=(),
+        description="Suppress matching llm_exceptions notifications before delivery or digest aggregation.",
+    )
 
     digest: bool = Field(
         default=False,

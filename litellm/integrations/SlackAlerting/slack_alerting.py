@@ -1623,6 +1623,10 @@ Model Info:
         )
         return "queued"
 
+    def should_suppress_llm_exception(self, exception: Exception) -> bool:
+        config: Final = self.alert_type_config.get(AlertType.llm_exceptions.value)
+        return config is not None and any(rule.matches(exception) for rule in config.exclude)
+
     async def send_alert(
         self,
         message: str,
