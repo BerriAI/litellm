@@ -852,10 +852,16 @@ class OpenAIChatCompletionTextObject(TypedDict):
     text: str
 
 
+class ChatCompletionSpeechMetadata(TypedDict, total=False):
+    style: ReadOnly[str]
+    speaker: ReadOnly[str]
+
+
 class ChatCompletionTextObject(
     OpenAIChatCompletionTextObject, total=False
 ):  # litellm wrapper on top of openai object for handling cached content
     cache_control: ChatCompletionCachedContent
+    speech_metadata: ReadOnly[ChatCompletionSpeechMetadata]
 
 
 class ChatCompletionGuardedTextObject(TypedDict):
