@@ -1051,7 +1051,7 @@ JSON 的端点标志不能直接作为 provider 能力：
 4. §7.4.2 `image_input` 只有 `unbounded | per_image_tokens:<n>` 两种形态，无法表达 OpenAI 按模型与 `detail` 变化的规则、Anthropic 按分辨率档位的规则；openai/anthropic 为原生适配器不受影响，compat spec 现有形态够用（compat 样板全部为 `unbounded`）。 已回写至 §7.4.2 后的说明。
 5. §7.4.5"输出上界为 `output_cap_param × n`"需按协议补乘数：Gemini `candidateCount` [G1]、OpenAI tc 的 `best_of` 与数组 prompt [O3]；推理 token 不计入输出上限的 provider（xai）不能只看 `output_cap_param`。 已回写至 §7.4.5。
 6. Bedrock `maxTokens` 与 ollama `num_predict` 缺省分别为模型最大值与无限 [B3][L2]，`default_output_cap` 注入对这两家是硬预算的前提；together 的 `context_length_exceeded_behavior` 必须固定为 `error` [T1]。 已回写至 §7.4.5。
-7. 附录 A.1 xai 行未列 `msg`，xAI OpenAPI 有 `/v1/messages` [X1]；不在 P3 范围，记入 A.1 待核实。 已记入附录 A.1 xai 行备注。
+7. 附录 A.1 xai 行未列 `msg`，xAI OpenAPI 有 `/v1/messages` [X1]；不在 P3 范围，记入 A.1 待核实。 已记入附录 A.1 xai 行备注。 **[实现期回写 2026-12-05，收尾核对]**：xai 的原生 `/v1/messages` 仍未声明（`specs/xai.toml` 无 messages 服务），附录 A.1 xai 行不列 `msg`；Messages 请求到 xai 部署经 B3 桥接到 chat。
 8. §8.7.1 `ContractEstimated` 把 ollama 列为 usage 来源 `estimated`，而 ollama 原生响应给出 `prompt_eval_count`/`eval_count` [L1]（附录 A.1 ollama 行与 D13 同此）；原生适配器的 usage 来源应为 `upstream`，以 Task 32 录制确认。 已回写至 §8.7.1 ContractEstimated 行。
 
 ### 7.4 声明式 provider spec
@@ -1491,7 +1491,7 @@ deployment 可以覆盖的只有：`base_url`（仅当 `base_url_override = depl
 | a2a | B10a | B10b | B10c | R2 | R2 | R2 | 原生 |
 
 共 18 个桥接器，全部位于 `app::bridge`，每个是一对纯函数（请求方向、响应与流方向）加有损字段表。provider 适配器不包含任何跨协议桥接代码，新增 provider 只需声明原生协议，桥接可达性由矩阵自动推导。
-
+ **[实现期回写 2026-12-05，收尾核对，截至 main `87106d40e0`]**：18 个桥接器的纯函数都在 `app::bridge`，但"可达性由矩阵自动推导"尚未成立：端点只有 completions（B7a）、messages（B3）、responses（B5）与 generateContent（B8a–c）覆盖 `serves_bridge`，chat 端点仍为 false（`app/inference/mod.rs`），其余桥接器（B1、B2、B4、B6、B7b、B7c、B9、B10）没有端点接入，相应请求得到 `BridgeUnavailable`；接线归 bridges-wiring 线。
 旧系统对应实现（用于有损字段表的核对，不复用代码）：
 
 | 桥接 | 旧系统实现 |
@@ -1659,7 +1659,7 @@ deployment 可以覆盖的只有：`base_url`（仅当 `base_url_override = depl
 - **图片与 A2A**：§8.4 规定管道在第 5 步之前取图，桥接需要时把 http 图片内联为 data URL，桥接器的 `Unsupported` 只作兜底。A2A 桥接接收 `history: &[a2a::Message]`（由任务存储展开的历史，§8.23.7，P9 传入）；无 `kind` 的部分按参考实现视为文本，非字符串的 `text` 或 `kind` 在 `a2a::Part` 反序列化即被拒；B8、B10 带 `stream: bool` 参数（由端点或方法决定流式），code execution 与 URL context 一律 `Unsupported`，Gemini 无 id 的调用取 `call_<n>` 并经 `ToolIds` 配对。
 - **`LossyReport` 的安全约束（E-T12-1 ⑥）**：以集合去重，最多记录 64 个名称，其余合并为 `extra.*` 并带 `omitted` 计数与被省略项中最差的 fidelity，名称限 64 字符 `[A-Za-z0-9_.-]`，否则记 `extra.invalid_name`（拒绝错误中的字段名同样清洗），`unknown()` 带路径前缀，防止 drop 策略下的未知键爆炸（5 万个未知键 5 s 内完成、报告不超过 65 项）。`OutputCapRequired` 与 `Malformed` 均映射 400，`BridgeUnavailable` 映射 501（§6.5）。
 - **桥接需要时只排除该部署（E-T21-1 S2）**：候选需要桥接而桥接不可用时只排除该 deployment 并继续选择，不使整次调用失败。
-- **管道接线（P5 Task 5c，用户裁定 2026-11-09）**：`app::inference` 在所选 deployment 的适配器原生不支持端点协议时，经 `Bridge::between(端点协议, Chat)` 取桥接器，只对端点声明 `serves_bridge` 的桥接（Messages 为 B3，Responses 为 B5）生效，其余候选只排除该 deployment。请求方向由 `to_chat` 产出 chat 请求并把 `LossyReport` 记入指标，响应方向（非流式、流式）由 `from_chat_response`、`from_chat_stream` 还原为端点自己的形态，提交点、断流处理与用量块仍属于端点。计费用量始终是 chat 适配器上报的用量。上游只带外上报用量时（`StreamItem::Usage` 而无 usage chunk），在桥接流末尾补一个 OpenAI 形态的收尾用量块（F-43-1），使客户端看到的用量与账本一致。B3 与 B5 不改写请求中的 tool call id，响应方向无需还原。`ModelCaps` 由目录 capabilities 推导（`ModelCaps::of_catalog`），推理预算档位表来自 `[bridge]` 配置段（`effort_budgets` 为全局表，`models.<名称>` 按模型覆盖，五档预算须正且不递减）。已原生提供 Responses 的 deployment 仍走 B4 与 B6，不在本接线范围。
+- **管道接线（P5 Task 5c，用户裁定 2026-11-09）**：`app::inference` 在所选 deployment 的适配器原生不支持端点协议时，经 `Bridge::between(端点协议, Chat)` 取桥接器，只对端点声明 `serves_bridge` 的桥接（Messages 为 B3，Responses 为 B5）生效，其余候选只排除该 deployment。请求方向由 `to_chat` 产出 chat 请求并把 `LossyReport` 记入指标，响应方向（非流式、流式）由 `from_chat_response`、`from_chat_stream` 还原为端点自己的形态，提交点、断流处理与用量块仍属于端点。计费用量始终是 chat 适配器上报的用量。上游只带外上报用量时（`StreamItem::Usage` 而无 usage chunk），在桥接流末尾补一个 OpenAI 形态的收尾用量块（F-43-1），使客户端看到的用量与账本一致。B3 与 B5 不改写请求中的 tool call id，响应方向无需还原。`ModelCaps` 由目录 capabilities 推导（`ModelCaps::of_catalog`），推理预算档位表来自 `[bridge]` 配置段（`effort_budgets` 为全局表，`models.<名称>` 按模型覆盖，五档预算须正且不递减）。已原生提供 Responses 的 deployment 仍走 B4 与 B6，不在本接线范围。 **[实现期回写 2026-12-05，收尾核对，截至 main `87106d40e0`]**：末句"仍走 B4 与 B6"只是矩阵上的目标，B4、B6 目前没有端点接入（见 §7.5.2 矩阵后的收尾核对）。
 
 #### 7.5.4 非对话类桥接
 
@@ -1898,8 +1898,8 @@ Redis 故障时只有限流可显式配置 `fail_open`，此时降级为进程�
 ##### 8.4.2.3 费用上界与未知模型
 
 - 目录中有该模型：与 exact group 相同。
-- 目录外且 `allow_unpriced`：`CostBound` 返回 `Unboundable`，硬预算作用域下准入拒绝（§8.2）；只有软预算或无预算的作用域可以调用。结算时 `price_missing = true`，费用记为未定价，告警。旧系统按 0 静默记账的行为不保留。
-- **补价** **[设计方决定]**：管理员事后为该模型添加覆盖价时，后台任务对仍在保留期内、`price_missing = true` 的 spend_events 按新的覆盖版本计算，生成 `spend_adjustment` 事件入账（新事件、新 event_id，原事件不改写），并更新 rollup 与预算账户的 settled。这样保持账本只追加，又能把未定价用量计入预算。
+- 目录外且 `allow_unpriced`：`CostBound` 返回 `Unboundable`，硬预算作用域下准入拒绝（§8.2）；只有软预算或无预算的作用域可以调用。结算时 `price_missing = true`，费用记为未定价，告警。旧系统按 0 静默记账的行为不保留。 **[实现期回写 2026-12-05，收尾核对]**：硬预算之外的结算口径已由用户裁定 2026-12-05 第 39、42 条改为按准入预留结算（`price_missing` 非空时按 `billing_operations.upper_bound`，不按 0，不超预留，见 §8.7.1 的裁定 39 回写）；"费用记为未定价"只适用于裁定 39 之前已按 0 结算的旧事件。
+- **补价** **[设计方决定]**：管理员事后为该模型添加覆盖价时，后台任务对仍在保留期内、`price_missing = true` 的 spend_events 按新的覆盖版本计算，生成 `spend_adjustment` 事件入账（新事件、新 event_id，原事件不改写），并更新 rollup 与预算账户的 settled。这样保持账本只追加，又能把未定价用量计入预算。 **[实现期回写 2026-12-05，收尾核对]**：补价只处理旧事件（用户裁定 2026-12-05 第 41、42 条）：裁定 39 之前以 0 结算的 `price_missing` 事件仍补价；`settled_by` 为 `price_missing_reserved` 或 `unreadable_usage_reserved` 的事件永不补价（预留已覆盖，不生成退款或补差，`infra-postgres::pricing` 过滤）。
 - 通配 deployment 的熔断键为 `(deployment, captured_model)`：上游对单个模型返回 404/400 不会让整个通配 deployment 冷却（旧系统按 deployment 冷却，§8.3 规则 5 中 404 会触发冷却）。
 
 ##### 8.4.2.4 模型发现
@@ -1914,7 +1914,7 @@ Redis 故障时只有限流可显式配置 `fail_open`，此时降级为进程�
 **实现期回写（P3，计划 D26、D35、D37、E-T7-1、E-T9-1、E-T25-1、E-T27-1）** **[设计方决定]**：
 - **解析与展开**：通配解析按上文 ①–⑤，私有层先于全局层，层内最长前缀、平局取先出现者，`allow`/`deny` 匹配捕获的模型名，不含 `*` 的条目只匹配一个模型，第一个命中即停止（deny 排除后不再向下一层回退），team 别名指向通配 group 时解析为 `None`（E-T7-1）。`catalog_only` 的判定只有一个共享谓词（在 app，`/v1/models` 的 `servable`、`expand_wildcard` 与管道的 `check_wildcard` 共用），保证"列出的模型必定可请求"，目录只有 `mistral/mistral-small-latest` 时尤其如此（E-T25-1）。`/v1/models` 对无 settings 的 group 与单个 `get` 行为一致。
 - **发现**：`DiscoveryRepo::record` 在写入新模型的同一事务里 bump 所属作用域的配置 revision（经 §8.12 通知，E-T9-1 ③）；发现结果经 `ModelListingProvider` 取得，请求路径不调用上游列表接口。
-- **补价重算 `price_backfill`（D37、E-T27-1）**：`admin_only` 选主任务，每 10 分钟。读 `price_override_versions` 中比 `price_backfill_state` 更新的覆盖版本，对保留期内 `price_missing = true` 的 `spend_events` 生成 `kind = spend_adjustment` 事件（新 `event_id`，`adjusts_event_id` 指向原事件，沿用原事件的 `event_at`，原事件不改），同事务更新 rollup 与预算账户的 settled，以 `(adjusts_event_id, overrides_revision)` 在不分区表 `price_backfill_applied` 中保证幂等。只补不退：账本只追加，调整金额 `cost >= 0`，后一个版本只补与既有调整之差，补差入账不判断硬预算。每次运行除游标扫描外，另查最新版本下保留期内、`price_missing` 且无 applied 记录的事件，使在旧版本下准入、之后才结算的 operation 不被已越过的游标永久漏掉。通配部署的事件须记录被捕获的模型才能解析定价，缺失该字段的历史事件计入 `Unresolved` 并 WARN。永久失败的事件有失败次数上限，超限跳过并告警，不使整个版本无法收尾。所有按事件汇总 token 或费用的读者（用量日志、导出、对账）必须过滤 `kind = 'usage'`。补差金额跨预算阈值的 `budget_alert` 与调整事件的 `usage` 导出归 P8（outbox 事件）。
+- **补价重算 `price_backfill`（D37、E-T27-1）**：`admin_only` 选主任务，每 10 分钟。读 `price_override_versions` 中比 `price_backfill_state` 更新的覆盖版本，对保留期内 `price_missing = true` 的 `spend_events` 生成 `kind = spend_adjustment` 事件（新 `event_id`，`adjusts_event_id` 指向原事件，沿用原事件的 `event_at`，原事件不改），同事务更新 rollup 与预算账户的 settled，以 `(adjusts_event_id, overrides_revision)` 在不分区表 `price_backfill_applied` 中保证幂等。只补不退：账本只追加，调整金额 `cost >= 0`，后一个版本只补与既有调整之差，补差入账不判断硬预算。每次运行除游标扫描外，另查最新版本下保留期内、`price_missing` 且无 applied 记录的事件，使在旧版本下准入、之后才结算的 operation 不被已越过的游标永久漏掉。通配部署的事件须记录被捕获的模型才能解析定价，缺失该字段的历史事件计入 `Unresolved` 并 WARN。永久失败的事件有失败次数上限，超限跳过并告警，不使整个版本无法收尾。所有按事件汇总 token 或费用的读者（用量日志、导出、对账）必须过滤 `kind = 'usage'`。补差金额跨预算阈值的 `budget_alert` 与调整事件的 `usage` 导出归 P8（outbox 事件）。 **[实现期回写 2026-12-05，收尾核对]**：扫描范围按用户裁定 2026-12-05 第 41、42 条收窄为旧事件：`evidence.settled_by` 为 `price_missing_reserved` 或 `unreadable_usage_reserved` 的按预留结算事件不补价（`crates/infra-postgres/src/pricing.rs` 的过滤条件），补价用例改在旧事件夹具上。
 - **推迟**：上游模型信息刷新（每实例 300 s，只作用于声明 `remote_model_info` 的 compat deployment）在 15 个样板 provider 中没有声明者，推迟到 P5（D35），不建无消费方的循环。
 
 ### 8.5 响应缓存（app::cache + infra）
@@ -3204,7 +3204,7 @@ Codex 的典型用法是客户端 `store=false` 并自己携带包含 `encrypted
 | key 生命周期 | 每分钟 | 宽限期到期、到期失效、周期自动轮换；会话级临时 key 到期吊销 |
 | 目录刷新 | 可配（默认关闭） | §8.8 |
 | Anthropic beta header 目录刷新 | 按配置的 interval_hours | §8.23.19 |
-| 补价重算 `price_backfill` | 每 10 分钟，`admin_only` 选主（P3，D37） | 覆盖价补充后对保留期内 `price_missing` 的事件生成 `spend_adjustment`（§8.4.2.3），以 `(adjusts_event_id, overrides_revision)` 幂等，覆盖价写入的管理 API 在 P10 |
+| 补价重算 `price_backfill` | 每 10 分钟，`admin_only` 选主（P3，D37） | 覆盖价补充后对保留期内 `price_missing` 的事件生成 `spend_adjustment`（§8.4.2.3），以 `(adjusts_event_id, overrides_revision)` 幂等，覆盖价写入的管理 API 在 P10（2026-12-05 收尾核对：按裁定 41、42 只补裁定 39 之前以 0 结算的旧事件，按预留结算的事件不补价） |
 | 模型发现 `model_discovery` | 每小时（P3） | 通配 group 的上游模型列表，按凭证去重，写 `discovered_models`（§8.4.2.4），新模型出现时同事务 bump 所属作用域的配置 revision |
 | provider OAuth 令牌刷新 | 按令牌过期时间 | `oauth_device` 等凭证类型的 access token 刷新（§7.3.5）。**实现期回写（P5 Task 16，E-P5T16-3）**：作业名 `oauth_refresh`，`Schedule::Every(60s)`，`admin_only`，选主，只刷新 `oauth_device` 凭证（其余令牌类凭证在进程内 `TokenCache` 续期，§7.3.5）；每个凭证在没有已存令牌或剩余不足 300 秒时刷新，轮换与围栏顺序见 §7.3.5 |
 | KEK rewrap | 按需 | §8.13 |
