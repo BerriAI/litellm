@@ -2,7 +2,7 @@
 //! `litellm/llms/gemini/audio_transcription/transformation.py` sends, the transcript, words and
 //! token usage it reads, and the window bound. Doc example
 //! (https://ai.google.dev/gemini-api/docs/transcribe), not recorded; served by the parent
-//! module's `Upstream`. Live acceptance is debt in `docs/parity/live_debts.toml`.
+//! module's `Upstream`. Live acceptance is debt in `docs/superpowers/live-acceptance-register.md`.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;

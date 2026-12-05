@@ -2,7 +2,7 @@
 //! reference `litellm/llms/vertex_ai/text_to_speech/transformation.py` Gemini branch, the regional
 //! host of the deployment's location, the audio tokens of the audio returned and the token-priced
 //! bound. Doc example, not recorded; served by the parent module's `Upstream`. Live acceptance is
-//! debt in `docs/parity/live_debts.toml`.
+//! debt in `docs/superpowers/live-acceptance-register.md`.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;

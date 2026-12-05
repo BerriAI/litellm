@@ -6,7 +6,7 @@
 //! (https://cloud.google.com/vertex-ai/generative-ai/docs/rag-engine/rag-api-v1,
 //! https://cloud.google.com/generative-ai-app-builder/docs/reference/rest/v1/projects.locations.collections.dataStores.servingConfigs/search),
 //! not recorded; served by the parent module's `Upstream`. Live acceptance is debt in
-//! `docs/parity/live_debts.toml`.
+//! `docs/superpowers/live-acceptance-register.md`.
 
 use litellm_infra_providers_google::vertex_vector_stores::{
     DEFAULT_CHUNK_OVERLAP, DEFAULT_CHUNK_SIZE, chunking, corpus_of, is_plain_id,

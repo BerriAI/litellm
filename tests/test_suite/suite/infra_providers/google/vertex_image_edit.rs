@@ -1,7 +1,7 @@
 //! Vertex AI Imagen edits (ruling 44): the `predict` body the reference
 //! `litellm/llms/vertex_ai/image_edit/vertex_imagen_transformation.py` builds, the images it is
 //! billed for and the per-image bound. Doc example, not recorded; served by the parent module's
-//! `Upstream`. Live acceptance is debt in `docs/parity/live_debts.toml`.
+//! `Upstream`. Live acceptance is debt in `docs/superpowers/live-acceptance-register.md`.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
