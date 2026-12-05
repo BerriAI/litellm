@@ -638,6 +638,83 @@ async fn deleting_all_versions_is_not_found_to_another_org_and_forbidden_to_a_pl
     .await;
 }
 
+async fn delete_versions_audit_rows(w: &GuardrailWorld) -> i64 {
+    sqlx::query_scalar!(
+        r#"SELECT count(*) AS "count!" FROM audit_log WHERE action = 'policy.delete_versions'"#
+    )
+    .fetch_one(&w.pool)
+    .await
+    .unwrap()
+}
+
+/// The soft delete is scoped to the owner of the addressed policy: another org's policy of the
+/// same name stays live when this org deletes its own, and addressing the other org's policy is
+/// answered exactly as a missing id, with nothing written.
+#[tokio::test]
+async fn deleting_all_versions_never_touches_another_orgs_policy_of_the_same_name() {
+    bounded(async {
+        let w = GuardrailWorld::new("pol_http_all_versions_owner").await;
+        guard(&w, "g", Some(w.a.org)).await;
+        guard(&w, "gb", Some(w.b.org)).await;
+        let r = routes(&w);
+        let mine = id_of(&create(&r.admin, &policy_body(&w, "p", &["g"])).await);
+        let theirs = id_of(
+            &create(
+                &r.other,
+                &json!({"owner_org_id": w.b.org, "name": "p", "guardrails_add": ["gb"]}),
+            )
+            .await,
+        );
+        let missing = Ulid::new().to_string();
+
+        // Addressing the other org's policy: the same answer as an id that does not exist.
+        let foreign = Req::new(
+            Method::DELETE,
+            &format!("/admin/v1/policies/{theirs}/versions"),
+        )
+        .send(&r.admin)
+        .await;
+        let absent = Req::new(
+            Method::DELETE,
+            &format!("/admin/v1/policies/{missing}/versions"),
+        )
+        .send(&r.admin)
+        .await;
+        assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
+        assert_eq!(absent.status(), StatusCode::NOT_FOUND);
+        assert_eq!(body_json(foreign).await, body_json(absent).await);
+        assert_eq!(status_of(&r.other, &theirs).await, StatusCode::OK);
+        assert_eq!(
+            delete_versions_audit_rows(&w).await,
+            0,
+            "nothing was written"
+        );
+
+        // Deleting this org's own `p` leaves the other org's `p` live.
+        let deleted = Req::new(
+            Method::DELETE,
+            &format!("/admin/v1/policies/{mine}/versions"),
+        )
+        .send(&r.admin)
+        .await;
+        assert_eq!(deleted.status(), StatusCode::OK);
+        assert_eq!(body_json(deleted).await, json!({"deleted": 1}));
+        assert_eq!(status_of(&r.admin, &mine).await, StatusCode::NOT_FOUND);
+        assert_eq!(status_of(&r.other, &theirs).await, StatusCode::OK);
+        let live = sqlx::query_scalar!(
+            r#"SELECT deleted_at IS NULL AS "live!" FROM policies WHERE id = $1"#,
+            to_uuid(Ulid::from_string(&theirs).unwrap())
+        )
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+        assert!(live, "the other org's row is not soft-deleted");
+        assert_eq!(delete_versions_audit_rows(&w).await, 1);
+        w.close().await;
+    })
+    .await;
+}
+
 async fn validated(router: &axum::Router, body: &Value) -> (StatusCode, Value) {
     let reply = Req::post("/admin/v1/policies/validate")
         .json(body)
