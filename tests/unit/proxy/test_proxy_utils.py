@@ -4422,7 +4422,13 @@ async def test_refused_messages_stream_still_bills_its_failure_when_the_client_d
 
 
 @pytest.mark.asyncio
-async def test_refused_messages_stream_logs_only_the_refusal_when_the_client_hangs_up(monkeypatch):
+@pytest.mark.parametrize(
+    "provider_failures_after_the_hangup",
+    [pytest.param((), id="provider-quiet"), pytest.param((ConnectionResetError("reset"),), id="provider-fails")],
+)
+async def test_refused_messages_stream_logs_only_the_refusal_when_the_client_hangs_up(
+    monkeypatch, provider_failures_after_the_hangup
+):
     from litellm.caching.caching import DualCache
     from litellm.litellm_core_utils import logging_worker
     from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
@@ -4460,6 +4466,9 @@ async def test_refused_messages_stream_logs_only_the_refusal_when_the_client_han
     request_data: Final = {"model": "litellm-qa-msgstream", "litellm_logging_obj": logging_obj}
     user_api_key_dict: Final = UserAPIKeyAuth(api_key="sk-1", request_route="/v1/messages")
     proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+    ProxyBaseLLMRequestProcessing(data=request_data)._arm_detached_stream_failure_hook(
+        logging_obj, user_api_key_dict, proxy_logging
+    )
     client: Final[list[asyncio.Task[object]]] = []
 
     async def provider():
@@ -4485,6 +4494,8 @@ async def test_refused_messages_stream_logs_only_the_refusal_when_the_client_han
     client.append(asyncio.ensure_future(read_all()))
     with pytest.raises(asyncio.CancelledError):
         await client[0]
+    for failure in provider_failures_after_the_hangup:
+        await logging_obj.report_detached_stream_failure(failure)
     for _ in range(100):
         if "BlockedPiiEntityError" in failure_hooks and spend_rows.rows:
             break

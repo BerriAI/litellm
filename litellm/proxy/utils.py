@@ -6006,6 +6006,8 @@ class ProxyLogging:
         try:
             await asyncio.shield(billing)
         except asyncio.CancelledError:
+            if not logging_obj.claim_stream_failure_report():
+                raise
             from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 
             GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(
