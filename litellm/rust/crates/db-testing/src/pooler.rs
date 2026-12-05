@@ -2,13 +2,13 @@ use std::time::Duration;
 
 use testcontainers_modules::testcontainers::{
     ContainerAsync, GenericImage, ImageExt,
-    core::{Host, IntoContainerPort, WaitFor, wait::LogWaitStrategy},
+    core::{IntoContainerPort, WaitFor, wait::LogWaitStrategy},
     runners::AsyncRunner,
 };
 
 use crate::{
     Error, MigratedPostgres,
-    postgres::{DATABASE, PASSWORD, USER},
+    postgres::{DATABASE, PASSWORD, PORT, USER},
 };
 
 const PGBOUNCER_IMAGE: &str = "ghcr.io/cloudnative-pg/pgbouncer";
@@ -26,8 +26,6 @@ const SUPAVISOR_TENANT_SEED: &str = include_str!("supavisor_tenant.exs");
 const SUPAVISOR_STARTUP: Duration = Duration::from_secs(180);
 // The tenant seed boots the application once and exits before the server boots it for good.
 const SUPAVISOR_BOOTS: usize = 2;
-
-const UPSTREAM_HOST: &str = "host.docker.internal";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PoolerImage {
@@ -72,21 +70,20 @@ async fn pgbouncer(mode: PoolMode, postgres: &MigratedPostgres) -> Result<Pooler
     };
     let config = format!(
         "[databases]\n\
-         * = host={UPSTREAM_HOST} port={} user={USER} password={PASSWORD}\n\
+         * = host={} port={PORT} user={USER} password={PASSWORD}\n\
          [pgbouncer]\n\
          listen_addr = 0.0.0.0\n\
          listen_port = {PGBOUNCER_PORT}\n\
          auth_type = trust\n\
          auth_file = /pool/users.txt\n\
          pool_mode = {pool_mode}\n",
-        postgres.host_port(),
+        postgres.bridge_address(),
     );
     let container = GenericImage::new(PGBOUNCER_IMAGE, PGBOUNCER_TAG)
         .with_entrypoint("/usr/bin/pgbouncer")
         .with_exposed_port(PGBOUNCER_PORT.tcp())
         .with_wait_for(WaitFor::message_on_stderr("process up"))
         .with_cmd(["/pool/pgbouncer.ini"])
-        .with_host(UPSTREAM_HOST, Host::HostGateway)
         .with_copy_to("/pool/pgbouncer.ini", config.into_bytes())
         .with_copy_to(
             "/pool/users.txt",
@@ -113,7 +110,7 @@ async fn supavisor(mode: PoolMode, postgres: &MigratedPostgres) -> Result<Pooler
     sqlx::query("CREATE SCHEMA IF NOT EXISTS _supavisor")
         .execute(postgres.pool())
         .await?;
-    let upstream_port = postgres.host_port();
+    let upstream = postgres.bridge_address();
     let container = GenericImage::new(SUPAVISOR_IMAGE, SUPAVISOR_TAG)
         .with_exposed_port(SUPAVISOR_SESSION_PORT.tcp())
         .with_exposed_port(SUPAVISOR_TRANSACTION_PORT.tcp())
@@ -126,12 +123,13 @@ async fn supavisor(mode: PoolMode, postgres: &MigratedPostgres) -> Result<Pooler
             "-c",
             r#"/app/bin/migrate && /app/bin/supavisor eval "$TENANT_SEED" && /app/bin/server"#,
         ])
-        .with_host(UPSTREAM_HOST, Host::HostGateway)
         .with_startup_timeout(SUPAVISOR_STARTUP)
+        // Unset, the entry script exits when it cannot raise the open-file limit, which a CI runner forbids.
+        .with_env_var("RLIMIT_NOFILE", "")
         .with_env_var("PORT", "4000")
         .with_env_var(
             "DATABASE_URL",
-            format!("ecto://{USER}:{PASSWORD}@{UPSTREAM_HOST}:{upstream_port}/{DATABASE}"),
+            format!("ecto://{USER}:{PASSWORD}@{upstream}:{PORT}/{DATABASE}"),
         )
         .with_env_var("CLUSTER_POSTGRES", "true")
         .with_env_var("REGION", "local")
@@ -142,8 +140,8 @@ async fn supavisor(mode: PoolMode, postgres: &MigratedPostgres) -> Result<Pooler
         .with_env_var("METRICS_JWT_SECRET", "j".repeat(32))
         .with_env_var("TENANT_SEED", SUPAVISOR_TENANT_SEED)
         .with_env_var("TENANT", SUPAVISOR_TENANT)
-        .with_env_var("UPSTREAM_HOST", UPSTREAM_HOST)
-        .with_env_var("UPSTREAM_PORT", upstream_port.to_string())
+        .with_env_var("UPSTREAM_HOST", upstream.to_string())
+        .with_env_var("UPSTREAM_PORT", PORT.to_string())
         .with_env_var("UPSTREAM_DATABASE", DATABASE)
         .with_env_var("UPSTREAM_USER", USER)
         .with_env_var("UPSTREAM_PASSWORD", PASSWORD)

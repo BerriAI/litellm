@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{net::IpAddr, path::Path};
 
 use sqlx::{PgPool, migrate::Migrator};
 use testcontainers_modules::{
@@ -14,10 +14,11 @@ const POSTGRES_TAG: &str =
 pub(crate) const USER: &str = "postgres";
 pub(crate) const PASSWORD: &str = "postgres";
 pub(crate) const DATABASE: &str = "postgres";
+pub(crate) const PORT: u16 = 5432;
 
 pub struct MigratedPostgres {
     _container: ContainerAsync<Postgres>,
-    host_port: u16,
+    bridge_address: IpAddr,
     url: String,
     pool: PgPool,
 }
@@ -25,10 +26,11 @@ pub struct MigratedPostgres {
 impl MigratedPostgres {
     pub async fn start() -> Result<Self, Error> {
         let container = Postgres::default().with_tag(POSTGRES_TAG).start().await?;
-        let host_port = container.get_host_port_ipv4(5432).await?;
+        let bridge_address = container.get_bridge_ip_address().await?;
         let url = format!(
-            "postgres://{USER}:{PASSWORD}@{}:{host_port}/{DATABASE}",
+            "postgres://{USER}:{PASSWORD}@{}:{}/{DATABASE}",
             container.get_host().await?,
+            container.get_host_port_ipv4(PORT).await?,
         );
         let pool = PgPool::connect(&url).await?;
         Migrator::with_migrations(prisma_migrations(Path::new(PRISMA_MIGRATIONS_DIR))?)
@@ -36,7 +38,7 @@ impl MigratedPostgres {
             .await?;
         Ok(Self {
             _container: container,
-            host_port,
+            bridge_address,
             url,
             pool,
         })
@@ -50,7 +52,8 @@ impl MigratedPostgres {
         &self.pool
     }
 
-    pub(crate) fn host_port(&self) -> u16 {
-        self.host_port
+    /// Where another container on Docker's default bridge reaches this Postgres, on `PORT`.
+    pub(crate) fn bridge_address(&self) -> IpAddr {
+        self.bridge_address
     }
 }
