@@ -1945,8 +1945,8 @@ async def test_google_count_tokens_reads_secrets_for_the_signature_strip_only_of
 @pytest.mark.parametrize(
     ("model", "signature_counted"),
     [
-        pytest.param("openai/gpt-5.6", False, id="openai_drops_it"),
-        pytest.param("gemini/gemini-3.1-pro-preview", True, id="gemini_keeps_it"),
+        pytest.param("openai/gpt-6.1-sol", False, id="openai_drops_it"),
+        pytest.param("gemini/gemini-4-hydrogen", True, id="gemini_keeps_it"),
     ],
 )
 async def test_google_count_tokens_estimates_a_thought_signed_call_id_the_way_completion_sends_it(
@@ -2015,7 +2015,7 @@ async def test_google_count_tokens_keeps_the_thought_signature_while_the_gemini_
         model_list=[
             {
                 "model_name": "agent",
-                "litellm_params": {"model": "gemini/gemini-3.1-pro-preview"},
+                "litellm_params": {"model": "gemini/gemini-4-hydrogen"},
                 "model_info": {"id": "gemini-agent"},
             },
             {
@@ -2063,7 +2063,7 @@ async def test_google_count_tokens_keeps_the_thought_signature_for_a_gemini_depl
             model_list=[
                 {
                     "model_name": "agent",
-                    "litellm_params": {"model": "gemini/gemini-3.1-pro-preview"},
+                    "litellm_params": {"model": "gemini/gemini-4-hydrogen"},
                     "model_info": {
                         "id": "reserved-pro",
                         "ptu_count": 1,
@@ -2089,7 +2089,7 @@ async def test_google_count_tokens_keeps_the_thought_signature_for_a_gemini_depl
         pytest.param(
             {
                 "model_name": "agent",
-                "litellm_params": {"model": "gemini/gemini-3.1-pro-preview"},
+                "litellm_params": {"model": "gemini/gemini-4-hydrogen"},
                 "model_info": {
                     "id": "other-agent",
                     "ptu_count": 1,
@@ -2103,7 +2103,7 @@ async def test_google_count_tokens_keeps_the_thought_signature_for_a_gemini_depl
         pytest.param(
             {
                 "model_name": "agent",
-                "litellm_params": {"model": "gemini/gemini-3.1-pro-preview"},
+                "litellm_params": {"model": "gemini/gemini-4-hydrogen"},
                 "model_info": {"id": "other-agent", "team_id": "team-a"},
             },
             id="team_owned_gemini",
@@ -2111,7 +2111,7 @@ async def test_google_count_tokens_keeps_the_thought_signature_for_a_gemini_depl
         pytest.param(
             {
                 "model_name": "agent",
-                "litellm_params": {"model": "openai/gpt-5.6"},
+                "litellm_params": {"model": "openai/gpt-6.1-sol"},
                 "model_info": {"id": "other-agent"},
             },
             id="second_openai",
@@ -2129,7 +2129,7 @@ async def test_google_count_tokens_drops_the_thought_signature_when_every_deploy
             other_deployment,
             {
                 "model_name": "agent",
-                "litellm_params": {"model": "openai/gpt-5.6"},
+                "litellm_params": {"model": "openai/gpt-6.1-sol"},
                 "model_info": {"id": "openai-agent"},
             },
         ],
@@ -2157,10 +2157,10 @@ async def test_google_count_tokens_drops_the_thought_signature_when_routing_pick
         model_list=[
             {
                 "model_name": "agent",
-                "litellm_params": {"model": "gemini/gemini-3.1-pro-preview"},
+                "litellm_params": {"model": "gemini/gemini-4-hydrogen"},
                 "model_info": {"id": "gemini-agent"},
             },
-            {"model_name": "agent", "litellm_params": {"model": "openai/gpt-5.6"}},
+            {"model_name": "agent", "litellm_params": {"model": "openai/gpt-6.1-sol"}},
         ]
     )
     monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
@@ -2200,7 +2200,7 @@ async def test_google_count_tokens_counts_the_history_as_sent_when_the_router_ch
         [
             {
                 "model_name": "agent",
-                "litellm_params": {"model": "openai/gpt-5.6"},
+                "litellm_params": {"model": "openai/gpt-6.1-sol"},
                 "model_info": {"id": "openai-agent"},
             }
         ],
@@ -2226,7 +2226,7 @@ async def test_google_count_tokens_counts_the_history_as_sent_when_the_router_ch
         pytest.param(
             {
                 "model_name": "agent",
-                "litellm_params": {"model": "gemini/gemini-3.1-pro-preview"},
+                "litellm_params": {"model": "gemini/gemini-4-hydrogen"},
                 "model_info": {"id": "gemini-agent", "blocked": True},
             },
             id="blocked_gemini",
@@ -2234,7 +2234,7 @@ async def test_google_count_tokens_counts_the_history_as_sent_when_the_router_ch
         pytest.param(
             {
                 "model_name": "agent",
-                "litellm_params": {"model": "gemini/gemini-3.1-pro-preview", "order": 2},
+                "litellm_params": {"model": "gemini/gemini-4-hydrogen", "order": 2},
                 "model_info": {"id": "gemini-agent"},
             },
             id="order_2_gemini",
@@ -2247,7 +2247,7 @@ async def test_google_count_tokens_keeps_the_thought_signature_while_a_group_mix
 ):
     openai_deployment: Final = {
         "model_name": "agent",
-        "litellm_params": {"model": "openai/gpt-5.6", "order": 1},
+        "litellm_params": {"model": "openai/gpt-6.1-sol", "order": 1},
         "model_info": {"id": "openai-agent"},
     }
     router: Final = Router(
@@ -2272,7 +2272,7 @@ async def test_count_for_a_model_routing_cannot_pick_reads_secrets_on_the_loop_o
     monkeypatch: pytest.MonkeyPatch,
 ):
     router: Final = Router(
-        model_list=[{"model_name": "agent", "litellm_params": {"model": "gemini/gemini-3.1-pro-preview"}}]
+        model_list=[{"model_name": "agent", "litellm_params": {"model": "gemini/gemini-4-hydrogen"}}]
     )
     monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
     monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.HASHICORP_VAULT)
@@ -2280,12 +2280,12 @@ async def test_count_for_a_model_routing_cannot_pick_reads_secrets_on_the_loop_o
     routing_vault: Final = _VaultRecordingReadThreads(threading.get_ident())
     monkeypatch.setattr(litellm, "secret_manager_client", routing_vault)
     with pytest.raises(litellm.BadRequestError):
-        await router.async_get_available_deployment(model="gpt-5.6", request_kwargs={})
+        await router.async_get_available_deployment(model="gpt-6.1-sol", request_kwargs={})
 
     async def count_reads(messages: list[dict[str, object]]) -> list[tuple[str, bool]]:
         count_vault: Final = _VaultRecordingReadThreads(threading.get_ident())
         monkeypatch.setattr(litellm, "secret_manager_client", count_vault)
-        await count_request_tokens(request=TokenCountRequest(model="gpt-5.6", messages=messages))
+        await count_request_tokens(request=TokenCountRequest(model="gpt-6.1-sol", messages=messages))
         return count_vault.reads
 
     await count_reads([{"role": "user", "content": "warm caches"}])
@@ -2333,7 +2333,7 @@ async def test_count_tokens_drops_every_thought_signature_completion_drops_for_a
     monkeypatch.setattr(
         litellm.proxy.proxy_server,
         "llm_router",
-        Router(model_list=[{"model_name": "agent", "litellm_params": {"model": "openai/gpt-5.6"}}]),
+        Router(model_list=[{"model_name": "agent", "litellm_params": {"model": "openai/gpt-6.1-sol"}}]),
     )
 
     signed: Final = await count_request_tokens(
