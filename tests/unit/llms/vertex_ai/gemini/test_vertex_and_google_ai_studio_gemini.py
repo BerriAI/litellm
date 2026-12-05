@@ -6573,6 +6573,10 @@ _LOGPROBS_PARAMS: Final = {"logprobs": True, "top_logprobs": 3}
 _GEMINI_LOGPROBS_FIELDS: Final = {"responseLogprobs": True, "logprobs": 3}
 
 
+def _list_in_catalog(key: str, row: Mapping[str, object]) -> None:
+    litellm.register_model(model_cost={key: dict(row)})
+
+
 def _mapped_logprobs(config_cls: Literal["vertex", "studio"], model: str, drop_params: bool) -> Mapping[str, object]:
     return _gemini_config(config_cls).map_openai_params(
         non_default_params=dict(_LOGPROBS_PARAMS), optional_params={}, model=model, drop_params=drop_params
@@ -6582,7 +6586,7 @@ def _mapped_logprobs(config_cls: Literal["vertex", "studio"], model: str, drop_p
 @pytest.mark.parametrize("model", ["gemini-zeta-9", "vertex_ai/gemini-zeta-9"])
 def test_flagged_logprobs_are_dropped_only_under_drop_params(model: str, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
-    monkeypatch.setitem(litellm.model_cost, "vertex_ai/gemini-zeta-9", {"supports_logprobs": False})
+    _list_in_catalog("vertex_ai/gemini-zeta-9", {"supports_logprobs": False})
 
     assert _mapped_logprobs("vertex", model, drop_params=True) == {}
     assert _mapped_logprobs("vertex", model, drop_params=False) == _GEMINI_LOGPROBS_FIELDS
@@ -6596,8 +6600,8 @@ def test_allowed_openai_params_keep_flagged_logprobs_mapped_under_drop_params(
     from litellm.utils import get_optional_params
 
     monkeypatch.setattr(litellm, "drop_params", False)
-    monkeypatch.setattr(litellm, "vertex_language_models", ["zeta-9"])
-    monkeypatch.setitem(litellm.model_cost, f"vertex_ai/{model}", {"supports_logprobs": False})
+    monkeypatch.setattr(litellm, "vertex_language_models", {"zeta-9"})
+    _list_in_catalog(f"vertex_ai/{model}", {"supports_logprobs": False})
 
     optional_params: Final = get_optional_params(
         model=model,
@@ -6628,15 +6632,15 @@ def test_allowed_openai_params_keep_ai_studio_flagged_logprobs_like_an_unflagged
         return _gemini_request_body("gemini", dict(optional_params), {"drop_params": True}).get("generationConfig")
 
     monkeypatch.setattr(litellm, "drop_params", False)
-    monkeypatch.setitem(litellm.model_cost, "gemini/gemini-zeta-9", {"supports_logprobs": False})
-    monkeypatch.setitem(litellm.model_cost, "gemini/gemini-zeta-10", {})
+    _list_in_catalog("gemini/gemini-zeta-9", {"supports_logprobs": False})
+    _list_in_catalog("gemini/gemini-zeta-10", {})
 
     assert generation_config("gemini-zeta-9") == generation_config("gemini-zeta-10")
 
 
 def test_global_drop_params_drops_flagged_logprobs(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "drop_params", True)
-    monkeypatch.setitem(litellm.model_cost, "vertex_ai/gemini-zeta-9", {"supports_logprobs": False})
+    _list_in_catalog("vertex_ai/gemini-zeta-9", {"supports_logprobs": False})
 
     assert _mapped_logprobs("vertex", "gemini-zeta-9", drop_params=False) == {}
 
@@ -6646,11 +6650,125 @@ def test_drop_params_keeps_logprobs_on_a_model_the_map_does_not_flag(
     unflagged_row: Mapping[str, bool], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
-    monkeypatch.setitem(litellm.model_cost, "vertex_ai/gemini-zeta-9", {"supports_logprobs": False})
-    monkeypatch.setitem(litellm.model_cost, "vertex_ai/gemini-zeta-10", unflagged_row)
+    _list_in_catalog("vertex_ai/gemini-zeta-9", {"supports_logprobs": False})
+    _list_in_catalog("vertex_ai/gemini-zeta-10", unflagged_row)
 
     assert _mapped_logprobs("vertex", "gemini-zeta-9", drop_params=True) == {}
     assert _mapped_logprobs("vertex", "gemini-zeta-10", drop_params=True) == _GEMINI_LOGPROBS_FIELDS
+
+
+_OTHER_ROUTE: Final = MappingProxyType({"vertex_ai": "gemini", "gemini": "vertex_ai"})
+
+
+@pytest.mark.parametrize("config_cls", ["vertex", "studio"])
+def test_drop_params_drops_logprobs_on_a_gemini_model_the_map_does_not_list_yet(
+    config_cls: Literal["vertex", "studio"], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    unlisted: Final = "gemini-zeta-99-unreleased"
+    assert all(key not in litellm.model_cost for key in (unlisted, f"vertex_ai/{unlisted}", f"gemini/{unlisted}"))
+
+    assert _mapped_logprobs(config_cls, unlisted, drop_params=True) == {}
+    assert _mapped_logprobs(config_cls, unlisted, drop_params=False) == _GEMINI_LOGPROBS_FIELDS
+
+
+_UNLISTED_GEMINI_MODEL: Final = "gemini-zeta-99-unreleased"
+
+
+def _logprob_fields_sent_through_a_router(
+    respx_mock: respx.MockRouter, model_info: Mapping[str, object], drop_params: bool
+) -> Mapping[str, object]:
+    route: Final = respx_mock.post(
+        url__regex=(
+            rf"https://generativelanguage\.googleapis\.com/v1\w*/models/"
+            rf"{re.escape(_UNLISTED_GEMINI_MODEL)}:generateContent.*"
+        )
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "candidates": [{"content": {"role": "model", "parts": [{"text": "hi"}]}, "finishReason": "STOP"}],
+                "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
+            },
+        )
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "gemini-unlisted",
+                "litellm_params": {"model": f"gemini/{_UNLISTED_GEMINI_MODEL}", "api_key": "test-api-key"},
+                "model_info": dict(model_info),
+            }
+        ]
+    )
+    router.completion(
+        model="gemini-unlisted",
+        messages=[{"role": "user", "content": "hi"}],
+        drop_params=drop_params,
+        **_LOGPROBS_PARAMS,
+    )
+    generation_config: Final = json.loads(route.calls.last.request.content).get("generationConfig", {})
+    return {field: value for field, value in generation_config.items() if field in _GEMINI_LOGPROBS_FIELDS}
+
+
+@pytest.mark.parametrize(
+    ("model_info", "drop_params", "sent_fields"),
+    [
+        ({}, True, {}),
+        ({}, False, _GEMINI_LOGPROBS_FIELDS),
+        ({"supports_logprobs": True}, True, _GEMINI_LOGPROBS_FIELDS),
+    ],
+    ids=["drop_params", "no_drop_params", "deployment_supports_logprobs"],
+)
+def test_router_deployment_of_an_unlisted_gemini_model_drops_logprobs_like_a_direct_call(
+    model_info: Mapping[str, object],
+    drop_params: bool,
+    sent_fields: Mapping[str, object],
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    assert _logprob_fields_sent_through_a_router(respx_mock, model_info, drop_params) == sent_fields
+
+
+def test_drop_params_keeps_logprobs_on_a_vertex_tuned_model_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    assert _mapped_logprobs("vertex", "gemini/4965075652664360960", drop_params=True) == _GEMINI_LOGPROBS_FIELDS
+
+
+def test_vertex_reads_the_logprobs_flag_from_the_unprefixed_row_when_no_vertex_ai_row_exists(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    _list_in_catalog("gemini-zeta-11", {"supports_logprobs": False})
+    _list_in_catalog("gemini-zeta-12", {"supports_logprobs": True})
+
+    assert _mapped_logprobs("vertex", "gemini-zeta-11", drop_params=True) == {}
+    assert _mapped_logprobs("vertex", "gemini-zeta-12", drop_params=True) == _GEMINI_LOGPROBS_FIELDS
+
+
+@pytest.mark.parametrize(
+    "non_default_params",
+    [{"logprobs": False, "top_logprobs": 3}, {"top_logprobs": 3, "logprobs": False}],
+    ids=["logprobs_first", "top_logprobs_first"],
+)
+@pytest.mark.parametrize("config_cls", ["vertex", "studio"])
+def test_explicit_logprobs_false_keeps_top_logprobs_from_turning_logprobs_on(
+    config_cls: Literal["vertex", "studio"],
+    non_default_params: Mapping[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    _list_in_catalog("vertex_ai/gemini-zeta-10", {})
+    _list_in_catalog("gemini/gemini-zeta-10", {})
+
+    mapped: Final = _gemini_config(config_cls).map_openai_params(
+        non_default_params=dict(non_default_params), optional_params={}, model="gemini-zeta-10", drop_params=False
+    )
+
+    assert {key: mapped[key] for key in _GEMINI_LOGPROBS_FIELDS if key in mapped} == {"responseLogprobs": False}
 
 
 @pytest.mark.parametrize(
@@ -6665,15 +6783,86 @@ def test_logprobs_flag_applies_only_to_the_route_whose_row_carries_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
-    monkeypatch.setitem(litellm.model_cost, f"{flagged_route}/gemini-zeta-9", {"supports_logprobs": False})
+    _list_in_catalog(f"{flagged_route}/gemini-zeta-9", {"supports_logprobs": False})
+    _list_in_catalog(f"{_OTHER_ROUTE[flagged_route]}/gemini-zeta-9", {})
 
     assert _mapped_logprobs(flagged_config, "gemini-zeta-9", drop_params=True) == {}
     assert _mapped_logprobs(other_config, "gemini-zeta-9", drop_params=True) == _GEMINI_LOGPROBS_FIELDS
 
 
-# Google answered these with a 400 about logprobs, and the same call without logprobs with a 200, on 2026-11-18.
-# The live proof is in the PR that added this list.
+def _streamed_logprobs_fields(
+    config_cls: Literal["vertex", "studio"], stream: bool, drop_params: bool
+) -> Mapping[str, object]:
+    mapped: Final = _gemini_config(config_cls).map_openai_params(
+        non_default_params={**_LOGPROBS_PARAMS, "stream": stream},
+        optional_params={},
+        model="gemini-zeta-10",
+        drop_params=drop_params,
+    )
+    return {key: value for key, value in mapped.items() if key in _GEMINI_LOGPROBS_FIELDS}
+
+
+@pytest.mark.parametrize("config_cls", ["vertex", "studio"])
+@pytest.mark.parametrize(
+    ("stream", "drop_params", "sent_fields"),
+    [(True, True, {}), (True, False, _GEMINI_LOGPROBS_FIELDS), (False, True, _GEMINI_LOGPROBS_FIELDS)],
+)
+def test_logprobs_on_a_streamed_request_are_dropped_only_under_drop_params(
+    config_cls: Literal["vertex", "studio"],
+    stream: bool,
+    drop_params: bool,
+    sent_fields: Mapping[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    _list_in_catalog("vertex_ai/gemini-zeta-10", {})
+    _list_in_catalog("gemini/gemini-zeta-10", {})
+
+    assert _streamed_logprobs_fields(config_cls, stream, drop_params) == sent_fields
+
+
+@pytest.mark.parametrize(
+    ("custom_llm_provider", "model"), [("vertex_ai", "gemini-zeta-10"), ("gemini", "gemini-zeta-10")]
+)
+@pytest.mark.parametrize("allowed", [("logprobs",), ("top_logprobs",)])
+def test_allowed_openai_params_keep_logprobs_on_a_streamed_request_under_drop_params(
+    custom_llm_provider: Literal["vertex_ai", "gemini"],
+    model: str,
+    allowed: Sequence[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.utils import get_optional_params
+
+    monkeypatch.setattr(litellm, "drop_params", False)
+    _list_in_catalog(f"{custom_llm_provider}/{model}", {})
+
+    optional_params: Final = get_optional_params(
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+        drop_params=True,
+        stream=True,
+        allowed_openai_params=list(allowed),
+        **_LOGPROBS_PARAMS,
+    )
+    body: Final = _gemini_request_body(custom_llm_provider, dict(optional_params), {"drop_params": True})
+
+    assert body["generationConfig"] == _GEMINI_LOGPROBS_FIELDS
+
+
+# Google answered these with a 400 about logprobs, and the same call without logprobs with a 200, on 2026-11-18,
+# the gemini/gemini-4 rows the same way on 2026-12-02, and the Gemma 4, Lyria, deep research, computer use and
+# TTS rows on 2026-12-03. The live proof is in the PRs that added them.
 _ROWS_GOOGLE_REFUSES_LOGPROBS_ON: Final = (
+    "gemini/deep-research-max-preview-04-2026",
+    "gemini/deep-research-preview-04-2026",
+    "gemini/gemini-2.5-computer-use-preview-10-2025",
+    "gemini/gemini-2.5-pro-preview-tts",
+    "gemini/gemma-4-26b-a4b-it",
+    "gemini/gemma-4-31b-it",
+    "gemini/lyria-3-clip-preview",
+    "gemini/lyria-3-pro-preview",
+    "gemini/lyria-3.5",
+    "vertex_ai/gemini-2.5-pro-preview-tts",
     "gemini/gemini-2.5-flash-image",
     "gemini/gemini-3-flash-preview",
     "gemini/gemini-3-pro-image",
@@ -6690,6 +6879,10 @@ _ROWS_GOOGLE_REFUSES_LOGPROBS_ON: Final = (
     "gemini/gemini-3.6-flash",
     "gemini/gemini-3.7-flash",
     "gemini/gemini-3.8-flash",
+    "gemini/gemini-4-argon",
+    "gemini/gemini-4-carbon",
+    "gemini/gemini-4-hydrogen",
+    "gemini/gemini-4-neon",
     "gemini/gemini-flash-latest",
     "gemini/gemini-flash-lite-latest",
     "gemini/gemini-nano-banana-2.1",
@@ -6716,12 +6909,8 @@ _ROWS_GOOGLE_REFUSES_LOGPROBS_ON: Final = (
     "vertex_ai/gemini-nano-banana-2.1",
     "vertex_ai/gemini-robotics-er-2-preview",
 )
-# The same live run got a 200 with logprobs on these. The gemini-4 family is refused on Vertex and accepted on AI Studio.
+# The 2026-11-18 run got a 200 with logprobs on these.
 _ROWS_GOOGLE_ACCEPTS_LOGPROBS_ON: Final = (
-    "gemini/gemini-4-argon",
-    "gemini/gemini-4-carbon",
-    "gemini/gemini-4-hydrogen",
-    "gemini/gemini-4-neon",
     "vertex_ai/gemini-2.5-flash",
     "vertex_ai/gemini-2.5-flash-lite",
     "vertex_ai/gemini-2.5-pro",

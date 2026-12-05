@@ -11,6 +11,7 @@ use crate::error::{DateCause, Error, Repr};
 use crate::vocabulary::{
     AudioFormat, EffortLevel, Endpoint, InputModality, Mode, OutputModality, VertexAiAudioApi,
 };
+use crate::wire::blocks::SearchContextCostPerQuery;
 use crate::wire::lax::{Count, NumericCount};
 
 macro_rules! attributes {
@@ -133,6 +134,8 @@ attributes! {
     vertex_ai_audio_api: VertexAiAudioApi,
     /// Whether web search is billed per query or per prompt.
     web_search_billing_unit: WebSearchBillingUnit,
+    /// USD cost per call of the GA web_search tool, keyed by search context size, where it differs from search_context_cost_per_query.
+    web_search_tool_cost_per_query: SearchContextCostPerQuery,
 }
 
 /// The model whose provider token counter counts tokens for this entry.

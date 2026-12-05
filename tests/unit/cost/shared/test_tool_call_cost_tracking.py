@@ -358,7 +358,7 @@ def test_web_search_provider_prefix_fallback_does_not_misprice_non_gemini_model(
     """
     from litellm.types.utils import PromptTokensDetailsWrapper, Usage
 
-    model = "azure/gpt-4o"
+    model = "azure/gpt-4.1-nano"
     model_info = litellm.get_model_info(model)
     assert model_info["litellm_provider"] == "azure"
     assert not model_info.get("search_context_cost_per_query")
@@ -675,6 +675,51 @@ def test_responses_web_search_and_image_generation_costs_are_additive(local_mode
     assert image_only == pytest.approx(image_cost)
     assert web_search_only > 0
     assert combined == pytest.approx(web_search_only + image_only)
+
+
+@pytest.mark.parametrize("model", ["gpt-4.1", "gpt-4o-mini", "gpt-4o"])
+def test_openai_web_search_tool_bills_its_own_rate_and_any_other_search_bills_the_row_price(
+    local_model_cost_map: None, model: str
+) -> None:
+    row: Final = litellm.model_cost[model]
+    row_price: Final = row["search_context_cost_per_query"]["search_context_size_medium"]
+    web_search_tool_price: Final = row["web_search_tool_cost_per_query"]["search_context_size_medium"]
+    web_search_call: Final[dict[str, object]] = {"type": "web_search_call", "id": "ws_1", "status": "completed"}
+    chat_usage: Final = Usage(
+        prompt_tokens=10, completion_tokens=5, total_tokens=15, server_tool_use=ServerToolUse(web_search_requests=1)
+    )
+
+    def responses_search_cost(*tool_types: str) -> float:
+        return StandardBuiltInToolCostTracking.get_cost_for_built_in_tools(
+            model=model,
+            response_object=_openai_responses_response(
+                model, [web_search_call], tools=[{"type": tool_type} for tool_type in tool_types]
+            ),
+            custom_llm_provider="openai",
+            standard_built_in_tools_params=None,
+        )
+
+    def chat_search_cost(request: dict[str, object]) -> float:
+        return StandardBuiltInToolCostTracking.get_cost_for_built_in_tools(
+            model=model,
+            response_object=ModelResponse(model=model, usage=chat_usage),
+            usage=chat_usage,
+            custom_llm_provider="openai",
+            standard_built_in_tools_params=StandardBuiltInToolsParams(
+                web_search_options=StandardBuiltInToolCostTracking.get_web_search_options(request)
+            ),
+        )
+
+    assert web_search_tool_price < row_price
+    assert responses_search_cost("web_search") == pytest.approx(web_search_tool_price)
+    assert responses_search_cost("web_search_2025_08_26") == pytest.approx(web_search_tool_price)
+    assert responses_search_cost("web_search_preview") == pytest.approx(row_price)
+    assert responses_search_cost("web_search_preview_2025_03_11") == pytest.approx(row_price)
+    assert responses_search_cost("web_search", "web_search_preview") == pytest.approx(row_price)
+    assert responses_search_cost() == pytest.approx(row_price)
+    assert chat_search_cost({"tools": [{"type": "web_search"}]}) == pytest.approx(web_search_tool_price)
+    assert chat_search_cost({"tools": [{"type": "web_search_preview"}]}) == pytest.approx(row_price)
+    assert chat_search_cost({"web_search_options": {}}) == pytest.approx(row_price)
 
 
 def test_responses_web_search_and_file_search_costs_are_additive(local_model_cost_map: None) -> None:

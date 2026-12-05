@@ -2420,6 +2420,81 @@ async def test_stream_logprobs_without_top_logprobs_reach_caller_as_litellm_logp
     ]
 
 
+@pytest.mark.parametrize("async_stream", [False, True])
+async def test_stream_yields_chunks_without_text_that_carry_logprob_tokens(
+    async_stream: bool, logging_obj: Logging
+) -> None:
+    upstream_chunks: Final = tuple(
+        {"choices": [{"index": 0, "delta": delta, "logprobs": logprobs, "finish_reason": finish_reason}]}
+        for delta, logprobs, finish_reason in (
+            ({"role": "assistant"}, None, None),
+            ({"content": ""}, _token_logprobs("bytes:\\xf0\\x9f"), None),
+            ({"content": ""}, _token_logprobs("bytes:\\x8c\\x9f"), None),
+            ({"content": "\U0001f31f"}, _token_logprobs("\U0001f31f"), None),
+            ({"content": ""}, None, None),
+            ({"content": ""}, {"content": [], "refusal": None}, None),
+            ({}, None, "stop"),
+        )
+    )
+
+    chunks: Final = await _sdk_stream_chunks(upstream_chunks, async_stream, logging_obj)
+
+    streamed: Final = [
+        (
+            choice.delta.content,
+            tuple(entry.token for entry in choice.logprobs.content or ())
+            if isinstance(choice.logprobs, ChoiceLogprobs)
+            else (),
+            choice.finish_reason,
+        )
+        for choice in itertools.chain.from_iterable(chunk.choices for chunk in chunks)
+    ]
+    assert streamed == [
+        (None, (), None),
+        ("", ("bytes:\\xf0\\x9f",), None),
+        ("", ("bytes:\\x8c\\x9f",), None),
+        ("\U0001f31f", ("\U0001f31f",), None),
+        (None, (), "stop"),
+    ]
+
+
+def test_custom_provider_stream_keeps_the_logprob_tokens_of_a_finish_chunk_without_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "_custom_providers", ["my-custom-llm"])
+    chunks: Final = tuple(
+        ModelResponseStream(
+            choices=[
+                StreamingChoices(
+                    index=0,
+                    delta=Delta(content=content),
+                    finish_reason=finish_reason,
+                    logprobs=ChoiceLogprobs(content=[ChatCompletionTokenLogprob(token=token, logprob=-0.5)]),
+                )
+            ]
+        )
+        for content, token, finish_reason in (("Hi", "Hi", None), ("", "<|return|>", "stop"))
+    )
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=iter(chunks),
+        model="custom-model",
+        logging_obj=MagicMock(),
+        custom_llm_provider="my-custom-llm",
+    )
+
+    streamed_choices: Final = tuple(itertools.chain.from_iterable(chunk.choices for chunk in wrapper))
+    streamed_logprobs: Final = (choice.logprobs for choice in streamed_choices)
+    streamed_tokens: Final = tuple(
+        entry.token
+        for entry in itertools.chain.from_iterable(
+            logprobs.content or () for logprobs in streamed_logprobs if isinstance(logprobs, ChoiceLogprobs)
+        )
+    )
+
+    assert streamed_tokens == ("Hi", "<|return|>")
+    assert [choice.finish_reason for choice in streamed_choices if choice.finish_reason] == ["stop"]
+
+
 def _hosted_vllm_stream_wrapper(logging_obj: Logging, error_payload: dict) -> CustomStreamWrapper:
     """A CustomStreamWrapper over the real OpenAI-compatible line iterator,
     fed an HTTP 200 SSE body that carries an in-body error payload the way
