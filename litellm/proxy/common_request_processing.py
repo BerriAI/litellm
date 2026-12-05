@@ -71,6 +71,13 @@ from litellm.constants import (
     STREAM_SSE_KEEPALIVE_PING_BYTES,
     UNSAFE_PROXY_RESPONSE_HEADERS,
 )
+from litellm.cost.shared.guardrail_cost import (
+    guardrail_entries,
+    guardrail_information_cost,
+    is_str_keyed_dict,
+    object_items,
+    object_mapping,
+)
 from litellm.google_genai.streaming_iterator import BaseGoogleGenAIGenerateContentStreamingIterator
 from litellm.integrations.custom_guardrail import CustomGuardrail, ModifyResponseException
 from litellm.integrations.custom_logger import subclass_overrides_hook
@@ -118,13 +125,6 @@ from litellm.litellm_core_utils.get_supported_openai_params import (
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
 from litellm.litellm_core_utils.litellm_logging import BilledRoundsDispatch
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import (
-    guardrail_entries,
-    guardrail_information_cost,
-    is_str_keyed_dict,
-    object_items,
-    object_mapping,
-)
 from litellm.litellm_core_utils.llm_response_utils.get_headers import (
     get_response_headers,
 )
@@ -150,6 +150,7 @@ from litellm.litellm_core_utils.streaming_handler import (
     backfill_missing_cache_usage_fields,
 )
 from litellm.litellm_core_utils.tool_fields import DropPolicy, MalformedField, drop_policy, resolve_tool_fields
+from litellm.llms.a2a.common_utils import extract_text_from_a2a_response
 from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
 from litellm.proxy._types import LiteLLMRoutes, LitellmUserRoles, ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.anthropic_endpoints.answered_status import is_provider_overload, with_openai_overload_status
@@ -664,7 +665,8 @@ async def _bill_partial_streamed_spend_on_disconnect(request_data: Mapping[str, 
     )
     messages: Final[object] = getattr(response, "messages", None)
     try:
-        partial_response: Final = litellm.stream_chunk_builder(
+        partial_response: Final = await asyncio.to_thread(
+            litellm.stream_chunk_builder,
             chunks=chunks,
             messages=messages if isinstance(messages, list) else None,
             logging_obj=logging_obj,
@@ -3180,6 +3182,12 @@ async def _team_member_within_fallback_model_budget(
 
 def _content_text(fields: Mapping[str, object]) -> str:
     return str(fields.get("content", ""))
+
+
+def _streamed_dict_text(proxy_logging_obj: ProxyLogging, fields: Mapping[str, object]) -> str:
+    if proxy_logging_obj.is_a2a_streaming_response(fields):
+        return extract_text_from_a2a_response(fields)
+    return _content_text(fields)
 
 
 def _hold_stream_failures(logging_obj: LiteLLMLoggingObj | None) -> None:
@@ -6075,7 +6083,7 @@ class ProxyBaseLLMRequestProcessing:
                         except Exception:
                             pass
                     elif is_str_keyed_dict(chunk):
-                        str_so_far += str(chunk.get("content", ""))
+                        str_so_far += _streamed_dict_text(proxy_logging_obj, chunk)
 
                     model_name = request_data.get("model", "")
                     chunk = process_chunk_with_cost_injection(

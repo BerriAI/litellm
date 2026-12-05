@@ -11,6 +11,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from litellm._internal_context import billed_separately, internal_sub_call, is_internal_call
 from litellm._logging import verbose_logger
+from litellm.cost.shared.guardrail_cost import is_str_keyed_dict, object_items
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.agentic_followup_failure import mark_agentic_followup_failure, rounds_served_before
 from litellm.litellm_core_utils.agentic_followup_kwargs import build_agentic_followup_kwargs
@@ -33,7 +34,6 @@ from litellm.litellm_core_utils.get_litellm_params import AGENTIC_LOOP_TOOL_CHOI
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, served_from_cache, set_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObject
 from litellm.litellm_core_utils.litellm_logging import UncachedPrice
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import is_str_keyed_dict, object_items
 from litellm.llms.base_llm.base_model_iterator import MockResponseIterator
 from litellm.responses.mcp.parked_stream_dispatch import SERVED_FROM_CACHE
 from litellm.responses.mcp.round_billing import billed_for_every_round, summed_cost_breakdown
@@ -642,7 +642,9 @@ async def maybe_run_chat_completion_agentic_loop(
             max_loops=max_loops,
             model=model,
             stream=stream,
-            answered_at_cap=callback.answers_tool_calls_at_agentic_loop_cap(custom_llm_provider),
+            answered_at_cap=callback.answers_tool_calls_at_agentic_loop_cap(
+                custom_llm_provider, CHAT_COMPLETION_AGENTIC_SURFACE
+            ),
         )
         if fingerprint is None:
             return _end_refused_turn(
@@ -796,7 +798,9 @@ async def run_chat_completion_agentic_hooks(
             max_loops=max_loops,
             model=model,
             stream=stream,
-            answered_at_cap=callback.answers_tool_calls_at_agentic_loop_cap(custom_llm_provider),
+            answered_at_cap=callback.answers_tool_calls_at_agentic_loop_cap(
+                custom_llm_provider, CHAT_COMPLETION_AGENTIC_SURFACE
+            ),
         )
         if fingerprint is None:
             return await _refused_chat_turn(

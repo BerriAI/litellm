@@ -3822,7 +3822,7 @@
     },
     "panel": {
       "title": "Budgets",
-      "description": "Spend, TPM and RPM limits you can assign to keys, customers, organizations, projects and tags.",
+      "description": "Create reusable budget templates with spend, TPM, and RPM limits for your keys, customers, organizations, projects, and tags. Build it once, assign it everywhere.",
       "createButton": "Create Budget",
       "tabs": {
         "budgets": "Budgets",
@@ -15895,6 +15895,7 @@
     "wrapped": {
       "open": "LiteLLM Wrapped",
       "announcement": "See your {{year}} Wrapped",
+      "homeBadge": "New",
       "banner": {
         "description": "Revisit your gateway’s year in requests, models, and more.",
         "open": "Open Wrapped",
@@ -15903,13 +15904,29 @@
       "release": "Installed v{{version}}",
       "version": "v{{version}}",
       "cardTitle": "My {{year}}",
+      "insights": {
+        "growth": "Request growth",
+        "growthMonths": "{{first}} to {{last}}",
+        "tool": "Top AI tool",
+        "multiple": "{{value}}×",
+        "cacheBaseline": "of estimated pre-cache spend"
+      },
       "title": "Your gateway’s {{year}}, wrapped.",
-      "description": "See what your team routed through this LiteLLM gateway this year. Download your recap to share it.",
+      "description": "See what your team routed through this LiteLLM gateway this year. Share your stats or download the recap.",
+      "share": {
+        "linkedIn": "Share on LinkedIn",
+        "x": "Share on X",
+        "tokensText": "My {{year}} LiteLLM Wrapped: {{requests}} requests and {{value}} tokens.",
+        "spendText": "My {{year}} LiteLLM Wrapped: {{requests}} requests and {{value}} in spend."
+      },
       "releaseNotes": "Read the release notes",
       "download": "Download PNG",
       "downloading": "Downloading PNG",
       "downloadFailed": "Couldn’t download the image. Try again.",
-      "hideSpend": "Hide spend $",
+      "metric": {
+        "label": "Recap metric",
+        "spend": "Spend"
+      },
       "close": "Close",
       "requests": "Requests",
       "tokens": "Tokens",
@@ -15967,8 +15984,8 @@
       },
       "promptCaching": {
         "lowBadge": "{{count}} low",
-        "overviewAlertTitle_one": "Prompt caching alert: {{count}} model below {{threshold}}% hit rate or regressing",
-        "overviewAlertTitle_other": "Prompt caching alert: {{count}} models below {{threshold}}% hit rate or regressing",
+        "overviewAlertTitle_one": "Prompt caching alert: {{count}} model with low cache coverage or a drop below {{threshold}}%",
+        "overviewAlertTitle_other": "Prompt caching alert: {{count}} models with low cache coverage or a drop below {{threshold}}%",
         "openTab": "Open Prompt Caching",
         "alertThreshold": "Alert threshold",
         "alertThresholdLabel": "Low cache alert threshold",
@@ -15994,7 +16011,7 @@
         "columnKeyAlias": "Key alias",
         "flaggedBannerTitle_one": "{{count}} model flagged for low prompt caching",
         "flaggedBannerTitle_other": "{{count}} models flagged for low prompt caching",
-        "flaggedBannerCriteria": "(< {{threshold}}% hit rate or sudden drop)",
+        "flaggedBannerCriteria": "(below {{threshold}}% read + write coverage or a hit-rate drop below {{threshold}}%; excludes estimates under $1)",
         "inspectModel": "Inspect {{model}}",
         "inspect": "Inspect",
         "showAllModels": "Show all models",
@@ -16009,7 +16026,7 @@
         "kpiOverallHitRateDelta": "{{delta}} pp vs earlier half of range",
         "kpiOverallHitRateHint": "Weighted cache read / prompt tokens",
         "kpiFlaggedModels": "Flagged models",
-        "kpiFlaggedModelsHint": "{{low}} below {{threshold}}% · {{drops}} drop",
+        "kpiFlaggedModelsHint": "{{low}} below {{threshold}}% cache coverage · {{drops}} drops",
         "kpiUncachedTokens": "Uncached prompt tokens",
         "kpiUncachedTokensHint": "{{read}} read · {{write}} write",
         "kpiEstMissedSavings": "Est. missed savings",
@@ -16024,7 +16041,7 @@
         "noTrendData": "No daily trend data available.",
         "alertLineLabel": "Alert {{threshold}}%",
         "tableTitle": "Model prompt caching breakdown",
-        "tableSubtitle": "Click any model or Inspect to view cache metrics, available keys, and caching setup docs",
+        "tableSubtitle": "Click any model or Inspect to view cache metrics, available keys, and caching setup guidance",
         "filterStatusLabel": "Filter models by status",
         "filterAll": "All ({{count}})",
         "filterFlaggedTab": "Flagged ({{count}})",
@@ -16047,7 +16064,10 @@
         "dialogNoKeysHint": "Per-key breakdown appears when virtual keys send traffic to this model.",
         "dialogSetupHeading": "Prompt caching setup",
         "dialogSetupHint": "Review your provider's cache requirements and prompt layout. Usage totals do not show whether cache control is configured.",
-        "dialogSetupLink": "View prompt caching setup docs"
+        "dialogSetupLink": "View prompt caching setup docs",
+        "dialogClaudeSettingsLink": "Review Claude prompt caching settings",
+        "dialogClaudeAutoInjectionOn": "Proxy-wide Claude cache-control auto-injection is on.",
+        "dialogClaudeAutoInjectionOff": "Proxy-wide Claude cache-control auto-injection is off."
       },
       "exportData": "Export Data",
       "gatewayByEndpoint": {
@@ -17164,8 +17184,17 @@
         "memberAddFailed": "Failed to add organization member",
         "memberUpdated": "Organization member updated successfully",
         "memberUpdateFailed": "Failed to update organization member",
-        "memberDeleted": "Organization member deleted successfully",
+        "memberDeleted": "Organization member removed. Their memberships and keys on this organization's teams were deleted",
         "memberDeleteFailed": "Failed to delete organization member"
+      },
+      "deleteMember": {
+        "title": "Remove Organization Member",
+        "alert": "Removing this member also removes them from every team in this organization and deletes the keys they own on those teams.",
+        "message": "Are you sure you want to remove this member from the organization? This action cannot be undone.",
+        "informationTitle": "Organization Member Information",
+        "userId": "User ID",
+        "email": "Email",
+        "role": "Role"
       },
       "overview": {
         "detailsTitle": "Organization Details",
@@ -22196,6 +22225,28 @@
       "member": "Customer member",
       "members": "Customer members"
     }
+  },
+  "lensPrivacy": {
+    "preference": "Opt out of Lens collection",
+    "preferenceLoadFailed": "Could not load your Lens preference.",
+    "preferenceSaveFailed": "Could not save your Lens preference.",
+    "excludedByAdmin": "Excluded by an admin",
+    "allowSelfOptOut": "Allow users to opt out of Lens collection",
+    "allowSelfOptOutDescription": "Show the Lens opt-out switch in each user's account menu. Turning this off does not clear existing opt-outs.",
+    "settingsTab": "Lens Settings",
+    "exclusionsTitle": "Lens collection exclusions",
+    "exclusionsDescription": "Stop new Lens collection through the gateway for all keys assigned to these users. Removing an exclusion leaves the user's own choice unchanged.",
+    "userId": "User ID",
+    "addExclusion": "Add exclusion",
+    "exclusionAdded": "Excluded {{userId}} from Lens collection.",
+    "loadingExclusions": "Loading exclusions…",
+    "loadExclusionsFailed": "Could not load Lens exclusions.",
+    "retry": "Retry",
+    "actions": "Actions",
+    "noExclusions": "No users excluded.",
+    "remove": "Remove",
+    "removeUser": "Remove exclusion for {{userId}}",
+    "loadMore": "Load more"
   },
   "lensWorkspace": {
     "opening": "Opening Lens…",

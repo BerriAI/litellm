@@ -44,11 +44,11 @@ from litellm.constants import (
     REGISTRY_ERROR_NEGATIVE_CACHE_TTL,
     TAG_REGISTRY_MAX_SIZE,
 )
+from litellm.cost.shared.decisions_pricing import decisions_pricing_fields, decisions_request_price
+from litellm.cost.shared.pricing_bridge import rate_card
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.dd_tracing import tracer
-from litellm.litellm_core_utils.decisions_pricing import decisions_pricing_fields, decisions_request_price
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
-from litellm.litellm_core_utils.llm_cost_calc.pricing_bridge import rate_card
 from litellm.litellm_core_utils.routing_common_utils import names_deployment_selector
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.litellm_core_utils.tool_fields import DropPolicy
@@ -103,6 +103,7 @@ from litellm.proxy.auth.budget_throttle import (
     budget_throttle_percentage,
     should_throttle_budget_exceeded,
 )
+from litellm.proxy.auth.dpop import DPOP_JKT_METADATA_KEY
 from litellm.proxy.auth.model_access_denied import (
     customer_model_access_denied_client_message,
     model_access_denied_client_message,
@@ -1121,7 +1122,7 @@ def _mcp_tool_call_name(route: str, request_body: Mapping[str, object]) -> str |
 
 def _server_free_price_for(tool_name: str, server: "MCPServer") -> bool:
     """A server with display names can run a different tool than the one named, so it is never taken as free."""
-    from litellm.proxy.mcp_server.cost_calculator import (  # noqa: PLC0415  # the MCP package imports the auth stack
+    from litellm.cost.tools.mcp import (
         mcp_tool_cost_per_query,
     )
     from litellm.proxy.mcp_server.utils import (  # noqa: PLC0415  # the MCP package imports the auth stack
@@ -1168,7 +1169,7 @@ def is_zero_cost_mcp_tool_call(route: str, request_body: Mapping[str, object]) -
     any server shows a tool under the name."""
     if not _is_mcp_tool_call(route=route, request_body=request_body):
         return False
-    from litellm.proxy.mcp_server.cost_calculator import (  # noqa: PLC0415  # the MCP package imports the auth stack
+    from litellm.cost.tools.mcp import (
         mcp_server_charges_for_tool_calls,
     )
     from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: PLC0415  # the MCP package imports the auth stack
@@ -4351,6 +4352,8 @@ class ExperimentalUIJWTToken:
         team_model_aliases: Mapping[str, str] | None = None,
         max_budget: float | None = None,
         allowed_routes: Sequence[str] | None = None,
+        expires_in_seconds: int | None = None,
+        dpop_jkt: str | None = None,
     ) -> str:
         """
         Generate a JWT token for CLI authentication with configurable expiration.
@@ -4366,6 +4369,8 @@ class ExperimentalUIJWTToken:
             team_model_aliases: Team model aliases for the selected team
             allowed_routes: Route groups the session may call, enforced like a virtual key's
                 ``allowed_routes`` on every route; None leaves every route the role allows
+            expires_in_seconds: Lifetime of this token; None uses the configured CLI lifetime
+            dpop_jkt: Thumbprint of the client key every request with this token must prove (RFC 9449)
 
         Returns:
             Encrypted JWT token string
@@ -4381,7 +4386,11 @@ class ExperimentalUIJWTToken:
             raise Exception("User role is required for CLI JWT login")
 
         # Calculate expiration time (configurable via LITELLM_CLI_JWT_EXPIRATION_HOURS env var)
-        expiration_time: Final = get_utc_datetime() + timedelta(hours=CLI_JWT_EXPIRATION_HOURS)
+        expiration_time: Final = get_utc_datetime() + (
+            timedelta(hours=CLI_JWT_EXPIRATION_HOURS)
+            if expires_in_seconds is None
+            else timedelta(seconds=expires_in_seconds)
+        )
 
         # Format the expiration time as ISO 8601 string
         expires: Final = expiration_time.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "+00:00"
@@ -4411,6 +4420,7 @@ class ExperimentalUIJWTToken:
             user_role=LitellmUserRoles(user_info.user_role),
             is_session_token=True,
             allowed_routes=list(allowed_routes) if allowed_routes is not None else None,
+            metadata={DPOP_JKT_METADATA_KEY: dpop_jkt} if dpop_jkt is not None else {},
         )
 
         return encrypt_bearer_token(valid_token.model_dump_json(exclude_none=True), prefix=LITELLM_SESSION_TOKEN_PREFIX)

@@ -199,6 +199,7 @@ _STAMPED_METADATA_KEYS: Final = frozenset(
         "user_api_key_customer_team_alias",
         "user_api_key_customer_member_id",
         "user_api_key_customer_member_alias",
+        "agent_actor_chain",
     )
 )
 
@@ -234,6 +235,11 @@ def _adapter_route_call_type(  # pyright: ignore[reportUnusedFunction]  # shared
 def _stored_user_email(metadata: Mapping[str, object]) -> str | None:
     email: Final = metadata.get("user_api_key_user_email")
     return email if isinstance(email, str) and email.strip() else None
+
+
+def _stored_actor_chain(metadata: Mapping[object, object]) -> str | None:
+    chain: Final = metadata.get("agent_actor_chain")
+    return chain if isinstance(chain, str) else None
 
 
 _CUSTOMER_METADATA_ADAPTER: Final[TypeAdapter[Mapping[object, object]]] = TypeAdapter(Mapping[object, object])
@@ -358,6 +364,7 @@ def _get_spend_logs_metadata(  # pyright: ignore[reportUnusedFunction]  # shared
         **MappingProxyType(
             {key: metadata.get(key) for key in SpendLogsMetadata.__annotations__ if key not in _STAMPED_METADATA_KEYS}
         ),
+        agent_actor_chain=_stored_actor_chain(customer_metadata),
         **_stored_customer_identity(customer_metadata),
         **upstream_provider_metadata,
         **route_call_type_metadata,

@@ -147,6 +147,7 @@ from litellm.proxy.auth.customer_hierarchy_auth import (
     resolve_customer_hierarchy,
 )
 from litellm.proxy.auth.customer_provisioning import registration_refusal, resolve_registered_customer
+from litellm.proxy.auth.dpop import DPOP_JKT_METADATA_KEY
 from litellm.proxy.auth.host import identity as auth_identity
 from litellm.proxy.auth.impersonation import (
     IMPERSONATE_USER_HEADER,
@@ -3392,9 +3393,11 @@ async def _should_skip_budget_checks(
         llm_router=llm_router,
         team_id=valid_token.team_id,
     )
+    if sub_call:
+        return is_model_cost_zero(model=model, llm_router=llm_router)
     return request_skips_budget_checks(
         route=route,
-        model=(model if sub_call else await budget_served_model(model, request_data, request, llm_router, valid_token)),
+        model=await budget_served_model(model, request_data, request, llm_router, valid_token),
         llm_router=llm_router,
         request_body=request_data,
         http_method=RouteChecks.get_request_method(request),
@@ -3441,6 +3444,13 @@ async def _authorize_authenticated_request(
     """
     ## ENSURE DISABLE ROUTE WORKS ACROSS ALL USER AUTH FLOWS ##
     RouteChecks.should_call_route(route=route, valid_token=user_api_key_auth_obj, request=request)
+    key_metadata: Final = as_str_mapping(attribute_or_none(user_api_key_auth_obj, "metadata"))
+    dpop_jkt: Final = key_metadata.get(DPOP_JKT_METADATA_KEY) if key_metadata is not None else None
+    if dpop_jkt is not None:
+        from litellm.proxy.mcp_server.gateway_dcr_flow import require_dpop_proof
+        from litellm.proxy.proxy_server import mcp_state_cache
+
+        await require_dpop_proof(request, route, get_bearer_token(api_key), dpop_jkt, mcp_state_cache)
     await normalize_model_for_auth(request_data, user_api_key_auth_obj, request, route)
 
     from litellm.proxy.auth.auth_checks import dashboard_model_billing_auth

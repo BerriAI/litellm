@@ -3822,7 +3822,7 @@
     },
     "panel": {
       "title": "预算",
-      "description": "可分配给密钥、客户、组织、项目和标签的费用、TPM 和 RPM 限额。",
+      "description": "为密钥、客户、组织、项目和标签创建可复用的预算模板,包含费用、TPM 和 RPM 限额。一次创建,随处分配。",
       "createButton": "创建预算",
       "tabs": {
         "budgets": "预算",
@@ -15895,6 +15895,7 @@
     "wrapped": {
       "open": "LiteLLM 年度回顾",
       "announcement": "查看你的 {{year}} 年度回顾",
+      "homeBadge": "新",
       "banner": {
         "description": "回顾你的网关这一年的请求、模型和更多使用数据。",
         "open": "打开年度回顾",
@@ -15903,13 +15904,29 @@
       "release": "已安装 v{{version}}",
       "version": "v{{version}}",
       "cardTitle": "我的 {{year}}",
+      "insights": {
+        "growth": "请求增长",
+        "growthMonths": "{{first}}至{{last}}",
+        "tool": "最常用的 AI 工具",
+        "multiple": "{{value}} 倍",
+        "cacheBaseline": "占预计未使用缓存时支出的比例"
+      },
       "title": "你的网关 {{year}} 年度回顾",
-      "description": "查看团队今年通过此 LiteLLM 网关处理的用量，下载并分享回顾。",
+      "description": "查看团队今年通过此 LiteLLM 网关处理的用量。你可以分享统计数据或下载年度回顾。",
+      "share": {
+        "linkedIn": "分享到 LinkedIn",
+        "x": "分享到 X",
+        "tokensText": "我的 {{year}} LiteLLM 年度回顾：{{requests}} 次请求，{{value}} 个令牌。",
+        "spendText": "我的 {{year}} LiteLLM 年度回顾：{{requests}} 次请求，总费用 {{value}}。"
+      },
       "releaseNotes": "阅读发行说明",
       "download": "下载 PNG",
       "downloading": "正在下载 PNG",
       "downloadFailed": "无法下载图片，请重试。",
-      "hideSpend": "隐藏费用",
+      "metric": {
+        "label": "回顾指标",
+        "spend": "费用"
+      },
       "close": "关闭",
       "requests": "请求",
       "tokens": "令牌",
@@ -17076,8 +17093,17 @@
         "memberAddFailed": "添加组织成员失败",
         "memberUpdated": "已成功更新组织成员",
         "memberUpdateFailed": "更新组织成员失败",
-        "memberDeleted": "已成功删除组织成员",
+        "memberDeleted": "已移除组织成员，其在该组织各团队中的成员身份和密钥已一并删除",
         "memberDeleteFailed": "删除组织成员失败"
+      },
+      "deleteMember": {
+        "title": "移除组织成员",
+        "alert": "移除此成员时，也会将其从该组织的所有团队中移除，并删除其在这些团队中拥有的密钥。",
+        "message": "确定从组织中移除此成员吗？此操作无法撤销。",
+        "informationTitle": "组织成员信息",
+        "userId": "用户 ID",
+        "email": "邮箱",
+        "role": "角色"
       },
       "overview": {
         "detailsTitle": "组织详情",
@@ -22099,6 +22125,28 @@
       "title": "应用组预算组",
       "help": "可重复使用的预算，适用于整个应用组。创建或编辑应用组时可选择一个预算组。更改会应用到使用该预算的所有应用组。"
     }
+  },
+  "lensPrivacy": {
+    "preference": "退出 Lens 数据收集",
+    "preferenceLoadFailed": "无法加载你的 Lens 偏好。",
+    "preferenceSaveFailed": "无法保存你的 Lens 偏好。",
+    "excludedByAdmin": "已被管理员排除",
+    "allowSelfOptOut": "允许用户退出 Lens 数据收集",
+    "allowSelfOptOutDescription": "在每位用户的账户菜单中显示 Lens 退出开关。关闭此设置不会清除现有的退出偏好。",
+    "settingsTab": "Lens 设置",
+    "exclusionsTitle": "Lens 数据收集排除列表",
+    "exclusionsDescription": "停止通过网关收集分配给这些用户的所有密钥的新数据并发送给 Lens。移除排除项不会更改用户自己的选择。",
+    "userId": "用户 ID",
+    "addExclusion": "添加排除项",
+    "exclusionAdded": "已将 {{userId}} 排除在 Lens 数据收集之外。",
+    "loadingExclusions": "正在加载排除项…",
+    "loadExclusionsFailed": "无法加载 Lens 排除列表。",
+    "retry": "重试",
+    "actions": "操作",
+    "noExclusions": "没有被排除的用户。",
+    "remove": "移除",
+    "removeUser": "移除对 {{userId}} 的排除",
+    "loadMore": "加载更多"
   },
   "lensWorkspace": {
     "opening": "正在打开 Lens…",
