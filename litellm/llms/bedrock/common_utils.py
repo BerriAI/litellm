@@ -1959,13 +1959,18 @@ def _invoke_openai_chat_body_flag(
     return next((flag for flag in flags if isinstance(flag, bool)), None)
 
 
+_OWN_INVOKE_BODY_PROVIDERS: Final = ("anthropic.", "amazon.", "cohere.", "ai21.", "twelvelabs.")
+
+
 def invoke_takes_openai_chat_body(
     model: str, model_cost_entry: Callable[[str], Mapping[str, object] | None] = _model_cost_entry
 ) -> bool:
+    base_model: Final = get_bedrock_base_model(model)
+    if base_model.startswith(_OWN_INVOKE_BODY_PROVIDERS):
+        return False
     flag: Final = _invoke_openai_chat_body_flag(model, model_cost_entry)
     if flag is not None:
         return flag
-    base_model: Final = get_bedrock_base_model(model)
     if base_model.startswith("qwen."):
         return True
     return base_model.startswith("mistral.") and not base_model.startswith(_PROMPT_BODY_MISTRAL_MODELS)
