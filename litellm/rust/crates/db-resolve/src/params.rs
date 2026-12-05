@@ -1,5 +1,5 @@
 use serde::Deserialize;
-use url::Url;
+use url::{Url, form_urlencoded};
 
 use crate::Error;
 
@@ -13,6 +13,21 @@ pub(crate) enum SslModeText {
     VerifyFull,
     Unknown,
 }
+
+impl SslModeText {
+    pub(crate) fn verifies(self) -> bool {
+        matches!(self, Self::VerifyCa | Self::VerifyFull)
+    }
+}
+
+/// A query parameter's name, taken from the `Params` field that reads it.
+macro_rules! key {
+    ($field:ident) => {{
+        let _: fn(&$crate::params::Params) -> &Option<String> = |params| &params.$field;
+        stringify!($field)
+    }};
+}
+pub(crate) use key;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 pub(crate) struct Params {
@@ -35,16 +50,20 @@ pub(crate) struct Params {
 
 impl Params {
     pub(crate) fn from_url(source: &'static str, url: &Url) -> Result<Self, Error> {
-        let query: serde_json::Map<String, serde_json::Value> = url
-            .query_pairs()
-            .filter(|(_, value)| !value.is_empty())
-            .map(|(key, value)| {
-                (
-                    key.into_owned(),
-                    serde_json::Value::String(value.into_owned()),
-                )
-            })
-            .collect();
+        Self::from_query(source, url.query().unwrap_or_default())
+    }
+
+    pub(crate) fn from_query(source: &'static str, query: &str) -> Result<Self, Error> {
+        let query: serde_json::Map<String, serde_json::Value> =
+            form_urlencoded::parse(query.as_bytes())
+                .filter(|(_, value)| !value.is_empty())
+                .map(|(key, value)| {
+                    (
+                        key.into_owned(),
+                        serde_json::Value::String(value.into_owned()),
+                    )
+                })
+                .collect();
         serde_json::from_value(serde_json::Value::Object(query))
             .map_err(|_| Error::Url { setting: source })
     }
@@ -53,5 +72,10 @@ impl Params {
         self.sslmode.as_deref().map_or(SslModeText::Prefer, |text| {
             text.parse().unwrap_or(SslModeText::Unknown)
         })
+    }
+
+    /// Whether the url asks for a verified connection in libpq's spelling, which Prisma does not read.
+    pub(crate) fn verifies_in_libpq(&self) -> bool {
+        self.ssl_mode().verifies() || self.sslrootcert.is_some()
     }
 }

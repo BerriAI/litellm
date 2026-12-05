@@ -14,7 +14,7 @@ pub const WRITER_URL: &str = "DATABASE_URL";
 pub const REPLICA_URL: &str = "DATABASE_URL_READ_REPLICA";
 const PREFIX: &str = "DATABASE_";
 const REPLICA_SUFFIX: &str = "_READ_REPLICA";
-const DEFAULT_PORT: u16 = 5432;
+pub(crate) const DEFAULT_PORT: u16 = 5432;
 const DEFAULT_DATABASE: &str = "postgres";
 
 #[derive(Clone, Debug, PartialEq)]
@@ -39,12 +39,7 @@ impl Location {
             });
         }
         let params = Params::from_url(source, &url)?;
-        let host = match url.host() {
-            Some(Host::Domain(name)) => name.to_lowercase(),
-            Some(Host::Ipv4(address)) => address.to_string(),
-            Some(Host::Ipv6(address)) => address.to_string(),
-            None => String::new(),
-        };
+        let host = host_name(&url);
         let username = percent_decode(url.username());
         if ((hostless || host.is_empty()) && params.host.is_none()) || username.is_empty() {
             return Err(Error::Incomplete { setting: source });
@@ -74,8 +69,17 @@ impl Location {
     }
 }
 
+pub(crate) fn host_name(url: &Url) -> String {
+    match url.host() {
+        Some(Host::Domain(name)) => name.to_lowercase(),
+        Some(Host::Ipv4(address)) => address.to_string(),
+        Some(Host::Ipv6(address)) => address.to_string(),
+        None => String::new(),
+    }
+}
+
 // the url crate refuses credentials without a host, which is how a Unix socket url is written
-fn with_a_host(text: &str) -> (Cow<'_, str>, bool) {
+pub(crate) fn with_a_host(text: &str) -> (Cow<'_, str>, bool) {
     let Some((scheme, rest)) = text.split_once("://") else {
         return (Cow::Borrowed(text), false);
     };
