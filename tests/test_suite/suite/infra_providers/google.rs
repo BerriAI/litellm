@@ -66,6 +66,7 @@ use url::Url;
 
 mod agent_engine;
 mod gemini_transcription;
+mod gemini_vector_stores;
 mod interactions;
 mod listing;
 mod p5_s5a;

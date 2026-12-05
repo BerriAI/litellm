@@ -17,6 +17,7 @@ pub mod gemini;
 mod gemini_batches;
 mod gemini_files;
 pub mod gemini_transcription;
+pub mod gemini_vector_stores;
 mod images;
 pub mod interactions;
 pub mod listing;
