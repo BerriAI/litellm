@@ -5,6 +5,7 @@
 
 ######################################################################
 import asyncio
+import itertools
 import os
 from collections.abc import Mapping, MutableMapping
 from datetime import datetime
@@ -17,7 +18,10 @@ from pydantic import TypeAdapter
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.batches.main import CancelBatchRequest, RetrieveBatchRequest
-from litellm.constants import UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY
+from litellm.constants import (
+    BATCH_COST_REPORTED_ELSEWHERE_METADATA_KEY,
+    UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY,
+)
 from litellm.litellm_core_utils.core_helpers import attribute_or_none, has_attributes, int_of, iter_items
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_hidden_param
 from litellm.llms.openai.workload_identity import resolve_openai_workload_identity_config
@@ -71,8 +75,9 @@ from litellm.proxy.openai_files_endpoints.common_utils import (  # noqa: F401  #
     get_original_file_id,
     is_base64_encoded_unified_file_id,
     is_litellm_executed_batch,
+    managed_batch_counterpart_id,
+    model_names_served_for_provider,
     prepare_data_with_credentials,
-    raw_batch_id_billed_under_managed_id,
     update_batch_in_database,
     validate_managed_id_requirement,
 )
@@ -191,6 +196,52 @@ def _litellm_metadata_of(data: MutableMapping[str, object]) -> MutableMapping[st
     created: Final[dict[str, object]] = {}  # mutable-ok: the logging layer copies and extends this mapping
     data["litellm_metadata"] = created  # rebind-ok: the success handler reads the request's own mapping
     return created
+
+
+async def _batch_cost_reported_elsewhere(
+    batch_id: str,
+    unified_batch_id: str | Literal[False],
+    model_from_id: str | None,
+    requested_provider: str | None,
+    llm_router: Router | None,
+    prisma_client: PrismaClient | None,
+) -> bool:
+    if model_from_id is not None:
+        return await batch_cost_already_charged(batch_id, (get_original_file_id(batch_id),), prisma_client)
+    counterpart_id: Final = await managed_batch_counterpart_id(batch_id, unified_batch_id, prisma_client)
+    counterpart_ids: Final = () if counterpart_id is None else (counterpart_id,)
+    if unified_batch_id:
+        return await batch_cost_already_charged(batch_id, counterpart_ids, prisma_client)
+    if counterpart_id is not None and batch_cost_poller_is_active():
+        return True
+    model_encoded_ids: Final = (
+        encode_file_id_with_model(batch_id, model_name, id_type="batch")
+        for model_name in model_names_served_for_provider(llm_router, requested_provider)
+    )
+    return await batch_cost_already_charged(
+        batch_id, itertools.chain(counterpart_ids, model_encoded_ids), prisma_client
+    )
+
+
+async def _batch_read_accounting_flags(
+    batch_id: str,
+    unified_batch_id: str | Literal[False],
+    model_from_id: str | None,
+    requested_provider: str | None,
+    llm_router: Router | None,
+    prisma_client: PrismaClient | None,
+) -> Mapping[str, bool]:
+    if unified_batch_id and batch_cost_poller_is_active():
+        return MappingProxyType({"batch_ignore_default_logging": True})
+    if not unified_batch_id and await batch_cost_poller_owns_unmanaged_batch(batch_id, prisma_client):
+        return MappingProxyType(
+            {"batch_ignore_default_logging": True, UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY: True}
+        )
+    if await _batch_cost_reported_elsewhere(
+        batch_id, unified_batch_id, model_from_id, requested_provider, llm_router, prisma_client
+    ):
+        return MappingProxyType({BATCH_COST_REPORTED_ELSEWHERE_METADATA_KEY: True})
+    return MappingProxyType({})
 
 
 def _raise_not_found_when_openai_fallback_unservable(
@@ -736,22 +787,17 @@ async def retrieve_batch(
                 "Batch %s is in non-terminal state %s, syncing with provider", batch_id, response.status
             )
 
-        poller_owns_unmanaged_batch: Final = not unified_batch_id and await batch_cost_poller_owns_unmanaged_batch(
-            batch_id, prisma_client
+        requested_provider: Final = (
+            provider
+            or get_custom_llm_provider_from_request_headers(request=request)
+            or get_custom_llm_provider_from_request_query(request=request)
         )
-        poller_owns_accounting: Final = (
-            batch_cost_poller_is_active() if unified_batch_id else poller_owns_unmanaged_batch
+        accounting_flags: Final = await _batch_read_accounting_flags(
+            batch_id, unified_batch_id, model_from_id, requested_provider, llm_router, prisma_client
         )
-        cost_reported_elsewhere: Final = (
-            poller_owns_accounting
-            or (not unified_batch_id and await raw_batch_id_billed_under_managed_id(batch_id, prisma_client))
-            or await batch_cost_already_charged(batch_id, prisma_client)
-        )
-        if cost_reported_elsewhere:
-            accounting_metadata: Final = _litellm_metadata_of(data)
-            accounting_metadata["batch_ignore_default_logging"] = True
-            if poller_owns_unmanaged_batch:
-                accounting_metadata[UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY] = True
+        if accounting_flags:
+            _litellm_metadata_of(data).update(accounting_flags)
+        poller_owns_accounting: Final = accounting_flags.get("batch_ignore_default_logging") is True
 
         # Retrieve from provider (for non-terminal states or if DB lookup failed)
         # SCENARIO 1: Batch ID is encoded with model info
@@ -806,11 +852,6 @@ async def retrieve_batch(
 
         # SCENARIO 3: Fallback to custom_llm_provider (uses env variables)
         else:
-            requested_provider: Final = (
-                provider
-                or get_custom_llm_provider_from_request_headers(request=request)
-                or get_custom_llm_provider_from_request_query(request=request)
-            )
             custom_llm_provider: Final = requested_provider or "openai"
             await apply_team_provider_credentials(
                 data=data,

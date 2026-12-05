@@ -5,7 +5,7 @@ import itertools
 import logging
 import mimetypes
 import re
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import IntEnum
@@ -2102,37 +2102,79 @@ async def batch_cost_poller_owns_unmanaged_batch(batch_id: str, prisma_client: "
     return batch_row is not None and poller.owns_unmanaged_batch_cost(batch_row)
 
 
-async def raw_batch_id_billed_under_managed_id(batch_id: str, prisma_client: "PrismaClient | None") -> bool:
+async def managed_batch_counterpart_id(
+    batch_id: str, unified_batch_id: str | Literal[False], prisma_client: "PrismaClient | None"
+) -> str | None:
     if prisma_client is None:
-        return False
+        return None
     try:
         managed_row: Final = await ManagedObjectRepository(prisma_client).table.find_first(
-            where={"model_object_id": batch_id, "file_purpose": "batch"}
+            where={"unified_object_id": batch_id, "file_purpose": "batch"}
+            if unified_batch_id
+            else {"model_object_id": batch_id, "file_purpose": "batch", "unified_object_id": {"not": batch_id}}
         )
     except Exception as e:  # noqa: BLE001  # prisma raises its own hierarchy; an unreadable row leaves the retrieve to bill the batch as before
-        verbose_proxy_logger.warning("Could not read managed batch %s, so its raw retrieve bills it: %s", batch_id, e)
-        return False
-    return managed_row is not None and managed_row.unified_object_id != batch_id
+        verbose_proxy_logger.warning("Could not read managed batch %s, so its retrieve bills it: %s", batch_id, e)
+        return None
+    if managed_row is None:
+        return None
+    return managed_row.model_object_id if unified_batch_id else managed_row.unified_object_id
 
 
-async def batch_cost_already_charged(batch_id: str, prisma_client: "PrismaClient | None") -> bool:
+def _deployment_batch_provider(deployment: Mapping[str, object]) -> str:
+    litellm_params: Final = as_str_mapping(deployment.get("litellm_params")) or MappingProxyType({})
+    configured_provider: Final = litellm_params.get("custom_llm_provider")
+    if isinstance(configured_provider, str) and configured_provider:
+        return configured_provider
+    model: Final = litellm_params.get("model")
+    return model.split("/", 1)[0] if isinstance(model, str) and "/" in model else "openai"
+
+
+def _public_model_names(deployment: Mapping[str, object]) -> tuple[str, ...]:
+    model_info: Final = as_str_mapping(deployment.get("model_info")) or MappingProxyType({})
+    return tuple(
+        name
+        for name in (deployment.get("model_name"), model_info.get("team_public_model_name"))
+        if isinstance(name, str) and name
+    )
+
+
+def model_names_served_for_provider(llm_router: "Router | None", custom_llm_provider: str | None) -> frozenset[str]:
+    if llm_router is None:
+        return frozenset()
+    deployments: Final = (as_str_mapping(item) for item in iter_items(llm_router.registry().all() or []))
+    provider_deployments: Final = (
+        deployment
+        for deployment in deployments
+        if deployment is not None
+        and (custom_llm_provider is None or _deployment_batch_provider(deployment) == custom_llm_provider)
+    )
+    return frozenset(itertools.chain.from_iterable(map(_public_model_names, provider_deployments)))
+
+
+async def batch_cost_already_charged(
+    batch_id: str, other_batch_ids: Iterable[str], prisma_client: "PrismaClient | None"
+) -> bool:
     if prisma_client is None:
         return False
+    cost_row_ids: Final = sorted(
+        {f"{charged_id}{BATCH_COST_REQUEST_ID_SUFFIX}" for charged_id in itertools.chain((batch_id,), other_batch_ids)}
+    )
     try:
-        cost_row: Final = await SpendLogsRepository(prisma_client).table.find_unique(
-            where={"request_id": f"{batch_id}{BATCH_COST_REQUEST_ID_SUFFIX}"}
+        charged_rows: Final = await SpendLogsRepository(prisma_client).table.count(
+            where={
+                "request_id": {"in": cost_row_ids},
+                "call_type": CallTypes.aretrieve_batch.value,
+                "status": "success",
+                "spend": {"gt": 0},
+            }
         )
     except Exception as e:  # noqa: BLE001  # prisma raises its own hierarchy; an unreadable row leaves the retrieve to bill the batch as before
         verbose_proxy_logger.warning(
-            "Could not read the cost row of batch %s, so its retrieve bills it: %s", batch_id, e
+            "Could not read the cost rows of batch %s, so its retrieve bills it: %s", batch_id, e
         )
         return False
-    return (
-        cost_row is not None
-        and cost_row.call_type == CallTypes.aretrieve_batch.value
-        and cost_row.status == "success"
-        and cost_row.spend > 0
-    )
+    return charged_rows > 0
 
 
 def created_batch_endpoint(provider_batch: "LiteLLMBatch", stored_batch: "LiteLLMBatch | None") -> str:

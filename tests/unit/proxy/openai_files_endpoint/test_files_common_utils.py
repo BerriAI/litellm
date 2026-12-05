@@ -1,5 +1,5 @@
 import json
-from collections.abc import Awaitable, Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
 from typing import Final
@@ -28,12 +28,13 @@ from litellm.proxy.openai_files_endpoints.common_utils import (
     encode_file_id_with_model,
     get_credentials_for_model,
     is_litellm_executed_batch,
+    managed_batch_counterpart_id,
     map_raw_file_ids_to_unified,
     model_less_provider_credentials,
     model_less_team_deployment,
+    model_names_served_for_provider,
     prepare_data_with_credentials,
     provider_file_id_spellings,
-    raw_batch_id_billed_under_managed_id,
     router_default_drop_params,
     team_deployment_the_caller_may_use,
 )
@@ -439,7 +440,7 @@ class _UnreadableTable:
     async def find_first(self, *, where: Mapping[str, object]) -> object:
         raise RuntimeError("database unavailable")
 
-    async def find_unique(self, *, where: Mapping[str, object]) -> object:
+    async def count(self, *, where: Mapping[str, object]) -> int:
         raise RuntimeError("database unavailable")
 
 
@@ -450,17 +451,49 @@ def _unreadable_database() -> MagicMock:
     return prisma_client
 
 
+_BEDROCK_BATCH_ARN: Final = "arn:aws:bedrock:us-west-2:123456789012:model-invocation-job/k8o4"
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "billed_elsewhere",
-    (raw_batch_id_billed_under_managed_id, batch_cost_already_charged),
-    ids=("managed_batch_lookup", "cost_row_lookup"),
-)
 @pytest.mark.parametrize("database", (_unreadable_database, lambda: None), ids=("unreadable", "absent"))
 async def test_a_retrieve_bills_the_batch_when_it_cannot_read_who_already_billed_it(
-    billed_elsewhere: Callable[[str, MagicMock | None], Awaitable[bool]], database: Callable[[], MagicMock | None]
+    database: Callable[[], MagicMock | None],
 ):
-    assert await billed_elsewhere("arn:aws:bedrock:us-west-2:123456789012:model-invocation-job/k8o4", database()) is False
+    model_encoded_id: Final = encode_file_id_with_model(_BEDROCK_BATCH_ARN, "nova-batch", id_type="batch")
+
+    assert await managed_batch_counterpart_id(_BEDROCK_BATCH_ARN, False, database()) is None
+    assert await batch_cost_already_charged(_BEDROCK_BATCH_ARN, (model_encoded_id,), database()) is False
+
+
+@pytest.mark.parametrize(
+    ("provider", "model_names"),
+    (
+        ("bedrock", {"nova-batch", "team-nova-internal", "team-nova"}),
+        ("openai", {"gpt-4o"}),
+        (None, {"gpt-4o", "nova-batch", "team-nova-internal", "team-nova"}),
+    ),
+    ids=("bedrock", "openai", "unknown_provider"),
+)
+def test_a_raw_batch_read_looks_up_every_model_group_that_could_have_created_it(
+    provider: str | None, model_names: set[str]
+):
+    router: Final = Router(
+        model_list=[
+            {"model_name": "gpt-4o", "litellm_params": {"model": "gpt-4o"}},
+            {"model_name": "nova-batch", "litellm_params": {"model": "bedrock/us.amazon.nova-lite-v1:0"}},
+            {
+                "model_name": "team-nova-internal",
+                "litellm_params": {"model": "us.amazon.nova-lite-v1:0", "custom_llm_provider": "bedrock"},
+                "model_info": {"id": "team-nova-deployment", "team_id": "team-a", "team_public_model_name": "team-nova"},
+            },
+        ]
+    )
+
+    assert model_names_served_for_provider(router, provider) == model_names
+
+
+def test_a_raw_batch_read_without_a_router_has_no_model_groups_to_look_up():
+    assert model_names_served_for_provider(None, None) == frozenset()
 
 
 def _completed_batch() -> LiteLLMBatch:
