@@ -2897,7 +2897,7 @@ def native_redacted_thinking_data(data: str) -> str:
     return _converse_wrapped_payload(data) or data
 
 
-_SIGNED_REDACTED_REASONING_TAG: Final = b"rsn_"
+_SIGNED_REASONING_TAG: Final = "rsn_"
 
 
 class _SignedReasoningHeader(BaseModel):
@@ -2920,31 +2920,43 @@ def is_converse_signed_redacted_reasoning(data: str) -> bool:
 def converse_redacted_reasoning_signers(data: str) -> frozenset[str]:
     """Who signed the `redactedContent` a non-Claude model returned on Converse.
 
-    It is `rsn_` and a compact JWS whose header carries the signer's certificate, itself a compact JWS whose
-    payload lists `providers`: `oai` on OpenAI GPT and `amazon` on Ergo (us-east-1, 2026-12-03). Anything that
-    does not parse that way has no signer.
+    It is base64 of `rsn_` and a compact JWS whose header carries the signer's certificate, itself a compact JWS whose
+    payload lists `providers`: `oai` on OpenAI GPT, `amazon` on Ergo and `xai` on Grok (us-east-1, 2026-12-03 and
+    2026-12-04). Anything that does not parse that way has no signer.
     """
     token: Final = _signed_reasoning_token(data)
-    if token is None:
-        return frozenset()
+    return frozenset() if token is None else _signers(token)
+
+
+def converse_reasoning_signature_signers(signature: str) -> frozenset[str] | None:
+    """Who signed a `reasoningText.signature` a non-Claude model returned on Converse, or None for any other signature.
+
+    Grok 4.6 signs its reasoning text with `rsn_` and the same JWS its `redactedContent` carries, unwrapped
+    (us-east-1, 2026-12-04). Claude's signatures never start with `rsn_`.
+    """
+    if not signature.startswith(_SIGNED_REASONING_TAG):
+        return None
+    return _signers(signature.removeprefix(_SIGNED_REASONING_TAG))
+
+
+def _signers(token: str) -> frozenset[str]:
     try:
         header: Final = _SignedReasoningHeader.model_validate_json(_jws_segment(token, 0))
         claims: Final = _SignerCertificateClaims.model_validate_json(_jws_segment(header.certificate, 1))
     except (ValueError, IndexError):
+        verbose_logger.warning(
+            "Bedrock Converse returned signed reasoning whose signer could not be read, so it is not replayed"
+        )
         return frozenset()
     return frozenset(claims.providers)
 
 
 def _signed_reasoning_token(data: str) -> str | None:
     try:
-        raw: Final = base64.b64decode(data, validate=True)
-        return (
-            raw.removeprefix(_SIGNED_REDACTED_REASONING_TAG).decode("ascii")
-            if raw.startswith(_SIGNED_REDACTED_REASONING_TAG)
-            else None
-        )
+        raw: Final = base64.b64decode(data, validate=True).decode("ascii")
     except ValueError:
         return None
+    return raw.removeprefix(_SIGNED_REASONING_TAG) if raw.startswith(_SIGNED_REASONING_TAG) else None
 
 
 def _jws_segment(token: str, index: int) -> bytes:

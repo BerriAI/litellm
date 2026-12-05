@@ -2,6 +2,7 @@ import asyncio
 import base64
 import copy
 import json
+import logging
 import os
 import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -1685,18 +1686,28 @@ def _jws_segment(claims: Mapping[str, object]) -> str:
     return base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
 
 
-def _signed_redacted_content(provider: str) -> str:
+def _signed_reasoning_signature(provider: str) -> str:
     certificate: Final = f"{_jws_segment({'alg': 'ES256'})}.{_jws_segment({'providers': [provider]})}.c2ln"
     header: Final = _jws_segment({"alg": "ES256", "certificate": certificate})
-    token: Final = f"{header}.{_jws_segment({'ciphertext': 'x'})}.c2ln"
-    return base64.b64encode(b"rsn_" + token.encode()).decode()
+    return f"rsn_{header}.{_jws_segment({'ciphertext': 'x'})}.c2ln"
 
 
-# Synthetic stand-ins shaped like the redactedContent GPT and Ergo returned on Converse in us-east-1 on 2026-12-03:
-# base64 of "rsn_" and a JWS whose signer certificate lists providers ["oai"] on GPT and ["amazon"] on Ergo
+def _signed_redacted_content(provider: str) -> str:
+    return base64.b64encode(_signed_reasoning_signature(provider).encode()).decode()
+
+
+# Synthetic stand-ins shaped like the redactedContent GPT, Ergo and Grok returned on Converse in us-east-1 on
+# 2026-12-03 and 2026-12-04: base64 of "rsn_" and a JWS whose signer certificate lists providers ["oai"] on GPT,
+# ["amazon"] on Ergo and ["xai"] on Grok
 _GPT_REDACTED_CONTENT: Final = _signed_redacted_content("oai")
 _ERGO_REDACTED_CONTENT: Final = _signed_redacted_content("amazon")
+_GROK_REDACTED_CONTENT: Final = _signed_redacted_content("xai")
 _UNSIGNED_RSN_REDACTED_CONTENT: Final = base64.b64encode(b"rsn_" + base64.b64encode(b"no signer")).decode()
+# Grok 4.6 also returned its reasoning as reasoningText signed with that same unwrapped "rsn_" JWS (us-east-1, 2026-12-04)
+_GROK_REASONING_SIGNATURE: Final = _signed_reasoning_signature("xai")
+_GPT_REASONING_SIGNATURE: Final = _signed_reasoning_signature("oai")
+_UNSIGNED_RSN_REASONING_SIGNATURE: Final = "rsn_" + base64.b64encode(b"no signer").decode()
+_CLAUDE_REASONING_SIGNATURE: Final = "ErUBCkYIBxgCIkB0"
 _CLAUDE_REDACTED_CONTENT: Final = base64.b64encode(
     b"EmwKAhgBEgy3va3pzix/LafPsn4aDFIT2Xlxh0L5L8rLVyIwxtE3rAFBa8cr3qpP"
 ).decode()
@@ -1721,6 +1732,11 @@ _CLAUDE_REDACTED_CONTENT: Final = base64.b64encode(
         ),
         ("us.openai.gpt-5.5", {}, _GPT_REDACTED_CONTENT, True),
         ("global.openai.gpt-5.4", {}, _GPT_REDACTED_CONTENT, True),
+        ("arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.openai.gpt-6-luna", {}, _GPT_REDACTED_CONTENT, True),
+        ("us.xai.grok-4.7", {}, _GROK_REDACTED_CONTENT, True),
+        ("converse/global.xai.grok-4.6", {}, _GROK_REDACTED_CONTENT, True),
+        (_APPLICATION_PROFILE_ARN, {"base_model": "us.xai.grok-4.7"}, _GROK_REDACTED_CONTENT, True),
+        ("arn:aws:bedrock:us-east-1::foundation-model/openai.gpt-6-luna", {}, _GPT_REDACTED_CONTENT, True),
         ("openai.gpt-oss-120b-1:0", {}, _GPT_REDACTED_CONTENT, False),
         ("us.xai.grok-4.7", {}, _GPT_REDACTED_CONTENT, False),
         ("us.xai.grok-4.7", {}, _ERGO_REDACTED_CONTENT, False),
@@ -1769,12 +1785,16 @@ async def test_transform_request_replays_signed_redacted_reasoning_exactly_as_co
         ("us.amazon.ergo-1.0", _CLAUDE_REDACTED_CONTENT),
         ("us.anthropic.claude-sonnet-4-5-20250929-v1:0", _GPT_REDACTED_CONTENT),
         ("us.anthropic.claude-sonnet-4-5-20250929-v1:0", _ERGO_REDACTED_CONTENT),
+        ("us.openai.gpt-6-luna", _GROK_REDACTED_CONTENT),
+        ("us.amazon.ergo-1.0", _GROK_REDACTED_CONTENT),
+        ("us.anthropic.claude-sonnet-4-5-20250929-v1:0", _GROK_REDACTED_CONTENT),
+        ("us.xai.grok-4.7", _CLAUDE_REDACTED_CONTENT),
     ],
 )
 async def test_transform_request_drops_redacted_reasoning_another_model_family_returned(
     use_async: bool, model: str, redacted_content: str
 ):
-    """Claude, GPT and Ergo on Converse 400 on redactedContent another family returned, so each gets only its own."""
+    """Claude, GPT, Ergo and Grok on Converse 400 on redactedContent another family returned, so each gets only its own."""
     config: Final = AmazonConverseConfig()
     returned_blocks: Final = config._transform_thinking_blocks([{"redactedContent": redacted_content}])
     messages: Final = [
@@ -1789,6 +1809,81 @@ async def test_transform_request_drops_redacted_reasoning_another_model_family_r
     )
 
     assert request["messages"][1] == {"role": "assistant", "content": [{"text": "hello"}]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(
+    "model, signature, replays_reasoning",
+    [
+        ("us.xai.grok-4.6", _GROK_REASONING_SIGNATURE, True),
+        ("converse/global.xai.grok-4.7", _GROK_REASONING_SIGNATURE, True),
+        (_APPLICATION_PROFILE_ARN, _GROK_REASONING_SIGNATURE, False),
+        ("us.openai.gpt-6-luna", _GROK_REASONING_SIGNATURE, False),
+        ("us.amazon.ergo-1.0", _GROK_REASONING_SIGNATURE, False),
+        ("us.anthropic.claude-sonnet-4-6", _GROK_REASONING_SIGNATURE, False),
+        ("us.amazon.nova-pro-v1:0", _GROK_REASONING_SIGNATURE, False),
+        ("us.xai.grok-4.6", _GPT_REASONING_SIGNATURE, False),
+        ("us.openai.gpt-6-luna", _GPT_REASONING_SIGNATURE, True),
+        ("us.xai.grok-4.6", _CLAUDE_REASONING_SIGNATURE, False),
+        ("us.anthropic.claude-sonnet-4-6", _CLAUDE_REASONING_SIGNATURE, True),
+    ],
+)
+async def test_transform_request_replays_signed_reasoning_text_only_to_the_family_that_signed_it(
+    use_async: bool, model: str, signature: str, replays_reasoning: bool
+):
+    """Grok on Converse takes back its own signed reasoningText and loses that reasoning without the signature, while
+    GPT, Ergo and Claude 400 on Grok's (us-east-1, 2026-12-04)."""
+    config: Final = AmazonConverseConfig()
+    returned_blocks: Final = config._transform_thinking_blocks(
+        [{"reasoningText": {"text": "Lima is warmest", "signature": signature}}]
+    )
+    messages: Final = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "hello", "thinking_blocks": returned_blocks},
+        {"role": "user", "content": "again"},
+    ]
+    kwargs: Final = dict(model=model, messages=messages, optional_params={}, litellm_params={})
+
+    request: Final = (
+        await config._async_transform_request(**kwargs) if use_async else config._transform_request(**kwargs)
+    )
+
+    replayed: Final = {"reasoningContent": {"reasoningText": {"text": "Lima is warmest", "signature": signature}}}
+    assert request["messages"][1] == {
+        "role": "assistant",
+        "content": [replayed, {"text": "hello"}] if replays_reasoning else [{"text": "hello"}],
+    }
+
+
+@pytest.mark.parametrize(
+    "returned_reasoning",
+    [
+        {"redactedContent": _UNSIGNED_RSN_REDACTED_CONTENT},
+        {"reasoningText": {"text": "Lima is warmest", "signature": _UNSIGNED_RSN_REASONING_SIGNATURE}},
+    ],
+)
+def test_transform_request_warns_when_it_drops_signed_reasoning_it_cannot_read(
+    caplog: pytest.LogCaptureFixture, returned_reasoning: dict[str, object]
+):
+    config: Final = AmazonConverseConfig()
+    messages: Final = [
+        {"role": "user", "content": "hi"},
+        {
+            "role": "assistant",
+            "content": "hello",
+            "thinking_blocks": config._transform_thinking_blocks([returned_reasoning]),
+        },
+        {"role": "user", "content": "again"},
+    ]
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        request: Final = config._transform_request(
+            model="us.xai.grok-4.6", messages=messages, optional_params={}, litellm_params={}
+        )
+
+    assert request["messages"][1] == {"role": "assistant", "content": [{"text": "hello"}]}
+    assert any("signer could not be read" in record.getMessage() for record in caplog.records)
 
 
 def test_transform_request_drops_lookaround_regex_around_pre_formatted_tool_blocks():
