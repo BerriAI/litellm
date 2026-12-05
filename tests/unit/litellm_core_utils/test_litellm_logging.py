@@ -791,7 +791,6 @@ def test_savings_on_a_retried_call_row_read_the_window_at_the_attempt_its_spend_
         usage_object=usage.model_dump(),
         cost_breakdown=logger.cost_breakdown,
         billed_at=finished,
-        started_at=logger.start_time,
     )
 
     assert cost == pytest.approx(40 * 0.002 + 60 * 0.0002 + 10 * 0.004)

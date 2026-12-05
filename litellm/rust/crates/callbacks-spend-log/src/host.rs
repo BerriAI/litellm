@@ -55,8 +55,6 @@ pub struct AccountingRow {
     pub model: String,
     pub custom_llm_provider: String,
     pub model_id: String,
-    #[serde(rename = "startTime")]
-    pub start_time: String,
     #[serde(rename = "endTime")]
     pub end_time: String,
     /// The row's metadata column, as JSON text.
@@ -71,7 +69,6 @@ impl From<&SpendLogRow> for AccountingRow {
             model: row.model.clone(),
             custom_llm_provider: row.custom_llm_provider.clone(),
             model_id: row.model_id.clone(),
-            start_time: row.start_time.clone(),
             end_time: row.end_time.clone(),
             metadata: row.metadata.clone(),
         }

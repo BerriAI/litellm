@@ -54,11 +54,13 @@ from pydantic import (
     AllowInfNan,
     BaseModel,
     ConfigDict,
+    Discriminator,
     JsonValue,
     NonNegativeFloat,
     Strict,
     StrictInt,
     StringConstraints,
+    Tag,
     TypeAdapter,
     ValidationError,
     with_config,
@@ -4751,8 +4753,12 @@ _OFF_PEAK_DAY_NAMES: Final = frozenset(
 )
 
 
-def _reads_as_off_peak_hours(hours: str | Sequence[str]) -> bool:
-    return all(_OFF_PEAK_HOURS.fullmatch(window) for window in ((hours,) if isinstance(hours, str) else hours))
+def _reads_as_off_peak_window(window: str) -> bool:
+    return _OFF_PEAK_HOURS.fullmatch(window) is not None
+
+
+def _off_peak_hours_shape(hours: object) -> Literal["single", "multiple"]:
+    return "single" if isinstance(hours, str) else "multiple"
 
 
 def _reads_as_weekday(day: int | str) -> bool:
@@ -4765,10 +4771,15 @@ def _timezone_names() -> frozenset[str]:
 
 
 def _reads_as_timezone(name: str) -> bool:
-    return not name.strip() or name.strip().lower() in _timezone_names()
+    zone: Final = name.strip()
+    return not zone or (zone.isascii() and zone.lower() in _timezone_names())
 
 
-_OffPeakHours: TypeAlias = Annotated[str | Sequence[str], Predicate(_reads_as_off_peak_hours)]
+_OffPeakWindowHours: TypeAlias = Annotated[str, Predicate(_reads_as_off_peak_window)]
+_OffPeakHours: TypeAlias = Annotated[
+    Annotated[_OffPeakWindowHours, Tag("single")] | Annotated[Sequence[_OffPeakWindowHours], Tag("multiple")],
+    Discriminator(_off_peak_hours_shape),
+]
 
 
 class _ReadableOffPeakWindow(OffPeakWindow, total=False):

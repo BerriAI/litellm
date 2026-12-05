@@ -27,6 +27,7 @@ use litellm_gateway_inference::record::{
     AttemptRecord, CallFailure, CallState, Charged, Ended, ServedMessage, unix,
 };
 use litellm_host::interceptors::{Cost as Settled, PricedCost};
+use litellm_python_compat::datetime::IsoDateTime;
 use litellm_redaction::SecretRedactor;
 use litellm_router_core::Deployment;
 use litellm_standard_logging::{
@@ -182,6 +183,14 @@ fn cost_breakdown(priced: &PricedCost) -> Value {
     set(
         "vertex_location",
         receipt.basis.vertex_location.as_deref().into(),
+    );
+    set(
+        "priced_start",
+        receipt
+            .basis
+            .started_at
+            .map(|start| IsoDateTime::utc(start.as_microsecond()).datetime_isoformat())
+            .into(),
     );
     set("input_cost", receipt.prompt.get().into());
     set("output_cost", receipt.completion.get().into());
@@ -494,6 +503,7 @@ mod tests {
 
     use litellm_cost::{
         money::Usd,
+        query::Basis,
         receipt::{Breakdown, Receipt},
     };
     use litellm_gateway_inference::{
@@ -630,16 +640,21 @@ mod tests {
     }
 
     /// The price of `record.py`'s answer, 10 input and 5 output tokens of the deployment's
-    /// model, with `breakdown` as its token-type breakdown.
+    /// model, with `breakdown` as its token-type breakdown, priced at `record.py`'s start.
     fn priced(breakdown: Breakdown) -> PricedCost {
         let prompt = 10.0 * 3e-6;
         let completion = 5.0 * 1.5e-5;
+        let total = Receipt::of_total(prompt + completion);
         PricedCost {
             receipt: Receipt {
                 prompt: Usd::new(prompt).unwrap(),
                 completion: Usd::new(completion).unwrap(),
                 breakdown,
-                ..Receipt::of_total(prompt + completion)
+                basis: Basis {
+                    started_at: Some("2026-01-01T12:00:00Z".parse().unwrap()),
+                    ..total.basis
+                },
+                ..total
             },
             service_tier: None,
             data_residency: None,
@@ -1208,8 +1223,8 @@ mod tests {
     fn breakdown_with(extra: &[(&str, f64)]) -> Value {
         let mut breakdown = json!({
             "total_cost": 0.000105, "service_tier": null, "data_residency": null,
-            "vertex_location": null, "input_cost": 3e-05, "output_cost": 7.500000000000001e-05,
-            "tool_usage_cost": 0.0,
+            "vertex_location": null, "priced_start": "2026-01-01T12:00:00+00:00",
+            "input_cost": 3e-05, "output_cost": 7.500000000000001e-05, "tool_usage_cost": 0.0,
         });
         for (key, value) in extra {
             breakdown[*key] = json!(value);
@@ -1242,6 +1257,20 @@ mod tests {
         #[case] expected: (Value, Value, Value),
     ) {
         assert_eq!(logged_cost(scenario), expected);
+    }
+
+    #[rstest]
+    #[case::a_start_with_a_fraction(Some("2026-12-05T02:35:50.567891234Z"), json!("2026-12-05T02:35:50.567891+00:00"))]
+    #[case::a_start_on_the_second(Some("2026-12-05T02:35:50Z"), json!("2026-12-05T02:35:50+00:00"))]
+    #[case::a_call_priced_at_its_finish(None, Value::Null)]
+    fn the_breakdown_records_the_start_the_call_was_priced_at(
+        #[case] started_at: Option<&str>,
+        #[case] expected: Value,
+    ) {
+        let mut priced = priced(Breakdown::default());
+        priced.receipt.basis.started_at = started_at.map(|start| start.parse().unwrap());
+
+        assert_eq!(cost_breakdown(&priced).get("priced_start"), Some(&expected));
     }
 
     fn unended(entries: &mut CallState, _: &Arc<Deployment>) {

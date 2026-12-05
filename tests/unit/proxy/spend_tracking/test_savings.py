@@ -1486,8 +1486,8 @@ def test_prompt_caching_savings_read_the_off_peak_window_at_the_call_start(
         model=model,
         custom_llm_provider="openai",
         usage_object=usage.model_dump(),
+        cost_breakdown={"priced_start": started_at},
         billed_at=billed_at,
-        started_at=started_at,
     )
 
     assert saved == pytest.approx(60 * saved_per_read)
@@ -1498,7 +1498,7 @@ def test_prompt_caching_savings_read_the_off_peak_window_at_the_call_start(
     (
         ({"priced_start": "2026-12-03T00:00:02+00:00"}, 0.01 - 0.001),
         ({"priced_start": None}, 0.01 - 0.001),
-        ({}, 0.002 - 0.0002),
+        ({}, 0.01 - 0.001),
     ),
     ids=("start recorded after the window", "no start recorded for the call", "row written without the field"),
 )
@@ -1536,7 +1536,6 @@ def test_prompt_caching_savings_read_the_window_at_the_start_the_spend_was_price
         usage_object=usage.model_dump(),
         cost_breakdown=cost_breakdown,
         billed_at="2026-12-03T00:00:10+00:00",
-        started_at="2026-12-02T23:59:52+00:00",
     )
 
     assert saved == pytest.approx(60 * saved_per_read)
@@ -1599,7 +1598,6 @@ def test_prompt_caching_savings_read_the_off_peak_block_the_deployment_is_billed
         llm_router=lambda: router,
         cost_breakdown={"priced_start": "2026-12-02T22:59:55+00:00"},
         billed_at="2026-12-02T23:00:05+00:00",
-        started_at="2026-12-02T22:59:55+00:00",
     )
 
     assert saved == pytest.approx(60 * saved_per_read)

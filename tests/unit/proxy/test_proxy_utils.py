@@ -1,6 +1,6 @@
 import asyncio
 import json
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Final, List, Optional, TypeAlias, Union
 from unittest.mock import Mock
 
@@ -3880,11 +3880,11 @@ async def test_streams_wait_for_their_served_output_once_background_rebuilds_hit
     await asyncio.wait_for(every_stream_recorded(), timeout=10)
 
 
-def _native_messages_sse(input_tokens: int, output_tokens: int) -> tuple[bytes, ...]:
+def _native_messages_sse(input_tokens: int, output_tokens: int, model: str = "claude-sonnet-4-5") -> tuple[bytes, ...]:
     def event(name: str, payload: dict) -> bytes:
         return f"event: {name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode()
 
-    message: Final = {"id": "msg_refused", "type": "message", "role": "assistant", "model": "claude-sonnet-4-5"}
+    message: Final = {"id": "msg_refused", "type": "message", "role": "assistant", "model": model}
     return (
         event(
             "message_start",
@@ -3893,7 +3893,10 @@ def _native_messages_sse(input_tokens: int, output_tokens: int) -> tuple[bytes, 
                 "message": {**message, "content": [], "usage": {"input_tokens": input_tokens, "output_tokens": 1}},
             },
         ),
-        event("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text"}}),
+        event(
+            "content_block_start",
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        ),
         event(
             "content_block_delta",
             {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Call ☎ 212-555-0187"}},
@@ -3935,22 +3938,24 @@ class _SpendRows(CustomLogger):
         self.rows.append(self._row("failure", kwargs))
 
 
-def _refused_stream_logging_obj(spend_rows: _SpendRows):
+def _refused_stream_logging_obj(
+    spend_rows: CustomLogger, model: str = "claude-sonnet-4-5", start_time: datetime | None = None
+):
     from litellm.litellm_core_utils.litellm_logging import Logging
 
     logging_obj: Final = Logging(
-        model="claude-sonnet-4-5",
+        model=model,
         messages=[{"role": "user", "content": "Repeat my phone number"}],
         stream=True,
         call_type="anthropic_messages",
-        start_time=datetime.now(),
+        start_time=start_time or datetime.now(),
         litellm_call_id="refused-native-stream",
         function_id="refused-native-stream",
         dynamic_async_success_callbacks=[spend_rows],
         dynamic_async_failure_callbacks=[spend_rows],
     )
     logging_obj.update_environment_variables(
-        model="claude-sonnet-4-5",
+        model=model,
         user="",
         optional_params={},
         litellm_params={"api_base": "", "custom_llm_provider": "anthropic"},
@@ -4186,3 +4191,90 @@ async def test_refused_messages_stream_closes_the_provider_stream_still_sending(
     assert provider_closed
     assert [row[:2] for row in rows] == [("failure", 30)]
     assert rows[0][3] > 0
+
+
+_OFF_PEAK_OPENS: Final = datetime(2026, 12, 2, 23, 0, tzinfo=timezone.utc)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("frames_read", [None, 4], ids=["refused_at_end", "refused_mid_stream"])
+@pytest.mark.parametrize(
+    ("started", "finished", "rate_share"),
+    (
+        (_OFF_PEAK_OPENS - timedelta(seconds=1), _OFF_PEAK_OPENS + timedelta(seconds=30), 1.0),
+        (_OFF_PEAK_OPENS + timedelta(minutes=30), _OFF_PEAK_OPENS + timedelta(minutes=90), 0.5),
+    ),
+    ids=("started before the window", "started in the window"),
+)
+async def test_refused_messages_stream_bills_its_read_usage_at_the_start_its_row_records(
+    monkeypatch: pytest.MonkeyPatch, frames_read: int | None, started: datetime, finished: datetime, rate_share: float
+) -> None:
+    from litellm._internal_context import pinned_billing_time
+    from litellm.caching.caching import DualCache
+    from litellm.proxy.utils import ProxyLogging
+
+    model: Final = "claude-off-peak-refused-stream-probe"
+    input_rate: Final = 3e-06
+    output_rate: Final = 1.5e-05
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {
+            "input_cost_per_token": input_rate,
+            "output_cost_per_token": output_rate,
+            "litellm_provider": "anthropic",
+            "mode": "chat",
+            "off_peak_pricing": {
+                "hours_utc": "23:00-00:00",
+                "priced_at": "request_start",
+                "input_cost_per_token": input_rate / 2,
+                "output_cost_per_token": output_rate / 2,
+            },
+        },
+    )
+
+    class RefusingHook(CustomLogger):
+        async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
+            read = 0
+            async for _ in response:
+                read += 1
+                if read == frames_read:
+                    break
+            raise BlockedPiiEntityError(entity_type="PHONE_NUMBER", guardrail_name="pii-output")
+            yield
+
+    class FailureRows(CustomLogger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.payloads: list[dict] = []
+
+        async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+            self.payloads.append(kwargs["standard_logging_object"])
+
+    async def provider():
+        for frame in _native_messages_sse(input_tokens=30, output_tokens=20, model=model):
+            yield frame
+
+    monkeypatch.setattr(litellm, "callbacks", [RefusingHook()])
+    rows: Final = FailureRows()
+    logging_obj: Final = _refused_stream_logging_obj(rows, model, started.astimezone().replace(tzinfo=None))
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+    user_api_key_dict: Final = UserAPIKeyAuth(api_key="sk-1", request_route="/v1/messages")
+    request_data: Final = {"model": model, "litellm_logging_obj": logging_obj}
+
+    with pinned_billing_time(finished):
+        guarded: Final = proxy_logging.async_post_call_streaming_iterator_hook(
+            response=provider(), user_api_key_dict=user_api_key_dict, request_data=request_data
+        )
+        with pytest.raises(BlockedPiiEntityError) as raised:
+            _ = [chunk async for chunk in guarded]
+        await proxy_logging.post_call_failure_hook(
+            request_data=request_data, original_exception=raised.value, user_api_key_dict=user_api_key_dict
+        )
+
+    (row,) = rows.payloads
+    assert row["completion_tokens"] > 0
+    assert row["response_cost"] == pytest.approx(
+        rate_share * (row["prompt_tokens"] * input_rate + row["completion_tokens"] * output_rate)
+    )
+    assert row["cost_breakdown"]["priced_start"] == started.isoformat()

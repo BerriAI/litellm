@@ -120,7 +120,6 @@ def _request_result(row: _PromptCachingRow, llm_router: "Callable[[], Router | N
             llm_router=llm_router,
             cost_breakdown=row.cost_breakdown,
             billed_at=row.end_time,
-            started_at=row.start_time,
         ),
     )
 

@@ -9435,6 +9435,7 @@ def test_register_model_without_a_provider_never_inherits_another_providers_entr
         ({"weekday_timezone": "pacific/honolulu"}, None),
         ({"weekday_timezone": "America"}, "weekday_timezone"),
         ({"weekday_timezone": "A" * 300}, "weekday_timezone"),
+        ({"weekday_timezone": "Pacific/\u212airitimati"}, "weekday_timezone"),
         (
             {"windows": [{"hours_utc": "00:00-00:00", "weekdays": [0, 8]}]},
             "windows.0.weekdays.0, windows.0.weekdays.1",
@@ -9443,7 +9444,8 @@ def test_register_model_without_a_provider_never_inherits_another_providers_entr
         ({"windows": [{"hours_utc": "00:00-00:00", "weekdays": [True]}]}, "windows.0.weekdays.0"),
         ({"hours_utc": "25:00-26:00"}, "hours_utc"),
         ({"hours_utc": "+8:00-+9:+5"}, None),
-        ({"windows": [{"hours_utc": ["00:00-06:00", "9:00-10:00"]}]}, "windows.0.hours_utc"),
+        ({"windows": [{"hours_utc": ["00:00-06:00", "9:00-10:00"]}]}, "windows.0.hours_utc.1"),
+        ({"hours_utc": [5, "00:00-00:00"]}, "hours_utc.0"),
     ),
     ids=(
         "valid",
@@ -9458,12 +9460,14 @@ def test_register_model_without_a_provider_never_inherits_another_providers_entr
         "timezone_in_lowercase",
         "timezone_folder",
         "timezone_longer_than_a_file_name",
+        "timezone_with_a_kelvin_sign",
         "weekdays_out_of_range",
         "weekday_not_in_english",
         "weekday_not_a_number",
         "hour_past_midnight",
         "clock_parts_with_plus_signs",
         "hour_without_two_digits",
+        "hours_mixing_an_unreadable_item_and_a_range",
     ),
 )
 def test_register_model_warns_about_an_off_peak_block_it_cannot_read(

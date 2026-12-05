@@ -1,11 +1,12 @@
 import json
 from collections.abc import Mapping
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Final
 
 import pytest
 from pydantic import TypeAdapter
 
+import litellm
 from litellm.accounting.delivery_projection import project_deliveries
 from litellm.accounting.application import _window
 from litellm.accounting.projection import project
@@ -237,6 +238,60 @@ async def test_rollup_and_ledger_count_a_request_under_the_endpoint_it_came_in_o
     assert legacy is not None
     assert legacy["endpoint"] == endpoint
     assert dict(stored_daily.key)["endpoint"] == endpoint
+
+
+def test_caching_savings_of_a_row_with_no_priced_start_read_the_off_peak_window_at_its_finish(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model: Final = "off-peak-accounting-savings-test"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {
+            "input_cost_per_token": 0.01,
+            "output_cost_per_token": 0.02,
+            "cache_read_input_token_cost": 0.001,
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "off_peak_pricing": {
+                "hours_utc": "23:00-00:00",
+                "priced_at": "request_start",
+                "input_cost_per_token": 0.002,
+                "cache_read_input_token_cost": 0.0002,
+            },
+        },
+    )
+    window_opens: Final = datetime(2026, 12, 2, 23, 0, tzinfo=timezone.utc)
+    usage: Final = Usage(
+        prompt_tokens=100,
+        completion_tokens=10,
+        total_tokens=110,
+        prompt_tokens_details={"text_tokens": 40, "cached_tokens": 60, "cache_creation_tokens": 0},
+    )
+    payload: Final = get_logging_payload(
+        kwargs={
+            "model": model,
+            "custom_llm_provider": "openai",
+            "call_type": "acompletion",
+            "litellm_call_id": "off-peak-savings",
+            "litellm_params": {"metadata": {"user_api_key": "hashed-key", "status": "success"}},
+        },
+        response_obj=ModelResponse(id="off-peak-savings", model=model, usage=usage),
+        start_time=window_opens - timedelta(seconds=5),
+        end_time=window_opens + timedelta(seconds=5),
+    )
+    metadata: Final = json.dumps({**_FIELDS.validate_json(payload["metadata"]), "usage_object": usage.model_dump()})
+
+    accounting: Final = build_accounting_payload(
+        {**payload, "spend": 0.75, "metadata": metadata},
+        entities={},
+        model_access_groups=(),
+        windows=(),
+        router=lambda: None,
+    )
+
+    savings: Final = _FIELDS.validate_python(_FIELDS.validate_python(accounting["metadata"])["accounting_savings"])
+    assert savings["prompt_caching"] == pytest.approx(60 * (0.002 - 0.0002))
 
 
 def test_projection_uses_frozen_savings_and_keeps_duplicate_entity_tags() -> None:

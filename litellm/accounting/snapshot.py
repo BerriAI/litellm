@@ -139,7 +139,6 @@ def _savings(
         recorded_autorouter_savings=metadata.get("autorouter_savings"),
         recorded_autorouter_savings_estimate=_mapping(metadata.get("autorouter_savings_estimate")),
         billed_at=payload["endTime"],
-        started_at=payload["startTime"],
     )
 
 

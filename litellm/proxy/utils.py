@@ -217,6 +217,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_
 from litellm.litellm_core_utils.litellm_logging import (
     BilledRoundsDispatch,
     Logging,
+    billed_at_call_start,
     deployment_pricing_model_info,
     registered_model_info,
 )
@@ -6193,9 +6194,12 @@ class ProxyLogging:
             {"speed": request_data["speed"]} if "speed" in request_data else {}
         )
         read_text: Final = b"".join(read_tap.read).decode("utf-8", errors="replace")
-        await asyncify(AnthropicPassthroughLoggingHandler.record_partial_usage_for_failure)(
-            litellm_logging_obj=logging_obj, request_body=pricing_request, all_chunks=(read_text,) if read_text else ()
-        )
+        with billed_at_call_start(logging_obj.priced_start_time):
+            await asyncify(AnthropicPassthroughLoggingHandler.record_partial_usage_for_failure)(
+                litellm_logging_obj=logging_obj,
+                request_body=pricing_request,
+                all_chunks=(read_text,) if read_text else (),
+            )
         return True
 
     async def arelease_max_parallel_requests(
