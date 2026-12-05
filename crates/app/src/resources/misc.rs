@@ -605,7 +605,7 @@ impl Referencing for gemini_agents::CreateRequest {
         if let Some(config) = &self.agent_config {
             agent_config_allowed(config)?;
         }
-        if let Some(environment) = &self.base_environment {
+        if let Some(environment) = &mut self.base_environment {
             environment_allowed(environment)?;
         }
         for tool in self.tools.iter().flatten() {
@@ -702,23 +702,29 @@ fn agent_config_allowed(config: &Map<String, Value>) -> Result<(), WalkError> {
 /// `base_environment`: the string `remote`, or an `EnvironmentConfig` of `type` `remote` with
 /// network egress `disabled` and inline sources only. An environment id, `env` (which may name a
 /// credential), an egress allowlist (which may carry headers) and `gcs` or `repository` sources
-/// (addresses) are refused.
-fn environment_allowed(environment: &Value) -> Result<(), WalkError> {
+/// (addresses) are refused. The upstream default egress may be enabled, so the bare `remote` and
+/// an object without `network` are rewritten to carry `network` `disabled` before sending.
+fn environment_allowed(environment: &mut Value) -> Result<(), WalkError> {
     const REMOTE: &str = "remote";
-    let object = match environment {
-        Value::String(text) if text == REMOTE => return Ok(()),
-        Value::Object(object) => object,
-        _ => return shape("base_environment must be `remote` or an object of type `remote`"),
+    const NETWORK: &str = "network";
+    const DISABLED: &str = "disabled";
+    if environment.as_str() == Some(REMOTE) {
+        *environment = json!({"type": REMOTE, NETWORK: DISABLED});
+        return Ok(());
+    }
+    let Value::Object(object) = environment else {
+        return shape("base_environment must be `remote` or an object of type `remote`");
     };
     only_keys(object, &["type", "network", "sources"], "base_environment")?;
     if !is_string_const(object.get("type"), REMOTE) {
         return shape("base_environment.type must be `remote`");
     }
-    if object
-        .get("network")
-        .is_some_and(|network| !is_string_const(Some(network), "disabled"))
-    {
-        return shape("base_environment.network may only be `disabled`");
+    match object.get(NETWORK) {
+        None => {
+            object.insert(NETWORK.to_owned(), Value::String(DISABLED.to_owned()));
+        }
+        Some(network) if is_string_const(Some(network), DISABLED) => {}
+        Some(_) => return shape("base_environment.network may only be `disabled`"),
     }
     match object.get("sources") {
         None => Ok(()),
@@ -2510,7 +2516,10 @@ impl<A: ApiAuthentication + 'static> MiscResources<A> {
         body: gemini_agents::CreateRequest,
     ) -> Result<Read<Value>, AppError> {
         let (group, captured) = self.group_of(p, model)?;
-        references(&body)?;
+        let mut body = body;
+        // Checked in place: the check also normalizes the body that is sent (the network of
+        // `base_environment`). The allowlisted fields name no resource, so nothing is visited.
+        body.visit(&mut |_| Ok(()))?;
         let scoped = Scoped {
             body,
             refs: ResourceRefSet::default(),

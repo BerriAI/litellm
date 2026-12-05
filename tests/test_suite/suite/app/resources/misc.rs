@@ -2701,6 +2701,7 @@ fn gemini_agent_body_outside_the_allowlist_is_refused() {
         json!({"agent_config": {"type": "antigravity", "max_total_tokens": "-1"}}),
         json!({"base_environment": 3}),
         json!({"base_environment": "env_abc123"}),
+        json!({"base_environment": {"type": "remote", "network": "enabled"}}),
         json!({"base_environment": {"type": "remote", "environment_id": "env_abc123"}}),
         json!({"base_environment": {"type": "remote", "env": {"K": {"credential": "c1"}}}}),
         json!({"base_environment": {"type": "remote",
@@ -2813,6 +2814,72 @@ async fn gemini_agent_create_with_base_environment_keys_beyond_the_allowlist_is_
         "misc_gemini_agent_environment",
         json!({"base_environment": {"type": "remote", "environment_id": "env_abc123"}}),
     ))
+    .await;
+}
+
+#[tokio::test]
+async fn gemini_agent_create_with_a_network_other_than_disabled_is_refused_unsent() {
+    bounded(async {
+        for (case, network) in [
+            ("misc_gemini_agent_network_enabled", json!("enabled")),
+            (
+                "misc_gemini_agent_network_unrestricted",
+                json!("unrestricted"),
+            ),
+            ("misc_gemini_agent_network_null", Value::Null),
+            ("misc_gemini_agent_network_object", json!({})),
+        ] {
+            gemini_agent_refused_unsent(
+                case,
+                json!({"base_environment": {"type": "remote", "network": network}}),
+            )
+            .await;
+        }
+    })
+    .await;
+}
+
+/// The upstream default egress may be enabled: an environment that leaves `network` out is sent
+/// with `network` `disabled`.
+#[tokio::test]
+async fn gemini_agent_create_sends_an_environment_without_network_as_network_disabled() {
+    bounded(async {
+        for (case, environment, sent) in [
+            (
+                "misc_gemini_agent_bare_remote",
+                json!("remote"),
+                json!({"type": "remote", "network": "disabled"}),
+            ),
+            (
+                "misc_gemini_agent_remote_without_network",
+                json!({"type": "remote", "sources": [{"type": "inline", "content": "be terse",
+                                                       "target": ".agents/AGENTS.md"}]}),
+                json!({"type": "remote", "network": "disabled",
+                       "sources": [{"type": "inline", "content": "be terse",
+                                    "target": ".agents/AGENTS.md"}]}),
+            ),
+        ] {
+            let env = env(case).await;
+            let owner = env.owner().await;
+            env.misc
+                .create_gemini_agent(
+                    &owner,
+                    MODEL,
+                    gemini_agent_body(json!({"base_environment": environment})),
+                )
+                .await
+                .unwrap();
+            let seen = env.stub.seen();
+            assert_eq!(seen.len(), 1, "{case}");
+            assert_eq!(seen[0].op, "create_gemini_agent");
+            assert_eq!(
+                seen[0].body,
+                json!({"base_environment": sent}),
+                "{case}: the body the upstream received"
+            );
+            env.close().await;
+        }
+    })
     .await;
 }
 
