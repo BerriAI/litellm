@@ -584,7 +584,7 @@ P4 协议示例缺口（本表第 2.6 节补-e）中 images、audio、OCR 的请
 |---|---|---|
 | `e2e::p5_device_live::chatgpt` | `LITELLM_TEST_CHATGPT_DEVICE_CLIENT_ID` | device authorization 与 refresh grant 的真实字节验收，需要人工在浏览器确认 user code。单元用例只验证本仓库构造的请求与对应答的解析 |
 | `e2e::p5_device_live::github_copilot` | `LITELLM_TEST_GITHUB_COPILOT_CLIENT_ID` | GitHub device flow 与 `copilot_internal/v2/token` 交换的真实字节验收，含 401、403、404 是否都表示 GitHub 令牌已失效 |
-| `e2e::p5_device_live::xai_oauth` | `LITELLM_TEST_XAI_DEVICE_CLIENT_ID` | xAI OAuth 模式的 device flow 与 refresh grant（含 provider 是否轮换 refresh token）的真实字节验收 |
+| `e2e::p5_device_live::xai_oauth` | `LITELLM_TEST_XAI_DEVICE_CLIENT_ID` | xAI OAuth 模式的 device flow 与 refresh grant（含 provider 是否轮换 refresh token）的真实字节验收 **[用户裁定 2026-12-05：ruling 47] 已移除**：部署级 `oauth_device` 路径删除，用例随之删除，此行不再是债务。 |
 
 ## 32. P5 Task 18 登记（S1 样板 spec 的服务余项）
 

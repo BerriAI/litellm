@@ -60,7 +60,7 @@ const A3_10: [(u8, Backing); 22] = [
 
 /// Every `JobName` of the code base with the words of the design row that owns it (a part of the
 /// first cell of a section 8.16 table row, or the section that defines it).
-const OWNERSHIP: [(&str, &str); 55] = [
+const OWNERSHIP: [(&str, &str); 54] = [
     ("partition_maintenance", "分区预创建"),
     ("partition_maintenance", "分区清理"),
     ("billing_archive", "billing 归档"),
@@ -96,7 +96,6 @@ const OWNERSHIP: [(&str, &str); 55] = [
     ("price_backfill", "补价重算"),
     ("model_discovery", "模型发现"),
     ("active_probe", "主动探活"),
-    ("oauth_refresh", "provider OAuth 令牌刷新"),
     ("kek_rewrap", "KEK rewrap"),
     ("dek_crypto_shred", "延迟 crypto-shred"),
     ("heartbeat_cleanup", "实例心跳清理"),
@@ -119,13 +118,16 @@ const OWNERSHIP: [(&str, &str); 55] = [
 ];
 
 /// Rows of the section 8.16 table that no `JobName` realises: loops of every instance, work done on
-/// demand and tasks that are not implemented yet. Each is an open item for its phase, not a job.
-const NOT_A_SCHEDULED_JOB: [&str; 5] = [
+/// demand, tasks that are not implemented yet and tasks removed by a ruling (provider OAuth token
+/// refresh, [用户裁定 2026-12-05：ruling 47]). Each is an open item for its phase or a removed
+/// task, not a job.
+const NOT_A_SCHEDULED_JOB: [&str; 6] = [
     "billing 恢复",
     "集成投递",
     "异步作业轮询",
     "托管资源补偿",
     "Anthropic beta header",
+    "provider OAuth 令牌刷新",
 ];
 
 fn design() -> String {

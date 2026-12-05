@@ -267,7 +267,7 @@ const MINIMAL: [(CredentialKind, &str); 16] = [
     (CredentialKind::AzureApiKey, r#"{"api_key":"az-1"}"#),
     (
         CredentialKind::OauthDevice,
-        r#"{"client_id":"c","token_endpoint":"https://idp.example/token","refresh_token":"rt-1","scopes":["a","b"]}"#,
+        r#"{"client_id":"c","token_endpoint":"https://idp.example/token","scopes":["a","b"]}"#,
     ),
     (
         CredentialKind::OauthClientCredentials,
@@ -435,6 +435,19 @@ fn unknown_payload_field_is_rejected() {
     ));
 }
 
+/// [用户裁定 2026-12-05：ruling 47] the deployment-level device credential is removed: an
+/// `oauth_device` payload holds only a personal connection's settings, never a refresh token.
+#[test]
+fn an_oauth_device_payload_with_a_refresh_token_is_rejected() {
+    assert!(matches!(
+        parse(
+            CredentialKind::OauthDevice,
+            r#"{"client_id":"c","token_endpoint":"https://idp.example/token","refresh_token":"rt-1","scopes":[]}"#
+        ),
+        Err(CredentialError::Json(_))
+    ));
+}
+
 #[test]
 fn json_error_never_echoes_quoted_input() {
     for json in [
@@ -491,7 +504,7 @@ fn non_https_token_endpoint_is_rejected() {
     assert_eq!(
         parse(
             CredentialKind::OauthDevice,
-            r#"{"client_id":"c","token_endpoint":"http://idp.example/token","refresh_token":"r","scopes":[]}"#
+            r#"{"client_id":"c","token_endpoint":"http://idp.example/token","scopes":[]}"#
         ),
         Err(CredentialError::NonHttpsUrl {
             field: "token_endpoint"
@@ -650,7 +663,7 @@ const URL_CASES: [(CredentialKind, &str, &str); 4] = [
     (
         CredentialKind::OauthDevice,
         "token_endpoint",
-        r#"{"client_id":"c","token_endpoint":"URL","refresh_token":"r","scopes":[]}"#,
+        r#"{"client_id":"c","token_endpoint":"URL","scopes":[]}"#,
     ),
     (
         CredentialKind::OauthClientCredentials,
@@ -697,7 +710,6 @@ fn payload_debug_never_contains_planted_secrets() {
         "sk-inline-1",
         "sak-1",
         "cs-1",
-        "rt-1",
         "az-1",
         "ibm-1",
         "pem-1",
