@@ -85,7 +85,7 @@
 | OD-6 | 同意，复用既有 G 号 | D6 |
 | OD-8 | 同意，值守周期 14 个日历天，基线文件每个阈值给"常态值"与"值守值"，值守值为常态的一半（用户确认） | Task 38 |
 | OD-9 | 随 D12 解决 | D12 |
-| OD-10 | 采用方案 A（报告与记录进仓库），加提交作者校验：waiver 的 `approver` 必须在 `docs/parity/approvers.toml`（U6 名单）内，且引入该条目的提交作者不得等于 `proposer` | Task 6 |
+| OD-10 | 采用方案 A（报告与记录进仓库），加提交作者校验：waiver 的 `approver` 必须在 `docs/parity/approvers.toml`（U6 名单）内，且引入该条目的提交作者不得等于 `proposer`。**[用户裁定 2026-12-05：ruling 57]** 名单只有一人时，该人可同时是 proposer、approver 与引入提交的作者（`Approvers::holds_every_role`） | Task 6 |
 
 ## 开放决策
 
@@ -104,7 +104,7 @@
 | U3（G16、G17、P5 的 G22 至 G25） | 预发环境与全部 provider 凭证、录制审阅人、provider 用量导出（O2） | Task 28、29 |
 | U4（G7、G8） | 一次性的主备 PG 与 Redis Cluster 及其切换命令 | Task 31 至 35 |
 | U5 | 夜间 canary 的凭证与预算（**开工前须问用户**） | D12 |
-| U6 | 录制人、审阅人、批准人名单（三者两两不同），写入 `docs/parity/approvers.toml`（**开工前须问用户**） | adr_010 §3、§7，Task 6 |
+| U6 | 录制人、审阅人、批准人名单（三者两两不同），写入 `docs/parity/approvers.toml`（**开工前须问用户**）。**[用户裁定 2026-12-05：ruling 57]** 用户是每个角色的唯一批准人，`approvers.toml` 只列用户一人，单人名单下允许一人兼任全部角色（adr_050 决定 7）；各 waiver 行仍待用户逐行批准 | adr_010 §3、§7，Task 6 |
 | U7 | 对等冻结日与目标切换日（**开工前须问用户**） | OD-7 |
 | U9 | 上线维护窗口与通知渠道 | Task 39 |
 | U10（G9、G15） | Keycloak 26 与 JDK 21、Ollama 与模型的补验环境，**切换前由用户提供，可提前**。用户已决定不接受"用户没装"作为不适用 | Task 40b |
