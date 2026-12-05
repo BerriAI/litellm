@@ -3712,7 +3712,8 @@ async def add_litellm_data_to_request(
         stampable_hash is not None
         and (get_request_route_template(request) or get_request_route(request)) == "/v1/messages"
     ):
-        provider_metadata: Final = as_str_mapping(data.get("metadata"))
+        request_fields: Final = cast("Mapping[str, object]", data)  # cast-ok: normalized request has string keys
+        provider_metadata: Final = as_str_mapping(request_fields.get("metadata"))
         data["metadata"] = {**(provider_metadata or {}), "user_id": stampable_hash}  # rebind-ok: data is an out-param
 
     end_time: Final = time.time()
