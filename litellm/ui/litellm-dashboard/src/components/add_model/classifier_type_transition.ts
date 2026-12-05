@@ -9,6 +9,7 @@ import {
   NEW_CLASSIFIER_CLASSIFICATION_RUBRIC,
   usesLlmClassifier,
   usesClassifierContext,
+  usesCallerSystemPrompt,
 } from "./ComplexityRouterConfig";
 import { defaultJevClassifierConfig } from "./jev_classifier_config";
 import { isForecastClassifier, prepareForecastClassifier } from "./forecast_classifier_config";
@@ -45,6 +46,9 @@ export const transitionClassifierType = (
       : undefined,
     classifier_context_include_assistant_turns: usesClassifierContext(classifierType)
       ? value.classifier_context_include_assistant_turns
+      : undefined,
+    classifier_caller_system_prompt: usesCallerSystemPrompt(classifierType)
+      ? value.classifier_caller_system_prompt
       : undefined,
     classifier_fallback: usesClassifierContext(classifierType) ? value.classifier_fallback : undefined,
     heuristic_first_max_tier:

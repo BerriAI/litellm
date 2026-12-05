@@ -47295,7 +47295,7 @@ export interface components {
             classification_prompt?: string | null;
             /**
              * Classifier Caller System Prompt
-             * @description Whether the caller's system prompt is quoted to the LLM or JEV classifier as task context. 'auto' omits it for Claude Code requests, whose system text is harness instructions and tool catalogs rather than the task, and includes it for every other client. 'omit' never sends it, which suits any coding agent or harness whose system prompt is a per-session constant that says nothing about the request being routed. 'include' always sends it, Claude Code included, and is the only mode that also sends the top-level system of a /v1/messages request. The routed completion receives the original system prompt in every mode. Applies to LLM and JEV classification.
+             * @description Whether the caller's system prompt is quoted to the LLM or JEV classifier as task context. 'auto' omits it for Claude Code requests, whose system text is harness instructions and tool catalogs rather than the task, and quotes system-role messages for every other client. 'omit' never sends it, which suits any coding agent or harness whose system prompt is a per-session constant that says nothing about the request being routed. 'include' always sends it, Claude Code included, and is the only mode that also sends the top-level system of a /v1/messages request. The routed completion receives the original system prompt in every mode, and the classifier's conversation-size line still counts the whole request. Applies to LLM and JEV classification.
              * @default auto
              * @enum {string}
              */

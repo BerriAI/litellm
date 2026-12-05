@@ -327,6 +327,59 @@ async def test_oss_classifier_honors_classifier_caller_system_prompt(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("classifier", [{"provider": "jev"}, {"provider": "laya", "model": "english"}])
+@pytest.mark.parametrize(("mode", "forwards_system"), [("auto", False), ("omit", False), ("include", True)])
+@pytest.mark.parametrize("user_agent", ["claude-cli/2.1.233", "anthropic-sdk-python/0.80.0"])
+@pytest.mark.parametrize("system_location", ["request_kwargs", "proxy_body"])
+async def test_oss_classifier_quotes_messages_api_top_level_system_only_under_include(
+    classifier: dict[str, str], mode: str, forwards_system: bool, user_agent: str, system_location: str
+) -> None:
+    upstream: Final = respx.Router(assert_all_called=True)
+    route: Final = upstream.post("https://typesafe.test/v1/systemone").respond(
+        200, json={"answers": {"tier": _answer().model_dump()}}
+    )
+    handler: Final = AsyncHTTPHandler()
+    handler.client = httpx.AsyncClient(transport=httpx.MockTransport(upstream.async_handler))
+    router: Final = ComplexityRouter(
+        "oss-top-level-system",
+        RoutingContext(litellm.Router(model_list=[])),
+        {
+            "classifier_type": "oss_classifier",
+            "opensource_classifier_config": classifier,
+            "classifier_caller_system_prompt": mode,
+            "tiers": {"SIMPLE": "cheap"},
+            "session_affinity": False,
+            "deployment_affinity": False,
+        },
+        jev_client=HttpJevClassifierClient("test", "https://typesafe.test", handler),
+        derive_savings_baseline=False,
+    )
+    top_level_system: Final = [{"type": "text", "text": "MESSAGES_API_SYSTEM_PROMPT"}]
+    request_kwargs: Final = {
+        "metadata": {"user_agent": user_agent},
+        **(
+            {"system": top_level_system}
+            if system_location == "request_kwargs"
+            else {"proxy_server_request": {"body": {"system": top_level_system}}}
+        ),
+    }
+
+    result: Final = await router.async_pre_routing_hook(
+        model="oss-top-level-system",
+        messages=[{"role": "user", "content": "ok, go ahead"}],
+        request_kwargs=request_kwargs,
+    )
+    await GLOBAL_LOGGING_WORKER.flush()
+    await handler.client.aclose()
+
+    assert result is not None and result.routing_decision is not None
+    assert result.routing_decision["cause"] == "jev_classifier"
+    state: Final = str(json.loads(route.calls.last.request.content)["state"])
+    assert "ok, go ahead" in state
+    assert ("MESSAGES_API_SYSTEM_PROMPT" in state) is forwards_system
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("include_assistant", [False, True])
 async def test_jev_uses_bounded_history_and_separates_operator_instructions(include_assistant: bool) -> None:
     captured: list[Mapping[str, object]] = []
