@@ -13,6 +13,7 @@ OATHBREAKER_MODELS: Final = (
     "oathbreaker-deepseek-v4.1-flash",
     "oathbreaker-deepseek-v4.1-flash-fast",
     "oathbreaker-kimi-k3.1-pro",
+    "oathbreaker-qwen4-35b-a3b",
 )
 
 
