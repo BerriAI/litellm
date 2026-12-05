@@ -22,6 +22,7 @@ from litellm.cost.routes import (
     SearchRoute,
     SpeechRoute,
     TokenRoute,
+    TranscriptionRoute,
     VideoRoute,
     cost_route,
 )
@@ -39,6 +40,7 @@ from litellm.cost.shared.response_usage import (
     infer_call_type,
 )
 from litellm.cost.speech.route import speech_call_cost
+from litellm.cost.transcription.route import transcription_call_cost
 from litellm.cost.video.calculator import video_cost
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR
 from litellm.llms.base_llm.search.transformation import SearchResponse
@@ -235,6 +237,8 @@ def completion_cost(
             return rerank_call_cost(request)
         case SpeechRoute():
             return speech_call_cost(request)
+        case TranscriptionRoute():
+            return transcription_call_cost(request)
         case TokenRoute():
             return token_cost(request)
         case _ as unreachable:

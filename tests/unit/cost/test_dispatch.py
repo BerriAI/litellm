@@ -16205,3 +16205,51 @@ def test_a_speech_call_bills_the_cost_the_provider_reported_over_the_character_p
     )
 
     assert cost == pytest.approx(reported_cost)
+
+
+def test_a_transcription_call_bills_the_cost_the_provider_reported_over_the_per_second_price(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reported_cost: Final = 0.0456
+    transcription: Final = _per_second_transcription(
+        monkeypatch, "openai", "whisper-fake", {"_audio_transcription_duration": 2.4}
+    )
+    transcription.usage = Usage(prompt_tokens=10, completion_tokens=20, total_tokens=30, cost=reported_cost)
+
+    cost: Final = completion_cost(
+        completion_response=transcription, model="openai/whisper-fake", call_type="atranscription"
+    )
+
+    assert cost == pytest.approx(reported_cost)
+
+
+def test_a_token_priced_transcription_call_bills_the_tokens_the_provider_reported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    input_rate: Final = 0.001
+    output_rate: Final = 0.01
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "token-fake-transcribe",
+        {
+            "input_cost_per_token": input_rate,
+            "output_cost_per_token": output_rate,
+            "litellm_provider": "openai",
+            "mode": "audio_transcription",
+        },
+    )
+    transcription: Final = convert_to_model_response_object(
+        response_object={
+            "text": "What is the weather in Paris?",
+            "usage": {"type": "tokens", "input_tokens": 7, "output_tokens": 11, "total_tokens": 18},
+        },
+        model_response_object=TranscriptionResponse(),
+        hidden_params={"model": "token-fake-transcribe", "custom_llm_provider": "openai"},
+        response_type="audio_transcription",
+    )
+
+    cost: Final = completion_cost(
+        completion_response=transcription, model="openai/token-fake-transcribe", call_type="atranscription"
+    )
+
+    assert cost == pytest.approx(7 * input_rate + 11 * output_rate)

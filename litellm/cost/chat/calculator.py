@@ -22,7 +22,6 @@ from litellm.cost.shared.candidates import (
 )
 from litellm.cost.shared.constants import (
     CALL_TYPES_WITH_DEDICATED_PRICING,
-    TRANSCRIPTION_CALL_TYPES,
 )
 from litellm.cost.shared.model_resolution import (
     bedrock_pricing_info,
@@ -49,7 +48,6 @@ from litellm.cost.shared.response_usage import (
 )
 from litellm.cost.shared.rust_pricing import rust_priced_cost
 from litellm.cost.shared.tool_call_cost_tracking import StandardBuiltInToolCostTracking
-from litellm.cost.transcription.calculator import transcription_duration_for_cost
 from litellm.litellm_core_utils.core_helpers import billed_usage_cost
 from litellm.types.rerank import RerankBilledUnits
 from litellm.types.utils import CallTypes, LiteLLMRealtimeStreamLoggingObject, ModelInfo, Usage
@@ -240,11 +238,7 @@ def token_billed_units(request: CostRequest, counts: ResponseTokenCounts, candid
         cache_creation_input_tokens=counts.cache_creation_input_tokens,
         cache_read_input_tokens=counts.cache_read_input_tokens,
         prompt_characters=None,
-        audio_transcription_file_duration=(
-            transcription_duration_for_cost(request.completion_response)
-            if request.call_type in TRANSCRIPTION_CALL_TYPES
-            else 0.0
-        ),
+        audio_transcription_file_duration=0.0,
         rerank_billed_units=None,
     )
 
