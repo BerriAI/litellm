@@ -525,6 +525,24 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         return {"type": "input_image", "image_url": url, "detail": "auto"}
 
     @staticmethod
+    def _is_pdf_image_block(block: Mapping[str, object]) -> bool:
+        source: Final = block.get("source")
+        if not isinstance(source, Mapping):
+            return False
+        media_type: Final = source.get("media_type")
+        return isinstance(media_type, str) and media_type.split(";", 1)[0].strip().lower() == "application/pdf"
+
+    @staticmethod
+    def _translate_anthropic_pdf_image_block_to_file_part(
+        block: Mapping[str, object],
+    ) -> dict[str, str] | None:  # mutable-ok: API message payload
+        if not LiteLLMAnthropicToResponsesAPIAdapter._is_pdf_image_block(block):
+            return None
+        return LiteLLMAnthropicToResponsesAPIAdapter._translate_anthropic_document_block_to_file_part(
+            {**block, "type": "document"}
+        )
+
+    @staticmethod
     def _translate_anthropic_document_block_to_file_part(
         block: Mapping[str, object],
     ) -> dict[str, str] | None:  # mutable-ok: API message payload
@@ -555,7 +573,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         sources: Final = tuple(
             (cls._translate_anthropic_image_source_to_url(block.get("source")), block.get("prompt_cache_breakpoint"))
             for block in blocks
-            if block.get("type") == "image"
+            if block.get("type") == "image" and not cls._is_pdf_image_block(block)
         )
         return tuple(
             with_prompt_cache_breakpoint(cls._input_image_part(url), breakpoint) for url, breakpoint in sources if url
@@ -851,9 +869,17 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
                             )
                             document_candidates = (
                                 tuple(
-                                    self._translate_anthropic_document_block_to_file_part(c)
+                                    (
+                                        self._translate_anthropic_document_block_to_file_part(c)
+                                        if c.get("type") == "document"
+                                        else self._translate_anthropic_pdf_image_block_to_file_part(c)
+                                    )
                                     for c in inner
-                                    if isinstance(c, dict) and c.get("type") == "document"
+                                    if isinstance(c, dict)
+                                    and (
+                                        c.get("type") == "document"
+                                        or (c.get("type") == "image" and self._is_pdf_image_block(c))
+                                    )
                                 )
                                 if isinstance(inner, list)
                                 else ()
