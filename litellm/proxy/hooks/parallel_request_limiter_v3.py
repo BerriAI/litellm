@@ -12,7 +12,7 @@ import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import (
@@ -1429,7 +1429,7 @@ class ParallelRequestLimiterHook(CustomLogger):
         turn: Mapping[str, object],
         min_tpm_limit: int | None,
     ) -> RequestTokenEstimate:
-        return await offload_token_count(estimate_tokens_and_unpriced_media)(
+        estimate: Final = await offload_token_count(estimate_tokens_and_unpriced_media)(
             data={"model": requested_model, **turn},
             min_configured_tpm_limit=min_tpm_limit,
             call_type=CallTypes.aresponses.value,
@@ -1439,6 +1439,7 @@ class ParallelRequestLimiterHook(CustomLogger):
             team_id=user_api_key_dict.team_id,
             media_model_resolver=self.media_model_resolver,
         )
+        return replace(estimate, output_tokens=0) if turn.get("generate") is False else estimate
 
     @with_service_target(RATE_LIMITS_TARGET)
     async def charge_realtime_turn_usage(
@@ -3044,7 +3045,6 @@ def estimate_tokens_and_unpriced_media(
         _is_embedding_request(request_data, call_type)
         or call_type in EXTRACTION_API_CALL_TYPES
         or call_type in SOCKET_OPEN_CALL_TYPES
-        or (call_type in RESPONSES_API_CALL_TYPES and request_data.get("generate") is False)
     )
 
     base_output_floor: Final = no_max_tokens_output_floor(min_configured_tpm_limit)

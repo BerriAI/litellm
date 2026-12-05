@@ -40,7 +40,7 @@ const MEDIA_TYPES: [&str; 10] = [
 
 /// Every top-level request member the estimator reads. A host may leave out any other member whose
 /// value it cannot hand over as JSON, since no estimate depends on it.
-pub const REQUEST_KEYS: [&str; 22] = [
+pub const REQUEST_KEYS: [&str; 21] = [
     "messages",
     "system",
     "instructions",
@@ -62,7 +62,6 @@ pub const REQUEST_KEYS: [&str; 22] = [
     "tools",
     "toolConfig",
     "tool_config",
-    "generate",
 ];
 
 #[derive(Clone, Copy, Debug)]
@@ -377,8 +376,7 @@ pub fn input_and_output_tokens(
     let explicit = explicit_output_cap(request, call_type, cap)?;
     let generates_no_output = is_embedding_request(request, call_type)
         || EXTRACTION.contains(&call_type)
-        || SOCKET_OPENS.contains(&call_type)
-        || (responses && get(request, "generate") == &Value::Bool(false));
+        || SOCKET_OPENS.contains(&call_type);
     let floor = i128::from(no_max_tokens_output_floor(
         estimate.min_configured_tpm_limit,
         cap.default_max_tokens_estimate,
@@ -488,6 +486,7 @@ mod tests {
     #[case::text_completion_list(json!({"prompt": ["abcd", "efgh"]}), "text_completion", None, None, (2, 1024))]
     // 40 characters: 10 input, the Responses floor max(1024, 16).
     #[case::responses(json!({"input": "x".repeat(40)}), "aresponses", None, None, (10, 1024))]
+    #[case::responses_generate_false(json!({"input": "x".repeat(40), "generate": false}), "aresponses", None, None, (10, 1024))]
     // An explicit max_output_tokens below 16 is raised to the Responses minimum.
     #[case::responses_small_cap(json!({"input": "x".repeat(40), "max_output_tokens": 5}), "responses", None, None, (10, 16))]
     // From the newest compaction: "summ" (4) plus repr of {'role': 'user', 'content': 'hi'} (33) = 37 // 4 = 9.
@@ -495,10 +494,6 @@ mod tests {
         json!({"input": [{"role": "user", "content": "an earlier question"}, compaction("summ"), {"role": "user", "content": "hi"}]}),
         "aresponses", None, None, (9, 1024)
     )]
-    #[case::responses_warmup_generates_no_output(
-        json!({"input": "x".repeat(40), "max_output_tokens": 500, "generate": false}), "aresponses", None, None, (10, 0)
-    )]
-    #[case::responses_generate_true(json!({"input": "x".repeat(40), "generate": true}), "responses", None, None, (10, 1024))]
     // Embeddings generate no output.
     #[case::embedding(json!({"input": "abcdefgh"}), "aembedding", None, None, (2, 0))]
     #[case::embedding_text_input_type(json!({"input": "abcdefgh", "input_type": "text"}), "aembedding", None, None, (2, 0))]
