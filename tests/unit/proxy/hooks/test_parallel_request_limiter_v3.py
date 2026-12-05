@@ -65,6 +65,7 @@ from litellm.responses.streaming_iterator import (
 )
 from litellm.types.mcp import MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
+from litellm.types.responses.streaming_websocket import ResponsesWsTurnHistory
 from litellm.types.utils import (
     CallTypes,
     EmbeddingResponse,
@@ -2353,18 +2354,21 @@ def _admit_responses_websocket_turns(
     deployment_admission: ResponsesWsTurnAdmission | None = None,
     tpm_limit: int | None = 1000,
     connection_open: bool = True,
-    context_tokens: int = 0,
+    history: ResponsesWsTurnHistory = ResponsesWsTurnHistory(),
     team_id: str | None = None,
     model: str = "gpt-4o",
+    team_metadata: dict[str, object] | None = None,
 ) -> ResponsesWsTurnAdmission:
     if connection_open:
         get_or_create_request_stash().owner_litellm_call_id = "responses-websocket-open"
     admit: Final = with_token_limit_checks(
         deployment_admission,
         ResponsesWsTokenLimits(
-            (handler,), UserAPIKeyAuth(api_key=api_key, tpm_limit=tpm_limit, team_id=team_id), model
+            (handler,),
+            UserAPIKeyAuth(api_key=api_key, tpm_limit=tpm_limit, team_id=team_id, team_metadata=team_metadata),
+            model,
         ),
-        context_tokens=context_tokens,
+        history,
     )
     assert admit is not None
     return admit
@@ -2405,9 +2409,8 @@ async def test_a_chained_turn_reserves_its_uncached_history_so_a_concurrent_turn
 ) -> None:
     handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(DualCache()))
     api_key: Final = hash_token(f"sk-ws-chained-{history_tokens}")
-    _ = await _admit_responses_websocket_turns(handler, api_key, context_tokens=history_tokens)(
-        _FIVE_HUNDRED_TOKEN_TURN
-    )
+    uncached_history: Final = ResponsesWsTurnHistory(uncached_tokens=history_tokens, tokens_with_cached=history_tokens)
+    _ = await _admit_responses_websocket_turns(handler, api_key, history=uncached_history)(_FIVE_HUNDRED_TOKEN_TURN)
 
     with pytest.raises(ProxyRateLimitError):
         await _admit_responses_websocket_turns(handler, api_key)(_FIVE_HUNDRED_TOKEN_TURN)
@@ -2424,9 +2427,48 @@ async def test_a_turn_whose_uncached_history_passes_the_key_tpm_limit_is_refused
     _ = await _admit_responses_websocket_turns(handler, api_key)(_FIVE_HUNDRED_TOKEN_TURN)
 
     with pytest.raises(ProxyRateLimitError):
-        await _admit_responses_websocket_turns(handler, api_key, context_tokens=5000)(_FIVE_HUNDRED_TOKEN_TURN)
+        await _admit_responses_websocket_turns(
+            handler, api_key, history=ResponsesWsTurnHistory(uncached_tokens=5000, tokens_with_cached=5000)
+        )(_FIVE_HUNDRED_TOKEN_TURN)
 
     assert _tokens(handler, "api_key", api_key) == 500
+
+
+@pytest.mark.parametrize(
+    "team_tpm_limit, team_model_reserved",
+    [(100_000, 500 + 14_371), (5000, 5000)],
+    ids=["cached-history-that-fits", "cached-history-past-the-team-limit-in-an-empty-window"],
+)
+@pytest.mark.asyncio
+async def test_a_chained_turn_reserves_its_cached_history_only_on_a_team_model_limit_that_counts_cached_tokens(
+    team_tpm_limit: int, team_model_reserved: int
+) -> None:
+    handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(DualCache()))
+    api_key: Final = hash_token(f"sk-ws-cached-team-{team_tpm_limit}")
+    admitted: Final = await _admit_responses_websocket_turns(
+        handler,
+        api_key,
+        tpm_limit=100_000,
+        history=ResponsesWsTurnHistory(uncached_tokens=25, tokens_with_cached=14_371),
+        team_id="t",
+        team_metadata={
+            "model_tpm_limit": {"gpt-4o": team_tpm_limit},
+            "model_tpm_limit_counts_cached_tokens": {"gpt-4o": True},
+        },
+    )(_FIVE_HUNDRED_TOKEN_TURN)
+    reserved: Final = (_tokens(handler, "api_key", api_key), _tokens(handler, "model_per_team", "t:gpt-4o"))
+
+    await handler.async_log_failure_event(
+        kwargs=_responses_websocket_turn_kwargs(api_key, admitted),
+        response_obj=None,
+        start_time=datetime.now(),
+        end_time=datetime.now(),
+    )
+
+    assert (reserved, (_tokens(handler, "api_key", api_key), _tokens(handler, "model_per_team", "t:gpt-4o"))) == (
+        (500 + 25, team_model_reserved),
+        (0, 0),
+    )
 
 
 _PTU_SHARE_TURN: Final[Mapping[str, object]] = {"input": "x" * 8000, "max_output_tokens": 2000}
@@ -2491,7 +2533,12 @@ async def test_a_failed_responses_websocket_turn_gives_each_window_back_what_it_
     handler: Final = _ptu_share_handler()
     api_key: Final = hash_token("sk-ptu-ws-failed")
     admitted: Final = await _admit_responses_websocket_turns(
-        handler, api_key, tpm_limit=5000, context_tokens=1500, team_id="t", model="test-model"
+        handler,
+        api_key,
+        tpm_limit=5000,
+        history=ResponsesWsTurnHistory(uncached_tokens=1500, tokens_with_cached=1500),
+        team_id="t",
+        model="test-model",
     )(_PTU_SHARE_TURN)
     reserved: Final = (_tokens(handler, "api_key", api_key), _ptu_tokens(handler))
 

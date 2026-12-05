@@ -4,7 +4,7 @@ use futures_util::future::BoxFuture;
 use litellm_callbacks::{CallFacts, Callback, ErasedCallback, FieldValues, HookInput};
 use litellm_callbacks_model_capacity::{
     CapacityError, Facts, Frame, HostTransport, JsonHost, KeyFacts, KeyInputs, ModelCapacity,
-    SharedStash, StoreLimiter, UsageTokens,
+    SharedStash, SocketTurn, StoreLimiter, UsageTokens,
 };
 use litellm_callbacks_parallel_request_limiter::{Engine, Settings};
 use litellm_callbacks_python::RustCallback;
@@ -225,7 +225,7 @@ impl PyModelCapacity {
         })
     }
 
-    #[pyo3(signature = (connection, key, model, turn, call_type, facts, request = None))]
+    #[pyo3(signature = (connection, key, model, turn, history_tokens, call_type, facts, request = None))]
     #[allow(clippy::too_many_arguments)]
     fn reserve_turn<'py>(
         &self,
@@ -234,6 +234,7 @@ impl PyModelCapacity {
         key: &Bound<'py, PyAny>,
         model: String,
         turn: String,
+        history_tokens: i64,
         call_type: Option<String>,
         facts: &Bound<'py, PyAny>,
         request: Option<PyRef<'py, PyRequestRedis>>,
@@ -250,7 +251,10 @@ impl PyModelCapacity {
                     &connection,
                     &key,
                     &model,
-                    &turn,
+                    SocketTurn {
+                        id: &turn,
+                        history_tokens,
+                    },
                     call_type.as_deref(),
                     redis.as_ref(),
                     &facts,

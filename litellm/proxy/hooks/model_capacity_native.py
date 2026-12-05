@@ -85,7 +85,7 @@ from litellm.proxy.utils import InternalUsageCache
 from litellm.redis.stores.rate_limits import RATE_LIMITS_TARGET, RateLimitStore
 from litellm.types.integrations.custom_logger_v2 import KeyIdentity
 from litellm.types.integrations.custom_logger_v2 import Outcome as AttemptOutcome
-from litellm.types.responses.streaming_websocket import ResponsesWsTurnTokenReservation
+from litellm.types.responses.streaming_websocket import ResponsesWsTurnHistory, ResponsesWsTurnTokenReservation
 from litellm.types.utils import CallTypes, PriorityReservationSettings, Usage
 
 if TYPE_CHECKING:
@@ -879,7 +879,7 @@ class NativeDynamicRateLimiter(RustLogger):
         user_api_key_dict: UserAPIKeyAuth,
         requested_model: str | None,
         turn: Mapping[str, object],
-        context_tokens: int,
+        history: ResponsesWsTurnHistory,
     ) -> ResponsesWsTurnTokenReservation | None:
         connection_stash: Final = get_request_stash()
         if requested_model is None or connection_stash is None:
@@ -897,6 +897,7 @@ class NativeDynamicRateLimiter(RustLogger):
                 key_inputs(user_api_key_dict),
                 requested_model,
                 reservation_id,
+                history.uncached_tokens,
                 CallTypes.aresponses.value,
                 self.delegate.facts(requested_model),
                 request=pre_call_request(),

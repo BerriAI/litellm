@@ -13,6 +13,12 @@ ResponsesWsQuotaRefund: TypeAlias = Callable[[], Awaitable[None]]
 
 
 @dataclass(frozen=True, slots=True)
+class ResponsesWsTurnHistory:
+    uncached_tokens: int = 0
+    tokens_with_cached: int = 0
+
+
+@dataclass(frozen=True, slots=True)
 class ResponsesWsTurnTokenReservation:
     metadata: Mapping[str, object]
     refund: ResponsesWsQuotaRefund
@@ -25,7 +31,7 @@ class ResponsesWsTurnTokenReserver(Protocol):
         user_api_key_dict: UserAPIKeyAuth,
         requested_model: str | None,
         turn: Mapping[str, object],
-        context_tokens: int,
+        history: ResponsesWsTurnHistory,
     ) -> ResponsesWsTurnTokenReservation | None: ...
 
 

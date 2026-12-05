@@ -119,7 +119,7 @@ from litellm.responses.litellm_completion_transformation.compaction_items import
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType
 from litellm.types.proxy.auth.customer_hierarchy import CustomerScopeAuth
-from litellm.types.responses.streaming_websocket import ResponsesWsTurnTokenReservation
+from litellm.types.responses.streaming_websocket import ResponsesWsTurnHistory, ResponsesWsTurnTokenReservation
 from litellm.types.utils import (
     CallTypes,
     Usage,
@@ -1357,7 +1357,7 @@ class ParallelRequestLimiterHook(CustomLogger):
         user_api_key_dict: UserAPIKeyAuth,
         requested_model: str | None,
         turn: Mapping[str, object],
-        context_tokens: int,
+        history: ResponsesWsTurnHistory,
     ) -> ResponsesWsTurnTokenReservation | None:
         connection_stash: Final = get_request_stash()
         if not self.tpm_reservation_enabled or connection_stash is None:
@@ -1394,7 +1394,8 @@ class ParallelRequestLimiterHook(CustomLogger):
                     "kind": "reserve_socket_turn",
                     "input_tokens": estimate.input_tokens,
                     "output_tokens": estimate.output_tokens,
-                    "history_tokens": context_tokens,
+                    "history_tokens": history.uncached_tokens,
+                    "history_tokens_with_cached": history.tokens_with_cached,
                 },
             )
             response: Final = _native_reply(reserved.reply)

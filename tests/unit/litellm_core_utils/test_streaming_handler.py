@@ -11814,7 +11814,7 @@ async def test_a_socket_waits_for_its_token_limiters_logging_of_a_stream_it_cons
             await slow_logger_may_finish.wait()
 
     class _TokenLimiter(CustomLogger):
-        async def reserve_token_limits_for_turn(self, user_api_key_dict, requested_model, turn, context_tokens):
+        async def reserve_token_limits_for_turn(self, user_api_key_dict, requested_model, turn, history):
             return None
 
         async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):

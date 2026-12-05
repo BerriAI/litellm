@@ -13,7 +13,8 @@ use serde_json::{Value, json};
 
 use crate::{
     capacity::{
-        Engine, Frame, PreCall, Request, SaturationFallback, Settled, Settlement, TurnCharge,
+        Engine, Frame, PreCall, Request, SaturationFallback, Settled, Settlement, SocketTurn,
+        TurnCharge,
     },
     error::CapacityError,
     host::{CapacityHost, CounterStore, Facts},
@@ -515,14 +516,15 @@ impl ModelCapacity {
             .await
     }
 
-    /// Hold a socket turn's estimated tokens on the model's shares the way an HTTP call holds them, under `turn`.
+    /// Hold a socket turn's estimated tokens and its history on the model's shares the way an HTTP call holds them,
+    /// under `turn`.
     #[allow(clippy::too_many_arguments)]
     pub async fn reserve_turn(
         &self,
         connection: &SharedStash,
         key: &KeyFacts,
         model: &str,
-        turn: &str,
+        turn: SocketTurn<'_>,
         call_type: Option<&str>,
         redis: Option<&RequestRedis>,
         facts: &Facts,

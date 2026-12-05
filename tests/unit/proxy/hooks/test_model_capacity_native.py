@@ -68,6 +68,7 @@ from litellm.responses.streaming_iterator import ResponsesWsTokenLimits, with_to
 from litellm.rust_bridge._rust import rust_log_lines_delivered
 from litellm.rust_bridge.host import redis_events
 from litellm.types.integrations.custom_logger_v2 import Outcome as AttemptOutcome
+from litellm.types.responses.streaming_websocket import ResponsesWsTurnHistory
 from litellm.types.utils import (
     ModelLimitBorrowingConfig,
     ModelResponse,
@@ -1216,8 +1217,13 @@ async def test_an_unverifiable_frame_check_is_a_service_unavailable(monkeypatch:
     assert native[0][1][0] == "ServiceUnavailableError", native[0]
 
 
+@pytest.mark.parametrize(
+    "input_words, history",
+    [(80, ResponsesWsTurnHistory()), (10, ResponsesWsTurnHistory(uncached_tokens=60, tokens_with_cached=600))],
+    ids=["turns-that-pass-the-share-on-their-own", "continued-turns-whose-histories-pass-the-share"],
+)
 async def test_concurrent_socket_turns_hold_their_tokens_on_the_team_share_until_each_turn_settles(
-    monkeypatch: pytest.MonkeyPatch, isolated: Clock
+    monkeypatch: pytest.MonkeyPatch, isolated: Clock, input_words: int, history: ResponsesWsTurnHistory
 ):
     _borrowing(monkeypatch, 0.0)
     router: Final = _router(("sock", 1000, None))
@@ -1226,13 +1232,13 @@ async def test_concurrent_socket_turns_hold_their_tokens_on_the_team_share_until
     monkeypatch.setattr(litellm, "callbacks", [side.logger])
     team: Final = _key("team", team_id="team-h", team_metadata={"model_tpm_limit": {"sock": 150}})
     connection: Final = Request(team, "sock", "conn-h", call_type="aresponses_websocket")
-    turn: Final = MappingProxyType({"input": "word " * 80, "max_output_tokens": 20})
+    turn: Final = MappingProxyType({"input": "word " * input_words, "max_output_tokens": 20})
     team_share_tokens: Final = RateLimitScope("model_per_team_saturated", "team-h:sock").counter("tokens")
     logged_usage: Final = (10, 20)
 
     async def socket() -> tuple[int, object, object, bool]:
         get_or_create_request_stash().owner_litellm_call_id = connection.call_id
-        admit: Final = with_token_limit_checks(None, ResponsesWsTokenLimits((side.logger,), team, "sock"), 0)
+        admit: Final = with_token_limit_checks(None, ResponsesWsTokenLimits((side.logger,), team, "sock"), history)
         assert admit is not None
         with collect_socket_logging():
             concurrent: Final = await asyncio.gather(admit(turn), admit(turn), return_exceptions=True)

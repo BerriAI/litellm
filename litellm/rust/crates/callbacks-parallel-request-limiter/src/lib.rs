@@ -56,8 +56,8 @@ pub use ptu::{Ceiling, Usage, settlement_tokens};
 pub use refusal::{
     BATCH_RATE_LIMITED, PTU_SHARE_EXCEEDED, PYTHON_ERROR, RATE_LIMITED, UNVERIFIABLE,
 };
-pub use scoped::{Action, Outcome, Scoped, ScopedInputs};
+pub use scoped::{Action, Outcome, Scoped, ScopedInputs, Selected};
 pub use settings::TokenRateLimitType;
-pub use socket_turn::{ReservedTurn, TurnTokens};
+pub use socket_turn::{ReservedTurn, TurnTokens, frame_with_history};
 pub use state::{IoReservation, LimiterState, RateLimitedModel, Stash};
 pub use status::{Backend, Code, LimitKind, Response, Status, WindowIdentity, header_map};

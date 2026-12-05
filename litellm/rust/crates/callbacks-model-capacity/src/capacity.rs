@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use litellm_callbacks_parallel_request_limiter::Ctx;
+use litellm_callbacks_parallel_request_limiter::{Ctx, frame_with_history};
 use litellm_python_compat::{json::loaded_str, number, truthy::json_truthy, unicode::is_latin1};
 use litellm_redis_store::RequestRedis;
 use serde_json::Value;
@@ -46,6 +46,14 @@ pub enum Frame {
     Unverifiable(CapacityError),
 }
 
+/// A socket turn that holds tokens until it is refunded: the id its refund is filed under and the uncached tokens
+/// of the history it continues, which settlement charges as input.
+#[derive(Clone, Copy, Debug)]
+pub struct SocketTurn<'a> {
+    pub id: &'a str,
+    pub history_tokens: i64,
+}
+
 const UNCOUNTABLE_GROUP: &str = "failed to extract field PyIncrement.counter";
 const UNLICENSED_PRIORITY: &str = "PREMIUM FEATURE: Reserving tpm/rpm by priority is a premium feature. Please add a 'LITELLM_LICENSE' to your .env to enable this.\nGet a license: https://docs.litellm.ai/docs/enterprise.";
 
@@ -81,9 +89,9 @@ fn socket_turn_tpm_windows(descriptors: &[Descriptor]) -> Vec<Descriptor> {
         .collect()
 }
 
-/// What a socket turn adds to each of its token windows: the tokens a borrower holds on its own share or ceiling,
-/// nothing on the windows it is only checked against.
-fn turn_increments(windows: &[Descriptor], held: &[HeldShare]) -> Vec<Increment> {
+/// What a socket turn adds to each of its token windows: the tokens a borrower holds on its own share or ceiling plus
+/// as much of the history as still fits under that window's limit, nothing on the windows it is only checked against.
+fn turn_increments(windows: &[Descriptor], held: &[HeldShare], history: i64) -> Vec<Increment> {
     windows
         .iter()
         .map(|window| Increment {
@@ -95,7 +103,9 @@ fn turn_increments(windows: &[Descriptor], held: &[HeldShare]) -> Vec<Increment>
                         .descriptors()
                         .any(|held| held.key == window.key && held.value == window.value)
                 })
-                .map_or(0, |share| share.reservation),
+                .map_or(0, |share| {
+                    frame_with_history(share.reservation, history, window.tokens_per_unit())
+                }),
         })
         .collect()
 }
@@ -1157,13 +1167,13 @@ impl Engine {
     }
 
     /// Check a socket turn against the shares it would draw on. With `turn` the turn also holds its estimated tokens
-    /// on the shares an HTTP call would hold them on, until `refund_turn` gives them back.
+    /// and its history on the shares an HTTP call would hold them on, until `refund_turn` gives them back.
     pub async fn enforce_frame(
         &self,
         request: &Request<'_>,
         model: &str,
         connection: Option<&SharedStash>,
-        turn: Option<&str>,
+        turn: Option<SocketTurn<'_>>,
     ) -> Result<Frame, CapacityError> {
         let Some(group) = request.facts.group()? else {
             return Ok(Frame::Allow);
@@ -1222,7 +1232,11 @@ impl Engine {
                     )
                     .await?;
                 let held = held_shares(&borrowing, saturated, reservation);
-                Some((stash, turn, turn_increments(&windows, &held)))
+                Some((
+                    stash,
+                    turn.id,
+                    turn_increments(&windows, &held, turn.history_tokens),
+                ))
             }
             _ => None,
         };
@@ -2319,6 +2333,7 @@ mod tests {
 
     async fn reserve_and_refund_a_turn_twice(
         estimate: Option<i64>,
+        history_tokens: i64,
         atomic: LimiterResponse,
     ) -> TurnOutcome {
         let limiter = Arc::new(FakeLimiter::new(Ok(None), None, atomic));
@@ -2350,7 +2365,15 @@ mod tests {
             facts: &facts,
         };
         let frame = match engine
-            .enforce_frame(&request, "m", Some(&connection), Some("turn"))
+            .enforce_frame(
+                &request,
+                "m",
+                Some(&connection),
+                Some(SocketTurn {
+                    id: "turn",
+                    history_tokens,
+                }),
+            )
             .await
         {
             Ok(Frame::Allow) => "allowed",
@@ -2382,10 +2405,21 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case::a_first_turn_holds_its_estimate(0, 120)]
+    #[case::a_continued_turn_adds_its_history(50, 170)]
+    #[case::history_past_the_ceiling_is_capped_at_it(500, 200)]
     #[tokio::test]
-    async fn a_socket_turn_holds_its_estimate_on_the_borrow_ceiling_until_one_refund_gives_it_back() {
-        let outcome =
-            reserve_and_refund_a_turn_twice(Some(120), limiter_response("OK", Vec::new())).await;
+    async fn a_socket_turn_holds_its_estimate_and_history_on_the_borrow_ceiling_until_one_refund_gives_it_back(
+        #[case] history_tokens: i64,
+        #[case] held: i64,
+    ) {
+        let outcome = reserve_and_refund_a_turn_twice(
+            Some(120),
+            history_tokens,
+            limiter_response("OK", Vec::new()),
+        )
+        .await;
         assert_eq!(outcome.frame, "reserved");
         assert_eq!(
             outcome.checked,
@@ -2393,7 +2427,7 @@ mod tests {
                 vec![key_ceiling()],
                 vec![Increment {
                     requests: 0,
-                    tokens: 120,
+                    tokens: held,
                 }],
             )]
         );
@@ -2401,7 +2435,7 @@ mod tests {
             outcome.refunds,
             vec![vec![ReservationOp::Increment {
                 counter: key_ceiling().counter(CounterKind::Tokens),
-                amount: -120,
+                amount: -held,
                 ttl: Some(60),
             }]]
         );
@@ -2423,7 +2457,7 @@ mod tests {
             "tokens",
         );
         let outcome =
-            reserve_and_refund_a_turn_twice(estimate, limiter_response(code, vec![over])).await;
+            reserve_and_refund_a_turn_twice(estimate, 0, limiter_response(code, vec![over])).await;
         assert_eq!(outcome.frame, frame);
         assert_eq!(outcome.refunds, Vec::<Vec<ReservationOp>>::new());
     }

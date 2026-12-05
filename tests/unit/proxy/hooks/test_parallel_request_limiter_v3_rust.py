@@ -93,6 +93,7 @@ from litellm.responses.streaming_iterator import (
 )
 from litellm.responses.utils import ResponseAPILoggingUtils
 from litellm.types.extraction import ExtractionResponse
+from litellm.types.responses.streaming_websocket import ResponsesWsTurnHistory
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.mcp import MCPPreCallRequestObject, MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
@@ -3383,7 +3384,9 @@ async def test_a_socket_on_a_key_with_an_output_estimate_admits_a_turn_while_the
         data={"model": "gpt-5.4", "litellm_call_id": "socket-open"},
         call_type=CallTypes.aresponses_websocket.value,
     )
-    admit: Final = with_token_limit_checks(None, ResponsesWsTokenLimits((handler,), key, "gpt-5.4"), context_tokens=0)
+    admit: Final = with_token_limit_checks(
+        None, ResponsesWsTokenLimits((handler,), key, "gpt-5.4"), ResponsesWsTurnHistory()
+    )
     assert admit is not None
     hundred_token_turn: Final = {"input": "x" * 400}
 
@@ -6857,7 +6860,7 @@ async def test_fail_closed_socket_turn_reservation_refuses_with_503_when_redis_c
 
     with pytest.raises(ServiceUnavailableError) as exc:
         await _handler_with_unreachable_redis(fail_closed=True).reserve_token_limits_for_turn(
-            user_api_key_dict=auth, requested_model="gpt-5.4", turn={"input": "hi"}, context_tokens=0
+            user_api_key_dict=auth, requested_model="gpt-5.4", turn={"input": "hi"}, history=ResponsesWsTurnHistory()
         )
     assert exc.value.status_code == 503
     assert "fail_closed_rate_limit_enforcement" in str(exc.value)

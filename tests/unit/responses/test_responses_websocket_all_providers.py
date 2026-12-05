@@ -51,6 +51,7 @@ from litellm.llms.xai.responses.transformation import XAIResponsesAPIConfig
 from litellm.redis.stores.connection import RedisStores, connect
 from litellm.redis.stores.router_usage import CounterIncrement, RouterUsageStore, UsageCounter
 from litellm.router_python_host import PythonHost
+from litellm.types.responses.streaming_websocket import ResponsesWsTurnHistory
 from litellm.types.utils import GenericStreamingChunk
 
 if TYPE_CHECKING:
@@ -2155,7 +2156,11 @@ class _TurnTokenReservations:
         return None
 
     async def reserve_token_limits_for_turn(
-        self, user_api_key_dict: object, requested_model: str | None, turn: Mapping[str, object], context_tokens: int
+        self,
+        user_api_key_dict: object,
+        requested_model: str | None,
+        turn: Mapping[str, object],
+        history: ResponsesWsTurnHistory,
     ) -> object:
         from litellm.litellm_core_utils.internal_call_metadata import SOCKET_TURN_TPM_RESERVATION_ID_KEY
         from litellm.types.responses.streaming_websocket import ResponsesWsTurnTokenReservation
@@ -2565,6 +2570,7 @@ _FIVE_HUNDRED_TOKEN_FRAME: Final = {"type": "response.create", "input": "x" * 16
 _THREE_HUNDRED_TOKEN_FRAME: Final = {"type": "response.create", "input": "x" * 800, "max_output_tokens": 100}
 _SERVED_TURN_USAGE: Final = (300, 200)
 _TPM_KEY: Final = "hashed-tpm-limited-key"
+_TPM_TEAM: Final = "tpm-limited-team"
 
 
 class _ClientChainingOnEachReply(_ClientSocket):
@@ -2697,6 +2703,8 @@ async def _relay_on_a_tpm_limited_key(
     first_message: str,
     tpm_limit: int,
     served_turn: Callable[[], str] = partial(_turn_completed, *_SERVED_TURN_USAGE),
+    team_metadata: dict[str, object] | None = None,
+    held_window: tuple[str, str] = ("api_key", _TPM_KEY),
 ) -> tuple[int, float]:
     import litellm
     from litellm.caching.dual_cache import DualCache
@@ -2715,11 +2723,19 @@ async def _relay_on_a_tpm_limited_key(
 
     with collect_socket_logging() as socket_logging:
         turns_sent: Final = await relay(
-            websocket, first_message, UserAPIKeyAuth(api_key=_TPM_KEY, tpm_limit=tpm_limit), served_turn
+            websocket,
+            first_message,
+            UserAPIKeyAuth(
+                api_key=_TPM_KEY,
+                tpm_limit=tpm_limit,
+                team_id=None if team_metadata is None else _TPM_TEAM,
+                team_metadata=team_metadata,
+            ),
+            served_turn,
         )
         _ = await socket_logging.finished()
 
-    held: Final = limiter.rate_limits.local((RateLimitScope("api_key", _TPM_KEY).counter("tokens"),))[0]
+    held: Final = limiter.rate_limits.local((RateLimitScope(*held_window).counter("tokens"),))[0]
     return turns_sent, float(held or 0)
 
 
@@ -3750,6 +3766,39 @@ class TestWebSocketTurnAdmission:
             [(429, "rate_limit_exceeded")] if refused else []
         )
         assert relayed == outcome
+
+    @pytest.mark.asyncio
+    @_RELAYS
+    @pytest.mark.parametrize(
+        "counts_cached_tokens, team_model_held",
+        [(True, 500 + 500 + (1500 + 100)), (False, 500 + 500 + (1500 - 1400 + 100))],
+        ids=["team-counts-cached-tokens", "team-leaves-cached-tokens-out"],
+    )
+    async def test_a_chained_turn_reserves_the_history_the_team_model_limit_charges_for(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        relay: _Relay,
+        counts_cached_tokens: bool,
+        team_model_held: int,
+    ) -> None:
+        websocket: Final = _ClientChainingOnEachReply(_chained_on_the_reply)
+
+        relayed: Final = await _relay_on_a_tpm_limited_key(
+            monkeypatch,
+            relay,
+            websocket,
+            json.dumps(_FIVE_HUNDRED_TOKEN_FRAME),
+            tpm_limit=100_000,
+            served_turn=partial(_turn_completed, 1500, 100, cached_tokens=1400),
+            team_metadata={
+                "model_tpm_limit": {"gpt-4o": 100_000},
+                "model_tpm_limit_counts_cached_tokens": {"gpt-4o": counts_cached_tokens},
+            },
+            held_window=("model_per_team", f"{_TPM_TEAM}:gpt-4o"),
+        )
+
+        assert _errors(websocket) == []
+        assert relayed == (2, team_model_held)
 
     @pytest.mark.asyncio
     @_RELAYS

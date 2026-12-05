@@ -15,6 +15,7 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     claim_request_stash_for_data,
 )
 from litellm.proxy.utils import InternalUsageCache, hash_token
+from litellm.types.responses.streaming_websocket import ResponsesWsTurnHistory
 from litellm.types.utils import CallTypes
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
@@ -57,7 +58,7 @@ async def test_a_responses_websocket_turns_logged_usage_refuses_another_workers_
             call_type=CallTypes.aresponses_websocket.value,
         )
         reservation: Final = await handler.reserve_token_limits_for_turn(
-            auth, _MODEL, {"input": "x" * 1600, "max_output_tokens": 100}, context_tokens=0
+            auth, _MODEL, {"input": "x" * 1600, "max_output_tokens": 100}, ResponsesWsTurnHistory()
         )
         assert reservation is not None
         await handler.async_log_success_event(

@@ -1,10 +1,12 @@
 //! What one Responses WebSocket turn reserves on each token window it checks. Every window takes
-//! the turn's own estimate plus as much of the conversation's uncached history as still fits under
-//! that window's limit, so a long conversation holds a whole window rather than being refused on
-//! every turn. The team PTU share weighs the estimate the way an HTTP call's reservation does and
-//! refuses a turn that can never fit it.
+//! the turn's own estimate plus as much of the conversation's history as still fits under that
+//! window's limit, so a long conversation holds a whole window rather than being refused on every
+//! turn. The history is what the window's settlement charges for the response the turn continues:
+//! its uncached tokens, or its cached input too on a team model limit that counts cached tokens.
+//! The team PTU share weighs the estimate the way an HTTP call's reservation does and refuses a
+//! turn that can never fit it.
 
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 use litellm_callbacks::Abort;
 use litellm_redis_store::{
@@ -21,13 +23,16 @@ use crate::{
     status::{Response, WindowIdentity},
 };
 
-/// A turn's estimated input and output tokens and the uncached tokens of the history it continues.
+/// A turn's estimated input and output tokens and the tokens of the history it continues, uncached
+/// and with its cached input.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct TurnTokens {
     pub input_tokens: i64,
     pub output_tokens: i64,
     #[serde(default)]
     pub history_tokens: i64,
+    #[serde(default)]
+    pub history_tokens_with_cached: i64,
 }
 
 /// The reservation's response and, once admitted, the guarded increments that give each window
@@ -38,10 +43,18 @@ pub struct ReservedTurn {
     pub refunds: Vec<Op>,
 }
 
+/// The turn's frame plus as much of its history as still fits under `limit` once the frame is
+/// counted, all of it without a limit.
+pub fn frame_with_history(frame: i64, history: i64, limit: Option<i64>) -> i64 {
+    let headroom = limit.map_or(i64::MAX, |limit| limit.saturating_sub(frame).max(0));
+    frame.saturating_add(history.max(0).min(headroom))
+}
+
 fn turn_amount(
     descriptor: &Descriptor,
     ceiling: Option<&Ceiling>,
     turn: TurnTokens,
+    cached_counting_scopes: &BTreeSet<(String, String)>,
 ) -> Result<i64, Box<Abort>> {
     let frame = match ceiling {
         Some(ceiling) if descriptor.key == PTU_TEAM => {
@@ -56,11 +69,17 @@ fn turn_amount(
         }
         _ => turn.input_tokens.saturating_add(turn.output_tokens).max(1),
     };
-    let headroom = descriptor
-        .limits()
-        .tokens_per_unit
-        .map_or(i64::MAX, |limit| limit.saturating_sub(frame).max(0));
-    Ok(frame.saturating_add(turn.history_tokens.max(0).min(headroom)))
+    let history =
+        if cached_counting_scopes.contains(&(descriptor.key.clone(), descriptor.value.clone())) {
+            turn.history_tokens_with_cached
+        } else {
+            turn.history_tokens
+        };
+    Ok(frame_with_history(
+        frame,
+        history,
+        descriptor.limits().tokens_per_unit,
+    ))
 }
 
 /// The tokens the turn reserves on each descriptor, or the PTU refusal of a turn too large for
@@ -69,10 +88,11 @@ pub fn turn_amounts(
     descriptors: &[Descriptor],
     ceiling: Option<&Ceiling>,
     turn: TurnTokens,
+    cached_counting_scopes: &BTreeSet<(String, String)>,
 ) -> Result<Vec<i64>, Box<Abort>> {
     descriptors
         .iter()
-        .map(|descriptor| turn_amount(descriptor, ceiling, turn))
+        .map(|descriptor| turn_amount(descriptor, ceiling, turn, cached_counting_scopes))
         .collect()
 }
 
@@ -150,7 +170,12 @@ mod tests {
             input_tokens,
             output_tokens,
             history_tokens,
+            history_tokens_with_cached: history_tokens,
         }
+    }
+
+    fn no_cached_counting_scopes() -> BTreeSet<(String, String)> {
+        BTreeSet::new()
     }
 
     fn key_window(limit: i64) -> Vec<Descriptor> {
@@ -179,7 +204,12 @@ mod tests {
         #[case] reserved: Vec<i64>,
     ) {
         assert_eq!(
-            turn_amounts(&descriptors, Some(&ceiling()), turn),
+            turn_amounts(
+                &descriptors,
+                Some(&ceiling()),
+                turn,
+                &no_cached_counting_scopes()
+            ),
             Ok(reserved)
         );
     }
@@ -191,15 +221,57 @@ mod tests {
             {"key": "model_per_team_ptu", "value": "t:gpt", "rate_limit": {"tokens_per_unit": 15_000}},
         ]));
         assert_eq!(
-            turn_amounts(&windows, Some(&ceiling()), turn(200, 100, 3000)),
+            turn_amounts(
+                &windows,
+                Some(&ceiling()),
+                turn(200, 100, 3000),
+                &no_cached_counting_scopes()
+            ),
             Ok(vec![1000, 3600])
+        );
+    }
+
+    fn key_and_cached_counting_team_windows(team_limit: i64) -> Vec<Descriptor> {
+        descriptors(json!([
+            {"key": "api_key", "value": "k", "rate_limit": {"tokens_per_unit": 100_000}},
+            {"key": "model_per_team", "value": "t:gpt", "rate_limit": {"tokens_per_unit": team_limit}},
+        ]))
+    }
+
+    #[rstest]
+    #[case::the_team_window_reserves_the_cached_history(100_000, vec![500 + 25, 500 + 14_371])]
+    #[case::cached_history_past_the_team_limit_is_capped(5000, vec![500 + 25, 5000])]
+    fn only_a_window_that_counts_cached_tokens_reserves_the_cached_history(
+        #[case] team_limit: i64,
+        #[case] reserved: Vec<i64>,
+    ) {
+        let counting_cached = BTreeSet::from([("model_per_team".to_owned(), "t:gpt".to_owned())]);
+        let continued = TurnTokens {
+            input_tokens: 400,
+            output_tokens: 100,
+            history_tokens: 25,
+            history_tokens_with_cached: 14_371,
+        };
+        assert_eq!(
+            turn_amounts(
+                &key_and_cached_counting_team_windows(team_limit),
+                None,
+                continued,
+                &counting_cached
+            ),
+            Ok(reserved)
         );
     }
 
     #[rstest]
     fn a_turn_too_large_for_the_ptu_share_can_never_be_admitted() {
-        let refused =
-            turn_amounts(&ptu_window(), Some(&ceiling()), turn(2000, 4000, 0)).unwrap_err();
+        let refused = turn_amounts(
+            &ptu_window(),
+            Some(&ceiling()),
+            turn(2000, 4000, 0),
+            &no_cached_counting_scopes(),
+        )
+        .unwrap_err();
         let error = refused.error.as_ref().unwrap();
         assert_eq!(
             (

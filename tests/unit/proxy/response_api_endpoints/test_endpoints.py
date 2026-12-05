@@ -4778,6 +4778,7 @@ class TestResponsesWSFirstFrameModelAuth:
         from litellm.proxy.utils import InternalUsageCache
         from litellm.redis.stores.rate_limits import RateLimitScope
         from litellm.responses.streaming_iterator import ResponsesWsTokenLimits, with_token_limit_checks
+        from litellm.types.responses.streaming_websocket import ResponsesWsTurnHistory
 
         limiter_cache: Final = DualCache()
         limiter: Final = RustParallelRequestLimiter(internal_usage_cache=InternalUsageCache(limiter_cache))
@@ -4789,7 +4790,7 @@ class TestResponsesWSFirstFrameModelAuth:
             metadata={"default_estimated_output_tokens": 30},
         )
         admit_turn: Final = with_token_limit_checks(
-            None, ResponsesWsTokenLimits((limiter,), key, "gpt-4o-mini"), context_tokens=0
+            None, ResponsesWsTokenLimits((limiter,), key, "gpt-4o-mini"), ResponsesWsTurnHistory()
         )
         assert admit_turn is not None
 

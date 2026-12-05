@@ -2653,6 +2653,7 @@ class ModelCapacity:
         key: Mapping[str, object],
         model: str,
         turn: str,
+        history_tokens: int,
         call_type: str | None,
         facts: Mapping[str, object],
         request: RequestRedis | None = None,
