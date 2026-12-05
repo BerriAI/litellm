@@ -55,9 +55,9 @@ class NvidiaNimConfig(OpenAIGPTConfig, MapsAllowedOpenAIParams):
             "google/gemma-2-9b-it",
             "gemma-2-9b-it",
         ]:
-            return ["stream", "temperature", "top_p", "max_tokens", "stop", "seed"]
+            params = ["stream", "temperature", "top_p", "max_tokens", "stop", "seed"]
         elif model == "nvidia/nemotron-4-340b-instruct":
-            return [
+            params = [
                 "stream",
                 "temperature",
                 "top_p",
@@ -65,12 +65,12 @@ class NvidiaNimConfig(OpenAIGPTConfig, MapsAllowedOpenAIParams):
                 "max_completion_tokens",
             ]
         elif model == "nvidia/nemotron-4-340b-reward":
-            return [
+            params = [
                 "stream",
             ]
         elif model in ["google/codegemma-1.1-7b"]:
             # most params - but no 'seed' :(
-            return [
+            params = [
                 "stream",
                 "temperature",
                 "top_p",
@@ -103,7 +103,7 @@ class NvidiaNimConfig(OpenAIGPTConfig, MapsAllowedOpenAIParams):
             # "meta/llama3-8b-instruct",
             # "meta/llama2-70b",
             # "meta/codellama-70b",
-            return [
+            params = [
                 "stream",
                 "temperature",
                 "top_p",
@@ -119,6 +119,7 @@ class NvidiaNimConfig(OpenAIGPTConfig, MapsAllowedOpenAIParams):
                 "response_format",
                 *(("logprobs", "top_logprobs") if _serves_logprobs(model) else ()),
             ]
+        return [*params, "max_retries"]
 
     def map_openai_params(
         self,
