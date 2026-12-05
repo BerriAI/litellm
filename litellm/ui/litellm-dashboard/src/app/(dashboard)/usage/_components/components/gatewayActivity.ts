@@ -16,6 +16,7 @@ export interface GatewayActivity {
   by_date: { date: string; successful_requests: number; failed_requests: number }[];
   by_route: { category: string; route: string; successful_requests: number; failed_requests: number }[];
   by_status_code?: { status_code: number; failed_requests: number }[];
+  has_prior_activity?: boolean | null;
 }
 
 /** A fetched result carrying the range key it was fetched for. */
