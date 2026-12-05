@@ -2227,6 +2227,8 @@ async def _custom_auth(
         if isinstance(response, str):
             return response
         if not isinstance(response, UserAPIKeyAuth):
+            if hasattr(request.state, "agentcore_caller_token"):
+                del request.state.agentcore_caller_token  # rebind-ok: clear the declined credential
             return None
         return _custom_auth_token_for_this_request(response)
     if user_custom_auth is None:
