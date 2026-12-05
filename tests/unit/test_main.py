@@ -10197,6 +10197,31 @@ def test_thinking_false_sends_no_thinking_when_a_mapped_model_does_not_think_by_
     ) == _openai_compatible_body_sent(respx_mock, always_thinks)
 
 
+def test_thinking_false_turns_off_default_thinking_on_a_router_deployment_known_only_by_its_base_model(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter
+) -> None:
+    route: Final = respx_mock.post("https://gateway.example.test/v1/chat/completions").mock(
+        return_value=_mocked_openai_chat_response("an-alias-only-the-proxy-knows")
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "chained-opus",
+                "litellm_params": {
+                    "model": "litellm_proxy/an-alias-only-the-proxy-knows",
+                    "api_base": "https://gateway.example.test/v1",
+                    "api_key": "fake-key",
+                },
+                "model_info": {"base_model": thinking_rows[0]},
+            }
+        ]
+    )
+
+    router.completion(model="chained-opus", messages=[{"role": "user", "content": "hello"}], thinking=False)
+
+    assert json.loads(route.calls.last.request.content)["thinking"] == {"type": "disabled"}
+
+
 def test_thinking_false_sends_no_thinking_to_a_model_that_always_thinks(
     thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter
 ) -> None:
