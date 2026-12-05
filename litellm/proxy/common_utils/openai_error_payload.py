@@ -50,7 +50,7 @@ _OPENAI_ERROR_TYPE_SHAPE: Final = re.compile(r"[a-z][a-z0-9_]*")
 
 _HTTP_FIELD_NAME: Final = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 
-_HTTP_FIELD_VALUE: Final = re.compile(r"(?:[\x21-\x7e\x80-\xff](?:[\t\x20-\x7e\x80-\xff]*[\x21-\x7e\x80-\xff])?)?")
+_HTTP_FIELD_VALUE: Final = re.compile(r"[\t\x20-\x7e\x80-\xff]*")
 
 _UNRELAYABLE_HEADER_NAMES: Final = UNSAFE_PROXY_RESPONSE_HEADERS | CREDENTIAL_HEADER_NAMES
 
@@ -290,6 +290,10 @@ def _proxy_exception(exc: Exception, message: str, answered_status: int, error_t
     )
 
 
+class ProxyHeadersHTTPException(HTTPException):
+    pass
+
+
 def relayable_raised_headers(exc: Exception) -> dict[str, str]:  # mutable-ok: ProxyException.headers
     if not isinstance(exc, HTTPException) or not exc.headers:
         return {}
@@ -305,7 +309,7 @@ def relayable_headers(headers: Mapping[str, object]) -> dict[str, str]:  # mutab
 
 
 def sendable_headers(headers: Mapping[str, object]) -> dict[str, str]:  # mutable-ok: ProxyException.headers
-    stringified: Final = ((name, str(value)) for name, value in headers.items())
+    stringified: Final = ((name, str(value).strip(" \t")) for name, value in headers.items())
     return {name: value for name, value in stringified if _is_sendable_header(name, value)}
 
 

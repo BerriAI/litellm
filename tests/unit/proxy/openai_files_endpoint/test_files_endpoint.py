@@ -729,6 +729,47 @@ def test_create_file_tells_the_caller_not_to_resend_only_an_upload_the_provider_
     assert response.json()["error"]["message"] == getattr(error, "message", str(error)) + notice
 
 
+@pytest.mark.parametrize(
+    ("method", "route"),
+    [
+        ("GET", "/v1/files/file-abc123"),
+        ("GET", "/v1/files/file-abc123/content"),
+        ("DELETE", "/v1/files/file-abc123"),
+        ("GET", "/v1/files"),
+    ],
+    ids=["lookup", "download", "delete", "list"],
+)
+def test_a_guardrails_retry_after_reaches_the_caller_of_every_file_route(
+    monkeypatch: pytest.MonkeyPatch, llm_router: Router, method: str, route: str
+):
+    import litellm.proxy.proxy_server as ps
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", llm_router)
+    proxy_logging: Final = setup_proxy_logging_object(monkeypatch, llm_router)
+    monkeypatch.setattr(
+        proxy_logging,
+        "pre_call_hook",
+        AsyncMock(
+            side_effect=HTTPException(
+                status_code=429, detail="busy", headers={"Retry-After": "3", "Authorization": "Bearer guardrail-secret"}
+            )
+        ),
+    )
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        ps.user_api_key_auth,
+        lambda: UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test-user"),
+    )
+
+    response: Final = client.request(method, route, headers={"Authorization": "Bearer test-key"})
+
+    assert response.status_code == 429, response.text
+    assert response.headers.get("retry-after") == "3"
+    assert "authorization" not in response.headers
+
+
 def test_a_guardrails_retry_after_reaches_the_uploader(monkeypatch: pytest.MonkeyPatch, llm_router: Router):
     import litellm.proxy.proxy_server as ps
 

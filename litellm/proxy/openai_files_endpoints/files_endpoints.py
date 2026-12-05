@@ -1376,6 +1376,7 @@ async def get_file_content(
                 message=getattr(e, "message", str(e.detail)),
                 type=openai_error_type(e, error_status_code(e, status.HTTP_400_BAD_REQUEST)),
                 param=openai_error_param(e),
+                headers=relayable_raised_headers(e),
                 code=error_status_code(e, status.HTTP_400_BAD_REQUEST),
             )
         else:
@@ -1574,6 +1575,7 @@ async def get_file(
                 message=getattr(e, "message", str(e.detail)),
                 type=openai_error_type(e, error_status_code(e, status.HTTP_400_BAD_REQUEST)),
                 param=openai_error_param(e),
+                headers=relayable_raised_headers(e),
                 code=error_status_code(e, status.HTTP_400_BAD_REQUEST),
             )
         else:
@@ -1794,6 +1796,7 @@ async def delete_file(
                 message=getattr(e, "message", str(e.detail)),
                 type=openai_error_type(e, error_status_code(e, status.HTTP_400_BAD_REQUEST)),
                 param=openai_error_param(e),
+                headers=relayable_raised_headers(e),
                 code=error_status_code(e, status.HTTP_400_BAD_REQUEST),
             )
         else:
@@ -2229,6 +2232,7 @@ async def list_files(
                 message=getattr(e, "message", str(e.detail)),
                 type=openai_error_type(e, error_status_code(e, status.HTTP_400_BAD_REQUEST)),
                 param=openai_error_param(e),
+                headers=relayable_raised_headers(e),
                 code=error_status_code(e, status.HTTP_400_BAD_REQUEST),
             )
         else:

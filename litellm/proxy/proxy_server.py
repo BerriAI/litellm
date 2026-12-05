@@ -645,6 +645,7 @@ from litellm.proxy.common_utils.openai_endpoint_utils import (
 )
 from litellm.proxy.common_utils.openai_error_payload import (
     LITELLM_CALL_ID_HEADER,
+    ProxyHeadersHTTPException,
     attribute_of,
     error_status_code,
     headers_with_litellm_call_id,
@@ -2630,7 +2631,11 @@ async def aws_error_type_exception_handler(request: Request, exc: AwsErrorTypePr
 
 @app.exception_handler(StarletteHTTPException)
 async def otlp_http_exception_handler(connection: Request | WebSocket, exc: StarletteHTTPException) -> Response | None:
-    headers: Final = relayable_headers(exc.headers or {})
+    headers: Final = (
+        sendable_headers(exc.headers or {})
+        if isinstance(exc, ProxyHeadersHTTPException)
+        else relayable_headers(exc.headers or {})
+    )
     if isinstance(connection, WebSocket):
         return await _websocket_http_exception_response(connection, exc, headers)
     response: Final = tracing_endpoints.otlp_error_response(connection, exc.status_code, headers)
@@ -2638,7 +2643,7 @@ async def otlp_http_exception_handler(connection: Request | WebSocket, exc: Star
         _close_dangling_otel_server_span(connection, exc.status_code, exc=exc)
         return response
     if uses_anthropic_error_envelope(connection):
-        return anthropic_error_json_response(proxy_exception_from_http_exception(exc, {}), connection)
+        return anthropic_error_json_response(proxy_exception_from_http_exception(exc, headers), connection)
     return await http_exception_handler(connection, StarletteHTTPException(exc.status_code, exc.detail, headers))
 
 

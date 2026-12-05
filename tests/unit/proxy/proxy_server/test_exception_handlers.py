@@ -1047,7 +1047,7 @@ def _busy_proxy_exception() -> ProxyException:
     ],
     ids=["openai", "anthropic", "aws"],
 )
-async def test_a_proxy_exception_answers_its_status_without_the_headers_http_cannot_carry(
+async def test_a_proxy_exception_answers_its_status_with_only_the_headers_http_can_carry(
     answer: Callable[[], Awaitable[Response]],
 ) -> None:
     response: Final = await answer()
@@ -1056,7 +1056,7 @@ async def test_a_proxy_exception_answers_its_status_without_the_headers_http_can
     assert response.headers["retry-after"] == "3"
     assert response.headers["x-api-key"] == "set-by-a-hook"
     assert "x-busy-reason" not in response.headers
-    assert "x-padded" not in response.headers
+    assert response.headers["x-padded"] == "3"
 
 
 @pytest.mark.asyncio

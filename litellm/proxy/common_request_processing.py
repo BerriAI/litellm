@@ -182,6 +182,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (
 from litellm.proxy.common_utils.openai_error_payload import (
     LITELLM_CALL_ID_HEADER,
     OverloadedProxyException,
+    ProxyHeadersHTTPException,
     attribute_of,
     error_status_code,
     openai_error_param,
@@ -189,6 +190,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
     redacted_provider_specific_fields,
     relayable_headers,
     relayed_provider_specific_fields,
+    sendable_headers,
 )
 from litellm.proxy.common_utils.proxy_rate_limit_error import (
     ATTEMPTED_FALLBACKS_HEADER,
@@ -1888,6 +1890,13 @@ def _headers_the_failure_carries(failure: Exception) -> Mapping[str, object]:
         else None
     )
     return get_response_headers(dict(provider_headers)) if provider_headers else {}
+
+
+def _relayed_failure_headers(failure: Exception) -> dict[str, str]:  # mutable-ok: ProxyException.headers
+    carried: Final = _headers_the_failure_carries(failure)
+    if isinstance(failure, ProxyException):
+        return _safe_proxy_set_headers(sendable_headers(carried))
+    return relayable_headers(carried)
 
 
 def _safe_proxy_set_headers(headers: Mapping[str, object]) -> dict[str, str]:  # mutable-ok: ProxyException.headers
@@ -5787,7 +5796,7 @@ class ProxyBaseLLMRequestProcessing:
         )
         callback_headers: Final = await self._failure_response_headers_from_hook(user_api_key_dict, proxy_logging_obj)
         safe_headers: Final = {
-            **relayable_headers(_headers_the_failure_carries(failure)),
+            **_relayed_failure_headers(failure),
             **_safe_proxy_set_headers({**custom_headers, **callback_headers}),
         }
 
@@ -5806,7 +5815,7 @@ class ProxyBaseLLMRequestProcessing:
             error_body: Final = await http_status_error.response.aread()
             error_text: Final = error_body.decode("utf-8")
 
-            raise HTTPException(
+            raise ProxyHeadersHTTPException(
                 status_code=http_status_error.response.status_code,
                 detail={"error": error_text},
                 headers=safe_headers,
