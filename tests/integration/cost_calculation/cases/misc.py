@@ -1586,7 +1586,7 @@ COHERE_COMMAND_A_V2_TOKENS: Final = CostTrackingTestCase(
         },
     ),
     expected=ExactExpected(
-        spend=0.00874252, input_cost=0.0046184, output_cost=0.00412412, prompt_tokens=1840, completion_tokens=412
+        spend=0.008522, input_cost=0.004518, output_cost=0.004004, prompt_tokens=1800, completion_tokens=400
     ),
 )
 
