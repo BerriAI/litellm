@@ -91,6 +91,11 @@ pub struct Principal {
     /// The agent the key acts as (§8.23.7): the actor of the calls it makes; `None` for every
     /// other caller. The agent attribution of settlement reads it.
     pub agent: Option<AgentId>,
+    /// The stored agent definition (§8.23.7.1) whose model call this is: the target of the agent
+    /// attribution of its usage events. Authentication never sets it; only the pipeline's
+    /// [`run_for_agent`](crate::inference::CallPipeline::run_for_agent) and the definition's tool
+    /// loop do, on their own copy. The caller still pays.
+    pub agent_target: Option<AgentId>,
     pub via: AuthMethod,
     pub org: OrgId,
     pub team: TeamId,
@@ -121,6 +126,19 @@ pub struct Principal {
     pub key_alias: Option<String>,
     /// The configuration snapshot the facts were taken from.
     pub snapshot_generation: u64,
+}
+
+impl Principal {
+    /// The agent attribution of the usage events of this principal's calls (§8.23.7): the agent
+    /// its key acts as and the definition the call runs for; none when neither is set.
+    pub fn agent_attribution(&self) -> Option<litellm_domain::usage::event::AgentAttribution> {
+        (self.agent.is_some() || self.agent_target.is_some()).then_some(
+            litellm_domain::usage::event::AgentAttribution {
+                actor: self.agent,
+                target: self.agent_target,
+            },
+        )
+    }
 }
 
 /// A key's own network controls (§8.21.9, §8.17.4): `None` is an unconfigured layer. A harness
@@ -1285,6 +1303,7 @@ fn assemble(record: &PrincipalRecord, snap: &Snapshot) -> Result<Principal, Auth
     Ok(Principal {
         key: Some(key.id),
         agent: key.agent,
+        agent_target: None,
         via: AuthMethod::VirtualKey,
         org: key.org,
         team: key.team,
@@ -1359,6 +1378,7 @@ fn assemble_keyless(
     let subject = keyless_subject(selection.method, org_id, team_id, owner, &selection.scopes);
     Ok(Principal {
         agent: None,
+        agent_target: None,
         key: None,
         via: selection.method,
         org: org_id,
@@ -1422,6 +1442,7 @@ pub fn system_principal(snap: &Snapshot, org: Option<OrgId>) -> Result<Principal
     let scopes = BTreeSet::from([KeyScope::Inference]);
     Ok(Principal {
         agent: None,
+        agent_target: None,
         key: None,
         via: AuthMethod::System,
         org: config.org.id,
@@ -1528,6 +1549,7 @@ pub fn billed_principal(
         user: scope.user,
         service_account: None,
         agent: None,
+        agent_target: None,
         membership: None,
         scopes: scopes.clone(),
         key_admission: KeyAdmission::default(),

@@ -2138,7 +2138,9 @@ pub struct CallerCall {
 /// Runs the chat completion a stored agent definition makes, through the caller's normal pipeline
 /// (and its tool loop when the definition offers MCP servers): the caller's key is authenticated,
 /// admitted, rate limited and billed for it like any chat call (§8.23.7.1). The answer is the
-/// whole chat completion object; a definition asks for no stream.
+/// whole chat completion object; a definition asks for no stream. The principal names the
+/// definition as its `agent_target`, which the usage events of the call keep as their agent
+/// target; the caller's key still pays.
 pub trait AgentModelCalls: Send + Sync {
     fn complete(
         &self,
@@ -2345,10 +2347,12 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
         Ok(Value::Object(chat))
     }
 
-    /// Runs the chat a definition made under the caller's own credentials.
+    /// Runs the chat a definition made under the caller's own credentials, the caller paying and
+    /// the definition named as the agent target of its usage events.
     async fn run_defined(
         &self,
         principal: &Principal,
+        agent: AgentId,
         caller: Option<CallerCall>,
         (headers, request_id, cancel): (Vec<(String, String)>, RequestId, CancellationToken),
         body: Value,
@@ -2366,9 +2370,9 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
             trace: caller.trace,
             cancel,
         };
-        models
-            .complete(Arc::new(principal.clone()), inbound)
-            .await
+        let mut principal = principal.clone();
+        principal.agent_target = Some(agent);
+        models.complete(Arc::new(principal), inbound).await
     }
 
     /// A chat completion to a definition (`model = a2a/<agent>`): the client's conversation and
@@ -2393,6 +2397,7 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
         let mut completion = self
             .run_defined(
                 principal,
+                agent.id,
                 request.caller,
                 (request.headers, request.request_id, request.cancel),
                 body,
@@ -2486,6 +2491,7 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
         let completion = self
             .run_defined(
                 principal,
+                agent.id,
                 request.caller,
                 (request.headers, request.request_id, request.cancel),
                 body,

@@ -6003,7 +6003,7 @@ discover：`POST /admin/v1/agents/discover`，需要 `platform_admin` 或 `org_a
 - 所有者作用域的一致性：`owner_team` 必须是 `owner_org` 的 team（快照判定，否则 422）；`owner_user` 只能是执行写入的用户本人（任何角色都只能为自己建 user 作用域的定义，不必另查成员关系；没有用户的调用方不能建 user 作用域；否则 403，只在创建时判定，更新沿用存储的所有者）。所有者作用域与 `backend_kind` 是否为 `model_group` 在更新时都不能改变（400）。
 - 写入错误：引用不可达为 422 `invalid_reference`（与不存在同一错误，不泄露他组织的资源是否存在）；字段不合法 400；无权限 403；读不到的定义 404（D3）。
 
-**谁付费**：调用方自己的 key。定义的调用就是调用方对后端模型组的一次普通 chat 调用：完整准入（`AdmissionShape::CALL`，含模型权限、限流、预算）、部署价格、缺价在准入拒绝（402 `cost_unbounded`），工具循环逐轮计费（§8.10.17），MCP 工具按 §8.10 计价计入调用方。定义没有自己的价格与限额（CHECK 保证），所以不存在第二个价格，也没有免费路径；`AgentCaller` 对定义不做 agent 自己的准入与结算（不用 `AGENT_SHAPE`），同一调用不会记两次。
+**谁付费**：调用方自己的 key。定义的调用就是调用方对后端模型组的一次普通 chat 调用：完整准入（`AdmissionShape::CALL`，含模型权限、限流、预算）、部署价格、缺价在准入拒绝（402 `cost_unbounded`），工具循环逐轮计费（§8.10.17），MCP 工具按 §8.10 计价计入调用方。定义没有自己的价格与限额（CHECK 保证），所以不存在第二个价格，也没有免费路径；`AgentCaller` 对定义不做 agent 自己的准入与结算（不用 `AGENT_SHAPE`），同一调用不会记两次。**[用户裁定 2026-12-05：定义调用的 spend 归因]** 定义调用的 spend 事件带 agent 归因，复用 §8.23.7 的归因列：`agent_target_id` 与 `agent_billing_id` 为定义的 id，`agent_actor_id` 为调用方 key 所代表的 agent（`Principal.agent`，普通 key 为空），`key_id` 仍是调用方的 key，付费方不变、不产生新价格。实现：`Principal.agent_target`（认证从不设置）由 `AgentCaller::run_defined` 在自己的副本上设为定义 id；工具循环直接用该主体逐轮调用；直连路径经 `CallPipeline::run_for_agent(inbound, agent)`，照常以 chat 路由认证调用方后在主体副本上设置；管线的 `event_meta` 与 `mock_meta` 由 `Principal::agent_attribution()` 写出 `EventMeta.agent`。由此 agent key 自己发起的模型调用也会写 `agent_actor_id`（此前管线写空，`Principal.agent` 的文档已声明结算读取它）。MCP 工具调用的 spend 事件（`mcp::call`）不在此列，仍不带 agent 归因。测试：`app::agents::call::definition_call_spend_event_names_the_definition_and_the_callers_key_pays`。
 
 **调用如何解析**
 - 入口一（对等参考的调用面）：`POST /v1/chat/completions`，`model = a2a/<agent 名或 id>`（§8.23.7 既有入口；边缘先按 `/a2a` 路由认证，判定 key 的路由白名单）。
@@ -6031,7 +6031,6 @@ discover：`POST /admin/v1/agents/discover`，需要 `platform_admin` 或 `org_a
 - 控制台：playground 的 agent builder 用上述管理路由保存与读取（名称、模型组、system prompt、MCP server），用 `/admin/v1/me/mcp-servers` 选 server，用 playground key 以 `model = a2a/<名称>` 试聊。
 
 **DESIGN-GAP（本节不实现，fail closed）**
-- 定义调用的 spend 只按模型组与调用方记，`agent_target_id` 不写（请求日志记 agent id）；
 - A2A 任务存储与多轮历史（`contextId` 不召回）；
 - 定义上的 agent guardrails、limit_policy、价格与 kill switch 一律拒绝写入，调用方自己的 guardrail 与限额照常生效。
 
