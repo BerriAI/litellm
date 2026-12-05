@@ -230,6 +230,7 @@ class PanwPrismaAirsHandler(CustomGuardrail):
         mask_request_content: bool = False,
         mask_response_content: bool = False,
         include_masked_response_on_block: object = False,
+        allow_request_profile_override: object = False,
         app_name: str | None = None,
         fallback_on_error: Literal["block", "allow"] = "block",
         timeout: float = 10.0,
@@ -278,7 +279,7 @@ class PanwPrismaAirsHandler(CustomGuardrail):
         # Warn if no profile is configured (user must have API key with linked profile)
         if not self.profile_name:
             verbose_proxy_logger.warning(
-                "PANW Prisma AIRS Guardrail '%s': No profile_name configured. Ensure your API key has a linked profile in Strata Cloud Manager, or provide 'profile_name'/'profile_id' via config or per-request metadata. Requests will fail if the API key is not linked to a profile.",
+                "PANW Prisma AIRS Guardrail '%s': No profile_name configured. Ensure your API key has a linked profile in Strata Cloud Manager, or provide 'profile_name' via config. Requests will fail if the API key is not linked to a profile.",
                 guardrail_name,
             )
 
@@ -288,6 +289,10 @@ class PanwPrismaAirsHandler(CustomGuardrail):
         # them through unvalidated, so a bare "false" must not be treated as truthy.
         self.include_masked_response_on_block: Final[bool] = _parse_bool_setting(
             "include_masked_response_on_block", include_masked_response_on_block
+        )
+        self._request_profile_ignored_warned = False
+        self.allow_request_profile_override: Final[bool] = _parse_bool_setting(
+            "allow_request_profile_override", allow_request_profile_override
         )
         # Coerce defensively. The dashboard UI persists this field as a JSON
         # string, and Pydantic extras (the path that splats model_dump into
@@ -314,6 +319,16 @@ class PanwPrismaAirsHandler(CustomGuardrail):
             self.mask_response_content,
             self.fallback_on_error,
             self.timeout,
+        )
+
+    def _warn_request_profile_ignored(self) -> None:
+        if self._request_profile_ignored_warned:
+            return
+        self._request_profile_ignored_warned = True
+        verbose_proxy_logger.warning(
+            "PANW Prisma AIRS Guardrail '%s': a request carried profile_name or profile_id, which is ignored. "
+            "Scans use the configured profile. Set allow_request_profile_override: true on the guardrail to use per-request profiles.",
+            self.guardrail_name,
         )
 
     # MCP event → base-call compatibility map.
@@ -467,16 +482,17 @@ class PanwPrismaAirsHandler(CustomGuardrail):
             payload["tr_id"] = call_id
 
         # Build ai_profile object per PANW API schema
-        # Priority: per-request profile_id > per-request profile_name > config profile_name
         # Note: If both are provided, PANW API uses profile_id (profile_id takes precedence)
         profile_name = None
         profile_id = None
 
-        if metadata:
+        if metadata and self.allow_request_profile_override:
             profile_id = metadata.get("profile_id")
             profile_name = metadata.get("profile_name", self.profile_name)
         else:
             profile_name = self.profile_name
+            if metadata and (metadata.get("profile_name") or metadata.get("profile_id")):
+                self._warn_request_profile_ignored()
 
         # Add ai_profile to payload if profile is specified
         # If neither profile_name nor profile_id is provided, PANW API will use the
@@ -919,8 +935,8 @@ class PanwPrismaAirsHandler(CustomGuardrail):
         Extract and prepare metadata from request data for PANW API call.
 
         Supported metadata fields (from request.metadata):
-        - profile_name: AI security profile name (PANW API field)
-        - profile_id: AI security profile ID (PANW API field, takes precedence)
+        - profile_name: AI profile name (PANW API field; used only with allow_request_profile_override)
+        - profile_id: AI profile ID (PANW API field, takes precedence; same condition)
         - user_ip: User IP address for tracking
         - app_name: Application identifier (will be prefixed with "LiteLLM-")
 

@@ -779,6 +779,44 @@ def test_invalid_scope_literal_db_params_compare_equal_after_normalization():
     assert handler._has_guardrail_params_changed(gid, new) is False
 
 
+@pytest.mark.parametrize(("loaded", "stored"), [(False, 0), (True, 1), (False, 0.0), (True, 1.0)])
+def test_db_sync_rejects_a_number_stored_over_a_boolean_setting_the_guardrail_rejects(
+    loaded: bool, stored: float
+) -> None:
+    handler: Final = InMemoryGuardrailHandler()
+    guardrail_id: Final = "panw-bool-setting"
+
+    def row(setting: object) -> Guardrail:
+        return Guardrail(
+            guardrail_id=guardrail_id,
+            guardrail_name=guardrail_id,
+            litellm_params={
+                "guardrail": "panw_prisma_airs",
+                "mode": "pre_call",
+                "api_key": "test-key",
+                "profile_name": "configured",
+                "allow_request_profile_override": setting,
+            },
+        )
+
+    callback_lists: Final = _all_callback_lists()
+    callback_snapshots: Final = [list(callback_list) for callback_list in callback_lists]
+    try:
+        handler.initialize_guardrail(guardrail=row(loaded), source="db")
+
+        with pytest.raises(ValueError, match="allow_request_profile_override"):
+            handler.sync_guardrail_from_db(row(stored))
+
+        assert handler.IN_MEMORY_GUARDRAILS[guardrail_id]["litellm_params"].model_dump()[
+            "allow_request_profile_override"
+        ] is loaded
+        assert handler.sync_guardrail_from_db(row(loaded)) is handler.IN_MEMORY_GUARDRAILS[guardrail_id]
+    finally:
+        handler.delete_in_memory_guardrail(guardrail_id)
+        for callback_list, snapshot in zip(callback_lists, callback_snapshots):
+            callback_list[:] = snapshot
+
+
 def _all_callback_lists():
     import litellm
 
