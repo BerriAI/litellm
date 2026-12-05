@@ -20881,6 +20881,66 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/user/identity/link": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Link Identity
+         * @description Resolve requests authenticated as `identity` to the existing user `user_id`, sharing its budget and spend.
+         */
+        post: operations["link_identity_user_identity_link_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/user/identity/list": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Identities
+         * @description The identities linked to `user_id`.
+         */
+        get: operations["list_identities_user_identity_list_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/user/identity/unlink": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Unlink Identity
+         * @description Stop resolving `identity` to the user it is linked to.
+         */
+        post: operations["unlink_identity_user_identity_unlink_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/user/info": {
         parameters: {
             query?: never;
@@ -37469,6 +37529,18 @@ export interface components {
         IPAddress: {
             /** Ip */
             ip: string;
+        };
+        /** IdentityLink */
+        IdentityLink: {
+            /** Identity */
+            identity: string;
+            /** User Id */
+            user_id: string;
+        };
+        /** IdentityUnlink */
+        IdentityUnlink: {
+            /** Identity */
+            identity: string;
         };
         /**
          * ImageGeneration
@@ -56315,6 +56387,13 @@ export interface components {
              * @enum {string}
              */
             litellm_user_role: "internal_user" | "customer";
+        };
+        /** UserIdentities */
+        UserIdentities: {
+            /** Identities */
+            identities: string[];
+            /** User Id */
+            user_id: string;
         };
         /** UserInfoResponse */
         UserInfoResponse: {
@@ -88035,6 +88114,103 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["LiteLLM_UserTableFiltered"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    link_identity_user_identity_link_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IdentityLink"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserIdentities"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_identities_user_identity_list_get: {
+        parameters: {
+            query: {
+                user_id: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserIdentities"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    unlink_identity_user_identity_unlink_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IdentityUnlink"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserIdentities"];
                 };
             };
             /** @description Validation Error */
