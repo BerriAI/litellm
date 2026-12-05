@@ -67,6 +67,7 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     rate_limit_window_size,
     request_stash_for_callback,
     resolve_rate_limited_model,
+    socket_turn_estimate,
     socket_turn_reservation_id,
     token_rate_limit_type,
     tpm_token_reservation_enabled,
@@ -111,6 +112,7 @@ class LiveRequest:
     response: object = None
     kwargs: Mapping[str, object] | None = None
     state: "ModelCapacityState | None" = None
+    socket_turn: bool = False
     raised: dict[int, BaseException] = field(default_factory=dict)  # mutable-ok: exceptions the seam re-raises
     suspended: dict[int, "_Suspended"] = field(default_factory=dict)  # mutable-ok: host calls Rust resumes
 
@@ -478,7 +480,8 @@ class CapacityHost:
             )
         if live.hook is Hook.attempt_ended and estimate.unpriced_media:
             return {"kind": "unpriced"}
-        return {"kind": "tokens", "tokens": estimate.charged(rate_limit_type)}
+        held: Final = socket_turn_estimate(estimate, data) if live.socket_turn else estimate
+        return {"kind": "tokens", "tokens": held.charged(rate_limit_type)}
 
     def cap_output(self, data: object, tpm_share: int, call_type: str | None) -> None:
         cap_output_for_limit(data, tpm_share, call_type)
@@ -889,7 +892,9 @@ class NativeDynamicRateLimiter(RustLogger):
             await wait_for_earlier_socket_turns_settled()
         state: Final = self._state(connection_stash)
         reservation_id: Final = uuid.uuid4().hex
-        live: Final = LiveRequest(data={"model": requested_model, **turn}, auth=user_api_key_dict, state=state)
+        live: Final = LiveRequest(
+            data={"model": requested_model, **turn}, auth=user_api_key_dict, state=state, socket_turn=True
+        )
         token: Final = _LIVE.set(live)
         try:
             answer: Final = await self.capacity.reserve_turn(

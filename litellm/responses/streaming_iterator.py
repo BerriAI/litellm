@@ -2540,15 +2540,17 @@ def with_token_limit_checks(
     turn_admission: ResponsesWsTurnAdmission | None,
     token_limits: ResponsesWsTokenLimits | None,
     history: ResponsesWsTurnHistory,
+    request_defaults: ResponsesWebSocketRequestDefaults | None = None,
 ) -> ResponsesWsTurnAdmission | None:
     if token_limits is None:
         return turn_admission
 
     async def admit(turn_params: Mapping[str, object]) -> Mapping[str, object]:
+        sent_params: Final = turn_params if request_defaults is None else request_defaults.merged_into(turn_params)
         async with contextlib.AsyncExitStack() as held:
             reserved: Final = tuple(
                 [
-                    await _hold_turn_token_reservation(held, callback, token_limits, turn_params, history)
+                    await _hold_turn_token_reservation(held, callback, token_limits, sent_params, history)
                     for callback in token_limits.callbacks
                 ]
             )
@@ -2590,13 +2592,14 @@ async def _admit_frame_turn(
     token_limits: ResponsesWsTokenLimits | None,
     served_histories: Mapping[str, ResponsesWsTurnHistory],
     raw_message: str,
+    request_defaults: ResponsesWebSocketRequestDefaults | None = None,
 ) -> _AdmittedTurn | _RefusedTurn:
     frame: Final = _json_object_or_none(raw_message)
     if frame is None or frame.get("type") != "response.create":
         return _AdmittedTurn()
     turn_params: Final = _response_create_params(frame)
     admission: Final = with_token_limit_checks(
-        turn_admission, token_limits, _chained_history(served_histories, turn_params)
+        turn_admission, token_limits, _chained_history(served_histories, turn_params), request_defaults
     )
     if admission is None:
         return _AdmittedTurn()
@@ -3522,7 +3525,9 @@ class ResponsesWebSocketStreaming:
         turn_admission: ResponsesWsTurnAdmission | None,
         quota_refunds: Sequence[ResponsesWsQuotaRefund],
     ) -> _AdmittedTurn | None:
-        verdict: Final = await _admit_frame_turn(turn_admission, self.token_limits, self._served_histories, message)
+        verdict: Final = await _admit_frame_turn(
+            turn_admission, self.token_limits, self._served_histories, message, self.request_defaults
+        )
         match verdict:
             case _AdmittedTurn():
                 return verdict

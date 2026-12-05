@@ -1439,7 +1439,7 @@ class ParallelRequestLimiterHook(CustomLogger):
             team_id=user_api_key_dict.team_id,
             media_model_resolver=self.media_model_resolver,
         )
-        return replace(estimate, output_tokens=0) if turn.get("generate") is False else estimate
+        return socket_turn_estimate(estimate, turn)
 
     @with_service_target(RATE_LIMITS_TARGET)
     async def charge_realtime_turn_usage(
@@ -3132,6 +3132,10 @@ def request_token_estimate(
     return dispatched_token_estimate(data, min_configured_tpm_limit, call_type, team_id, media_model_resolver).charged(
         rate_limit_type
     )
+
+
+def socket_turn_estimate(estimate: RequestTokenEstimate, turn: Mapping[str, object]) -> RequestTokenEstimate:
+    return replace(estimate, output_tokens=0) if turn.get("generate") is False else estimate
 
 
 def dispatched_token_estimate(

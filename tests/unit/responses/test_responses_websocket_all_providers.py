@@ -53,7 +53,7 @@ from litellm.llms.xai.responses.transformation import XAIResponsesAPIConfig
 from litellm.redis.stores.connection import RedisStores, connect
 from litellm.redis.stores.router_usage import CounterIncrement, RouterUsageStore, UsageCounter
 from litellm.router_python_host import PythonHost
-from litellm.types.responses.streaming_websocket import ResponsesWsTurnHistory
+from litellm.types.responses.streaming_websocket import ResponsesWebSocketRequestDefaults, ResponsesWsTurnHistory
 from litellm.types.utils import GenericStreamingChunk
 
 if TYPE_CHECKING:
@@ -2645,7 +2645,11 @@ def _provider_down() -> str:
 
 
 async def _relay_natively(
-    websocket: _ClientSocket, first_message: str, user_api_key_dict: "UserAPIKeyAuth", served_turn: Callable[[], str]
+    websocket: _ClientSocket,
+    first_message: str,
+    user_api_key_dict: "UserAPIKeyAuth",
+    served_turn: Callable[[], str],
+    request_defaults: ResponsesWebSocketRequestDefaults | None = None,
 ) -> int:
     from unittest.mock import patch
 
@@ -2670,6 +2674,7 @@ async def _relay_natively(
             api_key="sk-test",
             user_api_key_dict=user_api_key_dict,
             first_message=first_message,
+            request_defaults=request_defaults,
         )
     return len(provider.sent)
 
@@ -3781,6 +3786,45 @@ class TestWebSocketTurnAdmission:
             _relay_natively,
             websocket,
             json.dumps(frame),
+            tpm_limit=600,
+            served_turn=partial(_turn_completed, 400, 0),
+        )
+
+        assert [(status, error["type"]) for status, error in _errors(websocket)] == (
+            [(429, "rate_limit_exceeded")] if refused else []
+        )
+        assert relayed == outcome
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "frame_cap, defaults, refused, outcome",
+        [
+            ({}, {"fill_missing": {"max_output_tokens": 16}}, False, (1, 400 + 16)),
+            ({"max_output_tokens": 16}, {"overrides": {"max_output_tokens": 500}}, True, (0, 0)),
+        ],
+        ids=["deployment-fills-a-missing-cap", "deployment-overrides-the-frame-cap"],
+    )
+    async def test_a_native_turn_reserves_the_output_cap_the_deployment_defaults_send(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        frame_cap: dict[str, object],
+        defaults: dict[str, dict[str, object]],
+        refused: bool,
+        outcome: tuple[int, float],
+    ) -> None:
+        from types import MappingProxyType
+
+        websocket: Final = _ClientChainingOnEachReply()
+        request_defaults: Final = ResponsesWebSocketRequestDefaults(
+            fill_missing=MappingProxyType(defaults.get("fill_missing", {})),
+            overrides=MappingProxyType(defaults.get("overrides", {})),
+        )
+
+        relayed: Final = await _relay_on_a_tpm_limited_key(
+            monkeypatch,
+            partial(_relay_natively, request_defaults=request_defaults),
+            websocket,
+            json.dumps({"type": "response.create", **_FOUR_HUNDRED_INPUT_TOKENS, **frame_cap}),
             tpm_limit=600,
             served_turn=partial(_turn_completed, 400, 0),
         )
