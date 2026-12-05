@@ -112,11 +112,15 @@ impl JwtIo {
 
     /// The claims the provider's UserInfo endpoint reports for the token it is shown. An endpoint
     /// that was not reached is unusable too, so the core does not cache the outage as an answer.
-    pub async fn fetch_userinfo(&self, endpoint: &str, token: &str) -> Fetched {
-        self.get(endpoint, Some(token))
-            .await?
-            .map(Some)
-            .ok_or(Unusable)
+    pub async fn fetch_userinfo(
+        &self,
+        endpoint: &str,
+        token: &str,
+    ) -> Result<Option<Value>, Unusable> {
+        match self.get(endpoint, Some(token)).await? {
+            JsonFetch::Document(claims) => Ok(Some(claims)),
+            JsonFetch::TransportFailed | JsonFetch::Unavailable(_) => Err(Unusable),
+        }
     }
 
     async fn get(&self, url: &str, bearer: Option<&str>) -> Fetched {
@@ -295,9 +299,12 @@ mod tests {
     }
 
     #[rstest]
+    #[case::unauthorized(StatusCode::UNAUTHORIZED)]
+    #[case::server_error(StatusCode::INTERNAL_SERVER_ERROR)]
+    #[case::rate_limited(StatusCode::TOO_MANY_REQUESTS)]
     #[tokio::test]
-    async fn userinfo_the_provider_refuses_is_unusable() {
-        let app = Router::new().route("/userinfo", get(|| async { StatusCode::UNAUTHORIZED }));
+    async fn userinfo_the_provider_refuses_is_unusable(#[case] status: StatusCode) {
+        let app = Router::new().route("/userinfo", get(move || async move { status }));
         let url = format!("{}/userinfo", serve(app).await);
         let io = JwtIo::new(litellm_http::Client::for_test());
 
