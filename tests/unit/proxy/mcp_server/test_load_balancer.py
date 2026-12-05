@@ -5,7 +5,8 @@ from typing import Final
 
 import httpx2
 import pytest
-from mcp.types import CallToolResult
+from mcp import MCPError
+from mcp.types import CONNECTION_CLOSED, CallToolResult
 from pydantic import TypeAdapter
 
 from litellm.proxy.mcp_server.load_balancer import (
@@ -73,7 +74,14 @@ class Clock:
 
 
 @pytest.mark.asyncio
-async def test_circuit_ejects_canary_then_allows_one_concurrent_recovery_attempt() -> None:
+@pytest.mark.parametrize(
+    "outage",
+    (
+        ConnectionError("unreachable"),
+        MCPError(code=CONNECTION_CLOSED, message="SSE stream ended without a response"),
+    ),
+)
+async def test_circuit_ejects_canary_then_allows_one_concurrent_recovery_attempt(outage: Exception) -> None:
     clock: Final = Clock()
     pool: Final = MCPLoadBalancer(
         "tools",
@@ -89,7 +97,7 @@ async def test_circuit_ejects_canary_then_allows_one_concurrent_recovery_attempt
 
     async def fail_canary(attempt: ReplicaAttempt) -> str:
         if attempt.url == _CANARY:
-            raise ConnectionError("unreachable")
+            raise outage
         return attempt.url
 
     async def recover_canary(attempt: ReplicaAttempt) -> str:
@@ -129,6 +137,7 @@ async def test_active_probes_eject_then_restore_a_replica_without_request_failur
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("empty_stream", (False, True))
 @pytest.mark.parametrize(
     ("failing_method", "expected_calls", "expected_result"),
     (
@@ -137,7 +146,10 @@ async def test_active_probes_eject_then_restore_a_replica_without_request_failur
     ),
 )
 async def test_tool_call_fails_over_only_before_the_tool_is_dispatched(
-    failing_method: str, expected_calls: tuple[str, ...], expected_result: Mapping[str, object] | None
+    failing_method: str,
+    expected_calls: tuple[str, ...],
+    expected_result: Mapping[str, object] | None,
+    empty_stream: bool,
 ) -> None:
     methods: Final[queue.SimpleQueue[str]] = queue.SimpleQueue()
     tool_calls: Final[queue.SimpleQueue[str]] = queue.SimpleQueue()
@@ -151,6 +163,8 @@ async def test_tool_call_fails_over_only_before_the_tool_is_dispatched(
             if rpc["method"] == "tools/call":
                 tool_calls.put(request.url.host)
             if request.url.host == "canary.example.test" and rpc["method"] == failing_method:
+                if empty_stream:
+                    return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=b"")
                 return httpx2.Response(503)
         return (canary if request.url.host == "canary.example.test" else stable)(request)
 

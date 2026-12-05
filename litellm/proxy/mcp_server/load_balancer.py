@@ -6,6 +6,8 @@ from typing import Final, Literal, TypeVar
 
 import httpx
 import httpx2
+from mcp import MCPError
+from mcp.types import CONNECTION_CLOSED
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from litellm._logging import verbose_logger
@@ -83,6 +85,8 @@ def _is_upstream_outage(error: Exception) -> bool:
     for cause in iter_exception_tree(error):
         if isinstance(cause, (httpx.HTTPStatusError, httpx2.HTTPStatusError)):
             return 500 <= cause.response.status_code < 600
+        if isinstance(cause, MCPError) and cause.error.code == CONNECTION_CLOSED:
+            return True
         if isinstance(
             cause,
             (
