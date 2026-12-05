@@ -58,6 +58,7 @@ from typing_extensions import Never, ReadOnly, TypedDict, Unpack
 
 from litellm import _custom_logger_compatible_callbacks_literal
 from litellm.constants import (
+    CALLER_SESSION_ID_METADATA_KEY,
     DEFAULT_MODEL_CREATED_AT_TIME,
     FILE_USAGE_MAX_TRACKED_COUNTERS,
     IMAGE_CALL_TYPES,
@@ -2199,6 +2200,7 @@ def _proxy_only_error_logged_metadata_keys(*, authenticated: bool, past_pre_call
             ("trace_user_id", authenticated),
             ("trace_id", authenticated),
             ("trace_name", authenticated),
+            (CALLER_SESSION_ID_METADATA_KEY, authenticated),
             ("standard_logging_guardrail_information", past_pre_call),
         )
         if logged
