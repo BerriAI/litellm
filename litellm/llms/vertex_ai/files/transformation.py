@@ -1094,14 +1094,15 @@ def _json_schema_ref_problems(schema_objects: Sequence[Mapping[str, object]], dr
     )
     problems: Final = (
         (
-            f"json_schema refs {refused_refs} cannot go in a Vertex AI batch, because only refs of the form "
-            "#/$defs/<name> are inlined and BigQuery column names cannot hold '$'"
+            f"json_schema refs {_listed_keys(refused_refs)} cannot go in a Vertex AI batch, "
+            "because only refs of the form #/$defs/<name> are inlined and BigQuery column names cannot hold '$'"
             if refused_refs
             else ""
         ),
         (
-            f"json_schema keys {dropped} next to a $ref cannot go in a Vertex AI batch, because the ref is inlined "
-            "and only annotations and required carry over to its target. Remove them, or set drop_params to drop them"
+            f"json_schema keys {_listed_keys(dropped)} next to a $ref cannot go in a Vertex AI batch, "
+            "because the ref is inlined and only annotations and required carry over to its target. "
+            "Remove them, or set drop_params to drop them"
             if dropped
             else ""
         ),
@@ -1775,8 +1776,10 @@ class _OpenAIToVertexBatchUploadStream(BaseFileUploadStream):
     def _iter_lines_after_a_refused_line(
         self, spellings: _BatchColumnSpellings, entries: Iterator[tuple[int, Mapping[str, object]]]
     ) -> Iterator[_VertexBatchLine | _RefusedBatchLine | _StoppedBatchCheck]:
-        for lineno, entry in entries:
-            line = self._checked_vertex_batch_line(spellings, lineno, entry, fetch_media=False)
+        checked: Final = (
+            self._checked_vertex_batch_line(spellings, lineno, entry, fetch_media=False) for lineno, entry in entries
+        )
+        for line in checked:
             yield line
             if isinstance(line, _StoppedBatchCheck):
                 return
@@ -1784,8 +1787,10 @@ class _OpenAIToVertexBatchUploadStream(BaseFileUploadStream):
     def _iter_vertex_batch_lines(self) -> Iterator[_VertexBatchLine | _RefusedBatchLine | _StoppedBatchCheck]:
         spellings: Final = _BatchColumnSpellings()
         entries: Final = _iter_openai_jsonl_entries(self._openai_file_content)
-        for lineno, entry in entries:
-            line = self._checked_vertex_batch_line(spellings, lineno, entry, fetch_media=True)
+        checked: Final = (
+            self._checked_vertex_batch_line(spellings, lineno, entry, fetch_media=True) for lineno, entry in entries
+        )
+        for line in checked:
             yield line
             if isinstance(line, _RefusedBatchLine):
                 yield from self._iter_lines_after_a_refused_line(spellings, entries)
