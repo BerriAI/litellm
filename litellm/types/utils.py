@@ -2909,6 +2909,9 @@ class TranscriptionResponse(OpenAIObject):
     def __init__(self, text=None) -> None:
         super().__init__(text=text)
 
+    def set_audio_transcription_billed_seconds(self, seconds: float) -> None:
+        self._hidden_params["audio_transcription_billed_seconds"] = seconds
+
     def __contains__(self, key) -> bool:
         # Define custom behavior for the 'in' operator
         return hasattr(self, key)

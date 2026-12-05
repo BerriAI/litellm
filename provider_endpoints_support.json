@@ -1375,7 +1375,7 @@
         "responses": false,
         "embeddings": false,
         "image_generations": false,
-        "audio_transcriptions": false,
+        "audio_transcriptions": true,
         "audio_speech": true,
         "moderations": false,
         "batches": false,

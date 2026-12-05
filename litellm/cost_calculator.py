@@ -404,10 +404,13 @@ def _get_transcription_usage_duration(completion_response: object) -> float | No
 
 
 def _transcription_duration_for_cost(completion_response: object) -> float:
+    hidden_params: Final = as_str_mapping(attribute_or_none(completion_response, "_hidden_params")) or {}
+    metered_duration: Final = normalized_audio_duration_seconds(hidden_params.get("audio_transcription_billed_seconds"))
+    if metered_duration is not None and metered_duration > 0:
+        return metered_duration
     billed_duration: Final = _get_transcription_usage_duration(completion_response)
     if billed_duration is not None and billed_duration > 0:
         return billed_duration
-    hidden_params: Final = as_str_mapping(attribute_or_none(completion_response, "_hidden_params")) or {}
     measured_duration: Final = normalized_audio_duration_seconds(
         hidden_params.get("audio_transcription_duration", attribute_or_none(completion_response, "duration"))
     )
