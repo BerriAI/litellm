@@ -657,7 +657,7 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 | azure_ai rerank（Task 20b，已实现，路径待核对） | `LITELLM_TEST_AZURE_AI_ENDPOINT`、`LITELLM_TEST_AZURE_AI_API_KEY` | `cohere-rerank*` 部署发往 `{resource}/providers/cohere/v2/rerank`，微软官方页只写 Foundry 暴露 Cohere 的 `v2/rerank`，路径、是否需要 `api-version`、api-key 头与 `meta.billed_units.search_units` 只见于第三方文档，待 live 核对，读不到用量时按准入上界结算 |
 | azure_ai ocr（Task 20b，已实现，路径待核对） | 同上 | `mistral-document-ai*` 部署发往 `{resource}/providers/mistral/azure/ocr`，路径（第三方称）、请求体与 `usage_info.pages_processed` 官方页均未写，待 live 核对 |
 | azure_ai img、imgedit（Task 20b，仅 gpt-image 已实现） | 同上 | `gpt-image*` 走 `{resource}/openai/deployments/{model}/images/generations 或 edits?api-version=`（默认 `2025-04-01-preview`，微软页示例主机为 `.openai.azure.com`，Foundry 主机 `.services.ai.azure.com` 是否接受该路径待核对）。flux 与 MAI 的线格式未记录，现一律拒绝，variation 无依据，一律拒绝 |
-| azure_ai vs（Task 20b，未实现） | 同上 | 参考实现是 Azure AI Search 的线格式，官方文档未核对，且没有对应的 `SpecService`，不发明，保持未实现 |
+| azure_ai vs（Task 20b，2026-12-05 已按 Python 参考实现，见 §109） | 同上 | 参考实现是 Azure AI Search 的线格式，官方文档未核对，且没有对应的 `SpecService`，不发明，保持未实现 |
 | azure_ai resp（Task 20b，仅 Azure 销售的模型已实现） | 同上 | 路径 `{resource}/openai/v1/responses?api-version=preview`，微软页示例主机为 `.openai.azure.com`，`.services.ai.azure.com` 是否接受、是否需要 `api-version`、usage 字段名待核对。非 Azure 销售的模型（claude、deepseek、llama、gpt-oss 等）一律拒绝 |
 | azure_ai chat 的输出上限参数名（E-P5T20-7，UD-38） | `LITELLM_TEST_AZURE_AI_ENDPOINT`、`LITELLM_TEST_AZURE_AI_API_KEY` | `gpt-5*` 与 o 系列部署在 Foundry `/models/chat/completions` 上是否接受 `max_completion_tokens` 并拒绝 `max_tokens`，其余模型是否接受 `max_tokens` 而拒绝 `max_completion_tokens` |
 | azure_ai Cohere embed 批上限（E-P5T20-7，UD-40） | 同上 | `Cohere-embed-*` 在 Foundry `/models/embeddings` 上超过 96 条是否被拒，96 来自 Cohere 官方 Embed 参考页（2026-11-14），微软页未读到逐字句子 |
@@ -1059,8 +1059,8 @@ P8 的 live 欠账汇总。代码与用例已写全的行缺环境变量时 skip
 | volcengine chat | 火山方舟密钥 | `thinking.type` 的 auto 页面已读部分没有（参考实现允许），部分模型不支持 `stream_options.include_usage`，`max_tokens` 与 `max_completion_tokens` 不能同时设，输出上限是否强制（未核实） |
 | ovhcloud 转写 | OVHcloud 密钥 | 默认 `response_format` 是 `verbose_json`，用量以秒计，匿名可用但有限流（spec 的鉴权未设可选） |
 | hosted_vllm 转写与 rerank | 自建 vLLM 服务 | `/v1/audio/transcriptions` 只在 `diarized_json` 报用量，`/v1/rerank` 的 usage 结构未定义，二者按准入上界结算直到录制，非 vLLM 的服务可能两者都没有 |
-| manus（[用户裁定 2026-12-04：ruling 28] 已实现，live 待验收） | Manus 密钥 | `API_KEY` 头、`/v1/responses`、`task_mode`/`agent_profile`、`createdAt` 字段与任务状态取值（completed、failed 等）的真实字节；单元用例只验证本仓库构造的请求与假服务的应答。files 未做 |
-| 未实现：meta | Meta 密钥 | 参考实现的 `api.meta.ai` 与旧 Llama API 是两套接口，厂商页没读，待用户裁定 |
+| manus（[用户裁定 2026-12-04：ruling 28] 已实现，live 待验收） | Manus 密钥 | `API_KEY` 头、`/v1/responses`、`task_mode`/`agent_profile`、`createdAt` 字段与任务状态取值（completed、failed 等）的真实字节；单元用例只验证本仓库构造的请求与假服务的应答。files 已按 Python 参考实现，见 §109 |
+| 未实现：meta | Meta 密钥 | 参考实现的 `api.meta.ai` 与旧 Llama API 是两套接口，厂商页没读，待用户裁定；Muse Voice realtime 转写已按 Python 参考实现，见 §109 |
 | chatgpt、github_copilot（[用户裁定 2026-12-04：ruling 28] 已实现，live 待验收） | 订阅账号 | Codex 后端与 Copilot 后端无官方文档：流式事件、`ChatGPT-Account-Id` 头是否必需、Copilot 头与 usage 形态的真实字节；microsoft_365_copilot 需要有 Copilot 许可的租户与委托 token |
 | 未实现：databricks | Databricks 工作区 | 鉴权头页面没写，流式每块都带 usage，spec 没有凭据类型字段 |
 | 未实现：dashscope 系的 rerank、img、imgedit、tts、video，minimax 的 tts 与 video | 各自密钥 | 线格式不是 OpenAI 形，引擎的视频作业只支持"同一前缀下创建与按 id 轮询"，dashscope 的轮询在 `/api/v1/tasks/{id}`，minimax 用查询参数且业务错误在 200 里，`X-DashScope-Async` 头只能整份 spec 声明，扩引擎需单独裁定 |
@@ -1509,3 +1509,14 @@ langgraph、langflow、databricks_agent 与 agentcore 的线格式来自参考�
 | azure_ai/agents chat | Azure AI Foundry 项目端点、agent id（`asst_...`）、服务主体或 AD token | threads/messages/runs 轮询流程、`api-version=2025-05-01` 是否仍被接受、令牌 scope `https://ai.azure.com/.default`、`url_citation` 注解形状、按次计费 |
 | vertex_ai/agent_engine chat | GCP 服务账号、project、location、reasoning engine id | `:streamQuery` 换行分隔 JSON 事件形状、无 `session_id` 时引擎是否接受、`usage_metadata` 字段名与每轮求和 |
 | agentcore search | AgentCore Gateway MCP 地址（web-search 连接器目标）、AWS 凭证或网关 JWT | `tools/call` 体、`MCP-Protocol-Version: 2025-03-26` 是否被网关接受、文本块 JSON 与 `structuredContent` 的结果形状、搜索价目录条目 |
+
+## 109. 向量库、文件与实时余项（native-vector-leftovers，2026-12-05，Python 参考，未录制）
+
+依据 Python 参考 `a713ed6bab`（`git show a713ed6bab:litellm/llms/...`，2026-12-05 读取），只用假服务器与脚本化 socket 验证本仓库构造的请求与对应答的解读，没有对厂商录制。
+
+| 项 | 需要的环境 | 待核对 |
+|---|---|---|
+| azure_ai vs 检索（Task 20b） | Azure AI Search 服务、admin 或 query `api-key`、带向量字段的索引、部署的 `embedding_model` | `POST {base}/indexes/{index}/docs/search?api-version=2024-07-01` 的 `vectorQueries` 体与 `@search.score`、`select=id,content` 的真实字节；参考用 `azure_search_service_name` 拼主机，本实现只取部署基址；Azure AD 令牌未实现 |
+| ragflow vs 数据集管理（Task 43） | 自建 RAGFlow、API key | `POST/GET/DELETE /api/v1/datasets` 的 `code`/`data` 体、`create_time` 的毫秒单位、`chunk_method` 与 `pipeline_id` 互斥是否由服务端拒绝、删除不存在的数据集的状态码（本实现 404 视为已删除） |
+| manus files（Task 33c） | Manus 密钥 | `POST /v1/files {filename}` 的 `upload_url` 是否为预签名 URL、PUT 是否需要 Content-Type、`status`、`created_at` 字段名与时间格式、`DELETE` 的 `deleted` 字段 |
+| meta Muse Voice realtime（Task 33c） | Meta 密钥（Muse Voice 权限） | `wss://api.meta.ai/v1/asr/realtime` 的握手体（`authorization.accessToken` 是否要 `Bearer ` 前缀）、`sessionId` 应答、`speechStart`/`transcript`/`speechEnd`/`speechComplete`/`audioProgress` 帧与 `turnId` 类型、`endStream` 后的关闭方式、80 ms 包与实时节奏是否必需、`audioProcessedMs` 是否累计（本实现按累计取增量计费），以及目录 `meta/muse-voice-transcribe-1.0` 的每秒价 |
