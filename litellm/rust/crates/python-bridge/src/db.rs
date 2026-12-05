@@ -211,7 +211,7 @@ impl RustDatabase {
     }
 
     fn health_check<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let writer = self.pools.writer().clone();
+        let pools = self.pools.clone();
         let events = Arc::clone(&self.events);
         let socket_timeout = self.writer_endpoint.socket_timeout().map_err(map_error)?;
         // Boxed so each future wrapper between here and the tokio worker holds a pointer instead of a copy of
@@ -222,7 +222,7 @@ impl RustDatabase {
                 litellm_db::observe(
                     events.as_ref(),
                     HEALTH_CHECK,
-                    litellm_db::within(socket_timeout, litellm_db::health_check(&writer)),
+                    litellm_db::within(socket_timeout, litellm_db::health_check(&pools)),
                 )
                 .await
             }),
