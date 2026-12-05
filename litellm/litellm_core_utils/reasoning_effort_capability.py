@@ -27,7 +27,7 @@ it above.
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Final, TypeAlias, get_args
+from typing import Final, Literal, TypeAlias, get_args
 
 import litellm
 from litellm._logging import verbose_logger
@@ -131,6 +131,9 @@ _EFFORT_KEY: Final = "effort"
 _LOGGABLE_REQUESTED_LEVELS: Final = frozenset((*REASONING_EFFORT_ADVERTISEMENT_ORDER, DEFAULT_REASONING_EFFORT))
 _UNRECOGNIZED_LEVEL: Final = "unrecognized"
 _PROVIDERS_SENDING_THINKING_AS_EFFORT: Final = frozenset(("hosted_vllm",))
+_ROUTES_SENDING_ANTHROPIC_THINKING: Final = frozenset(
+    ("anthropic", "azure_ai", "bedrock", "bedrock_mantle", "databricks", "snowflake", "vertex_ai")
+)
 
 
 def deployment_reasoning_effort_levels(deployment_model_info: object) -> tuple[str, ...] | None:
@@ -181,6 +184,23 @@ def provider_reads_thinking(thinking: object, *, model: str, custom_llm_provider
     ):
         return True
     return "thinking" in (get_supported_openai_params(model=model, custom_llm_provider=custom_llm_provider) or ())
+
+
+def _thinking_with_false_as_disabled(
+    thinking: AnthropicThinkingParam | Literal[False] | None,
+    reasoning_effort: RequestedReasoningEffort,
+    *,
+    model: str,
+    custom_llm_provider: str,
+) -> AnthropicThinkingParam | None:
+    if thinking is not False:
+        return thinking
+    omitting_thinking_keeps_it_on: Final = (
+        custom_llm_provider in _ROUTES_SENDING_ANTHROPIC_THINKING
+        and _requested_level(reasoning_effort) in (None, "none")
+        and AnthropicModelInfo.thinks_unless_disabled(model, custom_llm_provider)
+    )
+    return AnthropicThinkingParam(type="disabled") if omitting_thinking_keeps_it_on else None
 
 
 def adaptive_thinking_beside_effort(
@@ -326,10 +346,11 @@ class ChatReasoning:
 
 def resolve_chat_reasoning(
     reasoning_effort: RequestedReasoningEffort,
-    thinking: AnthropicThinkingParam | None,
+    requested_thinking: AnthropicThinkingParam | Literal[False] | None,
     output_config: Mapping[str, object] | None,
     *,
     model: str,
+    base_model: str | None,
     custom_llm_provider: str,
     deployment_model_info: object,
     model_group: str | None,
@@ -345,6 +366,9 @@ def resolve_chat_reasoning(
             drop_params=drop_params,
         )
 
+    thinking: Final = _thinking_with_false_as_disabled(
+        requested_thinking, reasoning_effort, model=base_model or model, custom_llm_provider=custom_llm_provider
+    )
     explicit: Final = resolve(reasoning_effort)
     output: Final = resolve(output_config).value
     if thinking is None or deployment_reasoning_effort_levels(deployment_model_info) is None:

@@ -1323,6 +1323,12 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         ) or AnthropicModelInfo._supports_model_capability(model, "thinking_on_by_default", custom_llm_provider)
 
     @staticmethod
+    def thinks_unless_disabled(model: str, custom_llm_provider: str) -> bool:
+        return not AnthropicModelInfo._is_always_on_thinking_model(
+            model, custom_llm_provider
+        ) and AnthropicModelInfo._supports_model_capability(model, "thinking_on_by_default", custom_llm_provider)
+
+    @staticmethod
     def will_think(model: str, custom_llm_provider: str, request_params: Mapping[str, object]) -> bool:
         if AnthropicModelInfo._is_always_on_thinking_model(model, custom_llm_provider):
             return True
