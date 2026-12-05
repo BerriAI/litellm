@@ -465,6 +465,7 @@ export interface MCPServer {
   tool_name_to_display_name?: Record<string, string>;
   tool_name_to_description?: Record<string, string>;
   allow_all_keys?: boolean;
+  discoverable?: boolean;
   available_on_public_internet?: boolean;
   delegate_auth_to_upstream?: boolean;
   oauth_passthrough?: boolean;

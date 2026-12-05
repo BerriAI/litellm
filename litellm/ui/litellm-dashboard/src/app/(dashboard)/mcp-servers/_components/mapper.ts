@@ -3,6 +3,7 @@ import type { MountedFormValues } from "@/components/common_components/MountedFo
 
 export const CREATE_DEFAULTS: MountedFormValues = {
   allow_all_keys: false,
+  discoverable: false,
   available_on_public_internet: true,
   delegate_auth_to_upstream: false,
   oauth_passthrough: false,

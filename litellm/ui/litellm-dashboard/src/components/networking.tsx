@@ -4685,6 +4685,35 @@ export const fetchMCPSubmissions = async (accessToken: string) => {
   }
 };
 
+export type MCPCatalogResponse = components["schemas"]["MCPCatalogResponse"];
+export type MCPAccessRequestList = components["schemas"]["MCPAccessRequestListResponse"];
+export type MCPAccessRequest = components["schemas"]["MCPAccessRequestRecord"];
+export type MCPAccessDecision = "approve" | "deny";
+
+export const fetchMCPCatalog = (
+  accessToken: string,
+  query: { team_id?: string; search?: string; only_ungranted?: boolean },
+) => apiClient.get<MCPCatalogResponse>("/v1/mcp/catalog", { accessToken, query });
+
+export const fetchMCPAccessRequests = (accessToken: string, status?: MCPAccessRequest["status"]) =>
+  apiClient.get<MCPAccessRequestList>("/v1/mcp/access_requests", { accessToken, query: { status } });
+
+export const createMCPAccessRequest = (
+  accessToken: string,
+  body: components["schemas"]["CreateMCPAccessRequestBody"],
+) => apiClient.post<MCPAccessRequest>("/v1/mcp/access_requests", { accessToken, body });
+
+export const reviewMCPAccessRequest = (
+  accessToken: string,
+  requestId: string,
+  decision: MCPAccessDecision,
+  reviewNotes?: string,
+) =>
+  apiClient.post<MCPAccessRequest>(`/v1/mcp/access_requests/${encodeURIComponent(requestId)}/${decision}`, {
+    accessToken,
+    body: { review_notes: reviewNotes },
+  });
+
 export const fetchMCPGatewaySessions = async (accessToken: string): Promise<MCPGatewaySessionsResponse> =>
   apiClient.get<MCPGatewaySessionsResponse>(`/v1/mcp/sessions`, { accessToken });
 

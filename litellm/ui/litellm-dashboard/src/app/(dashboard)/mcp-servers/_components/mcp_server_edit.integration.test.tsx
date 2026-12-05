@@ -75,6 +75,7 @@ const EXPECTED_BASE: Readonly<Record<string, unknown>> = {
   delegate_auth_to_upstream: false,
   description: "a server",
   disallowed_tools: [],
+  discoverable: false,
   env_json: undefined,
   env_vars: [],
   extra_headers: [],
@@ -346,6 +347,11 @@ describe("mcp_server_edit save payload contract", () => {
   it.each(CASES.map((c) => [c.label, c] as const))("%s", async (_label, testCase) => {
     const payload = await saveAndCapture(testCase.server);
     expect(payload).toStrictEqual(testCase.expected);
+  });
+
+  it("keeps a server discoverable when saving other settings", async () => {
+    const payload = await saveAndCapture({ ...BASE, discoverable: true });
+    expect(payload.discoverable).toBe(true);
   });
 
   it("never sends a server-owned field the form does not bind", async () => {
