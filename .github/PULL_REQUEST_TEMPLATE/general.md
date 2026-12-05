@@ -155,6 +155,8 @@ If you're seeing a delay in your PR being merged, ping the LiteLLM Team on [Slac
 
 ## Validation Suite
 
+The LiteLLM team records these checks when it runs them. External contributors can leave the boxes pending and share their test results under Screenshots / Proof of Fix
+
 <!-- Keep one checkbox per skill. Replace the row when a new run finishes.
      Example: - [x] /qa PASSED on <full tested SHA>
      Under each finished row, put the actual evidence in a <details> block with a <summary>Proof</summary>.
