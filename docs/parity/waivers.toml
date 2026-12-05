@@ -1,1 +1,361 @@
-waiver = []
+# The 不适用 waivers of rule R4 (xtask parity, adr_050). One entry per design appendix row; the row
+# must read 不适用 in the design for the gate to read its waiver. [用户裁定 2026-12-05：ruling 57]
+# the user is the sole approver, so proposer and approver are the same listed name. [用户裁定
+# 2026-12-05：ruling 65] batch approval of docs/superpowers/u6-approver-proposal.md.
+
+[[waiver]]
+row = "A1:pydantic_ai_agents"
+reason = "no adapter or bridge exists for this provider; a Pydantic AI agent that speaks A2A registers as an ordinary A2A agent (POST /v1/agents, served by POST /a2a/{agent_id}/message/send), so no provider row is needed"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design appendix A.1 pydantic_ai_agents row; appendix A.2 A2A / Agents rows POST /v1/agents and POST [/v1]/a2a/{agent_id}/message/send (已验收)"
+
+[[waiver]]
+row = "A2-g27:POST /management/v1/teams/{team_id}/members/bulk_delete"
+reason = "one DELETE per membership; the bulk form of members is the addition only (design 8.11.2)"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 8.11.2; tests/test_suite/fixtures/admin/parity/g27-orgs-teams-projects.toml"
+
+[[waiver]]
+row = "A2-g27:POST /management/v1/teams/{team_id}/members/bulk_update"
+reason = "one PATCH per membership; the bulk form of members is the addition only (design 8.11.2)"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 8.11.2; tests/test_suite/fixtures/admin/parity/g27-orgs-teams-projects.toml"
+
+[[waiver]]
+row = "A2-g27:POST /management/v1/users/bulk_delete"
+reason = "one DELETE per user; the bulk forms of users are creation and update (design 8.11.2)"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 8.11.2; tests/test_suite/fixtures/admin/parity/g27-users-endusers.toml"
+
+[[waiver]]
+row = "A2-g27:GET /team/metadata_schema"
+reason = "a team has typed fields, not free-form metadata, so there is no schema to describe (design 8.11.2)"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 8.11.2; tests/test_suite/fixtures/admin/parity/g27-orgs-teams-projects.toml"
+
+[[waiver]]
+row = "A2-g27:POST /team/permissions_bulk_update"
+reason = "the permissions of a plain member are a read-only static set per role (OD-19)"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "P10 OD-19; tests/test_suite/fixtures/admin/parity/g27-orgs-teams-projects.toml"
+
+[[waiver]]
+row = "A2-g27:POST /team/permissions_update"
+reason = "the permissions of a plain member are a read-only static set per role (OD-19)"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "P10 OD-19; tests/test_suite/fixtures/admin/parity/g27-orgs-teams-projects.toml"
+
+[[waiver]]
+row = "A2-g27:POST /team/{team_id}/member/{user_id}/reset_budget"
+reason = "budget periods are calendar-aligned in UTC (design 8.2), there is no manual period reset; a credit goes through budget-adjustments"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 8.2, 8.11.3; tests/test_suite/fixtures/admin/parity/g27-orgs-teams-projects.toml"
+
+[[waiver]]
+row = "A2-g28:DELETE /access_group/{access_group}/budget"
+reason = "an access group holds no limit; limits live on the grantee and in limit-policy templates (design 8.11.2)"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 8.11.2; tests/test_suite/fixtures/admin/parity/g28-access-groups.toml; console/src/pages/specs/tenancy.ts:135 (group_budget is a read-only report)"
+
+[[waiver]]
+row = "A2-g28:GET /access_group/{access_group}/budget"
+reason = "an access group holds no limit; limits live on the grantee and in limit-policy templates (design 8.11.2)"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 8.11.2; tests/test_suite/fixtures/admin/parity/g28-access-groups.toml; console/src/pages/specs/tenancy.ts:135 (group_budget is a read-only report)"
+
+[[waiver]]
+row = "A2-g28:PUT /access_group/{access_group}/budget"
+reason = "an access group holds no limit; limits live on the grantee and in limit-policy templates (design 8.11.2)"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 8.11.2; tests/test_suite/fixtures/admin/parity/g28-access-groups.toml; console/src/pages/specs/tenancy.ts:135 (group_budget is a read-only report)"
+
+[[waiver]]
+row = "A2-g28:POST /credentials/migrate-encryption"
+reason = "KEK rotation is system/kek (design 8.13), not a per-request migration"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 8.13; tests/test_suite/fixtures/admin/parity/g28-models.toml"
+
+[[waiver]]
+row = "A2-g28:GET /credentials/migrate-encryption/check"
+reason = "KEK rotation is system/kek (design 8.13), not a per-request migration"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 8.13; tests/test_suite/fixtures/admin/parity/g28-models.toml"
+
+[[waiver]]
+row = "A2-g29:DELETE /schedule/model_cost_map_reload"
+reason = "the refresh interval is bootstrap configuration [catalog], not a runtime schedule (P1)"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 8.11.9 [catalog]; tests/test_suite/fixtures/admin/parity/g29-catalog.toml"
+
+[[waiver]]
+row = "A2-g29:POST /schedule/model_cost_map_reload"
+reason = "the refresh interval is bootstrap configuration [catalog], not a runtime schedule (P1)"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 8.11.9 [catalog]; tests/test_suite/fixtures/admin/parity/g29-catalog.toml"
+
+[[waiver]]
+row = "A2-g29:GET /schedule/model_cost_map_reload/status"
+reason = "the refresh interval is bootstrap configuration [catalog]; job runs are read from job-runs"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 8.11.9 [catalog]; tests/test_suite/fixtures/admin/parity/g29-catalog.toml"
+
+[[waiver]]
+row = "A2-g33:POST /global/spend/refresh"
+reason = "rollups are refreshed inside the settlement transaction"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 8.7; tests/test_suite/fixtures/admin/parity/g33-spend.toml"
+
+[[waiver]]
+row = "A2-g33:POST /global/spend/reset"
+reason = "the ledger is immutable (design 8.7)"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 8.7; tests/test_suite/fixtures/admin/parity/g33-spend.toml"
+
+[[waiver]]
+row = "A2-g34:GET /budget/settings"
+reason = "the fields of a budget are the LimitPolicy type of the OpenAPI document, there is no separate field listing"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 8.11.2; tests/test_suite/fixtures/admin/parity/g34-budgets-tags.toml"
+
+[[waiver]]
+row = "A2-g38:GET /cache/settings"
+reason = "replaced by bootstrap configuration, read-only status via GET /admin/v1/system/dependencies (design 8.11.9)"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 8.11.9; tests/test_suite/fixtures/admin/parity/g38-cache.toml; crates/api-http/src/admin/cache.rs:3"
+
+[[waiver]]
+row = "A2-g38:POST /cache/settings"
+reason = "replaced by bootstrap configuration, read-only status via GET /admin/v1/system/dependencies (design 8.11.9)"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 8.11.9; tests/test_suite/fixtures/admin/parity/g38-cache.toml; crates/api-http/src/admin/cache.rs:3"
+
+[[waiver]]
+row = "A2-g38:POST /cache/settings/test"
+reason = "replaced by bootstrap configuration, connection test via POST /admin/v1/system/dependencies:test (design 8.11.9)"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 8.11.9; tests/test_suite/fixtures/admin/parity/g38-cache.toml"
+
+[[waiver]]
+row = "A2-g38:GET /coordination_redis/settings"
+reason = "replaced by bootstrap configuration, read-only status via GET /admin/v1/system/dependencies (design 8.11.9)"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 8.11.9; tests/test_suite/fixtures/admin/parity/g38-cache.toml; crates/api-http/src/admin/cache.rs:3"
+
+[[waiver]]
+row = "A2-g38:POST /coordination_redis/settings"
+reason = "replaced by bootstrap configuration, read-only status via GET /admin/v1/system/dependencies (design 8.11.9)"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 8.11.9; tests/test_suite/fixtures/admin/parity/g38-cache.toml; crates/api-http/src/admin/cache.rs:3"
+
+[[waiver]]
+row = "A2-g38:POST /coordination_redis/settings/test"
+reason = "replaced by bootstrap configuration, connection test via POST /admin/v1/system/dependencies:test (design 8.11.9)"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 8.11.9; tests/test_suite/fixtures/admin/parity/g38-cache.toml"
+
+[[waiver]]
+row = "A2-g42:POST /config/field/delete"
+reason = "replaced by typed resources or bootstrap configuration (design 8.11.9)"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 8.11.9; tests/test_suite/fixtures/admin/parity/g42-settings.toml"
+
+[[waiver]]
+row = "A2-g42:GET /config/field/info"
+reason = "replaced by typed resources or bootstrap configuration (design 8.11.9)"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 8.11.9; tests/test_suite/fixtures/admin/parity/g42-settings.toml"
+
+[[waiver]]
+row = "A2-g42:POST /config/field/update"
+reason = "replaced by typed resources or bootstrap configuration (design 8.11.9)"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 8.11.9; tests/test_suite/fixtures/admin/parity/g42-settings.toml"
+
+[[waiver]]
+row = "A2-g42:GET /config/list"
+reason = "replaced by typed resources or bootstrap configuration (design 8.11.9)"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 8.11.9; tests/test_suite/fixtures/admin/parity/g42-settings.toml"
+
+[[waiver]]
+row = "A2-g42:POST /config/update"
+reason = "replaced by typed resources or bootstrap configuration (design 8.11.9)"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 8.11.9; tests/test_suite/fixtures/admin/parity/g42-settings.toml"
+
+[[waiver]]
+row = "A2-g42:GET /config/yaml"
+reason = "replaced by typed resources or bootstrap configuration (design 8.11.9)"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 8.11.9; tests/test_suite/fixtures/admin/parity/g42-settings.toml"
+
+[[waiver]]
+row = "A2-g42:DELETE /config_overrides/cyberark"
+reason = "replaced by bootstrap configuration (design 8.11.9)"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 8.11.9; tests/test_suite/fixtures/admin/parity/g42-secret-backends.toml"
+
+[[waiver]]
+row = "A2-g42:POST /config_overrides/cyberark"
+reason = "replaced by bootstrap configuration (design 8.11.9)"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 8.11.9; tests/test_suite/fixtures/admin/parity/g42-secret-backends.toml"
+
+[[waiver]]
+row = "A2-g42:DELETE /config_overrides/hashicorp_vault"
+reason = "replaced by bootstrap configuration (design 8.11.9)"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 8.11.9; tests/test_suite/fixtures/admin/parity/g42-secret-backends.toml"
+
+[[waiver]]
+row = "A2-g42:POST /config_overrides/hashicorp_vault"
+reason = "infrastructure connection, read-only status only (design 8.11.9)"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 8.11.9; tests/test_suite/fixtures/admin/parity/g42-secret-backends.toml"
+
+[[waiver]]
+row = "A2-g01:POST /queue/chat/completions"
+reason = "P3, D15: replaced by /v1/chat/completions with litellm.priority; queueing is in P9 (design 8.24.8)"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design appendix A.2 g01 row; design 8.24.8"
+
+[[waiver]]
+row = "A2-g40:GET /liteadmin/slack/connect/{token}"
+reason = "not ported: external Slack admin-agent bridge (design 8.17.4 table B)"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 8.17.4 table B; appendix A.4 liteadmin row"
+
+[[waiver]]
+row = "A2-g40:POST /liteadmin/slack/connect/{token}"
+reason = "not ported: external Slack admin-agent bridge (design 8.17.4 table B)"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 8.17.4 table B; appendix A.4 liteadmin row"
+
+[[waiver]]
+row = "A2-g48:MOUNT /_next"
+reason = "Next.js build output prefix; the console is a Vite build under /ui/assets"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "tests/test_suite/fixtures/admin/parity/g48-console-assets.toml; test console::serving::root_swagger_redoc_redirects_and_next_prefixes_are_404"
+
+[[waiver]]
+row = "A2-g48:MOUNT /litellm-asset-prefix/_next"
+reason = "Next.js build output prefix; the console is a Vite build under /ui/assets"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "tests/test_suite/fixtures/admin/parity/g48-console-assets.toml; test console::serving::root_swagger_redoc_redirects_and_next_prefixes_are_404"
+
+[[waiver]]
+row = "A3.5:custom"
+reason = "the legacy user Python secret manager class: the gateway runs no user Python (design 2.4), ADR-031 replaces user code with webhook and CEL, and secret reads are on the startup critical path, so no webhook secret backend is offered"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 2.4; ADR-031; appendix A.3.5 custom row"
+
+[[waiver]]
+row = "A3.10:4"
+reason = "reset_budget: a new calendar period creates a new budget_accounts row (the deterministic id of D4 includes period_start), so no reset job exists; a credit goes through budget-adjustments (design 8.11.3)"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 6.1, 8.11.3; appendix A.3.10 row 4"
+
+[[waiver]]
+row = "A3.10:15"
+reason = "update_spend: the settlement transaction writes spend_events, spend_rollups and budget_accounts synchronously (design 8.7, D22), so there is no spend buffer queue"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 8.7; appendix A.3.10 row 15"
+
+[[waiver]]
+row = "A3.10:16"
+reason = "update_daily_tag_spend: the tag rollup is written in the settlement transaction (scope_type = tag, scope_id is a TagId, D22)"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 8.11; appendix A.3.10 row 16"
+
+[[waiver]]
+row = "A4:Python SDK（import litellm）"
+reason = "zero Python (design 2.4); an in-process SDK would create a second routing and billing path (design 2.2, 2.3)"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 2.2, 2.3, 2.4; appendix A.4 理由 column"
+
+[[waiver]]
+row = "A4:lite autoroute start/stop（本机临时 proxy）"
+reason = "the server depends on PG and Redis (design 4.1) and cannot run as a dependency-free temporary process; the capability is served by gateway-side smart routing"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 4.1; appendix A.4 理由 column"
+
+[[waiver]]
+row = "A4:litellm-core 打包"
+reason = "a Python package; zero Python, no Python package is published (design 2.2)"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 2.2; appendix A.4 理由 column"
+
+[[waiver]]
+row = "A4:litellm-proxy-extras（Prisma 迁移 SQL 包）"
+reason = "no migration mechanism (design 9), the schema is a single SSOT compiled into the binary; no Python package is published; a fresh launch has no history (design 13)"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 9, 13; appendix A.4 理由 column"
+
+[[waiver]]
+row = "A4:Helm migrations-job"
+reason = "same reason as litellm-proxy-extras: no migration mechanism (design 9), the schema is a single SSOT compiled into the binary and applied by the db-init first-install job"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 9; appendix A.4 理由 column (同上 refers to the litellm-proxy-extras row)"
+
+[[waiver]]
+row = "A4:liteadmin（[ENT]）"
+reason = "the capability is covered by the console; enterprise code must not be referenced (design 2.4)"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 2.4; appendix A.4 理由 column"
+
+[[waiver]]
+row = "A4:CloudFormation 部署栈（[ENT]）"
+reason = "AWS deployment is covered by the Terraform module (deploy/terraform/aws); enterprise content is not copied"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 2.4; appendix A.4 理由 column"
