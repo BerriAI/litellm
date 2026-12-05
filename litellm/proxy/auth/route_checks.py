@@ -823,7 +823,25 @@ class RouteChecks:
             InitPassThroughEndpointHelpers,
         )
 
-        return InitPassThroughEndpointHelpers.forwarded_routes(route)
+        return tuple(
+            dict.fromkeys(
+                RouteChecks._proxy_credential_forwarded_route(forwarded)
+                for forwarded in InitPassThroughEndpointHelpers.forwarded_routes(route)
+            )
+        )
+
+    @staticmethod
+    def _proxy_credential_forwarded_route(route: str) -> str:
+        from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (  # noqa: PLC0415  # pass-through endpoints import this module
+            HttpPassThroughEndpointHelpers,
+        )
+
+        prefix: Final = next(
+            (prefix for prefix in _PROXY_CREDENTIAL_PASS_THROUGH_ROUTES if route.startswith(prefix + "/")), None
+        )
+        if prefix is None:
+            return route
+        return HttpPassThroughEndpointHelpers.forwarded_route(endpoint_path=prefix, subpath=route[len(prefix) :])
 
     @staticmethod
     def matching_denied_passthrough_route(
@@ -864,7 +882,10 @@ class RouteChecks:
         a named route group like ``openai_routes`` is only ever compared as a path, and an entry that names
         no path segment (``*``, ``/*``) is skipped.
         """
-        return auth_jwt_team_routes_grant(route, team_allowed_routes)
+        return all(
+            auth_jwt_team_routes_grant(forwarded, team_allowed_routes)
+            for forwarded in RouteChecks.forwarded_pass_through_routes(route)
+        )
 
     @staticmethod
     def _jwt_team_allowed_routes(valid_token: UserAPIKeyAuth) -> Collection[str]:
@@ -896,11 +917,15 @@ class RouteChecks:
 
     @staticmethod
     def check_passthrough_route_access(route: str, user_api_key_dict: UserAPIKeyAuth) -> bool:
-        """The key's ``allowed_passthrough_routes`` when it lists any, otherwise the team's, matched by prefix."""
-        return auth_allowed_routes_grant(
-            route,
-            key=_allowed_passthrough_routes(user_api_key_dict.metadata),
-            team=_allowed_passthrough_routes(user_api_key_dict.team_metadata),
+        """
+        The key's ``allowed_passthrough_routes`` when it lists any, otherwise the team's, matched by prefix
+        against every route the request is forwarded as.
+        """
+        key: Final = _allowed_passthrough_routes(user_api_key_dict.metadata)
+        team: Final = _allowed_passthrough_routes(user_api_key_dict.team_metadata)
+        return all(
+            auth_allowed_routes_grant(forwarded, key=key, team=team)
+            for forwarded in RouteChecks.forwarded_pass_through_routes(route)
         )
 
     @staticmethod
