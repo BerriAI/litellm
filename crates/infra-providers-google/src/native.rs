@@ -25,6 +25,7 @@ use litellm_infra_providers_core::exchange::{
 };
 use litellm_infra_providers_core::transport::{PodRoute, Transport};
 use litellm_ports::clock::Clock;
+use litellm_ports::media::MediaBody;
 use litellm_ports::provider::{
     Call, CallResult, Capabilities, CostBoundProvider, DeploymentView, FamilyPorts, FrozenBody,
     FrozenRequest, GeminiGenerateProvider, Outcome, ParamMatrix, PriceLookup, Protocol,
@@ -259,7 +260,8 @@ impl CostBoundProvider for GoogleAdapter {
     /// `maxOutputTokens` capped by the model's limit, for every candidate. A request with a
     /// built-in tool (search, maps, code execution) bills calls the bound does not know. The
     /// joined gemini provider sends every family body here, so an interaction of the Gemini API
-    /// is bounded here too, by `interactions::bound`.
+    /// is bounded here too, by `interactions::bound`, and a transcription by
+    /// `gemini_transcription::bound`.
     fn bound(
         &self,
         d: &DeploymentView<'_>,
@@ -277,6 +279,16 @@ impl CostBoundProvider for GoogleAdapter {
                     d,
                     req,
                     request,
+                    price,
+                );
+            }
+            FrozenBody::Media(MediaBody::Transcription(_)) => {
+                return crate::gemini_transcription::bound(
+                    &*self.deps.prices,
+                    &*self.deps.clock,
+                    &self.id(),
+                    d,
+                    req.priced_at,
                     price,
                 );
             }
