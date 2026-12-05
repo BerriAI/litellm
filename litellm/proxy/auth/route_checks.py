@@ -1,6 +1,6 @@
 import re
 from collections.abc import Collection, Iterable, Mapping
-from itertools import accumulate
+from itertools import accumulate, chain
 from typing import Final, cast
 
 import httpx
@@ -835,9 +835,10 @@ class RouteChecks:
 
         return tuple(
             dict.fromkeys(
-                candidate
-                for forwarded in InitPassThroughEndpointHelpers.forwarded_routes(route)
-                for candidate in RouteChecks._proxy_credential_forwarded_routes(forwarded)
+                chain.from_iterable(
+                    RouteChecks._proxy_credential_forwarded_routes(forwarded)
+                    for forwarded in InitPassThroughEndpointHelpers.forwarded_routes(route)
+                )
             )
         )
 
