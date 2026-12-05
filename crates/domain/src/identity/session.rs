@@ -92,7 +92,7 @@ fn fully_decoded(s: &str, rounds_left: u8) -> Option<String> {
     fully_decoded(&percent_decode(s)?, rounds_left.checked_sub(1)?)
 }
 
-fn percent_decode(s: &str) -> Option<String> {
+pub(crate) fn percent_decode(s: &str) -> Option<String> {
     let mut bytes = s.bytes();
     let mut out = Vec::with_capacity(s.len());
     while let Some(b) = bytes.next() {
