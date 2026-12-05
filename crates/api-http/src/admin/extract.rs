@@ -423,8 +423,12 @@ fn page(parts: &Parts) -> Result<Page, AdminError> {
     let limit = match only(&pairs, "limit") {
         None => DEFAULT_LIMIT,
         Some(text) => match text.parse::<usize>() {
-            Ok(limit) if limit >= 1 => limit.min(MAX_LIMIT),
-            _ => return Err(AdminError::bad_request("`limit` must be a positive number")),
+            Ok(limit) if (1..=MAX_LIMIT).contains(&limit) => limit,
+            _ => {
+                return Err(AdminError::bad_request(&format!(
+                    "`limit` must be a number from 1 to {MAX_LIMIT}"
+                )));
+            }
         },
     };
     Ok(Page {

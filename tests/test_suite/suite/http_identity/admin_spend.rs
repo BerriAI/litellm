@@ -674,3 +674,27 @@ async fn events_by_request_id_follow_rbac() {
         StatusCode::BAD_REQUEST
     );
 }
+
+#[tokio::test]
+async fn a_spend_limit_of_zero_or_above_the_cap_is_a_bad_request_not_clamped() {
+    let rig = AdminRig::new("spend_limit_cap").await;
+    rig.bootstrap().await;
+    let admin = rig.admin_browser().await;
+    let team = rig.base.team.to_string();
+    for limit in ["0", "201", "100000"] {
+        let (status, body) = read(
+            &rig,
+            &admin,
+            &uri("team", &team, &format!("&limit={limit}")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "limit={limit}: {body}");
+        assert_eq!(code(&body), "invalid_request", "limit={limit}");
+    }
+    let (status, _) = read(&rig, &admin, &uri("team", &team, "&limit=200")).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the cap itself is a valid page size"
+    );
+}

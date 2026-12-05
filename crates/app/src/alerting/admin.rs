@@ -56,6 +56,7 @@ pub enum InvalidReason {
     DetectorSetting,
     EmailEvent,
     Template,
+    Limit,
 }
 
 impl InvalidReason {
@@ -73,6 +74,7 @@ impl InvalidReason {
             InvalidReason::DetectorSetting => "invalid_detector_setting",
             InvalidReason::EmailEvent => "unknown_email_event",
             InvalidReason::Template => "invalid_template",
+            InvalidReason::Limit => "invalid_limit",
         }
     }
 }
@@ -672,11 +674,13 @@ impl AlertAdmin {
             RouteActor::OrgAdmin(org) => Some(org),
         };
         readable(actor, owner)?;
+        let limit = match limit {
+            None => HISTORY_DEFAULT,
+            Some(limit) if (1..=HISTORY_MAX).contains(&limit) => limit,
+            Some(_) => return Err(invalid("limit", InvalidReason::Limit)),
+        };
         self.extra
-            .history(
-                owner,
-                limit.unwrap_or(HISTORY_DEFAULT).clamp(1, HISTORY_MAX),
-            )
+            .history(owner, limit)
             .await
             .map_err(store_failure)
     }

@@ -514,15 +514,16 @@ async fn page_of(query: &str) -> Result<Page, ()> {
 }
 
 #[tokio::test]
-async fn every_list_route_clamps_limit_and_uses_opaque_cursors() {
+async fn every_list_route_refuses_a_limit_outside_its_range_and_uses_opaque_cursors() {
     assert_eq!(page_of("").await.unwrap().limit, 50, "the default page");
     assert_eq!(page_of("?limit=1").await.unwrap().limit, 1);
     assert_eq!(page_of("?limit=200").await.unwrap().limit, 200);
-    assert_eq!(
-        page_of("?limit=100000").await.unwrap().limit,
-        200,
-        "a limit above the cap is clamped to it"
-    );
+    for above in ["?limit=201", "?limit=100000"] {
+        assert!(
+            page_of(above).await.is_err(),
+            "a limit above the cap is refused, never clamped: {above}"
+        );
+    }
     assert!(page_of("?limit=0").await.is_err(), "zero is refused");
     assert!(page_of("?limit=many").await.is_err());
     assert_eq!(
