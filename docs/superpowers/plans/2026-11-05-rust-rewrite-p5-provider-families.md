@@ -1321,6 +1321,10 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 | 路线图 P5 入口（凭证与录制、矩阵确认） | 两层退出 | 验收策略、OD-1、45 |
 | 路线图 P5 退出（A.1 全部行已验收或不适用，release 回放通过） | R 类 | 45，核心退出之外不可达（OD-1） |
 | live-acceptance-register G16 | provider 凭证 | 验收策略的分层，44 追加 G22 至 G25 |
+| §7.4.2 实现期回写（P5 Task 20b、33c、43 余项，native-vector-leftovers，2026-12-05）① azure_ai vs | Azure AI Search 只读向量检索（ruling 24 嵌入接缝，仅 `api-key`） | 20b（余项，commit 2b7a38080e） |
+| 同上 ② ragflow vs | 数据集创建、读取、删除并入 compat `ragflow`，检索与更新拒绝 | 43（余项，commit 8f18332ae9） |
+| 同上 ③ manus files | 两步上传，预签名 PUT 不带凭证 | 33c（余项，commit 76fbf7f9cc） |
+| 同上 ④ meta realtime | Muse Voice 转写会话并入 compat `meta_llama`，只转写，按处理秒数计费（ruling 30） | 33c（余项，commit f8e46449e7） |
 
 ### 反向（任务 → 设计条目）
 
@@ -1348,6 +1352,7 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 | 38 至 43 | §7.3.2 媒体与工具类家族，§8.18.3 各表，A.1 对应行 |
 | 44 | §7.3 各节、§7.4.2、§8.2、§8.16、§17、附录 A.1，路线图 P5 节，登记表 |
 | 45 | 路线图 P5 退出，登记表，adr_010 |
+| 20b、33c、43 余项（native-vector-leftovers，2026-12-05） | §7.4.2 实现期回写（P5 Task 20b、33c、43 余项）①至④，A.1 的 manus、meta、ragflow 行，live 登记 §109 |
 
 ### 核对范围与结论
 

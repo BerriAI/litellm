@@ -235,7 +235,7 @@ task = "P3、Task 20（S3）"
 tier = "T2"
 status = "implemented"
 deferred_to = ""
-note = ""
+note = "vector stores (2026-12-05, native-vector-leftovers): search-only Azure AI Search by gateway query vector (ruling 24 embedding seam), api-key header only, per the Python reference azure_ai/vector_stores"
 live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
@@ -1289,7 +1289,7 @@ task = "Task 33（D4）"
 tier = "T1"
 status = "implemented"
 deferred_to = ""
-note = "[用户裁定 2026-12-04：ruling 28] billed one agent task per call at the catalog input_cost_per_task; an unpriced model is refused at admission under every scope (price_required), usage is never defaulted to 0"
+note = "[用户裁定 2026-12-04：ruling 28] billed one agent task per call at the catalog input_cost_per_task; an unpriced model is refused at admission under every scope (price_required), usage is never defaulted to 0; files (2026-12-05, native-vector-leftovers): two-step upload per the Python reference manus/files, the presigned PUT carries no credential"
 live = "exception: live acceptance pending until Manus credentials are provided (live-acceptance register)"
 
 [[row]]
@@ -1325,7 +1325,7 @@ task = "Task 28（C5）"
 tier = "T1"
 status = "implemented"
 deferred_to = ""
-note = ""
+note = "realtime (2026-12-05, native-vector-leftovers): Muse Voice transcription session joined to this adapter per the Python reference meta/realtime, transcription-only, billed by processed audio seconds (ruling 30)"
 live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
@@ -1875,7 +1875,7 @@ task = "Task 31（D2）"
 tier = "T0"
 status = "implemented"
 deferred_to = ""
-note = ""
+note = "vector stores (2026-12-05, native-vector-leftovers): dataset create, retrieve and delete joined to this adapter per the Python reference ragflow/vector_stores; search and update refused"
 live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
