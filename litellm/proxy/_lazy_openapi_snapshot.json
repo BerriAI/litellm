@@ -3053,6 +3053,17 @@
             "tenant_id": {
               "title": "Tenant Id",
               "type": "string"
+            },
+            "workload_principal_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Workload Principal Id"
             }
           },
           "required": [
@@ -4756,6 +4767,18 @@
               },
               "title": "Required Scopes",
               "type": "array"
+            },
+            "workload_principal_id": {
+              "anyOf": [
+                {
+                  "pattern": "^wlp\\S+$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Workload Principal Id"
             }
           },
           "required": [
@@ -51842,6 +51865,11 @@
         },
         "ChatCompletionAudioObject": {
           "properties": {
+            "audio_metadata": {
+              "additionalProperties": true,
+              "title": "Audio Metadata",
+              "type": "object"
+            },
             "cache_control": {
               "$ref": "#/components/schemas/ChatCompletionCachedContent"
             },
@@ -52082,6 +52110,11 @@
         },
         "ChatCompletionImageUrlObject": {
           "properties": {
+            "audio_metadata": {
+              "additionalProperties": true,
+              "title": "Audio Metadata",
+              "type": "object"
+            },
             "detail": {
               "title": "Detail",
               "type": "string"
@@ -52108,6 +52141,11 @@
         },
         "ChatCompletionInputAudio": {
           "properties": {
+            "audio_metadata": {
+              "additionalProperties": true,
+              "title": "Audio Metadata",
+              "type": "object"
+            },
             "data": {
               "title": "Data",
               "type": "string"
