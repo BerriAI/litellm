@@ -478,6 +478,57 @@ async def _count_on_google_route(
     )
 
 
+_ROLELESS_QUESTION: Final = {"content": "What is the weather in SF?"}
+_WEATHER_TOOL: Final = {
+    "type": "function",
+    "name": "get_weather",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "backend",
+    ["groq/llama-3.3-70b-versatile", "anthropic/claude-haiku-5-5"],
+    ids=["no-token-counter", "token-counter"],
+)
+@pytest.mark.parametrize(
+    ("request_input", "param"),
+    [
+        pytest.param([_ROLELESS_QUESTION], "input[0].role", id="first-item"),
+        pytest.param(
+            [{"type": "additional_tools", "tools": [_WEATHER_TOOL]}, _ROLELESS_QUESTION],
+            "input[1].role",
+            id="after-additional-tools",
+        ),
+    ],
+)
+async def test_responses_count_refuses_a_message_without_a_role_on_a_bridged_model_like_inference(
+    monkeypatch: pytest.MonkeyPatch, backend: str, request_input: list[JsonValue], param: str
+):
+    from litellm.proxy.response_api_endpoints.endpoints import responses_input_tokens
+
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        Router(model_list=[{"model_name": "bridged-model", "litellm_params": {"model": backend, "api_key": "sk-test"}}]),
+    )
+
+    with pytest.raises(ProxyException) as refused:
+        await responses_input_tokens(
+            request=_json_request({"model": "bridged-model", "input": request_input}, "python-httpx/0.28.1"),
+            fastapi_response=Response(),
+            general_settings=MappingProxyType({}),
+            token_counter=count_request_tokens,
+            llm_router=litellm.proxy.proxy_server.llm_router,
+            user_api_key_dict=UserAPIKeyAuth(),
+            response_id_security=None,
+            managed_files=None,
+        )
+
+    assert (refused.value.code, refused.value.param) == ("400", param)
+
+
 _EVERY_COUNT_ROUTE: Final = pytest.mark.parametrize(
     "count_on_route",
     [_count_on_utils_route, _count_on_messages_route, _count_on_responses_route, _count_on_google_route],
