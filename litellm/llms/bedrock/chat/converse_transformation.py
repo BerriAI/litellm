@@ -30,6 +30,7 @@ from litellm.litellm_core_utils.core_helpers import (
     map_finish_reason,
     safe_deep_copy,
 )
+from litellm.litellm_core_utils.hidden_params import get_or_create_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     drop_lookaround_regex_patterns,
@@ -50,6 +51,17 @@ from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import 
     is_system_message,
     message_field,
     parts_of,
+)
+from litellm.litellm_core_utils.thinking_text_layout import (
+    THINKING_TEXT_LAYOUT_KEY,
+    LayoutRun,
+    TextRun,
+    ThinkingRun,
+    ThinkingTextLayout,
+    ToolCallRun,
+    interleaved_layout,
+    layout_hidden_param,
+    record_streamed_layout,
 )
 from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mcp
 from litellm.llms.anthropic.chat.transformation import (
@@ -195,6 +207,26 @@ def _tools_the_model_accepts(
     if bedrock_model_supports_regex_lookaround(model, litellm_params):
         return list(tools)
     return [tool_with_sanitized_parameters(tool, drop_lookaround_regex_patterns) for tool in tools]
+
+
+def _layout_run_of_block(block: ContentBlock) -> LayoutRun | None:
+    match block:
+        case {"reasoningContent": {"reasoningText": {"text": str() as text}}}:
+            return ThinkingRun(blocks=1, chars=len(text))
+        case {"reasoningContent": {"redactedContent": _}}:
+            return ThinkingRun(blocks=1, chars=0)
+        case {"text": str() as text}:
+            return TextRun(chars=len(text))
+        case {"toolUse": {"toolUseId": str() as call_id}}:
+            return ToolCallRun(call_id=call_id)
+        case _:
+            return None
+
+
+def _thinking_text_layout(content_blocks: Sequence[ContentBlock]) -> ThinkingTextLayout | None:
+    runs: Final = tuple(map(_layout_run_of_block, content_blocks))
+    known_runs: Final = tuple(run for run in runs if run is not None)
+    return interleaved_layout(known_runs) if len(known_runs) == len(runs) else None
 
 
 BEDROCK_SERVICE_TIERS: Final = ("default", "flex", "priority", "reserved")
@@ -3393,6 +3425,11 @@ class AmazonConverseConfig(BaseConfig):
         ]
         model_response.created = int(time.time())
         model_response.model = model
+        thinking_text_layout: Final = _thinking_text_layout(message["content"]) if message is not None else None
+        if thinking_text_layout is not None:
+            get_or_create_hidden_params(model_response)[THINKING_TEXT_LAYOUT_KEY] = layout_hidden_param(
+                thinking_text_layout
+            )
 
         setattr(model_response, "usage", usage)
 
@@ -3410,6 +3447,9 @@ class AmazonConverseConfig(BaseConfig):
                 setattr(model_response, "service_tier", service_tier_block["type"])
 
         return model_response
+
+    def apply_assembled_streaming_response_metadata(self, response: ModelResponse, chunks: Sequence[object]) -> None:
+        record_streamed_layout(response, chunks)
 
     def get_error_class(self, error_message: str, status_code: int, headers: dict | httpx.Headers) -> BaseLLMException:
         return BedrockError(

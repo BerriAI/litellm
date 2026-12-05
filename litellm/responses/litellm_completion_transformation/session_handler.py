@@ -15,6 +15,7 @@ from litellm.constants import (
 )
 from litellm.litellm_core_utils.cold_storage_handler import ColdStorageHandler
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.litellm_core_utils.thinking_text_layout import replay_messages
 from litellm.litellm_core_utils.tool_fields import (
     declared_function_names,
     truncate_tool_name,
@@ -227,6 +228,8 @@ class ResponsesSessionHandler:
         previous_response_id: str,
         item_cache_control: bool = False,
         client_response_ids: tuple[str, ...] = (),
+        replays_runs_in_order: bool = False,
+        keeps_assistant_block_order: bool = False,
     ) -> ChatCompletionSession:
         """
         Return the chat completion message history for a previous response id
@@ -274,6 +277,8 @@ class ResponsesSessionHandler:
                     proxy_server_request_dict=proxy_server_request_dict,
                     chat_completion_message_history=chat_completion_message_history,
                     item_cache_control=item_cache_control,
+                    replays_runs_in_order=replays_runs_in_order,
+                    keeps_assistant_block_order=keeps_assistant_block_order,
                 )
             )
 
@@ -310,6 +315,8 @@ class ResponsesSessionHandler:
             | Message
         ],
         item_cache_control: bool = False,
+        replays_runs_in_order: bool = False,
+        keeps_assistant_block_order: bool = False,
     ):
         """
         Extend the chat completion message history with the spend log payload
@@ -349,6 +356,7 @@ class ResponsesSessionHandler:
                     replay_reasoning=True,
                     item_cache_control=item_cache_control,
                     replay_tool_search=True,
+                    keeps_assistant_block_order=keeps_assistant_block_order,
                 )
             )
 
@@ -365,6 +373,7 @@ class ResponsesSessionHandler:
                     replay_reasoning=True,
                     item_cache_control=item_cache_control,
                     replay_tool_search=True,
+                    keeps_assistant_block_order=keeps_assistant_block_order,
                 )
             )
         elif isinstance(_response_output, dict) and _response_output and _response_output != {}:
@@ -378,10 +387,16 @@ class ResponsesSessionHandler:
                 ),
                 declared_tool_names,
             )
-            for choice in model_response.choices:
-                if hasattr(choice, "message"):
-                    _normalize_redacted_tool_call_arguments(choice.message)
-                    chat_completion_message_history.append(choice.message)
+            replayed_messages: Final = tuple(
+                chain.from_iterable(
+                    replay_messages(choice.message) if replays_runs_in_order else (choice.message,)
+                    for choice in model_response.choices
+                    if hasattr(choice, "message")
+                )
+            )
+            for message in replayed_messages:
+                _normalize_redacted_tool_call_arguments(message)
+            chat_completion_message_history.extend(replayed_messages)
         return chat_completion_message_history
 
     @staticmethod
