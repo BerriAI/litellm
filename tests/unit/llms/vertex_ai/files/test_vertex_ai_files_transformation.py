@@ -1134,7 +1134,7 @@ class TestVertexBatchCustomIdLabels:
         assert _get_litellm_batch_custom_id_from_labels(labels_b) == custom_id_b
 
     @pytest.mark.parametrize("custom_id", ["1", "-7", "1e5", "true", "2026-01-31", "MyRequest-1"])
-    def test_no_label_value_reads_as_a_number_boolean_or_date(self, custom_id):
+    def test_no_label_value_reads_as_a_number_boolean_or_date(self, custom_id: str):
         labels: Final = _wrap_entries([_chat_batch_entry(custom_id)])[0]["request"]["labels"]
 
         assert not any(_reads_as_number_boolean_or_date(value) for value in labels.values())
@@ -1873,7 +1873,9 @@ class TestVertexEmbeddingsBatchOutputTranslation:
         assert result["response"]["body"]["model"] == "gemini-embedding-2"
 
     @pytest.mark.parametrize("custom_ids", [("1", "2"), ("007", "042"), ("1e5", "true")])
-    def test_custom_ids_that_read_as_numbers_or_booleans_come_back_unchanged(self, config, custom_ids):
+    def test_custom_ids_that_read_as_numbers_or_booleans_come_back_unchanged(
+        self, config: VertexAIFilesConfig, custom_ids: tuple[str, str]
+    ):
         rows: Final = _wrap_entries([_embeddings_entry(custom_id=custom_id) for custom_id in custom_ids])
 
         assert not any(_reads_as_number_boolean_or_date(row["key"]) for row in rows)
