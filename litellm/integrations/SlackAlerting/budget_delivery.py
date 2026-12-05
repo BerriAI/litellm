@@ -49,7 +49,7 @@ class _DigestCommands(Protocol):
 
     def zrem(self, name: str, *values: str) -> Awaitable[int]: ...
 
-    def hset(self, name: str, key: str, value: str) -> Awaitable[int]: ...
+    def hsetnx(self, name: str, key: str, value: str) -> Awaitable[int]: ...
 
     def hmget(self, name: str, keys: Sequence[str]) -> Awaitable[object]: ...
 
@@ -82,8 +82,8 @@ class RedisDigestQueue:
     async def put(self, receipt: str, due: float, alert: str) -> None:
         with _digest_queue_outage():
             client, due_key, alerts_key = self._store()
-            if await client.zadd(due_key, {receipt: due}, nx=True):
-                await client.hset(alerts_key, receipt, alert)
+            await client.hsetnx(alerts_key, receipt, alert)  # text first, so an interrupted put is finished by the next
+            await client.zadd(due_key, {receipt: due}, nx=True)
 
     async def due(self, now: float) -> tuple[tuple[str, str], ...]:
         with _digest_queue_outage():

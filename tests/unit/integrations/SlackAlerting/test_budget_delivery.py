@@ -14,6 +14,7 @@ from litellm.integrations.SlackAlerting.budget_delivery import (
     BudgetDelivery,
     DeliveryOutcome,
     DestinationSender,
+    RedisDigestQueue,
     RenewalOutcome,
 )
 
@@ -259,3 +260,14 @@ async def test_backfilled_markers_keep_original_expiry_and_observe_renewal(
         observed: Final = await second.deliver(key="same", send=sender, ttl=60)
         assert (renewed, observed) == (("sent", "skipped") if renew_elsewhere else (None, "sent"))
     assert sender.await_count == 2
+
+
+async def test_a_digest_whose_queueing_was_interrupted_is_queued_by_the_next_refusal(router_redis: RouterRedis) -> None:
+    redis, _ = router_redis
+    queue: Final = RedisDigestQueue(redis)
+    await redis.init_async_client().hsetnx("budget_alert_digests:alerts", "receipt", "first")
+    assert await queue.due(1) == ()
+    await queue.put("receipt", 1, "later")
+    assert await queue.due(1) == (("receipt", "first"),)
+    await queue.remove("receipt")
+    assert await queue.due(1) == ()
