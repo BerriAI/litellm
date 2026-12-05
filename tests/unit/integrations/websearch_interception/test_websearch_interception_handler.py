@@ -1100,6 +1100,7 @@ _PATH_RULE_URLS = (
     "https://example.com/docs-private/x",
     "https://example.com/other/y",
     "https://example.com/docs/%2e%2e/other/z",
+    "https://example.com/my%20page",
     "https://[unparseable",
 )
 
@@ -1119,6 +1120,18 @@ _PATH_RULE_URLS = (
             "blocked_domains",
             "example.com/docs/",
             [
+                "https://example.com/docs-private/x",
+                "https://example.com/other/y",
+                "https://example.com/docs/%2e%2e/other/z",
+                "https://example.com/my%20page",
+            ],
+        ),
+        ("allowed_domains", "example.com/my%20page", ["https://example.com/my%20page"]),
+        (
+            "blocked_domains",
+            "example.com/my%20page",
+            [
+                "https://example.com/docs/intro",
                 "https://example.com/docs-private/x",
                 "https://example.com/other/y",
                 "https://example.com/docs/%2e%2e/other/z",

@@ -28,9 +28,13 @@ from litellm.types.integrations.websearch_interception import (
 _DECODED_JSON: Final = TypeAdapter(object)
 
 
+def _normalized_path(path: str) -> str:
+    return normpath(unquote(path) or "/")
+
+
 def _split_domain(domain: str) -> tuple[str, str]:
     rule: Final = urlsplit(domain if "://" in domain else f"//{domain}")
-    return (rule.hostname or "").lower(), rule.path.rstrip("/")
+    return (rule.hostname or "").lower(), _normalized_path(rule.path).rstrip("/")
 
 
 def domain_host(domain: str) -> str:
@@ -43,7 +47,7 @@ def _url_matches_domain(url: str, domain: str) -> bool:
     host: Final = (target.hostname or "").lower()
     rule_host, rule_path = _split_domain(domain)
     host_matches: Final = host == rule_host or host.endswith(f".{rule_host}")
-    path: Final = normpath(unquote(target.path) or "/")
+    path: Final = _normalized_path(target.path)
     path_matches: Final = not rule_path or path == rule_path or path.startswith(f"{rule_path}/")
     return host_matches and path_matches
 
