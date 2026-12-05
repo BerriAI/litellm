@@ -11,6 +11,7 @@ Coverage:
   H1-H17 emulated_handler unit tests
 """
 
+import asyncio
 import base64
 import json
 import logging
@@ -25,6 +26,7 @@ import respx
 
 import litellm
 
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     _decode_vector_store_ids_in_tools,
     update_responses_tools_with_model_file_ids,
@@ -1169,3 +1171,91 @@ async def test_emulated_file_search_whose_follow_up_answers_http_500_is_retried(
     assert response.status == "completed"
     assert provider.call_count == 4
     assert vector_search.await_count == 2
+
+
+class _FailureRowRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failure_rows: Final[asyncio.Queue[tuple[object, object]]] = asyncio.Queue()
+
+    async def async_log_failure_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        row: Final = kwargs.get("standard_logging_object")
+        assert isinstance(row, dict)
+        self.failure_rows.put_nowait((row.get("response_cost"), row.get("prompt_tokens")))
+
+
+_SEARCH_ROUND_INPUT_TOKENS: Final = 100
+_SEARCH_ROUND_OUTPUT_TOKENS: Final = 10
+_INPUT_COST_PER_TOKEN: Final = 0.001
+_OUTPUT_COST_PER_TOKEN: Final = 0.002
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("follow_up", "failed_round_input_tokens"),
+    [
+        pytest.param(lambda: _fireworks_round("failed", [], input_tokens=300, output_tokens=0), 300, id="failed"),
+        pytest.param(
+            lambda: httpx.Response(
+                200, json={**json.loads(_fireworks_round("failed", [], 0, 0).content), "usage": None}
+            ),
+            0,
+            id="failed without usage",
+        ),
+        pytest.param(
+            lambda: httpx.Response(500, json={"error": {"message": "The model stopped mid-answer"}}), 0, id="http 500"
+        ),
+    ],
+)
+async def test_emulated_file_search_whose_follow_up_fails_bills_the_search_round(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    follow_up: Callable[[], httpx.Response],
+    failed_round_input_tokens: int,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    recorder: Final = _FailureRowRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    respx_mock.post("https://api.fireworks.ai/inference/v1/responses").mock(
+        side_effect=[
+            _fireworks_round(
+                "completed",
+                [_FILE_SEARCH_CALL],
+                input_tokens=_SEARCH_ROUND_INPUT_TOKENS,
+                output_tokens=_SEARCH_ROUND_OUTPUT_TOKENS,
+            ),
+            follow_up(),
+        ]
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "kimi-k3",
+                "litellm_params": {
+                    "model": "fireworks_ai/kimi-k3",
+                    "api_key": "fw-test-key",
+                    "input_cost_per_token": _INPUT_COST_PER_TOKEN,
+                    "output_cost_per_token": _OUTPUT_COST_PER_TOKEN,
+                },
+            }
+        ],
+        num_retries=0,
+    )
+
+    with (
+        patch("litellm.vector_stores.main.asearch", new=AsyncMock(return_value={"data": []})),
+        pytest.raises(litellm.InternalServerError, match="The model stopped mid-answer"),
+    ):
+        await router.aresponses(
+            model="kimi-k3", input="what is X?", tools=[{"type": "file_search", "vector_store_ids": ["vs_kb"]}]
+        )
+
+    response_cost, prompt_tokens = await asyncio.wait_for(recorder.failure_rows.get(), timeout=5)
+    assert prompt_tokens == _SEARCH_ROUND_INPUT_TOKENS + failed_round_input_tokens
+    assert response_cost == pytest.approx(
+        (_SEARCH_ROUND_INPUT_TOKENS + failed_round_input_tokens) * _INPUT_COST_PER_TOKEN
+        + _SEARCH_ROUND_OUTPUT_TOKENS * _OUTPUT_COST_PER_TOKEN
+    )

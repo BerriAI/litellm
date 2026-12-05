@@ -30,7 +30,7 @@ from litellm.constants import (
     STREAM_SSE_DONE_STRING,
 )
 from litellm.exceptions import MidStreamFallbackError, RateLimitError
-from litellm.litellm_core_utils.agentic_followup_failure import mark_agentic_followup_failure, mark_failed_response
+from litellm.litellm_core_utils.agentic_followup_failure import mark_failed_response
 from litellm.litellm_core_utils.asyncify import run_async_function
 from litellm.litellm_core_utils.core_helpers import attribute_or_none, process_response_headers
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_hidden_params
@@ -371,8 +371,6 @@ def failed_response_exception(
         headers=headers,
     )
     mark_failed_response(failure)
-    if usage_and_cost is not None:
-        mark_agentic_followup_failure(failure)
     return failure
 
 

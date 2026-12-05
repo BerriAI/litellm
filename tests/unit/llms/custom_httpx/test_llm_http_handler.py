@@ -6251,6 +6251,22 @@ _FALLBACK_VLLM_PARAMS: Final = MappingProxyType(
     {**_HOSTED_VLLM_PARAMS, "api_base": "https://fake-vllm-fallback.test/v1"}
 )
 
+_ANSWER_WITH_TEXT: Final = MappingProxyType(
+    _responses_body(
+        "completed",
+        usage=dict(_ANSWER_USAGE),
+        output=[
+            {
+                "type": "message",
+                "id": "msg_answer",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": "hello", "annotations": []}],
+            }
+        ],
+    )
+)
+
 
 def _attempt_cost(usage: Mapping[str, int]) -> float:
     return (
@@ -6336,7 +6352,7 @@ async def _sent_as_a_bridged_sync_chat_completion_with_two_sdk_retries() -> obje
     [
         pytest.param(
             lambda: _sent_through_a_router_retrying_twice(
-                _request_logging_obj(_SuccessRowRecorder(), "failed-body-under-retries")
+                _request_logging_obj(_SuccessRowRecorder(), "failed-body-retried")
             ),
             id="a router retrying twice",
         ),
@@ -6346,112 +6362,45 @@ async def _sent_as_a_bridged_sync_chat_completion_with_two_sdk_retries() -> obje
         pytest.param(_sent_as_a_bridged_sync_chat_completion_with_two_sdk_retries, id="a bridged sync chat completion"),
     ],
 )
-@pytest.mark.parametrize(
-    "failed_body",
-    [
-        pytest.param(
-            _responses_body("failed", error=dict(_SERVER_ERROR_FAILURE), usage=dict(_FAILED_ATTEMPT_USAGE)),
-            id="a server error",
-        ),
-        pytest.param(_responses_body("failed", error=None, usage=dict(_FAILED_ATTEMPT_USAGE)), id="no error at all"),
-        pytest.param(
-            {"status": "failed", "error": {"message": "Model quota exceeded"}, "usage": dict(_FAILED_ATTEMPT_USAGE)},
-            id="a body the responses model cannot parse",
-        ),
-    ],
-)
-async def test_a_response_the_provider_failed_and_billed_is_never_retried(
-    respx_mock: respx.MockRouter,
-    monkeypatch: pytest.MonkeyPatch,
-    send: Callable[[], Awaitable[object]],
-    failed_body: Mapping[str, object],
-):
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    vllm: Final = respx_mock.route(host="fake-vllm.test").mock(return_value=httpx.Response(200, json=failed_body))
-
-    with pytest.raises(litellm.InternalServerError) as raised:
-        await send()
-
-    assert raised.value.status_code == 500
-    assert vllm.call_count == 1
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "send",
-    [
-        pytest.param(
-            lambda: _sent_through_a_router_retrying_twice(
-                _request_logging_obj(_SuccessRowRecorder(), "usage-less-failed-body-retried")
-            ),
-            id="a router retrying twice",
-        ),
-        pytest.param(_sent_with_two_sdk_retries, id="two SDK retries"),
-    ],
-)
+@pytest.mark.parametrize("usage", [pytest.param(dict(_FAILED_ATTEMPT_USAGE), id="billed"), pytest.param(None, id="unbilled")])
 @pytest.mark.parametrize(
     "failed_body",
     [
         pytest.param(_responses_body("failed", error=dict(_SERVER_ERROR_FAILURE)), id="a server error"),
-        pytest.param(_responses_body("failed", error=None, usage=None), id="no error at all"),
+        pytest.param(_responses_body("failed", error=None), id="no error at all"),
         pytest.param(
             {"status": "failed", "error": {"message": "Model quota exceeded"}},
             id="a body the responses model cannot parse",
         ),
     ],
 )
-async def test_a_response_the_provider_failed_without_usage_is_retried_like_an_http_500(
+async def test_a_response_the_provider_failed_is_retried_like_an_http_500(
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
     send: Callable[[], Awaitable[object]],
+    usage: Mapping[str, int] | None,
     failed_body: Mapping[str, object],
 ):
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    failed_attempt: Final = httpx.Response(200, json={**failed_body, "usage": usage})
     vllm: Final = respx_mock.route(host="fake-vllm.test").mock(
-        side_effect=[
-            httpx.Response(200, json=failed_body),
-            httpx.Response(200, json=failed_body),
-            httpx.Response(200, json=_responses_body("completed", usage=dict(_ANSWER_USAGE))),
-        ]
+        side_effect=[failed_attempt, failed_attempt, httpx.Response(200, json=dict(_ANSWER_WITH_TEXT))]
     )
 
     response: Final = await send()
 
-    assert isinstance(response, ResponsesAPIResponse)
-    assert response.status == "completed"
+    assert isinstance(response, ResponsesAPIResponse | ModelResponse)
     assert vllm.call_count == 3
 
 
 @pytest.mark.asyncio
-async def test_a_retry_the_provider_answers_with_a_failed_response_ends_the_retries(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
-):
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    vllm: Final = respx_mock.route(host="fake-vllm.test").mock(
-        side_effect=[
-            httpx.Response(503, json={"error": {"message": "warming up"}}),
-            httpx.Response(
-                200,
-                json=_responses_body("failed", error=dict(_SERVER_ERROR_FAILURE), usage=dict(_FAILED_ATTEMPT_USAGE)),
-            ),
-            httpx.Response(200, json=_responses_body("completed", usage=dict(_ANSWER_USAGE))),
-        ]
-    )
-
-    with pytest.raises(litellm.InternalServerError, match="upstream crashed"):
-        await _sent_through_a_router_retrying_twice(_request_logging_obj(_SuccessRowRecorder(), "retry-failed-body"))
-
-    assert vllm.call_count == 2
-
-
-@pytest.mark.asyncio
-async def test_a_response_the_provider_failed_under_retries_bills_its_one_attempt_once(
+async def test_a_response_the_provider_failed_under_retries_bills_every_attempt_once(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ):
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     recorder: Final = _SuccessRowRecorder()
-    logging_obj: Final = _request_logging_obj(recorder, "failed-body-billed-once")
-    respx_mock.route(host="fake-vllm.test").mock(side_effect=_failed_attempt)
+    logging_obj: Final = _request_logging_obj(recorder, "failed-body-billed-per-attempt")
+    vllm: Final = respx_mock.route(host="fake-vllm.test").mock(side_effect=_failed_attempt)
 
     with pytest.raises(litellm.InternalServerError, match="upstream crashed"):
         await _sent_through_a_router_retrying_twice(logging_obj)
@@ -6459,8 +6408,9 @@ async def test_a_response_the_provider_failed_under_retries_bills_its_one_attemp
     failure_row: Final = _failure_fields_to_lift(MappingProxyType({"litellm_logging_obj": logging_obj}))
     billed_usage: Final = failure_row["combined_usage_object"]
     assert isinstance(billed_usage, litellm.Usage)
-    assert billed_usage.total_tokens == _FAILED_ATTEMPT_USAGE["total_tokens"]
-    assert failure_row["response_cost"] == pytest.approx(_attempt_cost(_FAILED_ATTEMPT_USAGE))
+    assert vllm.call_count == 3
+    assert billed_usage.total_tokens == vllm.call_count * _FAILED_ATTEMPT_USAGE["total_tokens"]
+    assert failure_row["response_cost"] == pytest.approx(vllm.call_count * _attempt_cost(_FAILED_ATTEMPT_USAGE))
     assert recorder.success_rows.empty()
 
 
@@ -6488,7 +6438,9 @@ async def test_the_fallback_that_answers_bills_a_failed_response_the_provider_ch
 
     assert isinstance(response, ResponsesAPIResponse)
     assert response.status == "completed"
-    assert (primary.call_count, fallback.call_count) == (1, 1)
+    assert (primary.call_count, fallback.call_count) == (3, 1)
     response_cost, total_tokens = await asyncio.wait_for(recorder.success_rows.get(), timeout=5)
-    assert response_cost == pytest.approx(_attempt_cost(_FAILED_ATTEMPT_USAGE) + _attempt_cost(_ANSWER_USAGE))
-    assert total_tokens == _FAILED_ATTEMPT_USAGE["total_tokens"] + _ANSWER_USAGE["total_tokens"]
+    assert response_cost == pytest.approx(
+        primary.call_count * _attempt_cost(_FAILED_ATTEMPT_USAGE) + _attempt_cost(_ANSWER_USAGE)
+    )
+    assert total_tokens == primary.call_count * _FAILED_ATTEMPT_USAGE["total_tokens"] + _ANSWER_USAGE["total_tokens"]
