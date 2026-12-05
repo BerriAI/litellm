@@ -36,7 +36,7 @@ use serde_json::{Value, json};
 use super::p5_services::{adapter, adapter_priced, frozen};
 use super::wire::{SECRET, Target, call, price};
 
-const SERVICES: [(&str, &[&str]); 55] = [
+const SERVICES: [(&str, &[&str]); 61] = [
     ("deepseek", &["search"]),
     ("groq", &["audio_speech", "audio_transcription"]),
     ("nscale", &["images_generate"]),
@@ -73,7 +73,13 @@ const SERVICES: [(&str, &[&str]); 55] = [
     ("ovhcloud", &["audio_transcription"]),
     (
         "hosted_vllm",
-        &["audio_transcription", "decisions", "rerank"],
+        &[
+            "audio_transcription",
+            "decisions",
+            "images_edit",
+            "rerank",
+            "video_create",
+        ],
     ),
     ("databricks", &["decisions"]),
     ("lm_studio", &["decisions"]),
@@ -126,6 +132,20 @@ const SERVICES: [(&str, &[&str]); 55] = [
     ("huggingface", &["rerank"]),
     ("minimax", &["audio_speech", "video_create"]),
     ("tencent", &["images_edit", "images_generate"]),
+    (
+        "edenai",
+        &[
+            "audio_speech",
+            "audio_transcription",
+            "images_generate",
+            "video_create",
+        ],
+    ),
+    ("cometapi", &["images_generate"]),
+    ("modelscope", &["images_generate"]),
+    ("nvidia_nim", &["rerank"]),
+    ("litellm_proxy", &["images_edit", "images_generate"]),
+    ("volcengine", &["video_create"]),
 ];
 
 fn spec_text(id: &str) -> &'static str {

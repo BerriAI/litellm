@@ -1358,6 +1358,9 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 | 同上 ② ragflow vs | 数据集创建、读取、删除并入 compat `ragflow`，检索与更新拒绝 | 43（余项，commit 8f18332ae9） |
 | 同上 ③ manus files | 两步上传，预签名 PUT 不带凭证 | 33c（余项，commit 76fbf7f9cc） |
 | 同上 ④ meta realtime | Muse Voice 转写会话并入 compat `meta_llama`，只转写，按处理秒数计费（ruling 30） | 33c（余项，commit f8e46449e7） |
+| §7.3.2、§8.18.3 A 表：D 批 Call 形态非 chat 服务（edenai img、stt、tts，cometapi img，modelscope img，nvidia_nim rerank，hosted_vllm imgedit，litellm_proxy img、imgedit）[实现期回写 2026-12-05，按 Python 参考，最终车道 compat-endpoint-leftovers] | spec 的 `[services.*]` 加原生 `ImageFields` 字段白名单与 `nvidia_nim_rerank`；无目录价格的计量单位准入拒绝；nvidia_nim rerank 按目录 0.0 每 query 明示免费 | 33b（用例在 `infra_providers::{vendor_media_services, rerank_services, p5_s1}`） |
+| §7.3.2、§8.18.3 D 表：D 批 video（volcengine、edenai、hosted_vllm）[实现期回写 2026-12-05，按 Python 参考，最终车道 compat-endpoint-leftovers] | volcengine 原生任务 `volcengine_video`（档位与秒数从成功任务读取，不采信上游自报费用，裁定 23），hosted_vllm multipart `hosted_vllm_video`，edenai 走通用 videos 服务 | 33c（用例在 `infra_providers::video_tasks`） |
+| §7.3.2 Task 19b xai files 列表 [用户裁定 2026-12-05：xAI 文件保留上传、读取、内容与删除，按 Python 增加列表（visible-scope SSOT），UD-22 作废] | 列表由网关资源行 `FilesService::list` 提供，只列调用方可见的文件，不调上游 GET /v1/files | 19b（用例 `infra_providers::p5_s2b::xai_files_retrieve_and_content_read_the_file_by_its_upstream_id`，列表可见性由 `api_http::files_routes::a_file_is_invisible_to_another_team_over_http` 覆盖） |
 
 ### 反向（任务 → 设计条目）
 
@@ -1380,6 +1383,9 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 | 18 至 23 | §7.3.8、A.1 样板行的剩余端点，§8.18.3 各表，23 另含 §8.18.6.4 与 §9 的 `batch_input_lines`（E-P5T23-1）；21 另含 §7.4.2 Task 21a ⑤ 的 nova-2-sonic 限定与 SDK 双向流 URL 策略、§8.18.5.3 provider 注入音频（用户裁定 2026-12-05，realtime-aws-hardening） |
 | 24 至 29 | §7.3.2 纯配置家族，A.1 对应行 |
 | 30 至 33 | §7.3.2 有差异家族，§7.4.4，A.1 对应行 |
+| 33b（2026-12-05 最终车道 compat-endpoint-leftovers） | §7.3.2、§8.18.3 A 表 D 批 Call 形态非 chat 服务，§6.4 无价拒绝 |
+| 33c（2026-12-05 最终车道 compat-endpoint-leftovers） | §7.3.2、§8.18.3 D 表 D 批 video，§8.23.9 不采信上游自报费用 |
+| 19b xai files 列表（裁定 48） | §7.3.2 Task 19b 段的裁定 48 写回，UD-22 作废 |
 | 34、35 | §7.3.2 原生协议家族，§7.5.1 R2，A.1 对应行 |
 | 36、37 | §7.3.2 云鉴权家族，§7.3.5，A.1 对应行 |
 | 38 至 43 | §7.3.2 媒体与工具类家族，§8.18.3 各表，A.1 对应行 |

@@ -1,4 +1,4 @@
-# Eden AI chat (plan P5 follow-up to Task 32). Evidence: litellm/llms/edenai/common_utils.py and chat/transformation.py (reference gateway, read 2026-11-25, not recorded) for the base https://api.edenai.run/v3, Bearer auth and include_usage injected into every stream. The reference reads a per-request cost from the response body or the x-edenai-cost header: that cost is NOT lifted here, usage is priced from the catalog like any other provider. Embeddings, images, speech, video, responses and messages are not declared.
+# Eden AI chat (plan P5 follow-up to Task 32). Evidence: litellm/llms/edenai/common_utils.py and chat/transformation.py (reference gateway, read 2026-11-25, not recorded) for the base https://api.edenai.run/v3, Bearer auth and include_usage injected into every stream. The reference reads a per-request cost from the response body or the x-edenai-cost header: that cost is NOT lifted here, usage is priced from the catalog like any other provider. Embeddings, responses and messages are not declared, images, transcription, speech and video are declared below.
 schema_version = 1
 id = "edenai"
 display_name = "Eden AI"
@@ -11,6 +11,10 @@ base_url_override = "deployment"
 
 [endpoint.paths]
 chat = "/chat/completions"
+image_generations = "/images/generations"
+audio_transcriptions = "/audio/transcriptions"
+audio_speech = "/audio/speech"
+videos = "/videos"
 
 [auth]
 kind = "header"
@@ -47,6 +51,21 @@ tool_schema_overhead = "context_window"
 reasoning_in_cap = false
 server_tools = "unbounded"
 file_input = "unbounded"
+
+# Images, transcription, speech and video (write-back 2026-12-05 from litellm/llms/edenai/{image_generation,audio_transcription,text_to_speech,videos}): the OpenAI routes below the /v3 base. An image takes only the fields the reference picks (background, moderation, n, output_compression, output_format, quality, response_format, size, style, user), any other is refused before sending; transcription is the OpenAI multipart form with every field passed as the reference does; speech is the OpenAI JSON body answered with the audio bytes; a video is created with a JSON body, polled at /videos/{id} and downloaded at /videos/{id}/content, OpenAI shaped. The cost Eden reports in the body or the x-edenai-cost header is never used to settle (ruling 23): images per image, transcription per audio second, speech per input character and video per second are priced from the catalog, which has no Eden AI price today, so every such call is refused at admission until a price is recorded or a price override is set.
+[services.images_generate]
+units = "count"
+native = "edenai_images"
+
+[services.audio_transcription]
+units = "seconds"
+
+[services.audio_speech]
+units = "characters"
+
+[services.video_create]
+units = "seconds"
+status_map = { completed = "completed", failed = "failed" }
 
 [capabilities]
 tools = true

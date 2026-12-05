@@ -1,5 +1,5 @@
 # LiteLLM Proxy as an upstream (plan P5 Task 31, batch D2b). Evidence: https://docs.litellm.ai/docs/providers/litellm_proxy (checked 2026-11-15, doc, not recorded): an OpenAI-compatible server with POST /chat/completions, /completions and /embeddings, the key sent as Authorization: Bearer. The reference lets a request carry its own api_base and api_key, this gateway does not: the base URL is the deployment's, required, set by an administrator, and a client field naming a base or a key is not a declared parameter, so it is refused before anything is sent and gateway credentials never go to a client-chosen address. A private network is not allowed for this spec until a ruling covers it.
-# The proxy's cost headers are never used to settle (OD-15), usage is read as sent. Which parameters a given proxy passes on depends on the model behind it, so only the common set is declared, stream_options is not sent, nothing settles at zero and the cap is not treated as enforced. The audio, image and rerank routes are not declared.
+# The proxy's cost headers are never used to settle (OD-15), usage is read as sent. Which parameters a given proxy passes on depends on the model behind it, so only the common set is declared, stream_options is not sent, nothing settles at zero and the cap is not treated as enforced. The audio and rerank routes are not declared, the image routes are declared below.
 schema_version = 1
 id = "litellm_proxy"
 display_name = "LiteLLM Proxy"
@@ -13,6 +13,8 @@ base_url_override = "required"
 chat = "/chat/completions"
 text_completion = "/completions"
 embeddings = "/embeddings"
+image_generations = "/images/generations"
+image_edits = "/images/edits"
 
 [auth]
 kind = "header"
@@ -60,3 +62,10 @@ tool_schema_overhead = "context_window"
 reasoning_in_cap = false
 server_tools = "unbounded"
 file_input = "unbounded"
+
+# Images (write-back 2026-12-05 from litellm/llms/litellm_proxy/{image_generation,image_edit}): the reference extends the OpenAI image generation and edit configs and only moves the URL below the proxy base, so both are the shared OpenAI-shaped services (JSON generation, multipart edit with a mask part allowed), not streamed. The proxy's cost headers are never used to settle (OD-15, ruling 23); the catalog has no litellm_proxy image price, so both are refused at admission unless the deployment's price override names one.
+[services.images_generate]
+units = "count"
+
+[services.images_edit]
+units = "count"

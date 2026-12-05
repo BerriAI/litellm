@@ -1,4 +1,4 @@
-# CometAPI chat (plan P5 follow-up to Task 32). Evidence: litellm/llms/cometapi/chat/transformation.py (reference gateway, read 2026-11-25, not recorded) for the base https://api.cometapi.com/v1 (the reference also adds /v1 to a bare host, here the deployment base is taken as written) and the OpenAI chat contract. NOT carried: the stream hook that copies delta.reasoning into reasoning_content (the field is passed as the vendor sends it) and the embeddings and image endpoints. Streamed usage is not requested: calls settle as estimated unless the vendor reports it.
+# CometAPI chat (plan P5 follow-up to Task 32). Evidence: litellm/llms/cometapi/chat/transformation.py (reference gateway, read 2026-11-25, not recorded) for the base https://api.cometapi.com/v1 (the reference also adds /v1 to a bare host, here the deployment base is taken as written) and the OpenAI chat contract. NOT carried: the stream hook that copies delta.reasoning into reasoning_content (the field is passed as the vendor sends it) and the embeddings endpoint (image generation is declared below). Streamed usage is not requested: calls settle as estimated unless the vendor reports it.
 schema_version = 1
 id = "cometapi"
 display_name = "CometAPI"
@@ -11,6 +11,7 @@ base_url_override = "deployment"
 
 [endpoint.paths]
 chat = "/chat/completions"
+image_generations = "/images/generations"
 
 [auth]
 kind = "header"
@@ -47,6 +48,11 @@ tool_schema_overhead = "context_window"
 reasoning_in_cap = false
 server_tools = "unbounded"
 file_input = "unbounded"
+
+# Image generation (write-back 2026-12-05 from litellm/llms/cometapi/image_generation): the OpenAI route below the /v1 base, answered with data[].url or b64_json. Only n, quality, response_format, size and style are taken, as the reference declares, any other field is refused before sending (the reference raises unless drop_params). The reference prices output_cost_per_image per image returned; here an image is priced from the catalog per image, which has no CometAPI image price today, so a call is refused at admission until a price is recorded or a price override is set.
+[services.images_generate]
+units = "count"
+native = "cometapi_images"
 
 [capabilities]
 tools = true

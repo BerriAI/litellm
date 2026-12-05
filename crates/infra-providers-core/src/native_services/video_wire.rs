@@ -1,4 +1,5 @@
-//! The parts of an async video task wire that DashScope and MiniMax read the same way.
+//! The parts of an async video task wire that DashScope, MiniMax, Volcengine and hosted vLLM read
+//! the same way.
 
 use bytes::Bytes;
 use litellm_domain::router::UpstreamErrorClass;
