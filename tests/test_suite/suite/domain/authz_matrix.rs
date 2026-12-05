@@ -99,6 +99,7 @@ fn action_of(subject_or_action: &str, action: &str) -> Action {
         ("read_request_log_body", _) => Action::ReadRequestLogBody,
         ("adjust_budget", _) => Action::AdjustBudget,
         ("import_billing", _) => Action::ImportBilling,
+        ("ingest_external_logs", _) => Action::IngestExternalLogs,
         ("erase_request_logs", _) => Action::EraseRequestLogs,
         ("run_health_check", _) => Action::RunHealthCheck,
         ("update_org_profile", _) => Action::UpdateOrgProfile,

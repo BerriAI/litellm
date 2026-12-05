@@ -81,7 +81,10 @@ pub fn alert_of(event: &IntegrationEvent) -> Option<AlertEvent> {
         EventKind::BudgetAlert => AlertType::BudgetAlerts,
         EventKind::KeyLifecycle => key_lifecycle_type(text(metadata, "event").unwrap_or_default()),
         EventKind::AdminAudit => admin_audit_type(text(metadata, "action").unwrap_or_default())?,
-        EventKind::Usage | EventKind::UsageFailed | EventKind::RequestEnd => return None,
+        EventKind::Usage
+        | EventKind::UsageFailed
+        | EventKind::RequestEnd
+        | EventKind::ExternalLog => return None,
         EventKind::Alert
         | EventKind::GuardrailVerdict
         | EventKind::ContractOverage

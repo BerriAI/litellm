@@ -31,6 +31,7 @@ pub mod catalog;
 pub mod credentials;
 pub mod end_user_admin;
 pub mod exports;
+pub mod external_logs;
 pub mod failure;
 pub mod grants;
 pub mod health;

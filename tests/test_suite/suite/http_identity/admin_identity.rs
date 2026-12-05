@@ -393,6 +393,14 @@ impl AdminRig {
             budgets,
             public_edge.clone(),
         );
+        let external_log_routes = litellm_api_http::admin::external_logs::router(
+            admin_auth.clone(),
+            Arc::new(litellm_app::admin::external_logs::ExternalLogs::new(
+                litellm_infra_postgres::integrations::PgExternalLogRepo::new(&base.pools),
+                UlidGen,
+            )),
+            public_edge.clone(),
+        );
         let billing_import_routes = litellm_api_http::admin::billing_import::router(
             admin_auth.clone(),
             Arc::new(litellm_app::admin::billing_import::BillingImport::new(
@@ -754,6 +762,7 @@ impl AdminRig {
             .merge(budget_routes)
             .merge(spend_routes)
             .merge(billing_import_routes)
+            .merge(external_log_routes)
             .merge(key_view_routes)
             .merge(team_routes)
             .merge(audit_routes)

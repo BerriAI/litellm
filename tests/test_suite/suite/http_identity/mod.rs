@@ -18,6 +18,7 @@ mod admin_collab_remote;
 mod admin_collab_resources;
 mod admin_conventions;
 mod admin_diagnostics;
+mod admin_external_logs;
 mod admin_gateway_tokens;
 mod admin_health;
 mod admin_identity;
