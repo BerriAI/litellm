@@ -7428,6 +7428,33 @@ kind = "local"
 fresh = "hours72"
 
 [[evidence]]
+id = "a3-1-53"
+rows = [
+  "A3.1:humanloop",
+]
+tests = [
+  "app::prompts::sources::a_humanloop_prompt_is_read_by_id_with_the_api_key_header_and_keeps_only_numeric_parameters",
+]
+kind = "local"
+fresh = "hours72"
+note = "passed in the full release-fast run at e4bbc59ed1 (12919 passed)"
+
+[[evidence]]
+id = "a3-1-54"
+rows = [
+  "A3.1:smtp_email",
+]
+tests = [
+  "infra_alerting::basic::a_new_key_mail_goes_only_to_the_active_owner_and_names_the_key_by_id",
+  "infra_alerting::basic::budget_email_goes_only_to_configured_recipients_up_to_the_cap",
+  "app::alerting::invitation::link_goes_only_to_the_invited_address",
+  "app::alerting::key_mail::a_claim_sends_one_rotated_mail_to_the_active_owner_and_rotation_pending_sends_none",
+]
+kind = "local"
+fresh = "hours72"
+note = "passed in the full release-fast run at e4bbc59ed1 (12919 passed); no license_gate: the row is marked [ENT] but no test covers a license feature for SMTP event mail (FeatureId has no SMTP variant), so R10 stays open for this row"
+
+[[evidence]]
 id = "a3-2-01"
 rows = [
   "A3.2:aporia",
@@ -9396,6 +9423,19 @@ tests = [
 ]
 kind = "local"
 fresh = "hours72"
+
+[[evidence]]
+id = "a3-8-26"
+rows = [
+  "A3.8:key_rotated",
+]
+tests = [
+  "app::alerting::key_mail::a_claim_sends_one_rotated_mail_to_the_active_owner_and_rotation_pending_sends_none",
+  "infra_alerting::gated::the_key_rotated_mail_is_on_until_switched_off_and_switched_off_sends_none",
+]
+kind = "local"
+fresh = "hours72"
+note = "both tests passed in the full release-fast run at e4bbc59ed1 (12919 passed)"
 
 [[evidence]]
 id = "a3-9-03"
