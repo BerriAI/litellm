@@ -5976,6 +5976,65 @@ discover：`POST /admin/v1/agents/discover`，需要 `platform_admin` 或 `org_a
 - 卡片要写网关自己的地址，所以路由需要 `server.public_base_url`；未配置时不挂载并在启动时记 `a2a_routes_not_mounted`，不用监听地址猜测一个卡片地址。
 - `[a2a]` 只有三个键，都有读者：`forward_timeout`（`tasks/*`、push 配置与扩展卡片的转发超时，1 秒至 1 小时）、`sse_keepalive`（空闲事件流的注释行间隔，1 秒至 5 分钟）、`response_max_bytes`（agent 回复上限，1 MiB 至 256 MiB）。
 - 顺延不变：`/admin/v1/agents`（`AgentService` 需要出站客户端、embedder 与 model caller）、policy templates、外部 prompt 源、CEL 运行器接线。
+
+##### 8.23.7.1 存储的 agent 定义（以模型组为后端）[用户裁定 2026-12-05：存储的 agent 定义，设计并实现]
+
+本节一份契约同时补上两处缺口：B10（a2a 请求落到以模型组为后端的 agent，§7.5.2 矩阵可达性）与控制台 playground 的 agent builder（A.3.11，此前 `unavailable`）。
+
+**旧系统行为（已核实，`a713ed6bab`）**
+- builder（`ui/litellm-dashboard/.../playground/components/chat_ui/AgentBuilderView.tsx`、`llm_calls/fetch_agents.tsx`）把 agent 存成一个模型部署：`POST /model/new`，`model_name` 为 agent 名，`litellm_params.model = litellm_agent/<底层模型>`，另带 `litellm_system_prompt`、`tools`（`{"type":"mcp","server_url":"litellm_proxy/mcp/<server>","allowed_tools":[...],"require_approval":...}`）与 `temperature`、`max_tokens`；列表取 `/model/info` 中前缀为 `litellm_agent/` 的部署。`/model/new` 只有 proxy admin（或 team model 的 team admin）可调。
+- 调用：`POST /v1/chat/completions`，`model` 为 agent 名。路由去掉前缀（`router.py:5907`，`LiteLLMAgentModelResolver`），`main.py:5860` 把 system prompt 并入第一条 system 消息；部署参数按 `{**filtered_data, **kwargs}` 合并（`router.py:5950`），所以客户端的 `tools` 会覆盖保存的工具。**不对等的部分**：客户端覆盖工具或稀释 system prompt 是放宽，这里不允许；部署式存储（agent 即部署）改为 agent registry 中的一行，id 由网关分配。
+- 参考实现没有让这类 agent 走 A2A；本节的 A2A 入口（B10）是新增。
+
+**数据模型**：沿用 `agents` 表，不另建平行注册表（SSOT：id、名称、所有者、启用、grant、`allowed_agents` 交集、card、审计都复用 §8.23.7）。`backend_kind = 'model_group'` 的行即存储的 agent 定义，新增列：
+- `model_group_id uuid REFERENCES model_groups (id)`：后端模型组，按 id 固定，组改名或删除后重建同名组都不会被跟随（模型组为软删除，失效见"调用如何解析"第 3 步）；
+- `system_prompt text`（可空，至多 64 KiB）；
+- `mcp_tools jsonb NOT NULL DEFAULT '[]'`：引用的 MCP server，形状只经 `domain::platform::agent::record::AgentMcpTool` 读写：`[{server_id, allowed_tools?, auto_execute}]`，至多 32 项、`server_id` 不重复、`allowed_tools` 至多 256 个非空名称；不存外键，失效在调用时判定（fail closed，不因级联删除静默变窄）；
+- `owner_team uuid REFERENCES teams (id)`、`owner_user uuid REFERENCES users (id)`：所有者作用域。`owner_org` 为空是全局；`owner_team` 非空要求 `owner_org` 非空；`owner_user` 非空要求 `owner_team` 非空（用户作用域落在用户所在的一个 team 内，与 `VisibleScope::Own` 同形）；
+- 时间戳沿用 `created_at`、`updated_at`、`version`。
+- CHECK：`(backend_kind = 'model_group') = (model_group_id IS NOT NULL)`；非 `model_group` 行的 `system_prompt`、`owner_team`、`owner_user` 为空且 `mcp_tools = '[]'`（team 与 user 作用域只属于定义，注册的 a2a 与桥接 agent 仍只有组织与全局作用域）；`model_group` 行没有 `backend_url`、`credential_id`、`bridge_config`、`secrets`（静态头与 kill switch）、`price`、`limit_policy`，`guardrails` 与 `passthrough_headers` 为空。名称唯一性不变（`agents_owner_name_live`：同一组织内唯一，跨 team 与 user 作用域也唯一，所以 `a2a/<name>` 在组织内无歧义）。
+
+**谁可以创建与指向什么**
+- 授权：`Write(Agents)` 于 `Target { org: owner_org, team: owner_team, owner_user }`，读为 `Read(Agents)` 于同一 target。platform_admin：任何作用域（全局定义只有它）；org_admin：本组织内的组织、team、user 作用域；team_admin：本 team 的 team 作用域与本 team 内的 user 作用域；member：只有 `owner_user` 为本人、`owner_team` 为其 team 的 user 作用域；platform_viewer 只读；project_admin、viewer、billing_admin 无。team_admin 与 member 的新规则只在 target 带 team 时生效，注册的 a2a 与桥接 agent 的 target 只有组织，所以它们的管理面不变；agent key 签发（`POST /admin/v1/agents/{id}/keys`）仍按组织 target 判定，team 与成员不能为定义签发 agent key；grant 只对全局 agent 有意义，不变。
+- 引用的可见范围（visible-scope SSOT，复用，不另写）：
+  - 模型组：必须是所有者作用域按名称解析能到达的精确组。判定函数 `auth::reachable_exact_group(snapshot, org, team, id)` 用的正是数据面名称解析 `resolve_model_group`（不经 team alias、不经通配）：组织自己的组，或授予该组织（或所有者 team）的全局组，且按组名解析落在该组本身（同名的组织私有组会遮住全局组，此时全局组不可达）；全局定义只能指向全局组；通配组与设置无法加载的组拒绝。写入可以给名称（`model_group`）或 id（`model_group_id`），都按此判定，存 id。
+  - MCP server：必须在所有者作用域内。判定函数 `mcp::authz::reachable_server(snapshot, org, team, project, id)` 与 MCP 授权器的可见性（`visible`）共用同一谓词 `scope_servers`：组织自己的已启用 server，或对所有 key 开放、或授予该组织（或所有者 team）的全局已启用 server；全局定义只能引用全局已启用 server。
+  - 所有者作用域总在创建者的写权限之内（上一条授权），因此只能使用创建者可见范围内的组与 server。
+- 所有者作用域的一致性：`owner_team` 必须是 `owner_org` 的 team（快照判定，否则 422）；`owner_user` 只能是执行写入的用户本人（任何角色都只能为自己建 user 作用域的定义，不必另查成员关系；没有用户的调用方不能建 user 作用域）。所有者作用域与 `backend_kind` 是否为 `model_group` 在更新时都不能改变（400）。
+- 写入错误：引用不可达为 422 `invalid_reference`（与不存在同一错误，不泄露他组织的资源是否存在）；字段不合法 400；无权限 403；读不到的定义 404（D3）。
+
+**谁付费**：调用方自己的 key。定义的调用就是调用方对后端模型组的一次普通 chat 调用：完整准入（`AdmissionShape::CALL`，含模型权限、限流、预算）、部署价格、缺价在准入拒绝（402 `cost_unbounded`），工具循环逐轮计费（§8.10.17），MCP 工具按 §8.10 计价计入调用方。定义没有自己的价格与限额（CHECK 保证），所以不存在第二个价格，也没有免费路径；`AgentCaller` 对定义不做 agent 自己的准入与结算（不用 `AGENT_SHAPE`），同一调用不会记两次。
+
+**调用如何解析**
+- 入口一（对等参考的调用面）：`POST /v1/chat/completions`，`model = a2a/<agent 名或 id>`（§8.23.7 既有入口；边缘先按 `/a2a` 路由认证，判定 key 的路由白名单）。
+- 入口二（B10）：`POST /a2a/{agent}`、`/a2a/{agent}/message/send`、`/v1/a2a/{agent}/message/send` 的 `message/send` 与 `message/stream`。A2A message 经 `bridge::b10::to_chat`（B10a，history 为空，`stream = false`，`target_model` 为组名，目标能力取网关 chat 端点的全部能力 `ModelCaps::GATEWAY_CHAT`，因为管道之后还会按部署桥接，`unsupported = Reject`）变为 chat 请求；回答经 `b10::from_chat` 变为 A2A Task 作 JSON-RPC result；`message/stream` 取回整段答案后发 task、working、artifact、completed 四个事件（与桥接 agent 同一规则，§8.23.7 桥接 (3)），所以流开始时结算已覆盖其内容。`tasks/*`、push 配置与扩展 card 回 `-32601`。card 照常由存储的 card 改写网关地址给出。没有任务存储，`contextId` 不召回历史，每条 message 是单轮（DESIGN-GAP，见下）。
+- 两个入口共用 `agents::model`，步骤固定：
+  1. `reachable`（与所有 agent 相同：可见、启用、非托管身份、key 与 team 的 agent 授权交集），另加作用域收窄：team 作用域只对 `principal.team == owner_team` 的调用方可见，user 作用域还要求 `principal.user == owner_user`（`AgentScope.user`，在 `list_visible` 的 SQL 中施加）；不可达一律 404；
+  2. `require_trace_id` 照常检查（400）；
+  3. 失效判定（fail closed，什么都不准入也不发送）：模型组须对**调用方**仍可达（`reachable_exact_group(principal.org, principal.team)`），且调用方按该名称解析（`resolve_requested_model`，含 team alias）落在同一 id；每个 server 须对调用方仍可达（`reachable_server`）。任一不成立为 409 `agent_backend_unavailable`；
+  4. 客户端字段永不放宽：请求带 `tools`、`tool_choice`、`functions`、`function_call` 一律 400（工具由定义固定）；定义有 system prompt 时，请求中的 `system` 或 `developer` 消息 400（system prompt 不能被覆盖或稀释）；`x-mcp-servers` 头与 MCP 权限层只会进一步收窄工具；其余字段（采样参数、`stream`、`max_tokens` 等）按调用方直接调用该组时的同一管道规则判定，不能越过调用方本来的权限；
+  5. 改写：`model` 为组的当前名称，`messages` 前置 `{"role":"system","content":system_prompt}`，`tools` 为每个 server 一项 `{"type":"mcp","server_url":"litellm_proxy/mcp/<server 名>","allowed_tools":[...]}`，`auto_execute` 时加 `"require_approval":"never"`；
+  6. 以调用方的主体、原请求的凭证与上下文执行（`AgentModelCalls`）：有工具走工具循环（§8.10.17，工具只展开调用方经 MCP 授权器可达的部分），否则走 chat 管道；入口一的回答原样（整段或流）返回（回答的 `model` 是组名，调用方本来就能按该名称调用它），入口二按上文转为 A2A。流式回答在流结束前一直占着实例的在途计数。
+- `auto_execute` 是定义作者对"工具不经客户端确认即执行"的选择，执行时仍以调用方的主体经 MCP 授权器与权限层判定，作者不能借此让调用方执行其不可达的工具。
+- 可观测性：失效判定记 `agent_definition_backend_unavailable`（agent id 与原因 `model_group` 或 `mcp_server`，不记 prompt），请求日志记 agent id（`set_agent`），调用本身的指标、请求日志与 spend 与普通 chat 调用相同。
+- 实例未装配模型调用器时，定义的调用为 501（与无桥接适配器的 kind 相同），不回退到任何其他路径。
+
+**错误路径**：不可达 404；trace id 缺失 400；工具或 system 覆盖 400；B10 不可承载的 part（`BridgeError`）400（`-32602`）；组或 server 失效 409 `agent_backend_unavailable`（A2A 为 `-32000`，HTTP 409）；登记表或快照不可用 503；未装配 501；准入、上游、工具循环的错误与普通 chat 调用相同。
+
+**审计**：每次写入都有审计行（同一事务，§8.23.7 仓储）：`agent.create`、`agent.update`、`agent.delete`；定义的 details 记 `backend_kind`、`model_group_id`、`mcp_server_ids`、`owner_team`、`owner_user`，不记 system prompt 文本；审计行的 team 为 `owner_team`。
+
+**授权矩阵**（`authz_matrix.toml`）：team_admin `own_team` Agents 读写 allow、`other_team_same_org` deny；member `own_object` Agents 读写 allow、`other_object` deny；viewer、project_admin deny；原有 org_admin、platform_admin 行不变。拒绝测试见 `app::agents::definitions`。
+
+**呈现**
+- 管理面：沿用 `/admin/v1/agents` 的 CRUD（utoipa 已登记）：`POST`、`PUT` 的请求体增加 `definition` 对象（`model_group` 或 `model_group_id`、`system_prompt`、`mcp_tools`、`owner_team_id`、`owner_user_id`），`backend_kind` 为 `model_group`；读视图带回 `definition`（`model_group_id`，不回显组名）。列表对 team_admin 列其 team 的定义，对 member 列其本人的定义。
+- 数据面：入口一与入口二如上；`GET /v1/agents` 与语义搜索经 `list_visible`，作用域收窄自动生效。
+- 控制台：playground 的 agent builder 用上述管理路由保存与读取（名称、模型组、system prompt、MCP server），用 `/admin/v1/me/mcp-servers` 选 server，用 playground key 以 `model = a2a/<名称>` 试聊。
+
+**DESIGN-GAP（本节不实现，fail closed）**
+- 定义调用的 spend 只按模型组与调用方记，`agent_target_id` 不写（请求日志记 agent id）；
+- A2A 任务存储与多轮历史（`contextId` 不召回）；
+- 定义上的 agent guardrails、limit_policy、价格与 kill switch 一律拒绝写入，调用方自己的 guardrail 与限额照常生效。
+
 ---
 
 #### 8.23.8 RAG
