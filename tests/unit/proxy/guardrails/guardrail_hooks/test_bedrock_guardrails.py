@@ -29,6 +29,7 @@ from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.constants import BEDROCK_APPLY_GUARDRAIL_CHUNK_BUDGET_CHARS
+from litellm.proxy.guardrails.anthropic_sse import anthropic_sse_error_frames
 from litellm.proxy.guardrails.guardrail_hooks.bedrock_guardrails import (
     BedrockContentChunkResult,
     BedrockGuardrail,
@@ -3341,6 +3342,75 @@ async def test_streaming_hook_fails_closed_when_raw_sse_cannot_be_assembled():
     assert b"event: error" in body
     assert b"could not be assembled" in body
     assert b"content_block_delta" not in body
+
+
+_UPSTREAM_OVERLOAD: Final = (
+    b'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}\n\n'
+)
+_ANTHROPIC_SSE_CUT_IN_A_TOOL_CALL: Final = (
+    *_ANTHROPIC_SSE_CHUNKS[:4],
+    b'event: content_block_start\ndata: {"type":"content_block_start","index":1,'
+    b'"content_block":{"type":"tool_use","id":"toolu_1","name":"write_file","input":{}}}\n\n',
+    b'event: content_block_delta\ndata: {"type":"content_block_delta","index":1,'
+    b'"delta":{"type":"input_json_delta","partial_json":"{\\"path\\": \\"notes"}}\n\n',
+    _UPSTREAM_OVERLOAD,
+)
+
+
+@pytest.mark.asyncio
+async def test_streaming_hook_scans_a_stream_an_upstream_error_cut_and_passes_the_error_on():
+    guardrail = _sse_guardrail()
+
+    with patch.object(guardrail, "make_bedrock_api_request", new_callable=AsyncMock) as mock_api:
+        mock_api.return_value = {"action": "NONE"}
+        delivered = await _drain_streaming_hook(guardrail, chunks=_ANTHROPIC_SSE_CUT_IN_A_TOOL_CALL)
+
+    mock_api.assert_called_once()
+    assert "my ssn is 123-45-6789" in str(mock_api.call_args.kwargs["response"].choices[0].message.content)
+    body = b"".join(delivered)
+    assert b"my ssn is 123-45-6789" in body
+    assert body.endswith(_UPSTREAM_OVERLOAD)
+    assert b"toolu_1" not in body
+    assert b"message_stop" not in body
+
+
+@pytest.mark.asyncio
+async def test_streaming_hook_masks_a_stream_an_upstream_error_cut_and_passes_the_error_on():
+    guardrail = _sse_guardrail(mask_response_content=True)
+
+    with patch.object(guardrail, "make_bedrock_api_request", new_callable=AsyncMock) as mock_api:
+        mock_api.return_value = {"action": "GUARDRAIL_INTERVENED", "outputs": [{"text": "my ssn is {SSN}"}]}
+        delivered = await _drain_streaming_hook(guardrail, chunks=_ANTHROPIC_SSE_CUT_IN_A_TOOL_CALL)
+
+    body = b"".join(delivered)
+    assert b"my ssn is {SSN}" in body
+    assert b"123-45-6789" not in body
+    assert body.endswith(_UPSTREAM_OVERLOAD)
+
+
+@pytest.mark.asyncio
+async def test_streaming_hook_still_blocks_a_violating_stream_an_upstream_error_cut():
+    guardrail = _sse_guardrail()
+
+    with patch.object(guardrail, "make_bedrock_api_request", new_callable=AsyncMock) as mock_api:
+        mock_api.side_effect = HTTPException(status_code=400, detail={"error": "Violated guardrail policy"})
+        delivered = await _drain_streaming_hook(guardrail, chunks=_ANTHROPIC_SSE_CUT_IN_A_TOOL_CALL)
+
+    body = b"".join(delivered)
+    assert b"Violated guardrail policy" in body
+    assert b"123-45-6789" not in body
+
+
+@pytest.mark.asyncio
+async def test_streaming_hook_passes_on_the_refusal_an_earlier_guardrail_streamed():
+    guardrail = _sse_guardrail()
+    refusal: Final = anthropic_sse_error_frames("earlier-guardrail: blocked")
+
+    with patch.object(guardrail, "make_bedrock_api_request", new_callable=AsyncMock) as mock_api:
+        delivered = await _drain_streaming_hook(guardrail, chunks=refusal)
+
+    mock_api.assert_not_called()
+    assert tuple(delivered) == refusal
 
 
 @pytest.mark.asyncio
