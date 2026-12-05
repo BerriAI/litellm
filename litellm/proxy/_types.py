@@ -575,6 +575,8 @@ class LiteLLMRoutes(enum.Enum):
     agent_routes = agent_inference_routes + agent_management_routes
 
     google_routes = [
+        "/antigravity/code-assist/v1internal:{method}",
+        "/antigravity/code-assist/v1internal/operations/{operation}",
         "/v1beta/models/{model_name:path}:countTokens",
         "/v1beta/models/{model_name:path}:generateContent",
         "/v1beta/models/{model_name:path}:streamGenerateContent",
@@ -2646,6 +2648,15 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     """
     Documents all the fields supported by `general_settings` in config.yaml
     """
+
+    antigravity_subscription_google_client_ids: tuple[str, ...] = Field(
+        (),
+        description="Allowed Google OAuth client IDs for Antigravity subscription relay. Empty disables the relay.",
+    )
+    antigravity_subscription_use_daily_upstream: bool = Field(
+        False,
+        description="Use daily-cloudcode-pa.googleapis.com for the Antigravity subscription relay.",
+    )
 
     ldap_sync: LDAPSyncSettings | None = Field(
         None,

@@ -1953,7 +1953,7 @@ class TestPkceLoginCommand:
 
         assert result.exit_code == 0, result.output
         assert "Login successful!" in result.output
-        assert "JWT Token: sk-cli-fresh..." in result.output
+        assert "JWT Token:" not in result.output
         sso_start.assert_not_called()
         assert run.call_args.args[0] == f"{PKCE_BASE_URL}/"
         saved = save.call_args.args[0]
@@ -1966,6 +1966,93 @@ class TestPkceLoginCommand:
         assert saved["resource"] == PKCE_BASE_URL
         assert saved["user_id"] == "u1"
         assert saved["team_id"] == "team-b"
+
+    def test_terminal_login_offers_tools_and_launches_antigravity_with_the_selected_gateway_model(
+        self, isolated_home, monkeypatch
+    ):
+        from litellm.proxy.client.cli.commands import antigravity_setup
+        from litellm.proxy.client.cli.presentation import inquirer
+
+        api_key = _pkce_credential().access_token
+        monkeypatch.setenv("SHELL", "/bin/bash")
+        ca_bundle = isolated_home / "proxy ca.pem"
+        monkeypatch.setenv("AGY_LLM_GATEWAY_CA_CERT", str(ca_bundle))
+        shell_profile = isolated_home / ".bashrc"
+        shell_profile.write_text("export OTHER_SETTING=keep\n")
+        mock_response = requests.Response()
+        mock_response.status_code = 200
+        mock_response._content = b'{"data":[{"id":"other"},{"id":"gemini-team"}]}'
+        with (
+            patch("litellm.proxy.client.cli.commands.auth.interactive_terminal", return_value=True),
+            patch("litellm.proxy.client.cli.commands.auth.run_pkce_login", return_value=_pkce_credential()),
+            patch("litellm.proxy.client.cli.commands.auth.save_token", return_value=SecretStored()),
+            patch.object(inquirer, "select") as picker,
+            patch.object(
+                antigravity_setup.requests, "get", side_effect=[requests.Response(), mock_response]
+            ) as models,
+            patch.object(antigravity_setup.subprocess, "run") as launch,
+        ):
+            picker.return_value.execute.side_effect = [
+                "antigravity",
+                "back",
+                "antigravity",
+                "subscription",
+                "gateway",
+                "0",
+            ]
+            launch.return_value.returncode = 0
+            result = self.runner.invoke(login, ["--pkce"], obj={"base_url": PKCE_BASE_URL})
+
+        assert result.exit_code == 0, result.output
+        assert api_key not in result.output
+        assert "Credential stored in your OS keychain." not in result.output
+        assert "Setup saved. Run agy in a new terminal." in result.output
+        assert "Antigravity subscription routing is not enabled on this proxy." in result.output
+        saved_setup = isolated_home / ".litellm" / "antigravity.sh"
+        assert saved_setup.stat().st_mode & 0o777 == 0o600
+        assert api_key not in saved_setup.read_text()
+        assert f"--base-url {PKCE_BASE_URL} auth print-token" in saved_setup.read_text()
+        assert f"export AGY_LLM_GATEWAY_CA_CERT='{ca_bundle}'" in saved_setup.read_text().splitlines()
+        assert 'REQUESTS_CA_BUNDLE="${REQUESTS_CA_BUNDLE:-$AGY_LLM_GATEWAY_CA_CERT}" ' in saved_setup.read_text()
+        assert "AGY_LLM_GATEWAY_MODELS=gemini-team" in saved_setup.read_text()
+        assert shell_profile.read_text().startswith("export OTHER_SETTING=keep\n")
+        assert str(saved_setup) in shell_profile.read_text()
+        assert [
+            (call.kwargs["message"], [choice.value for choice in call.kwargs["choices"] if hasattr(choice, "value")])
+            for call in picker.call_args_list
+        ] == [
+            ("Choose an AI tool", ["claude", "codex", "antigravity", "opencode", "skip"]),
+            ("How do you use Antigravity?", ["subscription", "gateway", "back"]),
+            ("Choose an AI tool", ["claude", "codex", "antigravity", "opencode", "skip"]),
+            ("How do you use Antigravity?", ["subscription", "gateway", "back"]),
+            ("How do you use Antigravity?", ["subscription", "gateway", "back"]),
+            ("Choose your Gemini model on the gateway", ["0", "1", "back"]),
+        ]
+        tool_picker: Final = picker.call_args_list[0].kwargs
+        antigravity_choice: Final = next(choice for choice in tool_picker["choices"] if choice.value == "antigravity")
+        assert tool_picker["transformer"](antigravity_choice.name) == "Λ  Antigravity"
+        assert [choice.name for choice in picker.call_args.kwargs["choices"]] == ["gemini-team", "other", "‹  Back"]
+        assert models.call_count == 2
+        assert models.call_args_list[0].args == (f"{PKCE_BASE_URL}/antigravity/code-assist/status",)
+        models.assert_called_with(
+            f"{PKCE_BASE_URL}/v1/models",
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=10,
+            allow_redirects=False,
+            verify=str(ca_bundle),
+        )
+        assert launch.call_args.args == (("agy",),)
+        assert launch.call_count == 1
+        env = launch.call_args.kwargs["env"]
+        assert tuple(
+            env[name]
+            for name in (
+                "AGY_LLM_GATEWAY_URL",
+                "AGY_LLM_GATEWAY_API_KEY",
+                "AGY_LLM_GATEWAY_WIRE_PROTOCOL",
+                "AGY_LLM_GATEWAY_MODELS",
+            )
+        ) == (PKCE_BASE_URL, api_key, "genai", "gemini-team")
 
     def test_pkce_login_failure_is_reported_and_nothing_is_saved(self):
         from litellm.proxy.client.cli.commands.pkce_login import PkceFailure

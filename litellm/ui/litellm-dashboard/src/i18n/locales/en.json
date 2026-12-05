@@ -14974,6 +14974,11 @@
     }
   },
   "logs": {
+    "requestClient": {
+      "unknown": "Unknown client",
+      "subscription": "Subscription",
+      "apiKey": "API key"
+    },
     "common": {
       "errorCodes": {
         "badRequest": "400 - Bad Request",
@@ -16303,6 +16308,8 @@
         "claudeUnspecified": "Claude (unspecified)"
       },
       "descriptions": {
+        "antigravity": "Google coding agent",
+        "geminiCli": "Google terminal coding agent",
         "claudeDesktop": "Anthropic's desktop assistant",
         "claudeCode": "Anthropic's coding agent",
         "claudeUnspecified": "Client not identified",
@@ -16642,6 +16649,17 @@
       }
     },
     "clientUsage": {
+      "split": {
+        "title": "Client usage by credential",
+        "subtitle": "From retained request logs. Antigravity subscription spend is a Gemini list-price estimate, not a Google billing charge.",
+        "allClients": "All clients",
+        "client": "Client",
+        "estimatedSubscription": "Subscription (estimated spend)",
+        "unknownClient": "Unknown client",
+        "metrics": "{{requests}} requests · {{tokens}} tokens · {{spend}}",
+        "empty": "No logged client usage in this range",
+        "loading": "Loading client usage"
+      },
       "unknownModel": "Unknown model",
       "unknownProvider": "Unknown provider",
       "errors": {

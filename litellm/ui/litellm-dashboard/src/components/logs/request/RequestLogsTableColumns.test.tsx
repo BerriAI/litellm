@@ -70,6 +70,38 @@ function renderRows(rows: LogEntry[], deps = noopDeps) {
   );
 }
 
+describe("Request client", () => {
+  it.each([
+    ["Antigravity/1.5.23", "Antigravity"],
+    ["claude-cli/2.0.0", "Claude Code"],
+    ["codex_cli_rs/1.0.0", "Codex"],
+    ["GeminiCLI/1.0.0", "Gemini CLI"],
+    ["Cursor/1.0.0", "Cursor"],
+    ["some-client/1.0.0", "Unknown client"],
+  ])("identifies %s as %s on an API key request", (userAgent, client) => {
+    renderRows([logEntry({ metadata: { user_agent: userAgent } })]);
+
+    expect(screen.getByRole("cell", { name: new RegExp(`${client} API key`) })).toBeInTheDocument();
+  });
+
+  it("uses the server call type to identify an Antigravity subscription request", () => {
+    renderRows([
+      logEntry({
+        call_type: "antigravity_subscription_list_price_estimate",
+        metadata: { user_agent: "Cursor/1.0.0" },
+      }),
+    ]);
+
+    expect(screen.getByRole("cell", { name: /Antigravity Subscription/ })).toBeInTheDocument();
+  });
+
+  it("identifies a client by its logged User-Agent tag", () => {
+    renderRows([logEntry({ request_tags: ["User-Agent: agy/1.5.23"] })]);
+
+    expect(screen.getByRole("cell", { name: /Antigravity API key/ })).toBeInTheDocument();
+  });
+});
+
 describe("Cost column", () => {
   it("renders '-' for zero spend with no tooltip, so hovering never shows a contradictory $0", async () => {
     const user = userEvent.setup();

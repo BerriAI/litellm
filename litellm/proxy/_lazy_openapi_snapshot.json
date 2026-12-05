@@ -7645,6 +7645,187 @@
       }
     }
   },
+  "antigravity_subscription": {
+    "components": {
+      "schemas": {
+        "HTTPValidationError": {
+          "properties": {
+            "detail": {
+              "items": {
+                "$ref": "#/components/schemas/ValidationError"
+              },
+              "title": "Detail",
+              "type": "array"
+            }
+          },
+          "title": "HTTPValidationError",
+          "type": "object"
+        },
+        "ValidationError": {
+          "properties": {
+            "ctx": {
+              "title": "Context",
+              "type": "object"
+            },
+            "input": {
+              "title": "Input"
+            },
+            "loc": {
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  }
+                ]
+              },
+              "title": "Location",
+              "type": "array"
+            },
+            "msg": {
+              "title": "Message",
+              "type": "string"
+            },
+            "type": {
+              "title": "Error Type",
+              "type": "string"
+            }
+          },
+          "required": [
+            "loc",
+            "msg",
+            "type"
+          ],
+          "title": "ValidationError",
+          "type": "object"
+        }
+      }
+    },
+    "paths": {
+      "/antigravity/code-assist/status": {
+        "get": {
+          "operationId": "status_antigravity_code_assist_status_get",
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {}
+                }
+              },
+              "description": "Successful Response"
+            }
+          },
+          "summary": "Status",
+          "tags": [
+            "antigravity_subscription"
+          ]
+        }
+      },
+      "/antigravity/code-assist/v1internal/operations/{operation}": {
+        "get": {
+          "operationId": "code_assist_operation_antigravity_code_assist_v1internal_operations__operation__get",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "operation",
+              "required": true,
+              "schema": {
+                "title": "Operation",
+                "type": "string"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {}
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "summary": "Code Assist Operation",
+          "tags": [
+            "antigravity_subscription"
+          ]
+        }
+      },
+      "/antigravity/code-assist/v1internal:{method}": {
+        "post": {
+          "description": "Relay a supported Google Code Assist method using the user's Google subscription.",
+          "operationId": "code_assist_method_antigravity_code_assist_v1internal__method__post",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "method",
+              "required": true,
+              "schema": {
+                "title": "Method",
+                "type": "string"
+              }
+            }
+          ],
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "title": "Response Code Assist Method Antigravity Code Assist V1Internal  Method  Post",
+                    "type": "object"
+                  }
+                },
+                "text/event-stream": {
+                  "schema": {
+                    "type": "string"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "summary": "Code Assist Method",
+          "tags": [
+            "antigravity_subscription"
+          ]
+        }
+      }
+    }
+  },
   "claude_code_gateway": {
     "components": {
       "schemas": {}

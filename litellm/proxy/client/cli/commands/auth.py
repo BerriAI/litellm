@@ -44,6 +44,7 @@ from litellm.litellm_core_utils.cli_token_utils import (
 )
 from litellm.litellm_core_utils.core_helpers import as_object_list, joined, length_of, require_get, subscript
 
+from ..presentation import interactive_terminal
 from .claude_settings import (
     STARTING_MODEL_ROLE,
     ApiKeyHelper,
@@ -919,18 +920,29 @@ def _configure_claude_code(base_url: str, credential: ClaudeCredential, renews: 
     )
 
 
-def _finish_login(base_url: str, api_key: str, config_claude: bool, stored: SecretSave, *, renews: bool) -> None:
+def _finish_login(
+    base_url: str, api_key: str, config_claude: bool, stored: SecretSave, *, renews: bool, guided: bool
+) -> None:
     """Claude Code is configured from the key in hand, so it does not wait on the CLI's own store: a login whose
     token file or keychain refused it still has a usable key, and `--config-claude` asked for exactly that
     key to be written into settings.json."""
     from litellm.proxy.client.cli.interface import show_commands
 
     click.echo("\nLogin successful!")
-    click.echo(f"JWT Token: {api_key[:20]}...")
-    click.echo(storage_notice(stored))
+    if not guided or not isinstance(stored, SecretStored):
+        click.echo(storage_notice(stored))
     if config_claude:
         _configure_claude_code(base_url, _claude_credential(base_url, api_key, renews, stored), renews)
-    if isinstance(stored, (CredentialNotSaved, CredentialNotRecorded)):
+    saved: Final = not isinstance(stored, (CredentialNotSaved, CredentialNotRecorded))
+    if guided:
+        from .login_setup import guide_login
+
+        try:
+            guide_login(base_url, api_key, stored=saved)
+        except (KeyboardInterrupt, EOFError):
+            click.echo("\nSkipped tool setup.")
+        return
+    if not saved:
         if config_claude:
             click.echo("Claude Code was configured with this key even though the CLI itself could not keep it.")
         return
@@ -958,14 +970,14 @@ def _revoke_the_replaced_login(login: Mapping[str, object], http: Http, report: 
         )
 
 
-def _pkce_login(base_url: str, config_claude: bool, vault: SecretVault) -> None:
+def _pkce_login(base_url: str, config_claude: bool, vault: SecretVault, *, guided: bool) -> None:
     http: Final = requests.Session()
     credential: Final = run_pkce_login(base_url, http, echo=click.echo)
     if isinstance(credential, PkceFailure):
         click.echo(f"Authentication failed: {credential.reason}")
         return
     stored: Final = _replace_stored_token(pkce_token_record(base_url, credential), http, vault)
-    _finish_login(base_url, credential.access_token, config_claude, stored, renews=True)
+    _finish_login(base_url, credential.access_token, config_claude, stored, renews=True, guided=guided)
 
 
 @click.command(name="login")
@@ -995,6 +1007,11 @@ def login(ctx: click.Context, config_claude: bool, pkce: bool | None) -> None:
 
     ctx_obj: Final = cli_context_obj(ctx)
     base_url: Final = ctx_obj["base_url"]
+    guided: Final = (
+        not config_claude
+        and (ctx.parent is None or isinstance(ctx.parent.command, click.Group))
+        and interactive_terminal()
+    )
     if config_claude:
         settings_path: Final = claude_settings_path(os.environ)
         try:
@@ -1004,7 +1021,7 @@ def login(ctx: click.Context, config_claude: bool, pkce: bool | None) -> None:
 
     try:
         if pkce if pkce is not None else pkce_default():
-            _pkce_login(base_url, config_claude, context_secret_vault(ctx))
+            _pkce_login(base_url, config_claude, context_secret_vault(ctx), guided=guided)
             return
         cli_sso_flow: Final = _start_cli_sso_flow(base_url=base_url)
         key_id: Final = cli_sso_flow["login_id"]
@@ -1058,7 +1075,7 @@ def login(ctx: click.Context, config_claude: bool, pkce: bool | None) -> None:
                 context_secret_vault(ctx),
             )
 
-            _finish_login(base_url, api_key, config_claude, stored, renews=False)
+            _finish_login(base_url, api_key, config_claude, stored, renews=False, guided=guided)
             return
         else:
             click.echo("Authentication timed out. Please try again.")

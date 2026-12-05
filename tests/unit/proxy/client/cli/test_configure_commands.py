@@ -6,6 +6,8 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Final, Literal
+from unittest.mock import patch
+from uuid import uuid4
 
 import click
 import pytest
@@ -102,6 +104,79 @@ def lite_up_backup(monkeypatch, tmp_path):
 
 def _configure(runner, *args):
     return runner.invoke(cli, ["--base-url", PROXY, "configure", "claude", *args])
+
+
+@responses.activate
+def test_disabled_antigravity_subscription_keeps_google_sign_in_without_launching_or_changing_settings(
+    runner, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    settings = tmp_path / ".gemini" / "antigravity-cli" / "settings.json"
+    settings.parent.mkdir(parents=True)
+    original = '{"auth":{"type":"oauth-personal"}}'
+    settings.write_text(original)
+    gateway = "https://subscription.example.test"
+    responses.get(f"{gateway}/antigravity/code-assist/status", status=404)
+    with patch("subprocess.run") as run:
+        result = runner.invoke(
+            cli, ["configure", "antigravity", "--gateway-url", gateway], input=f"subscription\n{uuid4().hex}\n"
+        )
+    assert result.exit_code == 1, result.output
+    assert "Antigravity subscription routing is not enabled on this proxy." in result.output
+    assert settings.read_text() == original
+    run.assert_not_called()
+
+
+def test_antigravity_gateway_prompts_for_key_without_echo_and_launches_with_native_protocol(runner, monkeypatch):
+    gateway = "https://gateway.example.com/llm"
+    key = uuid4().hex
+    monkeypatch.delenv("LITELLM_PROXY_API_KEY", raising=False)
+    monkeypatch.setenv("CLOUD_CODE_URL", "http://127.0.0.1:12345/subscription")
+    with patch("subprocess.run", return_value=SimpleNamespace(returncode=0)) as run:
+        result = runner.invoke(
+            cli,
+            ["--base-url", f"{gateway}/v1", "configure", "antigravity", "--model", "gemini-team", "--", "-p", "hi"],
+            input=f"gateway\n{key}\n",
+        )
+    assert result.exit_code == 0, result.output
+    assert key not in result.output
+    assert "subscription quota is not used" in result.output
+    assert run.call_args.args == (("agy", "-p", "hi"),)
+    assert "CLOUD_CODE_URL" not in run.call_args.kwargs["env"]
+    assert {
+        name: value
+        for name, value in run.call_args.kwargs["env"].items()
+        if name.startswith("AGY_LLM_GATEWAY_")
+        and name
+        in ("AGY_LLM_GATEWAY_URL", "AGY_LLM_GATEWAY_API_KEY", "AGY_LLM_GATEWAY_WIRE_PROTOCOL", "AGY_LLM_GATEWAY_MODELS")
+    } == {
+        "AGY_LLM_GATEWAY_URL": gateway,
+        "AGY_LLM_GATEWAY_API_KEY": key,
+        "AGY_LLM_GATEWAY_WIRE_PROTOCOL": "genai",
+        "AGY_LLM_GATEWAY_MODELS": "gemini-team",
+    }
+
+
+def test_antigravity_gateway_refuses_insecure_url_without_launching(runner):
+    with patch("subprocess.run") as run:
+        result = runner.invoke(
+            cli,
+            [
+                "--base-url",
+                PROXY,
+                "configure",
+                "antigravity",
+                "--auth",
+                "gateway",
+                "--api-key",
+                uuid4().hex,
+                "--model",
+                "gemini-team",
+            ],
+        )
+    assert result.exit_code == 2, result.output
+    assert "requires an HTTPS LiteLLM URL" in result.output
+    run.assert_not_called()
 
 
 class TestConfigureClaudeWithAVirtualKey:
@@ -542,6 +617,59 @@ class TestConfigureAgents:
         assert not codex_path.exists() and not paths[0].exists()
         assert "Removed" in undone.output
         assert "sk-login" not in missing.output + configured.output + reconfigured.output + undone.output
+
+
+@responses.activate
+def test_configure_antigravity_subscription_saves_route_without_gateway_credentials(
+    runner, monkeypatch, tmp_path, secret_vault_factory
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SHELL", "/bin/bash")
+    monkeypatch.setenv("AGY_LLM_GATEWAY_URL", "https://payg.example.test")
+    subscription = "https://subscription.example.test"
+    endpoint = f"{subscription}/antigravity/code-assist"
+    responses.get(f"{endpoint}/status", status=204)
+    key = uuid4().hex
+    vault = secret_vault_factory(json.dumps({"base_url": subscription, "key": key, "jwt_token": ""}))
+    token_path = tmp_path / ".litellm" / "token.json"
+    token_path.parent.mkdir()
+    token_path.write_text(json.dumps({"base_url": subscription, "timestamp": time.time()}))
+    local_url = "http://127.0.0.1:12345/local-route"
+    setup = "litellm.proxy.client.cli.commands.antigravity_setup"
+    with patch(f"{setup}.subprocess.run") as launch, patch(f"{setup}.subscription_forwarder") as forward:
+        launch.return_value.returncode = 0
+        forward.return_value.__enter__.return_value = local_url
+        result = runner.invoke(
+            cli,
+            ["configure", "antigravity", "--auth", "subscription", "--gateway-url", subscription],
+            obj={"secret_vault": vault},
+        )
+
+    assert result.exit_code == 0, result.output
+    assert "Setup saved.\nLaunching agy with your Google subscription." in result.output
+    assert "LiteLLM reports a Gemini list-price estimate, not a Google billing charge." in result.output
+    profile = tmp_path / ".litellm" / "antigravity.sh"
+    assert profile.stat().st_mode & 0o777 == 0o600
+    assert f"_LITELLM_AGY_SUBSCRIPTION_URL={subscription}\n" in profile.read_text()
+    assert key not in profile.read_text() + result.output
+    forward.assert_called_once_with(endpoint, key, None)
+    assert launch.call_args.kwargs["env"]["CLOUD_CODE_URL"] == local_url
+    assert "AGY_LLM_GATEWAY_URL" not in launch.call_args.kwargs["env"]
+
+
+def test_unconfigure_antigravity_removes_saved_routing_without_removing_login(runner, monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    profile = tmp_path / ".litellm" / "antigravity.sh"
+    profile.parent.mkdir()
+    profile.write_text("export AGY_LLM_GATEWAY_URL=https://gateway.test\n")
+    login = profile.with_name("token.json")
+    login.write_text("{}")
+
+    result = runner.invoke(cli, ["unconfigure", "antigravity"])
+
+    assert result.exit_code == 0, result.output
+    assert not profile.exists()
+    assert login.read_text() == "{}"
 
 
 class TestUnconfigureClaude:
