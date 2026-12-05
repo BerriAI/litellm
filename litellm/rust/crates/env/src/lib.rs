@@ -114,17 +114,27 @@ mod tests {
     }
 
     #[test]
-    fn enabled_only_switches_on_for_true_and_never_forces_off() {
+    fn enabled_switches_on_for_true_words_and_never_forces_off() {
         let env = env_of(&[
             ("LOWER", "true"),
             ("PADDED", " True "),
-            ("OFF", "false"),
             ("ONE", "1"),
+            ("YES", "yes"),
+            ("ON", "ON"),
+            ("FALSE", "false"),
+            ("ZERO", "0"),
+            ("OFF", "off"),
+            ("WORD", "enabled"),
         ]);
         assert_eq!(env.is_enabled("LOWER"), Some(true));
         assert_eq!(env.is_enabled("PADDED"), Some(true));
+        assert_eq!(env.is_enabled("ONE"), Some(true));
+        assert_eq!(env.is_enabled("YES"), Some(true));
+        assert_eq!(env.is_enabled("ON"), Some(true));
+        assert_eq!(env.is_enabled("FALSE"), None);
+        assert_eq!(env.is_enabled("ZERO"), None);
         assert_eq!(env.is_enabled("OFF"), None);
-        assert_eq!(env.is_enabled("ONE"), None);
+        assert_eq!(env.is_enabled("WORD"), None);
         assert_eq!(env.is_enabled("ABSENT"), None);
     }
 

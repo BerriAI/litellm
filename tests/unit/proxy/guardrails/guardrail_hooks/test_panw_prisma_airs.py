@@ -6430,7 +6430,7 @@ class TestPanwAirsIncludeMaskedResponseOnBlock:
         assert result["texts"] == ["XXXXXXXXX response data"]
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("raw", ["false", "False", " false "])
+    @pytest.mark.parametrize("raw", ["false", "False", " false ", "no", "0"])
     async def test_string_false_withholds_response_masked_data(self, raw):
         """A persisted "false" string must not be truthy on the withhold check."""
         handler = make_handler(include_masked_response_on_block=raw)
@@ -6453,7 +6453,7 @@ class TestPanwAirsIncludeMaskedResponseOnBlock:
         assert error["code"] == "panw_prisma_airs_response_blocked"
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("raw", ["true", "TRUE"])
+    @pytest.mark.parametrize("raw", ["true", "TRUE", "yes", " On "])
     async def test_string_true_includes_response_masked_data(self, raw):
         handler = make_handler(include_masked_response_on_block=raw)
         inputs: GenericGuardrailAPIInputs = {"texts": ["Sensitive response data"]}
@@ -6473,7 +6473,7 @@ class TestPanwAirsIncludeMaskedResponseOnBlock:
         error = exc_info.value.detail["error"]
         assert error["response_masked_data"] == self._CUSTOMER_BLOCK_RESPONSE["response_masked_data"]
 
-    @pytest.mark.parametrize("raw", ["yes", 1, ""])
+    @pytest.mark.parametrize("raw", ["enabled", 1, ""])
     def test_non_boolean_value_fails_closed(self, raw):
         with pytest.raises(ValueError, match="include_masked_response_on_block"):
             make_handler(include_masked_response_on_block=raw)

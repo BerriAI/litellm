@@ -17,10 +17,18 @@ pub enum SslVerify {
 
 impl SslVerify {
     pub fn parse(value: &str) -> Self {
+        Self::parse_with(value, Path::exists)
+    }
+
+    pub fn parse_with(value: &str, exists: impl Fn(&Path) -> bool) -> Self {
+        let path = Path::new(value);
+        if exists(path) {
+            return Self::CaBundle(path.to_path_buf());
+        }
         match str_to_bool(value) {
             Some(true) => Self::Enabled,
             Some(false) => Self::Disabled,
-            _ => Self::CaBundle(PathBuf::from(value)),
+            _ => Self::CaBundle(path.to_path_buf()),
         }
     }
 }
@@ -214,15 +222,29 @@ mod tests {
     }
 
     #[rstest]
-    #[case("true", SslVerify::Enabled)]
-    #[case(" True ", SslVerify::Enabled)]
-    #[case("FALSE", SslVerify::Disabled)]
-    #[case("/etc/ssl/bundle.pem", SslVerify::CaBundle("/etc/ssl/bundle.pem".into()))]
+    #[case::true_word("true", SslVerify::Enabled)]
+    #[case::padded_true(" True ", SslVerify::Enabled)]
+    #[case::upper_false("FALSE", SslVerify::Disabled)]
+    #[case::one("1", SslVerify::Enabled)]
+    #[case::zero("0", SslVerify::Disabled)]
+    #[case::padded_off(" off ", SslVerify::Disabled)]
+    #[case::bundle_path("/etc/ssl/bundle.pem", SslVerify::CaBundle("/etc/ssl/bundle.pem".into()))]
     fn ssl_verify_parses_bools_and_treats_anything_else_as_a_bundle_path(
         #[case] value: &str,
         #[case] expected: SslVerify,
     ) {
         assert_eq!(SslVerify::parse(value), expected);
+    }
+
+    #[rstest]
+    #[case::on_word("on")]
+    #[case::zero("0")]
+    #[case::true_word("true")]
+    fn ssl_verify_reads_an_existing_file_named_like_a_bool_as_a_bundle_path(#[case] value: &str) {
+        assert_eq!(
+            SslVerify::parse_with(value, |_| true),
+            SslVerify::CaBundle(value.into())
+        );
     }
 
     #[test]
@@ -404,11 +426,16 @@ mod tests {
     }
 
     #[rstest]
-    #[case("true", Some(true))]
-    #[case("True", Some(true))]
-    #[case("false", None)]
-    #[case("1", None)]
-    fn boolean_switches_only_turn_on_for_true(
+    #[case::true_word("true", Some(true))]
+    #[case::capitalized_true("True", Some(true))]
+    #[case::one("1", Some(true))]
+    #[case::yes("yes", Some(true))]
+    #[case::on("on", Some(true))]
+    #[case::false_word("false", None)]
+    #[case::zero("0", None)]
+    #[case::off("off", None)]
+    #[case::two("2", None)]
+    fn boolean_switches_turn_on_for_true_words(
         #[case] value: &'static str,
         #[case] expected: Option<bool>,
     ) {
