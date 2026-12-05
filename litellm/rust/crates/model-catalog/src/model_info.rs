@@ -200,6 +200,7 @@ pub struct ModelInfoFields {
     pub token_count_thinking_framing: Option<i64>,
     pub token_count_non_thinking_framing: Option<i64>,
     pub token_count_thinking_on_by_default: Option<bool>,
+    pub token_count_thinking_switches: Option<Value>,
     pub token_count_model: Option<Value>,
     pub token_count_tokenizer: Option<Value>,
     pub vertex_ai_audio_api: Option<Value>,

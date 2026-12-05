@@ -230,6 +230,7 @@ from litellm.router_strategy.auto_router.auto_router_tuning_baseline import (
     tuning_limit_violation,
 )
 from litellm.rust_bridge.catalog import NATIVE_MESSAGES_TARGETS, Target
+from litellm.types.token_count import TokenCountThinkingSwitch
 from litellm.types.utils import (
     PRICING_OVERRIDES_KEY,
     CallTypes,
@@ -16666,6 +16667,7 @@ def _counted_thinking_deployment(
     responses_request: Mapping[str, object] | None,
     policy: DropPolicy,
     thinks_by_default: bool,
+    host_switches: frozenset[TokenCountThinkingSwitch],
 ) -> CountedDeployment:
     resolved: Final = _deployment_llm_provider(deployment, request_model, responses_request)
     return CountedDeployment(
@@ -16675,6 +16677,7 @@ def _counted_thinking_deployment(
         model_info=deployment.get("model_info"),
         additional_drop_params=tuple(sorted(policy.additional_drop_params)),
         thinks_by_default=thinks_by_default,
+        host_switches=host_switches,
     )
 
 
@@ -16996,6 +16999,7 @@ async def _count_request_tokens(
                     responses_request,
                     count_policy,
                     settings.thinks_by_default,
+                    settings.host_switches,
                 ),
             ),
         )

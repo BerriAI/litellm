@@ -338,6 +338,60 @@ def test_whether_the_model_thinks_by_default_comes_from_the_deployment_before_th
     )
 
 
+_EVERY_THINKING_SWITCH: Final = frozenset(
+    {
+        "reasoning_effort",
+        "thinking",
+        "reasoning.effort",
+        "reasoning.enabled",
+        "chat_template_kwargs.thinking",
+        "chat_template_kwargs.enable_thinking",
+    }
+)
+
+
+@pytest.mark.parametrize(
+    ("configured", "default", "expected"),
+    [
+        ({}, {}, _EVERY_THINKING_SWITCH),
+        ({}, {"token_count_thinking_switches": ["reasoning_effort"]}, frozenset({"reasoning_effort"})),
+        ({}, {"token_count_thinking_switches": []}, frozenset()),
+        (
+            {"token_count_thinking_switches": ["thinking", "reasoning.effort"]},
+            {"token_count_thinking_switches": ["reasoning_effort"]},
+            frozenset({"thinking", "reasoning.effort"}),
+        ),
+        (
+            {"token_count_thinking_switches": ["reasoning"]},
+            {"token_count_thinking_switches": ["thinking"]},
+            frozenset({"thinking"}),
+        ),
+        ({"token_count_thinking_switches": "thinking"}, {}, _EVERY_THINKING_SWITCH),
+        ({}, {"token_count_thinking_switches": ["reasoning_effort", "bogus"]}, _EVERY_THINKING_SWITCH),
+    ],
+)
+def test_the_request_fields_a_host_reads_for_thinking_come_from_the_deployment_before_the_cost_map(
+    configured: dict[str, object], default: dict[str, object], expected: frozenset[str]
+) -> None:
+    assert (
+        resolve_token_count_settings(
+            configured=configured,
+            default={"token_count_thinking_framing": 23, **default},
+            deployment_region=_in_us_west_2,
+        ).host_switches
+        == expected
+    )
+
+
+def test_a_row_with_no_thinking_framing_reads_every_thinking_switch() -> None:
+    assert (
+        resolve_token_count_settings(
+            configured={}, default={"token_count_thinking_switches": ["thinking"]}, deployment_region=_in_us_west_2
+        ).host_switches
+        == _EVERY_THINKING_SWITCH
+    )
+
+
 @pytest.mark.parametrize(
     ("configured", "expected"),
     [

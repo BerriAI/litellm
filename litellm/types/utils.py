@@ -69,7 +69,12 @@ from litellm.types.llms.base import (
     LiteLLMPydanticObjectBase,
 )
 from litellm.types.mcp import MCPServerCostInfo
-from litellm.types.token_count import TokenCountModelInfo, TokenCountSource, TokenCountTokenizer
+from litellm.types.token_count import (
+    TokenCountModelInfo,
+    TokenCountSource,
+    TokenCountThinkingSwitch,
+    TokenCountTokenizer,
+)
 from litellm.types.workload_identity import (
     ANTHROPIC_WIF_KWARGS_KEYS,
     OPENAI_WIF_KWARGS_KEYS,
@@ -266,6 +271,7 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     token_count_thinking_framing: ReadOnly[int | None]
     token_count_non_thinking_framing: ReadOnly[int | None]
     token_count_thinking_on_by_default: ReadOnly[bool | None]
+    token_count_thinking_switches: ReadOnly[Sequence[TokenCountThinkingSwitch] | None]
     token_count_model: ReadOnly[TokenCountModelInfo | None]
     token_count_tokenizer: ReadOnly[TokenCountTokenizer | None]
 
@@ -4479,6 +4485,7 @@ DEPLOYMENT_SCOPED_TOKEN_COUNT_FIELDS: Final[frozenset[str]] = frozenset(
         "token_count_thinking_framing",
         "token_count_non_thinking_framing",
         "token_count_thinking_on_by_default",
+        "token_count_thinking_switches",
         "token_count_model",
     }
 )

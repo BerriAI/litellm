@@ -1548,6 +1548,7 @@ def test_token_count_settings_stay_on_the_deployment_that_set_them() -> None:
         "token_count_thinking_framing": 4,
         "token_count_non_thinking_framing": 6,
         "token_count_thinking_on_by_default": True,
+        "token_count_thinking_switches": ["reasoning_effort"],
     }
     builtin: Final = {field: cost_map_entry(backend_model).get(field) for field in configured}
     assert all(builtin[field] != value for field, value in configured.items()), builtin

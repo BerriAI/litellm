@@ -6339,7 +6339,7 @@ def get_optional_params(
                     if reasoning_param in unsupported_params and _warns_on_dropped_reasoning(
                         unsupported_params[reasoning_param], base_model or model, custom_llm_provider
                     ):
-                        verbose_logger.warning(
+                        _litellm_reasoning_drop_logger.warning(
                             _dropped_reasoning_warning(base_model or model, custom_llm_provider),
                             reasoning_param,
                             unsupported_params[reasoning_param],
@@ -8374,6 +8374,7 @@ def _look_up_model_info(
                 token_count_thinking_framing=_model_info.get("token_count_thinking_framing", None),
                 token_count_non_thinking_framing=_model_info.get("token_count_non_thinking_framing", None),
                 token_count_thinking_on_by_default=_model_info.get("token_count_thinking_on_by_default", None),
+                token_count_thinking_switches=_model_info.get("token_count_thinking_switches", None),
                 token_count_model=_model_info.get("token_count_model", None),
                 token_count_tokenizer=_model_info.get("token_count_tokenizer", None),
                 vertex_ai_audio_api=_model_info.get("vertex_ai_audio_api", None),

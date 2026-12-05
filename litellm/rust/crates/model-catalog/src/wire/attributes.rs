@@ -123,6 +123,8 @@ attributes! {
     token_count_responses_tool_framing: u64 as NumericCount,
     token_count_thinking_framing: u64 as NumericCount,
     token_count_thinking_on_by_default: bool,
+    /// The request fields this host reads to turn thinking on or off, all of them when absent.
+    token_count_thinking_switches: Vec<TokenCountThinkingSwitch>,
     token_count_tokenizer: TokenCountTokenizer,
     token_count_tool_framing: u64 as NumericCount,
     token_count_tool_template: TokenCountToolTemplate,
@@ -171,6 +173,24 @@ pub enum FreeRequestPeriod {
 #[serde(rename_all = "snake_case")]
 pub enum TokenCountTokenizer {
     KimiK3,
+}
+
+/// A request field a host reads to turn thinking on or off.
+#[macro_rules_attribute::apply(crate::wire_type)]
+#[derive(Copy, Eq, Hash)]
+pub enum TokenCountThinkingSwitch {
+    #[serde(rename = "reasoning_effort")]
+    ReasoningEffort,
+    #[serde(rename = "thinking")]
+    Thinking,
+    #[serde(rename = "reasoning.effort")]
+    ReasoningObjectEffort,
+    #[serde(rename = "reasoning.enabled")]
+    ReasoningObjectEnabled,
+    #[serde(rename = "chat_template_kwargs.thinking")]
+    ChatTemplateThinking,
+    #[serde(rename = "chat_template_kwargs.enable_thinking")]
+    ChatTemplateEnableThinking,
 }
 
 /// Grok chat template whose tool rendering counts this entry's tools.
@@ -357,6 +377,21 @@ mod tests {
     #[case::negative_non_thinking_framing("token_count_non_thinking_framing", json!(-3), false)]
     #[case::count_thinking_on_by_default("token_count_thinking_on_by_default", json!(true), true)]
     #[case::count_thinking_on_by_default_not_a_flag("token_count_thinking_on_by_default", json!("yes"), false)]
+    #[case::thinking_switches(
+        "token_count_thinking_switches",
+        json!([
+            "reasoning_effort",
+            "thinking",
+            "reasoning.effort",
+            "reasoning.enabled",
+            "chat_template_kwargs.thinking",
+            "chat_template_kwargs.enable_thinking",
+        ]),
+        true
+    )]
+    #[case::no_thinking_switches("token_count_thinking_switches", json!([]), true)]
+    #[case::unknown_thinking_switch("token_count_thinking_switches", json!(["reasoning"]), false)]
+    #[case::thinking_switches_not_a_list("token_count_thinking_switches", json!("reasoning_effort"), false)]
     #[case::tool_template("token_count_tool_template", json!("grok-4.3"), true)]
     #[case::unknown_tool_template("token_count_tool_template", json!("grok-9"), false)]
     fn each_attribute_reads_its_own_type(

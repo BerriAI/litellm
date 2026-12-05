@@ -153,17 +153,13 @@ def _template_thinking(chat_template_kwargs: object) -> bool | None:
     )
 
 
-def _body_thinking(body: Mapping[str, object]) -> bool | None:
+def requested_thinking(params: Mapping[str, object]) -> bool | None:
     return _first_decided(
         (
-            *(_switch_thinking(body.get(name)) for name in _REASONING_PARAMS),
-            _template_thinking(body.get("chat_template_kwargs")),
+            *(_switch_thinking(params.get(name)) for name in _REASONING_PARAMS),
+            _template_thinking(params.get("chat_template_kwargs")),
         )
     )
-
-
-def requested_thinking(params: Mapping[str, object]) -> bool | None:
-    return _first_decided((_body_thinking(params), _body_thinking(as_str_mapping(params.get("extra_body")) or {})))
 
 
 def reasoning_effort_level(reasoning_effort: object) -> str | None:

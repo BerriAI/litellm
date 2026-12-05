@@ -6,14 +6,13 @@ from typing import Final
 from pydantic import JsonValue, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypeAliasType, TypedDict
 
-from litellm._logging import verbose_proxy_logger
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_level, requested_thinking
 from litellm.llms.anthropic.messages.adapters.transformation import LiteLLMAnthropicMessagesAdapter
 from litellm.llms.fireworks_ai.chat.transformation import FireworksAIConfig
-from litellm.llms.openai.chat.gpt_reasoning_transformation import DeferredReasoningDropWarnings
 from litellm.types.llms.anthropic import AnthropicMessagesRequest, AnthropicThinkingParam
+from litellm.types.token_count import TokenCountThinkingSwitch
 from litellm.types.utils import LlmProviders
 from litellm.utils import get_optional_params
 
@@ -22,6 +21,11 @@ _ANTHROPIC_THINKING_OPTIONS: Final = ("thinking", "output_config")
 _CHAT_REASONING_PARAMS: Final = ("reasoning_effort", "thinking")
 _OPTIONAL_PARAM_SWITCHES: Final = ("reasoning", "chat_template_kwargs", "extra_body")
 _NATIVE_RESPONSES_SWITCHES: Final = ("reasoning_effort", "reasoning")
+_FIELD_SWITCHES: Final = ("reasoning_effort", "thinking")
+_OBJECT_SWITCHES: Final = (
+    ("reasoning", ("effort", "enabled")),
+    ("chat_template_kwargs", ("thinking", "enable_thinking")),
+)
 _ANTHROPIC_REQUEST: Final = TypeAdapter(AnthropicMessagesRequest)
 _CHAT_THINKING: Final[TypeAdapter[AnthropicThinkingParam | None]] = TypeAdapter(AnthropicThinkingParam | None)
 _SENT_PARAMS: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
@@ -34,6 +38,11 @@ class _OptionalParamSwitches(TypedDict, total=False):
 
 
 _OPTIONAL_PARAM_SWITCH_VALUES: Final = TypeAdapter(_OptionalParamSwitches)
+
+
+class _DiscardedWarnings:
+    def warning(self, msg: str, /, *args: object) -> None:
+        return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,6 +73,7 @@ class CountedDeployment:
     model_info: Mapping[str, object] | None
     additional_drop_params: tuple[str, ...]
     thinks_by_default: bool
+    host_switches: frozenset[TokenCountThinkingSwitch]
 
 
 def _well_formed(name: str, value: object) -> bool:
@@ -104,7 +114,7 @@ def _sent_chat_params(switches: Mapping[str, object], deployment: CountedDeploym
             drop_params=True,
             additional_drop_params=list(deployment.additional_drop_params) or None,
             model_info=deployment.model_info,
-            _litellm_reasoning_drop_logger=DeferredReasoningDropWarnings(logger=verbose_proxy_logger),
+            _litellm_reasoning_drop_logger=_DiscardedWarnings(),
             **special_params,
         )
     except (BadRequestError, TypeError):
@@ -114,6 +124,24 @@ def _sent_chat_params(switches: Mapping[str, object], deployment: CountedDeploym
         if deployment.custom_llm_provider == LlmProviders.FIREWORKS_AI.value
         else _SENT_PARAMS.validate_python(sent)
     )
+
+
+def _object_read_by_host(
+    value: object, name: str, keys: tuple[str, ...], host_switches: frozenset[TokenCountThinkingSwitch]
+) -> Mapping[str, object]:
+    fields: Final = as_str_mapping(value) or {}
+    return {key: fields[key] for key in keys if key in fields and f"{name}.{key}" in host_switches}
+
+
+def _read_by_host(
+    sent: Mapping[str, object], host_switches: frozenset[TokenCountThinkingSwitch]
+) -> Mapping[str, object]:
+    body: Final = {**sent, **(as_str_mapping(sent.get("extra_body")) or {})}
+    fields: Final = {name: body[name] for name in _FIELD_SWITCHES if name in body and name in host_switches}
+    objects: Final = {
+        name: _object_read_by_host(body.get(name), name, keys, host_switches) for name, keys in _OBJECT_SWITCHES
+    }
+    return {**fields, **objects}
 
 
 def _anthropic_request(options: Mapping[str, JsonValue], model: str) -> AnthropicMessagesRequest | None:
@@ -161,16 +189,20 @@ def _native_responses_thinking(request: Mapping[str, object], deployment: Counte
     )
 
 
+def _host_thinking(switches: Mapping[str, object], deployment: CountedDeployment) -> bool | None:
+    return requested_thinking(_read_by_host(_sent_chat_params(switches, deployment), deployment.host_switches))
+
+
 def _requested_thinking(request: CountedRequest, deployment: CountedDeployment) -> bool | None:
     match request:
         case ChatCount(params=params):
-            return requested_thinking(_sent_chat_params(thinking_switches(deployment.params, params), deployment))
+            return _host_thinking(thinking_switches(deployment.params, params), deployment)
         case MessagesCount():
-            return requested_thinking(_sent_chat_params(_messages_switches(request, deployment), deployment))
+            return _host_thinking(_messages_switches(request, deployment), deployment)
         case ResponsesCount(request=responses_request, native=True):
             return _native_responses_thinking(responses_request, deployment)
         case ResponsesCount(request=responses_request):
-            return requested_thinking(_sent_chat_params(_responses_switches(responses_request, deployment), deployment))
+            return _host_thinking(_responses_switches(responses_request, deployment), deployment)
 
 
 def thinks(request: CountedRequest, deployment: CountedDeployment) -> bool:
