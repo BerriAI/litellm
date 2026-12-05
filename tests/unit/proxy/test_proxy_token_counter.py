@@ -1947,35 +1947,38 @@ async def test_google_count_tokens_keeps_the_thought_signature_while_the_gemini_
 
 
 def _openai_weather_tool_loop(
-    call_id: str, answered_call_id: str, assistant_extras: Mapping[str, object]
+    answered_call_id: str, tool_result_extras: Mapping[str, object]
 ) -> list[dict[str, object]]:
     return [
         {"role": "user", "content": "Weather in Paris?"},
         {
             "role": "assistant",
             "content": None,
-            **assistant_extras,
             "tool_calls": [
                 {
-                    "id": call_id,
+                    "id": "call_get_weather",
                     "type": "function",
                     "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
                 }
             ],
         },
-        {"role": "tool", "tool_call_id": answered_call_id, "content": '{"forecast": "Sun"}'},
+        {"role": "tool", "tool_call_id": answered_call_id, "content": '{"forecast": "Sun"}', **tool_result_extras},
     ]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("call_id", "answered_call_id", "assistant_extras"),
+    "tool_result_extras",
     [
-        pytest.param("call_get_weather", _SIGNED_WEATHER_CALL_ID, {}, id="only_the_tool_result_is_signed"),
+        pytest.param({}, id="only_the_tool_result_is_signed"),
+        pytest.param(
+            {"tool_calls": [{"id": 0, "function": {"arguments": ""}}]},
+            id="signed_tool_result_beside_an_int_tool_call_id",
+        ),
     ],
 )
 async def test_count_tokens_drops_every_thought_signature_completion_drops_for_a_non_gemini_target(
-    monkeypatch: pytest.MonkeyPatch, call_id: str, answered_call_id: str, assistant_extras: Mapping[str, object]
+    monkeypatch: pytest.MonkeyPatch, tool_result_extras: Mapping[str, object]
 ):
     monkeypatch.setattr(
         litellm.proxy.proxy_server,
@@ -1985,13 +1988,12 @@ async def test_count_tokens_drops_every_thought_signature_completion_drops_for_a
 
     signed: Final = await count_request_tokens(
         request=TokenCountRequest(
-            model="agent", messages=_openai_weather_tool_loop(call_id, answered_call_id, assistant_extras)
+            model="agent", messages=_openai_weather_tool_loop(_SIGNED_WEATHER_CALL_ID, tool_result_extras)
         )
     )
     unsigned: Final = await count_request_tokens(
         request=TokenCountRequest(
-            model="agent",
-            messages=_openai_weather_tool_loop("call_get_weather", "call_get_weather", assistant_extras),
+            model="agent", messages=_openai_weather_tool_loop("call_get_weather", tool_result_extras)
         )
     )
 

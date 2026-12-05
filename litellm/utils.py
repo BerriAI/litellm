@@ -901,25 +901,6 @@ def _remove_thought_signatures_from_messages(messages: list, thought_signature_s
     return processed_messages
 
 
-class _ToolCallIdRef(BaseModel):
-    model_config = ConfigDict(frozen=True, from_attributes=True)
-    id: str | None = None
-
-
-class _MessageToolCallIds(BaseModel):
-    model_config = ConfigDict(frozen=True, from_attributes=True)
-    tool_call_id: str | None = None
-    tool_calls: tuple[_ToolCallIdRef, ...] | None = None
-
-
-def _tool_call_ids(message: object) -> tuple[str | None, ...]:
-    try:
-        refs: Final = _MessageToolCallIds.model_validate(message)
-    except ValidationError:
-        return ()
-    return (refs.tool_call_id, *(call.id for call in refs.tool_calls or ()))
-
-
 def messages_without_foreign_thought_signatures(
     model: str, messages: Sequence[Mapping[str, object]], custom_llm_provider: object
 ) -> Sequence[object] | None:
@@ -927,14 +908,12 @@ def messages_without_foreign_thought_signatures(
     from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
     from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
 
-    signed: Final = any(
-        tool_call_id is not None and THOUGHT_SIGNATURE_SEPARATOR in tool_call_id
-        for tool_call_id in itertools.chain.from_iterable(map(_tool_call_ids, messages))
-    )
+    given: Final = list(messages)
+    unsigned: Final = _remove_thought_signatures_from_messages(given, THOUGHT_SIGNATURE_SEPARATOR)
     declared: Final = custom_llm_provider if isinstance(custom_llm_provider, str) and custom_llm_provider else None
-    if not signed or _is_gemini_model(model, declared or inferred_provider(model)):
+    if unsigned == given or _is_gemini_model(model, declared or inferred_provider(model)):
         return None
-    return _remove_thought_signatures_from_messages(list(messages), THOUGHT_SIGNATURE_SEPARATOR)
+    return unsigned
 
 
 _THOUGHT_SIGNED_RESPONSES_ITEM_KEYS: Final = frozenset({"id", "call_id"})
