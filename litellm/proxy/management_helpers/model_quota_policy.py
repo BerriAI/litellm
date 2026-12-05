@@ -253,10 +253,35 @@ def _patterns_tried_before(patterns: Sequence[str], regex: str) -> Sequence[str]
     return tuple(rival for rival in patterns if PatternUtils.calculate_pattern_specificity(rival) >= specificity)
 
 
-def _proxy_wide_pattern_serves_instead(llm_router: "Router", team_id: str, model: str) -> bool:
+@dataclass(frozen=True, slots=True)
+class TeamRouteWrite:
+    """What a team model write does to its route: the deployment it replaces or removes, and the ``model_info``
+    the written deployment is stored with, ``None`` when the write only removes one."""
+
+    replaced_id: str | None
+    model_info: Mapping[str, object] | None
+
+
+def _team_route_after(
+    llm_router: "Router", team_id: str, regex: str, model: str, write: TeamRouteWrite
+) -> Sequence[Mapping[str, object]]:
     team_router: Final = llm_router.registry().patterns(team=True).get(team_id)
+    if team_router is None:
+        registered: Sequence[Mapping[str, object]] = ()
+        routed: Sequence[Mapping[str, object]] = ()
+    else:
+        registered = tuple(team_router.patterns.get(regex, ()))
+        routed = tuple(deployment for deployment, _ in team_router.get_routed_deployments(model))
+    kept: Final = tuple(deployment for deployment in registered if _deployment_id(deployment) != write.replaced_id)
+    written: Final = () if write.model_info is None else ({"model_info": write.model_info},)
+    return (*kept, *written) or routed
+
+
+def _proxy_wide_pattern_serves_instead(
+    llm_router: "Router", team_id: str, regex: str, model: str, write: TeamRouteWrite
+) -> bool:
     routes: Final = (
-        () if team_router is None else tuple(deployment for deployment, _ in team_router.get_routed_deployments(model)),
+        _team_route_after(llm_router, team_id, regex, model, write),
         tuple(
             deployment
             for deployment, _ in llm_router.registry().patterns().get_routed_deployments(model)
@@ -268,25 +293,27 @@ def _proxy_wide_pattern_serves_instead(llm_router: "Router", team_id: str, model
     return shared < team
 
 
-def _team_pattern_serves(llm_router: "Router", team_id: str, pattern: str, model: str) -> bool:
+def _team_pattern_serves(llm_router: "Router", team_id: str, pattern: str, model: str, write: TeamRouteWrite) -> bool:
     regex: Final = _ROUTER_PATTERNS.pattern_to_regex(pattern)
     if re.match(regex, model) is None or _named_deployments(llm_router, model, team_id):
         return False
-    if _proxy_wide_pattern_serves_instead(llm_router, team_id, model):
+    if _proxy_wide_pattern_serves_instead(llm_router, team_id, regex, model, write):
         return False
     team_router: Final = llm_router.registry().patterns(team=True).get(team_id)
     patterns: Final = () if team_router is None else tuple(team_router.patterns)
     return not any(re.match(rival, model) is not None for rival in _patterns_tried_before(patterns, regex))
 
 
-def team_write_serves(llm_router: "Router | None", team_id: str, public_name: str, model: str) -> bool:
-    """Whether a request from the team for ``model`` reaches the team route named ``public_name``: the name
-    itself or an alias of it, or, for a `*` name, a model no named deployment shadows and no team pattern the
-    router tries first takes."""
+def team_write_serves(
+    llm_router: "Router | None", team_id: str, public_name: str, model: str, write: TeamRouteWrite
+) -> bool:
+    """Whether a request from the team for ``model`` reaches the team route named ``public_name`` once ``write``
+    applies: the name itself or an alias of it, or, for a `*` name, a model no named deployment shadows, no team
+    pattern the router tries first takes, and no proxy-wide pattern outranks by ``wildcard_order``."""
     target: Final = _routable_name(llm_router, model)
     if "*" not in public_name or llm_router is None:
         return target == public_name
-    return _team_pattern_serves(llm_router, team_id, public_name, target)
+    return _team_pattern_serves(llm_router, team_id, public_name, target, write)
 
 
 def _served_params(litellm_params: object, public_name: str, model: str) -> object:

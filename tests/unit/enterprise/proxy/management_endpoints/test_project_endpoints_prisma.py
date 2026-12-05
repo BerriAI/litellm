@@ -1794,9 +1794,76 @@ def _team_pattern_router() -> "litellm.Router":
 def test_team_write_serves_the_project_names_a_team_request_routes_through_it(
     public_name: str, model: str, served: bool
 ):
-    from litellm.proxy.management_helpers.model_quota_policy import team_write_serves
+    from litellm.proxy.management_helpers.model_quota_policy import TeamRouteWrite, team_write_serves
 
-    assert team_write_serves(_team_pattern_router(), "media-team", public_name, model) is served
+    write: Final = TeamRouteWrite(replaced_id=None, model_info={})
+    assert team_write_serves(_team_pattern_router(), "media-team", public_name, model, write) is served
+
+
+_ALL_DAY_FOR_ANOTHER_TEAM: Final = [
+    {"start": "00:00", "end": "12:00", "timezone": "UTC", "team_ids": ["another-team"]},
+    {"start": "12:00", "end": "00:00", "timezone": "UTC", "team_ids": ["another-team"]},
+]
+
+
+@pytest.mark.parametrize(
+    ("team_orders", "replaced_id", "written_model_info", "served"),
+    [
+        pytest.param({}, None, {}, False, id="a-created-route-without-an-order"),
+        pytest.param({}, None, {"wildcard_order": 0}, True, id="a-created-route-ordered-before-the-proxy-wide-one"),
+        pytest.param({}, None, {"wildcard_order": 1}, True, id="a-created-route-tied-with-the-proxy-wide-one"),
+        pytest.param({}, None, {"wildcard_order": 2}, False, id="a-created-route-ordered-after-the-proxy-wide-one"),
+        pytest.param(
+            {},
+            None,
+            {"wildcard_order": 0, "access_windows": _ALL_DAY_FOR_ANOTHER_TEAM},
+            False,
+            id="a-created-route-reserved-for-another-team",
+        ),
+        pytest.param({"t5": 5}, "t5", {"wildcard_order": 0}, True, id="an-update-replacing-a-later-order"),
+        pytest.param({"t5": 0}, "t5", {"wildcard_order": 5}, False, id="an-update-replacing-an-earlier-order"),
+        pytest.param({"t5": 0}, "t5", {"wildcard_order": 0}, True, id="a-partial-update-keeping-the-stored-order"),
+        pytest.param({"t5": 0, "t6": None}, "t5", {"wildcard_order": 5}, False, id="an-unordered-member-left-behind"),
+        pytest.param({"t5": 0, "t6": None}, "t6", {"wildcard_order": 5}, True, id="another-member-keeps-its-order"),
+        pytest.param({"t5": 0, "t6": None}, "t5", None, False, id="removing-the-ordered-member"),
+        pytest.param({"t5": 0, "t6": None}, "t6", None, True, id="removing-an-unordered-member"),
+        pytest.param({"t5": 0}, "t5", None, True, id="removing-the-only-member-of-a-route-that-serves"),
+        pytest.param({"t5": 5}, "t5", None, False, id="removing-the-only-member-of-a-route-that-does-not-serve"),
+    ],
+)
+def test_team_write_serves_by_the_wildcard_order_the_route_has_once_the_write_applies(
+    team_orders: Mapping[str, int | None],
+    replaced_id: str | None,
+    written_model_info: Mapping[str, object] | None,
+    served: bool,
+):
+    from litellm.proxy.management_helpers.model_quota_policy import TeamRouteWrite, team_write_serves
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "audio-hd-*",
+                "litellm_params": {"model": "runwayml/*"},
+                "model_info": {"wildcard_order": 1},
+            },
+            *(
+                {
+                    "model_name": f"model_name_media-team_{model_id}",
+                    "litellm_params": {"model": "runwayml/*"},
+                    "model_info": {
+                        "id": model_id,
+                        "team_id": "media-team",
+                        "team_public_model_name": "audio-*",
+                        **({} if order is None else {"wildcard_order": order}),
+                    },
+                }
+                for model_id, order in team_orders.items()
+            ),
+        ]
+    )
+    write: Final = TeamRouteWrite(replaced_id=replaced_id, model_info=written_model_info)
+
+    assert team_write_serves(router, "media-team", "audio-*", "audio-hd-1", write) is served
 
 
 @pytest.mark.parametrize(
