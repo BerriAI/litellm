@@ -610,7 +610,9 @@ def _effective_key_for_generate(
         if default_allowed_routes is None
         else {**preset_columns, "allowed_routes": list(default_allowed_routes)}
     )
-    expires: Final = member_expiry or (_key_expiry_at(data.duration, now) if data.duration is not None else None)
+    expires: Final = member_expiry or (
+        now + timedelta(seconds=duration_in_seconds(duration=data.duration)) if data.duration is not None else None
+    )
     budget_reset_at: Final = (
         get_budget_reset_time(budget_duration=data.budget_duration) if data.budget_duration is not None else None
     )
