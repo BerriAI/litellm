@@ -2,13 +2,13 @@ import re
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from functools import reduce
-from itertools import accumulate, chain, repeat, takewhile
+from itertools import chain
 from operator import itemgetter
 from typing import TYPE_CHECKING, Final, TypeAlias
 from urllib.parse import unquote
 
 from litellm.exceptions import BadRequestError
-from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter
 from litellm.llms.base_llm.passthrough.transformation import BasePassthroughConfig
@@ -80,7 +80,10 @@ _DEPLOYMENT_CALL: Final = re.compile(r"^ml/v\d+/deployments/([^/]+)(?:/|$)")
 _DOT_SEGMENTS: Final = frozenset({".", ".."})
 _MAX_PATH_DECODES: Final = 8
 _SELECTOR_FIELDS: Final = ("model_id", "model", "project_id", "space_id")
-_NESTED_MODEL_KEYS: Final = ("model_id", "base_model_id")
+_TUNING_BASE_MODEL_PATHS: Final = (
+    ("parameters", "base_model", "model_id"),
+    ("prompt_tuning", "base_model", "model_id"),
+)
 
 
 def _str_field(values: Mapping[str, object], key: str) -> str | None:
@@ -157,31 +160,18 @@ def _has_unsafe_segment(decoded_path: str) -> bool:
     )
 
 
-def _child_values(value: object) -> tuple[object, ...]:
+def _field(value: object, key: str) -> object:
     mapping: Final = as_str_mapping(value)
-    if mapping is not None:
-        return tuple(mapping.values())
-    return tuple(as_object_list(value) or ())
-
-
-def _nested_values(request_body: Mapping[str, object]) -> Iterator[object]:
-    levels: Final = accumulate(
-        repeat(None),
-        lambda level, _: tuple(chain.from_iterable(map(_child_values, level))),
-        initial=tuple(request_body.values()),
-    )
-    return chain.from_iterable(takewhile(bool, levels))
+    return None if mapping is None else mapping.get(key)
 
 
 def _named_models(values: Mapping[str, object], keys: Iterable[str]) -> Iterator[str]:
     return (value for key in keys if isinstance(value := values.get(key), str) and value.strip())
 
 
-def _nested_models(request_body: Mapping[str, object]) -> Iterator[str]:
-    nested_mappings: Final = (
-        mapping for value in _nested_values(request_body) if (mapping := as_str_mapping(value)) is not None
-    )
-    return chain.from_iterable(_named_models(mapping, _NESTED_MODEL_KEYS) for mapping in nested_mappings)
+def _tuning_base_models(request_body: Mapping[str, object]) -> Iterator[str]:
+    base_models: Final = (reduce(_field, path, request_body) for path in _TUNING_BASE_MODEL_PATHS)
+    return (model for model in base_models if isinstance(model, str) and model.strip())
 
 
 def _is_absent_or_named(value: object) -> bool:
@@ -209,7 +199,7 @@ def _selector(
         dict.fromkeys(
             chain(
                 _named_models(request_fields, ("model_id", "model", "base_model_id")),
-                _nested_models(request_body),
+                _tuning_base_models(request_body),
             )
         )
     )

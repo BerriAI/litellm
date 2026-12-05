@@ -849,6 +849,61 @@ async def test_watsonx_route_selects_by_a_model_id_nested_in_the_body(monkeypatc
     assert (target, iam_apikey) == (f"{_US_SOUTH}/ml/v1/fine_tunings", "key-llama")
 
 
+@pytest.mark.asyncio
+async def test_watsonx_route_selects_by_a_prompt_tuning_base_model(monkeypatch):
+    llm_router: Final = litellm.Router(
+        model_list=[
+            _flagged("wx-granite-a", _EU_DE, "key-granite", project_id="project-a"),
+            _flagged(
+                "wx-llama-a",
+                _US_SOUTH,
+                "key-llama",
+                model="watsonx/meta-llama/llama-3-3-70b-instruct",
+                project_id="project-a",
+            ),
+        ]
+    )
+    training: Final = {
+        "name": "tune",
+        "project_id": "project-a",
+        "prompt_tuning": {"base_model": {"model_id": "meta-llama/llama-3-3-70b-instruct"}},
+    }
+
+    target, _, iam_apikey = await _route_target_and_iam_apikey(
+        monkeypatch, llm_router, env={}, body=training, endpoint="ml/v1/trainings"
+    )
+
+    assert (target, iam_apikey) == (f"{_US_SOUTH}/ml/v1/trainings", "key-llama")
+
+
+@pytest.mark.asyncio
+async def test_watsonx_route_ignores_model_ids_inside_a_chat_tool_schema(monkeypatch):
+    llm_router: Final = litellm.Router(model_list=[_flagged("wx-granite-a", _EU_DE, "key-granite", project_id="project-a")])
+    chat: Final = {
+        "model_id": _GRANITE,
+        "project_id": "project-a",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "pick",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"choice": {"type": "object", "default": {"model_id": "example"}}},
+                    },
+                },
+            }
+        ],
+    }
+
+    target, _, iam_apikey = await _route_target_and_iam_apikey(
+        monkeypatch, llm_router, env={}, body=chat, endpoint="ml/v1/text/chat"
+    )
+
+    assert (target, iam_apikey) == (f"{_EU_DE}/ml/v1/text/chat", "key-granite")
+
+
 def _tag_filtering_key(tag: str) -> UserAPIKeyAuth:
     return UserAPIKeyAuth(metadata={"tags": [tag]}, router_settings={"enable_tag_filtering": True})
 

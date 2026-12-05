@@ -11029,6 +11029,19 @@ def test_model_has_no_cost_mapping_skips_a_wildcard_pattern_but_not_the_models_i
     assert model_has_no_cost_mapping(model="watsonx/not-a-model/for-pricing-tests", llm_router=router) is True
 
 
+def test_model_has_no_cost_mapping_checks_a_wildcard_group_that_serves_one_fixed_model():
+    from litellm.proxy.auth.auth_checks import model_has_no_cost_mapping
+    from litellm.router import Router
+
+    router: Final = Router(
+        model_list=[
+            {"model_name": "internal/*", "litellm_params": {"model": "openai/not-a-model-for-pricing-tests", "api_key": "k"}}
+        ]
+    )
+
+    assert model_has_no_cost_mapping(model="internal/*", llm_router=router) is True
+
+
 def test_model_has_no_cost_mapping_no_model_or_router_is_false():
     from litellm.proxy.auth.auth_checks import model_has_no_cost_mapping
 

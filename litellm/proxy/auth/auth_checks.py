@@ -188,7 +188,7 @@ from litellm.rust_bridge._rust import RateCard, RustDatabaseFailure
 from litellm.secret_managers.main import str_to_bool
 from litellm.types.proxy.auth.auth_checks import UserNotFoundError
 from litellm.types.proxy.model_access_group_budget import ModelAccessGroupBudget
-from litellm.types.router import DeploymentTypedDict
+from litellm.types.router import DeploymentTypedDict, LiteLLMParamsTypedDict
 from litellm.utils import get_utc_datetime
 from litellm.vector_stores.vector_store_registry import listed_vector_store_ids, vector_store_ids_in_tool
 
@@ -806,8 +806,21 @@ def _model_group_has_pricing(model: str, llm_router: "Router") -> bool:
     return False
 
 
+def _serves_a_wildcard(litellm_params: LiteLLMParamsTypedDict) -> bool:
+    return "model" in litellm_params and "*" in litellm_params["model"]
+
+
+def _is_open_wildcard_group(model: str, llm_router: "Router") -> bool:
+    deployments: Final = llm_router.registry().deployments(model) or ()
+    return (
+        "*" in model
+        and len(deployments) > 0
+        and all(_serves_a_wildcard(deployment["litellm_params"]) for deployment in deployments)
+    )
+
+
 def model_has_no_cost_mapping(model: str | None, llm_router: Router | None) -> bool:
-    if not model or llm_router is None or "*" in model:
+    if not model or llm_router is None or _is_open_wildcard_group(model, llm_router):
         return False
 
     if llm_router.registry().group(model) is None:
