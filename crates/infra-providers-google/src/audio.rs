@@ -23,9 +23,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use http::{HeaderValue, Method};
-use litellm_domain::cost::bound::Unboundable;
 use litellm_domain::money::Quantity;
-use litellm_domain::platform::agent::price::estimate_tokens;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::router::policy::UnsupportedPolicy;
 use litellm_domain::usage::{ServiceUnit, Usage, UsageSource};
@@ -155,6 +153,8 @@ const MAX_GEMINI_TTS_FIELD_BYTES: usize = 4000;
 /// The longest audio Gemini TTS returns for one request (Gemini TTS page, about 655 seconds, doc,
 /// not recorded): the admission bound of its audio tokens.
 const MAX_GEMINI_TTS_AUDIO_SECONDS: u64 = 655;
+/// The audio tokens of the longest Gemini TTS audio.
+const MAX_GEMINI_TTS_AUDIO_TOKENS: u64 = MAX_GEMINI_TTS_AUDIO_SECONDS * AUDIO_TOKENS_PER_SECOND;
 /// The sample rate of headerless A-law and mu-law audio (reference default 24 kHz).
 const DEFAULT_SAMPLE_RATE: u64 = 24_000;
 /// MP3 bytes per second at Cloud Text-to-Speech's 32 kbps (reference `len(audio) / 4000`).
@@ -559,50 +559,49 @@ pub fn gemini_audio_tokens(audio: &[u8], encoding: &str) -> Option<u64> {
         .map(|scaled| scaled.div_ceil(rate))
 }
 
-/// The input tokens of a Gemini TTS request: the text and the prompt at the gateway's estimate,
-/// also the admission bound.
+/// The input tokens of a Gemini TTS request at their upper bound: the UTF-8 bytes of the text and
+/// of the prompt with the byte that joins them (no token is shorter than one byte). Cloud
+/// Text-to-Speech reports no token count, so this is both the admission bound and the input the
+/// call settles on.
 fn gemini_input_tokens(request: &audio::SpeechRequest) -> u64 {
     let prompt = request.instructions.as_deref().unwrap_or_default();
-    let text = if prompt.is_empty() {
-        request.input.clone()
-    } else {
-        format!("{} {prompt}", request.input)
-    };
-    estimate_tokens(&text)
+    let joined = if prompt.is_empty() { 0 } else { prompt.len() + 1 };
+    u64::try_from(request.input.len().saturating_add(joined)).unwrap_or(u64::MAX)
 }
 
-/// The usage of a Gemini TTS answer. Audio that cannot be measured settles on the bound (the
-/// endpoint's estimate), never as zero audio tokens.
+/// The usage a Gemini TTS answer settles on. Cloud Text-to-Speech reports no usage: the input
+/// settles at its bound, the audio at the tokens measured from the audio returned, and audio that
+/// cannot be measured, or measures longer than the bound, at the bound. It never settles above
+/// the reservation and never at zero audio tokens.
 fn gemini_speech_usage(request: &audio::SpeechRequest, audio_tokens: Option<u64>) -> Usage {
-    match audio_tokens {
-        Some(audio_out) => Usage {
-            requests: 1,
-            input_uncached: gemini_input_tokens(request),
-            audio_out,
-            ..Usage::estimated()
-        },
-        None => {
-            tracing::warn!("gemini_tts_audio_not_measured_settled_on_the_bound");
-            Usage::estimated()
+    let audio_out = match audio_tokens {
+        Some(measured) if measured <= MAX_GEMINI_TTS_AUDIO_TOKENS => measured,
+        Some(measured) => {
+            tracing::warn!(measured, "gemini_tts_audio_over_the_bound_settles_at_bound");
+            MAX_GEMINI_TTS_AUDIO_TOKENS
         }
-    }
-}
-
-/// The admission bound units of a Gemini TTS call: the estimated input tokens and the audio
-/// tokens of the longest audio Gemini TTS returns.
-pub(crate) fn gemini_speech_bound(request: &audio::SpeechRequest) -> Result<Usage, Unboundable> {
-    let audio_out = MAX_GEMINI_TTS_AUDIO_SECONDS
-        .checked_mul(AUDIO_TOKENS_PER_SECOND)
-        .ok_or(Unboundable {
-            unit: "output_audio_tokens",
-            reason: "overflow",
-        })?;
-    Ok(Usage {
+        None => {
+            tracing::warn!("gemini_tts_audio_unmeasured_settles_at_bound");
+            MAX_GEMINI_TTS_AUDIO_TOKENS
+        }
+    };
+    Usage {
         requests: 1,
         input_uncached: gemini_input_tokens(request),
         audio_out,
         ..Usage::estimated()
-    })
+    }
+}
+
+/// The admission bound units of a Gemini TTS call: the input tokens at their byte bound and the
+/// audio tokens of the longest audio Gemini TTS returns.
+pub(crate) fn gemini_speech_bound(request: &audio::SpeechRequest) -> Usage {
+    Usage {
+        requests: 1,
+        input_uncached: gemini_input_tokens(request),
+        audio_out: MAX_GEMINI_TTS_AUDIO_TOKENS,
+        ..Usage::estimated()
+    }
 }
 
 fn transcription_params(fields: &audio::TranscriptionRequest) -> Vec<String> {
