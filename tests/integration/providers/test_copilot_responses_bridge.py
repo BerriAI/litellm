@@ -223,7 +223,7 @@ def test_copilot_bridge_rejects_disconnected_key_without_upstream_call(
         key=key,
     )
     assert response.status_code == 401, response.text
-    assert "has not connected GitHub Copilot" in response.json()["error"]["message"]
+    assert "Connect GitHub Copilot for credential" in response.json()["error"]["message"]
     assert not peers.api.drain()
 
 

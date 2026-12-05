@@ -974,7 +974,7 @@ def test_e2e_responses_per_user_credential(per_user_credential):
 @pytest.mark.asyncio
 async def test_chat_bridged_to_responses_uses_per_user_credential(per_user_credential, is_async, stream):
     def respond(request: httpx.Request) -> httpx.Response:
-        if request.url.path != "/responses" or not stream:
+        if request.url.path != "/responses" or not json.loads(request.content).get("stream"):
             return _copilot_surface_responder(_responses_payload())(request)
         events: Final = (
             {
