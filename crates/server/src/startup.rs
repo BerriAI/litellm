@@ -169,7 +169,7 @@ use litellm_infra_redis::{
 };
 use litellm_infra_redis::{RedisBudgetWindow, RedisPersonalTokens, RedisPriorityQueue};
 use litellm_infra_secrets::provenance::KeyRingSealer;
-use litellm_infra_secrets::{KeyRing, Resolver};
+use litellm_infra_secrets::{BootstrapSecrets, KeyRing, Resolver};
 use litellm_infra_telemetry::budget_sources::{COUNTS_TTL, OrgBudgetSource, PlatformCountsSource};
 use litellm_infra_telemetry::export::{ExportSource, ExportStats};
 use litellm_infra_telemetry::ledger_sources::{LEDGER_TTL, LedgerSource};
@@ -2455,49 +2455,52 @@ async fn secrets_kek(cfg: &BootstrapConfig, http: &HttpClients) -> Result<Secret
         Exit::Config,
         "secrets_config_invalid",
     ))?;
+    // The bootstrap and platform configuration may name `secret://file/` references; the
+    // runtime resolver kept in `Secrets` refuses them (design §8.13, ruling 54).
+    let bootstrap = resolver.bootstrap();
     let keyring = Arc::new(
-        KeyRing::load(cfg.kek.configs(), &resolver)
+        KeyRing::load(cfg.kek.configs(), &bootstrap)
             .await
             .map_err(fail(SECRETS_KEK, Exit::Dependency, "kek_load_failed"))?,
     );
     let postgres = &cfg.postgres;
     let pg = UrlKind::Postgres;
-    let pg_url = resolve_url(POSTGRES_URL, &postgres.url, pg, &resolver).await?;
-    let listen_url = resolve_url(POSTGRES_LISTEN_URL, &postgres.listen_url, pg, &resolver).await?;
+    let pg_url = resolve_url(POSTGRES_URL, &postgres.url, pg, &bootstrap).await?;
+    let listen_url = resolve_url(POSTGRES_LISTEN_URL, &postgres.listen_url, pg, &bootstrap).await?;
     let read_replica_url = match &postgres.read_replica_url {
-        Some(source) => Some(resolve_url(POSTGRES_READ_REPLICA_URL, source, pg, &resolver).await?),
+        Some(source) => Some(resolve_url(POSTGRES_READ_REPLICA_URL, source, pg, &bootstrap).await?),
         None => None,
     };
     let redis = match &cfg.redis.topology {
         RedisTopology::Single(source) => RedisMode::Single {
-            url: resolve_url(REDIS_URL, source, UrlKind::Redis, &resolver).await?,
+            url: resolve_url(REDIS_URL, source, UrlKind::Redis, &bootstrap).await?,
         },
         RedisTopology::Cluster(sources) => {
             let mut urls = Vec::with_capacity(sources.len());
             for (index, source) in sources.iter().enumerate() {
                 let key = redis_node_key(index);
-                urls.push(resolve_url(&key, source, UrlKind::Redis, &resolver).await?);
+                urls.push(resolve_url(&key, source, UrlKind::Redis, &bootstrap).await?);
             }
             RedisMode::Cluster { urls }
         }
     };
     let master_key = match &cfg.auth.master_key {
-        Some(source) => Some(resolve_master_key(source, &resolver).await?),
+        Some(source) => Some(resolve_master_key(source, &bootstrap).await?),
         None => None,
     };
     let drain_token = match &cfg.server.drain_token {
-        Some(source) => Some(resolve_drain_token(source, &resolver).await?),
+        Some(source) => Some(resolve_drain_token(source, &bootstrap).await?),
         None => None,
     };
     let metrics_bearer = match &cfg.telemetry.metrics.bearer_token_ref {
-        Some(reference) => Some(resolve_metrics_token(reference, &resolver).await?),
+        Some(reference) => Some(resolve_metrics_token(reference, &bootstrap).await?),
         None => None,
     };
-    let metrics_tls = resolve_metrics_tls(&cfg.telemetry.metrics, &resolver).await?;
-    let otlp = resolve_otlp(&cfg.telemetry.otlp, &resolver).await?;
-    let sentry = resolve_sentry(&cfg.telemetry.sentry, &resolver).await?;
+    let metrics_tls = resolve_metrics_tls(&cfg.telemetry.metrics, &bootstrap).await?;
+    let otlp = resolve_otlp(&cfg.telemetry.otlp, &bootstrap).await?;
+    let sentry = resolve_sentry(&cfg.telemetry.sentry, &bootstrap).await?;
     let openai_bill_key = match &cfg.alerting.spend_capture.openai {
-        Some(section) => Some(resolve_field(&section.admin_key, &resolver).await?),
+        Some(section) => Some(resolve_field(&section.admin_key, &bootstrap).await?),
         None => None,
     };
     Ok(Secrets {
@@ -2521,7 +2524,7 @@ async fn secrets_kek(cfg: &BootstrapConfig, http: &HttpClients) -> Result<Secret
 /// (exit 2). Errors never carry the value.
 async fn resolve_metrics_token(
     reference: &SecretRef,
-    resolver: &Resolver,
+    resolver: &BootstrapSecrets<'_>,
 ) -> Result<SecretValue, StartupError> {
     let value = resolve_reference(reference, resolver).await?;
     check_metrics_token(&value).map_err(fail(
@@ -2534,7 +2537,7 @@ async fn resolve_metrics_token(
 
 async fn resolve_reference(
     reference: &SecretRef,
-    resolver: &Resolver,
+    resolver: &BootstrapSecrets<'_>,
 ) -> Result<SecretValue, StartupError> {
     resolver.resolve(reference).await.map_err(fail(
         SECRETS_KEK,
@@ -2547,7 +2550,7 @@ async fn resolve_reference(
 /// configured, and builds the TLS acceptor from them (exit 2 when they are unusable).
 async fn resolve_metrics_tls(
     metrics: &MetricsSection,
-    resolver: &Resolver,
+    resolver: &BootstrapSecrets<'_>,
 ) -> Result<Option<MetricsTls>, StartupError> {
     let (Some(cert), Some(key)) = (&metrics.tls_cert_ref, &metrics.tls_key_ref) else {
         return Ok(None);
@@ -2565,7 +2568,7 @@ async fn resolve_metrics_tls(
 /// inline value was checked when the file was loaded. Errors never carry the value.
 async fn resolve_drain_token(
     source: &SecretField,
-    resolver: &Resolver,
+    resolver: &BootstrapSecrets<'_>,
 ) -> Result<SecretValue, StartupError> {
     let reference = match source {
         SecretField::Inline(value) => return Ok(value.clone()),
@@ -2584,7 +2587,7 @@ async fn resolve_drain_token(
 /// value was checked when the file was loaded. Errors never carry the value.
 async fn resolve_master_key(
     source: &SecretField,
-    resolver: &Resolver,
+    resolver: &BootstrapSecrets<'_>,
 ) -> Result<SecretValue, StartupError> {
     let reference = match source {
         SecretField::Inline(value) => return Ok(value.clone()),
@@ -2606,7 +2609,7 @@ async fn resolve_url(
     key: &str,
     source: &SecretField,
     kind: UrlKind,
-    resolver: &Resolver,
+    resolver: &BootstrapSecrets<'_>,
 ) -> Result<SecretValue, StartupError> {
     let reference = match source {
         SecretField::Inline(value) => return Ok(value.clone()),
@@ -3787,7 +3790,7 @@ fn report_legacy_otel_variables() {
 /// Resolves one secret that is given inline or as a reference.
 async fn resolve_field(
     source: &SecretField,
-    resolver: &Resolver,
+    resolver: &BootstrapSecrets<'_>,
 ) -> Result<SecretValue, StartupError> {
     match source {
         SecretField::Inline(value) => Ok(value.clone()),
@@ -3799,7 +3802,7 @@ async fn resolve_field(
 /// carry a header value.
 async fn resolve_otlp(
     section: &OtlpSection,
-    resolver: &Resolver,
+    resolver: &BootstrapSecrets<'_>,
 ) -> Result<Option<OtlpConfig>, StartupError> {
     let mut pairs = Vec::with_capacity(section.headers().len());
     for (name, source) in section.headers() {
@@ -3816,7 +3819,7 @@ async fn resolve_otlp(
 /// the DSN.
 async fn resolve_sentry(
     section: &SentrySection,
-    resolver: &Resolver,
+    resolver: &BootstrapSecrets<'_>,
 ) -> Result<Option<SentryConfig>, StartupError> {
     let Some(source) = section.dsn() else {
         return Ok(None);
