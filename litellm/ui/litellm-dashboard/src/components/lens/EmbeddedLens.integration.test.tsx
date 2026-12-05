@@ -87,13 +87,26 @@ it("reopens a silent bearer frame and clears its recovery message after the new 
     ready();
     render();
     await act(() => vi.advanceTimersByTimeAsync(0));
-    const original = screen.getByTitle("Lens");
+    const original = screen.getByTitle<HTMLIFrameElement>("Lens");
+    act(() =>
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          data: { channel: "litellm-lens:v1", type: "location", search: "tab=work&company_scope=team%3ADesign" },
+          source: original.contentWindow,
+          origin: window.location.origin,
+        }),
+      ),
+    );
     await act(() => vi.advanceTimersByTimeAsync(12_000));
     ready();
     fireEvent.click(screen.getByRole("button", { name: "Reload Lens" }));
     await act(() => vi.advanceTimersByTimeAsync(0));
     const replacement = screen.getByTitle<HTMLIFrameElement>("Lens");
     expect(replacement).not.toBe(original);
+    expect(replacement).toHaveAttribute(
+      "src",
+      `${window.location.origin}/lens/ui/?tab=work&company_scope=team%3ADesign`,
+    );
     act(() => {
       window.dispatchEvent(
         new MessageEvent("message", {
@@ -331,6 +344,24 @@ it("recovers from an interrupted connection check without a manual reload", asyn
   render();
   expect(await screen.findByRole("heading", { name: "Could not connect to Lens" })).toBeVisible();
   expect(await screen.findByTitle("Lens", {}, { timeout: 4000 })).toBeVisible();
+});
+
+it("reconnects after a longer service restart and stops probing once the frame opens", async () => {
+  vi.useFakeTimers();
+  try {
+    for (let i = 0; i < 4; i++) network.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    ready();
+    render();
+    await act(() => vi.advanceTimersByTimeAsync(12_000));
+    expect(screen.getByText(/check again automatically/)).toBeVisible();
+    expect(screen.queryByTitle("Lens")).not.toBeInTheDocument();
+    await act(() => vi.advanceTimersByTimeAsync(15_000));
+    expect(screen.getByTitle("Lens")).toBeVisible();
+    await act(() => vi.advanceTimersByTimeAsync(120_000));
+    expect(network).toHaveBeenCalledTimes(6);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it.each(["UI probe", "service check"])("can retry a failed %s without reloading the dashboard", async (step) => {

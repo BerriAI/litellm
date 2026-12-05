@@ -22149,6 +22149,7 @@
     "loadMore": "加载更多"
   },
   "lensWorkspace": {
+    "reconnecting": "网关暂时无法连接到 Lens，将自动重试。",
     "stalled": "Lens 尚未完成加载。请重新加载后再试。",
     "reload": "重新加载 Lens",
     "opening": "正在打开 Lens…",

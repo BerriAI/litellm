@@ -22249,6 +22249,7 @@
     "loadMore": "Load more"
   },
   "lensWorkspace": {
+    "reconnecting": "The gateway couldn’t reach Lens. It will check again automatically.",
     "stalled": "Lens hasn’t finished opening. Reload it to try again.",
     "reload": "Reload Lens",
     "opening": "Opening Lens…",

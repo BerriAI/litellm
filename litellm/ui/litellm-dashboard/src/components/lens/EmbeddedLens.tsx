@@ -16,7 +16,7 @@ import { resolveApiBase } from "@/lib/http/resolveApiBase";
 import { LensIntroduction } from "./LensIntroduction";
 import { LENS_FRAME_CHANNEL, lensFrameMessage, useSetLensNavigation } from "./GatewayLensNavigation";
 
-type Workspace = { state: "checking" } | LensWorkspaceAvailability;
+type Workspace = { state: "checking" | "reconnecting" } | LensWorkspaceAvailability;
 
 const gatewayUrl = (path: string): string =>
   `${resolveApiBase({ explicitBase: getProxyBaseUrl(), serverRootPath })}${path}`;
@@ -52,17 +52,14 @@ function reflectWorkspaceLocation(search: string) {
   if (current.href !== window.location.href) window.history.replaceState(window.history.state, "", current);
 }
 
-function LensFrame({
-  source,
-  credentials,
-  onRetry,
-}: {
-  source: string;
-  credentials: LensCredentials | null;
-  onRetry: () => void;
-}) {
+function LensFrame({ credentials, onRetry }: { credentials: LensCredentials | null; onRetry: () => void }) {
   const { t } = useTranslation();
   const { resolvedTheme } = useTheme();
+  const [source] = useState(() => {
+    const url = new URL(gatewayUrl("/lens/ui/"), window.location.href);
+    url.search = window.location.search;
+    return url.href;
+  });
   const iframe = useRef<HTMLIFrameElement>(null);
   const setNavigation = useSetLensNavigation();
   const [startup, setStartup] = useState<"opening" | "ready" | "stalled">("opening");
@@ -148,11 +145,6 @@ function LensConnection({ accessToken, headerName }: LensCredentials) {
   const { t } = useTranslation();
   const [workspace, setWorkspace] = useState<Workspace>({ state: "checking" });
   const [attempt, setAttempt] = useState(0);
-  const [source] = useState(() => {
-    const url = new URL(gatewayUrl("/lens/ui/"), window.location.href);
-    url.search = window.location.search;
-    return url.href;
-  });
   const retry = () => {
     setWorkspace({ state: "checking" });
     setAttempt((current) => current + 1);
@@ -161,14 +153,18 @@ function LensConnection({ accessToken, headerName }: LensCredentials) {
   useEffect(() => {
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let retries = 0;
+    let delay = 1500;
+    const retryUntil = Date.now() + 120_000;
     const check = () =>
       void lensWorkspaceAvailability(gatewayUrl("/lens/ui/"), { accessToken, headerName }, controller.signal).then(
         (availability) => {
           if (controller.signal.aborted) return;
-          setWorkspace(availability);
-          if (availability.state === "unavailable" && retries < 3) {
-            timer = setTimeout(check, 1500 * 2 ** retries++);
+          if (availability.state === "unavailable" && Date.now() + delay <= retryUntil) {
+            setWorkspace({ state: "reconnecting" });
+            timer = setTimeout(check, delay);
+            delay = Math.min(delay * 2, 15_000);
+          } else {
+            setWorkspace(availability);
           }
         },
       );
@@ -186,21 +182,18 @@ function LensConnection({ accessToken, headerName }: LensCredentials) {
       </p>
     );
   if (workspace.state === "served")
-    return (
-      <LensFrame
-        source={source}
-        onRetry={retry}
-        credentials={workspace.auth === "bearer" ? { accessToken, headerName } : null}
-      />
-    );
+    return <LensFrame onRetry={retry} credentials={workspace.auth === "bearer" ? { accessToken, headerName } : null} />;
   if (workspace.state === "unconfigured") return <LensIntroduction onRetry={retry} />;
+  const message = workspace.state === "reconnecting" ? "unavailable" : workspace.state;
   return (
     <div className="flex min-h-96 flex-1 items-center justify-center px-6 py-16 sm:px-10">
       <section className="w-full max-w-lg" aria-labelledby="lens-connection-title">
         <h1 id="lens-connection-title" className="text-2xl font-semibold tracking-tight sm:text-3xl">
-          {t(`lensWorkspace.${workspace.state}.title`)}
+          {t(`lensWorkspace.${message}.title`)}
         </h1>
-        <p className="mt-4 text-sm leading-6 text-muted-foreground">{t(`lensWorkspace.${workspace.state}.body`)}</p>
+        <p className="mt-4 text-sm leading-6 text-muted-foreground">
+          {t(workspace.state === "reconnecting" ? "lensWorkspace.reconnecting" : `lensWorkspace.${message}.body`)}
+        </p>
         {workspace.state === "unsupported" && !workspace.browserUrl && (
           <p className="mt-3 text-sm leading-6 text-muted-foreground">{t("lensWorkspace.unsupported.noBrowserUrl")}</p>
         )}
