@@ -468,19 +468,34 @@ async def test_a_retrieve_bills_the_batch_when_it_cannot_read_who_already_billed
 @pytest.mark.parametrize(
     ("provider", "model_names"),
     (
-        ("bedrock", {"nova-batch", "team-nova-internal", "team-nova"}),
-        ("openai", {"gpt-4o"}),
-        (None, {"gpt-4o", "nova-batch", "team-nova-internal", "team-nova"}),
+        ("bedrock", {"nova-batch", "nova-deployment", "team-nova-internal", "team-nova", "team-nova-deployment"}),
+        ("openai", {"gpt-4o", "gpt-4o-deployment"}),
+        (
+            None,
+            {
+                "gpt-4o",
+                "gpt-4o-deployment",
+                "nova-batch",
+                "nova-deployment",
+                "team-nova-internal",
+                "team-nova",
+                "team-nova-deployment",
+            },
+        ),
     ),
     ids=("bedrock", "openai", "unknown_provider"),
 )
-def test_a_raw_batch_read_looks_up_every_model_group_that_could_have_created_it(
+def test_a_raw_batch_read_looks_up_every_model_group_and_deployment_that_could_have_created_it(
     provider: str | None, model_names: set[str]
 ):
     router: Final = Router(
         model_list=[
-            {"model_name": "gpt-4o", "litellm_params": {"model": "gpt-4o"}},
-            {"model_name": "nova-batch", "litellm_params": {"model": "bedrock/us.amazon.nova-lite-v1:0"}},
+            {"model_name": "gpt-4o", "litellm_params": {"model": "gpt-4o"}, "model_info": {"id": "gpt-4o-deployment"}},
+            {
+                "model_name": "nova-batch",
+                "litellm_params": {"model": "bedrock/us.amazon.nova-lite-v1:0"},
+                "model_info": {"id": "nova-deployment"},
+            },
             {
                 "model_name": "team-nova-internal",
                 "litellm_params": {"model": "us.amazon.nova-lite-v1:0", "custom_llm_provider": "bedrock"},

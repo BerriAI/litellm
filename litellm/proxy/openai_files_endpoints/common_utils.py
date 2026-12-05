@@ -2131,11 +2131,11 @@ def _deployment_batch_provider(deployment: Mapping[str, object]) -> str:
     return model.split("/", 1)[0] if isinstance(model, str) and "/" in model else "openai"
 
 
-def _public_model_names(deployment: Mapping[str, object]) -> tuple[str, ...]:
+def _names_a_batch_create_routes_by(deployment: Mapping[str, object]) -> tuple[str, ...]:
     model_info: Final = as_str_mapping(deployment.get("model_info")) or MappingProxyType({})
     return tuple(
         name
-        for name in (deployment.get("model_name"), model_info.get("team_public_model_name"))
+        for name in (deployment.get("model_name"), model_info.get("team_public_model_name"), model_info.get("id"))
         if isinstance(name, str) and name
     )
 
@@ -2150,7 +2150,7 @@ def model_names_served_for_provider(llm_router: "Router | None", custom_llm_prov
         if deployment is not None
         and (custom_llm_provider is None or _deployment_batch_provider(deployment) == custom_llm_provider)
     )
-    return frozenset(itertools.chain.from_iterable(map(_public_model_names, provider_deployments)))
+    return frozenset(itertools.chain.from_iterable(map(_names_a_batch_create_routes_by, provider_deployments)))
 
 
 async def batch_cost_already_charged(
@@ -2158,22 +2158,23 @@ async def batch_cost_already_charged(
 ) -> bool:
     if prisma_client is None:
         return False
-    cost_row_ids: Final = (
+    cost_row_ids: Final = tuple(
         f"{charged_id}{BATCH_COST_REQUEST_ID_SUFFIX}" for charged_id in itertools.chain((batch_id,), other_batch_ids)
     )
+    repository: Final = SpendLogsRepository(prisma_client)
     try:
-        charged_rows: Final = await count_in(
-            SpendLogsRepository(prisma_client).table,
+        charged: Final = await count_in(
+            repository.table,
             "request_id",
             cost_row_ids,
             where={"call_type": CallTypes.aretrieve_batch.value, "status": "success", "spend": {"gt": 0}},
-        )
+        ) > 0 or await repository.has_any_delivery(cost_row_ids)
     except Exception as e:  # noqa: BLE001  # prisma raises its own hierarchy; an unreadable row leaves the retrieve to bill the batch as before
         verbose_proxy_logger.warning(
             "Could not read the cost rows of batch %s, so its retrieve bills it: %s", batch_id, e
         )
         return False
-    return charged_rows > 0
+    return charged
 
 
 def deployment_batch_provider(llm_router: "Router | None", model_id: str) -> str | None:
