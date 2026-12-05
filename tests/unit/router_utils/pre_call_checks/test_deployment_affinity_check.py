@@ -13,6 +13,7 @@ from litellm.constants import SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.responses.utils import ResponsesAPIRequestUtils
+from litellm.router_api import ChangeSet
 from litellm.router_utils.pre_call_checks.deployment_affinity_check import (
     DeploymentAffinityCheck,
 )
@@ -52,6 +53,53 @@ class MockResponse:
 
     def json(self):
         return self._json_data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag", ["session_affinity", "encrypted_content_affinity"])
+async def test_runtime_model_group_affinity_replaces_overrides(flag: str) -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "chat",
+                "litellm_params": {"model": "openai/gpt-4.1-mini", "api_key": "fake-api-key", "weight": weight},
+                "model_info": {"id": deployment_id},
+            }
+            for deployment_id, weight in (("pinned", 0), ("default", 1))
+        ],
+    )
+    try:
+        pins: Final = router.health().session_pins
+        key: Final = DeploymentAffinityCheck.get_session_affinity_cache_key("chat", "session", None)
+        await pins.set(key, {"model_id": "pinned"}, 3600)
+        wrapped: Final = ResponsesAPIRequestUtils.wrap_encrypted_content_with_model_id("opaque-content", "pinned")
+        reasoning: Final[list[object]] = [{"type": "reasoning", "encrypted_content": wrapped}]
+
+        async def pick() -> str:
+            deployment: Final = await router.select(
+                "chat",
+                {"metadata": {"session_id": "session"}} if flag == "session_affinity" else {"input": reasoning},
+                input=reasoning if flag == "encrypted_content_affinity" else None,
+            )
+            assert isinstance(deployment, Mapping)
+            return str(deployment["model_info"]["id"])
+
+        assert await pick() == "default"
+        config: Final = {"chat": [flag]}
+        router.apply(ChangeSet(settings={"model_group_affinity_config": config}))
+        assert await pick() == "pinned"
+        assert router.settings().as_dict()["model_group_affinity_config"] == config
+
+        router.apply(ChangeSet(settings={"model_group_affinity_config": {}}))
+        assert await pick() == "default"
+        router.apply(ChangeSet(settings={"model_group_affinity_config": config}))
+        assert await pick() == "pinned"
+        router.apply(ChangeSet(settings={"optional_pre_call_checks": [flag], "model_group_affinity_config": {"chat": []}}))
+        assert await pick() == ("default" if flag == "session_affinity" else "pinned")
+        router.apply(ChangeSet(settings={"model_group_affinity_config": {}}))
+        assert await pick() == "pinned"
+    finally:
+        router.retire()
 
 
 @pytest.mark.asyncio
