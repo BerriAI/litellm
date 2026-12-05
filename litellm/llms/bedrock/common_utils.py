@@ -82,6 +82,7 @@ _ERROR_REQUEST_URL: Final = "https://docs.litellm.ai/docs"
 _OPENAI_FAMILY_MODEL_RE: Final = re.compile(r"(^|[./])openai\.")
 _OPENAI_GPT_VERSION_RE: Final = re.compile(r"(^|[./])openai\.gpt-(\d{1,3})(?!\d)(?:\.(\d{1,3})(?!\d))?")
 _BEDROCK_RUNTIME_CHAT_COMPLETIONS_DEFAULT_SINCE: Final = (5, 6)
+_OPENAI_DAYBREAK_MODEL_MARKER: Final = "gpt-daybreak-"
 _XAI_GROK_MODEL_RE: Final = re.compile(r"(^|[./])xai\.grok-")
 _BEDROCK_RUNTIME_CHAT_COMPLETIONS_ENDPOINT: Final = "/v1/chat/completions"
 BEDROCK_RUNTIME_OPENAI_CHAT_ROUTE_SUFFIXES: Final = (
@@ -1395,8 +1396,9 @@ def bedrock_converse_supports_tool_result_images(model: str) -> bool:
 
 
 def bedrock_model_is_openai_gpt(model: str) -> bool:
-    """A GPT-5.x or GPT-6.x id, never GPT-OSS: the families whose sampling params AWS ties to reasoning being off."""
-    return _openai_gpt_version(model) is not None
+    """A GPT-5.x, GPT-6.x, or Daybreak id, never GPT-OSS: the families whose sampling params AWS ties to reasoning
+    being off."""
+    return _openai_gpt_version(model) is not None or _OPENAI_DAYBREAK_MODEL_MARKER in model
 
 
 def bedrock_runtime_chat_completions_serves_reasoning_inline(model: str) -> bool:
