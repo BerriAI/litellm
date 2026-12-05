@@ -425,8 +425,13 @@ fn xtask_binary() -> std::path::PathBuf {
     let exe = std::env::current_exe().unwrap();
     let profile_dir = exe.parent().unwrap().parent().unwrap();
     let binary = profile_dir.join("xtask");
+    // Built with the profile and into the target directory of this test executable, so the
+    // binary returned below is the one this command produced.
+    let profile = profile_dir.file_name().unwrap().to_str().unwrap();
+    let target_dir = profile_dir.parent().unwrap();
     let built = std::process::Command::new("cargo")
-        .args(["build", "--profile", "release-fast", "-p", "xtask"])
+        .args(["build", "--profile", profile, "-p", "xtask", "--target-dir"])
+        .arg(target_dir)
         .status()
         .unwrap();
     assert!(built.success());
