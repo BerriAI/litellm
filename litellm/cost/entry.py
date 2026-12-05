@@ -11,12 +11,14 @@ from typing_extensions import assert_never
 from litellm.cost.chat.calculator import token_cost
 from litellm.cost.image.response import image_cost
 from litellm.cost.realtime.calculator import realtime_cost
+from litellm.cost.rerank.route import rerank_call_cost
 from litellm.cost.routes import (
     A2ARoute,
     CostRequest,
     ImageRoute,
     McpRoute,
     RealtimeRoute,
+    RerankRoute,
     SearchRoute,
     TokenRoute,
     VideoRoute,
@@ -227,6 +229,8 @@ def completion_cost(
             return video_cost(request)
         case RealtimeRoute(response=realtime_response):
             return realtime_cost(request, realtime_response)
+        case RerankRoute():
+            return rerank_call_cost(request)
         case TokenRoute():
             return token_cost(request)
         case _ as unreachable:
