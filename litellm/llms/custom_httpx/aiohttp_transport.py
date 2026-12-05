@@ -1,6 +1,7 @@
 import asyncio
 import concurrent.futures
 import contextlib
+import contextvars
 import os
 import ssl
 import sys
@@ -140,6 +141,40 @@ def _abort_unreleased_connection(response: ClientResponse) -> None:
     transport: Final = None if connection is None else connection.transport
     if transport is not None:
         transport.abort()
+
+
+_ABORT_ON_CANCEL: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
+    "litellm_aiohttp_abort_on_cancel", default=False
+)
+_WRAPPED_CONNECTORS: Final[weakref.WeakSet[object]] = weakref.WeakSet()
+
+
+def _wrap_connector_release(client_session: object) -> None:
+    """Abort the transport instead of graceful TLS shutdown when a request is cancelled before headers arrive."""
+    connector: Final[object] = getattr(client_session, "connector", None)
+    if connector is None or connector in _WRAPPED_CONNECTORS:
+        return
+    original_release: Final[object] = getattr(connector, "_release", None)
+    if not callable(original_release):
+        return
+
+    def _release_with_cancel_abort(
+        key: object,
+        protocol: object,
+        *,
+        should_close: bool = False,
+    ) -> object:
+        if should_close and _ABORT_ON_CANCEL.get() and _current_task_is_cancelling():
+            abort: Final[object] = getattr(protocol, "abort", None)
+            if callable(abort):
+                abort()
+        return original_release(key, protocol, should_close=should_close)
+
+    try:
+        _WRAPPED_CONNECTORS.add(connector)
+        setattr(connector, "_release", _release_with_cancel_abort)
+    except (AttributeError, TypeError):
+        _WRAPPED_CONNECTORS.discard(connector)
 
 
 class AiohttpResponseStream(httpx.AsyncByteStream):
@@ -442,22 +477,27 @@ class LiteLLMAiohttpTransport(AiohttpTransport):
         # not a valid value for aiohttp's ssl parameter).
         ssl_option: Final[AiohttpSslRequestOption] = _NO_SSL_OVERRIDE if ssl_verify is None else {"ssl": ssl_verify}
 
-        response: Final = await client_session.request(
-            method=request.method,
-            url=YarlURL(str(request.url), encoded=True),
-            headers=request.headers,
-            data=data,
-            allow_redirects=False,
-            auto_decompress=False,
-            timeout=ClientTimeout(
-                sock_connect=timeout.connect,
-                sock_read=timeout.read,
-                connect=timeout.pool,
-            ),
-            proxy=proxy,
-            server_hostname=sni_hostname,
-            **ssl_option,
-        ).__aenter__()
+        _wrap_connector_release(client_session)
+        abort_token: Final = _ABORT_ON_CANCEL.set(True)
+        try:
+            response: Final = await client_session.request(
+                method=request.method,
+                url=YarlURL(str(request.url), encoded=True),
+                headers=request.headers,
+                data=data,
+                allow_redirects=False,
+                auto_decompress=False,
+                timeout=ClientTimeout(
+                    sock_connect=timeout.connect,
+                    sock_read=timeout.read,
+                    connect=timeout.pool,
+                ),
+                proxy=proxy,
+                server_hostname=sni_hostname,
+                **ssl_option,
+            ).__aenter__()
+        finally:
+            _ABORT_ON_CANCEL.reset(abort_token)
 
         return response
 
