@@ -127454,5 +127454,26 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "token_count_framing": 100.0
+    },
+    "fal_ai/baidu/unlimited-svg": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"image-to-SVG vectorization; fal bills $0.1 per 1000 output tokens and reports the output token count divided by 1000 in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"},
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.1,
+        "source": "https://fal.ai/models/baidu/unlimited-svg"
+    },
+    "fal_ai/kandinsky/image-sr/v2": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"image upscaling; fal bills $0.001 per output megapixel (1024x1024 pixels), rounded up to the next whole megapixel, and reports the megapixel count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"},
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.001,
+        "source": "https://fal.ai/models/kandinsky/image-sr/v2"
+    },
+    "fal_ai/kandinsky/video-sr/v2": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"video upscaling; fal bills $0.0003 per megapixel of upscaled video (output width x height x frames, 1 megapixel is 1,000,000 pixels) and reports the megapixel count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"},
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.0003,
+        "source": "https://fal.ai/models/kandinsky/video-sr/v2"
     }
 }
