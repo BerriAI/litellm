@@ -70,7 +70,7 @@
       },
       {
         "request_id": "golden-7",
-        "accounting_log_disabled": false
+        "accounting_log_disabled": true
       },
       {
         "request_id": "golden-8",

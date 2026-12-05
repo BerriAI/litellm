@@ -623,6 +623,75 @@ async def test_enqueue_drops_oldest_logs_once_producers_fill_the_queue(
 
 
 @pytest.mark.asyncio
+async def test_a_dropped_charged_log_keeps_its_charge_in_place(
+    mock_prisma_client: Any, make_spend_log_row: Any
+) -> None:
+    """Past the budget a log that carries a charge loses its payload, not its
+    charge, so the request is still billed once the DB is back.
+    """
+    charged: Final = make_spend_log_row(request_id="old0", accounting_payload={"spend": 1.0})
+    old: Final = make_spend_log_row(request_id="old1")
+    budget = sum(spend_log_row_bytes(row) for row in (charged, old, utils_mod.accounting_only_spend_log(charged)))
+    mock_prisma_client.spend_log_transactions = []
+    await enqueue_spend_logs(mock_prisma_client, [charged, old], max_bytes=budget)
+
+    await enqueue_spend_logs(mock_prisma_client, [make_spend_log_row(request_id="new0")], max_bytes=budget)
+
+    queued: Final = mock_prisma_client.spend_log_transactions
+    assert [(row["request_id"], row.get("accounting_log_disabled")) for row in queued] == [
+        ("old0", True),
+        ("old1", None),
+        ("new0", None),
+    ]
+    assert queued[0]["accounting_payload"] == {"spend": 1.0}
+    assert PrismaClient.spend_log_queue_bytes == sum(spend_log_row_bytes(row) for row in queued)
+
+
+@pytest.mark.asyncio
+async def test_a_kept_charge_is_not_dropped_again_by_later_logs(
+    mock_prisma_client: Any, make_spend_log_row: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A charge kept past the budget is already as small as a log gets, so
+    dropping it again frees nothing. Re-dropping and re-keeping every kept
+    charge on each enqueue made a queue that stays over budget cost
+    O(kept charges) per request, measured with ``json.dumps`` under the queue
+    lock: quadratic in the length of the outage.
+    """
+    budget = 3 * spend_log_row_bytes(make_spend_log_row(request_id="row00"))
+    mock_prisma_client.spend_log_transactions = []
+    for i in range(10):
+        await enqueue_spend_logs(
+            mock_prisma_client,
+            [make_spend_log_row(request_id=f"row{i:02d}", accounting_payload={"spend": 1.0})],
+            max_bytes=budget,
+        )
+    kept_charges: Final = [
+        row for row in mock_prisma_client.spend_log_transactions if row.get("accounting_log_disabled")
+    ]
+    measured: Final[list[object]] = []
+    measure: Final = utils_mod.spend_log_row_bytes
+
+    def counting_measure(row: Any) -> int:
+        measured.append(row)
+        return measure(row)
+
+    monkeypatch.setattr(utils_mod, "spend_log_row_bytes", counting_measure)
+
+    await enqueue_spend_logs(
+        mock_prisma_client,
+        [make_spend_log_row(request_id="row10", accounting_payload={"spend": 1.0})],
+        max_bytes=budget,
+    )
+
+    assert len(kept_charges) >= 5
+    queued: Final = mock_prisma_client.spend_log_transactions
+    assert all(any(row is charge for row in queued) for charge in kept_charges)
+    assert not any(row is charge for row in measured for charge in kept_charges)
+    assert [row["request_id"] for row in queued] == [f"row{i:02d}" for i in range(11)]
+    assert PrismaClient.spend_log_queue_bytes == sum(measure(row) for row in queued)
+
+
+@pytest.mark.asyncio
 async def test_flush_returns_the_bytes_it_took_off_the_queue(mock_prisma_client: Any, make_spend_log_row: Any) -> None:
     """A flush has to give its bytes back to the budget. Accounting that only
     ever grows would treat a healthy pod as permanently full and start dropping

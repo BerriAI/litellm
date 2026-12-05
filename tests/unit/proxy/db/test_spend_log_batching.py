@@ -204,10 +204,35 @@ def test_queue_within_budget_drops_the_oldest_rows_and_reports_what_is_left() ->
     rows = [{"request_id": f"r{i}", "messages": "x" * 1000} for i in range(4)]
     row_bytes = _row_payload_bytes(rows[0])
 
-    kept, kept_bytes = spend_log_queue_within_budget(rows, 4 * row_bytes, 2 * row_bytes)
+    kept, kept_bytes, dropped = spend_log_queue_within_budget(rows, 4 * row_bytes, 2 * row_bytes)
 
     assert [row["request_id"] for row in kept] == ["r2", "r3"]
     assert kept_bytes == 2 * row_bytes
+    assert dropped == 2
+
+
+def test_queue_within_budget_keeps_what_a_dropped_row_leaves_in_its_place() -> None:
+    """A dropped row can leave a smaller row where it was, and a row that is
+    already as small as it gets stays put without being measured or counted as
+    dropped, so a queue held over budget by such rows does no work for them on
+    every append."""
+    rows = [{"request_id": f"r{i}", "messages": "x" * 1000} for i in range(4)]
+    small = {"request_id": "s"}
+    row_bytes = _row_payload_bytes(rows[0])
+    left_bytes = _row_payload_bytes({"request_id": "r0"})
+    queued_bytes = _row_payload_bytes(small) + 4 * row_bytes
+    budget = _row_payload_bytes(small) + 2 * row_bytes + 2 * left_bytes
+
+    def keep(row: dict[str, Any]) -> dict[str, Any] | None:
+        return row if row is small else {"request_id": row["request_id"]}
+
+    kept, kept_bytes, dropped = spend_log_queue_within_budget([small, *rows], queued_bytes, budget, keep=keep)
+
+    assert kept[0] is small
+    assert [row["request_id"] for row in kept] == ["s", "r0", "r1", "r2", "r3"]
+    assert kept[1] == {"request_id": "r0"} and kept[3] is rows[2]
+    assert dropped == 2
+    assert kept_bytes == sum(_row_payload_bytes(row) for row in kept)
 
 
 def test_queue_within_budget_keeps_a_row_larger_than_the_whole_budget() -> None:
@@ -216,7 +241,7 @@ def test_queue_within_budget_keeps_a_row_larger_than_the_whole_budget() -> None:
     record for RSS is the worse failure."""
     row = {"request_id": "r", "messages": "x" * 10_000}
 
-    kept, kept_bytes = spend_log_queue_within_budget([row], _row_payload_bytes(row), 100)
+    kept, kept_bytes, _ = spend_log_queue_within_budget([row], _row_payload_bytes(row), 100)
 
     assert list(kept) == [row]
     assert kept_bytes == _row_payload_bytes(row)
