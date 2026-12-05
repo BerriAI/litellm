@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use url::Url;
@@ -10,10 +12,13 @@ pub const TRACKED_REFS_MAX: usize = 100;
 const GITLAB_DEFAULT_BASE: &str = "https://gitlab.com/api/v4";
 const BITBUCKET_DEFAULT_BASE: &str = "https://api.bitbucket.org/2.0";
 const LANGFUSE_DEFAULT_BASE: &str = "https://cloud.langfuse.com";
+const HUMANLOOP_DEFAULT_BASE: &str = "https://api.humanloop.com";
 const DEFAULT_ENVIRONMENT: &str = "production";
-/// The Phoenix ref that reads the newest version instead of a tag.
+/// The Phoenix ref that reads the newest version instead of a tag, and the one ref of a generic API
+/// or Humanloop source: neither names a version when it is read.
 pub const PHOENIX_LATEST: &str = "latest";
-const LANGFUSE_PARAMS: [&str; 5] = [
+/// The request parameters a prompt service template may set; any other key it holds is dropped.
+const SERVICE_PARAMS: [&str; 5] = [
     "temperature",
     "max_tokens",
     "top_p",
@@ -54,7 +59,20 @@ pub enum Repository {
     Phoenix {
         prompt: String,
     },
+    /// A server implementing `GET /beta/litellm_prompt_management`; `query` are the extra query
+    /// values the configuration sends with every read.
+    GenericApi {
+        prompt_id: String,
+        query: BTreeMap<String, String>,
+    },
+    Humanloop {
+        prompt_id: String,
+    },
 }
+
+/// Extra query values of a generic API source: at most this many, each key a plain name.
+const GENERIC_QUERY_MAX: usize = 20;
+const GENERIC_PROMPT_ID_PARAM: &str = "prompt_id";
 
 /// Where the text of an externally sourced prompt lives: one file of a repository, or one prompt
 /// of a prompt service, at a ref (a branch, tag, label).
@@ -89,6 +107,8 @@ struct Raw {
     manager_ref: Option<String>,
     #[serde(default)]
     environment: Option<String>,
+    #[serde(default)]
+    query: Option<BTreeMap<String, String>>,
 }
 
 fn present(value: Option<String>) -> Option<String> {
@@ -151,6 +171,8 @@ impl SourceConfig {
                 | SourceKind::Bitbucket
                 | SourceKind::Langfuse
                 | SourceKind::ArizePhoenix
+                | SourceKind::GenericApi
+                | SourceKind::Humanloop
         ) {
             return Err(SourceInvalid::NotExternal);
         }
@@ -159,28 +181,47 @@ impl SourceConfig {
             SourceKind::Gitlab => (Some(GITLAB_DEFAULT_BASE), "main"),
             SourceKind::Bitbucket => (Some(BITBUCKET_DEFAULT_BASE), "main"),
             SourceKind::Langfuse => (Some(LANGFUSE_DEFAULT_BASE), "production"),
+            SourceKind::Humanloop => (Some(HUMANLOOP_DEFAULT_BASE), PHOENIX_LATEST),
             _ => (None, PHOENIX_LATEST),
         };
         let base = base_of(raw.base_url.clone(), default_base)?;
         let repository = repository_of(kind, &raw)?;
-        let branch = present(raw.branch).unwrap_or_else(|| default_ref.to_owned());
-        let manager_ref = present(raw.manager_ref);
-        let environment =
-            present(raw.environment).unwrap_or_else(|| DEFAULT_ENVIRONMENT.to_owned());
-        if !valid_ref(&branch) || !manager_ref.as_deref().is_none_or(valid_ref) {
-            return Err(SourceInvalid::Ref);
-        }
-        if !valid_environment(&environment) {
-            return Err(SourceInvalid::Config);
-        }
-        Ok(SourceConfig {
+        let config = SourceConfig {
             kind,
             base,
             repository,
-            branch,
-            manager_ref,
-            environment,
-        })
+            branch: present(raw.branch).unwrap_or_else(|| default_ref.to_owned()),
+            manager_ref: present(raw.manager_ref),
+            environment: present(raw.environment).unwrap_or_else(|| DEFAULT_ENVIRONMENT.to_owned()),
+        };
+        if !config.accepts_ref(&config.branch)
+            || !config
+                .manager_ref
+                .as_deref()
+                .is_none_or(|reference| config.accepts_ref(reference))
+        {
+            return Err(SourceInvalid::Ref);
+        }
+        if !valid_environment(&config.environment) {
+            return Err(SourceInvalid::Config);
+        }
+        Ok(config)
+    }
+
+    /// Whether this source can be read at `reference`. A generic API or Humanloop source names no
+    /// version when it is read, so its one ref is [`PHOENIX_LATEST`]: another ref would store the
+    /// same text under a name that promises something else.
+    pub fn accepts_ref(&self, reference: &str) -> bool {
+        valid_ref(reference)
+            && match self.repository {
+                Repository::GenericApi { .. } | Repository::Humanloop { .. } => {
+                    reference == PHOENIX_LATEST
+                }
+                Repository::Gitlab { .. }
+                | Repository::Bitbucket { .. }
+                | Repository::Langfuse { .. }
+                | Repository::Phoenix { .. } => true,
+            }
     }
 
     /// The ref a fetch uses: the one the request names, else the manager's, else the default.
@@ -193,7 +234,7 @@ impl SourceConfig {
     /// The address to read at `reference`. Every part is one encoded path segment or query value,
     /// so a project, name, path or ref cannot reach another route.
     pub fn file_url(&self, reference: &str) -> Result<Url, SourceInvalid> {
-        if !valid_ref(reference) {
+        if !self.accepts_ref(reference) {
             return Err(SourceInvalid::Ref);
         }
         let mut url = self.base.clone();
@@ -237,22 +278,38 @@ impl SourceConfig {
                         segments.extend(["tags", reference]);
                     }
                 }
+                Repository::GenericApi { .. } => {
+                    segments.extend(["beta", "litellm_prompt_management"]);
+                }
+                Repository::Humanloop { prompt_id } => {
+                    segments.extend(["v5", "prompts", prompt_id.as_str()]);
+                }
             }
         }
-        match self.repository {
+        match &self.repository {
             Repository::Gitlab { .. } => {
                 url.query_pairs_mut().append_pair("ref", reference);
             }
             Repository::Langfuse { .. } => {
                 url.query_pairs_mut().append_pair("label", reference);
             }
-            Repository::Bitbucket { .. } | Repository::Phoenix { .. } => {}
+            Repository::GenericApi { prompt_id, query } => {
+                let mut pairs = url.query_pairs_mut();
+                pairs.append_pair(GENERIC_PROMPT_ID_PARAM, prompt_id);
+                for (name, value) in query {
+                    pairs.append_pair(name, value);
+                }
+            }
+            Repository::Bitbucket { .. }
+            | Repository::Phoenix { .. }
+            | Repository::Humanloop { .. } => {}
         }
         Ok(url)
     }
 
     /// Reads what the source answered into a template. A repository holds the `.prompt` text; the
-    /// prompt services answer JSON (Langfuse `Prompt`, Phoenix `GetPromptResponseBody`).
+    /// prompt services answer JSON (Langfuse `Prompt`, Phoenix `GetPromptResponseBody`, the generic
+    /// API's prompt management response, a Humanloop prompt version).
     pub fn template_from(&self, body: &[u8]) -> Result<PromptTemplate, SourceInvalid> {
         match self.repository {
             Repository::Gitlab { .. } | Repository::Bitbucket { .. } => {
@@ -265,6 +322,8 @@ impl SourceConfig {
             Repository::Phoenix { .. } => {
                 phoenix_template(&json_of(body)?).map_err(|_| SourceInvalid::Content)
             }
+            Repository::GenericApi { .. } => generic_api_template(&json_of(body)?),
+            Repository::Humanloop { .. } => humanloop_template(&json_of(body)?),
         }
     }
 }
@@ -275,6 +334,14 @@ fn json_of(body: &[u8]) -> Result<Value, SourceInvalid> {
 
 fn repository_of(kind: SourceKind, raw: &Raw) -> Result<Repository, SourceInvalid> {
     let get = |value: &Option<String>| present(value.clone());
+    let service_name = || {
+        get(&raw.name)
+            .filter(|name| valid_label(name))
+            .ok_or(SourceInvalid::Config)
+    };
+    if raw.query.is_some() && kind != SourceKind::GenericApi {
+        return Err(SourceInvalid::Config);
+    }
     match kind {
         SourceKind::Gitlab => Ok(Repository::Gitlab {
             project: get(&raw.project)
@@ -295,15 +362,44 @@ fn repository_of(kind: SourceKind, raw: &Raw) -> Result<Repository, SourceInvali
             })
         }
         SourceKind::Langfuse => Ok(Repository::Langfuse {
-            name: get(&raw.name)
-                .filter(|name| valid_label(name))
-                .ok_or(SourceInvalid::Config)?,
+            name: service_name()?,
+        }),
+        SourceKind::GenericApi => Ok(Repository::GenericApi {
+            prompt_id: service_name()?,
+            query: generic_query(raw.query.clone().unwrap_or_default())?,
+        }),
+        SourceKind::Humanloop => Ok(Repository::Humanloop {
+            prompt_id: service_name()?,
         }),
         _ => Ok(Repository::Phoenix {
-            prompt: get(&raw.name)
-                .filter(|name| valid_label(name))
-                .ok_or(SourceInvalid::Config)?,
+            prompt: service_name()?,
         }),
+    }
+}
+
+/// The extra query values of a generic API source. A key is a plain name that cannot replace the
+/// prompt id the source is read by; a value holds no control character.
+fn generic_query(
+    query: BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, SourceInvalid> {
+    let plain = |name: &str| {
+        !name.is_empty()
+            && name.len() <= 64
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    };
+    let valid = query.len() <= GENERIC_QUERY_MAX
+        && query.iter().all(|(name, value)| {
+            plain(name)
+                && name != GENERIC_PROMPT_ID_PARAM
+                && value.chars().count() <= REF_MAX_CHARS
+                && !value.chars().any(char::is_control)
+        });
+    if valid {
+        Ok(query)
+    } else {
+        Err(SourceInvalid::Config)
     }
 }
 
@@ -380,11 +476,7 @@ pub fn langfuse_template(value: &Value) -> Result<PromptTemplate, SourceInvalid>
         if let Some(model) = config.get("model").and_then(Value::as_str) {
             metadata.insert("model".to_owned(), json!(model));
         }
-        for name in LANGFUSE_PARAMS {
-            if let Some(number) = config.get(name).filter(|value| value.is_number()) {
-                metadata.insert(name.to_owned(), number.clone());
-            }
-        }
+        keep_service_params(&mut metadata, config);
     }
     PromptTemplate::new(content, metadata).map_err(|_| SourceInvalid::Content)
 }
@@ -405,11 +497,7 @@ pub fn phoenix_template(value: &Value) -> Result<PromptTemplate, SourceInvalid> 
                 .get("messages")
                 .and_then(Value::as_array)
                 .ok_or(SourceInvalid::Content)?;
-            let parsed = messages
-                .iter()
-                .map(|message| Ok((text_of(message, "role")?, phoenix_content(message)?)))
-                .collect::<Result<Vec<_>, SourceInvalid>>()?;
-            chat_text(parsed)?
+            chat_messages(messages)?
         }
         _ => return Err(SourceInvalid::Content),
     };
@@ -420,7 +508,9 @@ pub fn phoenix_template(value: &Value) -> Result<PromptTemplate, SourceInvalid> 
     PromptTemplate::new(content, metadata).map_err(|_| SourceInvalid::Content)
 }
 
-fn phoenix_content(message: &Value) -> Result<String, SourceInvalid> {
+/// A message text: a string, or a non-empty list of text parts joined by line breaks; any other part
+/// (image, tool call) is refused.
+fn message_content(message: &Value) -> Result<String, SourceInvalid> {
     match message.get("content").ok_or(SourceInvalid::Content)? {
         Value::String(text) => Ok(text.clone()),
         Value::Array(parts) if !parts.is_empty() => parts
@@ -433,4 +523,70 @@ fn phoenix_content(message: &Value) -> Result<String, SourceInvalid> {
             .map(|texts| texts.join("\n")),
         _ => Err(SourceInvalid::Content),
     }
+}
+
+/// Copies the numeric [`SERVICE_PARAMS`] of `params` into `metadata`; any other key is dropped.
+fn keep_service_params(metadata: &mut Map<String, Value>, params: &Map<String, Value>) {
+    for name in SERVICE_PARAMS {
+        if let Some(number) = params.get(name).filter(|value| value.is_number()) {
+            metadata.insert(name.to_owned(), number.clone());
+        }
+    }
+}
+
+fn chat_messages(messages: &[Value]) -> Result<String, SourceInvalid> {
+    let parsed = messages
+        .iter()
+        .map(|message| Ok((text_of(message, "role")?, message_content(message)?)))
+        .collect::<Result<Vec<_>, SourceInvalid>>()?;
+    chat_text(parsed)
+}
+
+/// The answer of `GET /beta/litellm_prompt_management`: `prompt_template` (chat messages), with an
+/// optional `prompt_template_model` and `prompt_template_optional_params`, of which only the numeric
+/// [`SERVICE_PARAMS`] are kept.
+pub fn generic_api_template(value: &Value) -> Result<PromptTemplate, SourceInvalid> {
+    let messages = value
+        .get("prompt_template")
+        .and_then(Value::as_array)
+        .ok_or(SourceInvalid::Content)?;
+    let content = chat_messages(messages)?;
+    let mut metadata = Map::new();
+    match value.get("prompt_template_model") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(model)) => {
+            metadata.insert("model".to_owned(), json!(model));
+        }
+        Some(_) => return Err(SourceInvalid::Content),
+    }
+    match value.get("prompt_template_optional_params") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(params)) => keep_service_params(&mut metadata, params),
+        Some(_) => return Err(SourceInvalid::Content),
+    }
+    PromptTemplate::new(content, metadata).map_err(|_| SourceInvalid::Content)
+}
+
+/// A Humanloop prompt (`GET /v5/prompts/{id}`): `template` is one chat message or a list of them,
+/// `model` names the model, and of its top-level parameters only the numeric [`SERVICE_PARAMS`] are
+/// kept. A completion prompt (a string template) is refused, as the reference refuses it.
+pub fn humanloop_template(value: &Value) -> Result<PromptTemplate, SourceInvalid> {
+    let template = value.get("template").ok_or(SourceInvalid::Content)?;
+    let content = match template {
+        Value::Object(_) => chat_messages(std::slice::from_ref(template))?,
+        Value::Array(messages) => chat_messages(messages)?,
+        _ => return Err(SourceInvalid::Content),
+    };
+    let mut metadata = Map::new();
+    match value.get("model") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(model)) => {
+            metadata.insert("model".to_owned(), json!(model));
+        }
+        Some(_) => return Err(SourceInvalid::Content),
+    }
+    if let Some(params) = value.as_object() {
+        keep_service_params(&mut metadata, params);
+    }
+    PromptTemplate::new(content, metadata).map_err(|_| SourceInvalid::Content)
 }

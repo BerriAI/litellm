@@ -546,6 +546,82 @@ mod source {
     }
 
     #[test]
+    fn a_generic_api_or_humanloop_source_reads_one_prompt_id_at_latest_only() {
+        let generic = SourceConfig::from_value(
+            SourceKind::GenericApi,
+            &json!({"base_url": "https://prompts.example.com/root/", "name": "a/b c",
+                    "query": {"z": "1", "a": "x&y"}}),
+        )
+        .unwrap();
+        assert_eq!(generic.effective_ref(None), "latest");
+        assert_eq!(
+            generic.file_url("latest").unwrap().as_str(),
+            "https://prompts.example.com/root/beta/litellm_prompt_management?prompt_id=a%2Fb+c&a=x%26y&z=1"
+        );
+        assert_eq!(generic.file_url("production"), Err(SourceInvalid::Ref));
+        assert!(generic.accepts_ref("latest") && !generic.accepts_ref("v2"));
+        assert_eq!(
+            SourceConfig::from_value(SourceKind::GenericApi, &json!({"name": "x"})),
+            Err(SourceInvalid::BaseUrl),
+            "a generic API has no default address"
+        );
+
+        let humanloop =
+            SourceConfig::from_value(SourceKind::Humanloop, &json!({"name": "pr_1/x"})).unwrap();
+        assert_eq!(
+            humanloop.file_url("latest").unwrap().as_str(),
+            "https://api.humanloop.com/v5/prompts/pr_1%2Fx"
+        );
+        assert_eq!(humanloop.file_url("prod"), Err(SourceInvalid::Ref));
+        for pinned in [
+            json!({"name": "x", "branch": "prod"}),
+            json!({"name": "x", "ref": "v1"}),
+        ] {
+            assert_eq!(
+                SourceConfig::from_value(SourceKind::Humanloop, &pinned),
+                Err(SourceInvalid::Ref),
+                "{pinned}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_generic_api_query_that_could_replace_the_prompt_id_or_is_not_plain_text_is_refused() {
+        let generic = |query: Value| {
+            SourceConfig::from_value(
+                SourceKind::GenericApi,
+                &json!({"base_url": "https://p.example.com", "name": "x", "query": query}),
+            )
+        };
+        let many: serde_json::Map<String, Value> =
+            (0..21).map(|n| (format!("k{n}"), json!("v"))).collect();
+        for query in [
+            json!({"prompt_id": "other"}),
+            json!({"": "v"}),
+            json!({"a b": "v"}),
+            json!({"a&b": "v"}),
+            json!({"k": "line\nbreak"}),
+            json!({"k": 1}),
+            Value::Object(many),
+        ] {
+            assert_eq!(
+                generic(query.clone()),
+                Err(SourceInvalid::Config),
+                "{query}"
+            );
+        }
+        assert!(generic(json!({"k.1-a_b": "any text"})).is_ok());
+        assert_eq!(
+            SourceConfig::from_value(
+                SourceKind::Humanloop,
+                &json!({"name": "x", "query": {"k": "v"}})
+            ),
+            Err(SourceInvalid::Config),
+            "only a generic API takes extra query values"
+        );
+    }
+
+    #[test]
     fn a_configuration_that_could_reach_another_route_or_host_is_refused() {
         for path in ["../x", "a/../x", "/abs", "a//b", "a\\b", "", "a/./b"] {
             assert_eq!(
@@ -587,7 +663,7 @@ mod source {
             Err(SourceInvalid::NotExternal)
         );
         assert_eq!(
-            SourceConfig::from_value(SourceKind::Humanloop, &json!({"name": "a"})),
+            SourceConfig::from_value(SourceKind::Dotprompt, &json!({"name": "a"})),
             Err(SourceInvalid::NotExternal)
         );
         let config = gitlab(json!({})).unwrap();

@@ -291,6 +291,7 @@ impl AlertSidecar {
             count: u32::try_from(total).unwrap_or(u32::MAX),
             resolved: false,
             budget_scope: None,
+            key: None,
         };
         let now = self.clock.now();
         let mut delivered = 0;
@@ -375,6 +376,7 @@ impl AlertSidecar {
             count: 1,
             resolved: false,
             budget_scope: None,
+            key: None,
         };
         let now = self.clock.now();
         let mut delivered = 0;

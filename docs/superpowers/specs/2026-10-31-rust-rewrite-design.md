@@ -5227,6 +5227,7 @@ Redis 窗口计数键（新增，hash tag 按 deployment）：`al:{deployment}:e
 | license_feature_blocked | 事务型 | Medium | 日 |
 | license_feature_skipped | 事务型 | Medium | 小时 |
 | license_usage_drift | 事务型 | Medium | 日 |
+| key_rotated（用户裁定 2026-12-05，裁定 61） | 事务型 | High | 一次 |
 | scim_change_guard_tripped | 事务型 | High | 小时 |
 | request_log_write_failing | 旁路 | High | 小时 |
 | break_glass_used | 事务型 | High | 一次 |
@@ -5283,6 +5284,9 @@ Redis 窗口计数键（新增，hash tag 按 deployment）：`al:{deployment}:e
 至少 Slack、MS Teams、webhook、SMTP 预算邮件四个渠道不受授权控制，满足"未授权部署仍可获得全部 27 类告警"。
 
 **实现期回写（Task 63）**：SMTP 渠道只能是平台级（`owner_org` 非空的 smtp 渠道在打开时拒绝，避免组织借 SMTP 连内网），连接一律加密（465 隐式 TLS，其余 STARTTLS 且必须成功，无明文模式），渠道配置可带 `tls_ca_pem` 以信任私有中继；SMTP 渠道只投递带 `budget_scope` 的 `budget_alerts`，每个收件人单独一封并各写一行 `alert_deliveries`（只记地址 sha256 与模板名），`max_budget_alert_emails` 缺省 10；没有收件人、非预算类告警返回永久失败（`no_recipients`、`smtp_budget_alerts_only`），部分收件人失败返回 `partial_delivery` 且不重试，避免重复邮件。邀请邮件的 `user_invited` 开关读平台默认（`org = NULL`）。
+
+**[实现期回写，prompt-sources-and-callbacks 通道，2026-12-05，A.3.1 smtp_email]** SMTP 渠道除 `budget_alerts` 外还投递 key 创建邮件（参考源 `SMTPEmailLogger.send_key_created_email`）：`new_virtual_key_created` 告警（`key_lifecycle` 的 `create`）从事件的 `key_id` 取 key，收件人只有该 key 的 owner 用户（`api_keys.owner_user_id` 对应 `users.email`，用户须为 `active`）；服务账户的 key、无 owner、owner 停用或 key 不存在返回永久失败 `no_recipients`；预算收件人表 `alert_recipients` 不参与。模板名 `key_created`，主题 `LiteLLM: Virtual Key Created`，正文只写 key id；**偏差**：参考源默认把 key 明文写进邮件（`EMAIL_INCLUDE_API_KEY`），新系统事件里没有 key 材料，邮件永不含 key。其他告警类型的永久失败原因由 `smtp_budget_alerts_only` 改为 `smtp_event_not_mailed`。`email_event_settings` 的 `key_created` 开关照旧由渠道发送器判定。**[用户裁定 2026-12-05：key 轮换邮件在 claim 完成时发送，默认开启同 key_created]**（裁定 61）新增告警类型 `key_rotated`（事务型、High、去重"一次"、组织可路由，不属 `ops_*` 组）与邮件开关 `key_rotated`。触发点：`key_lifecycle` 事件 `claim`（继任 key 被认领、新 key 生效的同一事务写入，一次认领一行）映射为 `key_rotated`，不再算作 `virtual_key_updated`；`rotation_pending` 仍映射为 `virtual_key_updated`，不发邮件。SMTP 渠道只发给该 key 的在职 owner（同 key_created 的收件人与投递行规则），模板名 `key_rotated`，主题 `LiteLLM: Virtual Key Rotated`，正文只写新 key 的 id，永不含 key 材料。`key_rotated` 开关缺省开启，同 `key_created`（`email_event_settings` 无行即开启，`PgAlerts::enabled`，与参考源一致），管理员关闭后不发。
+
 
 **路由**（`alert_routes`）：`(alert_type 或通配, scope_type ∈ {global, org, team}, scope_id, min_level, channel_id, filters(CEL), enabled)`。
 
@@ -5441,6 +5445,8 @@ RBAC：
 - Bitbucket 的 base URL 按配置生效（修复旧缺陷）。
 - **[实现期回写，vector-prompts 通道，2026-12-02]** ① 同步任务名 `prompt_external_sync`，只由 admin 或 all 角色选主执行，周期取 `[prompts] sync_interval`（默认 5 分钟，30 秒至 24 小时）；拉取上限沿用按需拉取的 3 s 与 256 KiB。② 运行结果不复用 `job_runs`（它一任务一行，没有按源的结果）：新增表 `prompt_sync_runs`，一个外部源 prompt 一行，每次同步覆盖写，列为 `started_at`、`finished_at`、`outcome`、`refs`、`failed_refs`、`error_summary`、`last_success_at`；写入与 `job_runs` 的选主纪元在同一事务内校验（被取代的 leader 写不进去）。只跟踪了 ref 的 prompt 才有行。③ `error_summary` 只取固定词表（`source_unavailable`、`invalid_content`、`invalid_source_config`、`invalid_ref`、`store_failed`），不含源返回的文本、URL 或凭证。④ `GET /admin/v1/prompts/sync-status` 返回 `{"sources": [...]}`，每个调用者按 `prompts:read` 可读的外部源 prompt 一项（可见范围由 prompt 服务的 `list` 决定，不另设规则）：`prompt_id`、`owner_org_id`、`name`、`source_kind`、`outcome`（`success`、`failed`、`not_run`）、`last_run_at`、`refs`、`failed_refs`、`error_summary`、`last_success_at`。⑤ **偏差**：任务要求的"最近成功 commit"无法提供：GitLab、Bitbucket、Langfuse、Phoenix 的适配器读取的是文件或 prompt 内容，不返回 commit，`prompt_versions.source_commit` 也从未写入；状态以 `last_success_at` 代替，需要 commit 须先扩展适配器并核对各厂商的公开 API。⑥ 请求路径的外部版本读取（`ExternalSourcesNotWired`）仍未装配，不在本通道范围。
 - `generic_api`、`arize_phoenix`、`langfuse` 同样实现为外部源适配器，按同一同步与按需模型处理。
+- **[实现期回写，prompt-sources-and-callbacks 通道，2026-12-05，P9 Task 9，OD-20]** `generic_api` 与 `humanloop` 两个外部源已实现，与其他外部源共用 `SourceConfig`、`RepositorySource`、同一 URL 策略出站（组织的源只到公网，重定向不跟随）与同一凭证规则（只用 prompt 自身 owner 的已存凭证，`credential_id`）。① `generic_api`：`source_config` 为 `base_url`（必填，无默认主机）、`name`（即参考源的 `prompt_id`）与可选 `query`（字符串到字符串，至多 20 项，键只含字母数字与 `_`、`-`、`.`，不得为 `prompt_id`，值无控制字符，对应参考源的 `provider_specific_query_params`）；读取 `GET {base_url}/beta/litellm_prompt_management?prompt_id=…&<query>`，凭证作 `Authorization: Bearer`；答复取 `prompt_template`（chat 消息）、可选 `prompt_template_model` 与 `prompt_template_optional_params`。② `humanloop`：`base_url` 默认 `https://api.humanloop.com`，`name` 为 prompt id，读取 `GET {base_url}/v5/prompts/{id}`，凭证作 `X-Api-Key`；答复的 `template` 为一条或一组 chat 消息，字符串模板（completion prompt）拒绝，与参考源一致；`model` 取为模板 model。③ **偏差（均为 fail closed）**：两者都只有一个 ref `latest`（参考源读取时不带版本或标签，其他 ref 会把同一内容存成名不副实的版本），配置的 `branch`/`ref` 或请求、`tracked_refs` 中的其他 ref 一律按 `invalid_ref` 拒绝，不发请求（`SourceConfig::accepts_ref`）；模板参数只保留数值型的 `temperature`、`max_tokens`、`top_p`、`frequency_penalty`、`presence_penalty`（与 Langfuse 同一白名单），参考源合入全部 OpenAI 参数；消息内容只接受字符串或 text 片段，tool 角色、图片等片段与行首角色标记拒绝；变量只按 `{{var}}` 替换（模板引擎），参考源 generic 另接受单花括号 `{var}`，此形式不再替换。真实厂商与自建服务的响应形状核对记为 live 债务。
+
 
 失败处理：模板渲染失败（缺变量、超限）返回 400 `prompt_render_error`，不调用上游，不产生费用。
 
@@ -9547,7 +9553,7 @@ P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr
 | gcs_pubsub | Literal | 已验收（用例 `infra_integrations::gcp_azure::pubsub_payload_is_base64_of_the_mapped_record`；驱动已在 `infra-integrations-core/manifest.toml`） |
 | generic_api | Literal | 已验收（用例 `infra_integrations::generic_api::json_array_ndjson_single_formats`；驱动已在 `infra-integrations-core/manifest.toml`） |
 | gitlab | Literal | 已验收（用例 `app::prompts::sources::a_gitlab_file_is_requested_by_its_encoded_project_path_ref_and_token`） |
-| humanloop | Literal | 未开始 |
+| humanloop | Literal | 已实现，待编译槽位验收（旧 `HumanloopLogger` 只做 prompt 管理，归 §8.23.1 外部源 `humanloop`；用例 `app::prompts::sources::a_humanloop_prompt_is_read_by_id_with_the_api_key_header_and_keeps_only_numeric_parameters`；真实 Humanloop 响应核对为 live 债务） |
 | lago | Literal | 已验收（用例 `infra_integrations::usage_billing::lago_transaction_id_equals_event_id_and_redelivery_is_identical`；驱动已在 `infra-integrations-core/manifest.toml`） |
 | langfuse | Literal | 已验收（用例 `infra_integrations::otlp_presets::langfuse_masking_applies_to_every_destination_not_only_langfuse`；驱动已在 `infra-integrations-core/manifest.toml`） |
 | langfuse_otel | Literal | 已验收（用例 `infra_integrations::otlp_presets::request_construction_matches_manifest`；驱动已在 `infra-integrations-core/manifest.toml`） |
@@ -9571,7 +9577,7 @@ P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr
 | s3_v2 | Literal | 已验收（用例 `infra_integrations::aws_sinks::s3_batch_ndjson_object_contains_every_event_once`；驱动已在 `infra-integrations-core/manifest.toml`） |
 | sendgrid_email [ENT] | Literal | 已验收（用例 `infra_alerting::gated::sendgrid_and_resend_request_shapes`） |
 | signoz | Literal | 已验收（用例 `infra_integrations::otlp_presets::signoz_key_is_required_for_tenants_only`；驱动已在 `infra-integrations-core/manifest.toml`） |
-| smtp_email [ENT] | Literal | 未开始 |
+| smtp_email [ENT] | Literal | 已实现，待编译槽位验收（§8.22.3 SMTP 渠道：预算告警邮件、邀请邮件与 key 创建邮件；用例 `infra_alerting::basic::a_new_key_mail_goes_only_to_the_active_owner_and_names_the_key_by_id`、`infra_alerting::basic::budget_email_goes_only_to_configured_recipients_up_to_the_cap`、`app::alerting::invitation::link_goes_only_to_the_invited_address`；key 轮换邮件见 §8.22.3 用户裁定 2026-12-05，用例 `app::alerting::key_mail::a_claim_sends_one_rotated_mail_to_the_active_owner_and_rotation_pending_sends_none`） |
 | ternary | Literal | 已验收（用例 `infra_integrations::finops_exports::ternary_two_step_upload`；驱动已在 `infra-integrations-core/manifest.toml`） |
 | vantage | Literal | 已验收（用例 `infra_integrations::finops_exports::vantage_chunks_at_10k_rows_or_2mb`；驱动已在 `infra-integrations-core/manifest.toml`） |
 | vector_store_pre_call_hook | Literal | 未开始 |
@@ -9927,7 +9933,7 @@ Rust 归属 `app::identity`（§8.21、§8.10.12）。
 
 #### A.3.8 告警
 
-共 45 项（旧系统告警类型 27 个，新系统新增的运维告警 `ops_*` 组 18 个：§8.22.2 的 15 个，加 `ops_alert_channel_down`（§8.22.2 表与 §8.22.3，渠道熔断时产生）和 P6 授权类告警 `license_feature_skipped`、`license_usage_drift`，后两者由 P6 作为 outbox 事件产生，已并入 `AlertType`（类别与默认级别照最近的同族类型 `license_feature_blocked`：事务型、Medium，用户裁定 2026-12-01，已写入 §8.22.2 表））。
+共 46 项（旧系统告警类型 27 个，新系统新增的运维告警 `ops_*` 组 18 个，另有 key 告警 `key_rotated`（用户裁定 2026-12-05，裁定 61，claim 完成时产生，不属 `ops_*` 组）；`ops_*` 组为：§8.22.2 的 15 个，加 `ops_alert_channel_down`（§8.22.2 表与 §8.22.3，渠道熔断时产生）和 P6 授权类告警 `license_feature_skipped`、`license_usage_drift`，后两者由 P6 作为 outbox 事件产生，已并入 `AlertType`（类别与默认级别照最近的同族类型 `license_feature_blocked`：事务型、Medium，用户裁定 2026-12-01，已写入 §8.22.2 表））。
 
 | 类型 | 类别 | 状态 |
 |---|---|---|
@@ -9976,6 +9982,7 @@ Rust 归属 `app::identity`（§8.21、§8.10.12）。
 | `ops_alert_channel_down` | 运维告警（`ops_*` 组） | 实现中（`domain::alerting::AlertType::OpsAlertChannelDown` 已定义并由 `app::alerting::channels` 产生） |
 | `license_feature_skipped` | 运维告警（`ops_*` 组） | 已验收（用例 `app::license::gate_write_and_runtime_semantics`；`AlertType::LicenseFeatureSkipped`，P6 作为 outbox 事件产生，类别与级别照 `license_feature_blocked`，见 §8.22.2 表） |
 | `license_usage_drift` | 运维告警（`ops_*` 组） | 已验收（用例 `app::license::usage_reconcile_alerts_on_drift`；`AlertType::LicenseUsageDrift`，P6 作为 outbox 事件产生，类别与级别照 `license_feature_blocked`，去重窗口日，见 §8.22.2 表） |
+| `key_rotated` | key 告警（用户裁定 2026-12-05，裁定 61） | 已实现，待编译槽位验收（`AlertType::KeyRotated`，`key_lifecycle` 的 `claim` 事件产生；用例 `app::alerting::key_mail::a_claim_sends_one_rotated_mail_to_the_active_owner_and_rotation_pending_sends_none`、`infra_alerting::gated::the_key_rotated_mail_is_on_until_switched_off_and_switched_off_sends_none`） |
 
 **授权与 SCIM 告警类型的状态（实现期回写，P6 Task 12 至 15、26、30，D33、E-T12-1、E-T13-1）**：授权类告警在业务事务或选主任务事务内作为 `event_outbox` 事件产生（`kind = license`，`metadata.alert_type` 为下列名字，`dedup_key` 见 §8.17.10 与 §8.17.12），SCIM 熔断告警 `scim_change_guard_tripped` 的 `kind = identity`；路由、静默与投递在 P8。P6 实际产生的授权类型为 `license_expiring`、`license_grace`、`license_over_limit`、`license_lapsed`、`license_clock_rollback`、`license_feature_blocked`，以及两个设计原清单之外的类型：`license_feature_skipped`（`skip_with_alert` 特性在运行时被跳过，与 `license_feature_blocked` 同样按 `(feature, scope)` 与 UTC 小时去重）与 `license_usage_drift`（每日对账发现 `license_usage` 与实际计数不一致，`dedup_key = license_usage_drift:<counter>:<UTC 日期>`），二者在 P8 并入 `AlertType` 的 `ops_*` 组。
 

@@ -65,6 +65,8 @@ pub enum AlertType {
     KekRotationBlocked,
     UncertainBacklog,
     OpsAlertChannelDown,
+    /// A rotated key took effect: its successor was claimed (user ruling 61, 2026-12-05).
+    KeyRotated,
 }
 
 persisted_names!(AlertType, name, {
@@ -113,10 +115,11 @@ persisted_names!(AlertType, name, {
     KekRotationBlocked => "kek_rotation_blocked",
     UncertainBacklog => "uncertain_backlog",
     OpsAlertChannelDown => "ops_alert_channel_down",
+    KeyRotated => "key_rotated",
 });
 
 impl AlertType {
-    pub const ALL: [AlertType; 45] = [
+    pub const ALL: [AlertType; 46] = [
         AlertType::LlmExceptions,
         AlertType::LlmTooSlow,
         AlertType::LlmRequestsHanging,
@@ -162,6 +165,7 @@ impl AlertType {
         AlertType::OpsAlertChannelDown,
         AlertType::LicenseFeatureSkipped,
         AlertType::LicenseUsageDrift,
+        AlertType::KeyRotated,
     ];
 
     /// The 27 types of the legacy system; the remainder is the `ops` group.
@@ -216,6 +220,7 @@ impl AlertType {
             | AlertType::NewVirtualKeyCreated
             | AlertType::VirtualKeyUpdated
             | AlertType::VirtualKeyDeleted
+            | AlertType::KeyRotated
             | AlertType::NewTeamCreated
             | AlertType::TeamUpdated
             | AlertType::TeamDeleted
@@ -271,6 +276,7 @@ impl AlertType {
             | AlertType::NewVirtualKeyCreated
             | AlertType::VirtualKeyUpdated
             | AlertType::VirtualKeyDeleted
+            | AlertType::KeyRotated
             | AlertType::NewTeamCreated
             | AlertType::TeamUpdated
             | AlertType::TeamDeleted
