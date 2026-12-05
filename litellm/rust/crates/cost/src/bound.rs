@@ -1,8 +1,8 @@
 //! `bound`: what to hold against a budget before a call runs, a parity port of `estimate_request_max_cost`,
 //! `estimate_request_input_cost` and their helpers in `proxy/spend_tracking/budget_reservation.py`. Policy `Legacy`
-//! keeps Python's heuristic exactly, including where it under-holds: uplifts, discount and margin never reach the hold,
-//! and only a Gemini body that was counted reads the `_above_<n>_tokens` prices. A true worst case is a later,
-//! separate change
+//! keeps Python's heuristic exactly, including where it under-holds: uplifts, discount and margin never reach the hold.
+//! A counted prompt is held at the `_above_<n>_tokens` prices it reaches, while what a cancelled call has spent reads
+//! them only off a Gemini body. A true worst case is a later, separate change
 //!
 //! The adapter reads the request: which output caps the serving deployments honor, how many outputs it asks for, and
 //! whether a Gemini body carries inline audio or names a cached content. This module reads the rows
@@ -120,7 +120,7 @@ pub struct RequestCaps {
     /// A Gemini body naming a cached content, whose tokens up to the row's input window are held at the cache-read
     /// rate
     pub cached_content: bool,
-    /// A Gemini body, whose counted prompt reads the `_above_<n>_tokens` prices it reaches
+    /// A Gemini body, whose counted prompt settles a cancelled call at the `_above_<n>_tokens` prices it reaches
     pub sized_prompt: bool,
 }
 
@@ -263,7 +263,11 @@ impl<'a> Shape<'a> {
     fn input_cost(&self, request: &RequestCaps, counted: Option<i64>) -> Option<f64> {
         let input = counted.or(self.max_input_tokens)?;
         let cached = self.cached_content_tokens(request, input);
-        let rates = self.hold_rates(request, input + cached, counted.is_some());
+        let rates = self.hold_rates(
+            request,
+            input + cached,
+            counted.is_some() && request.sized_prompt,
+        );
         prompt_cost(&rates, input, cached)
     }
 
@@ -275,10 +279,10 @@ impl<'a> Shape<'a> {
         }
     }
 
-    /// `_hold_rates`: the rates of a prompt of `prompt_tokens`, cached tokens included, which pick the tier or, once
-    /// a Gemini prompt was counted, the `_above_<n>_tokens` prices. Output holds at the higher of the output and
-    /// reasoning rates, since the reasoning share is unknown before the call runs
-    fn hold_rates(&self, request: &RequestCaps, prompt_tokens: i64, counted: bool) -> HoldRates {
+    /// `_hold_rates`: the rates of a prompt of `prompt_tokens`, cached tokens included, which pick the tier or, when
+    /// `sized`, the `_above_<n>_tokens` prices. Output holds at the higher of the output and reasoning rates, since the
+    /// reasoning share is unknown before the call runs
+    fn hold_rates(&self, request: &RequestCaps, prompt_tokens: i64, sized: bool) -> HoldRates {
         if let Some(tier) = self.tier(prompt_tokens) {
             let text = tier.rate(&Meter::TEXT_INPUT);
             return HoldRates {
@@ -297,9 +301,7 @@ impl<'a> Shape<'a> {
                 ),
             };
         }
-        let sized = (counted && request.sized_prompt)
-            .then(|| u64::try_from(prompt_tokens).ok())
-            .flatten();
+        let size = sized.then(|| u64::try_from(prompt_tokens).ok()).flatten();
         let input_meters: &[Meter] = if request.inline_audio {
             &[Meter::TEXT_INPUT, AUDIO_INPUT]
         } else {
@@ -308,13 +310,13 @@ impl<'a> Shape<'a> {
         let output = [Meter::TEXT_OUTPUT, Meter::REASONING]
             .iter()
             .filter_map(|meter| {
-                self.prompt_size_rate(sized, self.own(meter), std::slice::from_ref(meter))
+                self.prompt_size_rate(size, self.own(meter), std::slice::from_ref(meter))
             })
             .reduce(f64::max);
         HoldRates {
-            input: self.prompt_size_rate(sized, self.input_rate(request), input_meters),
+            input: self.prompt_size_rate(size, self.input_rate(request), input_meters),
             cached: self.prompt_size_rate(
-                sized,
+                size,
                 self.cache_read_rate(),
                 &[Meter::CACHE_READ, AUDIO_CACHE_READ],
             ),
@@ -511,7 +513,9 @@ mod parity {
     //! Parity with Python's legacy budget hold. `fixtures/bound_parity.json` was captured once from Python
     //! (f631dbd13213, `LITELLM_LOCAL_MODEL_COST_MAP=True`): `estimate_request_max_cost` and `estimate_request_input_cost`
     //! on catalog rows without a router, and `_max_cost_for_cost_info` and `_input_cost_for_cost_info` on the group rates
-    //! a router reports
+    //! a router reports. Since then, the three cases whose counted prompt passes an `_above_<n>_tokens` threshold hold
+    //! at those prices, which the legacy hold read only off a Gemini `contents` body, as the cancelled-call floor still
+    //! does
 
     use rstest::rstest;
     use serde_json::Value;
@@ -888,19 +892,19 @@ mod tests {
     }
 
     #[rstest]
-    #[case::a_body_that_is_not_gemini(Some(10), RequestCaps::default(), Some(10.0 + 15.0))]
-    #[case::an_uncounted_gemini_body(None, gemini(false, false), None)]
+    #[case::an_uncounted_body(None, RequestCaps::default(), None)]
+    #[case::a_counted_chat_body_reaches_the_threshold_it_equals(
+        Some(10),
+        RequestCaps::default(),
+        Some(10.0 * 200.0 + 5.0 * 20.0)
+    )]
     #[case::a_counted_gemini_body_reaches_the_threshold_it_equals(
         Some(10),
         gemini(false, false),
         Some(10.0 * 200.0 + 5.0 * 20.0)
     )]
-    #[case::a_counted_gemini_body_below_a_threshold(
-        Some(9),
-        gemini(false, false),
-        Some(9.0 * 100.0 + 5.0 * 3.0)
-    )]
-    fn only_a_counted_gemini_body_reads_the_above_threshold_prices(
+    #[case::a_counted_body_below_a_threshold(Some(9), RequestCaps::default(), Some(9.0 * 100.0 + 5.0 * 3.0))]
+    fn only_a_counted_body_reads_the_above_threshold_prices(
         #[case] counted: Option<i64>,
         #[case] request: RequestCaps,
         #[case] expected: Option<f64>,
@@ -912,6 +916,25 @@ mod tests {
         };
         assert_eq!(
             estimate_cost_bound(&source, &query(counted, vec![row("banded")], requested)).max,
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case::a_counted_chat_body_keeps_the_base_price(RequestCaps::default(), Some(10.0))]
+    #[case::a_counted_gemini_body_reaches_the_threshold_it_equals(gemini(false, false), Some(10.0 * 200.0))]
+    fn a_cancelled_call_reads_the_above_threshold_prices_off_a_gemini_body_only(
+        #[case] request: RequestCaps,
+        #[case] expected: Option<f64>,
+    ) {
+        let source = TestSource::with_row("banded", banded());
+        let requested = Requested {
+            request,
+            ..capped(5)
+        };
+        assert_eq!(
+            estimate_cost_bound(&source, &query(Some(10), vec![row("banded")], requested))
+                .input_floor,
             expected
         );
     }

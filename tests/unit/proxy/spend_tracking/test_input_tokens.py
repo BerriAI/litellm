@@ -6,17 +6,22 @@ import asyncio
 import base64
 import io
 import json
+import struct
 import wave
+from collections.abc import Callable
 from types import MappingProxyType
 from typing import Final
 
 import pytest
 
 import litellm
+from litellm.litellm_core_utils.token_counter import calculate_img_tokens, estimate_image_tokens
 from litellm.proxy.spend_tracking.input_tokens import (
     TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS,
+    count_input_token_bounds,
     count_input_tokens,
     count_input_tokens_for_model,
+    count_unread_input_tokens,
     models_counted_for,
 )
 from litellm.router import Router
@@ -267,6 +272,149 @@ async def test_history_before_a_compaction_item_is_not_counted(model: str, earli
     assert count_input_tokens_for_model(request_body=full_body, model=model) == compacted_counts[model]
 
 
+@pytest.mark.parametrize("model", [CL100K_MODEL, "claude-sonnet-5-5"])
+@pytest.mark.asyncio
+async def test_history_before_a_compaction_item_beside_a_prompt_template_is_not_held(model: str) -> None:
+    compacted_body: Final = {
+        "model": model,
+        "prompt": {"id": "pmpt_template"},
+        "input": [_COMPACTION_ITEM, _TURN_AFTER_COMPACTION],
+    }
+    full_body: Final = compacted_body | {
+        "input": [{"role": "user", "content": "Plan a Tokyo trip. " * 500}, _COMPACTION_ITEM, _TURN_AFTER_COMPACTION]
+    }
+
+    assert await count_unread_input_tokens(full_body, (model,)) == await count_unread_input_tokens(
+        compacted_body, (model,)
+    )
+    assert await count_input_token_bounds(full_body, (model,)) == await count_input_token_bounds(
+        compacted_body, (model,)
+    )
+
+
+def _image_in_a_message(image: str) -> list[object]:
+    parts: Final = [{"type": "input_text", "text": "Describe it."}, {"type": "input_image", "image_url": image}]
+    return [{"role": "user", "content": parts}]
+
+
+def _image_in_a_function_call_output(image: str) -> list[object]:
+    return [
+        {"type": "function_call", "call_id": "call_1", "name": "screenshot", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "call_1", "output": [{"type": "input_image", "image_url": image}]},
+    ]
+
+
+def _image_in_a_computer_call_output(image: str) -> list[object]:
+    screenshot: Final = {"type": "computer_screenshot", "image_url": image}
+    return [{"type": "computer_call_output", "call_id": "call_1", "output": screenshot}]
+
+
+def _responses_image_body(image_bytes: int, image_input: Callable[[str], list[object]]) -> dict[str, object]:
+    image: Final = f"data:image/png;base64,{base64.b64encode(b'x' * image_bytes).decode()}"
+    return {"input": image_input(image)}
+
+
+@pytest.mark.parametrize(
+    "image_input", [_image_in_a_message, _image_in_a_function_call_output, _image_in_a_computer_call_output]
+)
+@pytest.mark.asyncio
+async def test_a_responses_image_is_counted_and_bounded_at_the_same_count_whatever_its_size(
+    image_input: Callable[[str], list[object]],
+) -> None:
+    model: Final = "claude-sonnet-5-5"
+    small: Final = _responses_image_body(3, image_input)
+    large: Final = _responses_image_body(300_000, image_input)
+
+    small_count: Final = await count_input_tokens(request_body=small, raw_body=None, models=(model,))
+    large_count: Final = await count_input_tokens(request_body=large, raw_body=None, models=(model,))
+    small_bound: Final = await count_input_token_bounds(small, (model,))
+    large_bound: Final = await count_input_token_bounds(large, (model,))
+
+    assert small_count == large_count
+    assert small_bound == large_bound
+
+
+def _png_header_data_url(width: int, height: int) -> str:
+    ihdr: Final = struct.pack(">II", width, height) + bytes((8, 6, 0, 0, 0))
+    png: Final = b"\x89PNG\r\n\x1a\n" + struct.pack(">I", len(ihdr)) + b"IHDR" + ihdr + bytes(4)
+    return f"data:image/png;base64,{base64.b64encode(png).decode()}"
+
+
+@pytest.mark.parametrize(
+    ("model", "image_url", "detail"),
+    [
+        ("gpt-4o-mini", "https://example.com/cat.png", "low"),
+        ("gpt-4o", "https://example.com/cat.png", "low"),
+        ("gpt-4o-mini", _png_header_data_url(2048, 2048), "original"),
+        ("claude-sonnet-5-5", _png_header_data_url(2048, 2048), "auto"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_responses_image_is_held_at_least_at_the_serving_models_image_estimate(
+    model: str, image_url: str, detail: str
+) -> None:
+    text: Final = {"type": "input_text", "text": "Describe it."}
+    image: Final = {"type": "input_image", "image_url": image_url, "detail": detail}
+    with_image: Final = {"input": [{"role": "user", "content": [text, image]}]}
+    without_image: Final = {"input": [{"role": "user", "content": [text]}]}
+
+    counted: Final = await count_input_tokens(request_body=with_image, raw_body=None, models=(model,))
+    text_only: Final = await count_input_tokens(request_body=without_image, raw_body=None, models=(model,))
+    image_tokens: Final = counted[model] - text_only[model]
+
+    assert image_tokens >= estimate_image_tokens(model, image_url, detail)
+    assert image_tokens >= calculate_img_tokens(data=image_url, mode="low" if detail == "low" else "auto")
+
+
+@pytest.mark.parametrize("part_type", [["input_image"], {"name": "input_image"}])
+@pytest.mark.parametrize("model", [CL100K_MODEL, "claude-sonnet-5-5"])
+@pytest.mark.asyncio
+async def test_a_responses_part_whose_type_is_not_a_string_still_gets_a_count_and_a_bound(
+    part_type: object, model: str
+) -> None:
+    part: Final = {"type": part_type, "text": "Describe it."}
+    body: Final = {
+        "input": [
+            {"role": "user", "content": [part]},
+            {"type": "function_call_output", "call_id": "call_1", "output": [part]},
+            {"type": "computer_call_output", "call_id": "call_2", "output": part},
+        ]
+    }
+
+    counted: Final = await count_input_tokens(request_body=body, raw_body=None, models=(model,))
+    bound: Final = await count_input_token_bounds(body, (model,))
+
+    assert isinstance(counted[model], int)
+    assert isinstance(bound[model], int)
+
+
+def _pdf_upload_bodies(with_pdf: bool) -> tuple[dict[str, object], dict[str, object]]:
+    pdf: Final = f"data:application/pdf;base64,{_one_page_pdf_base64()}"
+    responses_file: Final = ({"type": "input_file", "filename": "report.pdf", "file_data": pdf},) if with_pdf else ()
+    chat_file: Final = ({"type": "file", "file": {"filename": "report.pdf", "file_data": pdf}},) if with_pdf else ()
+    responses: Final = {
+        "input": [{"role": "user", "content": [{"type": "input_text", "text": "Sum."}, *responses_file]}]
+    }
+    chat: Final = {"messages": [{"role": "user", "content": [{"type": "text", "text": "Sum."}, *chat_file]}]}
+    return responses, chat
+
+
+@pytest.mark.parametrize("model", [CL100K_MODEL, "claude-sonnet-5-5"])
+@pytest.mark.asyncio
+async def test_a_responses_pdf_upload_adds_what_the_same_pdf_adds_to_a_chat_completion(model: str) -> None:
+    responses_with, chat_with = _pdf_upload_bodies(with_pdf=True)
+    responses_without, chat_without = _pdf_upload_bodies(with_pdf=False)
+
+    async def added_by_pdf(with_pdf: dict[str, object], without_pdf: dict[str, object]) -> tuple[int, int]:
+        counted: Final = await count_input_tokens(request_body=with_pdf, raw_body=None, models=(model,))
+        counted_without: Final = await count_input_tokens(request_body=without_pdf, raw_body=None, models=(model,))
+        bound: Final = await count_input_token_bounds(with_pdf, (model,))
+        bound_without: Final = await count_input_token_bounds(without_pdf, (model,))
+        return counted[model] - counted_without[model], bound[model] - bound_without[model]
+
+    assert await added_by_pdf(responses_with, responses_without) == await added_by_pdf(chat_with, chat_without)
+
+
 def _compaction_item_carrying(extra_block_fields: dict[str, str]) -> dict[str, str]:
     return {
         "type": "compaction",
@@ -405,7 +553,9 @@ def test_gemini_function_declarations_are_counted() -> None:
 def test_a_gemini_response_schema_is_counted(config_field: str, schema_field: str) -> None:
     schema: Final = {
         "type": "OBJECT",
-        "properties": {f"field_{index}": {"type": "STRING", "description": "A customer note. " * 5} for index in range(10)},
+        "properties": {
+            f"field_{index}": {"type": "STRING", "description": "A customer note. " * 5} for index in range(10)
+        },
     }
     question: Final = _user({"text": "Fill the form."})
 
@@ -416,11 +566,15 @@ def test_a_gemini_response_schema_is_counted(config_field: str, schema_field: st
     assert with_schema - without_schema == litellm.token_counter(model=GEMINI_MODEL, text=json.dumps(schema))
 
 
-@pytest.mark.parametrize(("first", "later"), [("config", "generationConfig"), ("generationConfig", "generation_config")])
+@pytest.mark.parametrize(
+    ("first", "later"), [("config", "generationConfig"), ("generationConfig", "generation_config")]
+)
 def test_a_gemini_response_schema_under_a_later_config_name_is_counted(first: str, later: str) -> None:
     schema: Final = {
         "type": "OBJECT",
-        "properties": {f"field_{index}": {"type": "STRING", "description": "A customer note. " * 5} for index in range(10)},
+        "properties": {
+            f"field_{index}": {"type": "STRING", "description": "A customer note. " * 5} for index in range(10)
+        },
     }
     question: Final = _user({"text": "Fill the form."})
     capped: Final = {"maxOutputTokens": 64}
@@ -444,7 +598,10 @@ async def test_a_large_gemini_response_schema_is_counted_without_blocking_the_ev
             for index in range(TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS // 50)
         },
     }
-    request_body: Final = {"contents": [_user({"text": "Fill the form."})], "generationConfig": {"responseSchema": schema}}
+    request_body: Final = {
+        "contents": [_user({"text": "Fill the form."})],
+        "generationConfig": {"responseSchema": schema},
+    }
 
     counting: Final = asyncio.create_task(
         count_input_tokens(request_body=request_body, raw_body=None, models=(GEMINI_MODEL,))
@@ -532,8 +689,14 @@ def test_a_gemini_body_for_an_alias_mixing_native_and_adapter_deployments_holds_
 @pytest.mark.parametrize(
     "part",
     [
-        pytest.param({"fileData": {"mimeType": "application/pdf", "fileUri": "https://files.example.invalid/a.pdf"}}, id="remote-pdf"),
-        pytest.param({"fileData": {"mimeType": "image/png", "fileUri": "https://files.example.invalid/cat.png"}}, id="remote-image"),
+        pytest.param(
+            {"fileData": {"mimeType": "application/pdf", "fileUri": "https://files.example.invalid/a.pdf"}},
+            id="remote-pdf",
+        ),
+        pytest.param(
+            {"fileData": {"mimeType": "image/png", "fileUri": "https://files.example.invalid/cat.png"}},
+            id="remote-image",
+        ),
         pytest.param({"fileData": {"fileUri": "gs://b/report.pdf"}}, id="remote-file-without-mime"),
         pytest.param({"inlineData": {"mimeType": "audio/wav", "data": _wav_base64(60)}}, id="inline-audio"),
         pytest.param({"inlineData": {"mimeType": "video/mp4", "data": "AAAA"}}, id="inline-video"),
@@ -564,7 +727,9 @@ def test_a_gemini_body_an_openai_deployment_cannot_be_sent_is_left_unsized() -> 
 def test_a_gemini_response_schema_for_an_openai_deployment_is_counted() -> None:
     schema: Final = {
         "type": "OBJECT",
-        "properties": {f"field_{index}": {"type": "STRING", "description": "A customer note. " * 5} for index in range(10)},
+        "properties": {
+            f"field_{index}": {"type": "STRING", "description": "A customer note. " * 5} for index in range(10)
+        },
     }
     contents: Final = [_user({"text": "Fill the form."})]
     capped: Final = {"maxOutputTokens": 64, "responseMimeType": "application/json"}
@@ -584,7 +749,9 @@ def test_a_gemini_response_schema_for_an_openai_deployment_is_counted() -> None:
 def test_inline_gemini_audio_counts_by_its_duration() -> None:
     question: Final = {"text": "Transcribe this."}
     text_only: Final = _gemini_tokens(_user(question))
-    two_seconds: Final = _gemini_tokens(_user(question, {"inlineData": {"mimeType": "audio/wav", "data": _wav_base64(2)}}))
+    two_seconds: Final = _gemini_tokens(
+        _user(question, {"inlineData": {"mimeType": "audio/wav", "data": _wav_base64(2)}})
+    )
     four_seconds: Final = _gemini_tokens(
         _user(question, {"inline_data": {"mime_type": "audio/wav", "data": _wav_base64(4)}})
     )
@@ -598,7 +765,10 @@ def test_inline_gemini_audio_counts_by_its_duration() -> None:
     "fields",
     [
         pytest.param(
-            {"text": "Check the weather first. " * 20, "functionCall": {"name": "get_weather", "args": {"city": "Paris"}}},
+            {
+                "text": "Check the weather first. " * 20,
+                "functionCall": {"name": "get_weather", "args": {"city": "Paris"}},
+            },
             id="text-beside-a-function-call",
         ),
         pytest.param(
@@ -658,7 +828,13 @@ _PNG_PIXEL: Final = base64.b64encode(
         pytest.param({"file_data": {"mime_type": "video/mp4", "file_uri": "gs://b/clip.mp4"}}, {}, id="file-video"),
         pytest.param({"fileData": {"fileUri": "gs://b/report.pdf"}}, {}, id="file-without-mime"),
         pytest.param(
-            {"functionResponse": {"name": "snap", "response": {}, "parts": [{"inlineData": {"mimeType": "image/png", "data": _PNG_PIXEL}}]}},
+            {
+                "functionResponse": {
+                    "name": "snap",
+                    "response": {},
+                    "parts": [{"inlineData": {"mimeType": "image/png", "data": _PNG_PIXEL}}],
+                }
+            },
             {},
             id="image-in-function-response",
         ),
@@ -687,3 +863,63 @@ async def test_a_gemini_body_with_a_raw_body_is_counted_in_python_when_rust_decl
 
     assert counts == {GEMINI_MODEL: count_input_tokens_for_model(request_body=request_body, model=GEMINI_MODEL)}
     assert counts[GEMINI_MODEL] > 0
+
+
+@pytest.mark.parametrize(
+    ("prompt_field", "schema_field"),
+    [("messages", "response_format"), ("messages", "output_format"), ("messages", "output_config"), ("input", "text")],
+)
+@pytest.mark.asyncio
+async def test_a_large_response_schema_is_held_without_blocking_the_event_loop(
+    prompt_field: str, schema_field: str
+) -> None:
+    schema: Final = {
+        "type": "object",
+        "properties": {
+            f"field_{index}": {"type": "string", "description": "A customer note. " * 5}
+            for index in range(TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS // 50)
+        },
+    }
+    request_body: Final = {
+        prompt_field: [{"role": "user", "content": "Fill the form."}],
+        schema_field: {"format": {"type": "json_schema", "schema": schema}},
+    }
+
+    counting: Final = asyncio.create_task(count_unread_input_tokens(request_body, ("claude-sonnet-5-5",)))
+    bounding: Final = asyncio.create_task(count_input_token_bounds(request_body, ("claude-sonnet-5-5",)))
+    await asyncio.sleep(0)
+
+    assert not counting.done() and not bounding.done()
+    assert (await bounding)["claude-sonnet-5-5"] >= len(json.dumps(schema))
+    assert (await counting)["claude-sonnet-5-5"] > 0
+
+
+def _wrapped_in_blocks(text: str) -> tuple[dict[str, object], dict[str, object]]:
+    return (
+        {"messages": [{"role": "user", "content": "Hi"}], "system": [{"type": "text", "text": text}]},
+        {"input": [{"role": "user", "content": [{"type": "input_text", "text": text}]}]},
+    )
+
+
+@pytest.mark.asyncio
+async def test_non_ascii_text_in_content_blocks_counts_like_the_same_ascii_text_would() -> None:
+    model: Final = "claude-sonnet-5-5"
+    chinese: Final = "预算已超出请联系管理员" * 400
+    ascii_of_same_count: Final = " ".join(["budget"] * len(chinese))
+
+    async def strict_hold_input(body: dict[str, object]) -> int:
+        counted = await count_input_tokens(request_body=body, raw_body=None, models=(model,))
+        unread = await count_unread_input_tokens(body, (model,))
+        return counted[model] + unread.get(model, 0)
+
+    async def wrapper_overhead(text: str) -> tuple[int, ...]:
+        bare_system, bare_input = {"messages": [{"role": "user", "content": "Hi"}], "system": text}, {"input": text}
+        system_blocks, input_blocks = _wrapped_in_blocks(text)
+        return (
+            await strict_hold_input(system_blocks) - await strict_hold_input(bare_system),
+            await strict_hold_input(input_blocks) - await strict_hold_input(bare_input),
+        )
+
+    chinese_overhead: Final = await wrapper_overhead(chinese)
+    ascii_overhead: Final = await wrapper_overhead(ascii_of_same_count)
+    assert all(abs(c - a) <= 4 for c, a in zip(chinese_overhead, ascii_overhead))
