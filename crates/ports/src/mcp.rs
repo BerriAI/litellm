@@ -1701,6 +1701,7 @@ pub trait McpServerRepo: Send + Sync {
     /// `credentials` are the references the write path checked.
     /// `client` is linked to the new server and `idempotency` recorded in the same transaction;
     /// when the key made a server before, that server's id is returned and nothing is written.
+    #[allow(clippy::too_many_arguments)]
     fn create(
         &self,
         audit: &AuditEntry,
@@ -1717,6 +1718,7 @@ pub trait McpServerRepo: Send + Sync {
     /// settings (features, timeout, rpm, concurrency) when the stored version is `expected`, and
     /// raises the version and the config version. A default sampling model group the server's owner
     /// cannot use is `InvalidSettings`.
+    #[allow(clippy::too_many_arguments)]
     fn update(
         &self,
         audit: &AuditEntry,

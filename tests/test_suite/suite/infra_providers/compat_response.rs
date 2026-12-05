@@ -1743,8 +1743,7 @@ async fn fireworks_unreadable_chat_usage_settles_estimated_and_other_specs_refus
     assert_eq!(usage.usage_source, UsageSource::Estimated);
     let err = chat_outcome("groq", &server, chat_request("m", json!({})))
         .await
-        .err()
-        .expect("groq keeps refusing unreadable usage");
+        .expect_err("groq keeps refusing unreadable usage");
     assert_eq!(err.class, UpstreamErrorClass::Server);
 }
 
