@@ -64,7 +64,7 @@ if TYPE_CHECKING:
     from litellm.router_api import RouterRegistry
     from litellm.router_rust.core import RustCore
     from litellm.router_rust.steps.selection import StrategySelectors
-    from litellm.rust_bridge._native import RouterCoreHandle
+    from litellm.rust_bridge._rust import RouterCoreHandle
     from litellm.types.router import Deployment
 
 
@@ -1232,7 +1232,7 @@ def _generic_attempt(
     return AttemptCall(plan.host_op, final, kwargs, model_name, group)
 
 
-_SEARCH_PROTECTED_PARAMS: Final = frozenset({"search_provider", "api_key", "api_base"})
+_SEARCH_PROTECTED_PARAMS: Final = frozenset({"search_provider", "api_key", "api_base", "search_tool_name"})
 
 
 def _search_attempt(
@@ -1262,6 +1262,7 @@ def _search_attempt(
         "search_provider": search_provider,
         "api_key": params.get("api_key"),
         "api_base": params.get("api_base"),
+        "search_tool_name": params.get("search_tool_name"),
         **search_params,
     }
     return AttemptCall(plan.host_op, final, kwargs, group, group)

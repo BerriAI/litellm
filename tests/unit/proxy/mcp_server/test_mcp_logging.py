@@ -7,6 +7,7 @@ from collections.abc import Generator
 from datetime import datetime
 from pathlib import Path
 from queue import SimpleQueue
+from types import SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -144,17 +145,32 @@ async def test_sdk_rejection_emits_one_redacted_zero_cost_failure(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("key_value", "team_value", "enabled"),
-    ((None, None, True), (None, False, False), (False, True, False), (True, False, True)),
-    ids=("configured-default", "team-off", "key-off", "key-overrides-team"),
+    ("key_value", "team_value", "owner_allowed", "enabled"),
+    (
+        (None, None, True, True),
+        (None, False, True, False),
+        (False, True, True, False),
+        (True, False, True, True),
+        (True, True, False, False),
+    ),
+    ids=("configured-default", "team-off", "key-off", "key-overrides-team", "owner-overrides-key"),
 )
 async def test_sdk_rejection_obeys_lens_policy_without_disabling_audit_logging(
-    sdk_rejection_logger: SDKRejectionLogger, key_value: bool | None, team_value: bool | None, enabled: bool
+    sdk_rejection_logger: SDKRejectionLogger,
+    key_value: bool | None,
+    team_value: bool | None,
+    owner_allowed: bool,
+    enabled: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     auth: Final = UserAPIKeyAuth(
         user_id="lens-policy-user",
         metadata={"lens_enabled": key_value},
         team_metadata={"lens_enabled": team_value},
+    )
+    query: Final = AsyncMock(return_value=[] if owner_allowed else [{"user_id": "lens-policy-user"}])
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.prisma_client", SimpleNamespace(writer_db=SimpleNamespace(query_raw=query))
     )
     received: Final = SimpleQueue[httpx.Request]()
 

@@ -57,7 +57,7 @@ pub(crate) async fn connect(config: &Config, secrets: &SecretResolver) -> Result
     };
     for ignored in &database.ignored {
         tracing::warn!(
-            "Database setting {} is ignored by the native pool: {}",
+            "Database setting {} is ignored by the Rust pool: {}",
             ignored.setting,
             ignored.consequence
         );

@@ -19,7 +19,7 @@ const SNAPSHOTLESS_COST_BREAKDOWN: &str = "snapshotless_cost_breakdown";
 /// `apply_customer_cost_margin` over `finalize_cost(cost, breakdown)`: the surcharged cost and
 /// its breakdown, or `None` when nothing is added (no margin, a zero margin, or a breakdown that
 /// already records a surcharge).
-fn surcharged(
+fn apply_customer_cost_margin(
     breakdown: Option<&Map<String, Json>>,
     cost: f64,
     margin: Option<f64>,
@@ -52,7 +52,7 @@ fn surcharge_payload(row: &mut RowRequest, cost: f64) -> f64 {
     else {
         return cost;
     };
-    let Some((amount, breakdown)) = surcharged(
+    let Some((amount, breakdown)) = apply_customer_cost_margin(
         payload.get("cost_breakdown").and_then(Json::as_object),
         cost,
         margin,
@@ -83,7 +83,7 @@ pub(crate) fn on_failure_row(row: &mut RowRequest, cost: f64) -> f64 {
     if crate::policy::payload(&row.row).is_some() {
         return surcharge_payload(row, cost);
     }
-    let (amount, breakdown) = surcharged(None, cost, Some(margin))
+    let (amount, breakdown) = apply_customer_cost_margin(None, cost, Some(margin))
         .map_or((cost, Json::Null), |(amount, breakdown)| {
             (amount, validated_breakdown(&breakdown))
         });

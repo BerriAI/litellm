@@ -82,7 +82,7 @@ fn entry_cost(entry: &Value) -> f64 {
     };
     let cost = match lookup(fields, "guardrail_cost") {
         None | Some(Value::None) => None,
-        Some(found) => match pydantic::lax_float(found) {
+        Some(found) => match pydantic::validate_float(found) {
             Some(cost) => Some(cost),
             None => return 0.0,
         },
@@ -90,7 +90,7 @@ fn entry_cost(entry: &Value) -> f64 {
     let in_spend = match lookup(fields, "guardrail_cost_in_spend") {
         None => Some(true),
         Some(Value::None) => None,
-        Some(found) => match pydantic::lax_bool(found) {
+        Some(found) => match pydantic::validate_bool(found) {
             Some(flag) => Some(flag),
             None => return 0.0,
         },

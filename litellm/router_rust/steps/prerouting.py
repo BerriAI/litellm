@@ -42,12 +42,14 @@ from litellm.router_api import deployment_id
 from litellm.router_host import router_host
 from litellm.router_strategy.auto_router.auto_router_model_naming import (
     AUTO_ROUTER_MODEL_PREFIX,
+    COMPLEXITY_ROUTER_DEFAULT_MODEL_REQUIRED,
     STRATEGY_ROUTER_PARAM_FIELDS,
     GatedAutoRouterCapability,
     capability_limit_violation,
     claimed_capabilities,
     classify_strategy_router_model,
     count_capability_routers,
+    resolve_complexity_router_default_model,
 )
 from litellm.router_strategy.complexity_router.context_compaction import (
     arm_compaction,
@@ -412,24 +414,16 @@ class PreRoutingStrategies:
 
     def _init_complexity_router(self, deployment: Deployment, *, replace_existing: bool = False) -> None:
         from litellm.router_strategy.complexity_router.complexity_router import ComplexityRouter
-        from litellm.router_strategy.complexity_router.config import ComplexityRouterConfig
 
         config: Final = deployment.litellm_params.complexity_router_config
         for capability in claimed_capabilities(config):
             if (violation := self._capability_violation(capability, deployment)) is not None:
                 raise ValueError(violation)
-        default_model: Final = (
-            ComplexityRouterConfig.model_validate(config).resolve_default_model(
-                deployment.litellm_params.complexity_router_default_model
-            )
-            if config
-            else deployment.litellm_params.complexity_router_default_model
+        default_model: Final = resolve_complexity_router_default_model(
+            config, deployment.litellm_params.complexity_router_default_model
         )
         if default_model is None:
-            raise ValueError(
-                "complexity_router_default_model is required for complexity-router deployments, "
-                "or configure tiers in complexity_router_config. Please set it in the litellm_params"
-            )
+            raise ValueError(COMPLEXITY_ROUTER_DEFAULT_MODEL_REQUIRED)
         router: Final = ComplexityRouter(
             model_name=deployment.model_name,
             default_model=default_model,

@@ -40,11 +40,11 @@ pub type Chunks<E> = BoxStream<'static, Result<SseBlock, E>>;
 /// How a stream failed before any content.
 pub(crate) enum Cause<E> {
     /// The provider sent its error as an event of a stream that otherwise went well. `status`
-    /// and `answer` are what the provider answers a request with when it fails the same way
+    /// and `data` are what the provider answers a request with when it fails the same way
     /// before any stream, and `sent` is the event as it came.
     ErrorEvent {
         status: u16,
-        answer: String,
+        data: String,
         sent: SseBlock,
     },
     /// The stream broke under the reader, with the error it broke on.
@@ -61,7 +61,7 @@ pub(crate) struct Failed<E> {
 
 impl<E: Send + 'static> Failed<E> {
     /// The stream from its first byte, its failure where it came.
-    pub(crate) fn replayed(self) -> Chunks<E> {
+    pub(crate) fn into_replay(self) -> Chunks<E> {
         let failure = match self.cause {
             Cause::ErrorEvent { sent, .. } => Ok(sent),
             Cause::Broke(error) => Err(error),
@@ -71,7 +71,7 @@ impl<E: Send + 'static> Failed<E> {
     }
 
     /// How the stream failed, with the stream itself closed.
-    pub(crate) fn closed(self) -> Cause<E> {
+    pub(crate) fn into_cause(self) -> Cause<E> {
         self.cause
     }
 }
@@ -116,10 +116,10 @@ pub(crate) async fn hold<E: Send + 'static>(
             first_event.get_or_insert_with(SystemTime::now);
         }
         match block.event.as_ref().map(|event| read(&event.data).kind) {
-            Some(Kind::Failed { status, answer }) => {
+            Some(Kind::Failed { status, data }) => {
                 let cause = Cause::ErrorEvent {
                     status,
-                    answer,
+                    data,
                     sent: block,
                 };
                 return Held::Failed(Failed {
@@ -197,7 +197,7 @@ mod tests {
                     Cause::ErrorEvent { status, .. } => Failure::ErrorEvent(*status),
                     Cause::Broke(Dropped) => Failure::Broke,
                 };
-                (Some(failure), failed.replayed())
+                (Some(failure), failed.into_replay())
             }
         };
         let sent = sent.map(|block| block.map(|block| block.bytes));

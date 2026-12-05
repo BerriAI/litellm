@@ -12,7 +12,6 @@ from collections.abc import AsyncIterable, Awaitable, Callable, Coroutine, Itera
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import lru_cache
-from itertools import chain
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -90,7 +89,7 @@ from litellm.types.llms.openai import (
 )
 from litellm.types.responses.main import GenericResponseOutputItem, OutputText
 from litellm.types.utils import CallTypes, ModelResponse
-from litellm.utils import async_post_call_success_deployment_hook
+from litellm.utils import async_post_call_success_deployment_hook, responses_input_without_foreign_thought_signatures
 
 if TYPE_CHECKING:
     from litellm.caching.caching_handler import LLMCachingHandler
@@ -1085,9 +1084,8 @@ class BaseResponsesAPIStreamingIterator:
             pass
 
     def _record_partial_usage_for_failure(self) -> None:
-        generated_text: Final = self._generated_content + self._generated_tool_arguments
         if (
-            not generated_text
+            not (self._generated_content or self._generated_tool_arguments)
             or self._replays_stored_stream
             or requests_background(self.request_data)
             or is_background_response(self._created_response)
@@ -1099,7 +1097,7 @@ class BaseResponsesAPIStreamingIterator:
             self.model or "",
             self.request_data.get("input"),
             self.request_data,
-            generated_text,
+            self._generated_content + self._generated_tool_arguments,
             use_default_image_token_count=True,
         )
         if estimate is None:
@@ -1209,15 +1207,14 @@ class BaseResponsesAPIStreamingIterator:
         created: Final = self._created_response
         if self._replays_stored_stream or created is None or self._billed_without_disconnect():
             return None
-        generated: Final = self._generated_content + self._generated_tool_arguments
         reported: Final = self._usage_of_the_response_failed_while_read_on()
-        if reported is None and not generated:
+        if reported is None and not (self._generated_content or self._generated_tool_arguments):
             return None
         usage: Final = reported or _estimate_usage_safely(
             self.model or "",
             self.request_data.get("input"),
             self.request_data,
-            generated,
+            self._generated_content + self._generated_tool_arguments,
             use_default_image_token_count=False,
         )
         if usage is None:
@@ -2122,6 +2119,8 @@ def _estimate_usage_safely(
     *,
     use_default_image_token_count: bool,
 ) -> ResponseAPIUsage | None:
+    if litellm.disable_token_counter is True:
+        return ResponseAPIUsage(input_tokens=0, output_tokens=0, total_tokens=0)
     try:
         return _estimate_usage_from_text(
             model=model,
@@ -2712,22 +2711,6 @@ def _json_object_or_none(message: object) -> Mapping[str, object] | None:
     return parsed if _is_json_object(parsed) else None
 
 
-def _user_texts_in_input_item(item: object) -> tuple[str, ...]:
-    if not _is_json_object(item) or item.get("type") != "message" or item.get("role") != "user":
-        return ()
-    content: Final = item.get("content", [])
-    if isinstance(content, str):
-        return (content,)
-    return tuple(
-        text
-        for block in _json_array_or_empty(content)
-        if _is_json_object(block)
-        and block.get("type") == "input_text"
-        and isinstance(text := block.get("text"), str)
-        and text
-    )
-
-
 def _set_turn_guardrail_information(
     turn_logging_obj: LiteLLMLoggingObj, guardrail_information: tuple[Mapping[str, object], ...]
 ) -> None:
@@ -2763,19 +2746,18 @@ def _replace_guardrail_information(bucket: object, guardrail_information: tuple[
         ]
 
 
-def _logged_user_messages(client_frame: object) -> tuple[Mapping[str, object], ...]:
+def _logged_input_items(client_frame: object) -> tuple[object, ...]:
     frame: Final = _json_object_or_none(client_frame)
     if frame is None or frame.get("type") != "response.create":
         return ()
-    input_items: Final = frame.get("input", [])
+    input_items: Final = _response_create_params(frame).get("input", [])
     if isinstance(input_items, str):
         return ({"role": "user", "content": input_items},)
-    texts: Final = chain.from_iterable(_user_texts_in_input_item(item) for item in _json_array_or_empty(input_items))
-    return tuple({"role": "user", "content": text} for text in texts)
+    return tuple(_json_array_or_empty(input_items))
 
 
 def _record_usage_for_failure(turn_logging_obj: LiteLLMLoggingObj, events: Sequence[Mapping[str, object]]) -> None:
-    from litellm.cost_calculator import ResponsesWebSocketTokenUsageProcessor
+    from litellm.cost.realtime.calculator import ResponsesWebSocketTokenUsageProcessor
 
     logging_result: Final = ResponsesWebSocketTokenUsageProcessor.create_logging_object(events)
     response_cost: Final = turn_logging_obj.response_cost_calculator(result=logging_result) or 0.0
@@ -2813,17 +2795,27 @@ def _ws_event_error(event: Mapping[str, object]) -> object:
     return response.get("error") if _is_json_object(response) else None
 
 
-def _replayable_input_items(items: Sequence[object]) -> object:
+def _replayable_input_items(items: Sequence[object], model: str, custom_llm_provider: str | None) -> object:
     return replayable_responses_input(
-        ResponsesAPIRequestUtils.restore_encrypted_content_item_ids_in_input(copy.deepcopy(list(items)))
+        responses_input_without_foreign_thought_signatures(
+            ResponsesAPIRequestUtils.restore_encrypted_content_item_ids_in_input(copy.deepcopy(list(items))),
+            model,
+            custom_llm_provider,
+        )
     )
 
 
-def _restored_container_fields(container: Mapping[str, object]) -> Mapping[str, object]:
+def _restored_container_fields(
+    container: Mapping[str, object], model: str, custom_llm_provider: str | None
+) -> Mapping[str, object]:
     input_items: Final = container.get("input")
     previous_response_id: Final = container.get("previous_response_id")
     restored: Final = {
-        "input": _replayable_input_items(input_items) if _is_json_array(input_items) else input_items,
+        "input": (
+            _replayable_input_items(input_items, model, custom_llm_provider)
+            if _is_json_array(input_items)
+            else input_items
+        ),
         "previous_response_id": (
             ResponsesAPIRequestUtils.decode_previous_response_id_to_original_previous_response_id(previous_response_id)
             if isinstance(previous_response_id, str)
@@ -2833,10 +2825,14 @@ def _restored_container_fields(container: Mapping[str, object]) -> Mapping[str, 
     return MappingProxyType({key: value for key, value in restored.items() if value != container.get(key)})
 
 
-def _restore_wrapped_ids_in_response_create(msg_obj: Mapping[str, object]) -> dict[str, object] | None:
+def _restore_wrapped_ids_in_response_create(
+    msg_obj: Mapping[str, object], model: str, custom_llm_provider: str | None
+) -> dict[str, object] | None:
     nested: Final = msg_obj.get("response")
-    nested_fields: Final = _restored_container_fields(nested) if _is_json_object(nested) else EMPTY_MAPPING
-    top_fields: Final = _restored_container_fields(msg_obj)
+    nested_fields: Final = (
+        _restored_container_fields(nested, model, custom_llm_provider) if _is_json_object(nested) else EMPTY_MAPPING
+    )
+    top_fields: Final = _restored_container_fields(msg_obj, model, custom_llm_provider)
     if not nested_fields and not top_fields:
         return None
     restored_nested: Final = (
@@ -2913,7 +2909,7 @@ class ResponsesWebSocketStreaming:
         self._detach_budget_reservation()
         _set_turn_guardrail_information(turn_logging_obj, guardrail_information)
         _set_turn_io_token_reservation(turn_logging_obj, io_token_reservation)
-        turn_logging_obj.model_call_details["messages"] = list(_logged_user_messages(client_frame))
+        turn_logging_obj.update_messages(list(_logged_input_items(client_frame)))
         turn_logging_obj.pre_call(input=client_frame, api_key="")
         self._open_turns = (*self._open_turns, _ResponsesWsTurn(logging_obj=turn_logging_obj))
 
@@ -3000,7 +2996,7 @@ class ResponsesWebSocketStreaming:
         self._log_turn(turn)
 
     async def _record_turn_usage(self, turn: _ResponsesWsTurn) -> None:
-        from litellm.cost_calculator import ResponsesWebSocketTokenUsageProcessor
+        from litellm.cost.realtime.calculator import ResponsesWebSocketTokenUsageProcessor
 
         turn_litellm_params: Final = _json_object_or_none(
             turn.logging_obj.litellm_params  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # Logging.litellm_params is untyped
@@ -3180,7 +3176,9 @@ class ResponsesWebSocketStreaming:
 
         # Always enforce the authorized model, even when PII masking is off.
         model_modified: Final = self._enforce_authorized_model(authorized_obj)
-        restored_obj: Final = _restore_wrapped_ids_in_response_create(authorized_obj)
+        restored_obj: Final = _restore_wrapped_ids_in_response_create(
+            authorized_obj, self.authorized_model or "", self.custom_llm_provider
+        )
         msg_obj: Final = authorized_obj if restored_obj is None else restored_obj
         frame_modified: Final = model_modified or restored_obj is not None or defaults_applied
 

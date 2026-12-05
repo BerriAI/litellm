@@ -373,6 +373,31 @@ class TestRequestScopedRuntimeSession:
             _session_header(_params_with_context("c" * 15), litellm_params)
         assert _session_header(_params_with_context("c" * 16), litellm_params) == _scoped("c" * 16, KEY_HASH)
 
+    @pytest.mark.parametrize("context_length", [33, 239, 240, 256])
+    def test_keyless_principal_preserves_valid_context_lengths(self, context_length: int):
+        from litellm.a2a_protocol.litellm_completion_bridge.handler import A2A_USER_API_KEY_HASH_PARAM
+        from litellm.a2a_protocol.providers.bedrock_agentcore.transformation import KeylessAgentCoreSessionPrincipal
+
+        principal = KeylessAgentCoreSessionPrincipal("fixture-user-principal")
+        litellm_params = {**SAMPLE_LITELLM_PARAMS, A2A_USER_API_KEY_HASH_PARAM: principal}
+        context = "x" * context_length
+        session = _session_header(_params_with_context(context), litellm_params)
+        assert 33 <= len(session) <= 256
+        assert session == _session_header(_params_with_context(context), litellm_params)
+        other_context = "y" * context_length
+        assert session != _session_header(_params_with_context(other_context), litellm_params)
+
+    @pytest.mark.parametrize("context_length", [32, 257])
+    def test_keyless_principal_rejects_invalid_context_lengths(self, context_length: int):
+        import litellm
+        from litellm.a2a_protocol.litellm_completion_bridge.handler import A2A_USER_API_KEY_HASH_PARAM
+        from litellm.a2a_protocol.providers.bedrock_agentcore.transformation import KeylessAgentCoreSessionPrincipal
+
+        principal = KeylessAgentCoreSessionPrincipal("fixture-user-principal")
+        litellm_params = {**SAMPLE_LITELLM_PARAMS, A2A_USER_API_KEY_HASH_PARAM: principal}
+        with pytest.raises(litellm.BadRequestError, match="Invalid AgentCore runtime session id"):
+            _session_header(_params_with_context("x" * context_length), litellm_params)
+
     def test_invalid_configured_session_rejected(self):
         import litellm
 

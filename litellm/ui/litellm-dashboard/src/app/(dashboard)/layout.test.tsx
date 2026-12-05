@@ -316,6 +316,33 @@ describe("(dashboard) Layout", () => {
       await waitFor(() => expect(replaceMock).toHaveBeenCalledWith(expect.stringContaining("/change-password")));
     });
 
+    it.each(["/ui/change-password", "/ui/change-password/"])(
+      "leaves a flagged session already on %s in place so its redirect_to survives",
+      async (pathname) => {
+        vi.mocked(usePathname).mockReturnValue(pathname);
+        const flaggedClaims = {
+          user_id: "flagged-user",
+          key: "sk-session",
+          login_method: "username_password",
+          password_reset_required: true,
+        };
+        document.cookie = `token=${sessionCookie(flaggedClaims)}; Path=/`;
+
+        render(
+          <AuthProvider>
+            <Layout>
+              <div data-testid="page-content" />
+            </Layout>
+          </AuthProvider>,
+        );
+
+        pendingUiConfig.resolve();
+
+        expect(await screen.findByTestId("page-content")).toBeInTheDocument();
+        expect(replaceMock).not.toHaveBeenCalled();
+      },
+    );
+
     it("does not reroute an unflagged session", async () => {
       document.cookie = `token=${sessionCookie({
         user_id: "normal-user",

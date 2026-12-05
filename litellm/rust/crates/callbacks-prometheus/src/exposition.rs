@@ -160,16 +160,19 @@ fn created_samples<'a>(family: &'a FamilySnapshot) -> Vec<Sample<'a>> {
 }
 
 fn family_text(out: &mut String, family: &FamilySnapshot, scrape: &Scrape) {
-    let asked =
+    let requested =
         |sample: &Sample<'_>| scrape.names.is_empty() || scrape.names.contains(&sample.name);
     let written: Vec<Sample<'_>> = family
         .series
         .iter()
         .flat_map(|(values, series)| samples(family, values, series))
-        .filter(asked)
+        .filter(requested)
         .collect();
     let created: Vec<Sample<'_>> = if scrape.is_created_written {
-        created_samples(family).into_iter().filter(asked).collect()
+        created_samples(family)
+            .into_iter()
+            .filter(requested)
+            .collect()
     } else {
         Vec::new()
     };

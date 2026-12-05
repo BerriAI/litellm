@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use litellm_callbacks::{BudgetReservation, Host, Scalar};
 use litellm_callbacks_budgets::{CounterStep, CustomerWindow, Failure as Failed, post_call};
-use litellm_python_compat::json;
+use litellm_python_compat::scalar::python_value;
 use litellm_redis_store::{RequestRedis, spend_counters::SpendCounter};
 use litellm_spend_log_row::{
     LedgerColumns, LedgerInput, RowConfig, RowInput, SpendLogRow, SpendLogRowBuilder,
@@ -46,7 +46,7 @@ struct Written {
 
 impl Written {
     /// Charged, with only what the request itself carried.
-    fn carried(request: &RowRequest) -> Self {
+    fn from_request(request: &RowRequest) -> Self {
         Self {
             charged: true,
             customer_windows: Vec::new(),
@@ -202,7 +202,7 @@ fn fill(slot: &mut Option<String>, value: &Option<String>) {
 
 /// `_charge_request_cost`'s second charge: the row of a repeat poll carries only what the poll
 /// still pays for.
-fn repriced(row: &RowRequest, cost: f64) -> RowRequest {
+fn with_response_cost(row: &RowRequest, cost: f64) -> RowRequest {
     let mut repriced = row.clone();
     for key in ["kwargs", "standard_logging_object"] {
         if let Some(section) = repriced.row.get_mut(key).and_then(Json::as_object_mut)
@@ -343,7 +343,7 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
                 {
                     tracing::warn!(%error, "the charged cost did not reach the logging payload");
                 }
-                if !tracked(success) {
+                if !should_track_cost_callback(success) {
                     self.release(host, reservation, &resets).await;
                     return Ok(());
                 }
@@ -358,7 +358,7 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
             }
             Disposition::Unpriced => {
                 self.release(host, reservation, &resets).await;
-                Err(unpriced(success, fields))
+                Err(missing_cost_message(success, fields))
             }
             Disposition::DeferBatch | Disposition::InteractionUnbilled | Disposition::Released => {
                 self.release(host, reservation, &resets).await;
@@ -449,7 +449,7 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
         if repeat <= 0.0 {
             return Ok(None);
         }
-        let repriced = repriced(&success.row, repeat);
+        let repriced = with_response_cost(&success.row, repeat);
         let guardrail_request_id = policy::guardrail_cost_request_id(&repriced.row);
         let charged = self
             .update_and_count(
@@ -568,7 +568,7 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
         host: &Host,
     ) -> Written {
         if settings.disable_spend_updates {
-            return Written::carried(write.request);
+            return Written::from_request(write.request);
         }
         let billable = response_cost.filter(|cost| cost.is_finite());
         if response_cost.is_some() && billable.is_none() {
@@ -614,11 +614,11 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
                             .clone()
                             .unwrap_or(accounting.committed_tracked),
                     },
-                    Err(_) => Written::carried(write.request),
+                    Err(_) => Written::from_request(write.request),
                 };
                 Err((error, written))
             }
-            (Ok(_), Err(error)) => Err((error.into(), Written::carried(write.request))),
+            (Ok(_), Err(error)) => Err((error.into(), Written::from_request(write.request))),
             (Ok(row), Ok(accounting)) => {
                 let written = Written {
                     charged: true,
@@ -668,7 +668,7 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
             RowConfig::from(&settings.row_config),
             std::sync::Arc::clone(&self.tokens),
         );
-        Ok(builder.build_row(&RowInput::from_value(&json::from_json(input))?)?)
+        Ok(builder.build_row(&RowInput::from_value(&python_value(&input))?)?)
     }
 
     /// The ledger columns, the record, then the post-write host call. Returns whether the
@@ -1000,7 +1000,7 @@ fn failure_request_ids(fields: &Typed) -> Vec<Option<&str>> {
 }
 
 /// `_should_track_cost_callback`.
-fn tracked(success: &Success) -> bool {
+fn should_track_cost_callback(success: &Success) -> bool {
     if success.settings.disable_spend_updates {
         return false;
     }
@@ -1015,7 +1015,7 @@ fn tracked(success: &Success) -> bool {
 }
 
 /// Why a priced call could not be charged: it lost its cost.
-fn unpriced(success: &Success, fields: &Typed) -> String {
+fn missing_cost_message(success: &Success, fields: &Typed) -> String {
     let model = logged_model(&success.row.row);
     let reason = if policy::payload(&success.row.row).is_none() {
         "the call logged no standard logging payload"

@@ -68,7 +68,7 @@ fn provenance_is_the_read_bytes_and_etag() {
         }
     );
     assert_eq!(
-        CostMap::bundled().provenance().revision,
+        CostMap::from_bundled().provenance().revision,
         git_blob_id(BUNDLED_REGISTRY)
     );
 }
