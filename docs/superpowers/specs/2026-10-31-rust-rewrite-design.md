@@ -5323,13 +5323,16 @@ PG 不可用时无法写 outbox。实例内 `AlertSidecar` 维护有界队列（
 | `guardrail-usage` | GET（overview、`/{id}`、logs） | 来自 `guardrail_rollups` 与 `guardrail_results` | `guardrails:read` | `/guardrails/usage/overview\|detail/{id}\|logs`、`/policies/usage/overview` |
 | `policies` | GET/POST/PUT/DELETE；`/{id}/status`、`/{name}/versions`、`/compare`、`/{id}/resolved-guardrails` | 策略与版本 | `policies:read/write` | `/policies*`（附录 A.2 全部条目） |
 | `policy-attachments` | GET/POST/DELETE；`/estimate-impact` POST | 附件 | `policies:write` | `/policies/attachments*` |
-| `policies/resolve`、`policies/test-pipeline` | POST | 用同一解析器预览某请求上下文的 guardrail 集合；执行 pipeline 试运行 | `policies:read` | `/policies/resolve`、`/policies/test-pipeline`、`/policy/test`、`/policy/validate` |
+| `policies/resolve`、`policies/test-pipeline` | POST | 用同一解析器预览某请求上下文的 guardrail 集合；执行 pipeline 试运行 | `policies:read` | `/policies/resolve`、`/policies/test-pipeline`、`/policy/test` |
+| `policies/validate`、`policies/{id}/versions` DELETE | POST；DELETE | 校验一个候选策略（不写入）；删除一个策略名的全部版本 | `policies:write` | `/policy/validate`、`/policies/name/{policy_name}/all-versions` |
 | `alert-channels` | GET/POST/PATCH/DELETE；`/{id}/test` POST | 渠道 | `alerts:write`（平台渠道仅 platform_admin） | `/alerting/settings`、`general_settings.alerting` |
 | `alert-routes` | GET/POST/PATCH/DELETE | 路由 | `alerts:write` | `alert_to_webhook_url`、`alert_types`、`alert_type_config` |
 | `alert-silences` | GET/POST/DELETE | 静默 | `alerts:write` | 无 |
 | `alerts` | GET | 告警历史（`alert_state` + `alert_deliveries`） | `alerts:read` | 无 |
 | `alert-detectors` | GET/PATCH | 检测任务参数（阈值、窗口、周期、时区：对应 `alerting_args` 与 `alerting_threshold`） | `platform_admin`；组织只能调整本组织预算类阈值 | `alerting_args`、`/config/update` |
 | `email-event-settings` | GET/PATCH；`/reset` POST | 事件邮件开关与模板 | `alerts:write` | `/email/event_settings`、`/email/event_settings/reset` |
+
+- **[设计方决定 2026-12-05：`/policy/test`、`/policy/validate` 与全部版本删除的新形态]**（对照 `a713ed6bab` 的 `P/management_endpoints/policy_endpoints/endpoints.py:385-628`、`P/policy_engine/policy_endpoints.py:354-375`、`policy_registry.py:1048-1077`）：① `/policy/test`（请求上下文 `team_alias`、`key_alias`、`model` → 命中的策略与解析出的 guardrail）的语义就是 `POST policies/resolve`，不另设路由。② `/policy/validate` 改为 `POST policies/validate`：请求体与创建策略相同（`PolicyCreateBody`，一次一个候选策略，旧系统一次校验整份 policies 映射），按创建的全部检查与顺序执行（授权、seed 管理、名称、条件、继承环、guardrail 存在性、pipeline），不写库、不写审计；找到问题时 `200 {valid: false, errors: [{code, message, details}], warnings: []}`，`errors` 只含第一个发现（与创建的 422 同 code）；通过时 `{valid: true, errors: [], warnings}`。调用者无权写该策略时为 403（与创建相同，`policies:write`），存储不可用为 503。③ 旧 `DELETE /policies/name/{name}/all-versions` 改为 `DELETE policies/{id}/versions`（与 `GET policies/{id}/versions` 同一定位方式：`{id}` 是该策略任一版本），删除同一所有者、同一名称的全部存活版本：授权同单版本删除（读不到为 404，不能写为 403），一个事务锁住全部版本，**任一版本在 production 或由 seed 管理时整体拒绝**（409 `production_version` / `seed_managed`，旧系统会连 production 一起删除；新系统沿用单版本删除"production 不能删"的规则，因此附件——只能指向 production 版本——不会悬空），成功时 `200 {deleted: <版本数>}`，写一条审计 `policy.delete_versions`（details 只含 `version_nos` 与 `count`），并 bump 所有者作用域的配置 revision。
 
 数据面：`POST /v1/guardrails/{name}/apply`，§8.20.7。
 
@@ -8749,7 +8752,7 @@ P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr
 | GET | `/policies/attachments/{attachment_id}` | `P/policy_engine/policy_endpoints.py` |  | 已验收（用例 `http_identity::admin_policies::attachments_need_a_production_policy_and_are_listed_changed_and_removed`；新路径 `GET`） |
 | GET | `/policies/compare` | `P/policy_engine/policy_endpoints.py` |  | 已验收（用例 `http_identity::admin_policies::compare_resolved_guardrails_and_overview_read_what_the_rows_say`；新路径 `GET`） |
 | GET | `/policies/list` | `P/policy_engine/policy_endpoints.py` |  | 已验收（用例 `http_identity::admin_policies::another_orgs_rows_do_not_exist_and_global_writes_need_the_platform`、`http_identity::admin_policies::create_read_list_and_status_show_what_was_written`；新路径 `GET`） |
-| DELETE | `/policies/name/{policy_name}/all-versions` | `P/policy_engine/policy_endpoints.py` |  | 未开始 |
+| DELETE | `/policies/name/{policy_name}/all-versions` | `P/policy_engine/policy_endpoints.py` |  | 实现中（新路径 `DELETE /admin/v1/policies/{id}/versions`，§8.22.6 的设计方决定 2026-12-05；用例 `http_identity::admin_policies::deleting_all_versions_removes_every_version_of_the_name_with_one_audit_row`、`http_identity::admin_policies::deleting_all_versions_is_refused_whole_while_one_is_in_production_or_seed_managed`、`http_identity::admin_policies::deleting_all_versions_is_not_found_to_another_org_and_forbidden_to_a_platform_viewer`，未运行） |
 | GET | `/policies/name/{policy_name}/versions` | `P/policy_engine/policy_endpoints.py` |  | 已验收（用例 `http_identity::admin_policies::create_read_list_and_status_show_what_was_written`；新路径 `GET`） |
 | POST | `/policies/name/{policy_name}/versions` | `P/policy_engine/policy_endpoints.py` |  | 已验收（用例 `http_identity::admin_policies::posting_a_policy_with_an_existing_name_appends_the_next_version_for_a_writer_only`） |
 | POST | `/policies/resolve` | `P/policy_engine/policy_resolve_endpoints.py` |  | 已验收（用例 `http_identity::admin_policies::resolve_preview_shows_what_a_request_would_get_and_fails_closed`；新路径 `POST`） |
@@ -8767,8 +8770,8 @@ P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr
 | POST | `/policy/templates/enrich/stream` | `P/management_endpoints/policy_endpoints/endpoints.py` |  | 实现中（用例 `http_identity::admin_policy_templates::post_policy_templates_enrich_fills_definitions_with_discovered_names` 覆盖部分行为） |
 | POST | `/policy/templates/suggest` | `P/management_endpoints/policy_endpoints/endpoints.py` |  | 已验收（用例 `http_identity::admin_policy_templates::post_policy_templates_suggest_keeps_only_real_template_ids_and_maps_refusals`） |
 | POST | `/policy/templates/test` | `P/management_endpoints/policy_endpoints/endpoints.py` |  | 已验收（用例 `http_identity::admin_policy_templates::post_policy_templates_test_runs_content_filters_only_and_folds_to_the_worst_action`） |
-| POST | `/policy/test` | `P/management_endpoints/policy_endpoints/endpoints.py` |  | 未开始 |
-| POST | `/policy/validate` | `P/management_endpoints/policy_endpoints/endpoints.py` |  | 未开始 |
+| POST | `/policy/test` | `P/management_endpoints/policy_endpoints/endpoints.py` |  | 已验收（用例 `http_identity::admin_policies::resolve_preview_shows_what_a_request_would_get_and_fails_closed`；新路径 `POST /admin/v1/policies/resolve`） |
+| POST | `/policy/validate` | `P/management_endpoints/policy_endpoints/endpoints.py` |  | 实现中（新路径 `POST /admin/v1/policies/validate`，§8.22.6 的设计方决定 2026-12-05；用例 `http_identity::admin_policies::validate_answers_the_create_warnings_or_its_first_finding_and_stores_nothing`、`http_identity::admin_policies::validate_is_forbidden_to_a_caller_that_may_not_write_the_policy`，未运行） |
 | POST | `/utils/test_policies_and_guardrails` | `P/management_endpoints/policy_endpoints/endpoints.py` |  | 已验收（用例 `http_identity::admin_policies::test_pipeline_validates_the_pipeline_and_runs_it_for_the_callers_org`；新路径 `POST`） |
 
 #### Prompts（10 条，Rust 归属：app::prompts）

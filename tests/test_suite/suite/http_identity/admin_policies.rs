@@ -504,6 +504,213 @@ async fn a_production_version_cannot_be_deleted_and_a_seed_policy_cannot_be_chan
     .await;
 }
 
+fn platform_viewer() -> Actor {
+    actor(RoleGrant {
+        role: Role::PlatformViewer,
+        scope: RoleScope::Platform,
+    })
+}
+
+async fn status_of(router: &axum::Router, id: &str) -> StatusCode {
+    Req::get(&format!("/admin/v1/policies/{id}"))
+        .send(router)
+        .await
+        .status()
+}
+
+fn id_of(created: &Value) -> String {
+    created["policy"]["id"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn deleting_all_versions_removes_every_version_of_the_name_with_one_audit_row() {
+    bounded(async {
+        let w = GuardrailWorld::new("pol_http_all_versions").await;
+        guard(&w, "g", Some(w.a.org)).await;
+        let r = routes(&w);
+        let first = create(&r.admin, &policy_body(&w, "p", &["g"])).await;
+        move_to(&r.admin, &first, &["published"]).await;
+        let second = create(&r.admin, &policy_body(&w, "p", &["g"])).await;
+        assert_eq!(second["policy"]["version_no"], 2);
+        let other = create(&r.admin, &policy_body(&w, "q", &["g"])).await;
+        let (first, second, other) = (id_of(&first), id_of(&second), id_of(&other));
+
+        let deleted = Req::new(
+            Method::DELETE,
+            &format!("/admin/v1/policies/{first}/versions"),
+        )
+        .send(&r.admin)
+        .await;
+        assert_eq!(deleted.status(), StatusCode::OK);
+        assert_eq!(body_json(deleted).await, json!({"deleted": 2}));
+        assert_eq!(status_of(&r.admin, &first).await, StatusCode::NOT_FOUND);
+        assert_eq!(status_of(&r.admin, &second).await, StatusCode::NOT_FOUND);
+        assert_eq!(status_of(&r.admin, &other).await, StatusCode::OK);
+        let audited = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "count!" FROM audit_log
+                WHERE action = 'policy.delete_versions' AND target_id = $1"#,
+            first
+        )
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+        assert_eq!(audited, 1);
+        let again = Req::new(
+            Method::DELETE,
+            &format!("/admin/v1/policies/{first}/versions"),
+        )
+        .send(&r.admin)
+        .await;
+        assert_eq!(again.status(), StatusCode::NOT_FOUND);
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn deleting_all_versions_is_refused_whole_while_one_is_in_production_or_seed_managed() {
+    bounded(async {
+        let w = GuardrailWorld::new("pol_http_all_versions_protected").await;
+        guard(&w, "g", Some(w.a.org)).await;
+        let r = routes(&w);
+        let first = create(&r.admin, &policy_body(&w, "p", &["g"])).await;
+        let promoted = move_to(&r.admin, &first, &["published", "production"]).await;
+        let second = id_of(&create(&r.admin, &policy_body(&w, "p", &["g"])).await);
+        let first = id_of(&first);
+
+        let refused = Req::new(
+            Method::DELETE,
+            &format!("/admin/v1/policies/{second}/versions"),
+        )
+        .send(&r.admin)
+        .await;
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        assert_eq!(code_of(refused).await, "production_version");
+        assert_eq!(status_of(&r.admin, &first).await, StatusCode::OK);
+        assert_eq!(status_of(&r.admin, &second).await, StatusCode::OK);
+
+        let version = promoted["version"].as_u64().unwrap().to_string();
+        let demoted = Req::new(Method::PUT, &format!("/admin/v1/policies/{first}/status"))
+            .header("if-match", &version)
+            .json(&json!({"status": "published"}))
+            .send(&r.admin)
+            .await;
+        assert_eq!(demoted.status(), StatusCode::OK);
+        sqlx::query!(
+            "UPDATE policies SET managed_by = 'seed' WHERE id = $1",
+            to_uuid(Ulid::from_string(&second).unwrap())
+        )
+        .execute(&w.pool)
+        .await
+        .unwrap();
+        let seeded = Req::new(
+            Method::DELETE,
+            &format!("/admin/v1/policies/{first}/versions"),
+        )
+        .send(&r.admin)
+        .await;
+        assert_eq!(seeded.status(), StatusCode::CONFLICT);
+        assert_eq!(code_of(seeded).await, "seed_managed");
+        assert_eq!(status_of(&r.admin, &first).await, StatusCode::OK);
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn deleting_all_versions_is_not_found_to_another_org_and_forbidden_to_a_platform_viewer() {
+    bounded(async {
+        let w = GuardrailWorld::new("pol_http_all_versions_refused").await;
+        guard(&w, "g", Some(w.a.org)).await;
+        let r = routes(&w);
+        let viewer = routes_for(&w, platform_viewer());
+        let id = id_of(&create(&r.admin, &policy_body(&w, "p", &["g"])).await);
+        let uri = format!("/admin/v1/policies/{id}/versions");
+
+        let hidden = Req::new(Method::DELETE, &uri).send(&r.other).await;
+        assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
+        let forbidden = Req::new(Method::DELETE, &uri).send(&viewer).await;
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+        assert_eq!(code_of(forbidden).await, "forbidden");
+        assert_eq!(status_of(&r.admin, &id).await, StatusCode::OK);
+        w.close().await;
+    })
+    .await;
+}
+
+async fn validated(router: &axum::Router, body: &Value) -> (StatusCode, Value) {
+    let reply = Req::post("/admin/v1/policies/validate")
+        .json(body)
+        .send(router)
+        .await;
+    let status = reply.status();
+    (status, body_json(reply).await)
+}
+
+#[tokio::test]
+async fn validate_answers_the_create_warnings_or_its_first_finding_and_stores_nothing() {
+    bounded(async {
+        let w = GuardrailWorld::new("pol_http_validate").await;
+        guard(&w, "g", Some(w.a.org)).await;
+        let r = routes(&w);
+        let mut warned = policy_body(&w, "p", &["g"]);
+        warned["guardrails_remove"] = json!(["gone"]);
+        let (status, reply) = validated(&r.admin, &warned).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(reply["valid"], true);
+        assert_eq!(reply["errors"], json!([]));
+        assert_eq!(reply["warnings"].as_array().unwrap().len(), 1);
+
+        let (status, reply) = validated(&r.admin, &policy_body(&w, "p", &["missing"])).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(reply["valid"], false);
+        assert_eq!(reply["errors"][0]["code"], "unknown_guardrail");
+        assert_eq!(reply["errors"][0]["details"]["guardrail"], "missing");
+        assert_eq!(reply["warnings"], json!([]));
+
+        let mut piped = policy_body(&w, "p", &["g"]);
+        piped["pipeline"] = json!({"mode": "pre_call", "steps": []});
+        let (_, reply) = validated(&r.admin, &piped).await;
+        assert_eq!(reply["valid"], false);
+        assert_eq!(reply["errors"][0]["code"], "invalid_pipeline");
+
+        let mut unknown = policy_body(&w, "p", &["g"]);
+        unknown["unknown_field"] = json!(1);
+        let (status, _) = validated(&r.admin, &unknown).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let listed = body_json(Req::get("/admin/v1/policies").send(&r.admin).await).await;
+        assert!(listed["items"].as_array().unwrap().is_empty());
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn validate_is_forbidden_to_a_caller_that_may_not_write_the_policy() {
+    bounded(async {
+        let w = GuardrailWorld::new("pol_http_validate_refused").await;
+        guard(&w, "g", Some(w.a.org)).await;
+        guard(&w, "global-g", None).await;
+        let r = routes(&w);
+        let viewer = routes_for(&w, platform_viewer());
+        let body = policy_body(&w, "p", &["g"]);
+        for router in [&r.other, &viewer] {
+            let (status, reply) = validated(router, &body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(reply["error"]["code"], "forbidden");
+        }
+        let (status, _) = validated(
+            &r.admin,
+            &json!({"name": "gp", "guardrails_add": ["global-g"]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        w.close().await;
+    })
+    .await;
+}
+
 fn attachment_body(w: &GuardrailWorld, policy: &str) -> Value {
     json!({"owner_org_id": w.a.org, "policy": policy, "tags": ["eu"], "priority": 3})
 }

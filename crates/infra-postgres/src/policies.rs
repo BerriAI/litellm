@@ -625,6 +625,68 @@ impl PolicyAdminRepo for PgPolicyRepo {
         tx.commit().await.map_err(admin_db)
     }
 
+    async fn delete_versions(
+        &self,
+        entry: &AuditEntry,
+        id: PolicyId,
+    ) -> Result<u32, PolicyAdminError> {
+        let mut tx = self.pool.begin().await.map_err(admin_db)?;
+        sqlx::query!(
+            "SELECT id FROM policies WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+            to_uuid(id.ulid())
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(admin_db)?
+        .ok_or(PolicyAdminError::NotFound)?;
+        let record = fetch_record(&mut tx, id)
+            .await?
+            .ok_or(PolicyAdminError::NotFound)?;
+        let owner = record.row.owner_org.map(|org| to_uuid(org.ulid()));
+        let versions = sqlx::query!(
+            "SELECT version_no, status, managed_by FROM policies
+              WHERE owner_org IS NOT DISTINCT FROM $1 AND name = $2 AND deleted_at IS NULL
+              ORDER BY version_no
+                FOR UPDATE",
+            owner,
+            record.row.name
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(admin_db)?;
+        if versions
+            .iter()
+            .any(|row| row.status == PolicyStatus::Production.as_str())
+        {
+            return Err(PolicyAdminError::ProductionDelete);
+        }
+        if versions.iter().any(|row| row.managed_by.is_some()) {
+            return Err(PolicyAdminError::SeedManaged);
+        }
+        let count = u32::try_from(versions.len()).map_err(|_| PolicyAdminError::Corrupt)?;
+        sqlx::query!(
+            "UPDATE policies SET deleted_at = now(), updated_at = now(), version = version + 1
+              WHERE owner_org IS NOT DISTINCT FROM $1 AND name = $2 AND deleted_at IS NULL",
+            owner,
+            record.row.name
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(admin_db)?;
+        bump_owner(&mut tx, record.row.owner_org).await?;
+        let version_nos: Vec<i32> = versions.iter().map(|row| row.version_no).collect();
+        audit_policy(
+            &mut tx,
+            entry,
+            "policy.delete_versions",
+            (id, record.row.owner_org),
+            &json!({"version_nos": version_nos, "count": count}),
+        )
+        .await?;
+        tx.commit().await.map_err(admin_db)?;
+        Ok(count)
+    }
+
     async fn attachments(
         &self,
         orgs: Option<&[OrgId]>,
