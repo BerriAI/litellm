@@ -39,6 +39,7 @@ fn key_lifecycle_type(event: &str) -> AlertType {
     match event {
         "create" => AlertType::NewVirtualKeyCreated,
         "revoke" => AlertType::VirtualKeyDeleted,
+        "claim" => AlertType::KeyRotated,
         _ => AlertType::VirtualKeyUpdated,
     }
 }

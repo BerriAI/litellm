@@ -1749,6 +1749,7 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 | §8.22.2 ops 组 | 15 个加 `ops_alert_channel_down` | 65、62 |
 | §8.22.3 渠道与路由 | Slack、Teams、webhook、SMTP、事件邮件、PagerDuty、路由、去重静默摘要 | 62、63、64 |
 | §8.22.3 SMTP 事件邮件 key_created（A.3.1 smtp_email，实现期回写 2026-12-05） | SMTP 渠道给新 key 的在职 owner 发 key_created 邮件，只含 key id；`email_event_settings` 的 key_created 开关照旧生效 | 63 |
+| §8.22.3 key 轮换邮件（用户裁定 2026-12-05，裁定 61）；§8.22.2 表与 A.3.8 新增 `key_rotated` | `claim` 映射 `key_rotated`、`rotation_pending` 不发；SMTP 只发在职 owner、只含 key id；邮件开关 `key_rotated` 缺省关闭 | 7、63 |
 | §8.22.4 db_exceptions 旁路 | 有界队列与补写 | 68 |
 | §8.22.5 授权核实结论 | 门控的渠道 | 64 |
 | §8.22.6 管理 API | integrations、logging-policy、guardrails、guardrail-drivers、content-filter-lists、guardrail-usage、alert-*、email-event-settings | 18、44、69；`policies*` 归 P9 |

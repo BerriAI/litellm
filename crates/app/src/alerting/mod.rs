@@ -33,7 +33,7 @@ pub use detectors_spend::{
     SpendSettings, TRACKING_JOB, TrackingDetector, USER_SPEND_JOB, UserSpendDetector,
 };
 pub use email_events::{
-    BUDGET_ALERTS, KEY_CREATED, USER_INVITED, channel_feature, event_of, is_email,
+    BUDGET_ALERTS, KEY_CREATED, KEY_ROTATED, USER_INVITED, channel_feature, event_of, is_email,
 };
 pub use env::EgressChannelEnv;
 pub use invitation::{EmailInvitationDelivery, INVITATION_EVENT};
