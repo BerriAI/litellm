@@ -11,6 +11,7 @@ Tests:
 import json
 import logging
 import sys
+from collections.abc import Awaitable, Callable
 from typing import Dict, Final
 from unittest.mock import AsyncMock, patch
 
@@ -1431,7 +1432,7 @@ def _sent_roles(calls: respx.models.CallList) -> list[list[str]]:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("through_router", [False, True], ids=["sdk", "router"])
-@pytest.mark.parametrize("drop_params", [True, "true"], ids=["bool", "string"])
+@pytest.mark.parametrize("drop_params", [True, "true", "yes", 1], ids=["bool", "string", "yes", "int"])
 async def test_advisor_drops_a_made_up_role_on_every_call_under_the_request_drop_params(
     monkeypatch: pytest.MonkeyPatch, through_router: bool, drop_params: object
 ) -> None:
@@ -1508,6 +1509,53 @@ async def test_advisor_rejects_a_made_up_role_before_any_provider_call_when_drop
     assert provider.call_count == 0
 
 
+def _stub_executor_around_real_advisor(advisor_model: str) -> Callable[..., Awaitable[object]]:
+    from litellm.llms.anthropic.messages.native.interceptors import advisor
+
+    real_call: Final = advisor._call_messages_handler
+    executor_replies: Final = iter([_make_advisor_tool_use_response(), _make_text_response("Final answer.")])
+
+    async def executor_or_real_advisor(model, messages, tools, stream, max_tokens, **kwargs):
+        if model == advisor_model:
+            return await real_call(model, messages, tools, stream, max_tokens, **kwargs)
+        return next(executor_replies)
+
+    return executor_or_real_advisor
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drop_params", [False, None, "false", 0], ids=["false", "unset", "string", "int"])
+async def test_advisor_sub_call_rejects_a_made_up_role_when_the_request_turns_drop_params_off(
+    monkeypatch: pytest.MonkeyPatch, drop_params: object
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm.llms.anthropic.messages.native.interceptors import advisor
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("FIREWORKS_AI_API_KEY", "fireworks-key")
+    advisor_model: Final = "fireworks_ai/accounts/fireworks/models/kimi-k3"
+    with (
+        respx.mock(assert_all_called=False) as upstream,
+        patch.object(advisor, "_call_messages_handler", side_effect=_stub_executor_around_real_advisor(advisor_model)),
+        patch.object(proxy_server, "llm_router", None),
+    ):
+        provider: Final = upstream.route().mock(
+            return_value=_chat_completion({"role": "assistant", "content": "Use trial division."}, "stop")
+        )
+        with pytest.raises(litellm.MissingMessageRoleError):
+            await advisor.AdvisorOrchestrationHandler().handle(
+                model="openai/gpt-4o-mini",
+                messages=[{"role": "developer", "content": "Be terse."}, *MESSAGES],
+                tools=[{**ADVISOR_TOOL, "model": advisor_model}],
+                stream=False,
+                max_tokens=512,
+                custom_llm_provider="openai",
+                drop_params=drop_params,
+            )
+
+    assert provider.call_count == 0
+
+
 @pytest.mark.asyncio
 async def test_advisor_sub_call_keeps_its_deployment_drop_params_when_the_request_turns_it_off(
     monkeypatch: pytest.MonkeyPatch,
@@ -1523,17 +1571,10 @@ async def test_advisor_sub_call_keeps_its_deployment_drop_params_when_the_reques
         model_list=[{"model_name": advisor_model, "litellm_params": {"model": advisor_model, "drop_params": True}}],
         num_retries=0,
     )
-    real_call: Final = advisor._call_messages_handler
-    executor_replies: Final = iter([_make_advisor_tool_use_response(), _make_text_response("Final answer.")])
-
-    async def executor_or_real_advisor(model, messages, tools, stream, max_tokens, **kwargs):
-        if model == advisor_model:
-            return await real_call(model, messages, tools, stream, max_tokens, **kwargs)
-        return next(executor_replies)
 
     with (
         respx.mock() as upstream,
-        patch.object(advisor, "_call_messages_handler", side_effect=executor_or_real_advisor),
+        patch.object(advisor, "_call_messages_handler", side_effect=_stub_executor_around_real_advisor(advisor_model)),
         patch.object(proxy_server, "llm_router", router),
     ):
         provider: Final = upstream.route().mock(
