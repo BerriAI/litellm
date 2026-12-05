@@ -196,6 +196,7 @@ class TestPanwAirsInitialization:
                 default_on=True,
             )
 
+    @patch.dict("os.environ", {}, clear=True)
     def test_api_key_with_linked_profile(self):
         """Test initialization with API key that has a linked profile (no explicit profile_name needed)."""
         # profile_name is optional when API key has linked profile
@@ -207,6 +208,49 @@ class TestPanwAirsInitialization:
         )
         assert handler.api_key == "test_api_key_with_linked_profile"
         assert handler.profile_name is None  # Should be None, PANW API will use linked profile
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("environ", "config_profile_name", "expected_ai_profile"),
+        [
+            pytest.param(
+                {"PANW_PRISMA_AIRS_PROFILE_NAME": "env-profile"},
+                None,
+                {"profile_name": "env-profile"},
+                id="env_used_without_config",
+            ),
+            pytest.param(
+                {"PANW_PRISMA_AIRS_PROFILE_NAME": "env-profile"},
+                "config-profile",
+                {"profile_name": "config-profile"},
+                id="config_wins_over_env",
+            ),
+            pytest.param({}, None, None, id="no_profile_without_env_or_config"),
+        ],
+    )
+    async def test_profile_name_env_var_reaches_scan_request(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        environ: Mapping[str, str],
+        config_profile_name: str | None,
+        expected_ai_profile: Mapping[str, str] | None,
+    ) -> None:
+        transport: Final = MagicMock(
+            side_effect=lambda request: httpx.Response(200, json={"action": "allow", "category": "benign"})
+        )
+        http_client: Final = AsyncHTTPHandler(transport=httpx.MockTransport(transport))
+        with patch.dict("os.environ", environ, clear=True):
+            handler: Final = make_handler(profile_name=config_profile_name, http_client=http_client)
+
+        await handler.async_pre_call_hook(
+            user_api_key_dict=user_api_key_dict,
+            cache=None,
+            data=_simple_data(litellm_call_id="call-profile-env"),
+            call_type="completion",
+        )
+
+        scan_request: Final = json.loads(transport.call_args.args[0].content)
+        assert scan_request.get("ai_profile") == expected_ai_profile, scan_request
 
 
 class TestPanwAirsPromptScanning:
