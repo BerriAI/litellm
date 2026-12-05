@@ -22200,6 +22200,9 @@
     "loadMore": "加载更多"
   },
   "lensWorkspace": {
+    "reconnecting": "网关暂时无法连接到 Lens，将自动重试。",
+    "stalled": "Lens 尚未完成加载。请重新加载后再试。",
+    "reload": "重新加载 Lens",
     "opening": "正在打开 Lens…",
     "frameTitle": "Lens",
     "unsupported": {
@@ -22210,7 +22213,15 @@
     },
     "unavailable": {
       "title": "无法连接到 Lens",
-      "body": "无法验证 Lens 连接。如果已配置 Lens，请检查服务是否正在运行以及网关是否具有连接凭据，然后重试。"
+      "body": "网关无法连接到 Lens。请重新检查连接或重新打开此页面。"
+    },
+    "signedOut": {
+      "title": "登录已过期",
+      "body": "请重新登录网关，然后打开 Lens。"
+    },
+    "forbidden": {
+      "title": "没有 Lens 访问权限",
+      "body": "你的账户无法在此网关上打开 Lens。请联系代理管理员。"
     },
     "retry": "检查连接",
     "docs": "Lens 文档",
