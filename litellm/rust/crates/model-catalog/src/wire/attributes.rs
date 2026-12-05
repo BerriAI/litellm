@@ -53,6 +53,7 @@ attributes! {
     aliases: Vec<String>,
     audio_transcription_config: String,
     bedrock_converse_supports_strict_tools: bool,
+    bedrock_invoke_takes_openai_chat_body: bool,
     /// Highest reasoning effort the Bedrock output_config accepts for this model.
     bedrock_output_config_effort_ceiling: EffortLevel,
     comment: String,

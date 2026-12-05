@@ -1,2 +1,5 @@
 from .converse_handler import BedrockConverseLLM
+from .invoke_handler import AmazonAnthropicClaudeStreamDecoder as AmazonAnthropicClaudeStreamDecoder
+from .invoke_handler import AmazonDeepSeekR1StreamDecoder as AmazonDeepSeekR1StreamDecoder
+from .invoke_handler import AWSEventStreamDecoder as AWSEventStreamDecoder
 from .invoke_handler import get_bedrock_event_stream_decoder as get_bedrock_event_stream_decoder
