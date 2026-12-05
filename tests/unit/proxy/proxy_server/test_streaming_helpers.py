@@ -23,23 +23,29 @@ from datetime import datetime, timezone
 from enum import Enum
 from types import MappingProxyType
 from typing import Final, Literal
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, create_autospec
 
 import httpx
 import pytest
-from fastapi import HTTPException, Response
+from fastapi import HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from openai import APIError as OpenAIAPIError
 from pydantic import BaseModel, model_serializer
 
 import litellm
 import litellm.proxy.proxy_server as ps
+from litellm import Router
 from litellm.constants import RETURN_RAW_MODEL_NAME_METADATA_KEY
+from litellm.exceptions import ModifyResponseException
+from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
-from litellm.proxy._types import ProxyException, UserAPIKeyAuth
-from litellm.proxy.common_request_processing import create_response
+from litellm.proxy._types import ProxyException, SpendLogsPayload, UserAPIKeyAuth
+from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing, create_response
 from litellm.proxy.common_utils.responses_stream_errors import ResponsesStreamErrorState
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
 from litellm.proxy.proxy_server import (
     _apply_streaming_chunk_hooks,
     _format_fallback_metadata_sse_event,
@@ -55,7 +61,10 @@ from litellm.proxy.proxy_server import (
     data_generator,
     select_data_generator,
 )
+from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+from litellm.proxy.utils import ProxyLogging
 from litellm.responses.streaming_iterator import drain_logging_tasks
+from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.llms.openai import (
     ErrorEvent,
     OutputTextDeltaEvent,
@@ -72,6 +81,7 @@ from litellm.types.utils import (
     Delta,
     Function,
     ModelResponseStream,
+    StandardLoggingPayload,
     StreamingChoices,
     TextChoices,
     TextCompletionResponse,
@@ -1287,6 +1297,142 @@ async def test_apply_streaming_chunk_hooks_crash_after_the_stream_ended_still_lo
     await drain_logging_tasks()
 
     assert len(success_dispatches) == 1
+
+
+_FULL_REPLY: Final = "amber birch cedar dune"
+
+
+class _HoldsTheWholeStream(CustomLogger):
+    async def async_post_call_streaming_iterator_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterator[object], request_data: dict[str, object]
+    ) -> AsyncIterator[object]:
+        held: Final = [chunk async for chunk in response]
+        for chunk in held:
+            yield chunk
+
+
+class _CrashesOnCedar(CustomGuardrail):
+    def __init__(self, error: Exception) -> None:
+        super().__init__(guardrail_name="crashes-on-cedar", event_hook=GuardrailEventHooks.post_call, default_on=True)
+        self.error: Final = error
+
+    async def async_post_call_streaming_hook(self, user_api_key_dict: UserAPIKeyAuth, response: str) -> None:
+        if "ced" in response:
+            raise self.error
+
+
+class _SuccessLogs(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.payloads: Final[list[StandardLoggingPayload]] = []  # mutable-ok: collects the success events
+        self.logged: Final = asyncio.Event()
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+        self.payloads.append(kwargs["standard_logging_object"])
+        self.logged.set()
+
+
+async def _stream_past_a_chunk_hook_crash(
+    monkeypatch: pytest.MonkeyPatch, error: Exception, success_logs: _SuccessLogs
+) -> tuple[str, str, tuple[SpendLogsPayload, ...]]:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "luna",
+                "litellm_params": {"model": "openai/gpt-6-luna", "mock_response": _FULL_REPLY, "api_key": "sk-x"},
+            }
+        ]
+    )
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    spend_writer: Final = create_autospec(DBSpendUpdateWriter, instance=True)
+    proxy_logging.db_spend_update_writer = spend_writer
+    monkeypatch.setattr(
+        litellm, "callbacks", [_HoldsTheWholeStream(), _CrashesOnCedar(error), ProxyDBLogger(), success_logs]
+    )
+    for name, value in (
+        ("proxy_logging_obj", proxy_logging),
+        ("llm_router", router),
+        ("prisma_client", None),
+        ("general_settings", {}),
+    ):
+        monkeypatch.setattr(ps, name, value)
+    response: Final = await ProxyBaseLLMRequestProcessing(
+        data={"model": "luna", "messages": [{"role": "user", "content": "name four trees"}], "stream": True}
+    ).base_process_llm_request(
+        request=Request({"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": []}),
+        fastapi_response=Response(),
+        user_api_key_dict=UserAPIKeyAuth(
+            api_key="sk-test-key", token="hashed-key", user_id="u", request_route="/v1/chat/completions"
+        ),
+        route_type="acompletion",
+        proxy_logging_obj=proxy_logging,
+        general_settings={},
+        proxy_config=ps.ProxyConfig(),
+        select_data_generator=select_data_generator,
+        llm_router=router,
+        is_streaming_request=True,
+    )
+    assert isinstance(response, StreamingResponse)
+    events: Final = tuple(
+        json.loads(frame.removeprefix("data: "))
+        for part in [_sse_text(part) async for part in response.body_iterator]
+        for frame in part.split("\n\n")
+        if frame.startswith("data: {")
+    )
+    await drain_logging_tasks()
+    await drain_logging_tasks()
+    served_text: Final = "".join(event["choices"][0]["delta"].get("content") or "" for event in events[:-1])
+    rows: Final = tuple(
+        get_logging_payload(
+            kwargs=call.kwargs["kwargs"],
+            response_obj=call.kwargs["completion_response"],
+            start_time=call.kwargs["start_time"],
+            end_time=call.kwargs["end_time"],
+        )
+        for call in spend_writer.update_database.await_args_list
+    )
+    return served_text, events[-1]["error"]["message"], rows
+
+
+@pytest.mark.asyncio
+async def test_a_chunk_hook_crash_after_a_guardrail_held_the_whole_stream_bills_it_on_one_success_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    success_logs: Final = _SuccessLogs()
+
+    served_text, client_error, rows = await _stream_past_a_chunk_hook_crash(
+        monkeypatch, ValueError("chunk hook crashed"), success_logs
+    )
+    await asyncio.wait_for(success_logs.logged.wait(), timeout=5)
+
+    assert (served_text, client_error) == ("amber birch ", "chunk hook crashed")
+    assert [row["status"] for row in rows] == ["success"]
+    assert len(success_logs.payloads) == 1
+    logged: Final = success_logs.payloads[0]
+    assert (rows[0]["prompt_tokens"], rows[0]["completion_tokens"], rows[0]["spend"]) == (
+        logged["prompt_tokens"],
+        logged["completion_tokens"],
+        logged["response_cost"],
+    )
+    assert logged["completion_tokens"] > 0
+    assert logged["response_cost"] > 0
+    assert logged["response"]["choices"][0]["message"]["content"] == served_text
+
+
+@pytest.mark.asyncio
+async def test_a_chunk_hook_error_logged_as_a_failure_after_the_stream_ended_writes_only_the_failure_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    success_logs: Final = _SuccessLogs()
+    blocked: Final = ModifyResponseException(
+        message="cedar is not allowed", model="luna", request_data={}, log_as_failure=True
+    )
+
+    served_text, client_error, rows = await _stream_past_a_chunk_hook_crash(monkeypatch, blocked, success_logs)
+
+    assert (served_text, client_error) == ("amber birch ", "cedar is not allowed")
+    assert [row["status"] for row in rows] == ["failure"]
+    assert success_logs.payloads == []
 
 
 # ---------------------------------------------------------------------------

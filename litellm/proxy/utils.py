@@ -6143,6 +6143,25 @@ class ProxyLogging:
         await ProxyLogging._record_cut_stream_usage_for_failure(request_data, stream)
         return False
 
+    def log_finished_stream_after_chunk_hook_error(
+        self,
+        request_data: dict[str, object],  # mutable-ok: marks the request so its failure hook writes no second row
+        user_api_key_dict: UserAPIKeyAuth,
+        error: Exception,
+        served_chunks: Sequence[object],
+    ) -> None:
+        if self._is_proxy_only_llm_api_error(original_exception=error, route=user_api_key_dict.request_route):
+            return
+        deferred_logging: Final = ProxyLogging._take_deferred_stream_logging(request_data)
+        if deferred_logging is None:
+            return
+        request_data[FAILURE_ROW_ALREADY_WRITTEN_KEY] = FAILURE_ROW_ALREADY_WRITTEN  # rebind-ok: failure hook reads it
+        spawn_logging_task(
+            asyncio.get_running_loop(),
+            ProxyLogging._log_served_stream(request_data, served_chunks, deferred_logging),
+            task_name="Deferred stream success log",
+        )
+
     @staticmethod
     async def _record_cut_stream_usage_for_failure(request_data: Mapping[str, object], stream: object) -> None:
         logging_obj: Final = request_data.get("litellm_logging_obj")

@@ -525,7 +525,7 @@ def tracks_failure_spend(
         return False
     request_route: Final = user_api_key_dict.request_route
     request_fields: Final = _str_keyed_fields(request_data)
-    # The endpoint already wrote its own failure row.
+    # Another row already bills this request.
     if request_fields.get(FAILURE_ROW_ALREADY_WRITTEN_KEY) is FAILURE_ROW_ALREADY_WRITTEN:
         return False
     # Error rows are off and the failure billed nothing.
