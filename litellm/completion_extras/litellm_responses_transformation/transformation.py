@@ -846,11 +846,13 @@ def completed_stream_history(
     structured_output: bool,
 ) -> dict[str, object] | None:  # mutable-ok: Delta.provider_specific_fields is typed as a dict
     items: Final = _STREAMED_OUTPUT_ITEMS.validate_python(output_payload)
-    calls: Final = tuple(item for item in items if item.get("type") in ("function_call", "custom_tool_call"))
+    calls: Final = tuple(
+        item for item in items if item.get("type") in ("function_call", "custom_tool_call", "apply_patch_call")
+    )
     streamed_message: Final = {
         "role": "assistant",
         "content": output_message_text(items, first_message_only=structured_output),
-        "tool_calls": [tool_call_dict_from_output_item(call, index) for index, call in enumerate(calls)],
+        "tool_calls": [_chat_tool_call_from_output_item(call, index) for index, call in enumerate(calls)],
         "reasoning_items": list(_reasoning_items_from_output_items(items)),
         "provider_specific_fields": tool_search_fields,
     }
@@ -1085,6 +1087,28 @@ def tool_call_dict_from_output_item(
         tool_call_dict["provider_specific_fields"] = merged_provider_fields
         function_chunk["provider_specific_fields"] = merged_provider_fields
     return tool_call_dict
+
+
+def apply_patch_tool_call_dict_from_output_item(
+    item: Mapping[str, object], index: int, *, include_arguments: bool = True
+) -> _ChatToolCallDict:
+    operation: Final = item.get("operation")
+    arguments: Final = json.dumps(dict(operation)) if include_arguments and isinstance(operation, Mapping) else ""
+    raw_id: Final = item.get("call_id") or item.get("id")
+    return _ChatToolCallDict(
+        id=raw_id if isinstance(raw_id, str) else None,
+        type="function",
+        function=ChatCompletionToolCallFunctionChunk(name="apply_patch", arguments=arguments),
+        index=index,
+    )
+
+
+def _chat_tool_call_from_output_item(
+    item: Mapping[str, object], index: int, *, include_namespace: bool = False
+) -> _ChatToolCallDict:
+    if item.get("type") == "apply_patch_call":
+        return apply_patch_tool_call_dict_from_output_item(item, index)
+    return tool_call_dict_from_output_item(item, index, include_namespace=include_namespace)
 
 
 def _tool_call_namespace(tool_call: object) -> str | None:
@@ -2558,9 +2582,15 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         elif event_type == "response.output_item.added":
             # New output item added
             output_item = parsed_chunk.get("item", {})
-            if output_item.get("type") in ("function_call", "custom_tool_call"):
-                converted: Final = tool_call_dict_from_output_item(
-                    output_item, parsed_chunk.get("output_index", 0), include_namespace=True
+            if output_item.get("type") in ("function_call", "custom_tool_call", "apply_patch_call"):
+                converted: Final = (
+                    apply_patch_tool_call_dict_from_output_item(
+                        output_item, parsed_chunk.get("output_index", 0), include_arguments=False
+                    )
+                    if output_item.get("type") == "apply_patch_call"
+                    else tool_call_dict_from_output_item(
+                        output_item, parsed_chunk.get("output_index", 0), include_namespace=True
+                    )
                 )
                 provider_specific_fields: Final = converted.get("provider_specific_fields")
 
@@ -2623,7 +2653,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         elif event_type == ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE:
             # New output item added
             output_item = parsed_chunk.get("item", {})
-            if output_item.get("type") in ("function_call", "custom_tool_call"):
+            if output_item.get("type") in ("function_call", "custom_tool_call", "apply_patch_call"):
                 if tool_call_index_map is None:
                     # Stateless callers (the responses guardrail handler extracting
                     # tool calls from a buffered output_item.done) get the complete
@@ -2635,7 +2665,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
                                 index=0,
                                 delta=Delta(
                                     tool_calls=(
-                                        tool_call_dict_from_output_item(
+                                        _chat_tool_call_from_output_item(
                                             output_item, parsed_chunk.get("output_index", 0), include_namespace=True
                                         ),
                                     )
@@ -2649,6 +2679,34 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
                 # the stream before subsequent tool calls arrive (same fix as #17246 for
                 # the message-type branch). The item's fields were already streamed via
                 # output_item.added and the argument delta events.
+                if output_item.get("type") == "apply_patch_call":
+                    converted: Final = apply_patch_tool_call_dict_from_output_item(
+                        output_item, parsed_chunk.get("output_index", 0)
+                    )
+                    tool_call_index: Final = OpenAiResponsesToChatCompletionStreamIterator._sequential_tool_call_index(
+                        tool_call_index_map, parsed_chunk.get("output_index", 0)
+                    )
+                    return ModelResponseStream(
+                        choices=[
+                            StreamingChoices(
+                                index=0,
+                                delta=Delta(
+                                    tool_calls=[
+                                        ChatCompletionToolCallChunk(
+                                            id=None,
+                                            index=tool_call_index,
+                                            type="function",
+                                            function=ChatCompletionToolCallFunctionChunk(
+                                                name=None,
+                                                arguments=converted["function"]["arguments"],
+                                            ),
+                                        )
+                                    ]
+                                ),
+                                finish_reason=None,
+                            )
+                        ]
+                    )
                 return ModelResponseStream(
                     choices=[
                         StreamingChoices(
@@ -2719,7 +2777,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
             output_items: Final = response_data.get("output", []) if response_data else []
 
             has_function_calls: Final = any(
-                item.get("type") in ("function_call", "custom_tool_call")
+                item.get("type") in ("function_call", "custom_tool_call", "apply_patch_call")
                 for item in output_items
                 if isinstance(item, dict)
             )

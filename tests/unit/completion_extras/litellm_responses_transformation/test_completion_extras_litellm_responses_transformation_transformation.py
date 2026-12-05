@@ -2740,6 +2740,31 @@ def test_response_completed_with_function_calls_emits_tool_calls_finish_reason()
     )
 
 
+def test_apply_patch_call_stream_emits_tool_call_and_tool_calls_finish_reason():
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        OpenAiResponsesToChatCompletionStreamIterator,
+    )
+
+    iterator = OpenAiResponsesToChatCompletionStreamIterator(streaming_response=None, sync_stream=True)
+    item = {
+        "id": "apc_1",
+        "type": "apply_patch_call",
+        "status": "completed",
+        "call_id": "call_patch_1",
+        "operation": {"type": "create_file", "diff": "+hello world\n", "path": "hello.txt"},
+    }
+
+    added = iterator.chunk_parser({"type": "response.output_item.added", "output_index": 0, "item": item})
+    done = iterator.chunk_parser({"type": "response.output_item.done", "output_index": 0, "item": item})
+    completed = iterator.chunk_parser({"type": "response.completed", "response": {"id": "resp_1", "output": [item]}})
+
+    assert added.choices[0].delta.tool_calls[0]["function"]["name"] == "apply_patch"
+    assert done.choices[0].delta.tool_calls[0]["function"]["arguments"] == (
+        '{"type": "create_file", "diff": "+hello world\\n", "path": "hello.txt"}'
+    )
+    assert completed.choices[0].finish_reason == "tool_calls"
+
+
 def test_response_completed_with_message_only_emits_stop_finish_reason():
     """
     Test that response.completed with only message output (no function_call) emits finish_reason='stop'.
