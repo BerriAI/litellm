@@ -8,8 +8,7 @@ use litellm_ports::alerting::ChannelKind;
 pub const USER_INVITED: &str = "user_invited";
 pub const KEY_CREATED: &str = "key_created";
 pub const BUDGET_ALERTS: &str = "budget_alerts";
-/// Off until switched on (user ruling 61); the default lives with the settings port.
-pub const KEY_ROTATED: &str = litellm_ports::alerting::KEY_ROTATED_EVENT;
+pub const KEY_ROTATED: &str = "key_rotated";
 
 /// The setting that switches an alert's mail off; alerts without one are not governed.
 pub fn event_of(alert_type: AlertType) -> Option<&'static str> {

@@ -531,7 +531,7 @@ async fn disabled_event_email_is_not_sent_and_budget_alerts_still_route() {
 }
 
 #[tokio::test]
-async fn the_key_rotated_mail_is_off_until_switched_on_and_off_again_sends_none() {
+async fn the_key_rotated_mail_is_on_until_switched_off_and_switched_off_sends_none() {
     bounded(async {
         let (rig, ids, _gate) = rig(
             "alert_key_rotated_setting",
@@ -540,21 +540,15 @@ async fn the_key_rotated_mail_is_off_until_switched_on_and_off_again_sends_none(
         )
         .await;
         let repo = &rig.db.repo;
-        assert!(!repo.enabled(None, "key_rotated").await.unwrap());
         assert!(
-            repo.enabled(None, "key_created").await.unwrap(),
-            "the other event mails stay on by default"
+            repo.enabled(None, "key_rotated").await.unwrap(),
+            "a missing row means on, as for key_created"
         );
         let mut rotated = message(AlertType::KeyRotated);
         rotated.dedup_key = "rotated-default".to_owned();
-        assert_eq!(
-            rig.sender.send(ids[0], &rotated).await.unwrap(),
-            EMAIL_EVENT_DISABLED
-        );
-        repo.set(None, "key_rotated", true, None).await.unwrap();
-        rotated.dedup_key = "rotated-on".to_owned();
         assert_eq!(rig.sender.send(ids[0], &rotated).await.unwrap(), DELIVERED);
         repo.set(None, "key_rotated", false, None).await.unwrap();
+        assert!(!repo.enabled(None, "key_rotated").await.unwrap());
         rotated.dedup_key = "rotated-off".to_owned();
         assert_eq!(
             rig.sender.send(ids[0], &rotated).await.unwrap(),
