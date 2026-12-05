@@ -590,3 +590,85 @@ async def test_an_open_circuit_breaker_reads_session_spend_locally_without_a_war
     assert spend == 0.0
     assert [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING] == []
     assert any("circuit breaker is open" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_litellm_metadata_charges_session_spend_and_triggers_429():
+    local_cache = DualCache()
+    handler = PROXY_MaxBudgetPerSessionHandler(
+        internal_usage_cache=InternalUsageCache(local_cache),
+    )
+    user_api_key_dict = UserAPIKeyAuth(
+        api_key="sk-test-key-budget",
+        agent_id="agent-budget-123",
+    )
+    mock_agent = _make_mock_agent(max_budget_per_session=1.0)
+    caller_metadata = {"user_id": "caller-1"}
+    proxy_metadata = {"session_id": "session-responses-1", "agent_id": "agent-budget-123"}
+
+    with patch(
+        "litellm.proxy.agent_endpoints.agent_registry.global_agent_registry"
+    ) as mock_registry:
+        mock_registry.get_agent_by_id.return_value = mock_agent
+
+        await handler.async_log_success_event(
+            kwargs={
+                "response_cost": 1.25,
+                "litellm_params": {
+                    "metadata": caller_metadata,
+                    "litellm_metadata": proxy_metadata,
+                },
+            },
+            response_obj=None,
+            start_time=0,
+            end_time=1,
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            await handler.async_pre_call_hook(
+                user_api_key_dict=user_api_key_dict,
+                cache=local_cache,
+                data={
+                    "metadata": caller_metadata,
+                    "litellm_metadata": proxy_metadata,
+                },
+                call_type="",
+            )
+
+    assert exc_info.value.status_code == 429
+
+
+@pytest.mark.asyncio
+async def test_litellm_metadata_agent_id_takes_precedence_over_caller_metadata():
+    local_cache = DualCache()
+    handler = PROXY_MaxBudgetPerSessionHandler(
+        internal_usage_cache=InternalUsageCache(local_cache),
+    )
+    real_agent = _make_mock_agent(max_budget_per_session=2.0)
+
+    def _lookup(agent_id: str):
+        return real_agent if agent_id == "agent-authenticated" else None
+
+    with patch(
+        "litellm.proxy.agent_endpoints.agent_registry.global_agent_registry"
+    ) as mock_registry:
+        mock_registry.get_agent_by_id.side_effect = _lookup
+
+        await handler.async_log_success_event(
+            kwargs={
+                "response_cost": 0.75,
+                "litellm_params": {
+                    "metadata": {"agent_id": "agent-spoofed"},
+                    "litellm_metadata": {
+                        "session_id": "session-precedence-1",
+                        "agent_id": "agent-authenticated",
+                    },
+                },
+            },
+            response_obj=None,
+            start_time=0,
+            end_time=1,
+        )
+
+    spend = await handler._get_current_spend(handler._make_cache_key("session-precedence-1"))
+    assert spend == pytest.approx(0.75)
