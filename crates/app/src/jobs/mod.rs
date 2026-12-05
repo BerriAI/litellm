@@ -230,10 +230,6 @@ mod model_info_refresh;
 
 pub use model_info_refresh::{MODEL_INFO_PERIOD, ModelInfoCache, ModelInfoRefresh, RefreshReport};
 
-mod oauth_refresh;
-
-pub use oauth_refresh::OauthRefreshJob;
-
 mod platform_retention;
 
 pub use platform_retention::{PlatformRetention, PlatformRetentionDays};

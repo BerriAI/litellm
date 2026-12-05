@@ -512,3 +512,45 @@ fn the_xai_spec_exposes_the_files_video_and_batches_ports() {
     assert!(ports.families.video.is_some());
     assert!(ports.families.batches.is_some());
 }
+
+#[tokio::test]
+async fn xai_files_retrieve_and_content_read_the_file_by_its_upstream_id() {
+    use litellm_ports::provider::FilesProvider;
+    let rig = Rig::new().await;
+    rig.server.queue(Reply::json(
+        200,
+        &json!({
+            "id": "file_1", "object": "file", "bytes": 3, "created_at": 1_700_000_000,
+            "filename": "rows.jsonl", "purpose": "batch"
+        }),
+    ));
+    let view = rig.target.view();
+    let file = ProviderResourceRef::new("file_1".to_owned());
+    let read = rig.adapter.get_on(&view, &rig.creds, &file).await.unwrap();
+    assert_eq!(read.id, "file_1");
+    rig.server
+        .queue(Reply::bytes("application/octet-stream", b"{}\n"));
+    let mut chunks = rig
+        .adapter
+        .content_on(&view, &rig.creds, &file)
+        .await
+        .unwrap();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = chunks.next().await {
+        bytes.extend_from_slice(&chunk.unwrap());
+    }
+    assert_eq!(bytes, b"{}\n");
+    let seen: Vec<(String, String)> = rig
+        .server
+        .requests()
+        .into_iter()
+        .map(|sent| (sent.method, sent.path))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("GET".to_owned(), "/v1/files/file_1".to_owned()),
+            ("GET".to_owned(), "/v1/files/file_1/content".to_owned()),
+        ]
+    );
+}

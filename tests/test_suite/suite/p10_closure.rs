@@ -418,6 +418,90 @@ fn every_admin_route_uses_admin_caller() {
     }
 }
 
+/// The hosted admin MCP server (design §8.17.4) sits outside `admin/` because it reads the
+/// credential header itself, so the two scans above do not reach it. Its only authentication is
+/// `AdminAuthority::authenticate` after the session cookie is removed; its one credential reader
+/// besides that is the presence check of the header in front of it (and the forwarding of the same
+/// header to the tool's route); its only handler is `serve`, which admits before anything else;
+/// and every tool call goes to the management router, where `AdminCaller` authorizes it.
+#[test]
+fn the_hosted_admin_mcp_authenticates_only_through_the_admin_authority() {
+    let text = read("crates/api-http/src/admin_mcp.rs");
+    let code: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with("//"))
+        .collect();
+    let lines_with = |needle: &str| -> Vec<usize> {
+        code.iter()
+            .enumerate()
+            .filter(|(_, line)| line.contains(needle))
+            .map(|(at, _)| at)
+            .collect()
+    };
+    for reader in CREDENTIAL_READERS {
+        let found = lines_with(reader);
+        if reader == "credentials(&parts.headers" {
+            assert_eq!(
+                found.len(),
+                1,
+                "one presence check of the credential header"
+            );
+        } else {
+            assert!(
+                found.is_empty(),
+                "admin_mcp.rs reads a credential with `{reader}`"
+            );
+        }
+    }
+    for other in [
+        "authenticate_with",
+        "read_cookie",
+        "get(COOKIE)",
+        "CookieJar",
+        "SESSION_COOKIE",
+    ] {
+        assert!(lines_with(other).is_empty(), "admin_mcp.rs uses `{other}`");
+    }
+    let authenticate = lines_with(".authenticate(parts)");
+    assert_eq!(
+        authenticate.len(),
+        1,
+        "one call of AdminAuthority::authenticate"
+    );
+    let cookie_removed = lines_with("parts.headers.remove(COOKIE)");
+    let presence = lines_with("credentials(&parts.headers");
+    assert_eq!(cookie_removed.len(), 1);
+    assert!(
+        cookie_removed[0] < presence[0] && presence[0] < authenticate[0],
+        "the cookie is removed, then the header is required, then the caller is authenticated"
+    );
+    assert!(
+        text.contains("use crate::admin::extract::AdminAuthority;"),
+        "the authority is the admin extractor's"
+    );
+    let handlers: Vec<String> = async_fns(&text)
+        .into_iter()
+        .filter(|(_, signature)| signature.contains("State("))
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(handlers, ["serve"], "the one handler of the hosted server");
+    let serve = &text[text.find("async fn serve").unwrap()..];
+    let serve = &serve[..serve.find("\n}\n").unwrap()];
+    let admitted = serve.find("admitted(&st, &mut parts)").unwrap();
+    assert!(
+        serve[..admitted].lines().count() <= 6,
+        "serve admits the request before it reads the body or calls the protocol service"
+    );
+    let dispatch = lines_with(".oneshot(");
+    assert_eq!(dispatch.len(), 1, "one in-process dispatch");
+    assert!(
+        code[dispatch[0]].contains("self.management.clone().oneshot(call)"),
+        "a tool call goes to the management router: {}",
+        code[dispatch[0]]
+    );
+}
+
 async fn page_of(query: &str) -> Result<Page, ()> {
     let (mut parts, ()) = http::Request::builder()
         .uri(format!("/x{query}"))
@@ -430,15 +514,16 @@ async fn page_of(query: &str) -> Result<Page, ()> {
 }
 
 #[tokio::test]
-async fn every_list_route_clamps_limit_and_uses_opaque_cursors() {
+async fn every_list_route_refuses_a_limit_outside_its_range_and_uses_opaque_cursors() {
     assert_eq!(page_of("").await.unwrap().limit, 50, "the default page");
     assert_eq!(page_of("?limit=1").await.unwrap().limit, 1);
     assert_eq!(page_of("?limit=200").await.unwrap().limit, 200);
-    assert_eq!(
-        page_of("?limit=100000").await.unwrap().limit,
-        200,
-        "a limit above the cap is clamped to it"
-    );
+    for above in ["?limit=201", "?limit=100000"] {
+        assert!(
+            page_of(above).await.is_err(),
+            "a limit above the cap is refused, never clamped: {above}"
+        );
+    }
     assert!(page_of("?limit=0").await.is_err(), "zero is refused");
     assert!(page_of("?limit=many").await.is_err());
     assert_eq!(
@@ -469,7 +554,11 @@ async fn every_list_route_clamps_limit_and_uses_opaque_cursors() {
     // extra row back and gives a cursor only when there is a next page.
     let source = read("crates/api-http/src/admin/extract.rs");
     assert!(source.contains("const MAX_LIMIT: usize = 200;"));
-    assert!(source.contains("limit.min(MAX_LIMIT)"));
+    assert!(source.contains("(1..=MAX_LIMIT).contains(&limit)"));
+    assert!(
+        !source.contains("limit.min(MAX_LIMIT)"),
+        "a limit is refused, never clamped"
+    );
 }
 
 /// Sources whose SQL reads money; none may add up `cost_display`.
@@ -524,14 +613,14 @@ fn console_pages() -> Vec<Value> {
     registry["pages"].as_array().unwrap().clone()
 }
 
-/// Design pages that `pages.json` does not list: the dashboard is the shell of the console
-/// (not a page of its own) and `mcp` is the router group whose page is the MCP server page.
-const DESIGN_ONLY_PAGES: [&str; 2] = ["dashboard", "mcp"];
+/// Design pages that `pages.json` does not list: the dashboard is the shell of the console (not a
+/// page of its own; its root route is the landing redirect).
+const DESIGN_ONLY_PAGES: [&str; 1] = ["dashboard"];
 
 #[test]
 fn console_pages_matrix_is_complete() {
     let pages = console_pages();
-    assert_eq!(pages.len(), 52, "13 top pages and 39 console pages");
+    assert_eq!(pages.len(), 53, "14 top pages and 39 console pages");
     let ids: BTreeSet<&str> = pages.iter().map(|p| p["id"].as_str().unwrap()).collect();
     assert_eq!(ids.len(), pages.len(), "page ids are unique");
     // The page set against the design's A.3.11 table.

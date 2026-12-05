@@ -988,6 +988,8 @@ pub enum PolicyAdminError {
     Transition(litellm_domain::platform::policy::state::IllegalTransition),
     #[error("a production version cannot be deleted")]
     ProductionDelete,
+    #[error("the policy is managed by the seed import")]
+    SeedManaged,
     #[error("a stored policy cannot be decoded")]
     Corrupt,
     #[error("database error: {0}")]
@@ -1069,6 +1071,15 @@ pub trait PolicyAdminRepo: Send + Sync {
         audit: &AuditEntry,
         id: litellm_domain::ids::PolicyId,
     ) -> impl Future<Output = Result<(), PolicyAdminError>> + Send;
+
+    /// Deletes every live version of the policy `id` belongs to (same owner, same name) in one
+    /// transaction with one audit entry, and returns how many went. The whole delete is refused
+    /// when one of the versions is in production or is managed by the seed import.
+    fn delete_versions(
+        &self,
+        audit: &AuditEntry,
+        id: litellm_domain::ids::PolicyId,
+    ) -> impl Future<Output = Result<u32, PolicyAdminError>> + Send;
 
     fn attachments(
         &self,

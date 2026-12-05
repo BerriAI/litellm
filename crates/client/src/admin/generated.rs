@@ -167,6 +167,8 @@ pub struct AgentBody {
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub credential_id: ::std::option::Option<::std::string::String>,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub definition: ::std::option::Option<AgentDefinitionBody>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub enabled: ::std::option::Option<bool>,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub execution_mode: ::std::option::Option<::std::string::String>,
@@ -189,6 +191,35 @@ pub struct AgentBody {
     pub require_trace_id: ::std::option::Option<bool>,
     #[serde(default, skip_serializing_if = "::std::collections::HashMap::is_empty")]
     pub static_headers: ::std::collections::HashMap<::std::string::String, ::std::string::String>,
+}
+#[doc = "The stored definition of a `model_group` agent (§8.23.7.1): the model group by name or id (exactly\none), the system prompt and the MCP servers. An owner team or user narrows who reaches it; the\nowner user must be the caller itself, and neither changes on an update."]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug, Default)]
+pub struct AgentDefinitionBody {
+    #[serde(default, skip_serializing_if = "::std::vec::Vec::is_empty")]
+    pub mcp_tools: ::std::vec::Vec<AgentMcpToolBody>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub model_group: ::std::option::Option<::std::string::String>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub model_group_id: ::std::option::Option<::std::string::String>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub owner_team_id: ::std::option::Option<::std::string::String>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub owner_user_id: ::std::option::Option<::std::string::String>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub system_prompt: ::std::option::Option<::std::string::String>,
+}
+#[doc = "A stored definition as shown (§8.23.7.1): the model group by the id it is pinned to."]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct AgentDefinitionView {
+    pub mcp_tools: ::std::vec::Vec<AgentMcpToolBody>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub model_group_id: ::std::option::Option<::std::string::String>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub owner_team_id: ::std::option::Option<::std::string::String>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub owner_user_id: ::std::option::Option<::std::string::String>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub system_prompt: ::std::option::Option<::std::string::String>,
 }
 #[doc = "The agent card that discovery fetched."]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
@@ -251,6 +282,15 @@ pub struct AgentKillSwitchView {
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub url: ::std::option::Option<::std::string::String>,
 }
+#[doc = "One MCP server a definition offers, by id; `allowed_tools` absent offers every tool the caller\nmay reach on it."]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct AgentMcpToolBody {
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub allowed_tools: ::std::option::Option<::std::vec::Vec<::std::string::String>>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub auto_execute: ::std::option::Option<bool>,
+    pub server_id: ::std::string::String,
+}
 #[doc = "An agent of the registry; `static_headers` values are masked."]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
 pub struct AgentView {
@@ -263,6 +303,8 @@ pub struct AgentView {
     pub card: ::serde_json::Map<::std::string::String, ::serde_json::Value>,
     pub card_version: ::std::string::String,
     pub created_at: ::std::string::String,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub definition: ::std::option::Option<AgentDefinitionView>,
     pub enabled: bool,
     pub execution_mode: ::std::string::String,
     pub guardrails: ::std::vec::Vec<::std::string::String>,
@@ -1465,6 +1507,36 @@ pub struct ExportRunViewDataPage {
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub next_cursor: ::std::option::Option<::std::string::String>,
 }
+#[doc = "`ExternalLogFailureView`"]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct ExternalLogFailureView {
+    #[doc = "`org_required`, `org_unknown`, `team_unknown` or `payload_too_large`."]
+    pub error: ::std::string::String,
+    pub index: i64,
+}
+#[doc = "`ExternalLogRecordBody`"]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct ExternalLogRecordBody {
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub error: ::std::option::Option<::std::string::String>,
+    #[doc = "A `StandardLoggingPayload`; only its allowlisted fields reach the event."]
+    pub standard_logging_payload: ::serde_json::Map<::std::string::String, ::serde_json::Value>,
+    #[doc = "`success` or `failure`."]
+    pub status: ::std::string::String,
+}
+#[doc = "`ExternalLogsBody`"]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct ExternalLogsBody {
+    #[doc = "1 to 1000 records."]
+    pub records: ::std::vec::Vec<ExternalLogRecordBody>,
+}
+#[doc = "`ExternalLogsReply`"]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct ExternalLogsReply {
+    pub failed: i64,
+    pub failures: ::std::vec::Vec<ExternalLogFailureView>,
+    pub processed: i64,
+}
 #[doc = "`FallbackChainsBody`"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug, Default)]
 pub struct FallbackChainsBody {
@@ -2143,6 +2215,68 @@ pub struct JoinReply {
     pub membership_id: ::std::string::String,
     pub team_id: ::std::string::String,
 }
+#[doc = "The body of a POST to an MCP endpoint: one JSON-RPC message or a batch."]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+#[serde(untagged)]
+pub enum JsonRpcBody {
+    JsonRpcEnvelope(JsonRpcEnvelope),
+    Array(::std::vec::Vec<JsonRpcEnvelope>),
+}
+impl ::std::convert::From<JsonRpcEnvelope> for JsonRpcBody {
+    fn from(value: JsonRpcEnvelope) -> Self {
+        Self::JsonRpcEnvelope(value)
+    }
+}
+impl ::std::convert::From<::std::vec::Vec<JsonRpcEnvelope>> for JsonRpcBody {
+    fn from(value: ::std::vec::Vec<JsonRpcEnvelope>) -> Self {
+        Self::Array(value)
+    }
+}
+#[doc = "One JSON-RPC 2.0 message of the MCP protocol: a request or notification (`method`, `params`) or\na response (`result` or `error`). The protocol service (rmcp) reads and writes the messages;\n`params` and `result` are the members the MCP specification defines for each method."]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct JsonRpcEnvelope {
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub error: ::std::option::Option<JsonRpcError>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub id: ::std::option::Option<JsonRpcId>,
+    pub jsonrpc: ::std::string::String,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub method: ::std::option::Option<::std::string::String>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub params:
+        ::std::option::Option<::serde_json::Map<::std::string::String, ::serde_json::Value>>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub result:
+        ::std::option::Option<::serde_json::Map<::std::string::String, ::serde_json::Value>>,
+}
+#[doc = "A JSON-RPC 2.0 error object."]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct JsonRpcError {
+    pub code: i64,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub data: ::std::option::Option<::serde_json::Map<::std::string::String, ::serde_json::Value>>,
+    pub message: ::std::string::String,
+}
+#[doc = "The id of a JSON-RPC request: a string or an integer."]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+#[serde(untagged)]
+pub enum JsonRpcId {
+    String(::std::string::String),
+    Int64(i64),
+}
+impl ::std::fmt::Display for JsonRpcId {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match self {
+            Self::String(x) => x.fmt(f),
+            Self::Int64(x) => x.fmt(f),
+        }
+    }
+}
+impl ::std::convert::From<i64> for JsonRpcId {
+    fn from(value: i64) -> Self {
+        Self::Int64(value)
+    }
+}
 #[doc = "`JwtKeyMappingView`"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
 pub struct JwtKeyMappingView {
@@ -2262,6 +2396,21 @@ pub struct KeyView {
 pub struct KindBody {
     #[doc = "The kind of document the version must be: `price_catalog` or `beta_headers`."]
     pub doc_kind: ::std::string::String,
+}
+#[doc = "`LatestReleaseReply`"]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug, Default)]
+pub struct LatestReleaseReply {
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub release: ::std::option::Option<LatestReleaseView>,
+}
+#[doc = "`LatestReleaseView`"]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct LatestReleaseView {
+    pub bug_fixes: i64,
+    pub new_features: i64,
+    pub other_updates: i64,
+    pub release_url: ::std::string::String,
+    pub version: ::std::string::String,
 }
 #[doc = "Each feature id and whether the license grants it."]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
@@ -3750,6 +3899,25 @@ pub struct PolicyBindingBody {
 pub struct PolicyBindingReply {
     pub policies: ::std::vec::Vec<::std::string::String>,
 }
+#[doc = "One policy of a validation: a create body without its owner."]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct PolicyCandidateBody {
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub condition:
+        ::std::option::Option<::serde_json::Map<::std::string::String, ::serde_json::Value>>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub description: ::std::option::Option<::std::string::String>,
+    #[serde(default, skip_serializing_if = "::std::vec::Vec::is_empty")]
+    pub guardrails_add: ::std::vec::Vec<::std::string::String>,
+    #[serde(default, skip_serializing_if = "::std::vec::Vec::is_empty")]
+    pub guardrails_remove: ::std::vec::Vec<::std::string::String>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub inherit: ::std::option::Option<::std::string::String>,
+    pub name: ::std::string::String,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub pipeline:
+        ::std::option::Option<::serde_json::Map<::std::string::String, ::serde_json::Value>>,
+}
 #[doc = "`PolicyComparisonReply`"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
 pub struct PolicyComparisonReply {
@@ -3790,6 +3958,14 @@ pub struct PolicyDirectAttachments {
     pub projects: i64,
     pub teams: i64,
     pub users: i64,
+}
+#[doc = "One blocking finding of a validation about the policy `policy`: the `code`, `message` and\n`details` a create would refuse with, or a finding only a validation makes."]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct PolicyFindingView {
+    pub code: ::std::string::String,
+    pub details: ::serde_json::Map<::std::string::String, ::serde_json::Value>,
+    pub message: ::std::string::String,
+    pub policy: ::std::string::String,
 }
 #[doc = "`PolicyOverviewReply`"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
@@ -3943,6 +4119,25 @@ pub struct PolicyTemplateView {
     pub parameters: ::std::vec::Vec<::serde_json::Map<::std::string::String, ::serde_json::Value>>,
     pub title: ::std::string::String,
 }
+#[doc = "The body of a validation: the owner of every policy and the policies, each named once."]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct PolicyValidateBody {
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub owner_org_id: ::std::option::Option<::std::string::String>,
+    pub policies: ::std::vec::Vec<PolicyCandidateBody>,
+}
+#[doc = "`valid` when `errors` is empty; every finding of every policy."]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct PolicyValidationReply {
+    pub errors: ::std::vec::Vec<PolicyFindingView>,
+    pub valid: bool,
+    pub warnings: ::std::vec::Vec<PolicyWarningView>,
+}
+#[doc = "How many versions an all-versions delete removed."]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct PolicyVersionsDeletedReply {
+    pub deleted: i32,
+}
 #[doc = "One version of a policy as listed and shown; `status` is `draft`, `published` or\n`production`. The condition and the pipeline are the policy's own JSON documents."]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
 pub struct PolicyView {
@@ -3976,6 +4171,12 @@ pub struct PolicyViewPage {
     pub items: ::std::vec::Vec<PolicyView>,
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub next_cursor: ::std::option::Option<::std::string::String>,
+}
+#[doc = "One non-blocking finding of a validation about the policy `policy`."]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct PolicyWarningView {
+    pub message: ::std::string::String,
+    pub policy: ::std::string::String,
 }
 #[doc = "`PollBody`"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]

@@ -202,7 +202,7 @@ fn transcription_is_a_family_protocol_of_voxtral_models_and_profiles_only() {
     for model in [
         "anthropic.claude-3-haiku-20240307-v1:0",
         "mistral.mistral-large-2402-v1:0",
-        "amazon.nova-sonic-v1:0",
+        "amazon.nova-2-sonic-v1:0",
     ] {
         assert!(
             !family_protocols(model).contains(Protocol::Transcription),

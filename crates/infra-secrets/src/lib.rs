@@ -14,6 +14,6 @@ pub mod writers;
 pub use cache::ReadCache;
 pub use keyring::{KekConfig, KeyRing, KeyRingSubkeys, SubkeyPurpose};
 pub use resolver::{
-    AwsSecretsConfig, AzureSecretsConfig, BackendOverrides, CyberArkConfig, GcpSecretsConfig,
-    Resolver, SecretsConfig, VaultAuth, VaultConfig,
+    AwsSecretsConfig, AzureSecretsConfig, BackendOverrides, BootstrapSecrets, CyberArkConfig,
+    GcpSecretsConfig, Resolver, SecretsConfig, VaultAuth, VaultConfig,
 };

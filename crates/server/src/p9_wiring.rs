@@ -15,11 +15,11 @@ use litellm_api_http::admin::{
 };
 use litellm_api_http::claude_code::{self, MarketplaceApi};
 use litellm_api_http::claude_code_gateway::{self, TelemetryApi};
-use litellm_api_http::inference::AgentChatEntry;
 use litellm_api_http::inference::Edge;
 use litellm_api_http::inference::compliance::{self, ComplianceApi};
 use litellm_api_http::inference::harness::{self, HarnessApi};
 use litellm_api_http::inference::traces::{self, TracesApi};
+use litellm_api_http::inference::{AgentChatEntry, PipelineAgentModels};
 use litellm_api_http::mcp::public::{IpLimiter, PublicRateLimit};
 use litellm_api_http::memory::{self as memory_api, MemoryApi};
 use litellm_api_http::search::{self, SearchApi};
@@ -390,7 +390,7 @@ pub(crate) struct A2aParts<'a, A: ApiAuthentication, S> {
     pub(crate) cfg: &'a BootstrapConfig,
     pub(crate) pools: &'a PgPools,
     pub(crate) http: &'a HttpClients,
-    pub(crate) services: &'a PipelineServices<A>,
+    pub(crate) services: &'a Arc<PipelineServices<A>>,
     pub(crate) edge: &'a Edge,
     pub(crate) sealer: Arc<S>,
     pub(crate) credentials: Arc<dyn PassthroughCredentials>,
@@ -449,6 +449,10 @@ where
         snapshot: services.snapshot.clone(),
         tasks: services.tasks.clone(),
         cfg: cfg.a2a.call_config(),
+        models: Some(Arc::new(PipelineAgentModels::new(
+            Arc::clone(services),
+            edge.tool_loop.clone(),
+        ))),
     });
     let caller = Arc::new(caller);
     let router = a2a::router(A2aApi {
@@ -839,11 +843,9 @@ fn callback_base(public_base_url: &Url) -> Result<Url, StartupError> {
 async fn secret_of(field: &SecretField, resolver: &Resolver) -> Result<SecretValue, StartupError> {
     match field {
         SecretField::Inline(value) => Ok(value.clone()),
-        SecretField::Reference(reference) => resolver.resolve(reference).await.map_err(fail(
-            HARNESS_STEP,
-            Exit::Dependency,
-            "secret_resolve_failed",
-        )),
+        SecretField::Reference(reference) => resolver.bootstrap().resolve(reference).await.map_err(
+            fail(HARNESS_STEP, Exit::Dependency, "secret_resolve_failed"),
+        ),
     }
 }
 
@@ -1169,7 +1171,7 @@ async fn reference(
     resolver: &litellm_infra_secrets::Resolver,
     source: &litellm_domain::secret_ref::SecretRef,
 ) -> Result<SecretValue, StartupError> {
-    resolver.resolve(source).await.map_err(fail(
+    resolver.bootstrap().resolve(source).await.map_err(fail(
         CACHE_STEP,
         Exit::Dependency,
         "secret_resolve_failed",

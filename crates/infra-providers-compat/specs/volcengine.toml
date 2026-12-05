@@ -1,5 +1,5 @@
 # Volcengine Ark (plan P5 Task 33a, batch D4). Evidence: https://docs.volcengine.com/docs/82379/1298454 (checked 2026-11-15, doc, not recorded, the first 200000 of 221405 characters were read) for POST https://ark.cn-beijing.volces.com/api/v3/chat/completions, Bearer auth with an API key, thinking.type enabled or disabled, reasoning_effort none to max (support depends on the model), max_tokens and max_completion_tokens that cannot be set together, and the usage fields incl. completion_tokens_details.reasoning_tokens.
-# The reference (litellm/llms/volcengine) also lets thinking.type be auto, which the read part of the page does not show. It is accepted here as the reference sends it, and the upstream refuses it when the model does not take it. The reference sends max_tokens, so max_completion_tokens is renamed to it. The page lists the usage chunk of stream_options.include_usage and says some models do not support it (usage then rides the finish_reason chunk). Responses, embeddings and video are not declared here. The cap is not documented as enforced, so a hard budget refuses.
+# The reference (litellm/llms/volcengine) also lets thinking.type be auto, which the read part of the page does not show. It is accepted here as the reference sends it, and the upstream refuses it when the model does not take it. The reference sends max_tokens, so max_completion_tokens is renamed to it. The page lists the usage chunk of stream_options.include_usage and says some models do not support it (usage then rides the finish_reason chunk). Responses and embeddings are not declared here, video is declared below. The cap is not documented as enforced, so a hard budget refuses.
 schema_version = 1
 id = "volcengine"
 display_name = "Volcengine Ark"
@@ -12,6 +12,7 @@ base_url_override = "deployment"
 
 [endpoint.paths]
 chat = "/chat/completions"
+videos = "/contents/generations/tasks"
 
 [auth]
 kind = "header"
@@ -58,6 +59,12 @@ tool_schema_overhead = "context_window"
 reasoning_in_cap = false
 server_tools = "unbounded"
 file_input = "unbounded"
+
+# Video (write-back 2026-12-05 from litellm/llms/volcengine/videos): an Ark task created at {base}/contents/generations/tasks and polled at its id, both below the /api/v3 base (the reference strips any base down to the host and adds /api/v3, here the deployment base is taken as written). The body is the prompt as the only text item, a whole number of seconds (4 when the request names none) and a tier (720p when the request names no size); a size maps to the nearest Ark ratio and the tier whose 16:9 frame has the nearest pixel count, a size nearest 4k is refused. Every other field, a reference image, remix, edit and extension are refused before sending. A succeeded task bills the seconds it rendered at the tier and ratio it reports; a failed, cancelled or expired one carries no seconds and settles by the video job rules (the deployment's failed_job_billing); the clip is the task's https video_url, which the client downloads itself (the content route is refused). The catalog prices the doubao-seedance models per second by tier; a model without a price is refused at admission.
+[services.video_create]
+units = "seconds"
+native = "volcengine_video"
+status_map = { succeeded = "completed", failed = "failed", cancelled = "cancelled", expired = "expired" }
 
 [capabilities]
 tools = true

@@ -57,8 +57,13 @@ async fn a_write_without_if_match_is_precondition_required() {
 }
 
 #[tokio::test]
-async fn limit_above_the_cap_is_clamped_and_zero_is_refused() {
-    assert_eq!(page("limit=100000").await.unwrap().limit, 200);
+async fn a_limit_above_the_cap_or_zero_is_refused_never_clamped() {
+    assert_eq!(page("limit=200").await.unwrap().limit, 200);
+    for above in ["limit=201", "limit=100000"] {
+        let error = page(above).await.unwrap_err();
+        assert_eq!(error.status(), StatusCode::BAD_REQUEST, "{above}");
+        assert_eq!(error.code(), "invalid_request", "{above}");
+    }
     assert_eq!(page("").await.unwrap().limit, 50);
     assert_eq!(page("limit=0").await.unwrap_err().code(), "invalid_request");
 }

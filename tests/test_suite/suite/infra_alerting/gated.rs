@@ -530,6 +530,36 @@ async fn disabled_event_email_is_not_sent_and_budget_alerts_still_route() {
     .await;
 }
 
+#[tokio::test]
+async fn the_key_rotated_mail_is_on_until_switched_off_and_switched_off_sends_none() {
+    bounded(async {
+        let (rig, ids, _gate) = rig(
+            "alert_key_rotated_setting",
+            RuntimeDecision::Allowed,
+            &[("sendgrid", mail_config(), Some("low"))],
+        )
+        .await;
+        let repo = &rig.db.repo;
+        assert!(
+            repo.enabled(None, "key_rotated").await.unwrap(),
+            "a missing row means on, as for key_created"
+        );
+        let mut rotated = message(AlertType::KeyRotated);
+        rotated.dedup_key = "rotated-default".to_owned();
+        assert_eq!(rig.sender.send(ids[0], &rotated).await.unwrap(), DELIVERED);
+        repo.set(None, "key_rotated", false, None).await.unwrap();
+        assert!(!repo.enabled(None, "key_rotated").await.unwrap());
+        rotated.dedup_key = "rotated-off".to_owned();
+        assert_eq!(
+            rig.sender.send(ids[0], &rotated).await.unwrap(),
+            EMAIL_EVENT_DISABLED
+        );
+        assert_eq!(rig.captures[&ids[0]].requests().len(), 1);
+        rig.db.close().await;
+    })
+    .await;
+}
+
 struct OnlyFeature(FeatureId);
 
 impl RuntimeGate for OnlyFeature {

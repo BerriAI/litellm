@@ -84,6 +84,7 @@ pub fn dedup_window(t: AlertType) -> DedupWindow {
         | AlertType::NewVirtualKeyCreated
         | AlertType::VirtualKeyUpdated
         | AlertType::VirtualKeyDeleted
+        | AlertType::KeyRotated
         | AlertType::NewTeamCreated
         | AlertType::TeamUpdated
         | AlertType::TeamDeleted
@@ -282,6 +283,7 @@ pub fn outbox_dedup_window(kind: EventKind, metadata: &Value) -> Duration {
         | EventKind::GuardrailVerdict
         | EventKind::UncertainBacklog
         | EventKind::RequestEnd
+        | EventKind::ExternalLog
         | EventKind::ContractOverage => Duration::ZERO,
     }
 }

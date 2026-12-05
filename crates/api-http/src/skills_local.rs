@@ -129,6 +129,7 @@ fn skill_failure(error: &SkillError) -> Response {
         SkillError::InvalidArchive(_) => bad_request("invalid_archive", &error.to_string()),
         SkillError::MissingContent => bad_request("missing_skill_content", &error.to_string()),
         SkillError::SearchNotConfigured => bad_request("search_not_configured", &error.to_string()),
+        SkillError::TopKOutOfRange => bad_request("invalid_top_k", &error.to_string()),
         SkillError::TooLarge => refusal(
             StatusCode::PAYLOAD_TOO_LARGE,
             "invalid_request_error",

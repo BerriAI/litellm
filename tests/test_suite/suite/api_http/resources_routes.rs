@@ -306,3 +306,35 @@ async fn collection_routes_authenticate_first_list_what_the_caller_owns_and_refu
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_resource_list_limit_of_zero_or_above_one_hundred_is_a_bad_request_not_clamped() {
+    bounded(async {
+        let site = Site::open("http_resource_list_limit", Setup::default(), 100).await;
+        for tail in ["/assistants", "/containers", "/evals"] {
+            for limit in [0, 101] {
+                let path = format!("/v1{tail}?limit={limit}");
+                let (status, _, body) = send(
+                    &site.app,
+                    request("GET", &path, Some(site.key()), Body::empty()),
+                )
+                .await;
+                assert_eq!(
+                    status,
+                    StatusCode::BAD_REQUEST,
+                    "GET {path}: {}",
+                    String::from_utf8_lossy(&body)
+                );
+            }
+            let path = format!("/v1{tail}?limit=100");
+            let (status, _, _) = send(
+                &site.app,
+                request("GET", &path, Some(site.key()), Body::empty()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "GET {path}: the cap is served");
+        }
+        site.close().await;
+    })
+    .await;
+}

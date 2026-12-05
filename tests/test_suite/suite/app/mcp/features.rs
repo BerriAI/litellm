@@ -49,6 +49,7 @@ pub(crate) fn mcp_principal(tool_search: TriState) -> McpPrincipal {
         user: None,
         service_account: None,
         agent: None,
+        agent_target: None,
         membership: None,
         scopes: BTreeSet::from([KeyScope::Inference]),
         key_admission: KeyAdmission::default(),
@@ -316,6 +317,7 @@ async fn search_tool_returns_matches_and_rejects_oversized_query() {
             &args(json!({ "query": "quote ticker" })),
         )
         .await
+        .unwrap()
         .unwrap();
     let text = found["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("stocks-quote") && !text.contains("weather"));
@@ -327,8 +329,36 @@ async fn search_tool_returns_matches_and_rejects_oversized_query() {
             &args(json!({ "query": "x".repeat(600) })),
         )
         .await
+        .unwrap()
         .unwrap();
     assert_eq!(refused["isError"], true);
+}
+
+#[tokio::test]
+async fn a_search_limit_of_zero_above_the_cap_or_not_an_integer_is_invalid_params_not_clamped() {
+    let rig = rig(1);
+    let p = mcp_principal(TriState::On);
+    for limit in [json!(0), json!(51), json!("5"), json!(-1), json!(null)] {
+        for scope in [RouteScope::Aggregate, RouteScope::Proxy] {
+            let arguments = args(json!({ "query": "forecast", "limit": limit }));
+            let refused = match &scope {
+                RouteScope::Proxy => rig.search.proxy_search(&p, &scope, &arguments).await,
+                _ => rig.search.search(&p, &scope, &arguments).await,
+            }
+            .unwrap();
+            assert_eq!(refused, Err(ArgumentError::SchemaMismatch), "limit {limit}");
+        }
+    }
+    let at_cap = rig
+        .search
+        .search(
+            &p,
+            &RouteScope::Aggregate,
+            &args(json!({ "query": "forecast", "limit": 50 })),
+        )
+        .await
+        .unwrap();
+    assert!(at_cap.is_ok(), "the cap itself is served");
 }
 
 #[tokio::test]
@@ -440,6 +470,7 @@ async fn proxy_mode_ids_are_opaque_stable_and_hide_server_names() {
             &args(json!({ "query": "forecast" })),
         )
         .await
+        .unwrap()
         .unwrap();
     let again = rig
         .search
@@ -449,6 +480,7 @@ async fn proxy_mode_ids_are_opaque_stable_and_hide_server_names() {
             &args(json!({ "query": "forecast" })),
         )
         .await
+        .unwrap()
         .unwrap();
     assert_eq!(first, again, "ids are stable");
     let text = first["content"][0]["text"].as_str().unwrap();
@@ -486,6 +518,7 @@ async fn proxy_tool_id_from_other_key_ring_is_rejected() {
             &args(json!({ "query": "forecast" })),
         )
         .await
+        .unwrap()
         .unwrap();
     let listed: Vec<Value> =
         serde_json::from_str(found["content"][0]["text"].as_str().unwrap()).unwrap();

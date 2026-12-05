@@ -1120,3 +1120,8 @@ async fn plugin_credential_belongs_to_the_plugins_owner_and_create_is_idempotent
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(field_path(&bad), "kind");
 }
+
+#[test]
+fn cloud_provider_passthrough_rows_are_served_or_waived_with_a_reason() {
+    super::admin_parity::check(&["g11-provider-passthrough"]);
+}

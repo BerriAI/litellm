@@ -16,6 +16,7 @@ use rust_decimal::Decimal;
 use serde_json::Value;
 use url::Url;
 
+use crate::config::DeploymentRow;
 use crate::provider::ResolvedCredentials;
 use crate::tenancy::AuditEntry;
 
@@ -142,6 +143,21 @@ pub trait PassthroughCredentials: Send + Sync {
         credential: CredentialId,
         origin: &'a str,
     ) -> BoxFuture<'a, Result<ResolvedCredentials, CredentialRefusal>>;
+
+    /// The credential of `deployment` for a cloud provider route (user ruling 45 of 2026-12-05),
+    /// resolved by the deployment provider's own rules: the key in the provider's format, an Azure
+    /// AD token, a SigV4 signer or an IBM IAM token. Only the deployment's own `credential_id`
+    /// among those of its owner is used, never a host identity or another credential;
+    /// `OriginNotAllowed` when the credential lists origins and `origin` is not one of them, or an
+    /// Azure AD token would go to a host that is not an Azure resource host. An implementation
+    /// that serves no cloud provider route refuses every call.
+    fn resolve_deployment<'a>(
+        &'a self,
+        _deployment: &'a DeploymentRow,
+        _origin: &'a str,
+    ) -> BoxFuture<'a, Result<ResolvedCredentials, CredentialRefusal>> {
+        Box::pin(std::future::ready(Err(CredentialRefusal::Unusable)))
+    }
 }
 
 /// Which egress rules an upstream request follows.

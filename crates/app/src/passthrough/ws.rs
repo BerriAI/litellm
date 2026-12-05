@@ -558,7 +558,16 @@ impl PassthroughSockets {
                 "a websocket session does not carry managed resource ids",
             ));
         }
-        let (injected, credential_query) = self.shared.service.injected(target).await?;
+        let super::Injected {
+            headers: injected,
+            query: credential_query,
+            signer,
+        } = self.shared.service.injected(target).await?;
+        if signer.is_some() {
+            return Err(AppError::Internal(
+                "a websocket session cannot carry a signed request",
+            ));
+        }
         let skip = credential_query.as_ref().map(|(name, _)| name.as_str());
         let mut url = upstream_url(&target.base, suffix.as_bytes(), query, skip)?;
         let scheme = match url.scheme() {
@@ -937,6 +946,7 @@ impl Driver {
             &target.usage,
             target.cost.bound(),
             target.cost.max_per_request,
+            target.cloud.as_deref().map(|cloud| cloud.model.as_str()),
         )
     }
 

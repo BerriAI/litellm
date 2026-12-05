@@ -237,6 +237,28 @@ async fn org_credential_with_external_reference_is_rejected_before_db() {
 }
 
 #[tokio::test]
+async fn credential_with_a_host_file_reference_is_rejected_before_db_in_every_scope() {
+    bounded(async {
+        let h = harness("cred_svc_host_file_ref").await;
+        let org = h.org("acme").await;
+        for scope in [ConfigScope::Org(org), ConfigScope::Global] {
+            let err = h
+                .create_api_key(scope, "file", "secret://file/run/secrets/openai")
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err,
+                CredentialServiceError::Validation(CredentialError::HostFileReferenceNotAllowed),
+                "{scope:?}"
+            );
+        }
+        assert_eq!(h.rows().await, 0);
+        h.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn stored_ciphertext_does_not_contain_plaintext() {
     bounded(async {
         let h = harness("cred_svc_ciphertext").await;

@@ -1,0 +1,76 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH e AS (\n             SELECT key_id,\n                    CASE WHEN charge_policy = 'billable' THEN cost ELSE 0 END AS cost,\n                    CASE WHEN kind = 'usage' AND origin = 'user' THEN 1 ELSE 0 END AS requests,\n                    CASE WHEN kind = 'usage'\n                         THEN COALESCE(detail->'llm'->'usage', detail->'service'->'usage',\n                                       detail->'storage'->'usage') END AS u\n               FROM spend_events\n              WHERE end_user_id = $1 AND key_id = ANY($2)\n                AND event_at >= ($3::text || ' 00:00:00+00')::timestamptz\n                AND event_at < ($4::text || ' 00:00:00+00')::timestamptz\n                AND ($5::uuid IS NULL OR (resource_kind = 'model_group' AND resource_id = $5))\n                AND ($6 OR org_id = ANY($7) OR team_id = ANY($8) OR project_id = ANY($9)\n                     OR (user_id = $10 AND team_id = ANY($11)))),\n           g AS (\n             SELECT key_id, sum(requests)::bigint AS requests,\n                    sum(COALESCE((u->>'input_uncached')::bigint, 0) + COALESCE((u->>'audio_in')::bigint, 0)\n                        + COALESCE((u->>'image_in')::bigint, 0) + COALESCE((u->>'video_in')::bigint, 0))::bigint AS input,\n                    sum(COALESCE((u->>'output_text')::bigint, 0) + COALESCE((u->>'output_reasoning')::bigint, 0)\n                        + COALESCE((u->>'audio_out')::bigint, 0) + COALESCE((u->>'image_out')::bigint, 0))::bigint AS output,\n                    sum(COALESCE((u->>'cache_read')::bigint, 0) + COALESCE((u->>'cache_read_audio')::bigint, 0)\n                        + COALESCE((u->>'cache_read_image')::bigint, 0))::bigint AS reads,\n                    sum(COALESCE((u->>'cache_write_5m')::bigint, 0) + COALESCE((u->>'cache_write_1h')::bigint, 0)\n                        + COALESCE((u->>'cache_write_12h')::bigint, 0))::bigint AS writes,\n                    COALESCE(sum(cost), 0) AS cost\n               FROM e GROUP BY key_id),\n           page AS (SELECT * FROM g ORDER BY cost DESC, key_id LIMIT $12 OFFSET $13)\n           SELECT (SELECT count(*) FROM g)::bigint AS \"total!\",\n                  page.key_id AS \"key_id?\", page.requests AS \"requests?\",\n                  page.input AS \"input?\", page.output AS \"output?\", page.reads AS \"reads?\",\n                  page.writes AS \"writes?\", page.cost AS \"cost?\"\n             FROM (SELECT 1) AS one LEFT JOIN page ON true\n            ORDER BY page.cost DESC, page.key_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "total!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "key_id?",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "requests?",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "input?",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 4,
+        "name": "output?",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 5,
+        "name": "reads?",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 6,
+        "name": "writes?",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 7,
+        "name": "cost?",
+        "type_info": "Numeric"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray",
+        "Text",
+        "Text",
+        "Uuid",
+        "Bool",
+        "UuidArray",
+        "UuidArray",
+        "UuidArray",
+        "Uuid",
+        "UuidArray",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      true,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "8de8940ca27b6a1408a6468e450eff2203f23fa74e04bb3626026d65ddf5026f"
+}

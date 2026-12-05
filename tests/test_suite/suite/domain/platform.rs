@@ -316,9 +316,12 @@ fn admin_resource_variants_do_not_widen_any_existing_role_mapping() {
                         Role::Member | Role::Viewer | Role::TeamAdmin | Role::ProjectAdmin
                     )
                     && action == Action::Read(resource);
+                // [用户裁定 2026-12-05] §8.23.7.1: a team admin reads and writes its own team's
+                // stored agent definitions (the target carries the team).
+                let team_agents = resource == AdminResource::Agents && role == Role::TeamAdmin;
                 assert_eq!(
                     allowed(authorize(&subject(role), &action, &in_org(1))),
-                    prompts_read,
+                    prompts_read || team_agents,
                     "{role:?} {action:?}"
                 );
             }

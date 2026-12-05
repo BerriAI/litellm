@@ -262,7 +262,11 @@ impl Resolver {
                     .read(t, account, kind, id)
                     .await
             }
-            SecretRef::Env { .. } => Err(SecretError::BackendNotConfigured(backend_name(r))),
+            // Neither is a remote backend: `env` is read in `resolve`, and `file` only through
+            // the bootstrap view, so a runtime caller (org credential, probe) is refused.
+            SecretRef::Env { .. } | SecretRef::File { .. } => {
+                Err(SecretError::BackendNotConfigured(backend_name(r)))
+            }
         }
     }
 }
@@ -368,6 +372,7 @@ async fn gcp_token(state: &GcpState, backend: &'static str) -> Result<SecretValu
 fn backend_name(r: &SecretRef) -> &'static str {
     match r {
         SecretRef::Env { .. } => "env",
+        SecretRef::File { .. } => "file",
         SecretRef::AwsSm { .. } => "aws-sm",
         SecretRef::AwsKms { .. } => "aws-kms",
         SecretRef::GcpSm { .. } => "gcp-sm",
@@ -407,5 +412,31 @@ impl SecretResolver for Resolver {
         let value = self.fetch_remote(r).await?;
         self.cache.insert(&key, value.clone(), Timestamp::now());
         Ok(value)
+    }
+}
+
+impl Resolver {
+    /// The view that resolves the bootstrap and platform configuration: it reads
+    /// `secret://file/` references from the host and hands every other reference to the
+    /// runtime resolver. Only startup code holds it; org credentials and admin-API references
+    /// go through [`Resolver`] itself, which refuses `secret://file/` (design §8.13, ruling 54).
+    pub fn bootstrap(&self) -> BootstrapSecrets<'_> {
+        BootstrapSecrets { runtime: self }
+    }
+}
+
+/// See [`Resolver::bootstrap`]. A file is read on every call, never cached, so a refresh of
+/// the configuration rereads it like the other backends.
+#[derive(Debug, Clone, Copy)]
+pub struct BootstrapSecrets<'a> {
+    runtime: &'a Resolver,
+}
+
+impl SecretResolver for BootstrapSecrets<'_> {
+    async fn resolve(&self, r: &SecretRef) -> Result<SecretValue, SecretError> {
+        match r {
+            SecretRef::File { path } => backends::file::read(path),
+            _ => self.runtime.resolve(r).await,
+        }
     }
 }

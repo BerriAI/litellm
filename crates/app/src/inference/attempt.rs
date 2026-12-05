@@ -903,6 +903,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             chat.stream_options = None;
         }
         report.record(bridge, &*svc.metrics);
+        let json_answer = match &converted {
+            BridgedRequest::Messages(sent) => E::json_answer(request, sent),
+            BridgedRequest::Chat(_) | BridgedRequest::Responses(_) => {
+                crate::bridge::b1::JsonAnswer::default()
+            }
+        };
         Ok(Some(TargetBridge {
             bridge,
             request: converted,
@@ -913,6 +919,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             catalog_max_output,
             created: u64::try_from(svc.clock.now().as_second()).unwrap_or(0),
             reasoning_requested: E::asks_for_thoughts(request),
+            json_answer,
         }))
     }
 
@@ -1844,7 +1851,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             }),
             error: None,
             payload: None,
-            agent: None,
+            agent: f.principal.agent_attribution(),
         }
     }
 

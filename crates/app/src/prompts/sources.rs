@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use litellm_domain::ids::{EventId, PromptId, PromptVersionId};
-use litellm_domain::platform::prompt::source::{SourceConfig, valid_ref};
+use litellm_domain::platform::prompt::source::SourceConfig;
 use litellm_domain::platform::prompt::template::{PromptTemplate, VersionOrigin};
 use litellm_ports::clock::IdGen;
 use litellm_ports::platform::{
@@ -298,7 +298,7 @@ where
             .ok_or(PromptSourceError::NoSource)?;
         let config = Self::config(&sourced)?;
         let reference = config.effective_ref(requested).to_owned();
-        if !valid_ref(&reference) {
+        if !config.accepts_ref(&reference) {
             return Err(PromptSourceError::InvalidRef);
         }
         if let Some(stored) = self

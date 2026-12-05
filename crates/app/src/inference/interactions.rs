@@ -1,19 +1,23 @@
 //! `POST /v1beta/interactions` with `background=false` (design §8.18.3 A table, appendix A.2
 //! g04): one turn against a model, answered whole or streamed, served by a deployment that
-//! declares `InteractionsProvider` and billed like a chat call.
+//! declares `InteractionsProvider` or, through B9 (§7.5.2), by one whose adapter speaks chat,
+//! messages or responses, and billed like a chat call.
 //!
 //! The upstream is always called with `store=false`: the interaction exists for this call only,
 //! so a `previous_interaction_id` (an id the gateway cannot prove belongs to the caller) is not
 //! accepted here, and nothing the upstream stored can be read by someone else. A hosted agent and
 //! a background run are jobs (`jobs::runs`), not calls.
 
+use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
+use futures_util::stream::BoxStream;
 use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::controls::MockControls;
 use litellm_domain::ids::ModelGroupId;
 use litellm_domain::router::commit::EventKind;
 use litellm_ports::provider::{Call, CallResult, FrozenBody, Protocol, ProviderPorts};
 use litellm_protocol::interactions::{CreateRequest, GenerationConfig, Response, StreamEvent};
+use litellm_protocol::{chat, messages, responses};
 use serde_json::{Value, json};
 
 use super::media_gate::pointer_free;
@@ -22,6 +26,8 @@ use super::responses::Prepared;
 use super::services::PipelineServices;
 use super::{CallEndpoint, InferenceConfig, MOCK_TEXT};
 use crate::auth::Principal;
+use crate::bridge::b7::{ReplyCx, ResponseError, StreamFault, Streamed};
+use crate::bridge::{Bridge, BridgeCx, BridgeError, LossyReport, b9};
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
 
@@ -76,6 +82,73 @@ impl CallEndpoint for InteractionsEndpoint {
 
     fn model(req: &CreateRequest) -> &str {
         req.model.as_deref().unwrap_or_default()
+    }
+
+    fn serves_bridge(bridge: Bridge) -> bool {
+        matches!(bridge, Bridge::B9a | Bridge::B9b | Bridge::B9c)
+    }
+
+    fn to_chat(
+        req: &CreateRequest,
+        cx: &BridgeCx<'_>,
+    ) -> Option<Result<(chat::Request, LossyReport), BridgeError>> {
+        Some(b9::to_chat(req, cx))
+    }
+
+    fn to_messages(
+        req: &CreateRequest,
+        cx: &BridgeCx<'_>,
+    ) -> Option<Result<(messages::Request, LossyReport), BridgeError>> {
+        Some(b9::to_messages(req, cx))
+    }
+
+    fn to_responses(
+        req: &CreateRequest,
+        cx: &BridgeCx<'_>,
+    ) -> Option<Result<(responses::Request, LossyReport), BridgeError>> {
+        Some(b9::to_responses(req, cx))
+    }
+
+    fn from_chat_response(
+        resp: chat::Response,
+        cx: &ReplyCx<'_>,
+    ) -> Option<Result<(Response, LossyReport), ResponseError>> {
+        Some(b9::from_chat(resp, cx))
+    }
+
+    fn from_messages_response(
+        resp: messages::Response,
+        cx: &ReplyCx<'_>,
+    ) -> Option<Result<(Response, LossyReport), ResponseError>> {
+        Some(b9::from_messages(resp, cx))
+    }
+
+    fn from_responses_response(
+        resp: responses::Response,
+        cx: &ReplyCx<'_>,
+    ) -> Option<Result<(Response, LossyReport), ResponseError>> {
+        Some(b9::from_responses(resp, cx))
+    }
+
+    fn from_chat_stream(
+        stream: BoxStream<'static, Result<chat::Chunk, StreamFault>>,
+        cx: &ReplyCx<'_>,
+    ) -> Option<BoxStream<'static, Result<Streamed<StreamEvent>, StreamFault>>> {
+        Some(b9::stream_from_chat(stream, cx).boxed())
+    }
+
+    fn from_messages_stream(
+        stream: BoxStream<'static, Result<messages::StreamEvent, StreamFault>>,
+        cx: &ReplyCx<'_>,
+    ) -> Option<BoxStream<'static, Result<Streamed<StreamEvent>, StreamFault>>> {
+        Some(b9::stream_from_messages(stream, cx).boxed())
+    }
+
+    fn from_responses_stream(
+        stream: BoxStream<'static, Result<responses::StreamEvent, StreamFault>>,
+        cx: &ReplyCx<'_>,
+    ) -> Option<BoxStream<'static, Result<Streamed<StreamEvent>, StreamFault>>> {
+        Some(b9::stream_from_responses(stream, cx).boxed())
     }
 
     fn max_tokens(req: &CreateRequest) -> Option<u64> {

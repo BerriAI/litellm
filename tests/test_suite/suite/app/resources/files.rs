@@ -883,7 +883,7 @@ async fn batch_rules_refuse_the_file_and_leave_nothing_behind() {
             assert!(expected(&error), "{name}: {error:?}");
             assert_eq!(f.held(&owner).await, 0, "{name}: the reservation was not given back");
         }
-        let listed = f.files.list(&owner, None, 100, None).await.unwrap();
+        let listed = f.files.list(&owner, None, Some(100), None).await.unwrap();
         assert!(listed.data.is_empty(), "{:?}", listed.data.len());
         assert!(
             f.main().received().is_empty(),
@@ -997,7 +997,7 @@ async fn names_types_and_purposes_are_refused_before_anything_is_stored() {
             let error = f.put(&owner, body).await.unwrap_err();
             assert!(expected(&error), "{name}: {error:?}");
         }
-        let listed = f.files.list(&owner, None, 100, None).await.unwrap();
+        let listed = f.files.list(&owner, None, Some(100), None).await.unwrap();
         assert!(
             listed.data.is_empty(),
             "a refused upload left a file behind"
@@ -1082,7 +1082,7 @@ async fn a_trailing_part_after_the_file_removes_the_file_again() {
         );
         let error = f.put(&owner, raw).await.unwrap_err();
         assert!(matches!(error, AppError::InvalidRequest { .. }), "{error:?}");
-        let listed = f.files.list(&owner, None, 10, None).await.unwrap();
+        let listed = f.files.list(&owner, None, Some(10), None).await.unwrap();
         assert!(listed.data.is_empty());
         assert_eq!(locked(&f.main().deleted).len(), 2, "both copies were deleted");
         assert_eq!(f.held(&owner).await, 0);
@@ -1102,7 +1102,7 @@ async fn one_target_failing_fails_the_upload_and_removes_the_other_copy() {
             .await
             .unwrap_err();
         assert!(matches!(error, AppError::Upstream(_)), "{error:?}");
-        let listed = f.files.list(&owner, None, 10, None).await.unwrap();
+        let listed = f.files.list(&owner, None, Some(10), None).await.unwrap();
         assert!(listed.data.is_empty());
         assert_eq!(
             locked(&f.main().deleted).len(),
@@ -1255,7 +1255,7 @@ async fn every_file_entry_point_judges_ownership_on_the_row() {
             );
         }
         for who in [&peer, &other] {
-            let listed = f.files.list(who, None, 100, None).await.unwrap();
+            let listed = f.files.list(who, None, Some(100), None).await.unwrap();
             assert!(
                 listed.data.is_empty(),
                 "a caller listed a file it does not own"
@@ -1263,7 +1263,7 @@ async fn every_file_entry_point_judges_ownership_on_the_row() {
         }
         assert_eq!(
             f.files
-                .list(&owner, None, 100, None)
+                .list(&owner, None, Some(100), None)
                 .await
                 .unwrap()
                 .data
@@ -1668,7 +1668,7 @@ async fn an_inline_upstream_refuses_the_whole_file_naming_the_line_with_a_custom
         }
         let listed = f
             .files
-            .list(&owner, None, 100, Some("batch"))
+            .list(&owner, None, Some(100), Some("batch"))
             .await
             .unwrap();
         assert_eq!(listed.data.len(), 1, "only the valid file was stored");
@@ -1689,6 +1689,31 @@ async fn an_upstream_that_takes_files_as_they_are_keeps_every_custom_id() {
         ];
         let stored = f.put(&owner, batch_file(&lines)).await.unwrap();
         assert_eq!(f.row(&stored.id).await.state, ResourceState::Active);
+        f.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_file_list_limit_of_zero_or_above_ten_thousand_is_a_bad_request_not_clamped() {
+    bounded(async {
+        let f = F::open("files_list_limit", 1, FilesConfig::default()).await;
+        let owner = f.w.owner().await;
+        for limit in [0, 10_001] {
+            let refused = f
+                .files
+                .list(&owner, None, Some(limit), None)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(refused, AppError::InvalidRequest { .. }),
+                "limit {limit}: {refused:?}"
+            );
+        }
+        assert!(
+            f.files.list(&owner, None, None, None).await.is_ok(),
+            "no limit is the cap"
+        );
         f.close().await;
     })
     .await;

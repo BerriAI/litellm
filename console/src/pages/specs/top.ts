@@ -1,5 +1,5 @@
 import type { PageSpec } from '../kit/types';
-import { form, list, note, report, row, secretJson, text, unavailable, widget } from './helpers';
+import { form, list, note, report, row, secretJson, text, widget } from './helpers';
 import { logs, spend } from './usage';
 
 const KEYS = '/admin/v1/keys';
@@ -10,9 +10,15 @@ const PUBLIC_HUB = '/public/model_hub';
 
 /** The public catalog, read without a session while the hub settings switch it on (a catalog that is
  * off answers 404, which the page shows as the failure it is). The cards and the table read the
- * same route: the gateway has one catalog, not one per view. */
+ * same route: the gateway has one catalog, not one per view. The cards also show the public
+ * agents, MCP servers and skills, each hub behind its own switch. */
 const modelHub: PageSpec = {
-  public_catalog_cards: list(PUBLIC_HUB, { items: 'items', idField: 'model_group', columns: ['model_group', 'providers', 'health'] }),
+  public_catalog_cards: [
+    list(PUBLIC_HUB, { items: 'items', idField: 'model_group', columns: ['model_group', 'providers', 'health'] }),
+    list('/public/agent_hub', { items: 'items', idField: 'name', columns: ['name', 'description', 'url', 'version'] }),
+    list('/public/mcp_hub', { items: 'items', idField: 'name', columns: ['name', 'description', 'url'] }),
+    list('/public/skill_hub', { items: 'plugins', idField: 'name', columns: ['name', 'version', 'description'] }),
+  ],
   table_view: list(PUBLIC_HUB, { items: 'items', idField: 'model_group', columns: ['model_group', 'providers', 'health'] }),
   works_without_login_when_enabled: report(`${PUBLIC_HUB}/info`),
 };

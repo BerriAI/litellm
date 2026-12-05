@@ -36,6 +36,7 @@ fn with_cx<T>(
         ids,
         created: CREATED,
         reasoning_requested: true,
+        json_answer: JsonAnswer::default(),
     })
 }
 

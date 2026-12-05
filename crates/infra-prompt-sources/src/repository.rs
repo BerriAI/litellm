@@ -1,6 +1,6 @@
-//! Reading one prompt from GitLab, Bitbucket, Langfuse or Phoenix over the outbound seam. The seam
-//! checks every address against the URL policy and never follows a redirect, so a source that
-//! answers with a redirect is a source that is not available.
+//! Reading one prompt from GitLab, Bitbucket, Langfuse, Phoenix, a generic prompt management API or
+//! Humanloop over the outbound seam. The seam checks every address against the URL policy and never
+//! follows a redirect, so a source that answers with a redirect is a source that is not available.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -14,6 +14,7 @@ use litellm_util::secret::SecretValue;
 
 const GITLAB_TOKEN_HEADER: &str = "private-token";
 const AUTHORIZATION: &str = "authorization";
+const HUMANLOOP_KEY_HEADER: &str = "x-api-key";
 
 pub struct RepositorySource<O> {
     outbound: O,
@@ -67,9 +68,10 @@ fn headers(config: &SourceConfig, token: Option<&SecretValue>) -> Vec<(String, S
     };
     let (name, value) = match config.repository {
         Repository::Gitlab { .. } => (GITLAB_TOKEN_HEADER, token.expose().to_owned()),
-        Repository::Bitbucket { .. } | Repository::Phoenix { .. } => {
-            (AUTHORIZATION, format!("Bearer {}", token.expose()))
-        }
+        Repository::Humanloop { .. } => (HUMANLOOP_KEY_HEADER, token.expose().to_owned()),
+        Repository::Bitbucket { .. }
+        | Repository::Phoenix { .. }
+        | Repository::GenericApi { .. } => (AUTHORIZATION, format!("Bearer {}", token.expose())),
         Repository::Langfuse { .. } => (
             AUTHORIZATION,
             format!("Basic {}", STANDARD.encode(token.expose())),

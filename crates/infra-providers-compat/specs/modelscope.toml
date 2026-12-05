@@ -13,6 +13,7 @@ base_url_override = "deployment"
 
 [endpoint.paths]
 chat = "/chat/completions"
+image_generations = "/images/generations"
 
 [auth]
 kind = "header"
@@ -52,6 +53,11 @@ tool_schema_overhead = "context_window"
 reasoning_in_cap = false
 server_tools = "unbounded"
 file_input = "unbounded"
+
+# Image generation (write-back 2026-12-05 from litellm/llms/modelscope/image_generation): the OpenAI route below the /v1 base, answered with data[].url, b64_json or revised_prompt. Only n, size, response_format and user are taken, as the reference declares, any other field is refused before sending (the reference forwards undeclared fields unless drop_params, an allowlist does not). The catalog has no ModelScope image price today, so a call is refused at admission until a price is recorded or a price override is set.
+[services.images_generate]
+units = "count"
+native = "modelscope_images"
 
 [capabilities]
 tools = true

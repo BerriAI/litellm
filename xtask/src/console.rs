@@ -43,7 +43,7 @@ pub const ALLOWED_DEPENDENCIES: [&str; 20] = [
 /// Most direct dependencies (D14).
 pub const DEPENDENCY_CAP: usize = 22;
 const REGISTRY: &str = "https://registry.npmjs.org/";
-const TOP_PAGES: usize = 13;
+const TOP_PAGES: usize = 14;
 const DASHBOARD_PAGES: usize = 39;
 
 /// The rule a finding breaks; `code` is the stable name tests and CI match on.
@@ -186,7 +186,7 @@ pub fn check_lock(lock: &Value) -> Vec<Finding> {
     findings
 }
 
-/// The page registry rules: the 13 top-level and 39 dashboard pages, with well-formed entries.
+/// The page registry rules: the 14 top-level and 39 dashboard pages, with well-formed entries.
 pub fn check_pages(pages: &Value, locale_keys: &BTreeSet<String>) -> Vec<Finding> {
     let invalid = |detail: String| vec![found(Rule::PagesJsonInvalid, detail)];
     let Some(list) = pages.get("pages").and_then(Value::as_array) else {

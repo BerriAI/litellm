@@ -5,6 +5,7 @@ import type { WidgetPanel } from '../kit/types';
 import { ApiReference } from './ApiReference';
 import { ClientConfig } from './ClientConfig';
 import { EvaluationSettings } from './EvaluationSettings';
+import { McpDraftOAuth } from './McpDraftOAuth';
 import { ProviderConnections } from './ProviderConnections';
 import { ReleaseNotes } from './ReleaseNotes';
 import { SpendExport } from './SpendExport';
@@ -32,6 +33,8 @@ function Body({ name }: { name: WidgetPanel['name'] }) {
       return <TraceLink />;
     case 'evaluation_settings':
       return <EvaluationSettings />;
+    case 'mcp_draft_oauth':
+      return <McpDraftOAuth />;
   }
 }
 

@@ -300,11 +300,26 @@ async fn writes_are_mapped_to_their_statuses() {
         external["source_kind"] = json!("humanloop");
         external["source_config"] = json!({"name": "x"});
         external.as_object_mut().unwrap().remove("template");
-        let refused = Req::post("/admin/v1/prompts")
+        let humanloop = Req::post("/admin/v1/prompts")
             .json(&external)
             .send(&env.admin)
             .await;
-        assert_eq!(code_of(refused).await, "source_kind_not_supported");
+        assert_eq!(humanloop.status(), StatusCode::CREATED);
+        assert_eq!(
+            body_json(humanloop).await["prompt"]["source_kind"],
+            "humanloop"
+        );
+        external["name"] = json!("e2");
+        external["source_config"] = json!({"name": "x", "branch": "production"});
+        let pinned = Req::post("/admin/v1/prompts")
+            .json(&external)
+            .send(&env.admin)
+            .await;
+        assert_eq!(
+            pinned.status(),
+            StatusCode::BAD_REQUEST,
+            "a Humanloop source has no ref but latest"
+        );
 
         let versioned_name = Req::post("/admin/v1/prompts")
             .json(&env.body("a.v2"))

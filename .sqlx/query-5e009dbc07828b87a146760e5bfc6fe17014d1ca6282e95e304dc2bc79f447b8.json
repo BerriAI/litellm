@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT recipient_sha256, template, result FROM alert_deliveries WHERE channel_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "recipient_sha256",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "template",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "result",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "5e009dbc07828b87a146760e5bfc6fe17014d1ca6282e95e304dc2bc79f447b8"
+}

@@ -288,6 +288,30 @@ pub fn plugin_text(text: &str, max: usize) -> String {
     text.chars().filter(|c| !c.is_control()).take(max).collect()
 }
 
+/// The page size or result count a caller asked for, `default` when it asked for none. A value
+/// outside `1..=max` is refused with a 400, never clamped (design §8.21.14 skeleton
+/// convention: caps refuse, on the admin and the data plane alike).
+pub fn bounded_count<T>(
+    requested: Option<T>,
+    default: T,
+    max: T,
+    field: &str,
+) -> Result<T, AppError>
+where
+    T: Copy + PartialOrd + From<u8> + std::fmt::Display,
+{
+    let Some(value) = requested else {
+        return Ok(default);
+    };
+    if value >= T::from(1) && value <= max {
+        Ok(value)
+    } else {
+        Err(AppError::InvalidRequest {
+            reason: format!("`{field}` must be a number from 1 to {max}"),
+        })
+    }
+}
+
 fn plugin_message(message: &str) -> String {
     let message = plugin_text(message, PLUGIN_MESSAGE_MAX);
     if message.trim().is_empty() {

@@ -33,6 +33,12 @@ use crate::ops::json_response;
 use crate::resources::{PREFIXES, leaked};
 
 const BARE: [&str; 2] = ["/v1/batches", "/batches"];
+const ALIAS: &str = "/{provider}/v1/batches";
+
+/// Whether `matched` is the pattern of a `/{provider}/v1/batches` alias route.
+pub(crate) fn is_alias(matched: &str) -> bool {
+    matched.starts_with(ALIAS)
+}
 
 /// Makes `batches` available to the batch routes of `router`.
 pub fn attach(router: Router, batches: Arc<BatchesService>) -> Router {
@@ -48,24 +54,61 @@ enum Op {
 }
 
 pub(crate) fn routes<A: ApiAuthentication + 'static>() -> Router<Arc<Http<A>>> {
-    BARE.into_iter().fold(Router::new(), |router, base| {
+    let bare = BARE.into_iter().fold(Router::new(), |router, base| {
         router
             .route(base, collection::<A>(base))
             .route(&format!("{base}/{{id}}"), item::<A>(base))
             .route(&format!("{base}/{{id}}/cancel"), cancel::<A>(base))
-    })
+    });
+    bare.route(ALIAS, collection_alias::<A>())
+        .route(&format!("{ALIAS}/{{id}}"), item_alias::<A>())
+        .route(&format!("{ALIAS}/{{id}}/cancel"), cancel_alias::<A>())
+}
+
+/// The batch a route names: the provider of a `/{provider}/v1/batches` alias and the batch id.
+#[derive(Default)]
+struct Named {
+    provider: Option<String>,
+    id: Option<String>,
 }
 
 fn collection<A: ApiAuthentication + 'static>(route: &'static str) -> MethodRouter<Arc<Http<A>>> {
     post(
         move |State(http): State<Arc<Http<A>>>,
               Extension(service): Extension<Arc<BatchesService>>,
-              req: Request| handle(http, service, req, route, Op::Create, None),
+              req: Request| handle(http, service, req, route, Op::Create, Named::default()),
     )
     .get(
         move |State(http): State<Arc<Http<A>>>,
               Extension(service): Extension<Arc<BatchesService>>,
-              req: Request| handle(http, service, req, route, Op::List, None),
+              req: Request| handle(http, service, req, route, Op::List, Named::default()),
+    )
+}
+
+fn collection_alias<A: ApiAuthentication + 'static>() -> MethodRouter<Arc<Http<A>>> {
+    post(
+        |State(http): State<Arc<Http<A>>>,
+         Extension(service): Extension<Arc<BatchesService>>,
+         Path(provider): Path<String>,
+         req: Request| {
+            let named = Named {
+                provider: Some(provider),
+                id: None,
+            };
+            handle(http, service, req, ALIAS, Op::Create, named)
+        },
+    )
+    .get(
+        |State(http): State<Arc<Http<A>>>,
+         Extension(service): Extension<Arc<BatchesService>>,
+         Path(provider): Path<String>,
+         req: Request| {
+            let named = Named {
+                provider: Some(provider),
+                id: None,
+            };
+            handle(http, service, req, ALIAS, Op::List, named)
+        },
     )
 }
 
@@ -74,7 +117,28 @@ fn item<A: ApiAuthentication + 'static>(route: &'static str) -> MethodRouter<Arc
         move |State(http): State<Arc<Http<A>>>,
               Extension(service): Extension<Arc<BatchesService>>,
               Path(id): Path<String>,
-              req: Request| handle(http, service, req, route, Op::Get, Some(id)),
+              req: Request| {
+            let named = Named {
+                provider: None,
+                id: Some(id),
+            };
+            handle(http, service, req, route, Op::Get, named)
+        },
+    )
+}
+
+fn item_alias<A: ApiAuthentication + 'static>() -> MethodRouter<Arc<Http<A>>> {
+    get(
+        |State(http): State<Arc<Http<A>>>,
+         Extension(service): Extension<Arc<BatchesService>>,
+         Path((provider, id)): Path<(String, String)>,
+         req: Request| {
+            let named = Named {
+                provider: Some(provider),
+                id: Some(id),
+            };
+            handle(http, service, req, ALIAS, Op::Get, named)
+        },
     )
 }
 
@@ -83,7 +147,28 @@ fn cancel<A: ApiAuthentication + 'static>(route: &'static str) -> MethodRouter<A
         move |State(http): State<Arc<Http<A>>>,
               Extension(service): Extension<Arc<BatchesService>>,
               Path(id): Path<String>,
-              req: Request| handle(http, service, req, route, Op::Cancel, Some(id)),
+              req: Request| {
+            let named = Named {
+                provider: None,
+                id: Some(id),
+            };
+            handle(http, service, req, route, Op::Cancel, named)
+        },
+    )
+}
+
+fn cancel_alias<A: ApiAuthentication + 'static>() -> MethodRouter<Arc<Http<A>>> {
+    post(
+        |State(http): State<Arc<Http<A>>>,
+         Extension(service): Extension<Arc<BatchesService>>,
+         Path((provider, id)): Path<(String, String)>,
+         req: Request| {
+            let named = Named {
+                provider: Some(provider),
+                id: Some(id),
+            };
+            handle(http, service, req, ALIAS, Op::Cancel, named)
+        },
     )
 }
 
@@ -93,7 +178,7 @@ async fn handle<A: ApiAuthentication + 'static>(
     req: Request,
     route: &'static str,
     op: Op,
-    id: Option<String>,
+    named: Named,
 ) -> Response {
     let (parts, body) = req.into_parts();
     traced(&http, &parts.headers, route, |_| async {
@@ -115,7 +200,7 @@ async fn handle<A: ApiAuthentication + 'static>(
         let query = parts.uri.query().map(str::to_owned);
         let drain = Arc::clone(&http.edge.drain);
         let finished = detached(&http.svc.tasks, async move {
-            let result = run(op, &service, &principal, request_id, raw, id, query).await;
+            let result = run(op, &service, &principal, request_id, raw, named, query).await;
             drain.tally(result.as_ref().err());
             let _in_flight = in_flight;
             result
@@ -129,21 +214,28 @@ async fn handle<A: ApiAuthentication + 'static>(
     .await
 }
 
+/// Runs `op`. Every batch is one the gateway manages, so a `/{provider}/v1/batches` alias creates,
+/// reads and cancels exactly what the unprefixed route does (the input file or the batch id names
+/// the deployment; the prefix never selects one), and its list is refused: a managed batch list
+/// cannot be filtered by provider.
 async fn run(
     op: Op,
     service: &BatchesService,
     principal: &Principal,
     request_id: RequestId,
     body: Option<bytes::Bytes>,
-    id: Option<String>,
+    named: Named,
     query: Option<String>,
 ) -> Result<serde_json::Value, AppError> {
-    let id = id.unwrap_or_default();
+    let id = named.id.unwrap_or_default();
     match op {
         Op::Create => {
             let request: batches::CreateRequest = decode_body(&body.unwrap_or_default())?;
             json(&service.create(principal, request_id, request).await?)
         }
+        Op::List if named.provider.is_some() => Err(AppError::InvalidRequest {
+            reason: "batches cannot be listed by provider; list them at /v1/batches".to_owned(),
+        }),
         Op::List => {
             let (after, limit) = list_query(query.as_deref())?;
             json(&service.list(principal, after.as_deref(), limit).await?)

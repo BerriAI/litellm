@@ -123,6 +123,19 @@ pub(crate) fn routes(parts: ModelsParts<'_>) -> Result<Router, StartupError> {
         Exit::Config,
         "public_catalog_invalid",
     ))?;
+    let release_sources = cfg.public_catalog.release_documents(http).map_err(fail(
+        "public_catalog",
+        Exit::Config,
+        "public_catalog_invalid",
+    ))?;
+    let release_check = admin::release_check::router(
+        auth.clone(),
+        Arc::new(litellm_app::admin::release_check::ReleaseCheck::new(
+            PgSettingsRepo::new(pools),
+            release_sources,
+        )),
+        edge.clone(),
+    );
     let public_catalog = litellm_api_http::public_catalog::router(
         Arc::new(
             litellm_app::admin::public_catalog::PublicCatalog::new(
@@ -151,6 +164,7 @@ pub(crate) fn routes(parts: ModelsParts<'_>) -> Result<Router, StartupError> {
                 edge.clone(),
             ))
             .merge(admin::routing::router(auth, routing, edge))
+            .merge(release_check)
             .merge(public_catalog),
     )
 }

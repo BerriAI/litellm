@@ -13,7 +13,7 @@ use litellm_ports::documents::ArchiveInspector;
 use litellm_ports::platform::{SearchModelSource, SkillRepo};
 
 use super::injection::SKILL_ID_PREFIX;
-use super::service::{SKILL_SEARCH_TOP_K_MAX, SkillError, SkillService};
+use super::service::{SkillError, SkillService};
 use crate::mcp::McpPrincipal;
 use crate::mcp::features::{RegistryHit, RegistrySearch, RegistrySearchError};
 use crate::router::smart::Embedder;
@@ -57,11 +57,7 @@ where
         Box::pin(async move {
             let listed = self
                 .service
-                .search(
-                    &principal.principal,
-                    query,
-                    top_k.min(SKILL_SEARCH_TOP_K_MAX),
-                )
+                .search(&principal.principal, query, top_k)
                 .await
                 .map_err(failure)?;
             Ok(listed

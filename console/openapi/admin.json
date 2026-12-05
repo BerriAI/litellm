@@ -1657,6 +1657,107 @@
         }
       }
     },
+    "/admin/v1/analytics/deployments": {
+      "get": {
+        "tags": [
+          "analytics"
+        ],
+        "operationId": "analytics_deployments",
+        "parameters": [
+          {
+            "name": "from",
+            "in": "query",
+            "description": "first UTC day",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "last UTC day, included",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "model_group_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "key_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "end_user_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "slow_ms",
+            "in": "query",
+            "description": "count the requests that took this long or longer, 1 to 3600000; the window is then at most 31 days",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/admin/v1/analytics/errors": {
       "get": {
         "tags": [
@@ -1841,6 +1942,155 @@
             }
           },
           "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/analytics/keys": {
+      "get": {
+        "tags": [
+          "analytics"
+        ],
+        "operationId": "analytics_keys",
+        "parameters": [
+          {
+            "name": "from",
+            "in": "query",
+            "description": "first UTC day",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "last UTC day, included",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "org_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "team_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "user_id",
+            "in": "query",
+            "description": "the keys this user owns",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "end_user_id",
+            "in": "query",
+            "description": "the keys that served this end user, by its spend only",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "agent_id",
+            "in": "query",
+            "description": "the keys whose calls were billed to this agent, by that spend only",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "model_group_id",
+            "in": "query",
+            "description": "only the spend on this model group",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "description": "part of the key name or prefix, at most 64 characters",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "1 to 200, default 50",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "description": "at most 10000",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "422": {
             "content": {
               "application/json": {
                 "schema": {
@@ -2114,6 +2364,112 @@
         }
       }
     },
+    "/admin/v1/analytics/requesters": {
+      "get": {
+        "tags": [
+          "analytics"
+        ],
+        "operationId": "analytics_requesters",
+        "parameters": [
+          {
+            "name": "from",
+            "in": "query",
+            "description": "first UTC day",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "last UTC day, included",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "description": "user or end_user",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "description": "part of the user's email or the end user's external id, at most 64 characters",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "1 to 200, default 50",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "description": "at most 10000",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/admin/v1/analytics/requests": {
       "get": {
         "tags": [
@@ -2365,6 +2721,110 @@
             }
           },
           "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/analytics/users": {
+      "get": {
+        "tags": [
+          "analytics"
+        ],
+        "operationId": "analytics_users",
+        "parameters": [
+          {
+            "name": "from",
+            "in": "query",
+            "description": "first UTC day",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "last UTC day, included",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "org_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "team_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "1 to 200, default 50",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "description": "at most 10000",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "422": {
             "content": {
               "application/json": {
                 "schema": {
@@ -5642,6 +6102,47 @@
         "responses": {
           "202": {
             "description": "Accepted"
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/external-logs": {
+      "post": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "integrations: ingest external logs",
+        "operationId": "post_admin_v1_external_logs",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExternalLogsBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExternalLogsReply"
+                }
+              }
+            }
           },
           "default": {
             "description": "Error",
@@ -9722,6 +10223,47 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/TemplateReferrersView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/mcp": {
+      "post": {
+        "tags": [
+          "admin-mcp"
+        ],
+        "summary": "admin-mcp: admin mcp",
+        "operationId": "post_admin_v1_mcp",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/JsonRpcBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JsonRpcBody"
                 }
               }
             }
@@ -16077,6 +16619,47 @@
         }
       }
     },
+    "/admin/v1/policies/validate": {
+      "post": {
+        "tags": [
+          "policies"
+        ],
+        "summary": "policies: validate",
+        "operationId": "post_admin_v1_policies_validate",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PolicyValidateBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PolicyValidationReply"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/admin/v1/policies/{id}": {
       "get": {
         "tags": [
@@ -16333,6 +16916,45 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/PolicyViewPage"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "policies"
+        ],
+        "summary": "policies: remove versions",
+        "operationId": "delete_admin_v1_policies_id_versions",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PolicyVersionsDeletedReply"
                 }
               }
             }
@@ -21948,6 +22570,37 @@
         }
       }
     },
+    "/admin/v1/system/latest-release": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "system: latest release",
+        "operationId": "get_admin_v1_system_latest_release",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LatestReleaseReply"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/admin/v1/system/secret-backends": {
       "get": {
         "tags": [
@@ -25970,6 +26623,16 @@
               "null"
             ]
           },
+          "definition": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AgentDefinitionBody"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "enabled": {
             "type": "boolean"
           },
@@ -26032,6 +26695,88 @@
           }
         },
         "additionalProperties": false
+      },
+      "AgentDefinitionBody": {
+        "type": "object",
+        "description": "The stored definition of a `model_group` agent (§8.23.7.1): the model group by name or id (exactly\none), the system prompt and the MCP servers. An owner team or user narrows who reaches it; the\nowner user must be the caller itself, and neither changes on an update.",
+        "properties": {
+          "mcp_tools": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentMcpToolBody"
+            }
+          },
+          "model_group": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model_group_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "owner_team_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "owner_user_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "system_prompt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "AgentDefinitionView": {
+        "type": "object",
+        "description": "A stored definition as shown (§8.23.7.1): the model group by the id it is pinned to.",
+        "required": [
+          "mcp_tools"
+        ],
+        "properties": {
+          "mcp_tools": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentMcpToolBody"
+            }
+          },
+          "model_group_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "owner_team_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "owner_user_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "system_prompt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
       },
       "AgentDiscoverReply": {
         "type": "object",
@@ -26239,6 +26984,31 @@
           }
         }
       },
+      "AgentMcpToolBody": {
+        "type": "object",
+        "description": "One MCP server a definition offers, by id; `allowed_tools` absent offers every tool the caller\nmay reach on it.",
+        "required": [
+          "server_id"
+        ],
+        "properties": {
+          "allowed_tools": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "auto_execute": {
+            "type": "boolean"
+          },
+          "server_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
       "AgentView": {
         "type": "object",
         "description": "An agent of the registry; `static_headers` values are masked.",
@@ -26285,6 +27055,16 @@
           },
           "created_at": {
             "type": "string"
+          },
+          "definition": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AgentDefinitionView"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "enabled": {
             "type": "boolean"
@@ -29751,6 +30531,90 @@
           }
         }
       },
+      "ExternalLogFailureView": {
+        "type": "object",
+        "required": [
+          "index",
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "string",
+            "description": "`org_required`, `org_unknown`, `team_unknown` or `payload_too_large`."
+          },
+          "index": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "ExternalLogRecordBody": {
+        "type": "object",
+        "required": [
+          "status",
+          "standard_logging_payload"
+        ],
+        "properties": {
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "standard_logging_payload": {
+            "type": "object",
+            "description": "A `StandardLoggingPayload`; only its allowlisted fields reach the event."
+          },
+          "status": {
+            "type": "string",
+            "description": "`success` or `failure`."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ExternalLogsBody": {
+        "type": "object",
+        "required": [
+          "records"
+        ],
+        "properties": {
+          "records": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExternalLogRecordBody"
+            },
+            "description": "1 to 1000 records."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ExternalLogsReply": {
+        "type": "object",
+        "required": [
+          "processed",
+          "failed",
+          "failures"
+        ],
+        "properties": {
+          "failed": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "failures": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExternalLogFailureView"
+            }
+          },
+          "processed": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "FallbackChainsBody": {
         "type": "object",
         "properties": {
@@ -31798,6 +32662,105 @@
           }
         }
       },
+      "JsonRpcBody": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/JsonRpcEnvelope"
+          },
+          {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/JsonRpcEnvelope"
+            }
+          }
+        ],
+        "description": "The body of a POST to an MCP endpoint: one JSON-RPC message or a batch."
+      },
+      "JsonRpcEnvelope": {
+        "type": "object",
+        "description": "One JSON-RPC 2.0 message of the MCP protocol: a request or notification (`method`, `params`) or\na response (`result` or `error`). The protocol service (rmcp) reads and writes the messages;\n`params` and `result` are the members the MCP specification defines for each method.",
+        "required": [
+          "jsonrpc"
+        ],
+        "properties": {
+          "error": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/JsonRpcError"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/JsonRpcId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "jsonrpc": {
+            "type": "string"
+          },
+          "method": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "params": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "result": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        }
+      },
+      "JsonRpcError": {
+        "type": "object",
+        "description": "A JSON-RPC 2.0 error object.",
+        "required": [
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "data": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      },
+      "JsonRpcId": {
+        "oneOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "integer",
+            "format": "int64"
+          }
+        ],
+        "description": "The id of a JSON-RPC request: a string or an integer."
+      },
       "JwtKeyMappingView": {
         "type": "object",
         "required": [
@@ -32175,6 +33138,54 @@
           }
         },
         "additionalProperties": false
+      },
+      "LatestReleaseReply": {
+        "type": "object",
+        "properties": {
+          "release": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LatestReleaseView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "LatestReleaseView": {
+        "type": "object",
+        "required": [
+          "version",
+          "new_features",
+          "bug_fixes",
+          "other_updates",
+          "release_url"
+        ],
+        "properties": {
+          "bug_fixes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "new_features": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "other_updates": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "release_url": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        }
       },
       "LicenseEntitlementsReply": {
         "type": "object",
@@ -36714,6 +37725,55 @@
           }
         }
       },
+      "PolicyCandidateBody": {
+        "type": "object",
+        "description": "One policy of a validation: a create body without its owner.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "condition": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "guardrails_add": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "guardrails_remove": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "inherit": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "pipeline": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
       "PolicyComparisonReply": {
         "type": "object",
         "required": [
@@ -36830,6 +37890,30 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          }
+        }
+      },
+      "PolicyFindingView": {
+        "type": "object",
+        "description": "One blocking finding of a validation about the policy `policy`: the `code`, `message` and\n`details` a create would refuse with, or a finding only a validation makes.",
+        "required": [
+          "policy",
+          "code",
+          "message",
+          "details"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "details": {
+            "type": "object"
+          },
+          "message": {
+            "type": "string"
+          },
+          "policy": {
+            "type": "string"
           }
         }
       },
@@ -37241,6 +38325,68 @@
           }
         }
       },
+      "PolicyValidateBody": {
+        "type": "object",
+        "description": "The body of a validation: the owner of every policy and the policies, each named once.",
+        "required": [
+          "policies"
+        ],
+        "properties": {
+          "owner_org_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "policies": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PolicyCandidateBody"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "PolicyValidationReply": {
+        "type": "object",
+        "description": "`valid` when `errors` is empty; every finding of every policy.",
+        "required": [
+          "valid",
+          "errors",
+          "warnings"
+        ],
+        "properties": {
+          "errors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PolicyFindingView"
+            }
+          },
+          "valid": {
+            "type": "boolean"
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PolicyWarningView"
+            }
+          }
+        }
+      },
+      "PolicyVersionsDeletedReply": {
+        "type": "object",
+        "description": "How many versions an all-versions delete removed.",
+        "required": [
+          "deleted"
+        ],
+        "properties": {
+          "deleted": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
       "PolicyView": {
         "type": "object",
         "description": "One version of a policy as listed and shown; `status` is `draft`, `published` or\n`production`. The condition and the pipeline are the policy's own JSON documents.",
@@ -37349,6 +38495,22 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "PolicyWarningView": {
+        "type": "object",
+        "description": "One non-blocking finding of a validation about the policy `policy`.",
+        "required": [
+          "policy",
+          "message"
+        ],
+        "properties": {
+          "message": {
+            "type": "string"
+          },
+          "policy": {
+            "type": "string"
           }
         }
       },

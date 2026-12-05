@@ -45,7 +45,7 @@ use super::async_jobs::{
 use crate::auth::Principal;
 use crate::catalog::lookup;
 use crate::config::{Snapshot, SnapshotHandle};
-use crate::error::AppError;
+use crate::error::{AppError, bounded_count};
 use crate::inference::audio::container_duration;
 use crate::inference::media::read_whole;
 use crate::resources::ManagedResourceService;
@@ -897,7 +897,7 @@ impl VideoService {
         after: Option<&str>,
         limit: Option<u32>,
     ) -> Result<video::VideoPage, AppError> {
-        let limit = limit.unwrap_or(20).clamp(1, LIST_MAX);
+        let limit = bounded_count(limit, 20, LIST_MAX, "limit")?;
         let take = usize::try_from(limit).unwrap_or(usize::MAX);
         let ask = limit.saturating_add(1);
         let mut rows = Vec::new();

@@ -4,7 +4,10 @@
 //! assumed on top of them), never from the host's default chain: the credentials provider is the
 //! one static `Credentials` value, so an organization's session can only sign as that
 //! organization. Retries are off (a session is not replayable) and the endpoint is the
-//! deployment's checked runtime endpoint.
+//! deployment's checked runtime endpoint. The SDK's HTTP client resolves names with the gateway's
+//! `PolicyLookup`, so every address it dials passes the deployment's URL policy, as all other
+//! egress does; a refused name fails the stream before any byte is sent. It connects directly,
+//! never through the outbound proxy and never through a proxy of the environment.
 
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -21,11 +24,14 @@ use aws_sdk_bedrockruntime::types::{
     BidirectionalInputPayloadPart, InvokeModelWithBidirectionalStreamInput,
     InvokeModelWithBidirectionalStreamOutput,
 };
+use aws_smithy_http_client::tls::{self, rustls_provider::CryptoMode};
+use aws_smithy_runtime_api::client::dns::{DnsFuture, ResolveDns, ResolveDnsError};
 use bytes::Bytes;
 use futures_util::Stream;
 use futures_util::future::BoxFuture;
 use futures_util::stream::{self, BoxStream, StreamExt};
 use litellm_domain::router::UpstreamErrorClass;
+use litellm_infra_http::PolicyLookup;
 use litellm_infra_providers_core::error::classify;
 use litellm_ports::provider::{AwsSessionKeys, UpstreamError};
 use tokio::sync::mpsc::Receiver;
@@ -41,6 +47,9 @@ pub struct BidiTarget {
     pub region: String,
     pub model: String,
     pub keys: AwsSessionKeys,
+    /// The deployment's URL policy over the gateway's resolver: the only way the stream's client
+    /// resolves a name.
+    pub lookup: PolicyLookup,
 }
 
 /// The upstream events of an open stream: each item is one JSON event payload.
@@ -123,6 +132,23 @@ fn sdk_error<E: ProvideErrorMetadata, R>(error: &SdkError<E, R>, sent: bool) -> 
     }
 }
 
+/// The SDK client's resolver: the gateway's policy-checked lookup. The connector dials only the
+/// addresses this returns; a refused or failed name fails the connect, never falls back.
+#[derive(Debug, Clone)]
+struct PolicyDns(PolicyLookup);
+
+impl ResolveDns for PolicyDns {
+    fn resolve_dns<'a>(&'a self, name: &'a str) -> DnsFuture<'a> {
+        let lookup = self.0.resolve(name);
+        DnsFuture::new(async move {
+            lookup.await.map_err(|error| {
+                tracing::warn!(%error, "bedrock_bidi_address_refused");
+                ResolveDnsError::new(error)
+            })
+        })
+    }
+}
+
 fn client_of(target: &BidiTarget) -> aws_sdk_bedrockruntime::Client {
     let keys = &target.keys;
     let credentials = Credentials::new(
@@ -134,7 +160,11 @@ fn client_of(target: &BidiTarget) -> aws_sdk_bedrockruntime::Client {
         keys.expires_at,
         PROVIDER_NAME,
     );
+    let http = aws_smithy_http_client::Builder::new()
+        .tls_provider(tls::Provider::Rustls(CryptoMode::AwsLc))
+        .build_with_resolver(PolicyDns(target.lookup.clone()));
     let config = aws_sdk_bedrockruntime::Config::builder()
+        .http_client(http)
         .behavior_version(BehaviorVersion::latest())
         .region(Region::new(target.region.clone()))
         .endpoint_url(target.endpoint.as_str().trim_end_matches('/'))

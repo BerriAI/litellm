@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.state AS \"state!\", r.amount AS \"amount!\", r.settled_amount AS \"settled?\"\n             FROM budget_reservations r JOIN async_jobs j ON j.operation_id = r.operation_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "state!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "amount!",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 2,
+        "name": "settled?",
+        "type_info": "Numeric"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "98046c970b0f5cf5246172030fa50a73489fbbfe2782d8c27ab985747380cb0a"
+}

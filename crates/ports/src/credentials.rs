@@ -1,15 +1,13 @@
 //! Credential persistence contract (design §8.13).
 
 use std::future::Future;
-use std::time::Duration;
 
 use litellm_domain::credential::CredentialKind;
 use litellm_domain::ids::{CredentialId, UserId};
 use litellm_util::secret::SecretValue;
 use url::Url;
 
-use crate::config::{ConfigScope, CredentialRow};
-use crate::jobs::{JobError, LeaderLease};
+use crate::config::ConfigScope;
 use crate::secrets::SealedRecord;
 use crate::tenancy::AuditEntry;
 
@@ -77,7 +75,8 @@ pub trait CredentialRepo: Send + Sync {
     ) -> impl Future<Output = Result<u64, CredentialRepoError>> + Send;
 }
 
-/// How the refresh token of an `oauth_device` credential is turned into an access token.
+/// How the long-lived token of a personal provider connection is turned into an access token at
+/// call time (design §7.3.5, [用户裁定 2026-12-04：ruling 28]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OauthFlow {
     /// RFC 6749 section 6 against the credential's token endpoint.
@@ -118,93 +117,6 @@ pub trait OauthExchanger: Send + Sync {
         &self,
         request: &OauthExchangeRequest,
     ) -> impl Future<Output = Result<OauthExchange, OauthExchangeError>> + Send;
-}
-
-/// A sealed access token with the lifetime the store still keeps it for.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StoredOauthToken {
-    pub sealed: Vec<u8>,
-    pub ttl_left: Duration,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum OauthTokenStoreError {
-    #[error("the token store is unavailable")]
-    Unavailable,
-    #[error("token store failure: {0}")]
-    Backend(String),
-}
-
-/// Access tokens by credential version. Values are ciphertext; the store never sees a token.
-pub trait OauthTokenStore: Send + Sync {
-    fn get(
-        &self,
-        id: CredentialId,
-        version: u64,
-    ) -> impl Future<Output = Result<Option<StoredOauthToken>, OauthTokenStoreError>> + Send;
-
-    fn put(
-        &self,
-        id: CredentialId,
-        version: u64,
-        sealed: &[u8],
-        ttl: Duration,
-    ) -> impl Future<Output = Result<(), OauthTokenStoreError>> + Send;
-
-    fn delete(
-        &self,
-        id: CredentialId,
-        version: u64,
-    ) -> impl Future<Output = Result<(), OauthTokenStoreError>> + Send;
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum OauthRepoError {
-    #[error(transparent)]
-    Fenced(JobError),
-    /// The credential changed or is gone since it was read.
-    #[error("credential version conflict")]
-    VersionConflict,
-    #[error("credential is not sealed under the active kek")]
-    StaleKek,
-    #[error("database error: {0}")]
-    Db(String),
-}
-
-/// What the provider OAuth refresh job reads and writes, every write fenced by the lease.
-pub trait OauthCredentialRepo: Send + Sync {
-    /// `Fenced` when `lease` is no longer the job's current epoch; checked before a refresh token
-    /// is spent, because the exchange cannot be undone.
-    fn ensure_leader(
-        &self,
-        lease: &LeaderLease,
-    ) -> impl Future<Output = Result<(), OauthRepoError>> + Send;
-
-    /// The `oauth_device` credentials that are not waiting for re-authorization and are not
-    /// `per_user_oauth` (those hold no platform token: each user connects their own, user ruling
-    /// 28 of 2026-12-04).
-    fn refreshable(
-        &self,
-    ) -> impl Future<Output = Result<Vec<CredentialRow>, OauthRepoError>> + Send;
-
-    /// Replaces the sealed payload of `id` when it is still at `expected_version`; returns the
-    /// new version.
-    fn rotate(
-        &self,
-        lease: &LeaderLease,
-        id: CredentialId,
-        expected_version: u64,
-        sealed: &SealedRecord,
-    ) -> impl Future<Output = Result<u64, OauthRepoError>> + Send;
-
-    /// Sets `reauth_required` on `id` when it is still at `expected_version`; `false` when the
-    /// credential changed in the meantime.
-    fn require_reauth(
-        &self,
-        lease: &LeaderLease,
-        id: CredentialId,
-        expected_version: u64,
-    ) -> impl Future<Output = Result<bool, OauthRepoError>> + Send;
 }
 
 /// Credential writes that record their audit row in the same transaction as the write (design

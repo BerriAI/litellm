@@ -420,6 +420,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/admin/v1/analytics/deployments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analytics_deployments"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/admin/v1/analytics/errors": {
         parameters: {
             query?: never;
@@ -460,6 +476,22 @@ export interface paths {
             cookie?: never;
         };
         get: operations["analytics_guardrail"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/analytics/keys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analytics_keys"];
         put?: never;
         post?: never;
         delete?: never;
@@ -532,6 +564,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/admin/v1/analytics/requesters": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analytics_requesters"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/admin/v1/analytics/requests": {
         parameters: {
             query?: never;
@@ -588,6 +636,22 @@ export interface paths {
             cookie?: never;
         };
         get: operations["analytics_user_agents"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/analytics/users": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analytics_users"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1600,6 +1664,23 @@ export interface paths {
         put?: never;
         /** exports: run export */
         post: operations["post_admin_v1_exports_integration_id_run"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/external-logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** integrations: ingest external logs */
+        post: operations["post_admin_v1_external_logs"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2714,6 +2795,23 @@ export interface paths {
         get: operations["get_admin_v1_limit_policy_templates_id_referrers"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/mcp": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** admin-mcp: admin mcp */
+        post: operations["post_admin_v1_mcp"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4407,6 +4505,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/admin/v1/policies/validate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** policies: validate */
+        post: operations["post_admin_v1_policies_validate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/admin/v1/policies/{id}": {
         parameters: {
             query?: never;
@@ -4471,7 +4586,8 @@ export interface paths {
         get: operations["get_admin_v1_policies_id_versions"];
         put?: never;
         post?: never;
-        delete?: never;
+        /** policies: remove versions */
+        delete: operations["delete_admin_v1_policies_id_versions"];
         options?: never;
         head?: never;
         patch?: never;
@@ -5876,6 +5992,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/admin/v1/system/latest-release": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** system: latest release */
+        get: operations["get_admin_v1_system_latest_release"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/admin/v1/system/secret-backends": {
         parameters: {
             query?: never;
@@ -6941,6 +7074,7 @@ export interface components {
             card: Record<string, never>;
             card_version?: string | null;
             credential_id?: string | null;
+            definition?: components["schemas"]["AgentDefinitionBody"] | null;
             enabled?: boolean;
             execution_mode?: string | null;
             guardrails?: string[];
@@ -6954,6 +7088,27 @@ export interface components {
             static_headers?: {
                 [key: string]: string;
             };
+        };
+        /**
+         * @description The stored definition of a `model_group` agent (§8.23.7.1): the model group by name or id (exactly
+         *     one), the system prompt and the MCP servers. An owner team or user narrows who reaches it; the
+         *     owner user must be the caller itself, and neither changes on an update.
+         */
+        AgentDefinitionBody: {
+            mcp_tools?: components["schemas"]["AgentMcpToolBody"][];
+            model_group?: string | null;
+            model_group_id?: string | null;
+            owner_team_id?: string | null;
+            owner_user_id?: string | null;
+            system_prompt?: string | null;
+        };
+        /** @description A stored definition as shown (§8.23.7.1): the model group by the id it is pinned to. */
+        AgentDefinitionView: {
+            mcp_tools: components["schemas"]["AgentMcpToolBody"][];
+            model_group_id?: string | null;
+            owner_team_id?: string | null;
+            owner_user_id?: string | null;
+            system_prompt?: string | null;
         };
         /** @description The agent card that discovery fetched. */
         AgentDiscoverReply: {
@@ -7009,6 +7164,15 @@ export interface components {
             };
             url?: string | null;
         };
+        /**
+         * @description One MCP server a definition offers, by id; `allowed_tools` absent offers every tool the caller
+         *     may reach on it.
+         */
+        AgentMcpToolBody: {
+            allowed_tools?: string[] | null;
+            auto_execute?: boolean;
+            server_id: string;
+        };
         /** @description An agent of the registry; `static_headers` values are masked. */
         AgentView: {
             backend_kind: string;
@@ -7017,6 +7181,7 @@ export interface components {
             card: Record<string, never>;
             card_version: string;
             created_at: string;
+            definition?: components["schemas"]["AgentDefinitionView"] | null;
             enabled: boolean;
             execution_mode: string;
             guardrails: string[];
@@ -7892,6 +8057,30 @@ export interface components {
             data: components["schemas"]["ExportRunView"][];
             next_cursor: string | null;
         };
+        ExternalLogFailureView: {
+            /** @description `org_required`, `org_unknown`, `team_unknown` or `payload_too_large`. */
+            error: string;
+            /** Format: int64 */
+            index: number;
+        };
+        ExternalLogRecordBody: {
+            error?: string | null;
+            /** @description A `StandardLoggingPayload`; only its allowlisted fields reach the event. */
+            standard_logging_payload: Record<string, never>;
+            /** @description `success` or `failure`. */
+            status: string;
+        };
+        ExternalLogsBody: {
+            /** @description 1 to 1000 records. */
+            records: components["schemas"]["ExternalLogRecordBody"][];
+        };
+        ExternalLogsReply: {
+            /** Format: int64 */
+            failed: number;
+            failures: components["schemas"]["ExternalLogFailureView"][];
+            /** Format: int64 */
+            processed: number;
+        };
         FallbackChainsBody: {
             content_policy?: string[];
             context_window?: string[];
@@ -8403,6 +8592,30 @@ export interface components {
             membership_id: string;
             team_id: string;
         };
+        /** @description The body of a POST to an MCP endpoint: one JSON-RPC message or a batch. */
+        JsonRpcBody: components["schemas"]["JsonRpcEnvelope"] | components["schemas"]["JsonRpcEnvelope"][];
+        /**
+         * @description One JSON-RPC 2.0 message of the MCP protocol: a request or notification (`method`, `params`) or
+         *     a response (`result` or `error`). The protocol service (rmcp) reads and writes the messages;
+         *     `params` and `result` are the members the MCP specification defines for each method.
+         */
+        JsonRpcEnvelope: {
+            error?: components["schemas"]["JsonRpcError"] | null;
+            id?: components["schemas"]["JsonRpcId"] | null;
+            jsonrpc: string;
+            method?: string | null;
+            params?: Record<string, never> | null;
+            result?: Record<string, never> | null;
+        };
+        /** @description A JSON-RPC 2.0 error object. */
+        JsonRpcError: {
+            /** Format: int64 */
+            code: number;
+            data?: Record<string, never> | null;
+            message: string;
+        };
+        /** @description The id of a JSON-RPC request: a string or an integer. */
+        JsonRpcId: string | number;
         JwtKeyMappingView: {
             claim_name: string;
             claim_value: string;
@@ -8489,6 +8702,19 @@ export interface components {
         KindBody: {
             /** @description The kind of document the version must be: `price_catalog` or `beta_headers`. */
             doc_kind: string;
+        };
+        LatestReleaseReply: {
+            release?: components["schemas"]["LatestReleaseView"] | null;
+        };
+        LatestReleaseView: {
+            /** Format: int64 */
+            bug_fixes: number;
+            /** Format: int64 */
+            new_features: number;
+            /** Format: int64 */
+            other_updates: number;
+            release_url: string;
+            version: string;
         };
         /** @description Each feature id and whether the license grants it. */
         LicenseEntitlementsReply: {
@@ -9638,6 +9864,16 @@ export interface components {
         PolicyBindingReply: {
             policies: string[];
         };
+        /** @description One policy of a validation: a create body without its owner. */
+        PolicyCandidateBody: {
+            condition?: Record<string, never> | null;
+            description?: string | null;
+            guardrails_add?: string[];
+            guardrails_remove?: string[];
+            inherit?: string | null;
+            name: string;
+            pipeline?: Record<string, never> | null;
+        };
         PolicyComparisonReply: {
             a: components["schemas"]["PolicyView"];
             b: components["schemas"]["PolicyView"];
@@ -9666,6 +9902,16 @@ export interface components {
             teams: number;
             /** Format: int64 */
             users: number;
+        };
+        /**
+         * @description One blocking finding of a validation about the policy `policy`: the `code`, `message` and
+         *     `details` a create would refuse with, or a finding only a validation makes.
+         */
+        PolicyFindingView: {
+            code: string;
+            details: Record<string, never>;
+            message: string;
+            policy: string;
         };
         PolicyOverviewReply: {
             /** Format: int64 */
@@ -9761,6 +10007,22 @@ export interface components {
             parameters: Record<string, never>[];
             title: string;
         };
+        /** @description The body of a validation: the owner of every policy and the policies, each named once. */
+        PolicyValidateBody: {
+            owner_org_id?: string | null;
+            policies: components["schemas"]["PolicyCandidateBody"][];
+        };
+        /** @description `valid` when `errors` is empty; every finding of every policy. */
+        PolicyValidationReply: {
+            errors: components["schemas"]["PolicyFindingView"][];
+            valid: boolean;
+            warnings: components["schemas"]["PolicyWarningView"][];
+        };
+        /** @description How many versions an all-versions delete removed. */
+        PolicyVersionsDeletedReply: {
+            /** Format: int32 */
+            deleted: number;
+        };
         /**
          * @description One version of a policy as listed and shown; `status` is `draft`, `published` or
          *     `production`. The condition and the pipeline are the policy's own JSON documents.
@@ -9787,6 +10049,11 @@ export interface components {
         PolicyViewPage: {
             items: components["schemas"]["PolicyView"][];
             next_cursor: string | null;
+        };
+        /** @description One non-blocking finding of a validation about the policy `policy`. */
+        PolicyWarningView: {
+            message: string;
+            policy: string;
         };
         PollBody: {
             flow_handle: string;
@@ -12778,6 +13045,59 @@ export interface operations {
             };
         };
     };
+    analytics_deployments: {
+        parameters: {
+            query: {
+                /** @description first UTC day */
+                from: string;
+                /** @description last UTC day, included */
+                to: string;
+                model_group_id: string;
+                key_id?: string;
+                end_user_id?: string;
+                /** @description count the requests that took this long or longer, 1 to 3600000; the window is then at most 31 days */
+                slow_ms?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": Record<string, never>;
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     analytics_errors: {
         parameters: {
             query: {
@@ -12905,6 +13225,70 @@ export interface operations {
                 };
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    analytics_keys: {
+        parameters: {
+            query: {
+                /** @description first UTC day */
+                from: string;
+                /** @description last UTC day, included */
+                to: string;
+                org_id?: string;
+                team_id?: string;
+                /** @description the keys this user owns */
+                user_id?: string;
+                /** @description the keys that served this end user, by its spend only */
+                end_user_id?: string;
+                /** @description the keys whose calls were billed to this agent, by that spend only */
+                agent_id?: string;
+                /** @description only the spend on this model group */
+                model_group_id?: string;
+                /** @description part of the key name or prefix, at most 64 characters */
+                search?: string;
+                /** @description 1 to 200, default 50 */
+                limit?: number;
+                /** @description at most 10000 */
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": Record<string, never>;
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -13098,6 +13482,62 @@ export interface operations {
             };
         };
     };
+    analytics_requesters: {
+        parameters: {
+            query: {
+                /** @description first UTC day */
+                from: string;
+                /** @description last UTC day, included */
+                to: string;
+                /** @description user or end_user */
+                kind: string;
+                /** @description part of the user's email or the end user's external id, at most 64 characters */
+                search?: string;
+                /** @description 1 to 200, default 50 */
+                limit?: number;
+                /** @description at most 10000 */
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": Record<string, never>;
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     analytics_requests: {
         parameters: {
             query: {
@@ -13273,6 +13713,60 @@ export interface operations {
                 };
             };
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    analytics_users: {
+        parameters: {
+            query: {
+                /** @description first UTC day */
+                from: string;
+                /** @description last UTC day, included */
+                to: string;
+                org_id?: string;
+                team_id?: string;
+                /** @description 1 to 200, default 50 */
+                limit?: number;
+                /** @description at most 10000 */
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": Record<string, never>;
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -15809,6 +16303,39 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    post_admin_v1_external_logs: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ExternalLogsBody"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExternalLogsReply"];
+                };
             };
             /** @description Error */
             default: {
@@ -18867,6 +19394,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TemplateReferrersView"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    post_admin_v1_mcp: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["JsonRpcBody"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JsonRpcBody"];
                 };
             };
             /** @description Error */
@@ -23714,6 +24274,39 @@ export interface operations {
             };
         };
     };
+    post_admin_v1_policies_validate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PolicyValidateBody"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PolicyValidationReply"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     get_admin_v1_policies_id: {
         parameters: {
             query?: never;
@@ -23899,6 +24492,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PolicyViewPage"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    delete_admin_v1_policies_id_versions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PolicyVersionsDeletedReply"];
                 };
             };
             /** @description Error */
@@ -28151,6 +28775,35 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["KekRotationView"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_admin_v1_system_latest_release: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LatestReleaseReply"];
                 };
             };
             /** @description Error */

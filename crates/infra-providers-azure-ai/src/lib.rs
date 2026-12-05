@@ -16,6 +16,7 @@ use http::header::AUTHORIZATION;
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::decisions::ir::IrResponse;
+use litellm_domain::passthrough::provider::valid_azure_deployment;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::usage::Usage;
 use litellm_infra_cloud_auth::CloudAuthError;
@@ -28,9 +29,10 @@ use litellm_ports::decisions::{DecisionsCall, DecisionsCaps, DecisionsProvider};
 use litellm_ports::provider::{
     BetaPlacements, Call, CallResult, Capabilities, ChatProvider, CostBoundProvider,
     CountTokensProvider, DeploymentView, EmbeddingsProvider, FamilyPorts, FrozenRequest,
-    ImageStreamEvent, ImagesProvider, MessagesProvider, OcrProvider, Protocol, ProtocolSet,
-    Provider, ProviderId, ProviderPorts, RerankProvider, ResolvedCredentials, ResponsesProvider,
-    UnaryResult, Upload, UpstreamError, upstream_model_of,
+    ImageStreamEvent, ImagesProvider, MessagesProvider, ModelListingProvider, OcrProvider,
+    Protocol, ProtocolSet, Provider, ProviderId, ProviderPorts, RerankProvider,
+    ResolvedCredentials, ResponsesProvider, UnaryResult, Upload, UpstreamError,
+    VectorStoresProvider, upstream_model_of,
 };
 use litellm_protocol::{chat, embeddings, images, messages, ocr, rerank, responses};
 use litellm_util::secret::SecretValue;
@@ -38,6 +40,8 @@ use url::Url;
 
 pub mod agents;
 mod doc_intelligence;
+mod listing;
+pub mod vector_stores;
 
 pub const PROVIDER_ID: &str = "azure_ai";
 pub const DEFAULT_API_VERSION: &str = "2024-05-01-preview";
@@ -262,13 +266,6 @@ pub fn claude_base(d: &DeploymentView<'_>) -> Url {
     url
 }
 
-fn valid_deployment_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-}
-
 /// The resource root without the `/models` or `/anthropic` route and without a query.
 pub fn resource_base(d: &DeploymentView<'_>) -> Url {
     let mut url = d.base_url.clone();
@@ -323,7 +320,7 @@ pub fn responses_base(d: &DeploymentView<'_>) -> Url {
 /// The base URL of gpt-image calls: below the deployment, `{resource}/openai/deployments/{model}`.
 pub fn images_base(d: &DeploymentView<'_>) -> Result<Url, UpstreamError> {
     let model = upstream_model_of(d.row, d.captured_model);
-    if !valid_deployment_name(&model) {
+    if !valid_azure_deployment(&model) {
         tracing::error!(deployment = %d.row.id, "azure_ai_deployment_name_invalid");
         return Err(refused(UpstreamErrorClass::Server));
     }
@@ -399,6 +396,8 @@ pub struct AzureAiAdapter {
     claude: CompatAdapter,
     services: Arc<CompatAdapter>,
     doc_intelligence: doc_intelligence::DocIntelligence,
+    listing: litellm_infra_providers_core::send::Sender,
+    search: vector_stores::AzureSearch,
     host: OnceLock<Arc<AzureAuth>>,
 }
 
@@ -415,6 +414,8 @@ impl AzureAiAdapter {
             claude: build_builtin(CLAUDE_SPEC, &[], deps, &NO_QUIRKS)?,
             services: Arc::new(build_builtin(SERVICES_SPEC, &[], deps, &NO_QUIRKS)?),
             doc_intelligence: doc_intelligence::DocIntelligence::new(deps),
+            listing: listing::sender(deps),
+            search: vector_stores::AzureSearch::new(deps),
             host: OnceLock::new(),
         })
     }
@@ -462,12 +463,13 @@ impl AzureAiAdapter {
             completions: None,
             embeddings: Some(Arc::clone(&adapter) as Arc<dyn EmbeddingsProvider>),
             count_tokens: Some(Arc::clone(&adapter) as Arc<dyn CountTokensProvider>),
-            models: None,
+            models: Some(Arc::clone(&adapter) as Arc<dyn ModelListingProvider>),
             families: FamilyPorts {
                 images: Some(Arc::clone(&adapter) as Arc<dyn ImagesProvider>),
                 rerank: Some(Arc::clone(&adapter) as Arc<dyn RerankProvider>),
                 ocr: Some(Arc::clone(&adapter) as Arc<dyn OcrProvider>),
                 decisions: Some(Arc::clone(&adapter) as Arc<dyn DecisionsProvider>),
+                vector_stores: Some(Arc::clone(&adapter) as Arc<dyn VectorStoresProvider>),
                 ..FamilyPorts::default()
             },
             bound: adapter,

@@ -25,7 +25,8 @@ const UPSTREAM_DELAY: Duration = Duration::from_millis(1500);
 const LATEST_WINDOW_START: u64 = 15;
 const CLUSTER_URLS: &str = "LITELLM_TEST_REDIS_CLUSTER_URLS";
 const FAILOVER_CMD: &str = "LITELLM_TEST_REDIS_FAILOVER_CMD";
-/// Plan OD-5 proposal: ready again within 30 s (not frozen by the design).
+/// Ready again within 30 s after total Redis loss, frozen by design 13.1
+/// (ruling 64: PG 120 s, Redis 30 s).
 const PROPOSED_RTO: Duration = Duration::from_secs(30);
 const AFTER_HOOK: Duration = Duration::from_secs(60);
 

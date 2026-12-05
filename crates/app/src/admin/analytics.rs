@@ -6,16 +6,58 @@ use jiff::ToSpan;
 use litellm_domain::admin::{VisibleScope, visible_scope};
 use litellm_domain::authz::AdminResource;
 use litellm_ports::request_log::{
-    CacheRate, ClientActivity, ClientUser, DailyCacheTokens, DailyCount, DayWindow, ErrorReport,
-    GuardrailStat, Insight, LeakyKey, RequestLogError, TagActivity, ToolStat,
+    CacheRate, ClientActivity, ClientUser, DailyCacheTokens, DailyCount, DayWindow,
+    DeploymentReport, ErrorReport, GuardrailStat, Insight, KeySpend, LeakyKey, Ranked,
+    RequestLogError, Requester, TagActivity, ToolStat, UserSpend,
 };
 
 use super::Actor;
 use super::failure::{AdminFailure, FieldError};
-pub use litellm_ports::request_log::{AnalyticsQuery, RequestGrouping};
+pub use litellm_ports::request_log::{
+    AnalyticsQuery, DeploymentQuery, KeyBreakdown, KeyOwner, Paging, RequestGrouping,
+    RequesterKind, UserOwner,
+};
 
 pub const MAX_WINDOW_DAYS: i32 = 366;
 pub const MAX_LEAKY_WINDOW_DAYS: i32 = 31;
+/// The rows one page of a ranked report may hold; a larger `limit` is refused, not cut.
+pub const MAX_PAGE_LIMIT: u32 = 200;
+pub const DEFAULT_PAGE_LIMIT: u32 = 50;
+/// The deepest a ranked report may be paged; a larger `offset` is refused.
+pub const MAX_PAGE_OFFSET: u32 = 10_000;
+/// The longest `search` text of a ranked report.
+pub const MAX_SEARCH_CHARS: usize = 64;
+/// The largest slow-request threshold of the deployment report (one hour).
+pub const MAX_SLOW_MS: u32 = 3_600_000;
+
+/// A page of a ranked report from the caller's `limit` and `offset`: either beyond its cap is
+/// refused.
+pub fn paging(limit: Option<u32>, offset: Option<u32>) -> Result<Paging, AdminFailure> {
+    let limit = limit.unwrap_or(DEFAULT_PAGE_LIMIT);
+    if !(1..=MAX_PAGE_LIMIT).contains(&limit) {
+        return Err(invalid("limit", "must be between 1 and 200"));
+    }
+    let offset = offset.unwrap_or(0);
+    if offset > MAX_PAGE_OFFSET {
+        return Err(invalid("offset", "must be at most 10000"));
+    }
+    Ok(Paging { limit, offset })
+}
+
+/// A `search` text: trimmed, not empty and at most [`MAX_SEARCH_CHARS`] characters.
+pub fn search_text(search: Option<String>) -> Result<Option<String>, AdminFailure> {
+    let Some(text) = search else {
+        return Ok(None);
+    };
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(invalid("search", "must not be empty"));
+    }
+    if text.chars().count() > MAX_SEARCH_CHARS {
+        return Err(invalid("search", "must be at most 64 characters"));
+    }
+    Ok(Some(text.to_owned()))
+}
 
 /// The first and last day of a window, both included.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,6 +235,72 @@ impl<A: AnalyticsQuery> AnalyticsAdmin<A> {
         let scope = Self::scope(actor)?;
         self.query
             .prompt_caching(&scope, window(d, MAX_LEAKY_WINDOW_DAYS)?)
+            .await
+            .map_err(fail)
+    }
+
+    /// The visible keys of an owner ranked by their spend in the window; the money is the
+    /// ledger's `key` rollups, or for an end user or an agent its `spend_events`.
+    pub async fn key_spend(
+        &self,
+        actor: &Actor,
+        d: Days,
+        q: KeyBreakdown,
+    ) -> Result<Ranked<KeySpend>, AdminFailure> {
+        let scope = Self::scope(actor)?;
+        self.query
+            .key_spend(&scope, window(d, MAX_WINDOW_DAYS)?, &q)
+            .await
+            .map_err(fail)
+    }
+
+    /// The users of the visible memberships ranked by their spend in the window.
+    pub async fn user_spend(
+        &self,
+        actor: &Actor,
+        d: Days,
+        owner: UserOwner,
+        page: Paging,
+    ) -> Result<Ranked<UserSpend>, AdminFailure> {
+        let scope = Self::scope(actor)?;
+        self.query
+            .user_spend(&scope, window(d, MAX_WINDOW_DAYS)?, owner, page)
+            .await
+            .map_err(fail)
+    }
+
+    /// The users or end users that made visible requests in the window.
+    pub async fn requesters(
+        &self,
+        actor: &Actor,
+        d: Days,
+        kind: RequesterKind,
+        search: Option<&str>,
+        page: Paging,
+    ) -> Result<Ranked<Requester>, AdminFailure> {
+        let scope = Self::scope(actor)?;
+        self.query
+            .requesters(&scope, window(d, MAX_WINDOW_DAYS)?, kind, search, page)
+            .await
+            .map_err(fail)
+    }
+
+    /// The deployments of one model group per day. The slow-request count reads the detail rows,
+    /// so a query that asks for it has the 31-day window of the detail reports.
+    pub async fn deployments(
+        &self,
+        actor: &Actor,
+        d: Days,
+        q: DeploymentQuery,
+    ) -> Result<DeploymentReport, AdminFailure> {
+        let scope = Self::scope(actor)?;
+        let max_days = match q.slow_ms {
+            None => MAX_WINDOW_DAYS,
+            Some(ms) if (1..=MAX_SLOW_MS).contains(&ms) => MAX_LEAKY_WINDOW_DAYS,
+            Some(_) => return Err(invalid("slow_ms", "must be between 1 and 3600000")),
+        };
+        self.query
+            .deployments(&scope, window(d, max_days)?, q)
             .await
             .map_err(fail)
     }

@@ -14,13 +14,19 @@ mod files;
 mod fine_tuning;
 pub mod gcs;
 pub mod gemini;
+mod gemini_agents;
 mod gemini_batches;
 mod gemini_files;
+pub mod gemini_transcription;
+pub mod gemini_vector_stores;
 mod images;
+pub mod interactions;
+pub mod listing;
 mod live;
 mod native;
 pub mod rerank;
 pub mod vertex;
+pub mod vertex_vector_stores;
 mod video;
 
 pub use native::{GoogleAdapter, GoogleNativeDeps};
@@ -61,7 +67,7 @@ use url::Url;
 
 pub(crate) const JSON: &str = "application/json";
 pub(crate) const EVENT_STREAM: &str = "text/event-stream";
-const REASONING: &str = "reasoning";
+pub(crate) const REASONING: &str = "reasoning";
 const REASONING_OFF: &str = "none";
 /// Largest non-streaming response body read.
 pub const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
@@ -611,7 +617,7 @@ pub(crate) fn media_bound(
         MediaBody::Rerank(request) if rerank::serves(&model) => {
             rerank::usage(rerank::billed_queries(request))
         }
-        MediaBody::ImageGeneration(_) if images::serves(&model) => {
+        MediaBody::ImageGeneration(_) | MediaBody::ImageEdit(_) if images::serves(&model) => {
             let inputs = bound_inputs(body);
             let unit = image_service_unit(prices, &inputs)?;
             let mut usage = Usage {
@@ -622,6 +628,9 @@ pub(crate) fn media_bound(
                 .service
                 .insert(unit, unit_upper_bound(BoundUnit::ImageCount, &inputs)?);
             usage
+        }
+        MediaBody::Speech(request) if audio::serves_gemini_speech(&model) => {
+            audio::gemini_speech_bound(request)
         }
         MediaBody::Speech(_) if audio::serves_speech(&model) => {
             audio_bound(ServiceUnit::TtsCharacters, BoundUnit::TtsCharacters, body)?

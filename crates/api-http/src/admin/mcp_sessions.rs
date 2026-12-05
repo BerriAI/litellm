@@ -52,6 +52,7 @@ impl From<SessionAdminError> for AdminError {
                 "ambiguous_selector",
                 "the selector names more than one session; nothing was ended",
             ),
+            SessionAdminError::LimitOutOfRange => AdminError::bad_request(&error.to_string()),
             SessionAdminError::Unavailable => AdminError::unavailable(),
         }
     }

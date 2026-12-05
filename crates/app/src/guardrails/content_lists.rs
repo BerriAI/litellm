@@ -183,7 +183,7 @@ impl<S: ContentFilterListRepo> ContentFilterLists<S> {
         after: Option<ContentFilterListId>,
         limit: Option<u32>,
     ) -> Result<Page<ContentFilterListRow, ContentFilterListId>, GuardrailAdminError> {
-        let limit = page_limit(limit);
+        let limit = page_limit(limit)?;
         let rows = self
             .store
             .page(&visibility(actor), after, limit)

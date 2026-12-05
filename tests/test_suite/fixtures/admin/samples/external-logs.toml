@@ -1,0 +1,11 @@
+# External log replay (design §8.19.5, ruling 53): the platform administrator replays one record of
+# the fixture organization. It becomes one `external_log` event; the request writes one audit row
+# (`external_logs.ingest`) whatever the number of records.
+
+[[step]]
+method = "POST"
+path = "/admin/v1/external-logs"
+caller = "platform"
+body = { records = [{ status = "success", standard_logging_payload = { id = "chatcmpl-sample", model = "closure-model", total_tokens = 3, metadata = { user_api_key_org_id = "${org}" } } }] }
+status = 200
+audit_rows = 1

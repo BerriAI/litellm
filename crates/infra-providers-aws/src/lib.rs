@@ -26,6 +26,7 @@ mod files;
 mod images;
 mod invoke;
 mod knowledge_base;
+mod listing;
 mod nova_sonic;
 mod polly;
 mod rerank;
@@ -55,9 +56,10 @@ use litellm_ports::provider::Outcome;
 use litellm_ports::provider::{
     AudioProvider, BatchesProvider, BetaPlacements, Call, CallResult, Capabilities, ChatProvider,
     CountTokensProvider, DeploymentView, FamilyPorts, FilesProvider, ImagesProvider,
-    MessagesProvider, NoBetaPlacements, ParamMatrix, PriceLookup, Protocol, ProtocolSet, Provider,
-    ProviderId, ProviderPorts, RerankProvider, ResolvedCredentials, ResponsesProvider, UnaryResult,
-    Upload, UpstreamError, VectorStoresProvider, signature_family, upstream_model_of,
+    MessagesProvider, ModelListingProvider, NoBetaPlacements, ParamMatrix, PriceLookup, Protocol,
+    ProtocolSet, Provider, ProviderId, ProviderPorts, RerankProvider, ResolvedCredentials,
+    ResponsesProvider, UnaryResult, Upload, UpstreamError, VectorStoresProvider, signature_family,
+    upstream_model_of,
 };
 use litellm_ports::session::RealtimeProvider;
 use litellm_protocol::{audio, chat, messages};
@@ -170,7 +172,7 @@ impl BedrockAdapter {
             completions: None,
             embeddings: None,
             count_tokens: Some(Arc::clone(&adapter) as Arc<dyn CountTokensProvider>),
-            models: None,
+            models: Some(Arc::clone(&adapter) as Arc<dyn ModelListingProvider>),
             families: FamilyPorts {
                 images: Some(Arc::clone(&adapter) as Arc<dyn ImagesProvider>),
                 files: Some(Arc::clone(&adapter) as Arc<dyn FilesProvider>),

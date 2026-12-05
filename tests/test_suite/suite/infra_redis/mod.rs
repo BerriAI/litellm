@@ -12,7 +12,6 @@ pub(crate) mod limiter;
 mod limiter_diff;
 mod limiter_equivalence;
 pub(crate) mod mcp;
-mod p5_oauth_tokens;
 mod sandbox_cache;
 mod session_summary;
 mod sessions;

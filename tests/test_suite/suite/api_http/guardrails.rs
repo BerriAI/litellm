@@ -1105,3 +1105,25 @@ async fn delete_removes_the_guardrail_only_for_its_owner_and_audits_and_publishe
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_guardrail_list_limit_of_zero_or_above_the_cap_is_refused_not_clamped() {
+    bounded(async {
+        let site = Site::open("guardrails_api_limit_cap").await;
+        for limit in ["0", "201", "100000"] {
+            let (status, body) = site
+                .get(PLATFORM, &format!("/admin/v1/guardrails?limit={limit}"))
+                .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "limit={limit}");
+            assert_eq!(body["error"]["field"], "limit", "limit={limit}");
+        }
+        let (status, _) = site.get(PLATFORM, "/admin/v1/guardrails?limit=200").await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the cap itself is a valid page size"
+        );
+        site.close().await;
+    })
+    .await;
+}

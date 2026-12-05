@@ -35,6 +35,7 @@ pub(crate) struct Hit {
     pub(crate) uri: String,
     pub(crate) private_token: Option<String>,
     pub(crate) authorization: Option<String>,
+    pub(crate) api_key: Option<String>,
 }
 
 pub(crate) struct Peer {
@@ -66,6 +67,7 @@ async fn serve(State(state): State<PeerState>, request: Request) -> Response {
             uri: request.uri().to_string(),
             private_token: text("private-token"),
             authorization: text("authorization"),
+            api_key: text("x-api-key"),
         });
     let mode = state
         .mode

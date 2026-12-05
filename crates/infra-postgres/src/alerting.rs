@@ -11,7 +11,8 @@ use litellm_domain::alerting::{
     AlertPattern, AlertRoute, AlertType, BudgetScope, Level, RouteScope, Silence,
 };
 use litellm_domain::ids::{
-    ChannelId, CredentialId, DeploymentId, IntegrationId, OperationId, OrgId, RequestId, TeamId,
+    ApiKeyId, ChannelId, CredentialId, DeploymentId, IntegrationId, OperationId, OrgId, RequestId,
+    TeamId,
 };
 use litellm_ports::alerting::{
     AlertAdminExtraRepo, AlertAdminRepo, AlertDelivery, AlertRepo, AlertStateRow, ChannelKind,
@@ -286,6 +287,19 @@ impl RecipientRepo for PgAlerts {
                 limit
             )
             .fetch_all(&self.pool)
+            .await
+            .map_err(repo_db)
+        })
+    }
+
+    fn key_owner(&self, key: ApiKeyId) -> Boxed<'_, Result<Option<String>, RepoError>> {
+        Box::pin(async move {
+            sqlx::query_scalar!(
+                "SELECT u.email FROM api_keys k JOIN users u ON u.id = k.owner_user_id
+                  WHERE k.id = $1 AND u.status = 'active'",
+                to_uuid(key.ulid())
+            )
+            .fetch_optional(&self.pool)
             .await
             .map_err(repo_db)
         })

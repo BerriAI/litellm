@@ -15,7 +15,7 @@ use litellm_app::mcp::credentials::{
 };
 use litellm_app::mcp::server_credentials::{
     CredentialServerSecrets, SecretFailure, ServerCredentialResolver, ServerSecret, ServerSecrets,
-    published_signing_keys,
+    published_signing_keys, server_signing_keys, signing_server,
 };
 use litellm_app::secrets::{CredentialService, PlaintextCache};
 use litellm_domain::authz::AuthMethod;
@@ -2134,4 +2134,120 @@ async fn a_jwt_signer_with_next_and_retired_keys_signs_with_its_current_key_only
         }]
     );
     assert!(rig.secrets.credentials_asked().is_empty());
+}
+
+#[tokio::test]
+async fn an_organization_signer_has_its_own_key_set_with_its_current_next_and_open_retired_keys() {
+    let secrets = Secrets::default();
+    let organization = server(Some(OrgId::new(Ulid::new())), jwt_signer_auth());
+    secrets.give(&organization, Ok(pem_key(&rsa_pem(), Some("org-current"))));
+    let (next, retired) = (
+        CredentialId::new(Ulid::new()),
+        CredentialId::new(Ulid::new()),
+    );
+    secrets.give_credential(next, Ok(pem_key(&rsa_pem(), Some("org-next"))));
+    secrets.give_credential(retired, Ok(pem_key(&rsa_pem(), Some("org-retired"))));
+    let platform = server(None, jwt_signer_auth());
+    let servers = [platform, organization.clone()];
+
+    let found = signing_server(&servers, organization.id).expect("an active organization signer");
+    assert_eq!(found.id, organization.id);
+    let rows = [
+        rotated(&organization, next, SigningKeyState::Next),
+        rotated(&organization, retired, SigningKeyState::Retired),
+    ];
+    let keys = server_signing_keys(&secrets, found, &rows).await;
+    assert_eq!(kids(&keys), ["org-current", "org-next", "org-retired"]);
+    for key in &keys {
+        assert_eq!(key["kty"], "RSA");
+        assert_eq!(key["alg"], "RS256");
+        assert_eq!(key["use"], "sig");
+        for private in ["d", "p", "q", "dp", "dq", "qi"] {
+            assert!(key.get(private).is_none(), "{private} is private material");
+        }
+    }
+    // The shared set still leaves the organization's keys out.
+    let shared = published_signing_keys(&secrets, &[organization], &rows).await;
+    assert!(shared.is_empty(), "{shared:?}");
+}
+
+#[test]
+fn only_an_active_jwt_signer_server_has_a_key_set_of_its_own() {
+    let org = Some(OrgId::new(Ulid::new()));
+    let platform_signer = server(None, jwt_signer_auth());
+    let org_signer = server(org, jwt_signer_auth());
+    let static_server = server(None, static_key());
+    let org_static = server(org, static_key());
+    let mut servers = vec![
+        platform_signer.clone(),
+        org_signer.clone(),
+        static_server.clone(),
+        org_static.clone(),
+    ];
+    let mut inactive = Vec::new();
+    for status in [
+        ApprovalStatus::PendingReview,
+        ApprovalStatus::Rejected,
+        ApprovalStatus::Disabled,
+    ] {
+        for owner in [None, org] {
+            let mut row = server(owner, jwt_signer_auth());
+            row.def.approval_status = status;
+            inactive.push(row.id);
+            servers.push(row);
+        }
+    }
+    assert!(signing_server(&servers, platform_signer.id).is_some());
+    assert!(signing_server(&servers, org_signer.id).is_some());
+    let unknown = McpServerId::new(Ulid::new());
+    for refused in [static_server.id, org_static.id, unknown]
+        .into_iter()
+        .chain(inactive)
+    {
+        assert!(
+            signing_server(&servers, refused).is_none(),
+            "{refused} is not an active jwt_signer server"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_server_key_set_holds_only_that_servers_keys_and_never_opens_anothers() {
+    let secrets = Secrets::default();
+    let own = server(Some(OrgId::new(Ulid::new())), jwt_signer_auth());
+    let other = server(Some(OrgId::new(Ulid::new())), jwt_signer_auth());
+    secrets.give(&own, Ok(pem_key(&rsa_pem(), Some("own-current"))));
+    secrets.give(&other, Ok(pem_key(&rsa_pem(), Some("other-current"))));
+    let (own_next, other_next) = (
+        CredentialId::new(Ulid::new()),
+        CredentialId::new(Ulid::new()),
+    );
+    secrets.give_credential(own_next, Ok(pem_key(&rsa_pem(), Some("own-next"))));
+    secrets.give_credential(other_next, Ok(pem_key(&rsa_pem(), Some("other-next"))));
+    let rows = [
+        rotated(&other, other_next, SigningKeyState::Next),
+        rotated(&own, own_next, SigningKeyState::Next),
+    ];
+    let keys = server_signing_keys(&secrets, &own, &rows).await;
+    assert_eq!(kids(&keys), ["own-current", "own-next"]);
+    assert_eq!(secrets.credentials_asked(), [own_next]);
+}
+
+#[tokio::test]
+async fn an_unreadable_current_key_leaves_the_server_set_with_its_other_keys_and_is_logged() {
+    let (logs, _guard) = capture_logs();
+    let secrets = Secrets::default();
+    let row = server(Some(OrgId::new(Ulid::new())), jwt_signer_auth());
+    secrets.give(&row, Err(SecretFailure::Unavailable));
+    let next = CredentialId::new(Ulid::new());
+    secrets.give_credential(next, Ok(pem_key(&rsa_pem(), Some("next"))));
+    let keys = server_signing_keys(
+        &secrets,
+        &row,
+        &[rotated(&row, next, SigningKeyState::Next)],
+    )
+    .await;
+    assert_eq!(kids(&keys), ["next"]);
+    let text = logs.text();
+    assert!(text.contains("mcp_jwt_signer_key_unpublishable"), "{text}");
 }

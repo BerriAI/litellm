@@ -8,303 +8,637 @@
 # rows 52 to 54 of section 2.6 and the 8 Ollama cases of the G15 row (section 2.5). Total 60. The plan said 51,
 # which is the register's own row count of section 0 (rows 1 to 51, with two of them no longer skipping).
 # Row 37 (g3_k6_smoke, G14) is kept: it fails in release mode when k6 is absent.
+#
+# Every debt names an owner (who provides the environment and runs the case; ruling 57 makes the user the
+# sole owner) and a reason (the missing environment). Added 2026-12-05 from the final audit: the written
+# P5, P7 and P8 live cases that skip without their environment (register section "Live debts added
+# 2026-12-05", groups G20 to G26). Total 86, plus the 3 P4 Task 28 SDK cases at the end (register section 25): 89. Live acceptance that has no written test id is not a debt
+# here: the 208 P5 provider-ledger live exceptions are replay cells of the replay gate (adr_010, plan P5
+# Task 45), and the unwritten P7 Docker and Kubernetes backend cases, the P9 agent bridges, harness and
+# Entra managed identity cases are listed in that register section until a case is written. The id of
+# `infra_redis::client::cluster_keys_with_same_tag_land_in_one_slot` gained its missing module.
 
 [[debt]]
 test = "infra_cloud_auth::aws::aws_default_chain_signs_sts_get_caller_identity"
 group = "G2"
+owner = "aidenpan"
+reason = "needs an AWS account: default credential chain, Secrets Manager, KMS or an RDS instance with IAM auth"
 waived_by = ""
 
 [[debt]]
 test = "infra_cloud_auth::azure::azure_client_secret_token_fetch"
 group = "G4"
+owner = "aidenpan"
+reason = "needs an Azure tenant, a client secret and a Key Vault"
 waived_by = ""
 
 [[debt]]
 test = "infra_cloud_auth::azure::token_errors_carry_no_urls"
 group = "G1"
+owner = "aidenpan"
+reason = "needs outbound network (LITELLM_TEST_NETWORK=1, node and npm for the SDK cases)"
 waived_by = ""
 
 [[debt]]
 test = "infra_cloud_auth::gcp::gcp_service_account_token_fetch"
 group = "G3"
+owner = "aidenpan"
+reason = "needs a GCP service account with Secret Manager and KMS"
 waived_by = ""
 
 [[debt]]
 test = "infra_cloud_auth::gcp::application_default_never_falls_back_to_the_gcloud_cli"
 group = "G1"
+owner = "aidenpan"
+reason = "needs outbound network (LITELLM_TEST_NETWORK=1, node and npm for the SDK cases)"
 waived_by = ""
 
 [[debt]]
 test = "infra_cloud_auth::rds::rds_iam_token_authenticates"
 group = "G2"
+owner = "aidenpan"
+reason = "needs an AWS account: default credential chain, Secrets Manager, KMS or an RDS instance with IAM auth"
 waived_by = ""
 
 [[debt]]
 test = "infra_http::client::public_https_request_succeeds"
 group = "G1"
+owner = "aidenpan"
+reason = "needs outbound network (LITELLM_TEST_NETWORK=1, node and npm for the SDK cases)"
 waived_by = ""
 
 [[debt]]
-test = "infra_redis::cluster_keys_with_same_tag_land_in_one_slot"
+test = "infra_redis::client::cluster_keys_with_same_tag_land_in_one_slot"
 group = "G7"
+owner = "aidenpan"
+reason = "needs a disposable Redis Cluster (LITELLM_TEST_REDIS_CLUSTER_URLS, failover command where used)"
 waived_by = ""
 
 [[debt]]
 test = "app::catalog_refresh::official_source_is_reachable_and_valid"
 group = "G1"
+owner = "aidenpan"
+reason = "needs outbound network (LITELLM_TEST_NETWORK=1, node and npm for the SDK cases)"
 waived_by = ""
 
 [[debt]]
 test = "infra_secrets::live_cloud::aws_sm_reads_configured_secret"
 group = "G2"
+owner = "aidenpan"
+reason = "needs an AWS account: default credential chain, Secrets Manager, KMS or an RDS instance with IAM auth"
 waived_by = ""
 
 [[debt]]
 test = "infra_secrets::live_cloud::aws_sm_json_key_extraction"
 group = "G2"
+owner = "aidenpan"
+reason = "needs an AWS account: default credential chain, Secrets Manager, KMS or an RDS instance with IAM auth"
 waived_by = ""
 
 [[debt]]
 test = "infra_secrets::live_cloud::aws_sm_missing_secret_is_not_found"
 group = "G2"
+owner = "aidenpan"
+reason = "needs an AWS account: default credential chain, Secrets Manager, KMS or an RDS instance with IAM auth"
 waived_by = ""
 
 [[debt]]
 test = "infra_secrets::live_cloud::aws_kms_decrypts"
 group = "G2"
+owner = "aidenpan"
+reason = "needs an AWS account: default credential chain, Secrets Manager, KMS or an RDS instance with IAM auth"
 waived_by = ""
 
 [[debt]]
 test = "infra_secrets::live_cloud::gcp_sm_reads_and_verifies_crc"
 group = "G3"
+owner = "aidenpan"
+reason = "needs a GCP service account with Secret Manager and KMS"
 waived_by = ""
 
 [[debt]]
 test = "infra_secrets::live_cloud::gcp_sm_missing_is_not_found"
 group = "G3"
+owner = "aidenpan"
+reason = "needs a GCP service account with Secret Manager and KMS"
 waived_by = ""
 
 [[debt]]
 test = "infra_secrets::live_cloud::gcp_kms_decrypts"
 group = "G3"
+owner = "aidenpan"
+reason = "needs a GCP service account with Secret Manager and KMS"
 waived_by = ""
 
 [[debt]]
 test = "infra_secrets::live_cloud::azure_kv_reads"
 group = "G4"
+owner = "aidenpan"
+reason = "needs an Azure tenant, a client secret and a Key Vault"
 waived_by = ""
 
 [[debt]]
 test = "infra_secrets::live_cloud::azure_kv_missing_is_not_found"
 group = "G4"
+owner = "aidenpan"
+reason = "needs an Azure tenant, a client secret and a Key Vault"
 waived_by = ""
 
 [[debt]]
 test = "infra_secrets::live_vault_cyberark::vault_token_auth_reads_kv2_field"
 group = "G5"
+owner = "aidenpan"
+reason = "needs a HashiCorp Vault (or OpenBao) development instance"
 waived_by = ""
 
 [[debt]]
 test = "infra_secrets::live_vault_cyberark::vault_approle_auth_reads_kv2_field"
 group = "G5"
+owner = "aidenpan"
+reason = "needs a HashiCorp Vault (or OpenBao) development instance"
 waived_by = ""
 
 [[debt]]
 test = "infra_secrets::live_vault_cyberark::vault_missing_path_is_not_found"
 group = "G5"
+owner = "aidenpan"
+reason = "needs a HashiCorp Vault (or OpenBao) development instance"
 waived_by = ""
 
 [[debt]]
 test = "infra_secrets::live_vault_cyberark::vault_missing_field_is_not_found"
 group = "G5"
+owner = "aidenpan"
+reason = "needs a HashiCorp Vault (or OpenBao) development instance"
 waived_by = ""
 
 [[debt]]
 test = "infra_secrets::live_vault_cyberark::cyberark_reads_variable"
 group = "G6"
+owner = "aidenpan"
+reason = "needs a CyberArk Conjur instance"
 waived_by = ""
 
 [[debt]]
 test = "infra_secrets::live_vault_cyberark::cyberark_missing_variable_is_not_found"
 group = "G6"
+owner = "aidenpan"
+reason = "needs a CyberArk Conjur instance"
 waived_by = ""
 
 [[debt]]
 test = "infra_secrets::live_vault_cyberark::cyberark_bad_api_key_is_denied"
 group = "G6"
+owner = "aidenpan"
+reason = "needs a CyberArk Conjur instance"
 waived_by = ""
 
 [[debt]]
 test = "app::billing::live::pg_failover_long_stream"
 group = "G8"
+owner = "aidenpan"
+reason = "needs a disposable PostgreSQL primary with a synchronous standby and a failover command"
 waived_by = ""
 
 [[debt]]
 test = "app::admission::live::redis_replica_switch_long_stream"
 group = "G7"
+owner = "aidenpan"
+reason = "needs a disposable Redis Cluster (LITELLM_TEST_REDIS_CLUSTER_URLS, failover command where used)"
 waived_by = ""
 
 [[debt]]
 test = "infra_cache::redis::cluster_keys_share_slot"
 group = "G7"
+owner = "aidenpan"
+reason = "needs a disposable Redis Cluster (LITELLM_TEST_REDIS_CLUSTER_URLS, failover command where used)"
 waived_by = ""
 
 [[debt]]
 test = "sdk::errors_openai_rate_limit_parsed"
 group = "G1"
+owner = "aidenpan"
+reason = "needs outbound network (LITELLM_TEST_NETWORK=1, node and npm for the SDK cases)"
 waived_by = ""
 
 [[debt]]
 test = "sdk::errors_openai_cost_unbounded_402"
 group = "G1"
+owner = "aidenpan"
+reason = "needs outbound network (LITELLM_TEST_NETWORK=1, node and npm for the SDK cases)"
 waived_by = ""
 
 [[debt]]
 test = "sdk::errors_openai_budget_exceeded_402"
 group = "G1"
+owner = "aidenpan"
+reason = "needs outbound network (LITELLM_TEST_NETWORK=1, node and npm for the SDK cases)"
 waived_by = ""
 
 [[debt]]
 test = "sdk::errors_openai_auth_401"
 group = "G1"
+owner = "aidenpan"
+reason = "needs outbound network (LITELLM_TEST_NETWORK=1, node and npm for the SDK cases)"
 waived_by = ""
 
 [[debt]]
 test = "sdk::errors_anthropic_rate_limit_parsed"
 group = "G1"
+owner = "aidenpan"
+reason = "needs outbound network (LITELLM_TEST_NETWORK=1, node and npm for the SDK cases)"
 waived_by = ""
 
 [[debt]]
 test = "sdk::errors_anthropic_billing_cost_unbounded_402"
 group = "G1"
+owner = "aidenpan"
+reason = "needs outbound network (LITELLM_TEST_NETWORK=1, node and npm for the SDK cases)"
 waived_by = ""
 
 [[debt]]
 test = "sdk::errors_anthropic_billing_budget_exceeded_402"
 group = "G1"
+owner = "aidenpan"
+reason = "needs outbound network (LITELLM_TEST_NETWORK=1, node and npm for the SDK cases)"
 waived_by = ""
 
 [[debt]]
 test = "sdk::errors_invalid_control_400_names_param"
 group = "G1"
+owner = "aidenpan"
+reason = "needs outbound network (LITELLM_TEST_NETWORK=1, node and npm for the SDK cases)"
 waived_by = ""
 
 [[debt]]
 test = "bench_g3::g3_k6_smoke"
 group = "G14"
+owner = "aidenpan"
+reason = "needs k6 and the adr_007 benchmark environment"
 waived_by = ""
 
 [[debt]]
 test = "harness::keycloak_realm_is_created_and_deleted"
 group = "G9"
+owner = "aidenpan"
+reason = "needs Keycloak 26 with JDK 21 and its master realm admin"
 waived_by = ""
 
 [[debt]]
 test = "harness::browser_completes_keycloak_password_login"
 group = "G9"
+owner = "aidenpan"
+reason = "needs Keycloak 26 with JDK 21 and its master realm admin"
 waived_by = ""
 
 [[debt]]
 test = "app::identity::sso::oidc_end_to_end_platform_jit_keycloak"
 group = "G9"
+owner = "aidenpan"
+reason = "needs Keycloak 26 with JDK 21 and its master realm admin"
 waived_by = ""
 
 [[debt]]
 test = "app::identity::sso::pkce_s256_is_always_sent_keycloak"
 group = "G9"
+owner = "aidenpan"
+reason = "needs Keycloak 26 with JDK 21 and its master realm admin"
 waived_by = ""
 
 [[debt]]
 test = "app::identity::sso::email_verified_false_is_untrusted_keycloak"
 group = "G9"
+owner = "aidenpan"
+reason = "needs Keycloak 26 with JDK 21 and its master realm admin"
 waived_by = ""
 
 [[debt]]
 test = "app::identity::sso::hd_pinning_keycloak"
 group = "G9"
+owner = "aidenpan"
+reason = "needs Keycloak 26 with JDK 21 and its master realm admin"
 waived_by = ""
 
 [[debt]]
 test = "app::identity::sso::entra_tid_pinning"
 group = "G10"
+owner = "aidenpan"
+reason = "needs a Microsoft Entra tenant and app registration"
 waived_by = ""
 
 [[debt]]
 test = "app::identity::sso::entra_group_overage_falls_back_to_graph"
 group = "G10"
+owner = "aidenpan"
+reason = "needs a Microsoft Entra tenant and app registration"
 waived_by = ""
 
 [[debt]]
 test = "app::identity::local::hibp_rejects_breached_password"
 group = "G1"
+owner = "aidenpan"
+reason = "needs outbound network (LITELLM_TEST_NETWORK=1, node and npm for the SDK cases)"
 waived_by = ""
 
 [[debt]]
 test = "app::identity::domains::verify_job_marks_verified_on_matching_txt"
 group = "G11"
+owner = "aidenpan"
+reason = "needs a test domain with a published TXT record"
 waived_by = ""
 
 [[debt]]
 test = "app::identity::domains::verify_job_leaves_pending_without_txt"
 group = "G1"
+owner = "aidenpan"
+reason = "needs outbound network (LITELLM_TEST_NETWORK=1, node and npm for the SDK cases)"
 waived_by = ""
 
 [[debt]]
 test = "xtask::license::pkcs11_sign_roundtrip"
 group = "G13"
+owner = "aidenpan"
+reason = "needs a PKCS#11 token (SoftHSM2 or an HSM) with an Ed25519 test key"
 waived_by = ""
 
 [[debt]]
 test = "infra_identity::jwt::keycloak_token_verifies_with_jwks"
 group = "G9"
+owner = "aidenpan"
+reason = "needs Keycloak 26 with JDK 21 and its master realm admin"
 waived_by = ""
 
 [[debt]]
 test = "infra_identity::jwt::keycloak_stale_jwks_served_for_one_hour"
 group = "G9"
+owner = "aidenpan"
+reason = "needs Keycloak 26 with JDK 21 and its master realm admin"
 waived_by = ""
 
 [[debt]]
 test = "app::identity::api_auth::introspection_active_and_cache_keycloak"
 group = "G9"
+owner = "aidenpan"
+reason = "needs Keycloak 26 with JDK 21 and its master realm admin"
 waived_by = ""
 
 [[debt]]
 test = "infra_providers::ollama::chat_non_stream_and_stream_live"
 group = "G15"
+owner = "aidenpan"
+reason = "needs a reachable Ollama with a priced chat model and an embedding model"
 waived_by = ""
 
 [[debt]]
 test = "infra_providers::ollama::embeddings_live"
 group = "G15"
+owner = "aidenpan"
+reason = "needs a reachable Ollama with a priced chat model and an embedding model"
 waived_by = ""
 
 [[debt]]
 test = "infra_providers::ollama::generate_tc_live"
 group = "G15"
+owner = "aidenpan"
+reason = "needs a reachable Ollama with a priced chat model and an embedding model"
 waived_by = ""
 
 [[debt]]
 test = "e2e::ollama::chat_through_gateway_settles_authoritative"
 group = "G15"
+owner = "aidenpan"
+reason = "needs a reachable Ollama with a priced chat model and an embedding model"
 waived_by = ""
 
 [[debt]]
 test = "e2e::ollama::stream_disconnect_partial_evidence_live"
 group = "G15"
+owner = "aidenpan"
+reason = "needs a reachable Ollama with a priced chat model and an embedding model"
 waived_by = ""
 
 [[debt]]
 test = "e2e::ollama::hedge_loser_cancelled_and_settled_partial_live"
 group = "G15"
+owner = "aidenpan"
+reason = "needs a reachable Ollama with a priced chat model and an embedding model"
 waived_by = ""
 
 [[debt]]
 test = "e2e::ollama::sigterm_drains_inflight_stream_live"
 group = "G15"
+owner = "aidenpan"
+reason = "needs a reachable Ollama with a priced chat model and an embedding model"
 waived_by = ""
 
 [[debt]]
 test = "e2e::ollama::fault_proxy_cut_after_commit_live"
 group = "G15"
+owner = "aidenpan"
+reason = "needs a reachable Ollama with a priced chat model and an embedding model"
+waived_by = ""
+
+[[debt]]
+test = "e2e::p5_token_live::sap"
+group = "G20"
+owner = "aidenpan"
+reason = "needs SAP AI Core client credentials and token URL (LITELLM_TEST_SAP_*)"
+waived_by = ""
+
+[[debt]]
+test = "e2e::p5_token_live::gigachat"
+group = "G20"
+owner = "aidenpan"
+reason = "needs GigaChat client credentials (LITELLM_TEST_GIGACHAT_*)"
+waived_by = ""
+
+[[debt]]
+test = "e2e::p5_token_live::databricks_m2m"
+group = "G20"
+owner = "aidenpan"
+reason = "needs a Databricks workspace and an M2M service principal (LITELLM_TEST_DATABRICKS_*)"
+waived_by = ""
+
+[[debt]]
+test = "e2e::p5_token_live::ibm_iam"
+group = "G20"
+owner = "aidenpan"
+reason = "needs an IBM Cloud IAM API key (LITELLM_TEST_IBM_IAM_API_KEY)"
+waived_by = ""
+
+[[debt]]
+test = "e2e::p5_oci_live::chat_roundtrip"
+group = "G20"
+owner = "aidenpan"
+reason = "needs an OCI tenancy, user, signing key and compartment (LITELLM_TEST_OCI_*)"
+waived_by = ""
+
+[[debt]]
+test = "infra_tokenizer::p5_hf::hf_count_matches_the_golden_file"
+group = "G21"
+owner = "aidenpan"
+reason = "needs the pinned Hugging Face gpt2 tokenizer files (LITELLM_TEST_HF_TOKENIZER_DIR)"
+waived_by = ""
+
+[[debt]]
+test = "infra_tokenizer::p5_hf::hf_counts_hold_byte_level_bpe_properties"
+group = "G21"
+owner = "aidenpan"
+reason = "needs the pinned Hugging Face gpt2 tokenizer files (LITELLM_TEST_HF_TOKENIZER_DIR)"
+waived_by = ""
+
+[[debt]]
+test = "infra_tokenizer::p5_hf::special_token_spelling_counts_as_ordinary_text"
+group = "G21"
+owner = "aidenpan"
+reason = "needs the pinned Hugging Face gpt2 tokenizer files (LITELLM_TEST_HF_TOKENIZER_DIR)"
+waived_by = ""
+
+[[debt]]
+test = "infra_redis::mcp::cluster_claim_publish_and_index_steps_do_not_crossslot"
+group = "G7"
+owner = "aidenpan"
+reason = "needs a disposable Redis Cluster (LITELLM_TEST_REDIS_CLUSTER_URLS) for the MCP session state"
+waived_by = ""
+
+[[debt]]
+test = "infra_redis::mcp::cluster_create_append_and_enforce_cap_run_on_three_slots"
+group = "G7"
+owner = "aidenpan"
+reason = "needs a disposable Redis Cluster (LITELLM_TEST_REDIS_CLUSTER_URLS) for the MCP session state"
+waived_by = ""
+
+[[debt]]
+test = "infra_mcp::sessions::s1_to_s8_on_redis_cluster"
+group = "G7"
+owner = "aidenpan"
+reason = "needs a disposable Redis Cluster (LITELLM_TEST_REDIS_CLUSTER_URLS) for the MCP session state"
+waived_by = ""
+
+[[debt]]
+test = "infra_mcp::fault_injection::adr008_s1_to_s8_on_redis_cluster"
+group = "G7"
+owner = "aidenpan"
+reason = "needs a disposable Redis Cluster (LITELLM_TEST_REDIS_CLUSTER_URLS) for the MCP session state"
+waived_by = ""
+
+[[debt]]
+test = "infra_mcp::upstream::live_public_server_roundtrip"
+group = "G22"
+owner = "aidenpan"
+reason = "needs a public streamable HTTP MCP server without auth (LITELLM_TEST_MCP_PUBLIC_URL)"
+waived_by = ""
+
+[[debt]]
+test = "infra_mcp::oauth::keycloak_client_credentials_roundtrip"
+group = "G9"
+owner = "aidenpan"
+reason = "needs Keycloak 26 with JDK 21 and its master realm admin for the upstream OAuth client"
+waived_by = ""
+
+[[debt]]
+test = "infra_mcp::oauth::keycloak_authorization_code_with_identity_binding"
+group = "G9"
+owner = "aidenpan"
+reason = "needs Keycloak 26 with JDK 21, its master realm admin and the browser harness"
+waived_by = ""
+
+[[debt]]
+test = "infra_mcp::oauth::live_okta_or_entra_token_exchange"
+group = "G23"
+owner = "aidenpan"
+reason = "needs an Okta or Entra token exchange endpoint, client and subject token (LITELLM_TEST_IDP_*)"
+waived_by = ""
+
+[[debt]]
+test = "infra_postgres::schema::sandbox_privileges_split_between_runner_and_gateway_roles"
+group = "G24"
+owner = "aidenpan"
+reason = "needs a PostgreSQL test account with CREATEROLE to replay the sandbox grants"
+waived_by = ""
+
+[[debt]]
+test = "infra_documents::pdf_worker::on_linux_the_sandboxed_worker_cannot_read_write_or_connect_and_refuses_without_landlock"
+group = "G25"
+owner = "aidenpan"
+reason = "compiled only on Linux: needs a Linux host (landlock kernel) run of the suite"
+waived_by = ""
+
+[[debt]]
+test = "infra_guardrails::generic_api::live::deepkeep_roundtrip"
+group = "G26"
+owner = "aidenpan"
+reason = "needs a DeepKeep firewall (LITELLM_TEST_DEEPKEEP_*)"
+waived_by = ""
+
+[[debt]]
+test = "infra_guardrails::generic_api::live::reco_roundtrip"
+group = "G26"
+owner = "aidenpan"
+reason = "needs a Reco tenant endpoint (LITELLM_TEST_RECO_*)"
+waived_by = ""
+
+[[debt]]
+test = "infra_guardrails::generic_api::live::wingback_roundtrip"
+group = "G26"
+owner = "aidenpan"
+reason = "needs a Wingback API key (LITELLM_TEST_WINGBACK_API_KEY)"
+waived_by = ""
+
+[[debt]]
+test = "infra_guardrails::generic_api::live::qostodian_nexus_roundtrip"
+group = "G26"
+owner = "aidenpan"
+reason = "needs a Qostodian Nexus gateway (LITELLM_TEST_QOSTODIAN_API_BASE)"
+waived_by = ""
+
+[[debt]]
+test = "infra_secrets::writers::live_vault_write"
+group = "G5"
+owner = "aidenpan"
+reason = "needs a writable Vault development instance (LITELLM_TEST_VAULT_ADDR, _TOKEN, _MOUNT)"
+waived_by = ""
+
+[[debt]]
+test = "infra_secrets::writers::live_aws_write"
+group = "G2"
+owner = "aidenpan"
+reason = "needs a writable AWS Secrets Manager with static keys (LITELLM_TEST_AWS_*)"
+waived_by = ""
+
+[[debt]]
+test = "infra_secrets::writers::live_azure_write"
+group = "G4"
+owner = "aidenpan"
+reason = "needs a writable Azure Key Vault and a client secret (LITELLM_TEST_AZURE_*)"
+waived_by = ""
+
+[[debt]]
+test = "infra_secrets::writers::live_gcp_write"
+group = "G3"
+owner = "aidenpan"
+reason = "needs a writable GCP project and service-account JSON (LITELLM_TEST_GCP_PROJECT, _SA_JSON)"
+waived_by = ""
+
+# Added 2026-12-05 from register section 25 (P4 Task 28): the three SDK cases that need a real OpenAI
+# upstream. The gateway side of each flow is a written process case in `e2e::p4_exit`.
+[[debt]]
+test = "e2e::p4_sdk_live::files_batches_create_roundtrip"
+group = "G16"
+owner = "aidenpan"
+reason = "needs a real OpenAI upstream for the official SDK (LITELLM_TEST_OPENAI_API_KEY, LITELLM_TEST_OPENAI_BATCH_MODEL)"
+waived_by = ""
+
+[[debt]]
+test = "e2e::p4_sdk_live::realtime_session_turn"
+group = "G16"
+owner = "aidenpan"
+reason = "needs a real OpenAI upstream for the official SDK (LITELLM_TEST_OPENAI_API_KEY, LITELLM_TEST_OPENAI_REALTIME_MODEL)"
+waived_by = ""
+
+[[debt]]
+test = "e2e::p4_sdk_live::responses_lifecycle"
+group = "G16"
+owner = "aidenpan"
+reason = "needs a real OpenAI upstream for the official SDK (LITELLM_TEST_OPENAI_API_KEY, LITELLM_TEST_OPENAI_RESPONSES_MODEL)"
 waived_by = ""

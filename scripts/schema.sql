@@ -196,13 +196,13 @@ CREATE TABLE credentials (
   ciphertext bytea NOT NULL, wrapped_dek bytea NOT NULL, kek_id text NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),
-  -- P5 Task 16：refresh token 轮换中途失败或 invalid_grant 之后失败关闭，直到重新授权
-  reauth_required boolean NOT NULL DEFAULT false,
   -- P10 Task 14：个人 OAuth 连接（§8.11.1 me/provider-connections）：每个用户各自走一遍 device flow，令牌存 user_provider_connections
   -- [用户裁定 2026-12-04：ruling 28] chatgpt 与 github_copilot 只走个人连接，调用只用调用者本人的令牌，不回退到他人或平台令牌
   per_user_oauth boolean NOT NULL DEFAULT false,
   CHECK (owner_user_id IS NULL OR owner_org IS NOT NULL),
   CHECK (NOT per_user_oauth OR (credential_kind = 'oauth_device' AND owner_user_id IS NULL AND allowed_provider IN ('github_copilot', 'chatgpt'))),
+  -- [用户裁定 2026-12-05：ruling 47] 部署级 oauth_device（平台保存 refresh token 并定时刷新）已移除，oauth_device 只作个人连接的模板
+  CHECK (credential_kind <> 'oauth_device' OR per_user_oauth),
   CHECK (credential_kind <> 'workload_identity' OR owner_org IS NULL)
 );
 CREATE UNIQUE INDEX credentials_owner_name ON credentials (owner_org, name) NULLS NOT DISTINCT;
@@ -218,6 +218,18 @@ CREATE TABLE agents (
   price jsonb, require_trace_id boolean NOT NULL DEFAULT false, guardrails text[] NOT NULL DEFAULT '{}', limit_policy jsonb,
   bridge_config jsonb,   -- the platform parameters of a bridged agent, typed per backend_kind (§8.23.7); NULL for a2a
   CHECK (backend_kind <> 'a2a' OR bridge_config IS NULL),
+  -- [用户裁定 2026-12-05：存储的 agent 定义，设计并实现]（§8.23.7.1）：backend_kind = 'model_group' 的行是存储的 agent 定义；
+  -- model_group_id 的外键在 model_groups 之后补加；mcp_tools 只经 domain AgentMcpTool 读写，失效在调用时判定，不存外键
+  model_group_id uuid, system_prompt text CHECK (octet_length(system_prompt) <= 65536),
+  mcp_tools jsonb NOT NULL DEFAULT '[]' CHECK (jsonb_typeof(mcp_tools) = 'array'),
+  owner_team uuid REFERENCES teams (id), owner_user uuid REFERENCES users (id),
+  CHECK (owner_team IS NULL OR owner_org IS NOT NULL), CHECK (owner_user IS NULL OR owner_team IS NOT NULL),
+  CHECK ((backend_kind = 'model_group') = (model_group_id IS NOT NULL)),
+  CHECK (backend_kind = 'model_group'
+         OR (system_prompt IS NULL AND mcp_tools = '[]'::jsonb AND owner_team IS NULL AND owner_user IS NULL)),
+  CHECK (backend_kind <> 'model_group'
+         OR (backend_url IS NULL AND credential_id IS NULL AND bridge_config IS NULL AND secrets IS NULL
+             AND price IS NULL AND limit_policy IS NULL AND guardrails = '{}' AND passthrough_headers = '{}')),
   visibility text NOT NULL DEFAULT 'private' CHECK (visibility IN ('private','public')), public boolean NOT NULL DEFAULT false,
   identity_managed boolean NOT NULL DEFAULT false, created_by_user_id uuid REFERENCES users (id),
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
@@ -280,6 +292,7 @@ CREATE TABLE model_groups (
 );
 -- 软删除（R4）：名称只在未删除的行中唯一
 CREATE UNIQUE INDEX model_groups_owner_name ON model_groups (owner_org, name) NULLS NOT DISTINCT WHERE deleted_at IS NULL;
+ALTER TABLE agents ADD FOREIGN KEY (model_group_id) REFERENCES model_groups (id);   -- §8.23.7.1
 CREATE TABLE deployments (
   id uuid PRIMARY KEY, model_group_id uuid NOT NULL REFERENCES model_groups (id), owner_org uuid REFERENCES organizations (id),
   provider text NOT NULL, endpoint jsonb NOT NULL, credential_id uuid REFERENCES credentials (id),
@@ -925,7 +938,8 @@ CREATE TABLE spend_rollups (
 CREATE TABLE event_outbox (
   created_seq bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, event_id uuid NOT NULL UNIQUE,
   kind text NOT NULL CHECK (kind IN ('usage','usage_failed','budget_alert','key_lifecycle','admin_audit','uncertain_backlog',
-    'failed_tracking_spend','contract_overage','end_user_capacity','ops','license','identity','guardrail_verdict','alert','mcp','request_end')),   -- 与 D21 的清单逐项一致（R10）；license、identity 见 P6 D33，guardrail_verdict、alert、mcp 见 P8 Task 1，request_end 见设计 §8.19.4
+    'failed_tracking_spend','contract_overage','end_user_capacity','ops','license','identity','guardrail_verdict','alert','mcp','request_end',
+    'external_log')),   -- 与 D21 的清单逐项一致（R10）；license、identity 见 P6 D33，guardrail_verdict、alert、mcp 见 P8 Task 1，request_end 见设计 §8.19.4，external_log 见设计 §8.19.5（裁定 53）
   org_id uuid, team_id uuid, metadata jsonb NOT NULL, payload_ref uuid, dedup_key text,
   created_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );

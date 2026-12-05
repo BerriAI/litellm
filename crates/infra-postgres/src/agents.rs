@@ -5,12 +5,13 @@
 use std::collections::BTreeMap;
 
 use litellm_domain::ids::{
-    AgentId, ApiKeyId, CredentialId, GrantId, OrgId, ProjectId, TeamId, UserId,
+    AgentId, ApiKeyId, CredentialId, GrantId, ModelGroupId, OrgId, ProjectId, TeamId, UserId,
 };
 use litellm_domain::platform::agent::kill_switch::KillSwitchConfig;
 use litellm_domain::platform::agent::price::AgentPrice;
 use litellm_domain::platform::agent::record::{
-    Agent, AgentSpec, CardVersion, ExecutionMode, Publicity,
+    Agent, AgentDefinition, AgentMcpTool, AgentSpec, CardVersion, ExecutionMode, ModelGroupRef,
+    Publicity,
 };
 use litellm_ports::blob::SealFailure;
 use litellm_ports::config::{ConfigScope, Grantee};
@@ -112,6 +113,7 @@ async fn audit(
     action: &str,
     agent: AgentId,
     owner: Option<OrgId>,
+    team: Option<TeamId>,
     details: &Value,
 ) -> Result<(), AgentRepoError> {
     let what = Audited {
@@ -119,7 +121,7 @@ async fn audit(
         target_kind: "agent",
         target_id: agent.to_string(),
         org: owner,
-        team: None,
+        team,
     };
     write_audit_details(conn, entry, what, details)
         .await
@@ -145,6 +147,11 @@ struct AgentDbRow {
     guardrails: Vec<String>,
     limit_policy: Option<Value>,
     bridge_config: Option<Value>,
+    model_group_id: Option<Uuid>,
+    system_prompt: Option<String>,
+    mcp_tools: Value,
+    owner_team: Option<Uuid>,
+    owner_user: Option<Uuid>,
     visibility: String,
     identity_managed: bool,
     created_by_user_id: Option<Uuid>,
@@ -196,6 +203,16 @@ impl AgentDbRow {
             .price
             .map(|value| decoded("price", value))
             .transpose()?;
+        let definition = match self.model_group_id {
+            None => None,
+            Some(group) => Some(AgentDefinition {
+                owner_team: self.owner_team.map(|team| TeamId::new(from_uuid(team))),
+                owner_user: self.owner_user.map(|user| UserId::new(from_uuid(user))),
+                model_group: ModelGroupRef::Pinned(ModelGroupId::new(from_uuid(group))),
+                system_prompt: self.system_prompt,
+                mcp_tools: decoded::<Vec<AgentMcpTool>>("mcp_tools", self.mcp_tools)?,
+            }),
+        };
         Ok(Agent {
             id: AgentId::new(from_uuid(self.id)),
             spec: AgentSpec {
@@ -218,6 +235,7 @@ impl AgentDbRow {
                 guardrails: self.guardrails,
                 limit_policy: self.limit_policy,
                 bridge_config: self.bridge_config,
+                definition,
             },
             visibility: parsed::<Publicity>("visibility", &self.visibility)?,
             identity_managed: self.identity_managed,
@@ -274,6 +292,66 @@ async fn encode<S: AgentSealer>(
     })
 }
 
+/// The columns of a stored agent definition (§8.23.7.1). Only a group pinned by id is stored: a
+/// name that reaches the store was never resolved, and is refused as a dangling reference.
+struct DefinitionColumns {
+    model_group_id: Option<Uuid>,
+    system_prompt: Option<String>,
+    mcp_tools: Value,
+    owner_team: Option<Uuid>,
+    owner_user: Option<Uuid>,
+}
+
+fn definition_columns(spec: &AgentSpec) -> Result<DefinitionColumns, AgentRepoError> {
+    let Some(definition) = &spec.definition else {
+        return Ok(DefinitionColumns {
+            model_group_id: None,
+            system_prompt: None,
+            mcp_tools: json!([]),
+            owner_team: None,
+            owner_user: None,
+        });
+    };
+    let ModelGroupRef::Pinned(group) = definition.model_group else {
+        return Err(AgentRepoError::DanglingReference);
+    };
+    Ok(DefinitionColumns {
+        model_group_id: Some(to_uuid(group.ulid())),
+        system_prompt: definition.system_prompt.clone(),
+        mcp_tools: serde_json::to_value(&definition.mcp_tools).map_err(db)?,
+        owner_team: definition.owner_team.map(|team| to_uuid(team.ulid())),
+        owner_user: definition.owner_user.map(|user| to_uuid(user.ulid())),
+    })
+}
+
+/// What the audit entry of a write records about a definition: its kind, pinned group, servers and
+/// owner scope, never the system prompt (§8.23.7.1). An agent of another kind records nothing.
+fn definition_details(spec: &AgentSpec) -> Value {
+    let Some(definition) = &spec.definition else {
+        return json!({});
+    };
+    let group = match &definition.model_group {
+        ModelGroupRef::Pinned(id) => Some(id.to_string()),
+        ModelGroupRef::Named(_) => None,
+    };
+    let servers: Vec<String> = definition
+        .server_ids()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    json!({
+        "backend_kind": spec.backend_kind,
+        "model_group_id": group,
+        "mcp_server_ids": servers,
+        "owner_team": definition.owner_team.map(|team| team.to_string()),
+        "owner_user": definition.owner_user.map(|user| user.to_string()),
+    })
+}
+
+fn owner_team_of(spec: &AgentSpec) -> Option<TeamId> {
+    spec.definition.as_ref().and_then(|d| d.owner_team)
+}
+
 fn version_i64(version: u64) -> Result<i64, AgentRepoError> {
     i64::try_from(version).map_err(db)
 }
@@ -287,7 +365,8 @@ async fn fetch_agent<S: AgentSealer>(
         AgentDbRow,
         r#"SELECT id, owner_org, name, card, card_version, backend_kind, backend_url, credential_id,
                   passthrough_headers, secrets, secrets_team, enabled, execution_mode, price,
-                  require_trace_id, guardrails, limit_policy, bridge_config, visibility,
+                  require_trace_id, guardrails, limit_policy, bridge_config, model_group_id,
+                  system_prompt, mcp_tools, owner_team, owner_user, visibility,
                   identity_managed,
                   created_by_user_id,
                   (extract(epoch from created_at) * 1000000)::bigint AS "created_us!",
@@ -350,13 +429,16 @@ impl<S: AgentSealer> AgentRepo for PgAgentRepo<S> {
             return Ok(replay);
         }
         let encoded = encode(&self.sealer, id, spec).await?;
+        let definition = definition_columns(spec)?;
         let mut tx = self.pool.begin().await.map_err(db)?;
         sqlx::query!(
             "INSERT INTO agents (id, owner_org, name, card, card_version, backend_kind, backend_url,
                                  credential_id, secrets, passthrough_headers, secrets_team,
                                  enabled, execution_mode, price, require_trace_id, guardrails,
-                                 limit_policy, bridge_config, created_by_user_id)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)",
+                                 limit_policy, bridge_config, created_by_user_id, model_group_id,
+                                 system_prompt, mcp_tools, owner_team, owner_user)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19,
+                     $20, $21, $22, $23, $24)",
             to_uuid(id.ulid()),
             org_uuid(spec.owner_org),
             spec.name,
@@ -375,7 +457,12 @@ impl<S: AgentSealer> AgentRepo for PgAgentRepo<S> {
             &spec.guardrails,
             spec.limit_policy,
             spec.bridge_config,
-            created_by.map(|u| to_uuid(u.ulid()))
+            created_by.map(|u| to_uuid(u.ulid())),
+            definition.model_group_id,
+            definition.system_prompt,
+            definition.mcp_tools,
+            definition.owner_team,
+            definition.owner_user
         )
         .execute(&mut *tx)
         .await
@@ -387,7 +474,8 @@ impl<S: AgentSealer> AgentRepo for PgAgentRepo<S> {
             "agent.create",
             id,
             spec.owner_org,
-            &json!({}),
+            owner_team_of(spec),
+            &definition_details(spec),
         )
         .await?;
         if let Some(key) = idempotency {
@@ -434,6 +522,7 @@ impl<S: AgentSealer> AgentRepo for PgAgentRepo<S> {
             r#"SELECT id, owner_org, name, card, card_version, backend_kind, backend_url,
                       credential_id, passthrough_headers, secrets, secrets_team, enabled,
                       execution_mode, price, require_trace_id, guardrails, limit_policy, bridge_config,
+                      model_group_id, system_prompt, mcp_tools, owner_team, owner_user,
                       visibility, identity_managed, created_by_user_id,
                       (extract(epoch from created_at) * 1000000)::bigint AS "created_us!",
                       (extract(epoch from updated_at) * 1000000)::bigint AS "updated_us!",
@@ -456,7 +545,8 @@ impl<S: AgentSealer> AgentRepo for PgAgentRepo<S> {
             r#"SELECT a.id, a.owner_org, a.name, a.card, a.card_version, a.backend_kind,
                       a.backend_url, a.credential_id, a.passthrough_headers, a.secrets,
                       a.secrets_team, a.enabled, a.execution_mode, a.price, a.require_trace_id,
-                      a.guardrails, a.limit_policy, a.bridge_config, a.visibility, a.identity_managed,
+                      a.guardrails, a.limit_policy, a.bridge_config, a.model_group_id,
+                      a.system_prompt, a.mcp_tools, a.owner_team, a.owner_user, a.visibility, a.identity_managed,
                       a.created_by_user_id,
                       (extract(epoch from a.created_at) * 1000000)::bigint AS "created_us!",
                       (extract(epoch from a.updated_at) * 1000000)::bigint AS "updated_us!",
@@ -497,15 +587,19 @@ impl<S: AgentSealer> AgentRepo for PgAgentRepo<S> {
         spec: &AgentSpec,
     ) -> Result<u64, AgentRepoError> {
         let encoded = encode(&self.sealer, id, spec).await?;
+        let definition = definition_columns(spec)?;
         let mut tx = self.pool.begin().await.map_err(db)?;
         let row = sqlx::query_scalar!(
             "UPDATE agents SET name = $4, card = $5, card_version = $6, backend_kind = $7,
                     backend_url = $8, credential_id = $9, secrets = $10,
                     passthrough_headers = $11, secrets_team = $12, enabled = $13,
                     execution_mode = $14, price = $15, require_trace_id = $16, guardrails = $17,
-                    limit_policy = $18, bridge_config = $19, version = version + 1, updated_at = now()
+                    limit_policy = $18, bridge_config = $19, model_group_id = $20,
+                    system_prompt = $21, mcp_tools = $22, version = version + 1, updated_at = now()
               WHERE id = $1 AND version = $2 AND deleted_at IS NULL
                 AND owner_org IS NOT DISTINCT FROM $3
+                AND owner_team IS NOT DISTINCT FROM $23
+                AND owner_user IS NOT DISTINCT FROM $24
           RETURNING version",
             to_uuid(id.ulid()),
             version_i64(expected_version)?,
@@ -525,7 +619,12 @@ impl<S: AgentSealer> AgentRepo for PgAgentRepo<S> {
             spec.require_trace_id,
             &spec.guardrails,
             spec.limit_policy,
-            spec.bridge_config
+            spec.bridge_config,
+            definition.model_group_id,
+            definition.system_prompt,
+            definition.mcp_tools,
+            definition.owner_team,
+            definition.owner_user
         )
         .fetch_optional(&mut *tx)
         .await
@@ -540,7 +639,8 @@ impl<S: AgentSealer> AgentRepo for PgAgentRepo<S> {
             "agent.update",
             id,
             spec.owner_org,
-            &json!({}),
+            owner_team_of(spec),
+            &definition_details(spec),
         )
         .await?;
         tx.commit().await.map_err(db)?;
@@ -569,7 +669,16 @@ impl<S: AgentSealer> AgentRepo for PgAgentRepo<S> {
             return Err(conflict_or_missing(&mut tx, id).await?);
         };
         bump_scope(&mut tx, None).await?;
-        audit(&mut tx, entry, "agent.make_public", id, None, &json!({})).await?;
+        audit(
+            &mut tx,
+            entry,
+            "agent.make_public",
+            id,
+            None,
+            None,
+            &json!({}),
+        )
+        .await?;
         tx.commit().await.map_err(db)?;
         u64::try_from(version).map_err(db)
     }
@@ -601,17 +710,28 @@ impl<S: AgentSealer> AgentRepo for PgAgentRepo<S> {
         .execute(&mut *tx)
         .await
         .map_err(db)?;
-        sqlx::query!(
+        let owner_team = sqlx::query_scalar!(
             "UPDATE agents SET deleted_at = now(), updated_at = now(), enabled = false,
                     version = version + 1
-              WHERE id = $1",
+              WHERE id = $1
+          RETURNING owner_team",
             uuid
         )
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await
-        .map_err(db)?;
+        .map_err(db)?
+        .map(|team| TeamId::new(from_uuid(team)));
         bump_scope(&mut tx, owner).await?;
-        audit(&mut tx, entry, "agent.delete", id, owner, &json!({})).await?;
+        audit(
+            &mut tx,
+            entry,
+            "agent.delete",
+            id,
+            owner,
+            owner_team,
+            &json!({}),
+        )
+        .await?;
         tx.commit().await.map_err(db)
     }
 
@@ -641,6 +761,7 @@ impl<S: AgentSealer> AgentRepo for PgAgentRepo<S> {
             "agent.kill_switch_fired",
             id,
             owner,
+            None,
             details,
         )
         .await?;
@@ -709,6 +830,7 @@ impl<S: AgentSealer> AgentRepo for PgAgentRepo<S> {
             "agent.grant",
             agent,
             owner,
+            None,
             &json!({"grant": id.to_string()}),
         )
         .await?;
@@ -742,6 +864,7 @@ impl<S: AgentSealer> AgentRepo for PgAgentRepo<S> {
             "agent.grant_revoke",
             agent,
             owner,
+            None,
             &json!({"grant": id.to_string()}),
         )
         .await?;

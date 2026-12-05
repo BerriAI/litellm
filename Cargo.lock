@@ -4923,6 +4923,8 @@ name = "litellm-infra-providers-aws"
 version = "0.1.0"
 dependencies = [
  "aws-sdk-bedrockruntime",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime-api",
  "base64 0.22.1",
  "bytes",
  "futures-util",

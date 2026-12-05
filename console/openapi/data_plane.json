@@ -87,6 +87,48 @@
         "security": []
       }
     },
+    "/.well-known/mcp-servers/{server_id}/jwks.json": {
+      "get": {
+        "tags": [
+          "oauth"
+        ],
+        "summary": "The upstream signing keys of one active jwt_signer MCP server",
+        "operationId": "get_well_known_mcp_servers_server_id_jwks_json",
+        "parameters": [
+          {
+            "name": "server_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerJwksDocument"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": []
+      }
+    },
     "/.well-known/oauth-authorization-server": {
       "get": {
         "tags": [
@@ -1444,6 +1486,314 @@
         "security": []
       }
     },
+    "/azure/{path}": {
+      "get": {
+        "tags": [
+          "provider-passthrough"
+        ],
+        "summary": "GET /azure/{*path}",
+        "operationId": "get_azure_path",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "provider-passthrough"
+        ],
+        "summary": "PUT /azure/{*path}",
+        "operationId": "put_azure_path",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "provider-passthrough"
+        ],
+        "summary": "POST /azure/{*path}",
+        "operationId": "post_azure_path",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "provider-passthrough"
+        ],
+        "summary": "DELETE /azure/{*path}",
+        "operationId": "delete_azure_path",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "provider-passthrough"
+        ],
+        "summary": "PATCH /azure/{*path}",
+        "operationId": "patch_azure_path",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/azure_ai/{path}": {
+      "get": {
+        "tags": [
+          "provider-passthrough"
+        ],
+        "summary": "GET /azure_ai/{*path}",
+        "operationId": "get_azure_ai_path",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "provider-passthrough"
+        ],
+        "summary": "PUT /azure_ai/{*path}",
+        "operationId": "put_azure_ai_path",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "provider-passthrough"
+        ],
+        "summary": "POST /azure_ai/{*path}",
+        "operationId": "post_azure_ai_path",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "provider-passthrough"
+        ],
+        "summary": "DELETE /azure_ai/{*path}",
+        "operationId": "delete_azure_ai_path",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "provider-passthrough"
+        ],
+        "summary": "PATCH /azure_ai/{*path}",
+        "operationId": "patch_azure_ai_path",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
     "/batches": {
       "get": {
         "tags": [
@@ -1522,6 +1872,160 @@
         "parameters": [
           {
             "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/bedrock/{path}": {
+      "get": {
+        "tags": [
+          "provider-passthrough"
+        ],
+        "summary": "GET /bedrock/{*path}",
+        "operationId": "get_bedrock_path",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "provider-passthrough"
+        ],
+        "summary": "PUT /bedrock/{*path}",
+        "operationId": "put_bedrock_path",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "provider-passthrough"
+        ],
+        "summary": "POST /bedrock/{*path}",
+        "operationId": "post_bedrock_path",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "provider-passthrough"
+        ],
+        "summary": "DELETE /bedrock/{*path}",
+        "operationId": "delete_bedrock_path",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "provider-passthrough"
+        ],
+        "summary": "PATCH /bedrock/{*path}",
+        "operationId": "patch_bedrock_path",
+        "parameters": [
+          {
+            "name": "path",
             "in": "path",
             "required": true,
             "schema": {
@@ -2460,6 +2964,42 @@
             }
           }
         ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/evals/{id}/cancel": {
+      "post": {
+        "tags": [
+          "evals"
+        ],
+        "summary": "POST /evals/{id}/cancel",
+        "operationId": "post_evals_id_cancel",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Success"
@@ -4860,6 +5400,160 @@
         }
       }
     },
+    "/mistral/{path}": {
+      "get": {
+        "tags": [
+          "provider-passthrough"
+        ],
+        "summary": "GET /mistral/{*path}",
+        "operationId": "get_mistral_path",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "provider-passthrough"
+        ],
+        "summary": "PUT /mistral/{*path}",
+        "operationId": "put_mistral_path",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "provider-passthrough"
+        ],
+        "summary": "POST /mistral/{*path}",
+        "operationId": "post_mistral_path",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "provider-passthrough"
+        ],
+        "summary": "DELETE /mistral/{*path}",
+        "operationId": "delete_mistral_path",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "provider-passthrough"
+        ],
+        "summary": "PATCH /mistral/{*path}",
+        "operationId": "patch_mistral_path",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
     "/moderations": {
       "post": {
         "tags": [
@@ -4867,6 +5561,160 @@
         ],
         "summary": "POST /moderations",
         "operationId": "post_moderations",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/nvidia_nim/{path}": {
+      "get": {
+        "tags": [
+          "provider-passthrough"
+        ],
+        "summary": "GET /nvidia_nim/{*path}",
+        "operationId": "get_nvidia_nim_path",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "provider-passthrough"
+        ],
+        "summary": "PUT /nvidia_nim/{*path}",
+        "operationId": "put_nvidia_nim_path",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "provider-passthrough"
+        ],
+        "summary": "POST /nvidia_nim/{*path}",
+        "operationId": "post_nvidia_nim_path",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "provider-passthrough"
+        ],
+        "summary": "DELETE /nvidia_nim/{*path}",
+        "operationId": "delete_nvidia_nim_path",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "provider-passthrough"
+        ],
+        "summary": "PATCH /nvidia_nim/{*path}",
+        "operationId": "patch_nvidia_nim_path",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -5793,6 +6641,42 @@
             }
           }
         ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/openai/v1/evals/{id}/cancel": {
+      "post": {
+        "tags": [
+          "evals"
+        ],
+        "summary": "POST /openai/v1/evals/{id}/cancel",
+        "operationId": "post_openai_v1_evals_id_cancel",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Success"
@@ -7444,6 +8328,160 @@
         "parameters": [
           {
             "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/openrouter/{path}": {
+      "get": {
+        "tags": [
+          "provider-passthrough"
+        ],
+        "summary": "GET /openrouter/{*path}",
+        "operationId": "get_openrouter_path",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "provider-passthrough"
+        ],
+        "summary": "PUT /openrouter/{*path}",
+        "operationId": "put_openrouter_path",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "provider-passthrough"
+        ],
+        "summary": "POST /openrouter/{*path}",
+        "operationId": "post_openrouter_path",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "provider-passthrough"
+        ],
+        "summary": "DELETE /openrouter/{*path}",
+        "operationId": "delete_openrouter_path",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "provider-passthrough"
+        ],
+        "summary": "PATCH /openrouter/{*path}",
+        "operationId": "patch_openrouter_path",
+        "parameters": [
+          {
+            "name": "path",
             "in": "path",
             "required": true,
             "schema": {
@@ -10956,6 +11994,42 @@
             }
           }
         ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/v1/evals/{id}/cancel": {
+      "post": {
+        "tags": [
+          "evals"
+        ],
+        "summary": "POST /v1/evals/{id}/cancel",
+        "operationId": "post_v1_evals_id_cancel",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Success"
@@ -14677,6 +15751,126 @@
         }
       }
     },
+    "/v1beta/agents": {
+      "get": {
+        "tags": [
+          "gemini_agents"
+        ],
+        "summary": "GET /v1beta/agents",
+        "operationId": "get_v1beta_agents",
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "gemini_agents"
+        ],
+        "summary": "POST /v1beta/agents",
+        "operationId": "post_v1beta_agents",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/v1beta/agents/{name}": {
+      "get": {
+        "tags": [
+          "gemini_agents"
+        ],
+        "summary": "GET /v1beta/agents/{name}",
+        "operationId": "get_v1beta_agents_name",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "gemini_agents"
+        ],
+        "summary": "DELETE /v1beta/agents/{name}",
+        "operationId": "delete_v1beta_agents_name",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/v1beta/agents/{name}/versions": {
+      "get": {
+        "tags": [
+          "gemini_agents"
+        ],
+        "summary": "GET /v1beta/agents/{name}/versions",
+        "operationId": "get_v1beta_agents_name_versions",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
     "/v1beta/interactions": {
       "post": {
         "tags": [
@@ -15395,6 +16589,454 @@
         "summary": "POST /videos/{id}/remix",
         "operationId": "post_videos_id_remix",
         "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/vllm/{path}": {
+      "get": {
+        "tags": [
+          "provider-passthrough"
+        ],
+        "summary": "GET /vllm/{*path}",
+        "operationId": "get_vllm_path",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "provider-passthrough"
+        ],
+        "summary": "PUT /vllm/{*path}",
+        "operationId": "put_vllm_path",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "provider-passthrough"
+        ],
+        "summary": "POST /vllm/{*path}",
+        "operationId": "post_vllm_path",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "provider-passthrough"
+        ],
+        "summary": "DELETE /vllm/{*path}",
+        "operationId": "delete_vllm_path",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "provider-passthrough"
+        ],
+        "summary": "PATCH /vllm/{*path}",
+        "operationId": "patch_vllm_path",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/watsonx/{path}": {
+      "get": {
+        "tags": [
+          "provider-passthrough"
+        ],
+        "summary": "GET /watsonx/{*path}",
+        "operationId": "get_watsonx_path",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "provider-passthrough"
+        ],
+        "summary": "PUT /watsonx/{*path}",
+        "operationId": "put_watsonx_path",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "provider-passthrough"
+        ],
+        "summary": "POST /watsonx/{*path}",
+        "operationId": "post_watsonx_path",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "provider-passthrough"
+        ],
+        "summary": "DELETE /watsonx/{*path}",
+        "operationId": "delete_watsonx_path",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "provider-passthrough"
+        ],
+        "summary": "PATCH /watsonx/{*path}",
+        "operationId": "patch_watsonx_path",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/{provider}/v1/batches": {
+      "get": {
+        "tags": [
+          "batches"
+        ],
+        "summary": "GET /{provider}/v1/batches",
+        "operationId": "get_provider_v1_batches",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "batches"
+        ],
+        "summary": "POST /{provider}/v1/batches",
+        "operationId": "post_provider_v1_batches",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/{provider}/v1/batches/{id}": {
+      "get": {
+        "tags": [
+          "batches"
+        ],
+        "summary": "GET /{provider}/v1/batches/{id}",
+        "operationId": "get_provider_v1_batches_id",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/{provider}/v1/batches/{id}/cancel": {
+      "post": {
+        "tags": [
+          "batches"
+        ],
+        "summary": "POST /{provider}/v1/batches/{id}/cancel",
+        "operationId": "post_provider_v1_batches_id_cancel",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
           {
             "name": "id",
             "in": "path",
@@ -17519,6 +19161,53 @@
           }
         }
       },
+      "RsaJsonWebKey": {
+        "type": "object",
+        "description": "One public key a `jwt_signer` MCP server's upstream tokens are signed with (RSA, `RS256`,\nRFC 7518 section 6.3). Never private material.",
+        "required": [
+          "kty",
+          "n",
+          "e",
+          "kid",
+          "alg",
+          "use"
+        ],
+        "properties": {
+          "alg": {
+            "type": "string"
+          },
+          "e": {
+            "type": "string"
+          },
+          "kid": {
+            "type": "string"
+          },
+          "kty": {
+            "type": "string"
+          },
+          "n": {
+            "type": "string"
+          },
+          "use": {
+            "type": "string"
+          }
+        }
+      },
+      "ServerJwksDocument": {
+        "type": "object",
+        "description": "The public keys of one `jwt_signer` MCP server (a JWK Set): its current key, its next key and\nits retired keys still inside the overlap window. The signing service builds the document;\nthis shape names what it holds.",
+        "required": [
+          "keys"
+        ],
+        "properties": {
+          "keys": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RsaJsonWebKey"
+            }
+          }
+        }
+      },
       "SessionClaimReply": {
         "type": "object",
         "description": "`{\"session_claim\": \"<sealed identity claim>\"}`.",
@@ -17826,6 +19515,9 @@
       "name": "interactions"
     },
     {
+      "name": "gemini_agents"
+    },
+    {
       "name": "media"
     },
     {
@@ -17863,6 +19555,9 @@
     },
     {
       "name": "traces"
+    },
+    {
+      "name": "provider-passthrough"
     },
     {
       "name": "ui-plugins"

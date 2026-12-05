@@ -42,6 +42,9 @@ pub struct A2aApi<A: ApiAuthentication, S> {
 /// admin-only routes and the harness rule are judged against it, whichever path carried the call.
 pub(crate) const ROUTE: &str = "/a2a";
 
+/// The route the model call of a stored agent definition is authenticated under (§8.23.7.1).
+pub(crate) const MODEL_ROUTE: &str = "/v1/chat/completions";
+
 const CARD_PATHS: [&str; 2] = [
     "/a2a/{agent}/.well-known/agent-card.json",
     "/a2a/{agent}/.well-known/agent.json",

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE spend_events SET agent_target_id = $2, agent_billing_id = $2\n          WHERE event_id = ANY($1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2303c3f816c721ab5994ed229e558ac7300d50f89ba03476a553748a0a649dc7"
+}

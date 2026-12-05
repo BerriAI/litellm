@@ -1,22 +1,29 @@
 //! The image, rerank and speech services of DashScope, MiniMax, Tencent TokenHub and OpenRouter
 //! (references `litellm/llms/dashscope`, `litellm/llms/minimax/text_to_speech`,
 //! `litellm/llms/tencent/image_generation` and `litellm/llms/openrouter/image_generation`, read
-//! 2026-12-04). The vendor answers are shaped from the references' parsing code, not recorded.
+//! 2026-12-04), and the OpenAI-shaped image and audio services of CometAPI, ModelScope, Eden AI,
+//! LiteLLM Proxy and hosted vLLM (references `litellm/llms/{cometapi,modelscope,edenai,
+//! litellm_proxy,hosted_vllm}`, read 2026-12-05). The vendor answers are shaped from the
+//! references' parsing code, not recorded.
 
 use bytes::Bytes;
 use futures_util::StreamExt;
+use litellm_domain::cost::bound::Unboundable;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::usage::{ServiceUnit, Usage};
 use litellm_infra_providers_core::services::MAX_BUFFERED_EDIT_BYTES;
+use litellm_ports::media::MediaBody;
 use litellm_ports::provider::{
-    AudioProvider, ImagesProvider, Outcome, RerankProvider, Upload, UploadPart, UpstreamError,
+    AudioProvider, CostBoundProvider, FrozenBody, ImagesProvider, Outcome, RerankProvider, Upload,
+    UploadPart, UpstreamError,
 };
 use litellm_protocol::{audio, images, rerank};
 use litellm_test_suite::recording_server::Reply;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
-use super::wire::{SECRET, ServiceRig, call};
+use super::p5_services::frozen;
+use super::wire::{SECRET, ServiceRig, call, price};
 
 impl ServiceRig {
     async fn generate(&self, extra: Value) -> Result<(images::Response, Usage), UpstreamError> {
@@ -682,4 +689,270 @@ async fn dashscope_speech_refuses_what_its_wire_cannot_carry_and_an_answer_witho
     ));
     let error = rig.speak(json!({})).await.unwrap_err();
     assert_eq!(refused(&error), (UpstreamErrorClass::BadRequest, true));
+}
+
+/// The providers whose image generation takes part of the OpenAI field set: their chat base and
+/// the route their images are posted at.
+const IMAGE_FIELD_PROVIDERS: [(&str, &str, &str); 3] = [
+    ("cometapi", "/v1", "/v1/images/generations"),
+    ("modelscope", "/v1", "/v1/images/generations"),
+    ("edenai", "/v3", "/v3/images/generations"),
+];
+
+#[tokio::test]
+async fn cometapi_modelscope_and_edenai_images_post_the_openai_body_below_the_base_and_bill_per_image()
+ {
+    for (id, base, path) in IMAGE_FIELD_PROVIDERS {
+        let rig = ServiceRig::new(id, base, "vendor-image-model").await;
+        rig.server.queue(Reply::json(
+            200,
+            &json!({"created": 1, "data": [{"url": "https://cdn.example/a.png"}], "cost": 0.5}),
+        ));
+        let (response, usage) = rig
+            .generate(json!({"n": 1, "size": "1024x1024", "response_format": "url"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.data[0].url.as_deref(),
+            Some("https://cdn.example/a.png"),
+            "{id}"
+        );
+        assert_eq!(counted(&usage), Decimal::from(1), "{id}");
+        assert_eq!(
+            usage.service.len(),
+            1,
+            "{id}: the vendor's own cost is never a billed unit"
+        );
+        let sent = &rig.server.requests()[0];
+        assert_eq!(
+            (sent.method.as_str(), sent.path.as_str()),
+            ("POST", path),
+            "{id}"
+        );
+        assert_eq!(
+            sent.header("authorization"),
+            Some(format!("Bearer {SECRET}").as_str()),
+            "{id}"
+        );
+        assert_eq!(
+            sent.json(),
+            json!({
+                "model": "vendor-image-model", "prompt": "a cat", "n": 1, "size": "1024x1024",
+                "response_format": "url"
+            }),
+            "{id}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn cometapi_modelscope_and_edenai_images_refuse_a_field_outside_the_reference_list_before_sending()
+ {
+    let refused_by = [
+        ("cometapi", json!({"user": "u"})),
+        ("cometapi", json!({"output_format": "png"})),
+        ("modelscope", json!({"quality": "hd"})),
+        ("modelscope", json!({"style": "vivid"})),
+        ("edenai", json!({"stream": true})),
+        ("edenai", json!({"partial_images": 2})),
+        ("edenai", json!({"seed": 7})),
+    ];
+    for (id, extra) in refused_by {
+        let (_, base, _) = IMAGE_FIELD_PROVIDERS
+            .into_iter()
+            .find(|(provider, _, _)| *provider == id)
+            .unwrap();
+        let rig = ServiceRig::new(id, base, "vendor-image-model").await;
+        let error = rig.generate(extra.clone()).await.unwrap_err();
+        assert_eq!(
+            refused(&error),
+            (UpstreamErrorClass::BadRequest, false),
+            "{id} {extra}"
+        );
+        assert!(rig.server.requests().is_empty(), "{id} {extra}");
+    }
+}
+
+#[tokio::test]
+async fn an_image_service_whose_model_has_no_catalog_price_is_refused_at_admission() {
+    for (id, base) in [
+        ("cometapi", "/v1"),
+        ("modelscope", "/v1"),
+        ("edenai", "/v3"),
+        ("litellm_proxy", ""),
+    ] {
+        let rig = ServiceRig::new(id, base, "vendor-image-model").await;
+        let request: images::GenerateRequest =
+            serde_json::from_value(json!({"model": "group", "prompt": "a cat"})).unwrap();
+        let bound = rig.adapter.bound(
+            &rig.target.view(),
+            &frozen(FrozenBody::Media(MediaBody::ImageGeneration(request))),
+            &price(),
+        );
+        assert_eq!(
+            bound.err(),
+            Some(Unboundable {
+                unit: "cost",
+                reason: "price_missing"
+            }),
+            "{id}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn litellm_proxy_images_generate_and_edit_below_the_deployment_base_as_openai() {
+    let rig = ServiceRig::new("litellm_proxy", "/proxy", "gpt-image-1").await;
+    rig.server.queue(Reply::json(
+        200,
+        &json!({"created": 1, "data": [{"b64_json": "aGk="}]}),
+    ));
+    let (_, usage) = rig.generate(json!({"quality": "high"})).await.unwrap();
+    assert_eq!(counted(&usage), Decimal::from(1));
+    let sent = &rig.server.requests()[0];
+    assert_eq!(
+        (sent.method.as_str(), sent.path.as_str()),
+        ("POST", "/proxy/images/generations")
+    );
+    assert_eq!(
+        sent.json(),
+        json!({"model": "gpt-image-1", "prompt": "a cat", "quality": "high"})
+    );
+    rig.server.queue(Reply::json(
+        200,
+        &json!({"created": 2, "data": [{"b64_json": "aGk="}]}),
+    ));
+    rig.edit(
+        vec![
+            part("image", PNG_BYTES.to_vec()),
+            part("mask", PNG_BYTES.to_vec()),
+        ],
+        json!({"n": 1}),
+    )
+    .await
+    .unwrap();
+    let sent = &rig.server.requests()[1];
+    assert_eq!(
+        (sent.method.as_str(), sent.path.as_str()),
+        ("POST", "/proxy/images/edits")
+    );
+    let body = sent.text();
+    assert!(
+        body.contains("name=\"model\"\r\n\r\ngpt-image-1\r\n"),
+        "{body}"
+    );
+    assert!(body.contains("name=\"mask\"; filename=\"a.png\""), "{body}");
+}
+
+#[tokio::test]
+async fn hosted_vllm_edit_posts_the_image_parts_and_the_taken_fields_at_the_v1_route() {
+    let rig = ServiceRig::new("hosted_vllm", "", "Qwen/Qwen-Image-Edit").await;
+    rig.server.queue(Reply::json(
+        200,
+        &json!({"created": 3, "data": [{"b64_json": "aGk="}]}),
+    ));
+    let (_, usage) = rig
+        .edit(
+            vec![part("image", PNG_BYTES.to_vec())],
+            json!({"size": "512x512", "response_format": "b64_json"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(counted(&usage), Decimal::from(1));
+    let sent = &rig.server.requests()[0];
+    assert_eq!(
+        (sent.method.as_str(), sent.path.as_str()),
+        ("POST", "/v1/images/edits")
+    );
+    let body = sent.text();
+    for field in [
+        "name=\"model\"\r\n\r\nQwen/Qwen-Image-Edit\r\n",
+        "name=\"prompt\"\r\n\r\nmake it blue\r\n",
+        "name=\"size\"\r\n\r\n512x512\r\n",
+        "name=\"image\"; filename=\"a.png\"",
+    ] {
+        assert!(body.contains(field), "{field}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn hosted_vllm_edit_refuses_a_mask_quality_input_fidelity_and_any_other_field_before_sending()
+{
+    let rig = ServiceRig::new("hosted_vllm", "", "Qwen/Qwen-Image-Edit").await;
+    let png = || part("image", PNG_BYTES.to_vec());
+    let attempts: Vec<(Vec<UploadPart>, Value)> = vec![
+        (vec![png(), part("mask", PNG_BYTES.to_vec())], json!({})),
+        (vec![png()], json!({"quality": "high"})),
+        (vec![png()], json!({"input_fidelity": "high"})),
+        (vec![png()], json!({"stream": true})),
+        (vec![png()], json!({"output_format": "webp"})),
+    ];
+    for (files, extra) in attempts {
+        let error = rig.edit(files, extra.clone()).await.unwrap_err();
+        assert_eq!(
+            refused(&error),
+            (UpstreamErrorClass::BadRequest, false),
+            "{extra}"
+        );
+    }
+    assert!(rig.server.requests().is_empty());
+}
+
+#[tokio::test]
+async fn edenai_transcription_and_speech_use_the_openai_routes_below_the_v3_base() {
+    let rig = ServiceRig::new("edenai", "/v3", "openai/whisper-1").await;
+    rig.server.queue(Reply::json(
+        200,
+        &json!({"text": "hello", "duration": 3.5, "cost": 0.01}),
+    ));
+    let span = tracing::Span::none();
+    let view = rig.target.view();
+    let upload = Upload {
+        fields: serde_json::from_value::<audio::TranscriptionRequest>(
+            json!({"model": "group", "language": "en"}),
+        )
+        .unwrap(),
+        files: vec![part("file", b"RIFFdata".to_vec())],
+    };
+    let Outcome::Complete(response, usage) = rig
+        .adapter
+        .transcribe(call(upload, &view, &rig.creds, &span))
+        .await
+        .unwrap()
+    else {
+        panic!("a response, not a stream")
+    };
+    assert_eq!(response.text, "hello");
+    assert_eq!(
+        usage
+            .service
+            .get(&ServiceUnit::AudioInSeconds)
+            .map(|quantity| quantity.value()),
+        Some(Decimal::new(35, 1))
+    );
+    let sent = &rig.server.requests()[0];
+    assert_eq!(
+        (sent.method.as_str(), sent.path.as_str()),
+        ("POST", "/v3/audio/transcriptions")
+    );
+    let body = sent.text();
+    assert!(
+        body.contains("name=\"model\"\r\n\r\nopenai/whisper-1\r\n"),
+        "{body}"
+    );
+    assert!(body.contains("name=\"language\"\r\n\r\nen\r\n"), "{body}");
+
+    rig.server
+        .queue(Reply::bytes("audio/mpeg", b"ID3audio").with_header("x-edenai-cost", "0.02"));
+    let (audio_bytes, _) = rig.speak(json!({"speed": 1.25})).await.unwrap();
+    assert_eq!(audio_bytes, b"ID3audio");
+    let sent = &rig.server.requests()[1];
+    assert_eq!(
+        (sent.method.as_str(), sent.path.as_str()),
+        ("POST", "/v3/audio/speech")
+    );
+    assert_eq!(
+        sent.json(),
+        json!({"model": "openai/whisper-1", "input": "hello", "voice": "alloy", "speed": 1.25})
+    );
 }

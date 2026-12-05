@@ -4,6 +4,7 @@ import type { PageEntry } from '../routes';
 import { Chat } from './custom/Chat';
 import { ChangePassword } from './custom/ChangePassword';
 import { FlagPage } from './custom/FlagPage';
+import { McpOAuthCallback } from './custom/McpOAuthCallback';
 import { ModelList } from './custom/ModelList';
 import { Onboarding } from './custom/Onboarding';
 import { Playground } from './custom/PlaygroundPage';
@@ -34,6 +35,7 @@ const components: Readonly<Record<string, () => ReactElement>> = {
   'chat-models': () => <ModelList />,
   'change-password': () => <ChangePassword />,
   playground: () => <Playground />,
+  mcp: () => <McpOAuthCallback />,
   moyai: () => (
     <FlagPage id="moyai" flag="moyai" fn="flag_gated_connect_code" routes={['/admin/v1/moyai/connect-code']} />
   ),

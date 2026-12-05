@@ -326,7 +326,10 @@ fn only_ranker_and_imagen_models_advertise_their_endpoint() {
             .collect::<Vec<_>>()
     };
     assert_eq!(protocols(RANKER), vec![Protocol::Rerank]);
-    assert_eq!(protocols(IMAGEN), vec![Protocol::ImageGeneration]);
+    assert_eq!(
+        protocols(IMAGEN),
+        vec![Protocol::ImageGeneration, Protocol::ImageEdit]
+    );
     assert!(protocols(GEMINI_MODEL).contains(&Protocol::Chat));
     assert!(!protocols(GEMINI_MODEL).contains(&Protocol::Rerank));
 }
@@ -488,7 +491,7 @@ async fn image_generation_with_every_prediction_withheld_is_a_content_policy_fai
 }
 
 #[tokio::test]
-async fn image_edits_and_variations_are_refused() {
+async fn an_image_edit_without_an_image_and_any_variation_are_refused_unsent() {
     let upstream = Upstream::start(Reply::json(200, &json!({"predictions": []}))).await;
     let target = Target::vertex(&upstream.base(), IMAGEN, &[]);
     let (view, span, creds) = (target.view(), tracing::Span::none(), bearer());

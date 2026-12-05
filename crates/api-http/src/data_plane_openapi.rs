@@ -233,7 +233,7 @@ const FAMILIES: &[Family] = &[
     },
     Family {
         tag: "batches",
-        prefixes: &["/v1/batches", "/batches"],
+        prefixes: &["/v1/batches", "/batches", "/{provider}/v1/batches"],
         operations: &[
             ("POST", ""),
             ("GET", ""),
@@ -275,6 +275,17 @@ const FAMILIES: &[Family] = &[
             ("GET", "/{id}"),
             ("DELETE", "/{id}"),
             ("POST", "/{id}/cancel"),
+        ],
+    },
+    Family {
+        tag: "gemini_agents",
+        prefixes: &["/v1beta/agents"],
+        operations: &[
+            ("POST", ""),
+            ("GET", ""),
+            ("GET", "/{name}"),
+            ("DELETE", "/{name}"),
+            ("GET", "/{name}/versions"),
         ],
     },
     Family {
@@ -358,6 +369,7 @@ const FAMILIES: &[Family] = &[
             ("GET", "/evals/{id}"),
             ("POST", "/evals/{id}"),
             ("DELETE", "/evals/{id}"),
+            ("POST", "/evals/{id}/cancel"),
             ("POST", "/evals/{id}/runs"),
             ("GET", "/evals/{id}/runs"),
             ("GET", "/evals/{id}/runs/{run}"),
@@ -506,6 +518,28 @@ const FAMILIES: &[Family] = &[
         tag: "traces",
         prefixes: &[""],
         operations: &[("POST", "/v1/traces"), ("POST", "/v1/logs")],
+    },
+    // The cloud provider passthrough routes (UD-28, user ruling 45 of 2026-12-05): served by the
+    // provider route table behind the routers' fallback, so no `.route(...)` names them.
+    Family {
+        tag: "provider-passthrough",
+        prefixes: &[
+            "/azure",
+            "/azure_ai",
+            "/bedrock",
+            "/mistral",
+            "/nvidia_nim",
+            "/openrouter",
+            "/vllm",
+            "/watsonx",
+        ],
+        operations: &[
+            ("GET", "/{*path}"),
+            ("POST", "/{*path}"),
+            ("PUT", "/{*path}"),
+            ("PATCH", "/{*path}"),
+            ("DELETE", "/{*path}"),
+        ],
     },
     Family {
         tag: "ui-plugins",
@@ -930,6 +964,8 @@ fn error_reply(error_schema: Option<&str>) -> utoipa::openapi::response::Respons
         crate::oauth::JwksDocument,
         crate::oauth::OAuthErrorBody,
         crate::oauth::ProtectedResourceMetadata,
+        crate::oauth::RsaJsonWebKey,
+        crate::oauth::ServerJwksDocument,
         crate::oauth::TokenIntrospectionForm,
         crate::oauth::TokenReply,
         crate::oauth::TokenRequestForm,
@@ -1339,6 +1375,17 @@ fn oauth_routes() -> Vec<RouteDoc<'static>> {
             "The token signing keys",
         )
         .success(json("JwksDocument"))
+        .public()
+        .error("OAuthErrorBody"),
+    );
+    routes.push(
+        RouteDoc::new(
+            "GET",
+            "/.well-known/mcp-servers/{server_id}/jwks.json",
+            "oauth",
+            "The upstream signing keys of one active jwt_signer MCP server",
+        )
+        .success(json("ServerJwksDocument"))
         .public()
         .error("OAuthErrorBody"),
     );
