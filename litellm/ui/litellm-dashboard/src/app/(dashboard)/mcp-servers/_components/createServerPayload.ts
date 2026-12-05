@@ -145,6 +145,9 @@ export const buildCreateServerPayload = (
     delegate_auth_to_upstream: delegateAuthToUpstreamRaw,
     oauth_passthrough: oauthPassthroughRaw,
     dcr_bridge: dcrBridgeRaw,
+    accepted_audiences: acceptedAudiencesRaw,
+    required_scopes: requiredScopesRaw,
+    scopes_jwt_field: scopesJwtFieldRaw,
     token_validation_json: rawTokenValidationJson,
     ...restValues
   } = values;
@@ -220,6 +223,24 @@ export const buildCreateServerPayload = (
       // toggle is shown; force false for any other auth type so a stale
       // ``true`` is never persisted. Mirrors the sibling flags above.
       dcr_bridge: isClientForwardedTokenMode(authType) ? Boolean(dcrBridgeRaw ?? true) : false,
+      ...(authType === AUTH_TYPE.TRUE_PASSTHROUGH
+        ? {
+            accepted_audiences: Array.isArray(acceptedAudiencesRaw)
+              ? acceptedAudiencesRaw
+                  .filter((item): item is string => typeof item === "string" && item.trim() !== "")
+                  .map((item) => item.trim())
+              : [],
+            required_scopes: Array.isArray(requiredScopesRaw)
+              ? requiredScopesRaw
+                  .filter((item): item is string => typeof item === "string" && item.trim() !== "")
+                  .map((item) => item.trim())
+              : [],
+            scopes_jwt_field:
+              typeof scopesJwtFieldRaw === "string" && scopesJwtFieldRaw.trim() !== ""
+                ? scopesJwtFieldRaw.trim()
+                : "scp",
+          }
+        : {}),
       ...(authType === AUTH_TYPE.OAUTH2
         ? {
             oauth2_flow: values.oauth_flow_type === OAUTH_FLOW.M2M ? MCP_OAUTH2_FLOW_M2M : MCP_OAUTH2_FLOW_INTERACTIVE,

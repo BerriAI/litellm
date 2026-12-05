@@ -13823,6 +13823,22 @@
       "label": "网关托管登录（DCR 桥接）",
       "tooltip": "允许 Claude Desktop 等仅支持 OAuth 的客户端通过网关注册和登录。关闭后改为转发上游服务的 OAuth 元数据，适用于已在上游 IdP 预注册的客户端。"
     },
+    "jwtValidation": {
+      "acceptedAudiences": {
+        "label": "允许的 JWT 受众（aud）",
+        "tooltip": "此 MCP 服务器路由允许的 JWT aud 值，无需放宽全局代理 JWT 受众。",
+        "placeholder": "例如 api://my-mcp-server"
+      },
+      "requiredScopes": {
+        "label": "必需的 JWT 作用域",
+        "tooltip": "令牌作用域声明中必须包含此处列出的所有作用域，否则 LiteLLM 返回 403 insufficient_scope。",
+        "placeholder": "例如 Mcp.Invoke"
+      },
+      "scopesJwtField": {
+        "label": "作用域 JWT 声明字段",
+        "tooltip": "包含作用域的 JWT 声明名称（支持空格分隔的字符串和字符串列表，例如 scp 或 roles）。"
+      }
+    },
     "truePassthroughWarning": {
       "title": "完全透传将禁用此服务器的 LiteLLM 认证",
       "description": "任何能访问网关的人都可在没有 LiteLLM 密钥的情况下调用此服务器。调用方的 Authorization 请求头会原样转发至上游，密钥和团队级速率限制及费用追踪不再适用，认证完全由上游负责。如果仍需 LiteLLM 认证，请选择 OAuth 委托。"

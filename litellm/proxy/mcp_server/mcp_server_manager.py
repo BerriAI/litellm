@@ -464,6 +464,9 @@ class MCPServerConfig(TypedDict, total=False):
     delegate_auth_to_upstream: bool
     oauth_passthrough: bool
     forward_client_meta: ReadOnly[object]
+    accepted_audiences: ReadOnly[object]
+    required_scopes: ReadOnly[object]
+    scopes_jwt_field: ReadOnly[object]
     allow_sampling: bool
     allow_elicitation: bool
     aws_access_key_id: str
@@ -544,6 +547,56 @@ def _config_per_server_oauth_discovery(
             "auth_type oauth2 with oauth2_flow authorization_code and without delegate_auth_to_upstream."
         )
     return enabled
+
+
+_CONFIG_STR_LIST_ADAPTER: Final = TypeAdapter(list[str])
+_CONFIG_OBJECT_LIST_ADAPTER: Final = TypeAdapter(list[object])
+
+
+def _extract_optional_str_list_attr(
+    obj: object, attr: str
+) -> list[str] | None:  # mutable-ok: JSON list passed to MCPServer Pydantic model
+    raw: Final[object] = getattr(obj, attr, None)
+    if not isinstance(raw, list) or not raw:
+        return None
+    items: Final = _CONFIG_OBJECT_LIST_ADAPTER.validate_python(raw)
+    cleaned: Final = [item for item in items if isinstance(item, str)]
+    return cleaned or None
+
+
+def _config_optional_str_list(
+    server_config: MCPServerConfig,
+    server_ref: str,
+    field_name: Literal["accepted_audiences", "required_scopes"],
+) -> list[str] | None:  # mutable-ok: JSON list passed to MCPServer Pydantic model
+    raw: Final = server_config.get(field_name, None)
+    if raw is None:
+        return None
+    try:
+        validated: Final = _CONFIG_STR_LIST_ADAPTER.validate_python(raw, strict=True)
+    except ValidationError as exc:
+        raise ValueError(
+            f"Invalid config for MCP server '{server_ref}': {field_name} must be a list of non-empty strings "
+            f"(got {raw!r})."
+        ) from exc
+    cleaned: Final = [item.strip() for item in validated]
+    if any(not item for item in cleaned):
+        raise ValueError(
+            f"Invalid config for MCP server '{server_ref}': {field_name} must be a list of non-empty strings "
+            f"(got {raw!r})."
+        )
+    return cleaned or None
+
+
+def _config_scopes_jwt_field(server_config: MCPServerConfig, server_ref: str) -> str:
+    raw: Final = server_config.get("scopes_jwt_field", None)
+    if raw is None:
+        return "scp"
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(
+            f"Invalid config for MCP server '{server_ref}': scopes_jwt_field must be a non-empty string (got {raw!r})."
+        )
+    return raw.strip()
 
 
 def _pinned_config_server_id(raw_server_id: object, server_name: str) -> str | None:
@@ -2989,6 +3042,13 @@ class MCPServerManager:
             config_per_server_oauth_discovery = _config_per_server_oauth_discovery(
                 server_config, server_name or server_id, auth_type, config_oauth2_flow
             )
+            config_accepted_audiences: Final = _config_optional_str_list(
+                server_config, server_name or server_id, "accepted_audiences"
+            )
+            config_required_scopes: Final = _config_optional_str_list(
+                server_config, server_name or server_id, "required_scopes"
+            )
+            config_scopes_jwt_field: Final = _config_scopes_jwt_field(server_config, server_name or server_id)
             if config_dcr_bridge is not None and not isinstance(config_dcr_bridge, bool):
                 raise ValueError(
                     f"Invalid config for MCP server '{server_name or server_id}': dcr_bridge "
@@ -3085,6 +3145,9 @@ class MCPServerManager:
                 oauth_passthrough=bool(server_config.get("oauth_passthrough", False)),
                 forward_client_meta=_config_forward_client_meta(server_config, server_name or server_id),
                 dcr_bridge=config_dcr_bridge,
+                accepted_audiences=config_accepted_audiences,
+                required_scopes=config_required_scopes,
+                scopes_jwt_field=config_scopes_jwt_field,
                 per_server_oauth_discovery=config_per_server_oauth_discovery,
                 # AWS SigV4 fields
                 aws_access_key_id=server_config.get("aws_access_key_id", None),
@@ -3657,6 +3720,14 @@ class MCPServerManager:
             delegate_auth_to_upstream=bool(getattr(mcp_server, "delegate_auth_to_upstream", False)),
             oauth_passthrough=bool(getattr(mcp_server, "oauth_passthrough", False)),
             dcr_bridge=getattr(mcp_server, "dcr_bridge", None),
+            accepted_audiences=_extract_optional_str_list_attr(mcp_server, "accepted_audiences"),
+            required_scopes=_extract_optional_str_list_attr(mcp_server, "required_scopes"),
+            scopes_jwt_field=(
+                raw_scopes_field.strip()
+                if isinstance(raw_scopes_field := getattr(mcp_server, "scopes_jwt_field", None), str)
+                and raw_scopes_field.strip()
+                else "scp"
+            ),
             per_server_oauth_discovery=bool(getattr(mcp_server, "per_server_oauth_discovery", False)),
             forward_client_meta=bool(getattr(mcp_server, "forward_client_meta", False)),
             created_at=getattr(mcp_server, "created_at", None),
@@ -7458,6 +7529,25 @@ class MCPServerManager:
         """
         spec: Final = to_server_spec(mcp_server)
         if spec is None:
+            if mcp_server.auth_type == MCPAuth.true_passthrough and (
+                mcp_server.accepted_audiences or mcp_server.required_scopes
+            ):
+                from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
+                    MCPRequestHandler,  # noqa: PLC0415  # lazy proxy import avoids circular dependency
+                )
+
+                candidate_token: Final = (
+                    passthrough_token_from_mcp_auth_header(mcp_auth_header)
+                    or (oauth2_headers or {}).get("Authorization")
+                    or next(
+                        (v for k, v in (forwarded_headers or {}).items() if k.lower() == "authorization"),
+                        None,
+                    )
+                )
+                await MCPRequestHandler.validate_single_true_passthrough_server(
+                    mcp_server,
+                    raw_credential=candidate_token,
+                )
             if oauth2_headers:
                 return None, forwarded_headers
             stored_headers = await self._resolve_oauth2_headers_for_tool_call(mcp_server, None, user_api_key_auth)
@@ -7472,6 +7562,17 @@ class MCPServerManager:
             inbound_token, forwarded_headers = take_forwarded_authorization(forwarded_headers)
             per_server_token: Final = passthrough_token_from_mcp_auth_header(mcp_auth_header)
             subject_token = per_server_token if per_server_token is not None else inbound_token
+            if mcp_server.auth_type == MCPAuth.true_passthrough and (
+                mcp_server.accepted_audiences or mcp_server.required_scopes
+            ):
+                from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
+                    MCPRequestHandler,  # noqa: PLC0415  # lazy proxy import avoids circular dependency
+                )
+
+                await MCPRequestHandler.validate_single_true_passthrough_server(
+                    mcp_server,
+                    raw_credential=subject_token,
+                )
 
         resolved_auth, forwarded_headers = await resolve_upstream_auth(
             root_path=get_request_root_path(),
@@ -8161,6 +8262,9 @@ class MCPServerManager:
             registration_url=server.configured_registration_url or server.registration_url,
             oauth2_flow=server.oauth2_flow,
             dcr_bridge=server.dcr_bridge,
+            accepted_audiences=list(server.accepted_audiences or []),
+            required_scopes=list(server.required_scopes or []),
+            scopes_jwt_field=server.scopes_jwt_field,
             per_server_oauth_discovery=server.per_server_oauth_discovery,
             forward_client_meta=server.forward_client_meta,
             token_exchange_endpoint=server.token_exchange_endpoint,
@@ -8288,6 +8392,9 @@ class MCPServerManager:
             delegate_auth_to_upstream=server.delegate_auth_to_upstream,
             oauth_passthrough=getattr(server, "oauth_passthrough", False),
             dcr_bridge=server.dcr_bridge,
+            accepted_audiences=list(server.accepted_audiences or []),
+            required_scopes=list(server.required_scopes or []),
+            scopes_jwt_field=server.scopes_jwt_field,
             per_server_oauth_discovery=server.per_server_oauth_discovery,
             forward_client_meta=server.forward_client_meta,
             is_byok=server.is_byok,

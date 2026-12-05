@@ -473,10 +473,20 @@ def _prepare_mcp_server_data(
         # ``alias=None`` is a valid request to clear the stored alias.
         if data_dict.get("alias") is None and "alias" not in fields_set:
             data_dict.pop("alias", None)
-        # Prisma ``allowed_tools`` is a required String[]; ``null`` is invalid.
-        # The UI sends null to clear a whitelist — treat that as ``[]``.
-        if "allowed_tools" in data_dict and data_dict["allowed_tools"] is None:
-            data_dict["allowed_tools"] = []
+        # Prisma ``allowed_tools``, ``accepted_audiences``, and ``required_scopes``
+        # are required String[]; ``null`` is invalid.
+        # The UI sends null to clear a list — treat that as ``[]``.
+        string_list_fields: Final = frozenset(("allowed_tools", "accepted_audiences", "required_scopes"))
+        data_dict = {  # rebind-ok: build normalized mapping without mutating data_dict in place
+            k: (
+                []
+                if k in string_list_fields and v is None
+                else "scp"
+                if k == "scopes_jwt_field" and (v is None or not str(v).strip())
+                else v
+            )
+            for k, v in data_dict.items()
+        }
         # Json map fields use ``@default("{}")``; explicit null means clear overrides.
         for json_map_field in (
             "tool_name_to_display_name",
