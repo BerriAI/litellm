@@ -1722,6 +1722,7 @@
 | §8.11.8 `billing-imports` 行（P10 回写） | 账本导入只有 P | 3、46b、47 | D24；设计新增该行；计划 Task 46b 与 Task 3 的 `billing_admin` 文字已更正 |
 | §8.11.2 `organizations` 行（P10 回写） | `organizations:update_profile` | 3、8、11、47 | D25；设计行已含，计划 Task 3 的 Action 列表已补 |
 | §8.11.1 `me`、§8.25.2 `/chat/credentials`（P10 回写） | 个人 provider 连接是自助资源 | 3、14、47 | D26；设计 §8.11 P10 收尾回写 |
+| §8.11 P10 收尾回写"个人 provider 连接是自助资源"（2026-12-05 审计 C8） | 平台角色同样不是该资源的权限：`role_allows` 对 platform_admin 排除 `Read`/`Write(ProviderConnections)`，对 platform_viewer 排除 `Read(ProviderConnections)` | 3（final lane authz-and-worker-fixes） | 矩阵夹具新增 platform_admin/platform_viewer 的 own/other/platform 行 |
 | §8.11.2 `tenant-defaults`（P10 回写） | user 默认角色只能是 `platform_viewer` 或不设；组织覆盖只存在于 team 默认值 | 12、47 | D27；设计 §8.11.2 回写已在 |
 | §8.11 总述（P10 收尾回写） | 列表空页与 403 的划分、从未写入的设置 404、P8 路由器 `AdminAuthority` 与拒绝形态、agent 路由挂载 | 4、33、47 | D21、D22；设计 §8.11 新增回写段 |
 | §8.12 `[inference].capabilities`（P10 回写） | 能力保持全局，两列不加，`RbacCapabilities` | 1、3、8、13、46、47 | D28；OD-17 记为不采纳；Task 1、8、13、46 的相关条目已划掉 |
