@@ -7226,7 +7226,6 @@ async def _execute_virtual_key_regeneration(
     new_token_hash: Final = hash_token(new_token)
     new_token_key_name: Final = abbreviate_api_key(api_key=new_token)
 
-    non_default_values: Final[Mapping[str, object]]
     if data is not None:
         update_request: Final = _regenerate_request_as_update_request(key=hashed_api_key, data=data)
         if update_request is not None:
@@ -7240,7 +7239,8 @@ async def _execute_virtual_key_regeneration(
             )
         # Enforce upperbound key params on regenerate (don't fill defaults)
         _enforce_upperbound_key_params(data, fill_defaults=False, existing_key_row=key_in_db, check_duration=False)
-        non_default_values = await prepare_key_update_data(
+    non_default_values: Final[Mapping[str, object]] = (
+        await prepare_key_update_data(
             data=data,
             existing_key_row=key_in_db,
             prisma_client=prisma_client,
@@ -7249,14 +7249,13 @@ async def _execute_virtual_key_regeneration(
             team_obj=team_obj,
             user_api_key_cache=user_api_key_cache,
         )
-        # Only validate key_alias format if it's actually being changed
+        if data is not None
+        else await _key_expiry_update(RegenerateKeyRequest(), key_in_db, prisma_client, team_obj, user_api_key_cache)
+    )
+    if data is not None:
         if data.key_alias != key_in_db.key_alias:
             _validate_key_alias_format(key_alias=data.key_alias)
         verbose_proxy_logger.debug("non_default_values: %s", non_default_values)
-    else:
-        non_default_values = await _key_expiry_update(
-            RegenerateKeyRequest(), key_in_db, prisma_client, team_obj, user_api_key_cache
-        )
     await _enforce_custom_key_policy(
         hook=_custom_key_policy_hook(proxy_server),
         build_policy_request=lambda: _update_policy_request(
