@@ -204,17 +204,16 @@ export function MCPCatalogTab({
           const requestableTeams = eligibleTeams.filter(
             (team) => !server.pending_request_team_ids?.includes(team.team_id),
           );
+          const alternateTarget = !teamFilter && (personal || requestableTeams.length > 0);
           const canRequest =
-            server.access_status === "not_granted" ||
-            (server.access_status === "pending" && !teamFilter && (personal || requestableTeams.length > 0));
+            server.access_status === "not_granted" || (server.access_status === "pending" && alternateTarget);
           const teamId = defaultRequestTeam ?? (personal ? undefined : requestableTeams[0]?.team_id);
+          const nextTarget: RequestTarget = { server, teamId, personal, teams: requestableTeams };
           return (
             <CatalogCard
               key={server.server_id}
               server={server}
-              onRequest={
-                canRequest ? () => setTarget({ server, teamId, personal, teams: requestableTeams }) : undefined
-              }
+              onRequest={canRequest ? () => setTarget(nextTarget) : undefined}
             />
           );
         })}
