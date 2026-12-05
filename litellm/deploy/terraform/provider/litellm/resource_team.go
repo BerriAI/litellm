@@ -529,13 +529,17 @@ func buildTeamData(d *schema.ResourceData, teamID string) map[string]interface{}
 
 	for _, key := range []string{
 		"organization_id", "tpm_limit", "rpm_limit", "max_budget", "budget_duration", "models",
-		"blocked", "team_member_permissions", "model_aliases", "guardrails", "prompts",
+		"team_member_permissions", "model_aliases", "guardrails", "prompts",
 		"team_member_budget", "team_member_budget_duration", "team_member_rpm_limit",
 		"team_member_tpm_limit", "team_member_key_duration", "allowed_passthrough_routes",
 	} {
 		if v, ok := d.GetOk(key); ok {
 			teamData[key] = v
 		}
+	}
+
+	if blocked, ok := configuredBool(d, "blocked"); ok {
+		teamData["blocked"] = blocked
 	}
 
 	for _, key := range []string{"model_rpm_limit", "model_tpm_limit", "budget_limits"} {

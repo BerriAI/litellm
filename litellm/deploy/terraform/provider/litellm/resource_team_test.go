@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/hashicorp/go-cty/cty"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 )
@@ -351,6 +352,54 @@ func TestTeamUpdateClearsRemovedTagsAndSoftBudget(t *testing.T) {
 	}
 	if got := captured["metadata"]; !reflect.DeepEqual(got, map[string]interface{}{"department": "eng"}) {
 		t.Fatalf("payload metadata = %v, want department only", got)
+	}
+}
+
+func TestTeamUpdateSendsBlockedOnlyWhenConfigured(t *testing.T) {
+	cases := map[string]struct {
+		config      map[string]interface{}
+		rawBlocked  cty.Value
+		wantPresent bool
+	}{
+		"blocked = false unblocks the team": {
+			config:      map[string]interface{}{"team_alias": "insights", "blocked": false},
+			rawBlocked:  cty.False,
+			wantPresent: true,
+		},
+		"unset blocked leaves a litellm_team_block in charge": {
+			config:      map[string]interface{}{"team_alias": "insights"},
+			rawBlocked:  cty.NullVal(cty.Bool),
+			wantPresent: false,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			var captured map[string]interface{}
+			srv := newTeamTestServer(t, &captured, `{"team_id":"team-1","team_info":{"team_id":"team-1","team_alias":"insights","blocked":true},"keys":[],"team_memberships":[]}`)
+			defer srv.Close()
+
+			res := ResourceLiteLLMTeam()
+			priorData := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{"team_alias": "insights", "blocked": true})
+			priorData.SetId("team-1")
+			prior := priorData.State()
+			diff, err := res.Diff(context.Background(), prior, terraform.NewResourceConfigRaw(tc.config), nil)
+			if err != nil {
+				t.Fatalf("diff failed: %v", err)
+			}
+			diff.RawConfig = cty.ObjectVal(map[string]cty.Value{
+				"team_alias": cty.StringVal("insights"),
+				"blocked":    tc.rawBlocked,
+			})
+
+			if _, diags := res.Apply(context.Background(), prior, diff, NewClient(srv.URL, "test-key", true)); diags.HasError() {
+				t.Fatalf("apply failed: %+v", diags)
+			}
+
+			got, present := captured["blocked"]
+			if present != tc.wantPresent || (present && got != false) {
+				t.Fatalf("update payload blocked = %v (present=%v), want present=%v with false", got, present, tc.wantPresent)
+			}
+		})
 	}
 }
 
