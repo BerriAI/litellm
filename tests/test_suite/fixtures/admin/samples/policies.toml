@@ -37,7 +37,7 @@ audit_rows = 0
 [[step]]
 method = "POST"
 path = "/admin/v1/policies/validate"
-body = { owner_org_id = "${org}", name = "policies-policy", guardrails_add = ["policies-guard"] }
+body = { owner_org_id = "${org}", policies = [{ name = "policies-policy", guardrails_add = ["policies-guard"] }] }
 status = 200
 audit_rows = 0
 
