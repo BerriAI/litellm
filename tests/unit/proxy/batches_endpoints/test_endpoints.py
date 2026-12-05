@@ -3474,7 +3474,7 @@ async def test_retrieve__a_batch_charged_under_any_of_its_ids_is_logged_at_no_co
     spend: float,
     already_charged: bool | None,
 ):
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-fallback")
+    monkeypatch.setenv("OPENAI_API_KEY", "placeholder-openai-key")
     retrieve_harness.router.get_model_list.return_value = list(_BEDROCK_BATCH_DEPLOYMENTS)
     with (
         patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=False)),
