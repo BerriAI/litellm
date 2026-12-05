@@ -24,7 +24,7 @@ from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
 from litellm.llms.anthropic.chat.handler import (
     ModelResponseIterator as AnthropicModelResponseIterator,
 )
-from litellm.llms.anthropic.chat.transformation import JsonModeRequest
+from litellm.llms.anthropic.chat.transformation import JsonModeRequest, requests_summarized_thinking
 from litellm.llms.base_llm import base_model_iterator
 from litellm.llms.base_llm.base_utils import ResponseFormatSchema
 from litellm.llms.bedrock.common_utils import BEDROCK_INVOKE_TRACE_FIELD
@@ -198,6 +198,13 @@ class AmazonCohereChatConfig:
 _REQUEST_BODY: Final = TypeAdapter(Mapping[str, object])
 
 
+def _requests_summarized_thinking(data: str) -> bool | None:
+    try:
+        return requests_summarized_thinking(json.loads(data)) or None
+    except json.JSONDecodeError:
+        return None
+
+
 def response_format_schema_from_request(data: str, json_mode: bool | None) -> ResponseFormatSchema | None:
     if not json_mode:
         return None
@@ -215,6 +222,7 @@ def _stream_decoder(
     json_mode: bool | None,
     sync_stream: bool,
     response_format_schema: ResponseFormatSchema | None = None,
+    reasoning_is_summary: bool | None = None,
 ) -> "AWSEventStreamDecoder":
     if bedrock_invoke_provider == "anthropic":
         return AmazonAnthropicClaudeStreamDecoder(
@@ -222,6 +230,7 @@ def _stream_decoder(
             sync_stream=sync_stream,
             json_mode=json_mode,
             response_format_schema=response_format_schema,
+            reasoning_is_summary=reasoning_is_summary,
         )
     if bedrock_invoke_provider == "deepseek_r1":
         return AmazonDeepSeekR1StreamDecoder(model=model, sync_stream=sync_stream)
@@ -313,6 +322,7 @@ async def make_call(
                 json_mode=json_mode,
                 sync_stream=False,
                 response_format_schema=response_format_schema_from_request(data, json_mode),
+                reasoning_is_summary=_requests_summarized_thinking(data),
             )
             completion_stream = AsyncStreamThatClosesItsResponse(
                 decoder.aiter_bytes(
@@ -416,6 +426,7 @@ def make_sync_call(
                 json_mode=json_mode,
                 sync_stream=True,
                 response_format_schema=response_format_schema_from_request(data, json_mode),
+                reasoning_is_summary=_requests_summarized_thinking(data),
             )
             completion_stream = SyncStreamThatClosesItsResponse(
                 decoder.iter_bytes(
@@ -968,6 +979,7 @@ class AmazonAnthropicClaudeStreamDecoder(AWSEventStreamDecoder):
         sync_stream: bool,
         json_mode: bool | None = None,
         response_format_schema: ResponseFormatSchema | None = None,
+        reasoning_is_summary: bool | None = None,
     ) -> None:
         """
         Child class of AWSEventStreamDecoder that handles the streaming response from the Anthropic family of models
@@ -980,6 +992,7 @@ class AmazonAnthropicClaudeStreamDecoder(AWSEventStreamDecoder):
             sync_stream=sync_stream,
             json_mode=json_mode,
             response_format_schema=response_format_schema,
+            reasoning_is_summary=reasoning_is_summary,
         )
 
     def _chunk_parser(self, chunk_data: dict[str, object]) -> ModelResponseStream:

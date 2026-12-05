@@ -2,7 +2,7 @@ from collections.abc import AsyncIterator, Iterator, Mapping
 from typing import TYPE_CHECKING, Final
 
 import litellm
-from litellm.llms.anthropic.chat.transformation import AnthropicConfig, JsonModeRequest
+from litellm.llms.anthropic.chat.transformation import AnthropicConfig, JsonModeRequest, requests_summarized_thinking
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse
@@ -124,4 +124,5 @@ class BedrockClaudePlatformConfig(BedrockClaudePlatformMixin, AnthropicConfig):
             sync_stream=sync_stream,
             json_mode=bool(json_mode),
             response_format_schema=JsonModeRequest.model_validate(optional_params).tool_schema() if json_mode else None,
+            reasoning_is_summary=requests_summarized_thinking(optional_params) or None,
         )
