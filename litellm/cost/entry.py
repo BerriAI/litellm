@@ -16,14 +16,13 @@ from litellm.cost.chat.providers.anthropic_refusal import (
 )
 from litellm.cost.chat.providers.replicate import get_replicate_completion_pricing
 from litellm.cost.dispatch import cost_per_token
-from litellm.cost.image.dispatch import CostCalculatorUtils
-from litellm.cost.image.response import image_response_cost
+from litellm.cost.image.response import image_cost
 from litellm.cost.ocr.calculator import ocr_model_info
 from litellm.cost.realtime.calculator import (
     handle_realtime_stream_cost_calculation,
     split_responses_ws_logging_object_by_service_tier,
 )
-from litellm.cost.routes import A2ARoute, CostRequest, McpRoute, SearchRoute, UnroutedCall, cost_route
+from litellm.cost.routes import A2ARoute, CostRequest, ImageRoute, McpRoute, SearchRoute, UnroutedCall, cost_route
 from litellm.cost.search.calculator import search_cost
 from litellm.cost.shared.candidates import model_name_candidates, resolved_candidate
 from litellm.cost.shared.constants import (
@@ -68,10 +67,8 @@ from litellm.cost.shared.response_usage import (
     get_response_model,
     get_usage_object,
     infer_call_type,
-    is_known_usage_objects,
     request_service_tier,
-    served_image_service_tier,
-    usage_from_model,
+    with_known_usage_object,
 )
 from litellm.cost.shared.rust_pricing import rust_priced_cost
 from litellm.cost.shared.tool_call_cost_tracking import StandardBuiltInToolCostTracking
@@ -350,6 +347,10 @@ def completion_cost(
             router_model_id=router_model_id,
             service_tier=service_tier,
             data_residency=data_residency,
+            vertex_location=vertex_location,
+            size=size,
+            quality=quality,
+            n=n,
         )
         match cost_route(request):
             case A2ARoute():
@@ -362,6 +363,8 @@ def completion_cost(
                 return MCPCostCalculator.calculate_mcp_tool_call_cost(litellm_logging_obj=request.litellm_logging_obj)
             case SearchRoute():
                 return search_cost(request)
+            case ImageRoute(response=image_response):
+                return image_cost(request, image_response)
             case UnroutedCall():
                 pass
             case _ as unreachable:
@@ -525,12 +528,8 @@ def completion_cost(
                         usage_obj: dict | Usage | None = completion_response.get("usage", {})
                     else:
                         usage_obj = getattr(completion_response, "usage", {})
-                    if isinstance(usage_obj, BaseModel) and not is_known_usage_objects(usage_obj=usage_obj):
-                        setattr(
-                            completion_response,
-                            "usage",
-                            usage_from_model(usage_obj),
-                        )
+                    if isinstance(usage_obj, BaseModel):
+                        with_known_usage_object(completion_response, usage_obj)
                     if isinstance(usage_obj, (DecisionsUsage, OpenAIDecisionUsage)):
                         _usage = decisions_usage(usage_obj).model_dump()
                     elif isinstance(usage_obj, ExtractionUsage):
@@ -597,24 +596,7 @@ def completion_cost(
                     raise model_is_none_error(f"{completion_response}", litellm_logging_obj)
                 resolved = resolved_candidate(model, custom_llm_provider, None)
                 model, custom_llm_provider = resolved.model, resolved.custom_llm_provider
-                if CostCalculatorUtils.call_type_has_image_response(call_type) and isinstance(
-                    completion_response, ImageResponse
-                ):
-                    return image_response_cost(
-                        model=model,
-                        custom_llm_provider=custom_llm_provider,
-                        completion_response=completion_response,
-                        quality=quality,
-                        n=n,
-                        size=size,
-                        optional_params=optional_params,
-                        call_type=call_type,
-                        model_info=_deployment_model_info(litellm_logging_obj, custom_pricing, router_model_id),
-                        vertex_location=vertex_location,
-                        service_tier=served_image_service_tier(completion_response, cost_per_token_usage_object),
-                        logging_obj=litellm_logging_obj,
-                    )
-                elif call_type in VIDEO_CALL_TYPES:
+                if call_type in VIDEO_CALL_TYPES:
                     return _VIDEO_COST_CALCULATOR.calculate(
                         VideoGenerationCostRequest(
                             model=model,

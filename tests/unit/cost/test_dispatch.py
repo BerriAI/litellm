@@ -15228,3 +15228,171 @@ def test_cache_hit_and_header_stated_cost_still_win_over_the_search_route(
     )
 
     assert (header_cost, cache_hit_cost) == (0.75, 0.0)
+
+
+_PER_IMAGE_PRICE: Final = 0.05
+
+
+@pytest.fixture
+def _per_image_priced_model(_local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch) -> str:
+    model: Final = "unit-test-per-image-model"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {"mode": "image_generation", "litellm_provider": "openai", "output_cost_per_image": _PER_IMAGE_PRICE},
+    )
+    return model
+
+
+def _image_response(images: int) -> ImageResponse:
+    return ImageResponse(created=1000, data=[ImageObject(url="https://example.com/img.png") for _ in range(images)])
+
+
+@pytest.mark.parametrize(
+    "call_type", ["image_generation", "aimage_generation", "image_edit", "aimage_edit", "passthrough-image-generation"]
+)
+def test_image_call_bills_the_per_image_price_for_each_image_the_response_returned(
+    _per_image_priced_model: str, call_type: str
+) -> None:
+    cost: Final = completion_cost(
+        completion_response=_image_response(images=3),
+        model=_per_image_priced_model,
+        custom_llm_provider="openai",
+        call_type=cast(Literal["image_generation"], call_type),
+    )
+
+    assert cost == pytest.approx(3 * _PER_IMAGE_PRICE)
+
+
+def test_image_call_bills_the_number_of_images_the_caller_requested_over_the_number_returned(
+    _per_image_priced_model: str,
+) -> None:
+    cost: Final = completion_cost(
+        completion_response=_image_response(images=1),
+        model=_per_image_priced_model,
+        custom_llm_provider="openai",
+        call_type="image_generation",
+        n=4,
+    )
+
+    assert cost == pytest.approx(4 * _PER_IMAGE_PRICE)
+
+
+def test_image_call_falls_back_to_the_requested_model_when_the_base_model_has_no_image_price(
+    _per_image_priced_model: str,
+) -> None:
+    cost: Final = completion_cost(
+        completion_response=_image_response(images=1),
+        model=_per_image_priced_model,
+        base_model="unit-test-image-model-with-no-price",
+        custom_llm_provider="openai",
+        call_type="image_generation",
+    )
+
+    assert cost == pytest.approx(_PER_IMAGE_PRICE)
+
+
+def test_image_call_type_with_a_chat_response_is_billed_by_its_tokens_like_a_completion(
+    _local_model_cost_map: None,
+) -> None:
+    image_call_cost, completion_call_cost = (
+        completion_cost(
+            completion_response=ModelResponse(
+                model="gpt-4o", usage=Usage(prompt_tokens=1000, completion_tokens=500, total_tokens=1500)
+            ),
+            model="gpt-4o",
+            custom_llm_provider="openai",
+            call_type=call_type,
+        )
+        for call_type in ("image_generation", "completion")
+    )
+
+    assert image_call_cost == completion_call_cost
+    assert image_call_cost > 0
+
+
+def test_image_call_leaves_the_response_usage_in_the_chat_usage_shape(_per_image_priced_model: str) -> None:
+    response: Final = ImageResponse(
+        created=1000,
+        data=[ImageObject(url="https://example.com/img.png")],
+        usage=ImageUsage(
+            input_tokens=10,
+            input_tokens_details=ImageUsageInputTokensDetails(image_tokens=0, text_tokens=10),
+            output_tokens=90,
+            total_tokens=100,
+        ),
+    )
+
+    completion_cost(
+        completion_response=response,
+        model=_per_image_priced_model,
+        custom_llm_provider="openai",
+        call_type="image_generation",
+    )
+
+    usage: Final = response.usage
+    assert isinstance(usage, Usage), f"usage stayed {type(usage).__name__}"
+    assert usage.total_tokens == 100
+
+
+def test_cache_hit_and_header_stated_cost_still_win_over_the_image_route(_per_image_priced_model: str) -> None:
+    def response_with_stated_cost() -> ImageResponse:
+        response: Final = _image_response(images=1)
+        response._hidden_params = {"additional_headers": {"llm_provider-x-litellm-response-cost": "0.75"}}
+        return response
+
+    header_cost, cache_hit_cost = (
+        completion_cost(
+            completion_response=response_with_stated_cost(),
+            model=_per_image_priced_model,
+            custom_llm_provider="openai",
+            call_type="image_generation",
+            cache_hit=cache_hit,
+        )
+        for cache_hit in (False, True)
+    )
+
+    assert (header_cost, cache_hit_cost) == (0.75, 0.0)
+
+
+@pytest.mark.parametrize(
+    ("call_type", "expected_price_key"),
+    [
+        ("image_generation", "output_cost_per_image_1K"),
+        ("aimage_generation", "output_cost_per_image_1K"),
+        ("image_edit", "output_cost_per_image"),
+        ("aimage_edit", "output_cost_per_image"),
+    ],
+)
+def test_xai_image_edit_bills_the_flat_price_while_generation_bills_the_resolution_price(
+    _local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch, call_type: str, expected_price_key: str
+) -> None:
+    prices: Final = {"output_cost_per_image": 0.07, "output_cost_per_image_1K": 0.02}
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "xai/unit-test-image-model",
+        {"mode": "image_generation", "litellm_provider": "xai", **prices},
+    )
+
+    cost: Final = completion_cost(
+        completion_response=_image_response(images=1),
+        model="xai/unit-test-image-model",
+        custom_llm_provider="xai",
+        call_type=cast(Literal["image_generation"], call_type),
+    )
+
+    assert cost == pytest.approx(prices[expected_price_key])
+
+
+def test_image_call_prices_a_response_whose_usage_was_set_to_a_plain_dict(_per_image_priced_model: str) -> None:
+    response: Final = _image_response(images=2)
+    setattr(response, "usage", {"input_tokens": 5, "output_tokens": 7, "total_tokens": 12})
+
+    cost: Final = completion_cost(
+        completion_response=response,
+        model=_per_image_priced_model,
+        custom_llm_provider="openai",
+        call_type="image_generation",
+    )
+
+    assert cost == pytest.approx(2 * _PER_IMAGE_PRICE)
