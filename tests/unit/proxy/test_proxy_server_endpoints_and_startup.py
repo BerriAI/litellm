@@ -15119,7 +15119,7 @@ async def test_moderations_reraises_proxy_exception_unwrapped():
         pytest.param(
             ValueError("Not allowed to access model due to tags configuration. Passed model=m and tags=['x']"),
             "auth_error",
-            "401",
+            "403",
             id="tag_routing_denial",
         ),
     ],
