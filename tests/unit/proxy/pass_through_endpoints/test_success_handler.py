@@ -648,3 +648,40 @@ def test_vertex_ai_live_route_without_usage_frames_yields_no_logging_response(
 
     assert normalized["standard_logging_response_object"] is None
     assert normalized["kwargs"] == {"model": _LIVE_MODEL}
+
+
+def _normalize_vertex_route(url_route: str, request_body: dict[str, object]) -> dict:
+    logging_obj: Final = MagicMock(model_call_details={}, litellm_call_id="call-fake")
+    return PassThroughEndpointLogging().normalize_llm_passthrough_logging_payload(
+        httpx_response=MagicMock(spec=httpx.Response),
+        response_body={"records": []},
+        request_body=request_body,
+        logging_obj=logging_obj,
+        url_route=url_route,
+        result="",
+        start_time=_START,
+        end_time=_END,
+        cache_hit=False,
+        litellm_call_id="call-fake",
+    )
+
+
+_DISCOVERY_RANK_PATH: Final = "/v1/projects/p/locations/global/rankingConfigs/default_ranking_config:rank"
+_RANKER: Final = "semantic-ranker-default-004"
+
+
+@pytest.mark.parametrize(
+    ("url", "request_body", "priced"),
+    (
+        (f"https://discoveryengine.googleapis.com{_DISCOVERY_RANK_PATH}?alt=json", {"model": _RANKER}, True),
+        (f"https://discoveryengine.googleapis.com{_DISCOVERY_RANK_PATH}", {}, False),
+        (f"https://other.example{_DISCOVERY_RANK_PATH}", {"model": _RANKER}, False),
+        ("https://discoveryengine.googleapis.com/v1/jobs/x:rank", {"model": _RANKER}, False),
+    ),
+)
+def test_only_discovery_ranking_configs_receive_rerank_pricing(
+    url: str, request_body: dict[str, str], priced: bool
+) -> None:
+    normalized: Final = _normalize_vertex_route(url, {**request_body, "records": [{"id": "a"}]})
+    expected: Final = litellm.model_cost[f"vertex_ai/{_RANKER}"]["input_cost_per_query"] if priced else None
+    assert normalized["kwargs"].get("response_cost") == expected

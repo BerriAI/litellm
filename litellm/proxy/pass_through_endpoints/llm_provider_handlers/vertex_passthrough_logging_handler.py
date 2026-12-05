@@ -11,6 +11,7 @@ from pydantic import ConfigDict, TypeAdapter
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import VERTEX_BATCH_PREDICTION_JOBS_ROUTE
+from litellm.cost_calculator import rerank_cost
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.llm_cost_calc.usage_object_transformation import (
     InteractionsUsageObjectTransformation,
@@ -22,6 +23,7 @@ from litellm.llms.vertex_ai.common_utils import (
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
     ModelResponseIterator as VertexModelResponseIterator,
 )
+from litellm.llms.vertex_ai.rerank.transformation import VertexAIRerankConfig
 from litellm.llms.vertex_ai.vector_stores.search_api.transformation import (
     VertexSearchAPIVectorStoreConfig,
 )
@@ -54,6 +56,10 @@ else:
     PassThroughEndpointLogging = Any
     LiteLLMBatch = Any
 
+DISCOVERY_RANK_URL: Final = re.compile(
+    r"https://discoveryengine\.googleapis\.com/v1(?:beta|alpha)?/projects/[^/?#]+/locations/[^/?#]+/"
+    r"rankingConfigs/[^/?#]+:rank(?:[?#]|$)"
+)
 _VERTEX_INTERACTIONS_PATH: Final = re.compile(r"/projects/[^/]+/locations/[^/]+/interactions/?$")
 _INTERACTIONS_RESPONSE_BODY: Final = TypeAdapter(dict[str, object])
 _DECODED_JSON: Final = TypeAdapter(object)
@@ -151,6 +157,13 @@ class VertexPassthroughLoggingHandler:
         vertex_location: Final = get_vertex_location_from_url(url_route)
         if vertex_location is not None:
             logging_obj.optional_params["vertex_location"] = vertex_location
+        if DISCOVERY_RANK_URL.match(url_route):
+            if request_body is None or not isinstance(rank_model := request_body.get("model"), str):
+                return {"result": None, "kwargs": kwargs}
+            cost: Final = sum(rerank_cost(rank_model, "vertex_ai", VertexAIRerankConfig.billed_units(request_body)))
+            billing: Final = {"response_cost": cost, "custom_llm_provider": "vertex_ai"}
+            logging_obj.model_call_details.update(billing)
+            return {"result": None, "kwargs": {**kwargs, **billing}}
         if VertexPassthroughLoggingHandler.is_interactions_route(url_route):
             return VertexPassthroughLoggingHandler.interactions_passthrough_handler(
                 httpx_response=httpx_response,
