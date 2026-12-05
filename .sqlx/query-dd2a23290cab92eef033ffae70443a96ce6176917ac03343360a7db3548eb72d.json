@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, user_id\n                 FROM memberships\n                WHERE ($1 OR org_id = ANY($2) OR team_id = ANY($3) OR project_id = ANY($4)\n                       OR (user_id = $5 AND team_id = ANY($6)))\n                  AND ($7::uuid IS NULL OR org_id = $7)\n                  AND ($8::uuid IS NULL OR team_id = $8)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "user_id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bool",
+        "UuidArray",
+        "UuidArray",
+        "UuidArray",
+        "Uuid",
+        "UuidArray",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "dd2a23290cab92eef033ffae70443a96ce6176917ac03343360a7db3548eb72d"
+}

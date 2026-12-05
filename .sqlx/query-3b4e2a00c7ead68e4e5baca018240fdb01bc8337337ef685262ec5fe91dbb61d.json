@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO end_users (id, org_id, external_id) VALUES ($1, $2, 'acme-1')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3b4e2a00c7ead68e4e5baca018240fdb01bc8337337ef685262ec5fe91dbb61d"
+}

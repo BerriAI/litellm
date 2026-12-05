@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO credentials (id, name, credential_kind, allowed_provider, ciphertext,\n                                          wrapped_dek, kek_id, per_user_oauth)\n                 VALUES ($1, $2, 'oauth_device', 'github_copilot', '\\x00'::bytea, '\\x00'::bytea,\n                         'kek-test', $3)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "af4535bddcefb2ab73c4fa94941ce71b0538157f2e55078fefb2eb91a0a9191c"
+}

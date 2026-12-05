@@ -1,0 +1,56 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT j.state AS \"state!\", j.provider_status AS \"provider_status?\",\n                  j.poll_generation AS \"generation!\", o.state AS \"operation!\",\n                  o.settlement_basis AS \"basis?\", j.xmin::text AS \"job_writer!\",\n                  o.xmin::text AS \"operation_writer!\"\n             FROM async_jobs j JOIN billing_operations o ON o.id = j.operation_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "state!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "provider_status?",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "generation!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "operation!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "basis?",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "job_writer!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "operation_writer!",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false,
+      true,
+      null,
+      null
+    ]
+  },
+  "hash": "14aa38ce903b3d1a945512411fb2df0bdb333b36a10a6376a5870cc214eb3627"
+}

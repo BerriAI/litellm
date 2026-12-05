@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT u.email FROM api_keys k JOIN users u ON u.id = k.owner_user_id\n                  WHERE k.id = $1 AND u.status = 'active'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "email",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "0074f32f636de6662108bd3310eb22d8798d6daff425508dcd543b36f68ea4de"
+}
