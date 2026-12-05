@@ -788,3 +788,57 @@ async fn chat_through_a_responses_deployment_is_answered_as_a_completion() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn responses_stream_through_a_messages_deployment_keeps_the_events_and_the_usage() {
+    bounded(async {
+        let rig = open_on("bridged_responses_messages", STUB_MESSAGES, PRICED_MODEL).await;
+        let usage = reported();
+        rig.stub_messages
+            .scripts
+            .lock()
+            .unwrap()
+            .push_back(messages_answer("hello", &usage));
+        let body = responses_body(true, json!({"truncation": "auto"}));
+        let response = responses(&rig, body).await.unwrap();
+        let frames = all_frames(stream_of(response.body)).await;
+        let names = event_names(&frames);
+        assert_eq!(
+            names.first().map(String::as_str),
+            Some("response.created"),
+            "{frames:?}"
+        );
+        assert_eq!(
+            names.last().map(String::as_str),
+            Some("response.completed"),
+            "{frames:?}"
+        );
+        let events = payloads(&frames);
+        let text: String = events
+            .iter()
+            .filter(|event| event["type"] == "response.output_text.delta")
+            .filter_map(|event| event["delta"].as_str())
+            .collect();
+        assert_eq!(text, "hello", "{frames:?}");
+        let completed = events
+            .iter()
+            .find(|event| event["type"] == "response.completed")
+            .unwrap_or_else(|| panic!("no response.completed: {frames:?}"));
+        assert_eq!(
+            completed["response"]["usage"]["output_tokens"], 5,
+            "{completed}"
+        );
+        let sent = only_sent(&rig.stub_messages.seen);
+        assert_eq!(sent["max_tokens"], 64, "{sent}");
+        assert_eq!(sent["messages"][0]["role"], "user", "{sent}");
+        let text = rig.metrics.render();
+        assert!(
+            text.contains(r#"litellm_bridge_lossy_total{bridge="b6",field="truncation"} 1"#),
+            "{text}"
+        );
+        settled_operations(&rig, 1).await;
+        assert_ledger_usage(&rig, &usage);
+        rig.close().await;
+    })
+    .await;
+}
