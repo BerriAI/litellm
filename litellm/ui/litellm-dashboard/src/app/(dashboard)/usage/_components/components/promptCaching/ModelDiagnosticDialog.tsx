@@ -18,15 +18,22 @@ import type { ModelPromptCachingRow, PromptCachingDimension } from "./promptCach
 
 interface CacheModelInfo {
   litellm_provider?: string;
-  supports_prompt_caching?: boolean;
+  supports_prompt_caching?: unknown;
+  supports_bedrock_converse_cache_point?: boolean;
+}
+
+interface CacheDeployment {
+  litellm_params?: { model?: string; custom_llm_provider?: string | null };
+  model_info?: CacheModelInfo;
 }
 
 interface CacheDeployments {
-  data: { litellm_params?: { model?: string }; model_info?: CacheModelInfo }[];
+  data: CacheDeployment[];
   total_count: number;
 }
 
-const claudeCacheProviders = new Map([
+const claudeCacheProviders = new Set(["anthropic", "bedrock", "vertex_ai", "azure_ai"]);
+const claudeCacheCatalogProviders = new Map([
   ["anthropic", "anthropic"],
   ["bedrock", "bedrock"],
   ["bedrock_converse", "bedrock"],
@@ -35,20 +42,38 @@ const claudeCacheProviders = new Map([
   ["azure_ai", "azure_ai"],
 ]);
 
-const supportsClaudeCache = (model: string | undefined, info: CacheModelInfo | undefined): boolean => {
-  if (info?.supports_prompt_caching !== true || !info.litellm_provider) return false;
-  return Boolean(model?.toLowerCase().includes("claude") && claudeCacheProviders.has(info.litellm_provider));
+const supportsClaudeCache = (model: string, provider: string, info: CacheModelInfo | undefined): boolean => {
+  const capability = info?.supports_prompt_caching;
+  const supported =
+    typeof capability === "string"
+      ? /^(1|on|t|true|y|yes)$/i.test(capability.trim())
+      : capability === true || capability === 1;
+  if (provider === "bedrock" && info?.supports_bedrock_converse_cache_point === false) {
+    const route = model.replace(/^bedrock\//, "").split("/")[0];
+    if (route !== "invoke" && route !== "claude_platform") return false;
+  }
+  return supported && claudeCacheProviders.has(provider) && model.toLowerCase().includes("claude");
+};
+
+const deploymentSupportsClaudeCache = ({ litellm_params, model_info }: CacheDeployment): boolean => {
+  const model = litellm_params?.model;
+  if (!model || model.includes("*")) return false;
+  const [prefix] = model.split("/");
+  const catalogProvider = claudeCacheCatalogProviders.get(model_info?.litellm_provider ?? "");
+  const provider = litellm_params?.custom_llm_provider ?? (model.includes("/") ? prefix : catalogProvider);
+  return supportsClaudeCache(model, provider ?? "", model_info);
 };
 
 const catalogSupportsClaudeCache = (model: string, catalog: Record<string, CacheModelInfo>): boolean => {
-  if (Object.hasOwn(catalog, model)) return supportsClaudeCache(model, catalog[model]);
+  if (model.includes("*")) return false;
   const [prefix] = model.split("/");
-  const provider = claudeCacheProviders.get(prefix);
-  if (!provider || !model.includes("/")) return false;
-  const name = model.slice(model.lastIndexOf("/") + 1);
-  const info = Object.hasOwn(catalog, name) ? catalog[name] : undefined;
-  const catalogProvider = info?.litellm_provider && claudeCacheProviders.get(info.litellm_provider);
-  return provider === catalogProvider && supportsClaudeCache(name, info);
+  const hasPrefix = model.includes("/");
+  const name = hasPrefix ? model.slice(model.lastIndexOf("/") + 1) : model;
+  const key = Object.hasOwn(catalog, model) ? model : name;
+  const info = Object.hasOwn(catalog, key) ? catalog[key] : undefined;
+  const provider = claudeCacheCatalogProviders.get(info?.litellm_provider ?? "");
+  if (!provider || (hasPrefix && provider !== prefix)) return false;
+  return supportsClaudeCache(model, provider, info);
 };
 
 function ClaudeCachingSettings({
@@ -78,7 +103,7 @@ function ClaudeCachingSettings({
   const eligible =
     dimension === "models"
       ? catalog.isSuccess && catalogSupportsClaudeCache(model, catalog.data)
-      : hasAllRows && rows.every((row) => supportsClaudeCache(row.litellm_params?.model, row.model_info));
+      : hasAllRows && rows.every(deploymentSupportsClaudeCache);
   const settingsQuery = {
     queryKey: ["claude-caching-settings"],
     queryFn: async (): Promise<{ field_name: string; field_value: unknown }[]> => getGeneralSettingsCall(accessToken),

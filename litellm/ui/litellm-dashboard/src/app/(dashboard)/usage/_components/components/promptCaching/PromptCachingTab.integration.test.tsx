@@ -105,9 +105,9 @@ const analytics = computePromptCachingAnalytics(sampleResults);
 const settingsLabel = "usage.pageView.promptCaching.dialogClaudeSettingsLink";
 const docsLabel = "usage.pageView.promptCaching.dialogSetupLink";
 const claudeLabel = "claude-sonnet-5-5";
-const claudeDeployment = (provider: string) => ({
-  litellm_params: { model: `${provider}/claude-sonnet-5-5` },
-  model_info: { litellm_provider: provider, supports_prompt_caching: true },
+const claudeDeployment = (model: string, catalogProvider: string, supportsCaching: boolean | string = true) => ({
+  litellm_params: { model },
+  model_info: { litellm_provider: catalogProvider, supports_prompt_caching: supportsCaching },
 });
 
 function inspectClaude(accessToken: string | null = "test-token", view: "model_groups" | "models" = "model_groups") {
@@ -140,12 +140,13 @@ describe("PromptCachingTab", () => {
   });
 
   it.each([
-    ["anthropic", true, "dialogClaudeAutoInjectionOn"],
-    ["bedrock_converse", false, "dialogClaudeAutoInjectionOff"],
-    ["vertex_ai-anthropic_models", true, "dialogClaudeAutoInjectionOn"],
-    ["azure_ai", false, "dialogClaudeAutoInjectionOff"],
-  ])("links to settings and shows auto-injection state for a Claude deployment on %s", async (provider, flag, text) => {
-    vi.mocked(apiClient.get).mockResolvedValue({ data: [claudeDeployment(provider)], total_count: 1 });
+    ["anthropic/claude-sonnet-5-5", "anthropic", true],
+    ["bedrock/invoke/anthropic.claude-sonnet-5-5", "bedrock", false],
+    ["bedrock/converse/us.anthropic.claude-sonnet-5-5", "bedrock_converse", false],
+    ["vertex_ai/claude-sonnet-5-5", "vertex_ai-anthropic_models", true],
+    ["azure_ai/claude-sonnet-5-5", "azure_ai", false],
+  ])("links to settings and shows auto-injection state for %s", async (model, catalogProvider, flag) => {
+    vi.mocked(apiClient.get).mockResolvedValue({ data: [claudeDeployment(model, catalogProvider)], total_count: 1 });
     vi.mocked(getGeneralSettingsCall).mockResolvedValue([
       { field_name: "enable_anthropic_prompt_caching", field_value: flag },
     ]);
@@ -157,11 +158,12 @@ describe("PromptCachingTab", () => {
       "/ui/cost-optimization?tab=caching",
     );
     expect(screen.getByRole("link", { name: docsLabel })).toBeInTheDocument();
-    expect(await screen.findByText(`usage.pageView.promptCaching.${text}`)).toBeInTheDocument();
+    const state = flag ? "dialogClaudeAutoInjectionOn" : "dialogClaudeAutoInjectionOff";
+    expect(await screen.findByText(`usage.pageView.promptCaching.${state}`)).toBeInTheDocument();
   });
 
   it("resolves a provider-prefixed Anthropic model against the canonical catalog entry", async () => {
-    vi.mocked(modelCostMap).mockResolvedValue({ [claudeLabel]: claudeDeployment("anthropic").model_info });
+    vi.mocked(modelCostMap).mockResolvedValue({ [claudeLabel]: claudeDeployment(claudeLabel, "anthropic").model_info });
     vi.mocked(getGeneralSettingsCall).mockResolvedValue([]);
 
     inspectClaude("test-token", "models");
@@ -198,8 +200,61 @@ describe("PromptCachingTab", () => {
     expect(getGeneralSettingsCall).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["a separate Bedrock Mantle provider", [claudeDeployment("bedrock_mantle/anthropic.claude-sonnet-5-5", "bedrock")]],
+    [
+      "an OpenRouter provider override",
+      [
+        {
+          ...claudeDeployment("claude-sonnet-5-5", "anthropic"),
+          litellm_params: { model: "claude-sonnet-5-5", custom_llm_provider: "openrouter" },
+        },
+      ],
+    ],
+    [
+      "a catalog label used as a routing prefix",
+      [claudeDeployment("bedrock_converse/us.anthropic.claude-sonnet-5-5", "bedrock_converse")],
+    ],
+    [
+      "a deployment that disables prompt caching",
+      [claudeDeployment("anthropic/claude-sonnet-5-5", "anthropic", false)],
+    ],
+    [
+      "a Bedrock Converse deployment that disables cache points",
+      [
+        {
+          litellm_params: { model: "bedrock/converse/us.anthropic.claude-sonnet-5-5" },
+          model_info: {
+            litellm_provider: "bedrock_converse",
+            supports_prompt_caching: true,
+            supports_bedrock_converse_cache_point: false,
+          },
+        },
+      ],
+    ],
+    ["a non-Claude model on a supported provider", [claudeDeployment("vertex_ai/gemini-hydrogen", "vertex_ai")]],
+    [
+      "a mixed deployment group",
+      [
+        claudeDeployment("anthropic/claude-sonnet-5-5", "anthropic"),
+        claudeDeployment("openrouter/anthropic/claude-sonnet-5-5", "openrouter"),
+      ],
+    ],
+  ])("keeps docs only for %s", async (_case, deployments) => {
+    const get = vi.mocked(apiClient.get).mockResolvedValue({ data: deployments, total_count: deployments.length });
+    inspectClaude();
+    await act(async () => {
+      await get.mock.results[0].value;
+    });
+
+    expect(screen.getByRole("link", { name: docsLabel })).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: settingsLabel })).not.toBeInTheDocument();
+    expect(getGeneralSettingsCall).not.toHaveBeenCalled();
+  });
+
   it("keeps the settings link without claiming a state when settings cannot be read", async () => {
-    vi.mocked(apiClient.get).mockResolvedValue({ data: [claudeDeployment("anthropic")], total_count: 1 });
+    const deployment = claudeDeployment("claude-sonnet-5-5", "anthropic", "true");
+    vi.mocked(apiClient.get).mockResolvedValue({ data: [deployment], total_count: 1 });
     vi.mocked(getGeneralSettingsCall).mockRejectedValue(new Error("Settings unavailable"));
 
     inspectClaude();
