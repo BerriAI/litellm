@@ -1,6 +1,6 @@
 import asyncio
 import json
-from collections.abc import AsyncIterator, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from datetime import datetime
 from typing import Final, cast
 
@@ -13,6 +13,7 @@ import litellm
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import RESPONSE_COST_HEADER
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.llms.base_llm.chat.transformation import BaseConfig
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from litellm.llms.opencode.chat.transformation import OpenCodeGoMessagesChatConfig
 from litellm.llms.opencode.common_utils import go_headers
@@ -891,3 +892,56 @@ def test_messages_route_sends_a_system_kwarg_unless_a_system_message_sets_the_pr
         )
 
     assert json.loads(route.calls.last.request.content)["system"] == sent_system
+
+
+_THINKING_SSE: Final = tuple(
+    f"data: {json.dumps(event)}"
+    for event in (
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "Weigh both"}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 5}},
+        {"type": "message_stop"},
+    )
+)
+
+
+def _go_messages_config() -> BaseConfig:
+    return OpenCodeGoMessagesChatConfig()
+
+
+def _bedrock_claude_platform_config() -> BaseConfig:
+    from litellm.llms.bedrock.claude_platform.transformation import BedrockClaudePlatformConfig
+
+    return BedrockClaudePlatformConfig()
+
+
+def _bedrock_mantle_config() -> BaseConfig:
+    from litellm.llms.bedrock.chat.mantle.transformation import AmazonMantleConfig
+
+    return AmazonMantleConfig()
+
+
+@pytest.mark.parametrize(
+    "config",
+    (_go_messages_config, _bedrock_claude_platform_config, _bedrock_mantle_config),
+    ids=("opencode-go", "bedrock-claude-platform", "bedrock-mantle"),
+)
+@pytest.mark.parametrize(
+    ("thinking", "is_summary"),
+    (
+        pytest.param({"type": "adaptive", "display": "summarized"}, True, id="summarized"),
+        pytest.param({"type": "enabled", "budget_tokens": 1024}, True, id="fixed-budget"),
+        pytest.param(None, None, id="no-thinking-requested"),
+    ),
+)
+def test_messages_stream_labels_reasoning_as_a_summary_only_when_the_request_turned_thinking_on(
+    config: Callable[[], BaseConfig], thinking: Mapping[str, object] | None, is_summary: bool | None
+) -> None:
+    stream: Final = config().get_model_response_iterator_for_request(
+        iter(_THINKING_SSE), True, False, {"thinking": thinking}
+    )
+    deltas: Final = tuple(
+        chunk.choices[0].delta for chunk in cast(Iterator[ModelResponseStream], stream) if chunk.choices
+    )
+    assert [delta.reasoning_is_summary for delta in deltas if getattr(delta, "reasoning_content", None)] == [is_summary]

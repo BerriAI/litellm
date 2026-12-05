@@ -2381,9 +2381,10 @@ async def test_redis_response_cache_keeps_worker_write_during_shared_read(
             reader.in_memory_cache = worker
             assert await reader.async_get_cache(cache_key="shared-entry", cache=controls) == redis_response
         else:
-            assert await cache.async_get_cache(
-                dynamic_cache_object=dual, cache_key="shared-entry", cache=controls
-            ) == redis_response
+            assert (
+                await cache.async_get_cache(dynamic_cache_object=dual, cache_key="shared-entry", cache=controls)
+                == redis_response
+            )
     assert cache.get_cache(dynamic_cache_object=dual, cache_key="shared-entry") == worker_response
 
 
@@ -3062,7 +3063,6 @@ def test_a_recorded_model_prefix_leaves_the_stored_response_unchanged_for_every_
     assert _stored_chat_entry("databricks/")["response"] == _stored_chat_entry(None)["response"]
 
 
-
 def _sync_cache_hit(model_prefix: str | None, monkeypatch: pytest.MonkeyPatch) -> ModelResponse:
     cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
     monkeypatch.setattr(litellm, "cache", cache)
@@ -3088,3 +3088,43 @@ def test_a_sync_cache_hit_returns_the_same_body_and_keeps_the_recorded_model_pre
     assert prefixed.model_dump() == unprefixed.model_dump()
     assert prefixed._hidden_params.get(LITELLM_MODEL_PREFIX_HIDDEN_PARAM) == "databricks/"
     assert LITELLM_MODEL_PREFIX_HIDDEN_PARAM not in unprefixed._hidden_params
+
+
+@pytest.mark.parametrize("is_summary", [True, None], ids=["summary", "unmarked"])
+def test_a_cached_chat_response_keeps_whether_its_reasoning_is_a_summary(is_summary: bool | None) -> None:
+    from litellm.caching.caching import serialized_response
+    from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
+        convert_to_model_response_object,
+        convert_to_streaming_response,
+    )
+    from litellm.types.utils import Choices, Message
+
+    response: Final = ModelResponse(
+        choices=[
+            Choices(
+                finish_reason="stop",
+                index=0,
+                message=Message(
+                    content="Answer", role="assistant", reasoning_content="thinking", reasoning_is_summary=is_summary
+                ),
+            )
+        ]
+    )
+    stored: Final = serialized_response(response).response
+    assert isinstance(stored, str)
+
+    replayed: Final = convert_to_model_response_object(
+        response_object=json.loads(stored), model_response_object=ModelResponse()
+    )
+    assert isinstance(replayed, ModelResponse)
+    replayed_stream: Final = tuple(convert_to_streaming_response(response_object=json.loads(stored)))
+    reasoning_deltas: Final = [
+        chunk.choices[0].delta
+        for chunk in replayed_stream
+        if getattr(chunk.choices[0].delta, "reasoning_content", None)
+    ]
+
+    assert replayed.choices[0].message.reasoning_is_summary is is_summary
+    assert [delta.reasoning_is_summary for delta in reasoning_deltas] == [is_summary]
+    assert "reasoning_is_summary" not in replayed.model_dump_json()
+    assert all("reasoning_is_summary" not in chunk.model_dump_json() for chunk in replayed_stream)

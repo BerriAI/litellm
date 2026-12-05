@@ -77,7 +77,7 @@ from ..common_utils import (
 )
 
 bedrock_tool_name_mappings: Final[InMemoryCache] = InMemoryCache(max_size_in_memory=50, default_ttl=600)
-from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
+from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig, request_summarizes_thinking
 
 if TYPE_CHECKING:
     from botocore.eventstream import EventStreamMessage
@@ -215,6 +215,7 @@ def _stream_decoder(
     json_mode: bool | None,
     sync_stream: bool,
     response_format_schema: ResponseFormatSchema | None = None,
+    reasoning_is_summary: bool | None = None,
 ) -> "AWSEventStreamDecoder":
     if bedrock_invoke_provider == "anthropic":
         return AmazonAnthropicClaudeStreamDecoder(
@@ -222,12 +223,13 @@ def _stream_decoder(
             sync_stream=sync_stream,
             json_mode=json_mode,
             response_format_schema=response_format_schema,
+            reasoning_is_summary=reasoning_is_summary,
         )
     if bedrock_invoke_provider == "deepseek_r1":
         return AmazonDeepSeekR1StreamDecoder(model=model, sync_stream=sync_stream)
     if bedrock_invoke_provider in ("moonshot", "openai"):
         return AmazonOpenAICompatibleStreamDecoder(model=model, sync_stream=sync_stream)
-    return AWSEventStreamDecoder(model=model, json_mode=json_mode)
+    return AWSEventStreamDecoder(model=model, json_mode=json_mode, reasoning_is_summary=reasoning_is_summary)
 
 
 _StreamChunk = TypeVar("_StreamChunk")
@@ -313,6 +315,7 @@ async def make_call(
                 json_mode=json_mode,
                 sync_stream=False,
                 response_format_schema=response_format_schema_from_request(data, json_mode),
+                reasoning_is_summary=request_summarizes_thinking(data, model),
             )
             completion_stream = AsyncStreamThatClosesItsResponse(
                 decoder.aiter_bytes(
@@ -416,6 +419,7 @@ def make_sync_call(
                 json_mode=json_mode,
                 sync_stream=True,
                 response_format_schema=response_format_schema_from_request(data, json_mode),
+                reasoning_is_summary=request_summarizes_thinking(data, model),
             )
             completion_stream = SyncStreamThatClosesItsResponse(
                 decoder.iter_bytes(
@@ -467,11 +471,12 @@ def _llama_finish_reason(stop_reason: object) -> str:
 
 
 class AWSEventStreamDecoder:
-    def __init__(self, model: str, json_mode: bool | None = False) -> None:
+    def __init__(self, model: str, json_mode: bool | None = False, reasoning_is_summary: bool | None = None) -> None:
         ensure_optional_import("botocore")
         from botocore.parsers import EventStreamJSONParser
 
         self.model = model
+        self._reasoning_is_summary = reasoning_is_summary
         self.parser = EventStreamJSONParser()
         self.content_blocks: list[ContentBlockDeltaEvent] = []
         self.tool_calls_index: int | None = None
@@ -751,6 +756,7 @@ class AWSEventStreamDecoder:
                             provider_specific_fields=(provider_specific_fields if provider_specific_fields else None),
                             thinking_blocks=thinking_blocks,
                             reasoning_content=reasoning_content,
+                            reasoning_is_summary=self._reasoning_is_summary if reasoning_content else None,
                         ),
                     )
                 ],
@@ -968,6 +974,7 @@ class AmazonAnthropicClaudeStreamDecoder(AWSEventStreamDecoder):
         sync_stream: bool,
         json_mode: bool | None = None,
         response_format_schema: ResponseFormatSchema | None = None,
+        reasoning_is_summary: bool | None = None,
     ) -> None:
         """
         Child class of AWSEventStreamDecoder that handles the streaming response from the Anthropic family of models
@@ -980,6 +987,7 @@ class AmazonAnthropicClaudeStreamDecoder(AWSEventStreamDecoder):
             sync_stream=sync_stream,
             json_mode=json_mode,
             response_format_schema=response_format_schema,
+            reasoning_is_summary=reasoning_is_summary,
         )
 
     def _chunk_parser(self, chunk_data: dict[str, object]) -> ModelResponseStream:

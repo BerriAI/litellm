@@ -22,7 +22,13 @@ from litellm.constants import (
     STREAM_FINISH_CHOICE_FIELDS,
     VLLM_CHOICE_FIELDS,
 )
-from litellm.litellm_core_utils.core_helpers import iter_items, json_contains, require_attributes, subscript
+from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
+    iter_items,
+    json_contains,
+    require_attributes,
+    subscript,
+)
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_extra_attribute, set_hidden_param
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     extract_reasoning_content,
@@ -289,7 +295,12 @@ def _replay_pieces(
 
 def _replay_chunks(delta: Delta) -> tuple[_ReplayChunk, ...]:
     fields: Final[dict[str, object]] = delta.model_dump(exclude_none=True)
-    lead: Final = _fields_in(fields, _REPLAY_LEAD_FIELDS) if _REPLAY_REASONING_FIELDS.intersection(fields) else {}
+    lead: Final = (
+        _fields_in(fields, _REPLAY_LEAD_FIELDS)
+        | ({"reasoning_is_summary": True} if delta.reasoning_is_summary is True else {})
+        if _REPLAY_REASONING_FIELDS.intersection(fields)
+        else {}
+    )
     pieces: Final = _replay_pieces(delta.content, fields.get("provider_specific_fields"))
     if not pieces and not lead:
         return (_ReplayChunk(delta),)
@@ -372,6 +383,11 @@ def _replay_frames(response: ModelResponseStream, prompt_fields: Mapping[str, ob
     if usage is not None:
         setattr(finish_frame, "usage", usage)
     yield finish_frame
+
+
+def _reasoning_is_summary(message: object) -> bool | None:
+    fields: Final = as_str_mapping(message)
+    return True if fields is not None and fields.get("reasoning_is_summary") is True else None
 
 
 def _first_replay_delta(message: Mapping[str, object]) -> Delta:
@@ -1001,6 +1017,7 @@ def convert_to_model_response_object(
                         audio=choice["message"].get("audio", None),
                         provider_specific_fields=provider_specific_fields,
                         reasoning_content=reasoning_content,
+                        reasoning_is_summary=_reasoning_is_summary(choice["message"]),
                         thinking_blocks=thinking_blocks,
                         reasoning_items=choice["message"].get("reasoning_items", None),
                         annotations=cast(  # cast-ok: provider annotation dicts pass through whole, keeping keys such as url_citation.content
