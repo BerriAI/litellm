@@ -5,6 +5,7 @@ import subprocess
 import sys
 from argparse import ArgumentParser
 from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass
 from itertools import chain
 from datetime import datetime, timezone
 from functools import partial, reduce
@@ -21,6 +22,7 @@ SCHEMA_VERSION: Final = "1"
 REGRESSION_EXIT_CODE: Final = 3
 OUT_OF_ORDER_EXIT_CODE: Final = 4
 UNMERGED_EXIT_CODE: Final = 5
+BUILD_REFUSED_EXIT_CODE: Final = 6
 _COMMIT_SHA: Final = re.compile(r"[0-9a-f]{40}")
 MISSING: Final = "missing"
 CODEX_DIR: Final = Path(__file__).resolve().parent
@@ -61,8 +63,13 @@ class BuildArgs(_Frozen):
     command: Literal["build"]
     results: tuple[FilePath, ...]
     out: Path
-    litellm_version: str
+    litellm_version: str | None
     codex_version: str
+
+
+@dataclass(frozen=True, slots=True)
+class _Refusal:
+    reason: str
 
 
 class RegressionArgs(_Frozen):
@@ -207,15 +214,40 @@ def _detail(outcome: Outcome | None) -> str:
 
 def _build(args: BuildArgs) -> int:
     attempts: Final = tuple(read_results(path) for path in args.results)
-    matrix: Final = build_matrix(
-        attempts,
-        columns=setup_columns(tuple(chain.from_iterable(attempts))),
-        litellm_version=args.litellm_version,
-        codex_version=args.codex_version,
-        generated_at=datetime.now(timezone.utc),
-    )
-    _write(matrix, args.out)
-    return 0
+    results: Final = tuple(chain.from_iterable(attempts))
+    match _litellm_version(frozenset(result.litellm_revision for result in results), args.litellm_version):
+        case _Refusal(reason=reason):
+            _ = sys.stderr.write(reason + "\n")
+            return BUILD_REFUSED_EXIT_CODE
+        case str() as litellm_version:
+            _write(
+                build_matrix(
+                    attempts,
+                    columns=setup_columns(results),
+                    litellm_version=litellm_version,
+                    codex_version=args.codex_version,
+                    generated_at=datetime.now(timezone.utc),
+                ),
+                args.out,
+            )
+            return 0
+
+
+def _litellm_version(tested: frozenset[str | None], typed: str | None) -> str | _Refusal:
+    match tuple(tested), typed:
+        case (None,), str() as version:
+            return version
+        case (str() as revision,), None:
+            return revision
+        case (str() as revision,), str() as version if version == revision:
+            return revision
+        case (str() as revision,), str() as version:
+            return _Refusal(f"The results tested LiteLLM {revision}, not the {version} that --litellm-version names")
+        case (None,), None:
+            return _Refusal("The results name no LiteLLM commit, so pass the one the build tested with --litellm-version")
+        case _:
+            names: Final = ", ".join(sorted(revision or "none" for revision in tested))
+            return _Refusal(f"The results name several LiteLLM commits ({names}), so they are not from one build")
 
 
 def _regressions(args: RegressionArgs) -> int:
@@ -256,6 +288,11 @@ def _unmerged(new: Matrix, is_merged: IsMerged) -> str | None:
 
 
 def _out_of_order(published: Matrix, new: Matrix, is_ancestor: IsAncestor) -> str | None:
+    if _COMMIT_SHA.fullmatch(published.litellm_version) is None:
+        return (
+            f"The published table names LiteLLM {published.litellm_version}, which is not a full commit SHA, so "
+            "publish cannot tell whether the new table is newer. Check the new table and copy it over by hand"
+        )
     match is_ancestor(published.litellm_version, new.litellm_version):
         case True:
             return None
@@ -328,7 +365,7 @@ def main(
     build: Final = commands.add_parser("build")
     _ = build.add_argument("--results", nargs="+", required=True)
     _ = build.add_argument("--out", required=True)
-    _ = build.add_argument("--litellm-version", dest="litellm_version", required=True)
+    _ = build.add_argument("--litellm-version", dest="litellm_version")
     _ = build.add_argument("--codex-version", dest="codex_version", required=True)
     regressions: Final = commands.add_parser("regressions")
     _ = regressions.add_argument("--old", required=True)

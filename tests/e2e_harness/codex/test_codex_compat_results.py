@@ -10,6 +10,7 @@ from typing import Final
 import pytest
 from codex.compat_results import (
     RESULTS_PATH_ENV,
+    REVISION_FILE,
     Failed,
     KnownGap,
     NotTested,
@@ -285,6 +286,19 @@ def test_nothing_is_written_without_the_results_path(
     _ = pytester.runpytest_inprocess(*INNER_PLUGINS_OFF)
 
     assert not results.parent.exists()
+
+
+@pytest.mark.parametrize(("revision_file", "recorded"), (("f" * 40 + "\n", "f" * 40), ("\n", None), (None, None)))
+def test_every_result_names_the_litellm_commit_the_runner_baked_into_the_suite(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, revision_file: str | None, recorded: str | None
+) -> None:
+    results: Final = _suite(pytester, monkeypatch)
+    if revision_file is not None:
+        _ = (pytester.path / REVISION_FILE).write_text(revision_file)
+
+    _ = pytester.runpytest_inprocess(*INNER_PLUGINS_OFF)
+
+    assert frozenset(result.litellm_revision for result in read_results(results)) == {recorded}
 
 
 def test_a_failed_cell_gives_why_codex_stopped_or_the_failed_check_instead_of_the_whole_run(

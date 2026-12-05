@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 from codex.run import CodexRun
 
 RESULTS_PATH_ENV: Final = "CODEX_COMPAT_RESULTS_PATH"
+REVISION_FILE: Final = ".litellm-revision"
 DETAIL_LIMIT: Final = 500
 _ROW_FILE_PREFIX: Final = "test_"
 _ROW_FILE_SUFFIX: Final = "_e2e.py"
@@ -58,6 +59,7 @@ class CellResult(_Frozen):
     row_name: str
     setup: str
     outcome: Outcome
+    litellm_revision: str | None = None
 
 
 _CELL_RESULT: Final = TypeAdapter(CellResult)
@@ -87,7 +89,14 @@ def cell_result(item: pytest.Item, call: pytest.CallInfo[None], report: pytest.T
     outcome: Final = _outcome(item, call, report)
     if cell is None or outcome is None:
         return None
-    return CellResult(nodeid=report.nodeid, row=cell.row, row_name=cell.row_name, setup=cell.setup, outcome=outcome)
+    return CellResult(
+        nodeid=report.nodeid,
+        row=cell.row,
+        row_name=cell.row_name,
+        setup=cell.setup,
+        outcome=outcome,
+        litellm_revision=_tested_revision(item.config.rootpath / REVISION_FILE),
+    )
 
 
 def row_name(class_name: str) -> str:
@@ -104,6 +113,12 @@ def append_result(path: Path, result: CellResult) -> None:
 
 def read_results(path: Path) -> tuple[CellResult, ...]:
     return tuple(_CELL_RESULT.validate_json(line) for line in path.read_text().splitlines() if line.strip())
+
+
+def _tested_revision(revision_file: Path) -> str | None:
+    if not revision_file.is_file():
+        return None
+    return revision_file.read_text().strip() or None
 
 
 def _cell(item: pytest.Item) -> _Cell | None:

@@ -12,6 +12,7 @@ import pytest
 from pydantic import TypeAdapter, ValidationError
 from codex.compat_results import CellResult, Failed, KnownGap, NotTested, Outcome, Passed, append_result
 from codex.matrix_builder import (
+    BUILD_REFUSED_EXIT_CODE,
     OUT_OF_ORDER_EXIT_CODE,
     REGRESSION_EXIT_CODE,
     UNMERGED_EXIT_CODE,
@@ -174,6 +175,79 @@ def test_cli_build_keeps_the_last_attempt_across_the_results_files_of_a_build(tm
     cells: Final = Matrix.model_validate_json(out.read_bytes()).features[0].providers
     assert built == 0
     assert (cells["openai"], cells["vertex_ai"]) == (Passed(first_attempt_error="429"), Passed())
+
+
+def _results_file(path: Path, *revisions: str | None) -> Path:
+    for setup, revision in zip(("openai", "vertex_ai"), revisions, strict=False):
+        append_result(path, _result(f"vision[{setup}]", Passed(), setup=setup).model_copy(update={"litellm_revision": revision}))
+    return path
+
+
+@pytest.mark.parametrize(
+    ("first_run", "retry", "typed", "table_version"),
+    (
+        ((PUBLISHED_COMMIT,), (PUBLISHED_COMMIT,), None, PUBLISHED_COMMIT),
+        ((PUBLISHED_COMMIT,), (PUBLISHED_COMMIT,), PUBLISHED_COMMIT, PUBLISHED_COMMIT),
+        ((None,), (None,), "1.2.3", "1.2.3"),
+    ),
+)
+def test_cli_build_names_the_litellm_commit_the_results_tested(
+    tmp_path: Path, first_run: tuple[str | None, ...], retry: tuple[str | None, ...], typed: str | None, table_version: str
+) -> None:
+    out: Final = tmp_path / "matrix.json"
+
+    built: Final = main(
+        (
+            "build",
+            *("--results", str(_results_file(tmp_path / "attempt-0.jsonl", *first_run))),
+            str(_results_file(tmp_path / "attempt-1.jsonl", *retry)),
+            *("--out", str(out), "--codex-version", "0.166.0"),
+            *(("--litellm-version", typed) if typed is not None else ()),
+        )
+    )
+
+    assert built == 0
+    assert Matrix.model_validate_json(out.read_bytes()).litellm_version == table_version
+
+
+@pytest.mark.parametrize(
+    ("first_run", "retry", "typed", "refusal"),
+    (
+        (
+            (PUBLISHED_COMMIT,),
+            (PUBLISHED_COMMIT,),
+            NEWER_COMMIT,
+            f"The results tested LiteLLM {PUBLISHED_COMMIT}, not the {NEWER_COMMIT} that --litellm-version names",
+        ),
+        ((PUBLISHED_COMMIT,), (NEWER_COMMIT,), None, f"several LiteLLM commits ({PUBLISHED_COMMIT}, {NEWER_COMMIT})"),
+        ((PUBLISHED_COMMIT,), (None,), PUBLISHED_COMMIT, f"several LiteLLM commits ({PUBLISHED_COMMIT}, none)"),
+        ((PUBLISHED_COMMIT, None), (PUBLISHED_COMMIT,), None, f"several LiteLLM commits ({PUBLISHED_COMMIT}, none)"),
+        ((None,), (None,), None, "The results name no LiteLLM commit"),
+    ),
+)
+def test_cli_build_refuses_results_that_do_not_prove_one_litellm_commit(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    first_run: tuple[str | None, ...],
+    retry: tuple[str | None, ...],
+    typed: str | None,
+    refusal: str,
+) -> None:
+    out: Final = tmp_path / "matrix.json"
+
+    built: Final = main(
+        (
+            "build",
+            *("--results", str(_results_file(tmp_path / "attempt-0.jsonl", *first_run))),
+            str(_results_file(tmp_path / "attempt-1.jsonl", *retry)),
+            *("--out", str(out), "--codex-version", "0.166.0"),
+            *(("--litellm-version", typed) if typed is not None else ()),
+        )
+    )
+
+    assert built == BUILD_REFUSED_EXIT_CODE
+    assert not out.exists()
+    assert refusal in capsys.readouterr().err
 
 
 def test_regressions_are_cells_that_were_green_and_are_not_anymore() -> None:
@@ -376,6 +450,27 @@ def test_publish_refuses_a_table_whose_litellm_commit_does_not_come_after_the_pu
     assert refusal in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("published_version", ("unknown", "1.2.3"))
+def test_publish_refuses_to_order_against_a_published_table_without_a_commit_sha(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], published_version: str
+) -> None:
+    published_table: Final = _matrix(
+        MappingProxyType({("vision", "openai"): Failed(error="no image")}), litellm_version=published_version
+    )
+
+    code, published = _publish(
+        tmp_path,
+        published_table,
+        _matrix(MappingProxyType({("vision", "openai"): Passed()}), litellm_version=NEWER_COMMIT),
+    )
+
+    assert code == OUT_OF_ORDER_EXIT_CODE
+    assert Matrix.model_validate_json(published.read_bytes()) == published_table
+    assert f"The published table names LiteLLM {published_version}, which is not a full commit SHA" in (
+        capsys.readouterr().err
+    )
+
+
 @pytest.mark.parametrize(
     ("new_commit", "refusal"),
     (
@@ -473,3 +568,23 @@ def test_git_says_whether_a_commit_is_on_origins_default_branch(tmp_path: Path) 
 
     assert answers == (True, True, False)
     assert git_is_merged(merged, repo=no_origin) is None
+
+
+def test_git_reads_the_default_branch_from_origin_and_not_the_clones_saved_copy(tmp_path: Path) -> None:
+    origin: Final = tmp_path / "origin"
+    _ = subprocess.run(("git", "init", "-q", "-b", "main", str(origin)), check=True)
+    _ = _commit(origin, "first")
+    clone: Final = tmp_path / "clone"
+    _ = subprocess.run(("git", "clone", "-q", origin.as_uri(), str(clone)), check=True)
+    _git(origin, "checkout", "-q", "-b", "trunk")
+    on_the_new_default: Final = _commit(origin, "on trunk")
+    _git(origin, "checkout", "-q", "main")
+    left_on_the_old_default: Final = _commit(origin, "left on main")
+    _git(origin, "checkout", "-q", "trunk")
+    _git(clone, "fetch", "-q", "origin", "main")
+
+    answers: Final = tuple(
+        git_is_merged(commit, repo=clone) for commit in (on_the_new_default, left_on_the_old_default)
+    )
+
+    assert answers == (True, False)
