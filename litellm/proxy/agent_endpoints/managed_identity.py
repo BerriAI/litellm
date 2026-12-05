@@ -78,8 +78,6 @@ def _configuration_failure(
     enabling_without_binding: bool,
 ) -> AgentIdentityFailure | None:
     provider: Final = identity.provider if identity is not None else None
-    if provider == "okta" and mode != "autonomous":
-        return AgentIdentityFailure(message="Okta agent identities support autonomous mode only")
     service_principal: Final = (
         identity.service_principal_id if isinstance(identity, (EntraIdentityConfig, AgentIdentityBinding)) else None
     )
