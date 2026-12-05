@@ -1881,6 +1881,12 @@ async def _completed_bedrock_batch(
             "bedrock/anthropic.claude-sonnet-4-6",
             id="anthropic-line-provider-config-retrieve",
         ),
+        pytest.param(
+            [_bedrock_row("claude-sonnet-4-6", 19, 5)] * 100,
+            {"modelId": "us.anthropic.claude-sonnet-4-6"},
+            "bedrock/us.anthropic.claude-sonnet-4-6",
+            id="anthropic-line-plain-model-id",
+        ),
     ],
 )
 async def test_bedrock_batch_without_deployment_model_prices_with_the_job_model(
@@ -1913,17 +1919,52 @@ async def test_bedrock_batch_deployment_model_wins_over_the_job_model(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_bedrock_batch_on_an_application_inference_profile_keeps_the_line_models(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    "job_arn",
+    (
+        "arn:aws:bedrock:us-west-2:111122223333:application-inference-profile/a1b2c3d4e5f6",
+        "arn:aws:bedrock:us-west-2:111122223333:custom-model/anthropic.claude-sonnet-4-6/a1b2c3d4e5f6",
+        "arn:aws:bedrock:us-west-2:111122223333:imported-model/a1b2c3d4e5f6",
+        "arn:aws:bedrock:us-west-2:111122223333:provisioned-model/a1b2c3d4e5f6",
+        "arn:aws:bedrock:us-west-2",
+        "",
+    ),
+    ids=(
+        "application_inference_profile",
+        "custom_model",
+        "imported_model",
+        "provisioned_model",
+        "malformed_arn",
+        "no_job_model",
+    ),
+)
+async def test_bedrock_batch_on_a_job_that_names_no_model_keeps_the_line_models(
+    monkeypatch: pytest.MonkeyPatch, job_arn: str
 ) -> None:
     result: Final = await _completed_bedrock_batch(
-        monkeypatch,
-        [_bedrock_row("claude-sonnet-4-6", 19, 5)] * 2,
-        {"model_arn": "arn:aws:bedrock:us-west-2:111122223333:application-inference-profile/a1b2c3d4e5f6"},
-        model_name=None,
+        monkeypatch, [_bedrock_row("claude-sonnet-4-6", 19, 5)] * 2, {"model_arn": job_arn}, model_name=None
     )
 
     assert result.models == ["claude-sonnet-4-6", "claude-sonnet-4-6"]
+
+
+@pytest.mark.asyncio
+async def test_bedrock_batch_job_in_a_region_with_its_own_price_row_prices_from_that_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model_id: Final = "anthropic.claude-sonnet-4-5-20250929-v1:0"
+    rows: Final = [_bedrock_row("claude-sonnet-4-5-20250929", 19, 5)] * 100
+    govcloud_job: Final = {"model_arn": f"arn:aws-us-gov:bedrock:us-gov-west-1::foundation-model/{model_id}"}
+
+    priced_by_job: Final = await _completed_bedrock_batch(monkeypatch, rows, govcloud_job, model_name=None)
+    priced_by_regional_row: Final = await _completed_bedrock_batch(
+        monkeypatch, rows, {}, model_name=f"bedrock/us-gov-west-1/{model_id}"
+    )
+    priced_by_base_row: Final = await _completed_bedrock_batch(monkeypatch, rows, {}, model_name=f"bedrock/{model_id}")
+
+    assert priced_by_base_row.cost > 0
+    assert priced_by_job.cost == pytest.approx(priced_by_regional_row.cost)
+    assert priced_by_job.cost != pytest.approx(priced_by_base_row.cost)
 
 
 @pytest.mark.asyncio

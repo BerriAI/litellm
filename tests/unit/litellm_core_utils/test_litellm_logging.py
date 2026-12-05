@@ -1456,6 +1456,63 @@ class TestRetrieveBatchCostPassesModelIdentity:
         assert captured["vertex_location"] == "us-central1"
 
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("priced_models", "recorded_model"),
+        (
+            (["bedrock/us.anthropic.claude-sonnet-4-6"], "bedrock/us.anthropic.claude-sonnet-4-6"),
+            (["claude-sonnet-4-6", "claude-sonnet-4-6"], "claude-sonnet-4-6"),
+            (["claude-sonnet-4-6", "claude-haiku-4-5"], ""),
+        ),
+        ids=("job_model", "one_line_model", "several_line_models"),
+    )
+    async def test_records_the_one_model_that_priced_a_batch_read_without_a_model(
+        self, monkeypatch: pytest.MonkeyPatch, priced_models: list[str], recorded_model: str
+    ) -> None:
+        from litellm.batches.batch_utils import BatchCostUsageResult
+        from litellm.litellm_core_utils import litellm_logging as logging_module
+        from litellm.types.utils import LiteLLMBatch, Usage
+
+        async def fake_handle_completed_batch(**kwargs: object) -> BatchCostUsageResult:
+            return BatchCostUsageResult(
+                cost=1.25,
+                usage=Usage(prompt_tokens=1800, completion_tokens=1000, total_tokens=2800),
+                models=priced_models,
+                successful_requests=len(priced_models),
+                failed_requests=0,
+            )
+
+        monkeypatch.setattr(logging_module, "handle_completed_batch", fake_handle_completed_batch)
+        obj: Final = LitellmLogging(
+            model="",
+            messages=[],
+            stream=False,
+            call_type="aretrieve_batch",
+            start_time=time.time(),
+            litellm_call_id="batch-call-raw-id",
+            function_id="f",
+        )
+        obj.custom_llm_provider = "bedrock"
+        obj.litellm_params = {}
+
+        await obj._async_success_handler_body(
+            result=LiteLLMBatch(
+                id="arn:aws:bedrock:us-west-2:111122223333:model-invocation-job/k8o4a2zxq9tb",
+                completion_window="24h",
+                created_at=1,
+                endpoint="/v1/chat/completions",
+                input_file_id="s3://bucket/input.jsonl",
+                object="batch",
+                status="completed",
+                output_file_id="s3://bucket/output.jsonl.out",
+            ),
+            start_time=datetime.datetime.now(),
+            end_time=datetime.datetime.now(),
+        )
+
+        assert obj.model_call_details["standard_logging_object"]["model"] == recorded_model
+
+
 class TestRetrieveBatchPricesOnlyFinalBatches:
     """Regression (LIT-7048): retrieving a provider-id batch priced it on every poll.
 

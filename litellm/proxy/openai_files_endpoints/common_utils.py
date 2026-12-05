@@ -24,12 +24,14 @@ from litellm.batches.batch_utils import batch_cost_is_final
 from litellm.constants import MAX_FILE_LIST_LIMIT
 from litellm.llms.vertex_ai.common_utils import GEMINI_FILES_API_V1_URI_PREFIX
 from litellm.proxy._types import ProxyException
+from litellm.proxy.spend_tracking.spend_tracking_utils import BATCH_COST_REQUEST_ID_SUFFIX
 from litellm.repositories.managed_file_repository import ManagedFileRepository
 from litellm.repositories.table_repositories import (
     ManagedObjectRepository,
+    SpendLogsRepository,
 )
 from litellm.types.llms.openai import OpenAIFilesPurpose
-from litellm.types.utils import SpecialEnums
+from litellm.types.utils import CallTypes, SpecialEnums
 
 if TYPE_CHECKING:
     from fastapi import Request
@@ -1592,6 +1594,39 @@ async def batch_cost_poller_owns_unmanaged_batch(batch_id: str, prisma_client: "
         verbose_proxy_logger.warning("Could not read unmanaged batch %s, so its retrieve bills it: %s", batch_id, e)
         return False
     return batch_row is not None and poller.owns_unmanaged_batch_cost(batch_row)
+
+
+async def raw_batch_id_billed_under_managed_id(batch_id: str, prisma_client: "PrismaClient | None") -> bool:
+    if prisma_client is None:
+        return False
+    try:
+        managed_row: Final = await ManagedObjectRepository(prisma_client).table.find_first(
+            where={"model_object_id": batch_id, "file_purpose": "batch"}
+        )
+    except Exception as e:  # noqa: BLE001  # prisma raises its own hierarchy; an unreadable row leaves the retrieve to bill the batch as before
+        verbose_proxy_logger.warning("Could not read managed batch %s, so its raw retrieve bills it: %s", batch_id, e)
+        return False
+    return managed_row is not None and managed_row.unified_object_id != batch_id
+
+
+async def batch_cost_already_charged(batch_id: str, prisma_client: "PrismaClient | None") -> bool:
+    if prisma_client is None:
+        return False
+    try:
+        cost_row: Final = await SpendLogsRepository(prisma_client).table.find_unique(
+            where={"request_id": f"{batch_id}{BATCH_COST_REQUEST_ID_SUFFIX}"}
+        )
+    except Exception as e:  # noqa: BLE001  # prisma raises its own hierarchy; an unreadable row leaves the retrieve to bill the batch as before
+        verbose_proxy_logger.warning(
+            "Could not read the cost row of batch %s, so its retrieve bills it: %s", batch_id, e
+        )
+        return False
+    return (
+        cost_row is not None
+        and cost_row.call_type == CallTypes.aretrieve_batch.value
+        and cost_row.status == "success"
+        and cost_row.spend > 0
+    )
 
 
 def created_batch_endpoint(provider_batch: "LiteLLMBatch", stored_batch: "LiteLLMBatch | None") -> str:

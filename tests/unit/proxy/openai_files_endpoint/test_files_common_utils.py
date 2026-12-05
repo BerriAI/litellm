@@ -1,5 +1,5 @@
 import json
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
 from typing import Final
@@ -14,6 +14,7 @@ from litellm.llms.base_llm.batches.transformation import BATCH_OUTPUT_URI_HIDDEN
 from litellm.caching.caching import DualCache
 from litellm.proxy.openai_files_endpoints.common_utils import (
     apply_unified_file_ids,
+    batch_cost_already_charged,
     configured_drop_params,
     canonical_provider_file_id,
     encode_file_id_with_model,
@@ -21,6 +22,7 @@ from litellm.proxy.openai_files_endpoints.common_utils import (
     is_litellm_executed_batch,
     map_raw_file_ids_to_unified,
     provider_file_id_spellings,
+    raw_batch_id_billed_under_managed_id,
     router_default_drop_params,
 )
 from litellm.proxy.route_llm_request import ProxyModelNotFoundError
@@ -516,6 +518,34 @@ async def test_no_cost_poller_owns_an_unmanaged_batch_when_polling_is_off(monkey
     monkeypatch.setattr(litellm.constants, "PROXY_BATCH_POLLING_ENABLED", False, raising=False)
 
     assert await batch_cost_poller_owns_unmanaged_batch("8823717160934178816", prisma_client) is False
+
+
+class _UnreadableTable:
+    async def find_first(self, *, where: Mapping[str, object]) -> object:
+        raise RuntimeError("database unavailable")
+
+    async def find_unique(self, *, where: Mapping[str, object]) -> object:
+        raise RuntimeError("database unavailable")
+
+
+def _unreadable_database() -> MagicMock:
+    prisma_client: Final = MagicMock()
+    prisma_client.db.litellm_managedobjecttable = _UnreadableTable()
+    prisma_client.db.litellm_spendlogs = _UnreadableTable()
+    return prisma_client
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "billed_elsewhere",
+    (raw_batch_id_billed_under_managed_id, batch_cost_already_charged),
+    ids=("managed_batch_lookup", "cost_row_lookup"),
+)
+@pytest.mark.parametrize("database", (_unreadable_database, lambda: None), ids=("unreadable", "absent"))
+async def test_a_retrieve_bills_the_batch_when_it_cannot_read_who_already_billed_it(
+    billed_elsewhere: Callable[[str, MagicMock | None], Awaitable[bool]], database: Callable[[], MagicMock | None]
+):
+    assert await billed_elsewhere("arn:aws:bedrock:us-west-2:123456789012:model-invocation-job/k8o4", database()) is False
 
 
 def _completed_batch() -> LiteLLMBatch:
