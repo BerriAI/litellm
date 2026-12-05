@@ -654,6 +654,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
     proxy_exception_for,
     relayable_headers,
     route_failure_proxy_exception,
+    sendable_headers,
     with_litellm_call_id,
 )
 from litellm.proxy.common_utils.periodic_reload_schedule import (
@@ -2597,7 +2598,7 @@ class UserAPIKeyCacheTTLEnum(enum.Enum):
 async def openai_exception_handler(request: Request, exc: ProxyException):
     # NOTE: DO NOT MODIFY THIS, its crucial to map to Openai exceptions
     log_model_access_denial(exc)
-    headers: Final = exc.headers
+    headers: Final = sendable_headers(exc.headers)
     if uses_anthropic_error_envelope(request):
         return anthropic_error_json_response(exc, request)
     error_dict: Final = with_call_id(
@@ -2623,7 +2624,7 @@ async def aws_error_type_exception_handler(request: Request, exc: AwsErrorTypePr
     return JSONResponse(
         status_code=response.status_code,
         content={"message": exc.error.message, **JSON_OBJECT.validate_json(bytes(response.body))},
-        headers={**exc.error.headers, AWS_ERROR_TYPE_HEADER: exc.aws_error_type},
+        headers={**sendable_headers(exc.error.headers), AWS_ERROR_TYPE_HEADER: exc.aws_error_type},
     )
 
 

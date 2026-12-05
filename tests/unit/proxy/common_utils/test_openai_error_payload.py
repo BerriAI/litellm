@@ -313,6 +313,8 @@ def test_an_http_exceptions_safe_headers_survive_the_wrapping_without_touching_t
         "X Spaced": "1",
         "X-Retry-At": "Wed, 21 Oct 2026 07:28:00 GMT",
         "X-Busy-Note": "caf\xe9\tfull",
+        "X-Padded": " 3",
+        "X-Trailing-Tab": "3\t",
     }
     raised: Final = HTTPException(status_code=429, detail="busy, retry later", headers=dict(raised_headers))
 

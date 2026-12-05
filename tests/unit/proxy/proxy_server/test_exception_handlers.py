@@ -15,7 +15,7 @@ import gc
 import json
 import logging
 import weakref
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import Final
@@ -1018,6 +1018,45 @@ async def test_http_exception_answers_with_only_the_raised_headers_http_can_carr
     assert response.headers["retry-after"] == "3"
     assert response.headers["content-length"] == str(len(bytes(response.body)))
     assert "x-busy-reason" not in response.headers
+
+
+def _busy_proxy_exception() -> ProxyException:
+    return ProxyException(
+        message="busy",
+        type="rate_limit_error",
+        param=None,
+        code=429,
+        headers={
+            "Retry-After": "3",
+            "x-api-key": "set-by-a-hook",
+            "X-Busy-Reason": "queue full \u2192 retry",
+            "X-Padded": " 3",
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer",
+    [
+        lambda: openai_exception_handler(request=_make_request(), exc=_busy_proxy_exception()),
+        lambda: openai_exception_handler(request=_make_request(path="/v1/messages"), exc=_busy_proxy_exception()),
+        lambda: aws_error_type_exception_handler(
+            _make_request(), AwsErrorTypeProxyException(_busy_proxy_exception(), "ThrottlingException")
+        ),
+    ],
+    ids=["openai", "anthropic", "aws"],
+)
+async def test_a_proxy_exception_answers_its_status_without_the_headers_http_cannot_carry(
+    answer: Callable[[], Awaitable[Response]],
+) -> None:
+    response: Final = await answer()
+
+    assert response.status_code == 429
+    assert response.headers["retry-after"] == "3"
+    assert response.headers["x-api-key"] == "set-by-a-hook"
+    assert "x-busy-reason" not in response.headers
+    assert "x-padded" not in response.headers
 
 
 @pytest.mark.asyncio

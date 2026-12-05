@@ -50,7 +50,7 @@ _OPENAI_ERROR_TYPE_SHAPE: Final = re.compile(r"[a-z][a-z0-9_]*")
 
 _HTTP_FIELD_NAME: Final = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 
-_HTTP_FIELD_VALUE: Final = re.compile(r"[\t\x20-\x7e\x80-\xff]*")
+_HTTP_FIELD_VALUE: Final = re.compile(r"(?:[\x21-\x7e\x80-\xff](?:[\t\x20-\x7e\x80-\xff]*[\x21-\x7e\x80-\xff])?)?")
 
 _UNRELAYABLE_HEADER_NAMES: Final = UNSAFE_PROXY_RESPONSE_HEADERS | CREDENTIAL_HEADER_NAMES
 
@@ -297,16 +297,20 @@ def relayable_raised_headers(exc: Exception) -> dict[str, str]:  # mutable-ok: P
 
 
 def relayable_headers(headers: Mapping[str, object]) -> dict[str, str]:  # mutable-ok: ProxyException.headers
+    return {
+        name: value
+        for name, value in sendable_headers(headers).items()
+        if name.lower() not in _UNRELAYABLE_HEADER_NAMES
+    }
+
+
+def sendable_headers(headers: Mapping[str, object]) -> dict[str, str]:  # mutable-ok: ProxyException.headers
     stringified: Final = ((name, str(value)) for name, value in headers.items())
-    return {name: value for name, value in stringified if _is_relayable_header(name, value)}
+    return {name: value for name, value in stringified if _is_sendable_header(name, value)}
 
 
-def _is_relayable_header(name: str, value: str) -> bool:
-    return (
-        name.lower() not in _UNRELAYABLE_HEADER_NAMES
-        and _HTTP_FIELD_NAME.fullmatch(name) is not None
-        and _HTTP_FIELD_VALUE.fullmatch(value) is not None
-    )
+def _is_sendable_header(name: str, value: str) -> bool:
+    return _HTTP_FIELD_NAME.fullmatch(name) is not None and _HTTP_FIELD_VALUE.fullmatch(value) is not None
 
 
 def _catch_all_error_type(exc: Exception, status_code: int) -> str:
