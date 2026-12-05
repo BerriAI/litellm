@@ -33,8 +33,8 @@ fn not_found() -> UpstreamError {
     }
 }
 
-/// The object of a gateway file: a Cloud Storage object under `litellm/files/`.
-pub(crate) fn object_of(object: &str) -> Result<&str, UpstreamError> {
+fn object_of(reference: &ProviderResourceRef) -> Result<&str, UpstreamError> {
+    let object = reference.expose();
     if object.starts_with(FILES) && is_object(object) {
         Ok(object)
     } else {
@@ -145,7 +145,7 @@ impl VertexAdapter {
         if let Some(view) = View::of(file.expose()) {
             return Ok(file_view(view.id(), None, None));
         }
-        let object = object_of(file.expose())?;
+        let object = object_of(file)?;
         let attempt = Attempt::bare(d, credentials);
         let size = self
             .object_size(&attempt, object)
@@ -170,7 +170,7 @@ impl VertexAdapter {
             Some(View::Errors(_)) => return Ok(DeleteOutcome::AlreadyGone),
             None => {}
         }
-        let object = object_of(file.expose())?;
+        let object = object_of(file)?;
         self.delete_object(&Attempt::bare(d, credentials), object)
             .await
     }
@@ -185,7 +185,7 @@ impl VertexAdapter {
         let data = match View::of(file.expose()) {
             Some(view) => self.batch_file(d, credentials, &view).await?,
             None => {
-                let object = object_of(file.expose())?;
+                let object = object_of(file)?;
                 self.get_object(&Attempt::bare(d, credentials), object)
                     .await?
             }
