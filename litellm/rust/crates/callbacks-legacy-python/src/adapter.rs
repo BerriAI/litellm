@@ -646,7 +646,6 @@ impl LegacyLogging {
     ) -> PyResult<HookStep<Self, Py<PyDict>>> {
         self.call.set_kwargs(arguments);
         self.start = datetime(py, started_at)?;
-        self.internal = is_internal_call(py)?;
         let result = setup(
             py,
             self.call_type(),
@@ -656,6 +655,7 @@ impl LegacyLogging {
             self.asynchronous,
         )?;
         self.logger = Some(result.logger()?);
+        self.internal = is_internal_call(py, self.logger()?.object(py))?;
         self.call.set_kwargs(result.kwargs()?);
         if self.runs_deployment_hooks() {
             self.call

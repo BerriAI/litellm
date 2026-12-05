@@ -99,7 +99,7 @@ def _begin_call(call_setup: CallSetup, asynchronous: bool) -> CallSetup:
 def _claim_budget_reservation(call_setup: CallSetup, asynchronous: bool) -> CallSetup:
     from litellm.litellm_core_utils.core_helpers import bind_budget_reservation_to_callbacks
 
-    if asynchronous and not is_internal_call():
+    if asynchronous and not is_internal_call(call_setup.logger):
         bind_budget_reservation_to_callbacks(call_setup.logger.litellm_params)
     return call_setup
 
@@ -140,6 +140,9 @@ def finalize(
 class LoggingSurface(Protocol):
     deferred_success_result: tuple[object, datetime.datetime, datetime.datetime] | None
     enqueue_deferred_logging: Callable[[], None] | None
+
+    @property
+    def litellm_call_id(self) -> str: ...
 
     @property
     def model_call_details(self) -> Mapping[str, object]: ...
@@ -481,7 +484,7 @@ def failure_handler(
 
     trace: Final = "".join(traceback.format_exception(error))
     if asynchronous:
-        if not is_internal_call():
+        if not is_internal_call(logger):
             unbind_budget_reservation_from_callbacks(logger.litellm_params)
         return logger.async_failure_handler(error, trace, start, end)
     logger.failure_handler(error, trace, start, end, for_async_request=logger in _ASYNC_CALLS)
@@ -540,10 +543,10 @@ def custom_pricing_fields() -> tuple[str, ...]:
     return tuple(CustomPricingLiteLLMParams.model_fields)
 
 
-def is_internal_call() -> bool:
-    from litellm._internal_context import is_internal_call as internal
+def is_internal_call(logger: LoggingSurface) -> bool:
+    from litellm._internal_context import logged_by_its_parent
 
-    return internal.get()
+    return logged_by_its_parent(logger.litellm_call_id)
 
 
 async def before_deployment_call(kwargs: Mapping[str, object], call_type: str) -> dict[str, object]:

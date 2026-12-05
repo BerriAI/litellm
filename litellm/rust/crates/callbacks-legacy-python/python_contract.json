@@ -122,7 +122,9 @@
     "logger"
   ],
   "custom_pricing_fields": [],
-  "is_internal_call": [],
+  "is_internal_call": [
+    "logger"
+  ],
   "before_deployment_call": [
     "kwargs",
     "call_type"

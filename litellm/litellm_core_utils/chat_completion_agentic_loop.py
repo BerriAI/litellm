@@ -9,7 +9,12 @@ from typing import Final, TypeVar
 
 from pydantic import TypeAdapter, ValidationError
 
-from litellm._internal_context import billed_separately, internal_sub_call, is_internal_call
+from litellm._internal_context import (
+    a_round_of_its_parent_row,
+    billed_separately,
+    internal_sub_call,
+    is_internal_call,
+)
 from litellm._logging import verbose_logger
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict, object_items
 from litellm.integrations.custom_logger import CustomLogger
@@ -398,8 +403,10 @@ def _billed_with_the_round_it_follows(
         and isinstance(logging_obj, LiteLLMLoggingObject)
     ):
         return follow_up
-    if logging_obj.bridged_chat_request is None:
-        return _billed_as_one_request(round_served, follow_up, logging_obj) if plan.bills_every_round else follow_up
+    if logging_obj.bridged_chat_request is None and plan.bills_every_round:
+        return _billed_as_one_request(round_served, follow_up, logging_obj)
+    if logging_obj.bridged_chat_request is None and not a_round_of_its_parent_row(logging_obj.litellm_call_id):
+        return follow_up
     if not (is_internal_call.get() or logging_obj.unpark_success_log()):
         return follow_up
     return _billed_with_every_round(round_served, follow_up, logging_obj)

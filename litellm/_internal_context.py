@@ -47,17 +47,21 @@ _nested_tool_call_failure: Final[ContextVar[bool]] = ContextVar("nested_tool_cal
 
 _request_parent_otel_span: Final[ContextVar[Span | None]] = ContextVar("request_parent_otel_span", default=None)
 
+_round_of_parent_row: Final[ContextVar[str | None]] = ContextVar("round_of_parent_row", default=None)
+
 
 @contextmanager
 def internal_sub_call(parent_request_id: str | None = None) -> Generator[None]:
     """A nested call the parent call logs and bills, so the parent must fold this call's cost into its own."""
     token: Final = is_internal_call.set(True)
     parent_token: Final = internal_parent_request_id.set(parent_request_id or internal_parent_request_id.get())
+    round_token: Final = _round_of_parent_row.set(None)
     try:
         yield
     finally:
         is_internal_call.reset(token)
         internal_parent_request_id.reset(parent_token)
+        _round_of_parent_row.reset(round_token)
 
 
 @contextmanager
@@ -70,6 +74,28 @@ def billed_separately() -> Generator[None]:
     finally:
         is_internal_call.reset(token)
         internal_parent_request_id.reset(parent_token)
+
+
+@contextmanager
+def round_of_its_parent_row(call_id: str) -> Generator[None]:
+    """A model call the parent row bills as one of its rounds, while an agentic loop inside it bills its own calls."""
+    with internal_sub_call(call_id):
+        token: Final = _round_of_parent_row.set(call_id)
+        try:
+            yield
+        finally:
+            _round_of_parent_row.reset(token)
+
+
+def a_round_of_its_parent_row(call_id: str) -> bool:
+    """This call runs on the logging object of the parent row that bills it, as one round of that row."""
+    return is_internal_call.get() and internal_parent_request_id.get() == call_id == _round_of_parent_row.get()
+
+
+def logged_by_its_parent(call_id: str | None) -> bool:
+    """Inside a round only the round's own call is logged by the parent row; any other call it makes logs itself."""
+    round_call_id: Final = _round_of_parent_row.get()
+    return is_internal_call.get() and (round_call_id is None or round_call_id == call_id)
 
 
 @contextmanager

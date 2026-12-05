@@ -2134,6 +2134,59 @@ async def test_non_stream_auto_execute_logs_the_client_response_billed_for_both_
     _assert_one_row_bills_both_rounds(recorder.logged, response)
 
 
+_SEARCHING_ROUND_BODY: Final = MappingProxyType(
+    {
+        **_ROUND_ONE_BODY,
+        "id": "resp_searching_round",
+        "output": (
+            MappingProxyType(
+                {
+                    "type": "function_call",
+                    "id": "fc_search",
+                    "call_id": "call_search",
+                    "name": "litellm_web_search",
+                    "arguments": '{"query": "PING"}',
+                    "status": "completed",
+                }
+            ),
+        ),
+        "usage": MappingProxyType({"input_tokens": 117, "output_tokens": 19, "total_tokens": 136}),
+    }
+)
+
+
+@pytest.mark.asyncio
+async def test_auto_execute_bills_a_web_search_follow_up_inside_its_rounds_on_the_one_request_row(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    from litellm.integrations.websearch_interception.handler import WebSearchInterceptionLogger
+
+    monkeypatch.setenv("PERPLEXITYAI_API_KEY", "pplx-mcp-rounds")
+    _serve_rounds(respx_mock, monkeypatch, (_SEARCHING_ROUND_BODY, _ROUND_ONE_BODY, _ROUND_TWO_BODY))
+    _ = respx_mock.post(url__regex=r"https://api\.perplexity\.ai/.*").mock(
+        return_value=httpx.Response(
+            200, json={"results": [{"title": "Ping", "url": "https://example.com", "snippet": "P"}]}
+        )
+    )
+    recorder: Final = _RoundRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"]), recorder])
+    with _echo_tool_served("PING"):
+        response: Final = await litellm.aresponses(
+            model="openai/gpt-5.6",
+            input="Call echo with PING",
+            tools=[dict(_ECHO_MCP_TOOL), {"type": "web_search"}],
+            api_key="<API_KEY>",
+            api_base="https://mcp-rounds.example.com/v1",
+        )
+    assert isinstance(response, ResponsesAPIResponse)
+
+    await _settle(lambda: sum(row["prompt_tokens"] for row in recorder.logged) >= 71 + 149)
+
+    model_rows: Final = tuple(row for row in recorder.logged if row["call_type"] != "asearch")
+    assert len(model_rows) == 1
+    assert model_rows[0]["response_cost"] >= _round_cost(_ROUND_ONE_BODY) + _round_cost(_ROUND_TWO_BODY)
+
+
 @pytest.mark.asyncio
 async def test_non_stream_auto_execute_deferred_for_a_post_call_guardrail_logs_both_rounds_once(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
