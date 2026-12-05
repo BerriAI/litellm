@@ -488,6 +488,13 @@ async fn nova_text_only_response_create_injects_the_ready_trigger_audio() {
     // 0.5 s and 3 s of 16 kHz 16-bit silence around the 15990-byte "ready" utterance.
     assert_eq!(total, 16_000 + 15_990 + 96_000);
     assert!(audio.iter().all(|chunk| chunk.len() <= 1024));
+    // The session shape declares what went upstream, rounded up to whole seconds (4), so the
+    // engine's turn bound and settlement count the trigger audio.
+    assert_eq!(
+        target.adapter.injected_response_audio_seconds(),
+        u64::try_from(total.div_ceil(32_000)).unwrap()
+    );
+    assert_eq!(target.adapter.injected_response_audio_seconds(), 4);
     drop(release);
 }
 
