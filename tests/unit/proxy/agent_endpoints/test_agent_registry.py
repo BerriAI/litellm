@@ -1306,7 +1306,8 @@ def _stored_agent_row(values: Mapping[str, object] | SimpleNamespace) -> LiteLLM
             "execution_mode": "autonomous",
             **{
                 key: json.dumps(value)
-                if key in ("litellm_params", "agent_card_params", "kill_switch", "static_headers") and not isinstance(value, str)
+                if key in ("litellm_params", "agent_card_params", "kill_switch", "static_headers")
+                and not isinstance(value, str)
                 else value
                 for key, value in fields.items()
             },
@@ -1805,6 +1806,8 @@ async def test_deleting_an_agent_bound_by_a_newer_release_returns_the_row_and_fo
 
     assert deleted["agent_id"] == "agent-123"
     assert await cache.async_get_cache(key=key) is None
+
+
 @pytest.mark.asyncio
 async def test_a_duplicate_okta_registration_names_okta_in_the_conflict(monkeypatch: pytest.MonkeyPatch) -> None:
     from fastapi import HTTPException
@@ -1844,6 +1847,14 @@ async def test_a_duplicate_okta_registration_names_okta_in_the_conflict(monkeypa
 def test_registration_conflict_labels_dict_okta_identity_as_okta() -> None:
     from litellm.proxy.agent_endpoints.agent_registry import _registration_conflict
 
-    err: Final = _registration_conflict({"identity": {"provider": "okta", "issuer": "https://acme.okta.test/oauth2/default", "client_id": "0oa1"}})
+    err: Final = _registration_conflict(
+        {
+            "identity": {
+                "provider": "okta",
+                "issuer": "https://acme.okta.test/oauth2/default",
+                "client_id": "0oa1",
+            }
+        }
+    )
     assert err.status_code == 409
     assert err.detail == "Agent name or Okta application is already registered"

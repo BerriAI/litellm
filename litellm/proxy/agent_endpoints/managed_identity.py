@@ -141,7 +141,10 @@ def _tenant(
     org: Final = okta_orgs.get(identity.issuer)
     if org is None:
         return AgentIdentityFailure(
-            message=f"Invalid agent identity configuration: issuer {identity.issuer} is not opted in with agent_identity_provider: okta"
+            message=(
+                f"Invalid agent identity configuration: issuer {identity.issuer} "
+                "is not opted in with agent_identity_provider: okta"
+            )
         )
     return org
 
