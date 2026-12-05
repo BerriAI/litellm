@@ -14,6 +14,7 @@ import {
 import { mapInternalToDisplayNames } from "../callback_info_helpers";
 import { estimateChecks, estimateFields } from "./estimatedOutputTokens";
 import { canonicalBudgetDuration, keyOrganizationId } from "./keyEditFieldNormalizers";
+import { mcpLimitsToRows, mcpRateLimitRowsSchema, type McpRateLimitRow } from "../key_team_helpers/mcpRateLimits";
 
 export interface McpServersAndGroups {
   servers: string[];
@@ -37,6 +38,7 @@ export interface KeyEditFormValues {
   tpm_limit?: number | string | null;
   tpm_limit_type?: string | null;
   rpm_limit?: number | string | null;
+  mcp_rate_limits?: McpRateLimitRow[];
   rpm_limit_type?: string | null;
   tpd_limit?: number | string | null;
   throttle_on_budget_exceeded?: boolean;
@@ -109,6 +111,7 @@ export const toKeyEditFormValues = (keyData: KeyResponse): KeyEditFormValues => 
     toolsets: keyData.object_permission?.mcp_toolsets || [],
   },
   mcp_tool_permissions: keyData.object_permission?.mcp_tool_permissions || {},
+  mcp_rate_limits: mcpLimitsToRows(readMetadata(keyData, "mcp_rpm_limit")),
   agents_and_groups: {
     agents: keyData.object_permission?.agents || [],
     accessGroups: keyData.object_permission?.agent_access_groups || [],
@@ -143,6 +146,7 @@ export const keyEditFormSchema = z.object({
   tpm_limit: z.custom<number | string | null | undefined>().optional(),
   tpm_limit_type: z.custom<string | null | undefined>().optional(),
   rpm_limit: z.custom<number | string | null | undefined>().optional(),
+  mcp_rate_limits: mcpRateLimitRowsSchema.optional(),
   rpm_limit_type: z.custom<string | null | undefined>().optional(),
   tpd_limit: z.custom<number | string | null | undefined>().optional(),
   throttle_on_budget_exceeded: z.custom<boolean | undefined>().optional(),
