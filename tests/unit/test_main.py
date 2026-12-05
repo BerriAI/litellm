@@ -41,6 +41,7 @@ from litellm.caching.caching import Cache
 from litellm.constants import CONTROL_OPTIONS_KEY
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_prompt_management import CustomPromptManagement
+from litellm.integrations.websearch_interception.handler import WebSearchInterceptionLogger
 from litellm.litellm_core_utils.core_helpers import get_litellm_metadata_from_kwargs
 from litellm.litellm_core_utils.get_litellm_params import stored_control_options
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
@@ -10053,6 +10054,11 @@ def web_search_responses_bridge(
             "https://test.openai.azure.com/",
             {"api_base": "https://test.openai.azure.com", "api_key": "fake-key"},
         ),
+        "openai": (
+            "openai/responses/gpt-5.6",
+            "https://api.openai.com/v1/responses",
+            {"api_base": "https://api.openai.com/v1", "api_key": "fake-key"},
+        ),
         "perplexity": (
             "perplexity/web-search-bridge-model",
             "https://api.perplexity.ai/v1/responses",
@@ -10117,6 +10123,44 @@ def test_responses_bridge_rejects_web_search_options_without_drop_params_where_w
     web_search_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
 ):
     model, kwargs, route = web_search_responses_bridge(backend)
+
+    with pytest.raises(litellm.UnsupportedParamsError, match="web_search_options") as raised:
+        litellm.completion(
+            model=model,
+            messages=[{"role": "user", "content": "hello"}],
+            web_search_options={"search_context_size": "low"},
+            **kwargs,
+        )
+
+    assert raised.value.status_code == 400
+    assert route.called is False
+
+
+def test_responses_bridge_drops_web_search_options_under_drop_params_where_web_search_is_intercepted(
+    monkeypatch: pytest.MonkeyPatch,
+    web_search_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])])
+    model, kwargs, route = web_search_responses_bridge("openai")
+
+    litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "hello"}],
+        web_search_options={"search_context_size": "low"},
+        drop_params=True,
+        **kwargs,
+    )
+
+    assert route.call_count == 1
+    assert "tools" not in json.loads(route.calls[0].request.content)
+
+
+def test_responses_bridge_rejects_web_search_options_without_drop_params_where_web_search_is_intercepted(
+    monkeypatch: pytest.MonkeyPatch,
+    web_search_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])])
+    model, kwargs, route = web_search_responses_bridge("openai")
 
     with pytest.raises(litellm.UnsupportedParamsError, match="web_search_options") as raised:
         litellm.completion(

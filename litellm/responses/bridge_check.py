@@ -80,9 +80,18 @@ def bridge_check_request_params(request_params: Mapping[str, object]) -> Mapping
 def bridge_allowed_params(*, bridges_to_responses_api: bool, custom_llm_provider: str) -> tuple[str, ...]:
     if not bridges_to_responses_api:
         return ()
-    if custom_llm_provider in RESPONSES_WEB_SEARCH_PROVIDERS:
+    if custom_llm_provider in RESPONSES_WEB_SEARCH_PROVIDERS and not _intercepts_web_search(custom_llm_provider):
         return ("reasoning_effort", "web_search_options")
     return ("reasoning_effort",)
+
+
+def _intercepts_web_search(custom_llm_provider: str) -> bool:
+    from litellm.integrations.websearch_interception.handler import WebSearchInterceptionLogger
+
+    return any(
+        isinstance(callback, WebSearchInterceptionLogger) and custom_llm_provider in callback.enabled_providers
+        for callback in litellm.logging_callback_manager.get_all_callbacks()
+    )
 
 
 def extra_body_as_sent(route_params: Mapping[str, object]) -> Mapping[str, object] | None:
