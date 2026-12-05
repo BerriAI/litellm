@@ -1,7 +1,7 @@
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, TypeVar
 
 from pydantic import BaseModel, ConfigDict, StrictBool, ValidationError
 
@@ -11,6 +11,7 @@ from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
 if TYPE_CHECKING:
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.redis.stores.auth_cache import AuthObject
     from litellm.repositories.user_repository import UserRepository
 
 LENS_ENABLED_METADATA_KEY: Final = "lens_enabled"
@@ -84,61 +85,84 @@ def lens_policy_for_call(kwargs: Mapping[str, object]) -> LensLoggingPolicy:
     return policy if isinstance(policy, LensLoggingPolicy) else LensLoggingPolicy(enabled=True)
 
 
-async def _cached_blocked_owners(
-    owners: frozenset[str], cache: "UserApiKeyCache", users: "UserRepository"
-) -> frozenset[str]:
-    from litellm.proxy.common_utils.user_api_key_cache import get_management_object_ttl
-    from litellm.redis.stores.auth_cache import AuthObject
-    from litellm.rust_bridge._rust import RedisStoreError
+_T = TypeVar("_T")
 
-    keys: Final = {owner: AuthObject.lens_user_privacy(owner) for owner in owners}
-    local: Final = {owner: cache.get_local(key) for owner, key in keys.items()}
-    pending: Final = {owner: keys[owner] for owner, value in local.items() if not isinstance(value, bool)}
-    local_blocked: Final = frozenset(owner for owner, value in local.items() if value is True)
-    if not pending:
-        return local_blocked
 
+async def _before_privacy_deadline(read: Awaitable[_T], deadline: float) -> _T | None:
     try:
-        shared: Final[Mapping[AuthObject, object]] = (
-            await cache.store.read_missing(tuple(pending.values())) if cache.has_redis else {}
-        )
-    except RedisStoreError:
-        return local_blocked | await users.blocked_lens_owners(frozenset(pending))
-    shared_blocked: Final = frozenset(owner for owner, key in pending.items() if shared.get(key) is True)
-    missing: Final = tuple(owner for owner, key in pending.items() if not isinstance(shared.get(key), bool))
-    if not missing:
-        return local_blocked | shared_blocked
+        return await asyncio.wait_for(read, timeout=deadline - asyncio.get_running_loop().time())
+    except Exception:  # noqa: BLE001  # Unavailable privacy reads suppress only owners without a decision.
+        return None
 
-    leases: Final = await asyncio.gather(*(cache.lease(keys[owner]) for owner in missing))
-    blocked: Final = await users.blocked_lens_owners(frozenset(missing))
+
+async def _load_restrictions(
+    missing: Mapping[str, "AuthObject"], cache: "UserApiKeyCache", users: "UserRepository", *, fill_cache: bool
+) -> Mapping[str, bool]:
+    from litellm.proxy.common_utils.user_api_key_cache import get_management_object_ttl
+
+    leases: Final = await asyncio.gather(*(cache.lease(key) for key in missing.values())) if fill_cache else ()
+    restricted: Final = await users.blocked_lens_owners(frozenset(missing))
+    if not leases:
+        return {owner: owner in restricted for owner in missing}
     ttl: Final = get_management_object_ttl(cache)
-    stored: Final = await asyncio.gather(
-        *(cache.async_set_leased(lease, owner in blocked, ttl) for owner, lease in zip(missing, leases, strict=True))
+    written: Final = await asyncio.gather(
+        *(cache.async_set_leased(lease, owner in restricted, ttl) for owner, lease in zip(missing, leases, strict=True))
     )
-    invalidated: Final = frozenset(owner for owner, written in zip(missing, stored, strict=True) if not written)
-    return local_blocked | shared_blocked | blocked | invalidated
+    return {owner: owner in restricted or not stored for owner, stored in zip(missing, written, strict=True)}
 
 
-async def blocked_lens_owners(owners: frozenset[str]) -> frozenset[str] | None:
+async def lens_owner_restrictions(owners: frozenset[str]) -> Mapping[str, bool]:
     if not owners:
-        return owners
+        return {}
     from litellm.proxy.proxy_server import (
         database_url_configured,
         general_settings_view,
         prisma_client,
         user_api_key_cache,
     )
+    from litellm.redis.stores.auth_cache import AuthObject
     from litellm.repositories.user_repository import UserRepository
 
     if prisma_client is None:
-        return None if database_url_configured or general_settings_view().get("database_url") else frozenset()
-    try:
-        return await asyncio.wait_for(
-            _cached_blocked_owners(owners, user_api_key_cache, UserRepository(prisma_client, use_writer=True)),
-            timeout=PROXY_DB_LOOKUP_DEADLINE_SECONDS,
-        )
-    except Exception:  # noqa: BLE001  # Unreadable privacy state suppresses only the affected exports.
+        if database_url_configured or general_settings_view().get("database_url"):
+            return {}
+        return dict.fromkeys(owners, False)
+    keys: Final = {owner: AuthObject.lens_user_privacy(owner) for owner in owners}
+    local: Final = {
+        owner: value
+        for owner, key in keys.items()
+        if isinstance(value := user_api_key_cache.get_cache(key, local_only=True), bool)
+    }
+    pending: Final = {owner: keys[owner] for owner in owners - local.keys()}
+    if not pending:
+        return local
+
+    deadline: Final = asyncio.get_running_loop().time() + PROXY_DB_LOOKUP_DEADLINE_SECONDS
+    shared: Final[Mapping[AuthObject, object] | None] = (
+        await _before_privacy_deadline(user_api_key_cache.store.read_missing(tuple(pending.values())), deadline)
+        if user_api_key_cache.has_redis
+        else {}
+    )
+    found: Final[Mapping[AuthObject, object]] = shared or {}
+    cached: Final = {owner: value for owner, key in pending.items() if isinstance(value := found.get(key), bool)}
+    known: Final = local | cached
+    missing: Final = {owner: keys[owner] for owner in owners - known.keys()}
+    if not missing:
+        return known
+    loaded: Final = await _before_privacy_deadline(
+        _load_restrictions(
+            missing, user_api_key_cache, UserRepository(prisma_client, use_writer=True), fill_cache=shared is not None
+        ),
+        deadline,
+    )
+    return {**known, **(loaded or {})}
+
+
+async def blocked_lens_owners(owners: frozenset[str]) -> frozenset[str] | None:
+    decisions: Final = await lens_owner_restrictions(owners)
+    if len(decisions) != len(owners):
         return None
+    return frozenset(owner for owner, blocked in decisions.items() if blocked)
 
 
 async def lens_export_allowed(policy: LensLoggingPolicy) -> bool:

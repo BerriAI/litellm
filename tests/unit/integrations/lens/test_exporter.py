@@ -23,6 +23,7 @@ from litellm.integrations.lens.exporter import (
     encode_record,
     lens_export_counters,
 )
+from litellm.integrations.lens.policy import LensLoggingPolicy, lens_export_allowed
 from litellm.integrations.lens.proxy.privacy_endpoints import add_lens_exclusion
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -290,10 +291,10 @@ def test_oversized_event_is_rejected_before_queueing(value: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_unavailable_privacy_counts_lost_owned_records_and_delivers_unowned_records(
+async def test_unavailable_privacy_drops_only_records_without_a_known_decision(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    query: Final = AsyncMock(side_effect=OSError("writer unavailable"))
+    query: Final = AsyncMock(side_effect=([], [{"user_id": "excluded"}], OSError("writer unavailable")))
     monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache())
     monkeypatch.setattr(
         "litellm.proxy.proxy_server.prisma_client", SimpleNamespace(writer_db=SimpleNamespace(query_raw=query))
@@ -306,11 +307,15 @@ async def test_unavailable_privacy_counts_lost_owned_records_and_delivers_unowne
 
     async with httpx.AsyncClient(base_url="https://lens.example", transport=httpx.MockTransport(receive)) as client:
         exporter: Final = LensExporter(client)
+        assert await lens_export_allowed(LensLoggingPolicy(enabled=True, owner_id="allowed"))
+        assert not await lens_export_allowed(LensLoggingPolicy(enabled=True, owner_id="excluded"))
         exporter.start()
         assert exporter.enqueue(b'{"id":1}', owner="owner")
         assert exporter.enqueue(b'{"id":2}')
+        assert exporter.enqueue(b'{"id":3}', owner="allowed")
+        assert exporter.enqueue(b'{"id":4}', owner="excluded")
         await exporter.aclose()
-    assert (requests.get_nowait(), exporter.rows_dropped, exporter.rows_written) == (b'[{"id":2}]', 1, 1)
+    assert (requests.get_nowait(), exporter.rows_dropped, exporter.rows_written) == (b'[{"id":2},{"id":3}]', 1, 2)
 
 
 @pytest.mark.asyncio
