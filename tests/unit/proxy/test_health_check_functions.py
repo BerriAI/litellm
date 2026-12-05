@@ -1457,5 +1457,27 @@ def test_split_by_model_ids_passes_anything_without_a_listed_model_id_to_the_rou
     assert children == (child,)
 
 
+def test_update_litellm_params_uses_health_check_messages_when_set():
+    """health_check_messages in model_info should override the random probe message."""
+    custom_messages = [{"role": "user", "content": '{"class": "auto"}'}]
+    model_info = {"health_check_messages": custom_messages}
+    result = update_litellm_params_for_health_check(model_info, {"model": "my-classifier"})
+    assert result["messages"] is custom_messages
+
+
+def test_update_litellm_params_falls_back_to_random_message_without_health_check_messages():
+    """Without health_check_messages, the probe should use the default random message."""
+    result = update_litellm_params_for_health_check({}, {"model": "gpt-4"})
+    assert isinstance(result["messages"], list)
+    assert result["messages"][0]["role"] == "user"
+
+
+def test_update_litellm_params_ignores_empty_health_check_messages():
+    """An empty list for health_check_messages should fall back to the random message."""
+    model_info = {"health_check_messages": []}
+    result = update_litellm_params_for_health_check(model_info, {"model": "gpt-4"})
+    assert result["messages"] != []
+
+
 if __name__ == "__main__":
     pytest.main([__file__])
