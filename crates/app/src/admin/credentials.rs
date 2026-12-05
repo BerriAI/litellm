@@ -36,8 +36,9 @@ pub struct CredentialDraft {
 }
 
 /// The kinds a credential of the management API may have. The identity secrets (SP keypairs, OIDC
-/// client secrets, private keys) belong to the identity resources, and a device-flow token is
-/// obtained by the sign-in flow, never typed in.
+/// client secrets, private keys) belong to the identity resources, and an `oauth_device` credential
+/// is only the settings of personal connections ([用户裁定 2026-12-05：ruling 47]: no platform
+/// refresh token is stored), each user's token coming from their own device flow.
 fn creatable(kind: CredentialKind) -> bool {
     !matches!(
         kind,

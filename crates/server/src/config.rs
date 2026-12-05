@@ -2809,15 +2809,13 @@ impl Default for RoutingSection {
     }
 }
 
-/// `[oauth]`: the leader-elected refresh of provider OAuth access tokens (plan P5 Task 16) and the
-/// gateway as OAuth authorization server (design §8.10.12, plan P7 Tasks 25 to 28b). The
+/// `[oauth]`: the endpoints of personal provider connections ([用户裁定 2026-12-04：ruling 28]) and
+/// the gateway as OAuth authorization server (design §8.10.12, plan P7 Tasks 25 to 28b). The
 /// authorization server is served when `server.public_base_url` is set and `signing_keys` is not
 /// empty; without either its routes answer 503.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub(crate) struct OauthSection {
-    /// Run the refresh job on this instance (it still runs only where it is elected).
-    pub(crate) refresh: bool,
     /// Where a GitHub token is exchanged for a Copilot token; GitHub.com when unset.
     pub(crate) copilot_token_url: Option<Url>,
     /// GHE.com hosts (`<name>.ghe.com`) a GitHub Copilot personal connection may be made on besides
@@ -2855,7 +2853,6 @@ pub(crate) struct OauthIdJagApp {
 impl Default for OauthSection {
     fn default() -> Self {
         OauthSection {
-            refresh: true,
             copilot_token_url: None,
             github_enterprise_hosts: Vec::new(),
             signing_keys: Vec::new(),

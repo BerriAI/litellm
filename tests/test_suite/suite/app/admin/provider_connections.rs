@@ -688,8 +688,8 @@ async fn only_credentials_marked_per_user_oauth_can_be_connected() {
     bounded(async {
         let rig = rig("pc_marked").await;
         let me = &rig.fx.member;
-        credential(&rig.fx, "plain-device", false, "oauth_device", "github_copilot").await;
-        for name in ["plain-device", "missing"] {
+        credential(&rig.fx, "plain-key", false, "api_key", "github_copilot").await;
+        for name in ["plain-key", "missing"] {
             assert_eq!(
                 rig.service.start(me, name).await.unwrap_err(),
                 AdminFailure::NotFound
@@ -811,16 +811,9 @@ async fn a_started_flow_writes_one_audit_row_and_a_refused_start_writes_none() {
     bounded(async {
         let rig = rig("pc_start_audit").await;
         let me = &rig.fx.member;
-        credential(
-            &rig.fx,
-            "plain-device",
-            false,
-            "oauth_device",
-            "github_copilot",
-        )
-        .await;
+        credential(&rig.fx, "plain-key", false, "api_key", "github_copilot").await;
         assert_eq!(
-            rig.service.start(me, "plain-device").await.unwrap_err(),
+            rig.service.start(me, "plain-key").await.unwrap_err(),
             AdminFailure::NotFound
         );
         assert!(start_audit_rows(&rig).await.is_empty());
