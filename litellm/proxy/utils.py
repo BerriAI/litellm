@@ -4845,6 +4845,7 @@ class ProxyLogging:
             route=user_api_key_dict.request_route,
             team_id=user_api_key_dict.team_id,
             stream_refused=_is_refused_stream(logging_obj),
+            stream_success_refused=isinstance(logging_obj, Logging) and logging_obj.stream_success_refused,
         ):
             await self._handle_logging_proxy_only_error(
                 request_data=request_data,
@@ -4933,6 +4934,7 @@ class ProxyLogging:
         route: str | None = None,
         team_id: str | None = None,
         stream_refused: bool = False,
+        stream_success_refused: bool = False,
     ) -> bool:
         """
         Return True if the error is a Proxy Only LLM API Error
@@ -4965,6 +4967,7 @@ class ProxyLogging:
         return (
             isinstance(original_exception, _PROXY_ONLY_LLM_API_ERRORS)
             or (stream_refused and isinstance(original_exception, BlockedPiiEntityError))
+            or stream_success_refused
             or (error_type == ProxyErrorTypes.auth_error)
             or (isinstance(original_exception, ModifyResponseException) and original_exception.log_as_failure)
         )
@@ -6143,24 +6146,13 @@ class ProxyLogging:
         await ProxyLogging._record_cut_stream_usage_for_failure(request_data, stream)
         return False
 
-    def log_finished_stream_after_chunk_hook_error(
-        self,
-        request_data: dict[str, object],  # mutable-ok: marks the request so its failure hook writes no second row
-        user_api_key_dict: UserAPIKeyAuth,
-        error: Exception,
-        served_chunks: Sequence[object],
-    ) -> None:
-        if self._is_proxy_only_llm_api_error(original_exception=error, route=user_api_key_dict.request_route):
+    @staticmethod
+    async def bill_stream_ended_by_chunk_hook_error(request_data: Mapping[str, object], stream: object) -> None:
+        await bill_in_flight_round(request_data.get("litellm_logging_obj"))
+        if ProxyLogging._bill_parked_stream_on_failure_row(request_data):
             return
-        deferred_logging: Final = ProxyLogging._take_deferred_stream_logging(request_data)
-        if deferred_logging is None:
-            return
-        request_data[FAILURE_ROW_ALREADY_WRITTEN_KEY] = FAILURE_ROW_ALREADY_WRITTEN  # rebind-ok: failure hook reads it
-        spawn_logging_task(
-            asyncio.get_running_loop(),
-            ProxyLogging._log_served_stream(request_data, served_chunks, deferred_logging),
-            task_name="Deferred stream success log",
-        )
+        await ProxyLogging._record_cut_stream_usage_for_failure(request_data, stream)
+        ProxyLogging.fire_deferred_stream_logging(request_data)
 
     @staticmethod
     async def _record_cut_stream_usage_for_failure(request_data: Mapping[str, object], stream: object) -> None:
@@ -6181,12 +6173,16 @@ class ProxyLogging:
         """Drop the parked success dispatch for an assembled chat stream or a stream that billed several rounds when it
         ends in an error ``post_call_failure_hook`` logs as a failure, billing its usage on the failure row instead.
         Returns False when the parked dispatch should still be flushed by the caller."""
+        return isinstance(error, _STREAM_REFUSAL_ERRORS) and ProxyLogging._bill_parked_stream_on_failure_row(
+            request_data
+        )
+
+    @staticmethod
+    def _bill_parked_stream_on_failure_row(request_data: Mapping[str, object]) -> bool:
         logging_obj: Final = request_data.get("litellm_logging_obj")
         if not isinstance(logging_obj, Logging):
             return False
         _args: Final[tuple[object, ...] | None] = getattr(logging_obj, "_deferred_stream_complete_args", None)
-        if not isinstance(error, _STREAM_REFUSAL_ERRORS):
-            return False
         match _args:
             case (ModelResponse(), *_) if (held := held_round_spend(logging_obj)) is not None:
                 logging_obj.record_billed_rounds_for_failure(held)

@@ -10503,7 +10503,6 @@ async def _apply_streaming_chunk_hooks(
     request_data: dict[str, object],
     str_so_far: str,
     stream: object,
-    served_chunks: Sequence[object] = (),
 ) -> tuple[object, str]:
     try:
         chunk = await proxy_logging_obj.async_post_call_streaming_hook(
@@ -10512,11 +10511,8 @@ async def _apply_streaming_chunk_hooks(
             data=request_data,
             str_so_far=str_so_far if str_so_far else None,
         )
-    except Exception as e:
-        if not await ProxyLogging.bill_stream_ended_by_proxy_error(request_data, stream, e):
-            proxy_logging_obj.log_finished_stream_after_chunk_hook_error(
-                request_data, user_api_key_dict, e, served_chunks
-            )
+    except Exception:
+        await ProxyLogging.bill_stream_ended_by_chunk_hook_error(request_data, stream)
         raise
 
     if isinstance(chunk, (ModelResponse, ModelResponseStream)):
@@ -10832,7 +10828,6 @@ async def async_data_generator(
         # Previously "".join(str_so_far_parts) was called every chunk, re-joining
         # the entire accumulated response. String += is O(n) amortized total.
         _str_so_far: str = ""
-        served_chunks: Final[list[object]] = []  # mutable-ok: the chunks the client got, logged if a chunk hook fails
         # Separate iterator-level vs per-chunk hook decisions. The iterator
         # wrap is needed when any callback overrides
         # ``async_post_call_streaming_iterator_hook`` or has
@@ -10890,9 +10885,7 @@ async def async_data_generator(
                     request_data=request_data,
                     str_so_far=_str_so_far,
                     stream=provider_stream,
-                    served_chunks=served_chunks,
                 )
-                served_chunks.append(chunk)
             stream_started = True
 
             # Mid-stream fallbacks surface metadata on individual chunks rather than
