@@ -4276,6 +4276,7 @@ _THINKING_DEPLOYMENTS: Final[Mapping[str, Mapping[str, JsonValue]]] = {
     "fireworks-effort-none": {"model": _FIREWORKS_DEEPSEEK_V4_1, "reasoning_effort": "none"},
     "fireworks-template-off": {"model": _FIREWORKS_DEEPSEEK_V4_1, **_TEMPLATE_THINKING_OFF},
     "fireworks-1017": {"model": _FIREWORKS_DEEPSEEK_V4_1_1017},
+    "fireworks-serverless": {"model": "fireworks_ai/deepseek-v4p1-flash"},
     "deepinfra": {"model": "deepinfra/deepseek-ai/DeepSeek-V4.1-Flash"},
 }
 
@@ -4419,9 +4420,7 @@ async def _responses_route_thinking_count(
 )
 async def test_estimate_adds_the_thinking_prompt_only_when_the_request_the_host_gets_leaves_thinking_on(
     monkeypatch: pytest.MonkeyPatch,
-    route_count: Callable[
-        [str, Mapping[str, JsonValue], tuple[dict[str, object], ...]], Coroutine[None, None, int]
-    ],
+    route_count: Callable[[str, Mapping[str, JsonValue], tuple[dict[str, object], ...]], Coroutine[None, None, int]],
     model: str,
     switches: Mapping[str, JsonValue],
     tools: tuple[dict[str, object], ...],
@@ -4433,6 +4432,127 @@ async def test_estimate_adds_the_thinking_prompt_only_when_the_request_the_host_
     counted: Final = await route_count(model, switches, tools)
 
     assert 0 <= counted - billed_prompt_tokens <= _MAX_TOKENS_OVER_A_FLAT_HOST_BILL
+
+
+_COUNT_KEYS_RELEASED_PROXIES_IGNORE: Final = frozenset(
+    {"token_count_thinking_framing", "token_count_non_thinking_framing", "token_count_thinking_on_by_default"}
+)
+_COST_MAP_ROWS: Final = TypeAdapter(dict[str, dict[str, JsonValue]])
+
+
+@pytest.fixture
+def cost_map_as_a_released_proxy_reads_it() -> None:
+    rows: Final = _COST_MAP_ROWS.validate_json(GetModelCostMap.read_local_model_cost_map_bytes())
+    released_view: Final = {
+        name: {key: value for key, value in row.items() if key not in _COUNT_KEYS_RELEASED_PROXIES_IGNORE}
+        for name, row in rows.items()
+    }
+    assert isinstance(install_model_cost_map(json.dumps(released_view).encode()), ModelCostMapReloaded)
+
+
+# usage.prompt_tokens Fireworks billed on 2026-12-04 for the user turn "What is the weather in Paris?" with thinking
+# left at its default, which is on
+@pytest.mark.usefixtures("cost_map_as_a_released_proxy_reads_it")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route_count", [_chat_route_thinking_count, _messages_route_thinking_count])
+@pytest.mark.parametrize("model", ["fireworks", "fireworks-serverless"])
+@pytest.mark.parametrize(("tools", "billed_prompt_tokens"), [((), 37), ((_GET_WEATHER,), 304)])
+async def test_a_proxy_that_reads_only_the_released_count_keys_still_counts_a_fireworks_default_request_at_the_bill(
+    monkeypatch: pytest.MonkeyPatch,
+    route_count: Callable[[str, Mapping[str, JsonValue], tuple[dict[str, object], ...]], Coroutine[None, None, int]],
+    model: str,
+    tools: tuple[dict[str, object], ...],
+    billed_prompt_tokens: int,
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _thinking_router())
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+
+    counted: Final = await route_count(model, {}, tools)
+
+    assert 0 <= counted - billed_prompt_tokens <= _MAX_TOKENS_OVER_A_FLAT_HOST_BILL
+
+
+# usage.prompt_tokens Fireworks billed on 2026-12-04 for the user turn "What is the weather in Paris?", 37 with no tools
+# and 304 with get_weather while it thinks, 11 and 280 when the request turns thinking off
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["fireworks", "fireworks-serverless"])
+@pytest.mark.parametrize(
+    ("route_count", "switches", "thinks"),
+    [
+        (_chat_route_thinking_count, {}, True),
+        (_chat_route_thinking_count, {"reasoning_effort": "high"}, True),
+        (_chat_route_thinking_count, {"reasoning_effort": "none"}, False),
+        (_messages_route_thinking_count, {}, True),
+        (_messages_route_thinking_count, _THINKING_ENABLED, True),
+        (_messages_route_thinking_count, _THINKING_DISABLED, False),
+    ],
+)
+@pytest.mark.parametrize(
+    ("tools", "billed_while_thinking", "billed_while_not"), [((), 37, 11), ((_GET_WEATHER,), 304, 280)]
+)
+async def test_a_fireworks_row_counts_the_thinking_prompt_once_while_the_host_thinks_and_not_at_all_otherwise(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    route_count: Callable[[str, Mapping[str, JsonValue], tuple[dict[str, object], ...]], Coroutine[None, None, int]],
+    switches: Mapping[str, JsonValue],
+    thinks: bool,
+    tools: tuple[dict[str, object], ...],
+    billed_while_thinking: int,
+    billed_while_not: int,
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _thinking_router())
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+
+    counted: Final = await route_count(model, switches, tools)
+
+    billed_prompt_tokens: Final = billed_while_thinking if thinks else billed_while_not
+    assert 0 <= counted - billed_prompt_tokens <= _MAX_TOKENS_OVER_A_FLAT_HOST_BILL
+
+
+def _baseten_router_with_deployment_framing(framing: int) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "baseten",
+                "litellm_params": {
+                    "model": _BASETEN_DEEPSEEK_V4_1,
+                    "api_key": "unused",
+                    "api_base": "https://unused.invalid",
+                },
+                "model_info": {"token_count_framing": framing},
+            }
+        ]
+    )
+
+
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route_count", "switches"),
+    [
+        (_chat_route_thinking_count, {}),
+        (_chat_route_thinking_count, {"reasoning_effort": "high"}),
+        (_chat_route_thinking_count, {"reasoning_effort": "none"}),
+        (_messages_route_thinking_count, {}),
+        (_messages_route_thinking_count, _THINKING_ENABLED),
+        (_messages_route_thinking_count, _THINKING_DISABLED),
+    ],
+)
+@pytest.mark.parametrize("tools", [(), (_GET_WEATHER,)])
+async def test_a_deployment_framing_is_counted_once_with_no_cost_map_thinking_prompt_on_top(
+    monkeypatch: pytest.MonkeyPatch,
+    route_count: Callable[[str, Mapping[str, JsonValue], tuple[dict[str, object], ...]], Coroutine[None, None, int]],
+    switches: Mapping[str, JsonValue],
+    tools: tuple[dict[str, object], ...],
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _baseten_router_with_deployment_framing(0))
+    unframed: Final = await route_count("baseten", switches, tools)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _baseten_router_with_deployment_framing(24))
+    framed: Final = await route_count("baseten", switches, tools)
+
+    assert framed - unframed == 24
 
 
 def _single_deployment_router(litellm_params: dict[str, object], model_info: dict[str, object]) -> Router:

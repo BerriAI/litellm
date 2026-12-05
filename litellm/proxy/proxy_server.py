@@ -16979,7 +16979,7 @@ async def _count_request_tokens(
         else settings.hidden_prompt_tokens(
             carries_tools=sends_function_tools(counted_tools),
             responses_api=native_responses,
-            thinking=bool(settings.thinking_framing)
+            thinking=settings.counts_thinking
             and thinks(
                 _counted_thinking_request(
                     request,

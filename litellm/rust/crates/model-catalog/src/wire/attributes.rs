@@ -118,9 +118,11 @@ attributes! {
     thinking_on_by_default: bool,
     token_count_framing: u64 as NumericCount,
     token_count_model: TokenCountModel,
+    token_count_non_thinking_framing: u64 as NumericCount,
     token_count_responses_framing: u64 as NumericCount,
     token_count_responses_tool_framing: u64 as NumericCount,
     token_count_thinking_framing: u64 as NumericCount,
+    token_count_thinking_on_by_default: bool,
     token_count_tokenizer: TokenCountTokenizer,
     token_count_tool_framing: u64 as NumericCount,
     token_count_tool_template: TokenCountToolTemplate,
@@ -351,6 +353,10 @@ mod tests {
     #[case::responses_tool_framing_written_as_text("token_count_responses_tool_framing", json!("267"), false)]
     #[case::thinking_framing("token_count_thinking_framing", json!(24), true)]
     #[case::thinking_framing_as_a_flag("token_count_thinking_framing", json!(true), false)]
+    #[case::non_thinking_framing("token_count_non_thinking_framing", json!(23), true)]
+    #[case::negative_non_thinking_framing("token_count_non_thinking_framing", json!(-3), false)]
+    #[case::count_thinking_on_by_default("token_count_thinking_on_by_default", json!(true), true)]
+    #[case::count_thinking_on_by_default_not_a_flag("token_count_thinking_on_by_default", json!("yes"), false)]
     #[case::tool_template("token_count_tool_template", json!("grok-4.3"), true)]
     #[case::unknown_tool_template("token_count_tool_template", json!("grok-9"), false)]
     fn each_attribute_reads_its_own_type(
