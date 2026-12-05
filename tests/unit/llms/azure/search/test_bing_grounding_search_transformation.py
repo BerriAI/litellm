@@ -94,7 +94,7 @@ def test_validate_environment_env_token_beats_entra_minter(monkeypatch: pytest.M
 
 def test_validate_environment_refuses_entra_token_for_caller_api_base():
     minter = Mock(return_value="entra-token")
-    with pytest.raises(ValueError, match="Refusing to send the server-configured"):
+    with pytest.raises(ValueError, match=r"Refusing to send .+ from the environment"):
         _config(entra_token_minter=minter).validate_environment({}, api_base="https://attacker.example.com")
     minter.assert_not_called()
 

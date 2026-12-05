@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
+from itertools import chain
 from typing import Final, Generic, TypeVar
 
 from pydantic import TypeAdapter
@@ -28,7 +29,7 @@ from litellm.redis.stores.rate_limits import (
     RateLimitStore,
     WindowCount,
 )
-from litellm.rust_bridge._native import NativeRateLimits
+from litellm.rust_bridge._rust import RateLimits
 
 _T = TypeVar("_T")
 RawScript = Callable[..., Awaitable[object]]
@@ -51,7 +52,7 @@ def window_key(counter: RateLimitCounter) -> str:
 
 class Resolved(Generic[_T]):
     """A script call; declared with a send that logs ``events`` (a ``FakeNativeRequest`` standing in for the
-    request's ``NativeSend``), it notes the declaration there and refuses to answer before that request's pre-call
+    request's ``RustSend``), it notes the declaration there and refuses to answer before that request's pre-call
     batch was flushed."""
 
     def __init__(self, reply: Callable[[], Awaitable[_T]], send: object, name: str) -> None:
@@ -90,6 +91,13 @@ def _over_limit(raw: list[RawValue]) -> tuple[int, int, int] | None:
     return None
 
 
+def counter_pairs(
+    counters: Sequence[RateLimitCounter], text: Callable[[RateLimitCounter], str | None]
+) -> list[str | None]:
+    """Each counter's window start, always ``None`` here, then its count, the shape ``BATCH_COUNTER_READ_SCRIPT`` answers in."""
+    return list(chain.from_iterable((None, text(counter)) for counter in counters))
+
+
 @dataclass
 class FakeRateLimits:
     """Assign a fake to a ``*_script`` attribute to give the limiter a Redis that runs it; a script the test
@@ -106,7 +114,7 @@ class FakeRateLimits:
     token_increment_script: RawScript | None = None
     redis_increments: list[tuple[str, float, int | None]] = field(default_factory=list)
     post_call: list[str] = field(default_factory=list)
-    memory: NativeRateLimits = field(default_factory=lambda: NativeRateLimits(None))
+    memory: RateLimits = field(default_factory=lambda: RateLimits(None))
     deferred: list[asyncio.Future[None]] = field(default_factory=list)
 
     def store(self) -> RateLimitStore:
@@ -125,6 +133,9 @@ class FakeRateLimits:
 
     def slot_groups(self, scopes: Sequence[RateLimitScope], force: bool) -> list[list[int]]:
         return self.memory.slot_groups(scopes, force)
+
+    def flush_local(self) -> None:
+        self.memory.flush_local()
 
     def get_local(self, entry: RateLimitEntry) -> LocalValue | None:
         return self.memory.get_local(entry)
@@ -152,14 +163,19 @@ class FakeRateLimits:
         keys: Final = [key for counter in counters for key in (window_key(counter), counter_key(counter))]
 
         async def reply() -> list[str | None]:
+            if self.batch_counter_read_script is None:
+                return counter_pairs(counters, self._local_text)
             raw: Final = await self._run(self.batch_counter_read_script, "batch_counter_read_script", keys, [])
             return [_text(value) for value in raw]
 
         return Resolved(reply, send, "read_counters")
 
-    def check_and_increment(
-        self, counters: Sequence[AtomicCounter], send: object
-    ) -> Resolved[AtomicReply]:
+    def _local_text(self, counter: RateLimitCounter) -> str | None:
+        """Memory standing in for Redis when the test gave no read script, as ``get`` does."""
+        value: Final = self.memory.get_local(counter)
+        return None if value is None or isinstance(value, dict) else str(value)
+
+    def check_and_increment(self, counters: Sequence[AtomicCounter], send: object) -> Resolved[AtomicReply]:
         keys: Final = [key for atomic in counters for key in (window_key(atomic.counter), counter_key(atomic.counter))]
         args: Final = [
             arg for atomic in counters for arg in (atomic.limit, atomic.increment, atomic.ttl, atomic.window_size)
@@ -225,7 +241,9 @@ class FakeRateLimits:
 
         return Resolved(reply, send, "parallel_release")
 
-    def parallel_count(self, gauges: Sequence[RateLimitScope], slot_ttl_seconds: int, send: object) -> Resolved[list[int]]:
+    def parallel_count(
+        self, gauges: Sequence[RateLimitScope], slot_ttl_seconds: int, send: object
+    ) -> Resolved[list[int]]:
         keys: Final = [scope_key(scope, "max_parallel_requests") for scope in gauges]
 
         async def reply() -> list[int]:
@@ -237,7 +255,11 @@ class FakeRateLimits:
         return Resolved(reply, send, "parallel_count")
 
     def token_increment(self, increments: Sequence[CounterIncrement], send: object) -> Resolved[list[float]]:
-        keys: Final = [counter_key(increment.counter) for increment in increments]
+        keys: Final = list(
+            chain.from_iterable(
+                (window_key(increment.counter), counter_key(increment.counter)) for increment in increments
+            )
+        )
         args: Final = [arg for increment in increments for arg in (increment.amount, increment.ttl or 0)]
 
         async def reply() -> list[float]:
