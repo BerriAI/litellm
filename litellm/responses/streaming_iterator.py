@@ -1084,9 +1084,8 @@ class BaseResponsesAPIStreamingIterator:
             pass
 
     def _record_partial_usage_for_failure(self) -> None:
-        generated_text: Final = self._generated_content + self._generated_tool_arguments
         if (
-            not generated_text
+            not (self._generated_content or self._generated_tool_arguments)
             or self._replays_stored_stream
             or requests_background(self.request_data)
             or is_background_response(self._created_response)
@@ -1098,7 +1097,7 @@ class BaseResponsesAPIStreamingIterator:
             self.model or "",
             self.request_data.get("input"),
             self.request_data,
-            generated_text,
+            self._generated_content + self._generated_tool_arguments,
             use_default_image_token_count=True,
         )
         if estimate is None:
@@ -1208,15 +1207,14 @@ class BaseResponsesAPIStreamingIterator:
         created: Final = self._created_response
         if self._replays_stored_stream or created is None or self._billed_without_disconnect():
             return None
-        generated: Final = self._generated_content + self._generated_tool_arguments
         reported: Final = self._usage_of_the_response_failed_while_read_on()
-        if reported is None and not generated:
+        if reported is None and not (self._generated_content or self._generated_tool_arguments):
             return None
         usage: Final = reported or _estimate_usage_safely(
             self.model or "",
             self.request_data.get("input"),
             self.request_data,
-            generated,
+            self._generated_content + self._generated_tool_arguments,
             use_default_image_token_count=False,
         )
         if usage is None:
@@ -2121,6 +2119,8 @@ def _estimate_usage_safely(
     *,
     use_default_image_token_count: bool,
 ) -> ResponseAPIUsage | None:
+    if litellm.disable_token_counter is True:
+        return ResponseAPIUsage(input_tokens=0, output_tokens=0, total_tokens=0)
     try:
         return _estimate_usage_from_text(
             model=model,
@@ -2757,7 +2757,7 @@ def _logged_input_items(client_frame: object) -> tuple[object, ...]:
 
 
 def _record_usage_for_failure(turn_logging_obj: LiteLLMLoggingObj, events: Sequence[Mapping[str, object]]) -> None:
-    from litellm.cost_calculator import ResponsesWebSocketTokenUsageProcessor
+    from litellm.cost.realtime.calculator import ResponsesWebSocketTokenUsageProcessor
 
     logging_result: Final = ResponsesWebSocketTokenUsageProcessor.create_logging_object(events)
     response_cost: Final = turn_logging_obj.response_cost_calculator(result=logging_result) or 0.0
@@ -2996,7 +2996,7 @@ class ResponsesWebSocketStreaming:
         self._log_turn(turn)
 
     async def _record_turn_usage(self, turn: _ResponsesWsTurn) -> None:
-        from litellm.cost_calculator import ResponsesWebSocketTokenUsageProcessor
+        from litellm.cost.realtime.calculator import ResponsesWebSocketTokenUsageProcessor
 
         turn_litellm_params: Final = _json_object_or_none(
             turn.logging_obj.litellm_params  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # Logging.litellm_params is untyped

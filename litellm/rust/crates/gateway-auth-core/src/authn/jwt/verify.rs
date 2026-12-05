@@ -10,8 +10,8 @@ use strum::VariantArray;
 
 use super::{JwtSettings, operator::operator_accepts};
 use crate::{
-    AssertionRejection, AuthHost, Error, KeyError, KeyFailure, OtherJwtCryptoProvider, Searched,
-    Token, TokenError, VerifyDenial,
+    AssertionRejection, AuthHost, Error, JsonFetch, KeyError, KeyFailure, OtherJwtCryptoProvider,
+    Searched, Token, TokenError, VerifyDenial,
     identity::jwt::claims::{InternalClaim, nested_value},
     value,
 };
@@ -76,20 +76,26 @@ pub fn unverified_claims(token: &str) -> Option<Claims> {
     insecure_decode_claims(token).ok().map(Claims)
 }
 
-/// Whether `token` carries every claim of `verified` that the verifier did not write itself.
-/// A claim the token lacks reads as `null`, like `dict.get`.
+/// Whether `token` carries every claim of `verified` that the verifier did not write itself or
+/// take from OIDC UserInfo. A claim the token lacks reads as `null`, like `dict.get`.
 pub fn presents_claims(token: &str, verified: &Claims) -> bool {
     let Some(presented) = unverified_claims(token) else {
         return false;
     };
+    let from_userinfo: Vec<&str> = verified
+        .0
+        .get(<&str>::from(InternalClaim::UserinfoClaims))
+        .and_then(Value::as_array)
+        .map(|claims| claims.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
     verified
         .0
         .iter()
-        .filter(|(claim, _)| !is_internal_claim(claim))
+        .filter(|(claim, _)| !is_internal_claim(claim) && !from_userinfo.contains(&claim.as_str()))
         .all(|(claim, value)| presented.0.get(claim).unwrap_or(&Value::Null) == value)
 }
 
-fn is_internal_claim(claim: &str) -> bool {
+pub(super) fn is_internal_claim(claim: &str) -> bool {
     claim.parse::<InternalClaim>().is_ok()
 }
 
@@ -276,6 +282,18 @@ fn without_internal_claims(payload: &Map<String, Value>) -> Map<String, Value> {
         .filter(|(claim, _)| !is_internal_claim(claim))
         .map(|(claim, value)| (claim.clone(), value.clone()))
         .collect()
+}
+
+/// Claims that gained names after they were verified, mapped again by the issuer that signed the token.
+pub(super) fn with_issuer_claim_mappings(
+    token: &Token,
+    settings: &JwtSettings,
+    claims: Map<String, Value>,
+) -> Map<String, Value> {
+    match configured_issuer(token.expose(), settings) {
+        Some(issuer) => apply_issuer_claim_mappings(&claims, issuer),
+        None => claims,
+    }
 }
 
 /// `_apply_issuer_claim_mappings`: the issuer's own claim names normalized into `_litellm_*`.
@@ -513,8 +531,18 @@ async fn refresh(host: &impl AuthHost, source: Source<'_>) -> Lookup<Value> {
     let url = match source {
         Source::Discovery(url) | Source::Jwks(url) => url,
     };
-    let Some(body) = host.fetch_json(url).await? else {
-        return Ok(Err(KeyFailure::unreachable(url)));
+    let body = match host.fetch_json(url).await? {
+        JsonFetch::Document(body) => body,
+        JsonFetch::TransportFailed => return Ok(Err(KeyFailure::unreachable(url))),
+        JsonFetch::Unavailable(status) => {
+            let endpoint = match source {
+                Source::Discovery(_) => "OIDC discovery endpoint",
+                Source::Jwks(_) => "JWKS endpoint",
+            };
+            return Ok(Err(KeyFailure::Unreachable {
+                error: format!("JWT Auth: {endpoint} {url} returned status {status}"),
+            }));
+        }
     };
     Ok(match source {
         Source::Discovery(url) => match body.get("jwks_uri") {
@@ -808,10 +836,7 @@ fn without_leading_zeros(bytes: &[u8]) -> &[u8] {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::HashMap,
-        sync::{Mutex, Once},
-    };
+    use std::{collections::HashMap, sync::Mutex};
 
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use jsonwebtoken::{EncodingKey, Header, crypto::rust_crypto, errors::ErrorKind};
@@ -820,7 +845,10 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::{ErrorType, JwtDenial, PublicDenial, testing::ScriptedHost};
+    use crate::{
+        ErrorType, JwtDenial, PublicDenial,
+        testing::{ScriptedHost, jwt_crypto_provider},
+    };
 
     const NOW: f64 = 1_700_000_000.0;
     const AT: Timestamp = Timestamp::constant(1_700_000_000, 0);
@@ -1079,8 +1107,7 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
     /// when Python imports it.
     #[fixture]
     fn settings() -> JwtSettings {
-        static PROVIDER: Once = Once::new();
-        PROVIDER.call_once(|| install_crypto_provider().unwrap());
+        jwt_crypto_provider();
         JwtSettings {
             public_key_urls: vec![JWKS.to_owned()],
             ..JwtSettings::default()
@@ -1673,6 +1700,90 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
         );
     }
 
+    fn unavailable(url: &str, status: u16) -> ScriptedHost {
+        ScriptedHost {
+            unavailable: HashMap::from([(url.to_owned(), status)]),
+            ..ScriptedHost::default()
+        }
+    }
+
+    #[rstest]
+    #[case::server_error(500)]
+    #[case::rate_limited(429)]
+    #[tokio::test]
+    async fn an_unavailable_endpoint_serves_a_stale_copy_inside_its_window(
+        settings: JwtSettings,
+        #[case] status: u16,
+    ) {
+        let keys_key = format!("litellm_jwt_auth_keys_{JWKS}");
+        let host = with_cache(
+            unavailable(JWKS, status),
+            &[
+                (
+                    format!("litellm_stale_{keys_key}"),
+                    json!([rsa_jwk("k", RSA_A_N)]),
+                ),
+                (
+                    format!("litellm_stale_written_at_{keys_key}"),
+                    json!(NOW - 4000.0),
+                ),
+            ],
+        );
+
+        let verified = verify(&host, &rs256(Some("k"), json!({})), &settings, AT).await;
+
+        assert_eq!(verified.map(|_| ()), Ok(()));
+        assert_eq!(
+            host.calls()[1..4],
+            [
+                format!("get litellm_jwks_unreachable_{keys_key}"),
+                format!("fetch {JWKS}"),
+                format!("set litellm_jwks_unreachable_{keys_key} 30"),
+            ]
+        );
+    }
+
+    #[rstest]
+    #[case::jwks(JWKS, "JWKS endpoint")]
+    #[case::discovery(DISCOVERY, "OIDC discovery endpoint")]
+    #[tokio::test]
+    async fn an_unavailable_endpoint_with_nothing_cached_is_a_503_naming_its_status_for_the_backoff(
+        settings: JwtSettings,
+        #[case] url: &str,
+        #[case] endpoint: &str,
+    ) {
+        let settings = JwtSettings {
+            public_key_urls: vec![url.to_owned()],
+            ..settings
+        };
+        let host = unavailable(url, 503);
+        let token = rs256(Some("k"), json!({}));
+
+        let denials = (
+            verify(&host, &token, &settings, AT).await.unwrap_err(),
+            verify(&host, &token, &settings, AT).await.unwrap_err(),
+        );
+
+        let denied = PublicDenial::Proxy {
+            status: 503,
+            message: format!(
+                "Service Unavailable, the identity provider's JWKS endpoint is temporarily unreachable, so the \
+                 JWT signature could not be verified. Please retry shortly. Error: JWT Auth: {endpoint} {url} \
+                 returned status 503"
+            ),
+            error_type: ErrorType::AuthProviderUnavailable,
+            param: None,
+        };
+        assert_eq!(
+            (denials.0.public(), denials.1.public(), fetches(&host)),
+            (
+                Some(denied.clone()),
+                Some(denied),
+                vec![format!("fetch {url}")]
+            )
+        );
+    }
+
     #[rstest]
     #[tokio::test]
     async fn a_zero_stale_window_fails_closed_without_reading_the_copy(settings: JwtSettings) {
@@ -1998,6 +2109,16 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
     #[case::missing_claim(json!({}), json!({"sub": "u"}), false)]
     #[case::forged_internal_claim_not_enough(json!({"_litellm_user_id": "u"}), json!({"sub": "u"}), false)]
     #[case::null_matches_missing(json!({}), json!({"sub": null}), true)]
+    #[case::userinfo_claims_ignored(
+        json!({"sub": "u"}),
+        json!({"sub": "u", "groups": ["t1"], "_litellm_userinfo_claims": ["groups"]}),
+        true
+    )]
+    #[case::claim_not_named_as_userinfo_still_needed(
+        json!({"sub": "u"}),
+        json!({"sub": "u", "groups": ["t1"], "email": "u@x", "_litellm_userinfo_claims": ["groups"]}),
+        false
+    )]
     fn presented_token_carries_the_verified_claims(
         #[case] presented: Value,
         #[case] verified: Value,

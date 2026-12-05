@@ -452,11 +452,11 @@ class OpenAIFileObject(LiteLLMBaseModel):
     `fine-tune`, `fine-tune-results`, `vision`, and `user_data`.
     """
 
-    status: Literal["uploaded", "processed", "error", "pending"] | None = None
+    status: Literal["uploaded", "processed", "error", "pending", "running", "deleting", "deleted"] | None = None
     """Deprecated.
 
     The current status of the file, which can be either `uploaded`, `processed`,
-    `error`, or `pending` (Azure may return `pending` immediately after upload).
+    or `error`. Azure also returns `pending`, `running`, `deleting`, and `deleted`.
     """
 
     expires_at: int | None = None

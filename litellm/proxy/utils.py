@@ -76,7 +76,8 @@ from litellm.constants import (
     TEAM_DELETE_TRANSACTION_TIMEOUT_SECONDS,
     VLLM_CHOICE_FIELDS,
 )
-from litellm.cost_calculator import BaseTokenUsageProcessor, base_model_for_pricing
+from litellm.cost.realtime.calculator import BaseTokenUsageProcessor
+from litellm.cost.shared.model_resolution import base_model_for_pricing
 from litellm.decisions.call import log_caller_request
 from litellm.integrations.otel.runtime import background_job_span, seed_request_identity
 from litellm.litellm_core_utils.bug_report import (
@@ -151,6 +152,8 @@ from litellm._logging import redact_string, verbose_proxy_logger
 from litellm._service_logger import ServiceLogging, ServiceTypes
 from litellm.caching.caching import DualCache, RedisCache
 from litellm.caching.in_memory_cache import InMemoryCache
+from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
+from litellm.cost.shared.utils import generic_cost_per_token
 from litellm.exceptions import (
     BlockedPiiEntityError,
     GuardrailRaisedException,
@@ -217,8 +220,6 @@ from litellm.litellm_core_utils.litellm_logging import (
     deployment_pricing_model_info,
     registered_model_info,
 )
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import is_str_keyed_dict
-from litellm.litellm_core_utils.llm_cost_calc.utils import generic_cost_per_token
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.litellm_core_utils.redact_messages import (
     MESSAGE_REDACTION_ENABLE_HEADERS,
@@ -312,6 +313,7 @@ from litellm.proxy.db.token_auth import (
 )
 from litellm.proxy.guardrails.exception_utils import enrich_http_exception_with_guardrail_context
 from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import (
+    A2A_CALL_TYPES,
     UnifiedLLMGuardrails,
     resolve_endpoint_translation,
 )
@@ -503,7 +505,9 @@ def _end_user_spend_transaction(
 
 unified_guardrail: Final = UnifiedLLMGuardrails()
 
-NON_OPENAI_STREAM_GUARDRAIL_TRANSLATION_CALL_TYPES: "frozenset[CallTypes]" = frozenset({CallTypes.anthropic_messages})
+NON_OPENAI_STREAM_GUARDRAIL_TRANSLATION_CALL_TYPES: "frozenset[CallTypes]" = frozenset(
+    {CallTypes.anthropic_messages, CallTypes.asend_message, CallTypes.send_message}
+)
 
 
 def print_verbose(print_statement: object):
@@ -4421,14 +4425,14 @@ class ProxyLogging:
     _callback_capabilities = callback_capabilities
 
     @staticmethod
-    def _stream_requires_guardrail_translation(user_api_key_dict: UserAPIKeyAuth) -> bool:
+    def _stream_call_type(user_api_key_dict: UserAPIKeyAuth) -> CallTypes | None:
         route: Final = user_api_key_dict.request_route
-        if not route:
-            return False
-        call_types: Final = get_call_types_for_route(route)
-        if not call_types:
-            return False
-        return call_types[0] in NON_OPENAI_STREAM_GUARDRAIL_TRANSLATION_CALL_TYPES
+        call_types: Final = get_call_types_for_route(route) if route else None
+        return call_types[0] if call_types else None
+
+    @staticmethod
+    def _stream_requires_guardrail_translation(user_api_key_dict: UserAPIKeyAuth) -> bool:
+        return ProxyLogging._stream_call_type(user_api_key_dict) in NON_OPENAI_STREAM_GUARDRAIL_TRANSLATION_CALL_TYPES
 
     @staticmethod
     def has_post_call_response_headers_callbacks() -> bool:
@@ -4612,35 +4616,46 @@ class ProxyLogging:
         is_team_percentage_email: Final = (
             type == "max_budget_alert" and user_info.event_group == Litellm_EntityType.TEAM
         )
-        if (
+        should_send_generic: Final = (
             not is_team_percentage_email
             and self.alerting is not None
             and any(channel in self.alerting for channel in ("slack", "ms_teams", "webhook", "email"))
-        ):
-            if self.slack_alerting_instance is not None:
-                await self.slack_alerting_instance.budget_alerts(
-                    type=type,
-                    user_info=user_info,
-                    owner_email_is_dedicated=type == "max_budget_alert"
-                    and self.email_logging_instance is not None
-                    and "100" in (user_info.max_budget_alert_emails or {}),
+        )
+        should_send_email: Final = (
+            self.alerting is not None and "email" in self.alerting
+        ) or is_soft_budget_with_alert_emails
+        deliveries: Final = (
+            *(
+                (
+                    self.slack_alerting_instance.budget_alerts(
+                        type=type,
+                        user_info=user_info,
+                        owner_email_is_dedicated=type == "max_budget_alert"
+                        and self.email_logging_instance is not None
+                        and "100" in (user_info.max_budget_alert_emails or {}),
+                    ),
                 )
-
-        # Call email_logging_instance if:
-        # 1. "email" is in alerting config, OR
-        # 2. It's a soft_budget alert with team-specific alert_emails (bypasses global alerting config)
-        should_send_email = (self.alerting is not None and "email" in self.alerting) or is_soft_budget_with_alert_emails
-
-        if should_send_email and self.email_logging_instance is not None:
-            await self.email_logging_instance.budget_alerts(
-                type=type,
-                user_info=user_info,
-            )
-            if type != "soft_budget" and user_info.soft_budget is not None:
-                await self.email_logging_instance.budget_alerts(
-                    type="soft_budget",
-                    user_info=user_info,
-                )
+                if should_send_generic and self.slack_alerting_instance is not None
+                else ()
+            ),
+            *(
+                (self.email_logging_instance.budget_alerts(type=type, user_info=user_info),)
+                if should_send_email and self.email_logging_instance is not None
+                else ()
+            ),
+            *(
+                (self.email_logging_instance.budget_alerts(type="soft_budget", user_info=user_info),)
+                if should_send_email
+                and self.email_logging_instance is not None
+                and type != "soft_budget"
+                and user_info.soft_budget is not None
+                else ()
+            ),
+        )
+        results: Final = await asyncio.gather(*deliveries, return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                verbose_proxy_logger.warning("Budget alert dispatch failed (%s)", result.__class__.__name__)
 
     async def alerting_handler(
         self,
@@ -5689,7 +5704,8 @@ class ProxyLogging:
         # Merge model-level guardrails before checking which guardrails to run
         request_data = check_and_merge_model_level_guardrails(data=request_data, llm_router=llm_router)
 
-        stream_needs_translation: Final = ProxyLogging._stream_requires_guardrail_translation(user_api_key_dict)
+        stream_call_type: Final = ProxyLogging._stream_call_type(user_api_key_dict)
+        stream_needs_translation: Final = stream_call_type in NON_OPENAI_STREAM_GUARDRAIL_TRANSLATION_CALL_TYPES
 
         pipeline_gated_names: Final = _pipeline_step_guardrail_names(post_call_pipelines)
         running_overrides: Final = tuple(
@@ -5737,6 +5753,7 @@ class ProxyLogging:
                     request_data=request_data,
                     guardrail_to_apply=resolved_callback,
                     buffer_until_moderated_default=(kind == "override"),
+                    moderate_each_chunk_default=stream_call_type in A2A_CALL_TYPES,
                 )
             )
             current_response = self._wrap_streaming_iterator_with_enrichment(
