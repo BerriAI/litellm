@@ -8,6 +8,7 @@ runs on the real response path.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from contextlib import ExitStack
 from typing import Any, AsyncIterator, Dict, Final, List, Optional
@@ -357,6 +358,23 @@ async def test_agentcore_only_receives_verified_token_for_allowed_runtime(
     auth.authenticated_by_custom_auth = identity_from_hook
     import respx
 
+    import litellm
+    from litellm.integrations.custom_logger import CustomLogger
+
+    observed_error: Final[asyncio.Future[Exception]] = asyncio.get_running_loop().create_future()
+
+    class FailureObserver(CustomLogger):
+        async def async_post_call_failure_hook(
+            self,
+            request_data: dict[str, object],
+            original_exception: Exception,
+            user_api_key_dict: UserAPIKeyAuth,
+            traceback_str: str | None = None,
+        ) -> None:
+            observed_error.set_result(original_exception)
+
+    monkeypatch.setattr(litellm, "callbacks", [FailureObserver()])
+
     class InterruptedStream(httpx.AsyncByteStream):
         async def __aiter__(self) -> AsyncIterator[bytes]:
             yield b": connected\n\n"
@@ -381,9 +399,6 @@ async def test_agentcore_only_receives_verified_token_for_allowed_runtime(
             for item in _proxy_patches(agent):
                 stack.enter_context(item)
             proxy_server.proxy_config.agentcore_caller_token_runtime_arns = frozenset([arn] if approved else [])
-            failure_hook: Final = stack.enter_context(
-                patch.object(proxy_server.proxy_logging_obj, "post_call_failure_hook", new=AsyncMock(return_value=None))
-            )
             response: Final = await invoke_agent_a2a("test-agent", request, MagicMock(), auth)
             payload: Final = (
                 "".join([chunk async for chunk in response.body_iterator])
@@ -393,7 +408,7 @@ async def test_agentcore_only_receives_verified_token_for_allowed_runtime(
             assert payload
             assert response.status_code == (500 if method == "message/send" and status != 200 else 200)
             if status != 200:
-                error: Final = failure_hook.await_args.kwargs["original_exception"]
+                error: Final = observed_error.result()
                 assert isinstance(error, httpx.HTTPStatusError)
                 assert error.response.status_code == status
                 assert error.response.request is error.request
@@ -404,7 +419,7 @@ async def test_agentcore_only_receives_verified_token_for_allowed_runtime(
                 assert marker[:4000] not in payload and marker[4000:] not in payload
                 assert "synthetic-upstream-error-detail" not in payload
             elif disconnect and approved:
-                assert isinstance(failure_hook.await_args.kwargs["original_exception"], RuntimeError)
+                assert isinstance(observed_error.result(), RuntimeError)
                 assert "AgentCore response stream failed" in payload
                 assert marker[:4000] not in payload and marker[4000:] not in payload
                 assert "synthetic-upstream-error-detail" not in payload
