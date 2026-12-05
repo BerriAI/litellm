@@ -5,10 +5,12 @@ Test for anthropic_endpoints/endpoints.py, focusing on handling dictionary objec
 import asyncio
 import dataclasses
 import datetime
+import http.server
 import json
 import logging
+import threading
 import unittest
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Mapping
 from types import MappingProxyType
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -1801,3 +1803,79 @@ async def test_messages_request_not_served_from_cache_sends_no_cache_key(
     assert len(cached_proxy.provider.calls) == 2, "a bypassed cache must reach the provider every time"
     assert first[0].get("x-litellm-cache-key") is None
     assert repeat[0].get("x-litellm-cache-key") is None
+
+
+_PROVIDER_IDS: Final = MappingProxyType({"request-id": "req_mock_0123", "anthropic-organization-id": "org-mock-0123"})
+
+
+class _AnthropicUpstream(http.server.BaseHTTPRequestHandler):
+    """A stand-in Anthropic that answers every /v1/messages call with its debugging ids, as the real API does."""
+
+    def do_POST(self) -> None:
+        body: Final = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        streamed: Final = body.get("stream") is True
+        payload: Final = b"".join(_UPSTREAM_EVENTS) if streamed else json.dumps(dict(_UPSTREAM_MESSAGE)).encode()
+        self.send_response(200)
+        self.send_header("content-type", "text/event-stream" if streamed else "application/json")
+        self.send_header("content-length", str(len(payload)))
+        for name, value in _PROVIDER_IDS.items():
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, format: str, *args: object) -> None:
+        return
+
+
+@pytest.fixture
+def anthropic_upstream() -> Iterator[str]:
+    server: Final = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _AnthropicUpstream)
+    serving: Final = threading.Thread(target=server.serve_forever, daemon=True)
+    serving.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}"
+    finally:
+        server.shutdown()
+        serving.join()
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+def test_messages_returns_the_provider_debugging_ids_whether_or_not_it_streams(
+    monkeypatch: pytest.MonkeyPatch, anthropic_upstream: str, stream: bool
+) -> None:
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {
+                    "model_name": "claude-sonnet",
+                    "litellm_params": {
+                        "model": "anthropic/claude-sonnet-5-5",
+                        "api_base": anthropic_upstream,
+                        "api_key": "sk-upstream",
+                    },
+                }
+            ]
+        ),
+    )
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=DualCache()))
+    app: Final = FastAPI()
+    app.include_router(messages_router)
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth()
+
+    response: Final = TestClient(app).post(
+        "/v1/messages",
+        headers={"anthropic-version": "2023-06-01"},
+        json={
+            "model": "claude-sonnet",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 16,
+            "stream": stream,
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert {name: response.headers.get(f"llm_provider-{name}") for name in _PROVIDER_IDS} == dict(_PROVIDER_IDS)
+    if not stream:
+        assert "_hidden_params" not in response.json()
