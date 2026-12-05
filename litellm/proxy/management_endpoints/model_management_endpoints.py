@@ -45,6 +45,7 @@ from litellm.litellm_core_utils.ptu_pricing import (
 )
 from litellm.litellm_core_utils.sensitive_data_masker import redact_credentials_in_payload
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
+from litellm.llms.custom_httpx.upstream_proxy import UPSTREAM_PROXY_PARAM, is_upstream_proxy_name
 from litellm.proxy._types import (
     BlockModelRequest,
     CommonProxyErrors,
@@ -222,7 +223,9 @@ class KubernetesPodsResponse(BaseModel):
     error: str | None
 
 
-CLEARABLE_LITELLM_PARAMS: Final = frozenset({"cache_control_injection_points", "litellm_credential_name"})
+CLEARABLE_LITELLM_PARAMS: Final = frozenset(
+    {"cache_control_injection_points", "litellm_credential_name", UPSTREAM_PROXY_PARAM}
+)
 NULL_CLEARABLE_LITELLM_PARAMS: Final = frozenset((*SPECIAL_MODEL_INFO_PARAMS, *CLEARABLE_LITELLM_PARAMS))
 _STR_OBJECT_DICT: Final = TypeAdapter(dict[str, object])
 _OBJECT_LIST: Final = TypeAdapter(list[object])
@@ -3019,6 +3022,20 @@ class ModelManagementAuthChecks:
         return True
 
     @staticmethod
+    def _non_admin_rejection_message(field: str, wif_field: str) -> str:
+        if field == wif_field:
+            return (
+                f"Only proxy admins can change the credentials of a deployment configured for "
+                f"{server_owned_param_kind(wif_field)}, or holding an oidc/ api_key secret "
+                f"reference ({wif_field!r})."
+            )
+        return (
+            f"Only proxy admins can change {field!r} on a deployment configured for "
+            f"{server_owned_param_kind(wif_field)}, or holding an oidc/ api_key secret "
+            f"reference ({wif_field!r}), because it moves the request the credential is sent with."
+        )
+
+    @staticmethod
     async def _reject_non_admin_wif_write(
         *,
         model_params: Deployment,
@@ -3035,15 +3052,15 @@ class ModelManagementAuthChecks:
         if wif_fields:
             # ProxyException rather than HTTPException so the offending field stays a structured
             # `param`, which is the contract the narrower gate this replaced already published.
+            egress_field: Final = next(
+                (field for field in ("upstream_proxy", "ssl_verify") if field in (incoming_params or {})),
+                wif_fields[0],
+            )
             raise ProxyException(
-                message=(
-                    f"Only proxy admins can change the credentials of a deployment configured for "
-                    f"{server_owned_param_kind(wif_fields[0])}, or holding an oidc/ api_key secret "
-                    f"reference ({wif_fields[0]!r})."
-                ),
+                message=ModelManagementAuthChecks._non_admin_rejection_message(egress_field, wif_fields[0]),
                 type=ProxyErrorTypes.auth_error.value,
                 code=status.HTTP_403_FORBIDDEN,
-                param=wif_fields[0],
+                param=egress_field,
             )
         # A name the caller expects an admin to create later would resolve to nothing today and
         # start federating the moment it exists, so a non-admin may only attach one that is already there.
@@ -3055,6 +3072,33 @@ class ModelManagementAuthChecks:
                 code=status.HTTP_400_BAD_REQUEST,
                 param="litellm_credential_name",
             )
+
+    @staticmethod
+    def _reject_non_admin_named_upstream_proxy(
+        *,
+        incoming_params: Mapping[str, object] | None,
+        stored_params: GenericLiteLLMParams | None,
+        user_api_key_dict: UserAPIKeyAuth,
+    ) -> None:
+        if incoming_params is None or user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
+            return
+        proxy_name: Final = incoming_params.get(UPSTREAM_PROXY_PARAM)
+        if not is_upstream_proxy_name(proxy_name):
+            return
+        if (
+            stored_params is not None
+            and _decrypted_litellm_params(stored_params).get(UPSTREAM_PROXY_PARAM) == proxy_name
+        ):
+            return
+        raise ProxyException(
+            message=(
+                f"Only proxy admins can attach a proxy from Upstream Proxies to a model ({UPSTREAM_PROXY_PARAM!r}), "
+                "because the request then leaves with the credentials stored on that proxy. Set a proxy URL instead."
+            ),
+            type=ProxyErrorTypes.auth_error.value,
+            code=status.HTTP_403_FORBIDDEN,
+            param=UPSTREAM_PROXY_PARAM,
+        )
 
     @staticmethod
     def _reject_team_inline_api_key_secret_reference(
@@ -3143,6 +3187,11 @@ class ModelManagementAuthChecks:
             incoming_params=incoming_params,
             user_api_key_dict=user_api_key_dict,
             prisma_client=prisma_client,
+        )
+        ModelManagementAuthChecks._reject_non_admin_named_upstream_proxy(
+            incoming_params=incoming_params,
+            stored_params=model_params.litellm_params if member_operation == "update" else None,
+            user_api_key_dict=user_api_key_dict,
         )
 
         ## Check team model auth

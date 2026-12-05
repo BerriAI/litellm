@@ -531,6 +531,7 @@ from litellm.llms.base_llm.completion.transformation import BaseTextCompletionCo
 from litellm.llms.base_llm.evals.transformation import BaseEvalsAPIConfig
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.llms.base_llm.skills.transformation import BaseSkillsAPIConfig
+from litellm.llms.custom_httpx.upstream_proxy import UPSTREAM_PROXY_PARAM, upstream_proxy_scope
 from litellm.secret_managers.main import (
     API_KEY_OIDC_SECRET_PREFIXES,
     GOOGLE_OIDC_SECRET_PREFIX,
@@ -2501,6 +2502,12 @@ def clamp_max_tokens(
             print_verbose(f"Error while checking max token limit: {e}")
 
 
+def _aiohttp_transport_in_use(caller_client: object) -> bool:
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+
+    return caller_client is None and AsyncHTTPHandler.should_use_aiohttp_transport()
+
+
 def client(original_function):
     from litellm.litellm_core_utils.core_helpers import max_retries_per_request_hit
 
@@ -2628,7 +2635,8 @@ def client(original_function):
             clamp_max_tokens(model, args, kwargs, call_type)
             # MODEL CALL
             try:
-                result = original_function(*args, **kwargs)
+                with upstream_proxy_scope(kwargs.get(UPSTREAM_PROXY_PARAM), lambda: False):  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]  # kwargs is the untyped request dict
+                    result = original_function(*args, **kwargs)
             except Exception as deployment_error:
                 report_failed_sync_fallback_attempt(kwargs, call_type, deployment_error)
                 raise
@@ -2942,8 +2950,12 @@ def client(original_function):
                 else kwargs
             )
             try:
-                async with github_copilot_shared_login_api_base(kwargs, model, call_type):  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
-                    result = await original_function(*args, **call_kwargs)
+                with upstream_proxy_scope(
+                    call_kwargs.get(UPSTREAM_PROXY_PARAM),  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]  # kwargs is the untyped request dict
+                    partial(_aiohttp_transport_in_use, call_kwargs.get("client")),  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]  # kwargs is the untyped request dict
+                ):
+                    async with github_copilot_shared_login_api_base(kwargs, model, call_type):  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
+                        result = await original_function(*args, **call_kwargs)
             except Exception as deployment_error:
                 _deployment_call_end_time = datetime.datetime.now()  # noqa: DTZ005  # matches the naive datetimes this whole function already times start_time/end_time with
                 try:

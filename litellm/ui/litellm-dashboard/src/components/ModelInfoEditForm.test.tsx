@@ -7,6 +7,10 @@ import type { CredentialItem } from "@/components/networking";
 import ModelInfoEditForm from "./ModelInfoEditForm";
 import { perMillionToPerToken } from "./model-edit/schema";
 
+vi.mock("@/app/(dashboard)/hooks/upstreamProxies/useUpstreamProxies", () => ({
+  useUpstreamProxies: () => ({ data: { proxies: [] } }),
+}));
+
 vi.mock("@/components/networking", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/components/networking")>();
   return {
