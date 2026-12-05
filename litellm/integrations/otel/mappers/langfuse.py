@@ -11,11 +11,12 @@ the JSON-serialized payloads. ``trace_attributes`` maps the caller's trace contr
 """
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Final
 
+from litellm.constants import REDACTED_BY_LITELLM
 from litellm.integrations.langfuse.langfuse_otel_attributes import serialize_langfuse_datetime
 from litellm.integrations.otel.mappers.base import AttributeMap, AttrValue, SpanData
 from litellm.integrations.otel.mappers.utils import (
@@ -39,10 +40,17 @@ LANGFUSE_TRACE_NAME: Final = "langfuse.trace.name"
 LANGFUSE_TRACE_USER_ID: Final = "user.id"
 LANGFUSE_TRACE_SESSION_ID: Final = "session.id"
 LANGFUSE_TRACE_TAGS: Final = "langfuse.trace.tags"
+LANGFUSE_RELEASE: Final = "langfuse.release"
+LANGFUSE_VERSION: Final = "langfuse.version"
 LANGFUSE_OBSERVATION_METADATA: Final = "langfuse.observation.metadata"
 LANGFUSE_TRACE_METADATA_PREFIX: Final = "langfuse.trace.metadata."
 LANGFUSE_REQUEST_METADATA_ATTRIBUTES: Final[frozenset[str]] = frozenset(
-    {LANGFUSE_OBSERVATION_METADATA, *(f"{LANGFUSE_TRACE_METADATA_PREFIX}{name}" for name in IDENTITY_METADATA_FIELDS)}
+    {
+        LANGFUSE_OBSERVATION_METADATA,
+        LANGFUSE_RELEASE,
+        LANGFUSE_VERSION,
+        *(f"{LANGFUSE_TRACE_METADATA_PREFIX}{name}" for name in IDENTITY_METADATA_FIELDS),
+    }
 )
 
 
@@ -93,9 +101,10 @@ class LangfuseMapper:
         "langfuse.observation.model.parameters": lambda d: json_if(
             collect(LangfuseMapper._MODEL_PARAMS, d.request_params)
         ),
-        LANGFUSE_OBSERVATION_INPUT: lambda d: serialize_messages(d.messages_in),
-        LANGFUSE_OBSERVATION_OUTPUT: lambda d: (
-            d.embedding_output.as_json() if d.embedding_output is not None else serialize_messages(output_messages(d))
+        LANGFUSE_OBSERVATION_INPUT: lambda d: _masked(serialize_messages(d.messages_in), d.trace.mask_input),
+        LANGFUSE_OBSERVATION_OUTPUT: lambda d: _masked(
+            d.embedding_output.as_json() if d.embedding_output is not None else serialize_messages(output_messages(d)),
+            d.trace.mask_output,
         ),
         "langfuse.observation.usage_details": lambda d: json_if(collect(LangfuseMapper._USAGE_FIELDS, d.usage)),
         "langfuse.observation.cost_details": lambda d: (
@@ -112,6 +121,8 @@ class LangfuseMapper:
             LANGFUSE_TRACE_USER_ID,
             LANGFUSE_TRACE_SESSION_ID,
             LANGFUSE_TRACE_TAGS,
+            LANGFUSE_RELEASE,
+            LANGFUSE_VERSION,
         }
     )
 
@@ -130,13 +141,29 @@ class LangfuseMapper:
                 (LANGFUSE_TRACE_USER_ID, trace.user_id or None),
                 (LANGFUSE_TRACE_SESSION_ID, trace.session_id or None),
                 (LANGFUSE_TRACE_TAGS, trace.tags or None),
+                (LANGFUSE_RELEASE, trace.release or None),
+                (LANGFUSE_VERSION, trace.version or None),
             )
         )
 
     @classmethod
     def _llm_call(cls, data: LLMCallSpanData) -> AttributeMap:
+        trace: Final = cls.trace_attributes(data.trace)
         return {
+            **{key: trace[key] for key in (LANGFUSE_RELEASE, LANGFUSE_VERSION) if key in trace},
             **collect(cls._LLM_CALL_ATTRS, data),
-            **cls.trace_attributes(data.trace),
+            **trace,
             **collect(cls._BLOB_ATTRS, data),
         }
+
+
+def _masked(value: str | None, mask: bool) -> str | None:
+    return REDACTED_BY_LITELLM if mask and value is not None else value
+
+
+def masked_observations(attributes: Mapping[str, object]) -> frozenset[str]:
+    return frozenset(
+        key
+        for key in (LANGFUSE_OBSERVATION_INPUT, LANGFUSE_OBSERVATION_OUTPUT)
+        if attributes.get(key) == REDACTED_BY_LITELLM
+    )

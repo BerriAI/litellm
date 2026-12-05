@@ -1,4 +1,12 @@
-from typing import Final, cast
+import inspect
+from collections.abc import Mapping, Sequence
+from typing import (
+    Any,  # noqa: TID251  # the SDK call only takes a splatted dict whose values are Any
+    Final,
+    cast,
+)
+
+from openai.resources.completions import Completions
 
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
@@ -9,8 +17,24 @@ from litellm.types.llms.openai import (
     OpenAITextCompletionUserMessage,
 )
 
+_CREATE_KEYWORDS: Final = frozenset(inspect.signature(Completions.create).parameters)
 
-def is_tokens_or_list_of_tokens(value: list):
+
+def as_create_arguments(
+    request: Mapping[str, object],
+) -> dict[str, Any]:  # mutable-ok: splatted into the SDK call, whose typed keywords only accept Any from a dict
+    """Request fields `completions.create()` has no keyword for go in `extra_body`, so the provider still gets them."""
+    body_only: Final = {key: value for key, value in request.items() if key not in _CREATE_KEYWORDS}
+    if not body_only:
+        return dict(request)
+    extra_body: Final = request.get("extra_body")
+    return {
+        **{key: value for key, value in request.items() if key in _CREATE_KEYWORDS},
+        "extra_body": {**body_only, **(extra_body if isinstance(extra_body, Mapping) else {})},
+    }
+
+
+def is_tokens_or_list_of_tokens(value: Sequence[object]) -> bool:
     # Check if it's a list of integers (tokens)
     if isinstance(value, list) and all(isinstance(item, int) for item in value):
         return True

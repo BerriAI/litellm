@@ -1,6 +1,7 @@
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Final
 
+from litellm.litellm_core_utils.reasoning_effort_strength import ReasoningEffortRounding
 from litellm.llms.zai.chat.transformation import ZAIChatConfig
 
 from ..common_utils import get_bigmodel_api_key, get_bigmodel_url, is_unsupported_disabled_thinking
@@ -26,6 +27,10 @@ class BigModelChatConfig(ZAIChatConfig):
     def custom_llm_provider(self) -> str:
         return "bigmodel"
 
+    @property
+    def prompts_unsupported_json_schema(self) -> bool:
+        return False
+
     def get_openai_compatible_provider_info(self, api_base: str | None, api_key: str | None) -> tuple[str, str | None]:
         return get_bigmodel_url(api_base, "chat"), get_bigmodel_api_key(api_key)
 
@@ -38,6 +43,8 @@ class BigModelChatConfig(ZAIChatConfig):
         optional_params: Mapping[str, object],
         model: str,
         drop_params: bool,
+        reasoning_effort_rounding: ReasoningEffortRounding | None = None,
+        declared_reasoning_efforts: Sequence[str] | None = None,
     ) -> dict[str, object]:  # mutable-ok: request pipeline adds parameters to the returned body
         mapped: Final = {
             **optional_params,

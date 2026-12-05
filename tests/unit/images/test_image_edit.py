@@ -12,6 +12,7 @@ from typing_extensions import ReadOnly, TypedDict, override
 
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.types.utils import FileTypes, ImageResponse
 
 _PNG_SIGNATURE: Final = b"\x89PNG\r\n\x1a\n"
@@ -32,6 +33,26 @@ _EDIT_RESPONSE: Final = {
         "input_tokens_details": {"image_tokens": _IMAGE_TOKENS, "text_tokens": _TEXT_TOKENS},
         "output_tokens": _OUTPUT_TOKENS,
     },
+}
+
+_DASHSCOPE_IMAGE_URL: Final = (
+    "https://dashscope-intl.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
+)
+_DASHSCOPE_EDIT_RESPONSE: Final = {
+    "output": {
+        "choices": [
+            {
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": [{"image": "https://example.com/edited.png"}]},
+            }
+        ]
+    },
+    "usage": {"image_count": 1},
+}
+
+_FAL_EDIT_URL: Final = "https://fal.run/fal-ai/flux-2/edit"
+_FAL_EDIT_RESPONSE: Final = {
+    "images": [{"url": "https://example.com/edited.png", "width": 1024, "height": 768, "content_type": "image/png"}]
 }
 
 
@@ -164,6 +185,35 @@ async def test_openai_image_edit_accepts_mixed_bytes_and_bytesio(
     assert _multipart_image_parts(route.calls[0].request) == (_FIRST_IMAGE, _SECOND_IMAGE)
 
 
+@pytest.mark.parametrize(
+    ("model", "api_base", "provider", "field"),
+    (
+        ("azure/CUSTOM_AZURE_DEPLOYMENT_NAME", "https://fake.openai.azure.com", "azure", "mask"),
+        ("litellm_proxy/gpt-image-1", "https://fake-litellm-proxy.example.com", "litellm_proxy", "mask"),
+        ("litellm_proxy/gpt-image-1", "https://fake-litellm-proxy.example.com", "litellm_proxy", "markup"),
+    ),
+)
+def test_image_edit_json_image_reference_error_names_the_resolved_provider(
+    respx_mock: respx.MockRouter, httpx_transport: None, model: str, api_base: str, provider: str, field: str
+) -> None:
+    route: Final = respx_mock.post(url__startswith=api_base).mock(return_value=httpx.Response(200, json=_EDIT_RESPONSE))
+
+    with pytest.raises(litellm.BadRequestError) as exc_info:
+        litellm.image_edit(
+            prompt="edit the marked area",
+            model=model,
+            image=_FIRST_IMAGE,
+            api_key="fake-key",
+            api_base=api_base,
+            api_version="2025-04-01-preview",
+            **{field: {"image_url": "https://example.com/reference.png"}},
+        )
+
+    assert exc_info.value.llm_provider == provider
+    assert field in str(exc_info.value)
+    assert route.call_count == 0
+
+
 @pytest.mark.asyncio
 async def test_azure_image_edit_logs_deployment_model_and_positive_cost(
     respx_mock: respx.MockRouter, httpx_transport: None, monkeypatch: pytest.MonkeyPatch
@@ -229,3 +279,101 @@ async def test_router_image_edit_returns_the_provider_image(
     assert isinstance(result, ImageResponse)
     assert result.data is not None and result.data[0].b64_json == _EDITED_IMAGE_B64
     assert route.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment_price", "size", "expected_cost"),
+    (
+        ({"input_cost_per_image": 0.0123}, None, 0.0123),
+        ({"input_cost_per_pixel": 1e-08}, "2048x2048", 2048 * 2048 * 1e-08),
+    ),
+)
+async def test_an_edit_bills_the_deployment_price_at_its_size_on_a_logging_object_made_before_routing(
+    respx_mock: respx.MockRouter,
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+    deployment_price: dict[str, float],
+    size: str | None,
+    expected_cost: float,
+) -> None:
+    monkeypatch.delenv("DASHSCOPE_API_BASE", raising=False)
+    monkeypatch.delenv("DASHSCOPE_API_BASE_IMAGE", raising=False)
+    respx_mock.post(_DASHSCOPE_IMAGE_URL).mock(return_value=httpx.Response(200, json=_DASHSCOPE_EDIT_RESPONSE))
+    logging_made_before_routing: Final = Logging(
+        model="qwen-image-edit",
+        messages=[],
+        stream=False,
+        call_type="aimage_edit",
+        start_time=datetime.now(),
+        litellm_call_id="edit-call",
+        function_id="edit-call",
+    )
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "qwen-image-edit",
+                "litellm_params": {
+                    "model": "dashscope/qwen-image-2.0",
+                    "api_key": "fake-key",
+                    **deployment_price,
+                },
+            }
+        ]
+    )
+
+    result: Final = await router.aimage_edit(
+        model="qwen-image-edit",
+        image=_FIRST_IMAGE,
+        prompt="Turn the circle into a square",
+        size=size,
+        litellm_logging_obj=logging_made_before_routing,
+        litellm_call_id="edit-call",
+    )
+
+    assert isinstance(result, ImageResponse)
+    assert result._hidden_params["response_cost"] == pytest.approx(expected_cost)
+
+
+@pytest.mark.asyncio
+async def test_a_fal_edit_bills_the_deployment_price_per_image_on_a_logging_object_made_before_routing(
+    respx_mock: respx.MockRouter,
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("FAL_AI_API_BASE", raising=False)
+    respx_mock.post(_FAL_EDIT_URL).mock(return_value=httpx.Response(200, json=_FAL_EDIT_RESPONSE))
+    logging_made_before_routing: Final = Logging(
+        model="flux-edit",
+        messages=[],
+        stream=False,
+        call_type="aimage_edit",
+        start_time=datetime.now(),
+        litellm_call_id="fal-edit-call",
+        function_id="fal-edit-call",
+    )
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "flux-edit",
+                "litellm_params": {
+                    "model": "fal_ai/fal-ai/flux-2/edit",
+                    "api_key": "fake-key",
+                    "output_cost_per_image": 0.0456,
+                },
+            }
+        ]
+    )
+
+    result: Final = await router.aimage_edit(
+        model="flux-edit",
+        image=_FIRST_IMAGE,
+        prompt="Turn the circle into a square",
+        litellm_logging_obj=logging_made_before_routing,
+        litellm_call_id="fal-edit-call",
+    )
+
+    assert isinstance(result, ImageResponse)
+    assert result._hidden_params["response_cost"] == pytest.approx(0.0456)
