@@ -12,6 +12,7 @@ from litellm.proxy.shutdown.recycling_http_protocol import RecyclingHTTPProtocol
 
 if TYPE_CHECKING:
     from uvicorn.protocols.http.h11_impl import H11Protocol as AutoHTTPProtocol
+    from uvicorn.protocols.http.h11_impl import RequestResponseCycle
 else:
     from uvicorn.protocols.http.auto import AutoHTTPProtocol
 
@@ -35,24 +36,41 @@ def _request_is_waiting_behind_response(protocol: AutoHTTPProtocol, *, received_
     return received_behind_response or bool(getattr(protocol, "pipeline", None))
 
 
-def _pending_request(cycle: object) -> tuple[str, str, str]:
-    scope: Final[object] = getattr(cycle, "scope", None)
-    if not isinstance(scope, dict):
+def _cycle(protocol: AutoHTTPProtocol) -> "RequestResponseCycle | None":
+    # uvicorn declares cycle as always set, but it is None until the first request's headers are read
+    cycle: Final[RequestResponseCycle | None] = protocol.cycle
+    return cycle
+
+
+def _pending_request(cycle: "RequestResponseCycle | None") -> tuple[str, str, str]:
+    if cycle is None:
         return "-", "-", "-"
-    trace: Final = next(
-        (
-            value.decode("latin-1")
-            for name, value in scope.get("headers", ())
-            if isinstance(name, bytes) and isinstance(value, bytes) and name.lower() == b"x-amzn-trace-id"
-        ),
+    return cycle.scope["method"], cycle.scope["path"], _trace(cycle)
+
+
+def _trace(cycle: "RequestResponseCycle | None") -> str:
+    if cycle is None:
+        return "-"
+    return next(
+        (value.decode("latin-1") for name, value in cycle.scope["headers"] if name.lower() == b"x-amzn-trace-id"),
         "-",
     )
-    return str(scope.get("method", "-")), str(scope.get("path", "-")), trace
 
 
-def _warn(protocol: AutoHTTPProtocol, pending: object, data: bytes, *, reset: bool) -> None:
+def _new_request_trace(protocol: AutoHTTPProtocol, data: bytes, *, received_behind_response: bool) -> str:
+    conn: Final[object] = getattr(protocol, "conn", None)
+    pipeline: Final[object] = getattr(protocol, "pipeline", None)
+    if not isinstance(conn, h11.Connection) and not received_behind_response and pipeline:
+        # httptools read both requests from one chunk, so the new request is the one it just queued
+        return _trace(_cycle(protocol))
+    # h11 keeps the new request's unread bytes, httptools got a chunk that holds only the new request
+    unread: Final = conn.trailing_data[0] if isinstance(conn, h11.Connection) else data
+    found: Final = _AMZN_TRACE_ID.search(unread[:16384])
+    return found.group(1).decode("latin-1") if found else "-"
+
+
+def _warn(protocol: AutoHTTPProtocol, pending: "RequestResponseCycle | None", new_trace: str, *, reset: bool) -> None:
     method, path, trace = _pending_request(pending)
-    stacked: Final = _AMZN_TRACE_ID.search(data[:16384])
     verbose_proxy_logger.warning(
         "%s connection from %s because a new request arrived before the previous response finished. "
         "pending=%s %s pending_trace=%s new_trace=%s",
@@ -61,7 +79,7 @@ def _warn(protocol: AutoHTTPProtocol, pending: object, data: bytes, *, reset: bo
         method,
         path,
         trace,
-        stacked.group(1).decode("latin-1") if stacked else "-",
+        new_trace,
     )
 
 
@@ -77,20 +95,25 @@ def _reset(protocol: AutoHTTPProtocol) -> None:
 
 def _receive(protocol: AutoHTTPProtocol, data: bytes, feed: Callable[[bytes], None], *, reset: bool) -> None:
     received_behind_response: Final = bool(data) and _response_is_unfinished_for_a_fully_read_request(protocol)
-    cycle_before: Final[object] = getattr(protocol, "cycle", None)
+    cycle_before: Final = _cycle(protocol)
     feed(data)
     if not _request_is_waiting_behind_response(protocol, received_behind_response=received_behind_response):
         return
     # httptools replaces protocol.cycle with the new request's once its headers are read, h11 keeps the pending one
-    pending: Final[object] = (
+    pending: Final = (
         cycle_before
         if received_behind_response
-        else getattr(protocol, "cycle", None)
+        else _cycle(protocol)
         if isinstance(getattr(protocol, "conn", None), h11.Connection)
         else None
     )
     if reset or pending is None or getattr(protocol, _FLAGGED_CYCLE, None) is not pending:
-        _warn(protocol, pending, data, reset=reset)
+        _warn(
+            protocol,
+            pending,
+            _new_request_trace(protocol, data, received_behind_response=received_behind_response),
+            reset=reset,
+        )
     setattr(protocol, _FLAGGED_CYCLE, pending)
     if reset:
         _reset(protocol)

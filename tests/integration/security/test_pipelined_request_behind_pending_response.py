@@ -3,6 +3,7 @@ import os
 import socket
 import threading
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Final
 
@@ -28,7 +29,7 @@ def _config(directory: Path, upstream: str) -> Path:
                         "litellm_params": {
                             "model": "openai/gpt-4o-mini",
                             "api_base": upstream + "/v1",
-                            "api_key": "sk-scripted-provider",
+                            "api_key": "<API_KEY>",
                         },
                     }
                 ],
@@ -79,25 +80,28 @@ def _read_response(conn: socket.socket, timeout: float) -> bytes:
     A reset or close counts as no response: the load balancer turns it into a 502.
     """
     conn.settimeout(timeout)
-    data = b""
-    try:
-        while b"\r\n\r\n" not in data:
+    data: Final = bytearray()
+
+    def receive_until(done: Callable[[], bool]) -> bool:
+        while not done():
             chunk = conn.recv(65536)
             if not chunk:
-                return data
-            data += chunk
-        head, _, body = data.partition(b"\r\n\r\n")
-        length = next(
+                return False
+            data.extend(chunk)
+        return True
+
+    try:
+        if not receive_until(lambda: b"\r\n\r\n" in data):
+            return bytes(data)
+        head: Final = bytes(data).partition(b"\r\n\r\n")[0]
+        length: Final = next(
             int(line.split(b":", 1)[1]) for line in head.split(b"\r\n") if line.lower().startswith(b"content-length:")
         )
-        while len(body) < length:
-            chunk = conn.recv(65536)
-            if not chunk:
-                break
-            body += chunk
-        return head + b"\r\n\r\n" + body
+        end: Final = len(head) + 4 + length
+        receive_until(lambda: len(data) >= end)
+        return bytes(data[:end])
     except (ConnectionResetError, BrokenPipeError):
-        return data
+        return bytes(data)
 
 
 def _owned_environment(root: Path) -> dict[str, str]:
@@ -118,7 +122,7 @@ def test_request_stacked_behind_a_pending_response_never_receives_that_response(
     release_a: Final = threading.Event()
 
     def respond(request: Request) -> Reply:
-        prompt = _prompt(request)
+        prompt: Final = _prompt(request)
         if prompt == caller_a:
             a_reached_upstream.set()
             release_a.wait(timeout=RESPONSE_SECONDS)

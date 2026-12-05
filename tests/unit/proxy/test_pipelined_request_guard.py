@@ -200,6 +200,25 @@ async def test_reset_warning_gives_the_pending_request_and_both_trace_ids(
 
 
 @pytest.mark.asyncio
+async def test_warning_gives_the_second_request_trace_when_both_requests_arrive_together(
+    parser: str, socket_path: Path, warnings: list[str]
+) -> None:
+    await _answers_on_one_connection(
+        parser,
+        socket_path,
+        recycle_workers=False,
+        reset_pipelined_requests=True,
+        sends=(_request("/first", "Root=1-pending") + _request("/second", "Root=1-new"),),
+    )
+    pending: Final = (
+        "pending=GET /first pending_trace=Root=1-pending" if parser == "h11" else "pending=- - pending_trace=-"
+    )
+    assert [message.partition(" finished. ")[2] for message in warnings if "new request arrived" in message] == [
+        f"{pending} new_trace=Root=1-new"
+    ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("recycle_workers", (False, True))
 async def test_requests_sent_one_after_another_on_one_connection_are_all_answered(
     parser: str, socket_path: Path, recycle_workers: bool
