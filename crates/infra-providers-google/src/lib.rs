@@ -25,6 +25,7 @@ mod live;
 mod native;
 pub mod rerank;
 pub mod vertex;
+pub mod vertex_vector_stores;
 mod video;
 
 pub use native::{GoogleAdapter, GoogleNativeDeps};

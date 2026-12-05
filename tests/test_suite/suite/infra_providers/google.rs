@@ -75,6 +75,7 @@ mod p5_s5c;
 mod vertex_audio;
 mod vertex_gemini_tts;
 mod vertex_image_edit;
+mod vertex_vector_stores;
 
 const GEMINI_MODEL: &str = "gemini-2.5-flash";
 const CLAUDE_MODEL: &str = "claude-haiku-4-5";
