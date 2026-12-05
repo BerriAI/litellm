@@ -13153,8 +13153,24 @@
   "mcpServers": {
     "toolCallRateLimits": {
       "label": "工具调用速率限制",
-      "description": "按上游工具名称、已认证用户或已认证团队设置每分钟请求数。清空此字段可移除这些限制。",
-      "invalid": "请输入包含 per_tool_rpm、per_user_rpm 或 per_team_rpm 的 JSON 对象。限制必须为非负整数。"
+      "description": "可选限制，在上述服务器级别限制之外生效。",
+      "userLabel": "每位用户",
+      "userDescription": "适用于每位已认证用户的所有工具调用。",
+      "teamLabel": "每个团队",
+      "teamDescription": "每个已认证团队的所有工具调用共享此限制。",
+      "toolLabel": "每个工具",
+      "toolDescription": "调用同一工具的所有用户共享此限制。",
+      "addTool": "添加工具",
+      "noTools": "未设置工具专属限制。服务器、用户和团队限制仍然有效。",
+      "toolName": "工具 {{number}} 名称",
+      "toolRpm": "工具 {{number}} 每分钟调用次数",
+      "toolPlaceholder": "上游工具名称",
+      "removeTool": "移除工具 {{number}} 的限制",
+      "unlimited": "不限制",
+      "required": "必填",
+      "unit": "次/分钟",
+      "hint": "用户或团队限制留空表示不添加额外限制。设为 0 可阻止调用。",
+      "invalid": "请输入 0 到 2,147,483,647 之间的整数。每个工具必须具有唯一名称和调用限制。"
     },
     "duplicateServerCheck": {
       "duplicateIdentifier": "已存在使用此名称/别名的 MCP 服务器。"
