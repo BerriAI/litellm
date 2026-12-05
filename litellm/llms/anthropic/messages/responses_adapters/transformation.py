@@ -15,11 +15,12 @@ from typing import Final, TypeAlias, cast
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
 import litellm
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, iter_items
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, iter_items
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     TOOL_RESULT_IMAGE_BOUNDARY,
     TOOL_RESULT_IMAGE_PLACEHOLDER,
     anthropic_inline_document,
+    text_with_tool_reference_lines,
 )
 from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils import (
     with_prompt_cache_breakpoint,
@@ -34,7 +35,7 @@ from litellm.litellm_core_utils.reasoning_effort_utils import (
     requested_reasoning_effort_or,
 )
 from litellm.llms.anthropic.common_utils import system_without_claude_code_billing_header
-from litellm.llms.anthropic.messages.convertible_blocks import tool_result_text_parts
+from litellm.llms.anthropic.messages.convertible_blocks import tool_result_text_part, tool_result_text_parts
 from litellm.llms.anthropic.messages.deferred_tools import (
     DeferredToolsMode,
     client_tool_search_name,
@@ -369,7 +370,9 @@ def _tool_input(arguments: object) -> object:
 
 def _mcp_tool_result_text(result: Mapping[str, object]) -> str:
     content: Final = result.get("content")
-    return content if isinstance(content, str) else "".join(tool_result_text_parts(result))
+    if isinstance(content, str):
+        return content
+    return text_with_tool_reference_lines(as_object_list(content) or (), tool_result_text_part)
 
 
 def _content_dicts(content: object) -> Iterator[Mapping[str, object]]:

@@ -240,6 +240,35 @@ async def test_deepinfra_request_stringifies_tool_content_without_touching_the_c
 
 
 @pytest.mark.parametrize(
+    ("content", "sent_content"),
+    (
+        ([{"type": "tool_reference", "tool_name": "get_weather"}], "Loaded tool get_weather."),
+        (
+            [{"type": "text", "text": "Found it."}, {"type": "tool_reference", "tool_name": "get_weather"}],
+            "Found it.\nLoaded tool get_weather.",
+        ),
+    ),
+    ids=("references-only", "text-then-reference"),
+)
+def test_deepinfra_sends_a_tool_search_result_as_plain_text(content: list[dict[str, str]], sent_content: str):
+    from litellm.llms.deepinfra.chat.transformation import DeepInfraConfig
+
+    messages: Final = [
+        {"role": "user", "content": "Load the weather tool"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "ToolSearch", "arguments": "{}"}}],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": content},
+    ]
+
+    transformed: Final = DeepInfraConfig().transform_messages(messages=messages, model="deepinfra/Qwen/Qwen3-235B-A22B")
+
+    assert transformed[2]["content"] == sent_content
+
+
+@pytest.mark.parametrize(
     "model",
     (
         "deepseek-ai/DeepSeek-V4-Pro",

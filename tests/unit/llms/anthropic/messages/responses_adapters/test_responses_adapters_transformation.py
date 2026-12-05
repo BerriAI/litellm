@@ -3428,6 +3428,44 @@ def test_a_replayed_mcp_call_keeps_its_result_wherever_the_result_block_sits(
     }
 
 
+
+@pytest.mark.parametrize(
+    ("result_content", "output"),
+    (
+        (
+            [{"type": "text", "text": "Weather docs say "}, {"type": "text", "text": "use get_weather."}],
+            "Weather docs say use get_weather.",
+        ),
+        (
+            [
+                {"type": "text", "text": "Weather docs say use get_weather."},
+                {"type": "tool_reference", "tool_name": "get_weather"},
+                {"type": "tool_reference", "tool_name": "get_forecast"},
+            ],
+            "Weather docs say use get_weather.\nLoaded tool get_weather.\nLoaded tool get_forecast.",
+        ),
+    ),
+    ids=("text-parts-run-together", "references-on-their-own-lines"),
+)
+def test_a_replayed_mcp_result_puts_each_loaded_tool_on_its_own_line(
+    result_content: list[dict[str, object]], output: str
+) -> None:
+    items: Final = _translate_messages(
+        [
+            {"role": "user", "content": "Read the wiki"},
+            {
+                "role": "assistant",
+                "content": [
+                    _mcp_tool_use("mcp_a"),
+                    {"type": "mcp_tool_result", "tool_use_id": "mcp_a", "content": result_content},
+                ],
+            },
+            {"role": "user", "content": "Which tool should I use?"},
+        ]
+    )
+
+    assert [item.get("output") for item in items if item.get("type") == "mcp_call"] == [output]
+
 _TOOL_SEARCH_SCHEMA: Final = {
     "type": "object",
     "properties": {"query": {"type": "string"}, "max_results": {"type": "number"}},
