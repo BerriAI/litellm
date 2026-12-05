@@ -3,7 +3,7 @@ import base64
 import io
 import json
 import logging
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Final, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
@@ -4676,22 +4676,43 @@ _ANTHROPIC_SSE_CUT_IN_A_WEB_SEARCH_CALL: Final = (
 )
 
 
+class _ModelArmorAnswering:
+    def __init__(self, payload: Mapping[str, object]) -> None:
+        self.scanned_texts: tuple[str, ...] = ()
+        self.payload: Final = payload
+        self.handler: Final = AsyncHTTPHandler(transport=httpx.MockTransport(self._answer))
+
+    def _answer(self, request: httpx.Request) -> httpx.Response:
+        self.scanned_texts = (*self.scanned_texts, json.loads(request.content)["modelResponseData"]["text"])
+        return httpx.Response(200, json=self.payload)
+
+
+def _guardrail_behind(model_armor: _ModelArmorAnswering, mask_response_content: bool = False) -> ModelArmorGuardrail:
+    return ModelArmorGuardrail(
+        template_id="test-template",
+        project_id="test-project",
+        location="us-central1",
+        guardrail_name="model-armor-test",
+        mask_response_content=mask_response_content,
+        async_handler=model_armor.handler,
+        access_token_provider=_async_token_provider,
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "chunks",
     [_ANTHROPIC_SSE_CUT_BY_AN_UPSTREAM_ERROR, _ANTHROPIC_SSE_CUT_IN_A_WEB_SEARCH_CALL],
     ids=["cut-in-text", "cut-in-a-web-search-call"],
 )
-async def test_streaming_hook_scans_a_stream_an_upstream_error_cut_and_passes_the_error_on(chunks):
-    guardrail = _surface_guardrail()
-    post = _armor_post_mock(_MODEL_ARMOR_CLEAN)
+async def test_streaming_hook_scans_a_stream_an_upstream_error_cut_and_passes_the_error_on(chunks: tuple[bytes, ...]):
+    model_armor: Final = _ModelArmorAnswering(_MODEL_ARMOR_CLEAN)
 
-    with patch.object(guardrail.async_handler, "post", post):
-        delivered = await _drain_surface_hook(guardrail, chunks)
+    delivered: Final = await _drain_surface_hook(_guardrail_behind(model_armor), chunks)
 
-    post.assert_called_once()
-    assert "my card is 4111-1111-1111-1111" in post.call_args.kwargs["json"]["modelResponseData"]["text"]
-    body = b"".join(delivered)
+    assert len(model_armor.scanned_texts) == 1
+    assert "my card is 4111-1111-1111-1111" in model_armor.scanned_texts[0]
+    body: Final = b"".join(delivered)
     assert b"my card is 4111-1111-1111-1111" in body
     assert body.endswith(_UPSTREAM_OVERLOAD)
     assert b"server_tool_use" not in body
@@ -4701,24 +4722,24 @@ async def test_streaming_hook_scans_a_stream_an_upstream_error_cut_and_passes_th
 
 @pytest.mark.asyncio
 async def test_streaming_hook_still_blocks_a_flagged_stream_an_upstream_error_cut():
-    guardrail = _surface_guardrail()
+    model_armor: Final = _ModelArmorAnswering(_MODEL_ARMOR_BLOCK)
 
-    with patch.object(guardrail.async_handler, "post", _armor_post_mock(_MODEL_ARMOR_BLOCK)):
-        delivered = await _drain_surface_hook(guardrail, _ANTHROPIC_SSE_CUT_BY_AN_UPSTREAM_ERROR)
+    delivered: Final = await _drain_surface_hook(_guardrail_behind(model_armor), _ANTHROPIC_SSE_CUT_BY_AN_UPSTREAM_ERROR)
 
-    body = b"".join(delivered)
+    body: Final = b"".join(delivered)
     assert b"Streaming response blocked by Model Armor" in body
     assert b"4111-1111-1111-1111" not in body
 
 
 @pytest.mark.asyncio
 async def test_streaming_masking_masks_a_stream_an_upstream_error_cut_and_passes_the_error_on():
-    guardrail = _surface_guardrail(mask_response_content=True)
+    model_armor: Final = _ModelArmorAnswering(_MODEL_ARMOR_SANITIZED)
 
-    with patch.object(guardrail.async_handler, "post", _armor_post_mock(_MODEL_ARMOR_SANITIZED)):
-        delivered = await _drain_surface_hook(guardrail, _ANTHROPIC_SSE_CUT_BY_AN_UPSTREAM_ERROR)
+    delivered: Final = await _drain_surface_hook(
+        _guardrail_behind(model_armor, mask_response_content=True), _ANTHROPIC_SSE_CUT_BY_AN_UPSTREAM_ERROR
+    )
 
-    body = b"".join(delivered)
+    body: Final = b"".join(delivered)
     assert b"my card is [REDACTED]" in body
     assert b"4111-1111-1111-1111" not in body
     assert body.endswith(_UPSTREAM_OVERLOAD)

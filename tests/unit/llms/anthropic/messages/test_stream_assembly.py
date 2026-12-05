@@ -383,7 +383,7 @@ def test_error_event_is_the_event_name_and_the_data_line_assembly_read(frame: by
     ids=["escaped-e", "escaped-r", "escaped-o", "escaped-uppercase-o"],
 )
 def test_error_event_spelled_with_a_json_escape_is_still_an_error(spelling: str):
-    payload = f'{{"type": "{spelling}"}}'
+    payload: Final = f'{{"type": "{spelling}"}}'
 
     assert anthropic_sse_error_events((f"data: {payload}\n\n".encode(), *ANTHROPIC_STREAM)) == (
         f"event: error\ndata: {payload}",
@@ -450,9 +450,10 @@ def test_a_later_event_name_of_error_is_an_error_event():
 
 
 @pytest.mark.parametrize("line_break", ["\u2028", "\u2029", "\u0085"], ids=["u2028", "u2029", "u0085"])
-def test_line_break_in_an_error_message_keeps_the_json_whole_for_every_reader(line_break: str):
+@pytest.mark.parametrize("more_data", ["", "data: more words\n"], ids=["one-data-line", "words-on-a-later-data-line"])
+def test_line_break_in_an_error_message_keeps_the_json_whole_for_every_reader(line_break: str, more_data: str):
     error: Final = {"type": "error", "error": {"type": "overloaded_error", "message": f"Over{line_break}loaded"}}
-    frame: Final = f"event: error\ndata: {json.dumps(error, ensure_ascii=False)}\n\n".encode()
+    frame: Final = f"event: error\ndata: {json.dumps(error, ensure_ascii=False)}\n{more_data}\n".encode()
 
     name_line, data_line = anthropic_sse_error_events((frame,))[0].splitlines()
 

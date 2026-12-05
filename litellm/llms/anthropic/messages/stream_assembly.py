@@ -696,16 +696,19 @@ def _error_events(sse_stream: str) -> tuple[str, ...]:
 
 def _plain_error_event(event: str) -> str:
     _, data = _client_frame(event) or ("", "")
-    if loads_json_object(data) is not None:
-        return anthropic_sse_error_event_of(data.strip())
-    first_line: Final = (_sse_data_payload(event) or "").splitlines()[:1]
-    return "\n".join(("event: error", *(f"data: {line}" for line in first_line)))
+    first_data_line: Final = _sse_data_payload(event) or ""
+    json_data: Final = next(
+        (text for text in (data.strip(), first_data_line) if loads_json_object(text) is not None), None
+    )
+    if json_data is not None:
+        return anthropic_sse_error_event_of(json_data)
+    return "\n".join(("event: error", *(f"data: {line}" for line in first_data_line.splitlines()[:1])))
 
 
 def anthropic_sse_error_events(all_chunks: Sequence[object]) -> tuple[str, ...]:
     """The ``error`` events of the stream, each as an ``event:`` line and one ``data:`` line.
 
-    That line is the whole JSON a client reads from the frame's data lines, else the first line of its data.
+    That line is the whole JSON a client reads from the frame's data lines, else its first data line.
 
     A stream whose upstream fails after it started ends with an ``error`` event in place of
     ``message_stop``. That frame is the outcome the client is owed, not content, so assembly through
