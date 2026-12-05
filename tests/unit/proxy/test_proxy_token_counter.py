@@ -1944,8 +1944,8 @@ async def test_google_count_tokens_reads_secrets_for_the_signature_strip_only_of
 @pytest.mark.parametrize(
     ("model", "signature_counted"),
     [
-        pytest.param("openai/gpt-5.5", False, id="openai_drops_it"),
-        pytest.param("gemini/gemini-3-pro-preview", True, id="gemini_keeps_it"),
+        pytest.param("openai/gpt-5.6", False, id="openai_drops_it"),
+        pytest.param("gemini/gemini-3.1-pro-preview", True, id="gemini_keeps_it"),
     ],
 )
 async def test_google_count_tokens_estimates_a_thought_signed_call_id_the_way_completion_sends_it(
@@ -2000,7 +2000,11 @@ async def test_google_count_tokens_keeps_the_thought_signature_for_a_gemini_prov
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "requested_model",
-    [pytest.param("agent", id="model_group"), pytest.param("fast", id="plain_alias_of_the_group")],
+    [
+        pytest.param("agent", id="model_group"),
+        pytest.param("fast", id="plain_alias_of_the_group"),
+        pytest.param("quiet", id="hidden_alias_of_the_group"),
+    ],
 )
 async def test_google_count_tokens_keeps_the_thought_signature_while_the_gemini_deployment_is_cooling_down(
     monkeypatch: pytest.MonkeyPatch, requested_model: str
@@ -2013,7 +2017,7 @@ async def test_google_count_tokens_keeps_the_thought_signature_while_the_gemini_
                 "model_info": {"id": "gemini-agent"},
             }
         ],
-        model_group_alias={"fast": "agent"},
+        model_group_alias={"fast": "agent", "quiet": {"model": "agent", "hidden": True}},
     )
     monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
     router.cooldown_cache.add_deployment_to_cooldown(
