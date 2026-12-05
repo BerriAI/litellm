@@ -15433,6 +15433,7 @@ from litellm.repositories.verification_token_repository import VerificationToken
 from litellm.responses.litellm_completion_transformation.count_request import (
     COUNTED_CHAT_PARAMS,
     ChatCountBridgeError,
+    bridged_input_error,
     chat_count_request,
     counted_chat_params,
     with_provider_file_ids,
@@ -16381,6 +16382,19 @@ def _deployment_llm_provider(
     return resolved_model, provider
 
 
+def _bridged_input_error(
+    deployment: _TokenCountDeployment, request_model: str, responses_request: Mapping[str, object]
+) -> ChatCountBridgeError | None:
+    served_by: Final = _deployment_llm_provider(deployment, request_model, responses_request)
+    return (
+        None
+        if served_by is None
+        else bridged_input_error(
+            *served_by, _deployment_api_base(deployment, responses_request), responses_request.get("input")
+        )
+    )
+
+
 def _xai_tool_choice_off_xai(
     template_model: str, tool_section: ChatTemplateToolSection | None, served_model: str | None
 ) -> bool:
@@ -16764,8 +16778,13 @@ async def _count_request_tokens(
     routed_request: Final = (
         None if responses_request is None else with_provider_file_ids(responses_request, routed_deployment)
     )
+    refused_input: Final = (
+        None if routed_request is None else _bridged_input_error(deployment_view, request.model, routed_request)
+    )
     chat_count: Final = (
-        None
+        refused_input
+        if refused_input is not None
+        else None
         if routed_request is None or provider_counter is None or isinstance(provider_counter, OpenAITokenCounter)
         else await chat_count_request(
             model_to_use,

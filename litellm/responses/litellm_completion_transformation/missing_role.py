@@ -1,8 +1,7 @@
 from typing import Final
 
 from litellm.exceptions import MissingResponsesMessageRoleError
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
-from litellm.types.llms.openai import ResponseInputParam
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 
 
 def _is_message_without_role(item: object) -> bool:
@@ -13,16 +12,15 @@ def _is_message_without_role(item: object) -> bool:
     return item_type == "message" or (item_type is None and "content" in fields)
 
 
-def _param_without_role(input: str | ResponseInputParam) -> str | None:
-    if not isinstance(input, list):
+def _param_without_role(input: object) -> str | None:
+    items: Final = as_object_list(input)
+    if items is None:
         return "input.role" if _is_message_without_role(input) else None
-    index: Final = next((index for index, item in enumerate(input) if _is_message_without_role(item)), None)
+    index: Final = next((index for index, item in enumerate(items) if _is_message_without_role(item)), None)
     return None if index is None else f"input[{index}].role"
 
 
-def missing_message_role(
-    input: str | ResponseInputParam, model: str, provider: str | None
-) -> MissingResponsesMessageRoleError | None:
+def missing_message_role(input: object, model: str, provider: str | None) -> MissingResponsesMessageRoleError | None:
     param: Final = _param_without_role(input)
     if param is None:
         return None
