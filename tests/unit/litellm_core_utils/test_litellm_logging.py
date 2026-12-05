@@ -11430,7 +11430,7 @@ def test_cost_breakdown_in_standard_logging_payload():
 @pytest.mark.usefixtures("_vcr_outcome_gate", "drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
 def test_cost_breakdown_missing_in_standard_logging_payload():
     """
-    Test that cost breakdown field is None when not available (e.g., for embedding calls)
+    An embedding row has no cost breakdown beyond the start its cost was priced at
     """
     from datetime import datetime as datetime_standard_logging
 
@@ -11439,13 +11439,13 @@ def test_cost_breakdown_missing_in_standard_logging_payload():
         get_standard_logging_object_payload,
     )
 
-    # Create a mock logging object without cost breakdown
+    call_start: Final = datetime_standard_logging.now()
     logging_obj = Logging(
         model="gpt-5.5",
         messages=[{"role": "user", "content": "Hello"}],
         stream=False,
         call_type="embedding",  # Non-completion call type
-        start_time=datetime_standard_logging.now(),
+        start_time=call_start,
         litellm_call_id="test-123",
         function_id="test-function",
     )
@@ -11480,9 +11480,10 @@ def test_cost_breakdown_missing_in_standard_logging_payload():
         status="success",
     )
 
-    # Verify the cost breakdown field is None for non-completion calls
     assert payload is not None
-    assert payload["cost_breakdown"] is None
+    assert payload["cost_breakdown"] == {
+        "priced_start": call_start.astimezone(datetime.timezone.utc).isoformat()
+    }
     assert payload["response_cost"] == 0.0001
 
     print("✅ Cost breakdown missing test passed!")

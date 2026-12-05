@@ -1020,6 +1020,26 @@ async def test_a_billed_row_keeps_the_upstream_api_base(local_model_cost_map: No
     assert standard_logging_object["api_base"] == EVENTS_URL
 
 
+@pytest.mark.asyncio
+async def test_a_turn_priced_when_it_settles_records_no_call_start_for_savings_to_read(local_model_cost_map: None):
+    api: Final = _AgentsApi(
+        turn_pages=((_turn("turn_1", CALL_STARTED_AT, "completed", TURN_USAGE),),), session=_session()
+    )
+    rows: Final = _SpendRows()
+
+    await _relay_call(
+        _biller(api, _Clock()),
+        rows,
+        EVENTS_URL,
+        {"events": [INPUT_MESSAGE]},
+        None,
+        "2b4d6f8a-0c2e-4b4d-9f6a-8d0e2b4d6f82",
+    )
+    row: Final = await rows.only_row()
+
+    assert "priced_start" not in (json.loads(row["metadata"]).get("cost_breakdown") or {})
+
+
 async def _blocked_sleep(seconds: float) -> None:
     await asyncio.Event().wait()
 

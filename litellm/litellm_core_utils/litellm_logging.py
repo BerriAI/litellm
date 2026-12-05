@@ -621,10 +621,21 @@ def _is_async_success_callback(callback: str | Callable[..., object] | CustomLog
     return coroutine_checker.is_async_callable(callback) or callback in ("dynamodb", "s3")
 
 
+def _utc_call_start(start_time: object) -> datetime.datetime | None:
+    return start_time.astimezone(datetime.timezone.utc) if isinstance(start_time, datetime.datetime) else None
+
+
 def billed_at_call_start(start_time: object) -> AbstractContextManager[None]:
-    return call_started_at(
-        start_time.astimezone(datetime.timezone.utc) if isinstance(start_time, datetime.datetime) else None
-    )
+    return call_started_at(_utc_call_start(start_time))
+
+
+def with_priced_start(breakdown: CostBreakdown | None, priced_start_time: object, cost: float) -> CostBreakdown | None:
+    start: Final = _utc_call_start(priced_start_time)
+    if start is None or (breakdown is not None and "priced_start" in breakdown):
+        return breakdown
+    if not breakdown and cost == 0:
+        return breakdown
+    return (breakdown or CostBreakdown()) | CostBreakdown(priced_start=start.isoformat())
 
 
 _SESSION_CALL_TYPES: Final = frozenset((CallTypes.arealtime.value, CallTypes.aresponses_websocket.value))
@@ -7375,7 +7386,7 @@ def get_standard_logging_object_payload(
         )
         custom_pricing: Final = False if spilled_over else logging_obj.custom_pricing_for(init_response_obj)
         raw_response_cost: Final = kwargs.get("response_cost")
-        llm_response_cost: Final[float] = raw_response_cost or 0.0
+        llm_response_cost: Final[float] = raw_response_cost if isinstance(raw_response_cost, int | float) else 0.0
         guardrail_cost: Final = guardrail_information_cost(metadata.get("standard_logging_guardrail_information"))
         response_cost: Final[float] = llm_response_cost + guardrail_cost
 
@@ -7445,7 +7456,11 @@ def get_standard_logging_object_payload(
         ):
             model_name = response_model_name
 
-        request_cost_breakdown: Final = cost_breakdown_with_guardrail(logging_obj.cost_breakdown, guardrail_cost)
+        request_cost_breakdown: Final = with_priced_start(
+            cost_breakdown_with_guardrail(logging_obj.cost_breakdown, guardrail_cost),
+            logging_obj.priced_start_time,
+            response_cost,
+        )
         captured_baseline: Final = logging_obj.baseline_observation
         autorouter_savings: Final = (
             None
