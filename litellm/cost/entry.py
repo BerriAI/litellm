@@ -605,21 +605,20 @@ def completion_cost(
                     )
                 elif call_type in TRANSCRIPTION_CALL_TYPES:
                     audio_transcription_file_duration = transcription_duration_for_cost(completion_response)
-                elif call_type in RERANK_CALL_TYPES:
-                    if completion_response is not None and isinstance(completion_response, RerankResponse):
-                        meta_obj = completion_response.meta
-                        if meta_obj is not None:
-                            billed_units: RerankBilledUnits = meta_obj.get("billed_units") or {}
-                        else:
-                            billed_units = {}
+                elif call_type in RERANK_CALL_TYPES and isinstance(completion_response, RerankResponse):
+                    meta_obj = completion_response.meta
+                    if meta_obj is not None:
+                        billed_units: RerankBilledUnits = meta_obj.get("billed_units") or {}
+                    else:
+                        billed_units = {}
 
-                        rerank_billed_units = RerankBilledUnits(
-                            search_units=billed_units.get("search_units"),
-                            total_tokens=billed_units.get("total_tokens"),
-                        )
+                    rerank_billed_units = RerankBilledUnits(
+                        search_units=billed_units.get("search_units"),
+                        total_tokens=billed_units.get("total_tokens"),
+                    )
 
-                        search_units = billed_units.get("search_units") or 1  # cohere charges per request by default.
-                        completion_tokens = search_units
+                    search_units = billed_units.get("search_units") or 1  # cohere charges per request by default.
+                    completion_tokens = search_units
                 response_time_ms = response_time_ms_for_cost(
                     completion_response=completion_response,
                     litellm_logging_obj=litellm_logging_obj,
