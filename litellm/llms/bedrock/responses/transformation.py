@@ -55,7 +55,9 @@ from litellm.llms.bedrock.common_utils import (
     BEDROCK_RUNTIME_OPENAI_CHAT_ROUTE_SUFFIXES,
     BEDROCK_RUNTIME_OPENAI_RESPONSES_ROUTE_SUFFIXES,
     BedrockError,
+    bedrock_model_is_openai_daybreak,
     bedrock_model_is_openai_gpt,
+    bedrock_price_map_lists,
     bedrock_reasoning_effort_disabled,
     bedrock_supports_openai_responses,
     strip_bedrock_runtime_route_suffix,
@@ -245,7 +247,11 @@ class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
         return _without_chat_completions_route(model)
 
     def _follows_gpt_5_sampling_rule(self, model: str) -> bool:
-        return super()._follows_gpt_5_sampling_rule(model) or bedrock_model_is_openai_gpt(model)
+        return (
+            super()._follows_gpt_5_sampling_rule(model)
+            or bedrock_model_is_openai_gpt(model)
+            or (bedrock_model_is_openai_daybreak(model) and not bedrock_price_map_lists(model))
+        )
 
     def supports_native_file_search(self) -> bool:
         return False

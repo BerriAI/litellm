@@ -27,7 +27,11 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import with_saniti
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.responses.codex_compat import drop_unsupported_tools, normalize_codex_input_items
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
-from litellm.llms.bedrock.common_utils import BedrockError, bedrock_model_is_openai_gpt
+from litellm.llms.bedrock.common_utils import (
+    BedrockError,
+    bedrock_model_is_openai_daybreak,
+    bedrock_model_is_openai_gpt,
+)
 from litellm.llms.bedrock_mantle.common_utils import (
     MANTLE_HOST_RE,
     BedrockMantleAuthMixin,
@@ -278,7 +282,11 @@ class BedrockMantleResponsesAPIConfig(BedrockMantleAuthMixin, OpenAIResponsesAPI
         return (*regional, f"bedrock_mantle/{bare}")
 
     def _follows_gpt_5_sampling_rule(self, model: str) -> bool:
-        return super()._follows_gpt_5_sampling_rule(model) or bedrock_model_is_openai_gpt(model)
+        return (
+            super()._follows_gpt_5_sampling_rule(model)
+            or bedrock_model_is_openai_gpt(model)
+            or (bedrock_model_is_openai_daybreak(model) and self._sampling_row(model) is None)
+        )
 
     def map_openai_params(
         self,

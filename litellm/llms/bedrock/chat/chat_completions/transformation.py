@@ -89,9 +89,9 @@ def chat_completions_params_refused_for(model: str) -> frozenset[str]:
 def chat_completions_params_refused_while_reasoning(model: str, params: Mapping[str, object]) -> frozenset[str]:
     """The params of this request that AWS ties to ``reasoning_effort: "none"``.
 
-    On the GPT-5.x, GPT-6.x, and Daybreak families AWS answers ``temperature``, ``top_p``, the penalties, and logprobs
-    with a 400 while the model reasons, which is every effort but ``"none"`` and the default when none is set, and
-    accepts all of them under ``"none"``. Any other model whose Converse row sets ``supports_sampling_params: false``
+    On the GPT-5.x and GPT-6.x families AWS answers ``temperature``, ``top_p``, the penalties, and logprobs with a
+    400 while the model reasons, which is every effort but ``"none"`` and the default when none is set, and accepts
+    all of them under ``"none"``. Any other model whose Converse row sets ``supports_sampling_params: false``
     gets the same treatment for ``temperature`` and ``top_p``, under ``"none"`` too unless that row sets
     ``supports_none_reasoning_effort``.
     """
