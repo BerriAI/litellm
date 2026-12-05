@@ -82,8 +82,8 @@ async fn gemini_tts_sends_the_model_a_gemini_voice_and_the_prompt_and_bills_audi
     );
     assert_eq!(
         (usage.input_uncached, usage.audio_out, usage.requests),
-        (6, 25, 1),
-        "the text and prompt at four characters a token, 25 audio tokens a second"
+        (24, 25, 1),
+        "the text and prompt at their UTF-8 bytes with the joining byte, 25 audio tokens a second"
     );
     assert!(usage.service.is_empty(), "no character unit");
 }
@@ -156,13 +156,27 @@ async fn under_the_drop_policy_a_cloud_voice_becomes_kore_and_extra_voice_fields
 }
 
 #[tokio::test]
-async fn unmeasurable_gemini_tts_audio_settles_on_the_bound_and_a_404_is_the_request_s_fault() {
+async fn unmeasured_or_overlong_gemini_tts_audio_settles_at_bound_and_a_404_is_a_bad_request() {
+    let at_bound = Usage {
+        requests: 1,
+        input_uncached: 11,
+        audio_out: 16_375,
+        ..Usage::estimated()
+    };
     let upstream = Upstream::start(Reply::json(200, &synthesized(b"not audio"))).await;
     let target = Target::vertex(&upstream.base(), GEMINI_TTS, &[]);
     let (_, usage) = speech(&target, speech_request(json!({"response_format": "mp3"})))
         .await
         .unwrap();
-    assert_eq!(usage, Usage::estimated());
+    assert_eq!(usage, at_bound, "unmeasured audio settles at the longest audio, never at zero");
+    let mut overlong = b"ID3".to_vec();
+    overlong.resize(4000 * 656, 0);
+    let upstream = Upstream::start(Reply::json(200, &synthesized(&overlong))).await;
+    let target = Target::vertex(&upstream.base(), GEMINI_TTS, &[]);
+    let (_, usage) = speech(&target, speech_request(json!({"response_format": "mp3"})))
+        .await
+        .unwrap();
+    assert_eq!(usage, at_bound, "audio longer than the bound settles at the reservation");
 
     let missing = Upstream::start(Reply::json(
         404,
@@ -252,14 +266,14 @@ fn the_gemini_tts_host_follows_the_vertex_location_and_a_location_without_one_is
 }
 
 #[test]
-fn the_gemini_tts_bound_is_the_estimated_input_and_the_longest_audio_and_unpriced_is_refused() {
+fn the_gemini_tts_bound_is_the_input_bytes_and_the_longest_audio_and_unpriced_is_refused() {
     let target = Target::vertex("http://127.0.0.1:1", GEMINI_TTS, &[]);
     let body = || MediaBody::Speech(speech_request(json!({"response_format": "mp3"})));
     let bound = media_bound(&target, body(), &InlinePrices::real()).unwrap();
     assert_eq!(
         bound.amount.amount(),
-        "0.1637515".parse::<rust_decimal::Decimal>().unwrap(),
-        "3 input tokens at 5e-7 and 655 s of audio (16,375 tokens) at 1e-5"
+        "0.1637555".parse::<rust_decimal::Decimal>().unwrap(),
+        "11 input bytes as tokens at 5e-7 and 655 s of audio (16,375 tokens) at 1e-5"
     );
     let input_only = json!({
         "vertex_ai/gemini-2.5-flash-tts": {

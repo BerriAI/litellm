@@ -629,7 +629,7 @@ pub(crate) fn media_bound(
             usage
         }
         MediaBody::Speech(request) if audio::serves_gemini_speech(&model) => {
-            audio::gemini_speech_bound(request)?
+            audio::gemini_speech_bound(request)
         }
         MediaBody::Speech(_) if audio::serves_speech(&model) => {
             audio_bound(ServiceUnit::TtsCharacters, BoundUnit::TtsCharacters, body)?
