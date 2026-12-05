@@ -9418,8 +9418,8 @@ P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr
 | 方法 | 旧路径 | 来源 | 企业 | 状态 |
 |---|---|---|---|---|
 | MOUNT | `/admin`（入口 `/admin/mcp`；`LITELLM_ENABLE_ADMIN_MCP=true` 且企业授权时在 lifespan 插入 `routes[0]`；保留 `/admin` 前缀，同名 MCP server 别名须先改名） | `P/admin_mcp.py:276-278` | ENT | 未开始（P7 不实现，计划 OD-8：设计未定义该端点的路由、语义与授权后行为，待设计方补写；`FeatureId::AdminMcp` 保留在注册表中不被引用） |
-| MOUNT | `/metrics`（主端口；启用 `prometheus` callback 时，无鉴权） | `litellm/integrations/prometheus.py:5026` |  | 未开始 |
-| MOUNT | `/metrics`（独立 metrics 端口） | `P/prometheus_metrics_server.py:80` |  | 未开始 |
+| MOUNT | `/metrics`（主端口；启用 `prometheus` callback 时，无鉴权） | `litellm/integrations/prometheus.py:5026` |  | 已验收（Prometheus 抓取由独立 metrics 端口提供，主端口与管理端口不挂载，§8.9、P8 OD-7；用例 `infra_telemetry::listener::metrics_are_absent_from_the_data_and_admin_ports`、`server::metrics_port::acknowledged_plaintext_port_warns_and_serves_only_with_the_token`） **[用户决定 2026-12-05 第 52 条：第 21 条裁定的第 11 行即 `/metrics`，已提供，记已验收]** |
+| MOUNT | `/metrics`（独立 metrics 端口） | `P/prometheus_metrics_server.py:80` |  | 已验收（`crates/api-http/src/metrics.rs`，可选 bearer，未带正确 token 时 401 空响应体；用例 `infra_telemetry::listener::unauthenticated_scrape_is_401_with_empty_body`、`server::metrics_port::tls_port_built_from_references_serves_https_with_that_certificate`） **[用户决定 2026-12-05 第 52 条]** |
 | GET | `/health`（独立 metrics 端口，返回 `{status, multiproc_dir}`） | `P/prometheus_metrics_server.py:82` |  | 未开始 |
 | GET | `/openapi.json`（`OPENAPI_URL` / `NO_OPENAPI` 控制） | `P/proxy_server.py:2045-2048`、`P/utils.py:9389-9405`、`P/common_utils/openapi_route.py` |  | 未开始 |
 | GET | `/redoc`（`REDOC_URL` / `NO_REDOC` 控制） | `P/proxy_server.py:2045-2048`、`P/utils.py:9351-9365` |  | 未开始 |
@@ -9430,6 +9430,8 @@ P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr
 | GET/POST/PUT/DELETE/PATCH（缺省；同上） | `<配置的 path>/{subpath:path}`（`include_subpath: true` 时） | `P/pass_through_endpoints/pass_through_endpoints.py:3436-3500`、`:3811-3828` |  | 未开始 |
 
 **实现期回写（P10 收尾，A.2 运行时注册路由的处置，用户裁定（按推荐方案，2026-12-03））** **[设计方决定]**：上表 11 行不编 `A2-gNN` 号，也不计入 908 条（`a2_rows` 不改）；P10 以夹具 `tests/test_suite/fixtures/admin/parity/g50-docs.toml` 逐行记处置，专用用例 `p10_closure::runtime_registered_route_rows_have_exactly_one_disposition_each` 把夹具的 (方法, 路径) 多重集与本表逐行比对。处置：`/openapi.json` 转到 `GET /admin/v1/openapi.json`（已经 HTTP 提供，与服务器 `openapi` 子命令同一构造器；鉴权为任一已登录调用者，因 §8.25.1 的 api-reference 行无权限闸门；数据面文档 `GET /v1/openapi.json` 同样需要任一有效网关凭证，匿名 401，失败关闭，复用数据面路由的认证层，不再公开；用户裁定（按推荐方案，2026-12-03））；`/redoc` 与两条 `/` 按已提供的路由（控制台 `crates/api-http/src/console.rs`）；`/docs/oauth2-redirect` 记不适用（FastAPI 框架行为，Rust 无 Swagger UI）；`/admin` 挂载、两处 `/metrics`、独立端口 `/health`、配置式透传的两行归各自阶段，在夹具中只记 `other_phase`。
+
+**[用户裁定 2026-12-05：第 52 条]** 2026-12-04 第 21 条裁定所说的"g49 11 行"，是 g49 表的 10 行诊断路由（`/debug/*` 5 行、`/lazy/warm/{name}`、`/memory-usage*` 3 行、`/otel-spans`，均不适用，夹具 `g49-warnings.toml` 同行 `not_applicable`）加上本表的 `/metrics`；`/metrics` 已由独立 metrics 端口提供，上表两行 `/metrics` 记已验收。夹具 `g50-docs.toml` 的两行 `/metrics` 仍记 `other_phase`（P8 承载者），与已验收不冲突。
 
 此外，`/mcp/proxy`、`/mcp`、`/toolset/{name}/mcp`、`/{mcp_server_name}/mcp` 四条 `@app.api_route`（`P/proxy_server.py:21932,21957,21982,22116`）都在 `attach_lazy_features`（:21824）之后注册，优先于所有惰性特性路由（已列入 MCP 表）。
 
