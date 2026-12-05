@@ -665,6 +665,8 @@ fn debt(test: &str, waived_by: &str) -> LiveDebt {
     LiveDebt {
         test: test.to_owned(),
         group: "G9".to_owned(),
+        owner: "owner".to_owned(),
+        reason: "no Keycloak here".to_owned(),
         waived_by: waived_by.to_owned(),
     }
 }
@@ -796,17 +798,28 @@ fn live_debt_stage_with_an_empty_current_run_reports_every_debt_and_blocks_only_
 
 #[test]
 fn live_debt_file_refuses_duplicate_blank_and_unknown_entries() {
-    let twice = "[[debt]]\ntest = \"a::one\"\ngroup = \"G1\"\n[[debt]]\ntest = \"a::one\"\ngroup = \"G2\"\n";
-    assert!(parse_live_debts(twice).is_err());
-    assert!(parse_live_debts("[[debt]]\ntest = \" \"\ngroup = \"G1\"\n").is_err());
-    assert!(parse_live_debts("[[debt]]\ntest = \"a\"\ngroup = \"G1\"\nextra = 1\n").is_err());
+    const TAIL: &str = "owner = \"o\"\nreason = \"r\"\n";
+    let one = format!("[[debt]]\ntest = \"a::one\"\ngroup = \"G1\"\n{TAIL}");
+    assert_eq!(parse_live_debts(&one).unwrap().len(), 1);
+    assert!(parse_live_debts(&format!("{one}{one}")).is_err());
+    assert!(parse_live_debts(&format!("[[debt]]\ntest = \" \"\ngroup = \"G1\"\n{TAIL}")).is_err());
+    assert!(parse_live_debts(&format!("{one}extra = 1\n")).is_err());
+}
+
+#[test]
+fn live_debt_without_an_owner_or_a_reason_is_refused() {
+    let head = "[[debt]]\ntest = \"a::one\"\ngroup = \"G1\"\n";
+    assert!(parse_live_debts(&format!("{head}reason = \"r\"\n")).is_err());
+    assert!(parse_live_debts(&format!("{head}owner = \"o\"\n")).is_err());
+    assert!(parse_live_debts(&format!("{head}owner = \" \"\nreason = \"r\"\n")).is_err());
+    assert!(parse_live_debts(&format!("{head}owner = \"o\"\nreason = \"\"\n")).is_err());
 }
 
 #[test]
 fn committed_live_debts_are_transcribed_from_the_register() {
     let root = workspace_root();
     let debts = load_live_debts(&root).unwrap();
-    assert_eq!(debts.len(), 60);
+    assert_eq!(debts.len(), 86);
     let register =
         std::fs::read_to_string(root.join("docs/superpowers/live-acceptance-register.md")).unwrap();
     let missing: Vec<&str> = debts
@@ -821,6 +834,35 @@ fn committed_live_debts_are_transcribed_from_the_register() {
         .collect();
     assert!(missing.is_empty(), "not in the register: {missing:?}");
     assert!(debts.iter().all(|debt| debt.waived_by.is_empty()));
+    for debt in &debts {
+        assert_names_a_test_of_the_suite(&root, &debt.test);
+    }
+}
+
+/// Asserts that `id` (a test path below the suite root, as libtest lists it) names a test function:
+/// the longest module prefix that has a file under `tests/test_suite/suite` holds `fn <name>(`. A
+/// shorter prefix covers cases inside an inline `mod` of that file.
+fn assert_names_a_test_of_the_suite(root: &Path, id: &str) {
+    let (module, name) = id.rsplit_once("::").unwrap();
+    let suite = root.join("tests/test_suite/suite");
+    let segments: Vec<&str> = module.split("::").collect();
+    let file = (1..=segments.len())
+        .rev()
+        .flat_map(|len| {
+            let dir = segments[..len].join("/");
+            [
+                suite.join(format!("{dir}.rs")),
+                suite.join(format!("{dir}/mod.rs")),
+            ]
+        })
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| panic!("{id}: no module file under {}", suite.display()));
+    let source = std::fs::read_to_string(&file).unwrap();
+    assert!(
+        source.contains(&format!("fn {name}(")),
+        "{id} names no test of {}",
+        file.display()
+    );
 }
 
 const REQUIRED_DRILLS: &str = "cases = [\"e2e::drills::one\", \"e2e::drills::two\"]\n";
@@ -976,17 +1018,7 @@ fn committed_required_drills_name_cases_of_the_drill_runbook() {
     for case in cases {
         assert!(case.starts_with("e2e::drills::"), "{case}");
         assert!(runbook.contains(case), "{case} is not in dr-drills.md");
-        let (module, name) = case.rsplit_once("::").unwrap();
-        let file = root
-            .join("tests/test_suite/suite")
-            .join(format!("{}.rs", module.replace("::", "/")));
-        let source = std::fs::read_to_string(&file)
-            .unwrap_or_else(|err| panic!("{case}: no module file {}: {err}", file.display()));
-        assert!(
-            source.contains(&format!("fn {name}(")),
-            "{case} names no test of {}",
-            file.display()
-        );
+        assert_names_a_test_of_the_suite(&root, case);
     }
 }
 
