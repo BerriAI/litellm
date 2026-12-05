@@ -16,7 +16,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::p5_aws_services::{Rejecting, organization};
 use super::*;
 
-const SONIC: &str = "amazon.nova-sonic-v1:0";
+const SONIC: &str = "amazon.nova-2-sonic-v1:0";
 const RUNTIME: &str = "https://bedrock-runtime.us-east-1.amazonaws.com";
 
 struct Opened {
@@ -572,6 +572,17 @@ async fn nova_refuses_before_dialing_without_sigv4_an_official_host_or_a_sonic_m
         (private, sigv4(), UpstreamErrorClass::BadRequest),
         (
             Target::new(RUNTIME, "amazon.nova-pro-v1:0", &[]),
+            sigv4(),
+            UpstreamErrorClass::BadRequest,
+        ),
+        // Nova Sonic v1 is not served (user ruling 2026-12-05), bare or behind a profile.
+        (
+            Target::new(RUNTIME, "amazon.nova-sonic-v1:0", &[]),
+            sigv4(),
+            UpstreamErrorClass::BadRequest,
+        ),
+        (
+            Target::new(RUNTIME, "us.amazon.nova-sonic-v1:0", &[]),
             sigv4(),
             UpstreamErrorClass::BadRequest,
         ),
