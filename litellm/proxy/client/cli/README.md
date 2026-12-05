@@ -534,6 +534,19 @@ lite up
 
 `lite up` runs in the foreground and blocks. Press Ctrl-C to stop it, which restores the original settings file and exits. If the process is ever killed uncleanly instead -- `kill -9`, a crash -- the settings file is left patched, and `lite down` is the manual recovery path: run it at any later point to restore from the same backup.
 
+### Serving the proxy on localhost with your login attached
+
+Some tools have nowhere to refresh a key. Codex, GitHub Copilot's custom model settings, and most IDE extensions take one static key and keep sending it after it expires. `lite forward` gives them an address that never needs a key. It listens on `127.0.0.1:5484` (change it with `--port`) and sends every request on to your LiteLLM proxy with the key from `lite login`, or an explicit `--api-key`, in place of whatever key the tool sent. A `lite login --pkce` key is renewed before it expires, so the tool keeps working without anyone pasting a new key.
+
+```bash
+lite login --pkce
+lite forward
+```
+
+Point Claude Code at it with `ANTHROPIC_BASE_URL=http://127.0.0.1:5484`, and an OpenAI-compatible tool with the base URL `http://127.0.0.1:5484/v1`, using any placeholder key. Streaming responses pass through as they arrive. It runs in the foreground until Ctrl-C, and it does not edit any tool's settings for you.
+
+The port takes no key, so any program running on your machine, as any user, can make requests as you while `lite forward` is up. It only listens on the loopback interface, and it refuses a request that carries an `Origin` header or a `Host` other than `127.0.0.1` or `localhost` on its own port, which keeps a web page in your browser from using it. WebSocket upgrades are not forwarded, and a request body needs a `Content-Length`.
+
 This is a one-time file patch and restore, not a live traffic interceptor. A Claude Code session already running before `lite up` started keeps whatever `ANTHROPIC_BASE_URL` and token it loaded at its own startup, and a session still running when `lite up` stops keeps routing through the proxy until it exits; only sessions *started* while the patch is in effect are affected, and only *new* sessions after a restore go back to Anthropic directly.
 
 Cursor is not supported: it has no equivalent file-based config to hot-patch this way, since its model routing lives in its own app storage and is configured through its GUI.
