@@ -1880,8 +1880,8 @@ def convert_to_gemini_tool_call_result(
 _TOOL_USE_ID_FALLBACK: Final = "tool_use_id"
 _ANTHROPIC_TOOL_USE_ID_INVALID_CHARS: Final = re.compile(r"[^a-zA-Z0-9_-]")
 _BEDROCK_TOOL_USE_ID_INVALID_CHARS: Final = re.compile(r"[^a-zA-Z0-9_.:-]")
-_BEDROCK_TOOL_USE_ID_MAX_LEN: Final = 64
-_BEDROCK_TOOL_USE_ID_HASH_LEN: Final = 8
+_TOOL_CALL_ID_MAX_LEN: Final = 64
+_TOOL_CALL_ID_HASH_LEN: Final = 8
 
 
 def _replace_invalid_tool_use_id_chars(tool_use_id: str, invalid_chars: re.Pattern[str]) -> str:
@@ -1906,10 +1906,20 @@ def _sanitize_bedrock_tool_use_id(tool_use_id: str) -> str:
     differ in a replaced char or past the cut still map to distinct values.
     """
     sanitized: Final = _replace_invalid_tool_use_id_chars(tool_use_id, _BEDROCK_TOOL_USE_ID_INVALID_CHARS)
-    if sanitized == tool_use_id and len(sanitized) <= _BEDROCK_TOOL_USE_ID_MAX_LEN:
+    if sanitized == tool_use_id and len(sanitized) <= _TOOL_CALL_ID_MAX_LEN:
         return sanitized
-    digest: Final = hashlib.sha256(tool_use_id.encode()).hexdigest()[:_BEDROCK_TOOL_USE_ID_HASH_LEN]
-    return f"{sanitized[: _BEDROCK_TOOL_USE_ID_MAX_LEN - _BEDROCK_TOOL_USE_ID_HASH_LEN - 1]}_{digest}"
+    return _hash_suffixed_tool_call_id(sanitized, tool_use_id)
+
+
+def _hash_suffixed_tool_call_id(kept: str, original: str) -> str:
+    digest: Final = hashlib.sha256(original.encode()).hexdigest()[:_TOOL_CALL_ID_HASH_LEN]
+    return f"{kept[: _TOOL_CALL_ID_MAX_LEN - _TOOL_CALL_ID_HASH_LEN - 1]}_{digest}"
+
+
+def cap_tool_call_id_length(tool_call_id: str) -> str:
+    if len(tool_call_id) <= _TOOL_CALL_ID_MAX_LEN:
+        return tool_call_id
+    return _hash_suffixed_tool_call_id(tool_call_id, tool_call_id)
 
 
 _ANTHROPIC_DOCUMENT_BASE64_MEDIA_TYPES: Final = {"application/pdf", "text/plain"}

@@ -2047,6 +2047,36 @@ def test_native_responses_echoing_generated_ids_pair_by_id_in_any_order() -> Non
     ]
 
 
+def test_native_client_ids_over_64_chars_are_shortened_upstream_and_still_pair() -> None:
+    shared_prefix: Final = "agent-run/" + "x" * 60
+    contents: Final = [
+        {
+            "role": "model",
+            "parts": [
+                {"functionCall": {"id": f"{shared_prefix}/paris", "name": "lookup", "args": {"city": "Paris"}}},
+                {"functionCall": {"id": f"{shared_prefix}/rome", "name": "lookup", "args": {"city": "Rome"}}},
+            ],
+        },
+        {
+            "role": "user",
+            "parts": [
+                {"functionResponse": {"id": f"{shared_prefix}/rome", "name": "lookup", "response": {"city": "Rome"}}},
+                {"functionResponse": {"id": f"{shared_prefix}/paris", "name": "lookup", "response": {"city": "Paris"}}},
+            ],
+        },
+    ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    calls: Final = [call for msg in messages if msg["role"] == "assistant" for call in msg["tool_calls"]]
+    call_city_by_id: Final = {call["id"]: json.loads(call["function"]["arguments"])["city"] for call in calls}
+    tool_results: Final = [(msg["tool_call_id"], msg["content"]) for msg in messages if msg["role"] == "tool"]
+    assert len(call_city_by_id) == 2
+    assert all(len(call_id) <= 64 for call_id in call_city_by_id)
+    assert [(call_city_by_id[call_id], content) for call_id, content in tool_results] == [
+        ("Rome", '{"city": "Rome"}'),
+        ("Paris", '{"city": "Paris"}'),
+    ]
+
+
 def test_outbound_generate_content_preserves_and_roundtrips_tool_call_ids() -> None:
     adapter: Final = GoogleGenAIAdapter()
     completion_response: Final = ModelResponse(

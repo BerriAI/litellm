@@ -15,6 +15,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.litellm_core_utils.get_supported_openai_params import get_supported_openai_params
 from litellm.litellm_core_utils.json_validation_rule import normalize_json_schema_types, normalize_tool_schema
 from litellm.litellm_core_utils.prompt_templates.common_utils import filter_value_from_dict
+from litellm.litellm_core_utils.prompt_templates.factory import cap_tool_call_id_length
 from litellm.types.llms.openai import (
     AllMessageValues,
     ChatCompletionAssistantMessage,
@@ -234,11 +235,13 @@ class _PendingToolCalls:
         client_id: Final = _client_id(response.get("id"))
         if client_id is None:
             return None
-        return self._pop(_PendingQueueKind.EXPLICIT, client_id) or self._claim(client_id)
+        return self._pop(_PendingQueueKind.EXPLICIT, client_id) or self._claim(cap_tool_call_id_length(client_id))
 
     def match_name(self, response: _GenAIFunctionResponse) -> str:
         default_id: Final = _default_tool_call_id(response.get("name"))
-        return self._pop(_PendingQueueKind.DEFAULT, default_id) or _client_id(response.get("id")) or default_id
+        return self._pop(_PendingQueueKind.DEFAULT, default_id) or cap_tool_call_id_length(
+            _client_id(response.get("id")) or default_id
+        )
 
 
 def _reconcile_tool_call_ids(entries: Iterable[_ContentEntry]) -> Iterator[AllMessageValues]:
@@ -247,8 +250,10 @@ def _reconcile_tool_call_ids(entries: Iterable[_ContentEntry]) -> Iterator[AllMe
     pending: Final = _PendingToolCalls()
 
     def next_unique_id(base_id: str) -> str:
-        candidates: Final = (f"{base_id}_{n}" for n in suffix_counters[base_id]) if base_id in used_ids else (base_id,)
-        unique_id: Final = next(candidate for candidate in candidates if candidate not in used_ids)
+        candidates: Final = chain((base_id,), (f"{base_id}_{n}" for n in suffix_counters[base_id]))
+        unique_id: Final = next(
+            capped for candidate in candidates if (capped := cap_tool_call_id_length(candidate)) not in used_ids
+        )
         used_ids.add(unique_id)
         return unique_id
 
