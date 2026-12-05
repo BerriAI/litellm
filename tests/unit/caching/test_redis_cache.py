@@ -6,7 +6,6 @@ import types
 import uuid
 from collections.abc import Callable, Iterator
 from datetime import timedelta
-from types import MappingProxyType
 from typing import Final, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -18,11 +17,10 @@ from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import RedisClusterException, ResponseError
 
 import litellm
-from litellm._redis import merge_redis_kwargs
 from litellm._service_logger import ServiceLogging
 from litellm.caching.redis_cache import RedisCache, RedisCircuitBreakerOpenError, RedisHealth
-from litellm.redis.store_settings import RedisBreakerSettings, breaker_settings
-from litellm.rust_bridge._native import NativeRedisBreaker
+from litellm.redis.store_settings import RedisBreakerSettings
+from litellm.rust_bridge._rust import RedisBreaker
 
 
 @pytest.fixture
@@ -646,17 +644,9 @@ def test_batch_get_counts_reads_counters_in_order_and_keeps_unset_keys_apart(sto
     assert cache.batch_get_counts(["dep-a", "dep-b", "dep-c"]) == (3, None, 0)
 
 
-def _closed_port_whose_shared_breaker_is_closed() -> int:
-    settings: Final = breaker_settings()
-    return next(
-        port
-        for port in iter(_closed_port, None)
-        if settings is None
-        or NativeRedisBreaker.shared(
-            MappingProxyType(merge_redis_kwargs({"host": "127.0.0.1", "port": port})), settings
-        ).state
-        == "closed"
-    )
+def _redis_host_no_other_test_names() -> str:
+    """Every cache on one Redis address shares its breaker, failures already counted included."""
+    return f"redis-{uuid.uuid4().hex}.invalid"
 
 
 @pytest.fixture
@@ -667,9 +657,7 @@ def sync_batch_cache_with_service_logger(redis_no_ping: None) -> Iterator[tuple[
     with patch(  # test-quality-ok: RedisCache.__init__ builds its client eagerly, with no injection point
         "litellm._redis.get_redis_client", return_value=failing_client
     ):
-        cache = RedisCache(
-            host="127.0.0.1", port=_closed_port_whose_shared_breaker_is_closed(), service_logger_obj=service_logger
-        )
+        cache = RedisCache(host=_redis_host_no_other_test_names(), port=6379, service_logger_obj=service_logger)
     yield cache, service_logger
 
 
@@ -765,7 +753,7 @@ def _health(
 ) -> RedisHealth:
     """A breaker no other test shares, so one test opening it cannot fast-fail another."""
     return RedisHealth(
-        NativeRedisBreaker(
+        RedisBreaker(
             RedisBreakerSettings(
                 failure_threshold=failure_threshold,
                 recovery_timeout=recovery_timeout,
@@ -1158,7 +1146,7 @@ async def test_breaker_metrics_track_state_and_failure_class(monkeypatch: pytest
     closed_gauge_before: Final = state_counts_before.get("closed", 0)
 
     health: Final = RedisHealth(
-        NativeRedisBreaker(RedisBreakerSettings(failure_threshold=2, recovery_timeout=0.05, timeout_min_duration=5.0)),
+        RedisBreaker(RedisBreakerSettings(failure_threshold=2, recovery_timeout=0.05, timeout_min_duration=5.0)),
         service_logger,
     )
 
@@ -1252,7 +1240,7 @@ async def test_stale_success_during_the_recovery_probe_leaves_the_breaker_to_the
     stale = asyncio.ensure_future(_run_under_circuit_breaker(health, "op", stale_call))
     await stale_admitted.wait()
     for _ in range(_THRESHOLD):
-        health.breaker.failed(False)
+        health.breaker.record_failure(False)
     assert health.breaker.state == "open"
     await asyncio.sleep(0.06)
     probe = asyncio.ensure_future(_run_under_circuit_breaker(health, "op", probe_call))

@@ -567,6 +567,22 @@ def test_list_trace_agents_maps_storage_outage_to_503(client: TestClient, receiv
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("filters", "wire_filters"),
+    (
+        pytest.param({}, {}, id="unfiltered"),
+        pytest.param(
+            {"team_id": "managed-team"},
+            {"filter_team_id": "managed-team"},
+            id="team-filter",
+        ),
+        pytest.param(
+            {"api_key_hash": "selected-key"},
+            {"filter_api_key_hash": "selected-key"},
+            id="key-filter",
+        ),
+    ),
+)
+@pytest.mark.parametrize(
     ("role", "expected_scope"),
     (
         pytest.param(
@@ -582,7 +598,11 @@ def test_list_trace_agents_maps_storage_outage_to_503(client: TestClient, receiv
     ),
 )
 async def test_agent_picker_reads_through_worker_with_authenticated_scope(
-    client: TestClient, role: LitellmUserRoles, expected_scope: TraceScope
+    client: TestClient,
+    role: LitellmUserRoles,
+    expected_scope: TraceScope,
+    filters: Mapping[str, str],
+    wire_filters: Mapping[str, str],
 ) -> None:
     requests: Final = asyncio.Queue[httpx.Request]()
     secret: Final = "test-only-lens-service-secret-32-characters"
@@ -621,7 +641,7 @@ async def test_agent_picker_reads_through_worker_with_authenticated_scope(
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=client.app), base_url="http://gateway"
         ) as gateway:
-            response: Final = await gateway.get("/v1/traces/agents", params={"start_ms": 123, "end_ms": 456})
+            response: Final = await gateway.get("/v1/traces/agents", params={"start_ms": 123, "end_ms": 456, **filters})
     assert response.status_code == 200, response.text
     assert response.json() == {
         "agents": [
@@ -645,8 +665,7 @@ async def test_agent_picker_reads_through_worker_with_authenticated_scope(
         "parameters": {
             **expected_scope,
             "team_ids": list(expected_scope["team_ids"]),
-            "filter_team_id": "",
-            "filter_api_key_hash": "",
+            **wire_filters,
             "start_ms": 123,
             "end_ms": 456,
             "limit": AGENT_TRACING_AGENT_LIST_LIMIT,

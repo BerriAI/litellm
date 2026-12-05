@@ -42,7 +42,8 @@ FULL_ROW: Final = (
     r'"object_permission":{"object_permission_id":"permission","mcp_servers":["server"],'
     r'"mcp_access_groups":["group"],"mcp_tool_permissions":{"server": ["tool"]},"vector_stores":["store"],'
     r'"agents":["agent"],"agent_access_groups":["agents"],"models":["claude"],"blocked_tools":["shell"],'
-    r'"mcp_toolsets":["toolset"],"search_tools":["search"],"mcp_tool_search_enabled":true,"skills":["skill"]},'
+    r'"mcp_toolsets":["toolset"],"search_tools":["search"],"mcp_tool_search_enabled":true,"skills":["skill"],'
+    r'"mcp_auth_profiles":null},'
     r'"blocked":true}'
 )
 FULL_ENTRY: Final = (
@@ -65,7 +66,7 @@ BARE_PERMISSION_ROW: Final = (
     r'"object_permission_id":"bare","object_permission":{"object_permission_id":"bare",'
     r'"mcp_servers":[],"mcp_access_groups":[],"mcp_tool_permissions":null,"vector_stores":[],'
     r'"agents":[],"agent_access_groups":[],"models":[],"blocked_tools":[],"mcp_toolsets":[],'
-    r'"search_tools":[],"mcp_tool_search_enabled":null,"skills":[]},"blocked":false}'
+    r'"search_tools":[],"mcp_tool_search_enabled":null,"skills":[],"mcp_auth_profiles":null},"blocked":false}'
 )
 BARE_PERMISSION_ENTRY: Final = (
     r'{"user_id": "bare_permission", "blocked": false, "alias": null, "spend": 0.0,'

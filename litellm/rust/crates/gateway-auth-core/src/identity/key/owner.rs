@@ -9,7 +9,7 @@ pub(super) async fn read<H: AuthHost>(
     let Some(user_id) = record.user_id.as_deref() else {
         return Ok(None);
     };
-    match Error::absent_unless_declined(host.key_owner(user_id).await)? {
+    match Error::absent_unless_declined(host.find_key_owner(user_id).await)? {
         Some(owner) if owner.deactivated => Err(KeyDenial::UserDeactivated {
             user_id: user_id.to_owned(),
         }

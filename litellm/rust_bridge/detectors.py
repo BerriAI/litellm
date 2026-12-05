@@ -169,9 +169,9 @@ def response_cache(request: NativeCall) -> bool:
 
 @functools.lru_cache(maxsize=32)
 def _tls_unsupported(security_level: str | None, ecdh_curve: str | None) -> bool:
-    from litellm.rust_bridge import _native
+    from litellm.rust_bridge import _rust
 
-    return bool(_native.unsupported_tls_settings(security_level, ecdh_curve))
+    return bool(_rust.unsupported_tls_settings(security_level, ecdh_curve))
 
 
 def tls_policy(_request: NativeCall) -> bool:

@@ -20,6 +20,7 @@ import re
 import sys
 import threading
 from collections.abc import Awaitable, Callable, Iterator, Mapping
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final, cast
@@ -33,9 +34,10 @@ import time_machine
 import litellm
 from litellm import Router
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
-from litellm.litellm_core_utils.ptu_pricing import ptu_config_error
-from litellm.litellm_core_utils.llm_cost_calc.utils import SERVICE_TIER_COST_KEY_SUFFIXES
+from litellm.cost.shared.utils import SERVICE_TIER_COST_KEY_SUFFIXES
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
+from litellm.litellm_core_utils.model_cost_table import changed_in_place, publish
+from litellm.litellm_core_utils.ptu_pricing import ptu_config_error
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.openai_like.model_info import MODEL_INFO_REFRESH_SECONDS
 from litellm.proxy.utils import create_model_info_response
@@ -51,8 +53,6 @@ from litellm.types.router import (
 from litellm.utils import (
     reapply_runtime_model_cost_registrations,
 )
-from litellm.litellm_core_utils.model_cost_table import changed_in_place, publish
-
 
 _COPILOT_TOKEN_EXPIRES_AT: Final = 4_102_444_800
 
@@ -928,9 +928,7 @@ async def test_a_team_openrouter_wildcard_listing_info_shows_each_concrete_model
 
     await _refresh_against(router, _openrouter_catalog_response)
 
-    listing_info: Final = router.registry().group(
-        "openrouter/vendor/capped", field="listing_info", team_id="team-1"
-    )
+    listing_info: Final = router.registry().group("openrouter/vendor/capped", field="listing_info", team_id="team-1")
     assert listing_info == DeploymentModelListingInfo(cost_map_keys=(), max_input_tokens=4096, max_output_tokens=1024)
 
 
@@ -1790,8 +1788,8 @@ def test_bedrock_deployment_inherits_invoked_profile_around_custom_prices(
     registration_path: str,
     service_tier: str,
 ) -> None:
-    from litellm.cost_calculator import completion_cost
-    from litellm.types.utils import ModelResponse, Usage, PromptTokensDetailsWrapper
+    from litellm.cost.entry import completion_cost
+    from litellm.types.utils import ModelResponse, PromptTokensDetailsWrapper, Usage
 
     model: Final = "openai.gpt-5.6-sol"
     profile: Final = f"us.{model}"
@@ -1870,8 +1868,8 @@ def test_bedrock_deployment_keeps_custom_prices_when_profile_lookup_fails(
     override: str | None,
     reload: bool,
 ) -> None:
-    from litellm.cost_calculator import completion_cost
-    from litellm.types.utils import ModelResponse, Usage, PromptTokensDetailsWrapper
+    from litellm.cost.entry import completion_cost
+    from litellm.types.utils import ModelResponse, PromptTokensDetailsWrapper, Usage
 
     model: Final = "anthropic.unmapped-profile-pricing-test"
     profile: Final = (
@@ -1961,7 +1959,7 @@ def test_bedrock_model_id_deployment_prices_the_same_beside_an_arn_deployment_of
     upserted: tuple[str, ...],
     arn_deployment_id: str,
 ) -> None:
-    from litellm.cost_calculator import completion_cost
+    from litellm.cost.entry import completion_cost
     from litellm.types.utils import ModelResponse, PromptTokensDetailsWrapper, Usage
 
     model: Final = "anthropic.arn-sibling-profile-pricing-test"
@@ -2071,7 +2069,7 @@ def test_bedrock_model_id_deployment_takes_the_price_its_profile_row_declares(
 def test_bedrock_model_id_deployment_bills_tokens_at_base_rates_its_profile_row_leaves_out(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from litellm.cost_calculator import completion_cost
+    from litellm.cost.entry import completion_cost
     from litellm.types.utils import ModelResponse, Usage
 
     model: Final = "anthropic.cache-only-profile-row-test"
@@ -2116,7 +2114,7 @@ def test_bedrock_model_id_deployment_bills_tokens_at_base_rates_its_profile_row_
 def test_bedrock_model_id_deployment_bills_cached_tokens_at_the_served_model_cache_price_its_profile_row_leaves_out(
     monkeypatch: pytest.MonkeyPatch, profile_mode: str | None, route: str, custom_pricing: bool
 ) -> None:
-    from litellm.cost_calculator import completion_cost
+    from litellm.cost.entry import completion_cost
     from litellm.types.utils import ModelResponse, PromptTokensDetailsWrapper, Usage
 
     model: Final = "anthropic.priced-profile-cache-test"
@@ -2167,7 +2165,7 @@ def test_bedrock_model_id_deployment_bills_cached_tokens_at_the_served_model_cac
 def test_bedrock_model_id_deployment_bills_cached_tokens_at_the_cache_price_its_profile_row_declares_alone(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from litellm.cost_calculator import completion_cost
+    from litellm.cost.entry import completion_cost
     from litellm.types.utils import ModelResponse, PromptTokensDetailsWrapper, Usage
 
     model: Final = "anthropic.cache-only-profile-price-test"
@@ -2227,7 +2225,7 @@ def test_bedrock_model_id_deployment_bills_a_long_prompt_at_the_flat_input_price
     registered_price: float | None,
     flat_input_price: float,
 ) -> None:
-    from litellm.cost_calculator import completion_cost
+    from litellm.cost.entry import completion_cost
     from litellm.types.utils import ModelResponse, Usage
 
     model: Final = "anthropic.flat-price-over-threshold-test"
@@ -2276,7 +2274,7 @@ def test_bedrock_model_id_deployment_bills_a_long_prompt_at_the_flat_input_price
 def test_bedrock_deployment_with_its_profile_as_base_model_bills_the_served_model_cache_price_beside_an_arn_deployment(
     monkeypatch: pytest.MonkeyPatch, arn_deployment: str
 ) -> None:
-    from litellm.cost_calculator import completion_cost
+    from litellm.cost.entry import completion_cost
     from litellm.types.utils import ModelResponse, PromptTokensDetailsWrapper, Usage
 
     model: Final = "anthropic.profile-base-model-test"
@@ -2388,6 +2386,52 @@ def test_bedrock_deployment_with_its_profile_as_unpriced_base_model_bills_served
 
     assert isinstance(response, litellm.ModelResponse)
     assert response._hidden_params["response_cost"] == pytest.approx(100 * 0.03 + 3 * 0.04)
+
+
+@respx.mock
+def test_a_custom_rate_at_a_threshold_no_pricing_field_declares_is_billed_and_stays_off_the_wire() -> None:
+    rates: Final = {
+        "input_cost_per_token": 0.01,
+        "output_cost_per_token": 0.02,
+        "input_cost_per_token_above_256k_tokens": 0.03,
+        "output_cost_per_token_above_256k_tokens": 0.04,
+    }
+    upstream: Final = respx.post("https://tiered.example/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "tiered",
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}],
+                "usage": {"prompt_tokens": 300_000, "completion_tokens": 10, "total_tokens": 300_010},
+            },
+        )
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "tiered",
+                "litellm_params": {
+                    "model": "openai/tiered",
+                    "api_key": "sk-test",
+                    "api_base": "https://tiered.example/v1",
+                    **rates,
+                },
+                "model_info": {"id": "undeclared-threshold-deployment"},
+            }
+        ]
+    )
+
+    response: Final = router.completion(model="tiered", messages=[{"role": "user", "content": "hi"}])
+
+    assert isinstance(response, litellm.ModelResponse)
+    assert response._hidden_params["response_cost"] == pytest.approx(300_000 * 0.03 + 10 * 0.04)
+    assert json.loads(upstream.calls.last.request.content) == {
+        "model": "tiered",
+        "messages": [{"role": "user", "content": "hi"}],
+    }
 
 
 @pytest.mark.parametrize("arn_deployment", ("listed first", "listed last", "absent"))
@@ -2556,7 +2600,7 @@ def test_bedrock_deployment_with_its_unpriced_profile_as_base_model_shows_served
 def test_bedrock_unpriced_profile_as_base_model_keeps_the_served_region_price(
     monkeypatch: pytest.MonkeyPatch, arn_deployment: bool
 ) -> None:
-    from litellm.cost_calculator import completion_cost
+    from litellm.cost.entry import completion_cost
     from litellm.types.utils import ModelResponse, Usage
 
     model: Final = "anthropic.govcloud-profile-test"
@@ -2566,7 +2610,12 @@ def test_bedrock_unpriced_profile_as_base_model_keeps_the_served_region_price(
         "model_cost",
         {
             **litellm.model_cost,
-            model: {"litellm_provider": "bedrock", "mode": "chat", "input_cost_per_token": 0.01, "output_cost_per_token": 0.02},
+            model: {
+                "litellm_provider": "bedrock",
+                "mode": "chat",
+                "input_cost_per_token": 0.01,
+                "output_cost_per_token": 0.02,
+            },
             f"bedrock/us-gov-west-1/{model}": {
                 "litellm_provider": "bedrock",
                 "mode": "chat",
@@ -2682,7 +2731,7 @@ def test_bedrock_profile_row_outside_chat_mode_bills_its_declared_prices_with_re
 def test_bedrock_model_id_deployment_bills_a_zero_price_its_profile_row_declares(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from litellm.cost_calculator import completion_cost
+    from litellm.cost.entry import completion_cost
     from litellm.types.utils import ModelResponse, PromptTokensDetailsWrapper, Usage
 
     model: Final = "anthropic.zero-price-profile-row-test"
@@ -5853,3 +5902,40 @@ def test_pricing_provider_fills_unset_rates_from_that_providers_catalog_row() ->
     finally:
         _restore_model_cost_entries(model_cost_entries)
         litellm.get_model_info.cache_clear()
+
+
+def test_a_routers_cached_deployment_price_follows_a_scheduled_switch_of_its_backend_row() -> None:
+    litellm.register_model(
+        {
+            "lit-scheduled-backend": {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "input_cost_per_token": 1.0,
+                "output_cost_per_token": 1.0,
+                "scheduled_pricing": [{"effective_at": "2026-12-01T00:00:00Z", "input_cost_per_token": 2.0}],
+            }
+        }
+    )
+    router = Router(
+        model_list=[
+            {
+                "model_name": "scheduled-group",
+                "litellm_params": {"model": "azure/lit-deployment", "api_key": "k", "api_base": "https://example.com"},
+                "model_info": {"id": "lit-scheduled-id", "base_model": "lit-scheduled-backend"},
+            }
+        ]
+    )
+
+    def shown() -> tuple[object, object]:
+        deployment = router.registry().deployment_model_info("lit-scheduled-id", "azure/lit-deployment", cached=True)
+        group = router.registry().group("scheduled-group")
+        assert deployment is not None and group is not None
+        return deployment["input_cost_per_token"], group.input_cost_per_token
+
+    switch = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    with time_machine.travel(switch - timedelta(hours=1), tick=False):
+        before = shown()
+    with time_machine.travel(switch, tick=False):
+        after = shown()
+
+    assert (before, after) == ((1.0, 1.0), (2.0, 2.0))

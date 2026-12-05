@@ -81,7 +81,7 @@ async fn plain_prompt_gets_an_answer_and_token_usage(
 ) {
     let outcome = drive(agent, version_var, wire, None, text_prompt()).await;
 
-    assert!(outcome.succeeded(), "{outcome:?}");
+    assert!(outcome.is_success(), "{outcome:?}");
     assert!(outcome.text.to_lowercase().contains("pong"), "{outcome:?}");
     assert!(outcome.usage.output_tokens > 0, "{outcome:?}");
 }
@@ -101,7 +101,7 @@ async fn tool_use_is_reported_and_its_result_reaches_the_answer(
 ) {
     let outcome = drive(agent, version_var, wire, None, tool_prompt()).await;
 
-    assert!(outcome.succeeded(), "{outcome:?}");
+    assert!(outcome.is_success(), "{outcome:?}");
     assert!(!outcome.tool_calls.is_empty(), "{outcome:?}");
     assert!(outcome.text.contains("tool-ok"), "{outcome:?}");
 }
@@ -128,6 +128,6 @@ async fn model_the_gateway_rejects_is_reported_as_an_error(
     )
     .await;
 
-    assert!(!outcome.succeeded(), "{outcome:?}");
+    assert!(!outcome.is_success(), "{outcome:?}");
     assert!(!outcome.errors.is_empty(), "{outcome:?}");
 }

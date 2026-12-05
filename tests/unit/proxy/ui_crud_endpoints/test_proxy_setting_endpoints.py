@@ -3636,6 +3636,7 @@ class TestMcpToolSearchSettingsEndpoints:
         monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", object())
         mock_proxy_config["config"]["litellm_settings"]["mcp_tool_search"] = {
             "embedding_model": "text-embedding-3-small",
+            "rerank_model": "rerank-2.5",
             "core_tools": ["treasury-get_rates"],
         }
 
@@ -3644,6 +3645,7 @@ class TestMcpToolSearchSettingsEndpoints:
         assert resp.status_code == 200, resp.text
         assert resp.json()["values"] == {
             "embedding_model": "text-embedding-3-small",
+            "rerank_model": "rerank-2.5",
             "top_k": 5,
             "similarity_threshold": 0.0,
             "core_tools": ["treasury-get_rates"],
@@ -3667,6 +3669,7 @@ class TestMcpToolSearchSettingsEndpoints:
         self._override_auth(LitellmUserRoles.PROXY_ADMIN)
         payload = {
             "embedding_model": "text-embedding-3-small",
+            "rerank_model": "rerank-2.5",
             "top_k": 3,
             "similarity_threshold": 0.25,
             "core_tools": ["treasury-get_rates"],
@@ -3680,6 +3683,84 @@ class TestMcpToolSearchSettingsEndpoints:
         assert mock_proxy_config["save_call_count"]() == 1
         assert litellm.mcp_tool_search == payload
         assert mock_proxy_config["config"]["litellm_settings"]["mcp_tool_search"] == payload
+
+    @pytest.mark.parametrize(
+        ("deployed_model", "rerank_model", "warned"),
+        (
+            ("rerank-2.5", "rerank-2.5", False),
+            ("*", "voyage/rerank-2.5", False),
+            ("*", "voyage/rerank-2.5-typo", False),
+            ("rerank-2.5", "rerank-2.5-typo", True),
+            ("openai/*", "rerank-2.5-typo", True),
+            (None, "rerank-2.5", True),
+        ),
+        ids=("known-model", "wildcard-route", "misspelled-wildcard-route", "unknown-model", "unmatched-wildcard", "no-model-list"),
+    )
+    def test_update_saves_an_unroutable_rerank_model_with_a_warning(
+        self, mock_proxy_config, monkeypatch, deployed_model, rerank_model, warned
+    ):
+        import litellm
+
+        router = (
+            None
+            if deployed_model is None
+            else litellm.Router(
+                model_list=[
+                    {
+                        "model_name": deployed_model,
+                        "litellm_params": {"model": deployed_model if "*" in deployed_model else "voyage/rerank-2.5"},
+                    }
+                ]
+            )
+        )
+        monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
+        monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+        monkeypatch.setattr(litellm, "mcp_tool_search", None)
+        self._override_auth(LitellmUserRoles.PROXY_ADMIN)
+        try:
+            resp = client.patch("/update/mcp_tool_search_settings", json={"rerank_model": rerank_model})
+        finally:
+            app.dependency_overrides.clear()
+
+        assert resp.status_code == 200, resp.text
+        assert mock_proxy_config["config"]["litellm_settings"]["mcp_tool_search"]["rerank_model"] == rerank_model
+        assert ("warning" in resp.json()) is warned
+        if warned:
+            assert rerank_model in resp.json()["warning"]
+
+    @pytest.mark.parametrize(
+        ("mode", "warned"),
+        (("chat", True), ("rerank", False), (None, False)),
+        ids=("chat-model", "rerank-model", "mode-unknown"),
+    )
+    def test_update_warns_when_the_rerank_model_is_not_a_rerank_model(
+        self, mock_proxy_config, monkeypatch, mode, warned
+    ):
+        import litellm
+
+        router = litellm.Router(
+            model_list=[
+                {
+                    "model_name": "my-model",
+                    "litellm_params": {"model": "hosted_vllm/my-model", "api_base": "http://localhost:1"},
+                    **({} if mode is None else {"model_info": {"mode": mode}}),
+                }
+            ]
+        )
+        monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
+        monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+        monkeypatch.setattr(litellm, "mcp_tool_search", None)
+        self._override_auth(LitellmUserRoles.PROXY_ADMIN)
+        try:
+            resp = client.patch("/update/mcp_tool_search_settings", json={"rerank_model": "my-model"})
+        finally:
+            app.dependency_overrides.clear()
+
+        assert resp.status_code == 200, resp.text
+        assert mock_proxy_config["config"]["litellm_settings"]["mcp_tool_search"]["rerank_model"] == "my-model"
+        assert ("warning" in resp.json()) is warned
+        if warned:
+            assert mode in resp.json()["warning"]
 
     def test_update_rejects_out_of_range_top_k(self, mock_proxy_config, monkeypatch):
         monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
@@ -4148,6 +4229,68 @@ class TestEnableChatUISetting:
 
         assert response.status_code == 200
         assert response.json()["values"]["enable_chat_ui"] is False
+
+
+class TestEnableMoyaiUISetting:
+    def test_moyai_ui_is_on_when_nothing_is_stored(self, mock_auth, monkeypatch):
+        TestPtuCostAttributionUISetting._mock_prisma(monkeypatch)
+
+        response = client.get("/get/ui_settings")
+
+        assert response.status_code == 200
+        assert response.json()["values"]["enable_moyai_ui"] is True
+
+    def test_admin_can_turn_moyai_ui_off(self, mock_auth, monkeypatch):
+        TestPtuCostAttributionUISetting._mock_prisma(monkeypatch, stored={"enable_moyai_ui": False})
+
+        response = client.get("/get/ui_settings")
+
+        assert response.status_code == 200
+        assert response.json()["values"]["enable_moyai_ui"] is False
+
+    def test_admin_can_patch_moyai_ui_off(self, mock_auth, monkeypatch):
+        from litellm.proxy._types import UserAPIKeyAuth
+        from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+
+        app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+            user_id="test-user-123",
+            user_role=LitellmUserRoles.PROXY_ADMIN,
+        )
+        monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
+        mock_prisma = TestPtuCostAttributionUISetting._mock_prisma(monkeypatch)
+
+        try:
+            response = client.patch("/update/ui_settings", json={"enable_moyai_ui": False})
+        finally:
+            app.dependency_overrides.clear()
+
+        assert response.status_code == 200
+        upsert_data = mock_prisma.db.litellm_uisettings.upsert.call_args.kwargs["data"]
+        assert json.loads(upsert_data["create"]["ui_settings"])["enable_moyai_ui"] is False
+
+    def test_patch_refuses_moyai_ui_owned_by_config_file(self, mock_auth, monkeypatch):
+        from litellm.proxy import proxy_server
+        from litellm.proxy._types import UserAPIKeyAuth
+        from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+
+        store: Final = proxy_server.proxy_config.settings
+        store.load_yaml({"enable_moyai_ui": False})
+        monkeypatch.setattr(proxy_server.proxy_config, "_settings_stores", {"general_settings": store})
+        app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+            user_id="test-user-123",
+            user_role=LitellmUserRoles.PROXY_ADMIN,
+        )
+        monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
+        mock_prisma: Final = TestPtuCostAttributionUISetting._mock_prisma(monkeypatch)
+
+        try:
+            response: Final = client.patch("/update/ui_settings", json={"enable_moyai_ui": True})
+        finally:
+            app.dependency_overrides.clear()
+
+        assert response.status_code == 400
+        assert response.json()["detail"]["keys"] == ["enable_moyai_ui"]
+        mock_prisma.db.litellm_uisettings.upsert.assert_not_called()
 
 
 class TestApplyUserBudgetToTeamKeysUISetting:

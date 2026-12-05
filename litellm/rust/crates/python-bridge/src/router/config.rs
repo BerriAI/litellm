@@ -13,6 +13,7 @@ use litellm_router_core::{
     mock::MockFailure,
     registry::IndexOverrides,
 };
+use litellm_router_types::RoutingStrategy;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
@@ -106,7 +107,7 @@ pub(crate) enum Error {
 
 impl Error {
     /// Whether router-core cannot serve this config, so Python keeps its own core.
-    pub(crate) fn declined(&self) -> bool {
+    pub(crate) fn is_declined(&self) -> bool {
         match self {
             Self::UnknownKey { .. } | Self::Core(_) => true,
             Self::Shape { document, .. } => {
@@ -124,7 +125,10 @@ fn object(document: Document, value: Value) -> Result<Map<String, Value>, Error>
     }
 }
 
-fn shaped<T: DeserializeOwned>(document: Document, object: Map<String, Value>) -> Result<T, Error> {
+fn parse_document<T: DeserializeOwned>(
+    document: Document,
+    object: Map<String, Value>,
+) -> Result<T, Error> {
     serde_json::from_value(Value::Object(object))
         .map_err(|source| Error::Shape { document, source })
 }
@@ -152,12 +156,12 @@ fn routing_keys(
 
 pub(crate) fn parse_router_config(value: Value) -> Result<RouterConfig, Error> {
     let object = routing_keys(Document::Static, value, STATIC_KEYS)?;
-    shaped(Document::Static, object)
+    parse_document(Document::Static, object)
 }
 
 pub(crate) fn parse_dynamic_config(value: Value) -> Result<RouterDynamicConfig, Error> {
     let object = routing_keys(Document::Dynamic, value, DYNAMIC_KEYS)?;
-    shaped(Document::Dynamic, object)
+    parse_document(Document::Dynamic, object)
 }
 
 /// A call's request as Python spells it.
@@ -176,7 +180,7 @@ struct RequestSpec {
     disable_fallbacks: Option<bool>,
     router_weights: Option<Value>,
     pinned_deployment_id: Option<String>,
-    routing_strategy: Option<String>,
+    routing_strategy: Option<RoutingStrategy>,
     filter_tags: Option<bool>,
     /// `listed` or `healthy`: which pass-through pick the request makes.
     pass_through: Option<String>,
@@ -225,7 +229,7 @@ where
 
 /// Read a request; `model` replaces the request's own when given.
 pub(crate) fn parse_request(value: Value, model: Option<&str>) -> Result<RouterRequest, Error> {
-    let spec: RequestSpec = shaped(Document::Request, object(Document::Request, value)?)?;
+    let spec: RequestSpec = parse_document(Document::Request, object(Document::Request, value)?)?;
     let model = model
         .map(str::to_owned)
         .or(spec.model)
@@ -310,7 +314,7 @@ struct ChangesSpec {
 }
 
 pub(crate) fn parse_changes(value: Value) -> Result<ChangeSet, Error> {
-    let spec: ChangesSpec = shaped(Document::Changes, object(Document::Changes, value)?)?;
+    let spec: ChangesSpec = parse_document(Document::Changes, object(Document::Changes, value)?)?;
     Ok(ChangeSet {
         replace: spec.replace,
         appends: spec.append,
@@ -335,7 +339,7 @@ mod tests {
     #[case::dynamic_key_in_static(json!({"num_retries": 2}), "num_retries")]
     fn an_unread_static_key_declines_naming_the_key(#[case] json: Value, #[case] key: &str) {
         let error = parse_router_config(json).unwrap_err();
-        assert!(error.declined());
+        assert!(error.is_declined());
         assert!(matches!(&error, Error::UnknownKey { key: named, .. } if named == key));
     }
 
@@ -355,7 +359,10 @@ mod tests {
         #[case] json: Value,
         #[case] declined: bool,
     ) {
-        assert_eq!(parse_router_config(json).unwrap_err().declined(), declined);
+        assert_eq!(
+            parse_router_config(json).unwrap_err().is_declined(),
+            declined
+        );
     }
 
     #[rstest]
@@ -400,7 +407,7 @@ mod tests {
     #[case::unknown_field(json!({"model": "gpt", "temperature": 1}))]
     #[case::no_model(json!({"team_id": "t"}))]
     fn a_bad_request_is_a_value_error(#[case] json: Value) {
-        assert!(!parse_request(json, None).unwrap_err().declined());
+        assert!(!parse_request(json, None).unwrap_err().is_declined());
     }
 
     #[rstest]

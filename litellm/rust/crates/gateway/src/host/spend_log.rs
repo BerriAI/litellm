@@ -1,10 +1,11 @@
 //! The gateway's answers to the spend log callback's host calls, the counterpart of the proxy's
 //! `SpendLogHost` (`rust_spend_logger.py`) and the counter step's `_CounterHost`.
 //!
-//! A caller the gateway serves is the master key or a key that names no team, owner, project,
-//! organization, budget or access group, since `host/auth` declines any other. So the key's
-//! identity is already whole and its charge debits no budget window, customer, access group or
-//! committed counter. A lifetime counter's stored spend is read from its row (`Rows`), which a
+//! A caller the gateway serves is the master key, a key that names no team, owner, project,
+//! organization, budget or access group, or a JWT whose user, team and membership hold no budget or
+//! access group, since `host/auth` and `admit` send any other to Python. So the caller's identity
+//! is already whole and its charge debits no budget window, customer, access group or committed
+//! counter. A lifetime counter's stored spend is read from its row (`Rows`), which a
 //! spend reader seeds and floors a counter from too. A counter with no row of its own, as a tag's
 //! is, starts from the spend the auth cache holds. The work Python does after a row is written
 //! or charged, its alerts and the logging payload's cost have no counterpart here yet and are
@@ -15,7 +16,7 @@ use std::sync::Arc;
 use futures_util::future::{BoxFuture, join_all};
 use litellm_callbacks::{HostCall, HostFault, HostReply};
 use litellm_callbacks_budgets::RowSpend;
-use litellm_callbacks_spend_logger::host::{
+use litellm_callbacks_spend_log::host::{
     AccountingContext, AfterCharge, AfterWrite, BatchAccounting, EnrichKeyIdentity,
     FailedTrackingAlert, IncrementSearchFreeTier, LoggedCost,
 };
@@ -33,7 +34,7 @@ use litellm_repositories::{
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use crate::callbacks::hosted::Answers;
+use crate::callbacks::hosted::HostCallHandler;
 
 /// The counter step's host calls, which `litellm-callbacks-budgets` names but does not export.
 const BUDGET_WINDOWS: &str = "budget_windows";
@@ -90,7 +91,7 @@ fn spend(entry: &CachedValue) -> f64 {
         .map_or(0.0, Number::as_f64)
 }
 
-fn parsed<T: DeserializeOwned>(request: Value) -> Result<T, HostFault> {
+fn parse_request<T: DeserializeOwned>(request: Value) -> Result<T, HostFault> {
     serde_json::from_value(request).map_err(|error| HostFault::Malformed(error.to_string()))
 }
 
@@ -121,7 +122,7 @@ impl Rows {
     }
 
     /// The spend `counter`'s row holds, `None` without a row or when the read failed.
-    async fn spend(&self, counter: &SpendCounter) -> Option<f64> {
+    async fn find_spend(&self, counter: &SpendCounter) -> Option<f64> {
         let read = match counter {
             SpendCounter::Key {
                 token,
@@ -174,8 +175,8 @@ impl Rows {
 }
 
 impl RowSpend for Rows {
-    fn stored<'a>(&'a self, counter: &'a SpendCounter) -> BoxFuture<'a, Option<f64>> {
-        Box::pin(self.spend(counter))
+    fn find_spend<'a>(&'a self, counter: &'a SpendCounter) -> BoxFuture<'a, Option<f64>> {
+        Box::pin(self.find_spend(counter))
     }
 }
 
@@ -193,7 +194,7 @@ impl RustSpendLogHost {
 
     /// `_get_source_cache_base_spend`: the spend on the first of `sources` the auth cache holds,
     /// and nothing when it holds none. A read that fails is a miss, as it is to Python's cache.
-    async fn cached(&self, sources: Vec<AuthObject>) -> f64 {
+    async fn get_source_cache_base_spend(&self, sources: Vec<AuthObject>) -> f64 {
         let Some(cache) = &self.cache else {
             return 0.0;
         };
@@ -209,20 +210,20 @@ impl RustSpendLogHost {
         0.0
     }
 
-    async fn stored(&self, counter: StoredCounter) -> Option<f64> {
+    async fn find_stored_spend(&self, counter: StoredCounter) -> Option<f64> {
         let StoredCounter::Entity { counter_key } = counter else {
             return None;
         };
         self.rows
             .as_ref()?
-            .spend(&SpendCounter::parse(&counter_key).ok()?)
+            .find_spend(&SpendCounter::parse(&counter_key).ok()?)
             .await
     }
 
     async fn reply(&self, call: &'static str, request: Value) -> HostReply {
         match call {
             EnrichKeyIdentity::NAME => {
-                let known: KeyIdentity = parsed(request)?;
+                let known: KeyIdentity = parse_request(request)?;
                 Ok(json!({
                     "key_alias": known.key_alias,
                     "user_id": known.user_id,
@@ -233,31 +234,29 @@ impl RustSpendLogHost {
             }
             AccountingContext::NAME => Ok(json!({})),
             BUDGET_WINDOWS => {
-                let asked: Entities = parsed(request)?;
-                Ok(json!(vec![json!([]); asked.entities.len()]))
+                let body: Entities = parse_request(request)?;
+                Ok(json!(vec![json!([]); body.entities.len()]))
             }
             STORED_SPEND => {
-                let asked: StoredSpend = parsed(request)?;
+                let body: StoredSpend = parse_request(request)?;
                 let stored = join_all(
-                    asked
-                        .counters
+                    body.counters
                         .into_iter()
-                        .map(|counter| self.stored(counter)),
+                        .map(|counter| self.find_stored_spend(counter)),
                 );
                 Ok(json!(stored.await))
             }
             CACHED_SPEND => {
-                let asked: Sources = parsed(request)?;
+                let body: Sources = parse_request(request)?;
                 let cached = join_all(
-                    asked
-                        .sources
+                    body.sources
                         .into_iter()
-                        .map(|sources| self.cached(sources)),
+                        .map(|sources| self.get_source_cache_base_spend(sources)),
                 );
                 Ok(json!(cached.await))
             }
             FailedTrackingAlert::NAME => {
-                let alert: Alert = parsed(request)?;
+                let alert: Alert = parse_request(request)?;
                 tracing::error!(
                     failing_model = alert.failing_model,
                     "{}",
@@ -277,8 +276,8 @@ impl RustSpendLogHost {
     }
 }
 
-impl Answers for RustSpendLogHost {
-    fn answer(&self, call: &'static str, request: Value) -> BoxFuture<'_, HostReply> {
+impl HostCallHandler for RustSpendLogHost {
+    fn handle(&self, call: &'static str, request: Value) -> BoxFuture<'_, HostReply> {
         Box::pin(self.reply(call, request))
     }
 }
@@ -287,7 +286,7 @@ impl Answers for RustSpendLogHost {
 mod tests {
     use litellm_callbacks::{ErasedCallback, Field, FieldSet, FieldValues, Hook, HookInput};
     use litellm_callbacks_budgets::Budgets;
-    use litellm_callbacks_spend_logger::{SpendLogCallback, SpendLogParts};
+    use litellm_callbacks_spend_log::{SpendLogCallback, SpendLogParts};
     use litellm_redaction::TokenRedactor;
     use litellm_redis_store::spend_counters::SpendCounters;
     use litellm_repositories::SpendLogWrite;
@@ -535,7 +534,7 @@ mod tests {
         assert_eq!(
             (
                 host.reply(STORED_SPEND, request).await.unwrap(),
-                rows.stored(&member).await,
+                rows.find_spend(&member).await,
             ),
             (
                 json!([1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, null, null, null, null]),

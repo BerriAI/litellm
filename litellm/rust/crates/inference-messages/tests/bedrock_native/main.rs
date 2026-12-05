@@ -404,7 +404,7 @@ async fn deployment_workspace_is_required_and_sent_as_a_header(
         let Err(error) = result else {
             panic!("the call fails");
         };
-        assert!(!error.dispatched(), "{error:?}");
+        assert!(!error.may_have_reached_provider(), "{error:?}");
         assert!(
             error.is_request() || error.is_missing_credential(),
             "{error:?}"

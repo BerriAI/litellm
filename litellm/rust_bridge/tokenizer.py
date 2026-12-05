@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from tokenizers import Tokenizer as PythonHuggingFaceTokenizer
 
     from litellm.litellm_core_utils.tokenizer import Encoding, HuggingFace
-    from litellm.rust_bridge._native import Tokenizer as NativeTokenizer
+    from litellm.rust_bridge._rust import Tokenizer as NativeTokenizer
 
 
 def _as_factory(value: object) -> type[NativeTokenizer] | None:

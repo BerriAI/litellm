@@ -30,6 +30,10 @@ from redis.exceptions import NoPermissionError, ResponseError
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.base_cache import BaseCache
 from litellm.proxy.response_polling.polling_handler import ResponsePollingHandler
+from litellm.responses.litellm_completion_transformation.transformation import (
+    _redacted_history_error,
+    previous_response_not_found,
+)
 
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 
@@ -2145,15 +2149,28 @@ class TestBackgroundStreamingTerminalEvents:
         assert final_call.kwargs["error"] == expected_error
 
     @pytest.mark.asyncio
-    async def test_a_request_refused_before_streaming_polls_failed_with_its_reason(self):
+    @pytest.mark.parametrize(
+        "refusal, reason",
+        [
+            pytest.param(
+                previous_response_not_found(("resp_unknown",), "claude-sonnet-4-6", "anthropic"),
+                "not found.",
+                id="unknown_id",
+            ),
+            pytest.param(
+                _redacted_history_error(("resp_unknown",), "claude-sonnet-4-6", "anthropic"),
+                "cannot be replayed.",
+                id="turns_stored_redacted",
+            ),
+        ],
+    )
+    async def test_a_request_refused_before_streaming_polls_failed_with_its_reason(
+        self, refusal: Exception, reason: str
+    ):
         from litellm.proxy.response_polling.background_streaming import (
             background_streaming_task,
         )
-        from litellm.responses.litellm_completion_transformation.transformation import (
-            previous_response_not_found,
-        )
 
-        refusal: Final = previous_response_not_found(("resp_unknown",), "claude-sonnet-4-6", "anthropic")
         handler: Final = AsyncMock(spec=ResponsePollingHandler)
         kwargs: Final = _make_background_streaming_kwargs("poll_refused", handler)
 
@@ -2166,7 +2183,7 @@ class TestBackgroundStreamingTerminalEvents:
         final_call: Final = handler.update_state.call_args_list[-1]
         assert final_call.kwargs["status"] == "failed"
         assert final_call.kwargs["error"]["code"] == "previous_response_not_found"
-        assert final_call.kwargs["error"]["message"].startswith("Previous response with id 'resp_unknown' not found.")
+        assert final_call.kwargs["error"]["message"].startswith(f"Previous response with id 'resp_unknown' {reason}")
 
     @pytest.mark.asyncio
     async def test_any_other_failure_before_streaming_keeps_its_background_error_shape(self):
