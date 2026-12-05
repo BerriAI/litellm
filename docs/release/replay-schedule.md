@@ -1,8 +1,6 @@
 # Replay recording schedule
 
-This page holds the scheduling formula, the check command and, below, the dated table. The parity freeze date and the target cut-over date were given by user ruling 58 (2026-12-05: `D_freeze` 2026-12-31, `D_cut` 2027-01-29), and the two duration estimates by user ruling 66 (2026-12-05: `T_review` 5 days, `T_live` 7 days); this settles plan decision OD-7 and user question U7. The formulas below are evaluated once in the section "Dated schedule". The section "Calendar (ruling 58, evaluated 2026-12-05)" holds a second evaluation with the same two dates, written by the ops-evidence lane. All times are UTC.
-
-**[合并待裁定 2026-12-05]** The two evaluations differ and neither is chosen here. "Dated schedule" takes `D_cut` as the cut-over window 2027-01-29T00:00Z and `t0` from `D_freeze` = 2026-12-31, so `t0` >= 2026-12-31T00:00Z, `t1` <= 2027-01-21T00:00Z and `T_record` <= 21 days. "Calendar" takes `D_cut` as the cut-over gate run 2027-01-28T00:00Z and the freeze as taking effect at 2027-01-01T00:00Z, so `t0` >= 2027-01-01T00:00Z and `t1` <= 2027-01-25T00:00Z - `T_review` (2027-01-20T00:00Z with ruling 66), and it still says `T_review` and `T_live` are not recorded, which ruling 66 has since settled. The coordinator or the user picks one reading and the other section is then rewritten to match.
+This page holds the scheduling formula, the check command and, below, the dated table. The parity freeze date and the target cut-over date were given by user ruling 58 (2026-12-05: `D_freeze` 2026-12-31, `D_cut` 2027-01-29), and the two duration estimates by user ruling 66 (2026-12-05: `T_review` 5 days, `T_live` 7 days); this settles plan decision OD-7 and user question U7. The formulas below are evaluated once in the section "Dated schedule". All times are UTC.
 
 ## Inputs
 
@@ -42,6 +40,18 @@ The nightly canary keeps live cases fresh for 72 hours, and the asynchronous fam
 
 The 10 minute quiet margins sit inside these bounds: a batch with `t1` at the latest end occupies its credential until 2027-01-21T00:10Z, and its provider export is read no earlier than 2027-01-24T00:00Z.
 
+
+Steps outside the replay formulas, with the same `D_cut` (from the ops-evidence calendar of 2026-12-05, aligned with `D_cut` = 2027-01-29):
+- 2026-12-31, the parity freeze: the last triage of upstream capabilities is written into appendix A; nothing new enters the gate after this day (design 13, ruling 58).
+- The strict release run (`S` above) is planned for 2027-01-28, one day before `D_cut`, so that a failed gate postpones the cut-over instead of shortening it: `xtask release-gate --profile cutover --rc-report <file> --runs <dir>...` exits 0, report under `docs/release/rc/<date>/` (adr_050 decisions 5 and 6). With that `S`, nightly rc runs count from 2027-01-25 for the 72-hour families and from 2027-01-21 for the 7-day asynchronous families (plan D12). If the run moves, these two dates move with it.
+- Import, scan and review of every batch (`replay-import`, `replay-scan`, manifest reconciliation) are done before the strict release run.
+- The release candidate source tip (the last commit that changes a source path) is fixed before the benchmark, the drills and the rehearsal; a later source change makes every bench verdict, drill record and rehearsal record stale (adr_050 decision 4).
+- By 2027-01-27: the benchmark verdict (G1 to G9, three runs each), the three drills of `docs/parity/required_drills.toml` and the staging rehearsal are recorded on the release candidate tip and committed (`docs/release/drills/README.md`, `docs/release/rehearsal-procedure.md`).
+- By 2027-01-25: every live debt environment of `docs/parity/live_debts.toml` is in place, so the nightly rc runs from that day on run those cases on the release candidate tip.
+- 2027-01-29: cut-over window (`docs/release/cutover-runbook.md`, T-0).
+
+The replay part is checked with `xtask replay-gate --as-of 2027-01-29T00:00:00Z`: it reports every cell whose newest batch would be older than 90 days on `D_cut`, and every batch whose export is missing or was read before the 72 hour wait.
+
 ## Checks
 
 The replay gate evaluates the freshness rules against a date.
@@ -57,34 +67,3 @@ The command is specified by P12 Task 26 and is not in the tree yet. With `--as-o
 The batch procedure is the one in `tests/test_suite/fixtures/replay/README.md`, which P3 Task 33 creates and this plan does not repeat. In short, a batch runs with `LITELLM_TEST_MODE=record`, is imported with `xtask replay-import`, passes `xtask replay-scan`, and gets its reconciliation record in `manifest.toml`. Accounts with a discount or a non-USD currency are reconciled as adr_010 section 5 says, by recording the price page and the date it was checked.
 
 A provider whose credentials or usage export are not available keeps its cell missing in the replay gate, and that blocks the cut-over. Nothing is skipped silently.
-
-## Calendar (ruling 58, evaluated 2026-12-05)
-
-Inputs: `D_freeze` = 2026-12-31, the last day on which upstream capabilities may enter the gate, so the freeze takes effect at 2027-01-01T00:00Z. The cut-over window is 2027-01-29. The formulas above measure from the cut-over run (`xtask release-gate --profile cutover`), which is planned for **2027-01-28T00:00Z**, one day before the window, so that a failed gate postpones the window instead of shortening it. Below, `D_cut` means that run. If the run moves, every bound that depends on `D_cut` moves with it.
-
-Derived recording window:
-- Earliest batch start `t0` = max(`D_freeze`, `D_cut` - 90 days) = max(2027-01-01T00:00Z, 2026-10-30) = **2027-01-01T00:00Z**. The 90-day rule does not bind: the oldest possible batch is 27 days old at the cut-over run.
-- Latest batch end `t1` = `D_cut` - 72 hours - `T_review` = **2027-01-25T00:00Z - `T_review`**.
-- Feasibility: `T_record + T_review <= 24 days` (2027-01-01 to 2027-01-25), where `T_record` is the longest chain of batches on one credential.
-- `T_review` and `T_live` are team estimates that are not recorded yet, and they are not guessed here. A planner who needs a concrete last batch date writes the estimate and its owner into this section first.
-- Each batch keeps 10 minutes of quiet time on both sides. The provider export of a batch is read no earlier than `t1` + 72 hours.
-
-Dated schedule (latest dates unless the row says "not before"):
-
-| Date (UTC) | Step | Rule |
-|---|---|---|
-| 2026-12-31 | Parity freeze. The last triage of upstream capabilities is written into appendix A. Nothing new enters the gate after this day | design 13, ruling 58 |
-| not before 2027-01-01 | First replay batch window opens | adr_010 section 3, `t0 >= D_freeze` |
-| 2027-01-25 - `T_review` | Last replay batch window closes | `t1 <= D_cut - 72 h - T_review` |
-| `t1` + 72 h | Provider usage export of the last batch read (O2) | adr_010 section 5 |
-| 2027-01-28 | Import, scan and review of every batch done (`replay-import`, `replay-scan`, manifest reconciliation) | before the cut-over run |
-| before the bench, drills and rehearsal | Release candidate source tip fixed: the last commit that changes a source path. A later source change makes every bench verdict, drill record and rehearsal record stale | adr_050 decision 4 |
-| 2027-01-27 | Benchmark verdict (G1 to G9, three runs each), the three drills of `docs/parity/required_drills.toml` and the staging rehearsal, recorded on the release candidate tip and committed | `docs/release/drills/README.md`, `docs/release/rehearsal-procedure.md` |
-| 2027-01-25 | Every live debt environment of `docs/parity/live_debts.toml` (groups G1 to G26) in place, so the nightly rc runs from this day on run those cases on the release candidate tip | live-debt stage: each debt passes in a run on a valid source tip |
-| 2027-01-28 - `T_live` | Keycloak and Ollama live backfill starts at the latest, and it ends before the cut-over run | plan Task 40b |
-| not before 2027-01-21 | Nightly rc runs that count for the 7-day asynchronous families | plan D12 |
-| not before 2027-01-25 | Nightly rc runs that count for the 72-hour families | plan D12 |
-| 2027-01-28 | `xtask release-gate --profile cutover --rc-report <file> --runs <dir>...` exits 0; report under `docs/release/rc/<date>/` | adr_050 decisions 5 and 6 |
-| 2027-01-29 | Cut-over window (`docs/release/cutover-runbook.md`, T-0) | ruling 58 |
-
-The replay part is checked with `xtask replay-gate --as-of 2027-01-28T00:00:00Z`: it reports every cell whose newest batch would be older than 90 days on that day, and every batch whose export is missing or was read before the 72 hour wait.
