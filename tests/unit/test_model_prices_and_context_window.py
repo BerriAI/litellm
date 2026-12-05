@@ -136,9 +136,11 @@ def test_azure_audio_snapshot_capabilities_match_declared_modalities(model: str,
 
 
 @pytest.mark.parametrize("model", ("gpt-realtime-2.1", "gpt-realtime-2.1-mini"))
-def test_openai_realtime_vision_matches_declared_input_modalities(model: str, local_model_cost_map: None) -> None:
-    info: Final = litellm.get_model_info(model)
-    assert litellm.supports_vision(model) == ("image" in (info.get("supported_modalities") or ()))
+def test_openai_realtime_vision_matches_declared_input_modalities(model: str, prices: CostMap) -> None:
+    entry: Final = prices[model]
+    input_modalities: Final = entry["supported_modalities"]
+    assert isinstance(input_modalities, list)
+    assert entry.get("supports_vision", False) == ("image" in input_modalities)
 
 
 class _CopilotEndpointRow(BaseModel):
@@ -274,9 +276,7 @@ def test_regional_catalog_rows_price_the_requested_service_tier(
         service_tier=service_tier,
         prompt_tokens=1,
         completion_tokens=1,
-    ) == pytest.approx(
-        (row[f"input_cost_per_token_{service_tier}"], row[f"output_cost_per_token_{service_tier}"])
-    )
+    ) == pytest.approx((row[f"input_cost_per_token_{service_tier}"], row[f"output_cost_per_token_{service_tier}"]))
 
 
 @pytest.mark.parametrize("tokens", (0, 1))
