@@ -2497,7 +2497,9 @@ def test_managed_scope_step_up_preserves_read_and_write_without_retry(
             if request.body and json.loads(request.body).get("method") == "tools/call"
         )
         assert len(attempts) == 1 and tool_calls(peer.drain()) == (), "denied operation was retried or executed"
-        second_code, _ = _authorize_through_gateway(active, auth, alias, owner, "scope-client", pkce, "tools.write")
+        second_code, _ = _authorize_through_gateway(
+            active, auth, alias, owner, "scope-client", pkce, "tools.read tools.write"
+        )
         second: Final = _redeem(active, alias, owner, "scope-client", second_code, pkce)
         assert second.status_code == 200, second.text
         with auth.lock:
