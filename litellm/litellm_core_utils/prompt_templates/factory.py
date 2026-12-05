@@ -24,6 +24,13 @@ from litellm.constants import MAX_IMAGE_URL_DOWNLOAD_SIZE_MB, REDACTED_BY_LITELL
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.cloud_storage_security import is_s3_uri
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.prompt_templates.anthropic_mcp_replay import (
+    McpReplayPlan,
+    holds_mcp_blocks,
+    is_mcp_block,
+    mcp_replay_plan,
+    mcp_server_name,
+)
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import (
     anthropic_system_messages,
     find_anthropic_server_tool_result,
@@ -2183,11 +2190,78 @@ def _placed_and_paired(
 _AnthropicToolInvokeItem: TypeAlias = AnthropicMessagesToolUseParam | dict[str, Any]
 
 
+def _mcp_tool_result_ids(content: Iterable[object]) -> frozenset[object]:
+    return frozenset(
+        message_field(block, "tool_use_id") for block in content if message_field(block, "type") == "mcp_tool_result"
+    )
+
+
+def _is_answered_mcp_tool_use(block: object, answered_tool_use_ids: frozenset[object]) -> bool:
+    return message_field(block, "type") == "mcp_tool_use" and message_field(block, "id") in answered_tool_use_ids
+
+
+def _is_mcp_tool_call(tool_call: ChatCompletionAssistantToolCall) -> bool:
+    tool_call_id: Final = tool_call["id"]
+    return tool_call_id is not None and tool_call_id.startswith(ANTHROPIC_MCP_TOOL_USE_ID_PREFIX)
+
+
+def _assistant_tool_calls_with_server_tool_calls(
+    message: ChatCompletionAssistantMessage,
+) -> Sequence[ChatCompletionAssistantToolCall] | None:
+    from litellm.llms.anthropic.common_utils import anthropic_server_tool_call_params
+
+    tool_calls: Final = message.get("tool_calls")
+    mcp_tool_calls: Final = tuple(filter(_is_mcp_tool_call, anthropic_server_tool_call_params(message)))
+    if not mcp_tool_calls:
+        return tool_calls
+    client_tool_call_ids: Final = frozenset(get_attribute_or_key(tool_call, "id") for tool_call in tool_calls or ())
+    return (
+        *(tool_call for tool_call in mcp_tool_calls if tool_call["id"] not in client_tool_call_ids),
+        *(tool_calls or ()),
+    )
+
+
+def _is_or_answers(block: _AnthropicToolInvokeItem, ids: frozenset[str]) -> bool:
+    return message_field(block, "id") in ids or message_field(block, "tool_use_id") in ids
+
+
+def _unpaired_mcp_tool_use_ids(blocks: Sequence[_AnthropicToolInvokeItem]) -> frozenset[object]:
+    result_ids: Final = _mcp_tool_result_ids(blocks)
+    return frozenset(
+        block_id
+        for block in blocks
+        if message_field(block, "type") == "mcp_tool_use" and (block_id := message_field(block, "id")) not in result_ids
+    )
+
+
+def _last_id_among(blocks: Sequence[_AnthropicToolInvokeItem], ids: frozenset[object]) -> object:
+    return next(block_id for block in reversed(blocks) if (block_id := message_field(block, "id")) in ids)
+
+
+def _mcp_replayed_tool_invokes(
+    tool_invokes: Sequence[_AnthropicToolInvokeItem],
+    mcp_replay: McpReplayPlan,
+    message_index: int,
+    *,
+    is_final_message: bool,
+) -> tuple[_AnthropicToolInvokeItem, ...]:
+    dropped_ids: Final = mcp_replay.dropped_ids_at(message_index)
+    kept: Final = tuple(block for block in tool_invokes if not _is_or_answers(block, dropped_ids))
+    if any(message_field(block, "type") == "tool_use" for block in kept):
+        return kept
+    unpaired_ids: Final = _unpaired_mcp_tool_use_ids(kept) - mcp_replay.answered_later_ids
+    resumed_ids: Final[frozenset[object]] = (
+        frozenset((_last_id_among(kept, unpaired_ids),)) if is_final_message and unpaired_ids else frozenset()
+    )
+    return tuple(block for block in kept if message_field(block, "id") not in unpaired_ids - resumed_ids)
+
+
 def convert_to_anthropic_tool_invoke(
-    tool_calls: list[ChatCompletionAssistantToolCall],
+    tool_calls: Sequence[ChatCompletionAssistantToolCall],
     web_search_results: Sequence[object] | None = None,
     tool_results: Sequence[object] | None = None,
     answered_tool_ids: Container[str] = frozenset(),
+    keep_unpaired_mcp_uses: bool = False,
     rename_tool_use_id: Callable[[str], str] = _sanitize_anthropic_tool_use_id,
 ) -> list[_AnthropicToolInvokeItem]:
     """
@@ -2254,7 +2328,22 @@ def convert_to_anthropic_tool_invoke(
             if tool_id in answered_tool_ids
             else find_anthropic_server_tool_result(tool_id, web_search_results, tool_results)
         )
-        if server_tool_result is not None:
+        if tool_id.startswith(ANTHROPIC_MCP_TOOL_USE_ID_PREFIX) and tool_id not in answered_tool_ids:
+            mcp_server_name_of_tool = mcp_server_name(tool)
+            if mcp_server_name_of_tool is None or (server_tool_result is None and not keep_unpaired_mcp_uses):
+                continue
+            anthropic_tool_invoke.append(
+                {
+                    "type": "mcp_tool_use",
+                    "id": tool_id,
+                    "name": tool_name,
+                    "server_name": mcp_server_name_of_tool,
+                    "input": tool_input,
+                }
+            )
+            if server_tool_result is not None:
+                anthropic_tool_invoke.append(server_tool_result)
+        elif server_tool_result is not None:
             anthropic_tool_invoke.append(
                 {
                     "type": "server_tool_use",
@@ -2859,11 +2948,23 @@ def _empty_user_turn_placeholder(span: Sequence[AllMessageValues]) -> AnthropicM
     return None if empty_user_message is None else _empty_text_placeholder(empty_user_message)
 
 
+MCP_HISTORY_DROP_WARNING: Final = (
+    "Leaving the Claude MCP calls and results in the message history out of the request for model=%s on %s, "
+    "because this route cannot send them to the model."
+)
+
+
+def _holds_mcp_history(messages: Sequence[object], mcp_replay: McpReplayPlan) -> bool:
+    return bool(mcp_replay.dropped_ids_by_message) or holds_mcp_blocks(messages)
+
+
 def anthropic_messages_pt(
     messages: list[AllMessageValues],
     model: str,
     llm_provider: str,
     rewrites_tool_use_ids: bool = True,
+    *,
+    replays_mcp_calls: bool = True,
 ) -> _AnthropicMessageList:
     """
     format messages for anthropic
@@ -2890,6 +2991,9 @@ def anthropic_messages_pt(
     # (Cases A/B/D in `sanitize_messages_for_tool_calling`) remains gated on
     # `modify_params` because it actually mutates conversation structure.
     messages = [_sanitize_empty_text_content(m) for m in messages]
+    mcp_replay: Final = mcp_replay_plan(messages, replays_mcp_calls=replays_mcp_calls)
+    if not replays_mcp_calls and _holds_mcp_history(messages, mcp_replay):
+        verbose_logger.warning(MCP_HISTORY_DROP_WARNING, model, llm_provider)
     replaced_server_tool_answers: Final = server_tool_answers_replaced_by_their_result(messages)
     client_answered_tool_ids: Final = _tool_call_ids_in_tool_messages(messages) - replaced_server_tool_answers
     rename_tool_use_id: Final = _sanitize_anthropic_tool_use_id if rewrites_tool_use_ids else _callers_tool_use_id
@@ -3051,6 +3155,11 @@ def anthropic_messages_pt(
                 if _compaction_blocks and isinstance(_compaction_blocks, list):
                     # Add compaction blocks at the beginning of assistant content : https://platform.claude.com/docs/en/build-with-claude/compaction
                     assistant_content.extend(_compaction_blocks)
+            assistant_content.extend(
+                cast(  # cast-ok: an mcp_tool_result block Claude returned goes back exactly as it arrived
+                    tuple[AnthropicMessagesAssistantMessageValues, ...], mcp_replay.lone_results_at(msg_i)
+                )
+            )
 
             _raw_thinking_blocks = assistant_content_block.get("thinking_blocks", None)
             thinking_blocks = (
@@ -3061,12 +3170,16 @@ def anthropic_messages_pt(
             # If so, we need to interleave thinking blocks with tool call groups
             # to preserve the original content block ordering.
             # Fixes: https://github.com/BerriAI/litellm/issues/23047
-            assistant_tool_calls = assistant_content_block.get("tool_calls")
+            assistant_tool_calls = _assistant_tool_calls_with_server_tool_calls(assistant_content_block)
             _has_server_tool_calls = False
             if assistant_tool_calls is not None:
                 for _tc in assistant_tool_calls:
                     _tc_id = _tc.get("id") if isinstance(_tc, dict) else getattr(_tc, "id", None)
-                    if _tc_id and isinstance(_tc_id, str) and _tc_id.startswith("srvtoolu_"):
+                    if (
+                        _tc_id
+                        and isinstance(_tc_id, str)
+                        and _tc_id.startswith(("srvtoolu_", ANTHROPIC_MCP_TOOL_USE_ID_PREFIX))
+                    ):
                         _has_server_tool_calls = True
                         break
 
@@ -3089,12 +3202,18 @@ def anthropic_messages_pt(
                     _provider_specific_fields_tc = cast(dict[str, Any], _provider_specific_fields_raw_tc)
                 _web_search_results_tc = _provider_specific_fields_tc.get("web_search_results")
                 _tool_results_tc = _provider_specific_fields_tc.get("tool_results")
-                tool_invoke_results = convert_to_anthropic_tool_invoke(
-                    assistant_tool_calls,
-                    web_search_results=_web_search_results_tc,
-                    tool_results=_tool_results_tc,
-                    answered_tool_ids=client_answered_tool_ids,
-                    rename_tool_use_id=rename_tool_use_id,
+                tool_invoke_results = _mcp_replayed_tool_invokes(
+                    convert_to_anthropic_tool_invoke(
+                        assistant_tool_calls,
+                        web_search_results=_web_search_results_tc,
+                        tool_results=_tool_results_tc,
+                        answered_tool_ids=client_answered_tool_ids,
+                        keep_unpaired_mcp_uses=True,
+                        rename_tool_use_id=rename_tool_use_id,
+                    ),
+                    mcp_replay,
+                    msg_i,
+                    is_final_message=msg_i == len(messages) - 1,
                 )
 
                 # Group tool invoke results into (server_tool_use, result) pairs
@@ -3104,7 +3223,7 @@ def anthropic_messages_pt(
                 _current_group: list[_AnthropicToolInvokeItem] = []
                 for item in tool_invoke_results:
                     item_type = item.get("type", "") if isinstance(item, dict) else getattr(item, "type", "")
-                    if item_type == "server_tool_use":
+                    if item_type in ("server_tool_use", "mcp_tool_use"):
                         if _current_group:
                             server_tool_groups.append(_current_group)
                         _current_group = [item]
@@ -3214,6 +3333,7 @@ def anthropic_messages_pt(
                 ):  # IMPORTANT: ADD THIS FIRST, ELSE ANTHROPIC WILL RAISE AN ERROR
                     assistant_content.extend(thinking_blocks)
                 if _content_is_list and _content_list is not None:
+                    _answered_mcp_tool_use_ids = _mcp_tool_result_ids(_content_list)
                     for m in _content_list:
                         if not isinstance(m, dict):
                             continue
@@ -3237,7 +3357,11 @@ def anthropic_messages_pt(
                             assistant_content.append(cast(AnthropicMessagesTextParam, _cached_message))
                         # handle server_tool_use blocks (tool search, web search, etc.)
                         # Pass through as-is since these are Anthropic-native content types
-                        elif m.get("type", "") == "server_tool_use" or m.get("type", "").endswith("_tool_result"):
+                        elif (
+                            m.get("type", "") == "server_tool_use"
+                            or m.get("type", "").endswith("_tool_result")
+                            or _is_answered_mcp_tool_use(m, _answered_mcp_tool_use_ids)
+                        ) and (replays_mcp_calls or not is_mcp_block(m)):
                             assistant_content.append(m)
                 elif (
                     "content" in assistant_content_block
@@ -3269,12 +3393,18 @@ def anthropic_messages_pt(
                     _provider_specific_fields = cast(dict[str, Any], _provider_specific_fields_raw)
                 _web_search_results = _provider_specific_fields.get("web_search_results")
                 _tool_results = _provider_specific_fields.get("tool_results")
-                tool_invoke_results = convert_to_anthropic_tool_invoke(
-                    assistant_tool_calls,
-                    web_search_results=_web_search_results,
-                    tool_results=_tool_results,
-                    answered_tool_ids=client_answered_tool_ids,
-                    rename_tool_use_id=rename_tool_use_id,
+                tool_invoke_results = _mcp_replayed_tool_invokes(
+                    convert_to_anthropic_tool_invoke(
+                        assistant_tool_calls,
+                        web_search_results=_web_search_results,
+                        tool_results=_tool_results,
+                        answered_tool_ids=client_answered_tool_ids,
+                        keep_unpaired_mcp_uses=True,
+                        rename_tool_use_id=rename_tool_use_id,
+                    ),
+                    mcp_replay,
+                    msg_i,
+                    is_final_message=msg_i == len(messages) - 1,
                 )
 
                 # Prevent "tool_use ids must be unique" errors by filtering duplicates

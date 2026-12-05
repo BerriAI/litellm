@@ -10,7 +10,7 @@
 import asyncio
 import copy
 import inspect
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Final
 
@@ -21,9 +21,11 @@ from litellm.constants import REDACTED_BY_LITELLM
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.classifier_logging import without_classifier_audit
 from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
     get_metadata_variable_name_from_kwargs,
 )
 from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY
+from litellm.llms.base_llm.guardrail_translation.utils import stream_item_field
 from litellm.llms.vertex_ai.common_utils import (
     redact_vertex_ai_metadata_from_litellm_params,
     redact_vertex_ai_metadata_from_logged_object,
@@ -195,7 +197,53 @@ def _redacted_provider_specific_fields(fields: Mapping[str, object]) -> Mapping[
         **fields,
         **({"reasoning_content": REDACTED_BY_LITELLM} if fields.get("reasoning_content") is not None else {}),
         **{key: None for key in ("thinking_blocks", "reasoningContentBlocks", "citations") if key in fields},
+        **({"tool_results": _without_mcp_tool_results(fields["tool_results"])} if "tool_results" in fields else {}),
+        **(
+            {"server_tool_calls": _redacted_tool_call_dicts(fields["server_tool_calls"])}
+            if "server_tool_calls" in fields
+            else {}
+        ),
     }
+
+
+def _is_mcp_tool_result(result: object) -> bool:
+    return (mapping := _as_mapping(result)) is not None and mapping.get("type") == "mcp_tool_result"
+
+
+def _without_mcp_tool_results(results: object) -> object:
+    if (result_list := as_object_list(results)) is None:
+        return results
+    return [result for result in result_list if not _is_mcp_tool_result(result)] or None
+
+
+def _redacted_tool_call_dict(call: object) -> object:
+    if (mapping := _as_mapping(call)) is None or (function := _as_mapping(mapping.get("function"))) is None:
+        return call
+    return {**mapping, "function": {**function, "arguments": REDACTED_BY_LITELLM}}
+
+
+def _redacted_tool_call_dicts(calls: object) -> object:
+    if (call_list := as_object_list(calls)) is None:
+        return calls
+    return [_redacted_tool_call_dict(call) for call in call_list]
+
+
+_MCP_CALL_CONTENT_FIELDS: Final = ("arguments", "output", "error")
+
+
+def _present_mcp_call_content_fields(output_item: object) -> tuple[str, ...]:
+    if stream_item_field(output_item, "type") != "mcp_call":
+        return ()
+    return tuple(field for field in _MCP_CALL_CONTENT_FIELDS if stream_item_field(output_item, field) is not None)
+
+
+def _redact_mcp_call_content(output_items: Iterable[object], redacted_str: str) -> None:
+    for output_item in output_items:
+        for field in _present_mcp_call_content_fields(output_item):
+            if isinstance(output_item, dict):
+                output_item[field] = redacted_str
+            else:
+                setattr(output_item, field, redacted_str)
 
 
 def _redact_responses_api_output(output_items):
@@ -222,6 +270,7 @@ def _redact_responses_api_output(output_items):
             output_item.arguments = REDACTED_BY_LITELLM
         if hasattr(output_item, "type") and output_item.type == "custom_tool_call" and hasattr(output_item, "input"):
             output_item.input = REDACTED_BY_LITELLM
+    _redact_mcp_call_content(output_items, REDACTED_BY_LITELLM)
 
 
 def _redact_responses_api_output_dict(output_items, redacted_str: str):
@@ -249,6 +298,7 @@ def _redact_responses_api_output_dict(output_items, redacted_str: str):
             output_item["arguments"] = redacted_str
         if output_item.get("type") == "custom_tool_call" and "input" in output_item:
             output_item["input"] = redacted_str
+    _redact_mcp_call_content(output_items, redacted_str)
 
 
 _REDACTED_REQUEST_FIELDS: Final = ("query_image", *RETRIEVAL_QUERY_PARAMS)

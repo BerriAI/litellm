@@ -163,6 +163,63 @@ def test_streaming_redaction_redacts_delta_provider_fields_without_touching_the_
     assert fields == _provider_fields()
 
 
+@pytest.mark.parametrize("shape", ["object", "dict"])
+def test_redaction_hides_claude_mcp_call_inputs_and_results_but_keeps_the_calls_and_other_tool_results(
+    shape: str,
+) -> None:
+    code_execution_result: Final = {
+        "type": "bash_code_execution_tool_result",
+        "tool_use_id": "srvtoolu_01Bash",
+        "content": {"type": "bash_code_execution_result", "stdout": "4\n", "stderr": "", "return_code": 0, "content": []},
+    }
+    response: Final = ModelResponse(
+        model="claude-opus-5-5",
+        choices=[
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": "Done.",
+                    "provider_specific_fields": {
+                        "server_tool_calls": [
+                            {
+                                "id": "mcptoolu_01Wiki",
+                                "type": "function",
+                                "function": {
+                                    "name": "read_wiki_structure",
+                                    "arguments": json.dumps({"repoName": SECRET}),
+                                    "provider_specific_fields": {"server_name": "deepwiki"},
+                                },
+                            }
+                        ],
+                        "tool_results": [
+                            {
+                                "type": "mcp_tool_result",
+                                "tool_use_id": "mcptoolu_01Wiki",
+                                "is_error": False,
+                                "content": [{"type": "text", "text": SECRET}],
+                            },
+                            code_execution_result,
+                        ],
+                    },
+                }
+            }
+        ],
+    )
+    result: Final = response if shape == "object" else response.model_dump()
+
+    redacted: Final = perform_redaction({}, result)
+
+    message: Final = (
+        redacted.choices[0].message if shape == "object" else SimpleNamespace(**redacted["choices"][0]["message"])
+    )
+    fields: Final = message.provider_specific_fields
+    assert SECRET not in str(redacted), redacted
+    assert [(call["id"], call["function"]["name"]) for call in fields["server_tool_calls"]] == [
+        ("mcptoolu_01Wiki", "read_wiki_structure")
+    ]
+    assert fields["tool_results"] == [code_execution_result]
+
+
 @pytest.fixture(autouse=True)
 def _reset_global_redaction():
     """Ensure the global setting is off for every test."""
@@ -657,6 +714,36 @@ class TestPerformRedaction:
         assert redacted["output"][0]["name"] == "grep"
         assert redacted["output"][1]["input"] == "not-a-custom-input"
 
+    def test_redacts_responses_api_mcp_call_content_dict(self):
+        result = {
+            "output": [
+                {
+                    "type": "mcp_call",
+                    "id": "mcp_mcptoolu_01Wiki",
+                    "name": "ask_question",
+                    "server_label": "deepwiki",
+                    "arguments": '{"question": "secret-question"}',
+                    "output": "secret-answer",
+                    "error": "secret-error",
+                }
+            ]
+        }
+
+        redacted = perform_redaction({}, result)
+
+        assert {field: redacted["output"][0][field] for field in ("arguments", "output", "error")} == dict.fromkeys(
+            ("arguments", "output", "error"), "redacted-by-litellm"
+        )
+        assert (redacted["output"][0]["name"], redacted["output"][0]["server_label"]) == ("ask_question", "deepwiki")
+
+    def test_keeps_an_mcp_call_without_output_or_error_unset_dict(self):
+        result = {"output": [{"type": "mcp_call", "name": "ask_question", "arguments": "{}", "output": None}]}
+
+        redacted = perform_redaction({}, result)
+
+        assert redacted["output"][0]["output"] is None
+        assert "error" not in redacted["output"][0]
+
     def test_redacts_responses_api_refusal_parts_dict(self):
         result = {
             "output": [
@@ -754,6 +841,25 @@ class TestPerformRedaction:
 
         assert output_item.input == "redacted-by-litellm"
         assert output_item.name == "grep"
+
+    def test_redacts_responses_api_mcp_call_content_object(self):
+        output_item = SimpleNamespace(
+            type="mcp_call",
+            name="ask_question",
+            server_label="deepwiki",
+            arguments='{"question": "secret-question"}',
+            output="secret-answer",
+            error=None,
+        )
+
+        _redact_responses_api_output([output_item])
+
+        assert (output_item.arguments, output_item.output, output_item.error) == (
+            "redacted-by-litellm",
+            "redacted-by-litellm",
+            None,
+        )
+        assert output_item.name == "ask_question"
 
     def test_redacts_responses_api_refusal_parts_object(self):
         refusal = SimpleNamespace(type="refusal", refusal="I cannot share the secret")

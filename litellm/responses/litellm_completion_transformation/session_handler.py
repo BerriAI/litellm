@@ -46,6 +46,20 @@ COLD_STORAGE_HANDLER: Final = ColdStorageHandler()
 ########################################################
 
 
+def _has_redacted_arguments(server_tool_call: object) -> bool:
+    function: Final = as_str_mapping((as_str_mapping(server_tool_call) or {}).get("function"))
+    return function is not None and function.get("arguments") == REDACTED_BY_LITELLM
+
+
+def _without_redacted_server_tool_calls(message: Message) -> Message:
+    fields: Final = message.provider_specific_fields or {}
+    calls: Final = as_object_list(fields.get("server_tool_calls"))
+    if calls is None or not any(_has_redacted_arguments(call) for call in calls):
+        return message
+    kept: Final = [call for call in calls if not _has_redacted_arguments(call)]
+    return message.model_copy(update={"provider_specific_fields": {**fields, "server_tool_calls": kept}})
+
+
 def _normalize_redacted_tool_call_arguments(message: Message) -> None:
     """Redaction stores the bare sentinel (invalid JSON) in tool-call arguments;
     normalize replayed history to "{}" so provider converters can parse it."""
@@ -226,6 +240,7 @@ class ResponsesSessionHandler:
     async def get_chat_completion_message_history_for_previous_response_id(
         previous_response_id: str,
         item_cache_control: bool = False,
+        replay_mcp_calls: bool = False,
         client_response_ids: tuple[str, ...] = (),
     ) -> ChatCompletionSession:
         """
@@ -274,6 +289,7 @@ class ResponsesSessionHandler:
                     proxy_server_request_dict=proxy_server_request_dict,
                     chat_completion_message_history=chat_completion_message_history,
                     item_cache_control=item_cache_control,
+                    replay_mcp_calls=replay_mcp_calls,
                 )
             )
 
@@ -310,6 +326,7 @@ class ResponsesSessionHandler:
             | Message
         ],
         item_cache_control: bool = False,
+        replay_mcp_calls: bool = False,
     ):
         """
         Extend the chat completion message history with the spend log payload
@@ -349,6 +366,7 @@ class ResponsesSessionHandler:
                     replay_reasoning=True,
                     item_cache_control=item_cache_control,
                     replay_tool_search=True,
+                    replay_mcp_calls=replay_mcp_calls,
                 )
             )
 
@@ -381,7 +399,7 @@ class ResponsesSessionHandler:
             for choice in model_response.choices:
                 if hasattr(choice, "message"):
                     _normalize_redacted_tool_call_arguments(choice.message)
-                    chat_completion_message_history.append(choice.message)
+                    chat_completion_message_history.append(_without_redacted_server_tool_calls(choice.message))
         return chat_completion_message_history
 
     @staticmethod

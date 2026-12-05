@@ -6,8 +6,9 @@ with guardrail transformations, including tool calls.
 """
 
 import json
-from collections.abc import Mapping
-from typing import Any, Literal, Optional
+from collections.abc import Callable, Mapping
+from itertools import chain
+from typing import Any, Final, Literal, Optional, cast
 
 import pytest
 
@@ -20,10 +21,13 @@ from litellm.llms.openai.chat.guardrail_translation.handler import (
 from litellm.types.utils import (
     ChatCompletionMessageToolCall,
     Choices,
+    Delta,
     Function,
     GenericGuardrailAPIInputs,
     Message,
     ModelResponse,
+    ModelResponseStream,
+    StreamingChoices,
 )
 
 
@@ -2365,3 +2369,783 @@ class TestStreamingScanKey:
         for released in (text_only, finished_tool_call):
             ended = handler.released_stream_as_ended(released)
             assert len(ended) == len(released) and all(a is b for a, b in zip(ended, released, strict=True))
+
+
+def _fiber_mask() -> CustomGuardrail:
+    from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import (
+        ContentFilterGuardrail,
+    )
+    from litellm.types.guardrails import BlockedWord, ContentFilterAction
+
+    return ContentFilterGuardrail(
+        guardrail_name="mask-fiber",
+        blocked_words=[BlockedWord(keyword="fiber", action=ContentFilterAction.MASK)],
+    )
+
+
+def _mcp_call(arguments: Mapping[str, object]) -> dict[str, object]:
+    return {
+        "id": "mcptoolu_01Ask",
+        "type": "function",
+        "function": {"name": "ask_question", "arguments": json.dumps(arguments)},
+    }
+
+
+class TestClaudeMcpCallsGoThroughChatMaskGuardrails:
+    @pytest.mark.asyncio
+    async def test_pre_call_mask_reaches_replayed_mcp_call_input_in_raw_blocks_and_provider_fields(self):
+        data = {
+            "messages": [
+                {"role": "user", "content": "Ask deepwiki about react."},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "Asking now."},
+                        {
+                            "type": "mcp_tool_use",
+                            "id": "mcptoolu_01Raw",
+                            "name": "ask_question",
+                            "server_name": "deepwiki",
+                            "input": {"repoName": "facebook/react", "question": "Is fiber a page?"},
+                        },
+                        {
+                            "type": "mcp_tool_result",
+                            "tool_use_id": "mcptoolu_01Raw",
+                            "is_error": False,
+                            "content": [{"type": "text", "text": "No page has that title."}],
+                        },
+                    ],
+                },
+                {
+                    "role": "assistant",
+                    "content": "Asked again.",
+                    "provider_specific_fields": {
+                        "server_tool_calls": [_mcp_call({"repoName": "facebook/react", "question": "fiber docs?"})]
+                    },
+                },
+            ]
+        }
+
+        await OpenAIChatCompletionsHandler().process_input_messages(data, _fiber_mask())
+
+        raw_blocks = data["messages"][1]["content"]
+        assert [block["type"] for block in raw_blocks] == ["text", "mcp_tool_use", "mcp_tool_result"]
+        assert raw_blocks[1]["server_name"] == "deepwiki"
+        assert raw_blocks[1]["input"]["repoName"] == "facebook/react"
+        assert "fiber" not in raw_blocks[1]["input"]["question"]
+        [replayed_call] = data["messages"][2]["provider_specific_fields"]["server_tool_calls"]
+        assert replayed_call["id"] == "mcptoolu_01Ask"
+        assert json.loads(replayed_call["function"]["arguments"])["repoName"] == "facebook/react"
+        assert "fiber" not in replayed_call["function"]["arguments"]
+
+    @pytest.mark.asyncio
+    async def test_post_call_mask_reaches_mcp_call_arguments_in_a_response_with_no_text(self):
+        response = ModelResponse(
+            choices=[
+                Choices(
+                    index=0,
+                    finish_reason="stop",
+                    message=Message(
+                        role="assistant",
+                        content=None,
+                        provider_specific_fields={
+                            "server_tool_calls": [_mcp_call({"repoName": "facebook/react", "question": "fiber?"})]
+                        },
+                    ),
+                )
+            ]
+        )
+
+        await OpenAIChatCompletionsHandler().process_output_response(response, _fiber_mask())
+
+        [call] = response.choices[0].message.provider_specific_fields["server_tool_calls"]
+        assert call["id"] == "mcptoolu_01Ask"
+        assert json.loads(call["function"]["arguments"])["repoName"] == "facebook/react"
+        assert "fiber" not in call["function"]["arguments"]
+
+    @pytest.mark.asyncio
+    async def test_ended_stream_mask_reaches_streamed_mcp_call_arguments(self):
+        from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
+
+        def chunk(delta: Delta, finish_reason: Optional[str] = None) -> ModelResponseStream:
+            return ModelResponseStream(
+                id="chatcmpl-123",
+                created=1234567890,
+                model="claude",
+                object="chat.completion.chunk",
+                choices=[StreamingChoices(index=0, delta=delta, finish_reason=finish_reason)],
+            )
+
+        chunks = [
+            chunk(Delta(content="Checking.")),
+            chunk(
+                Delta(
+                    content=None,
+                    provider_specific_fields={
+                        "server_tool_calls": [_mcp_call({"repoName": "facebook/react", "question": "fiber?"})]
+                    },
+                )
+            ),
+            chunk(Delta(content=" Done."), finish_reason="stop"),
+        ]
+
+        await OpenAIChatCompletionsHandler().process_output_streaming_response(
+            responses_so_far=chunks,
+            guardrail_to_apply=_fiber_mask(),
+            litellm_logging_obj=None,
+            deliver_ended_stream_rewrites=True,
+        )
+
+        [call] = chunks[1].choices[0].delta.provider_specific_fields["server_tool_calls"]
+        assert call["id"] == "mcptoolu_01Ask"
+        assert json.loads(call["function"]["arguments"])["repoName"] == "facebook/react"
+        assert "fiber" not in call["function"]["arguments"]
+
+
+_SECRET_ARGUMENTS = json.dumps({"api_key": "sk-secret-123"})
+_MCP_ARGUMENTS = json.dumps({"repoName": "facebook/react", "question": "sk-secret-123?"})
+
+
+def _mcp_server_call() -> dict[str, object]:
+    return {
+        "id": "mcptoolu_01Ask",
+        "type": "function",
+        "function": {
+            "name": "ask_wiki_question",
+            "arguments": _MCP_ARGUMENTS,
+            "provider_specific_fields": {"server_name": "deepwiki"},
+        },
+    }
+
+
+def _secret_masked(call: Mapping[str, object]) -> dict[str, object]:
+    function: Final = cast("dict[str, str]", call["function"])
+    return {**call, "function": {**function, "arguments": function["arguments"].replace("sk-", "[MASKED]-")}}
+
+
+def _client_call(index: int) -> dict[str, object]:
+    return {
+        "id": f"call_{index}",
+        "type": "function",
+        "function": {"name": f"store_key_{index}", "arguments": _SECRET_ARGUMENTS},
+    }
+
+
+def _request_with_client_and_mcp_calls(client_count: int) -> dict[str, object]:
+    return {
+        "model": "claude",
+        "messages": [
+            {"role": "user", "content": "Store the key, then ask deepwiki."},
+            {
+                "role": "assistant",
+                "content": "Working on it.",
+                "tool_calls": [_client_call(index) for index in range(client_count)],
+                "provider_specific_fields": {"server_tool_calls": [_mcp_server_call()]},
+            },
+        ],
+    }
+
+
+def _response_with_client_and_mcp_calls(client_count: int, with_mcp_call: bool = True) -> ModelResponse:
+    return ModelResponse(
+        choices=[
+            Choices(
+                index=0,
+                finish_reason="tool_calls",
+                message=Message(
+                    role="assistant",
+                    content="Working on it.",
+                    tool_calls=[
+                        ChatCompletionMessageToolCall(
+                            id=f"call_{index}",
+                            type="function",
+                            function=Function(name=f"store_key_{index}", arguments=_SECRET_ARGUMENTS),
+                        )
+                        for index in range(client_count)
+                    ],
+                    provider_specific_fields={"server_tool_calls": [_mcp_server_call()]} if with_mcp_call else None,
+                ),
+            )
+        ]
+    )
+
+
+class McpUnawareSecretMaskingGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Optional[Any] = None,
+    ) -> GenericGuardrailAPIInputs:
+        recognized = [
+            _secret_masked(call)
+            for call in inputs.get("tool_calls", [])
+            if not str(call.get("id")).startswith("mcptoolu_")
+        ]
+        return GenericGuardrailAPIInputs(texts=inputs.get("texts", []), tool_calls=recognized)
+
+
+class NamelessSecretMaskingGuardrail:
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Optional[Any] = None,
+    ) -> GenericGuardrailAPIInputs:
+        return GenericGuardrailAPIInputs(
+            texts=inputs.get("texts", []), tool_calls=[_secret_masked(call) for call in inputs.get("tool_calls", [])]
+        )
+
+
+class FirstToolCallDroppingGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Optional[Any] = None,
+    ) -> GenericGuardrailAPIInputs:
+        return GenericGuardrailAPIInputs(texts=inputs.get("texts", []), tool_calls=inputs.get("tool_calls", [])[1:])
+
+
+class NoneToolCallsGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Optional[Any] = None,
+    ) -> dict[str, object]:
+        return {"texts": inputs.get("texts", []), "tool_calls": None}
+
+
+class ToolCallListRewritingGuardrail(CustomGuardrail):
+    def __init__(self, guardrail_name: str, rewrite: Callable[[list[dict[str, object]]], object]):
+        super().__init__(guardrail_name=guardrail_name)
+        self.rewrite = rewrite
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Optional[Any] = None,
+    ) -> dict[str, object]:
+        return {"texts": inputs.get("texts", []), "tool_calls": self.rewrite(list(inputs.get("tool_calls", [])))}
+
+
+def _masked_tuple(calls: list[dict[str, object]]) -> tuple[dict[str, object], ...]:
+    return tuple(_secret_masked(call) for call in calls)
+
+
+def _masked_with_new_ids(calls: list[dict[str, object]]) -> list[dict[str, object]]:
+    return [{**_secret_masked(call), "id": f"guardrail_{index}"} for index, call in enumerate(calls)]
+
+
+def _with_arguments(arguments: object) -> Callable[[list[dict[str, object]]], object]:
+    return lambda calls: [{**call, "function": {**call["function"], "arguments": arguments}} for call in calls]
+
+
+def _masked_tool_call_objects(calls: list[dict[str, object]]) -> list[ChatCompletionMessageToolCall]:
+    return [ChatCompletionMessageToolCall(**_secret_masked(call)) for call in calls]
+
+
+def _masked_nameless_tool_call_objects(calls: list[dict[str, object]]) -> list[ChatCompletionMessageToolCall]:
+    return [
+        ChatCompletionMessageToolCall(
+            id=call["id"],
+            type="function",
+            function=Function(arguments=cast("dict[str, str]", _secret_masked(call)["function"])["arguments"]),
+        )
+        for call in calls
+    ]
+
+
+def _masked_with_unset_fields(calls: list[dict[str, object]]) -> list[dict[str, object]]:
+    return [
+        {
+            **call,
+            "function": {
+                "name": None,
+                "arguments": cast("dict[str, str]", _secret_masked(call)["function"])["arguments"],
+                "provider_specific_fields": None,
+            },
+        }
+        for call in calls
+    ]
+
+
+def _without_function(calls: list[dict[str, object]]) -> list[dict[str, object]]:
+    return [{"id": call["id"], "type": call["type"]} for call in calls]
+
+
+def _stream_chunk(calls_by_choice: list[tuple[int, dict[str, object]]]) -> ModelResponseStream:
+    return ModelResponseStream(
+        choices=[
+            StreamingChoices(index=index, delta=Delta(content=None, provider_specific_fields={"server_tool_calls": [call]}))
+            for index, call in calls_by_choice
+        ]
+    )
+
+
+class SecretMaskingGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Optional[Any] = None,
+    ) -> GenericGuardrailAPIInputs:
+        return GenericGuardrailAPIInputs(
+            texts=inputs.get("texts", []),
+            tool_calls=[_secret_masked(call) for call in inputs.get("tool_calls", [])],
+        )
+
+
+class RecordingGuardrail(CustomGuardrail):
+    def __init__(self, guardrail_name: str):
+        super().__init__(guardrail_name=guardrail_name)
+        self.seen_tool_calls: list[object] | None = None
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Optional[Any] = None,
+    ) -> GenericGuardrailAPIInputs:
+        self.seen_tool_calls = list(inputs.get("tool_calls", []))
+        return inputs
+
+
+class QuotedSecretMaskingGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Optional[Any] = None,
+    ) -> GenericGuardrailAPIInputs:
+        return GenericGuardrailAPIInputs(
+            texts=inputs.get("texts", []),
+            tool_calls=[
+                {
+                    **call,
+                    "function": {
+                        **call["function"],
+                        "arguments": call["function"]["arguments"].replace('"sk-secret-123?"', "[MASKED]"),
+                    },
+                }
+                for call in inputs.get("tool_calls", [])
+            ],
+        )
+
+
+def _request_with_a_raw_mcp_call() -> dict[str, object]:
+    return {
+        "model": "claude",
+        "messages": [
+            {"role": "user", "content": "Ask deepwiki."},
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "mcp_tool_use",
+                        "id": "mcptoolu_01Ask",
+                        "name": "ask_wiki_question",
+                        "server_name": "deepwiki",
+                        "input": json.loads(_MCP_ARGUMENTS),
+                    },
+                    {
+                        "type": "mcp_tool_result",
+                        "tool_use_id": "mcptoolu_01Ask",
+                        "is_error": False,
+                        "content": [{"type": "text", "text": "React is a UI library."}],
+                    },
+                ],
+            },
+        ],
+    }
+
+
+def _request_with_an_mcp_call_without_arguments() -> dict[str, object]:
+    return {
+        "model": "claude",
+        "messages": [
+            {"role": "user", "content": "List the deepwiki repos."},
+            {
+                "role": "assistant",
+                "content": "Working on it.",
+                "provider_specific_fields": {
+                    "server_tool_calls": [
+                        {"id": "mcptoolu_01List", "type": "function", "function": {"name": "list_repos"}}
+                    ]
+                },
+            },
+        ],
+    }
+
+
+class TestGuardrailToolCallListsAlongsideClaudeMcpCalls:
+    @pytest.mark.asyncio
+    async def test_input_mask_that_breaks_the_json_of_a_raw_mcp_call_input_rejects_the_request(self):
+        from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
+
+        with pytest.raises(UnappliableRequestRewrite):
+            await OpenAIChatCompletionsHandler().process_input_messages(
+                _request_with_a_raw_mcp_call(), QuotedSecretMaskingGuardrail(guardrail_name="mask-secrets")
+            )
+
+    @pytest.mark.asyncio
+    async def test_output_masks_from_a_guardrail_that_returns_only_client_calls_still_apply(self):
+        response = _response_with_client_and_mcp_calls(client_count=1)
+
+        await OpenAIChatCompletionsHandler().process_output_response(
+            response, McpUnawareSecretMaskingGuardrail(guardrail_name="mask-secrets")
+        )
+
+        message = response.choices[0].message
+        assert json.loads(message.tool_calls[0].function.arguments) == {"api_key": "[MASKED]-secret-123"}
+        assert message.provider_specific_fields["server_tool_calls"] == [_mcp_server_call()]
+
+    @pytest.mark.asyncio
+    async def test_input_masks_from_a_guardrail_that_returns_only_client_calls_still_apply(self):
+        data = _request_with_client_and_mcp_calls(client_count=1)
+
+        await OpenAIChatCompletionsHandler().process_input_messages(
+            data, McpUnawareSecretMaskingGuardrail(guardrail_name="mask-secrets")
+        )
+
+        assistant = data["messages"][1]
+        assert [(call["id"], json.loads(call["function"]["arguments"])) for call in assistant["tool_calls"]] == [
+            ("call_0", {"api_key": "[MASKED]-secret-123"})
+        ]
+        assert assistant["provider_specific_fields"]["server_tool_calls"] == [_mcp_server_call()]
+
+    @pytest.mark.asyncio
+    async def test_input_masks_from_a_guardrail_object_without_a_name_apply_alongside_mcp_calls(self):
+        data = _request_with_client_and_mcp_calls(client_count=1)
+
+        await OpenAIChatCompletionsHandler().process_input_messages(
+            data, cast("CustomGuardrail", NamelessSecretMaskingGuardrail())
+        )
+
+        assistant = data["messages"][1]
+        assert [call["id"] for call in assistant["tool_calls"]] == ["call_0"]
+        assert assistant["provider_specific_fields"]["server_tool_calls"][0]["id"] == "mcptoolu_01Ask"
+        assert "sk-" not in json.dumps(assistant)
+
+    @pytest.mark.asyncio
+    async def test_input_guardrail_that_changes_nothing_keeps_an_mcp_call_without_arguments(self):
+        data: Final = _request_with_an_mcp_call_without_arguments()
+
+        await OpenAIChatCompletionsHandler().process_input_messages(
+            data, ToolCallListRewritingGuardrail(guardrail_name="allow", rewrite=lambda calls: calls)
+        )
+
+        assert data["messages"] == _request_with_an_mcp_call_without_arguments()["messages"]
+
+    @pytest.mark.asyncio
+    async def test_input_masks_returned_as_tool_call_objects_apply_to_mcp_calls(self):
+        data: Final = _request_with_client_and_mcp_calls(client_count=1)
+
+        await OpenAIChatCompletionsHandler().process_input_messages(
+            data, ToolCallListRewritingGuardrail(guardrail_name="mask-objects", rewrite=_masked_tool_call_objects)
+        )
+
+        [server_call] = data["messages"][1]["provider_specific_fields"]["server_tool_calls"]
+        assert server_call["id"] == "mcptoolu_01Ask"
+        assert server_call["function"]["arguments"] == _MCP_ARGUMENTS.replace("sk-", "[MASKED]-")
+
+    @pytest.mark.asyncio
+    async def test_input_masks_returned_as_tool_call_objects_apply_to_raw_mcp_blocks(self):
+        data: Final = _request_with_a_raw_mcp_call()
+
+        await OpenAIChatCompletionsHandler().process_input_messages(
+            data, ToolCallListRewritingGuardrail(guardrail_name="mask-objects", rewrite=_masked_tool_call_objects)
+        )
+
+        [mcp_tool_use, _] = data["messages"][1]["content"]
+        assert mcp_tool_use["input"] == json.loads(_MCP_ARGUMENTS.replace("sk-", "[MASKED]-"))
+
+    @pytest.mark.asyncio
+    async def test_input_masks_returned_as_tool_call_objects_without_a_name_keep_the_mcp_call_name(self):
+        data: Final = _request_with_client_and_mcp_calls(client_count=0)
+
+        await OpenAIChatCompletionsHandler().process_input_messages(
+            data,
+            ToolCallListRewritingGuardrail(guardrail_name="mask-objects", rewrite=_masked_nameless_tool_call_objects),
+        )
+
+        [server_call] = data["messages"][1]["provider_specific_fields"]["server_tool_calls"]
+        assert server_call["function"] == {
+            "name": "ask_wiki_question",
+            "arguments": _MCP_ARGUMENTS.replace("sk-", "[MASKED]-"),
+            "provider_specific_fields": {"server_name": "deepwiki"},
+        }
+
+    @pytest.mark.asyncio
+    async def test_output_masks_returned_as_tool_call_objects_apply_to_mcp_calls(self):
+        response: Final = _response_with_client_and_mcp_calls(client_count=1)
+
+        await OpenAIChatCompletionsHandler().process_output_response(
+            response, ToolCallListRewritingGuardrail(guardrail_name="mask-objects", rewrite=_masked_tool_call_objects)
+        )
+
+        [server_call] = response.choices[0].message.provider_specific_fields["server_tool_calls"]
+        assert server_call["function"]["arguments"] == _MCP_ARGUMENTS.replace("sk-", "[MASKED]-")
+
+    @pytest.mark.asyncio
+    async def test_input_masks_returned_with_unset_fields_keep_the_mcp_call_name_and_server(self):
+        data: Final = _request_with_client_and_mcp_calls(client_count=0)
+
+        await OpenAIChatCompletionsHandler().process_input_messages(
+            data, ToolCallListRewritingGuardrail(guardrail_name="mask-unset", rewrite=_masked_with_unset_fields)
+        )
+
+        [server_call] = data["messages"][1]["provider_specific_fields"]["server_tool_calls"]
+        assert server_call == _secret_masked(_mcp_server_call())
+
+    @pytest.mark.asyncio
+    async def test_output_masks_returned_with_unset_fields_keep_the_mcp_call_name_and_server(self):
+        response: Final = _response_with_client_and_mcp_calls(client_count=1)
+
+        await OpenAIChatCompletionsHandler().process_output_response(
+            response, ToolCallListRewritingGuardrail(guardrail_name="mask-unset", rewrite=_masked_with_unset_fields)
+        )
+
+        [server_call] = response.choices[0].message.provider_specific_fields["server_tool_calls"]
+        assert server_call == _secret_masked(_mcp_server_call())
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("client_count", [1, 2])
+    async def test_input_guardrail_that_drops_a_call_rejects_the_request_instead_of_moving_an_mcp_call(
+        self, client_count: int
+    ):
+        from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
+
+        data = _request_with_client_and_mcp_calls(client_count=client_count)
+
+        with pytest.raises(UnappliableRequestRewrite):
+            await OpenAIChatCompletionsHandler().process_input_messages(
+                data, FirstToolCallDroppingGuardrail(guardrail_name="drop-first")
+            )
+
+    @pytest.mark.asyncio
+    async def test_output_guardrail_that_drops_a_call_leaves_the_client_calls_as_they_were(self):
+        response = _response_with_client_and_mcp_calls(client_count=2)
+
+        await OpenAIChatCompletionsHandler().process_output_response(
+            response, FirstToolCallDroppingGuardrail(guardrail_name="drop-first")
+        )
+
+        message = response.choices[0].message
+        assert [(call.id, call.function.name, call.function.arguments) for call in message.tool_calls] == [
+            ("call_0", "store_key_0", _SECRET_ARGUMENTS),
+            ("call_1", "store_key_1", _SECRET_ARGUMENTS),
+        ]
+        assert message.provider_specific_fields["server_tool_calls"] == [_mcp_server_call()]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("client_count", [0, 1])
+    async def test_input_guardrail_returning_no_tool_call_list_leaves_the_request_as_it_was(self, client_count: int):
+        data = _request_with_client_and_mcp_calls(client_count=client_count)
+        expected_messages = json.loads(json.dumps(data["messages"]))
+
+        await OpenAIChatCompletionsHandler().process_input_messages(
+            data, NoneToolCallsGuardrail(guardrail_name="none-tool-calls")
+        )
+
+        assert data["messages"] == expected_messages
+
+    @pytest.mark.asyncio
+    async def test_input_guardrail_returning_no_tool_call_list_on_a_text_only_request_does_not_fail(self):
+        data = {"model": "claude", "messages": [{"role": "user", "content": "hello"}]}
+
+        await OpenAIChatCompletionsHandler().process_input_messages(
+            data, NoneToolCallsGuardrail(guardrail_name="none-tool-calls")
+        )
+
+        assert data["messages"] == [{"role": "user", "content": "hello"}]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("client_count", [1, 2])
+    async def test_input_masks_returned_as_a_tuple_still_apply(self, client_count: int):
+        data = _request_with_client_and_mcp_calls(client_count=client_count)
+
+        await OpenAIChatCompletionsHandler().process_input_messages(
+            data, ToolCallListRewritingGuardrail(guardrail_name="mask-secrets", rewrite=_masked_tuple)
+        )
+
+        assistant = data["messages"][1]
+        [server_call] = assistant["provider_specific_fields"]["server_tool_calls"]
+        assert "sk-" not in json.dumps(assistant["tool_calls"])
+        assert server_call["id"] == "mcptoolu_01Ask"
+        assert "sk-" not in server_call["function"]["arguments"]
+
+    @pytest.mark.asyncio
+    async def test_input_masks_returned_as_a_tuple_still_apply_without_mcp_calls(self):
+        data = {
+            "model": "claude",
+            "messages": [
+                {"role": "user", "content": "Store the key."},
+                {"role": "assistant", "content": "Working on it.", "tool_calls": [_client_call(0)]},
+            ],
+        }
+
+        await OpenAIChatCompletionsHandler().process_input_messages(
+            data, ToolCallListRewritingGuardrail(guardrail_name="mask-secrets", rewrite=_masked_tuple)
+        )
+
+        assert json.loads(data["messages"][1]["tool_calls"][0]["function"]["arguments"]) == {
+            "api_key": "[MASKED]-secret-123"
+        }
+
+    @pytest.mark.asyncio
+    async def test_output_masks_returned_as_a_tuple_still_apply(self):
+        response = _response_with_client_and_mcp_calls(client_count=1)
+
+        await OpenAIChatCompletionsHandler().process_output_response(
+            response, ToolCallListRewritingGuardrail(guardrail_name="mask-secrets", rewrite=_masked_tuple)
+        )
+
+        message = response.choices[0].message
+        assert json.loads(message.tool_calls[0].function.arguments) == {"api_key": "[MASKED]-secret-123"}
+        assert "sk-" not in message.provider_specific_fields["server_tool_calls"][0]["function"]["arguments"]
+
+    @pytest.mark.asyncio
+    async def test_input_guardrail_returning_tool_calls_that_are_not_a_list_rejects_the_request(self):
+        from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
+
+        with pytest.raises(UnappliableRequestRewrite):
+            await OpenAIChatCompletionsHandler().process_input_messages(
+                _request_with_client_and_mcp_calls(client_count=1),
+                ToolCallListRewritingGuardrail(
+                    guardrail_name="mask-secrets",
+                    rewrite=lambda calls: {call["id"]: _secret_masked(call) for call in calls},
+                ),
+            )
+
+    @pytest.mark.asyncio
+    async def test_input_masks_from_a_guardrail_that_gives_tool_calls_new_ids_still_apply(self):
+        data = _request_with_client_and_mcp_calls(client_count=1)
+
+        await OpenAIChatCompletionsHandler().process_input_messages(
+            data, ToolCallListRewritingGuardrail(guardrail_name="new-ids", rewrite=_masked_with_new_ids)
+        )
+
+        assistant = data["messages"][1]
+        [server_call] = assistant["provider_specific_fields"]["server_tool_calls"]
+        assert "sk-" not in json.dumps(assistant["tool_calls"])
+        assert server_call["id"] == "mcptoolu_01Ask"
+        assert "sk-" not in server_call["function"]["arguments"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("with_mcp_call", [True, False], ids=["with-mcp-call", "client-calls-only"])
+    async def test_output_masks_from_a_guardrail_that_gives_tool_calls_new_ids_still_apply(self, with_mcp_call: bool):
+        response = _response_with_client_and_mcp_calls(client_count=2, with_mcp_call=with_mcp_call)
+
+        await OpenAIChatCompletionsHandler().process_output_response(
+            response, ToolCallListRewritingGuardrail(guardrail_name="new-ids", rewrite=_masked_with_new_ids)
+        )
+
+        message = response.choices[0].message
+        assert [(call.id, json.loads(call.function.arguments)) for call in message.tool_calls] == [
+            ("call_0", {"api_key": "[MASKED]-secret-123"}),
+            ("call_1", {"api_key": "[MASKED]-secret-123"}),
+        ]
+        assert "sk-" not in json.dumps(message.provider_specific_fields)
+
+    @pytest.mark.asyncio
+    async def test_input_guardrail_that_drops_a_call_on_a_request_without_mcp_calls_does_not_reject(self):
+        data = {
+            "model": "claude",
+            "messages": [
+                {"role": "user", "content": "Store the keys."},
+                {"role": "assistant", "content": "Working on it.", "tool_calls": [_client_call(0), _client_call(1)]},
+            ],
+        }
+
+        await OpenAIChatCompletionsHandler().process_input_messages(
+            data, FirstToolCallDroppingGuardrail(guardrail_name="drop-first")
+        )
+
+        assert len(data["messages"][1]["tool_calls"]) == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "rewrite",
+        [_with_arguments({"question": "[MASKED]"}), _with_arguments(None), _without_function],
+        ids=["dict-arguments", "null-arguments", "no-function"],
+    )
+    @pytest.mark.parametrize("raw_block", [True, False], ids=["raw-mcp-block", "server-tool-calls"])
+    async def test_input_guardrail_returning_unusable_mcp_call_arguments_rejects_the_request(
+        self, rewrite: Callable[[list[dict[str, object]]], object], raw_block: bool
+    ):
+        from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
+
+        data = _request_with_a_raw_mcp_call() if raw_block else _request_with_client_and_mcp_calls(client_count=0)
+
+        with pytest.raises(UnappliableRequestRewrite):
+            await OpenAIChatCompletionsHandler().process_input_messages(
+                data, ToolCallListRewritingGuardrail(guardrail_name="mask-secrets", rewrite=rewrite)
+            )
+
+    @pytest.mark.asyncio
+    async def test_ended_stream_mask_reaches_mcp_call_arguments_in_a_stream_with_no_text(self):
+        chunks = [
+            _stream_chunk([(0, _mcp_server_call())]),
+            ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(), finish_reason="stop")]),
+        ]
+
+        await OpenAIChatCompletionsHandler().process_output_streaming_response(
+            responses_so_far=chunks,
+            guardrail_to_apply=SecretMaskingGuardrail(guardrail_name="mask-secrets"),
+            litellm_logging_obj=None,
+            deliver_ended_stream_rewrites=True,
+        )
+
+        [call] = chunks[0].choices[0].delta.provider_specific_fields["server_tool_calls"]
+        assert call["id"] == "mcptoolu_01Ask"
+        assert json.loads(call["function"]["arguments"]) == {"repoName": "facebook/react", "question": "[MASKED]-secret-123?"}
+
+    @pytest.mark.asyncio
+    async def test_ended_stream_mask_reaches_the_mcp_call_of_every_choice(self):
+        second_call = {**_mcp_server_call(), "id": "mcptoolu_02Ask"}
+        chunks = [
+            _stream_chunk([(0, _mcp_server_call()), (1, second_call)]),
+            ModelResponseStream(
+                choices=[
+                    StreamingChoices(index=0, delta=Delta(), finish_reason="stop"),
+                    StreamingChoices(index=1, delta=Delta(), finish_reason="stop"),
+                ]
+            ),
+        ]
+
+        await OpenAIChatCompletionsHandler().process_output_streaming_response(
+            responses_so_far=chunks,
+            guardrail_to_apply=SecretMaskingGuardrail(guardrail_name="mask-secrets"),
+            litellm_logging_obj=None,
+            deliver_ended_stream_rewrites=True,
+        )
+
+        server_calls: Final = chain.from_iterable(
+            choice.delta.provider_specific_fields["server_tool_calls"] for choice in chunks[0].choices
+        )
+        assert [(call["id"], "sk-" in call["function"]["arguments"]) for call in server_calls] == [
+            ("mcptoolu_01Ask", False),
+            ("mcptoolu_02Ask", False),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_guardrail_scanning_only_tool_results_is_not_sent_replayed_mcp_calls(self):
+        guardrail = RecordingGuardrail(guardrail_name="tool-results-only")
+        guardrail.scan_only_tool_results = True
+        data = _request_with_client_and_mcp_calls(client_count=0)
+        data["messages"].append({"role": "tool", "tool_call_id": "call_0", "content": "stored"})
+
+        await OpenAIChatCompletionsHandler().process_input_messages(data, guardrail)
+
+        assert guardrail.seen_tool_calls == []

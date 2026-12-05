@@ -5,19 +5,29 @@ from itertools import filterfalse
 from types import MappingProxyType
 from typing import Any, Final, cast
 
+from openai.types.responses.response_output_item import McpCall
 from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, get_or_create_hidden_params, set_hidden_params
-from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import parts_of
+from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
 from litellm.main import stream_chunk_builder
 from litellm.responses.litellm_completion_transformation.custom_tools import (
     build_tool_call_item_kwargs,
     extract_custom_tool_names,
     is_custom_tool_call,
     serialize_tool_call_arguments,
+)
+from litellm.responses.litellm_completion_transformation.mcp_calls import (
+    McpToolResult,
+    McpToolUse,
+    anthropic_mcp_call_id,
+    build_deferred_mcp_call,
+    build_mcp_call,
+    mcp_tool_results_by_call_id,
+    mcp_tool_uses,
 )
 from litellm.responses.litellm_completion_transformation.reasoning_items import mint_reasoning_item_id
 from litellm.responses.litellm_completion_transformation.tool_search import (
@@ -46,6 +56,11 @@ from litellm.types.llms.openai import (
     ContentPartDonePartOutputText,
     FunctionCallArgumentsDeltaEvent,
     FunctionCallArgumentsDoneEvent,
+    MCPCallArgumentsDeltaEvent,
+    MCPCallArgumentsDoneEvent,
+    MCPCallCompletedEvent,
+    MCPCallFailedEvent,
+    MCPCallInProgressEvent,
     OutputItemAddedEvent,
     OutputItemDoneEvent,
     OutputTextAnnotationAddedEvent,
@@ -135,6 +150,30 @@ def _delta_carries_output(delta: ChatCompletionDelta) -> bool:
     return any(fields) or _delta_has_signed_thinking_block(delta)
 
 
+def _mcp_call_status_events(item: McpCall, output_index: int) -> tuple[BaseLiteLLMOpenAIResponseObject, ...]:
+    match item.status:
+        case "completed":
+            return (
+                MCPCallCompletedEvent(
+                    type=ResponsesAPIStreamEvents.MCP_CALL_COMPLETED,
+                    sequence_number=SEQUENCE_NUMBER_STAMPED_ON_EMISSION,
+                    item_id=item.id,
+                    output_index=output_index,
+                ),
+            )
+        case "failed":
+            return (
+                MCPCallFailedEvent(
+                    type=ResponsesAPIStreamEvents.MCP_CALL_FAILED,
+                    sequence_number=SEQUENCE_NUMBER_STAMPED_ON_EMISSION,
+                    item_id=item.id,
+                    output_index=output_index,
+                ),
+            )
+        case _:
+            return ()
+
+
 class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
     """
     Async iterator for processing streaming responses from the Responses API.
@@ -148,6 +187,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         responses_api_request: ResponsesAPIOptionalRequestParams,
         custom_llm_provider: str | None = None,
         litellm_metadata: Mapping[str, object] | None = None,
+        requested_mcp_calls: Mapping[str, McpToolUse] = MappingProxyType({}),
     ):
         self.model: str = model
         self.litellm_custom_stream_wrapper: litellm.CustomStreamWrapper = litellm_custom_stream_wrapper
@@ -155,6 +195,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self.responses_api_request: ResponsesAPIOptionalRequestParams = responses_api_request
         self.custom_llm_provider: str | None = custom_llm_provider
         self.litellm_metadata: Mapping[str, object] | None = litellm_metadata or {}
+        self._requested_mcp_calls: Final = requested_mcp_calls
         # Store lightweight dict snapshots for stream_chunk_builder to reduce
         # repeated Pydantic attribute access in end-of-stream assembly.
         self.collected_chat_completion_chunks: list[dict[str, object]] = []
@@ -209,6 +250,8 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._tool_search_call_ids: frozenset[str] = frozenset()
         self._tool_search_output_index_by_call_id: Mapping[str, int] = MappingProxyType({})
         self._done_tool_search_call_ids: frozenset[str] = frozenset()
+        self._mcp_calls: Mapping[str, McpToolUse] = MappingProxyType({})
+        self._done_mcp_call_ids: frozenset[str] = frozenset()
 
     def close(self) -> None:
         self.litellm_custom_stream_wrapper.close()
@@ -297,6 +340,94 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             )
         )
 
+    def _queue_streamed_mcp_calls(self, chunk: ModelResponseStream) -> None:
+        if chunk.choices:
+            self._queue_new_mcp_calls(chunk.choices[0].delta)
+        self._queue_mcp_call_results(closing=False)
+        self._queue_deferred_mcp_calls()
+
+    def _queue_final_mcp_call_events(self, litellm_complete_object: ModelResponse) -> None:
+        if litellm_complete_object.choices:
+            self._queue_new_mcp_calls(message_field(litellm_complete_object.choices[0], "message"))
+        self._queue_mcp_call_results(closing=True)
+        self._queue_deferred_mcp_calls()
+
+    def _queue_deferred_mcp_calls(self) -> None:
+        if not self._requested_mcp_calls:
+            return
+        results: Final = mcp_tool_results_by_call_id((self._accumulated_provider_specific_fields,))
+        for call_id, result in results.items():
+            call = self._requested_mcp_calls.get(call_id)
+            if call is not None and call_id not in self._mcp_calls and call_id not in self._done_mcp_call_ids:
+                self._queue_deferred_mcp_call(call, result)
+
+    def _queue_deferred_mcp_call(self, call: McpToolUse, result: McpToolResult) -> None:
+        self._queue_mcp_call_opened(call.id, build_deferred_mcp_call(call, None))
+        self._queue_mcp_call_done(call.id, build_deferred_mcp_call(call, result))
+
+    def _queue_new_mcp_calls(self, holder: object) -> None:
+        for call in mcp_tool_uses(holder):
+            if call.id not in self._mcp_calls:
+                self._queue_mcp_call_added(call)
+
+    def _queue_mcp_call_added(self, call: McpToolUse) -> None:
+        self._mcp_calls = MappingProxyType({**self._mcp_calls, call.id: call})
+        self._queue_mcp_call_opened(call.id, build_mcp_call(call, None))
+
+    def _queue_mcp_call_opened(self, call_id: str, item: McpCall) -> None:
+        output_index: Final = self._get_or_assign_tool_output_index(call_id)
+        self._queue_output_item_added(
+            output_index, BaseLiteLLMOpenAIResponseObject(**item.model_copy(update={"arguments": ""}).model_dump())
+        )
+        self._pending_tool_events.extend(
+            (
+                MCPCallInProgressEvent(
+                    type=ResponsesAPIStreamEvents.MCP_CALL_IN_PROGRESS,
+                    sequence_number=SEQUENCE_NUMBER_STAMPED_ON_EMISSION,
+                    output_index=output_index,
+                    item_id=item.id,
+                ),
+                MCPCallArgumentsDeltaEvent(
+                    type=ResponsesAPIStreamEvents.MCP_CALL_ARGUMENTS_DELTA,
+                    sequence_number=SEQUENCE_NUMBER_STAMPED_ON_EMISSION,
+                    output_index=output_index,
+                    item_id=item.id,
+                    delta=item.arguments,
+                ),
+                MCPCallArgumentsDoneEvent(
+                    type=ResponsesAPIStreamEvents.MCP_CALL_ARGUMENTS_DONE,
+                    sequence_number=SEQUENCE_NUMBER_STAMPED_ON_EMISSION,
+                    output_index=output_index,
+                    item_id=item.id,
+                    arguments=item.arguments,
+                ),
+            )
+        )
+
+    def _queue_mcp_call_results(self, closing: bool) -> None:
+        open_calls: Final = tuple(call for call in self._mcp_calls.values() if call.id not in self._done_mcp_call_ids)
+        if not open_calls:
+            return
+        results: Final = mcp_tool_results_by_call_id((self._accumulated_provider_specific_fields,))
+        for call in open_calls:
+            result = results.get(call.id)
+            if closing or result is not None:
+                self._queue_mcp_call_done(call.id, build_mcp_call(call, result))
+
+    def _queue_mcp_call_done(self, call_id: str, item: McpCall) -> None:
+        self._done_mcp_call_ids = self._done_mcp_call_ids | {call_id}
+        output_index: Final = self._get_or_assign_tool_output_index(call_id)
+        self._pending_tool_events.extend(
+            (
+                *_mcp_call_status_events(item, output_index),
+                OutputItemDoneEvent(
+                    type=ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE,
+                    output_index=output_index,
+                    item=BaseLiteLLMOpenAIResponseObject(**item.model_dump()),
+                ),
+            )
+        )
+
     def _get_or_assign_tool_output_index(self, call_id: str) -> int:
         existing: Final = self._tool_output_index_by_call_id.get(call_id)
         if existing is not None:
@@ -328,6 +459,8 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 return self._reasoning_output_index
             case "tool_search_output":
                 return self._tool_search_output_index_by_call_id.get(str(getattr(item, "call_id", None)))
+            case "mcp_call":
+                return self._tool_output_index_by_call_id.get(anthropic_mcp_call_id(str(getattr(item, "id", ""))))
             case _:
                 call_id: Final = getattr(item, "call_id", None) or str(getattr(item, "id", "")).removeprefix("ws_")
                 return self._tool_output_index_by_call_id.get(str(call_id))
@@ -477,6 +610,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         if self._final_tool_events_queued:
             return
         self._final_tool_events_queued = True
+        self._queue_final_mcp_call_events(litellm_complete_object)
 
         try:
             message: Final = litellm_complete_object.choices[0].message
@@ -1250,6 +1384,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                                 self._reasoning_active = False
 
                         self._queue_web_search_calls_once_reasoning_closes(chunk)
+                        self._queue_streamed_mcp_calls(chunk)
                         response_api_chunk = self._transform_chat_completion_chunk_to_response_api_chunk(chunk)
                         if response_api_chunk:
                             self._pending_response_events.append(response_api_chunk)
@@ -1321,6 +1456,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                         self._snapshot_chunk_for_stream_chunk_builder(cast(ModelResponseStream, chunk))
                     )
                     self._queue_arrived_web_search_calls(chunk)
+                    self._queue_streamed_mcp_calls(chunk)
                     response_api_chunk = self._transform_chat_completion_chunk_to_response_api_chunk(chunk)
                     if response_api_chunk:
                         self._pending_response_events.append(response_api_chunk)
@@ -1511,6 +1647,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 request_input=self.request_input,
                 chat_completion_response=self._with_usage_of_every_streamed_chunk(built, messages),
                 responses_api_request=self.responses_api_request,
+                requested_mcp_calls=self._requested_mcp_calls,
             )
         )
         partial: Final = self._with_encoded_response_id(
@@ -1535,6 +1672,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                     request_input=self.request_input,
                     chat_completion_response=litellm_model_response,
                     responses_api_request=self.responses_api_request,
+                    requested_mcp_calls=self._requested_mcp_calls,
                 )
             )
 
