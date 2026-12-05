@@ -1,9 +1,11 @@
-from dataclasses import dataclass, field, replace
 import asyncio
 import contextlib
+import importlib
 import json
 import logging
-from collections.abc import Mapping, Sequence
+import sys
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType, SimpleNamespace
 from typing import Any, Dict, Final, List
@@ -14,24 +16,22 @@ import pytest
 from prisma.errors import TableNotFoundError, UniqueViolationError
 from pydantic import BaseModel, ConfigDict
 
-
 import litellm
-from litellm.proxy import proxy_server
+from litellm.caching.caching import DualCache
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.interactions.background_cost_polling import PollSchedule
 from litellm.litellm_core_utils.litellm_logging import EnterpriseCallbackControls
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.token_counter import high_detail_image_token_upper_bound
-from litellm.proxy.pass_through_endpoints.llm_provider_handlers.openai_passthrough_logging_handler import (
-    OpenAIPassthroughLoggingHandler,
-    count_relayed_prompt_tokens,
-)
+from litellm.proxy import proxy_server
 from litellm.proxy._types import SpendLogsPayload, UserAPIKeyAuth
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
-from litellm.redis.stores.auth_cache import AuthObject
-from litellm.interactions.background_cost_polling import PollSchedule
+from litellm.proxy.hooks.parallel_request_limiter import PROXY_MaxParallelRequestsHandler
 from litellm.proxy.pass_through_endpoints.background_response_creator import (
     BackgroundResponseCreateContext,
+    BackgroundResponseCreator,
     PrismaBackgroundResponseCreatorStore,
 )
 from litellm.proxy.pass_through_endpoints.background_response_polling import (
@@ -45,24 +45,26 @@ from litellm.proxy.pass_through_endpoints.background_response_polling import (
 from litellm.proxy.pass_through_endpoints.background_response_settlement import (
     PrismaBackgroundResponseSettlementStore,
 )
-from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.proxy.pass_through_endpoints.llm_provider_handlers.openai_passthrough_logging_handler import (
+    OpenAIPassthroughLoggingHandler,
+    count_relayed_prompt_tokens,
+)
 from litellm.proxy.pass_through_endpoints.managed_id_codec import new_managed_id
-from litellm.proxy.pass_through_endpoints.streaming_handler import PassThroughStreamContext, PassThroughStreamingHandler
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import TeamCallbackWiring
+from litellm.proxy.pass_through_endpoints.streaming_handler import PassThroughStreamContext, PassThroughStreamingHandler
 from litellm.proxy.pass_through_endpoints.success_handler import (
     CreatorLoggingWiring,
     PassThroughEndpointLogging,
     proxy_creator_logging_wiring,
 )
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
-from litellm.caching.caching import DualCache
-from litellm.proxy.hooks.parallel_request_limiter import PROXY_MaxParallelRequestsHandler
 from litellm.proxy.utils import InternalUsageCache
-from litellm.types.utils import ModelResponse, Usage
+from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     EndpointType,
     PassthroughStandardLoggingPayload,
 )
+from litellm.types.utils import ModelResponse, Usage
 
 
 class TestOpenAIPassthroughLoggingHandler:
@@ -573,6 +575,8 @@ class TestOpenAIPassthroughLoggingHandler:
             model="gpt-4o-mini",
             custom_llm_provider="openai",
             call_type="responses",
+            custom_pricing=False,
+            router_model_id=None,
         )
 
     @patch(f"{OpenAIPassthroughLoggingHandler.__module__}.get_standard_logging_object_payload")
@@ -645,6 +649,8 @@ class TestOpenAIPassthroughLoggingHandler:
             model="gpt-4o-mini",
             custom_llm_provider="openai",
             call_type="responses",
+            custom_pricing=False,
+            router_model_id=None,
         )
 
     @patch(f"{OpenAIPassthroughLoggingHandler.__module__}.get_standard_logging_object_payload")
@@ -703,6 +709,8 @@ class TestOpenAIPassthroughLoggingHandler:
             model="gpt-4o-mini",
             custom_llm_provider="openai",
             call_type="responses",
+            custom_pricing=False,
+            router_model_id=None,
         )
 
     @patch(f"{OpenAIPassthroughLoggingHandler.__module__}.get_standard_logging_object_payload", return_value=None)
@@ -1629,7 +1637,7 @@ class TestOpenAIPassthroughIntegration:
         # Assert - Should call the base handler, not our OpenAI handler
         self.handler.handle_logging.assert_called_once()
 
-    @patch("litellm.cost_calculator.default_image_cost_calculator")
+    @patch("litellm.cost.shared.image_pricing.default_image_cost_calculator")
     def test_calculate_image_generation_cost(self, mock_image_cost_calculator):
         """Test image generation cost calculation"""
         # Arrange
@@ -1667,9 +1675,10 @@ class TestOpenAIPassthroughIntegration:
             n=1,
             size="1024x1024",
             optional_params=request_body,
+            model_info=None,
         )
 
-    @patch("litellm.cost_calculator.default_image_cost_calculator")
+    @patch("litellm.cost.shared.image_pricing.default_image_cost_calculator")
     def test_calculate_image_editing_cost(self, mock_image_cost_calculator):
         """Test image editing cost calculation"""
         # Arrange
@@ -1706,6 +1715,7 @@ class TestOpenAIPassthroughIntegration:
             n=1,
             size="1024x1024",
             optional_params=request_body,
+            model_info=None,
         )
 
     def test_cost_calculation_preservation(self):
@@ -1741,7 +1751,7 @@ class TestOpenAIPassthroughIntegration:
 
         assert calculated_cost == test_cost, f"Expected {test_cost}, got {calculated_cost}"
 
-    @patch("litellm.cost_calculator.default_image_cost_calculator")
+    @patch("litellm.cost.shared.image_pricing.default_image_cost_calculator")
     def test_openai_passthrough_handler_image_generation(self, mock_image_cost_calculator):
         """Test successful cost tracking for OpenAI image generation"""
         # Arrange
@@ -1804,7 +1814,7 @@ class TestOpenAIPassthroughIntegration:
         assert mock_logging_obj.model_call_details["model"] == "dall-e-3"
         assert mock_logging_obj.model_call_details["custom_llm_provider"] == "openai"
 
-    @patch("litellm.cost_calculator.default_image_cost_calculator")
+    @patch("litellm.cost.shared.image_pricing.default_image_cost_calculator")
     def test_openai_passthrough_handler_image_editing(self, mock_image_cost_calculator):
         """Test successful cost tracking for OpenAI image editing"""
         # Arrange
@@ -2023,6 +2033,170 @@ class TestOpenAIPassthroughResponsesStreamingSpendLog:
 
         assert spend_log_row["model"] == self.MODEL_MAP_KEY
         assert spend_log_row["spend"] == pytest.approx(self._expected_spend())
+
+
+class TestStreamedOpenAIPassthroughResponsesLoggingPayload:
+    """Streamed OpenAI pass-through `/v1/responses` must keep call id and stream on the
+    standard logging payload (#55443).
+
+    `handle_logging_openai_collected_chunks` pre-builds the payload from a handmade
+    kwargs dict. Streamed chat completions later rebuild it from model_call_details,
+    so the call id and `stream: true` survive. A ResponsesAPIResponse is not rebuilt,
+    so the pre-built payload used to reach success callbacks with both fields null.
+    """
+
+    CALL_ID: Final = "4b1c7f0e-6d7a-4f0b-9a55-0d2f6a8f5c11"
+    MODEL: Final = "gpt-4o"
+    PROMPT_TOKENS: Final = 1000
+    COMPLETION_TOKENS: Final = 500
+    CALL_TIME: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    class _CapturingLogger(CustomLogger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.payloads: list[Mapping[str, object]] = []
+
+        async def async_log_success_event(
+            self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            payload: Final = kwargs["standard_logging_object"]
+            assert isinstance(payload, Mapping)
+            self.payloads.append(payload)
+
+    @pytest.fixture
+    def capture(self, monkeypatch: pytest.MonkeyPatch) -> "_CapturingLogger":
+        logger: Final = self._CapturingLogger()
+        monkeypatch.setattr(litellm, "callbacks", [logger])
+        monkeypatch.setattr(litellm, "_async_success_callback", [logger])
+        return logger
+
+    def _logging_obj(self) -> LiteLLMLoggingObj:
+        litellm_params: Final[dict[str, object]] = {"metadata": {}, "proxy_server_request": {}}
+        logging_obj: Final = LiteLLMLoggingObj(
+            model="unknown",
+            messages=[],
+            stream=False,
+            call_type="pass_through_endpoint",
+            start_time=self.CALL_TIME,
+            litellm_call_id=self.CALL_ID,
+            function_id=self.CALL_ID,
+        )
+        logging_obj.model_call_details["custom_llm_provider"] = "openai"
+        logging_obj.model_call_details["litellm_params"] = litellm_params
+        logging_obj.update_environment_variables(
+            model="unknown",
+            user="unknown",
+            optional_params={},
+            litellm_params=litellm_params,
+            call_type="pass_through_endpoint",
+        )
+        logging_obj.model_call_details["litellm_call_id"] = self.CALL_ID
+        logging_obj.stream = True
+        logging_obj.model_call_details["stream"] = True
+        return logging_obj
+
+    def _chat_stream(self) -> bytes:
+        chunk: Final[dict[str, object]] = {
+            "id": "chatcmpl-1",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": self.MODEL,
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+        }
+        usage_chunk: Final[dict[str, object]] = {
+            **chunk,
+            "choices": [],
+            "usage": {
+                "prompt_tokens": self.PROMPT_TOKENS,
+                "completion_tokens": self.COMPLETION_TOKENS,
+                "total_tokens": self.PROMPT_TOKENS + self.COMPLETION_TOKENS,
+            },
+        }
+        frames: Final = b"".join(f"data: {json.dumps(frame)}\n\n".encode() for frame in (chunk, usage_chunk))
+        return frames + b"data: [DONE]\n\n"
+
+    def _responses_stream(self) -> bytes:
+        completed: Final[dict[str, object]] = {
+            "id": "resp_1",
+            "object": "response",
+            "created_at": 1,
+            "status": "completed",
+            "model": self.MODEL,
+            "output": [
+                {
+                    "type": "message",
+                    "id": "msg_1",
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "hi", "annotations": []}],
+                }
+            ],
+            "parallel_tool_calls": True,
+            "tool_choice": "auto",
+            "tools": [],
+            "usage": {
+                "input_tokens": self.PROMPT_TOKENS,
+                "output_tokens": self.COMPLETION_TOKENS,
+                "total_tokens": self.PROMPT_TOKENS + self.COMPLETION_TOKENS,
+                "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens_details": {"reasoning_tokens": 0},
+            },
+        }
+        events: Final = (
+            {"type": "response.created", "response": {**completed, "status": "in_progress", "usage": None}},
+            {"type": "response.completed", "response": completed},
+        )
+        return b"".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode() for event in events)
+
+    async def _logged_payload(
+        self, path: str, request_body: dict[str, object], body: bytes, capture: "_CapturingLogger"
+    ) -> Mapping[str, object]:
+        await PassThroughStreamingHandler.route_streaming_logging_to_handler(
+            litellm_logging_obj=self._logging_obj(),
+            passthrough_success_handler_obj=PassThroughEndpointLogging(),
+            url_route=f"https://api.openai.com{path}",
+            request_body=request_body,
+            endpoint_type=EndpointType.OPENAI,
+            start_time=self.CALL_TIME,
+            raw_bytes=[body],
+            end_time=self.CALL_TIME,
+        )
+        for _ in range(100):
+            if capture.payloads:
+                return capture.payloads[-1]
+            await asyncio.sleep(0.02)
+        raise AssertionError("the success callback never received the streamed call")
+
+    def _assert_stream_payload(self, payload: Mapping[str, object]) -> None:
+        assert payload["call_type"] == "pass_through_endpoint"
+        assert payload["prompt_tokens"] == self.PROMPT_TOKENS
+        assert payload["completion_tokens"] == self.COMPLETION_TOKENS
+        assert {"litellm_call_id": payload["litellm_call_id"], "stream": payload["stream"]} == {
+            "litellm_call_id": self.CALL_ID,
+            "stream": True,
+        }
+
+    async def test_streamed_chat_completions_payload_keeps_call_id_and_stream(
+        self, capture: "_CapturingLogger", local_model_cost_map: None
+    ) -> None:
+        payload: Final = await self._logged_payload(
+            "/v1/chat/completions",
+            {"model": self.MODEL, "stream": True, "messages": [{"role": "user", "content": "hi"}]},
+            self._chat_stream(),
+            capture,
+        )
+        self._assert_stream_payload(payload)
+
+    async def test_streamed_responses_payload_keeps_call_id_and_stream(
+        self, capture: "_CapturingLogger", local_model_cost_map: None
+    ) -> None:
+        payload: Final = await self._logged_payload(
+            "/v1/responses",
+            {"model": self.MODEL, "stream": True, "input": "hi"},
+            self._responses_stream(),
+            capture,
+        )
+        self._assert_stream_payload(payload)
 
 
 class TestOpenAIPassthroughEmbeddingsSpendLog:
@@ -3848,9 +4022,7 @@ class TestOpenAIPassthroughBackgroundResponseCreatorBilling:
         assert streamed_read.spend_row["spend"] > 0
 
     @pytest.mark.asyncio
-    async def test_a_poll_claim_the_database_drops_is_retried_and_bills_the_creator_once(
-        self, local_model_cost_map
-    ):
+    async def test_a_poll_claim_the_database_drops_is_retried_and_bills_the_creator_once(self, local_model_cost_map):
         rows: Final = _DispatchedSpendRows()
         creators: Final = _CreatorTable()
         fetch: Final = _ScriptedFetch()
@@ -4529,9 +4701,7 @@ class TestOpenAIPassthroughDecisionsSpendLog:
     ):
         decisions_rates: Final = litellm.model_cost[DECISIONS_MODEL]
 
-        spend_log_row: Final = await self._spend_row(
-            "POST", url_route, {**DECISIONS_REQUEST, "model": requested_model}
-        )
+        spend_log_row: Final = await self._spend_row("POST", url_route, {**DECISIONS_REQUEST, "model": requested_model})
 
         assert spend_log_row["prompt_tokens"] == DECISIONS_INPUT_TOKENS
         assert spend_log_row["completion_tokens"] == DECISIONS_OUTPUT_TOKENS
@@ -4616,3 +4786,737 @@ def test_count_relayed_prompt_tokens_charges_an_uppercase_scheme_remote_high_det
     assert count_relayed_prompt_tokens("gpt-4.1-mini", messages) == (
         litellm.token_counter(model="gpt-4.1-mini", messages=TEXT_ONLY_MESSAGES) + high_detail_image_token_upper_bound()
     )
+
+
+PRICED_MODEL: Final = "gpt-5.1"
+PRICED_TOKENS: Final = 1_000
+PASS_THROUGH_KEY: Final = "sk-pass-through"
+OPENAI_URL: Final = "https://api.openai.com"
+DEPLOYMENT_INPUT_COST: Final = 3e-7
+DEPLOYMENT_OUTPUT_COST: Final = 7e-7
+DEPLOYMENT_COST: Final = PRICED_TOKENS * (DEPLOYMENT_INPUT_COST + DEPLOYMENT_OUTPUT_COST)
+
+
+def _priced_deployment(
+    deployment_id: str,
+    model_name: str = PRICED_MODEL,
+    model: str = f"openai/{PRICED_MODEL}",
+    api_key: str | None = PASS_THROUGH_KEY,
+    api_base: str | None = None,
+    input_cost: float = DEPLOYMENT_INPUT_COST,
+    team_id: str | None = None,
+    use_in_pass_through: bool = False,
+) -> dict[str, object]:
+    return {
+        "model_name": model_name,
+        "litellm_params": {
+            "model": model,
+            **({"api_key": api_key} if api_key is not None else {}),
+            **({"api_base": api_base} if api_base is not None else {}),
+            **({"use_in_pass_through": True} if use_in_pass_through else {}),
+        },
+        "model_info": {
+            "id": deployment_id,
+            "input_cost_per_token": input_cost,
+            "output_cost_per_token": DEPLOYMENT_OUTPUT_COST,
+            **({"team_id": team_id} if team_id is not None else {}),
+        },
+    }
+
+
+def _chat_usage() -> dict[str, int]:
+    return {"prompt_tokens": PRICED_TOKENS, "completion_tokens": PRICED_TOKENS, "total_tokens": 2 * PRICED_TOKENS}
+
+
+def _pass_through_logging_obj(stream: bool, declared_provider: str | None) -> LiteLLMLoggingObj:
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="unknown",
+        messages=[],
+        stream=stream,
+        call_type="pass_through_endpoint",
+        start_time=DISPATCH_TIME,
+        litellm_call_id="3f1c9d27-8a4e-4b60-9d15-7e2a6c0b4f83",
+        function_id="1234",
+    )
+    logging_obj.update_environment_variables(
+        model="unknown", user="unknown", optional_params={}, litellm_params={}, call_type="pass_through_endpoint"
+    )
+    if declared_provider is not None:
+        logging_obj.model_call_details["custom_llm_provider"] = declared_provider
+    return logging_obj
+
+
+def _buffered_pass_through_cost(
+    path: str,
+    request_body: dict[str, object],
+    response_body: dict[str, object],
+    declared_provider: str | None = "openai",
+) -> float:
+    result: Final = OpenAIPassthroughLoggingHandler.openai_passthrough_handler(
+        httpx_response=httpx.Response(200, json=response_body, request=httpx.Request("POST", OPENAI_URL + path)),
+        response_body=response_body,
+        logging_obj=_pass_through_logging_obj(stream=False, declared_provider=declared_provider),
+        url_route=OPENAI_URL + path,
+        result="success",
+        start_time=DISPATCH_TIME,
+        end_time=DISPATCH_TIME,
+        cache_hit=False,
+        request_body=request_body,
+        litellm_params={},
+    )
+    return result["kwargs"]["response_cost"]
+
+
+def _chat_pass_through_cost(declared_provider: str | None = "openai") -> float:
+    return _buffered_pass_through_cost(
+        "/v1/chat/completions",
+        {"model": PRICED_MODEL, "messages": []},
+        {
+            "id": "chatcmpl-1",
+            "object": "chat.completion",
+            "created": 1,
+            "model": PRICED_MODEL,
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+            "usage": _chat_usage(),
+        },
+        declared_provider,
+    )
+
+
+def _responses_pass_through_cost() -> float:
+    return _buffered_pass_through_cost(
+        "/v1/responses",
+        {"model": PRICED_MODEL, "input": "hi"},
+        {
+            "id": "resp_1",
+            "object": "response",
+            "created_at": 1,
+            "status": "completed",
+            "model": PRICED_MODEL,
+            "output": [],
+            "parallel_tool_calls": True,
+            "tool_choice": "auto",
+            "tools": [],
+            "usage": {
+                "input_tokens": PRICED_TOKENS,
+                "output_tokens": PRICED_TOKENS,
+                "total_tokens": 2 * PRICED_TOKENS,
+                "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens_details": {"reasoning_tokens": 0},
+            },
+        },
+    )
+
+
+STREAMED_CHAT_CHUNK: Final = {
+    "id": "chatcmpl-1",
+    "object": "chat.completion.chunk",
+    "created": 1,
+    "model": PRICED_MODEL,
+    "choices": [{"index": 0, "delta": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+}
+
+
+def _streamed_chat_events() -> tuple[dict[str, object], ...]:
+    return (STREAMED_CHAT_CHUNK, {**STREAMED_CHAT_CHUNK, "choices": [], "usage": _chat_usage()})
+
+
+def _streamed_chat_pass_through_cost() -> float:
+    result: Final = OpenAIPassthroughLoggingHandler.handle_logging_openai_collected_chunks(
+        litellm_logging_obj=_pass_through_logging_obj(stream=True, declared_provider="openai"),
+        passthrough_success_handler_obj=PassThroughEndpointLogging(),
+        url_route=OPENAI_URL + "/v1/chat/completions",
+        request_body={"model": PRICED_MODEL, "stream": True},
+        endpoint_type=EndpointType.OPENAI,
+        start_time=DISPATCH_TIME,
+        all_chunks=[f"data: {json.dumps(event)}" for event in _streamed_chat_events()],
+        end_time=DISPATCH_TIME,
+    )
+    return result["kwargs"]["response_cost"]
+
+
+_Register = Callable[..., None]
+
+
+class TestOpenAIPassthroughDeploymentPricing:
+    @pytest.fixture
+    def register_deployments(self, monkeypatch: pytest.MonkeyPatch) -> _Register:
+        monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+        monkeypatch.setattr(litellm, "api_base", None)
+        monkeypatch.setenv("OPENAI_API_KEY", PASS_THROUGH_KEY)
+        monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+        monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+        monkeypatch.setattr(proxy_server, "llm_router", None)
+
+        def register(*deployments: dict[str, object]) -> None:
+            monkeypatch.setattr(proxy_server, "llm_router", litellm.Router(model_list=list(deployments)))
+
+        return register
+
+    @pytest.fixture
+    def cost_map_price(self, register_deployments: _Register) -> float:
+        return _chat_pass_through_cost()
+
+    @pytest.mark.parametrize(
+        "pass_through_cost",
+        [_chat_pass_through_cost, _responses_pass_through_cost, _streamed_chat_pass_through_cost],
+    )
+    def test_every_token_priced_route_bills_the_deployment_price(
+        self, register_deployments: _Register, pass_through_cost: Callable[[], float]
+    ) -> None:
+        register_deployments(_priced_deployment("priced"))
+
+        assert pass_through_cost() == pytest.approx(DEPLOYMENT_COST)
+
+    @pytest.mark.asyncio
+    async def test_a_streamed_chat_spend_row_keeps_the_deployment_price(self, register_deployments: _Register) -> None:
+        register_deployments(_priced_deployment("priced"))
+        recorder: Final = _SpendRowRecorder()
+        logging_obj: Final = _pass_through_logging_obj(stream=True, declared_provider="openai")
+        logging_obj.dynamic_async_success_callbacks = [recorder]
+
+        await PassThroughStreamingHandler.route_streaming_logging_to_handler(
+            litellm_logging_obj=logging_obj,
+            passthrough_success_handler_obj=PassThroughEndpointLogging(),
+            url_route=OPENAI_URL + "/v1/chat/completions",
+            request_body={"model": PRICED_MODEL, "stream": True},
+            endpoint_type=EndpointType.OPENAI,
+            start_time=DISPATCH_TIME,
+            raw_bytes=[f"data: {json.dumps(event)}\n\n".encode() for event in _streamed_chat_events()],
+            end_time=DISPATCH_TIME,
+        )
+        logged: Final = await asyncio.wait_for(recorder.call, timeout=5)
+
+        assert logged.spend_row["spend"] == pytest.approx(DEPLOYMENT_COST)
+
+    def test_embeddings_bill_the_deployment_price(self, register_deployments: _Register) -> None:
+        register_deployments(_priced_deployment("priced"))
+
+        cost: Final = _buffered_pass_through_cost(
+            "/v1/embeddings",
+            {"model": PRICED_MODEL, "input": "hi"},
+            {
+                "object": "list",
+                "model": PRICED_MODEL,
+                "data": [{"object": "embedding", "index": 0, "embedding": [0.1]}],
+                "usage": {"prompt_tokens": PRICED_TOKENS, "total_tokens": PRICED_TOKENS},
+            },
+        )
+
+        assert cost == pytest.approx(PRICED_TOKENS * DEPLOYMENT_INPUT_COST)
+
+    def test_image_generation_bills_the_deployment_price(self, register_deployments: _Register) -> None:
+        deployment: Final = _priced_deployment("priced")
+        register_deployments({**deployment, "model_info": {"id": "priced", "input_cost_per_image": 0.5}})
+
+        cost: Final = _buffered_pass_through_cost(
+            "/v1/images/generations",
+            {"model": PRICED_MODEL, "prompt": "a cat", "n": 2},
+            {"created": 1, "data": [{"url": "https://example.com/1.png"}, {"url": "https://example.com/2.png"}]},
+        )
+
+        assert cost == pytest.approx(1.0)
+
+    @pytest.mark.parametrize(
+        "deployments",
+        [
+            pytest.param((_priced_deployment("priced", model_name="team-alias"),), id="group named by an alias"),
+            pytest.param(
+                (_priced_deployment("priced", api_base="https://api.openai.com/v1"),), id="explicit OpenAI base"
+            ),
+            pytest.param((_priced_deployment("priced", api_key=None),), id="deployment key read from the environment"),
+            pytest.param(
+                (_priced_deployment("first"), _priced_deployment("second")), id="two deployments at one price"
+            ),
+            pytest.param(
+                (_priced_deployment("priced"), _priced_deployment("team", input_cost=9e-7, team_id="team-1")),
+                id="a team deployment at another price is ignored",
+            ),
+            pytest.param(
+                (
+                    _priced_deployment("priced", use_in_pass_through=True),
+                    _priced_deployment("other-account", api_key="sk-other", input_cost=9e-7),
+                ),
+                id="the deployment that supplies the pass-through key wins over another account",
+            ),
+        ],
+    )
+    def test_an_unambiguous_deployment_price_is_billed(
+        self, register_deployments: _Register, deployments: tuple[dict[str, object], ...]
+    ) -> None:
+        register_deployments(*deployments)
+
+        assert _chat_pass_through_cost() == pytest.approx(DEPLOYMENT_COST)
+
+    @pytest.mark.parametrize(
+        "deployments",
+        [
+            pytest.param((), id="no deployments"),
+            pytest.param(
+                (_priced_deployment("priced", model=f"openai/{PRICED_MODEL}-mini"),),
+                id="group named like the model but serving another model",
+            ),
+            pytest.param((_priced_deployment("priced", api_key="sk-other"),), id="another account's key"),
+            pytest.param(
+                (_priced_deployment("priced", api_base="https://gateway.example.com/v1"),), id="another base URL"
+            ),
+            pytest.param((_priced_deployment("priced", team_id="team-1"),), id="team deployment"),
+            pytest.param(
+                (_priced_deployment("priced", model=f"azure/{PRICED_MODEL}", api_base="https://api.openai.com"),),
+                id="another provider",
+            ),
+            pytest.param(
+                (_priced_deployment("cheap"), _priced_deployment("dear", input_cost=9e-7)),
+                id="deployments that disagree on price",
+            ),
+            pytest.param(
+                (
+                    _priced_deployment("priced"),
+                    {
+                        "model_name": PRICED_MODEL,
+                        "litellm_params": {"model": f"openai/{PRICED_MODEL}", "api_key": PASS_THROUGH_KEY},
+                    },
+                ),
+                id="a priced deployment beside one on the cost map",
+            ),
+        ],
+    )
+    def test_the_cost_map_price_is_kept_when_no_single_deployment_price_fits(
+        self, register_deployments: _Register, cost_map_price: float, deployments: tuple[dict[str, object], ...]
+    ) -> None:
+        register_deployments(*deployments)
+
+        assert cost_map_price != pytest.approx(DEPLOYMENT_COST)
+        assert _chat_pass_through_cost() == pytest.approx(cost_map_price)
+
+    def test_a_configured_route_that_forwards_its_own_key_keeps_the_cost_map_price(
+        self, register_deployments: _Register, cost_map_price: float
+    ) -> None:
+        register_deployments(_priced_deployment("priced"))
+
+        assert _chat_pass_through_cost(declared_provider=None) == pytest.approx(cost_map_price)
+
+    @pytest.mark.parametrize("key_reference", ["os.environ/DEPLOYMENT_OPENAI_KEY", "oidc/env/DEPLOYMENT_OPENAI_KEY"])
+    def test_a_deployment_key_stored_as_a_secret_reference_bills_the_deployment_price(
+        self, register_deployments: _Register, monkeypatch: pytest.MonkeyPatch, key_reference: str
+    ) -> None:
+        monkeypatch.setenv("DEPLOYMENT_OPENAI_KEY", PASS_THROUGH_KEY)
+        register_deployments(_priced_deployment("priced", api_key=key_reference))
+
+        assert _chat_pass_through_cost() == pytest.approx(DEPLOYMENT_COST)
+
+
+def test_the_sdk_stream_logging_handler_loads_on_an_install_without_fastapi(monkeypatch: pytest.MonkeyPatch) -> None:
+    handlers_package: Final = "litellm.proxy.pass_through_endpoints.llm_provider_handlers"
+    handler_module: Final = f"{handlers_package}.openai_passthrough_logging_handler"
+    router_module: Final = "litellm.proxy.pass_through_endpoints.passthrough_endpoint_router"
+    monkeypatch.setattr(
+        sys.modules[handlers_package], "openai_passthrough_logging_handler", sys.modules[handler_module]
+    )
+    monkeypatch.delitem(sys.modules, handler_module)
+    monkeypatch.delitem(sys.modules, router_module, raising=False)
+    monkeypatch.setitem(sys.modules, "fastapi", None)
+
+    reloaded: Final = importlib.import_module(handler_module)
+
+    assert reloaded.pricing_deployment_id(model="gpt-5.1", declared_provider=None, url_route="/v1/messages") is None
+
+
+VERTEX_INTERACTIONS_URL: Final = (
+    "https://aiplatform.googleapis.com/v1beta1/projects/qa-project/locations/global/interactions"
+)
+GEMINI_INTERACTIONS_URL: Final = "https://generativelanguage.googleapis.com/v1beta/interactions"
+INTERACTION_ID: Final = "v1_ChdZ0hPM2ZhYWJwOG8x"
+INTERACTION_MODEL: Final = "gemini-omni-flash-preview"
+INTERACTION_USAGE: Final = {
+    "total_tokens": 41,
+    "total_input_tokens": 12,
+    "input_tokens_by_modality": [{"modality": "text", "tokens": 12}],
+    "total_output_tokens": 9,
+    "output_tokens_by_modality": [{"modality": "text", "tokens": 9}],
+    "total_thought_tokens": 20,
+}
+INTERACTIONS_ROUTES: Final = pytest.mark.parametrize(
+    ("interactions_url", "provider"),
+    [
+        pytest.param(VERTEX_INTERACTIONS_URL, "vertex_ai", id="vertex"),
+        pytest.param(GEMINI_INTERACTIONS_URL, "gemini", id="gemini"),
+    ],
+)
+
+
+def _interaction(status: str, usage: Mapping[str, object] | None) -> dict[str, object]:
+    finished: Final = {} if usage is None else {"usage": dict(usage)}
+    return {"id": INTERACTION_ID, "status": status, "model": INTERACTION_MODEL, "object": "interaction", **finished}
+
+
+def _interaction_cost(provider: str) -> float:
+    rates: Final = litellm.get_model_info(model=INTERACTION_MODEL, custom_llm_provider=provider)
+    return 12 * rates["input_cost_per_token"] + 29 * rates["output_cost_per_token"]
+
+
+async def _interaction_create(
+    passthrough_logging: PassThroughEndpointLogging, interactions_url: str, provider: str, background: bool = True
+) -> None:
+    request_body: Final = {"model": INTERACTION_MODEL, "input": "hi", "background": background}
+    await _passed_through(
+        passthrough_logging,
+        _identified_logging_obj(CREATE_CALL_ID, CREATOR_METADATA),
+        httpx.Request("POST", interactions_url, headers={"authorization": UPSTREAM_AUTHORIZATION}, json=request_body),
+        interactions_url,
+        request_body,
+        _interaction("in_progress", None) if background else _interaction("completed", INTERACTION_USAGE),
+        custom_llm_provider=provider,
+    )
+
+
+async def _interaction_read(
+    passthrough_logging: PassThroughEndpointLogging,
+    interactions_url: str,
+    provider: str,
+    body: Mapping[str, object],
+) -> None:
+    url_route: Final = f"{interactions_url}/{INTERACTION_ID}"
+    await _passed_through(
+        passthrough_logging,
+        _identified_logging_obj(READ_CALL_ID, READER_METADATA),
+        httpx.Request("GET", url_route, headers={"authorization": UPSTREAM_AUTHORIZATION}),
+        url_route,
+        {},
+        dict(body),
+        custom_llm_provider=provider,
+    )
+
+
+def _assert_interaction_billed_once_to_its_creator(rows: _DispatchedSpendRows, provider: str) -> None:
+    (billed,) = rows.billed()
+    assert billed.spend_row["team_id"] == CREATOR_METADATA["user_api_key_team_id"]
+    assert billed.spend_row["api_key"] == rows.spend_rows()[0]["api_key"]
+    assert billed.spend_row["request_id"] != rows.spend_rows()[0]["request_id"]
+    assert (billed.spend_row["prompt_tokens"], billed.spend_row["completion_tokens"]) == (12, 29)
+    assert billed.spend_row["spend"] == pytest.approx(_interaction_cost(provider))
+    assert _interaction_cost(provider) > 0
+
+
+class TestInteractionsPassthroughBackgroundCreatorBilling:
+    @pytest.mark.asyncio
+    @INTERACTIONS_ROUTES
+    async def test_a_background_interaction_nobody_reads_is_billed_once_to_its_creator(
+        self, interactions_url: str, provider: str, local_model_cost_map
+    ):
+        rows: Final = _DispatchedSpendRows()
+        creators: Final = _CreatorTable()
+        fetch: Final = _ScriptedFetch()
+        passthrough_logging: Final = _creator_billing_passthrough_logging(
+            rows, _SettlementTable(), creators, fetch, polls=True
+        )
+
+        await _interaction_create(passthrough_logging, interactions_url, provider)
+        fetch.outcomes.put_nowait(Fetched(body=_interaction("in_progress", None)))
+        fetch.outcomes.put_nowait(Fetched(body=_interaction("completed", INTERACTION_USAGE)))
+        await _poll_settled(creators)
+
+        assert not rows.spend_rows()[0]["spend"]
+        _assert_interaction_billed_once_to_its_creator(rows, provider)
+        assert [str(request.url) for request in fetch.requests] == [f"{interactions_url}/{INTERACTION_ID}"] * 2
+        assert ("authorization", UPSTREAM_AUTHORIZATION) in fetch.requests[0].headers
+        assert creators.rows == {}
+
+    @pytest.mark.asyncio
+    @INTERACTIONS_ROUTES
+    async def test_a_finished_read_by_another_key_bills_the_key_that_created_the_interaction_once(
+        self, interactions_url: str, provider: str, local_model_cost_map
+    ):
+        rows: Final = _DispatchedSpendRows()
+        passthrough_logging: Final = _creator_billing_passthrough_logging(
+            rows, _SettlementTable(), _CreatorTable(), _ScriptedFetch(), polls=False
+        )
+        await _interaction_create(passthrough_logging, interactions_url, provider)
+
+        await _interaction_read(passthrough_logging, interactions_url, provider, _interaction("in_progress", None))
+        finished: Final = _interaction("completed", INTERACTION_USAGE)
+        await _interaction_read(passthrough_logging, interactions_url, provider, finished)
+        await _interaction_read(passthrough_logging, interactions_url, provider, finished)
+
+        _assert_interaction_billed_once_to_its_creator(rows, provider)
+        reads: Final = rows.logged_for(READER_METADATA["user_api_key_team_id"])
+        assert len(reads) == 3
+        assert not any(read["spend"] for read in reads)
+
+    @pytest.mark.asyncio
+    @INTERACTIONS_ROUTES
+    async def test_a_read_after_the_poll_billed_the_creator_is_not_billed_again(
+        self, interactions_url: str, provider: str, local_model_cost_map
+    ):
+        rows: Final = _DispatchedSpendRows()
+        creators: Final = _CreatorTable()
+        fetch: Final = _ScriptedFetch()
+        passthrough_logging: Final = _creator_billing_passthrough_logging(
+            rows, _SettlementTable(), creators, fetch, polls=True
+        )
+        await _interaction_create(passthrough_logging, interactions_url, provider)
+        fetch.outcomes.put_nowait(Fetched(body=_interaction("completed", INTERACTION_USAGE)))
+        await _poll_settled(creators)
+
+        await _interaction_read(
+            passthrough_logging, interactions_url, provider, _interaction("completed", INTERACTION_USAGE)
+        )
+
+        _assert_interaction_billed_once_to_its_creator(rows, provider)
+
+    @pytest.mark.asyncio
+    @INTERACTIONS_ROUTES
+    async def test_reading_an_interaction_that_was_billed_at_its_create_bills_nothing_more(
+        self, interactions_url: str, provider: str, local_model_cost_map
+    ):
+        rows: Final = _DispatchedSpendRows()
+        creators: Final = _CreatorTable()
+        passthrough_logging: Final = _creator_billing_passthrough_logging(
+            rows, _SettlementTable(), creators, _ScriptedFetch(), polls=True
+        )
+
+        await _interaction_create(passthrough_logging, interactions_url, provider, background=False)
+        await _interaction_read(
+            passthrough_logging, interactions_url, provider, _interaction("completed", INTERACTION_USAGE)
+        )
+
+        assert [row.spend_row["request_id"] for row in rows.billed()] == [CREATE_CALL_ID]
+        assert rows.billed()[0].spend_row["spend"] == pytest.approx(_interaction_cost(provider))
+        assert creators.rows == {}
+
+    @pytest.mark.asyncio
+    @INTERACTIONS_ROUTES
+    async def test_a_background_interaction_that_ends_without_usage_bills_nobody(
+        self, interactions_url: str, provider: str, local_model_cost_map
+    ):
+        rows: Final = _DispatchedSpendRows()
+        creators: Final = _CreatorTable()
+        fetch: Final = _ScriptedFetch()
+        passthrough_logging: Final = _creator_billing_passthrough_logging(
+            rows, _SettlementTable(), creators, fetch, polls=True
+        )
+
+        await _interaction_create(passthrough_logging, interactions_url, provider)
+        fetch.outcomes.put_nowait(Fetched(body=_interaction("failed", None)))
+        await _poll_settled(creators)
+
+        assert [row["request_id"] for row in rows.spend_rows()] == [CREATE_CALL_ID]
+        assert not rows.spend_rows()[0]["spend"]
+        assert creators.rows == {}
+
+    @pytest.mark.asyncio
+    @INTERACTIONS_ROUTES
+    async def test_a_background_interaction_stream_the_caller_leaves_early_is_billed_once_to_its_creator(
+        self, interactions_url: str, provider: str, local_model_cost_map
+    ):
+        """Google finishes and bills a background interaction whose stream the caller closed after the first event"""
+        rows: Final = _DispatchedSpendRows()
+        creators: Final = _CreatorTable()
+        fetch: Final = _ScriptedFetch()
+        passthrough_logging: Final = _creator_billing_passthrough_logging(
+            rows, _SettlementTable(), creators, fetch, polls=True
+        )
+        request_body: Final = {"model": INTERACTION_MODEL, "input": "hi", "background": True, "stream": True}
+        logging_obj: Final = _identified_logging_obj(CREATE_CALL_ID, CREATOR_METADATA, stream=True)
+        logging_obj.model_call_details["custom_llm_provider"] = provider
+
+        async def _events():
+            created: Final = {"event_type": "interaction.created", "interaction": _interaction("in_progress", None)}
+            yield f"event: interaction.created\ndata: {json.dumps(created)}\n\n".encode()
+            yield b'event: step.start\ndata: {"index": 0, "event_type": "step.start"}\n\n'
+
+        stream: Final = PassThroughStreamingHandler.chunk_processor(
+            response=httpx.Response(
+                200,
+                content=_events(),
+                request=httpx.Request(
+                    "POST", interactions_url, headers={"authorization": UPSTREAM_AUTHORIZATION}, json=request_body
+                ),
+            ),
+            request_body=request_body,
+            litellm_logging_obj=logging_obj,
+            endpoint_type=EndpointType.GEMINI if provider == "gemini" else EndpointType.VERTEX_AI,
+            start_time=DISPATCH_TIME,
+            passthrough_success_handler_obj=passthrough_logging,
+            url_route=interactions_url,
+        )
+        await stream.__anext__()
+        await stream.aclose()
+        await GLOBAL_LOGGING_WORKER.flush()
+        fetch.outcomes.put_nowait(Fetched(body=_interaction("completed", INTERACTION_USAGE)))
+        await _poll_settled(creators)
+
+        (billed,) = rows.billed()
+        assert billed.spend_row["team_id"] == CREATOR_METADATA["user_api_key_team_id"]
+        assert (billed.spend_row["prompt_tokens"], billed.spend_row["completion_tokens"]) == (12, 29)
+        assert billed.spend_row["spend"] == pytest.approx(_interaction_cost(provider))
+        assert [str(request.url) for request in fetch.requests] == [f"{interactions_url}/{INTERACTION_ID}"]
+        assert creators.rows == {}
+
+    @pytest.mark.asyncio
+    @INTERACTIONS_ROUTES
+    async def test_deleting_a_finished_background_interaction_bills_its_creator_first(
+        self, interactions_url: str, provider: str, local_model_cost_map
+    ):
+        rows: Final = _DispatchedSpendRows()
+        fetch: Final = _ScriptedFetch()
+        passthrough_logging: Final = _creator_billing_passthrough_logging(
+            rows, _SettlementTable(), _CreatorTable(), fetch, polls=False
+        )
+        await _interaction_create(passthrough_logging, interactions_url, provider)
+        fetch.outcomes.put_nowait(Fetched(body=_interaction("completed", INTERACTION_USAGE)))
+
+        delete_url: Final = f"{interactions_url}/{INTERACTION_ID}?key=deleter-upstream-key"
+        await passthrough_logging.settle_background_response_before_delete(
+            "DELETE", delete_url, {"authorization": "Bearer deleter-upstream-token"}
+        )
+
+        _assert_interaction_billed_once_to_its_creator(rows, provider)
+        assert [str(request.url) for request in fetch.requests] == [delete_url]
+        assert fetch.requests[0].headers == (("authorization", "Bearer deleter-upstream-token"),)
+
+
+FAL_JOB_ID: Final = "01a23d30-725d-7d81-aa50-cb28d61d11e3"
+FAL_MODEL: Final = "tripo3d/h3.1/text-to-3d"
+FAL_REQUESTS_URL: Final = "https://queue.fal.run/tripo3d/h3.1/requests"
+FAL_UNITS: Final = 20
+
+
+def _fal_settling_passthrough_logging(
+    rows: _DispatchedSpendRows, settlements: _SettlementTable, creators: _CreatorTable, fetch: _ScriptedFetch
+) -> PassThroughEndpointLogging:
+    return PassThroughEndpointLogging(
+        log_dispatch=rows,
+        background_response_settlement=PrismaBackgroundResponseSettlementStore(
+            table=lambda: settlements, timeout_seconds=5
+        ),
+        background_response_creators=PrismaBackgroundResponseCreatorStore(table=lambda: creators, timeout_seconds=5),
+        fal_ai_job_poller_=BackgroundResponsePoller(
+            fetch=fetch,
+            schedule=FAST_POLLS,
+            database_configured=lambda: True,
+            now=lambda: CREATOR_RECORDED_AT + timedelta(seconds=1),
+        ),
+    )
+
+
+def _fal_unit_rate() -> float:
+    return float(litellm.model_cost[f"fal_ai/{FAL_MODEL}"]["output_cost_per_billable_unit"])
+
+
+async def _fal_submit(passthrough_logging: PassThroughEndpointLogging) -> None:
+    url: Final = f"https://queue.fal.run/{FAL_MODEL}"
+    request_body: Final = {"prompt": "a small wooden chair"}
+    await _passed_through(
+        passthrough_logging,
+        _identified_logging_obj(CREATE_CALL_ID, CREATOR_METADATA),
+        httpx.Request("POST", url, headers={"authorization": "Key upstream-fal-key"}, json=request_body),
+        url,
+        request_body,
+        {"request_id": FAL_JOB_ID, "status": "IN_QUEUE"},
+        custom_llm_provider="fal_ai",
+    )
+
+
+async def _fal_result_read(passthrough_logging: PassThroughEndpointLogging) -> None:
+    url: Final = f"{FAL_REQUESTS_URL}/{FAL_JOB_ID}"
+    upstream_request: Final = httpx.Request("GET", url, headers={"authorization": "Key upstream-fal-key"})
+    await passthrough_logging.pass_through_async_success_handler(
+        httpx_response=httpx.Response(
+            200, json={}, headers={"x-fal-billable-units": str(FAL_UNITS)}, request=upstream_request
+        ),
+        response_body={},
+        logging_obj=_identified_logging_obj(READ_CALL_ID, READER_METADATA),
+        url_route=url,
+        result="",
+        start_time=DISPATCH_TIME,
+        end_time=DISPATCH_TIME,
+        cache_hit=False,
+        request_body={},
+        passthrough_logging_payload=PassthroughStandardLoggingPayload(url=url, request_body={}, request_method="GET"),
+        custom_llm_provider="fal_ai",
+        finalize_before_dispatch=True,
+    )
+
+
+class TestFalAIJobSettlement:
+    @pytest.mark.asyncio
+    async def test_a_fal_job_nobody_fetches_is_billed_once_to_the_key_that_submitted_it(self, local_model_cost_map):
+        rows: Final = _DispatchedSpendRows()
+        creators: Final = _CreatorTable()
+        fetch: Final = _ScriptedFetch()
+        passthrough_logging: Final = _fal_settling_passthrough_logging(rows, _SettlementTable(), creators, fetch)
+
+        await _fal_submit(passthrough_logging)
+        fetch.outcomes.put_nowait(Fetched(body={"status": "in_progress"}))
+        fetch.outcomes.put_nowait(Fetched(body={"status": "COMPLETED", "x-fal-billable-units": str(FAL_UNITS)}))
+        await _poll_settled(creators)
+
+        submit_row: Final = rows.spend_rows()[0]
+        (billed,) = rows.billed()
+        assert not submit_row["spend"]
+        assert billed.spend_row["api_key"] == submit_row["api_key"]
+        assert billed.spend_row["team_id"] == CREATOR_METADATA["user_api_key_team_id"]
+        assert billed.spend_row["request_id"] == f"{CREATE_CALL_ID}_background_cost"
+        assert billed.spend_row["model"] == FAL_MODEL
+        assert billed.spend_row["spend"] == pytest.approx(FAL_UNITS * _fal_unit_rate())
+        assert [str(request.url) for request in fetch.requests] == [f"{FAL_REQUESTS_URL}/{FAL_JOB_ID}"] * 2
+        assert ("authorization", "Key upstream-fal-key") in fetch.requests[0].headers
+
+    @pytest.mark.asyncio
+    async def test_fetching_a_settled_fal_result_with_another_key_any_number_of_times_bills_nobody(
+        self, local_model_cost_map
+    ):
+        rows: Final = _DispatchedSpendRows()
+        creators: Final = _CreatorTable()
+        fetch: Final = _ScriptedFetch()
+        passthrough_logging: Final = _fal_settling_passthrough_logging(rows, _SettlementTable(), creators, fetch)
+        await _fal_submit(passthrough_logging)
+        fetch.outcomes.put_nowait(Fetched(body={"status": "COMPLETED", "x-fal-billable-units": str(FAL_UNITS)}))
+        await _poll_settled(creators)
+
+        await _fal_result_read(passthrough_logging)
+        await _fal_result_read(passthrough_logging)
+
+        reads: Final = rows.logged_for(READER_METADATA["user_api_key_team_id"])
+        assert len(reads) == 2 and not any(row["spend"] for row in reads)
+        assert [row.spend_row["team_id"] for row in rows.billed()] == [CREATOR_METADATA["user_api_key_team_id"]]
+
+    @pytest.mark.asyncio
+    async def test_a_second_worker_settling_the_same_fal_job_does_not_bill_it_again(self, local_model_cost_map):
+        rows: Final = _DispatchedSpendRows()
+        settlements: Final = _SettlementTable()
+        creators: Final = _CreatorTable()
+        first_fetch: Final = _ScriptedFetch()
+        first_worker: Final = _fal_settling_passthrough_logging(rows, settlements, creators, first_fetch)
+        second_worker: Final = _fal_settling_passthrough_logging(rows, settlements, creators, _ScriptedFetch())
+        polled: Final = {"status": "COMPLETED", "x-fal-billable-units": str(FAL_UNITS)}
+        await _fal_submit(first_worker)
+        creator: Final = await second_worker.background_response_creators.creator(FAL_JOB_ID)
+        assert isinstance(creator, BackgroundResponseCreator)
+        first_fetch.outcomes.put_nowait(Fetched(body=polled))
+        await _poll_settled(creators)
+
+        assert await second_worker.settle_polled_fal_ai_job(creator, polled) is True
+
+        assert [row.spend_row["spend"] for row in rows.billed()] == [pytest.approx(FAL_UNITS * _fal_unit_rate())]
+
+    @pytest.mark.asyncio
+    async def test_reading_a_fal_result_the_polls_never_settled_bills_the_key_that_submitted_it_once(
+        self, local_model_cost_map
+    ):
+        rows: Final = _DispatchedSpendRows()
+        creators: Final = _CreatorTable()
+        passthrough_logging: Final = _fal_settling_passthrough_logging(
+            rows, _SettlementTable(), creators, _ScriptedFetch()
+        )
+        await _fal_submit(passthrough_logging)
+
+        await _fal_result_read(passthrough_logging)
+        await _fal_result_read(passthrough_logging)
+
+        reads: Final = rows.logged_for(READER_METADATA["user_api_key_team_id"])
+        assert len(reads) == 2 and not any(row["spend"] for row in reads)
+        (billed,) = rows.billed()
+        assert billed.spend_row["team_id"] == CREATOR_METADATA["user_api_key_team_id"]
+        assert billed.spend_row["spend"] == pytest.approx(FAL_UNITS * _fal_unit_rate())

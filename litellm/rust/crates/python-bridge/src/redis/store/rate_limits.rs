@@ -11,16 +11,16 @@ use litellm_redis_store::{
 use pyo3::{exceptions::PyValueError, prelude::*};
 
 use super::{
-    NativePending, PyNumber, Spelled, kind_error, redis_async, remote,
-    request::{NativeRequestRedis, NativeSend},
+    PyNumber, RustPending, Spelled, kind_error, redis_async, remote,
+    request::{PyRequestRedis, RustSend},
     ttl,
 };
-use crate::redis::client::NativeRedisClient;
+use crate::redis::client::PyRedisClient;
 
 /// The v3 rate limiter's keyspace. Memory reads and writes are synchronous like `InMemoryCache`;
 /// every Redis call is a future.
-#[pyclass(frozen, name = "NativeRateLimits")]
-pub(crate) struct NativeRateLimits(pub(crate) Arc<RateLimits>);
+#[pyclass(frozen, name = "RateLimits")]
+pub(crate) struct PyRateLimits(pub(crate) Arc<RateLimits>);
 
 /// An `int` or `float` counter, a `str` window start, or a `{slot_id: acquired_at}` registry.
 #[derive(FromPyObject)]
@@ -307,7 +307,7 @@ fn atomic(reply: AtomicReply) -> PyAtomicReply {
     }
 }
 
-fn guarded(GuardedReply { applied, count }: GuardedReply) -> PyGuardedReply {
+fn guarded_reply(GuardedReply { applied, count }: GuardedReply) -> PyGuardedReply {
     PyGuardedReply { applied, count }
 }
 
@@ -328,12 +328,12 @@ fn acquire(reply: AcquireReply) -> PyAcquireReply {
     }
 }
 
-/// One script call declared on the batch the caller's `NativeSend` picked; `None` without Redis.
+/// One script call declared on the batch the caller's `RustSend` picked; `None` without Redis.
 fn script<T, R>(
     call_type: &'static str,
     declared: Option<Pending<T>>,
     reply: fn(T) -> R,
-) -> Option<NativePending>
+) -> Option<RustPending>
 where
     T: Send + 'static,
     R: for<'a> IntoPyObject<'a> + Send + 'static,
@@ -342,11 +342,11 @@ where
 }
 
 #[pymethods]
-impl NativeRateLimits {
+impl PyRateLimits {
     #[new]
     #[pyo3(signature = (client, backfill_ttl_seconds = None))]
     fn new(
-        client: Option<PyRef<'_, NativeRedisClient>>,
+        client: Option<PyRef<'_, PyRedisClient>>,
         backfill_ttl_seconds: Option<f64>,
     ) -> PyResult<Self> {
         Ok(Self(Arc::new(RateLimits::new(
@@ -386,7 +386,7 @@ impl NativeRateLimits {
         py: Python<'py>,
         entry: PyEntry,
         backfill_ttl_seconds: Option<f64>,
-        request: Option<&NativeRequestRedis>,
+        request: Option<&PyRequestRedis>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let store = self.0.clone();
         let entry = Entry::try_from(entry)?;
@@ -405,8 +405,8 @@ impl NativeRateLimits {
         counters: Vec<PyCounter>,
         now: i64,
         window_size: i64,
-        send: &NativeSend,
-    ) -> Option<NativePending> {
+        send: &RustSend,
+    ) -> Option<RustPending> {
         script(
             "batch_rate_limiter_script",
             self.0
@@ -415,7 +415,7 @@ impl NativeRateLimits {
         )
     }
 
-    fn read_counters(&self, counters: Vec<PyCounter>, send: &NativeSend) -> Option<NativePending> {
+    fn read_counters(&self, counters: Vec<PyCounter>, send: &RustSend) -> Option<RustPending> {
         script(
             "batch_counter_read_script",
             self.0.read_counters(send.send(), &all(counters)),
@@ -426,8 +426,8 @@ impl NativeRateLimits {
     fn check_and_increment(
         &self,
         counters: Vec<PyAtomicCounter>,
-        send: &NativeSend,
-    ) -> Option<NativePending> {
+        send: &RustSend,
+    ) -> Option<RustPending> {
         script(
             "check_and_increment_by_n_script",
             self.0.check_and_increment(send.send(), &all(counters)),
@@ -441,8 +441,8 @@ impl NativeRateLimits {
         expected_window_start: String,
         amount: PyNumber,
         ttl_seconds: Option<u64>,
-        send: &NativeSend,
-    ) -> Option<NativePending> {
+        send: &RustSend,
+    ) -> Option<RustPending> {
         let increment = GuardedIncrement {
             counter: counter.into(),
             expected_window_start,
@@ -452,7 +452,7 @@ impl NativeRateLimits {
         script(
             "window_guarded_token_increment_script",
             self.0.guarded_increment(send.send(), &increment),
-            guarded,
+            guarded_reply,
         )
     }
 
@@ -461,8 +461,8 @@ impl NativeRateLimits {
         gauges: Vec<(PyScope, i64)>,
         slot_ttl_seconds: u64,
         slot_id: &str,
-        send: &NativeSend,
-    ) -> Option<NativePending> {
+        send: &RustSend,
+    ) -> Option<RustPending> {
         let gauges: Vec<Gauge> = gauges
             .into_iter()
             .map(|(scope, limit)| Gauge {
@@ -486,8 +486,8 @@ impl NativeRateLimits {
         &self,
         gauges: Vec<PyScope>,
         slot_id: &str,
-        send: &NativeSend,
-    ) -> Option<NativePending> {
+        send: &RustSend,
+    ) -> Option<RustPending> {
         script(
             "parallel_release_script",
             self.0.parallel_release(send.send(), &all(gauges), slot_id),
@@ -499,8 +499,8 @@ impl NativeRateLimits {
         &self,
         gauges: Vec<PyScope>,
         slot_ttl_seconds: u64,
-        send: &NativeSend,
-    ) -> Option<NativePending> {
+        send: &RustSend,
+    ) -> Option<RustPending> {
         script(
             "parallel_count_script",
             self.0.parallel_count(
@@ -515,8 +515,8 @@ impl NativeRateLimits {
     fn token_increment(
         &self,
         increments: Vec<PyIncrement>,
-        send: &NativeSend,
-    ) -> Option<NativePending> {
+        send: &RustSend,
+    ) -> Option<RustPending> {
         script(
             "token_increment_script",
             self.0.token_increment(send.send(), &all(increments)),
@@ -527,7 +527,7 @@ impl NativeRateLimits {
     /// `False` without Redis.
     fn token_increment_post_call(
         &self,
-        request: &NativeRequestRedis,
+        request: &PyRequestRedis,
         increments: Vec<PyIncrement>,
     ) -> bool {
         self.0
@@ -537,7 +537,7 @@ impl NativeRateLimits {
     /// `False` without Redis.
     fn parallel_release_post_call(
         &self,
-        request: &NativeRequestRedis,
+        request: &PyRequestRedis,
         gauges: Vec<PyScope>,
         slot_id: &str,
     ) -> bool {
@@ -570,8 +570,12 @@ impl NativeRateLimits {
         })
     }
 
-    fn increment_many_post_call(&self, request: &NativeRequestRedis, increments: Vec<PyIncrement>) {
+    fn increment_many_post_call(&self, request: &PyRequestRedis, increments: Vec<PyIncrement>) {
         self.0
             .increment_many_post_call(&request.0, &all(increments));
+    }
+
+    fn flush_local(&self) -> PyResult<()> {
+        self.0.flush_local().map_err(kind_error)
     }
 }

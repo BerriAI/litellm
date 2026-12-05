@@ -180,7 +180,7 @@ pub(crate) async fn gcs(
             token_source,
         } => (
             endpoint.clone(),
-            Some(bounded_token(timeout, token_source.token()).await?),
+            Some(bounded_token(timeout, token_source.fetch_token()).await?),
         ),
     };
     let url = Url::parse(&format!(
