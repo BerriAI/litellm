@@ -1569,7 +1569,7 @@ async fn signing_keys(
         .iter()
         .map(|key| (key.kid.clone(), key.secret_ref.clone()))
         .collect();
-    litellm_infra_identity::GatewayKeys::resolve(resolver.as_ref(), &entries)
+    litellm_infra_identity::GatewayKeys::resolve(&resolver.bootstrap(), &entries)
         .await
         .map(Arc::new)
         .map_err(|error| startup_failure("oauth_signing_keys_unavailable")(error.to_string()))

@@ -4,11 +4,36 @@ This stack runs the gateway with PostgreSQL and Redis on one machine so you can 
 
 ## Start
 
+Generate the secret files. There are no default secrets and none is checked in (`secrets/` is git-ignored). Run this once in `deploy/compose`:
+
 ```sh
-cp .env.example .env
+mkdir -m 700 secrets
+openssl rand -base64 36 > secrets/litellm_master_key   # at least 32 characters
+openssl rand -base64 32 > secrets/litellm_kek_k1       # base64 of 32 bytes; back it up, losing it loses every credential it wraps
+openssl rand -hex 16 > secrets/litellm_drain_token     # at least 16 characters
+openssl rand -hex 24 > secrets/postgres_password       # letters and digits only, it goes inside a URL
+printf 'postgres://litellm:%s@postgres:5432/litellm\n' "$(cat secrets/postgres_password)" > secrets/litellm_pg_url
+chmod 444 secrets/*
 ```
 
-Fill every value in `.env` using the commands in the comments. There are no default secrets, and `docker compose` stops with a message naming the first empty one. `LITELLM_IMAGE` must be a digest-pinned `litellm-server` image.
+`docker compose` refuses to start while a secret file is missing, and the gateway exits at startup when one is empty.
+
+`compose.yaml` names every image directly with an exact tag and reads nothing from the environment or an env file. The gateway image is `litellm-server:0.1.0`, the workspace version; build it from the repository root with `docker build --file deploy/docker/Dockerfile --tag litellm-server:0.1.0 .` (the Dockerfile takes its base image digests as build arguments). To run another gateway build, or digest-pinned third-party images, put the image references in an override file and pass both files:
+
+```yaml
+# override.yaml
+services:
+  db-init:
+    image: registry.example.com/litellm-server@sha256:<digest>
+  server:
+    image: registry.example.com/litellm-server@sha256:<digest>
+```
+
+```sh
+docker compose -f compose.yaml -f override.yaml up -d
+```
+
+Without an override:
 
 ```sh
 docker compose up -d
@@ -21,9 +46,9 @@ The gateway listens on `127.0.0.1:4000`. It is the only published port. PostgreS
 
 ## Security settings
 
-The `db-init` and `server` containers run as user 65532 with a read-only root filesystem, a `tmpfs` at `/tmp`, all capabilities dropped and `no-new-privileges`. The secrets reach the containers as environment variables, so anyone who can run `docker inspect` on this host can read them. The stack passes the database password inside a connection URL, which is why `POSTGRES_PASSWORD` must stay alphanumeric.
+The `db-init` and `server` containers run as user 65532 with a read-only root filesystem, a `tmpfs` at `/tmp`, all capabilities dropped and `no-new-privileges`. No secret reaches a container as an environment variable, so `docker inspect` does not show one. Docker mounts each file read-only at `/run/secrets/<name>` and only into the services that list it: the gateway reads `litellm_pg_url`, `litellm_kek_k1`, `litellm_master_key` and `litellm_drain_token` through `secret://file/run/secrets/<name>` references in its bootstrap configuration, and PostgreSQL reads `postgres_password` through `POSTGRES_PASSWORD_FILE`. The files are mode 0444 so the non-root gateway user and the PostgreSQL user can read them; the `secrets/` directory is mode 0700 so other users on this host cannot. `litellm_pg_url` holds the database password inside the connection URL, which is why the password must stay alphanumeric and why both files must change together.
 
-The images for PostgreSQL, Redis and the collector default to major version tags. For anything beyond a trial, set `POSTGRES_IMAGE`, `REDIS_IMAGE` and `OTEL_COLLECTOR_IMAGE` in `.env` to digest-pinned references.
+The images for PostgreSQL (`postgres:16.6`), Redis (`redis:7.4.1`) and the collector (`otel/opentelemetry-collector:0.114.0`) are pinned to exact tags. For anything beyond a trial, pin them by digest in an override file as shown above.
 
 ## Shutdown
 

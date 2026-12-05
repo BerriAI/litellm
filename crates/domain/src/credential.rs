@@ -313,6 +313,8 @@ pub enum CredentialError {
     NonHttpsUrl { field: &'static str },
     #[error("external secret references are not allowed in an organization credential")]
     ExternalReferenceNotAllowed,
+    #[error("secret://file/ references are allowed only in the bootstrap configuration")]
+    HostFileReferenceNotAllowed,
     #[error("host identity credentials are not allowed in an organization credential")]
     HostIdentityNotAllowed,
     #[error("workload identity credentials are not allowed in an organization credential")]
@@ -524,11 +526,19 @@ impl CredentialPayload {
 
 /// Organization credentials must be self-contained: no external references, no host identity,
 /// no workload identity. `owner_user` only makes sense inside an organization.
+/// No credential of any scope may reference a file of the gateway host (`secret://file/`): a
+/// credential comes from the admin API or the seed import, never from the bootstrap configuration.
 pub fn validate_scope(
     p: &CredentialPayload,
     scope: &ConfigScope,
     owner_user: Option<UserId>,
 ) -> Result<(), CredentialError> {
+    if p.secret_fields()
+        .into_iter()
+        .any(|field| matches!(field, SecretField::Reference(reference) if reference.is_host_file()))
+    {
+        return Err(CredentialError::HostFileReferenceNotAllowed);
+    }
     match scope {
         ConfigScope::Global if owner_user.is_some() => Err(CredentialError::OwnerUserRequiresOrg),
         ConfigScope::Global => Ok(()),

@@ -839,11 +839,9 @@ fn callback_base(public_base_url: &Url) -> Result<Url, StartupError> {
 async fn secret_of(field: &SecretField, resolver: &Resolver) -> Result<SecretValue, StartupError> {
     match field {
         SecretField::Inline(value) => Ok(value.clone()),
-        SecretField::Reference(reference) => resolver.resolve(reference).await.map_err(fail(
-            HARNESS_STEP,
-            Exit::Dependency,
-            "secret_resolve_failed",
-        )),
+        SecretField::Reference(reference) => resolver.bootstrap().resolve(reference).await.map_err(
+            fail(HARNESS_STEP, Exit::Dependency, "secret_resolve_failed"),
+        ),
     }
 }
 
@@ -1169,7 +1167,7 @@ async fn reference(
     resolver: &litellm_infra_secrets::Resolver,
     source: &litellm_domain::secret_ref::SecretRef,
 ) -> Result<SecretValue, StartupError> {
-    resolver.resolve(source).await.map_err(fail(
+    resolver.bootstrap().resolve(source).await.map_err(fail(
         CACHE_STEP,
         Exit::Dependency,
         "secret_resolve_failed",
