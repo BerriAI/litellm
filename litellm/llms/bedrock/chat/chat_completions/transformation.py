@@ -155,7 +155,8 @@ def _held_close_tag_prefix(text: str) -> int:
 @dataclass(frozen=True, slots=True)
 class ReasoningTagSplitter:
     """
-    The same split for a stream of content deltas, where a tag can arrive across chunks.
+    The same split for a stream of content deltas, where a tag can arrive across chunks and
+    Qwen3 wraps each reasoning delta in its own tag pair.
 
     ``feed`` returns the next state plus the reasoning and content text the delta contributes;
     ``flush`` releases what the stream ended on before a tag resolved.
@@ -169,8 +170,8 @@ class ReasoningTagSplitter:
             case "content":
                 return self, "", text
             case "after_close":
-                content: Final = text.lstrip()
-                return (replace(self, phase="content") if content else self), "", content
+                resumed: Final = (self.pending + text).lstrip()
+                return self._feed_start(resumed) if resumed else (replace(self, pending=""), "", "")
             case "start":
                 return self._feed_start(self.pending + text)
             case "reasoning":
@@ -189,8 +190,8 @@ class ReasoningTagSplitter:
         close_at: Final = buffered.find(REASONING_CLOSE_TAG)
         if close_at >= 0:
             after_close: Final = replace(self, phase="after_close", pending="")
-            next_state, _, content = after_close.feed(buffered[close_at + len(REASONING_CLOSE_TAG) :])
-            return next_state, buffered[:close_at], content
+            next_state, more_reasoning, content = after_close.feed(buffered[close_at + len(REASONING_CLOSE_TAG) :])
+            return next_state, buffered[:close_at] + more_reasoning, content
         held: Final = _held_close_tag_prefix(buffered)
         return replace(self, pending=buffered[len(buffered) - held :]), buffered[: len(buffered) - held], ""
 
