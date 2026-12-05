@@ -2,7 +2,7 @@ import asyncio
 import json
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
-from itertools import groupby
+from itertools import chain
 from types import MappingProxyType
 from typing import Final, Literal, cast
 
@@ -7632,6 +7632,11 @@ def test_a_tool_output_keeps_its_call_when_reasoning_sits_between_them(
             [("tool", "output of a"), ("tool", "output of b"), ("user", _HEARTBEAT), ("user", "output of stale")],
             id="unpaired_outputs_between_two_answers_keep_their_order",
         ),
+        pytest.param(
+            [_LIST_FILES, _shell_call("a"), _shell_output("a"), _shell_output("a")],
+            [("tool", "output of a"), ("user", "output of a")],
+            id="the_same_output_twice",
+        ),
     ),
 )
 def test_an_unpaired_tool_output_reaches_the_model_after_the_tool_results_of_its_turn(
@@ -7835,24 +7840,40 @@ def test_a_stale_tool_output_after_a_text_answer_reaches_the_model_as_user_text_
     assert not any(message_field(message, "tool_calls") for message in request["messages"])
 
 
-def test_a_tool_output_resent_after_its_answer_reaches_the_model_as_one_result_per_call() -> None:
-    async def session_lookup(previous_response_id: str) -> ChatCompletionSession:
-        return ChatCompletionSession(
-            messages=[
-                {"role": "user", "content": "list the files"},
-                _STORED_SHELL_TURN,
-                _stored_tool_output("a", "output of a"),
-            ],
-            litellm_session_id=None,
-        )
+_ANSWERED_SHELL_HISTORY: Final = (
+    {"role": "user", "content": "list the files"},
+    _STORED_SHELL_TURN,
+    _stored_tool_output("a", "output of a"),
+)
 
-    input_items: Final = cast(ResponseInputParam, [_shell_output("a")])
-    TOOL_CALLS_CACHE.set_cache(key="a", value=_STORED_SHELL_CALL)
+
+@pytest.mark.parametrize("worker_cached_the_call", (False, True), ids=("another_worker", "same_worker"))
+@pytest.mark.parametrize(
+    ("history", "input_items"),
+    (
+        pytest.param(
+            (*_ANSWERED_SHELL_HISTORY, {"role": "assistant", "content": "Done."}),
+            [_shell_output("a")],
+            id="resent_after_the_text_answer",
+        ),
+        pytest.param(_ANSWERED_SHELL_HISTORY, [_shell_output("a")], id="resent_right_after_the_answered_output"),
+        pytest.param(_ANSWERED_SHELL_HISTORY[:2], [_shell_output("a"), _shell_output("a")], id="sent_twice_at_once"),
+    ),
+)
+def test_a_tool_output_for_a_call_already_answered_reaches_the_model_as_user_text_on_every_worker(
+    worker_cached_the_call: bool, history: tuple[dict[str, object], ...], input_items: list[dict[str, object]]
+) -> None:
+    async def session_lookup(previous_response_id: str) -> ChatCompletionSession:
+        return ChatCompletionSession(messages=list(history), litellm_session_id=None)
+
+    request_input: Final = cast(ResponseInputParam, input_items)
+    if worker_cached_the_call:
+        TOOL_CALLS_CACHE.set_cache(key="a", value=_STORED_SHELL_CALL)
     try:
         chat_request: Final = (
             LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
                 model="anthropic/claude-opus-5-5",
-                input=input_items,
+                input=request_input,
                 responses_api_request={"previous_response_id": "resp_stored", "tools": [_SHELL_TOOL]},
                 custom_llm_provider="anthropic",
             )
@@ -7863,15 +7884,18 @@ def test_a_tool_output_resent_after_its_answer_reaches_the_model_as_one_result_p
                 litellm_completion_request=chat_request,
                 instructions=None,
                 session_lookup=session_lookup,
-                request_input=input_items,
+                request_input=request_input,
             )
         )
     finally:
         TOOL_CALLS_CACHE.delete_cache(key="a")
-    tool_runs: Final = [
-        [message_field(message, "tool_call_id") for message in run]
-        for is_tool_run, run in groupby(request["messages"], key=lambda message: message_field(message, "role") == "tool")
-        if is_tool_run
-    ]
-    assert tool_runs
-    assert all(len(set(run)) == len(run) for run in tool_runs)
+
+    messages: Final = request["messages"]
+    assert _roles_and_texts(messages)[-1] == ("user", "output of a")
+    calls_per_turn: Final = (
+        [message_field(call, "id") for call in cast(list[object], message_field(message, "tool_calls") or [])]
+        for message in messages
+    )
+    tool_outputs: Final = [message for message in messages if message_field(message, "role") == "tool"]
+    assert list(chain.from_iterable(calls_per_turn)) == ["a"]
+    assert [message_field(message, "tool_call_id") for message in tool_outputs] == ["a"]
