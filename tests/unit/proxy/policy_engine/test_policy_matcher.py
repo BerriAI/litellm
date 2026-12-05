@@ -371,6 +371,32 @@ class TestGetMatchingPoliciesFallback:
                 ["default-output", "custom-input"],
                 id="override-removes-the-inherited-guardrail-outside-its-pipeline",
             ),
+            pytest.param(
+                {
+                    "parent-input": {"guardrails": {"add": ["input-scan"]}},
+                    "default-output": {
+                        "inherit": "parent-input",
+                        "condition": {"model": "some-other-model"},
+                        "guardrails": {"add": ["output-scan"], "remove": ["input-scan"]},
+                        "pipeline": {"mode": "post_call", "steps": [{"guardrail": "output-scan"}]},
+                    },
+                },
+                ["custom-input"],
+                id="default-removes-its-inherited-guardrail-behind-a-condition",
+            ),
+            pytest.param(
+                {
+                    "base": {"guardrails": {"add": ["custom-output-scan"]}},
+                    "custom-input": {
+                        "inherit": "base",
+                        "condition": {"model": "some-other-model"},
+                        "guardrails": {"add": ["custom-input-scan"], "remove": ["custom-output-scan"]},
+                        "pipeline": {"mode": "pre_call", "steps": [{"guardrail": "custom-input-scan"}]},
+                    },
+                },
+                ["custom-input"],
+                id="override-removes-its-inherited-guardrail-behind-a-condition",
+            ),
         ],
     )
     def test_guardrails_outside_a_policys_pipeline_count_on_every_hook(self, monkeypatch, policy_overrides, expected):
@@ -399,17 +425,19 @@ class TestGetMatchingPoliciesFallback:
         assert PolicyMatcher.get_matching_policies(context=context) == ["custom-input"]
 
     @pytest.mark.parametrize(
-        "second_callback_hook",
+        ("first_callback_hook", "second_callback_hook"),
         [
-            pytest.param("pre_call", id="second-callback-on-the-other-hook"),
-            pytest.param(None, id="second-callback-on-every-hook"),
+            pytest.param("post_call", "pre_call", id="second-callback-on-the-other-hook"),
+            pytest.param("post_call", None, id="second-callback-on-every-hook"),
+            pytest.param("pre_call", "post_call", id="first-callback-on-the-other-hook"),
         ],
     )
-    def test_a_step_guardrail_with_a_second_callback_on_another_hook_counts_on_every_hook(
-        self, monkeypatch, second_callback_hook
+    def test_a_step_guardrail_with_a_callback_on_another_hook_counts_on_every_hook(
+        self, monkeypatch, first_callback_hook, second_callback_hook
     ):
         _pipeline_registries(
             monkeypatch,
+            guardrail_hooks={"output-scan": first_callback_hook},
             extra_callbacks=[CustomGuardrail(guardrail_name="output-scan", event_hook=second_callback_hook)],
         )
         context = PolicyMatchContext(team_alias="t", key_alias="k", model="gpt-5.5", tags=["custom"])

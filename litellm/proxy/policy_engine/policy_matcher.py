@@ -8,7 +8,9 @@ Policies are matched via policy_attachments which define WHERE each policy appli
 """
 
 from collections.abc import Callable, Mapping, Sequence
-from itertools import chain
+from functools import cache, reduce
+from itertools import chain, groupby
+from types import MappingProxyType
 from typing import Final
 
 import litellm
@@ -31,7 +33,9 @@ def _hook_values(value: str | Sequence[str] | None) -> tuple[str, ...]:
             return tuple(value)
 
 
-def _event_hook_values(event_hook: GuardrailEventHooks | list[GuardrailEventHooks] | Mode | None) -> tuple[str, ...]:
+def _event_hook_values(
+    event_hook: GuardrailEventHooks | Sequence[GuardrailEventHooks] | Mode | None,
+) -> tuple[str, ...]:
     match event_hook:
         case None:
             return tuple(GUARDRAIL_EVENT_HOOK_VALUES)
@@ -39,6 +43,17 @@ def _event_hook_values(event_hook: GuardrailEventHooks | list[GuardrailEventHook
             return tuple(chain.from_iterable(_hook_values(v) for v in (*event_hook.tags.values(), event_hook.default)))
         case _:
             return _hook_values(event_hook)
+
+
+def _guardrail_name(guardrail: CustomGuardrail) -> str:
+    return guardrail.guardrail_name or ""
+
+
+def _add_guardrails_that_can_run(guardrails: frozenset[str], policy: Policy) -> frozenset[str]:
+    added: Final = guardrails.union(policy.guardrails.get_add())
+    if policy.condition is not None:
+        return added
+    return added.difference(policy.guardrails.get_remove())
 
 
 class PolicyMatcher:
@@ -197,21 +212,28 @@ class PolicyMatcher:
         guardrail_callbacks: Sequence[object] | None = None,
     ) -> Callable[[str], frozenset[str]]:
         """
-        Lookup of the hooks a policy runs on: its pipeline's mode when every guardrail the policy resolves to,
-        inherited ones included, is a step of that pipeline whose initialized guardrail callbacks, tag-based
-        modes included, run on that mode alone, else every hook.
+        Lookup of the hooks a policy runs on: its pipeline's mode when every guardrail the policy can run,
+        inherited ones included and a remove behind a condition ignored, is a step of that pipeline whose
+        initialized guardrail callbacks, tag-based modes included, run on that mode alone, else every hook.
         """
         resolved: Final = policies if policies is not None else PolicyMatcher._registry_policies()
         callbacks: Final = guardrail_callbacks if guardrail_callbacks is not None else litellm.callbacks
 
-        def runs_only_on(guardrail_name: str, mode: str) -> bool:
-            hooks: Final = tuple(
-                chain.from_iterable(
-                    _event_hook_values(cb.event_hook)
-                    for cb in callbacks
-                    if isinstance(cb, CustomGuardrail) and cb.guardrail_name == guardrail_name
-                )
+        @cache
+        def hooks_by_guardrail() -> Mapping[str, tuple[str, ...]]:
+            guardrails: Final = sorted(
+                (cb for cb in callbacks if isinstance(cb, CustomGuardrail) and cb.guardrail_name is not None),
+                key=_guardrail_name,
             )
+            return MappingProxyType(
+                {
+                    name: tuple(chain.from_iterable(_event_hook_values(cb.event_hook) for cb in group))
+                    for name, group in groupby(guardrails, key=_guardrail_name)
+                }
+            )
+
+        def runs_only_on(guardrail_name: str, mode: str) -> bool:
+            hooks: Final = hooks_by_guardrail().get(guardrail_name, ())
             return bool(hooks) and all(hook == mode for hook in hooks)
 
         def hooks(policy_name: str) -> frozenset[str]:
@@ -220,8 +242,13 @@ class PolicyMatcher:
                 return VALID_PIPELINE_MODES
             mode: Final = policy.pipeline.mode
             steps: Final = frozenset(step.guardrail for step in policy.pipeline.steps)
-            guardrails: Final = PolicyResolver.resolve_policy_guardrails(policy_name=policy_name, policies=resolved)
-            if not steps.issuperset(guardrails.guardrails) or not all(runs_only_on(step, mode) for step in steps):
+            inheritance_chain: Final = PolicyResolver.resolve_inheritance_chain(
+                policy_name=policy_name, policies=resolved
+            )
+            guardrails: Final = reduce(
+                _add_guardrails_that_can_run, (resolved[name] for name in inheritance_chain), frozenset[str]()
+            )
+            if not steps.issuperset(guardrails) or not all(runs_only_on(step, mode) for step in steps):
                 return VALID_PIPELINE_MODES
             return frozenset({mode})
 
