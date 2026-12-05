@@ -46,7 +46,7 @@ from fastapi import (
     status,
 )
 from fastapi.responses import JSONResponse
-from pydantic import TypeAdapter
+from pydantic import BaseModel, ConfigDict, StrictBool, TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm.proxy.mcp_server.catalog import catalog_operation, public_catalog_operation
@@ -235,6 +235,7 @@ if MCP_AVAILABLE:
         oauth_credentials_for_upstream_edit,
         purge_user_oauth_credentials_for_server,
         reject_mcp_server,
+        set_mcp_server_disabled,
         set_mcp_server_pinned_tools,
         stale_mcp_auth_fields,
         store_user_credential,
@@ -3371,6 +3372,35 @@ if MCP_AVAILABLE:
             pass
 
         return _redact_mcp_credentials(mcp_server_record_updated)
+
+    class MCPServerDisabledRequest(BaseModel):
+        model_config = ConfigDict(frozen=True)
+
+        disabled: StrictBool
+
+    assert callable(user_api_key_auth)
+
+    @router.put(
+        "/server/{server_id}/disabled",
+        description="Disable or re-enable a database-backed MCP server without changing its configuration.",
+        response_model=LiteLLM_MCPServerTable,
+    )
+    @management_endpoint_wrapper
+    async def set_mcp_server_disabled_state(
+        server_id: str,
+        payload: MCPServerDisabledRequest,
+        user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    ) -> LiteLLM_MCPServerTable:
+        if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+            raise HTTPException(status_code=403, detail="Only proxy admins can disable or re-enable MCP servers.")
+        prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
+        updated: Final = await set_mcp_server_disabled(
+            prisma_client, server_id, payload.disabled, user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME
+        )
+        if updated is None:
+            raise HTTPException(status_code=404, detail="MCP server not found.")
+        await global_mcp_server_manager.reload_servers_from_database()
+        return _redact_mcp_credentials(updated)
 
     @router.post(
         "/make_public",

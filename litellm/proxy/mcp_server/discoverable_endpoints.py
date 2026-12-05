@@ -69,6 +69,7 @@ from litellm.proxy.mcp_server.bridge_token_flow import (  # noqa: F401  # legacy
     reload_active_user_by_id,
 )
 from litellm.proxy.mcp_server.catalog import public_catalog_operation
+from litellm.proxy.mcp_server.exceptions import MCPServerDisabledError
 from litellm.proxy.mcp_server.faults import (
     CallerRejected,
     CredentialSource,
@@ -872,6 +873,8 @@ async def _server_with_oauth_endpoints(
     Capability discovery is optional when manual endpoints already resolve; the manager
     preserves those endpoints if discovery fails. No discovery slot remains a no-op.
     """
+    if mcp_server.disabled:
+        raise MCPServerDisabledError()
     if needed_endpoint(mcp_server) is not None and not needs_cimd_discovery(mcp_server):
         return mcp_server
     from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: PLC0415  # circular import with mcp_server_manager at module load

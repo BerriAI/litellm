@@ -30,6 +30,7 @@ vi.mock("@/components/networking", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/components/networking")>()),
   fetchMCPServerUserCredentials: vi.fn(),
   revokeMCPServerUserCredential: vi.fn(),
+  setMCPServerDisabled: vi.fn(),
 }));
 
 const baseServer = {
@@ -100,6 +101,30 @@ describe("MCPServerView", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     sessionStorage.clear();
+  });
+
+  it.each([false, true])(
+    "saves the opposite availability without changing the stored tool configuration (%s)",
+    async (disabled) => {
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const server = { ...baseServer, allowed_tools: ["add"], mcp_info: { server_name: "demo server", disabled } };
+      const key = mcpServersKeys.list();
+      queryClient.setQueryData(key, [server]);
+      vi.mocked(networking.setMCPServerDisabled).mockResolvedValue(undefined);
+      renderView(server, {}, queryClient);
+      await userEvent.click(screen.getByRole("tab", { name: "Settings" }));
+      await userEvent.click(screen.getByRole("switch", { name: "Server enabled" }));
+      expect(networking.setMCPServerDisabled).toHaveBeenCalledExactlyOnceWith("tok", server.server_id, !disabled);
+      expect(queryClient.getQueryData(key)).toEqual([
+        { ...server, mcp_info: { ...server.mcp_info, disabled: !disabled } },
+      ]);
+    },
+  );
+
+  it("does not let admins toggle a server managed in config", async () => {
+    renderView({ is_config: true });
+    await userEvent.click(screen.getByRole("tab", { name: "Settings" }));
+    expect(screen.queryByRole("switch", { name: "Server enabled" })).not.toBeInTheDocument();
   });
 
   // Name, alias and description each label the header and a Settings row, so

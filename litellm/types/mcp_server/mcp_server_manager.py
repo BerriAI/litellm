@@ -368,6 +368,10 @@ class MCPServer(LiteLLMBaseModel):
         return self.oauth2_flow == "client_credentials"
 
     @property
+    def disabled(self) -> bool:
+        return (self.mcp_info or {}).get("disabled") is True
+
+    @property
     def skip_tool_output_validation(self) -> bool:
         return (self.mcp_info or {}).get("skip_tool_output_validation") is True
 

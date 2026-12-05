@@ -113,6 +113,7 @@ from litellm.proxy.mcp_server.elicitation_handler import (
     MCP_ELICITATION_AVAILABLE,
 )
 from litellm.proxy.mcp_server.exceptions import (
+    MCPServerDisabledError,
     MCPServerListError,
     MCPUpstreamAuthError,
 )
@@ -849,6 +850,11 @@ def _flow_endpoints_missing(
     return authorization_url is None or token_url is None
 
 
+def _require_enabled(server: MCPServer) -> None:
+    if server.disabled:
+        raise MCPServerDisabledError()
+
+
 def oauth_endpoints_unresolved(server: MCPServer, *, include_client_metadata: bool = True) -> bool:
     """Whether endpoint or eligible client metadata discovery is still pending.
 
@@ -857,6 +863,8 @@ def oauth_endpoints_unresolved(server: MCPServer, *, include_client_metadata: bo
     unstamped (the ambiguous M2M shape) serves M2M at request time, and reading the bare column here
     would classify it as interactive-missing-endpoints and re-run discovery on every reload.
     """
+    if server.disabled:
+        return False
     if include_client_metadata and needs_cimd_discovery(server):
         return True
     if (
@@ -2537,6 +2545,8 @@ class MCPServerManager:
         self,
         server: MCPServer,
     ) -> tuple[asyncio.Task[_OAuthDiscoveryOutcome], int] | None:
+        if server.disabled:
+            return None
         slot: Final = self.oauth_discovery_slot(server.server_id)
         if slot is None:
             return None
@@ -2585,6 +2595,7 @@ class MCPServerManager:
         needed_endpoint: Callable[[MCPServer], str | None] | None = None,
         _retry_stale: bool = True,
     ) -> MCPServer:
+        _require_enabled(server)
         return await self.catalog.resolve_oauth_metadata(
             server,
             lambda selected: self._ensure_oauth_metadata_discovered(
@@ -2917,8 +2928,10 @@ class MCPServerManager:
                 manual_registration_url,
                 server_name or server_id,
             )
-            should_discover = _has_oauth_discovery_source(server_url, use_issuer_anchor) and (
-                is_discovery_auth_type or obo_needs_discovery
+            should_discover = (
+                mcp_info.get("disabled") is not True
+                and _has_oauth_discovery_source(server_url, use_issuer_anchor)
+                and (is_discovery_auth_type or obo_needs_discovery)
             )
             config_oauth2_flow = server_config.get("oauth2_flow", None)
             needs_authorization_url = is_discovery_auth_type and config_oauth2_flow != "client_credentials"
@@ -3136,7 +3149,7 @@ class MCPServerManager:
 
             # Check if this is an OpenAPI-based server
             spec_path = server_config.get("spec_path", None)
-            if spec_path:
+            if spec_path and not new_server.disabled:
                 verbose_logger.info("Loading OpenAPI spec from %s for server %s", spec_path, server_name)
                 await self._register_openapi_tools(
                     spec_path=spec_path,
@@ -3410,6 +3423,8 @@ class MCPServerManager:
         scopes: list[str] | None,
         token_exchange_endpoint: str | None,
     ) -> tuple[MCPOAuthMetadata | None, bool]:
+        if (mcp_server.mcp_info or {}).get("disabled") is True:
+            return None, False
         obo_needs_discovery = self._obo_needs_endpoint_discovery(auth_type, token_exchange_endpoint, manual_token_url)
         needs_authorization_url: Final = (
             is_discovery_auth_type and getattr(mcp_server, "oauth2_flow", None) != "client_credentials"
@@ -3727,7 +3742,7 @@ class MCPServerManager:
 
     async def maybe_register_openapi_tools(self, server: MCPServer, *, initialize_mapping: bool = True):
         """Register OpenAPI tools if the server has a spec_path configured."""
-        if server.spec_path:
+        if server.spec_path and not server.disabled:
             verbose_logger.info("Loading OpenAPI spec from %s for server %s", server.spec_path, server.name)
             await self._register_openapi_tools(
                 spec_path=server.spec_path,
@@ -4640,6 +4655,7 @@ class MCPServerManager:
         protocol_version_override: MCPUpstreamProtocol | None = None,
         for_tool_listing: bool = False,
     ) -> MCPClient:
+        _require_enabled(server)
         self.catalog.assert_current(server)
         record_auth_resolution(server.server_id, AuthResolution.unresolved)
         resolved_server: Final = await self.ensure_oauth_metadata_discovered(server)
@@ -4733,6 +4749,7 @@ class MCPServerManager:
             global_mcp_tool_registry,
         )
 
+        _require_enabled(server)
         if self._skip_blocked_stdio_listing(server, "tool"):
             if params is not None and params.cursor is not None:
                 raise RuntimeError("Upstream catalog is unavailable")
@@ -7549,6 +7566,7 @@ class MCPServerManager:
         """
         start_time: Final = datetime.datetime.now()
         mcp_server: Final = self._resolve_mcp_server_for_tool_call(server_name, name)
+        _require_enabled(mcp_server)
         effective_guardrail_auth: Final = await MCPRequestHandler.guardrail_auth_for_call(
             guardrail_auth=guardrail_auth,
             user_api_key_auth=user_api_key_auth,
@@ -8068,6 +8086,8 @@ class MCPServerManager:
                 last_health_check=datetime.now(),
             )
 
+        if server.disabled:
+            return self.build_mcp_server_table(server)
         if server.spec_path:
             spec_status, spec_error, spec_checked_at = await self._openapi_health_probes(server.spec_path).check()
             return self.build_mcp_server_table(server).model_copy(

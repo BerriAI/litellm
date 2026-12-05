@@ -1308,19 +1308,20 @@ async def _update_mcp_server_row(
     async def _update(
         table: "TableActions[prisma_db_models.LiteLLM_MCPServerTable]",
     ) -> "prisma_db_models.LiteLLM_MCPServerTable | None":
-        if protocol_write:
-            stored: Final = await table.find_unique(where={"server_id": server_id})
-            if stored is None:
-                return None
-            _validate_mcp_protocol_write(stored, data_dict)
+        stored: Final = await table.find_unique(where={"server_id": server_id}) if protocol_write else None
+        if protocol_write and stored is None:
+            return None
+        effective_data: Final = _preserve_mcp_server_disabled(stored.mcp_info, data_dict) if stored else data_dict
+        if stored is not None:
+            _validate_mcp_protocol_write(stored, effective_data)
         if expected_updated_at is not None:
             changed: Final = await table.update_many(
-                where={"server_id": server_id, "updated_at": expected_updated_at}, data=data_dict
+                where={"server_id": server_id, "updated_at": expected_updated_at}, data=effective_data
             )
             return await table.find_unique(where={"server_id": server_id}) if changed else None
         return await table.update(
             where={"server_id": server_id},
-            data=data_dict,
+            data=effective_data,
         )
 
     if not identifier_write and not protocol_write:
@@ -2589,6 +2590,51 @@ async def approve_mcp_server(
             "updated_by": touched_by,
         },
     )
+    table: Final = LiteLLM_MCPServerTable.model_validate(updated.model_dump())
+    decrypt_global_env_var_values(table.env_vars)
+    return table
+
+
+def _mcp_info_dict(value: object) -> Mapping[str, object]:
+    adapter: Final = TypeAdapter[dict[str, object] | None](dict[str, object] | None)
+    return (adapter.validate_json(value) if isinstance(value, str) else adapter.validate_python(value)) or {}
+
+
+def _preserve_mcp_server_disabled(stored_info: object, data: Mapping[str, object]) -> Mapping[str, object]:
+    from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
+
+    if "mcp_info" not in data:
+        return data
+    existing: Final = _mcp_info_dict(stored_info)
+    submitted: Final = _mcp_info_dict(data["mcp_info"])
+    if "disabled" not in existing and "disabled" not in submitted:
+        return data
+    info: Final = {
+        **{key: value for key, value in submitted.items() if key != "disabled"},
+        **({"disabled": existing["disabled"]} if "disabled" in existing else {}),
+    }
+    return {**data, "mcp_info": safe_dumps(info)}
+
+
+async def set_mcp_server_disabled(
+    prisma_client: PrismaClient, server_id: str, disabled: bool, touched_by: str
+) -> LiteLLM_MCPServerTable | None:
+    from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
+
+    async with _db_transaction_manager(prisma_client) as tx:
+        await tx.execute_raw('SELECT server_id FROM "LiteLLM_MCPServerTable" WHERE server_id=$1 FOR UPDATE', server_id)
+        stored: Final = await tx.litellm_mcpservertable.find_unique(where={"server_id": server_id})
+        if stored is None:
+            return None
+        updated: Final = await tx.litellm_mcpservertable.update(
+            where={"server_id": server_id},
+            data={
+                "mcp_info": safe_dumps({**_mcp_info_dict(stored.mcp_info), "disabled": disabled}),
+                "updated_by": touched_by,
+            },
+        )
+    if updated is None:
+        return None
     table: Final = LiteLLM_MCPServerTable.model_validate(updated.model_dump())
     decrypt_global_env_var_values(table.env_vars)
     return table

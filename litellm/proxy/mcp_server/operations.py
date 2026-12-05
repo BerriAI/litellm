@@ -95,6 +95,7 @@ from litellm.proxy.mcp_server.contracts import (
 )
 from litellm.proxy.mcp_server.db import OAuthCredentialPayload
 from litellm.proxy.mcp_server.exceptions import (
+    MCPServerDisabledError,
     MCPToolResultError,
     MCPUpstreamAuthError,
 )
@@ -775,7 +776,12 @@ async def _get_allowed_mcp_servers_from_mcp_server_names(
                     verbose_logger.debug("Could not resolve '%s' as access group: %s", server_or_group, e)
 
     if filtered_server:
-        return list(filtered_server.values())
+        if mcp_servers and any(
+            server.disabled and any(_server_answers_to(server, name) for name in mcp_servers)
+            for server in filtered_server.values()
+        ):
+            raise MCPServerDisabledError()
+        return [server for server in filtered_server.values() if not server.disabled]
 
     if mcp_servers is not None:
         # Caller asked for a specific scope but nothing resolved. Fail
@@ -1002,7 +1008,30 @@ async def _get_allowed_mcp_servers(
             allowed_mcp_servers=allowed_mcp_servers,
         )
 
-    return allowed_mcp_servers
+    return [server for server in allowed_mcp_servers if not server.disabled]
+
+
+@catalog_operation(lambda: global_mcp_server_manager)
+async def reject_disabled_mcp_target(
+    user_api_key_auth: UserAPIKeyAuth | None,
+    mcp_servers: Sequence[str] | None,
+    client_ip: str | None,
+    target: MCPServer | None = None,
+) -> None:
+    disabled_targets: Final = frozenset(
+        server.server_id
+        for server in global_mcp_server_manager.get_registry().values()
+        if server.disabled
+        and (
+            (target is not None and target.server_id == server.server_id)
+            or any(_server_answers_to(server, name) for name in mcp_servers or ())
+        )
+        and global_mcp_server_manager.is_server_accessible_from_ip(server, client_ip)
+    )
+    if disabled_targets and disabled_targets.intersection(
+        await global_mcp_server_manager.get_allowed_mcp_servers(user_api_key_auth)
+    ):
+        raise MCPServerDisabledError()
 
 
 def _client_has_per_server_auth_header(

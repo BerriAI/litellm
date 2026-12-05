@@ -338,6 +338,7 @@ export interface MCPServerCostInfo {
 // Define MCP provider info
 export interface MCPInfo {
   server_name: string;
+  disabled?: boolean;
   is_public?: boolean;
   is_public_explicit?: boolean;
   description?: string;

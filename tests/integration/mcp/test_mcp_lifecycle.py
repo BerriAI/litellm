@@ -16,9 +16,6 @@ import yaml
 from hypothesis import settings
 from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, invariant, rule, run_state_machine_as_test
-from mcp import ClientSession
-from mcp.client.streamable_http import streamable_http_client
-from mcp.types import CallToolResult, TextContent
 from integration._support.client import JSON_OBJECT, Gateway, eventually, string_value
 from integration._support.database import read_rows
 from integration._support.generation import LIFECYCLE_SETTINGS, bounded_http_requests
@@ -32,12 +29,15 @@ from integration._support.mcp import (
     mcp_peer,
     register_mcp,
     scripted_peer,
-    text_result,
     stateful_mcp_peer,
+    text_result,
     tool_calls,
     tool_names,
 )
 from integration._support.process import owned_proxy
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+from mcp.types import CallToolResult, TextContent
 from pydantic import BaseModel, Field, JsonValue, TypeAdapter
 
 _SPEND_NONCES: Final = (
@@ -46,6 +46,90 @@ _SPEND_NONCES: Final = (
 )
 _OBJECTS: Final = TypeAdapter(Mapping[str, object])
 _STRINGS: Final = TypeAdapter(Mapping[str, str])
+
+
+def test_mcp_kill_switch_stops_upstream_traffic_and_preserves_tool_permissions(gateway: Gateway) -> None:
+    with mcp_peer(rich=True) as peer, gateway.scenario() as scenario:
+        alias: Final = "killswitch" + uuid.uuid4().hex
+        identity: Final = register_mcp(
+            scenario,
+            peer,
+            alias,
+            allowed_tools=["add"],
+            mcp_info={"tool_allowlist_enforced": True, "description": "Preserve metadata"},
+        )
+        key: Final = scenario.key(object_permission={"mcp_servers": [identity]})
+        caller: Final = McpCaller(gateway, key, "server_mcp", alias)
+        aggregate: Final = McpCaller(gateway, key, "mcp")
+        switch: Final = f"/v1/mcp/server/{identity}/disabled"
+        names: Final = tool_names(gateway, key, identity)
+        assert set(names) == {"add"}, names
+        aggregate_tools: Final = aggregate.list_tools()
+        assert aggregate_tools.ok, aggregate_tools.raw
+        assert len(aggregate_tools.tools) == 1, aggregate_tools.tools
+        (aggregate_name,) = aggregate_tools.tools
+        upfront_call: Final = aggregate.call(aggregate_name, {"a": 1, "b": 2})
+        assert upfront_call.ok and upfront_call.text == "3", upfront_call.raw
+        assert peer.drain()
+
+        forbidden: Final = gateway.request("PUT", switch, {"disabled": True}, key=key)
+        assert forbidden.status_code == 403, forbidden.text
+        disabled: Final = gateway.request("PUT", switch, {"disabled": True})
+        assert disabled.status_code == 200, disabled.text
+        assert disabled.json()["mcp_info"]["description"] == "Preserve metadata"
+        assert disabled.json()["allowed_tools"] == ["add"]
+        edited: Final = gateway.request(
+            "PUT",
+            "/v1/mcp/server",
+            {"server_id": identity, "mcp_info": {"tool_allowlist_enforced": True, "description": "Edited while disabled"}},
+        )
+        assert edited.status_code == 202, edited.text
+        assert edited.json()["mcp_info"]["disabled"] is True
+
+        def assert_disabled(method: str, params: Mapping[str, JsonValue] | None) -> None:
+            response: Final = caller.rpc(method, params)
+            assert response.status_code == 400, (method, response.text)
+            assert "mcp_server_disabled" in response.text
+
+        for method, params in (
+            ("initialize", None),
+            ("tools/list", None),
+            ("tools/call", {"name": names["add"], "arguments": {"a": 1, "b": 2}}),
+            ("prompts/list", None),
+            ("prompts/get", {"name": "greet"}),
+            ("resources/list", None),
+            ("resources/read", {"uri": "test://example"}),
+            ("resources/templates/list", None),
+        ):
+            assert_disabled(method, params)
+        legacy: Final = McpCaller(gateway, key, "sse", headers={"x-mcp-servers": alias}).rpc("tools/list")
+        assert legacy.status_code == 400, legacy.text
+        aggregate_call: Final = gateway.request(
+            "POST",
+            "/mcp",
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "params": {"name": aggregate_name, "arguments": {"a": 1, "b": 2}, "_meta": {"padding": "x" * 4096}},
+                "method": "tools/call",
+            },
+            key=key,
+            headers={"Accept": "application/json, text/event-stream"},
+        )
+        assert aggregate_call.status_code == 400, aggregate_call.text
+        assert "mcp_server_disabled" in aggregate_call.text
+        denied: Final = call_tool(gateway, key, identity, "add", {"a": 1, "b": 2})
+        assert denied.status_code == 400, denied.text
+        listed: Final = gateway.request("GET", "/mcp-rest/tools/list", key=key, params={"server_id": identity})
+        assert listed.status_code == 400, listed.text
+        assert not peer.drain()
+
+        enabled: Final = gateway.request("PUT", switch, {"disabled": False})
+        assert enabled.status_code == 200, enabled.text
+        assert tool_names(gateway, key, identity) == names
+        result_after_enable: Final = call_tool(gateway, key, identity, "add", {"a": 1, "b": 2})
+        assert result_after_enable.status_code == 200, result_after_enable.text
+        assert tool_calls(peer.drain())
 
 
 @pytest.mark.timeout(30)
