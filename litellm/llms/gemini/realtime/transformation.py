@@ -5,16 +5,25 @@ This file contains the transformation logic for the Gemini realtime API.
 import json
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
-from typing import Any, Final, cast
+from itertools import chain
+from types import MappingProxyType
+from typing import Final, Literal, cast
 
-from typing_extensions import ReadOnly, Required, TypedDict
+from pydantic import TypeAdapter, ValidationError
+from typing_extensions import NotRequired, ReadOnly, Required, TypedDict
 
 import litellm
 from litellm import verbose_logger
 from litellm._uuid import uuid
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.llms.base_llm.realtime.transformation import BaseRealtimeConfig
+from litellm.litellm_core_utils.model_cost_table import published
+from litellm.litellm_core_utils.reasoning_effort_capability import declared_reasoning_efforts_for_map_key
+from litellm.litellm_core_utils.url_utils import join_api_base
+from litellm.llms.base_llm.realtime.transcription_protocol import new_event_id
+from litellm.llms.base_llm.realtime.transformation import BaseRealtimeConfig, RealtimeSessionUpdateRejection
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
+    OPENAI_TO_GEMINI_TTS_VOICES,
     VertexGeminiConfig,
 )
 from litellm.responses.litellm_completion_transformation.transformation import (
@@ -35,6 +44,7 @@ from litellm.types.llms.openai import (
     OpenAIRealtimeEventTypes,
     OpenAIRealtimeFunctionCallArgumentsDone,
     OpenAIRealtimeOutputItemDone,
+    OpenAIRealtimeOutputVideoDelta,
     OpenAIRealtimeResponseAudioDone,
     OpenAIRealtimeResponseContentPartAdded,
     OpenAIRealtimeResponseDelta,
@@ -52,6 +62,7 @@ from litellm.types.llms.vertex_ai import (
     GeminiResponseModalities,
     HttpxBlobType,
     HttpxContentType,
+    HttpxPartType,
 )
 from litellm.types.realtime import (
     ALL_DELTA_TYPES,
@@ -66,36 +77,100 @@ from ..common_utils import encode_unserializable_types, get_api_key_from_env
 
 MAP_GEMINI_FIELD_TO_OPENAI_EVENT: Final[dict[str, OpenAIRealtimeEventTypes | ResponsesAPIStreamEvents]] = {
     "setupComplete": OpenAIRealtimeEventTypes.SESSION_CREATED,
-    "serverContent.generationComplete": OpenAIRealtimeEventTypes.RESPONSE_TEXT_DONE,
     "serverContent.turnComplete": OpenAIRealtimeEventTypes.RESPONSE_DONE,
     "serverContent.interrupted": OpenAIRealtimeEventTypes.RESPONSE_DONE,
+    "serverContent.generationComplete": OpenAIRealtimeEventTypes.RESPONSE_TEXT_DONE,
     "toolCall": ResponsesAPIStreamEvents.FUNCTION_CALL_ARGUMENTS_DONE,
 }
 
 # Keys the main transform loop handles; siblings like ``usageMetadata`` are skipped.
-_KNOWN_GEMINI_TOP_LEVEL_KEYS: Final[set] = {map_key.split(".", 1)[0] for map_key in MAP_GEMINI_FIELD_TO_OPENAI_EVENT}
+_KNOWN_GEMINI_TOP_LEVEL_KEYS: Final[set[str]] = {
+    map_key.split(".", 1)[0] for map_key in MAP_GEMINI_FIELD_TO_OPENAI_EVENT
+}
+_NO_COST_MAP_ROW: Final[Mapping[str, object]] = MappingProxyType({})
+_GEMINI_LIVE_RESPONSE_MODALITIES: Final = frozenset({"TEXT", "AUDIO"})
+_GEMINI_LIVE_AVATAR_RESPONSE_MODALITIES: Final = _GEMINI_LIVE_RESPONSE_MODALITIES | {"VIDEO"}
 
 
 OPENAI_STOCK_REALTIME_VOICES: Final[frozenset[str]] = frozenset(
     {"alloy", "ash", "ballad", "cedar", "coral", "echo", "marin", "sage", "shimmer", "verse"}
 )
 
+# Per https://docs.cloud.google.com/vertex-ai/generative-ai/docs/live-api/configure-language-voice (2026-10-28)
+GEMINI_LIVE_DOCUMENTED_VOICES: Final[frozenset[str]] = frozenset(
+    {
+        "achernar",
+        "achird",
+        "algenib",
+        "algieba",
+        "alnilam",
+        "aoede",
+        "autonoe",
+        "callirrhoe",
+        "charon",
+        "despina",
+        "enceladus",
+        "erinome",
+        "fenrir",
+        "gacrux",
+        "iapetus",
+        "kore",
+        "laomedeia",
+        "leda",
+        "orus",
+        "puck",
+        "pulcherrima",
+        "rasalgethi",
+        "sadachbia",
+        "sadaltager",
+        "schedar",
+        "sulafat",
+        "umbriel",
+        "vindemiatrix",
+        "zephyr",
+        "zubenelgenubi",
+    }
+)
 
-def _gemini_live_speech_config(voice: object) -> Mapping[str, object] | None:
+_AVATAR_CONFIG_KEYS: Final[Mapping[str, str]] = {
+    "avatar": "avatarName",
+    "avatar_video_bitrate_bps": "videoBitrateBps",
+}
+
+
+def _is_undocumented_live_voice(voice: object) -> bool:
+    return (
+        isinstance(voice, str)
+        and voice.lower() not in OPENAI_STOCK_REALTIME_VOICES
+        and OPENAI_TO_GEMINI_TTS_VOICES.get(voice.lower(), voice).lower() not in GEMINI_LIVE_DOCUMENTED_VOICES
+    )
+
+
+def _gemini_live_speech_config(voice: object, drop_undocumented: bool) -> Mapping[str, object] | None:
     """Build the Gemini Live speechConfig for a client-requested voice.
 
-    OpenAI stock voice names have no Gemini equivalent and Gemini Live closes
-    the session on an unknown voice, so they are dropped with a warning and
-    the model keeps its default voice. Every other name is forwarded verbatim.
+    OpenAI stock voice names have no Gemini equivalent, so they are always
+    dropped, and so is any name outside Google's documented Live voices when
+    ``drop_undocumented`` is set, keeping the model's default voice. Every
+    other name is forwarded verbatim.
     """
-    if isinstance(voice, str) and voice.lower() in OPENAI_STOCK_REALTIME_VOICES:
+    if not isinstance(voice, str):
+        return VertexGeminiConfig().map_audio_params({"voice": voice})
+    if voice.lower() in OPENAI_STOCK_REALTIME_VOICES:
         verbose_logger.warning(
             "Gemini Realtime: voice %s is an OpenAI voice with no Gemini equivalent; "
             "dropping it so the session keeps the model's default voice.",
             voice,
         )
         return None
-    return VertexGeminiConfig()._map_audio_params({"voice": voice})
+    if drop_undocumented and _is_undocumented_live_voice(voice):
+        verbose_logger.warning(
+            "Gemini Realtime: voice %s is not a documented Gemini Live voice; "
+            "drop_params is set, so it is dropped and the session keeps the model's default voice.",
+            voice,
+        )
+        return None
+    return VertexGeminiConfig().map_audio_params({"voice": voice})
 
 
 class _GeminiLiveSetupEnvelope(TypedDict, total=False):
@@ -140,38 +215,131 @@ def _base64_decoded_byte_count(data: str) -> int:
     return max(len(data) * 3 // 4 - padding, 0)
 
 
+_JSON_ARRAY: Final = TypeAdapter(tuple[object, ...])
+_JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
+_DECODED_JSON: Final = TypeAdapter(object)
+
+
+class _ModalityTokenCount(TypedDict):
+    modality: ReadOnly[str]
+    tokenCount: NotRequired[ReadOnly[int]]
+
+
+_MODALITY_TOKEN_COUNTS: Final = TypeAdapter(tuple[_ModalityTokenCount, ...])
+
+
+def _modality_token_counts(value: object) -> Mapping[str, int] | None:
+    try:
+        details: Final = _MODALITY_TOKEN_COUNTS.validate_python(value)
+    except ValidationError:
+        return None
+    modalities: Final = tuple(dict.fromkeys(detail["modality"] for detail in details))
+    return {
+        modality: sum(detail.get("tokenCount", 0) for detail in details if detail["modality"] == modality)
+        for modality in modalities
+    }
+
+
+def _summed_usage_value(first: object, second: object) -> object:
+    if isinstance(first, int) and isinstance(second, int):
+        return first + second
+    first_counts: Final = _modality_token_counts(first)
+    second_counts: Final = _modality_token_counts(second)
+    if first_counts is None or second_counts is None:
+        return first if second is None else second
+    return [
+        {"modality": modality, "tokenCount": first_counts.get(modality, 0) + second_counts.get(modality, 0)}
+        for modality in {**first_counts, **second_counts}
+    ]
+
+
+def _starts_user_speech(frame: Mapping[str, object]) -> bool:
+    voice_activity: Final = as_str_mapping(frame.get("voiceActivity"))
+    return voice_activity is not None and voice_activity.get("type") == "ACTIVITY_START"
+
+
+def _carries_model_output(frame: Mapping[str, object]) -> bool:
+    server_content: Final = as_str_mapping(frame.get("serverContent")) or {}
+    return "toolCall" in frame or "modelTurn" in server_content or "outputTranscription" in server_content
+
+
+def _summed_usage_metadata(first: Mapping[str, object], second: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: _summed_usage_value(first.get(key), second.get(key)) for key in {**first, **second}}
+
+
+def _chat_completion_tool(tool: object) -> dict[str, object]:
+    fields: Final = as_str_mapping(tool) or {}
+    if fields.get("type") != "function" or "function" in fields:
+        return {**fields}
+    return {"type": "function", "function": {key: value for key, value in fields.items() if key != "type"}}
+
+
+def _system_instruction_text(system_instruction: HttpxContentType | None) -> str | None:
+    parts: Final = system_instruction.get("parts", []) if system_instruction else []
+    texts: Final = tuple(text for part in parts if isinstance(text := part.get("text"), str))
+    return "\n".join(texts) if texts else None
+
+
 class GeminiRealtimeConfig(BaseRealtimeConfig):
     _TOOL_CALL_ID_TO_NAME_MAX = 256  # LRU cap for call_id→name mapping
 
-    def __init__(self):
+    def __init__(self, drop_params: bool = False) -> None:
         super().__init__()
+        self.drop_params = drop_params
         self._tool_call_id_to_name: OrderedDict[str, str] = OrderedDict()
         # Gemini Live sometimes emits usageMetadata in a standalone frame between
         # turns; buffer it here so the next response.done carries the token counts.
-        self._pending_usage_metadata: dict | None = None
+        self._pending_usage_metadata: dict[str, object] | None = None
+        self._carried_usage_metadata: Mapping[str, object] | None = None
+        self._in_progress_response_id: str | None = None
+        self._held_answer_started: bool = False
+        self._user_turn_in_thinking_pause: bool = False
+        self._hold_suspended_until_idle: bool = False
+        self._cancelled_response_id: str | None = None
+        self._closed_output_item_id: str | None = None
+        self._output_index: int = 0
+        self._response_output_count: int = 0
         self._unbilled_input_audio_bytes: int = 0
+        self._manual_activity_open: bool = False
 
-    def is_setup_message(self, msg_obj: dict) -> bool:
+    def is_setup_message(self, msg_obj: Mapping[str, object]) -> bool:
         return "setup" in msg_obj
 
-    def is_content_message(self, msg_obj: dict) -> bool:
+    def is_content_message(self, msg_obj: Mapping[str, object]) -> bool:
         return any(k in msg_obj for k in ("realtimeInput", "clientContent", "toolResponse"))
 
     def _include_function_response_id(self) -> bool:
         """Google AI Studio Gemini 3.5+ accepts ``id`` on functionResponses; Vertex AI rejects it."""
         return True
 
+    def _rejects_vad_tuning_with_detection_off(self) -> bool:
+        """Google AI Studio closes the socket (1007) on padding or silence tuning next to ``disabled: true``."""
+        return True
+
+    def _supports_avatars(self) -> bool:
+        return False
+
+    def setup_must_complete_before_content(self, setup_message: Mapping[str, object]) -> bool:
+        """An avatar setup takes seconds, and Vertex answers content sent before
+        setupComplete with "Session is not set up yet" instead of queueing it."""
+        return "avatarConfig" in (as_str_mapping(setup_message.get("setup")) or {})
+
+    def _rejects_undocumented_voices(self, model: str) -> bool:
+        """Google AI Studio closes the socket (1007) on an unknown voice only for its native-audio Live models."""
+        return bool(self._model_cost_entry(model).get("gemini_native_audio"))
+
     @staticmethod
-    def _usage_detail_alias(details: Mapping[str, int | None] | None, defaults: dict[str, int]) -> dict[str, int]:
-        if not isinstance(details, dict):
+    def _usage_detail_alias(details: object, defaults: dict[str, int]) -> dict[str, object]:
+        detail_mapping: Final = as_str_mapping(details)
+        if detail_mapping is None or not isinstance(details, dict):
             return dict(defaults)
         return {
             **defaults,
-            **{key: value for key, value in details.items() if value is not None},
+            **{key: value for key, value in detail_mapping.items() if value is not None},
         }
 
     @staticmethod
-    def _add_pipecat_usage_detail_aliases(usage_dict: dict[str, Any]) -> dict[str, object]:
+    def _add_pipecat_usage_detail_aliases(usage_dict: dict[str, object]) -> dict[str, object]:
         usage_dict.setdefault(
             "input_token_details",
             GeminiRealtimeConfig._usage_detail_alias(
@@ -188,7 +356,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         )
         return usage_dict
 
-    def validate_environment(self, headers: dict, model: str, api_key: str | None = None) -> dict:
+    def validate_environment(self, headers: dict[str, str], model: str, api_key: str | None = None) -> dict[str, str]:
         return headers
 
     def get_complete_url(self, api_base: str | None, model: str, api_key: str | None = None) -> str:
@@ -208,7 +376,10 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         # so the API key must remain as a query parameter here. This is an accepted
         # limitation; httpx is not used for WebSocket so MaskedHTTPStatusError
         # already covers the main leak vector.
-        return f"{api_base}/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key={api_key}"
+        live_url: Final = join_api_base(
+            api_base, "ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+        )
+        return f"{live_url}?key={api_key}"
 
     def map_model_turn_event(self, model_turn: HttpxContentType) -> OpenAIRealtimeEventTypes:
         """
@@ -223,7 +394,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         if "parts" in model_turn:
             parts: Final = model_turn["parts"]
             if len(parts) != 1:
-                verbose_logger.warning("Realtime: Expected 1 part, got %s for Gemini model turn event.", len(parts))
+                verbose_logger.debug("Realtime: Expected 1 part, got %s for Gemini model turn event.", len(parts))
             part: Final = parts[0]
             if "text" in part:
                 return OpenAIRealtimeEventTypes.RESPONSE_TEXT_DELTA
@@ -262,27 +433,52 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         except (json.JSONDecodeError, TypeError, AttributeError):
             return False
 
+    def _start_manual_activity(self, session_configuration_request: str | None) -> tuple[str, ...]:
+        if self._manual_activity_open or not self._manual_turn_detection_enabled(session_configuration_request):
+            return ()
+        self._manual_activity_open = True
+        activity_start: Final[BidiGenerateContentRealtimeInput] = {"activityStart": {}}
+        return (json.dumps({"realtimeInput": activity_start}),)
+
+    def _end_manual_activity(self) -> tuple[str, ...]:
+        if not self._manual_activity_open:
+            return ()
+        self._manual_activity_open = False
+        self._note_user_turn()
+        activity_end: Final[BidiGenerateContentRealtimeInput] = {"activityEnd": {}}
+        return (json.dumps({"realtimeInput": activity_end}),)
+
+    def client_event_starts_response(self, client_event: Mapping[str, object]) -> bool:
+        match client_event.get("type"):
+            case "conversation.item.create":
+                item: Final = as_str_mapping(client_event.get("item"))
+                return item is not None and item.get("type") != "function_call_output"
+            case "response.create" | "input_audio_buffer.commit" | "input_audio_buffer.end":
+                return self._manual_activity_open
+            case _:
+                return False
+
     def _handle_input_audio_buffer_commit_or_end(self, session_configuration_request: str | None) -> list[str]:
         """Map OpenAI buffer commit/end to Gemini Live turn-boundary signals."""
         if self._manual_turn_detection_enabled(session_configuration_request):
-            realtime_input_dict: BidiGenerateContentRealtimeInput = {
-                "activityEnd": True,
-            }
-            verbose_logger.debug("Gemini Realtime: Sending activityEnd realtimeInput to backend")
-        else:
-            realtime_input_dict = {"audioStreamEnd": True}
-            verbose_logger.debug("Gemini Realtime: Sending audioStreamEnd realtimeInput to backend")
-        return [json.dumps({"realtimeInput": realtime_input_dict})]
+            return list(self._end_manual_activity())
+        audio_stream_end: Final[BidiGenerateContentRealtimeInput] = {"audioStreamEnd": True}
+        return [json.dumps({"realtimeInput": audio_stream_end})]
 
     def map_automatic_turn_detection(self, value: OpenAIRealtimeTurnDetection) -> AutomaticActivityDetection:
         """Map OpenAI ``server_vad`` to Gemini ``automaticActivityDetection``.
 
         OpenAI ``semantic_vad`` has no Gemini Live equivalent — return an empty
         dict so callers omit ``realtimeInputConfig`` (mapping it with
-        ``disabled: true`` breaks native-audio sessions).
+        ``disabled: true`` breaks native-audio sessions). An explicit
+        ``create_response: false`` maps to detection off alone where the backend
+        rejects tuning next to ``disabled: true``.
         """
         if isinstance(value, dict) and value.get("type") == "semantic_vad" and "create_response" not in value:
             return AutomaticActivityDetection()
+        auto_response_off: Final = "create_response" in value and value["create_response"] is False
+        if auto_response_off and self._rejects_vad_tuning_with_detection_off():
+            return AutomaticActivityDetection(disabled=True)
 
         automatic_activity_dection: Final = AutomaticActivityDetection()
         if "create_response" in value and isinstance(value["create_response"], bool):
@@ -308,9 +504,11 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             "input_audio_transcription",
             "turn_detection",
             "voice",
+            "avatar",
+            "avatar_video_bitrate_bps",
         ]
 
-    def map_openai_params(self, optional_params: dict, non_default_params: dict) -> dict:
+    def map_openai_params(self, optional_params: dict, non_default_params: dict, *, model: str) -> dict:
         if "generationConfig" not in optional_params:
             optional_params["generationConfig"] = {}
         for key, value in non_default_params.items():
@@ -318,12 +516,12 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                 optional_params["systemInstruction"] = HttpxContentType(role="user", parts=[{"text": value}])
             elif key == "temperature":
                 optional_params["generationConfig"]["temperature"] = value
-            elif key == "max_response_output_tokens":
+            elif key == "max_response_output_tokens" and isinstance(value, int):
                 optional_params["generationConfig"]["maxOutputTokens"] = value
             elif key == "modalities":
-                optional_params["generationConfig"]["responseModalities"] = [
-                    modality.upper() for modality in cast(list[str], value)
-                ]
+                optional_params["generationConfig"]["responseModalities"] = list(
+                    GeminiRealtimeConfig._requested_response_modalities(cast(object, value))
+                )
             elif key == "tools":
                 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
                     VertexGeminiConfig,
@@ -331,37 +529,82 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
 
                 vertex_gemini_config = VertexGeminiConfig()
                 # Tools should be at the top level of setup, not inside generationConfig
-                optional_params["tools"] = vertex_gemini_config._map_function(
-                    value=value, optional_params=optional_params
+                optional_params["tools"] = vertex_gemini_config.map_function(
+                    value=[_chat_completion_tool(tool) for tool in _JSON_ARRAY.validate_python(value)],
+                    optional_params=optional_params,
                 )
             elif key == "input_audio_transcription" and value is not None:
                 optional_params["inputAudioTranscription"] = {}
-            elif key == "turn_detection" and value is not None:
-                value_typed = cast(OpenAIRealtimeTurnDetection, value)
-                if (
-                    isinstance(value_typed, dict)
-                    and value_typed.get("type") == "semantic_vad"
-                    and "create_response" not in value_typed
-                ):
-                    # Pipecat/OpenAI GA semantic VAD — skip; Gemini uses its own VAD.
-                    # Only skip when there is no create_response override so that
-                    # a guardrail-injected create_response:false is not dropped.
-                    continue
-                transformed_audio_activity_config = self.map_automatic_turn_detection(value_typed)
-                if transformed_audio_activity_config:
-                    optional_params["realtimeInputConfig"] = BidiGenerateContentRealtimeInputConfig(
-                        automaticActivityDetection=transformed_audio_activity_config
-                    )
+            elif key == "turn_detection":
+                realtime_input_config = self._realtime_input_config(cast(object, value))
+                if realtime_input_config is not None:
+                    optional_params["realtimeInputConfig"] = realtime_input_config
             elif key == "voice":
-                speech_config = _gemini_live_speech_config(value)
+                speech_config = _gemini_live_speech_config(
+                    value, self.drop_params and self._rejects_undocumented_voices(model)
+                )
                 if speech_config:
                     optional_params["generationConfig"]["speechConfig"] = speech_config
-        if len(optional_params["generationConfig"]) == 0:
-            optional_params.pop("generationConfig")
-        return optional_params
+        session: Final = cast(object, non_default_params)  # cast-ok: the inherited signature takes an untyped dict
+        session_params: Final = as_str_mapping(session) or {}
+        thinking_level: Final = self._thinking_level(model, session_params.get("reasoning"))
+        generation_config: Final = {
+            **_JSON_OBJECT.validate_python(optional_params["generationConfig"]),
+            **({"thinkingConfig": {"thinkingLevel": thinking_level}} if thinking_level else {}),
+        }
+        avatar_config: Final = self._avatar_config(session_params)
+        return {
+            **{
+                key: value
+                for key, value in _JSON_OBJECT.validate_python(optional_params).items()
+                if key != "generationConfig"
+            },
+            **({"generationConfig": generation_config} if generation_config else {}),
+            **({"avatarConfig": dict(avatar_config)} if avatar_config else {}),
+        }
 
     @staticmethod
-    def _extract_turn_detection(session: dict) -> dict | None:
+    def _requested_reasoning_effort(reasoning: object) -> object:
+        return (as_str_mapping(reasoning) or {}).get("effort")
+
+    @classmethod
+    def _thinking_level(cls, model: str, reasoning: object) -> str | None:
+        effort: Final = cls._requested_reasoning_effort(reasoning)
+        levels: Final = cls._declared_reasoning_levels(model)
+        if not isinstance(effort, str) or levels is None or effort not in levels:
+            return None
+        return effort.upper()
+
+    @classmethod
+    def _declared_reasoning_levels(cls, model: str) -> tuple[str, ...] | None:
+        own_provider: Final = cls._cost_map_provider_prefixes()[0]
+        return declared_reasoning_efforts_for_map_key(f"{own_provider}/{model.split('/', 1)[-1]}")
+
+    def _avatar_config(self, session: Mapping[str, object]) -> Mapping[str, object]:
+        if not self._supports_avatars():
+            return {}
+        return {_AVATAR_CONFIG_KEYS[key]: session[key] for key in _AVATAR_CONFIG_KEYS if session.get(key)}
+
+    def _realtime_input_config(self, turn_detection: object) -> BidiGenerateContentRealtimeInputConfig | None:
+        if turn_detection is None:
+            return BidiGenerateContentRealtimeInputConfig(automaticActivityDetection={"disabled": True})
+        value_typed: Final = cast(OpenAIRealtimeTurnDetection, turn_detection)
+        if (
+            isinstance(value_typed, dict)
+            and value_typed.get("type") == "semantic_vad"
+            and "create_response" not in value_typed
+        ):
+            # Pipecat/OpenAI GA semantic VAD — skip; Gemini uses its own VAD.
+            # Only skip when there is no create_response override so that
+            # a guardrail-injected create_response:false is not dropped.
+            return None
+        transformed_audio_activity_config: Final = self.map_automatic_turn_detection(value_typed)
+        if not transformed_audio_activity_config:
+            return None
+        return BidiGenerateContentRealtimeInputConfig(automaticActivityDetection=transformed_audio_activity_config)
+
+    @staticmethod
+    def _extract_turn_detection(session: dict[str, object]) -> dict[str, object] | None:
         """Extract turn_detection from a session.update payload.
 
         Handles both the flat beta shape (``session.turn_detection``) and the
@@ -382,7 +625,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         return None
 
     @staticmethod
-    def _normalize_session_payload_for_mapping(session: dict) -> dict:
+    def _normalize_session_payload_for_mapping(session: dict[str, object]) -> dict[str, object]:
         """Normalize GA-remapped session fields back to their beta keys.
 
         ``map_openai_params`` only recognises the flat OpenAI-beta key names
@@ -408,6 +651,8 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             if isinstance(input_cfg, dict):
                 if "input_audio_transcription" not in normalized and "transcription" in input_cfg:
                     normalized["input_audio_transcription"] = input_cfg["transcription"]
+                if "turn_detection" not in normalized and "turn_detection" in input_cfg:
+                    normalized["turn_detection"] = input_cfg["turn_detection"]
             output_cfg: Final = audio.get("output")
             if isinstance(output_cfg, dict) and output_cfg.get("voice"):
                 normalized["voice"] = output_cfg["voice"]
@@ -418,48 +663,226 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
 
         return normalized
 
-    @staticmethod
-    def _model_cost_entry(model: str) -> dict:
-        entry = litellm.model_cost.get(model)
-        if entry is None:
-            stripped: Final = model.split("/", 1)[-1]
-            entry = litellm.model_cost.get(stripped) or litellm.model_cost.get(f"gemini/{stripped}")
-        return entry or {}
+    @classmethod
+    def _cost_map_provider_prefixes(cls) -> tuple[str, ...]:
+        return ("gemini",)
 
-    @staticmethod
-    def _is_audio_only_live_model(model: str) -> bool:
-        entry: Final = GeminiRealtimeConfig._model_cost_entry(model)
+    @classmethod
+    def _model_cost_entry(cls, model: str) -> Mapping[str, object]:
+        stripped: Final = model.split("/", 1)[-1]
+        prefixed: Final = tuple(f"{prefix}/{stripped}" for prefix in cls._cost_map_provider_prefixes())
+        model_cost: Final = published()
+        rows: Final = (
+            as_str_mapping(model_cost.get(key)) or _NO_COST_MAP_ROW for key in reversed((model, stripped, *prefixed))
+        )
+        fields: Final = chain.from_iterable(row.items() for row in rows)
+        return MappingProxyType({name: value for name, value in fields if value is not None})
+
+    @classmethod
+    def _is_audio_only_live_model(cls, model: str) -> bool:
+        entry: Final = cls._model_cost_entry(model)
         return bool(entry.get("gemini_native_audio") or entry.get("gemini_audio_only_live"))
 
     @staticmethod
-    def _is_text_only_live_model(model: str) -> bool:
-        return GeminiRealtimeConfig._model_cost_entry(model).get("mode") == "audio_transcription"
-
-    @staticmethod
-    def _default_response_modality(model: str) -> GeminiResponseModalities:
-        return "TEXT" if GeminiRealtimeConfig._is_text_only_live_model(model) else "AUDIO"
-
-    @staticmethod
-    def _coerce_response_modalities(model: str, modalities: Sequence[object]) -> tuple[str, ...]:
-        """Swap responseModalities a Live model cannot produce: TEXT to AUDIO for
-        audio-only models, AUDIO to TEXT for text-only ones (e.g. transcribe-live)."""
-        normalized: Final = tuple(
-            modality.upper() if isinstance(modality, str) else str(modality).upper() for modality in modalities
+    def _is_realtime_text_output_entry(entry: Mapping[str, object]) -> bool:
+        endpoints: Final = entry.get("supported_endpoints")
+        output_modalities: Final = entry.get("supported_output_modalities")
+        return (
+            isinstance(endpoints, list)
+            and "/v1/realtime" in endpoints
+            and isinstance(output_modalities, list)
+            and "audio" not in output_modalities
         )
-        if GeminiRealtimeConfig._is_audio_only_live_model(model) and "TEXT" in normalized:
+
+    @classmethod
+    def _is_text_only_live_model(cls, model: str) -> bool:
+        entry: Final = cls._model_cost_entry(model)
+        return entry.get("mode") == "audio_transcription" or cls._is_realtime_text_output_entry(entry)
+
+    @classmethod
+    def _is_transcription_live_model(cls, model: str) -> bool:
+        entry: Final = cls._model_cost_entry(model)
+        return entry.get("mode") == "audio_transcription" or (
+            cls._is_realtime_text_output_entry(entry) and entry.get("supported_modalities") == ["audio"]
+        )
+
+    @classmethod
+    def _default_response_modality(cls, model: str) -> GeminiResponseModalities:
+        return "TEXT" if cls._is_text_only_live_model(model) else "AUDIO"
+
+    @staticmethod
+    def _requested_response_modalities(value: object) -> tuple[str, ...]:
+        if isinstance(value, str):
+            return (value.upper(),)
+        if not isinstance(value, (list, tuple)):
+            return ()
+        return tuple(str(modality).upper() for modality in _JSON_ARRAY.validate_python(value))
+
+    @classmethod
+    def _unsupported_response_modalities(
+        cls, model: str, requested: tuple[str, ...], *, avatar_video: bool = False
+    ) -> tuple[str, ...]:
+        producible: Final = (
+            _GEMINI_LIVE_AVATAR_RESPONSE_MODALITIES if avatar_video else _GEMINI_LIVE_RESPONSE_MODALITIES
+        )
+        unknown: Final = tuple(modality for modality in requested if modality not in producible)
+        if unknown:
+            return unknown
+        if cls._is_audio_only_live_model(model) and frozenset(requested) == frozenset(("TEXT",)):
+            return ("TEXT",)
+        if cls._is_text_only_live_model(model) and frozenset(requested) == frozenset(("AUDIO",)):
+            return ("AUDIO",)
+        return ()
+
+    def setup_session_update_rejection(
+        self, model: str, session: Mapping[str, object], *, setup_sent: bool
+    ) -> RealtimeSessionUpdateRejection | None:
+        if self.drop_params:
+            return None
+        if setup_sent:
+            return RealtimeSessionUpdateRejection(
+                code="session_update_not_applied",
+                message=(
+                    "Gemini Live accepts one session configuration per connection, and this session already sent "
+                    "its configuration, so this session.update was not applied. Put every setting in session.update "
+                    "before the first conversation content, or set drop_params to drop it instead"
+                ),
+                param="session",
+            )
+        return (
+            self._avatar_rejection(session)
+            or self._modality_rejection(model, session)
+            or self._voice_rejection(model, session)
+            or self._reasoning_rejection(model, session)
+        )
+
+    def _avatar_rejection(self, session: Mapping[str, object]) -> RealtimeSessionUpdateRejection | None:
+        param: Final = next((key for key in _AVATAR_CONFIG_KEYS if session.get(key)), None)
+        if param is None or self._supports_avatars():
+            return None
+        return RealtimeSessionUpdateRejection(
+            code="invalid_value",
+            message=(
+                f"Invalid value for 'session.{param}': Gemini Live avatars are only served through Vertex AI, "
+                "so use a vertex_ai/ model. Set drop_params to drop it instead"
+            ),
+            param=f"session.{param}",
+        )
+
+    def _modality_rejection(self, model: str, session: Mapping[str, object]) -> RealtimeSessionUpdateRejection | None:
+        param: Final = "output_modalities" if "output_modalities" in session else "modalities"
+        unsupported: Final = self._unsupported_response_modalities(
+            model,
+            GeminiRealtimeConfig._requested_response_modalities(session.get(param)),
+            avatar_video=self._supports_avatars() and bool(session.get("avatar")),
+        )
+        if not unsupported:
+            return None
+        return RealtimeSessionUpdateRejection(
+            code="invalid_value",
+            message=(
+                f"Invalid value for 'session.{param}': {model} cannot produce "
+                f"{', '.join(modality.lower() for modality in unsupported)} output. Set drop_params to drop it instead"
+            ),
+            param=f"session.{param}",
+        )
+
+    def _reasoning_rejection(self, model: str, session: Mapping[str, object]) -> RealtimeSessionUpdateRejection | None:
+        effort: Final = self._requested_reasoning_effort(session.get("reasoning"))
+        levels: Final = self._declared_reasoning_levels(model) or ()
+        if effort is None or effort in levels:
+            return None
+        reason: Final = (
+            f"{model} accepts {', '.join(levels)}, not {effort}"
+            if levels
+            else f"LiteLLM lists no reasoning effort levels for {model}"
+        )
+        return RealtimeSessionUpdateRejection(
+            code="invalid_value",
+            message=f"Invalid value for 'session.reasoning.effort': {reason}. Set drop_params to drop it instead",
+            param="session.reasoning.effort",
+        )
+
+    def _voice_rejection(self, model: str, session: Mapping[str, object]) -> RealtimeSessionUpdateRejection | None:
+        audio_output: Final = as_str_mapping((as_str_mapping(session.get("audio")) or {}).get("output")) or {}
+        output_voice: Final = audio_output.get("voice")
+        voice: Final = output_voice or session.get("voice")
+        if not (self._rejects_undocumented_voices(model) and _is_undocumented_live_voice(voice)):
+            return None
+        param: Final = "session.audio.output.voice" if output_voice else "session.voice"
+        return RealtimeSessionUpdateRejection(
+            code="invalid_value",
+            message=(
+                f"Invalid value for '{param}': {voice} is not a Gemini Live voice {model} offers. "
+                "Set drop_params to drop it instead"
+            ),
+            param=param,
+        )
+
+    @classmethod
+    def _coerce_response_modalities(
+        cls, model: str, modalities: Sequence[object], *, avatar_video: bool = False
+    ) -> tuple[str, ...]:
+        """Drop modalities Gemini Live cannot produce at all, swap the ones this
+        model cannot (TEXT to AUDIO for audio-only models, AUDIO to TEXT for
+        text-only ones such as transcribe-live), then keep a single modality
+        because Gemini Live rejects a setup naming two."""
+        return GeminiRealtimeConfig._single_response_modality(
+            cls._swap_unsupported_response_modalities(
+                model, cls._known_response_modalities(model, modalities, avatar_video=avatar_video)
+            )
+        )
+
+    @classmethod
+    def _known_response_modalities(
+        cls, model: str, modalities: Sequence[object], *, avatar_video: bool = False
+    ) -> tuple[str, ...]:
+        normalized: Final = tuple(str(modality).upper() for modality in modalities)
+        producible: Final = (
+            _GEMINI_LIVE_AVATAR_RESPONSE_MODALITIES if avatar_video else _GEMINI_LIVE_RESPONSE_MODALITIES
+        )
+        known: Final = tuple(modality for modality in normalized if modality in producible)
+        if len(known) < len(normalized):
+            verbose_logger.warning(
+                "Gemini Live: %s only produces TEXT or AUDIO; ignoring the requested %s",
+                model,
+                ", ".join(modality for modality in normalized if modality not in producible),
+            )
+        return known or (cls._default_response_modality(model),)
+
+    @classmethod
+    def _swap_unsupported_response_modalities(cls, model: str, normalized: tuple[str, ...]) -> tuple[str, ...]:
+        if cls._is_audio_only_live_model(model) and "TEXT" in normalized:
+            verbose_logger.warning(
+                "Gemini Live: %s only produces audio; downgrading the requested TEXT response modality to AUDIO",
+                model,
+            )
             return tuple(modality for modality in normalized if modality != "TEXT") or ("AUDIO",)
-        if GeminiRealtimeConfig._is_text_only_live_model(model) and "AUDIO" in normalized:
+        if cls._is_text_only_live_model(model) and "AUDIO" in normalized:
             return tuple(modality for modality in normalized if modality != "AUDIO") or ("TEXT",)
         return normalized
 
     @staticmethod
-    def _finalize_gemini_live_setup(model: str, setup: dict[str, object]) -> dict[str, object]:
+    def _single_response_modality(modalities: tuple[str, ...]) -> tuple[str, ...]:
+        if len(modalities) <= 1:
+            return modalities
+        chosen: Final = "AUDIO" if "AUDIO" in modalities else modalities[0]
+        verbose_logger.warning(
+            "Gemini Live: at most one response modality is allowed per session; using %s for the requested %s",
+            chosen,
+            ", ".join(modalities),
+        )
+        return (chosen,)
+
+    @classmethod
+    def _finalize_gemini_live_setup(cls, model: str, setup: dict[str, object]) -> dict[str, object]:
         generation_config: Final = setup.get("generationConfig")
         if isinstance(generation_config, dict):
             modalities: Final = generation_config.get("responseModalities")
             if isinstance(modalities, list):
-                generation_config["responseModalities"] = GeminiRealtimeConfig._coerce_response_modalities(
-                    model, modalities
+                avatar_config: Final = as_str_mapping(setup.get("avatarConfig")) or {}
+                generation_config["responseModalities"] = cls._coerce_response_modalities(
+                    model, modalities, avatar_video="avatarName" in avatar_config
                 )
         return setup
 
@@ -489,11 +912,13 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         # would be silently dropped because ``map_openai_params`` only
         # recognises the flat OpenAI-beta key names.
         session_payload = self._normalize_session_payload_for_mapping(session_payload)
-        new_overrides: Final = self.map_openai_params(optional_params={}, non_default_params=session_payload)
+        new_overrides: Final = self.map_openai_params(
+            optional_params={}, non_default_params=session_payload, model=model
+        )
 
         if session_configuration_request is None:
             generation_config: Final = new_overrides.setdefault("generationConfig", {})
-            generation_config.setdefault("responseModalities", [GeminiRealtimeConfig._default_response_modality(model)])
+            generation_config.setdefault("responseModalities", [self._default_response_modality(model)])
             new_overrides.setdefault("inputAudioTranscription", {})
             new_overrides["model"] = f"models/{model}"
             verbose_logger.debug("Gemini Realtime: Sending initial setup with tools to backend")
@@ -578,6 +1003,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         if not text:
             return []
 
+        self._note_user_turn()
         client_content_message: Final = {
             "clientContent": {
                 "turns": [{"role": "user", "parts": [{"text": text}]}],
@@ -603,14 +1029,13 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                 message_str = str(message)
             raise ValueError(f"Invalid JSON message: {message_str}")
 
-        messages: Final[list[str]] = []
         msg_type: Final = json_message.get("type")
 
         if msg_type == "session.update":
             return self._handle_session_update(json_message, model, session_configuration_request)
 
         if msg_type == "response.create":
-            return []  # Gemini responds automatically; nothing to forward
+            return list(self._end_manual_activity())
 
         if msg_type == "conversation.item.create":
             return self._handle_conversation_item(json_message)
@@ -628,8 +1053,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
 
             gemini_msg: Final = json.dumps({"realtimeInput": realtime_input_dict})
             verbose_logger.debug("Gemini Realtime: Sending audio realtimeInput to backend")
-            messages.append(gemini_msg)
-            return messages
+            return [*self._start_manual_activity(session_configuration_request), gemini_msg]
 
         if msg_type in ("input_audio_buffer.commit", "input_audio_buffer.end"):
             return self._handle_input_audio_buffer_commit_or_end(session_configuration_request)
@@ -645,22 +1069,21 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         logging_session_id: str,
         session_configuration_request: str | None = None,
     ) -> OpenAIRealtimeStreamSessionEvents:
-        if session_configuration_request:
-            session_configuration_request_dict: BidiGenerateContentSetup = _parse_setup(session_configuration_request)
-        else:
-            session_configuration_request_dict = {}
+        session_configuration_request_dict: Final = _parse_setup(
+            session_configuration_request or self.session_configuration_request(model)
+        )
 
         _model: Final = session_configuration_request_dict.get("model") or model
         generation_config: Final = session_configuration_request_dict.get("generationConfig", {}) or {}
         gemini_modalities: Final = generation_config.get("responseModalities", ["AUDIO"])
         _modalities: Final = [modality.lower() for modality in cast(list[str], gemini_modalities)]
-        _system_instruction: Final = session_configuration_request_dict.get("systemInstruction")
+        instructions: Final = _system_instruction_text(session_configuration_request_dict.get("systemInstruction"))
         session: Final = OpenAIRealtimeStreamSession(
             id=logging_session_id,
             modalities=_modalities,
         )
-        if _system_instruction is not None and isinstance(_system_instruction, str):
-            session["instructions"] = _system_instruction
+        if instructions is not None:
+            session["instructions"] = instructions
         if _model is not None and isinstance(_model, str):
             # Strip Vertex/AI Studio path prefixes to expose the bare model name.
             if "/models/" in _model:
@@ -693,7 +1116,11 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         conversation_id: str,
         delta_type: ALL_DELTA_TYPES,
         session_configuration_request: str | None = None,
+        create_response: bool = True,
     ) -> list[OpenAIRealtimeEvents]:
+        output_index: Final = self._response_output_count
+        self._output_index = output_index
+        self._response_output_count = output_index + 1
         session_configuration_request_dict: BidiGenerateContentSetup = {}
         if session_configuration_request is not None:
             try:
@@ -723,14 +1150,15 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                 "max_output_tokens": _max_output_tokens,
             },
         )
-        response_items.append(response_created)
+        if create_response:
+            response_items.append(response_created)
 
         ## - return response.output_item.added
         response_output_item_added: Final = OpenAIRealtimeStreamResponseOutputItemAdded(
             type="response.output_item.added",
             event_id=f"event_{uuid.uuid4()}",
             response_id=response_id,
-            output_index=0,
+            output_index=output_index,
             item={
                 "id": output_item_id,
                 "object": "realtime.item",
@@ -767,7 +1195,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         response_content_part_added: Final = OpenAIRealtimeResponseContentPartAdded(
             type="response.content_part.added",
             content_index=0,
-            output_index=0,
+            output_index=output_index,
             event_id=f"event_{uuid.uuid4()}",
             item_id=output_item_id,
             part=(
@@ -799,7 +1227,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                 for part in message["modelTurn"]["parts"]:
                     if "text" in part:
                         delta += part["text"]
-                    elif "inlineData" in part:
+                    elif "inlineData" in part and self._video_mime_type(part) is None:
                         delta += part["inlineData"].get("data", "")
         except Exception as e:
             raise ValueError(f"Error transforming content delta events: {e}, got message: {message}")
@@ -809,14 +1237,53 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             content_index=0,
             event_id=f"event_{uuid.uuid4()}",
             item_id=output_item_id,
-            output_index=0,
+            output_index=self._output_index,
             response_id=response_id,
             delta=delta,
         )
 
+    @staticmethod
+    def _video_mime_type(part: HttpxPartType) -> str | None:
+        inline_data: Final = part.get("inlineData")
+        mime_type: Final = inline_data.get("mimeType") if inline_data else None
+        return mime_type if mime_type is not None and mime_type.startswith("video/") else None
+
+    @staticmethod
+    def _model_turn_parts(server_content: BidiGenerateContentServerContent) -> Sequence[HttpxPartType]:
+        return server_content["modelTurn"].get("parts", []) if "modelTurn" in server_content else []
+
+    def _video_delta(
+        self, part: HttpxPartType, output_item_id: str | None, response_id: str | None
+    ) -> OpenAIRealtimeOutputVideoDelta | None:
+        mime_type: Final = self._video_mime_type(part)
+        if mime_type is None:
+            return None
+        inline_data: Final = part.get("inlineData")
+        return {
+            "type": "response.output_video.delta",
+            "event_id": new_event_id(),
+            "response_id": response_id,
+            "item_id": output_item_id,
+            "output_index": self._output_index,
+            "content_index": 0,
+            "mime_type": mime_type,
+            "delta": inline_data.get("data", "") if inline_data else "",
+        }
+
+    def transform_video_delta_events(
+        self,
+        parts: Sequence[HttpxPartType],
+        output_item_id: str | None,
+        response_id: str | None,
+    ) -> Sequence[OpenAIRealtimeOutputVideoDelta]:
+        """Each video/* inlineData part (a fragmented MP4 chunk) becomes one
+        response.output_video.delta; the audio and item done events close the item."""
+        deltas: Final = (self._video_delta(part, output_item_id, response_id) for part in parts)
+        return [delta for delta in deltas if delta is not None]
+
     def transform_content_done_event(
         self,
-        delta_chunks: list[OpenAIRealtimeResponseDelta] | None,
+        delta_chunks: Sequence[OpenAIRealtimeResponseDelta] | None,
         current_output_item_id: str | None,
         current_response_id: str | None,
         delta_type: ALL_DELTA_TYPES,
@@ -835,7 +1302,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                 content_index=0,
                 event_id=f"event_{uuid.uuid4()}",
                 item_id=current_output_item_id,
-                output_index=0,
+                output_index=self._output_index,
                 response_id=current_response_id,
                 text=delta,
             )
@@ -845,7 +1312,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                 content_index=0,
                 event_id=f"event_{uuid.uuid4()}",
                 item_id=current_output_item_id,
-                output_index=0,
+                output_index=self._output_index,
                 response_id=current_response_id,
             )
 
@@ -855,6 +1322,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         current_response_id: str | None,
         delta_done_event: OpenAIRealtimeResponseTextDone | OpenAIRealtimeResponseAudioDone,
         delta_type: ALL_DELTA_TYPES,
+        item_status: Literal["completed", "incomplete"] = "completed",
     ) -> list[OpenAIRealtimeEvents]:
         """
         - return response.content_part.done
@@ -873,7 +1341,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             content_index=0,
             event_id=f"event_{uuid.uuid4()}",
             item_id=current_output_item_id,
-            output_index=0,
+            output_index=self._output_index,
             part=(
                 {"type": "text", "text": delta_done_event_text}
                 if delta_done_event_text and delta_type == "text"
@@ -889,13 +1357,13 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         response_output_item_done: Final = OpenAIRealtimeOutputItemDone(
             type="response.output_item.done",
             event_id=f"event_{uuid.uuid4()}",
-            output_index=0,
+            output_index=self._output_index,
             response_id=current_response_id,
             item={
                 "id": current_output_item_id,
                 "object": "realtime.item",
                 "type": "message",
-                "status": "completed",
+                "status": item_status,
                 "role": "assistant",
                 "content": [
                     (
@@ -912,25 +1380,90 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         returned_items.append(response_output_item_done)
         return returned_items
 
-    def _consume_usage_metadata_for_response_done(self, frame: dict) -> dict | None:
-        """Pop usageMetadata from the frame (authoritative) or drain the pending buffer.
+    def _consume_usage_metadata_for_response_done(self, frame: dict[str, object]) -> Mapping[str, object] | None:
+        """Pop usageMetadata from the frame (authoritative) or drain the pending buffer, plus
+        the usage of earlier turns of the same response that Gemini ended as IN_PROGRESS.
 
         Uses pop so a frame with both ``toolCall`` and ``turnComplete`` can't
         attribute the same counts to two response.done events.
         """
-        in_frame: Final = frame.pop("usageMetadata", None) if isinstance(frame, dict) else None
-        if isinstance(in_frame, dict):
-            self._pending_usage_metadata = None
-            return in_frame
-        buffered: Final = self._pending_usage_metadata
+        in_frame: Final = as_str_mapping(frame.pop("usageMetadata", None))
+        latest: Final = self._pending_usage_metadata if in_frame is None else in_frame
+        carried: Final = self._carried_usage_metadata
         self._pending_usage_metadata = None
-        return buffered
+        self._carried_usage_metadata = None
+        if carried is None:
+            return latest
+        return carried if latest is None else _summed_usage_metadata(carried, latest)
+
+    def _end_response(self) -> None:
+        self._in_progress_response_id = None
+        self._held_answer_started = False
+        self._user_turn_in_thinking_pause = False
+        self._output_index = 0
+        self._response_output_count = 0
+
+    def _holds_turn(self, turn_in_progress: bool, turn_cancelled: bool) -> bool:
+        return turn_in_progress and not turn_cancelled and not self._hold_suspended_until_idle
+
+    def _note_user_turn(self) -> None:
+        if self._in_progress_response_id is not None and not self._held_answer_started:
+            self._user_turn_in_thinking_pause = True
+
+    def _held_response_done_for_new_user_turn(
+        self,
+        frame: Mapping[str, object],
+        current_conversation_id: str | None,
+        session_configuration_request: str | None,
+    ) -> OpenAIRealtimeDoneEvent | None:
+        if _starts_user_speech(frame):
+            self._note_user_turn()
+        if not self._user_turn_in_thinking_pause:
+            self._held_answer_started = self._held_answer_started or _carries_model_output(frame)
+            return None
+        held_response_id: Final = self._in_progress_response_id
+        self._end_response()
+        self._hold_suspended_until_idle = True
+        return self.transform_response_done_event(
+            message=BidiGenerateContentServerMessage(),
+            current_response_id=held_response_id,
+            current_conversation_id=current_conversation_id,
+            output_items=None,
+            session_configuration_request=session_configuration_request,
+        )
+
+    def _close_output_item_events(
+        self,
+        delta_chunks: Sequence[OpenAIRealtimeResponseDelta] | None,
+        output_item_id: str | None,
+        response_id: str | None,
+        delta_type: ALL_DELTA_TYPES,
+        item_status: Literal["completed", "incomplete"],
+    ) -> tuple[OpenAIRealtimeEvents, ...]:
+        content_done_event: Final = self.transform_content_done_event(
+            delta_chunks=delta_chunks,
+            current_output_item_id=output_item_id,
+            current_response_id=response_id,
+            delta_type=delta_type,
+        )
+        self._closed_output_item_id = output_item_id
+        return (
+            content_done_event,
+            *self.return_additional_content_done_events(
+                current_output_item_id=output_item_id,
+                current_response_id=response_id,
+                delta_done_event=content_done_event,
+                delta_type=delta_type,
+                item_status=item_status,
+            ),
+        )
 
     def transform_tool_call_events(
         self,
         tool_call_message: dict,
         response_id: str | None = None,
         output_item_id: str | None = None,
+        first_output_index: int = 0,
     ) -> list[OpenAIRealtimeFunctionCallArgumentsDone]:
         function_calls: Final = tool_call_message.get("functionCalls", [])
         resolved_response_id: Final = response_id or f"resp_{uuid.uuid4()}"
@@ -955,7 +1488,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                     event_id=f"event_{uuid.uuid4()}",
                     response_id=resolved_response_id,
                     item_id=f"{resolved_output_item_id}_tool_{idx}",
-                    output_index=idx,
+                    output_index=first_output_index + idx,
                     call_id=call_id,
                     name=name,
                     arguments=json.dumps(fc.get("args", {})),
@@ -965,7 +1498,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         return events
 
     @staticmethod
-    def get_nested_value(obj: dict, path: str) -> object | None:
+    def get_nested_value(obj: Mapping[str, object], path: str) -> object | None:
         keys: Final = path.split(".")
         current: object = obj
         for key in keys:
@@ -1038,6 +1571,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         current_conversation_id: str | None,
         output_items: list[OpenAIRealtimeOutputItemDone] | None,
         session_configuration_request: str | None = None,
+        cancel_reason: Literal["turn_detected", "client_cancelled"] | None = None,
     ) -> OpenAIRealtimeDoneEvent:
         if current_conversation_id is None:
             current_conversation_id = f"conv_{uuid.uuid4()}"
@@ -1054,9 +1588,11 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         max_output_tokens: Final = generation_config.get("maxOutputTokens")
         gemini_modalities: Final = generation_config.get("responseModalities", ["AUDIO"])
         _modalities: Final = [modality.lower() for modality in cast(list[str], gemini_modalities)]
-        resolved_usage_metadata: Final = self._consume_usage_metadata_for_response_done(cast(dict, message))
+        resolved_usage_metadata: Final = self._consume_usage_metadata_for_response_done(
+            cast(dict[str, object], message)
+        )
         if resolved_usage_metadata is not None:
-            _chat_completion_usage = VertexGeminiConfig._calculate_usage(
+            _chat_completion_usage = VertexGeminiConfig.calculate_usage(
                 completion_response=cast(
                     BidiGenerateContentServerMessage,
                     {**cast(dict, message), "usageMetadata": resolved_usage_metadata},
@@ -1070,10 +1606,16 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         else:
             _chat_completion_usage = get_empty_usage()
 
-        responses_api_usage = LiteLLMCompletionResponsesConfig._transform_chat_completion_usage_to_responses_usage(
+        responses_api_usage = LiteLLMCompletionResponsesConfig.transform_chat_completion_usage_to_responses_usage(
             _chat_completion_usage,
         )
         _usage_dict: Final = responses_api_usage.model_dump()
+        # the responses usage conversion drops video output tokens
+        _video_tokens: Final = getattr(
+            getattr(_chat_completion_usage, "completion_tokens_details", None), "video_tokens", None
+        )
+        if _video_tokens:
+            _usage_dict.setdefault("output_tokens_details", {})["video_tokens"] = _video_tokens
         self._add_pipecat_usage_detail_aliases(_usage_dict)
         response_done_event: Final = OpenAIRealtimeDoneEvent(
             type="response.done",
@@ -1081,8 +1623,8 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             response=OpenAIRealtimeResponseDoneObject(
                 object="realtime.response",
                 id=current_response_id,
-                status="completed",
-                status_details=None,
+                status="completed" if cancel_reason is None else "cancelled",
+                status_details=None if cancel_reason is None else {"type": "cancelled", "reason": cancel_reason},
                 output=([output_item["item"] for output_item in output_items] if output_items else []),
                 conversation_id=current_conversation_id,
                 modalities=_modalities,
@@ -1114,6 +1656,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             openai_event == OpenAIRealtimeEventTypes.RESPONSE_TEXT_DELTA
             or openai_event == OpenAIRealtimeEventTypes.RESPONSE_AUDIO_DELTA
         ):
+            response_created: Final = current_response_id is not None
             current_response_id = current_response_id or f"resp_{uuid.uuid4()}"
             if not current_output_item_id:
                 # send the list of standard 'new' content.delta events
@@ -1125,16 +1668,25 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                     output_item_id=current_output_item_id,
                     conversation_id=current_conversation_id,
                     delta_type=delta_type,
+                    create_response=not response_created,
                 )
 
             # send the list of standard 'new' content.delta events
+            server_content: Final = BidiGenerateContentServerContent(**json_message["serverContent"])
             transformed_message: Final = self.transform_content_delta_events(
-                BidiGenerateContentServerContent(**json_message["serverContent"]),
+                server_content,
                 current_output_item_id,
                 current_response_id,
                 delta_type=delta_type,
             )
-            returned_message.append(transformed_message)
+            video_events: Final = self.transform_video_delta_events(
+                server_content["modelTurn"].get("parts", []) if "modelTurn" in server_content else [],
+                current_output_item_id,
+                current_response_id,
+            )
+            if transformed_message["delta"] or not video_events:
+                returned_message.append(transformed_message)
+            returned_message.extend(video_events)
         elif (
             openai_event == OpenAIRealtimeEventTypes.RESPONSE_TEXT_DONE
             or openai_event == OpenAIRealtimeEventTypes.RESPONSE_AUDIO_DONE
@@ -1159,6 +1711,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                 delta_type=delta_type,
             )
             returned_message.extend(additional_items)
+            self._closed_output_item_id = resolved_item_id
 
         return {
             "returned_message": returned_message,
@@ -1177,7 +1730,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
     ) -> OpenAIRealtimeEventTypes | ResponsesAPIStreamEvents:
         if isinstance(value, dict):
             model_turn_event = value.get("modelTurn")
-            generation_complete_event = value.get("generationComplete")
+            generation_complete_event = value.get("generationComplete") if "turnComplete" not in value else None
         else:
             model_turn_event = None
             generation_complete_event = None
@@ -1213,7 +1766,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
 
     def _consume_input_transcription_usage_estimate(self, model: str) -> RealtimeInputAudioTranscriptionUsage | None:
         """Gemini Live sends no usageMetadata for transcribe sessions; estimate billing from streamed audio duration."""
-        if self._unbilled_input_audio_bytes <= 0 or not self._is_text_only_live_model(model):
+        if self._unbilled_input_audio_bytes <= 0 or not self._is_transcription_live_model(model):
             return None
         audio_seconds: Final = self._unbilled_input_audio_bytes / PCM16_INPUT_AUDIO_BYTES_PER_SECOND
         self._unbilled_input_audio_bytes = 0
@@ -1230,6 +1783,22 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
 
     def unbilled_usage_on_session_close(self, model: str) -> RealtimeInputAudioTranscriptionUsage | None:
         return self._consume_input_transcription_usage_estimate(model)
+
+    def unbilled_response_on_session_close(self, model: str) -> OpenAIRealtimeDoneEvent | None:
+        cancelled_response_id: Final = self._cancelled_response_id
+        unbilled_cancellation: Final = self._pending_usage_metadata is not None and cancelled_response_id is not None
+        if not unbilled_cancellation and self._carried_usage_metadata is None:
+            return None
+        response_id: Final = cancelled_response_id or self._in_progress_response_id
+        self._cancelled_response_id = None
+        self._end_response()
+        return self.transform_response_done_event(
+            message=BidiGenerateContentServerMessage(),
+            current_response_id=response_id,
+            current_conversation_id=None,
+            output_items=None,
+            cancel_reason="client_cancelled" if cancelled_response_id is None else "turn_detected",
+        )
 
     def transform_realtime_response(
         self,
@@ -1252,22 +1821,49 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
 
         verbose_logger.debug(
             "Realtime Response Transform: Gemini frame keys=%s",
-            (sorted(json_message.keys()) if isinstance(json_message, dict) else type(json_message).__name__),
+            (
+                sorted(json_message.keys())
+                if isinstance(json_message, dict)
+                else type(_DECODED_JSON.validate_python(json_message)).__name__
+            ),
         )
 
         logging_session_id: Final = logging_obj.litellm_trace_id
 
-        current_output_item_id = realtime_response_transform_input["current_output_item_id"]
-        current_response_id = realtime_response_transform_input["current_response_id"]
         current_conversation_id = realtime_response_transform_input["current_conversation_id"]
-        current_delta_chunks = realtime_response_transform_input["current_delta_chunks"]
         session_configuration_request: Final = realtime_response_transform_input["session_configuration_request"]
+        server_frame: Final = as_str_mapping(json_message) or {}
+        held_response_done: Final = (
+            self._held_response_done_for_new_user_turn(
+                server_frame, current_conversation_id, session_configuration_request
+            )
+            if self._in_progress_response_id is not None
+            and realtime_response_transform_input["current_response_id"] == self._in_progress_response_id
+            else None
+        )
+        current_output_item_id = (
+            None if held_response_done is not None else realtime_response_transform_input["current_output_item_id"]
+        )
+        current_response_id = (
+            None if held_response_done is not None else realtime_response_transform_input["current_response_id"]
+        )
+        current_delta_chunks = realtime_response_transform_input["current_delta_chunks"]
         current_item_chunks = realtime_response_transform_input["current_item_chunks"]
         current_delta_type: ALL_DELTA_TYPES | None = realtime_response_transform_input["current_delta_type"]
-        returned_message: Final[list[OpenAIRealtimeEvents]] = []
+        returned_message: Final[list[OpenAIRealtimeEvents]] = [] if held_response_done is None else [held_response_done]
 
         server_content: Final = json_message.get("serverContent")
         if isinstance(server_content, dict):
+            # Live Avatar video flows continuously, outside any turn: a video-only model
+            # turn must not open a response; the spoken turn is opened by its transcript
+            _avatar_parts: Final = self._model_turn_parts(
+                cast(BidiGenerateContentServerContent, server_content)  # cast-ok: a serverContent frame
+            )
+            if _avatar_parts and all(self._video_mime_type(part) is not None for part in _avatar_parts):
+                returned_message.extend(
+                    self.transform_video_delta_events(_avatar_parts, current_output_item_id, current_response_id)
+                )
+                del server_content["modelTurn"]
             input_tx: Final = server_content.get("inputTranscription")
             if isinstance(input_tx, dict) and input_tx.get("text"):
                 transcription_usage: Final = self._consume_input_transcription_usage_estimate(model)
@@ -1276,7 +1872,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                         OpenAIRealtimeEvents,
                         {
                             "type": "conversation.item.input_audio_transcription.completed",
-                            "event_id": f"event_{uuid.uuid4()}",
+                            "event_id": new_event_id(),
                             "transcript": input_tx["text"],
                             "item_id": f"item_{uuid.uuid4()}",
                             "content_index": 0,
@@ -1287,11 +1883,13 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
 
             output_tx: Final = server_content.get("outputTranscription")
             if isinstance(output_tx, dict) and output_tx.get("text"):
+                transcript_response_created: Final = current_response_id is not None
                 if current_response_id is None:
                     current_response_id = f"resp_{uuid.uuid4()}"
                 if current_output_item_id is None:
                     current_output_item_id = f"item_{uuid.uuid4()}"
                     current_conversation_id = current_conversation_id or f"conv_{uuid.uuid4()}"
+                    current_delta_type = "audio"  # rebind-ok: a transcript-first response opens the audio item
                     returned_message.extend(
                         self.return_new_content_delta_events(
                             session_configuration_request=session_configuration_request,
@@ -1299,6 +1897,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                             output_item_id=current_output_item_id,
                             conversation_id=current_conversation_id,
                             delta_type="audio",
+                            create_response=not transcript_response_created,
                         )
                     )
                 returned_message.append(
@@ -1310,7 +1909,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                             "transcript": output_tx["text"],
                             "item_id": current_output_item_id,
                             "content_index": 0,
-                            "output_index": 0,
+                            "output_index": self._output_index,
                             "response_id": current_response_id,
                             "delta": output_tx["text"],
                         },
@@ -1320,7 +1919,9 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             # Transcription-only models emit generationComplete with no prior
             # modelTurn delta; there is no started OpenAI response to close, so
             # drop it and let siblings (turnComplete, usageMetadata) process.
-            if current_delta_type is None and "modelTurn" not in server_content:
+            if (
+                current_delta_type is None or current_output_item_id in (None, self._closed_output_item_id)
+            ) and "modelTurn" not in server_content:
                 server_content.pop("generationComplete", None)
 
             # Mark transcription-only serverContent as handled so the main loop
@@ -1386,6 +1987,12 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                     )
                 ]
 
+                open_message_item_id = (
+                    current_output_item_id
+                    if current_output_item_id not in (None, self._closed_output_item_id)
+                    and current_delta_type is not None
+                    else None
+                )
                 if current_response_id is None:
                     current_response_id = f"resp_{uuid.uuid4()}"
                     current_output_item_id = f"item_{uuid.uuid4()}"
@@ -1407,10 +2014,22 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                         }
                     )
 
+                if open_message_item_id is not None and current_delta_type is not None:
+                    returned_message.extend(
+                        self._close_output_item_events(
+                            current_delta_chunks,
+                            open_message_item_id,
+                            current_response_id,
+                            current_delta_type,
+                            "completed",
+                        )
+                    )
+                first_tool_output_index = self._response_output_count
                 tool_call_events = self.transform_tool_call_events(
                     value,
                     response_id=current_response_id,
                     output_item_id=current_output_item_id,
+                    first_output_index=first_tool_output_index,
                 )
                 for idx, tool_call in enumerate(tool_call_events):
                     item_id = tool_call["item_id"]
@@ -1428,7 +2047,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                             type="response.output_item.added",
                             event_id=f"event_{uuid.uuid4()}",
                             response_id=current_response_id,
-                            output_index=idx,
+                            output_index=first_tool_output_index + idx,
                             item={
                                 **function_call_item,
                                 "status": "in_progress",
@@ -1464,7 +2083,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                                 "event_id": f"event_{uuid.uuid4()}",
                                 "response_id": current_response_id,
                                 "item_id": item_id,
-                                "output_index": idx,
+                                "output_index": first_tool_output_index + idx,
                                 "call_id": tool_call["call_id"],
                                 "delta": tool_call["arguments"],
                             },
@@ -1477,14 +2096,14 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                             type="response.output_item.done",
                             event_id=f"event_{uuid.uuid4()}",
                             response_id=current_response_id,
-                            output_index=idx,
+                            output_index=first_tool_output_index + idx,
                             item={**function_call_item},
                         )
                     )
 
                 resolved_tool_call_usage_metadata = self._consume_usage_metadata_for_response_done(json_message)
                 if resolved_tool_call_usage_metadata is not None:
-                    _tool_call_chat_completion_usage = VertexGeminiConfig._calculate_usage(
+                    _tool_call_chat_completion_usage = VertexGeminiConfig.calculate_usage(
                         completion_response=cast(
                             BidiGenerateContentServerMessage,
                             {
@@ -1496,7 +2115,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                 else:
                     _tool_call_chat_completion_usage = get_empty_usage()
                 tool_call_responses_api_usage = (
-                    LiteLLMCompletionResponsesConfig._transform_chat_completion_usage_to_responses_usage(
+                    LiteLLMCompletionResponsesConfig.transform_chat_completion_usage_to_responses_usage(
                         _tool_call_chat_completion_usage,
                     )
                 )
@@ -1536,18 +2155,49 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                 returned_message.append(tool_call_done_event)
                 current_output_item_id = None
                 current_response_id = None
+                self._end_response()
             elif openai_event == OpenAIRealtimeEventTypes.RESPONSE_DONE:
+                turn_server_content = as_str_mapping(server_frame["serverContent"]) or {}
+                interrupted = "interrupted" in turn_server_content
+                turn_in_progress = not interrupted and turn_server_content.get("interactionStatus") == "IN_PROGRESS"
+                turn_ends_output_item = turn_in_progress or interrupted or "generationComplete" in turn_server_content
+                if "turnComplete" in turn_server_content and not turn_in_progress:
+                    self._hold_suspended_until_idle = False
+                if interrupted:
+                    self._cancelled_response_id = current_response_id
+                if (
+                    current_output_item_id not in (None, self._closed_output_item_id)
+                    and current_delta_type is not None
+                    and turn_ends_output_item
+                ):
+                    returned_message.extend(
+                        self._close_output_item_events(
+                            current_delta_chunks,
+                            current_output_item_id,
+                            current_response_id,
+                            current_delta_type,
+                            "incomplete" if interrupted else "completed",
+                        )
+                    )
+                if interrupted and "turnComplete" not in turn_server_content:
+                    if "usageMetadata" in json_message:
+                        self._pending_usage_metadata = json_message["usageMetadata"]
+                    server_content_handled = True
+                    continue
                 _has_pending_function_call = current_item_chunks and any(
                     chunk.get("item", {}).get("type") == "function_call" for chunk in current_item_chunks
                 )
-                if current_response_id is None and _has_pending_function_call:
-                    # Trailing bare turnComplete after a toolCall (Vertex emits ~5
-                    # bookkeeping tokens before the follow-up answer). Suppress the
-                    # empty response.done so collect_until("response.done") clients
-                    # don't stop prematurely; buffer usage for the next real turn.
-                    standalone_usage_metadata = json_message.get("usageMetadata")
-                    if isinstance(standalone_usage_metadata, dict):
-                        self._pending_usage_metadata = standalone_usage_metadata
+                # A trailing bare turnComplete after a toolCall gets no empty response.done, so
+                # collect_until("response.done") clients don't stop prematurely. Like an IN_PROGRESS
+                # turn, its usage is billed on the next response.done.
+                turn_cancelled = current_response_id is not None and current_response_id == self._cancelled_response_id
+                if self._holds_turn(turn_in_progress, turn_cancelled) or (
+                    current_response_id is None and _has_pending_function_call
+                ):
+                    self._carried_usage_metadata = self._consume_usage_metadata_for_response_done(json_message)
+                    self._in_progress_response_id = current_response_id
+                    self._held_answer_started = False
+                    current_output_item_id = None
                     server_content_handled = True
                     continue
                 transformed_response_done_event = self.transform_response_done_event(
@@ -1556,10 +2206,13 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                     current_conversation_id=current_conversation_id,
                     session_configuration_request=session_configuration_request,
                     output_items=None,
+                    cancel_reason="turn_detected" if turn_cancelled else None,
                 )
+                self._cancelled_response_id = None
                 returned_message.append(transformed_response_done_event)
                 current_output_item_id = None
                 current_response_id = None
+                self._end_response()
             elif (
                 openai_event == OpenAIRealtimeEventTypes.RESPONSE_TEXT_DELTA
                 or openai_event == OpenAIRealtimeEventTypes.RESPONSE_TEXT_DONE
@@ -1647,6 +2300,9 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         # Deferred setup opt-in: litellm.gemini_live_defer_setup = True
         return not litellm.gemini_live_defer_setup
 
+    def builds_setup_from_session_update(self) -> bool:
+        return True
+
     def session_configuration_request(self, model: str) -> str:
         """
 
@@ -1671,9 +2327,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         ```
         """
 
-        response_modalities: Final[list[GeminiResponseModalities]] = [
-            GeminiRealtimeConfig._default_response_modality(model)
-        ]
+        response_modalities: Final[list[GeminiResponseModalities]] = [self._default_response_modality(model)]
         output_audio_transcription: Final = False
         # if "audio" in model: ## UNCOMMENT THIS WHEN AUDIO IS SUPPORTED
         #     output_audio_transcription = True

@@ -10,6 +10,7 @@ Verifies that:
 """
 
 import json
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -372,6 +373,31 @@ class TestRequestScopedRuntimeSession:
             _session_header(_params_with_context("c" * 15), litellm_params)
         assert _session_header(_params_with_context("c" * 16), litellm_params) == _scoped("c" * 16, KEY_HASH)
 
+    @pytest.mark.parametrize("context_length", [33, 239, 240, 256])
+    def test_keyless_principal_preserves_valid_context_lengths(self, context_length: int):
+        from litellm.a2a_protocol.litellm_completion_bridge.handler import A2A_USER_API_KEY_HASH_PARAM
+        from litellm.a2a_protocol.providers.bedrock_agentcore.transformation import KeylessAgentCoreSessionPrincipal
+
+        principal = KeylessAgentCoreSessionPrincipal("fixture-user-principal")
+        litellm_params = {**SAMPLE_LITELLM_PARAMS, A2A_USER_API_KEY_HASH_PARAM: principal}
+        context = "x" * context_length
+        session = _session_header(_params_with_context(context), litellm_params)
+        assert 33 <= len(session) <= 256
+        assert session == _session_header(_params_with_context(context), litellm_params)
+        other_context = "y" * context_length
+        assert session != _session_header(_params_with_context(other_context), litellm_params)
+
+    @pytest.mark.parametrize("context_length", [32, 257])
+    def test_keyless_principal_rejects_invalid_context_lengths(self, context_length: int):
+        import litellm
+        from litellm.a2a_protocol.litellm_completion_bridge.handler import A2A_USER_API_KEY_HASH_PARAM
+        from litellm.a2a_protocol.providers.bedrock_agentcore.transformation import KeylessAgentCoreSessionPrincipal
+
+        principal = KeylessAgentCoreSessionPrincipal("fixture-user-principal")
+        litellm_params = {**SAMPLE_LITELLM_PARAMS, A2A_USER_API_KEY_HASH_PARAM: principal}
+        with pytest.raises(litellm.BadRequestError, match="Invalid AgentCore runtime session id"):
+            _session_header(_params_with_context("x" * context_length), litellm_params)
+
     def test_invalid_configured_session_rejected(self):
         import litellm
 
@@ -560,6 +586,37 @@ class TestStreaming:
         assert sent_body["params"]["message"]["messageId"] == "msg-001"
         assert [event["result"]["kind"] for event in events] == ["task", "status-update"]
 
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("httpx_transport")
+    async def test_streaming_keeps_unicode_line_separators_inside_an_sse_event(self) -> None:
+        from litellm.a2a_protocol.providers.bedrock_agentcore.config import (
+            BedrockAgentCoreA2AConfig,
+        )
+
+        event: Final = {
+            "jsonrpc": "2.0",
+            "id": "req-001",
+            "result": {"kind": "artifact-update", "artifact": {"parts": [{"kind": "text", "text": "a\u2028b\u2029c"}]}},
+        }
+        with respx.mock(assert_all_called=True) as router:
+            router.post(url__regex=r".*/invocations.*").mock(
+                return_value=httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    text=f"data: {json.dumps(event, ensure_ascii=False)}\n\n",
+                )
+            )
+            events: Final = [
+                streamed
+                async for streamed in BedrockAgentCoreA2AConfig().handle_streaming(
+                    request_id="req-001",
+                    params=SAMPLE_PARAMS,
+                    litellm_params=SAMPLE_LITELLM_PARAMS,
+                )
+            ]
+
+        assert events == [event]
+
 
 class TestConfigManager:
     """Test that config manager routes 'bedrock' correctly."""
@@ -618,3 +675,53 @@ class TestHandlerIntegration:
                 api_base=None,
             )
             assert result is not None
+
+
+class TestStreamingContentType:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "response_headers, expected_events",
+        [
+            ([("content-type", "application/json")], [{"jsonrpc": "2.0", "id": "req-001", "result": {}}]),
+            (
+                [("Content-Type", "Application/JSON; charset=utf-8")],
+                [{"jsonrpc": "2.0", "id": "req-001", "result": {}}],
+            ),
+            (
+                [("content-type", "text/plain"), ("CONTENT-TYPE", "application/json")],
+                [{"jsonrpc": "2.0", "id": "req-001", "result": {}}],
+            ),
+            (
+                [("content-type", "application/json"), ("content-type", "text/event-stream")],
+                [{"jsonrpc": "2.0", "id": "req-001", "result": {}}],
+            ),
+            ([], []),
+            ([("content-type", "")], []),
+            ([("content-type", "text/event-stream")], []),
+            ([("x-content-type", "application/json")], []),
+            ([("content-type", "application"), ("content-type", "/json")], []),
+        ],
+    )
+    async def test_streaming_reads_a_single_json_body_only_when_the_content_type_says_json(
+        self, httpx_transport, response_headers, expected_events
+    ):
+        from litellm.a2a_protocol.providers.bedrock_agentcore.config import (
+            BedrockAgentCoreA2AConfig,
+        )
+
+        with respx.mock(assert_all_called=True) as router:
+            router.post(url__regex=r".*/invocations.*").mock(
+                return_value=httpx.Response(
+                    200, headers=response_headers, content=b'{"jsonrpc": "2.0", "id": "req-001", "result": {}}'
+                )
+            )
+            events = [
+                event
+                async for event in BedrockAgentCoreA2AConfig().handle_streaming(
+                    request_id="req-001",
+                    params=SAMPLE_PARAMS,
+                    litellm_params=SAMPLE_LITELLM_PARAMS,
+                )
+            ]
+
+        assert events == expected_events

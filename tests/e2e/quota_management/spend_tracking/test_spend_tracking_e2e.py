@@ -3,7 +3,7 @@
 Run against a proxy started with the gateway config. Coverage rationale:
 SPEND_TRACKING_COVERAGE_MATRIX.md.
 
-Model names are literals from that config: chat tests hit "gemini-2.5-flash",
+Model names are literals from that config: chat tests hit "gemini-3.8-flash",
 embedding tests hit "openai-text-embedding-3-small".
 
 Every test: fresh scoped key (isolation) -> real provider call -> unwrap (hard
@@ -16,14 +16,24 @@ fails the test; a pricing or token-count drift does not.
 """
 
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from math import isclose
 from typing import Final
 
 import pytest
+from cost_rows import poll_cost_row
 from e2e_http import RateLimitedError, Success
-from lifecycle import ResourceManager
-from models import KeyGenerateBody, LiteLLMParamsBody, SpendLogs, SpendLogsParams
+from e2e_metadata import Domain, Mode, Provider, Route, Subject, meta
+from lifecycle import ResourceManager, owned_resources
+from models import KeyGenerateBody, LiteLLMParamsBody, SpendLogs, SpendLogsParams, default_token_charge
+from proxy_client import (
+    ObservedChat,
+    loaded_rows,
+    require_standard_tier,
+    require_uncached_usage,
+    selected_rates,
+    stable_prices,
+)
 from spend_e2e_client import (
     ClientAttributionHeaders,
     SpendClient,
@@ -32,8 +42,17 @@ from spend_e2e_client import (
     unique_marker,
     unwrap,
 )
+from spend_reconciliation import BACKEND as TRAFFIC_BACKEND
 
 pytestmark = pytest.mark.e2e
+
+GEMINI_MODEL = "gemini-3.8-flash"
+GEMINI_BACKEND: Final = "gemini/gemini-3.8-flash"
+CLAUDE_MODEL = "claude-haiku-4-5"
+CODEX_MODEL = "openai-responses-codex"
+EMBEDDING_MODEL = "openai-text-embedding-3-small"
+OPENAI_BACKEND = "openai/gpt-5.5"
+ANTHROPIC_BACKEND: Final = "anthropic/claude-haiku-4-5"
 
 
 def _approx_equal(actual: float, expected: float) -> bool:
@@ -69,18 +88,30 @@ def _require_row(
     return matches[0]
 
 
-@pytest.mark.covers("quota_management.spend_tracking.chat_completions.logs_cost")
-def test_chat_completion_writes_nonzero_spend_row(
-    client: SpendClient, scoped_key: str
-) -> None:
-    chat = unwrap(
-        client.chat(
-            scoped_key,
-            "gemini-2.5-flash",
-            f"reply with one word {unique_marker()}",
-            max_tokens=16,
+@pytest.fixture(scope="module")
+def gemini_chat(client: SpendClient) -> Iterator[ObservedChat]:
+    with owned_resources(client.proxy) as resources:
+        key: Final = resources.key()
+        yield client.proxy.observe_chat(
+            key,
+            lambda name: name == GEMINI_BACKEND,
+            lambda: client.chat(key, GEMINI_MODEL, f"reply with one word {unique_marker()}", max_tokens=16),
         )
+
+
+@pytest.mark.covers("quota_management.spend_tracking.chat_completions.logs_cost")
+@meta(
+    Subject(
+        domain=Domain.SPEND_BUDGETS,
+        route=Route.CHAT_COMPLETIONS,
+        providers=(Provider.GEMINI,),
+        models=(GEMINI_MODEL,),
+        mode=Mode.NONSTREAM,
     )
+)
+def test_chat_completion_writes_nonzero_spend_row(gemini_chat: ObservedChat, client: SpendClient) -> None:
+    scoped_key: Final = gemini_chat.key
+    chat = unwrap(gemini_chat.response)
 
     rows = client.poll_logs_for_key(
         scoped_key, predicate=lambda rs: any(r.status == "success" for r in rs)
@@ -90,7 +121,7 @@ def test_chat_completion_writes_nonzero_spend_row(
     assert (row.spend or 0) > 0, f"chat row should cost > 0: {_summarize(rows)}"
     assert row.status == "success"
     assert row.cache_hit != "True", "fresh call must not be a cache hit"
-    assert "gemini-2.5-flash" in (row.model or "")
+    assert GEMINI_MODEL in (row.model or "")
 
     prompt = row.prompt_tokens or 0
     completion = row.completion_tokens or 0
@@ -104,13 +135,60 @@ def test_chat_completion_writes_nonzero_spend_row(
         ), f"row request_id != client response.id ({chat.id})"
 
 
+@meta(
+    Subject(
+        domain=Domain.COST_MAP,
+        route=Route.SPEND_REPORTING,
+        providers=(Provider.GEMINI,),
+        models=(GEMINI_MODEL,),
+        mode=Mode.NONSTREAM,
+    )
+)
+def test_chat_completion_bills_at_loaded_default_price(gemini_chat: ObservedChat, client: SpendClient) -> None:
+    chat: Final = unwrap(gemini_chat.response)
+    deployments: Final = [entry for entry in client.proxy.model_info() if entry.model_name == GEMINI_MODEL]
+    assert deployments and not any(entry.litellm_params.overrides() for entry in deployments), (
+        f"{GEMINI_MODEL} must bill at the default cost map price with no custom override: {deployments}"
+    )
+    rates: Final = selected_rates(loaded_rows(stable_prices(gemini_chat.before, gemini_chat.after)), GEMINI_BACKEND)
+    request_id: Final = chat.id
+    assert request_id, f"the response carried no id to find its bill by: {chat}"
+    usage: Final = require_uncached_usage(chat.usage)
+    expected: Final = default_token_charge(usage, rates)
+    row: Final = poll_cost_row(client.proxy, request_id)
+    assert row is not None, f"no cost breakdown landed for {request_id} before the deadline"
+    assert (row.prompt_tokens, row.completion_tokens) == (usage.prompt_tokens, usage.completion_tokens), (
+        f"logged tokens ({row.prompt_tokens}, {row.completion_tokens}) disagree with the returned usage {usage}"
+    )
+    breakdown: Final = row.breakdown
+    require_standard_tier(breakdown.service_tier)
+    assert breakdown.input_cost is not None and isclose(breakdown.input_cost, expected.input_cost, rel_tol=1e-6), (
+        f"input_cost {breakdown.input_cost} != expected {expected.input_cost} for usage {usage}"
+    )
+    assert breakdown.output_cost is not None and isclose(breakdown.output_cost, expected.output_cost, rel_tol=1e-6), (
+        f"output_cost {breakdown.output_cost} != expected {expected.output_cost} for usage {usage}"
+    )
+    assert row.spend is not None and isclose(row.spend, expected.total, rel_tol=1e-6), (
+        f"persisted spend {row.spend} != expected {expected.total} ({expected}) for usage {usage}"
+    )
+
+
 @pytest.mark.covers("quota_management.spend_tracking.stream.logs_cost")
+@meta(
+    Subject(
+        domain=Domain.SPEND_BUDGETS,
+        route=Route.CHAT_COMPLETIONS,
+        providers=(Provider.GEMINI,),
+        models=(GEMINI_MODEL,),
+        mode=Mode.STREAM,
+    )
+)
 def test_streaming_chat_completion_tracks_spend(
     client: SpendClient, scoped_key: str
 ) -> None:
     result = client.chat_stream(
         scoped_key,
-        "gemini-2.5-flash",
+        GEMINI_MODEL,
         f"count to three {unique_marker()}",
         max_tokens=64,
     )
@@ -133,6 +211,15 @@ def test_streaming_chat_completion_tracks_spend(
 
 
 @pytest.mark.covers("quota_management.spend_tracking.messages_bridge.logs_cost")
+@meta(
+    Subject(
+        domain=Domain.SPEND_BUDGETS,
+        route=Route.MESSAGES,
+        providers=(Provider.OPENAI,),
+        models=(CODEX_MODEL,),
+        mode=Mode.STREAM,
+    )
+)
 def test_streaming_messages_via_responses_bridge_tracks_spend(
     client: SpendClient, scoped_key: str
 ) -> None:
@@ -150,7 +237,7 @@ def test_streaming_messages_via_responses_bridge_tracks_spend(
     """
     result = client.messages_stream(
         scoped_key,
-        "openai-responses-codex",
+        CODEX_MODEL,
         f"reply with exactly one word {unique_marker()}",
         max_tokens=64,
     )
@@ -203,13 +290,22 @@ def test_streaming_messages_via_responses_bridge_tracks_spend(
 
 @pytest.mark.covers("quota_management.spend_tracking.embeddings.logs_cost")
 @pytest.mark.covers("llm.embeddings.openai.basic.nonstream.cost_logged")
+@meta(
+    Subject(
+        domain=Domain.SPEND_BUDGETS,
+        route=Route.EMBEDDINGS,
+        providers=(Provider.OPENAI,),
+        models=(EMBEDDING_MODEL,),
+        mode=Mode.NONSTREAM,
+    )
+)
 def test_embedding_writes_nonzero_spend_row(
     client: SpendClient, scoped_key: str
 ) -> None:
     _ = unwrap(
         client.embed(
             scoped_key,
-            "openai-text-embedding-3-small",
+            EMBEDDING_MODEL,
             f"vectorize this sentence {unique_marker()}",
         )
     )
@@ -226,6 +322,14 @@ def test_embedding_writes_nonzero_spend_row(
 
 
 @pytest.mark.covers("quota_management.spend_tracking.cache_hit.zero_cost")
+@meta(
+    Subject(
+        domain=Domain.SPEND_BUDGETS,
+        providers=(Provider.GEMINI,),
+        models=(GEMINI_MODEL,),
+        mode=Mode.NONSTREAM,
+    )
+)
 def test_cache_hit_is_zero_cost_and_suffixed(
     client: SpendClient, scoped_key: str
 ) -> None:
@@ -234,8 +338,12 @@ def test_cache_hit_is_zero_cost_and_suffixed(
     # populated. The marker keeps each run isolated - a fixed prompt would persist
     # in the shared response cache across runs and make both calls hit (flaky).
     prompt = f"What is the capital of France? Answer in one word. {unique_marker()}"
-    _ = unwrap(client.chat(scoped_key, "gemini-2.5-flash", prompt, max_tokens=16, cache=None))
-    _ = unwrap(client.chat(scoped_key, "gemini-2.5-flash", prompt, max_tokens=16, cache=None))
+    first = unwrap(client.chat(scoped_key, GEMINI_MODEL, prompt, max_tokens=512, cache=None))
+    answered = first.choices and first.choices[0].message and first.choices[0].message.content
+    assert answered, (
+        f"{GEMINI_MODEL} returned no text, and a reply with no output is never cached: {first}"
+    )
+    _ = unwrap(client.chat(scoped_key, GEMINI_MODEL, prompt, max_tokens=512, cache=None))
 
     rows = client.poll_logs_for_key(
         scoped_key,
@@ -262,12 +370,20 @@ def test_cache_hit_is_zero_cost_and_suffixed(
 
 
 @pytest.mark.covers("quota_management.spend_tracking.key_rollup.matches_sum_of_logs")
+@meta(
+    Subject(
+        domain=Domain.SPEND_BUDGETS,
+        providers=(Provider.GEMINI,),
+        models=(GEMINI_MODEL,),
+        mode=Mode.NONSTREAM,
+    )
+)
 def test_key_spend_equals_sum_of_logs(client: SpendClient, scoped_key: str) -> None:
     for _ in range(2):
         _ = unwrap(
             client.chat(
                 scoped_key,
-                "gemini-2.5-flash",
+                GEMINI_MODEL,
                 f"say hi {unique_marker()}",
                 max_tokens=16,
             )
@@ -290,6 +406,14 @@ def test_key_spend_equals_sum_of_logs(client: SpendClient, scoped_key: str) -> N
 
 @pytest.mark.replayable
 @pytest.mark.covers("quota_management.spend_tracking.concurrent_burst.loses_no_spend")
+@meta(
+    Subject(
+        domain=Domain.SPEND_BUDGETS,
+        providers=(Provider.OPENAI,),
+        models=(TRAFFIC_BACKEND,),
+        mode=Mode.NONSTREAM,
+    )
+)
 def test_burst_of_concurrent_calls_loses_no_spend(
     client: SpendClient, resources: ResourceManager
 ) -> None:
@@ -307,6 +431,15 @@ def test_burst_of_concurrent_calls_loses_no_spend(
 
 
 @pytest.mark.covers("quota_management.spend_tracking.pagination.keeps_total")
+@meta(
+    Subject(
+        domain=Domain.SPEND_BUDGETS,
+        route=Route.SPEND_REPORTING,
+        providers=(Provider.GEMINI,),
+        models=(GEMINI_MODEL,),
+        mode=Mode.NONSTREAM,
+    )
+)
 def test_spend_logs_v2_pagination_caps_pages_and_keeps_total(
     client: SpendClient, scoped_key: str
 ) -> None:
@@ -323,7 +456,7 @@ def test_spend_logs_v2_pagination_caps_pages_and_keeps_total(
         _ = unwrap(
             client.chat(
                 scoped_key,
-                "gemini-2.5-flash",
+                GEMINI_MODEL,
                 f"page fodder {unique_marker()}",
                 max_tokens=16,
             )
@@ -360,11 +493,19 @@ def test_spend_logs_v2_pagination_caps_pages_and_keeps_total(
 
 
 @pytest.mark.covers("quota_management.spend_tracking.tags.attributes_spend")
+@meta(
+    Subject(
+        domain=Domain.SPEND_BUDGETS,
+        providers=(Provider.GEMINI,),
+        models=(GEMINI_MODEL,),
+        mode=Mode.NONSTREAM,
+    )
+)
 def test_request_tags_round_trip(client: SpendClient, scoped_key: str) -> None:
     tag = f"e2e-spend-{unique_marker()}"
     _ = unwrap(
         client.chat(
-            scoped_key, "gemini-2.5-flash", "tagged request", tags=[tag], max_tokens=16
+            scoped_key, GEMINI_MODEL, "tagged request", tags=[tag], max_tokens=16
         )
     )
 
@@ -377,6 +518,14 @@ def test_request_tags_round_trip(client: SpendClient, scoped_key: str) -> None:
 
 
 @pytest.mark.covers("quota_management.spend_tracking.tags.attributes_spend")
+@meta(
+    Subject(
+        domain=Domain.SPEND_BUDGETS,
+        providers=(Provider.GEMINI,),
+        models=(GEMINI_MODEL,),
+        mode=Mode.NONSTREAM,
+    )
+)
 def test_tag_spend_matches_sum_of_tagged_logs(
     client: SpendClient, scoped_key: str
 ) -> None:
@@ -387,7 +536,7 @@ def test_tag_spend_matches_sum_of_tagged_logs(
         _ = unwrap(
             client.chat(
                 scoped_key,
-                "gemini-2.5-flash",
+                GEMINI_MODEL,
                 f"hi {unique_marker()}",
                 tags=[tag],
                 max_tokens=16,
@@ -415,12 +564,20 @@ def test_tag_spend_matches_sum_of_tagged_logs(
 
 
 @pytest.mark.covers("quota_management.spend_tracking.end_user.attributes_spend")
+@meta(
+    Subject(
+        domain=Domain.SPEND_BUDGETS,
+        providers=(Provider.GEMINI,),
+        models=(GEMINI_MODEL,),
+        mode=Mode.NONSTREAM,
+    )
+)
 def test_end_user_spend_attributed_on_row(
     client: SpendClient, scoped_key: str, resources: ResourceManager
 ) -> None:
     customer = resources.customer(f"e2e-cust-{unique_marker()}")
     _ = unwrap(
-        client.chat(scoped_key, "gemini-2.5-flash", "hi", user=customer, max_tokens=16)
+        client.chat(scoped_key, GEMINI_MODEL, "hi", user=customer, max_tokens=16)
     )
 
     rows = client.poll_logs_for_key(
@@ -433,6 +590,15 @@ def test_end_user_spend_attributed_on_row(
 
 
 @pytest.mark.covers("quota_management.spend_tracking.end_user.attributes_responses_header")
+@meta(
+    Subject(
+        domain=Domain.SPEND_BUDGETS,
+        route=Route.RESPONSES,
+        providers=(Provider.OPENAI,),
+        models=(CODEX_MODEL,),
+        mode=Mode.NONSTREAM,
+    )
+)
 @pytest.mark.parametrize("header", ["x-litellm-customer-id", "x-litellm-end-user-id"])
 def test_end_user_header_attributes_responses_row(
     client: SpendClient, scoped_key: str, resources: ResourceManager, header: str
@@ -448,7 +614,7 @@ def test_end_user_header_attributes_responses_row(
         {"authorization": f"Bearer {scoped_key}", header: customer, "x-litellm-tags": tag}
     )
     sent = client.send_responses_with_headers(
-        headers, "openai-responses-codex", f"one word {unique_marker()}"
+        headers, CODEX_MODEL, f"one word {unique_marker()}"
     )
     assert sent.ok, f"/v1/responses failed with {sent.status_code}: {sent.body[:300]}"
 
@@ -468,6 +634,14 @@ def test_end_user_header_attributes_responses_row(
 
 
 @pytest.mark.covers("quota_management.spend_tracking.per_model.writes_own_rows")
+@meta(
+    Subject(
+        domain=Domain.SPEND_BUDGETS,
+        providers=(Provider.GEMINI, Provider.ANTHROPIC),
+        models=(GEMINI_MODEL, CLAUDE_MODEL),
+        mode=Mode.NONSTREAM,
+    )
+)
 def test_each_model_on_a_shared_key_gets_its_own_row(
     client: SpendClient, scoped_key: str
 ) -> None:
@@ -478,27 +652,27 @@ def test_each_model_on_a_shared_key_gets_its_own_row(
     sibling deployment, or collapses both calls onto one request_id fails here."""
     gemini = unwrap(
         client.chat(
-            scoped_key, "gemini-2.5-flash", f"one word {unique_marker()}", max_tokens=16
+            scoped_key, GEMINI_MODEL, f"one word {unique_marker()}", max_tokens=16
         )
     )
     claude = unwrap(
         client.chat(
-            scoped_key, "claude-haiku-4-5", f"one word {unique_marker()}", max_tokens=16
+            scoped_key, CLAUDE_MODEL, f"one word {unique_marker()}", max_tokens=16
         )
     )
 
     def both_models_costed(rows: list[SpendLogRow]) -> bool:
         costed = [r.model or "" for r in rows if (r.spend or 0) > 0]
-        return any("gemini-2.5-flash" in m for m in costed) and any(
-            "claude-haiku-4-5" in m for m in costed
+        return any(GEMINI_MODEL in m for m in costed) and any(
+            CLAUDE_MODEL in m for m in costed
         )
 
     rows = client.poll_logs_for_key(scoped_key, min_rows=2, predicate=both_models_costed)
     gemini_row = _require_row(
-        rows, lambda r: "gemini-2.5-flash" in (r.model or ""), "for the gemini call"
+        rows, lambda r: GEMINI_MODEL in (r.model or ""), "for the gemini call"
     )
     claude_row = _require_row(
-        rows, lambda r: "claude-haiku-4-5" in (r.model or ""), "for the claude call"
+        rows, lambda r: CLAUDE_MODEL in (r.model or ""), "for the claude call"
     )
 
     assert (gemini_row.spend or 0) > 0, f"gemini row should cost > 0: {_summarize(rows)}"
@@ -517,13 +691,21 @@ def test_each_model_on_a_shared_key_gets_its_own_row(
 
 
 @pytest.mark.covers("quota_management.spend_tracking.failure.writes_failure_row")
+@meta(
+    Subject(
+        domain=Domain.SPEND_BUDGETS,
+        providers=(Provider.OPENAI,),
+        models=(OPENAI_BACKEND,),
+        mode=Mode.NONSTREAM,
+    )
+)
 def test_failure_call_writes_failure_status_row(
     client: SpendClient, resources: ResourceManager, scoped_key: str
 ) -> None:
     model = f"e2e-spend-failure-{unique_marker()}"
     model_id = client.proxy.create_model(
         model,
-        LiteLLMParamsBody(model="openai/gpt-5.5", api_key="sk-invalid-e2e-failure-row"),
+        LiteLLMParamsBody(model=OPENAI_BACKEND, api_key="sk-invalid-e2e-failure-row"),
     )
     resources.defer(lambda: client.proxy.delete_model(model_id))
 
@@ -542,6 +724,14 @@ def test_failure_call_writes_failure_status_row(
 
 
 @pytest.mark.covers("quota_management.spend_tracking.failure.writes_normalized_error")
+@meta(
+    Subject(
+        domain=Domain.SPEND_BUDGETS,
+        providers=(Provider.ANTHROPIC, Provider.OPENAI),
+        models=(OPENAI_BACKEND, ANTHROPIC_BACKEND),
+        mode=Mode.NONSTREAM,
+    )
+)
 def test_failure_rows_share_normalized_error_across_provider_wording(
     client: SpendClient, resources: ResourceManager, scoped_key: str
 ) -> None:
@@ -550,8 +740,8 @@ def test_failure_rows_share_normalized_error_across_provider_wording(
     carries the same stable normalized_error cluster key."""
     marker = unique_marker()
     deployments: Final = (
-        (f"e2e-norm-openai-{marker}", "openai/gpt-5.5"),
-        (f"e2e-norm-anthropic-{marker}", "anthropic/claude-haiku-4-5"),
+        (f"e2e-norm-openai-{marker}", OPENAI_BACKEND),
+        (f"e2e-norm-anthropic-{marker}", ANTHROPIC_BACKEND),
     )
     for name, provider_model in deployments:
         model_id = client.proxy.create_model(
@@ -583,6 +773,14 @@ def test_failure_rows_share_normalized_error_across_provider_wording(
 
 
 @pytest.mark.covers("quota_management.spend_tracking.failure.attributes_provider")
+@meta(
+    Subject(
+        domain=Domain.SPEND_BUDGETS,
+        providers=(Provider.OPENAI,),
+        models=(OPENAI_BACKEND,),
+        mode=Mode.NONSTREAM,
+    )
+)
 def test_pre_call_rejection_row_attributes_provider_and_model_id(
     client: SpendClient, resources: ResourceManager
 ) -> None:
@@ -593,7 +791,7 @@ def test_pre_call_rejection_row_attributes_provider_and_model_id(
     can count it."""
     model = f"e2e-spend-precall-{unique_marker()}"
     model_id = client.proxy.create_model(
-        model, LiteLLMParamsBody(model="openai/gpt-5.5", api_key="os.environ/OPENAI_API_KEY")
+        model, LiteLLMParamsBody(model=OPENAI_BACKEND, api_key="os.environ/OPENAI_API_KEY")
     )
     resources.defer(lambda: client.proxy.delete_model(model_id))
     key = client.proxy.generate_key(KeyGenerateBody(models=[model], rpm_limit=1))
@@ -624,16 +822,33 @@ def test_pre_call_rejection_row_attributes_provider_and_model_id(
 
 
 @pytest.mark.covers("quota_management.spend_tracking.spend_calculate.returns_cost")
+@meta(
+    Subject(
+        domain=Domain.SPEND_BUDGETS,
+        route=Route.SPEND_REPORTING,
+        providers=(Provider.GEMINI,),
+        models=(GEMINI_MODEL,),
+    )
+)
 def test_spend_calculate_returns_nonzero_cost(client: SpendClient) -> None:
     cost = client.calculate_spend(
-        "gemini-2.5-flash", "estimate the cost of this request"
+        GEMINI_MODEL, "estimate the cost of this request"
     )
     assert cost > 0, (
-        "/spend/calculate returned 0 for gemini-2.5-flash; "
+        "/spend/calculate returned 0 for gemini-3.8-flash; "
         "cost map may be missing this model"
     )
 
 
+@meta(
+    Subject(
+        domain=Domain.SPEND_BUDGETS,
+        route=Route.SPEND_REPORTING,
+        providers=(Provider.GEMINI,),
+        models=(GEMINI_MODEL,),
+        mode=Mode.NONSTREAM,
+    )
+)
 def test_spend_logs_endpoint_returns_spend(
     client: SpendClient, scoped_key: str
 ) -> None:
@@ -644,7 +859,7 @@ def test_spend_logs_endpoint_returns_spend(
     call's nonzero spend must surface before the deadline."""
     unwrap(
         client.chat(
-            scoped_key, "gemini-2.5-flash", f"spend logs {unique_marker()}", max_tokens=16
+            scoped_key, GEMINI_MODEL, f"spend logs {unique_marker()}", max_tokens=16
         )
     )
 

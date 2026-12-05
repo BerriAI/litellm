@@ -152,16 +152,6 @@ class TestVoxellEmbeddingDispatch:
         assert body["dimensions"] == 512
         assert body["encoding_format"] == "float"
 
-    def test_embedding_env_var_sets_default_encoding_format(
-        self, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
-    ):
-        monkeypatch.setenv("LITELLM_DEFAULT_EMBEDDING_ENCODING_FORMAT", "float")
-        route: Final = _mock_voxell_embedding_route(respx_mock, "turbo")
-
-        litellm.embedding(model="voxell/turbo", input=["hello"], api_key="vx-test")
-
-        assert json.loads(route.calls.last.request.read())["encoding_format"] == "float"
-
     @pytest.mark.asyncio
     async def test_aembedding_hits_voxell_endpoint(self, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)

@@ -6,7 +6,7 @@ that would catch a regression.
 
 Companion: live suite `test_spend_tracking_e2e.py` + route breadth
 `test_spend_routes.py` (this directory). Offline regression suite:
-`tests/test_litellm/proxy/spend_tracking/`. Reference PR: BerriAI/litellm#29956.
+`tests/unit/proxy/spend_tracking/`. Reference PR: BerriAI/litellm#29956.
 
 Levels: `unit` mocked; `integration` real DB/cost-map; `live` real provider +
 proxy + SpendLogs rows. Status: `covered` / `partial` / `gap`.
@@ -32,8 +32,19 @@ proxy + SpendLogs rows. Status: `covered` / `partial` / `gap`.
 | Chat (non-stream) | `test_cost_calculator.py`, `local_testing/test_completion_cost.py` | covered | yes (`test_chat_completion_writes_nonzero_spend_row`) |
 | Chat (streaming) | `test_streaming_interrupt_spend_tracking.py` | partial | yes (`test_streaming_chat_completion_tracks_spend`) |
 | Embedding | `test_cost_calculator.py` (#29956) | partial | yes (`test_embedding_writes_nonzero_spend_row`) |
-| Pass-through (gemini/anthropic) | `pass_through_tests/*.test.js` + `llm_translation/` suite | covered | yes (llm_translation suite) |
+| Pass-through (Gemini/Vertex) | `tests/integration/observability/test_passthrough_upstream_error_visibility.py`, `tests/unit/proxy/pass_through_endpoints/test_pass_through_endpoints.py`, and `tests/e2e/llm_translation/` | covered | yes (integration and e2e suites) |
 | Image / audio / rerank / responses / realtime | per-provider unit cost tests | partial/gap | gap |
+
+## Exact basic chat price per provider route
+
+Each default-price test reuses its translation test's call and checks the bill against the rows every billing replica held in memory before and after it, skipping when that price cannot be observed. 8 provider calls, 3 more than before.
+
+| Route | Default price | Custom price (`test_custom_pricing_e2e.py`) |
+|-------|---------------|---------------------------------------------|
+| Gemini | `test_chat_completion_bills_at_loaded_default_price`, row `gemini/gemini-3.8-flash` | `test_custom_pricing_is_billed_at_configured_rate[gemini]` |
+| Vertex, global | `TestVertexChatCompletions::test_vertex_chat_bills_at_loaded_default_price`, row `vertex_ai/gemini-3.8-flash` | `[vertex_ai]` (new call) |
+| Bedrock Converse | `TestBedrockConverseChatCompletions::test_bedrock_converse_chat_bills_at_loaded_default_price`, row `us.anthropic.claude-haiku-4-5-20251001-v1:0` | `[bedrock]` (new call) |
+| Azure OpenAI | `TestAzureOpenAIChatCompletions::test_azure_openai_chat_bills_at_loaded_default_price`, row `azure/gpt-5.4-nano` or the dated snapshot the bill names | `[azure]` (new call) |
 
 ## Entity spend aggregation
 
@@ -43,14 +54,14 @@ proxy + SpendLogs rows. Status: `covered` / `partial` / `gap`.
 | Tag | `test_update_daily_tag_spend.py` | partial | yes (`test_tag_spend_matches_sum_of_tagged_logs`) |
 | End-user | `test_proxy_update_spend.py` | covered | yes |
 | Spend == sum(logs) consistency | none | gap | yes (key + tag aggregate == sum of rows) |
-| Concurrent increments (one key, parallel writers) | `tests/spend_tracking_tests/test_spend_accuracy_tests.py` (burst) | partial | yes (`test_burst_of_concurrent_calls_loses_no_spend`) |
+| Concurrent increments (one key, parallel writers) | `tests/integration/spend/test_spend_rollup_accuracy.py`, `tests/integration/spend/test_chaos_burst_spend_once.py` (burst) | partial | yes (`test_burst_of_concurrent_calls_loses_no_spend`) |
 
 ## Spend read endpoints (verification surface)
 
 | Endpoint | Existing | Status | Live e2e |
 |----------|----------|--------|----------|
 | `/spend/logs` (request_id / api_key) | `test_spend_management_endpoints.py` | covered | yes (primary read path; `test_spend_logs_endpoint_returns_spend` asserts 200 + spend, never 5xx) |
-| `/spend/calculate` | `local_testing/test_spend_calculate_endpoint.py` | covered | yes (`test_spend_calculate_returns_nonzero_cost`) |
+| `/spend/calculate` | `unit/proxy/spend_tracking/test_spend_management_endpoints.py` | covered | yes (`test_spend_calculate_returns_nonzero_cost`) |
 | `/spend/tags` | `test_spend_management_endpoints.py` | partial | yes (tag accuracy test) |
 | `/spend/logs/v2` pagination (total/total_pages/out-of-range) | `test_spend_query_optimization.py` | covered | yes (`test_spend_logs_v2_pagination_caps_pages_and_keeps_total`; filter takes the hashed token, not the raw key) |
 | whole spend GET surface (22 routes) | unit per-handler | partial | yes (`test_spend_routes.py` probes each for 404/5xx) |

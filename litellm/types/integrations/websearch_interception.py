@@ -5,20 +5,21 @@ Type definitions for WebSearch Interception integration.
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, TypeAlias, TypedDict
 
-from pydantic import BaseModel
 from typing_extensions import ReadOnly
+
+from litellm.types.llms.base import LiteLLMBaseModel
 
 if TYPE_CHECKING:
     from litellm.llms.base_llm.search.transformation import SearchResponse
 
 
-class AnthropicSearchQuery(BaseModel):
+class AnthropicSearchQuery(LiteLLMBaseModel):
     """``input`` of an Anthropic ``server_tool_use`` block for a web search."""
 
     query: str
 
 
-class AnthropicServerToolUseBlock(BaseModel):
+class AnthropicServerToolUseBlock(LiteLLMBaseModel):
     """
     The ``server_tool_use`` block that must accompany a ``web_search_tool_result``.
 
@@ -85,7 +86,7 @@ class WebSearchInterceptionConfig(TypedDict, total=False):
     """
 
     enabled_providers: list[str]
-    """List of LLM provider names to enable interception for (e.g., ['bedrock', 'vertex_ai'])"""
+    """LLM provider names to enable interception for (e.g., ['bedrock', 'vertex_ai']). '*' enables every provider, and empty enables Bedrock only"""
 
     search_tool_name: str | None
     """Name of search tool configured in router's search_tools. If None, uses first available."""

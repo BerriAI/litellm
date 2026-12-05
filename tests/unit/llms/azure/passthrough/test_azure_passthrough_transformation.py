@@ -1,5 +1,6 @@
 import json
 from datetime import datetime
+from typing import Final
 from unittest.mock import MagicMock
 
 import httpx
@@ -8,10 +9,12 @@ import pytest
 import litellm
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.token_counter import high_detail_image_token_upper_bound
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.azure.passthrough.transformation import (
     AzurePassthroughConfig,
     azure_router_model_in_endpoint,
     foreign_azure_deployment,
+    is_azure_body_model_inference_endpoint,
 )
 from litellm.types.llms.openai import ResponseCompletedEvent, ResponsesAPIResponse
 from litellm.types.utils import EmbeddingResponse, ModelResponse
@@ -157,7 +160,7 @@ def test_azure_passthrough_embeddings_relay_is_costed_per_input_token():
     assert isinstance(result, EmbeddingResponse)
     assert logging_obj.call_type == "aembedding"
     assert per_token > 0
-    assert logging_obj._response_cost_calculator(result=result) == pytest.approx(1000 * per_token)
+    assert logging_obj.response_cost_calculator(result=result) == pytest.approx(1000 * per_token)
 
 
 def test_azure_passthrough_responses_relay_is_costed_per_token():
@@ -166,7 +169,7 @@ def test_azure_passthrough_responses_relay_is_costed_per_token():
 
     assert isinstance(result, ResponsesAPIResponse)
     assert logging_obj.call_type == "aresponses"
-    assert logging_obj._response_cost_calculator(result=result) == pytest.approx(
+    assert logging_obj.response_cost_calculator(result=result) == pytest.approx(
         1000 * info["input_cost_per_token"] + 100 * info["output_cost_per_token"]
     )
 
@@ -229,10 +232,11 @@ def test_azure_passthrough_streaming_chat_chunks_build_the_complete_response():
     assert response.usage.completion_tokens == 8
 
 
-def test_azure_passthrough_streaming_chunks_without_usage_count_prompt_tokens_from_the_relayed_request():
+@pytest.mark.parametrize("stray_fields", [{}, {"prompt": 5}])
+def test_azure_passthrough_streaming_chunks_without_usage_count_prompt_tokens_from_the_relayed_request(stray_fields):
     messages = [{"role": "user", "content": "Say hi in three words"}]
     logging_obj = MagicMock()
-    logging_obj.model_call_details = {"request_data": {"messages": messages, "stream": True}}
+    logging_obj.model_call_details = {"request_data": {"messages": messages, "stream": True, **stray_fields}}
 
     response = AzurePassthroughConfig().handle_logging_collected_chunks(
         all_chunks=[chunk for chunk in _azure_chat_completion_chunks() if '"usage"' not in chunk],
@@ -320,7 +324,7 @@ def test_azure_passthrough_streaming_responses_chunks_are_costed_per_token():
     assert isinstance(response, ResponseCompletedEvent)
     assert response.response.usage.input_tokens == 1000
     assert logging_obj.call_type == "aresponses"
-    assert logging_obj._response_cost_calculator(result=response.response) == pytest.approx(
+    assert logging_obj.response_cost_calculator(result=response.response) == pytest.approx(
         1000 * info["input_cost_per_token"] + 100 * info["output_cost_per_token"]
     )
 
@@ -350,6 +354,40 @@ def _complete_url(request_query_params: dict, litellm_params: dict) -> httpx.URL
         litellm_params=litellm_params,
     )
     return url
+
+
+@pytest.mark.asyncio
+async def test_azure_passthrough_router_names_an_unprefixed_deployment_in_the_upstream_path() -> None:
+    requests: Final[list[httpx.Request]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"choices": []}, request=request)
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "team-gpt",
+                "litellm_params": {
+                    "model": "my-gpt-deployment",
+                    "custom_llm_provider": "azure",
+                    "api_base": "https://example-resource.openai.azure.com",
+                    "api_key": "azure-key",
+                    "api_version": "2024-10-21",
+                },
+            }
+        ]
+    )
+    response: Final = await router.allm_passthrough_route(
+        model="team-gpt",
+        method="POST",
+        endpoint="/openai/deployments/team-gpt/chat/completions",
+        data={"messages": [{"role": "user", "content": "Hey"}]},
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(respond)),
+    )
+
+    assert response.status_code == 200
+    assert requests[0].url.path == "/openai/deployments/my-gpt-deployment/chat/completions"
 
 
 def test_azure_passthrough_url_forwards_the_callers_api_version():
@@ -487,3 +525,24 @@ def test_foreign_azure_deployment_skips_the_router_when_the_segment_is_the_group
 )
 def test_azure_router_model_in_endpoint_picks_the_first_router_model_segment(endpoint, expected):
     assert azure_router_model_in_endpoint(endpoint, frozenset({"gpt", "other-group"})) == expected
+
+
+@pytest.mark.parametrize(
+    "endpoint, expected",
+    [
+        ("openai/v1/responses", True),
+        ("openai/responses", True),
+        ("/openai/v1/chat/completions/", True),
+        ("openai/v1/embeddings", True),
+        ("models/chat/completions", True),
+        ("openai/v1/audio/speech", True),
+        ("openai/deployments/gpt-5.4/chat/completions", False),
+        ("openai/deployments/gpt-5.4/responses", False),
+        ("openai/v1/fine_tuning/jobs", False),
+        ("openai/v1/assistants", False),
+        ("openai/v1/responses/resp_123", False),
+        ("openai/v1/batches", False),
+    ],
+)
+def test_is_azure_body_model_inference_endpoint_admits_only_deployment_less_inference_paths(endpoint, expected):
+    assert is_azure_body_model_inference_endpoint(endpoint) is expected

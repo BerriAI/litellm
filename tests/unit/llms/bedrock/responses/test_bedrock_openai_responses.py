@@ -7,19 +7,33 @@ falls back to the Chat Completions bridge and rides Converse.
 import json
 import logging
 from importlib.resources import files
+from typing import Final
 from unittest.mock import patch
 
+import httpx
 import pytest
+from botocore.auth import SigV4Auth
+from botocore.awsrequest import AWSRequest
+from botocore.credentials import Credentials
 
 import litellm
 from litellm.llms.bedrock.common_utils import bedrock_supports_openai_responses
-from litellm.llms.bedrock.responses.transformation import BedrockOpenAIResponsesConfig
+from litellm.llms.bedrock.responses.transformation import (
+    BedrockOpenAIResponsesConfig,
+    _without_disabled_reasoning_effort,
+)
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.responses.file_search.emulated_handler import should_use_emulated_file_search
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
 from litellm.utils import ProviderConfigManager
 
 MODEL = "global.openai.gpt-5.6-sol"
+API_BASES_BEHIND_A_RUNTIME_ENDPOINT: Final = (
+    None,
+    "https://signing-host.example.com",
+    "https://signing-host.example.com/openai/v1/chat/completions",
+)
 
 
 def _cfg():
@@ -27,6 +41,10 @@ def _cfg():
 
 
 class TestCompleteURL:
+    @pytest.fixture(autouse=True)
+    def no_env_runtime_endpoint(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+
     def test_default_host_and_path(self):
         url = _cfg().get_complete_url(None, {"aws_region_name": "us-east-1"})
         assert url == "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1/responses"
@@ -45,17 +63,40 @@ class TestCompleteURL:
             "https://proxy.example.com/v1",
             "https://proxy.example.com/v1/responses",
             "https://proxy.example.com/responses",
+            "https://proxy.example.com/openai/v1/chat/completions",
+            "https://proxy.example.com/v1/chat/completions",
+            "https://proxy.example.com/chat/completions/",
         ],
     )
     def test_custom_host_is_preserved_and_path_never_doubles(self, api_base):
         url = _cfg().get_complete_url(api_base, {"aws_region_name": "us-east-1"})
         assert url == "https://proxy.example.com/openai/v1/responses"
 
-    def test_runtime_endpoint_param_is_honoured(self):
-        url = _cfg().get_complete_url(
-            None, {"aws_region_name": "us-east-1", "aws_bedrock_runtime_endpoint": "https://vpce.example.com"}
+    @pytest.mark.parametrize("api_base", API_BASES_BEHIND_A_RUNTIME_ENDPOINT)
+    def test_runtime_endpoint_param_wins_over_api_base_like_converse(self, api_base: str | None) -> None:
+        url: Final = _cfg().get_complete_url(
+            api_base, {"aws_region_name": "us-east-1", "aws_bedrock_runtime_endpoint": "https://vpce.example.com"}
         )
         assert url == "https://vpce.example.com/openai/v1/responses"
+
+    def test_env_runtime_endpoint_is_used_without_api_base(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("AWS_BEDROCK_RUNTIME_ENDPOINT", "https://env-egress.example.com/")
+        url: Final = _cfg().get_complete_url(None, {"aws_region_name": "us-east-1"})
+        assert url == "https://env-egress.example.com/openai/v1/responses"
+
+    @pytest.mark.parametrize(
+        "api_base", ["https://signing-host.example.com", "https://signing-host.example.com/openai/v1/chat/completions"]
+    )
+    def test_api_base_wins_over_env_runtime_endpoint(self, monkeypatch: pytest.MonkeyPatch, api_base: str) -> None:
+        monkeypatch.setenv("AWS_BEDROCK_RUNTIME_ENDPOINT", "https://env-egress.example.com/")
+        url: Final = _cfg().get_complete_url(api_base, {"aws_region_name": "us-east-1"})
+        assert url == "https://signing-host.example.com/openai/v1/responses"
+
+    def test_empty_runtime_endpoint_counts_as_unset(self) -> None:
+        url: Final = _cfg().get_complete_url(
+            "https://signing-host.example.com", {"aws_region_name": "us-east-1", "aws_bedrock_runtime_endpoint": ""}
+        )
+        assert url == "https://signing-host.example.com/openai/v1/responses"
 
 
 class TestAuth:
@@ -161,6 +202,27 @@ class TestForModelGate:
             litellm, "model_cost", {}
         ):
             assert BedrockOpenAIResponsesConfig.for_model(None) is None
+
+    def test_chat_completions_route_keeps_the_native_responses_surface(self):
+        with patch.object(  # test-quality-ok: the gate reads the global cost map by design; no injection point exists
+            litellm, "model_cost", {MODEL: {"supported_endpoints": ["/v1/responses"]}}
+        ):
+            cfg = BedrockOpenAIResponsesConfig.for_model(f"chat_completions/{MODEL}")
+        assert isinstance(cfg, BedrockOpenAIResponsesConfig)
+        body = cfg.transform_responses_api_request(
+            model=f"chat_completions/{MODEL}",
+            input="hi",
+            response_api_optional_request_params={},
+            litellm_params=GenericLiteLLMParams(),
+            headers={},
+        )
+        assert body["model"] == MODEL
+
+    def test_converse_route_keeps_the_chat_completions_bridge(self):
+        with patch.object(  # test-quality-ok: the gate reads the global cost map by design; no injection point exists
+            litellm, "model_cost", {MODEL: {"supported_endpoints": ["/v1/responses"]}}
+        ):
+            assert BedrockOpenAIResponsesConfig.for_model(f"converse/{MODEL}") is None
 
 
 class TestProviderResolution:
@@ -271,6 +333,28 @@ class TestCodexHistoryNormalization:
             "user",
         ]
 
+    def test_agent_message_with_encrypted_content_reaches_the_endpoint_intact(self):
+        """Only the endpoint can decrypt the block for the recipient model; as assistant text it is gibberish."""
+        agent_message = {
+            "type": "agent_message",
+            "author": "/root/reviewer",
+            "recipient": "/root",
+            "content": [
+                {"type": "input_text", "text": "Worker message:\n"},
+                {"type": "encrypted_content", "encrypted_content": "gAAAAABpZ3ciphertext=="},
+            ],
+        }
+        cfg = BedrockOpenAIResponsesConfig.for_model(MODEL)
+        assert cfg is not None
+        body = cfg.transform_responses_api_request(
+            model=MODEL,
+            input=[json.loads(json.dumps(agent_message)), {"role": "user", "content": "carry on"}],
+            response_api_optional_request_params={},
+            litellm_params=GenericLiteLLMParams(),
+            headers={},
+        )
+        assert body["input"] == [agent_message, {"role": "user", "content": "carry on"}]
+
     def test_a_first_turn_request_is_untouched(self):
         """The rejected types are history items, so turn one exercises none of this."""
         original = [{"role": "user", "content": "first turn"}]
@@ -305,6 +389,60 @@ class TestBackgroundDrop:
             )
         assert params == {"max_output_tokens": 64}
         assert not [r for r in caplog.records if "dropping unsupported parameter" in r.getMessage()]
+
+
+class TestDisabledReasoningEffort:
+    @pytest.mark.parametrize("model", ["us.openai.gpt-5.6-luna", MODEL])
+    def test_effort_level_disabled_in_model_map_is_rejected(self, model, local_model_cost_map):
+        with pytest.raises(litellm.UnsupportedParamsError, match="minimal"):
+            _cfg().map_openai_params(
+                response_api_optional_params={"reasoning": {"effort": "minimal"}}, model=model, drop_params=False
+            )
+
+    @pytest.mark.parametrize("model", ["us.openai.gpt-5.6-luna", MODEL])
+    def test_effort_level_disabled_in_model_map_is_dropped_with_a_warning(
+        self, model: str, local_model_cost_map: None, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+            params: Final = _cfg().map_openai_params(
+                response_api_optional_params={
+                    "reasoning": {"effort": "minimal", "summary": "auto"},
+                    "max_output_tokens": 64,
+                },
+                model=model,
+                drop_params=True,
+            )
+        assert params == {"reasoning": {"summary": "auto"}, "max_output_tokens": 64}
+        dropped: Final = [
+            r.getMessage() for r in caplog.records if "Dropping reasoning.effort='minimal'" in r.getMessage()
+        ]
+        assert len(dropped) == 1 and model in dropped[0]
+        assert "model_info" not in dropped[0]
+
+    def test_bedrock_disabled_effort_drop_warns_on_its_own(
+        self, local_model_cost_map: None, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+            params: Final = _without_disabled_reasoning_effort(
+                {"reasoning": {"effort": "minimal"}, "max_output_tokens": 64}, MODEL, True
+            )
+        assert params == {"max_output_tokens": 64}
+        dropped: Final = [
+            r.getMessage() for r in caplog.records if "Dropping reasoning.effort='minimal'" in r.getMessage()
+        ]
+        assert len(dropped) == 1 and MODEL in dropped[0]
+
+    def test_effort_only_reasoning_is_removed_when_dropped(self, local_model_cost_map):
+        params = _cfg().map_openai_params(
+            response_api_optional_params={"reasoning": {"effort": "minimal"}}, model=MODEL, drop_params=True
+        )
+        assert params == {}
+
+    def test_supported_effort_level_is_forwarded(self, local_model_cost_map):
+        params = _cfg().map_openai_params(
+            response_api_optional_params={"reasoning": {"effort": "low"}}, model=MODEL, drop_params=False
+        )
+        assert params == {"reasoning": {"effort": "low"}}
 
 
 def _never_fetch(url: str) -> str:
@@ -490,3 +628,119 @@ class TestRemoteImageInlining:
         )
         assert [i.get("type") or i.get("role") for i in body["input"]] == ["message", "user"]
         assert body["input"][1]["content"] == [{"type": "input_image", "image_url": self._INLINED}]
+
+
+_STORED_RESPONSE_ID: Final = "resp_stored"
+_STORED_RESPONSE_URL: Final = (
+    f"https://bedrock-runtime.eu-west-3.amazonaws.com/openai/v1/responses/{_STORED_RESPONSE_ID}"
+)
+_STORED_RESPONSE_CREDENTIALS: Final = Credentials("stored-response-access-id", "stored-response-signing-value")
+_STORED_RESPONSE_OPERATIONS: Final = (
+    ("get_responses", "GET", _STORED_RESPONSE_URL, b""),
+    ("delete_responses", "DELETE", _STORED_RESPONSE_URL, b""),
+    ("cancel_responses", "POST", f"{_STORED_RESPONSE_URL}/cancel", b"{}"),
+)
+
+
+def _stored_response_reply(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={"id": _STORED_RESPONSE_ID, "object": "response", "created_at": 1, "deleted": True, "output": []},
+        request=request,
+    )
+
+
+def _sigv4_signature_of(request: httpx.Request) -> str:
+    authorization: Final = request.headers["authorization"]
+    signed_header_names: Final = authorization.split("SignedHeaders=")[1].split(",")[0].split(";")
+    replayed: Final = AWSRequest(
+        method=request.method,
+        url=str(request.url),
+        data=request.content,
+        headers={name: request.headers[name] for name in signed_header_names},
+    )
+    replayed.context["timestamp"] = request.headers["x-amz-date"]
+    signer: Final = SigV4Auth(_STORED_RESPONSE_CREDENTIALS, "bedrock", "eu-west-3")
+    return signer.signature(signer.string_to_sign(replayed, signer.canonical_request(replayed)), replayed)
+
+
+class TestStoredResponseLifecycle:
+    @pytest.fixture(autouse=True)
+    def no_ambient_bedrock_auth(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
+        monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+
+    @staticmethod
+    async def _dispatched_request(
+        operation: str, is_async: bool, api_key: str | None, **operation_kwargs: object
+    ) -> httpx.Request:
+        seen: Final[list[httpx.Request]] = []
+
+        def reply(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            return _stored_response_reply(request)
+
+        transport: Final = httpx.MockTransport(reply)
+        call_kwargs: Final = {
+            "response_id": _STORED_RESPONSE_ID,
+            "custom_llm_provider": "bedrock",
+            "aws_region_name": "eu-west-3",
+            "aws_access_key_id": _STORED_RESPONSE_CREDENTIALS.access_key,
+            "aws_secret_access_key": _STORED_RESPONSE_CREDENTIALS.secret_key,
+            "api_key": api_key,
+            **operation_kwargs,
+        }
+        if is_async:
+            await getattr(litellm, f"a{operation}")(
+                client=AsyncHTTPHandler(client=httpx.AsyncClient(transport=transport)), **call_kwargs
+            )
+        else:
+            getattr(litellm, operation)(client=HTTPHandler(client=httpx.Client(transport=transport)), **call_kwargs)
+        (request,) = seen
+        return request
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("is_async", [False, True])
+    @pytest.mark.parametrize(("operation", "method", "url", "body"), _STORED_RESPONSE_OPERATIONS)
+    async def test_sigv4_request_reaches_bedrock_runtime_with_a_valid_signature(
+        self, operation: str, method: str, url: str, body: bytes, is_async: bool
+    ):
+        request: Final = await self._dispatched_request(operation, is_async, api_key=None)
+
+        assert (request.method, str(request.url), request.content) == (method, url, body)
+        assert request.headers["authorization"].endswith(f"Signature={_sigv4_signature_of(request)}")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("is_async", [False, True])
+    @pytest.mark.parametrize(("operation", "method", "url", "body"), _STORED_RESPONSE_OPERATIONS)
+    async def test_bearer_request_reaches_bedrock_runtime_unsigned(
+        self, operation: str, method: str, url: str, body: bytes, is_async: bool
+    ):
+        api_key: Final = "bedrock-api-key-for-stored-responses"
+
+        request: Final = await self._dispatched_request(operation, is_async, api_key=api_key)
+
+        assert (request.method, str(request.url), request.content) == (method, url, body)
+        assert request.headers["authorization"] == " ".join(("Bearer", api_key))
+        assert "x-amz-date" not in request.headers
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("is_async", [False, True])
+    async def test_sigv4_signature_covers_the_retrieval_query_string(self, is_async: bool):
+        request: Final = await self._dispatched_request(
+            "get_responses", is_async, api_key=None, extra_query={"include": "reasoning.encrypted_content"}
+        )
+
+        assert str(request.url) == f"{_STORED_RESPONSE_URL}?include=reasoning.encrypted_content"
+        assert request.headers["authorization"].endswith(f"Signature={_sigv4_signature_of(request)}")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("model", ["us.openai.gpt-5.4", "bedrock/us.openai.gpt-5.4"])
+    @pytest.mark.parametrize(("operation", "method", "url", "body"), _STORED_RESPONSE_OPERATIONS)
+    async def test_request_for_a_routed_deployment_model_reaches_bedrock_runtime(
+        self, operation: str, method: str, url: str, body: bytes, model: str
+    ):
+        request: Final = await self._dispatched_request(operation, is_async=False, api_key=None, model=model)
+
+        assert (request.method, str(request.url), request.content) == (method, url, body)
+        assert request.headers["authorization"].endswith(f"Signature={_sigv4_signature_of(request)}")

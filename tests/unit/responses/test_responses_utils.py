@@ -1,15 +1,21 @@
-from importlib import import_module
 import base64
+import json
+from importlib import import_module
+from typing import Final
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
-
+import respx
 
 import litellm
+from litellm.cost.shared.utils import generic_cost_per_token
+from litellm.litellm_core_utils.model_cost_table import publish
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
-from litellm.responses.utils import ResponseAPILoggingUtils, ResponsesAPIRequestUtils
-from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIOptionalRequestParams
-from litellm.types.utils import Usage
+from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
+from litellm.responses.utils import ResponseAPILoggingUtils, ResponsesAPIRequestUtils, held_by_a_provider
+from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIOptionalRequestParams, ResponsesAPIResponse
+from litellm.types.utils import ModelInfo, Usage
 
 
 class TestResponsesAPIRequestUtils:
@@ -41,6 +47,30 @@ class TestResponsesAPIRequestUtils:
         assert result["max_output_tokens"] == 100
         assert "prompt" in result
         assert result["prompt"] == {"id": "pmpt_123"}
+
+    def test_get_optional_params_responses_api_forwards_a_param_a_tuple_allowlist_names(self):
+        result: Final = ResponsesAPIRequestUtils.get_optional_params_responses_api(
+            model="gpt-4o",
+            responses_api_provider_config=OpenAIResponsesAPIConfig(),
+            response_api_optional_params=ResponsesAPIOptionalRequestParams(
+                {"temperature": 0.7, "custom_flag": "on"}  # pyright: ignore[reportCallIssue]  # an unsupported key is the input under test
+            ),
+            allowed_openai_params=("custom_flag",),
+        )
+
+        assert result == {"temperature": 0.7, "custom_flag": "on"}
+
+    def test_get_optional_params_responses_api_reads_a_bare_string_allowlist_as_one_param_name(self):
+        result: Final = ResponsesAPIRequestUtils.get_optional_params_responses_api(
+            model="gpt-4o",
+            responses_api_provider_config=OpenAIResponsesAPIConfig(),
+            response_api_optional_params=ResponsesAPIOptionalRequestParams(
+                {"temperature": 0.7, "custom_flag": "on"}  # pyright: ignore[reportCallIssue]  # an unsupported key is the input under test
+            ),
+            allowed_openai_params="custom_flag",
+        )
+
+        assert result == {"temperature": 0.7, "custom_flag": "on"}
 
     def test_get_optional_params_responses_api_unsupported_param(self):
         """Test that unsupported parameters raise an error"""
@@ -118,6 +148,28 @@ class TestResponsesAPIRequestUtils:
         assert result["temperature"] == 0.7
         assert result["max_output_tokens"] == 100
         assert result["prompt"] == {"id": "pmpt_456"}
+
+    def test_background_options_reach_the_openai_responses_request(self):
+        """`background_options` picks the completion window of a background response
+        (https://github.com/openai/openai-python/commit/720bcb501dff, fetched 2026-11-22)."""
+        sent: Final[dict[str, object]] = {
+            "background": True,
+            "background_options": {"completion_window": "2h", "continuation_id": "cont_123"},
+            "invalid_param": "value",
+        }
+
+        result: Final[dict[str, object]] = ResponsesAPIRequestUtils.get_optional_params_responses_api(
+            model="gpt-5",
+            responses_api_provider_config=OpenAIResponsesAPIConfig(),
+            response_api_optional_params=ResponsesAPIRequestUtils.get_requested_response_api_optional_param(
+                dict(sent)
+            ),
+        )
+
+        assert result == {
+            "background": True,
+            "background_options": {"completion_window": "2h", "continuation_id": "cont_123"},
+        }
 
     def test_get_requested_response_api_optional_param_drops_nested_path(self):
         """Nested additional_drop_params paths like reasoning.summary must be honored"""
@@ -205,13 +257,13 @@ class TestResponsesAPIRequestUtils:
         """Ensure _update_responses_api_response_id_with_model_id works with dict input"""
         responses_api_response = {"id": "resp_abc123"}
         litellm_metadata = {"model_info": {"id": "gpt-4o"}}
-        updated = ResponsesAPIRequestUtils._update_responses_api_response_id_with_model_id(
+        updated = ResponsesAPIRequestUtils.update_responses_api_response_id_with_model_id(
             responses_api_response=responses_api_response,
             custom_llm_provider="openai",
             litellm_metadata=litellm_metadata,
         )
         assert updated["id"] != "resp_abc123"
-        decoded = ResponsesAPIRequestUtils._decode_responses_api_response_id(updated["id"])
+        decoded = ResponsesAPIRequestUtils.decode_responses_api_response_id(updated["id"])
         assert decoded.get("response_id") == "resp_abc123"
         assert decoded.get("model_id") == "gpt-4o"
         assert decoded.get("custom_llm_provider") == "openai"
@@ -220,12 +272,12 @@ class TestResponsesAPIRequestUtils:
         raw = "resp_" + "a" * 48
         litellm_metadata = {"model_info": {"id": "model-123"}}
 
-        once = ResponsesAPIRequestUtils._update_responses_api_response_id_with_model_id(
+        once = ResponsesAPIRequestUtils.update_responses_api_response_id_with_model_id(
             {"id": raw},
             custom_llm_provider="openai",
             litellm_metadata=litellm_metadata,
         )
-        twice = ResponsesAPIRequestUtils._update_responses_api_response_id_with_model_id(
+        twice = ResponsesAPIRequestUtils.update_responses_api_response_id_with_model_id(
             {"id": once["id"]},
             custom_llm_provider="openai",
             litellm_metadata=litellm_metadata,
@@ -233,17 +285,17 @@ class TestResponsesAPIRequestUtils:
 
         assert twice == once
         assert ResponsesAPIRequestUtils.decode_previous_response_id_to_original_previous_response_id(twice["id"]) == raw
-        assert ResponsesAPIRequestUtils._decode_responses_api_response_id(once["id"]).get("response_id") == raw
+        assert ResponsesAPIRequestUtils.decode_responses_api_response_id(once["id"]).get("response_id") == raw
 
     def test_build_decode_container_id_omits_none_model_id(self):
         """model_id=None must not round-trip as the truthy string 'None'."""
-        encoded = ResponsesAPIRequestUtils._build_container_id(
+        encoded = ResponsesAPIRequestUtils.build_container_id(
             custom_llm_provider="azure",
             model_id=None,
             container_id="cntr_upstream_abc",
         )
         assert "None" not in base64.b64decode(encoded.replace("cntr_", "").encode("utf-8")).decode("utf-8")
-        decoded = ResponsesAPIRequestUtils._decode_container_id(encoded)
+        decoded = ResponsesAPIRequestUtils.decode_container_id(encoded)
         assert decoded.get("custom_llm_provider") == "azure"
         assert decoded.get("model_id") is None
         assert decoded.get("response_id") == "cntr_upstream_abc"
@@ -252,7 +304,7 @@ class TestResponsesAPIRequestUtils:
         """IDs encoded before the None fix should decode without a bogus model_id."""
         legacy_inner = "litellm:custom_llm_provider:azure;model_id:None;container_id:cntr_x"
         legacy_id = "cntr_" + base64.b64encode(legacy_inner.encode("utf-8")).decode("utf-8")
-        decoded = ResponsesAPIRequestUtils._decode_container_id(legacy_id)
+        decoded = ResponsesAPIRequestUtils.decode_container_id(legacy_id)
         assert decoded.get("model_id") is None
         assert decoded.get("custom_llm_provider") == "azure"
         assert decoded.get("response_id") == "cntr_x"
@@ -265,7 +317,7 @@ class TestResponseAPILoggingUtils:
         usage = {"input_tokens": 10, "output_tokens": 20}
 
         # Execute
-        result = ResponseAPILoggingUtils._is_response_api_usage(usage)
+        result = ResponseAPILoggingUtils.is_response_api_usage(usage)
 
         # Assert
         assert result is True
@@ -276,7 +328,7 @@ class TestResponseAPILoggingUtils:
         usage = {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30}
 
         # Execute
-        result = ResponseAPILoggingUtils._is_response_api_usage(usage)
+        result = ResponseAPILoggingUtils.is_response_api_usage(usage)
 
         # Assert
         assert result is False
@@ -293,7 +345,7 @@ class TestResponseAPILoggingUtils:
         }
 
         # Execute
-        result = ResponseAPILoggingUtils._transform_response_api_usage_to_chat_usage(usage)
+        result = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage)
 
         # Assert
         assert isinstance(result, Usage)
@@ -313,7 +365,7 @@ class TestResponseAPILoggingUtils:
         }
 
         # Execute
-        result = ResponseAPILoggingUtils._transform_response_api_usage_to_chat_usage(usage)
+        result = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage)
 
         # Assert
         assert result.prompt_tokens == 0
@@ -332,12 +384,28 @@ class TestResponseAPILoggingUtils:
         }
 
         # Execute
-        result = ResponseAPILoggingUtils._transform_response_api_usage_to_chat_usage(usage)
+        result = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage)
 
         # Assert
         assert result.prompt_tokens == 15
         assert result.completion_tokens == 25
         assert result.total_tokens == 40  # 15 + 25
+
+    def test_video_output_tokens_keep_their_own_detail_instead_of_counting_as_text(self) -> None:
+        """Gemini Live Avatar bills video output at its own rate, so the tokens must not fold into text."""
+        usage: Final = {
+            "input_tokens": 10,
+            "output_tokens": 30000,
+            "total_tokens": 30010,
+            "output_tokens_details": {"audio_tokens": 100, "text_tokens": 20, "video_tokens": 29880},
+        }
+
+        details: Final = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(
+            usage
+        ).completion_tokens_details
+
+        assert details is not None
+        assert (details.video_tokens, details.audio_tokens, details.text_tokens) == (29880, 100, 20)
 
     def test_transform_response_api_usage_with_image_tokens(self):
         """Test transformation handles image_tokens from image generation responses.
@@ -369,7 +437,7 @@ class TestResponseAPILoggingUtils:
         }
 
         # Execute
-        result = ResponseAPILoggingUtils._transform_response_api_usage_to_chat_usage(usage)
+        result = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage)
 
         # Assert - verify basic token counts
         assert isinstance(result, Usage)
@@ -404,12 +472,53 @@ class TestResponseAPILoggingUtils:
             },
         }
 
-        result = ResponseAPILoggingUtils._transform_response_api_usage_to_chat_usage(usage)
+        result = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage)
 
         assert result.prompt_tokens_details is not None
         assert result.prompt_tokens_details.cache_write_tokens == 10059
         assert result.prompt_tokens_details.cache_creation_tokens == 10059
         assert result.prompt_tokens_details.cached_tokens == 0
+
+    @pytest.mark.parametrize("usage_shape", ["dict", "validated_model", "unvalidated_model"])
+    def test_transform_response_api_usage_prices_12h_cache_writes(self, usage_shape: str) -> None:
+        usage_data: Final = {
+            "input_tokens": 5_000,
+            "output_tokens": 0,
+            "total_tokens": 5_000,
+            "input_tokens_details": {
+                "cache_write_tokens": 5_000,
+                "cache_write_tokens_details": {"ttl_30m_tokens": 3_000, "ttl_12h_tokens": 2_000},
+            },
+        }
+        usage_input: Final = {
+            "dict": usage_data,
+            "validated_model": ResponseAPIUsage(**usage_data),
+            "unvalidated_model": ResponseAPIUsage.model_construct(**usage_data),
+        }[usage_shape]
+        usage: Final = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage_input)
+        model_info: Final[ModelInfo] = {
+            "input_cost_per_token": 1e-6,
+            "output_cost_per_token": 2e-6,
+            "cache_creation_input_token_cost": 3e-6,
+            "cache_creation_input_token_cost_above_12hr": 5e-6,
+        }
+
+        assert usage.prompt_tokens_details is not None
+        assert usage.prompt_tokens_details.cache_write_tokens == 5_000
+        assert usage.prompt_tokens_details.cache_creation_token_details is not None
+        assert usage.prompt_tokens_details.cache_creation_token_details.ephemeral_12h_input_tokens == 2_000
+        assert usage.prompt_tokens_details.cache_creation_token_details.ephemeral_30m_input_tokens == 3_000
+        cost: Final = generic_cost_per_token(
+            model="test-12h-cache-write",
+            usage=usage,
+            custom_llm_provider="openai",
+            model_info=model_info,
+        )[0]
+
+        assert cost == pytest.approx(
+            3_000 * model_info["cache_creation_input_token_cost"]
+            + 2_000 * model_info["cache_creation_input_token_cost_above_12hr"]
+        )
 
     def test_transform_response_api_usage_mixed_details(self):
         """Test transformation handles mixed token details (cached + image + audio)."""
@@ -433,7 +542,7 @@ class TestResponseAPILoggingUtils:
         }
 
         # Execute
-        result = ResponseAPILoggingUtils._transform_response_api_usage_to_chat_usage(usage)
+        result = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage)
 
         # Assert - all token detail types should be preserved
         assert result.prompt_tokens_details is not None
@@ -465,7 +574,7 @@ class TestResponseAPILoggingUtils:
             },
         }
 
-        result = ResponseAPILoggingUtils._transform_response_api_usage_to_chat_usage(usage)
+        result = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage)
 
         assert result.prompt_tokens_details is not None
         assert result.prompt_tokens_details.text_tokens == 8
@@ -487,7 +596,7 @@ class TestResponseAPILoggingUtils:
             "output_token_details": {"text_tokens": 2, "audio_tokens": 98},
         }
 
-        result = ResponseAPILoggingUtils._transform_response_api_usage_to_chat_usage(usage)
+        result = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage)
 
         assert result.prompt_tokens_details is not None
         assert result.prompt_tokens_details.text_tokens == 10
@@ -507,7 +616,7 @@ class TestResponseAPILoggingUtils:
             "output_token_details": {"text_tokens": 70, "audio_tokens": 0, "reasoning_tokens": 52},
         }
 
-        result = ResponseAPILoggingUtils._transform_response_api_usage_to_chat_usage(usage)
+        result = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage)
 
         assert result.completion_tokens == 70
         assert result.completion_tokens_details is not None
@@ -525,7 +634,7 @@ class TestResponseAPILoggingUtils:
             "output_token_details": {"text_tokens": 39, "audio_tokens": 31, "reasoning_tokens": 23},
         }
 
-        result = ResponseAPILoggingUtils._transform_response_api_usage_to_chat_usage(usage)
+        result = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage)
 
         assert result.completion_tokens_details is not None
         assert result.completion_tokens_details.text_tokens == 16
@@ -541,7 +650,7 @@ class TestResponseAPILoggingUtils:
             "output_tokens_details": {"text_tokens": 12, "reasoning_tokens": 5},
         }
 
-        result = ResponseAPILoggingUtils._transform_response_api_usage_to_chat_usage(usage)
+        result = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage)
 
         assert result.completion_tokens_details is not None
         assert result.completion_tokens_details.text_tokens == 12
@@ -557,7 +666,7 @@ class TestResponseAPILoggingUtils:
             server_side_tool_usage_details=details,
         )
 
-        result = ResponseAPILoggingUtils._transform_response_api_usage_to_chat_usage(usage)
+        result = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage)
 
         assert isinstance(result, Usage)
         assert result.prompt_tokens == 100
@@ -577,7 +686,7 @@ class TestResponseAPILoggingUtils:
             server_side_tool_usage_details={"web_search_calls": 1},
         )
 
-        result = ResponseAPILoggingUtils._transform_response_api_usage_to_chat_usage(usage)
+        result = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage)
 
         assert result.prompt_tokens == 35
         assert result.completion_tokens == 1716
@@ -594,7 +703,7 @@ class TestResponseAPILoggingUtils:
         )
         setattr(usage, "server_side_tool_usage_details", details)
 
-        result = ResponseAPILoggingUtils._transform_response_api_usage_to_chat_usage(usage)
+        result = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage)
 
         assert result is usage
         assert getattr(result, "server_side_tool_usage_details") == details
@@ -621,7 +730,7 @@ class TestResponseAPILoggingUtils:
             "server_side_tool_usage_details": details,
         }
 
-        result = ResponseAPILoggingUtils._transform_response_api_usage_to_chat_usage(usage)
+        result = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage)
 
         assert isinstance(result, Usage)
         assert result.prompt_tokens == 50
@@ -647,7 +756,7 @@ class TestResponseAPILoggingUtils:
             },
         }
 
-        result = ResponseAPILoggingUtils._transform_response_api_usage_to_chat_usage(usage)
+        result = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage)
 
         assert result.prompt_tokens_details is not None
         assert result.prompt_tokens_details.cached_tokens == 192
@@ -668,7 +777,7 @@ class TestResponseAPILoggingUtils:
             },
         )
 
-        result = ResponseAPILoggingUtils._transform_response_api_usage_to_chat_usage(usage)
+        result = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage)
 
         assert result.prompt_tokens_details is not None
         assert result.prompt_tokens_details.cached_tokens_details is not None
@@ -719,36 +828,35 @@ class TestResponsesAPIProviderSpecificParams:
         assert "temperature" in result
 
 
-def test_responses_extra_body_forwarded_to_completion_transformation_handler():
-    """
-    Regression test: extra_body must be forwarded to response_api_handler
-    when responses_api_provider_config is None (completion transformation path).
+def test_responses_extra_body_reaches_the_chat_completions_request_of_the_bridge(respx_mock: respx.MockRouter):
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-123",
+                "object": "chat.completion",
+                "created": 1677652288,
+                "model": "gpt-4o",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "Answer"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10},
+            },
+        )
+    )
 
-    Before the fix, extra_body was a named parameter of responses() but was
-    not passed to litellm_completion_transformation_handler.response_api_handler(),
-    so it was silently dropped.
-    """
-    with (
-        patch.object(
-            import_module("litellm.responses.main").ProviderConfigManager, "get_provider_responses_api_config",
-            return_value=None,
-        ),
-        patch.object(
-            import_module("litellm.responses.main").litellm_completion_transformation_handler, "response_api_handler",
-        ) as mock_handler,
+    with patch.object(
+        import_module("litellm.responses.main").ProviderConfigManager, "get_provider_responses_api_config",
+        return_value=None,
     ):
-        mock_handler.return_value = MagicMock()
-
         litellm.responses(
             model="openai/gpt-4o",
             input="Hello",
             extra_body={"custom_key": "custom_value"},
+            api_key="fake-provider-api-key",
+            num_retries=0,
         )
 
-        mock_handler.assert_called_once()
-        call_kwargs = mock_handler.call_args
-        # extra_body can be a positional or keyword arg; check both
-        assert call_kwargs.kwargs.get("extra_body") == {"custom_key": "custom_value"}
+    assert upstream.call_count == 1
+    assert json.loads(upstream.calls[0].request.read())["custom_key"] == "custom_value"
 
 
 def test_responses_maps_reasoning_effort_from_litellm_params_to_reasoning():
@@ -890,3 +998,125 @@ class TestResponsesInputToChatMessages:
         assert ResponsesAPIRequestUtils.responses_input_to_chat_messages(
             [reasoning_item, user_message, "stray"]
         ) == [user_message]
+
+
+class TestMergeProviderSpecificHeaders:
+    def test_scoped_headers_merge_only_for_matching_provider(self):
+        scoped = {"custom_llm_provider": "chatgpt", "extra_headers": {"Authorization": "Bearer client-token"}}
+
+        merged = ResponsesAPIRequestUtils.merge_provider_specific_headers(
+            extra_headers={"originator": "codex_cli_rs"},
+            provider_specific_header=scoped,
+            custom_llm_provider="chatgpt",
+        )
+        untouched = ResponsesAPIRequestUtils.merge_provider_specific_headers(
+            extra_headers={"originator": "codex_cli_rs"},
+            provider_specific_header=scoped,
+            custom_llm_provider="openai",
+        )
+
+        assert merged == {"originator": "codex_cli_rs", "Authorization": "Bearer client-token"}
+        assert untouched == {"originator": "codex_cli_rs"}
+
+    def test_sequence_of_scoped_entries_each_keep_their_own_scope(self):
+        entries = [
+            {"custom_llm_provider": "anthropic", "extra_headers": {"Authorization": "Bearer anthropic-token"}},
+            {"custom_llm_provider": "chatgpt", "extra_headers": {"Authorization": "Bearer chatgpt-token"}},
+        ]
+
+        merged = ResponsesAPIRequestUtils.merge_provider_specific_headers(
+            extra_headers=None, provider_specific_header=entries, custom_llm_provider="chatgpt"
+        )
+
+        assert merged == {"Authorization": "Bearer chatgpt-token"}
+
+    def test_no_scoped_headers_returns_extra_headers_unchanged(self):
+        assert ResponsesAPIRequestUtils.merge_provider_specific_headers(
+            extra_headers=None, provider_specific_header=None, custom_llm_provider="chatgpt"
+        ) is None
+
+
+def test_responses_object_bills_an_explicit_cache_hit_at_the_explicit_rate():
+    model = "dashscope/qwen-responses-explicit-cache-test"
+    previous_row = litellm.model_cost.get(model)
+    litellm.model_cost[model] = {
+        "litellm_provider": "dashscope",
+        "mode": "chat",
+        "input_cost_per_token": 2.5e-06,
+        "output_cost_per_token": 7.5e-06,
+        "cache_read_input_token_cost": 5e-07,
+        "explicit_cache_read_input_token_cost": 2.5e-07,
+    }
+    publish(litellm.model_cost)
+    try:
+        chat_usage = Usage(
+            prompt_tokens=1000,
+            completion_tokens=0,
+            prompt_tokens_details={"cached_tokens": 1000, "cache_type": "ephemeral"},
+        )
+        responses_object = ResponsesAPIResponse(
+            id="resp_explicit_cache",
+            created_at=0,
+            model="qwen-responses-explicit-cache-test",
+            object="response",
+            status="completed",
+            output=[],
+            parallel_tool_calls=False,
+            tool_choice="auto",
+            tools=[],
+            usage=LiteLLMCompletionResponsesConfig.transform_chat_completion_usage_to_responses_usage(chat_usage),
+        )
+
+        assert litellm.completion_cost(completion_response=responses_object, model=model) == pytest.approx(
+            1000 * 2.5e-07
+        )
+    finally:
+        if previous_row is None:
+            litellm.model_cost.pop(model, None)
+        else:
+            litellm.model_cost[model] = previous_row
+        publish(litellm.model_cost)
+
+@pytest.mark.parametrize(
+    "response_id, held",
+    [
+        pytest.param(
+            ResponsesAPIRequestUtils._build_responses_api_response_id("openai", "native-1", "resp_abc"),
+            True,
+            id="native-openai-turn",
+        ),
+        pytest.param(
+            ResponsesAPIRequestUtils._build_responses_api_response_id("azure", "native-2", "resp_def"),
+            True,
+            id="native-azure-turn",
+        ),
+        pytest.param("resp_abc", True, id="unwrapped-native-turn"),
+        pytest.param(
+            ResponsesAPIRequestUtils._build_responses_api_response_id(
+                "xai", "native-3", "3f1c6a2e-8b4d-4e7a-9c1f-2d5b7e9a0c13"
+            ),
+            True,
+            id="native-xai-turn",
+        ),
+        pytest.param("3f1c6a2e-8b4d-4e7a-9c1f-2d5b7e9a0c13", False, id="unwrapped-id-from-an-unknown-provider"),
+        pytest.param(
+            ResponsesAPIRequestUtils._build_responses_api_response_id("openai", "bridged-1", "chatcmpl-abc"),
+            False,
+            id="openai-chat-bridge-turn",
+        ),
+        pytest.param(
+            ResponsesAPIRequestUtils._build_responses_api_response_id("gemini", "bridged-2", "ZJ8uaPqXOd2N1PIPrIK6sQk"),
+            False,
+            id="gemini-chat-bridge-turn",
+        ),
+        pytest.param(
+            ResponsesAPIRequestUtils._build_responses_api_response_id("anthropic", "bridged-3", "msg_01abc"),
+            False,
+            id="anthropic-chat-bridge-turn",
+        ),
+    ],
+)
+def test_held_by_a_provider_is_true_only_for_a_turn_a_responses_api_provider_stored(
+    response_id: str, held: bool
+) -> None:
+    assert held_by_a_provider(response_id) is held

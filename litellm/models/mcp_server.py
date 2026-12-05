@@ -6,6 +6,7 @@ Canonical definition for ``litellm_mcpservertable``. Re-exported from
 """
 
 import enum
+import json
 from collections.abc import Mapping
 from datetime import datetime
 from types import MappingProxyType
@@ -15,7 +16,12 @@ from pydantic import Field, ValidationInfo, field_validator
 
 from litellm.types.llms.base import LiteLLMPydanticObjectBase
 from litellm.types.mcp import MCPAuthType, MCPCredentials, MCPTransportType
-from litellm.types.mcp_server.mcp_server_manager import MCPInfo
+from litellm.types.mcp_server.mcp_server_manager import (
+    MCPInfo,
+    MCPServerEventsConfig,
+    PinnedMCPTool,
+    parse_pinned_tools,
+)
 
 
 class MCPEnvVarScope(str, enum.Enum):
@@ -69,6 +75,7 @@ class LiteLLM_MCPServerTable(LiteLLMPydanticObjectBase):
     allowed_tools: list[str] = Field(default_factory=list)
     tool_name_to_display_name: dict[str, str] | None = None
     tool_name_to_description: dict[str, str] | None = None
+    pinned_tools: dict[str, PinnedMCPTool] | None = None
     extra_headers: list[str] = Field(default_factory=list)
     mcp_info: MCPInfo | None = None
     static_headers: dict[str, str] | None = None
@@ -102,6 +109,7 @@ class LiteLLM_MCPServerTable(LiteLLMPydanticObjectBase):
     oauth_passthrough: bool = False
     dcr_bridge: bool | None = None
     per_server_oauth_discovery: bool = False
+    forward_client_meta: bool = False
     is_byok: bool = False
     byok_description: list[str] = Field(default_factory=list)
     byok_api_key_help_url: str | None = None
@@ -110,6 +118,8 @@ class LiteLLM_MCPServerTable(LiteLLMPydanticObjectBase):
     source_url: str | None = None
     timeout: float | None = None
     max_concurrent_requests: int | None = None
+    rpm: int | None = None
+    events: MCPServerEventsConfig | None = None
     approval_status: str | None = Field(
         default="active",
         description="Approval status: 'pending_review', 'active', 'rejected'",
@@ -118,6 +128,16 @@ class LiteLLM_MCPServerTable(LiteLLMPydanticObjectBase):
     submitted_at: datetime | None = None
     reviewed_at: datetime | None = None
     review_notes: str | None = None
+
+    @field_validator("events", mode="before")
+    @classmethod
+    def decode_stored_events(cls, value: object) -> object:
+        return json.loads(value) if isinstance(value, str) and value else value
+
+    @field_validator("pinned_tools", mode="before")
+    @classmethod
+    def decode_stored_pinned_tools(cls, value: object) -> dict[str, PinnedMCPTool] | None:
+        return parse_pinned_tools(value)
 
     @field_validator("static_headers", "env", mode="before")
     @classmethod

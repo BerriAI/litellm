@@ -18,7 +18,7 @@ from litellm.constants import (
     AZURE_SPEECH_SHORT_AUDIO_PATH_PREFIX,
     AZURE_SPEECH_TICKS_PER_SECOND,
 )
-from litellm.cost_calculator import transcription_cost
+from litellm.cost.transcription.calculator import transcription_cost
 from litellm.litellm_core_utils.audio_utils.utils import calculate_request_duration
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import (
@@ -137,7 +137,7 @@ class AzureSpeechPassthroughLoggingHandler:
                 url_route, httpx_response, response_body
             )
 
-            updated_kwargs: Final = {  # mutable-ok: the logging pipeline requires a plain kwargs dict
+            updated_kwargs: Final = {
                 **kwargs,
                 "model": model_name,
                 "custom_llm_provider": AZURE_SPEECH_CUSTOM_LLM_PROVIDER,

@@ -2,7 +2,10 @@
 Tests for backend domain models.
 """
 
+from collections.abc import Mapping
 from datetime import datetime, timezone
+from types import MappingProxyType
+from typing import Final
 
 import pytest
 from pydantic import BaseModel, TypeAdapter, ValidationError
@@ -23,7 +26,7 @@ from litellm.models.managed_files import (
 )
 from litellm.models.mcp_server import LiteLLM_MCPServerTable
 from litellm.models.model import LiteLLM_ProxyModelTable
-from litellm.models.object_permission import LiteLLM_ObjectPermissionTable
+from litellm.models.object_permission import LiteLLM_ObjectPermissionTable, StoredProfileGrantError
 from litellm.models.organization import LiteLLM_OrganizationTable
 from litellm.models.project import LiteLLM_ProjectTable
 from litellm.models.skills import LiteLLM_SkillsTable
@@ -186,6 +189,50 @@ class TestModel:
 
 
 class TestObjectPermission:
+    @pytest.mark.parametrize("stored", [{"server": 9}, ["server"], "invalid", False])
+    def test_unreadable_grants_survive_a_cache_round_trip_as_unreadable(self, stored: object) -> None:
+        permission: Final = LiteLLM_ObjectPermissionTable.model_validate(
+            {"object_permission_id": "perm", "vector_stores": ["store"], "mcp_auth_profiles": stored}
+        )
+        cached: Final = LiteLLM_ObjectPermissionTable.model_validate_json(permission.model_dump_json())
+
+        assert cached.vector_stores == ["store"]
+        assert cached.mcp_auth_profiles is StoredProfileGrantError.UNREADABLE
+
+    @pytest.mark.parametrize(
+        "grants", [{"server": "Build"}, MappingProxyType({"server": "Build"})], ids=["dict", "read_only_mapping"]
+    )
+    def test_named_grants_survive_a_cache_round_trip(self, grants: Mapping[str, str]) -> None:
+        permission: Final = LiteLLM_ObjectPermissionTable(object_permission_id="perm", mcp_auth_profiles=grants)
+        cached: Final = LiteLLM_ObjectPermissionTable.model_validate_json(permission.model_dump_json())
+
+        assert (permission.model_dump()["mcp_auth_profiles"], cached.mcp_auth_profiles) == (
+            {"server": "Build"},
+            {"server": "Build"},
+        )
+
+    @pytest.mark.parametrize("grants", [None, {}], ids=["null", "empty"])
+    def test_null_and_empty_grants_read_as_none_and_are_omitted_from_dumps(
+        self, grants: Mapping[str, str] | None
+    ) -> None:
+        permission: Final = LiteLLM_ObjectPermissionTable(
+            object_permission_id="perm",
+            skills=["build"],
+            apps=["work"],
+            mcp_tool_search_enabled=False,
+            mcp_auth_profiles=grants,
+        )
+
+        assert (permission.mcp_auth_profiles, permission.model_dump(exclude_unset=True)) == (
+            None,
+            {
+                "object_permission_id": "perm",
+                "skills": ["build"],
+                "apps": ["work"],
+                "mcp_tool_search_enabled": False,
+            },
+        )
+
     def test_object_permission_creation(self):
         perm = LiteLLM_ObjectPermissionTable(
             object_permission_id="test-perm-id",
@@ -463,6 +510,18 @@ class TestEndUserTable:
         eu = LiteLLM_EndUserTable(user_id="eu2", blocked=True, spend=None)
         assert eu.spend == 0.0
 
+    def test_end_user_from_model_instance(self):
+        class MockPrismaRecord(BaseModel):
+            user_id: str
+            blocked: bool
+            spend: float | None = None
+
+        record = MockPrismaRecord(user_id="u3", blocked=True, spend=None)
+        table = LiteLLM_EndUserTable.model_validate(record, from_attributes=True)
+        assert table.user_id == "u3"
+        assert table.spend == 0.0
+        assert table.blocked is True
+
 
 class TestBudgetTableFull:
     def test_full_adds_server_managed_fields(self):
@@ -532,6 +591,20 @@ class TestMCPServerTable:
     def test_mcp_server_requires_transport(self):
         with pytest.raises(ValidationError):
             LiteLLM_MCPServerTable(server_id="s1")
+
+    @pytest.mark.parametrize(
+        "stored",
+        ('{"enabled": true, "allowed_events": ["build.*"]}', {"enabled": True, "allowed_events": ["build.*"]}),
+    )
+    def test_mcp_server_events_decode_from_the_json_column(self, stored: str | dict[str, object]) -> None:
+        server: Final = LiteLLM_MCPServerTable.model_validate(
+            {"server_id": "s1", "transport": "http", "events": stored}
+        )
+        assert server.events is not None
+        assert (server.events.enabled, server.events.allowed_events) == (True, ("build.*",))
+
+    def test_mcp_server_events_default_to_none(self) -> None:
+        assert LiteLLM_MCPServerTable(server_id="s1", transport="http").events is None
 
 
 class TestSpendLogs:
@@ -603,9 +676,46 @@ class TestManagedTables:
         assert table.custom_llm_provider == "openai"
 
 
+class TestProxyModelTableResponseSerialization:
+    """FastAPI validates an endpoint's return value against its response model with
+    ``from_attributes``, so an endpoint that returns an already-built row reaches the
+    ``mode="before"`` validator as the object itself rather than as a mapping."""
+
+    def test_validates_from_an_existing_instance(self):
+        from pydantic import TypeAdapter
+
+        built: Final = LiteLLM_ProxyModelTable(
+            model_id="m-1",
+            model_name="claude-sonnet-5-provider",
+            litellm_params={"model": "anthropic/claude-sonnet-5"},
+            blocked=True,
+        )
+
+        serialized = TypeAdapter(LiteLLM_ProxyModelTable | None).validate_python(built, from_attributes=True)
+
+        assert serialized is not None
+        assert serialized.model_id == "m-1"
+        assert serialized.blocked is True
+        assert serialized.litellm_params == {"model": "anthropic/claude-sonnet-5"}
+
+    def test_still_parses_json_string_columns(self):
+        """The DB stores these columns as JSON strings, which is why the validator exists."""
+        parsed: Final = LiteLLM_ProxyModelTable.model_validate(
+            {
+                "model_id": "m-2",
+                "model_name": "n",
+                "litellm_params": '{"model": "anthropic/claude-haiku-4-5"}',
+                "model_info": '{"id": "m-2"}',
+            }
+        )
+
+        assert parsed.litellm_params == {"model": "anthropic/claude-haiku-4-5"}
+        assert parsed.model_info == {"id": "m-2"}
+
+
 class TestAutoRouterSession:
     @staticmethod
-    def _row(estimated_baseline_models: dict[str, int]) -> LiteLLM_AutoRouterSession:
+    def _row(baseline_models: dict[str, int], estimated_turns: int = 3) -> LiteLLM_AutoRouterSession:
         return LiteLLM_AutoRouterSession(
             api_key="k",
             session_id="s",
@@ -619,9 +729,8 @@ class TestAutoRouterSession:
             saved_spend=0.24,
             classifier_cost=0.0,
             tier_turns={},
-            baseline_models={"legacy-baseline": 100},
-            savings_estimated_turns=sum(estimated_baseline_models.values()),
-            savings_estimated_baseline_models=estimated_baseline_models,
+            baseline_models=baseline_models,
+            savings_estimated_turns=estimated_turns,
         )
 
     def test_the_baseline_label_is_the_one_most_turns_were_priced_against(self):
@@ -633,5 +742,11 @@ class TestAutoRouterSession:
         assert self._row({"b-model": 1, "a-model": 1}).baseline_model == "b-model"
         assert self._row({"a-model": 1, "b-model": 1}).baseline_model == "b-model"
 
-    def test_a_row_without_current_estimates_has_no_baseline_label(self) -> None:
+    def test_a_row_without_recorded_baselines_has_no_baseline_label(self) -> None:
         assert self._row({}).baseline_model is None
+
+    def test_a_partial_comparison_across_baselines_has_no_baseline_label(self) -> None:
+        assert self._row({"anthropic/claude-opus-5": 2, "anthropic/claude-sonnet-5": 1}, estimated_turns=2).baseline_model is None
+
+    def test_a_partial_comparison_against_one_baseline_keeps_its_label(self) -> None:
+        assert self._row({"anthropic/claude-opus-5": 3}, estimated_turns=1).baseline_model == "anthropic/claude-opus-5"
