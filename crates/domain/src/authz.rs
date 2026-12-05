@@ -617,10 +617,17 @@ fn grant_reaches(grant: &RoleGrant, target: &Target) -> bool {
 
 fn role_allows(role: Role, me: Option<UserId>, action: &Action, target: &Target) -> bool {
     match role {
+        // Personal provider connections are self-service only (design §8.11 P10 write-back, "不是
+        // `member` 角色或平台角色的权限"): no platform role reaches another user's connections;
+        // the owner is allowed through `self_service_allows`.
         Role::PlatformAdmin => {
             !matches!(
                 action,
-                Action::Inference | Action::Mcp | Action::Write(AdminResource::GatedConfigs)
+                Action::Inference
+                    | Action::Mcp
+                    | Action::Write(AdminResource::GatedConfigs)
+                    | Action::Read(AdminResource::ProviderConnections)
+                    | Action::Write(AdminResource::ProviderConnections)
             ) && !(matches!(action, Action::McpMakePublic | Action::MakePublic(_))
                 && target.org.is_some())
         }
@@ -632,6 +639,7 @@ fn role_allows(role: Role, me: Option<UserId>, action: &Action, target: &Target)
                     | AdminResource::DeploymentIdentity
                     | AdminResource::McpUserCredentials
                     | AdminResource::OauthClients
+                    | AdminResource::ProviderConnections
             )
         ),
         Role::BillingAdmin => matches!(
