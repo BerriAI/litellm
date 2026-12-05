@@ -595,6 +595,7 @@ class CatalogSnapshots:
         # Load only "active", legacy "approved", and NULL (no approval workflow) rows.
         # Pending/rejected servers are excluded at the DB level so we never load them.
         from litellm.proxy.mcp_server.db import get_runtime_mcp_server_rows
+        from litellm.proxy.mcp_server.tool_registry import global_mcp_tool_registry
 
         raw_rows: Final[Sequence[BaseModel]] = await get_runtime_mcp_server_rows(prisma_client)
         database_identity: Final = hashlib.sha256(
@@ -610,22 +611,29 @@ class CatalogSnapshots:
         # Assign short prefixes against the full candidate set without
         # publishing the staged registry to concurrent callers.
         registered_registry: Final[dict[str, MCPServer]] = {}
+        routes: Final = self.routing()
+        tools: Final = global_mcp_tool_registry.tools
         for server_id, new_server in new_registry.items():
+            previous_server: Final = previous_registry.get(server_id)
+            config_fallback: Final = self.manager.config_mcp_servers.get(server_id) if previous_server is None else None
+            fallback_routing: Final = (dict(routes), dict(tools)) if config_fallback is not None else None
             try:
-                if new_server is not previous_registry.get(server_id):
+                if new_server is not previous_server:
+                    # The final short prefix must be assigned before generating OpenAPI tools.
                     self.manager.assign_unique_short_prefix(new_server, registry=new_registry)
-                # Register OpenAPI tools *after* the final short prefix is assigned
-                # so the tools are stored in the global registry under the same
-                # prefix that lookups will use.
-                if new_server is not previous_registry.get(server_id):
-                    if previous_server := previous_registry.get(server_id) or self.manager.config_mcp_servers.get(
-                        server_id
-                    ):
-                        self.manager.remove_server_tool_routing(previous_server)
+                    if replaced_server := previous_server or config_fallback:
+                        self.manager.remove_server_tool_routing(replaced_server)
                     await self.manager.maybe_register_openapi_tools(new_server, initialize_mapping=False)
                 registered_registry[server_id] = new_server
             except Exception as e:
-                self.manager.remove_server_tool_routing(new_server)
+                if fallback_routing is None:
+                    self.manager.remove_server_tool_routing(new_server)
+                else:
+                    fallback_routes, fallback_tools = fallback_routing
+                    routes.clear()
+                    routes.update(fallback_routes)
+                    tools.clear()
+                    tools.update(fallback_tools)
                 verbose_logger.exception(
                     "Skipping MCP server %s (%s) during DB reload: %s",
                     new_server.server_id,
@@ -685,8 +693,7 @@ class CatalogSnapshots:
                 ", ".join(sorted(capturing_config_server_ids)),
             )
         self._warned_capturing_config_server_ids = capturing_config_server_ids
-        unshadowed: Final = frozenset((previous_registry.keys() | new_registry.keys()) - registered_registry.keys())
-        return len(registered_registry) == len(raw_rows), unshadowed
+        return len(registered_registry) == len(raw_rows), frozenset(dropped_registry_keys)
 
 
 def catalog_operation(

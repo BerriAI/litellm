@@ -20784,6 +20784,34 @@ async def test_catalog_restores_yaml_openapi_after_db_removal(monkeypatch, tmp_p
 
 
 @pytest.mark.asyncio
+async def test_catalog_failed_db_takeover_preserves_visible_yaml_tools(monkeypatch, tmp_path):
+    from litellm.proxy.mcp_server import tool_registry
+
+    registry: Final = tool_registry.MCPToolRegistry()
+    monkeypatch.setattr(tool_registry, "global_mcp_tool_registry", registry)
+    configured_spec: Final = tmp_path / "configured.json"
+    configured_spec.write_text(json.dumps({"paths": {"/list": {"get": {"operationId": "list"}}}}))
+    database_spec: Final = tmp_path / "database.json"
+    database_spec.write_text(json.dumps({"paths": {"/list": {"get": {"operationId": "list"}}, "/broken": None}}))
+    row: Final = _catalog_row("database").model_copy(update={"spec_path": str(database_spec)})
+    _catalog_database(monkeypatch, AsyncMock(return_value=[row]), AsyncMock(return_value=_revision_row(7)))
+    manager: Final = MCPServerManager()
+    await manager.load_servers_from_config(
+        {"configured": {"server_id": row.server_id, "url": "https://example.com", "spec_path": str(configured_spec)}}
+    )
+    original_tool: Final = registry.get_tool("configured-list")
+    assert original_tool is not None
+
+    await manager.reload_servers_from_database()
+    await manager.reload_servers_from_database(skip_unchanged=True)
+
+    assert not manager.registry
+    assert tuple(tool.name for tool in registry.list_tools()) == ("configured-list",)
+    assert registry.get_tool("configured-list") is original_tool
+    assert manager.tool_name_to_mcp_server_name_mapping["configured-list"] == "configured"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("initially_disabled", [True, False], ids=["reenable", "restart"])
 async def test_missing_config_openapi_spec_does_not_block_catalog_and_retries(
     monkeypatch, tmp_path, initially_disabled
