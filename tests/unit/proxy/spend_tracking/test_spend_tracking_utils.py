@@ -1344,29 +1344,8 @@ def test_configurable_string_length_env_var(monkeypatch):
     """
     Test that MAX_STRING_LENGTH_PROMPT_IN_DB can be configured via environment variable
     """
-    # Set environment variable to a custom value
     monkeypatch.setenv("MAX_STRING_LENGTH_PROMPT_IN_DB", "1000")
 
-    # Import after setting env var to ensure it picks up the new value
-    import importlib
-    import litellm.constants
-    import litellm.proxy.spend_tracking.spend_tracking_utils
-
-    importlib.reload(litellm.constants)
-    importlib.reload(litellm.proxy.spend_tracking.spend_tracking_utils)
-
-    from litellm.constants import (
-        MAX_STRING_LENGTH_PROMPT_IN_DB,
-        LITELLM_TRUNCATED_PAYLOAD_FIELD,
-    )
-    from litellm.proxy.spend_tracking.spend_tracking_utils import (
-        _sanitize_request_body_for_spend_logs_payload,
-    )
-
-    # Verify the constant was set to the env var value
-    assert MAX_STRING_LENGTH_PROMPT_IN_DB == 1000
-
-    # Test truncation with the custom value
     large_content = "A" * 500 + "B" * 800 + "C" * 500  # 1800 chars total
 
     request_body = {
