@@ -52,7 +52,12 @@ from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
     schema_property_count,
 )
 from litellm.litellm_core_utils.url_utils import ensure_api_route
-from litellm.llms.anthropic.common_utils import AnthropicModelInfo
+from litellm.llms.anthropic.common_utils import (
+    AnthropicModelInfo,
+    anthropic_request_errors_on_thinking_binding_mismatch,
+    is_anthropic_invalid_thinking_block_error,
+    is_anthropic_thinking_binding_mismatch_error,
+)
 from litellm.llms.base_llm.anthropic_messages.transformation import (
     BaseAnthropicMessagesConfig,
 )
@@ -1684,6 +1689,52 @@ def bedrock_converse_accepts_redacted_thinking(model: str, base_model: str | Non
     deployment's ``base_model`` and counts as non-Claude without one.
     """
     return _is_claude(_converse_target_model(model, base_model))
+
+
+_CONVERSE_MESSAGES_ADAPTER: Final = TypeAdapter(tuple[Mapping[str, object], ...])
+
+
+def _is_converse_reasoning_block(block: object) -> bool:
+    return isinstance(block, Mapping) and "reasoningContent" in block
+
+
+def _converse_message_without_reasoning(message: Mapping[str, object]) -> Mapping[str, object] | None:
+    raw_content: Final = message.get("content")
+    if not isinstance(raw_content, list):
+        return message
+    content: Final = _TOOL_ITEMS_ADAPTER.validate_python(raw_content)
+    kept: Final = [block for block in content if not _is_converse_reasoning_block(block)]
+    if not kept:
+        return None
+    return message if len(kept) == len(content) else {**message, "content": kept}
+
+
+def _converse_request_without_thinking(request_data: Mapping[str, object]) -> Mapping[str, object] | None:
+    messages: Final = _CONVERSE_MESSAGES_ADAPTER.validate_python(request_data.get("messages") or ())
+    kept_messages: Final = tuple(
+        kept for message in messages if (kept := _converse_message_without_reasoning(message)) is not None
+    )
+    additional_fields: Final = _JSON_OBJECT.validate_python(request_data.get("additionalModelRequestFields") or {})
+    if kept_messages == messages and "thinking" not in additional_fields:
+        return None
+    fields_without_thinking: Final = {key: value for key, value in additional_fields.items() if key != "thinking"}
+    return {
+        **{key: value for key, value in request_data.items() if key != "additionalModelRequestFields"},
+        "messages": list(kept_messages),
+        **({"additionalModelRequestFields": fields_without_thinking} if fields_without_thinking else {}),
+    }
+
+
+def converse_retry_without_thinking(
+    error: BaseLLMException, request_data: Mapping[str, object]
+) -> Mapping[str, object] | None:
+    if error.status_code != 400 or not is_anthropic_invalid_thinking_block_error(error.message):
+        return None
+    additional_fields: Final = _JSON_OBJECT.validate_python(request_data.get("additionalModelRequestFields") or {})
+    caller_asked_for_this_error: Final = anthropic_request_errors_on_thinking_binding_mismatch(
+        additional_fields
+    ) and is_anthropic_thinking_binding_mismatch_error(error.message)
+    return None if caller_asked_for_this_error else _converse_request_without_thinking(request_data)
 
 
 def bedrock_converse_rejects_signed_thinking(model: str, base_model: str | None) -> bool:
