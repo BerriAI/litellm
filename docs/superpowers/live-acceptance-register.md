@@ -1509,3 +1509,12 @@ langgraph、langflow、databricks_agent 与 agentcore 的线格式来自参考�
 | azure_ai/agents chat | Azure AI Foundry 项目端点、agent id（`asst_...`）、服务主体或 AD token | threads/messages/runs 轮询流程、`api-version=2025-05-01` 是否仍被接受、令牌 scope `https://ai.azure.com/.default`、`url_citation` 注解形状、按次计费 |
 | vertex_ai/agent_engine chat | GCP 服务账号、project、location、reasoning engine id | `:streamQuery` 换行分隔 JSON 事件形状、无 `session_id` 时引擎是否接受、`usage_metadata` 字段名与每轮求和 |
 | agentcore search | AgentCore Gateway MCP 地址（web-search 连接器目标）、AWS 凭证或网关 JWT | `tools/call` 体、`MCP-Protocol-Version: 2025-03-26` 是否被网关接受、文本块 JSON 与 `structuredContent` 的结果形状、搜索价目录条目 |
+
+## 109. Gemini 托管 agents（2026-12-05，Python 参考，未录制）
+
+`/v1beta/agents` 五条路由（设计 §8.18.3 C 表 Gemini 托管 agents 行）的线格式来自参考 `litellm/llms/gemini/agents/transformation.py` 与 `P/google_endpoints/agents_endpoints.py`，用例 `infra_providers::google::gemini_agents::*` 只用 google 本地上游 `Upstream`，没有厂商页或实机核对，不存在会 skip 的 live 用例，所以 `docs/parity/live_debts.toml` 没有对应条目（该文件只收会 skip 的用例 id）。补写 live 用例后再登记进该文件。需要实机核对的点：创建体带 `id` 时 Gemini 是否把它作为 agent id 并原样回在应答 `id` 中（现按应答 `id` 不等于生成的 id 即 malformed）；`litellm-<ulid 小写>` 是否满足 Gemini 的 id 规则；版本名是否恒为 `agents/{id}/versions/{v}`、`nextPageToken` 的字符集；删除不存在的 agent 是否回 404（现按 AlreadyGone）；`base_environment` 为字符串时的语义；body 中的 gs:// 源与工具 URL 被网关拒绝后，常见 agent 配置是否仍可用。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| gemini agents 创建、读取、删除 | Gemini API 密钥（G16） | 生成 id 的回显、应答字段、删除幂等 |
+| gemini agent versions | 同上，已有多个版本的 agent | 版本名形状、分页 token |
