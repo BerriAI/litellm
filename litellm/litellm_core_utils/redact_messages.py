@@ -32,6 +32,7 @@ from litellm.litellm_core_utils.core_helpers import (
     has_attributes,
 )
 from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY, keeps_original_output
+from litellm.litellm_core_utils.thinking_text_layout import THINKING_TEXT_LAYOUT_KEY
 from litellm.llms.base_llm.guardrail_translation.utils import stream_item_field, stream_item_items
 from litellm.llms.vertex_ai.common_utils import (
     redact_vertex_ai_metadata_from_litellm_params,
@@ -564,6 +565,7 @@ def _redacted_provider_specific_fields(fields: Mapping[str, object]) -> Mapping[
             key: None
             for key in (
                 "thinking_blocks",
+                THINKING_TEXT_LAYOUT_KEY,
                 "reasoningContentBlocks",
                 "reasoningContent",
                 "annotations",

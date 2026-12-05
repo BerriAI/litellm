@@ -17,6 +17,7 @@ In each method it will call the appropriate method from caching.py
 import asyncio
 import datetime
 import inspect
+import json
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator, Mapping
 from dataclasses import dataclass
@@ -37,6 +38,11 @@ from litellm.litellm_core_utils.llm_response_utils.response_metadata import (
 )
 from litellm.litellm_core_utils.logging_utils import (
     assemble_complete_response_from_streaming_chunks,
+)
+from litellm.litellm_core_utils.thinking_text_layout import (
+    THINKING_TEXT_LAYOUT_KEY,
+    merged_replay_keeps_order,
+    read_thinking_text_layout,
 )
 from litellm.llms.base_llm.embedding.transformation import extra_body_for_inputs
 from litellm.llms.custom_httpx.sse_lines import split_sse_lines
@@ -267,6 +273,21 @@ def is_response_without_output(result: object) -> bool:
     return False
 
 
+_CACHED_RESPONSE_FIELDS: Final[TypeAdapter[dict[str, object]]] = TypeAdapter(dict[str, object])
+
+
+def _cached_model_response_json(result: ModelResponse) -> str:
+    result_json: Final = result.model_dump_json(exclude_unset=True)
+    layout: Final = (get_hidden_params(result) or {}).get(THINKING_TEXT_LAYOUT_KEY)
+    if layout is None:
+        return result_json
+    return json.dumps({**_CACHED_RESPONSE_FIELDS.validate_json(result_json), THINKING_TEXT_LAYOUT_KEY: layout})
+
+
+def _cached_completion_fields(cached_result: Mapping[str, object]) -> dict[str, object]:
+    return {key: value for key, value in cached_result.items() if key != THINKING_TEXT_LAYOUT_KEY}
+
+
 def _text_choice_carries_output(choice: TextChoices) -> bool:
     text: Final[object] = choice.text
     return text != ""
@@ -351,6 +372,15 @@ def create_cache_write_task(write_factory: Callable[[], Awaitable[None]]) -> "as
 def _request_cache_key(request_kwargs: Mapping[str, object]) -> object:
     """Read the caller-supplied ``cache_key`` off the request kwargs."""
     return request_kwargs.get("cache_key", None)
+
+
+def _stream_replay_loses_order(cached_result: object, kwargs: Mapping[str, object]) -> bool:
+    bridged: Final = kwargs.get("_skip_responses_api_bridge") is True
+    return (
+        bridged
+        and _stream_replay_requested(kwargs)
+        and not merged_replay_keeps_order(read_thinking_text_layout(as_str_mapping(cached_result)))
+    )
 
 
 def _is_cache_miss(cached_result: object) -> bool:
@@ -689,6 +719,8 @@ class LLMCachingHandler:
                 )
             if is_response_without_output(cached_result):
                 verbose_logger.debug("LiteLLM Cache: cached response has no output, treating it as a miss")
+                return CachingHandlerResponse(cached_result=None)
+            if _stream_replay_loses_order(cached_result, new_kwargs):
                 return CachingHandlerResponse(cached_result=None)
             if cached_result is not None:
                 if json_contains(cached_result, "detail"):
@@ -1203,6 +1235,8 @@ class LLMCachingHandler:
             verbose_logger.debug("LiteLLM Cache: cached response has no output, treating it as a miss")
             self._forget_worker_copy()
             return None
+        if _stream_replay_loses_order(cached_result, kwargs):
+            return None
         return cached_result
 
     def _forget_worker_copy(self) -> None:
@@ -1245,18 +1279,20 @@ class LLMCachingHandler:
         if (call_type == CallTypes.acompletion.value or call_type == CallTypes.completion.value) and isinstance(
             cached_result, dict
         ):
+            layout: Final = cached_result.get(THINKING_TEXT_LAYOUT_KEY)
             if _stream_replay_requested(kwargs):
                 cached_result = self._convert_cached_stream_response(
-                    cached_result=cached_result,
+                    cached_result=_cached_completion_fields(cached_result),
                     call_type=call_type,
                     logging_obj=logging_obj,
                     model=model,
                 )
             else:
                 cached_result = convert_to_model_response_object(
-                    response_object=cached_result,
+                    response_object=_cached_completion_fields(cached_result),
                     model_response_object=ModelResponse(),
                     preserve_stored_finish_reason=True,
+                    hidden_params=None if layout is None else {THINKING_TEXT_LAYOUT_KEY: layout},
                 )
         if (
             call_type == CallTypes.atext_completion.value or call_type == CallTypes.text_completion.value
@@ -1457,7 +1493,11 @@ class LLMCachingHandler:
                         )
                     )
                 else:
-                    result_json: Final = result.model_dump_json(exclude_unset=True)
+                    result_json: Final = (
+                        _cached_model_response_json(result)
+                        if isinstance(result, ModelResponse)
+                        else result.model_dump_json(exclude_unset=True)
+                    )
                     create_cache_write_task(
                         lambda: cache.async_add_cache(
                             result_json,
@@ -1496,7 +1536,11 @@ class LLMCachingHandler:
 
         if self.should_store_result_in_cache(original_function=self.original_function, kwargs=new_kwargs):
             with response_cache_phase("set"):
-                litellm.cache.add_cache(result, **new_kwargs, **self._known_cache_key_kwargs(new_kwargs))
+                litellm.cache.add_cache(
+                    _cached_model_response_json(result) if isinstance(result, ModelResponse) else result,
+                    **new_kwargs,
+                    **self._known_cache_key_kwargs(new_kwargs),
+                )
 
         return
 
