@@ -12,7 +12,7 @@
 # Every debt names an owner (who provides the environment and runs the case; ruling 57 makes the user the
 # sole owner) and a reason (the missing environment). Added 2026-12-05 from the final audit: the written
 # P5, P7 and P8 live cases that skip without their environment (register section "Live debts added
-# 2026-12-05", groups G20 to G26). Total 86. Live acceptance that has no written test id is not a debt
+# 2026-12-05", groups G20 to G26). Total 86, plus the 3 P4 Task 28 SDK cases at the end (register section 25): 89. Live acceptance that has no written test id is not a debt
 # here: the 208 P5 provider-ledger live exceptions are replay cells of the replay gate (adr_010, plan P5
 # Task 45), and the unwritten P7 Docker and Kubernetes backend cases, the P9 agent bridges, harness and
 # Entra managed identity cases are listed in that register section until a case is written. The id of
@@ -625,14 +625,20 @@ waived_by = ""
 [[debt]]
 test = "e2e::p4_sdk_live::files_batches_create_roundtrip"
 group = "G16"
+owner = "aidenpan"
+reason = "needs a real OpenAI upstream for the official SDK (LITELLM_TEST_OPENAI_API_KEY, LITELLM_TEST_OPENAI_BATCH_MODEL)"
 waived_by = ""
 
 [[debt]]
 test = "e2e::p4_sdk_live::realtime_session_turn"
 group = "G16"
+owner = "aidenpan"
+reason = "needs a real OpenAI upstream for the official SDK (LITELLM_TEST_OPENAI_API_KEY, LITELLM_TEST_OPENAI_REALTIME_MODEL)"
 waived_by = ""
 
 [[debt]]
 test = "e2e::p4_sdk_live::responses_lifecycle"
 group = "G16"
+owner = "aidenpan"
+reason = "needs a real OpenAI upstream for the official SDK (LITELLM_TEST_OPENAI_API_KEY, LITELLM_TEST_OPENAI_RESPONSES_MODEL)"
 waived_by = ""
