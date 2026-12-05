@@ -81,6 +81,7 @@ from litellm.constants import (
     PROVIDERS_THAT_AUTHENTICATE_ON_PROVIDER_INFO,
     TOOL_CHOICE_OBJECT_TOKEN_COUNT,
 )
+from litellm.litellm_core_utils.agentic_followup_failure import is_agentic_followup_failure
 from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     chat_allowed_tools_tool_choice,
     is_allowed_tools_tool_choice,
@@ -2074,7 +2075,10 @@ def client(original_function):
 
                 is_completion_litellm_router_call: Final = _is_litellm_router_call(kwargs, is_async=False)
                 if (
-                    num_retries and not is_completion_litellm_router_call and not is_resent_failure(e)
+                    num_retries
+                    and not is_completion_litellm_router_call
+                    and not is_agentic_followup_failure(e)
+                    and not is_resent_failure(e)
                 ):  # only enter this if call is not from litellm router/proxy. router has it's own logic for retrying
                     if (
                         isinstance(e, openai.APIError)
@@ -2111,6 +2115,7 @@ def client(original_function):
                 if (
                     num_retries
                     and not is_responses_litellm_router_call
+                    and not is_agentic_followup_failure(e)
                     and not is_resent_failure(e)
                     and not isinstance(e, litellm.exceptions.UnresolvablePreviousResponseError)
                 ):  # only enter this if call is not from litellm router/proxy. router has it's own logic for retrying
@@ -2396,6 +2401,7 @@ def client(original_function):
                     num_retries
                     and not is_acompletion_litellm_router_call
                     and not isinstance(e, ImportError)
+                    and not is_agentic_followup_failure(e)
                     and not is_resent_failure(e)
                 ):  # only enter this if call is not from litellm router/proxy. router has it's own logic for retrying
                     try:
@@ -2431,6 +2437,7 @@ def client(original_function):
                     num_retries
                     and not is_aresponses_litellm_router_call
                     and not isinstance(e, ImportError)
+                    and not is_agentic_followup_failure(e)
                     and not is_resent_failure(e)
                     and not isinstance(e, litellm.exceptions.UnresolvablePreviousResponseError)
                 ):  # only enter this if call is not from litellm router/proxy. router has it's own logic for retrying
