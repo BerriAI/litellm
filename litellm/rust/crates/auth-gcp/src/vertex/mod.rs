@@ -2018,12 +2018,12 @@ mod tests {
         }
 
         #[rstest]
-        #[case::no_delegates(json!(null))]
-        #[case::through_a_delegate(json!(["delegate@p.iam.gserviceaccount.com"]))]
+        #[case::no_delegates(None)]
+        #[case::through_a_delegate(Some(json!(["delegate@p.iam.gserviceaccount.com"])))]
         #[tokio::test]
         async fn the_fips_build_impersonates_from_an_aws_sourced_shared_file(
             #[future] google: Google,
-            #[case] delegates: Value,
+            #[case] delegates: Option<Value>,
         ) {
             let google = google.await;
             let configured = json!({
@@ -2050,7 +2050,7 @@ mod tests {
             )[0];
             assert_eq!(generated.authorization.as_deref(), Some("Bearer granted"));
             let body: Value = serde_json::from_str(&generated.body).unwrap();
-            assert_eq!(body["delegates"], delegates);
+            assert_eq!(body.get("delegates"), delegates.as_ref());
         }
     }
 }
