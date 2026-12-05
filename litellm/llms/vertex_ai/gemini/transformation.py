@@ -330,6 +330,20 @@ def _message_fields(raw: object) -> Mapping[object, object] | None:
     return dumped if isinstance(dumped, dict) else None
 
 
+def _assistant_image_may_need_sync_fetch(image_item: object) -> bool:
+    fields: Final = as_str_mapping(image_item)
+    if fields is None:
+        return False
+    if _image_url_payload_may_need_sync_gcs_metadata_fetch(fields.get("image_url")):
+        return True
+    source: Final = _assistant_image_source(fields, drop_params=True)
+    return (
+        isinstance(source, GeminiMediaSource)
+        and source.url.startswith(("http://", "https://"))
+        and _vertex_inlines(RemoteMedia(source.url, {"format": source.format}, "file"))
+    )
+
+
 def openai_messages_may_need_sync_media_fetch(
     messages: Sequence[object],
     custom_llm_provider: str = "vertex_ai",
@@ -344,13 +358,8 @@ def openai_messages_may_need_sync_media_fetch(
     for raw in messages:
         if (msg := _message_fields(raw)) is None:
             continue
-        images_field = msg.get("images")
-        if isinstance(images_field, list):
-            for image_item in images_field:
-                if not isinstance(image_item, dict):
-                    continue
-                if _image_url_payload_may_need_sync_gcs_metadata_fetch(image_item.get("image_url")):
-                    return True
+        if any(map(_assistant_image_may_need_sync_fetch, as_object_list(msg.get("images")) or ())):
+            return True
 
         content = msg.get("content")
         if not isinstance(content, list):
