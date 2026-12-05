@@ -666,7 +666,7 @@ impl AnalyticsQuery for PgAnalytics {
             return Ok(empty_ranking());
         };
         let (org, team, user) = match q.owner {
-            KeyOwner::Any => (None, None, None),
+            KeyOwner::Any | KeyOwner::EndUser(_) => (None, None, None),
             KeyOwner::Org(id) => (Some(to_uuid(id)), None, None),
             KeyOwner::Team(id) => (None, Some(to_uuid(id)), None),
             KeyOwner::User(id) => (None, None, Some(to_uuid(id))),
@@ -699,55 +699,32 @@ impl AnalyticsQuery for PgAnalytics {
         if keys.is_empty() {
             return Ok(empty_ranking());
         }
-        let ids: Vec<String> = keys.iter().map(|k| from_uuid(k.id).to_string()).collect();
-        let rows = sqlx::query!(
-            r#"WITH g AS (
-                 SELECT scope_id, sum(requests)::bigint AS requests,
-                        sum(input_tokens)::bigint AS input, sum(output_tokens)::bigint AS output,
-                        sum(cache_read_tokens)::bigint AS reads, sum(cache_write_tokens)::bigint AS writes,
-                        COALESCE(sum(cost), 0) AS cost
-                   FROM spend_rollups
-                  WHERE scope_type = 'key' AND scope_id = ANY($1) AND period_type = 'day'
-                    AND period_start >= $2::text::date AND period_start < $3::text::date
-                    AND ($4::uuid IS NULL OR (resource_kind = 'model_group' AND resource_id = $4))
-                  GROUP BY scope_id),
-               page AS (SELECT * FROM g ORDER BY cost DESC, scope_id LIMIT $5 OFFSET $6)
-               SELECT (SELECT count(*) FROM g)::bigint AS "total!",
-                      page.scope_id AS "scope_id?", page.requests AS "requests?",
-                      page.input AS "input?", page.output AS "output?", page.reads AS "reads?",
-                      page.writes AS "writes?", page.cost AS "cost?"
-                 FROM (SELECT 1) AS one LEFT JOIN page ON true
-                ORDER BY page.cost DESC, page.scope_id"#,
-            &ids,
-            day(w.from),
-            day(w.to),
-            q.model_group.map(to_uuid),
-            i64::from(q.page.limit),
-            i64::from(q.page.offset)
-        )
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(query_error)?;
-        let total = rows.first().map_or(0, |r| r.total);
-        let items = rows
+        let (total, totals) = match q.owner {
+            KeyOwner::EndUser(end_user) => {
+                let ids: Vec<uuid::Uuid> = keys.iter().map(|k| k.id).collect();
+                end_user_key_totals(&mut tx, &s, w, q, to_uuid(end_user), &ids).await?
+            }
+            _ => {
+                let ids: Vec<String> = keys.iter().map(|k| from_uuid(k.id).to_string()).collect();
+                key_rollup_totals(&mut tx, w, q, &ids).await?
+            }
+        };
+        let items = totals
             .into_iter()
-            .filter_map(|r| {
-                let scope_id = r.scope_id?;
-                let key = keys
-                    .iter()
-                    .find(|k| from_uuid(k.id).to_string() == scope_id)?;
+            .filter_map(|t| {
+                let key = keys.iter().find(|k| k.id == t.key)?;
                 Some(KeySpend {
                     key_id: from_uuid(key.id),
                     name: key.name.clone(),
                     key_prefix: key.key_prefix.clone(),
                     team_id: from_uuid(key.team_id),
                     owner_user_id: key.owner_user_id.map(from_uuid),
-                    requests: r.requests.unwrap_or(0),
-                    prompt_tokens: r.input.unwrap_or(0),
-                    completion_tokens: r.output.unwrap_or(0),
-                    cache_read_tokens: r.reads.unwrap_or(0),
-                    cache_write_tokens: r.writes.unwrap_or(0),
-                    spend: r.cost.unwrap_or_default(),
+                    requests: t.requests,
+                    prompt_tokens: t.input,
+                    completion_tokens: t.output,
+                    cache_read_tokens: t.reads,
+                    cache_write_tokens: t.writes,
+                    spend: t.cost,
                 })
             })
             .collect();
@@ -1082,6 +1059,155 @@ fn empty_ranking<T>() -> Ranked<T> {
         items: Vec::new(),
         total: 0,
     }
+}
+
+/// One key's sums over a window, before the key's name and owner are attached.
+struct KeyTotal {
+    key: uuid::Uuid,
+    requests: i64,
+    input: i64,
+    output: i64,
+    reads: i64,
+    writes: i64,
+    cost: rust_decimal::Decimal,
+}
+
+/// The page of `ids` (key ids as ULID text) ranked by the spend of their `key` rollups in the
+/// window, and how many of them have a rollup row.
+async fn key_rollup_totals(
+    tx: &mut sqlx::PgConnection,
+    w: DayWindow,
+    q: &KeyBreakdown,
+    ids: &[String],
+) -> Result<(i64, Vec<KeyTotal>), RequestLogError> {
+    let rows = sqlx::query!(
+        r#"WITH g AS (
+                 SELECT scope_id, sum(requests)::bigint AS requests,
+                        sum(input_tokens)::bigint AS input, sum(output_tokens)::bigint AS output,
+                        sum(cache_read_tokens)::bigint AS reads, sum(cache_write_tokens)::bigint AS writes,
+                        COALESCE(sum(cost), 0) AS cost
+                   FROM spend_rollups
+                  WHERE scope_type = 'key' AND scope_id = ANY($1) AND period_type = 'day'
+                    AND period_start >= $2::text::date AND period_start < $3::text::date
+                    AND ($4::uuid IS NULL OR (resource_kind = 'model_group' AND resource_id = $4))
+                  GROUP BY scope_id),
+               page AS (SELECT * FROM g ORDER BY cost DESC, scope_id LIMIT $5 OFFSET $6)
+               SELECT (SELECT count(*) FROM g)::bigint AS "total!",
+                      page.scope_id AS "scope_id?", page.requests AS "requests?",
+                      page.input AS "input?", page.output AS "output?", page.reads AS "reads?",
+                      page.writes AS "writes?", page.cost AS "cost?"
+                 FROM (SELECT 1) AS one LEFT JOIN page ON true
+                ORDER BY page.cost DESC, page.scope_id"#,
+        ids,
+        day(w.from),
+        day(w.to),
+        q.model_group.map(to_uuid),
+        i64::from(q.page.limit),
+        i64::from(q.page.offset)
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(query_error)?;
+    let total = rows.first().map_or(0, |r| r.total);
+    let totals = rows
+        .into_iter()
+        .filter_map(|r| {
+            let key = r.scope_id?.parse::<ulid::Ulid>().ok()?;
+            Some(KeyTotal {
+                key: to_uuid(key),
+                requests: r.requests.unwrap_or(0),
+                input: r.input.unwrap_or(0),
+                output: r.output.unwrap_or(0),
+                reads: r.reads.unwrap_or(0),
+                writes: r.writes.unwrap_or(0),
+                cost: r.cost.unwrap_or_default(),
+            })
+        })
+        .collect();
+    Ok((total, totals))
+}
+
+/// The page of `ids` ranked by what they spent serving `end_user` in the window, and how many of
+/// them served it. The rollups carry no key x end user cut, so the sums come from the ledger's
+/// `spend_events` and follow the settlement's rollup rules (`billing::settle::add_rollups`): the
+/// cost is billable money only (usage and price-backfill adjustments), a request is a
+/// user-originated usage event, and the token columns are those of `token_columns` read from the
+/// usage event's detail. The events pass the visible-scope predicate of every other report.
+async fn end_user_key_totals(
+    tx: &mut sqlx::PgConnection,
+    s: &ScopeParams,
+    w: DayWindow,
+    q: &KeyBreakdown,
+    end_user: uuid::Uuid,
+    ids: &[uuid::Uuid],
+) -> Result<(i64, Vec<KeyTotal>), RequestLogError> {
+    let rows = sqlx::query!(
+        r#"WITH e AS (
+             SELECT key_id,
+                    CASE WHEN charge_policy = 'billable' THEN cost ELSE 0 END AS cost,
+                    CASE WHEN kind = 'usage' AND origin = 'user' THEN 1 ELSE 0 END AS requests,
+                    CASE WHEN kind = 'usage'
+                         THEN COALESCE(detail->'llm'->'usage', detail->'service'->'usage',
+                                       detail->'storage'->'usage') END AS u
+               FROM spend_events
+              WHERE end_user_id = $1 AND key_id = ANY($2)
+                AND event_at >= ($3::text || ' 00:00:00+00')::timestamptz
+                AND event_at < ($4::text || ' 00:00:00+00')::timestamptz
+                AND ($5::uuid IS NULL OR (resource_kind = 'model_group' AND resource_id = $5))
+                AND ($6 OR org_id = ANY($7) OR team_id = ANY($8) OR project_id = ANY($9)
+                     OR (user_id = $10 AND team_id = ANY($11)))),
+           g AS (
+             SELECT key_id, sum(requests)::bigint AS requests,
+                    sum(COALESCE((u->>'input_uncached')::bigint, 0) + COALESCE((u->>'audio_in')::bigint, 0)
+                        + COALESCE((u->>'image_in')::bigint, 0) + COALESCE((u->>'video_in')::bigint, 0))::bigint AS input,
+                    sum(COALESCE((u->>'output_text')::bigint, 0) + COALESCE((u->>'output_reasoning')::bigint, 0)
+                        + COALESCE((u->>'audio_out')::bigint, 0) + COALESCE((u->>'image_out')::bigint, 0))::bigint AS output,
+                    sum(COALESCE((u->>'cache_read')::bigint, 0) + COALESCE((u->>'cache_read_audio')::bigint, 0)
+                        + COALESCE((u->>'cache_read_image')::bigint, 0))::bigint AS reads,
+                    sum(COALESCE((u->>'cache_write_5m')::bigint, 0) + COALESCE((u->>'cache_write_1h')::bigint, 0)
+                        + COALESCE((u->>'cache_write_12h')::bigint, 0))::bigint AS writes,
+                    COALESCE(sum(cost), 0) AS cost
+               FROM e GROUP BY key_id),
+           page AS (SELECT * FROM g ORDER BY cost DESC, key_id LIMIT $12 OFFSET $13)
+           SELECT (SELECT count(*) FROM g)::bigint AS "total!",
+                  page.key_id AS "key_id?", page.requests AS "requests?",
+                  page.input AS "input?", page.output AS "output?", page.reads AS "reads?",
+                  page.writes AS "writes?", page.cost AS "cost?"
+             FROM (SELECT 1) AS one LEFT JOIN page ON true
+            ORDER BY page.cost DESC, page.key_id"#,
+        end_user,
+        ids,
+        day(w.from),
+        day(w.to),
+        q.model_group.map(to_uuid),
+        s.platform,
+        &s.orgs,
+        &s.teams,
+        &s.projects,
+        s.own_user,
+        &s.own_teams,
+        i64::from(q.page.limit),
+        i64::from(q.page.offset)
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(query_error)?;
+    let total = rows.first().map_or(0, |r| r.total);
+    let totals = rows
+        .into_iter()
+        .filter_map(|r| {
+            Some(KeyTotal {
+                key: r.key_id?,
+                requests: r.requests.unwrap_or(0),
+                input: r.input.unwrap_or(0),
+                output: r.output.unwrap_or(0),
+                reads: r.reads.unwrap_or(0),
+                writes: r.writes.unwrap_or(0),
+                cost: r.cost.unwrap_or_default(),
+            })
+        })
+        .collect();
+    Ok((total, totals))
 }
 
 /// A case-insensitive "contains" pattern for `ILIKE … ESCAPE '\'`: the text's own wildcards match

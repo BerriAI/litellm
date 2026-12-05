@@ -446,13 +446,16 @@ pub struct Ranked<T> {
     pub total: i64,
 }
 
-/// The owner a key breakdown narrows to, inside the caller's visible scope.
+/// The owner a key breakdown narrows to, inside the caller's visible scope. `EndUser` (the legacy
+/// `customer` and `end_user` views) ranks the keys that served one end user by that end user's
+/// spend only, read from the ledger's `spend_events`: the rollups carry no key x end user cut.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyOwner {
     Any,
     Org(ulid::Ulid),
     Team(ulid::Ulid),
     User(ulid::Ulid),
+    EndUser(ulid::Ulid),
 }
 
 /// What `/analytics/keys` ranks: the keys of an owner, optionally only their spend on one model
