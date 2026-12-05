@@ -4,6 +4,7 @@ import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { parseAsString, parseAsStringLiteral, useQueryStates } from "nuqs";
 import { useTranslation } from "react-i18next";
+import { mcpServersKeys } from "@/app/(dashboard)/hooks/mcpServers/useMCPServers";
 import {
   fetchMCPAccessRequests,
   reviewMCPAccessRequest,
@@ -91,7 +92,9 @@ export function MCPAccessRequestsTab({ accessToken }: { accessToken: string }) {
       toast.success(
         t(selected.decision === "approve" ? "mcpServers.selfServe.approveSuccess" : "mcpServers.selfServe.denySuccess"),
       );
-      await queryClient.invalidateQueries({ queryKey: accessKey });
+      const refreshAccess = queryClient.invalidateQueries({ queryKey: accessKey });
+      if (selected.decision !== "approve") return refreshAccess;
+      await Promise.all([refreshAccess, queryClient.invalidateQueries({ queryKey: mcpServersKeys.lists() })]);
     },
     onError: (error) => toast.error(error.message || t("mcpServers.selfServe.saveError")),
   });
