@@ -592,6 +592,41 @@ describe("buildUpdatedComplexityRouterConfig assistant turns", () => {
   });
 });
 
+describe("buildUpdatedComplexityRouterConfig caller system prompt", () => {
+  const stored = (mode: unknown) => ({ ...STORED_ASSISTANT_CTX, classifier_caller_system_prompt: mode });
+
+  it.each(["auto", "omit", "include"] as const)("round-trips a stored %s through hydrate then save", (mode) => {
+    const hydrated = hydrateComplexityRouterConfig(stored(mode), undefined);
+    expect(hydrated.classifier_caller_system_prompt).toBe(mode);
+    expect(buildUpdatedComplexityRouterConfig(stored(mode), hydrated).classifier_caller_system_prompt).toBe(mode);
+  });
+
+  it("saves the mode the form picked over the stored one", () => {
+    const hydrated = hydrateComplexityRouterConfig(stored("include"), undefined);
+    const result = buildUpdatedComplexityRouterConfig(stored("include"), {
+      ...hydrated,
+      classifier_caller_system_prompt: "omit",
+    });
+    expect(result.classifier_caller_system_prompt).toBe("omit");
+  });
+
+  it("does not hydrate a value the backend would reject", () => {
+    expect(hydrateComplexityRouterConfig(stored("never"), undefined).classifier_caller_system_prompt).toBeUndefined();
+  });
+
+  it.each(["heuristic", "capability"] as const)(
+    "drops it when the classifier is %s, which never reads it",
+    (classifierType) => {
+      const result = buildUpdatedComplexityRouterConfig(stored("omit"), {
+        tiers: STORED_ASSISTANT_CTX.tiers,
+        classifier_type: classifierType,
+        classifier_caller_system_prompt: "omit",
+      });
+      expect(result.classifier_caller_system_prompt).toBeUndefined();
+    },
+  );
+});
+
 describe("buildUpdatedComplexityRouterConfig session affinity", () => {
   it("writes session_affinity=false when the toggle is off", () => {
     const result = buildUpdatedComplexityRouterConfig(STORED, { ...FORM_VALUE, session_affinity: false });
@@ -926,6 +961,7 @@ describe("managed keys survive an untouched open-and-save", () => {
     classifier_context_window_size: 5,
     classifier_context_budget_chars: 4000,
     classifier_context_include_assistant_turns: true,
+    classifier_caller_system_prompt: "omit",
     classifier_fallback: "default_model",
     classification_prompt: "Route for a payments team.",
     classification_examples: "- refund status -> SIMPLE",
