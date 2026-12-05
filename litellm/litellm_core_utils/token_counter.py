@@ -1279,8 +1279,9 @@ def _get_extrapolating_count_function(
         if len(text) <= max_exact_chars:
             return count_exactly(text)
         samples: Final = _evenly_spaced_samples(text, max_exact_chars)
-        sampled_chars: Final = sum(len(sample) for sample in samples)
-        return round(sum(count_exactly(sample) for sample in samples) * len(text) / sampled_chars)
+        sampled_bytes: Final = sum(len(sample.encode(errors="surrogatepass")) for sample in samples)
+        text_bytes: Final = len(text.encode(errors="surrogatepass"))
+        return round(sum(count_exactly(sample) for sample in samples) * text_bytes / sampled_bytes)
 
     return count_tokens
 
@@ -2055,6 +2056,21 @@ def _count_file_tokens(
         return name_tokens
     return name_tokens + _count_opaque_document_tokens(
         file_data, count_function, use_default_image_token_count, pdf_pricing
+    )
+
+
+def count_file_tokens(
+    model: str,
+    file_value: Mapping[str, object],
+    custom_tokenizer: SelectTokenizerResponse | None = None,
+    use_default_image_token_count: bool = False,
+) -> int:
+    """`token_counter`'s count for a chat `file` block whose `file` is `file_value`, without the message around it."""
+    return _count_file_tokens(
+        file_value,
+        _get_count_function(model, custom_tokenizer),
+        use_default_image_token_count,
+        pdf_page_pricing(model),
     )
 
 
