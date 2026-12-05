@@ -141,7 +141,7 @@ GPT_6_1_SOL_TOOL_SEARCH_TEST_CASE: Final = TranslationTestCase(
         "role": "assistant",
         "model": "bedrock/global.openai.gpt-6.1-sol",
         "stop_sequence": None,
-        "usage": {"input_tokens": 100, "output_tokens": 15},
+        "usage": {"input_tokens": 100, "output_tokens": 15, "output_tokens_details": {"thinking_tokens": 0}},
         "content": [{"type": "text", "text": "The web search tool is loaded and ready to use."}],
         "stop_reason": "end_turn",
         "stop_details": None,

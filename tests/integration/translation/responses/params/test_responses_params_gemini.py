@@ -5,8 +5,8 @@ import pytest
 from integration._support.client import Gateway
 from integration._support.provider import SharedProvider
 from integration.translation.case import TranslationTestCase
-from integration.translation.responses.bases.gemini import GEMINI_3_5_FLASH_TEST_CASE
 from integration.translation.params import with_field
+from integration.translation.responses.bases.gemini import GEMINI_3_5_FLASH_TEST_CASE
 from integration.translation.runner import assert_translation
 
 GEMINI_3_5_FLASH_TEMPERATURE_TEST_CASE: Final = replace(
@@ -33,6 +33,9 @@ GEMINI_3_5_FLASH_SERVICE_TIER_TEST_CASE: Final = replace(
     litellm_request={**GEMINI_3_5_FLASH_TEST_CASE.litellm_request, "service_tier": "flex"},
     expected_provider_request=with_field(
         GEMINI_3_5_FLASH_TEST_CASE.expected_provider_request, ("serviceTier",), "flex"
+    ),
+    expected_litellm_response=with_field(
+        GEMINI_3_5_FLASH_TEST_CASE.expected_litellm_response, ("usage", "cost"), 0.0005790000000000001
     ),
 )
 

@@ -388,7 +388,11 @@ def test_messages_stream_completes_through_trailing_empty_choices_usage_chunk(ga
         "".join(event["delta"]["text"] for event in events if event["type"] == "content_block_delta") == "Hello 雪 café"
     )
     message_delta: Final = next(event for event in events if event["type"] == "message_delta")
-    assert message_delta["usage"] == {"input_tokens": 11, "output_tokens": 4}
+    assert message_delta["usage"] == {
+        "input_tokens": 11,
+        "output_tokens": 4,
+        "output_tokens_details": {"thinking_tokens": 0},
+    }
     requests: Final = wire.drain()
     assert len(requests) == 1
     outbound: Final = json.loads(requests[0].body)

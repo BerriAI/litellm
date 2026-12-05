@@ -107,6 +107,7 @@ GEMINI_2_5_FLASH_TOP_LOGPROBS_TEST_CASE: Final = replace(
             "output_tokens": 21,
             "output_tokens_details": {"audio_tokens": None, "reasoning_tokens": 19, "text_tokens": 2},
             "total_tokens": 30,
+            "cost": 5.52e-05,
         },
     },
 )
